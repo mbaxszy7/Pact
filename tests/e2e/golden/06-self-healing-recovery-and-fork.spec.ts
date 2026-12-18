@@ -48,6 +48,7 @@ async function seedNativeForkSource(fixture: RuntimeFixture, resolvedModel: stri
           sessionId: sourceId,
           userMessageId: messageIds[index * 2]!,
           agentId,
+          contextMode: 'incremental_handoff',
           status: 'completed',
           attemptCount: 1,
           settingsRevision: 1,

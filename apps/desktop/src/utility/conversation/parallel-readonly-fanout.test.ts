@@ -23,11 +23,12 @@ import {
   MAX_PARALLEL_READ_ONLY_FANOUT,
   USER_SKIPPED_QUEUED_REASON,
 } from '@pact/contracts'
-import { PactDatabase } from '@pact/persistence'
+import { PactDatabase, HandoffTooLargeError, RunOperationConflictError } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
+import { ConversationRuntimeCore } from './conversation-runtime-core.js'
 import { Conversation } from './conversation.js'
 import * as dirtyCheck from './coordinators/read-only-dirty-check.js'
 import { RoleDelegationCoordinator } from './coordinators/role-delegation-coordinator.js'
@@ -38,7 +39,6 @@ interface DelegationCall {
   readonly goal: string
   readonly doneCriteria: string
   readonly nativeCallId?: string
-  readonly contextMode?: 'clean_brief' | 'incremental_handoff'
 }
 
 interface TurnDirective {
@@ -58,6 +58,7 @@ const harness = vi.hoisted(() => ({
   activeRunIds: new Set<string>(),
   peakConcurrency: 0,
   loopBreakerDiagnostics: [] as Array<DiagnosticEvent>,
+  fanoutEvents: [] as DiagnosticEvent[],
 }))
 
 vi.mock('../../diagnostics/utility-log.js', async (importOriginal) => {
@@ -65,6 +66,7 @@ vi.mock('../../diagnostics/utility-log.js', async (importOriginal) => {
   return {
     ...actual,
     recordDiagnostic: (event: DiagnosticEvent) => {
+      if (event.fanoutPreparation) harness.fanoutEvents.push(event)
       if (event.operation === 'loop_breaker') {
         harness.loopBreakerDiagnostics.push(event)
       }
@@ -196,7 +198,6 @@ async function* runMockAgent(
                   roleSlug: call.roleSlug,
                   goal: call.goal,
                   doneCriteria: call.doneCriteria,
-                  ...(call.contextMode ? { contextMode: call.contextMode } : {}),
                 }),
               ).then((res) => ({ ok: res.ok }))
             : Promise.resolve({ ok: false }),
@@ -234,6 +235,7 @@ afterEach(async () => {
   harness.activeRunIds.clear()
   harness.peakConcurrency = 0
   harness.loopBreakerDiagnostics.length = 0
+  harness.fanoutEvents.length = 0
   await Promise.all(cleanups.splice(0).map((fn) => fn()))
 })
 
@@ -266,11 +268,8 @@ async function createFanoutFixture(options?: {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pact-fanout-')))
   if (options?.gitRepo) {
     execFileSync('git', ['init', '-q'], { cwd: directory })
-    execFileSync('git', ['config', 'user.email', 'pact@example.com'], { cwd: directory })
-    execFileSync('git', ['config', 'user.name', 'Pact Test'], { cwd: directory })
     await writeFile(join(directory, 'README.md'), 'hello\n', 'utf8')
     execFileSync('git', ['add', 'README.md'], { cwd: directory })
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: directory })
   }
   const db = await PactDatabase.open({
     filePath: ':memory:',
@@ -336,7 +335,7 @@ async function createFanoutFixture(options?: {
   const makeSendInput = (
     content: string,
     targetSessionId: string = sessionId,
-    contextMode?: 'clean_brief' | 'incremental_handoff',
+    independentReview?: true,
   ): ConversationSendInput => {
     const page = db.conversationRepository.readPage({ scope: 'drafts', sessionId: targetSessionId })
     if (page.scope !== 'drafts') throw new Error('Missing drafts page')
@@ -346,7 +345,7 @@ async function createFanoutFixture(options?: {
       content,
       commentIds: [],
       expectedCommentsRevision: page.commentsRevision,
-      ...(contextMode ? { contextMode } : {}),
+      ...(independentReview ? { independentReview } : {}),
     }
   }
 
@@ -1187,6 +1186,392 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(finalResolutions?.every((r) => r.status === 'completed')).toBe(true)
   })
 
+  async function mixedBatch() {
+    const f = await createFanoutFixture({
+      advisorAgent: 'codex',
+      extraRoles: [
+        makeRole({ slug: 'security', agentId: 'agy', position: 2 }),
+        makeRole({ slug: 'perf', agentId: 'claude', position: 3 }),
+        makeRole({ slug: 'audit', agentId: 'codex', position: 4 }),
+      ],
+    })
+    const core: unknown = Reflect.get(f.flow, 'core')
+    if (!(core instanceof ConversationRuntimeCore)) throw Error('Missing core')
+    return {
+      ...f,
+      core,
+      input: f.makeSendInput('@advisor @security @perf @audit inspect /private/never-log'),
+    }
+  }
+
+  it('selects and assembles one direct fan-out history with independent budgets, windows and readers', async () => {
+    const f = await mixedBatch()
+    const repo = f.db.conversationRepository
+    const prior = await f.flow.send(f.makeSendInput('Earlier private evidence'))
+    expect(prior.ok).toBe(true)
+    await f.waitForIdle()
+    harness.runs.length = 0
+    const selection = vi.spyOn(repo, 'selectBoundedEphemeralColdHandoffRows')
+    const selects = vi.spyOn(f.db.drizzle, 'select')
+    const assemble = vi.spyOn(f.core.contextBroker, 'buildPromptEnvelope')
+    const budgets = vi.spyOn(f.core.contextBroker, 'assertPromptFitsBudget')
+    const gate = Promise.withResolvers<void>()
+    harness.handler = () => ({ hold: gate.promise })
+    try {
+      const sent = await f.flow.send(f.makeSendInput(f.input.content))
+      expect(sent.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(4))
+      const runs = harness.runs
+      expect(selection).toHaveBeenCalledOnce()
+      const historySelects = selects.mock.calls.filter(
+        ([fields]) =>
+          fields &&
+          'contentBytes' in fields &&
+          'attachmentBytes' in fields &&
+          'sourceMessageId' in fields &&
+          'handledBy' in fields,
+      )
+      expect(historySelects).toHaveLength(1)
+      expect(assemble).toHaveBeenCalledOnce()
+      expect(new Set(runs.map((r) => r.runId)).size).toBe(4)
+      expect(new Set(runs.map((r) => r.promptEnvelope.sourceGrant!.grant)).size).toBe(4)
+      expect(new Set(runs.map((r) => r.host!.workflow!.sourceReader)).size).toBe(4)
+      expect(new Set(runs.map((r) => r.promptEnvelope.handoffContext)).size).toBe(4)
+      for (const run of runs) {
+        const prompt = run.promptEnvelope
+        expect(prompt.handoffContext?.[0]?.content).toBe('Earlier private evidence')
+        expect(Object.isFrozen(prompt.handoffContext![0])).toBe(true)
+        expect(
+          budgets.mock.calls.some(
+            ([envelope, agent, instructions]) =>
+              envelope === prompt &&
+              agent === prompt.targetAgentId &&
+              instructions === run.roleInstructions,
+          ),
+        ).toBe(true)
+        expect(run.host!.workflow!.sourceReader!.identity.runId).toBe(run.runId)
+      }
+      expect(new Set(runs.map((r) => r.promptEnvelope.targetAgentId))).toEqual(
+        new Set(['codex', 'agy', 'claude']),
+      )
+      const read = runs[0]!.host!.workflow!.sourceReader!.navigation(
+        { source: 'session_history', part: 'catalog' },
+        'sourceReference',
+      )
+      expect(() => runs[1]!.host!.workflow!.sourceReader!.read(read)).toThrow(/authentication/u)
+      expect(f.core.sendAndSteer.activeDirectFanoutCount()).toBe(0)
+      expect(harness.fanoutEvents).toHaveLength(1)
+      expect(harness.fanoutEvents[0]).toMatchObject({
+        operation: 'delegation',
+        operationId: repo.findRun(runs[0]!.runId)!.fanoutBatchId,
+        delegationStage: 'fanout_prepare',
+        phase: 'completed',
+        level: 'debug',
+        fanoutPreparation: {
+          kind: 'direct',
+          targets: 4,
+          historySelections: 1,
+          sharedTargets: 3,
+          imageCount: 0,
+          throughSequence: selection.mock.calls[0]![2],
+        },
+      })
+      expect(JSON.stringify(harness.fanoutEvents)).not.toMatch(
+        /never-log|security|Earlier private evidence/u,
+      )
+    } finally {
+      gate.resolve()
+      await f.waitForIdle()
+    }
+  })
+
+  it('isolates direct fan-out failures before and after creation and publishes the failed Run', async () => {
+    const f = await mixedBatch()
+    const repo = f.db.conversationRepository
+    const publish = vi.spyOn(f.core, 'publish')
+    vi.spyOn(repo, 'beginDirectFanoutSiblingRun').mockImplementationOnce(() => {
+      throw new RunOperationConflictError('private /secret/role')
+    })
+    vi.spyOn(f.core.gate, 'failReadOnlyRunIfBatchSandboxBlocked').mockImplementationOnce(() => {
+      throw new Error('private /secret/transport')
+    })
+    expect((await f.flow.send(f.input)).ok).toBe(true)
+    await f.waitForIdle()
+    const runs = repo.read(f.sessionId).runs
+    const failed = runs.find((run) => run.roleSlug === 'perf')!
+    expect(failed).toMatchObject({ status: 'failed', nativeEffectsState: 'not_dispatched' })
+    expect(
+      publish.mock.calls.some(([patch]) =>
+        patch?.runs.some((run) => run.id === failed.id && run.status === 'failed'),
+      ),
+    ).toBe(true)
+    expect(
+      runs
+        .filter((run) => run.status === 'completed')
+        .map((run) => run.roleSlug)
+        .toSorted((a, b) => String(a).localeCompare(String(b))),
+    ).toEqual(['advisor', 'audit'])
+    expect(f.core.directFanoutPrepCount).toBe(0)
+    const failures = harness.fanoutEvents.filter((e) => e.phase === 'failed')
+    expect(failures).toMatchObject([
+      {
+        operationId: failed.fanoutBatchId,
+        agentId: 'agy',
+        fanoutPreparation: {
+          targetOrdinal: 2,
+          stage: 'create_run',
+          reason: 'run_conflict',
+          runCreated: false,
+        },
+      },
+      {
+        operationId: failed.fanoutBatchId,
+        agentId: 'claude',
+        runId: failed.id,
+        fanoutPreparation: { targetOrdinal: 3, stage: 'sandbox', runCreated: true },
+      },
+    ])
+    expect(JSON.stringify(failures)).not.toMatch(/private|secret|security|perf/u)
+  })
+
+  it('promotes a queued cross-CLI sibling without replacing the frozen input actor', async () => {
+    const f = await mixedBatch()
+    const hold = Promise.withResolvers<void>()
+    harness.handler = (input) =>
+      input.roleId === LEAD_ROLE_ID ? { hold: hold.promise } : undefined
+    try {
+      expect((await f.flow.send(f.makeSendInput('busy'))).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(1))
+      const check = f.core.contextBroker.assertPromptFitsBudget.bind(f.core.contextBroker)
+      vi.spyOn(f.core.contextBroker, 'assertPromptFitsBudget').mockImplementation(
+        (prompt, agent, role) => {
+          if (agent === 'codex') throw new HandoffTooLargeError()
+          check(prompt, agent, role)
+        },
+      )
+      const input = {
+        ...f.makeSendInput(f.input.content),
+        clientMessageId: f.input.clientMessageId,
+      }
+      expect(await f.flow.send(input)).toMatchObject({ ok: true })
+      expect(f.db.conversationRepository.queueState(f.sessionId).input?.state).toBe('queued')
+    } finally {
+      hold.resolve()
+    }
+    await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 4000 })
+    await f.waitForIdle()
+    expect(
+      harness.runs
+        .slice(1)
+        .map((run) => run.roleSlug)
+        .toSorted((a, b) => String(a).localeCompare(String(b))),
+    ).toEqual(['perf', 'security'])
+    expect(
+      f.db.drizzle.get(
+        sql`SELECT actor FROM conversation_input_batches WHERE client_message_id=${f.input.clientMessageId}`,
+      ),
+    ).toMatchObject({ actor: 'codex' })
+  })
+
+  it('hands the eighth slot to a sibling after synchronous primary startup failure', async () => {
+    const f = await mixedBatch()
+    const original = f.core.gate.operationCount.bind(f.core.gate)
+    vi.spyOn(f.core.gate, 'operationCount').mockImplementation(() => 7 + original())
+    vi.spyOn(f.core.executor, 'execute').mockImplementationOnce(() => {
+      throw Error('primary failed')
+    })
+    const sent = await f.flow.send(f.input)
+    expect(sent.ok).toBe(true)
+    expect(f.core.preparingSends.size).toBe(0)
+    await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 4000 })
+    await f.waitForIdle()
+    expect(f.core.sendAndSteer.activeDirectFanoutCount()).toBe(0)
+  })
+
+  it('isolates direct fan-out CLI budget errors including the first target and refuses an entirely oversized batch', async () => {
+    const f = await mixedBatch()
+    const check = f.core.contextBroker.assertPromptFitsBudget.bind(f.core.contextBroker)
+    const budget = vi
+      .spyOn(f.core.contextBroker, 'assertPromptFitsBudget')
+      .mockImplementation((prompt, agent, role) => {
+        if (agent === 'codex') throw new HandoffTooLargeError('private /secret/image')
+        check(prompt, agent, role)
+      })
+    expect((await f.flow.send(f.input)).ok).toBe(true)
+    await f.waitForIdle()
+    const runs = f.db.conversationRepository.read(f.sessionId).runs
+    expect(
+      runs
+        .filter((r) => r.status === 'completed')
+        .map((r) => r.agentId)
+        .toSorted((a, b) => a.localeCompare(b)),
+    ).toEqual(['agy', 'claude'])
+    expect(
+      harness.fanoutEvents.filter((e) => e.phase === 'failed').map((e) => e.fanoutPreparation),
+    ).toMatchObject([
+      { targetOrdinal: 1, runCreated: false, reason: 'handoff_too_large' },
+      { targetOrdinal: 4, runCreated: false, reason: 'handoff_too_large' },
+    ])
+    budget.mockImplementation(() => {
+      throw new HandoffTooLargeError()
+    })
+    expect((await f.flow.send(f.makeSendInput('@advisor @security no budget'))).ok).toBe(false)
+    expect(f.db.conversationRepository.read(f.sessionId).runs).toHaveLength(2)
+    expect(f.core.sendAndSteer.activeDirectFanoutCount()).toBe(0)
+  })
+
+  it('survives a direct fan-out reservation exception and rejects a changed sibling revision at Run admission', async () => {
+    const f = await mixedBatch()
+    const reserve = f.core.tryReserveAdapterSlot.bind(f.core)
+    let count = 0
+    vi.spyOn(f.core, 'tryReserveAdapterSlot').mockImplementation((key, opts) => {
+      if (key.includes(':fanout-prep:')) {
+        if (++count === 1) throw new Error('private /secret/slot')
+        if (count === 2)
+          f.db.drizzle.run(
+            sql`UPDATE session_roles SET definition_revision=definition_revision+1 WHERE session_id=${f.sessionId} AND slug='perf'`,
+          )
+      }
+      return reserve(key, opts)
+    })
+    expect((await f.flow.send(f.input)).ok).toBe(true)
+    await f.waitForIdle()
+    expect(
+      harness.fanoutEvents.filter((e) => e.phase === 'failed').map((e) => e.fanoutPreparation),
+    ).toMatchObject([
+      { targetOrdinal: 2, runCreated: false, stage: 'capacity', reason: 'slot_failed' },
+      { targetOrdinal: 3, runCreated: false, reason: 'role_changed' },
+    ])
+    expect(new Set(harness.runs.map((run) => run.roleSlug))).toEqual(new Set(['advisor', 'audit']))
+    expect(f.core.directFanoutPrepCount).toBe(0)
+  })
+
+  it('settles an async direct fan-out preflight failure after binding the private reader', async () => {
+    const f = await mixedBatch()
+    const check = f.core.contextBroker.assertPromptFitsBudget.bind(f.core.contextBroker)
+    vi.spyOn(f.core.contextBroker, 'assertPromptFitsBudget').mockImplementation(
+      (env, agent, instructions) => {
+        if (env.sourceGrant && agent === 'agy')
+          throw new HandoffTooLargeError('private /secret/budget')
+        check(env, agent, instructions)
+      },
+    )
+    expect((await f.flow.send(f.input)).ok).toBe(true)
+    await f.waitForIdle()
+    const runs = f.db.conversationRepository.read(f.sessionId).runs
+    const failed = runs.find((r) => r.agentId === 'agy')!
+    expect(failed.status).toBe('failed')
+    expect(runs.filter((r) => r.status === 'completed')).toHaveLength(3)
+    expect(harness.fanoutEvents.filter((e) => e.phase === 'failed')).toMatchObject([
+      {
+        runId: failed.id,
+        fanoutPreparation: {
+          targetOrdinal: 2,
+          stage: 'preflight',
+          reason: 'handoff_too_large',
+          runCreated: true,
+        },
+      },
+    ])
+    expect(f.core.pinnedAdapterSlotCount()).toBe(0)
+  })
+
+  it('releases direct fan-out preparation on Stop without logging every capacity poll', async () => {
+    const f = await mixedBatch()
+    const reserve = f.core.tryReserveAdapterSlot.bind(f.core)
+    let polls = 0
+    vi.spyOn(f.core, 'tryReserveAdapterSlot').mockImplementation((key, opts) => {
+      if (key.includes(':fanout-prep:')) {
+        polls++
+        return undefined
+      }
+      return reserve(key, opts)
+    })
+    const gate = Promise.withResolvers<void>()
+    harness.handler = () => ({ hold: gate.promise })
+    try {
+      expect((await f.flow.send(f.input)).ok).toBe(true)
+      await vi.waitFor(() => expect(polls).toBeGreaterThan(1), { timeout: 3000 })
+      const [owner] = f.core.sendAndSteer.directFanoutSnapshots()
+      expect(f.flow.stop({ sessionId: f.sessionId }).ok).toBe(true)
+      await owner!.completion
+      expect(owner!.controller.signal.aborted).toBe(true)
+      expect(f.core.sendAndSteer.activeDirectFanoutCount()).toBe(0)
+      expect(f.core.directFanoutPrepCount).toBe(0)
+      expect(harness.fanoutEvents).toHaveLength(1)
+      expect(f.db.conversationRepository.read(f.sessionId).runs).toHaveLength(1)
+    } finally {
+      gate.resolve()
+      await f.waitForIdle()
+    }
+    expect(f.core.pinnedAdapterSlotCount()).toBe(0)
+  })
+
+  it('pins direct fan-out history, search and read_session before any sibling output', async () => {
+    const f = await createFanoutFixture({
+      extraRoles: [makeRole({ slug: 'security', agentId: 'agy', position: 2 })],
+    })
+    harness.handler = () => ({ answer: 'prebatch evidence' })
+    expect((await f.flow.send(f.makeSendInput('Initial context'))).ok).toBe(true)
+    await f.waitForIdle()
+    const release = Promise.withResolvers<void>()
+    let second: AgentRunInput | undefined
+    harness.handler = (input) =>
+      input.roleSlug === 'advisor'
+        ? { answer: 'siblingconfidential' }
+        : {
+            hold: release.promise,
+            onStarted: () => {
+              second = input
+            },
+          }
+    try {
+      expect(
+        (await f.flow.send(f.makeSendInput('@advisor @security Review independently'))).ok,
+      ).toBe(true)
+      await vi.waitFor(() => {
+        expect(second).toBeDefined()
+        expect(
+          f.db.conversationRepository
+            .read(f.sessionId)
+            .messages.some((m) => m.content === 'siblingconfidential' && m.state === 'complete'),
+        ).toBe(true)
+      })
+      const reader = second!.host!.workflow!.sourceReader!
+      const port = second!.host!.sessionControl!
+      const catalog = reader.read({
+        ...reader.identity,
+        source: 'session_history',
+        part: 'catalog',
+        offset: 0,
+      }).page
+      expect(catalog.text).toContain('prebatch evidence')
+      expect(catalog.text).not.toMatch(/siblingconfidential|Review independently/u)
+      expect(
+        JSON.parse(
+          reader.read({
+            ...reader.identity,
+            source: 'search',
+            query: 'siblingconfidential',
+            offset: 0,
+          }).page.text,
+        ),
+      ).toMatchObject({ hits: [] })
+      const live = await port.readSession({ sessionId: f.sessionId })
+      expect(live.ok).toBe(true)
+      expect(JSON.stringify(live)).toContain('prebatch evidence')
+      expect(JSON.stringify(live)).not.toMatch(/siblingconfidential|Review independently/u)
+      expect(
+        serializeAgentPromptEnvelope(second!.promptEnvelope, (t) =>
+          reader.navigation(t, 'sourceReference'),
+        ),
+      ).toContain('session_history')
+    } finally {
+      release.resolve()
+      await f.waitForIdle()
+    }
+  })
+
   it('executes direct user multi-@ (@advisor @security) concurrently with shared fanoutBatchId and rejects write roles', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
@@ -1233,11 +1618,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     }
 
     const res = await f.flow.send(
-      f.makeSendInput(
-        '@advisor @security Audit cache revocation independently',
-        f.sessionId,
-        'clean_brief',
-      ),
+      f.makeSendInput('@advisor @security Audit cache revocation independently', f.sessionId, true),
     )
     expect(res.ok).toBe(true)
     await vi.waitFor(() => expect([...started].toSorted()).toEqual(['advisor', 'security']), {
@@ -2609,7 +2990,6 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       true,
       undefined,
       false,
-      undefined,
       undefined,
       undefined,
       undefined,

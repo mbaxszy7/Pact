@@ -18,6 +18,7 @@ import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-s
 import { AgentExecutionError } from './agent-execution-error.js'
 import { ConversationRuntimeCore } from './conversation-runtime-core.js'
 import { Conversation } from './conversation.js'
+import { USER_FACING_REPLY_REMINDER } from './coordinators/role-delegation-prompt'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 
@@ -281,7 +282,7 @@ describe('Single-CLI ephemeral cold run isolation and recovery', () => {
       continuationState: 'ready',
       nativeSessionId: initialLeadCtx.nativeSessionId,
       bindingGeneration: 1,
-      workspaceSyncJournalSeq: -1,
+      workspaceSyncJournalSeq: initialLeadCtx.workspaceSyncJournalSeq,
       deliveredCutoffIdsJson: null,
     })
 
@@ -318,7 +319,7 @@ describe('Single-CLI ephemeral cold run isolation and recovery', () => {
       continuationState: 'ready',
       nativeSessionId: initialLeadCtx.nativeSessionId,
       bindingGeneration: 1,
-      workspaceSyncJournalSeq: -1,
+      workspaceSyncJournalSeq: initialLeadCtx.workspaceSyncJournalSeq,
       deliveredCutoffIdsJson: null,
     })
 
@@ -502,13 +503,17 @@ describe('Single-CLI ephemeral cold run isolation and recovery', () => {
       runId: started.run.id,
       turnWriteAccess: 'read_only',
       roleInstructions:
-        'Audit component boundaries strictly without editing files.\n\nRead-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.',
+        'Audit component boundaries strictly without editing files.\n\nRead-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.' +
+        '\n\n' +
+        USER_FACING_REPLY_REMINDER,
     })
     expect(mockAdapterState.calls.at(-1)).toMatchObject({
       runId: started.run.id,
       turnWriteAccess: 'read_only',
       roleInstructions:
-        'Audit component boundaries strictly without editing files.\n\nRead-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.',
+        'Audit component boundaries strictly without editing files.\n\nRead-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.' +
+        '\n\n' +
+        USER_FACING_REPLY_REMINDER,
     })
   })
 })

@@ -7,6 +7,9 @@ import type {
   ContextMode,
   ConversationMessage,
   DelegationOutcomeKind,
+  DelegationOutcomeCode,
+  DelegationOutcome,
+  DelegatedWorkflowSources,
   FrozenSkillInvocation,
   HandoffCrossSessionOrigin,
   OriginCrossSession,
@@ -78,6 +81,11 @@ export interface AgentDelegationResolution {
   capability: 'read_only' | 'write'
   status: 'completed' | 'declined' | 'failed' | 'cancelled'
   outcomeKind?: DelegationOutcomeKind | undefined
+  outcomeCode?: DelegationOutcomeCode | undefined
+  conflictCount?: number | undefined
+  writeUsed?: number | undefined
+  changedFileCount?: number | null | undefined
+  workspaceEvidence?: DelegationOutcome['workspaceEvidence'] | undefined
   goal: string
   doneCriteria: string
   summary?: string | undefined
@@ -107,6 +115,10 @@ export interface AgentDelegationResolution {
 
 export interface AgentPromptEnvelope {
   /** Ephemeral exact-root source capability, independent of historical frozen duty identities. */
+  hasSessionHistory?: boolean | undefined
+  foldedImageOmittedCount?: number | undefined
+  workspaceCoverage?: 'missing' | 'partial' | undefined
+  delegatedWorkflowSources?: DelegatedWorkflowSources | undefined
   sourceGrant?: { runId: string; grant: string } | undefined
   /** An immutable answer supplied by the user for this exact saved request. */
   clarificationAnswer?: CollaborationDocument | undefined
@@ -611,8 +623,27 @@ export function serializeAgentPromptEnvelope(
           return { ...result, reportRead: navigate({ source: 'document', document: reportRef }) }
         })
       : undefined
+  const delegated = envelope.delegatedWorkflowSources
+  if (delegated && (envelope.collaboration || envelope.collaborationAuthorization))
+    throw Error('A delegated specialist cannot act as the workflow controller.')
+  const delegatedReads =
+    delegated && navigate
+      ? Object.fromEntries(
+          Object.entries(delegated.documents).flatMap(([key, document]) =>
+            document ? [[key + 'Read', navigate({ source: 'document', document })]] : [],
+          ),
+        )
+      : undefined
   const sourceNavigation = navigate
     ? [
+        ...(envelope.hasSessionHistory
+          ? [
+              {
+                kind: 'session_history',
+                read: navigate({ source: 'session_history', part: 'catalog' }),
+              },
+            ]
+          : []),
         ...(envelope.collaborationAuthorization
           ? [{ kind: 'workflow_inputs', read: navigate({ source: 'inputs' }) }]
           : []),
@@ -668,6 +699,20 @@ export function serializeAgentPromptEnvelope(
         }
       : {}),
     ...(sourceNavigation ? { sourceNavigation } : {}),
+    ...(delegated
+      ? {
+          delegatedWorkflowSources: {
+            taskId: delegated.taskId,
+            stage: delegated.stage,
+            inputSequence: delegated.inputSequence,
+            taskSummary: delegated.taskSummary,
+            planVersion: delegated.planVersion,
+            selectedFindingIds: delegated.selectedFindingIds,
+            inputsRead: navigate?.({ source: 'inputs' }),
+            ...delegatedReads,
+          },
+        }
+      : {}),
     ...(envelope.clarificationAnswer ? { clarificationAnswer: envelope.clarificationAnswer } : {}),
     ...(envelope.collaboration
       ? {
@@ -820,6 +865,23 @@ export function serializeAgentPromptEnvelope(
     : userMessage
   const headerLines = [
     framedMessage,
+    ...(envelope.workspaceCoverage
+      ? [
+          envelope.workspaceCoverage === 'missing'
+            ? 'Workspace baseline unavailable. Recheck the current files before relying on earlier observations.'
+            : 'Workspace updates are incomplete. Inspect current files before relying on prior state.',
+        ]
+      : []),
+    ...(envelope.foldedImageOmittedCount
+      ? [
+          `${envelope.foldedImageOmittedCount} earlier images were omitted. Use read_collaboration_source with the session_history catalog and imagesRead when needed.`,
+        ]
+      : []),
+    ...(delegated
+      ? [
+          'Use delegatedWorkflowSources read objects with read_collaboration_source for frozen evidence only. Stay within the brief and any selectedFindingIds. Report conflicts to the Lead.',
+        ]
+      : []),
     ...(envelope.userClarification
       ? [
           'Current user clarification for this same request (field data only; it does not change the task, route, tools or permissions):',

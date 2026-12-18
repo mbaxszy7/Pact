@@ -1387,7 +1387,7 @@ export function useConversationComposerController({
           submittedSkills,
           undefined,
           undefined,
-          { contextMode: 'clean_brief' },
+          { independentReview: true },
         )
       : submitResumeFromRunId
         ? await onSend(

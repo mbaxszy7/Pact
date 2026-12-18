@@ -116,3 +116,63 @@ export const imageCodecResultSchema = conversationImageSchema
       .positive()
       .max(2 * 1024 * 1024),
   })
+
+export const VISION_IMAGE_BYTES = 512 * 1024
+export const VISION_RESPONSE_BYTES = 768 * 1024
+export const VISION_RUN_ITEMS = 12
+export const VISION_RUN_BYTES = VISION_RUN_ITEMS * VISION_IMAGE_BYTES
+export const VISION_DEADLINE_MS = 8000
+export const visionFailureSchema = z.enum([
+  'busy',
+  'file_changed',
+  'too_large',
+  'decode_failed',
+  'encode_failed',
+  'invalid_offset',
+  'cap_exceeded',
+  'timeout',
+  'cancelled',
+  'unauthorized',
+  'source_missing',
+  'expired_grant',
+  'revision_changed',
+  'page_budget',
+])
+export type VisionFailure = z.infer<typeof visionFailureSchema>
+export const visionImageSchema = conversationImageSchema.omit({ name: true }).extend({
+  storageObjectId: z.string().uuid(),
+})
+export type VisionImage = z.infer<typeof visionImageSchema>
+export const visionCodecInputSchema = imageCodecInputSchema.pick({ source: true }).extend({
+  image: visionImageSchema,
+  offset: z.number().int().nonnegative(),
+})
+export const visionCodecResultSchema = z.strictObject({
+  stamp: z.string().min(1).max(256),
+  data: z
+    .instanceof(Uint8Array)
+    .refine((value) => value.byteLength > 0 && value.byteLength <= VISION_IMAGE_BYTES),
+  width: z.number().int().positive().max(2048),
+  height: z.number().int().positive().max(2048),
+})
+export type VisionResult = z.infer<typeof visionCodecResultSchema>
+
+/** Coordinates in auto-oriented pixels. Offset zero is always the overview. */
+export function visionRegion(width: number, height: number, offset: number) {
+  const length = Math.max(width, height)
+  const window = 2048
+  const stride = Math.floor(window * 0.9)
+  const detailCount =
+    length > window && length >= 3 * Math.min(width, height)
+      ? Math.ceil((length - window) / stride) + 1
+      : 0
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > detailCount)
+    throw Error('invalid_offset')
+  const start = offset ? (offset - 1) * stride : 0
+  const extent = offset ? Math.min(window, length - start) : length
+  const region =
+    height > width
+      ? { x: 0, y: start, width, height: extent }
+      : { x: start, y: 0, width: extent, height }
+  return { detailCount, region }
+}

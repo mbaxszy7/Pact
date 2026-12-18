@@ -480,6 +480,29 @@ const collaborationPlanRevisionSchema = z.strictObject({
 })
 
 /** Frozen at Run admission. Native tools never get to choose these identities. */
+// A specialist receives evidence only. This projection cannot serve as a workflow Turn authorization.
+export const delegatedWorkflowSourcesSchema = z
+  .strictObject({
+    taskId: z.string().uuid(),
+    stage: collaborationStageSchema,
+    inputSequence: z.number().int().nonnegative(),
+    taskSummary: z.string().max(1024).optional(),
+    planVersion: z.number().int().positive().optional(),
+    selectedFindingIds: selectedReviewFindingIdsSchema.optional(),
+    documents: z.strictObject({
+      task: collaborationDocumentSchema.optional(),
+      plan: collaborationDocumentSchema.optional(),
+      planRevisionContext: collaborationDocumentSchema.optional(),
+      review: collaborationDocumentSchema.optional(),
+      findings: collaborationDocumentSchema.optional(),
+      reviewScope: collaborationDocumentSchema.optional(),
+      sourceManifest: collaborationDocumentSchema.optional(),
+      targetedRepair: collaborationDocumentSchema.optional(),
+    }),
+  })
+  .refine((s) => !!s.selectedFindingIds === !!s.documents.targetedRepair)
+export type DelegatedWorkflowSources = z.infer<typeof delegatedWorkflowSourcesSchema>
+
 export const collaborationTurnAuthorizationSchema = z.strictObject({
   runId: z.string().uuid(),
   taskId: z.string().uuid(),

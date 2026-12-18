@@ -1146,7 +1146,7 @@ export class CollaborationAndHandoffCoordinator {
           input.metadata.route?.type === 'all'
             ? { type: 'all' }
             : { type: 'agent', agentId: targetActor },
-        ...(input.metadata.contextMode ? { contextMode: input.metadata.contextMode } : {}),
+        ...(input.metadata.independentReview ? { independentReview: true as const } : {}),
         ...(input.metadata.resumeFromRunId
           ? { resumeFromRunId: input.metadata.resumeFromRunId }
           : {}),

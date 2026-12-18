@@ -200,6 +200,7 @@ it('projects the complete latest Agent Run after atomic identity selection witho
       f.db.drizzle
         .insert(agentRuns)
         .values({
+          contextMode: 'incremental_handoff' as const,
           id,
           sessionId,
           agentId,

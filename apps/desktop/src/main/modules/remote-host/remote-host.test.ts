@@ -11,6 +11,7 @@ import {
   conversationPatchSchema,
   imageWriteStateSchema,
   providerUsageSnapshotSchema,
+  REMOTE_PROTOCOL_VERSION,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_HOST_MAX_UPLOAD_BYTES,
   REMOTE_MAX_FRAME_BYTES,
@@ -369,6 +370,38 @@ describe('B-P2 RemoteHost regression invariants', () => {
     coalescer.dispose()
   })
 
+  it('passes independent review intent and rejects obsolete or conflicting remote send arguments', async () => {
+    const sendConversationMessage = vi.fn<UtilityProcessClient['sendConversationMessage']>(
+      async () => ({ ok: false, error: { code: 'VALIDATION', message: 'fixture' } }),
+    )
+    const executor = new RemoteRpcExecutor(stubUtilityClient({ sendConversationMessage }))
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+    const input = {
+      sessionId: UUID_SESSION,
+      clientMessageId: UUID_MSG,
+      content: '@advisor Inspect',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+    }
+    for (const extra of [
+      { contextMode: 'clean_brief' },
+      { independentReview: true, resumeFromRunId: UUID_MSG },
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- Check each denial before submitting a valid request.
+      await executor.execute('conversation.send.request', { ...input, ...extra }, quota)
+    }
+    expect(sendConversationMessage).not.toHaveBeenCalled()
+    await executor.execute(
+      'conversation.send.request',
+      { ...input, independentReview: true },
+      quota,
+    )
+    expect(sendConversationMessage.mock.calls[0]?.[0]).toMatchObject({
+      ...input,
+      independentReview: true,
+    })
+  })
+
   it('prevents concurrent image upload TOCTOU bypass and rejects oversized inline conversation.send', async () => {
     let imageSeq = 0
     const sendConversationMessage = vi.fn<UtilityProcessClient['sendConversationMessage']>(
@@ -501,12 +534,14 @@ describe('B-P2 RemoteHost regression invariants', () => {
 
       const connectClient = async (
         sendInitialPing: boolean,
-      ): Promise<{ ws: WebSocket; gotHostHello: boolean }> => {
+        version: number = REMOTE_PROTOCOL_VERSION,
+      ): Promise<{ ws: WebSocket; gotHostHello: boolean; closeCode?: number | undefined }> => {
         const ws: WebSocket = Reflect.construct(globalThis.WebSocket, [
           relay.url,
           { headers: { Authorization: 'Bearer test-token' } },
         ])
         let negotiatedOrigin = relay.url
+        let closeCode: number | undefined
         let handledHostHello = false
         const outcome = await new Promise<boolean>((resolve) => {
           const timer = setTimeout(() => resolve(false), 3_000)
@@ -527,7 +562,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
                 })
                 cachedPayload = JSON.stringify({
                   kind: 'session.client_hello',
-                  version: 1,
+                  version: REMOTE_PROTOCOL_VERSION,
                   hostId,
                   clientId: clientId.deviceId,
                   clientEphemeralPublicKey: eph.publicKey,
@@ -541,7 +576,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
                   type: 'relay.client_connect',
                   hostId,
                   clientId: clientId.deviceId,
-                  payload: cachedPayload,
+                  payload: JSON.stringify({ ...JSON.parse(cachedPayload), version }),
                 }),
               )
             } else if (msg.type === 'relay.frame' && !handledHostHello) {
@@ -584,14 +619,18 @@ describe('B-P2 RemoteHost regression invariants', () => {
               }
             }
           })
-          ws.addEventListener('close', () => {
+          ws.addEventListener('close', (event) => {
+            closeCode = event.code
             clearTimeout(timer)
             resolve(false)
           })
         })
-        return { ws, gotHostHello: outcome }
+        return { ws, gotHostHello: outcome, closeCode }
       }
 
+      // Reject the old version before reserving the signed nonce or promoting a peer.
+      expect(await connectClient(false, 1)).toMatchObject({ gotHostHello: false, closeCode: 4002 })
+      expect(powerStarts).toHaveLength(0)
       // First connect sends valid encrypted AEAD ping -> promotes peer & starts powerSaveBlocker
       const first = await connectClient(true)
       expect(first.gotHostHello).toBe(true)
@@ -607,6 +646,11 @@ describe('B-P2 RemoteHost regression invariants', () => {
       await vi.waitFor(() => {
         expect(powerStops).toHaveLength(1)
       })
+      const socket = Reflect.get(service, 'hostWs')
+      socket.close(4002, 'Version mismatch')
+      await vi.waitFor(() => expect(service.getStatus().relayConnected).toBe(false))
+      expect(Reflect.get(service, 'haltReconnect')).toBe(true)
+      expect(Reflect.get(service, 'reconnectTimer')).toBeUndefined()
     } finally {
       service.dispose()
       await relay.close()

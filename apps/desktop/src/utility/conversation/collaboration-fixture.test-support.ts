@@ -1,12 +1,43 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
-import type { AgentRunInput } from '@pact/agent-runtime'
+import type { AgentCollaborationSourceReader, AgentRunInput } from '@pact/agent-runtime'
 
 import {
+  collaborationSourceAnyReadSchema,
+  type CollaborationSourceReadResult,
   collaborationTaskSchema,
   type CollaborationTurnAuthorization,
   type RuntimeAgentId,
 } from '@pact/contracts'
+
+export function fixtureSourceReader(
+  identity: AgentCollaborationSourceReader['identity'],
+  pageFor: (raw: unknown) => CollaborationSourceReadResult,
+): AgentCollaborationSourceReader {
+  return {
+    identity,
+    navigation: () => {
+      throw new Error('Unexpected fixture navigation')
+    },
+    retire: () => undefined,
+    read(raw) {
+      const request = collaborationSourceAnyReadSchema.parse(raw)
+      return {
+        submitted: 'legacy',
+        request,
+        page: {
+          ...pageFor(raw),
+          binding: {
+            submitted: 'legacy',
+            callerRunId: identity.runId,
+            referenceSha256: null,
+            grantSha256: createHash('sha256').update(identity.grant).digest('hex'),
+          },
+        },
+      }
+    },
+  }
+}
 
 function planAuthorization(
   runId: string,

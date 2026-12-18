@@ -1,6 +1,7 @@
 import { and, asc, gt, isNotNull, sql } from 'drizzle-orm'
 
 import {
+  projectAssistantDisplayText,
   SESSION_WORKTREE_BRANCH_LIMIT,
   WORKSPACE_SEARCH_MAX_RESULTS,
   WORKSPACE_SEARCH_MAX_SNIPPET_CHARS,
@@ -13,6 +14,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { isSilentClarification } from './live-predicates.js'
 import {
   anchoredComments,
   conversationMessages,
@@ -41,6 +43,7 @@ export const SEARCH_BACKFILL_SOURCES = [
   'review_finding',
   'comment',
   'message',
+  'assistant_display',
 ] as const
 
 export type SearchBackfillSourceKind = (typeof SEARCH_BACKFILL_SOURCES)[number]
@@ -67,6 +70,7 @@ interface RawSearchRow {
   title: string
   subtitle: string
   bodyText: string
+  assistant?: number
   updatedAt: string
   liveSessionTitle: string | null
   liveSessionTitleSource: SessionTitleSource | null
@@ -313,6 +317,9 @@ export class SearchRepository {
       SELECT 1 AS pending
       FROM search_backfill_state
       WHERE completed = 0
+      UNION ALL SELECT 1 WHERE NOT EXISTS (
+        SELECT 1 FROM search_backfill_state WHERE source_kind = 'assistant_display'
+      )
       LIMIT 1
     `)
     return Boolean(row)
@@ -358,7 +365,18 @@ export class SearchRepository {
       truncated = shortResult.truncated
     }
 
-    const projected = rawRows.map((row) => projectRawRowToHit(row, lowerTokens))
+    // Old indexed excerpts can still be returned while the repair cursor is advancing.
+    const projected: WorkspaceSearchHit[] = []
+    for (const row of rawRows) {
+      if (row.assistant) {
+        const body = projectAssistantDisplayText(row.bodyText, { phase: 'preview' })
+        if (body !== row.bodyText) {
+          row.bodyText = body
+          if (!body.trim() || !rowMatchesAllTokens(row, lowerTokens)) continue
+        }
+      }
+      projected.push(projectRawRowToHit(row, lowerTokens))
+    }
     const budgeted = trimHitsToWireBudget(projected)
     return {
       hits: budgeted.hits,
@@ -388,6 +406,7 @@ export class SearchRepository {
         d.title AS title,
         d.subtitle AS subtitle,
         d.body_text AS bodyText,
+        m.role = 'assistant' AS assistant,
         d.updated_at AS updatedAt,
         s.title AS liveSessionTitle,
         s.title_source AS liveSessionTitleSource,
@@ -399,7 +418,9 @@ export class SearchRepository {
       INNER JOIN search_documents d ON d.doc_id = search_fts.rowid
       LEFT JOIN sessions s ON s.id = d.session_id
       LEFT JOIN sessions parent ON parent.id = s.parent_session_id
+      LEFT JOIN conversation_messages m ON d.entity_kind = 'message' AND m.id = d.entity_id
       WHERE search_fts MATCH ${ftsMatch}
+        AND NOT ${isSilentClarification(sql`m`)}
         AND d.project_id = ${projectId}
         AND (${includeArchived ? 1 : 0} OR d.is_archived = 0)
       ORDER BY bm25(search_fts, 4.0, 2.0, 1.0) ASC, d.updated_at DESC, d.doc_id DESC
@@ -475,6 +496,7 @@ export class SearchRepository {
         recent.title AS title,
         recent.subtitle AS subtitle,
         recent.body_text AS bodyText,
+        m.role = 'assistant' AS assistant,
         recent.updated_at AS updatedAt,
         s.title AS liveSessionTitle,
         s.title_source AS liveSessionTitleSource,
@@ -492,9 +514,11 @@ export class SearchRepository {
       ) recent
       LEFT JOIN sessions s ON s.id = recent.session_id
       LEFT JOIN sessions parent ON parent.id = s.parent_session_id
-      WHERE instr(lower(recent.title), ${lowerToken0}) > 0
+      LEFT JOIN conversation_messages m ON recent.entity_kind = 'message' AND m.id = recent.entity_id
+      WHERE NOT ${isSilentClarification(sql`m`)}
+        AND (instr(lower(recent.title), ${lowerToken0}) > 0
         OR instr(lower(recent.subtitle), ${lowerToken0}) > 0
-        OR instr(lower(recent.body_text), ${lowerToken0}) > 0
+        OR instr(lower(recent.body_text), ${lowerToken0}) > 0)
       LIMIT ${SHORT_QUERY_CANDIDATE_CAP}
     `)
   }
@@ -573,7 +597,22 @@ export class SearchRepository {
       }
 
       let candidateIds: string[]
+      const repairIds = new Set<string>()
       switch (targetSource) {
+        case 'assistant_display': {
+          // Limit the index walk BEFORE filtering so a sparse repair never scans a whole table.
+          const page = tx.all<{ id: string; dirty: number }>(sql`
+            SELECT d.entity_id AS id, m.role = 'assistant' AND
+              (${isSilentClarification(sql`m`)} OR instr(d.body_text, '<pact_') > 0) AS dirty
+            FROM search_documents d INDEXED BY search_documents_entity_unique
+            LEFT JOIN conversation_messages m ON m.id = d.entity_id
+            WHERE d.entity_kind = 'message' AND d.entity_id > ${cursorKey}
+            ORDER BY d.entity_id LIMIT ${maxRows}
+          `)
+          candidateIds = page.map((row) => row.id)
+          for (const row of page) if (row.dirty) repairIds.add(row.id)
+          break
+        }
         case 'session':
           candidateIds = tx
             .select({ id: sessions.id })
@@ -644,6 +683,9 @@ export class SearchRepository {
       for (const id of candidateIds) {
         let bytes = 0
         switch (targetSource) {
+          case 'assistant_display':
+            if (repairIds.has(id)) bytes = syncMessageSearchDocTx(tx, id)
+            break
           case 'session':
             bytes = syncSessionSearchDocTx(tx, id, { insertOnly: true })
             break

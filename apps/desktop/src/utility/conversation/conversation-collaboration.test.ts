@@ -36,6 +36,7 @@ import {
   nativeAgentContexts,
   sessionWorktrees,
   sessions,
+  workflowTurns,
   workspaceChangeSets,
   workspaceFileChanges,
 } from '../../../../../packages/persistence/src/schema/index.js'
@@ -1479,6 +1480,34 @@ async function rebuildNative(
   return { id, nativeSessionId, chunks }
 }
 
+// Capture genuine stale digests, then restore the Ask fence before submitting them.
+function staleHandoff(
+  f: { db: PactDatabase; sessionId: string },
+  runId: string,
+  agent: RuntimeAgentId,
+) {
+  const db = f.db.drizzle
+  const filter = eq(workflowTurns.runId, runId)
+  const { authorizationJson } = db.select().from(workflowTurns).where(filter).get()!
+  const auth = JSON.parse(authorizationJson)
+  expect(auth.replyIntentBasis.kind).toBe('ask_only')
+  delete auth.replyIntentBasis
+  db.update(workflowTurns)
+    .set({ authorizationJson: JSON.stringify(auth) })
+    .where(filter)
+    .run()
+  try {
+    return f.db.conversationRepository.readHandoffPage(
+      f.sessionId,
+      agent,
+      -1,
+      Number.MAX_SAFE_INTEGER,
+    ).messages
+  } finally {
+    db.update(workflowTurns).set({ authorizationJson }).where(filter).run()
+  }
+}
+
 describe('Explicit Plan questions', () => {
   async function acceptedPlan(author: RuntimeAgentId = 'codex', durable = false) {
     const f = await fixture(author, durable)
@@ -1633,7 +1662,8 @@ describe('Explicit Plan questions', () => {
       f.repo
         .readHandoffPage(f.sessionId, 'codex', -1, Number.MAX_SAFE_INTEGER)
         .messages.map((source) => source.messageId),
-    ).toContain(f.report.id)
+    ).not.toContain(f.report.id)
+    expect(f.repo.read(f.sessionId).messages.map((m) => m.id)).toContain(f.report.id)
     await f.act('execute')
     const implementation = native.inputs[3]!
     expect(implementation.promptEnvelope.collaboration?.stage).toBe('implement')
@@ -1647,9 +1677,9 @@ describe('Explicit Plan questions', () => {
 
   it('refuses a forged Ask background report at the workflow source grant boundary', async () => {
     const f = await backgroundQuestion()
-    const source = f.repo
-      .readHandoffPage(f.sessionId, 'codex', -1, Number.MAX_SAFE_INTEGER)
-      .messages.find((entry) => entry.messageId === f.report.id)!
+    const source = staleHandoff(f, f.run.id, 'codex').find(
+      (entry) => entry.messageId === f.report.id,
+    )!
     expect(source).toBeDefined()
     const begin = f.repo.beginRun.bind(f.repo)
     vi.spyOn(f.repo, 'beginRun').mockImplementationOnce((input) =>
@@ -1742,7 +1772,7 @@ describe('Explicit Plan questions', () => {
       f.repo
         .readHandoffPage(child.sessionId, 'codex', -1, Number.MAX_SAFE_INTEGER)
         .messages.map((source) => source.messageId),
-    ).toContain(report.id)
+    ).not.toContain(report.id)
     const workflowIds: string[] = []
     for await (const source of f.repo.readHandoffSources(
       child.sessionId,
@@ -1824,11 +1854,9 @@ describe('Explicit Plan questions', () => {
     const f = await acceptedPlan()
     const answered = await answer(f)
     const ask = f.repo.findRun(answered.runId)!
-    const refs = f.repo
-      .readHandoffPage(f.sessionId, 'claude', -1, Number.MAX_SAFE_INTEGER)
-      .messages.filter((message) =>
-        [ask.userMessageId, ask.responseMessageId].includes(message.messageId),
-      )
+    const refs = staleHandoff(f, ask.id, 'claude').filter((message) =>
+      [ask.userMessageId, ask.responseMessageId].includes(message.messageId),
+    )
     expect(refs).toHaveLength(2)
     const begin = f.repo.beginRun.bind(f.repo)
     vi.spyOn(f.repo, 'beginRun').mockImplementationOnce((input) =>
@@ -1954,9 +1982,8 @@ describe('Explicit Plan questions', () => {
       .filter((message) => message.runId === inherited.id)
       .map((message) => message.id)
     expect(inheritedIds).toHaveLength(2)
-    expect(ordinary.messages.map((message) => message.messageId)).toEqual(
-      expect.arrayContaining(inheritedIds),
-    )
+    for (const id of inheritedIds)
+      expect(ordinary.messages.map((message) => message.messageId)).not.toContain(id)
     const workflowIds = []
     for await (const source of f.repo.readHandoffSources(
       child.sessionId,

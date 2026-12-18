@@ -100,6 +100,117 @@ function drainBackfill(db: PactDatabase, maxRows = 50): number {
 }
 
 describe('SearchRepository & FTS5 trigram indexing', () => {
+  it('repairs stale assistant excerpts by cursor while keeping live and pending FTS results clean', async () => {
+    const { db, projectA: projectId } = await openTestDatabase()
+    try {
+      const sessionId = randomUUID()
+      db.sessionRepository.create(
+        { id: sessionId, projectId, title: 'Projection', createdAt },
+        defaultSettings,
+      )
+      drainBackfill(db)
+      const raw = 'Visible finding <pact_outcome status="failed" reason="privatecode"/>'
+      const answer = '00000000-0000-4000-8000-000000000001'
+      const silent = '00000000-0000-4000-8000-000000000002'
+      const user = '00000000-0000-4000-8000-000000000003'
+      const base = {
+        sessionId,
+        role: 'assistant' as const,
+        state: 'complete' as const,
+        roleId: 'lead',
+        delegationId: randomUUID(),
+        fanoutBatchId: randomUUID(),
+        createdAt,
+        updatedAt: createdAt,
+      }
+      db.drizzle
+        .insert(conversationMessages)
+        .values([
+          { ...base, id: answer, roleId: 'builtin:advisor', sequence: 1, content: raw },
+          {
+            ...base,
+            id: silent,
+            fanoutBatchId: null,
+            sequence: 2,
+            content: 'Internalclarification',
+          },
+          {
+            ...base,
+            id: user,
+            role: 'user',
+            sequence: 3,
+            content: 'Literal <pact_outcome status="done"/>',
+          },
+        ])
+        .run()
+      for (const id of [answer, silent, user]) syncMessageSearchDocTx(db.drizzle, id)
+      const indexed = (id: string) =>
+        db.drizzle.select().from(searchDocuments).where(eq(searchDocuments.entityId, id)).get()
+      expect(indexed(answer)?.bodyText).toBe('Visible finding')
+      expect(indexed(silent)).toBeUndefined()
+      expect(indexed(user)?.bodyText).toContain('<pact_outcome')
+
+      // Recreate an older index with no repair watermark, including a silent row with no tag.
+      db.drizzle
+        .update(searchDocuments)
+        .set({ bodyText: raw })
+        .where(eq(searchDocuments.entityId, answer))
+        .run()
+      db.drizzle
+        .insert(searchDocuments)
+        .values({
+          entityKind: 'message',
+          entityId: silent,
+          projectId,
+          sessionId,
+          messageId: silent,
+          title: 'Projection',
+          bodyText: 'Internalclarification',
+          updatedAt: createdAt,
+        })
+        .run()
+      db.drizzle
+        .delete(searchBackfillState)
+        .where(eq(searchBackfillState.sourceKind, 'assistant_display'))
+        .run()
+      expect(db.searchRepository.hasPendingBackfill()).toBe(true)
+      const search = (query: string) => db.searchRepository.search({ projectId, query }).hits
+      expect(search('Visible')[0]?.snippet).toBe('Visible finding')
+      expect(search('privatecode')).toEqual([])
+      expect(search('Internalclarification')).toEqual([])
+      expect(search('Vi')[0]?.snippet).toBe('Visible finding')
+      expect(search('In').some((hit) => hit.messageId === silent)).toBe(false)
+      expect(
+        db.conversationRepository.searchSessionMessages(sessionId, 'privatecode').hits,
+      ).toEqual([])
+      expect(
+        db.conversationRepository.searchSessionMessages(sessionId, 'Internalclarification').hits,
+      ).toEqual([])
+      expect(db.searchRepository.runBackfillBatch({ maxRows: 1 })).toMatchObject({
+        sourceKind: 'assistant_display',
+        rowsProcessed: 1,
+        done: false,
+      })
+      expect(indexed(answer)?.bodyText).toBe('Visible finding')
+      expect(indexed(silent)).toBeDefined()
+      expect(
+        db.drizzle
+          .select()
+          .from(searchBackfillState)
+          .where(eq(searchBackfillState.sourceKind, 'assistant_display'))
+          .get()?.cursorKey,
+      ).toBe(answer)
+      expect(db.searchRepository.runBackfillBatch({ maxRows: 1 }).rowsProcessed).toBe(1)
+      expect(indexed(silent)).toBeUndefined()
+      drainBackfill(db, 1)
+      expect(db.searchRepository.hasPendingBackfill()).toBe(false)
+      expect(db.conversationRepository.internalMessage(answer, sessionId)?.content).toBe(raw)
+      runFtsIntegrityCheck(db)
+    } finally {
+      db.close()
+    }
+  })
+
   it('indexes sessions, finalized messages, comments, plans, review findings, and worktrees with Chinese and English substring search', async () => {
     const { db, dir, projectA, projectB } = await openTestDatabase()
     try {
@@ -192,6 +303,7 @@ describe('SearchRepository & FTS5 trigram indexing', () => {
 
         tx.insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: runId,
             sessionId: sessionA,
             userMessageId: userMsgId,
@@ -754,6 +866,7 @@ describe('SearchRepository & FTS5 trigram indexing', () => {
           .run()
         tx.insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: runId,
             sessionId,
             userMessageId: userMsgId,

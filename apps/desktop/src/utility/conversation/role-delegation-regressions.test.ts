@@ -2189,7 +2189,6 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       roleSlug: 'advisor',
       goal: 'Check',
       doneCriteria: 'Done',
-      contextMode: 'clean_brief',
     })
     if (!projEnq.ok) throw new Error('expected projEnq')
     fProj.db.conversationRepository.applyEvent(fProj.sessionId, projLead.id, {

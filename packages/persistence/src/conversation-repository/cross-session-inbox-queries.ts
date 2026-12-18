@@ -7,6 +7,7 @@ import {
   nativePermissionRequestSchema,
   originCrossSessionSchema,
   permissionModePrivilegeRank,
+  projectAssistantDisplayText,
   SESSION_CONTROL_INBOX_MAX_ITEMS,
   SESSION_CONTROL_MAX_HOP_DEPTH,
   workspaceChangeSetSchema,
@@ -20,6 +21,7 @@ import {
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
+import { isSilentClarification } from '../live-predicates.js'
 import {
   agentRuns,
   collaborationInputs,
@@ -771,6 +773,7 @@ export function hydrateLinkedTargetStates(
         and(
           eq(conversationMessages.sessionId, targetId),
           eq(conversationMessages.role, 'assistant'),
+          sql`NOT ${isSilentClarification()}`,
           eq(conversationMessages.isVisible, true),
         ),
       )
@@ -778,7 +781,7 @@ export function hydrateLinkedTargetStates(
       .limit(4)
       .all()
     for (const msg of msgRows) {
-      const line = summarizeOneLine(msg.preview)
+      const line = summarizeOneLine(projectAssistantDisplayText(msg.preview, { phase: 'preview' }))
       if (line) {
         summaryBySession.set(targetId, line)
         break

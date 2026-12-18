@@ -870,4 +870,114 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     expect(requeuedCard.getAttribute('data-pact-fanout-state')).toBe('running')
     expect(requeuedCard.textContent).toContain('Queued')
   })
+
+  it('strips malformed protocol tails in SpecialistDetailPanel (including oversized previews) and ParallelFanoutCard without trimming leading text', () => {
+    const now = '2026-12-18T00:00:00.000Z'
+    const run = makeRun({ id: 'run-proto-clean', roleSlug: 'advisor', status: 'completed' })
+    const message: ConversationMessage = {
+      id: 'msg-proto-clean',
+      sessionId: 'sess-1',
+      runId: run.id,
+      role: 'assistant',
+      agentId: 'codex',
+      content: '',
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: now,
+      updatedAt: now,
+    }
+    const previewText =
+      '  Clean specialist findings.\n<pact_needs_lead>{"question":"need info"}</pact_needs_lead>\n```xml\n<pact_outcome status="done"/>\n```'
+    const detailView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run}
+          message={message}
+          messageMeta={{
+            hasComments: false,
+            oversized: {
+              kind: 'oversized',
+              message,
+              contentBytes: 256,
+              preview: previewText,
+              previewChars: previewText.length,
+              hasComments: false,
+            },
+          }}
+          delegation={makeDelegation({
+            id: 'del-proto-clean',
+            targetRoleSlug: 'advisor',
+            status: 'completed',
+            specialistRunId: run.id,
+          })}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(detailView.container.textContent).toContain('Clean specialist findings.')
+    expect(detailView.container.textContent).not.toContain('pact_needs_lead')
+    expect(detailView.container.textContent).not.toContain('pact_outcome')
+    cleanup()
+
+    const fanoutView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-proto-clean"
+          entries={[
+            {
+              run,
+              message: {
+                ...message,
+                content:
+                  'Brief clean summary.\n<pact_outcome status="completed">completed</pact_outcome>',
+              },
+            },
+          ]}
+        />
+      </LocaleProvider>,
+    )
+    expect(fanoutView.container.textContent).not.toContain('<pact_outcome')
+    expect(fanoutView.container.textContent).not.toContain('</pact_outcome>')
+    cleanup()
+
+    const writerRun = makeRun({
+      id: 'run-writer-brief',
+      roleId: 'role-coder',
+      roleSlug: 'coder',
+      roleDisplayName: 'Coder',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      contextMode: 'brief_on_demand',
+      status: 'completed',
+    })
+    const writerView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={writerRun}
+          message={{ ...message, runId: writerRun.id, content: 'Implemented unified policy.' }}
+          delegation={makeDelegation({
+            id: 'del-writer-brief',
+            targetRoleId: 'role-coder',
+            targetRoleSlug: 'coder',
+            targetRoleDisplayName: 'Coder',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            contextMode: 'brief_on_demand',
+            status: 'completed',
+            specialistRunId: writerRun.id,
+          })}
+          activities={[]}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onClose={vi.fn<() => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(writerView.container.textContent).toContain('Implemented unified policy.')
+    expect(writerView.container.textContent).not.toContain('No prior chat')
+    expect(writerView.container.textContent).not.toContain('brief_on_demand')
+  })
 })

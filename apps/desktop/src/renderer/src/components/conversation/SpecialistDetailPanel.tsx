@@ -13,7 +13,7 @@ import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useSta
 
 import {
   LEAD_ROLE_ID,
-  stripSpecialistOutcomeTag,
+  projectAssistantDisplayText,
   type AgentActivity,
   type AgentRun,
   type ConversationMessage,
@@ -435,8 +435,15 @@ export function SpecialistDetailPanel({
     onFollowUpSpecialistRun,
   )
   const isFollowUpSelected = showFollowUpAction && selectedResumeRunId === run.id
-  const rawContent = message?.content?.trim() ?? ''
-  const content = rawContent ? stripSpecialistOutcomeTag(rawContent).trim() : ''
+  const displayPhase =
+    message?.state === 'streaming'
+      ? ('streaming' as const)
+      : message?.state === 'incomplete'
+        ? ('incomplete' as const)
+        : ('complete' as const)
+  const content = message?.content
+    ? projectAssistantDisplayText(message.content, { phase: displayPhase })
+    : ''
 
   useEffect(() => {
     if (
@@ -700,8 +707,12 @@ export function SpecialistDetailPanel({
             {t('conversation.specialist_pane.findings_heading')}
           </h3>
           {messageMeta?.oversized ? (
-            <LargeMessagePreview preview={messageMeta.oversized.preview} />
-          ) : content ? (
+            <LargeMessagePreview
+              preview={projectAssistantDisplayText(messageMeta.oversized.preview, {
+                phase: 'preview',
+              })}
+            />
+          ) : content.trim() ? (
             <MessageMarkdown
               content={content}
               streaming={message?.state === 'streaming'}

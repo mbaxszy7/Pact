@@ -218,6 +218,7 @@ it('shows next-task pending without answering the current native approval', asyn
   const props = menuProps()
   props.session.settings.lead.permissionMode = 'full'
   const run: AgentRun = {
+    contextMode: 'incremental_handoff',
     id: crypto.randomUUID(),
     sessionId: props.session.id,
     userMessageId: crypto.randomUUID(),
@@ -446,6 +447,7 @@ it('renders a quiet Read-only trigger opening Session settings when Lead is read
   const writeSession = session()
   writeSession.settings.lead.capability = 'write'
   const runningReadOnly: AgentRun = {
+    contextMode: 'clean_brief',
     id: crypto.randomUUID(),
     sessionId: writeSession.id,
     userMessageId: crypto.randomUUID(),

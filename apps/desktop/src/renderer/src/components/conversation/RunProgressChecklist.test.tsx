@@ -44,6 +44,7 @@ function makeLeadRun(overrides: Partial<AgentRun> = {}): AgentRun {
     userMessageId: '00000000-0000-4000-8000-000000000002',
     agentId: 'agy',
     roleId: 'lead',
+    contextMode: 'incremental_handoff',
     status: 'running',
     dispatchPhase: 'accepted',
     attemptCount: 1,

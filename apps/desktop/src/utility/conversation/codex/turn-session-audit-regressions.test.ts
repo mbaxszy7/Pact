@@ -635,9 +635,7 @@ describe('CodexTurnSession Astra Shard 3 audit regressions', () => {
       repo,
       () => active,
       () => batch.id,
-      undefined,
-      undefined,
-      batch.id,
+      { originalBatchId: batch.id },
     )
 
     let notifyRef: Send | undefined

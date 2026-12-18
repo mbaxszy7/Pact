@@ -143,3 +143,32 @@ test('current NativeRoot document selectors require an exact part without docume
     }).success,
   ).toBe(false)
 })
+
+test('history image navigation separates the message directory from individual vision targets', async () => {
+  const { collaborationSourceNativeReadSchema, collaborationSourceAnyReadSchema } =
+    await import('./collaboration-documents.js')
+  const messageId = crypto.randomUUID(),
+    imageId = crypto.randomUUID()
+  const request = { source: 'session_history', messageId, offset: 0 }
+  for (const [target, valid] of [
+    [{ part: 'images' }, true],
+    [{ part: 'image', imageId, offset: 3 }, true],
+    [{ part: 'image' }, false],
+    [{ part: 'image', imageId, messageId: undefined }, false],
+    [{ part: 'images', imageId }, false],
+    [{ part: 'image', imageId, ordinal: 1 }, false],
+    [{ part: 'message', imageId }, false],
+    [{ source: 'cutoff', part: 'image', imageId, cutoffId: crypto.randomUUID() }, false],
+  ] as const) {
+    expect(
+      collaborationSourceNativeReadSchema.safeParse({
+        context: 'native-root-v1',
+        ...request,
+        ...target,
+      }).success,
+    ).toBe(valid)
+    expect(
+      collaborationSourceAnyReadSchema.safeParse({ runId, grant, ...request, ...target }).success,
+    ).toBe(valid)
+  }
+})

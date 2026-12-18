@@ -49,6 +49,10 @@ import {
 import { storedReceivedMetadata } from './helpers.js'
 import { RunOperationConflictError } from './types.js'
 
+function incompleteWrite(row: { kind: string | null; code: string | null }) {
+  return row.kind === 'partial' || row.kind === 'blocked' || row.code === 'brief_conflict'
+}
+
 function rootDelegationCodeChangeRunId(
   repo: ConversationRepositoryHost,
   sessionId: string,
@@ -58,6 +62,8 @@ function rootDelegationCodeChangeRunId(
     .select({
       specialistRunId: roleDelegations.specialistRunId,
       turnWriteAccess: roleDelegations.turnWriteAccess,
+      kind: roleDelegations.outcomeKind,
+      code: roleDelegations.outcomeCode,
     })
     .from(roleDelegations)
     .where(
@@ -75,7 +81,7 @@ function rootDelegationCodeChangeRunId(
     if (repo.runHasRecordedCodeChanges(sessionId, row.specialistRunId)) {
       return row.specialistRunId
     }
-    if (row.turnWriteAccess === 'write') {
+    if (row.turnWriteAccess === 'write' && !incompleteWrite(row)) {
       const specialistRun = repo.findRun(row.specialistRunId)
       if (
         specialistRun &&
@@ -88,27 +94,29 @@ function rootDelegationCodeChangeRunId(
   return undefined
 }
 
-function hasCompletedWriteDelegation(
+// Delivery is distinct from edits. A later revision can supersede a blocked attempt.
+function latestWriteDelivery(
   repo: ConversationRepositoryHost,
   sessionId: string,
   rootUserMessageId: string,
-): boolean {
-  return Boolean(
-    repo.database
-      .select({ id: roleDelegations.id })
-      .from(roleDelegations)
-      .where(
-        and(
-          eq(roleDelegations.sessionId, sessionId),
-          eq(roleDelegations.rootUserMessageId, rootUserMessageId),
-          eq(roleDelegations.capability, 'write'),
-          eq(roleDelegations.status, 'completed'),
-          isNotNull(roleDelegations.specialistRunId),
-        ),
-      )
-      .limit(1)
-      .get(),
-  )
+) {
+  const writer = repo.database
+    .select({ kind: roleDelegations.outcomeKind, code: roleDelegations.outcomeCode })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, sessionId),
+        eq(roleDelegations.rootUserMessageId, rootUserMessageId),
+        eq(roleDelegations.capability, 'write'),
+        eq(roleDelegations.status, 'completed'),
+        isNotNull(roleDelegations.specialistRunId),
+      ),
+    )
+    .orderBy(desc(roleDelegations.turnSequenceOrdinal))
+    .limit(1)
+    .get()
+  if (!writer) return 'none'
+  return incompleteWrite(writer) ? 'incomplete' : 'done'
 }
 
 export function consumeReturnedInputReceiptTx(
@@ -1137,11 +1145,7 @@ export function finishCollaboration(
       if (!leadHasCodeChanges && delegatedCodeRunId && task.codeRunId === runId) {
         task.codeRunId = delegatedCodeRunId
       }
-      const completedWriteDelegation = hasCompletedWriteDelegation(
-        repo,
-        run.sessionId,
-        run.userMessageId,
-      )
+      const delivery = latestWriteDelivery(repo, run.sessionId, run.userMessageId)
       if (openCollaborateAwaitingDelegation) {
         if (
           reviewBeforeSettle &&
@@ -1157,15 +1161,18 @@ export function finishCollaboration(
         task.pauseReason = 'user'
         task.awaitingDelegationId = openCollaborateAwaitingDelegation
       } else if (
-        isReadOnlyLeadRun &&
         !unanswered &&
-        auth.repairReviewRunId &&
-        reviewBeforeSettle?.stage === 'code_review' &&
+        reviewBeforeSettle &&
+        auth.repairReviewRunId === reviewBeforeSettle.runId &&
         reviewBeforeSettle.resolvedByRunId === undefined &&
-        !hasCodeChanges &&
-        !completedWriteDelegation
+        ((delivery === 'incomplete' &&
+          (reviewBeforeSettle.stage === 'code_review' || !hasPublishedPlan)) ||
+          (reviewBeforeSettle.stage === 'code_review' &&
+            isReadOnlyLeadRun &&
+            !hasCodeChanges &&
+            delivery === 'none'))
       ) {
-        // Read-only Lead cannot resolve code-review findings without a completed write delegation.
+        // An incomplete edit cannot resolve the bound findings. A replacement plan supersedes its review.
         task.review = reviewBeforeSettle
         task.status = 'waiting'
         task.automation = 'paused'
@@ -1175,6 +1182,7 @@ export function finishCollaboration(
       const isReadOnlyLeadRun = run.turnWriteAccess === 'read_only'
       const previousCodeRunId = task.codeRunId
       const previousLastCodeActor = task.lastCodeActor
+      const previousReview = task.review
       const leadHasCodeChanges =
         !isReadOnlyLeadRun && repo.runHasRecordedCodeChanges(run.sessionId, runId)
       const delegatedCodeRunId = rootDelegationCodeChangeRunId(
@@ -1251,11 +1259,7 @@ export function finishCollaboration(
       if (!leadHasCodeChanges && delegatedCodeRunId && task.codeRunId === runId) {
         task.codeRunId = delegatedCodeRunId
       }
-      const completedWriteDelegation = hasCompletedWriteDelegation(
-        repo,
-        run.sessionId,
-        run.userMessageId,
-      )
+      const delivery = latestWriteDelivery(repo, run.sessionId, run.userMessageId)
       if (implementAwaitingDelegation) {
         task.status = 'waiting'
         task.automation = 'paused'
@@ -1263,18 +1267,23 @@ export function finishCollaboration(
         task.awaitingDelegationId = implementAwaitingDelegation
       } else if (
         (auth.stage === 'implement' || auth.stage === 'repair') &&
-        isReadOnlyLeadRun &&
-        !hasCodeChanges &&
-        !completedWriteDelegation &&
+        (delivery === 'incomplete' ||
+          (isReadOnlyLeadRun && !hasCodeChanges && delivery === 'none')) &&
         !hasPublishedPlan &&
         !unanswered &&
         !planCaptureFailed
       ) {
         // Keep Implement plan / repair recoverable when Read-only Lead completed zero write delegations.
-        if (auth.stage === 'implement' && !previousCodeRunId) {
+        if (
+          delivery === 'incomplete' &&
+          previousReview &&
+          auth.repairReviewRunId === previousReview.runId
+        )
+          task.review = previousReview
+        if (auth.stage === 'implement' && !previousCodeRunId && !hasCodeChanges) {
           task.openMode = false
         }
-        task.lastCodeActor = previousLastCodeActor
+        if (!hasCodeChanges) task.lastCodeActor = previousLastCodeActor
         task.status = 'waiting'
         task.automation = 'paused'
         task.pauseReason = 'user'

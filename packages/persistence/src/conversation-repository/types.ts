@@ -12,7 +12,6 @@ import {
   type CollaborationInputBatchReference,
   type CollaborationTask,
   type CollaborationTurnAuthorization,
-  type ContextMode,
   type ConversationActivityChange,
   type ConversationMessageChange,
   type ConversationMessageRoute,
@@ -34,6 +33,7 @@ import {
 } from '@pact/contracts'
 
 import { steerSummarySql } from '../conversation-output-snapshots.js'
+import { ordinaryReviewThread } from '../live-predicates.js'
 import {
   agentRuns,
   type conversationImageAssets,
@@ -89,6 +89,7 @@ export const publicRunColumns = {
   rolePersistence: agentRuns.rolePersistence,
   turnWriteAccess: agentRuns.turnWriteAccess,
   contextMode: agentRuns.contextMode,
+  nativeThreadPersisted: agentRuns.nativeThreadPersisted,
   delegationId: agentRuns.delegationId,
   resumeFromDelegationId: sql<
     string | null
@@ -96,7 +97,7 @@ export const publicRunColumns = {
   resumeFromRunId: sql<
     string | null
   >`coalesce("agent_runs"."resume_from_run_id", (SELECT coalesce(d.resume_from_run_id, src.specialist_run_id) FROM role_delegations d LEFT JOIN role_delegations src ON src.id = d.resume_from_delegation_id AND src.session_id = "agent_runs"."session_id" WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_id" = d.target_role_id AND "agent_runs"."agent_id" = d.target_agent_id AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold'))`,
-  resumable: sql<number>`CASE WHEN "agent_runs"."native_thread_persisted" = 1 AND "agent_runs"."fork_source_run_id" IS NULL AND "agent_runs"."native_session_id" IS NOT NULL AND length(trim("agent_runs"."native_session_id")) > 0 AND "agent_runs"."status" = 'completed' AND "agent_runs"."control_disposition" <> 'abandoned' AND "agent_runs"."native_effects_state" = 'settled' AND "agent_runs"."role_id" IS NOT NULL AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold' AND "agent_runs"."collaboration_stage" IS NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = "agent_runs"."session_id" AND s.parent_session_id IS NULL) AND ("agent_runs"."delegation_id" IS NULL OR EXISTS (SELECT 1 FROM role_delegations d WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND d.status = 'completed' AND d.specialist_run_id = "agent_runs"."id" AND d.target_role_id = "agent_runs"."role_id" AND d.target_agent_id = "agent_runs"."agent_id" AND d.capability = 'read_only' AND d.turn_write_access = 'read_only' AND d.role_persistence = 'ephemeral_cold')) THEN 1 ELSE 0 END`,
+  resumable: sql<number>`CASE WHEN "agent_runs"."native_thread_persisted" = 1 AND ${ordinaryReviewThread()} AND "agent_runs"."fork_source_run_id" IS NULL AND "agent_runs"."native_session_id" IS NOT NULL AND length(trim("agent_runs"."native_session_id")) > 0 AND "agent_runs"."status" = 'completed' AND "agent_runs"."control_disposition" <> 'abandoned' AND "agent_runs"."native_effects_state" = 'settled' AND "agent_runs"."role_id" IS NOT NULL AND "agent_runs"."role_id" != 'lead' AND "agent_runs"."role_capability" = 'read_only' AND "agent_runs"."turn_write_access" = 'read_only' AND "agent_runs"."role_persistence" = 'ephemeral_cold' AND "agent_runs"."collaboration_stage" IS NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = "agent_runs"."session_id" AND s.parent_session_id IS NULL) AND ("agent_runs"."delegation_id" IS NULL OR EXISTS (SELECT 1 FROM role_delegations d WHERE d.id = "agent_runs"."delegation_id" AND d.session_id = "agent_runs"."session_id" AND d.status = 'completed' AND d.specialist_run_id = "agent_runs"."id" AND d.target_role_id = "agent_runs"."role_id" AND d.target_agent_id = "agent_runs"."agent_id" AND d.capability = 'read_only' AND d.turn_write_access = 'read_only' AND d.role_persistence = 'ephemeral_cold')) THEN 1 ELSE 0 END`,
   fanoutBatchId: agentRuns.fanoutBatchId,
   status: agentRuns.status,
   attemptCount: agentRuns.attemptCount,
@@ -364,7 +365,7 @@ export interface BeginRunInput {
   roleCapability?: RoleCapability | undefined
   rolePersistence?: RolePersistence | undefined
   turnWriteAccess?: TurnWriteAccess | undefined
-  contextMode?: ContextMode | undefined
+  independentReview?: true | undefined
   delegationId?: string | undefined
   resumeFromRunId?: string | undefined
   resendFreshFromRunId?: string | undefined
@@ -403,7 +404,7 @@ export type SubmittedRunReceiptInput = Pick<
   | 'freezeDrafts'
   | 'preserveDraftComments'
   | 'receivedInputId'
-  | 'contextMode'
+  | 'independentReview'
   | 'resumeFromRunId'
   | 'resendFreshFromRunId'
   | 'replyToDecision'
@@ -424,7 +425,7 @@ export interface BeginRoutedContinuationInput {
   roleCapability?: RoleCapability | undefined
   rolePersistence?: RolePersistence | undefined
   turnWriteAccess?: TurnWriteAccess | undefined
-  contextMode?: ContextMode | undefined
+  independentReview?: true | undefined
   delegationId?: string | undefined
   resumeFromRunId?: string | undefined
   resendFreshFromRunId?: string | undefined
@@ -497,7 +498,6 @@ export interface EnqueueRoleDelegationInput {
   readonly brief?: string | undefined
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
-  readonly contextMode?: ContextMode | undefined
   readonly resumeDelegationId?: string | undefined
   readonly forbidWriteRoles?: boolean | undefined
   readonly allowCompletedWake?: boolean | undefined

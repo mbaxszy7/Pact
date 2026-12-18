@@ -283,6 +283,9 @@ const PACT_SEMANTIC_ARG_KEYS = new Set([
   'document',
   'batchId',
   'cutoffId',
+  'originMessageId',
+  'imageId',
+  'revision',
   'messageId',
   'commentId',
   'query',
@@ -295,7 +298,6 @@ const PACT_SEMANTIC_ARG_KEYS = new Set([
   'goal',
   'doneCriteria',
   'brief',
-  'contextMode',
   'resumeDelegationId',
   'contextRefs',
   'suggestedPaths',
@@ -1800,7 +1802,6 @@ export function estimateStagedOutcomePayloadBytes(kind: StagedMcpOutcomeKind): n
         estimateJsStringBytes(kind.args.goal) +
         estimateJsStringBytes(kind.args.doneCriteria) +
         estimateJsStringBytes(kind.args.brief) +
-        estimateJsStringBytes(kind.args.contextMode) +
         estimateJsStringBytes(kind.args.resumeDelegationId) +
         estimateJsStringBytes(kind.resumeNativeSessionId) +
         estimateJsStringListBytes(kind.args.contextRefs) +

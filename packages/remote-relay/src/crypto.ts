@@ -16,7 +16,7 @@ import {
 } from 'node:crypto'
 
 // Shared protocol bounds (kept in parity with @pact/contracts/remote-control)
-export const CRYPTO_PROTOCOL_VERSION = 1 as const
+export const CRYPTO_PROTOCOL_VERSION = 2 as const
 export const CRYPTO_MAX_FRAME_BYTES = 512 * 1024
 export const CRYPTO_CHUNK_PAYLOAD_BYTES = 380 * 1024
 export const CRYPTO_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -705,6 +705,7 @@ function buildSessionClientHelloDigest(input: {
 }): Buffer {
   const hash = createHash('sha256')
   updateLenPrefixed(hash, 'pact-session-client-hello-v1')
+  updateLenPrefixed(hash, String(CRYPTO_PROTOCOL_VERSION))
   updateLenPrefixed(hash, input.relayOrigin)
   updateLenPrefixed(hash, input.hostId)
   updateLenPrefixed(hash, input.clientId)
@@ -782,6 +783,7 @@ export function computeSessionTranscriptHash(input: {
 }): Buffer {
   const hash = createHash('sha256')
   updateLenPrefixed(hash, 'pact-session-v1')
+  updateLenPrefixed(hash, String(CRYPTO_PROTOCOL_VERSION))
   updateLenPrefixed(hash, input.relayOrigin)
   updateLenPrefixed(hash, input.hostId)
   updateLenPrefixed(hash, input.clientId)

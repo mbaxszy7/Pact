@@ -36,7 +36,6 @@ import {
   collaborationAskMode,
   delegateRoleInputSchema,
   LEAD_ROLE_ID,
-  resolveRoleExecutionPolicy,
   type NativePermissionRequest,
 } from '@pact/contracts'
 
@@ -1613,29 +1612,7 @@ export function buildCodexStartupRequest(
       },
     }
   }
-  const isClarificationLead =
-    Boolean(input.delegationId) && (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
-  const policy = resolveRoleExecutionPolicy({
-    roleId: input.roleId ?? LEAD_ROLE_ID,
-    capability: input.roleCapability ?? (readOnly ? 'read_only' : 'write'),
-    turnWriteAccess: input.turnWriteAccess ?? (readOnly ? 'read_only' : 'write'),
-    delegated: Boolean(input.delegationId),
-    ...(input.promptEnvelope.collaboration?.stage
-      ? { collaborationStage: input.promptEnvelope.collaboration.stage }
-      : {}),
-    ...(!input.delegationId && input.rolePersistence === 'persistent' && readOnly
-      ? { planReviewReply: true }
-      : {}),
-    isSideChat: input.isSideChat,
-    ...(input.strictFrozenReadOnly ? { strictFrozenReadOnly: true } : {}),
-    isClarificationLead,
-    normalizeLegacy: true,
-  })
-  const ephemeral = isClarificationLead
-    ? true
-    : policy.ok
-      ? !policy.persistNativeThread
-      : input.rolePersistence === 'ephemeral_cold'
+  const ephemeral = input.rolePersistence === 'ephemeral_cold' && !input.persistNativeThread
   return {
     method: 'thread/start',
     params: {

@@ -564,6 +564,7 @@ it.each(['user', 'assistant'] as const)(
       f.db.drizzle
         .insert(agentRuns)
         .values({
+          contextMode: 'incremental_handoff' as const,
           id: laterRunId,
           sessionId: f.sessionId,
           userMessageId: refused.userMessageId,
@@ -1200,7 +1201,17 @@ it('preserves existing report records and installs the 0101 index on a real 0100
   copyLegacyDatabase(f.db, path, migrationsFolder, 100)
   const upgraded = await PactDatabase.open({ filePath: path, migrationsFolder })
   databases.push(upgraded)
-  expect(upgraded.drizzle.select().from(conversationMessages).all()).toEqual(before)
+  // 0100 predates message modes. Upgrading fills the Run, never the historical messages.
+  expect(upgraded.drizzle.select().from(conversationMessages).all()).toEqual(
+    before.map((row) => Object.assign({}, row, { contextMode: null })),
+  )
+  expect(
+    upgraded.drizzle
+      .select()
+      .from(agentRuns)
+      .all()
+      .map((row) => row.contextMode),
+  ).toContain('incremental_handoff')
   expect(
     upgraded.drizzle.get(
       sql`SELECT name FROM sqlite_master WHERE type='index' AND name='conversation_messages_archived_background_idx'`,

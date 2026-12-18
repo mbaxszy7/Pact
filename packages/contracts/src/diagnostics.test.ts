@@ -23,6 +23,179 @@ const catalogIdentity = {
 } as const
 
 describe('Diagnostic trust contract', () => {
+  it('bounds conflict evidence and excludes raw delegation details', () => {
+    const blocked = { operation: 'delegation', scope: 'run', phase: 'blocked', level: 'warn' }
+    const settlement = {
+      ...blocked,
+      delegationStage: 'settlement',
+      delegationReason: 'brief_conflict',
+    }
+    const outcome = {
+      kind: 'blocked',
+      conflictCount: 2,
+      changedFileCount: 1,
+      workspaceEvidence: 'recorded',
+      writeUsed: 2,
+    }
+    expect(
+      diagnosticEventSchema.safeParse({
+        ...blocked,
+        delegationStage: 'admit',
+        delegationReason: 'duplicate_brief_conflict',
+      }).success,
+    ).toBe(true)
+    for (const evidence of [
+      {},
+      { workspaceEvidence: 'none', changedFileCount: 0 },
+      { workspaceEvidence: 'unavailable', changedFileCount: null },
+    ]) {
+      const parsed = diagnosticEventSchema.parse({
+        ...settlement,
+        delegationOutcome: { ...outcome, ...evidence },
+      })
+      expect(new TextEncoder().encode(JSON.stringify(parsed)).byteLength).toBeLessThan(
+        LOG_RECORD_BYTES,
+      )
+    }
+    for (const invalid of [
+      { conflictCount: 3 },
+      { workspaceEvidence: 'none' },
+      { changedFileCount: 0 },
+      { changedFileCount: null },
+      { brief: 'secret' },
+      { path: '/private' },
+      { roleSlug: 'custom' },
+    ]) {
+      expect(
+        diagnosticEventSchema.safeParse({
+          ...settlement,
+          delegationOutcome: { ...outcome, ...invalid },
+        }).success,
+      ).toBe(false)
+    }
+  })
+
+  it('only accepts bounded direct fan-out summaries and classified dispatch failures', () => {
+    const base = { operation: 'delegation', operationId: randomUUID() }
+    const batch = {
+      kind: 'direct',
+      targets: 4,
+      sharedTargets: 3,
+      historySelections: 1,
+      snapshotBytes: 32768,
+      throughSequence: -1,
+      imageCount: 4,
+    }
+    const failure = {
+      kind: 'direct',
+      stage: 'create_run',
+      reason: 'run_conflict',
+      targetOrdinal: 3,
+      runCreated: false,
+    }
+    for (const event of [
+      {
+        ...base,
+        delegationStage: 'fanout_prepare',
+        phase: 'completed',
+        level: 'debug',
+        fanoutPreparation: batch,
+      },
+      {
+        ...base,
+        delegationStage: 'fanout_dispatch',
+        phase: 'failed',
+        level: 'warn',
+        fanoutPreparation: failure,
+      },
+    ]) {
+      const parsed = diagnosticEventSchema.parse(event)
+      expect(new TextEncoder().encode(JSON.stringify(parsed)).byteLength).toBeLessThanOrEqual(
+        LOG_RECORD_BYTES,
+      )
+      for (const extra of [
+        { roleSlug: 'secret' },
+        { displayName: 'secret' },
+        { message: 'secret' },
+        { path: 'secret' },
+        { grant: 'secret' },
+        { reason: 'raw' },
+        { targetOrdinal: 0 },
+        { historySelections: 2 },
+      ]) {
+        expect(
+          diagnosticEventSchema.safeParse({
+            ...event,
+            fanoutPreparation: { ...event.fanoutPreparation, ...extra },
+          }).success,
+        ).toBe(false)
+      }
+    }
+  })
+  it('accepts bounded delivery facts and rejects private or unclassified context', () => {
+    const event = { operation: 'context_delivery', phase: 'started', level: 'info' }
+    const facts = {
+      invocation: 'delegated',
+      threadMode: 'role_session',
+      contextMode: 'brief_on_demand',
+      rolePersistence: 'persistent',
+      historyAccess: 'session_history',
+      afterSequence: -1,
+      throughSequence: 42,
+      workspaceBasis: 'role_session',
+      workspaceCoverage: 'complete',
+      workspaceAfterJournalSeq: 1,
+      workspaceThroughJournalSeq: 99,
+      peerRunCount: 2,
+      peerFileCount: 3,
+      rootImageCount: 0,
+    }
+    const parsed = diagnosticEventSchema.parse({ ...event, contextDelivery: facts })
+    expect(new TextEncoder().encode(JSON.stringify(parsed)).byteLength).toBeLessThanOrEqual(
+      LOG_RECORD_BYTES,
+    )
+    for (const field of [
+      { path: 'private' },
+      { brief: 'private' },
+      { content: 'private' },
+      { grant: 'token' },
+      { failure: 'raw' },
+      { peerFileCount: -1 },
+      { workspaceAfterJournalSeq: -2 },
+    ])
+      expect(
+        diagnosticEventSchema.safeParse({ ...event, contextDelivery: { ...facts, ...field } })
+          .success,
+      ).toBe(false)
+  })
+  it('accepts only classified protocol anomalies without message or reason text', () => {
+    const event = { operation: 'send', phase: 'completed', level: 'warn' }
+    const metadata = {
+      audience: 'direct',
+      tag: 'outcome',
+      form: 'unexpected_audience',
+      strictAccepted: true,
+      displayHidden: true,
+      resumed: false,
+    }
+    expect(diagnosticEventSchema.safeParse({ ...event, protocolAnomaly: metadata }).success).toBe(
+      true,
+    )
+    for (const extra of [
+      { text: 'raw' },
+      { reason: 'private' },
+      { form: 'other' },
+      { resumed: 1 },
+    ]) {
+      expect(
+        diagnosticEventSchema.safeParse({
+          ...event,
+          protocolAnomaly: { ...metadata, ...extra },
+        }).success,
+      ).toBe(false)
+    }
+  })
+
   it('accepts only closed information refusal reasons without field values', () => {
     expect(
       diagnosticEventSchema.safeParse({
@@ -198,6 +371,14 @@ it('source failure metadata rejects private fields and unsafe cursor/identity in
   expect(sourceReadDiagnosticSchema.safeParse(safe).success).toBe(true)
   for (const extra of [
     { source: 'private-credential' },
+    { source: 'search', requestSha256: 'a'.repeat(64) },
+    { source: 'session_history', query: 'private' },
+    { part: 'other_image' },
+    { imageDeliveredBytes: 512 * 1024 + 1 },
+    { data: 'private' },
+    { cache: 'secret' },
+    { reason: 'private' },
+    { queueWaitMs: -1 },
     { offset: -1 },
     { offset: 1.5 },
     { offset: Number.MAX_SAFE_INTEGER + 1 },

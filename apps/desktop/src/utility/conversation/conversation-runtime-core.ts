@@ -592,6 +592,7 @@ export class ConversationRuntimeCore {
     contextMode?: ContextMode,
     activityThroughSequence?: number,
     resumeParentRunId?: string,
+    omitFoldedImages = false,
   ): Promise<CollectedHandoff> {
     return this.contextBroker.collectHandoff({
       sessionId,
@@ -605,6 +606,7 @@ export class ConversationRuntimeCore {
       contextMode,
       activityThroughSequence,
       resumeParentRunId,
+      omitFoldedImages,
     })
   }
 

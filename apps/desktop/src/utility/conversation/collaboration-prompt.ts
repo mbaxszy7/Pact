@@ -39,15 +39,15 @@ export function buildCollaborationSourceToolDescription(
   const hasNativeRoot = capability ? capability.nativeRoot : true
   if (!hasSourceReference && !hasNativeRoot) {
     return [
-      'Read a supplied frozen source page when needed text is not already inline or when the current user request explicitly asks to read or verify the frozen source. Continue each needed source from offset 0 through every nextOffset until null.',
+      'Read a supplied frozen source page when needed text is not already inline or when the current user request explicitly asks to read or verify the frozen source. Continue each needed source from offset 0 through every nextOffset until null, except images: request only needed details after the overview.',
       LEGACY_SOURCE_DESCRIPTION,
     ].join('\n')
   }
   const tokenLine = hasNativeRoot
-    ? 'sourceReference is an opaque, host-signed token ({sourceReference, offset}) and context=native-root-v1 is host-bound: never decode, edit, invent, or add fields. Check result.isError before parsing; index pages (batch, inputs, handoff_sources, cutoff) provide direct read objects. Continue each needed source from offset 0 through every nextOffset until null.'
-    : 'sourceReference is an opaque, host-signed token ({sourceReference, offset}): never decode, edit, invent, or add fields. Check result.isError before parsing; index pages (batch, inputs, handoff_sources, cutoff) provide direct read objects. Continue each needed source from offset 0 through every nextOffset until null.'
+    ? 'sourceReference is an opaque, host-signed token ({sourceReference, offset}) and context=native-root-v1 is host-bound: never decode, edit, invent, or add fields. Check result.isError before parsing; index pages (batch, inputs, handoff_sources, cutoff, session_history) provide direct read objects. Continue each needed source from offset 0 through every nextOffset until null, except images: request only needed details after the overview.'
+    : 'sourceReference is an opaque, host-signed token ({sourceReference, offset}): never decode, edit, invent, or add fields. Check result.isError before parsing; index pages (batch, inputs, handoff_sources, cutoff, session_history) provide direct read objects. Continue each needed source from offset 0 through every nextOffset until null, except images: request only needed details after the overview.'
   return [
-    'Read a supplied frozen source page when needed text is not already inline or when the current user request explicitly asks to read or verify the frozen source. Pass supplied read objects unchanged (sourceReadArguments, sourceNavigation[].read, reportRead, bodyRead, userInformationRead, clarificationAnswerRead, batchRead, nextRead).',
+    'Read a supplied frozen source page when needed text is not already inline or when the current user request explicitly asks to read or verify the frozen source. Pass supplied read objects unchanged (sourceReadArguments, sourceNavigation[].read, reportRead, delegatedWorkflowSources.{taskRead,inputsRead,planRead,planRevisionContextRead,reviewRead,reviewScopeRead,findingsRead,sourceManifestRead,targetedRepairRead}, bodyRead, userInformationRead, clarificationAnswerRead, batchRead, messageRead, commentsRead, terminalRead, imagesRead, imageRead, cutoffRead, nextRead).',
     tokenLine,
     LEGACY_SOURCE_DESCRIPTION,
   ].join('\n')

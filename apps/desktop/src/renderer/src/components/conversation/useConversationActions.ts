@@ -166,14 +166,15 @@ export function useConversationActions(host: ConversationActionsHost) {
     options?: {
       readonly standalone?: boolean | undefined
       readonly leadHandoffRunId?: string | undefined
-      readonly contextMode?: ConversationSendInput['contextMode']
+      readonly independentReview?: ConversationSendInput['independentReview']
       readonly resumeFromRunId?: string | undefined
       readonly resendFreshFromRunId?: string | undefined
     },
   ): Promise<boolean> => {
     const standalone = Boolean(options?.standalone)
     const leadHandoffRunId = options?.leadHandoffRunId
-    const requestedContextMode = decision || standalone ? undefined : options?.contextMode
+    const requestedIndependentReview =
+      decision || standalone ? undefined : options?.independentReview
     const requestedResumeFromRunId = decision || standalone ? undefined : options?.resumeFromRunId
     const requestedResendFreshFromRunId =
       !decision && standalone ? options?.resendFreshFromRunId : undefined
@@ -287,7 +288,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         pending.askOnly !== undefined ||
         Boolean(pending.standalone) !== standalone ||
         pending.leadHandoffRunId !== leadHandoffRunId ||
-        pending.contextMode !== requestedContextMode ||
+        pending.independentReview !== requestedIndependentReview ||
         pending.resumeFromRunId !== requestedResumeFromRunId ||
         pending.resendFreshFromRunId !== requestedResendFreshFromRunId ||
         JSON.stringify(pending.replaceTask) !== JSON.stringify(replaceTask))
@@ -405,7 +406,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       kind: decision ? 'decision' : 'message',
       ...(standalone ? { standalone: true } : {}),
       ...(leadHandoffRunId ? { leadHandoffRunId } : {}),
-      ...(requestedContextMode ? { contextMode: requestedContextMode } : {}),
+      ...(requestedIndependentReview ? { independentReview: requestedIndependentReview } : {}),
       ...(requestedResumeFromRunId ? { resumeFromRunId: requestedResumeFromRunId } : {}),
       ...(requestedResendFreshFromRunId
         ? { resendFreshFromRunId: requestedResendFreshFromRunId }
@@ -474,7 +475,7 @@ export function useConversationActions(host: ConversationActionsHost) {
       ...(frozen.askOnly ? { askOnly: frozen.askOnly } : {}),
       batchId: clientMessageId,
       ...(submissionRoute ? { route: submissionRoute } : {}),
-      ...(frozen.contextMode ? { contextMode: frozen.contextMode } : {}),
+      ...(frozen.independentReview ? { independentReview: frozen.independentReview } : {}),
       ...(frozen.resumeFromRunId ? { resumeFromRunId: frozen.resumeFromRunId } : {}),
       ...(frozen.resendFreshFromRunId ? { resendFreshFromRunId: frozen.resendFreshFromRunId } : {}),
       ...(frozen.skills?.length ? { skills: frozen.skills } : {}),

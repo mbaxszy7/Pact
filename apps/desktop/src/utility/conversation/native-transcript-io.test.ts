@@ -7,11 +7,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { executeClaudeNativeFork } from './claude-native-fork'
 import { claudePlanInputFingerprint } from './claude-native-plan'
 import { executeCodexNativeFork } from './codex-native-fork'
+import { nativeHistoryImageBytes } from './native-image-content'
 import {
   deterministicClaudeForkStagingPath,
   isNativeForkWorkerInput,
   MAX_LINE_BYTES,
   MAX_RECORDS,
+  prepareSerializedTranscriptOutput,
   publishAtomicClaudeForkFile,
   readTranscriptRecords,
   recoverInterruptedClaudeForkStagingLink,
@@ -31,6 +33,165 @@ afterEach(async () => {
 })
 
 describe('native-transcript-io', () => {
+  it('prepares Claude Fork and reads the answer with mirrored Vision tool results', async () => {
+    const profile = await makeTempDir(),
+      cwd = await makeTempDir()
+    vi.stubEnv('CLAUDE_CONFIG_DIR', profile)
+    const dir = join(profile, 'projects', cwd.replace(/[^a-z0-9]/giu, '-'))
+    await mkdir(dir, { recursive: true })
+    const nativeSessionId = randomUUID(),
+      nativeTurnId = randomUUID()
+    const path = join(dir, nativeSessionId + '.jsonl')
+    const data = Buffer.alloc(512 * 1024).toString('base64')
+    const rows: Record<string, unknown>[] = []
+    let parentUuid: string | null = null
+    function append(message: object, extra: object = {}) {
+      const uuid = parentUuid ? randomUUID() : nativeTurnId
+      rows.push({
+        sessionId: nativeSessionId,
+        cwd,
+        timestamp: new Date().toISOString(),
+        uuid,
+        parentUuid,
+        type: Reflect.get(message, 'role'),
+        message,
+        ...extra,
+      })
+      parentUuid = uuid
+    }
+    append({ role: 'user', content: 'Read the screenshots' })
+    for (let i = 0; i < 8; i++) {
+      const id = 'toolu_' + i
+      append({
+        role: 'assistant',
+        id: 'msg_' + i,
+        content: [
+          {
+            type: 'tool_use',
+            id,
+            name: 'mcp__pact__read_collaboration_source',
+            input: { offset: i },
+          },
+        ],
+      })
+      const content = [
+        { type: 'text', text: 'overview' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/webp', data } },
+      ]
+      const image = { type: 'image', mimeType: 'image/webp', data }
+      append(
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] },
+        { toolUseResult: i % 2 ? [image] : { content: [image] } },
+      )
+    }
+    append({ role: 'assistant', id: 'answer', content: [{ type: 'text', text: 'Answer' }] })
+    await writeFile(path, rows.map((row) => JSON.stringify(row)).join('\n') + '\n')
+    const input = { provider: 'claude' as const, cwd, nativeSessionId, nativeTurnId }
+    const host = {
+      requestPlanCheckpointReply: async () => {
+        throw Error('Unexpected checkpoint')
+      },
+      publishForkCandidate: async () => {
+        throw Error('Unexpected publish')
+      },
+    }
+    const prepared = await executeClaudeNativeFork(
+      {
+        ...input,
+        action: 'prepare',
+        responseHash: createHash('sha256').update('Answer').digest('hex'),
+      },
+      host,
+    )
+    expect(prepared).toMatchObject({ nativeCutId: parentUuid })
+    await expect(
+      executeClaudeNativeFork({ ...input, action: 'read-answer' }, host),
+    ).resolves.toMatchObject({ answer: 'Answer' })
+    expect((await readTranscriptRecords(path, dir)).imageBytes).toBe(16 * data.length)
+    expect(prepareSerializedTranscriptOutput(rows).rawBytes).toBeGreaterThan(8 * 1024 * 1024)
+  })
+
+  it('prepares a Codex rollout with both function outputs and MCP completion images', async () => {
+    const cwd = await makeTempDir(),
+      path = join(cwd, 'rollout.jsonl')
+    const nativeSessionId = randomUUID(),
+      nativeTurnId = 't1'
+    const data = Buffer.alloc(512 * 1024).toString('base64')
+    const image = { type: 'image', mimeType: 'image/webp', data }
+    const rows = [
+      { type: 'session_meta', payload: { id: nativeSessionId, history_mode: 'legacy' } },
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: nativeTurnId } },
+      ...Array.from({ length: 8 }, (_, i) => {
+        const call_id = 'c' + i
+        const output = [
+          i % 2 ? image : { type: 'input_image', image_url: 'data:image/webp;base64,' + data },
+        ]
+        return [
+          { type: 'response_item', payload: { type: 'function_call_output', call_id, output } },
+          {
+            type: 'event_msg',
+            payload: { type: 'mcp_tool_call_end', call_id, result: { Ok: { content: [image] } } },
+          },
+        ]
+      }).flat(),
+      {
+        type: 'response_item',
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text: 'Answer' }],
+        },
+      },
+      { type: 'event_msg', payload: { type: 'task_complete', turn_id: nativeTurnId } },
+    ]
+    await writeFile(
+      path,
+      rows
+        .map((row) => JSON.stringify({ timestamp: new Date().toISOString(), ...row }))
+        .join('\n') + '\n',
+    )
+    const prepared = await executeCodexNativeFork(
+      {
+        provider: 'codex',
+        action: 'prepare',
+        cwd,
+        path,
+        storageRoot: cwd,
+        nativeSessionId,
+        nativeTurnId,
+        responseHash: createHash('sha256').update('Answer').digest('hex'),
+      },
+      {
+        resolveHistoryReference: async () => {
+          throw Error('Unexpected parent')
+        },
+      },
+    )
+    expect(prepared.nativeCutId).toBe(nativeTurnId)
+    expect((await readTranscriptRecords(path, cwd)).imageBytes).toBe(16 * data.length)
+  })
+
+  it('charges text and malformed or unrelated nested image lookalikes to the 8 MiB budget', async () => {
+    const root = await makeTempDir(),
+      path = join(root, 'text.jsonl')
+    const image = { type: 'image', mimeType: 'image/webp', data: 'YWJj' }
+    const content = [
+      { type: 'text', text: 'A'.repeat(8 * 1024 * 1024 + 1) },
+      { ...image, mimeType: 'image/gif' },
+      { ...image, data: 'not base64' },
+      { type: 'text', content: [image] },
+    ]
+    const row = {
+      type: 'user',
+      message: { content: [{ type: 'tool_result', content }] },
+      other: [image],
+    }
+    expect(nativeHistoryImageBytes(row)).toBe(0)
+    await writeFile(path, JSON.stringify(row) + '\n')
+    await expect(readTranscriptRecords(path, root)).rejects.toThrow(/8 MiB/u)
+    expect(() => prepareSerializedTranscriptOutput([row])).toThrow(/budget/u)
+  })
+
   it('reads bounded JSONL with cumulative prefix hashes and rejects symlinks or root escapes', async () => {
     const root = await makeTempDir()
     const outside = await makeTempDir()

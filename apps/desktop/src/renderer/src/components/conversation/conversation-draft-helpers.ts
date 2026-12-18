@@ -802,7 +802,7 @@ export interface ConversationFlow {
     options?: {
       readonly standalone?: boolean | undefined
       readonly leadHandoffRunId?: string | undefined
-      readonly contextMode?: import('@pact/contracts').ContextMode | undefined
+      readonly independentReview?: ConversationSendInput['independentReview']
       readonly resumeFromRunId?: string | undefined
       readonly resendFreshFromRunId?: string | undefined
     },
@@ -904,7 +904,7 @@ export interface PendingSubmission {
   kind: 'message' | 'decision'
   standalone?: boolean | undefined
   leadHandoffRunId?: string | undefined
-  contextMode?: import('@pact/contracts').ContextMode | undefined
+  independentReview?: ConversationSendInput['independentReview']
   resumeFromRunId?: string | undefined
   resendFreshFromRunId?: string | undefined
   resendFreshRoleId?: string | undefined

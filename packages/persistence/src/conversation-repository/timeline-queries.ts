@@ -6,6 +6,7 @@ import {
   CONVERSATION_TIMELINE_PROMPT_CHARS,
   CONVERSATION_TIMELINE_REPLY_CHARS,
   MAX_ROLE_DISPLAY_NAME_CHARS,
+  projectAssistantDisplayText,
   roleIdSchema,
   runtimeAgentIdSchema,
   type ConversationGetInput,
@@ -16,6 +17,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
+import { isSilentClarification } from '../live-predicates.js'
 import { truncateUtf16Safe } from './helpers.js'
 import { INLINE_CONTENT_BYTES } from './types.js'
 
@@ -200,19 +202,12 @@ export function readConversationTimelinePage(
       LIMIT ${TIMELINE_USER_SCAN_LIMIT + 1}
     ),
     candidate_meta AS MATERIALIZED (
-      SELECT
-        CASE WHEN COUNT(*) > ${TIMELINE_USER_SCAN_LIMIT} THEN 1 ELSE 0 END AS candidate_exhausted
+      SELECT COUNT(*) > ${TIMELINE_USER_SCAN_LIMIT} AS candidate_exhausted
       FROM candidate_users
     ),
     recent_users AS MATERIALIZED (
       SELECT
-        m.id,
-        m.session_id,
-        m.run_id,
-        m.sequence,
-        m.created_at,
-        m.prompt_raw,
-        m.has_terminal,
+        m.id, m.session_id, m.run_id, m.sequence, m.created_at, m.prompt_raw, m.has_terminal,
         EXISTS (
           SELECT 1 FROM conversation_message_images img WHERE img.message_id = m.id
         ) AS has_images,
@@ -234,20 +229,12 @@ export function readConversationTimelinePage(
               AND NOT EXISTS (
                 SELECT 1 FROM collaboration_action_receipts r WHERE r.bound_run_id = wt.run_id
               )
-              AND (
-                CASE
-                  WHEN wt.stage IN ('plan_review', 'code_review') THEN COALESCE(
-                    json_extract(wt.state_json, '$.planReference.author'),
-                    json_extract(wt.state_json, '$.planAuthor'),
-                    json_extract(wt.state_json, '$.owner')
-                  )
-                  WHEN wt.stage IN ('plan', 'repair') THEN COALESCE(
-                    json_extract(wt.state_json, '$.review.actor'),
-                    json_extract(wt.state_json, '$.reviewer'),
-                    json_extract(wt.state_json, '$.owner')
-                  )
-                  ELSE json_extract(wt.state_json, '$.owner')
-                END
+              AND COALESCE(
+                CASE WHEN wt.stage IN ('plan_review','code_review') THEN
+                    COALESCE(json_extract(wt.state_json,'$.planReference.author'),json_extract(wt.state_json,'$.planAuthor'))
+                  WHEN wt.stage IN ('plan','repair') THEN
+                    COALESCE(json_extract(wt.state_json,'$.review.actor'),json_extract(wt.state_json,'$.reviewer'))
+                END,json_extract(wt.state_json,'$.owner')
               ) IN ('claude', 'codex', 'agy')
           )
           AND NOT EXISTS (
@@ -304,17 +291,9 @@ export function readConversationTimelinePage(
             SELECT iv.id
             FROM (
               SELECT
-                a.id,
-                a.sequence,
-                a.role,
-                a.run_id,
-                a.source_message_id,
-                a.reply_to_message_id,
-                a.delegation_id,
-                CASE
-                  WHEN a.role = 'assistant' AND length(trim(substr(a.content, 1, 512))) > 0
-                  THEN 1 ELSE 0
-                END AS has_reply_text
+                a.id, a.sequence, a.run_id, a.source_message_id, a.reply_to_message_id, a.delegation_id,
+                a.role = 'assistant' AND NOT ${isSilentClarification(sql`a`)}
+                  AND length(trim(substr(a.content, 1, 512))) > 0 AS has_reply_text
               FROM conversation_messages a INDEXED BY conversation_messages_session_visible_sequence_idx
               WHERE a.session_id = u.session_id
                 AND a.is_visible = 1
@@ -323,8 +302,7 @@ export function readConversationTimelinePage(
               ORDER BY a.sequence DESC
               LIMIT ${TIMELINE_TURN_SCAN_LIMIT}
             ) iv
-            WHERE iv.role = 'assistant'
-              AND iv.has_reply_text = 1
+            WHERE iv.has_reply_text = 1
               AND NOT (iv.run_id IS NULL AND iv.source_message_id IS NOT NULL)
               AND (
                 iv.reply_to_message_id IS NULL
@@ -348,6 +326,7 @@ export function readConversationTimelinePage(
               AND a0.reply_to_message_id = u.id
               AND a0.role = 'assistant'
               AND a0.is_visible = 1
+              AND NOT ${isSilentClarification(sql`a0`)}
               AND length(trim(substr(a0.content, 1, 512))) > 0
             LIMIT 1
           )
@@ -401,7 +380,10 @@ export function readConversationTimelinePage(
       row.prompt_raw,
       CONVERSATION_TIMELINE_PROMPT_CHARS,
     )
-    const replyPreview = normalizeTimelinePreview(row.reply_raw, CONVERSATION_TIMELINE_REPLY_CHARS)
+    const replyPreview = normalizeTimelinePreview(
+      projectAssistantDisplayText(row.reply_raw ?? '', { phase: 'preview' }),
+      CONVERSATION_TIMELINE_REPLY_CHARS,
+    )
     const parsedAgent = row.agent_id ? runtimeAgentIdSchema.safeParse(row.agent_id) : undefined
     const parsedRoleId = row.role_id ? roleIdSchema.safeParse(row.role_id) : undefined
     const normalizedSlug = row.role_slug?.trim()

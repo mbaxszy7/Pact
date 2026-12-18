@@ -19,6 +19,8 @@ import {
   CONVERSATION_TIMELINE_PROMPT_CHARS,
   CONVERSATION_TIMELINE_REPLY_CHARS,
   isConversationBackgroundReport,
+  LEAD_ROLE_ID,
+  projectAssistantDisplayText,
 } from '@pact/contracts'
 
 import type { ConversationViewProjection, ConversationWindow } from './conversation-window'
@@ -71,7 +73,13 @@ function getCachedMessagePreview(
 ): string {
   const hit = cachedPreviewByMessage.get(message)
   if (hit !== undefined) return hit
-  const preview = normalizePreview(message.content, maxChars)
+  const source =
+    message.role === 'assistant'
+      ? projectAssistantDisplayText(message.content, {
+          phase: message.state === 'streaming' ? 'streaming' : 'preview',
+        })
+      : message.content
+  const preview = normalizePreview(source, maxChars)
   cachedPreviewByMessage.set(message, preview)
   return preview
 }
@@ -477,6 +485,20 @@ function ConversationTurnTimelineView({
     const isUnverifiedResident = (id: string): boolean =>
       isRetracted(id) || Boolean(messageMeta?.[id]?.bodyResync)
 
+    const runById = new Map(runs.map((run) => [run.id, run]))
+    const isSilentClarificationMessage = (
+      message: ConversationViewProjection['messages'][number],
+    ): boolean => {
+      if (message.role !== 'assistant' || !message.delegationId) return false
+      if (message.roleId === LEAD_ROLE_ID) return true
+      if (message.roleId != null) return false
+      const owningRun = message.runId ? runById.get(message.runId) : undefined
+      return (
+        owningRun?.rolePersistence === 'ephemeral_cold' &&
+        (owningRun.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+      )
+    }
+
     for (const message of messages) {
       if (isUnverifiedResident(message.id)) continue
       messageSeqById.set(message.id, message.sequence)
@@ -487,7 +509,13 @@ function ConversationTurnTimelineView({
         if (message.runId) userRunIdByMessageId.set(message.id, message.runId)
         continue
       }
-      if (message.role !== 'assistant' || isConversationBackgroundReport(message)) continue
+      if (
+        message.role !== 'assistant' ||
+        isConversationBackgroundReport(message) ||
+        isSilentClarificationMessage(message)
+      ) {
+        continue
+      }
       const preview = getCachedMessagePreview(message, CONVERSATION_TIMELINE_REPLY_CHARS)
       if (!preview) continue
       const entry = { message, preview }

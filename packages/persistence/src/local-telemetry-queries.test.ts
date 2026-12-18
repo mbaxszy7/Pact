@@ -65,6 +65,7 @@ describe('readLocalTelemetrySessionState', () => {
         db.drizzle
           .insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: runId,
             sessionId,
             userMessageId: randomUUID(),
@@ -88,6 +89,7 @@ describe('readLocalTelemetrySessionState', () => {
         .insert(roleDelegations)
         .values([
           {
+            contextMode: 'clean_brief' as const,
             id: randomUUID(),
             sessionId,
             rootUserMessageId: randomUUID(),
@@ -114,6 +116,7 @@ describe('readLocalTelemetrySessionState', () => {
             updatedAt: now,
           },
           {
+            contextMode: 'clean_brief' as const,
             id: randomUUID(),
             sessionId,
             rootUserMessageId: randomUUID(),
@@ -137,6 +140,7 @@ describe('readLocalTelemetrySessionState', () => {
             updatedAt: now,
           },
           {
+            contextMode: 'clean_brief' as const,
             id: randomUUID(),
             sessionId,
             rootUserMessageId: randomUUID(),
@@ -305,6 +309,7 @@ describe('readLocalTelemetrySessionState', () => {
         .insert(roleDelegations)
         .values([
           {
+            contextMode: 'clean_brief' as const,
             id: randomUUID(),
             sessionId: queueSessionId,
             rootUserMessageId: randomUUID(),
@@ -328,6 +333,7 @@ describe('readLocalTelemetrySessionState', () => {
             updatedAt: now,
           },
           {
+            contextMode: 'clean_brief' as const,
             id: randomUUID(),
             sessionId: queueSessionId,
             rootUserMessageId: randomUUID(),
@@ -419,6 +425,7 @@ describe('readLocalTelemetrySessionState', () => {
       db.drizzle
         .insert(agentRuns)
         .values({
+          contextMode: 'incremental_handoff' as const,
           id: historicalUnknownId,
           sessionId,
           userMessageId: randomUUID(),
@@ -448,6 +455,7 @@ describe('readLocalTelemetrySessionState', () => {
         db.drizzle
           .insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: runId,
             sessionId,
             userMessageId: randomUUID(),
@@ -576,6 +584,7 @@ describe('readLocalTelemetrySessionState', () => {
       db.drizzle
         .insert(agentRuns)
         .values({
+          contextMode: 'incremental_handoff' as const,
           id: runId,
           sessionId,
           userMessageId: randomUUID(),

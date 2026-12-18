@@ -1239,7 +1239,7 @@ export class WorkspaceChangesRepository {
     )
     this.database.transaction(() => {
       const current = this.require(input.id)
-      const hasPublishedRunSummary = this.hasPublishedSummary(current.runId)
+      const hasPublishedRunSummary = this.recordingRun(current.runId)?.summary != null
       if (current.state !== 'recording' && current.state !== 'recovery_required') {
         if (current.fileCount === 0 && !hasPublishedRunSummary) {
           this.database
@@ -1300,7 +1300,17 @@ export class WorkspaceChangesRepository {
       if (!r || r.state !== 'recording' || r.effectsUncertain || r.undoUnavailableReason !== null) {
         return false
       }
-      if (this.hasPublishedSummary(r.runId)) return false
+      const run = this.recordingRun(r.runId)
+      if (run?.summary != null) return false
+      // A verified empty Git diff is distinct from a run with no recorder.
+      if (run?.contextMode === 'brief_on_demand')
+        appendAgentEvent(this.database, {
+          sessionId: r.sessionId,
+          runId: r.runId,
+          eventType: 'workspace.unchanged',
+          payload: '{}',
+          createdAt: new Date().toISOString(),
+        })
       this.database.delete(workspaceChangeSets).where(eq(workspaceChangeSets.id, id)).run()
       return true
     })
@@ -1321,7 +1331,9 @@ export class WorkspaceChangesRepository {
       this.bumpChangeSet(id, {
         state: 'mixed',
         projectionPending:
-          current.fileCount > 0 || this.hasPublishedSummary(current.runId) || Boolean(reason),
+          current.fileCount > 0 ||
+          this.recordingRun(current.runId)?.summary != null ||
+          Boolean(reason),
         undoUnavailableReason: current.undoUnavailableReason ?? reason,
         finalizedAt: current.finalizedAt ?? new Date().toISOString(),
       })
@@ -1730,14 +1742,12 @@ export class WorkspaceChangesRepository {
       .run()
   }
 
-  private hasPublishedSummary(runId: string): boolean {
-    return (
-      this.database
-        .select({ summary: agentRuns.workspaceChangesJson })
-        .from(agentRuns)
-        .where(eq(agentRuns.id, runId))
-        .get()?.summary != null
-    )
+  private recordingRun(runId: string) {
+    return this.database
+      .select({ summary: agentRuns.workspaceChangesJson, contextMode: agentRuns.contextMode })
+      .from(agentRuns)
+      .where(eq(agentRuns.id, runId))
+      .get()
   }
 
   file(id: string, path: string): PersistedWorkspaceFileChange | undefined {

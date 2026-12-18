@@ -82,6 +82,7 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
       db.drizzle
         .insert(agentRuns)
         .values({
+          contextMode: 'incremental_handoff' as const,
           id: runIds[index]!,
           sessionId: sourceId,
           userMessageId: messageIds[index * 2]!,
@@ -915,6 +916,14 @@ it('admits a 9000-message frozen prefix when its actual complete material is bel
 
 it('evaluates checkpoint restore fork eligibility, target anchor, and excludeJournalSequence commit fencing', async () => {
   const f = await fixture()
+  const raw = 'message-3\n<pact_outcome status="done"/>'
+  f.db.drizzle
+    .update(conversationMessages)
+    .set({ content: raw })
+    .where(eq(conversationMessages.id, f.messageIds[3]!))
+    .run()
+  expect(f.select().prepared.preview).toBe('message-3')
+  expect(f.repo.internalMessage(f.messageIds[3]!, f.sourceId)?.content).toBe(raw)
   const session = f.db.sessionRepository.find(f.sourceId)!
   const eligibleContext = f.repo.evaluateCheckpointRestoreContext({
     sessionId: f.sourceId,
@@ -1044,6 +1053,6 @@ it('evaluates checkpoint restore fork eligibility, target anchor, and excludeJou
     excludeJournalSequence: restoreSeq3,
   })
   expect(fork.sourceMessageId).toBe(f.messageIds[3])
-  expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'claude')).toEqual([])
-  expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'codex')).toEqual([])
+  expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'claude').events).toEqual([])
+  expect(f.repo.unseenWorkspaceStateEvents(fork.sessionId, 'codex').events).toEqual([])
 })

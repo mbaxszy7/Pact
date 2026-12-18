@@ -65,6 +65,7 @@ function replyPage(
   const value = page(sessionId)
   value.observation.incarnation = epoch
   value.header.latestRun = {
+    contextMode: 'incremental_handoff',
     id: runId,
     sessionId,
     userMessageId: randomUUID(),
@@ -543,6 +544,7 @@ describe('Selected Session synchronization', () => {
       runId = randomUUID()
     const initial = page(a)
     initial.header.latestRun = {
+      contextMode: 'incremental_handoff',
       id: runId,
       sessionId: a,
       userMessageId: randomUUID(),

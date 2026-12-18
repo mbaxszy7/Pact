@@ -1345,6 +1345,7 @@ function recordingFixture() {
   const props = fixture()
   const userMessageId = crypto.randomUUID()
   const run: AgentRun = {
+    contextMode: 'incremental_handoff',
     id: crypto.randomUUID(),
     sessionId: props.session.id,
     userMessageId,
@@ -3082,6 +3083,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: standardRunId,
         sessionId: base.session.id,
         userMessageId: user1Id,
@@ -3107,6 +3109,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
+        contextMode: 'incremental_handoff',
         id: fastRunId,
         sessionId: base.session.id,
         userMessageId: user2Id,
@@ -3162,6 +3165,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       },
     )
     base.snapshot!.runs.push({
+      contextMode: 'incremental_handoff',
       id: requestedFastRunId,
       sessionId: base.session.id,
       userMessageId: user3Id,
@@ -3370,6 +3374,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: runId,
         sessionId: base.session.id,
         userMessageId: userId,
@@ -3540,6 +3545,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     base.snapshot!.nativeContexts = []
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: reviewRunId,
         sessionId,
         userMessageId: reviewUserId,
@@ -3562,6 +3568,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
+        contextMode: 'incremental_handoff',
         id: qaRunId,
         sessionId,
         userMessageId: qaUserId,
@@ -3786,6 +3793,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     base.snapshot!.nativeContexts = []
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: reviewRunId,
         sessionId,
         userMessageId: reviewUserId,
@@ -4527,6 +4535,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: handoffRunId,
         sessionId,
         userMessageId: handoffId,
@@ -4635,6 +4644,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       },
     ]
     const planRun: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: planRunId,
       sessionId,
       userMessageId,
@@ -4757,6 +4767,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: runId,
         sessionId,
         userMessageId,
@@ -4853,6 +4864,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: runId,
         sessionId,
         userMessageId,
@@ -4997,6 +5009,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: leadRunId,
         sessionId,
         userMessageId,
@@ -5014,6 +5027,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
+        contextMode: 'clean_brief',
         id: triageRunId,
         sessionId,
         userMessageId,
@@ -5035,6 +5049,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
+        contextMode: 'clean_brief',
         id: advisorRunId,
         sessionId,
         userMessageId,
@@ -5210,6 +5225,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: leadRun1Id,
         sessionId,
         userMessageId,
@@ -5227,6 +5243,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
+        contextMode: 'incremental_handoff',
         id: leadRun2Id,
         sessionId,
         userMessageId,
@@ -5389,6 +5406,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'clean_brief',
         id: triageRunId,
         sessionId,
         userMessageId,
@@ -5406,6 +5424,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
+        contextMode: 'clean_brief',
         id: singleRunId,
         sessionId,
         userMessageId,
@@ -5632,6 +5651,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     ]
     base.snapshot!.runs = [
       {
+        contextMode: 'incremental_handoff',
         id: leadRun1Id,
         sessionId,
         userMessageId: userMsg1Id,
@@ -5646,6 +5666,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
+        contextMode: 'brief_on_demand',
         id: specRunId,
         sessionId,
         userMessageId: userMsg1Id,
@@ -5665,6 +5686,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         updatedAt: createdAt,
       },
       {
+        contextMode: 'incremental_handoff',
         id: leadRun2Id,
         sessionId,
         userMessageId: userMsg1Id,

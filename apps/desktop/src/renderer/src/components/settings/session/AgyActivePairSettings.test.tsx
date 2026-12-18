@@ -367,6 +367,7 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
           activities: [],
           runs: [
             {
+              contextMode: 'incremental_handoff',
               id: crypto.randomUUID(),
               sessionId,
               userMessageId: crypto.randomUUID(),

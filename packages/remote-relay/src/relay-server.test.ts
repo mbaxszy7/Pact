@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
+  CRYPTO_PROTOCOL_VERSION,
   computeSessionTranscriptHash,
   computeX25519SharedSecret,
   createEphemeralX25519KeyPair,
@@ -134,7 +135,7 @@ async function registerHost(
 ): Promise<{ readonly client: TestWsClient; readonly relayOrigin: string }> {
   const client = await TestWsClient.connect(url, options?.headers)
   const challengeMsg = await client.nextMessage()
-  expect(challengeMsg.type).toBe('relay.challenge')
+  expect(challengeMsg).toMatchObject({ type: 'relay.challenge', version: 2 })
   const challenge = String(challengeMsg.challenge)
   const relayOrigin = String(challengeMsg.relayOrigin)
   const timestampMs = options?.nowMs ?? Date.now()
@@ -145,7 +146,7 @@ async function registerHost(
   })
   client.send({
     type: 'relay.host_register',
-    version: 1,
+    version: CRYPTO_PROTOCOL_VERSION,
     hostId: identity.deviceId,
     ed25519PublicKey: identity.ed25519PublicKey,
     timestampMs,
@@ -200,6 +201,33 @@ describe('createRemoteRelayServer', () => {
     await Promise.all(handlesToClose.map((handle) => handle.close()))
   })
 
+  it('rejects v1 registration before creating a room even with a valid host signature', async () => {
+    const relay = await createRemoteRelayServer()
+    activeHandles.push(relay)
+    const ws = await TestWsClient.connect(relay.url)
+    activeClients.push(ws)
+    const hello = await ws.nextMessage()
+    const host = generateDeviceIdentity()
+    const timestampMs = Date.now()
+    ws.send({
+      type: 'relay.host_register',
+      version: 1,
+      hostId: host.deviceId,
+      ed25519PublicKey: host.ed25519PublicKey,
+      timestampMs,
+      signature: signRelayHostAuth(host.ed25519PrivateKeyDer, {
+        relayOrigin: String(hello.relayOrigin),
+        challenge: String(hello.challenge),
+        timestampMs,
+      }),
+    })
+    expect(await ws.waitClose()).toMatchObject({
+      code: 4002,
+      reason: 'Incompatible Pact protocol version',
+    })
+    expect(relay.getMetrics().rooms).toBe(0)
+  })
+
   it('serves /healthz, enforces PACT_RELAY_TOKEN and PACT_ALLOWED_HOST_IDS', async () => {
     const allowedHost = generateDeviceIdentity()
     const rejectedHost = generateDeviceIdentity()
@@ -233,7 +261,7 @@ describe('createRemoteRelayServer', () => {
     })
     badHostClient.send({
       type: 'relay.host_register',
-      version: 1,
+      version: CRYPTO_PROTOCOL_VERSION,
       hostId: rejectedHost.deviceId,
       ed25519PublicKey: rejectedHost.ed25519PublicKey,
       timestampMs: badHostTs,
@@ -479,7 +507,7 @@ describe('createRemoteRelayServer', () => {
     const ch5 = await fifthHost.nextMessage()
     fifthHost.send({
       type: 'relay.host_register',
-      version: 1,
+      version: CRYPTO_PROTOCOL_VERSION,
       hostId: hosts[4]!.deviceId,
       ed25519PublicKey: hosts[4]!.ed25519PublicKey,
       timestampMs: nowMs,

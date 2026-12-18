@@ -405,7 +405,7 @@ export function resolveDirectFanoutRolesOrThrow(params: {
 }
 
 export function validateDirectReadOnlySendContextOrThrow(params: {
-  readonly contextMode?: import('@pact/contracts').ContextMode | undefined
+  readonly independentReview?: true | undefined
   readonly resumeFromRunId?: string | undefined
   readonly isSideChat: boolean
   readonly isCrossSession?: boolean | undefined
@@ -416,7 +416,7 @@ export function validateDirectReadOnlySendContextOrThrow(params: {
   readonly isParallelFanout: boolean
   readonly targetRoleId: string
   readonly targetRoleCapability: RoleCapability
-}): void {
+}) {
   const isDirectReadOnlyRole =
     !params.isSideChat &&
     !params.isCrossSession &&
@@ -426,9 +426,9 @@ export function validateDirectReadOnlySendContextOrThrow(params: {
     !params.isReplyToDecision &&
     params.targetRoleId !== LEAD_ROLE_ID &&
     params.targetRoleCapability === 'read_only'
-  if (params.contextMode === 'clean_brief' && !isDirectReadOnlyRole) {
+  if (params.independentReview && !isDirectReadOnlyRole) {
     throw new RunOperationConflictError(
-      'Clean context mode is only available for direct messages to read-only roles. Your draft was preserved.',
+      'Independent review is only available for direct messages to read-only roles. Your draft was preserved.',
     )
   }
   if (params.resumeFromRunId) {
@@ -437,19 +437,23 @@ export function validateDirectReadOnlySendContextOrThrow(params: {
         'Resuming a read-only review thread is only available for direct single-role follow-ups. Your draft was preserved.',
       )
     }
-    const policy = resolveRoleExecutionPolicy({
-      roleId: params.targetRoleId,
-      capability: params.targetRoleCapability,
-      turnWriteAccess: 'read_only',
-      delegated: false,
-      isSideChat: params.isSideChat,
-      requestedContextMode: params.contextMode,
-      resumeFromRunId: params.resumeFromRunId,
-    })
-    if (!policy.ok) {
-      throw new RunOperationConflictError(`${policy.message} Your draft was preserved.`)
-    }
   }
+  const policy = resolveRoleExecutionPolicy({
+    roleId: params.targetRoleId,
+    capability: params.targetRoleCapability,
+    turnWriteAccess: params.targetRoleCapability,
+    invocation:
+      params.targetRoleId === LEAD_ROLE_ID
+        ? { kind: 'lead' }
+        : {
+            kind: 'direct',
+            independentReview: params.independentReview,
+            resumeFromRunId: params.resumeFromRunId,
+          },
+    isSideChat: params.isSideChat,
+  })
+  if (!policy.ok) throw new RunOperationConflictError(policy.message)
+  return policy
 }
 
 /**
@@ -619,7 +623,7 @@ export function preparingSendMatchesInput(
       (input.freezeDrafts ?? !options.preserveDraftComments) &&
     prior.returnedInputOperationId === input.returnedInputOperationId &&
     prior.queueReturnOperationId === input.queueReturnOperationId &&
-    (prior.contextMode ?? null) === (input.contextMode ?? null) &&
+    prior.independentReview === input.independentReview &&
     (prior.resumeFromRunId ?? null) === (input.resumeFromRunId ?? null) &&
     (preparing.options.resendFreshFromRunId ?? null) === (options.resendFreshFromRunId ?? null) &&
     isDeepStrictEqual(prior.replaceTask, input.replaceTask) &&
@@ -628,13 +632,30 @@ export function preparingSendMatchesInput(
   )
 }
 
+export function recordResumeRejection(
+  input: { sessionId: string; agentId: RuntimeAgentId; id?: string },
+  invocation: 'direct' | 'delegated',
+  failure: import('@pact/contracts').ResumeFailure,
+) {
+  recordDiagnostic({
+    operation: 'context_delivery',
+    phase: 'failed',
+    level: 'warn',
+    scope: input.id ? 'run' : 'request',
+    sessionId: input.sessionId,
+    runId: input.id,
+    agentId: input.agentId,
+    contextDelivery: { invocation, threadMode: 'resume_delegation', failure },
+  })
+}
+
 export async function resolveDirectSendContextAndResumeOrThrow(params: {
   readonly conversations: ConversationRepository
   readonly adapters: ReadonlyMap<string, CachedAdapter>
   readonly sessionId: string
   readonly agentId: RuntimeAgentId
   readonly signal: AbortSignal
-  readonly contextMode?: import('@pact/contracts').ContextMode | undefined
+  readonly independentReview?: true | undefined
   readonly resumeFromRunId?: string | undefined
   readonly receivedInputId?: string | undefined
   readonly isSideChat: boolean
@@ -647,14 +668,9 @@ export async function resolveDirectSendContextAndResumeOrThrow(params: {
   readonly roleId: string
   readonly roleSlug: string
   readonly roleCapability: RoleCapability
-}): Promise<{
-  readonly requestedContextMode: import('@pact/contracts').ContextMode | undefined
-  readonly handoffContextMode: import('@pact/contracts').ContextMode | undefined
-}> {
-  const requestedContextMode =
-    params.contextMode === 'clean_brief' ? ('clean_brief' as const) : params.contextMode
-  validateDirectReadOnlySendContextOrThrow({
-    contextMode: requestedContextMode,
+}) {
+  const policy = validateDirectReadOnlySendContextOrThrow({
+    independentReview: params.independentReview,
     resumeFromRunId: params.resumeFromRunId,
     isSideChat: params.isSideChat,
     isCrossSession: params.isCrossSession,
@@ -666,9 +682,14 @@ export async function resolveDirectSendContextAndResumeOrThrow(params: {
     targetRoleId: params.roleId,
     targetRoleCapability: params.roleCapability,
   })
-  if (!params.resumeFromRunId) {
-    return { requestedContextMode, handoffContextMode: requestedContextMode }
+  const delivery = {
+    handoffContextMode: policy.contextMode,
+    omitFoldedImages:
+      policy.historyAccess === 'session_history' &&
+      !params.hasCollaboration &&
+      !params.hasPactCommand,
   }
+  if (!params.resumeFromRunId) return delivery
   const resolved = params.conversations.resolveReadOnlyResumeTarget({
     sessionId: params.sessionId,
     resumeFromRunId: params.resumeFromRunId,
@@ -682,6 +703,7 @@ export async function resolveDirectSendContextAndResumeOrThrow(params: {
     checkActiveCollision: true,
   })
   if (!resolved.ok) {
+    recordResumeRejection(params, 'direct', resolved.resumeFailure ?? 'native_resume_rejected')
     throw new RunOperationConflictError(resolved.message)
   }
   const deadline = Date.now() + 2_500
@@ -694,6 +716,7 @@ export async function resolveDirectSendContextAndResumeOrThrow(params: {
     )
   ) {
     if (params.signal.aborted || Date.now() >= deadline) {
+      if (!params.signal.aborted) recordResumeRejection(params, 'direct', 'adapter_cleanup_pending')
       throw new RunOperationConflictError(
         'The previous review thread is still finishing cleanup. Try again in a moment.',
       )
@@ -701,7 +724,7 @@ export async function resolveDirectSendContextAndResumeOrThrow(params: {
     // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded poll while prior isolated adapter flushes rollout.
     await sleepWithAbortSignal(50, params.signal)
   }
-  return { requestedContextMode, handoffContextMode: 'clean_brief' }
+  return delivery
 }
 
 export async function disposeIsolatedCachedAdapter(input: {
@@ -1552,7 +1575,6 @@ export function enqueueDelegationAndSettle(params: {
         ...(args.brief !== undefined ? { brief: args.brief } : {}),
         ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
         ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
-        ...(args.contextMode !== undefined ? { contextMode: args.contextMode } : {}),
         ...(args.resumeDelegationId !== undefined
           ? { resumeDelegationId: args.resumeDelegationId }
           : {}),

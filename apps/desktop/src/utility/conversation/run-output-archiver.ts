@@ -1,3 +1,4 @@
+import type { AgentPromptEnvelope } from '@pact/agent-runtime'
 import type {
   AgentRun,
   CollaborationReviewObservation,
@@ -5,14 +6,67 @@ import type {
   NativeProbeResult,
   NormalizedAgentEvent,
 } from '@pact/contracts'
+import type { ConversationRepository } from '@pact/persistence'
 
-import { CONVERSATION_MARKDOWN_BYTES, normalizedAgentEventSchema } from '@pact/contracts'
+import {
+  LEAD_ROLE_ID,
+  projectAssistantDisplay,
+  CONVERSATION_MARKDOWN_BYTES,
+  normalizedAgentEventSchema,
+} from '@pact/contracts'
 import { diagnosticEventSchema } from '@pact/contracts/diagnostics'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { AgentExecutionError, classifyAgentError } from './agent-execution-error'
 import { AgentStreamBuffer } from './agent-stream-buffer'
 import { NativeWorkingMemory, type NativeMemoryReservation } from './native-working-memory'
+
+export function recordProtocolAnomaly(
+  repo: Pick<ConversationRepository, 'messageTail' | 'hasCompleteResponse'>,
+  run: AgentRun,
+  prompt: AgentPromptEnvelope,
+  nativeId?: string,
+): void {
+  if (run.status !== 'completed' || !run.responseMessageId) return
+  const lead = (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID
+  const audience = lead ? 'lead' : run.delegationId ? 'delegated' : 'direct'
+  try {
+    const tail = repo.messageTail(run.responseMessageId, run.sessionId, 8192)
+    if (!tail) return
+    const { anomaly, stripped } = projectAssistantDisplay(tail, { phase: 'complete', audience })
+    if (!anomaly || !repo.hasCompleteResponse(run.id)) return
+    if (
+      lead &&
+      run.delegationId &&
+      anomaly.form === 'unexpected_audience' &&
+      (anomaly.tag === 'needs_user' || anomaly.tag === 'lead_clarification')
+    )
+      return
+    recordDiagnostic({
+      operation: 'send',
+      phase: 'completed',
+      level: 'warn',
+      scope: 'run',
+      sessionId: run.sessionId,
+      runId: run.id,
+      agentId: run.agentId,
+      protocolAnomaly: {
+        ...anomaly,
+        audience,
+        displayHidden: stripped,
+        resumed: Boolean(
+          nativeId ||
+          run.resumeFromRunId ||
+          run.resumeFromDelegationId ||
+          prompt.delegationResolution ||
+          prompt.delegationResolutions?.length,
+        ),
+      },
+    })
+  } catch {
+    // A diagnostic read cannot affect settlement or Lead resumption.
+  }
+}
 
 const MAX_PENDING_ARCHIVE_ITEMS = 8
 

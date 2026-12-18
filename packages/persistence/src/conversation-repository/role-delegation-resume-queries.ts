@@ -3,6 +3,10 @@ import { randomUUID } from 'node:crypto'
 
 import {
   collaborationTaskSchema,
+  delegationOutcomeSchema,
+  type DelegationOutcome,
+  type DelegationOutcomeCode,
+  type DelegationOutcomeKind,
   isDelegationResult,
   delegationPermissionMode,
   CONFIRMED_UNSTARTED_SETTLED_EFFECTS_REASONS,
@@ -11,6 +15,7 @@ import {
   LEAD_ROLE_ID,
   MAX_DELEGATION_MICRO_LEDGER_BYTES,
   MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS,
+  projectAssistantDisplayText,
   utf8ByteLength,
   type AgentRun,
   type CollaborationTask,
@@ -37,9 +42,15 @@ import {
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
-import { parseDelegationClarification } from './fanout-delegation-queries.js'
-import { hasUnsettledPersistentBindingWork } from './native-control-queries.js'
 import {
+  parseDelegationClarification,
+  restoreTailClarificationTx,
+} from './fanout-delegation-queries.js'
+import { hasUnsettledPersistentBindingWork } from './native-control-queries.js'
+import { briefConflictOutcome } from './role-delegation-audit-queries.js'
+import {
+  countRootDelegationUsage,
+  MAX_RESULT_SUMMARY_CHARS,
   clearAwaitingDelegationOnPlanTx,
   delegationSummaryColumns,
   ensureRootUserBatchGrantTx,
@@ -183,6 +194,7 @@ export function beginDelegationResumeLeadRun(
   | {
       readonly run: AgentRun
       readonly delegation: StoredRoleDelegationRecord
+      readonly delegationOutcome?: DelegationOutcome | undefined
       readonly patch: ConversationPatch
       readonly reportRef?: import('@pact/contracts').CollaborationDocument | undefined
       readonly batchDelegations?:
@@ -809,6 +821,7 @@ export function beginDelegationResumeLeadRun(
         roleDisplayName: 'Lead',
         roleCapability: resumedRoleCapability,
         rolePersistence: 'persistent',
+        contextMode: 'incremental_handoff',
         turnWriteAccess: forceReadOnly ? 'read_only' : 'write',
         delegationId: null,
         status: 'starting',
@@ -828,7 +841,7 @@ export function beginDelegationResumeLeadRun(
         updatedAt: now,
       })
       .run()
-    host.freezeRunSources(runId, input.handoffSourceRefs ?? [], Boolean(nextTask))
+    host.freezeRunSources(runId, input.handoffSourceRefs ?? [])
     ensureRootUserBatchGrantTx(
       host,
       transaction,
@@ -1020,8 +1033,20 @@ export function beginDelegationResumeLeadRun(
       throw new RunOperationConflictError('The resumed Lead Run could not be loaded.')
     }
 
+    // Use settlement-time evidence even when Lead resumes after a restart or Undo.
+    const event =
+      delegation.outcomeCode === 'brief_conflict' && delegation.specialistRunId
+        ? transaction.get<{ payload: string }>(sql`SELECT payload FROM agent_event_journal
+        WHERE run_id=${delegation.specialistRunId} AND session_id=${delegation.sessionId}
+          AND event_type IN ('delegation.completed','delegation.lead_resume_retried') AND json_valid(payload) AND json_type(payload,'$.delegationOutcome')='object'
+          AND json_extract(payload,'$.delegationId')=${delegation.id}
+        ORDER BY sequence DESC LIMIT 1`)
+        : undefined
     return {
       run: startedRun,
+      delegationOutcome: event
+        ? delegationOutcomeSchema.safeParse(JSON.parse(event.payload).delegationOutcome).data
+        : undefined,
       delegation: updatedDelegation ?? delegation,
       batchDelegations,
       hasCollaboration: Boolean(nextTask),
@@ -1054,6 +1079,7 @@ export function beginDelegationResumeLeadRun(
   return {
     run: claimed.run,
     delegation: toDelegationRecord(claimed.delegation),
+    delegationOutcome: claimed.delegationOutcome,
     patch,
     ...(claimed.reportRef ? { reportRef: claimed.reportRef } : {}),
     ...(claimed.batchDelegations.length > 1
@@ -1269,8 +1295,19 @@ export function isDelegationBatchBreakerPaused(
   return isDelegationBatchBreakerPausedTx(host.database, sessionId, target)
 }
 
+export type RetryInput = {
+  readonly sessionId: string
+  readonly delegationId: string
+  recoverTail?: (run: AgentRun) => {
+    needsLead?: import('@pact/contracts').SpecialistNeedsLeadPayload | undefined
+    outcomeKind: DelegationOutcomeKind
+    outcomeCode?: DelegationOutcomeCode | undefined
+    resultSummary: string
+  }
+}
+
 export interface RetryDelegationResumeOutcome {
-  readonly action: 'retried' | 'already_resumed' | 'already_pending'
+  readonly action: 'retried' | 'already_resumed' | 'already_pending' | 'clarification_parked'
   readonly delegation: StoredRoleDelegationRecord
   readonly patch: ConversationPatch
   readonly wasBreakerPause?: boolean | undefined
@@ -1284,7 +1321,7 @@ export interface RetryDelegationResumeOutcome {
  */
 export function retryDelegationResume(
   host: ConversationRepositoryHost,
-  input: { readonly sessionId: string; readonly delegationId: string },
+  input: RetryInput,
 ): RetryDelegationResumeOutcome {
   const result = host.database.transaction((transaction) => {
     assertSessionAvailable(transaction, input.sessionId)
@@ -1522,6 +1559,41 @@ export function retryDelegationResume(
       }
     }
 
+    let parked: typeof activeTargetRow | undefined
+    for (const row of activeRecoverableRows) {
+      if (row.status !== 'completed' || row.declineReason !== 'specialist_tail_unavailable')
+        continue
+      const run = row.specialistRunId ? host.findRun(row.specialistRunId) : undefined
+      if (!run || run.status !== 'completed' || run.delegationId !== row.id || !input.recoverTail)
+        throw new RunOperationConflictError(
+          'The specialist response must be verified before resumption.',
+        )
+      const recovered = input.recoverTail(run)
+      if (recovered.needsLead && row.capability === 'read_only' && !row.clarificationJson) {
+        const question = restoreTailClarificationTx(host, transaction, row, recovered.needsLead)
+        if (!parked || !recovered.needsLead.needsUserDecision) parked = question
+        continue
+      }
+      transaction
+        .update(roleDelegations)
+        .set({
+          outcomeKind: recovered.outcomeKind,
+          outcomeCode:
+            row.capability === 'write' && recovered.outcomeKind === 'blocked'
+              ? (recovered.outcomeCode ?? null)
+              : null,
+          resultSummary: recovered.resultSummary.slice(0, MAX_RESULT_SUMMARY_CHARS),
+          declineReason: null,
+        })
+        .where(eq(roleDelegations.id, row.id))
+        .run()
+      if (row.capability === 'read_only')
+        transaction.run(sql`DELETE FROM delegation_role_snapshots AS s
+        WHERE session_id=${row.sessionId} AND role_id=${row.targetRoleId} AND revision=${row.targetRoleRevision}
+        AND NOT EXISTS (SELECT 1 FROM role_delegations d WHERE d.session_id=s.session_id AND d.target_role_id=s.role_id
+          AND d.target_role_revision=s.revision AND (d.status IN ('queued_on_turn','approved','awaiting_approval','running')
+            OR (d.decline_reason='specialist_tail_unavailable' AND d.resume_failed_at IS NOT NULL)))`)
+    }
     const now = new Date().toISOString()
     const updatedRows = transaction
       .update(roleDelegations)
@@ -1542,7 +1614,7 @@ export function retryDelegationResume(
       .all()
 
     const updatedTarget =
-      updatedRows.find((entry) => entry.id === activeTargetRow.id) ?? activeTargetRow
+      parked ?? updatedRows.find((entry) => entry.id === activeTargetRow.id) ?? activeTargetRow
 
     if (workflowTaskToRearm) {
       saveCollaboration(host, {
@@ -1562,17 +1634,31 @@ export function retryDelegationResume(
       eventType: 'delegation.lead_resume_retried',
       payload: JSON.stringify({
         delegationId: updatedTarget.id,
+        delegationOutcome:
+          updatedTarget.outcomeCode === 'brief_conflict' && updatedTarget.specialistRunId
+            ? briefConflictOutcome(
+                transaction,
+                updatedTarget,
+                updatedTarget.specialistRunId,
+                countRootDelegationUsage(host, input.sessionId, updatedTarget.rootUserMessageId)
+                  .writeUsed,
+              )
+            : undefined,
         ...(updatedTarget.fanoutBatchId ? { fanoutBatchId: updatedTarget.fanoutBatchId } : {}),
       }),
       createdAt: now,
     })
 
-    return { action: 'retried' as const, row: updatedTarget, wasBreakerPause }
+    return {
+      action: parked ? ('clarification_parked' as const) : ('retried' as const),
+      row: updatedTarget,
+      wasBreakerPause,
+    }
   })
 
   return {
     action: result.action,
-    ...(result.action === 'retried' ? { wasBreakerPause: result.wasBreakerPause } : {}),
+    ...('wasBreakerPause' in result ? { wasBreakerPause: result.wasBreakerPause } : {}),
     delegation: toDelegationRecord(result.row),
     patch: host.metadataPatch(input.sessionId),
   }
@@ -1990,7 +2076,12 @@ export function buildDelegationMicroLedger(
       const cap = row.capability === 'write' ? 'W' : 'RO'
       const detail =
         row.status === 'completed'
-          ? (row.resultSummary?.replace(/\s+/gu, ' ').slice(0, 120) ?? row.goal.slice(0, 80))
+          ? projectAssistantDisplayText(row.resultSummary ?? '', {
+              phase: 'preview',
+              audience: 'delegated',
+            })
+              .replace(/\s+/gu, ' ')
+              .slice(0, 120) || row.goal.slice(0, 80)
           : row.declineReason
             ? row.declineReason
             : row.goal.slice(0, 80)

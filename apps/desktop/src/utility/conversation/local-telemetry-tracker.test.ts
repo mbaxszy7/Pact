@@ -50,6 +50,7 @@ function makeSettledRun(overrides: Partial<AgentRun> = {}): AgentRun {
   return {
     id: randomUUID(),
     sessionId: randomUUID(),
+    contextMode: 'incremental_handoff' as const,
     userMessageId: randomUUID(),
     agentId: 'agy',
     roleId: 'role-reviewer',
@@ -305,10 +306,10 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
       const fanoutBatchId = randomUUID()
 
       db.drizzle.run(sql`
-        INSERT INTO agent_runs (
+        INSERT INTO agent_runs (context_mode,
           id, session_id, user_message_id, agent_id, role_id, status, attempt_count,
           settings_revision, dispatch_phase, native_effects_state, created_at, updated_at
-        ) VALUES (
+        ) VALUES ('incremental_handoff',
           ${leadRunId}, ${sessionId}, ${userMessageId}, 'claude', 'lead', 'completed', 1,
           1, 'ended', 'settled', ${now}, ${now}
         )
@@ -316,13 +317,13 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
 
       for (const [idx, slug] of ['reviewer', 'auditor'].entries()) {
         db.drizzle.run(sql`
-          INSERT INTO role_delegations (
+          INSERT INTO role_delegations (context_mode,
             id, session_id, root_user_message_id, parent_run_id, fanout_batch_id,
             native_call_id, turn_sequence_ordinal, target_role_id, target_role_slug,
             target_role_display_name, target_role_revision, target_agent_id,
             capability, turn_write_access, role_persistence, goal, done_criteria,
             brief, status, created_at, updated_at
-          ) VALUES (
+          ) VALUES ('clean_brief',
             ${randomUUID()}, ${sessionId}, ${userMessageId}, ${leadRunId}, ${fanoutBatchId},
             ${`call-${idx + 1}`}, ${idx + 1}, ${randomUUID()}, ${slug},
             ${slug}, 1, 'agy', 'read_only', 'read_only',
@@ -360,13 +361,13 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
       diagnosticHarness.recorded.length = 0
       const disabledBatchId = randomUUID()
       db.drizzle.run(sql`
-        INSERT INTO role_delegations (
+        INSERT INTO role_delegations (context_mode,
           id, session_id, root_user_message_id, parent_run_id, fanout_batch_id,
           native_call_id, turn_sequence_ordinal, target_role_id, target_role_slug,
           target_role_display_name, target_role_revision, target_agent_id,
           capability, turn_write_access, role_persistence, goal, done_criteria,
           brief, status, created_at, updated_at
-        ) VALUES (
+        ) VALUES ('clean_brief',
           ${randomUUID()}, ${sessionId}, ${userMessageId}, ${leadRunId}, ${disabledBatchId},
           'call-3', 3, ${randomUUID()}, 'reviewer', 'reviewer', 1, 'agy',
           'read_only', 'read_only', 'ephemeral_cold', 'Check', 'Done', 'Brief', 'queued_on_turn',
@@ -383,13 +384,13 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
       configureLocalTelemetryTracker(true)
       const throwingBatchId = randomUUID()
       db.drizzle.run(sql`
-        INSERT INTO role_delegations (
+        INSERT INTO role_delegations (context_mode,
           id, session_id, root_user_message_id, parent_run_id, fanout_batch_id,
           native_call_id, turn_sequence_ordinal, target_role_id, target_role_slug,
           target_role_display_name, target_role_revision, target_agent_id,
           capability, turn_write_access, role_persistence, goal, done_criteria,
           brief, status, created_at, updated_at
-        ) VALUES (
+        ) VALUES ('clean_brief',
           ${randomUUID()}, ${sessionId}, ${userMessageId}, ${leadRunId}, ${throwingBatchId},
           'call-4', 4, ${randomUUID()}, 'reviewer', 'reviewer', 1, 'agy',
           'read_only', 'read_only', 'ephemeral_cold', 'Check', 'Done', 'Brief', 'queued_on_turn',

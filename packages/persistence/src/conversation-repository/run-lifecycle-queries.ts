@@ -138,7 +138,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     : receivedMeta?.terminalAttachments?.length
       ? terminalAttachmentSnapshotsSchema.parse(receivedMeta.terminalAttachments)
       : undefined
-  const requestedContextMode = input.contextMode ?? receivedMeta?.contextMode
+  const independentReview = input.independentReview ?? receivedMeta?.independentReview
+  if (input.receivedInputId && input.independentReview && !receivedMeta?.independentReview)
+    throw new RunOperationConflictError('The frozen review intent changed.')
   if (
     input.receivedInputId &&
     input.resumeFromRunId !== undefined &&
@@ -195,7 +197,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       input.route?.type === 'all' ||
       commandPrefix.pact ||
       input.replyToDecision ||
-      requestedContextMode !== undefined)
+      independentReview)
   ) {
     throw new RunOperationConflictError(
       'Resuming a read-only review thread is only supported for direct single-role follow-ups.',
@@ -480,18 +482,34 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           !['implement', 'repair', 'collaborate'].includes(input.collaboration.stage)),
       ) ||
       Boolean(input.delegationId && runRoleId === LEAD_ROLE_ID)
+    if (
+      independentReview &&
+      (runRoleId === LEAD_ROLE_ID ||
+        isExternalOrigin ||
+        input.sourceMessageId ||
+        input.delegationId ||
+        commandPrefix.pact ||
+        input.route?.type === 'all' ||
+        input.replyToDecision)
+    )
+      throw new RunOperationConflictError('Independent review requires a direct read-only role.')
     const runExecutionPolicy = resolveRoleExecutionPolicy({
       roleId: runRoleId,
       capability: runRoleCapability,
       turnWriteAccess: runTurnWriteAccess,
-      delegated: Boolean(input.delegationId),
+      invocation: input.delegationId
+        ? { kind: runRoleId === LEAD_ROLE_ID ? 'lead_clarification' : 'delegated' }
+        : runRoleId === LEAD_ROLE_ID
+          ? { kind: 'lead' }
+          : {
+              kind: 'direct',
+              independentReview,
+              resumeFromRunId: effectiveResumeFromRunId ?? undefined,
+            },
       isSideChat: session.parentSessionId !== null,
       strictFrozenReadOnly: isStrictFrozenRun,
       collaborationStage: input.collaboration?.stage ?? null,
       planReviewReply,
-      requestedContextMode,
-      resumeFromRunId: effectiveResumeFromRunId,
-      normalizeLegacy: !effectiveResumeFromRunId && requestedContextMode === undefined,
     })
     if (!runExecutionPolicy.ok) {
       throw new RunOperationConflictError(runExecutionPolicy.message)
@@ -505,10 +523,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         'Resuming a read-only review thread requires an ephemeral read-only role.',
       )
     }
-    const runRolePersistence =
-      effectiveResumeFromRunId || (runRoleId !== LEAD_ROLE_ID && runRoleCapability === 'read_only')
-        ? runExecutionPolicy.rolePersistence
-        : (input.rolePersistence ?? runExecutionPolicy.rolePersistence)
+    const runRolePersistence = runExecutionPolicy.rolePersistence
     const nativeThreadPersisted =
       runRolePersistence === 'ephemeral_cold' ? runExecutionPolicy.persistNativeThread : false
     const targetContextRow =
@@ -780,7 +795,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         terminalAttachmentsJson: effectiveTerminalAttachments?.length
           ? JSON.stringify(effectiveTerminalAttachments)
           : null,
-        contextMode: requestedContextMode ?? null,
+        contextMode: independentReview ? 'clean_brief' : null,
         content: input.content,
         state: 'complete',
         sequence: messageSequence,
@@ -942,7 +957,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       }
     }
     let resolvedDirectResumeRunId: string | null = null
-    let effectiveRunContextMode = requestedContextMode ?? null
     if (effectiveResumeFromRunId) {
       if (runRoleId === LEAD_ROLE_ID || runRoleId.startsWith('legacy:')) {
         throw new RunOperationConflictError(
@@ -965,7 +979,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         throw new RunOperationConflictError(resolvedResume.message)
       }
       resolvedDirectResumeRunId = resolvedResume.sourceRunId
-      effectiveRunContextMode = runExecutionPolicy.contextMode
     }
     supersededHandoffRunIds = input.leadHandoffRunId
       ? handOffLeadHandoffProposalTx(transaction, input.sessionId, input.leadHandoffRunId)
@@ -986,7 +999,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         roleCapability: runRoleCapability,
         rolePersistence: runRolePersistence,
         turnWriteAccess: runTurnWriteAccess,
-        contextMode: effectiveRunContextMode,
+        contextMode: runExecutionPolicy.contextMode,
         delegationId: input.delegationId ?? null,
         resumeFromRunId: resolvedDirectResumeRunId,
         nativeThreadPersisted,
@@ -1137,11 +1150,26 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         }
       }
     }
+    const parallel = receivedMeta?.parallelTargets
+    if (
+      parallel &&
+      (!input.fanoutBatchId ||
+        runRoleCapability !== 'read_only' ||
+        !parallel.some(
+          (target) =>
+            target.roleId === runRoleId &&
+            target.roleSlug === input.roleSlug &&
+            target.agentId === input.agentId,
+        ))
+    )
+      throw new RunOperationConflictError(
+        'The promoted reader is outside the frozen parallel targets.',
+      )
     const batch = repo.freezeInputBatch({
       sessionId: input.sessionId,
       clientMessageId: input.clientMessageId,
       commentsRevision: session.commentsRevision,
-      actor: input.agentId,
+      actor: parallel?.[0]?.agentId ?? input.agentId,
       ...(input.batchId ? { batchId: input.batchId } : {}),
       ...(!askOnly &&
       input.collaboration &&
@@ -1174,7 +1202,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         .run()
     }
     repo.sealInputBatchSources(batch.id, runId)
-    repo.freezeRunSources(runId, input.handoffSourceRefs ?? [], Boolean(input.collaboration))
+    repo.freezeRunSources(runId, input.handoffSourceRefs ?? [])
     if (userAuthority?.purpose === 'write_continuation' && currentTask?.pendingWork) {
       const original = repo.unfinishedWriteSource(currentTask, currentTask.pendingWork.runId)
       const source = repo.quotedSource(input.sessionId, original.run.userMessageId)
@@ -1487,7 +1515,7 @@ export function beginRoutedContinuation(
         roleCapability: continuationCapability,
         rolePersistence: continuationPersistence,
         turnWriteAccess: continuationWriteAccess,
-        contextMode: input.contextMode ?? null,
+        contextMode: 'incremental_handoff',
         delegationId: input.delegationId ?? null,
         fanoutBatchId: input.fanoutBatchId ?? null,
         status: 'starting',
@@ -1512,7 +1540,7 @@ export function beginRoutedContinuation(
         updatedAt: createdAt,
       })
       .run()
-    repo.freezeRunSources(runId, input.handoffSourceRefs ?? [], false)
+    repo.freezeRunSources(runId, input.handoffSourceRefs ?? [])
     const userSource = repo.quotedSource(input.sessionId, input.userMessageId)
     transaction
       .insert(conversationRunSourceRefs)

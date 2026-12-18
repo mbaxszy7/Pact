@@ -72,6 +72,7 @@ test('macOS native attention and cancel-exit preserve preview, Fork and composer
         sessionId: sourceId,
         userMessageId: userId,
         agentId: 'claude',
+        contextMode: 'incremental_handoff',
         status: 'completed',
         attemptCount: 1,
         settingsRevision: 1,

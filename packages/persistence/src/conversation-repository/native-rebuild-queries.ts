@@ -1509,6 +1509,7 @@ export function completeNativeRebuild(
         row.throughSequence !== null && row.throughSequence >= 0 ? row.throughSequence : null,
       deliveredCutoffIdsJson: null,
       workspaceSyncJournalSeq: coveredWorkspaceSyncSeq,
+      occupiedFromGeneration: null,
       updatedAt: now,
     }
     repo.database

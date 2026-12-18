@@ -379,6 +379,7 @@ async function seedCatalog(
               sessionId,
               userMessageId: randomUUID(),
               agentId: 'codex',
+              contextMode: 'incremental_handoff',
               status: index === 980 && sequence === historyPerSession ? 'failed' : 'completed',
               attemptCount: 1,
               settingsRevision: 1,

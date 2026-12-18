@@ -33,7 +33,7 @@ import {
   CollaborationTransitionError,
   deriveCollaborationDecision,
   settleCollaborationStage,
-  collaborationSourceReadSchema,
+  collaborationSourceAnyReadSchema,
   collaborationSourceNativeReadSchema,
   collaborationSourceWireReadSchema,
   collaborationSourceWireResultSchema,
@@ -1340,12 +1340,42 @@ describe('question and input processing boundaries', () => {
 })
 
 describe('bounded source transport without full document truncation', () => {
+  it('keeps history targets exclusive and never accepts caller-selected bounds or mixed grants', () => {
+    const messageId = randomUUID()
+    const request = { context: 'native-root-v1', source: 'session_history', offset: 0 }
+    for (const target of [
+      { part: 'catalog' },
+      { part: 'comments', messageId },
+      { part: 'message', messageId, revision: 1 },
+      { part: 'comment', messageId, commentId: randomUUID() },
+      { part: 'terminal', messageId, ordinal: 0 },
+    ]) {
+      expect(collaborationSourceNativeReadSchema.parse({ ...request, ...target })).toMatchObject(
+        target,
+      )
+    }
+    for (const target of [
+      { part: 'catalog', throughSequence: 100 },
+      { part: 'catalog', messageId },
+      { part: 'comment', messageId },
+      { part: 'message', messageId, ordinal: 2 },
+      { part: 'comments', messageId, query: 'more' },
+      { part: 'image', messageId },
+      { part: 'terminal', messageId, grant: randomUUID() },
+      { part: 'message', messageId, sourceReference: 'forged' },
+    ]) {
+      expect(collaborationSourceNativeReadSchema.safeParse({ ...request, ...target }).success).toBe(
+        false,
+      )
+    }
+  })
+
   it('requires host grants and rejects oversize physical source/view pages', () => {
     const request = { runId: randomUUID(), grant: randomUUID(), document: document(), offset: 0 }
-    expect(collaborationSourceReadSchema.parse(request).source).toBe('document')
-    expect(collaborationSourceReadSchema.safeParse({ ...request, grant: undefined }).success).toBe(
-      false,
-    )
+    expect(collaborationSourceAnyReadSchema.parse(request).source).toBe('document')
+    expect(
+      collaborationSourceAnyReadSchema.safeParse({ ...request, grant: undefined }).success,
+    ).toBe(false)
     expect(
       collaborationSourceReadResultSchema.safeParse({
         source: 'document',
@@ -1476,7 +1506,7 @@ it('native root_batch is an exclusive transport-bound original-input selection',
   expect(collaborationSourceNativeReadSchema.parse(request)).toEqual(request)
   expect(collaborationSourceWireReadSchema.safeParse(request).success).toBe(false)
   expect(
-    collaborationSourceReadSchema.safeParse({
+    collaborationSourceAnyReadSchema.safeParse({
       ...request,
       runId: randomUUID(),
       grant: randomUUID(),

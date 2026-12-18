@@ -2,6 +2,8 @@ import { and, asc, eq, inArray, isNotNull, ne, or, sql } from 'drizzle-orm'
 
 import {
   LEAD_ROLE_ID,
+  projectAssistantDisplayText,
+  type ConversationPageMessage,
   workspaceChangeSetSchema,
   type AgentRun,
   type NativeAgentContext,
@@ -15,11 +17,40 @@ import { parseSteerSummary } from '../conversation-output-snapshots.js'
 import { agentRuns, conversationMessages, nativeAgentContexts } from '../schema/index.js'
 import { parseStoredLeadHandoffProposal } from '../session-control-queries.js'
 import { toNativeContext, toProgressSteps } from './helpers.js'
-import { HANDOFF_PAGE_ITEMS, HANDOFF_SOURCE_IDS_BYTES, MAX_OBSERVED_SESSIONS } from './types.js'
+import {
+  INLINE_CONTENT_BYTES,
+  HANDOFF_PAGE_ITEMS,
+  HANDOFF_SOURCE_IDS_BYTES,
+  MAX_OBSERVED_SESSIONS,
+} from './types.js'
 import {
   readWorkLogSummaryForSegment,
   workLogSegmentKey,
 } from './work-log-and-delegation-queries.js'
+
+export function projectPageMessage(
+  message: Extract<ConversationPageMessage, { kind: 'oversized' }>['message'],
+  content: string,
+  contentBytes: number,
+  hasComments: boolean,
+  workLogSummary?: WorkLogSegmentSummary,
+): ConversationPageMessage {
+  const meta = { hasComments, ...(workLogSummary ? { workLogSummary } : {}) }
+  if (contentBytes <= INLINE_CONTENT_BYTES)
+    return { kind: 'complete', message: { ...message, content }, ...meta }
+  const preview =
+    message.role === 'assistant'
+      ? projectAssistantDisplayText(content, { phase: 'preview' })
+      : content
+  return {
+    kind: 'oversized',
+    message,
+    contentBytes,
+    preview,
+    previewChars: Array.from(preview).length,
+    ...meta,
+  }
+}
 
 function getOrComputeHandoffSourceAgents(
   repo: ConversationRepositoryHost,
@@ -170,7 +201,6 @@ export function toRun(
     typeof agentRuns.$inferSelect,
     | 'handoffSourceIds'
     | 'nativeInputIdsJson'
-    | 'nativeThreadPersisted'
     | 'answerFormat'
     | 'automaticRecoveryRevoked'
     | 'peerProposalId'
@@ -238,7 +268,8 @@ export function toRun(
     ...(row.roleCapability ? { roleCapability: row.roleCapability } : {}),
     ...(row.rolePersistence ? { rolePersistence: row.rolePersistence } : {}),
     ...(row.turnWriteAccess ? { turnWriteAccess: row.turnWriteAccess } : {}),
-    ...(row.contextMode ? { contextMode: row.contextMode } : {}),
+    contextMode: row.contextMode,
+    persistNativeThread: row.rolePersistence === 'persistent' || row.nativeThreadPersisted,
     ...(row.delegationId ? { delegationId: row.delegationId } : {}),
     ...(row.resumeFromDelegationId ? { resumeFromDelegationId: row.resumeFromDelegationId } : {}),
     ...(row.resumeFromRunId ? { resumeFromRunId: row.resumeFromRunId } : {}),

@@ -76,6 +76,7 @@ function stubLocale(locale: 'en' | 'zh-Hans'): void {
 
 function makeTestRun(overrides: Partial<AgentRun> & { id: string }): AgentRun {
   return {
+    contextMode: 'clean_brief',
     sessionId: 'sess-1',
     userMessageId: `msg-${overrides.id}`,
     agentId: 'codex',
@@ -267,6 +268,28 @@ describe('ComposerCleanBriefStrip', () => {
     expect(deriveResumableThreadsForRole({ role: writeRole, runs, messages, delegations })).toEqual(
       [],
     )
+
+    const fallbackAssistantOnly = deriveResumableThreadsForRole({
+      role: securityRole,
+      runs: [makeTestRun({ id: 'r-ast', userMessageId: 'missing-user-msg' })],
+      messages: [
+        {
+          id: 'msg-ast',
+          sessionId: 'sess-1',
+          runId: 'r-ast',
+          role: 'assistant',
+          content:
+            'Audit summary without leaked tags.\n<pact_outcome status="completed">done</pact_outcome>',
+          contentRevision: 1,
+          state: 'complete',
+          sequence: 9,
+          createdAt: '2026-12-17T06:06:00.000Z',
+          updatedAt: '2026-12-17T06:06:00.000Z',
+        },
+      ],
+      delegations: [],
+    })
+    expect(fallbackAssistantOnly[0]?.title).toBe('Audit summary without leaked tags.')
   })
 
   it('renders floating New chat pill with upward menu, binds selection, clears back to New chat, and hides at 0 threads', async () => {
@@ -347,6 +370,7 @@ describe('ComposerCleanBriefStrip', () => {
       capability: 'read_only' as const,
     }
     const makeRun = (overrides: Partial<AgentRun> & { id: string }): AgentRun => ({
+      contextMode: 'incremental_handoff',
       sessionId: 'sess-1',
       userMessageId: `msg-${overrides.id}`,
       agentId: role.agentId,
@@ -536,6 +560,7 @@ describe('ComposerCleanBriefStrip', () => {
   it('keeps SpecialistDetailPanel Stop enabled while followUpDisabled disables only Follow-up', async () => {
     stubLocale('en')
     const baseRun: AgentRun = {
+      contextMode: 'clean_brief',
       id: 'run-spec-1',
       sessionId: 'sess-panel',
       userMessageId: 'msg-1',
@@ -805,6 +830,7 @@ describe('ComposerCleanBriefStrip', () => {
     // Now a new resumable run completes locally AND the authoritative refresh fails ->
     // stale empty cache MUST be invalidated so the fresh local run immediately appears!
     const completedRun: AgentRun = {
+      contextMode: 'clean_brief',
       id: 'run-fresh-local',
       sessionId: session.id,
       userMessageId: 'msg-fresh-local',
@@ -881,6 +907,7 @@ describe('ComposerCleanBriefStrip', () => {
       updatedAt: '2026-12-17T06:00:00.000Z',
     }
     const boundRun: AgentRun = {
+      contextMode: 'clean_brief',
       id: 'run-bound-zh',
       sessionId: baseSession.id,
       userMessageId: 'msg-bound-zh',
@@ -1157,6 +1184,7 @@ describe('ComposerCleanBriefStrip', () => {
       updatedAt: '2026-12-17T06:05:00.000Z',
     }
     const failedRun: AgentRun = {
+      contextMode: 'clean_brief',
       id: 'run-failed-sec',
       sessionId: session.id,
       userMessageId: 'msg-failed-sec',

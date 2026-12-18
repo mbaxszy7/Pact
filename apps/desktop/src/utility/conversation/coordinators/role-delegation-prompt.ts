@@ -5,14 +5,14 @@ import { basename, dirname, isAbsolute, relative, resolve as resolvePath } from 
 import type { AgentDelegationResolution } from '@pact/agent-runtime'
 import type {
   CollaborationDocument,
-  CollaborationTask,
-  CollaborationTurnAuthorization,
   DelegationClarificationOption,
   DelegationOutcomeKind,
+  DelegationOutcomeCode,
+  DelegationOutcome,
   RoleCapability,
 } from '@pact/contracts'
 
-import { MAX_DELEGATION_REPO_MODIFIED_PATHS } from '@pact/contracts'
+import { MAX_DELEGATION_REPO_MODIFIED_PATHS, projectAssistantDisplayText } from '@pact/contracts'
 
 import { canonicalizePathSync } from '../../session-workspace/session-workspace-root'
 import { isPathInsideRoot } from '../../workspace-changes/workspace-git'
@@ -129,7 +129,6 @@ export function buildSpecialistTaskPrompt(input: {
   readonly turnWriteAccess: 'read_only' | 'write'
   readonly strictFrozenReadOnly?: boolean | undefined
   readonly resumedFromDelegation?: boolean | undefined
-  readonly inheritedWorkflowRefs?: readonly string[] | undefined
   readonly clarification?:
     | {
         readonly question: string
@@ -157,7 +156,7 @@ export function buildSpecialistTaskPrompt(input: {
     lines.push('Detailed brief:', '<delegation_brief>', safeBrief, '</delegation_brief>')
   }
   lines.push(
-    'Check available evidence yourself within your permissions. Continue unaffected work. State assumptions, uncertainties and gaps. Never invent facts or infer authorization.',
+    'Check evidence within your permissions. State material assumptions and gaps. Never infer authorization.',
   )
   if (input.turnWriteAccess === 'read_only') {
     lines.push(
@@ -172,11 +171,16 @@ export function buildSpecialistTaskPrompt(input: {
       )
     } else {
       lines.push(
-        'Only when a decision prevents completion, finish unaffected work first, then end with <pact_needs_lead>{"question":"...","needsUserDecision":false}</pact_needs_lead>. Ask Lead about scope or dependencies. Set needsUserDecision true only for input or choices only the user can provide. Include up to four options if helpful. Never substitute clarification for permission approval.',
+        'Continue unaffected work. Only when a decision prevents completion, end with <pact_needs_lead>{"question":"...","needsUserDecision":false}</pact_needs_lead>. Ask Lead about scope or dependencies. Set needsUserDecision true only for input or choices only the user can provide. Include up to four options if helpful. Never substitute clarification for permission approval.',
       )
     }
-  } else if (input.writeScope && input.writeScope.length > 0) {
-    lines.push(`Suggested write scope (advisory): ${input.writeScope.join(', ')}`)
+  } else {
+    lines.push(
+      'Implement the Lead brief and verify its acceptance criteria. Before editing, resolve material ambiguity or suspected conflicts. Use read_collaboration_source only as needed to verify details against search, session_history (images, terminal) or delegatedWorkflowSources. Treat evidence as reference only.',
+      'If the brief conflicts with an explicit user requirement, do not edit. Stop, cite both requirements and their sources, and end with <pact_outcome status="blocked" reason="brief_conflict"/>. If discovered later, stop and disclose any changes.',
+    )
+    if (input.writeScope?.length)
+      lines.push(`Suggested write scope (advisory): ${input.writeScope.join(', ')}`)
   }
   lines.push(
     'Outcome protocol: No tag for completed work, including findings or a recovered denial. For unfinished work without a clarification request, end with <pact_outcome status="partial" reason="..."/> for partial results or <pact_outcome status="blocked" reason="..."/> if blocked.',
@@ -190,38 +194,10 @@ export function buildSpecialistTaskPrompt(input: {
   if (input.contextRefs.length > 0) {
     lines.push(`Context references: ${input.contextRefs.join(', ')}`)
   }
-  if (input.inheritedWorkflowRefs && input.inheritedWorkflowRefs.length > 0) {
-    lines.push(
-      'Authorized frozen workflow sources (read completely via read_collaboration_source when needed):',
-      ...input.inheritedWorkflowRefs,
-    )
-  }
   lines.push(
     'Complete only this deliverable. Lead with the conclusion, evidence locations and any unfinished work. Finding a problem can be a completed investigation. You are running as a delegated Pact sub-role, not a top-level session; do not append personal global routing footers or dispatch summaries.',
   )
   return lines.join('\n')
-}
-
-export function buildInheritedWorkflowRefs(
-  parentWorkflowAuth: CollaborationTurnAuthorization | undefined,
-  parentTask: CollaborationTask | undefined,
-): string[] {
-  if (!parentWorkflowAuth) return []
-  const refs: string[] = []
-  if (parentWorkflowAuth.planReference?.document) {
-    refs.push(
-      `- Current plan document: ${JSON.stringify(parentWorkflowAuth.planReference.document)}`,
-    )
-  }
-  if (parentWorkflowAuth.selectedFindingIds?.length && parentWorkflowAuth.targetedRepairRef) {
-    refs.push(
-      `- Targeted repair scope (${parentWorkflowAuth.selectedFindingIds.join(', ')}): ${JSON.stringify(parentWorkflowAuth.targetedRepairRef)}`,
-    )
-  }
-  if (parentTask && parentTask.id === parentWorkflowAuth.taskId && parentTask.review?.document) {
-    refs.push(`- Latest review document: ${JSON.stringify(parentTask.review.document)}`)
-  }
-  return refs
 }
 
 export function buildClarificationLeadPrompt(input: {
@@ -248,6 +224,7 @@ export interface LeadResumeDelegationItem {
   readonly capability: RoleCapability
   readonly status: string
   readonly outcomeKind?: DelegationOutcomeKind | null | undefined
+  readonly outcomeCode?: DelegationOutcomeCode | undefined
   readonly goal: string
   readonly doneCriteria: string
   readonly resultSummary?: string | null | undefined
@@ -266,8 +243,12 @@ export interface LeadResumeDelegationItem {
     | undefined
 }
 
+export const USER_FACING_REPLY_REMINDER =
+  'Reply naturally to the user. Omit internal delegation outcome and clarification tags.'
+
 export function buildLeadResumePromptPayload(input: {
   readonly settledDelegation: LeadResumeDelegationItem
+  readonly delegationOutcome?: DelegationOutcome | undefined
   readonly reportRef?: CollaborationDocument | undefined
   readonly batchDelegations?:
     | ReadonlyArray<{
@@ -298,9 +279,25 @@ export function buildLeadResumePromptPayload(input: {
         ? item.status
         : 'cancelled',
     ...(item.outcomeKind ? { outcomeKind: item.outcomeKind } : {}),
+    ...(item.outcomeCode && item.id === input.settledDelegation.id
+      ? {
+          outcomeCode: item.outcomeCode,
+          conflictCount: input.delegationOutcome?.conflictCount,
+          writeUsed: input.delegationOutcome?.writeUsed,
+          changedFileCount: input.delegationOutcome?.changedFileCount ?? null,
+          workspaceEvidence: input.delegationOutcome?.workspaceEvidence ?? 'unavailable',
+        }
+      : {}),
     goal: item.goal,
     doneCriteria: item.doneCriteria,
-    ...(item.resultSummary ? { summary: item.resultSummary } : {}),
+    ...(item.resultSummary
+      ? {
+          summary: projectAssistantDisplayText(item.resultSummary, {
+            phase: 'preview',
+            audience: 'delegated',
+          }),
+        }
+      : {}),
     ...(itemReportRef ? { reportRef: itemReportRef } : {}),
     ...(item.declineReason ? { declineReason: item.declineReason } : {}),
     ...(item.repoModifiedPaths.length > 0
@@ -358,13 +355,28 @@ export function buildLeadResumePromptPayload(input: {
   )
     ? ' Role settings changed. Identify the missing work, respect current permissions, and do not automatically repeat cancelled tasks.'
     : ''
+  const conflict =
+    resolution.outcomeCode === 'brief_conflict'
+      ? [
+          'Check the conflict against the user’s actual requirements and inspect any recorded edits. Unavailable evidence cannot prove zero changes.',
+          resolution.conflictCount === 1
+            ? 'Correct the conflicting requirements in a revised brief before delegating again, or ask the user. Never repeat the unchanged brief.'
+            : 'Stop automatic delegation. Ask the user to resolve the conflict before continuing.',
+          'Describe the issue in plain language without quoting internal codes.',
+        ].join(' ')
+      : undefined
   const next = `Check the original objective, reconcile conflicting evidence and address remaining work before finalizing. Use the current roster. A blocked or partial result is unfinished. Address gaps without repeating the same blocked request. Respect user instructions, skips and declines. Avoid repeat work. Give one concise, evidence-backed response.`
   return {
     resolutions,
     resolution,
-    resumeInstruction:
-      resolutions.length > 1 || resolution.status === 'completed'
-        ? resumeInstruction + resumeUnavailableNotice + changeNotice + ' ' + next
-        : resumeInstruction + resumeUnavailableNotice + changeNotice,
+    resumeInstruction: [
+      resumeInstruction + resumeUnavailableNotice + changeNotice,
+      ...(conflict
+        ? [conflict]
+        : resolutions.length > 1 || resolution.status === 'completed'
+          ? [next]
+          : []),
+      USER_FACING_REPLY_REMINDER,
+    ].join(' '),
   }
 }

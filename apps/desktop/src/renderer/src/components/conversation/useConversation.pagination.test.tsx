@@ -350,6 +350,7 @@ function steeredRun(
 ): AgentRun {
   const source = f.page()
   return {
+    contextMode: 'incremental_handoff',
     id: crypto.randomUUID(),
     sessionId: source.sessionId,
     userMessageId: f.firstId,
@@ -752,6 +753,7 @@ it.each(['new-selection', 'collapse'] as const)(
     const initial = f.page(),
       now = new Date().toISOString()
     const run = (agentId: 'codex' | 'claude', status: AgentRun['status']): AgentRun => ({
+      contextMode: 'incremental_handoff',
       id: crypto.randomUUID(),
       sessionId: initial.sessionId,
       userMessageId: f.firstId,
@@ -850,6 +852,7 @@ it('shows an activity read error and permits Retry when the current selection re
   const initial = f.page(),
     now = new Date().toISOString()
   const run: AgentRun = {
+    contextMode: 'incremental_handoff',
     id: crypto.randomUUID(),
     sessionId: initial.sessionId,
     userMessageId: f.firstId,

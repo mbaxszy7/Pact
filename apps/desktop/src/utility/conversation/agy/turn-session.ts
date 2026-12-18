@@ -34,6 +34,7 @@ import {
   createAgyRootFrameNotWrittenProof,
 } from '../agy-acp-connection'
 import { collaborationReadOnly, collaborationReviewMode } from '../collaboration-prompt'
+import { agyPromptMemoryBytes } from '../native-image-content'
 import { NativePermissionWait } from '../native-permission-wait'
 import { bindAgySkillSelections } from '../native-skill-catalog'
 import { TurnResourceScope } from '../turn-resource-scope'
@@ -1219,6 +1220,7 @@ export class AgyTurnSession {
         },
       })
 
+      promptMemoryReservation?.resize(agyPromptMemoryBytes(promptBlocks))
       const turnEpoch = this.runtime.nextTurnEpoch++
 
       const knownForeignExecutionIds = new Set<string>()

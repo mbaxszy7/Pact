@@ -233,6 +233,7 @@ export function seedHistoricalAnswerAttempt(database: PactDatabase, originalRunI
     transaction
       .insert(agentRuns)
       .values({
+        contextMode: 'incremental_handoff' as const,
         id,
         sessionId: original.sessionId,
         userMessageId: original.userMessageId,

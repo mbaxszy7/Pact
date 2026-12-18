@@ -198,6 +198,7 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
         sessionId,
         userMessageId: userId,
         agentId: 'codex',
+        contextMode: 'incremental_handoff',
         status: index === 0 ? 'running' : 'completed',
         attemptCount: 1,
         settingsRevision: 1,
@@ -332,6 +333,7 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     ]
     const runs: AgentRun[] = [
       {
+        contextMode: 'incremental_handoff',
         id: leadRunId,
         sessionId,
         userMessageId: rootUserId,
@@ -450,6 +452,7 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     ]
 
     const makeParentLead = (nativeEffectsState: AgentRun['nativeEffectsState']): AgentRun => ({
+      contextMode: 'incremental_handoff',
       id: leadRunId,
       sessionId,
       userMessageId: rootUserId,
@@ -696,6 +699,7 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     const run6AId = crypto.randomUUID()
     const run6BId = crypto.randomUUID()
     const silentClarRun: AgentRun = {
+      contextMode: 'clean_brief',
       id: crypto.randomUUID(),
       sessionId,
       userMessageId: rootUserId,
@@ -802,6 +806,7 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
 
     // Genuine subsequent main Lead turn (delegationId: undefined) MUST disable sibling canSkip
     const genuineNextLead: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: crypto.randomUUID(),
       sessionId,
       userMessageId: rootUserId,

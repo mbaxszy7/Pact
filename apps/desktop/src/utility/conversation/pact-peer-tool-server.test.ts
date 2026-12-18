@@ -7,13 +7,12 @@ import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
   collaborationSourceAnyReadSchema,
-  collaborationSourceReadSchema,
   type CollaborationSourceReadResult,
   type CollaborationTask,
 } from '@pact/contracts'
 
 import { applyCodexWorkflowMcpToolCall } from './codex/types.js'
-import { planRunInput } from './collaboration-fixture.test-support.js'
+import { fixtureSourceReader, planRunInput } from './collaboration-fixture.test-support.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
 const servers: PactPeerToolServer[] = []
@@ -93,7 +92,6 @@ describe('PactPeerToolServer', () => {
         false,
         undefined,
         undefined,
-        undefined,
         current.authorization,
         () => unchanged,
       )
@@ -132,10 +130,10 @@ describe('PactPeerToolServer', () => {
       owner = { runId: randomUUID(), grant: randomUUID() },
       batchId = randomUUID(),
       reader = vi.fn<(raw: unknown) => CollaborationSourceReadResult>((raw) => {
-        const request = collaborationSourceReadSchema.parse(raw)
+        const request = collaborationSourceAnyReadSchema.parse(raw)
         return { source: request.source, offset: request.offset, nextOffset: null, text: '{}' }
       })
-    server.beginTurn('claude', false, undefined, false, reader, owner)
+    server.beginTurn('claude', false, undefined, false, owner, fixtureSourceReader(owner, reader))
     const response = await fetch(target, {
       method: 'POST',
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
@@ -190,16 +188,16 @@ describe('PactPeerToolServer', () => {
         false,
         undefined,
         false,
-        (raw) => {
-          const request = collaborationSourceReadSchema.parse(raw)
+        owner,
+        fixtureSourceReader(owner, (raw) => {
+          const request = collaborationSourceAnyReadSchema.parse(raw)
           return {
             source: request.source,
             offset: request.offset,
             nextOffset: null,
             text: '{"items":[]}',
           }
-        },
-        owner,
+        }),
       )
       const response = await callSource(url, { ...owner, source, document, offset: 0 })
       expect(response.value).toMatchObject({ result: { content: [{ type: 'text' }] } })
@@ -219,7 +217,7 @@ describe('PactPeerToolServer', () => {
       },
       owner = { runId: randomUUID(), grant: randomUUID() },
       reader = vi.fn<(input: unknown) => CollaborationSourceReadResult>((raw) => {
-        const input = collaborationSourceReadSchema.parse(raw),
+        const input = collaborationSourceAnyReadSchema.parse(raw),
           offset = input.offset
         if (input.document?.id !== document.id) throw Error('Foreign source')
         let end = Math.min(text.length, offset + 4096)
@@ -237,8 +235,8 @@ describe('PactPeerToolServer', () => {
         false,
         planRunInput('codex').promptEnvelope.collaboration,
         false,
-        reader,
         owner,
+        fixtureSourceReader(owner, reader),
       )
     const target = `${url}/${receipt}`,
       toolsReply: unknown = await fetch(target, {
@@ -405,6 +403,18 @@ describe('PactPeerToolServer', () => {
       await immediate()
       await immediate()
       expect((await fetch(url, { method: 'POST', body: '{}' })).status).toBe(429)
+      expect(
+        (
+          await fetch(url, {
+            method: 'POST',
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'notifications/cancelled',
+              params: { requestId: 'pending' },
+            }),
+          })
+        ).status,
+      ).toBe(202)
       if (path === 'abort') for (const request of requests) request.destroy()
       else await vi.advanceTimersByTimeAsync(10_001)
       await Promise.all(closed)
@@ -698,16 +708,7 @@ describe('workflow tool root capabilities', () => {
         inputSequence: 1,
         inputProcessing,
       }
-    const receipt = server.beginTurn(
-      'claude',
-      false,
-      task,
-      false,
-      undefined,
-      undefined,
-      undefined,
-      replyAuth,
-    )
+    const receipt = server.beginTurn('claude', false, task, false, undefined, undefined, replyAuth)
     expect(await workflowCall(url, 'submit_input_result', { outcome: 'processed' })).toEqual({
       isError: false,
       structuredContent: {
@@ -725,7 +726,6 @@ describe('workflow tool root capabilities', () => {
       false,
       { ...task, inputProcessing: {} },
       false,
-      undefined,
       undefined,
       undefined,
       { ...replyAuth, inputProcessing: {} },
@@ -756,39 +756,30 @@ describe('workflow tool root capabilities', () => {
     ).toMatchObject({
       isError: true,
     })
-    const receipt = server.beginTurn(
-      'claude',
-      false,
-      task,
-      false,
-      undefined,
-      undefined,
-      undefined,
-      {
-        ...task.authorization!,
-        stage: 'reply',
-        replyMode: 'read_only',
-        inputSequence: 1,
-        inputProcessing,
-        replyIntentBasis: {
-          kind: 'explanation_only',
-          inputId,
-          inputDigest: 'a'.repeat(64),
-          priorInputSequence: 0,
-          taskRevision: 0,
-          askCheckpoint: {
-            stage: 'plan',
-            actor: 'codex',
-            status: 'waiting',
-            automation: 'paused',
-            pauseReason: 'user',
-            inputBasis: {
-              inputSequence: 0,
-            },
+    const receipt = server.beginTurn('claude', false, task, false, undefined, undefined, {
+      ...task.authorization!,
+      stage: 'reply',
+      replyMode: 'read_only',
+      inputSequence: 1,
+      inputProcessing,
+      replyIntentBasis: {
+        kind: 'explanation_only',
+        inputId,
+        inputDigest: 'a'.repeat(64),
+        priorInputSequence: 0,
+        taskRevision: 0,
+        askCheckpoint: {
+          stage: 'plan',
+          actor: 'codex',
+          status: 'waiting',
+          automation: 'paused',
+          pauseReason: 'user',
+          inputBasis: {
+            inputSequence: 0,
           },
         },
       },
-    )
+    })
     expect(
       await workflowCall(`${url}/${receipt}`, 'submit_input_result', {
         outcome: 'explanation_only',
@@ -852,22 +843,13 @@ describe('workflow tool root capabilities', () => {
       inputSequence: 1,
       inputProcessing: replyProcessing,
     })
-    const reply = server.beginTurn(
-      'claude',
-      false,
-      replyTask,
-      false,
-      undefined,
-      undefined,
-      undefined,
-      {
-        ...replyTask.authorization!,
-        stage: 'reply',
-        replyMode: 'read_only',
-        inputSequence: 1,
-        inputProcessing: replyProcessing,
-      },
-    )
+    const reply = server.beginTurn('claude', false, replyTask, false, undefined, undefined, {
+      ...replyTask.authorization!,
+      stage: 'reply',
+      replyMode: 'read_only',
+      inputSequence: 1,
+      inputProcessing: replyProcessing,
+    })
     expect(server.acceptInputResult({ outcome: 'processed' }, reply)).toEqual({
       outcome: 'processed',
     })
@@ -978,7 +960,8 @@ describe('workflow tool root capabilities', () => {
       false,
       undefined,
       false,
-      (raw) => {
+      owner,
+      fixtureSourceReader(owner, (raw) => {
         const parsed = collaborationSourceAnyReadSchema.parse(raw)
         if (parsed.source !== 'cutoff') throw new Error('Expected cutoff source')
         return {
@@ -987,8 +970,7 @@ describe('workflow tool root capabilities', () => {
           nextOffset: null,
           text: JSON.stringify({ part: parsed.part }),
         }
-      },
-      owner,
+      }),
     )
 
     const requests = [
@@ -1010,6 +992,12 @@ describe('workflow tool root capabilities', () => {
                 text: JSON.stringify({ part: req.part }),
                 offset: 0,
                 nextOffset: null,
+                binding: {
+                  submitted: 'legacy',
+                  callerRunId: owner.runId,
+                  grantSha256: createHash('sha256').update(owner.grant).digest('hex'),
+                  referenceSha256: null,
+                },
               }),
             },
           ],
@@ -1030,12 +1018,11 @@ describe('workflow tool root capabilities', () => {
       false,
       planTask,
       true,
-      (raw) => {
+      owner,
+      fixtureSourceReader(owner, (raw) => {
         const parsed = collaborationSourceAnyReadSchema.parse(raw)
         return { source: parsed.source, offset: parsed.offset, nextOffset: null, text: '[]' }
-      },
-      owner,
-      undefined,
+      }),
       planTask.authorization,
     )
     server.bindAgyNativeRoot(
@@ -1185,7 +1172,7 @@ describe('workflow tool root capabilities', () => {
     const url = await server.start()
     const owner = { runId: randomUUID(), grant: randomUUID() }
     let current = true
-    const receipt = server.beginTurn('codex', true, undefined, true, undefined, owner)
+    const receipt = server.beginTurn('codex', true, undefined, true, owner)
     server.bindAgyNativeRoot(
       owner,
       {
@@ -1512,7 +1499,6 @@ describe('workflow tool root capabilities', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       {
         serverTier: PACT_MCP_SERVER_NAMES.lead,
         sideChat: true,
@@ -1565,7 +1551,6 @@ describe('workflow tool root capabilities', () => {
       false,
       openTask,
       false,
-      undefined,
       undefined,
       undefined,
       openAuth,
@@ -1668,7 +1653,6 @@ describe('workflow tool root capabilities', () => {
       false,
       undefined,
       undefined,
-      undefined,
       specialistReplyAuth,
       undefined,
       {
@@ -1739,7 +1723,6 @@ describe('workflow tool root capabilities', () => {
       false,
       thirdCliReviewTask,
       false,
-      undefined,
       undefined,
       undefined,
       thirdCliReviewTask.authorization,

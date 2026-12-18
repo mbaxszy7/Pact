@@ -172,6 +172,7 @@ function seedRun(f: Fixture, changes: Partial<typeof agentRuns.$inferInsert> = {
   f.db.drizzle
     .insert(agentRuns)
     .values({
+      contextMode: 'incremental_handoff' as const,
       id,
       sessionId: f.sessionId,
       userMessageId: randomUUID(),
@@ -1552,13 +1553,13 @@ describe('Workspace archive durable native-work admission', () => {
           VALUES (${resumeMsgId}, ${f.sessionId}, 'user', 'resume', 'complete', 99, 1, ${createdAt}, ${createdAt})`,
     )
     f.db.drizzle.run(
-      sql`INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, role_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
-          VALUES (${resumeLeadId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'lead', 'completed', 'ended', 'unknown', 1, 1, ${createdAt}, ${createdAt})`,
+      sql`INSERT INTO agent_runs (context_mode, id, session_id, user_message_id, agent_id, role_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
+          VALUES ('incremental_handoff', ${resumeLeadId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'lead', 'completed', 'ended', 'unknown', 1, 1, ${createdAt}, ${createdAt})`,
     )
     const delId = randomUUID()
     f.db.drizzle.run(
-      sql`INSERT INTO role_delegations (id, session_id, parent_run_id, root_user_message_id, native_call_id, turn_sequence_ordinal, fanout_batch_id, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, turn_write_access, role_persistence, goal, done_criteria, status, resume_lead_run_id, created_at, updated_at)
-          VALUES (${delId}, ${f.sessionId}, ${historicalRun.id}, ${resumeMsgId}, 'call-r8-a2-1', 0, ${batchId}, 'advisor', 'advisor', 'Advisor', 1, 'codex', 'read_only', 'read_only', 'ephemeral_cold', 'Check', 'Done', 'completed', ${resumeLeadId}, ${createdAt}, ${createdAt})`,
+      sql`INSERT INTO role_delegations (context_mode, id, session_id, parent_run_id, root_user_message_id, native_call_id, turn_sequence_ordinal, fanout_batch_id, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, turn_write_access, role_persistence, goal, done_criteria, status, resume_lead_run_id, created_at, updated_at)
+          VALUES ('clean_brief', ${delId}, ${f.sessionId}, ${historicalRun.id}, ${resumeMsgId}, 'call-r8-a2-1', 0, ${batchId}, 'advisor', 'advisor', 'Advisor', 1, 'codex', 'read_only', 'read_only', 'ephemeral_cold', 'Check', 'Done', 'completed', ${resumeLeadId}, ${createdAt}, ${createdAt})`,
     )
     expect(
       f.archives.resolvePreviewStrictRunIds(
@@ -1570,8 +1571,8 @@ describe('Workspace archive durable native-work admission', () => {
     // Specialist-only `run:<specialistId>:<gen>` preview also expands via delegation/fanout to `resumeLeadRunId`.
     const specialistRunId = randomUUID()
     f.db.drizzle.run(
-      sql`INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, role_id, delegation_id, fanout_batch_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
-          VALUES (${specialistRunId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'advisor', ${delId}, ${batchId}, 'completed', 'ended', 'settled', 1, 1, ${createdAt}, ${createdAt})`,
+      sql`INSERT INTO agent_runs (context_mode, id, session_id, user_message_id, agent_id, role_id, delegation_id, fanout_batch_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
+          VALUES ('incremental_handoff', ${specialistRunId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'advisor', ${delId}, ${batchId}, 'completed', 'ended', 'settled', 1, 1, ${createdAt}, ${createdAt})`,
     )
     const pSpecialistOnly = preview(f, { kind: 'session', sessionId: f.sessionId }, [
       {
@@ -1593,16 +1594,16 @@ describe('Workspace archive durable native-work admission', () => {
     const queuedBatchId = randomUUID()
     const queuedDelId = randomUUID()
     f.db.drizzle.run(
-      sql`INSERT INTO role_delegations (id, session_id, parent_run_id, root_user_message_id, native_call_id, turn_sequence_ordinal, fanout_batch_id, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, turn_write_access, role_persistence, goal, done_criteria, status, created_at, updated_at)
-          VALUES (${queuedDelId}, ${f.sessionId}, ${historicalRun.id}, ${resumeMsgId}, 'call-r2-1', 0, ${queuedBatchId}, 'advisor', 'advisor', 'Advisor', 1, 'codex', 'read_only', 'read_only', 'ephemeral_cold', 'Queued', 'Done', 'queued_on_turn', ${createdAt}, ${createdAt})`,
+      sql`INSERT INTO role_delegations (context_mode, id, session_id, parent_run_id, root_user_message_id, native_call_id, turn_sequence_ordinal, fanout_batch_id, target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id, capability, turn_write_access, role_persistence, goal, done_criteria, status, created_at, updated_at)
+          VALUES ('clean_brief', ${queuedDelId}, ${f.sessionId}, ${historicalRun.id}, ${resumeMsgId}, 'call-r2-1', 0, ${queuedBatchId}, 'advisor', 'advisor', 'Advisor', 1, 'codex', 'read_only', 'read_only', 'ephemeral_cold', 'Queued', 'Done', 'queued_on_turn', ${createdAt}, ${createdAt})`,
     )
     const pendingRows = f.archives.pendingDelegations({ kind: 'session', sessionId: f.sessionId })
     const batchIdentity = pendingRows.find((r) => r.identity.includes(queuedBatchId))?.identity
     expect(batchIdentity).toBe(`fanout:${queuedBatchId}`)
     const postPreviewSpecRunId = randomUUID()
     f.db.drizzle.run(
-      sql`INSERT INTO agent_runs (id, session_id, user_message_id, agent_id, role_id, delegation_id, fanout_batch_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
-          VALUES (${postPreviewSpecRunId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'advisor', ${queuedDelId}, ${queuedBatchId}, 'completed', 'ended', 'unknown', 1, 1, ${createdAt}, ${createdAt})`,
+      sql`INSERT INTO agent_runs (context_mode, id, session_id, user_message_id, agent_id, role_id, delegation_id, fanout_batch_id, status, dispatch_phase, native_effects_state, attempt_count, settings_revision, created_at, updated_at)
+          VALUES ('incremental_handoff', ${postPreviewSpecRunId}, ${f.sessionId}, ${resumeMsgId}, 'codex', 'advisor', ${queuedDelId}, ${queuedBatchId}, 'completed', 'ended', 'unknown', 1, 1, ${createdAt}, ${createdAt})`,
     )
     const pQueued = preview(f, { kind: 'session', sessionId: f.sessionId }, [
       { sessionId: f.sessionId, title: 'Target', state: 'continuing', identity: batchIdentity! },

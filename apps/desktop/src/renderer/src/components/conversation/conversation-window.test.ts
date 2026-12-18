@@ -92,6 +92,7 @@ describe('native rebuild projection', () => {
 it('projects no-body artifacts when the root ends before background recording, and retains recording failures without fake cards', () => {
   const user = message(0)
   const run: AgentRun = {
+    contextMode: 'incremental_handoff',
     id: crypto.randomUUID(),
     sessionId,
     userMessageId: user.id,
@@ -158,6 +159,7 @@ it('keeps pre-steer frozen segment visible alongside post-steer segment across s
     steerUser = message(2, 'Follow-up steer'),
     answer = message(3, 'Complete answer')
   const run: AgentRun = {
+    contextMode: 'incremental_handoff',
     id: crypto.randomUUID(),
     sessionId,
     userMessageId: user.id,
@@ -297,6 +299,7 @@ function withActivityRun(
   first.runId = runId
   source.runs = [
     {
+      contextMode: 'incremental_handoff',
       id: runId,
       sessionId,
       userMessageId: first.id,
@@ -459,6 +462,7 @@ describe('Conversation resident window', () => {
         source = message(1)
       source.runId = runId
       const run: AgentRun = {
+        contextMode: 'incremental_handoff',
         id: runId,
         sessionId,
         userMessageId: crypto.randomUUID(),
@@ -538,6 +542,7 @@ describe('Conversation resident window', () => {
     const original = message(0, 'Question')
     const waiting = windowFromPage(page([original], { observationSequence: 2 }))
     const run: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: crypto.randomUUID(),
       sessionId,
       userMessageId: original.id,
@@ -1040,6 +1045,7 @@ describe('Conversation resident window', () => {
     const user = message(0)
     const runId = crypto.randomUUID()
     const run: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: runId,
       sessionId,
       userMessageId: user.id,
@@ -1129,6 +1135,7 @@ describe('Conversation resident window', () => {
       sessionId,
       userMessageId: crypto.randomUUID(),
       agentId: 'codex' as const,
+      contextMode: 'clean_brief' as const,
       status: 'running' as const,
       attemptCount: 1,
       settingsRevision: 1,
@@ -1646,6 +1653,7 @@ describe('Conversation resident window', () => {
       updatedAt: '2026-09-26T00:03:00.000Z',
     })
     const runA: AgentRun = {
+      contextMode: 'clean_brief',
       id: runAId,
       sessionId,
       userMessageId: user.id,
@@ -1785,6 +1793,7 @@ describe('turn timeline historical merge guards', () => {
       agentId: 'codex',
     }
     const oldRun: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: oldRunId,
       sessionId,
       userMessageId: oldUser.id,
@@ -1798,6 +1807,7 @@ describe('turn timeline historical merge guards', () => {
       updatedAt: timestamp,
     }
     const activeTailRun: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: tailRunId,
       sessionId,
       userMessageId: tailUser.id,

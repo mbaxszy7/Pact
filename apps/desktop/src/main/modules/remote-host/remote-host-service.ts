@@ -35,6 +35,7 @@ import {
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
   REMOTE_PAIRING_TTL_MS,
   REMOTE_PROTOCOL_VERSION,
+  remoteVersionMismatch,
   remoteEncryptedAppMessageSchema,
   remotePairHandshakeMessageSchema,
   remoteRelayServerMessageSchema,
@@ -1073,7 +1074,7 @@ export class RemoteHostService {
         return
       }
       const checked = remoteRelayServerMessageSchema.safeParse(raw)
-      if (!checked.success) return
+      if (!checked.success) return failClientPairing('protocol_error')
       const msg = checked.data
 
       if (msg.type === 'relay.challenge') {
@@ -1430,7 +1431,10 @@ export class RemoteHostService {
       })
       ws.addEventListener('message', (ev) => {
         try {
-          const parsed = remoteRelayServerMessageSchema.safeParse(JSON.parse(String(ev.data)))
+          const raw: unknown = JSON.parse(String(ev.data))
+          if (remoteVersionMismatch(raw))
+            return finish({ ok: false, message: 'Incompatible Pact protocol version.' })
+          const parsed = remoteRelayServerMessageSchema.safeParse(raw)
           if (parsed.success && parsed.data.type === 'relay.challenge') {
             if (parsed.data.relayOrigin !== expectedOrigin) {
               finish({
@@ -1511,8 +1515,8 @@ export class RemoteHostService {
       if (this.hostWs !== ws) return
       this.hostWs = undefined
       this.relayConnected = false
-      if (event.code === 4029) {
-        this.relayErrorCode = 'monthly_limit'
+      if (event.code === 4029 || event.code === 4002) {
+        this.relayErrorCode = event.code === 4029 ? 'monthly_limit' : 'connection_failed'
         this.haltReconnect = true
       }
       this.invalidateActivePairingOnDisconnect('relay_disconnected')
@@ -1586,7 +1590,14 @@ export class RemoteHostService {
       return
     }
     const checked = remoteRelayServerMessageSchema.safeParse(raw)
-    if (!checked.success) return
+    if (!checked.success) {
+      if (remoteVersionMismatch(raw)) {
+        this.haltReconnect = true
+        this.relayErrorCode = 'connection_failed'
+        this.hostWs?.close(4002, 'Incompatible Pact protocol version')
+      }
+      return
+    }
     const msg = checked.data
 
     if (msg.type === 'relay.challenge') {
@@ -1746,7 +1757,7 @@ export class RemoteHostService {
       return
     }
     const parsed = remotePairHandshakeMessageSchema.safeParse(raw)
-    if (!parsed.success) return
+    if (!parsed.success) return this.failActivePairing('protocol_error')
 
     const snap = this.store.getSnapshot()
     const relayOrigin = this.hostRelayOrigin ?? snap.relayOrigin ?? ''
@@ -1921,7 +1932,11 @@ export class RemoteHostService {
     }
     const parsed = remoteSessionHandshakeMessageSchema.safeParse(raw)
     if (!parsed.success || parsed.data.kind !== 'session.client_hello') {
-      this.sendHostWs({ type: 'relay.disconnect_peer', peerId })
+      this.sendHostWs({
+        type: 'relay.disconnect_peer',
+        peerId,
+        reason: remoteVersionMismatch(raw) ? 'incompatible_version' : 'protocol',
+      })
       return
     }
     const hello = parsed.data

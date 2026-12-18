@@ -1,9 +1,9 @@
 import { sql } from 'drizzle-orm'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { serializeAgentPromptEnvelope } from '@pact/agent-runtime'
+import { serializeAgentPromptEnvelope, type AgentSourceNavigation } from '@pact/agent-runtime'
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PAGE_BYTES,
@@ -13,7 +13,15 @@ import {
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
+import {
+  conversationBodyInputs,
+  conversationBodyParts,
+  workflowTurns,
+  workflowReviewFindings,
+  collaborationTasks,
+} from '@pact/persistence/schema'
 
+import { planRunInput } from './collaboration-fixture.test-support.js'
 import {
   CONTEXT_BROKER_L1_EXPANDED_BYTES,
   CONTEXT_BROKER_L1_MAX_BYTES,
@@ -23,6 +31,7 @@ import {
   computeDynamicL1BudgetBytes,
 } from './cross-agent-context-broker'
 import { FrozenSourceReader } from './frozen-source-reader'
+import { agyPromptInput, claudePromptContent, codexPromptInput } from './native-image-content'
 import { SessionControlToolBroker } from './session-control-tools'
 import {
   BoundedSourceReadQueue,
@@ -126,6 +135,484 @@ function appendCompletedLeadTurn(
 }
 
 describe('Phase 1 Context Engine v2', () => {
+  it('acknowledges exactly four Undo events but holds the watermark on overflow or Plan eviction', async () => {
+    const { db, sessionId, settingsRevision } = await createSessionFixture()
+    const repo = db.conversationRepository
+    const { runId } = appendCompletedLeadTurn(db, sessionId, settingsRevision, 'Check', 'OK')
+    const run = repo.findRun(runId)!
+    const broker = new CrossAgentContextBroker({ conversations: repo })
+    const handoff = await broker.collectHandoff({
+      sessionId,
+      targetAgentId: 'claude',
+      contextMode: 'clean_brief',
+      signal: new AbortController().signal,
+    })
+    const undo = () => {
+      const sequence = repo.latestJournalSequence(sessionId)! + 1
+      const payload = JSON.stringify({
+        appliedFileCount: 1,
+        files: [{ path: 'a'.repeat(886), action: 'undo' }],
+      })
+      db.drizzle.run(
+        sql`INSERT INTO agent_event_journal(session_id,run_id,event_type,sequence,payload,created_at) VALUES(${sessionId},${runId},'workspace.round_undone',${sequence},${payload},${new Date().toISOString()})`,
+      )
+    }
+    for (let i = 0; i < 4; i++) undo()
+    const make = () =>
+      broker.buildPromptEnvelope({
+        sessionId,
+        message: { id: run.userMessageId, content: 'Check' },
+        comments: [],
+        handoff: { ...handoff, l1BudgetBytes: CONTEXT_BROKER_L1_TIGHT_BYTES },
+      })
+    const deliver = (env: ReturnType<typeof make>) =>
+      broker.prepareDelivery(
+        run,
+        env,
+        new AbortController().signal,
+        broker.historyAccess(run, env, true),
+      )
+    const complete = make()
+    expect(repo.unseenWorkspaceStateEvents(sessionId, 'claude').hasMore).toBe(false)
+    expect(deliver(complete)).toBe(repo.latestJournalSequence(sessionId))
+    expect(complete.workspaceStateEvents).toHaveLength(4)
+    expect(complete.workspaceCoverage).toBeUndefined()
+    const tight = make()
+    tight.collaboration = {
+      ...planRunInput('claude').promptEnvelope.collaboration!,
+      planVersion: 123,
+    }
+    const ledger = [
+      {
+        runId,
+        agentId: 'codex' as const,
+        sequence: 1,
+        files: Array.from({ length: 8 }, () => ({
+          kind: 'modified' as const,
+          path: '',
+          additions: 1,
+          deletions: 1,
+        })),
+      },
+    ]
+    const length =
+      CONTEXT_BROKER_L1_TIGHT_BYTES -
+      Buffer.byteLength(JSON.stringify(complete.workspaceStateEvents)) -
+      Buffer.byteLength(JSON.stringify(ledger)) -
+      10
+    for (const [i, file] of ledger[0]!.files.entries())
+      file.path = String(i) + 'p'.repeat(Math.floor(length / 8) - 1)
+    expect(Buffer.byteLength(JSON.stringify(ledger))).toBeLessThanOrEqual(8192)
+    tight.peerWorkspaceChanges = ledger
+    expect(deliver(tight)).toBe(-1)
+    expect(tight.peerWorkspaceChanges).toBeUndefined()
+    expect(tight.workspaceCoverage).toBe('partial')
+    undo()
+    expect(repo.unseenWorkspaceStateEvents(sessionId, 'claude').hasMore).toBe(true)
+    const overflow = make()
+    expect(deliver(overflow)).toBe(-1)
+    expect(overflow.workspaceStateEvents).toHaveLength(4)
+    expect(overflow.workspaceCoverage).toBe('partial')
+  })
+
+  it.each(['advisor', 'writer'])(
+    'pins delegated workflow evidence independently of Lead execution for @%s',
+    async (roleSlug) => {
+      const { db, projectId } = await createSessionFixture()
+      const repo = db.conversationRepository
+      const sessionId = randomUUID(),
+        createdAt = new Date().toISOString()
+      db.sessionRepository.create(
+        { id: sessionId, projectId, title: 'Workflow', createdAt },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [
+            defaultBuiltInAdvisorRole('codex'),
+            {
+              id: randomUUID(),
+              slug: 'writer',
+              isBuiltin: false,
+              displayName: 'Writer',
+              specialty: 'Edits',
+              capability: 'write',
+              agentId: 'codex',
+              model: null,
+              effort: null,
+              speed: 'native',
+              instructions: '',
+              position: 1,
+            },
+          ],
+        },
+      )
+      const outside = ['foreign', 'newer', 'ask_only'].map((label) => {
+        const turn = appendCompletedLeadTurn(
+          db,
+          sessionId,
+          1,
+          label + 'x'.repeat(20000),
+          'Excluded',
+        )
+        const batch = repo.inputBatchForRun(turn.runId)!
+        return Object.assign(turn, {
+          label,
+          batch,
+          doc: repo.readFrozenInputBatch(turn.runId, batch.id).body!,
+        })
+      })
+      const taskId = randomUUID(),
+        messageId = randomUUID()
+      const parent = repo.beginRun({
+        sessionId,
+        clientMessageId: messageId,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: 1,
+        expectedCommentsRevision: currentCommentsRevision(db, sessionId),
+        model: null,
+        effort: null,
+        commentIds: [],
+        content: 'Frozen task',
+        collaboration: {
+          protocol: 'native-workflow-v1',
+          id: taskId,
+          sessionId,
+          taskMessageId: messageId,
+          task: 'Frozen task',
+          kind: 'plan',
+          revision: 0,
+          owner: 'claude',
+          reviewer: 'codex',
+          actor: 'claude',
+          stage: 'collaborate',
+          status: 'running',
+          automation: 'active',
+          openMode: true,
+          planAuthor: 'claude',
+          runId: messageId,
+          inputSequence: 0,
+          handledInputSequence: 0,
+          planVersion: 0,
+          discussionRounds: 0,
+          reviewCycles: 0,
+          repairAttempts: 0,
+        },
+      }).run
+      const enqueued = repo.enqueueRoleDelegation({
+        sessionId,
+        parentRunId: parent.id,
+        rootUserMessageId: messageId,
+        nativeCallId: randomUUID(),
+        roleSlug,
+        goal: 'Check scope',
+        doneCriteria: 'Report',
+      })
+      if (!enqueued.ok) throw Error(enqueued.message)
+      const agentId = 'claude',
+        turnId = parent.id
+      repo.applyEvent(sessionId, parent.id, {
+        type: 'session.started',
+        agentId,
+        nativeSessionId: 'claude-sess-' + sessionId.slice(0, 8),
+      })
+      repo.applyEvent(sessionId, parent.id, { type: 'turn.started', agentId, turnId })
+      repo.applyEvent(sessionId, parent.id, {
+        type: 'text.completed',
+        agentId,
+        turnId,
+        outputId: parent.id + ':answer',
+        text: 'Consulting',
+      })
+      repo.applyEvent(sessionId, parent.id, {
+        type: 'turn.completed',
+        agentId,
+        turnId,
+        outcome: 'completed',
+      })
+      repo.reconcileLeadTurnDelegations(parent.id, { planSubmitted: false })
+      if (roleSlug === 'writer') {
+        repo.markDelegationAwaitingApproval(enqueued.delegationId, 'write_non_git')
+        repo.recordDelegationDecision({
+          sessionId,
+          delegationId: enqueued.delegationId,
+          decision: 'allow_once',
+          isGitRepo: false,
+          expectedApprovalKind: 'write_non_git',
+        })
+      }
+      const auth = repo.collaborationTurnAuthorization(parent.id)!
+      const doc = (text: string) => {
+        const id = randomUUID(),
+          sha256 = createHash('sha256').update(text).digest('hex'),
+          bytes = Buffer.byteLength(text)
+        db.drizzle
+          .insert(conversationBodyInputs)
+          .values({
+            id,
+            sessionId,
+            sourceRunId: parent.id,
+            ownerKey: 'collaboration:' + parent.id,
+            clientMessageId: sha256,
+            purpose: 'collaboration',
+            sealed: true,
+            parts: 1,
+            hash: sha256,
+            bytes,
+            chars: text.length,
+            createdAt,
+            updatedAt: createdAt,
+          })
+          .run()
+        db.drizzle
+          .insert(conversationBodyParts)
+          .values({ inputId: id, offset: 0, text, endBytes: bytes })
+          .run()
+        return { id, sha256, bytes, chars: text.length }
+      }
+      // Seed distinct sealed sources only on the original Turn, never the mutable active task.
+      const planReference = {
+        version: 2,
+        sourceRunId: parent.id,
+        sourceMessageId: messageId,
+        document: doc('plan'),
+      }
+      const review = {
+        runId: parent.id,
+        stage: 'code_review',
+        actor: 'codex',
+        verdict: 'changes_requested',
+        inputSequence: auth.inputSequence,
+        document: doc('review'),
+      }
+      db.drizzle
+        .insert(workflowReviewFindings)
+        .values({
+          runId: parent.id,
+          totalCount: 1,
+          blockingCount: 1,
+          createdAt,
+          findingsJson: JSON.stringify([
+            {
+              id: 'f1',
+              severity: 'high',
+              blocking: true,
+              title: 'Blocking gap',
+              body: 'Fix this',
+              locationStatus: 'none',
+            },
+          ]),
+        })
+        .run()
+      const frozen = {
+        ...auth,
+        planReference,
+        reviewScopeRef: doc('reviewScope'),
+        planRevisionContextRef: doc('planRevisionContext'),
+        sourceManifestRef: doc('sourceManifest'),
+        selectedFindingIds: ['f1'],
+        targetedRepairRef: doc('targetedRepair'),
+      }
+      db.drizzle.run(
+        sql`UPDATE workflow_turns SET authorization_json=${JSON.stringify(frozen)}, state_json=json_set(state_json,'$.review',json(${JSON.stringify(review)})) WHERE run_id=${parent.id}`,
+      )
+      const launch = {
+        delegationId: enqueued.delegationId,
+        authorization:
+          roleSlug === 'writer'
+            ? { mode: 'user_approved' as const, isGitRepo: false }
+            : { mode: 'auto' as const, isGitRepo: false },
+      }
+      expect(() =>
+        repo.beginDelegatedSpecialistRun({
+          ...launch,
+          handoffSourceRefs: [
+            {
+              id: outside[0]!.userMessageId,
+              revision: 0,
+              digest: outside[0]!.doc.sha256,
+            },
+          ],
+        }),
+      ).toThrow(/exact frozen source scope/u)
+      const started = repo.beginDelegatedSpecialistRun(launch)
+      if (!started.ok) throw Error(started.reason)
+      const { run, delegatedWorkflowSources } = started
+      expect(repo.collaborationTurnAuthorization(run.id)).toBeUndefined()
+      expect(run.collaboration).toBeUndefined()
+      expect(delegatedWorkflowSources).toMatchObject({
+        taskId,
+        stage: 'collaborate',
+        planVersion: 2,
+        selectedFindingIds: ['f1'],
+      })
+      expect(run.contextMode).toBe(roleSlug === 'advisor' ? 'clean_brief' : 'brief_on_demand')
+      const otherTask = randomUUID()
+      db.drizzle
+        .insert(collaborationTasks)
+        .values({ id: otherTask, sessionId, active: false, stateJson: '{}', updatedAt: createdAt })
+        .run()
+      for (const row of outside) {
+        const id = row.label === 'foreign' ? otherTask : taskId
+        const seq = row.label === 'ask_only' ? 0 : auth.inputSequence + 1
+        db.drizzle
+          .insert(workflowTurns)
+          .values({
+            runId: row.runId,
+            taskId: id,
+            stage: 'reply',
+            actor: 'claude',
+            inputSequence: seq,
+            authorizationJson: JSON.stringify(
+              row.label === 'ask_only' ? { historicalInputKind: 'ask_only' } : {},
+            ),
+            stateJson: '{}',
+            createdAt,
+          })
+          .run()
+        db.drizzle.run(
+          sql`UPDATE conversation_input_batches SET task_id=${id},sequence=${seq} WHERE id=${row.batch.id}`,
+        )
+      }
+      const broker = new CrossAgentContextBroker({ conversations: repo })
+      const envelope = broker.buildPromptEnvelope({
+        sessionId,
+        message: { id: messageId, content: 'Check scope' },
+        comments: [],
+        suppressInputBatch: true,
+      })
+      envelope.delegatedWorkflowSources = delegatedWorkflowSources
+      const access = broker.historyAccess(run, envelope, true, 100)
+      envelope.hasSessionHistory = !!access.history
+      const cutoffId = randomUUID()
+      const reader = new FrozenSourceReader(
+        { runId: run.id, grant: randomUUID() },
+        sessionId,
+        repo,
+        () => true,
+        () => undefined,
+        { ...access, authorizedCutoffIds: [cutoffId] },
+      )
+      const raw = { ...reader.identity, offset: 0 }
+      envelope.sourceGrant = reader.identity
+      try {
+        const navigator =
+          (form: 'legacy' | 'sourceReference' | 'nativeRoot'): AgentSourceNavigation =>
+          (target) =>
+            reader.navigation(target, form)
+        const [claude, agy] = await Promise.all([
+          claudePromptContent(envelope, undefined, navigator('legacy')),
+          agyPromptInput(envelope, undefined, navigator('sourceReference')),
+        ])
+        const codex = codexPromptInput(envelope, navigator('nativeRoot'))
+        if (typeof claude !== 'string' || agy[0]?.type !== 'text' || codex[0]?.type !== 'text')
+          throw Error('Missing workflow prompt')
+        for (const [form, wire] of [
+          ['legacy', claude],
+          ['sourceReference', agy[0].text],
+          ['nativeRoot', codex[0].text],
+        ] as const) {
+          const read = (args: unknown) =>
+            form === 'nativeRoot'
+              ? reader.readNativeRoot(args, { threadId: 'thread', turnId: 'turn' }).page
+              : reader.read(args).page
+          expect(Buffer.byteLength(wire)).toBeLessThanOrEqual(8 * 1024)
+          expect(wire).not.toContain('userAuthority')
+          expect(wire).not.toContain('collaborationAuthorization')
+          const context: { delegatedWorkflowSources: Record<string, unknown> } = JSON.parse(
+            wire.split('\n').at(-1)!,
+          )
+          const sources = context.delegatedWorkflowSources
+          for (const key of [
+            'task',
+            'plan',
+            'review',
+            'reviewScope',
+            'sourceManifest',
+            'planRevisionContext',
+            'targetedRepair',
+          ]) {
+            const page = read(sources[key + 'Read'])
+            expect(page.binding.submitted).toBe(form)
+            expect(page.text).toBe(key === 'task' ? 'Frozen task' : key)
+          }
+          expect(JSON.parse(read(sources.findingsRead).text)).toMatchObject({
+            findings: [{ id: 'f1', body: 'Fix this' }],
+          })
+          const index = read(sources.inputsRead)
+          expect(index.items).toHaveLength(1)
+          const batch = read(index.items![0]!.batchRead)
+          expect(read(batch.bodyRead).text).toBe('Frozen task')
+        }
+        expect(() => reader.read({ ...raw, source: 'handoff_sources' })).toThrow(/workflow/u)
+        const history = { ...raw, source: 'session_history' }
+        expect(reader.read({ ...history, part: 'catalog' }).page.text).toContain('Frozen task')
+        for (const row of outside) {
+          expect(() =>
+            reader.read({ ...history, part: 'message', messageId: row.userMessageId }),
+          ).toThrow(/unauthorized/u)
+          expect(() => reader.read({ ...raw, source: 'batch', batchId: row.batch.id })).toThrow(
+            /authorization/u,
+          )
+          expect(() => reader.read({ ...raw, source: 'document', document: row.doc })).toThrow(
+            /authorization/u,
+          )
+        }
+        expect(() =>
+          reader.read({ ...raw, source: 'document', document: doc('unlisted') }),
+        ).toThrow(/authorization/u)
+        expect(() => reader.read({ ...raw, source: 'cutoff', cutoffId, part: 'catalog' })).toThrow(
+          /workflow/u,
+        )
+        expect(() => reader.read({ ...raw, source: 'search', query: 'Frozen' })).toThrow(
+          /authorized/u,
+        )
+      } finally {
+        reader.retire()
+      }
+    },
+  )
+
+  it('projects folded and inline answers while retaining literal user text and source identities', async () => {
+    const { db, sessionId, settingsRevision } = await createSessionFixture()
+    const repo = db.conversationRepository
+    const tag = '<pact_outcome status="blocked"/>'
+    for (let i = 0; i < 4; i++) {
+      appendCompletedLeadTurn(
+        db,
+        sessionId,
+        settingsRevision,
+        'Example ' + tag,
+        'Reply ' + i + '\n' + tag,
+      )
+    }
+    const broker = new CrossAgentContextBroker({ conversations: repo })
+    const handoff = await broker.collectHandoff({
+      sessionId,
+      targetAgentId: 'codex',
+      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
+      targetRolePersistence: 'ephemeral_cold',
+      signal: new AbortController().signal,
+    })
+    const envelope = broker.buildPromptEnvelope({
+      sessionId,
+      message: { id: randomUUID(), content: 'Review' },
+      comments: [],
+      handoff,
+    })
+    expect(envelope.handoffSpine?.map((item) => item.preview)).toEqual([
+      'Example ' + tag,
+      'Reply 0',
+    ])
+    expect(envelope.handoffContext?.at(-1)?.content).toBe('Reply 3')
+    expect(envelope.handoffContext?.at(-2)?.content).toBe('Example ' + tag)
+    expect(handoff.sourceRefs).toHaveLength(8)
+    expect(handoff.inlineBundles.at(-1)?.content).toBe('Reply 3\n' + tag)
+  })
+
   it('fixes ephemeral_cold >8 MiB full-scan crash via bounded reverse-tail scan + initial request anchor', async () => {
     const f = await createSessionFixture()
     const repo = f.db.conversationRepository
@@ -295,13 +782,23 @@ describe('Phase 1 Context Engine v2', () => {
       roleCapability: 'read_only',
       rolePersistence: 'ephemeral_cold',
       turnWriteAccess: 'read_only',
-      contextMode: 'clean_brief',
+      independentReview: true,
       settingsRevision: f.settingsRevision,
       model: null,
       effort: null,
       route: { type: 'agent', agentId: 'codex' },
     })
     expect(cleanRun.run.contextMode).toBe('clean_brief')
+    const replay = {
+      sessionId: f.sessionId,
+      clientMessageId: cleanMsgId,
+      content: '@advisor check token-refresh.ts fresh',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      route: { type: 'agent' as const, agentId: 'codex' as const },
+    }
+    expect(repo.submittedRunReceipt({ ...replay, independentReview: true })).toBeDefined()
+    expect(() => repo.submittedRunReceipt(replay)).toThrow(/different content/u)
     repo.applyEvent(f.sessionId, cleanRun.run.id, {
       type: 'session.started',
       agentId: 'codex',
@@ -524,10 +1021,6 @@ describe('Phase 1 Context Engine v2', () => {
       repo,
       () => true,
       () => undefined,
-      undefined,
-      undefined,
-      undefined,
-      [],
       { allowSessionSearch: true, maxSearchSequence: maxSeqAfterT1 },
     )
 
@@ -585,10 +1078,6 @@ describe('Phase 1 Context Engine v2', () => {
       repo,
       () => true,
       () => undefined,
-      undefined,
-      undefined,
-      undefined,
-      [],
       { allowSessionSearch: false },
     )
     expect(() =>
@@ -637,7 +1126,7 @@ describe('Phase 1 Context Engine v2', () => {
     )
   })
 
-  it('rejects clean_brief on new write delegations, normalizes legacy pre-upgrade queued write rows to persistent incremental_handoff, and suppresses root inputBatch grants when requested', async () => {
+  it('rejects clean_brief on new write delegations, keeps delegated writers persistent with brief_on_demand, and suppresses root inputBatch grants when requested', async () => {
     const f = await createSessionFixture()
     const repo = f.db.conversationRepository
 
@@ -689,7 +1178,6 @@ describe('Phase 1 Context Engine v2', () => {
       roleCapability: 'write',
       rolePersistence: 'persistent',
       turnWriteAccess: 'write',
-      contextMode: 'incremental_handoff',
       settingsRevision: rev,
       model: null,
       effort: null,
@@ -757,6 +1245,7 @@ describe('Phase 1 Context Engine v2', () => {
       route: { type: 'primary', agentId: 'claude' },
     })
     expect(repo.inputBatchForMessage(sessionId, leadTurn.run.userMessageId)).toBeTruthy()
+    const obsoleteArgs = { contextMode: 'clean_brief' }
     const rejectedCleanWrite = repo.enqueueRoleDelegation({
       sessionId,
       parentRunId: leadTurn.run.id,
@@ -765,11 +1254,11 @@ describe('Phase 1 Context Engine v2', () => {
       roleSlug: 'implementer',
       goal: 'Independent clean edit',
       doneCriteria: 'Finish cleanly',
-      contextMode: 'clean_brief',
+      ...obsoleteArgs,
     })
     expect(rejectedCleanWrite).toMatchObject({ ok: false, code: 'invalid_arguments' })
 
-    // Normal write delegation omits contextMode -> always persistent + incremental_handoff.
+    // Normal write delegation omits contextMode -> always persistent + brief_on_demand.
     const enq = repo.enqueueRoleDelegation({
       sessionId,
       parentRunId: leadTurn.run.id,
@@ -782,12 +1271,7 @@ describe('Phase 1 Context Engine v2', () => {
     expect(enq.ok).toBe(true)
     if (!enq.ok) throw new Error('Expected delegation ok')
     expect(repo.getRoleDelegation(enq.delegationId)?.rolePersistence).toBe('persistent')
-    expect(repo.getRoleDelegation(enq.delegationId)?.contextMode).toBe('incremental_handoff')
-
-    // Simulate a pre-upgrade legacy queued write delegation row that still had clean_brief / ephemeral_cold.
-    f.db.drizzle.run(
-      sql`UPDATE role_delegations SET context_mode = 'clean_brief', role_persistence = 'ephemeral_cold' WHERE id = ${enq.delegationId}`,
-    )
+    expect(repo.getRoleDelegation(enq.delegationId)?.contextMode).toBe('brief_on_demand')
 
     // Finish Lead turn so delegation can start.
     repo.applyEvent(sessionId, leadTurn.run.id, {
@@ -826,15 +1310,14 @@ describe('Phase 1 Context Engine v2', () => {
     const started = repo.beginDelegatedSpecialistRun({
       delegationId: enq.delegationId,
       handoffSourceRefs: [],
-      inheritWorkflowScope: false,
       authorization: { mode: 'user_approved', isGitRepo: true },
     })
     expect(started.ok).toBe(true)
     if (!started.ok) throw new Error('Expected specialist start ok')
-    // Legacy pre-upgrade write row normalizes to persistent + incremental_handoff and preserves root batch grant!
+    // A persistent brief does not grant the root batch.
     expect(started.run.rolePersistence).toBe('persistent')
-    expect(started.run.contextMode).toBe('incremental_handoff')
-    expect(repo.readRunSources(started.run.id).items.length).toBeGreaterThan(0)
+    expect(started.run.contextMode).toBe('brief_on_demand')
+    expect(repo.readRunSources(started.run.id).items).toEqual([])
 
     // Complete persistent write run continuing the same native thread.
     repo.applyEvent(sessionId, started.run.id, {
@@ -861,14 +1344,43 @@ describe('Phase 1 Context Engine v2', () => {
       outcome: 'completed',
     })
 
-    // Persistent watermark advances cleanly past Change A after the continued persistent turn.
+    // The brief must not consume Change A.
     const rangeAfterPersistentTurn = repo.handoffRange(
       sessionId,
       'codex',
       persistedWriteRoleId,
       'persistent',
     )
-    expect(rangeAfterPersistentTurn.afterSequence).toBeGreaterThan(turn1Watermark)
+    expect(rangeAfterPersistentTurn.afterSequence).toBe(turn1Watermark)
+    repo.recordNativeEffects(firstWriteRun.run.id, 'settled')
+    repo.recordNativeEffects(started.run.id, 'settled')
+    const ctx = repo.nativeContext(sessionId, 'codex', persistedWriteRoleId)!
+    const rebound = repo.rebindOccupiedThreadToFork({
+      sessionId,
+      agentId: 'codex',
+      roleId: persistedWriteRoleId,
+      expectedGeneration: ctx.bindingGeneration!,
+      expectedNativeSessionId: 'codex-impl-persist-1',
+      newNativeSessionId: 'codex-impl-fork',
+      continuationState: 'ready',
+    })
+    expect(rebound.committed).toBe(true)
+    expect(
+      repo.handoffRange(sessionId, 'codex', persistedWriteRoleId, 'persistent').afterSequence,
+    ).toBe(turn1Watermark)
+
+    const inherited = JSON.stringify(
+      repo.readHandoffPage(
+        sessionId,
+        'codex',
+        turn1Watermark,
+        rangeAfterPersistentTurn.throughSequence,
+        persistedWriteRoleId,
+      ),
+    )
+    expect(inherited).toContain('Change requirement A in between')
+    expect(inherited).toContain('Lead noted change A.')
+    expect(inherited).not.toContain('Done persistently.')
 
     // CrossAgentContextBroker still suppresses inputBatchRef and images when suppressInputBatch is set (used by read-only clean_brief).
     const broker = new CrossAgentContextBroker({ conversations: repo })

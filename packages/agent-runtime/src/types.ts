@@ -7,7 +7,6 @@ import type {
   CollaborationRetainedPlan,
   CollaborationReviewObservation,
   ConfirmedUnsentBoundary,
-  ContextMode,
   CreateSessionToolResult,
   DelegateRoleResult,
   ListSessionsToolResult,
@@ -353,7 +352,6 @@ export interface AgentDelegationEnqueueInput {
   readonly brief?: string | undefined
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
-  readonly contextMode?: ContextMode | undefined
   readonly resumeDelegationId?: string | undefined
 }
 
@@ -499,6 +497,7 @@ export interface AgentRunInput {
   roleSlug?: string | undefined
   roleCapability?: RoleCapability | undefined
   rolePersistence?: RolePersistence | undefined
+  persistNativeThread?: boolean | undefined
   /** Frozen effective write authority for this exact Turn (`'read_only'` locks out repository file edits). */
   turnWriteAccess?: TurnWriteAccess | undefined
   /**

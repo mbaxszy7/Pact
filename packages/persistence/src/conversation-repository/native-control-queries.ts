@@ -616,8 +616,13 @@ export function recordNativeEvidence(
       evidence.kind === 'ended' &&
       currentContext?.recoveryFailureKind === 'native_session_occupied' &&
       evidence.source !== 'live_terminal'
+    // A missing thread cannot prove an accepted request never ran.
+    const uncertain =
+      run &&
+      !run.nativeOutcome &&
+      (run.dispatchPhase === 'possibly_sent' || run.dispatchPhase === 'accepted')
     const state: NativeContinuationState =
-      evidence.kind === 'ended' || evidence.kind === 'missing'
+      evidence.kind === 'ended' || (evidence.kind === 'missing' && !uncertain)
         ? 'ready'
         : evidence.kind === 'running'
           ? 'responding'
@@ -630,7 +635,12 @@ export function recordNativeEvidence(
       .update(nativeAgentContexts)
       .set({
         continuationState: state,
-        recoveryAction: state === 'recovery_required' ? unavailableAction : null,
+        recoveryAction:
+          state === 'recovery_required'
+            ? currentContext.recoveryAction === 'rebuild'
+              ? 'rebuild'
+              : unavailableAction
+            : null,
         recoveryFailureKind:
           evidence.kind === 'missing'
             ? 'context_resume_failed'

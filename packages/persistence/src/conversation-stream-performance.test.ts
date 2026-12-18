@@ -35,6 +35,7 @@ describe('Indexed streaming history isolation', () => {
         db.drizzle
           .insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: legacyRunId,
             sessionId,
             userMessageId: randomUUID(),

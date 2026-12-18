@@ -740,6 +740,22 @@ export function receiveCollaborationInput(
               : undefined
           })()
         : undefined
+    if (
+      input.independentReview &&
+      (workflowCommand ||
+        inTaskReview ||
+        originSideChat ||
+        originCrossSession ||
+        input.replyToDecision ||
+        input.replaceTask ||
+        input.askOnly ||
+        frozenQueueRoute?.type === 'all' ||
+        session.parentSessionId !== null ||
+        !frozenTargetRoleId ||
+        frozenTargetRoleId === LEAD_ROLE_ID ||
+        frozenTargetRoleCapability !== 'read_only')
+    )
+      throw new RunOperationConflictError('Independent review requires a direct read-only role.')
     if (input.resumeFromRunId) {
       if (
         workflowCommand ||
@@ -764,10 +780,12 @@ export function receiveCollaborationInput(
         roleId: frozenTargetRoleId,
         capability: frozenTargetRoleCapability,
         turnWriteAccess: 'read_only',
-        delegated: false,
+        invocation: {
+          kind: 'direct',
+          independentReview: input.independentReview,
+          resumeFromRunId: input.resumeFromRunId,
+        },
         isSideChat: session.parentSessionId !== null,
-        requestedContextMode: input.contextMode,
-        resumeFromRunId: input.resumeFromRunId,
       })
       if (!resumePolicy.ok) {
         throw new RunOperationConflictError(resumePolicy.message)
@@ -804,7 +822,7 @@ export function receiveCollaborationInput(
         ...(frozenTargetRoleSlug ? { targetRoleSlug: frozenTargetRoleSlug } : {}),
         ...(frozenTargetRoleCapability ? { targetRoleCapability: frozenTargetRoleCapability } : {}),
         ...(frozenParallelTargets ? { parallelTargets: frozenParallelTargets } : {}),
-        ...(input.contextMode ? { contextMode: input.contextMode } : {}),
+        ...(input.independentReview ? { independentReview: true as const } : {}),
         ...(input.resumeFromRunId ? { resumeFromRunId: input.resumeFromRunId } : {}),
         ...(frozenPlanReviewerRoleId ? { planReviewerRoleId: frozenPlanReviewerRoleId } : {}),
         replyToDecision: input.replyToDecision,

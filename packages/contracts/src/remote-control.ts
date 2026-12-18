@@ -16,7 +16,18 @@ import {
 import { remoteTerminalAccessModeSchema } from './terminal.js'
 import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 
-export const REMOTE_PROTOCOL_VERSION = 1 as const
+export const REMOTE_PROTOCOL_VERSION = 2 as const
+
+/** Only classify a failed handshake. Version mismatches cannot be retried on the same connection. */
+export function remoteVersionMismatch(value: unknown): boolean {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    'version' in value &&
+    value.version !== REMOTE_PROTOCOL_VERSION
+  )
+}
+
 export const REMOTE_MAX_FRAME_BYTES = 512 * 1024
 export const REMOTE_CHUNK_PAYLOAD_BYTES = 380 * 1024
 export const REMOTE_MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -508,7 +519,7 @@ export const remoteRelayClientMessageSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('relay.disconnect_peer'),
     peerId: z.string().min(1).max(64),
-    reason: z.enum(['explicit', 'timeout', 'protocol']).optional(),
+    reason: z.enum(['explicit', 'timeout', 'protocol', 'incompatible_version']).optional(),
   }),
 ])
 export type RemoteRelayClientMessage = z.infer<typeof remoteRelayClientMessageSchema>

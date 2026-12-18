@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto'
 import {
   buildBoundedDelegationSummary,
   decodeDelegationResumeFailure,
-  defaultDelegationContextMode,
   DELEGATION_WRITE_MAX_LIMIT,
   isCollaborationOpenMode,
   isEffectiveFullDelegationPermission,
@@ -13,6 +12,7 @@ import {
   MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   USER_SKIPPED_QUEUED_REASON,
   delegateRoleInputSchema,
+  delegationOutcomeCodeSchema,
   normalizeDelegationOutcomeKind,
   resolveLeadDelegationPolicy,
   resolveRoleExecutionPolicy,
@@ -28,11 +28,13 @@ import {
   type RoleDelegationApprovalKind,
   type RoleDelegationSummary,
   type RoleExecutionPolicyResult,
+  type ResumeFailure,
   type SessionPermissionMode,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
 
+import { ordinaryReviewThread } from '../live-predicates.js'
 import {
   agentRuns,
   collaborationInputs,
@@ -51,6 +53,7 @@ import { saveCollaboration } from './collaboration-stage-queries.js'
 import { findQueuedDirectResumeCollisionTx } from './delegation-report-queries.js'
 import { quotedSource } from './handoff-source-queries.js'
 import {
+  writerConflictRejection,
   parseJsonStringArray,
   parseStoredClarification,
   parseStoredRepoModifiedEvidence,
@@ -288,6 +291,7 @@ export const delegationSummaryColumns = {
   contextRefsJson: roleDelegations.contextRefsJson,
   suggestedPathsJson: roleDelegations.suggestedPathsJson,
   outcomeKind: roleDelegations.outcomeKind,
+  outcomeCode: roleDelegations.outcomeCode,
   repoModifiedPathsJson: roleDelegations.repoModifiedPathsJson,
   resumeClaimedAt: roleDelegations.resumeClaimedAt,
   resumeFailureReason: roleDelegations.resumeFailureReason,
@@ -327,6 +331,9 @@ export function toDelegationSummary(row: RoleDelegationSummaryRow): RoleDelegati
   return buildBoundedDelegationSummary({
     ...row,
     outcomeKind: normalizedOutcomeKind ?? null,
+    outcomeCode: row.outcomeCode
+      ? delegationOutcomeCodeSchema.safeParse(row.outcomeCode).data
+      : undefined,
     ...(hasBrief ? { hasBrief: true } : {}),
     ...(evidence.count > 0
       ? { repoModifiedPaths: displayModifiedPaths, repoModifiedCount: evidence.count }
@@ -362,7 +369,7 @@ export function toDelegationRecord(
     ...(clarification ? { clarification } : {}),
     nativeCallId: row.nativeCallId,
     rolePersistence: row.rolePersistence,
-    contextMode: row.contextMode ?? defaultDelegationContextMode(row.capability),
+    contextMode: row.contextMode,
     resumeFromDelegationId: row.resumeFromDelegationId ?? null,
     resumeFromRunId: row.resumeFromRunId ?? null,
     contextRefs: parseJsonStringArray(row.contextRefsJson),
@@ -926,6 +933,7 @@ export function resolveDelegationResumeTargetTx(
   if (targetRole.capability !== 'read_only' || targetRole.id === LEAD_ROLE_ID) {
     return {
       ok: false,
+      resumeFailure: 'source_role_changed',
       code: 'invalid_arguments',
       message: `Write role @${targetRole.slug} already resumes its persistent session automatically; omit resume target.`,
       nextStep: 'Retry without resuming a prior read-only thread.',
@@ -939,6 +947,7 @@ export function resolveDelegationResumeTargetTx(
   if (!sessionRow || sessionRow.parentSessionId !== null) {
     return {
       ok: false,
+      resumeFailure: 'source_role_changed',
       code: 'invalid_arguments',
       message: 'Resuming a read-only review thread is only supported in main sessions.',
       nextStep: 'Omit resume target to start a fresh independent check.',
@@ -977,6 +986,10 @@ export function resolveDelegationResumeTargetTx(
       ) {
         return {
           ok: false,
+          resumeFailure:
+            source.targetAgentId !== targetRole.agentId
+              ? 'source_cli_changed'
+              : 'source_role_changed',
           code: 'invalid_arguments',
           message: `resumeDelegationId does not match a read-only delegation for @${targetRole.slug} on its current CLI (${targetRole.agentId}).`,
           nextStep:
@@ -986,6 +999,7 @@ export function resolveDelegationResumeTargetTx(
       if (source.status !== 'completed' || !source.specialistRunId) {
         return {
           ok: false,
+          resumeFailure: 'source_not_completed',
           code: 'invalid_arguments',
           message: 'resumeDelegationId must reference a completed read-only delegation.',
           nextStep:
@@ -1010,6 +1024,7 @@ export function resolveDelegationResumeTargetTx(
       if (!directRun) {
         return {
           ok: false,
+          resumeFailure: 'native_thread_missing',
           code: 'invalid_arguments',
           message:
             'resumeDelegationId does not match any delegation or resumable read-only thread in this session.',
@@ -1025,6 +1040,7 @@ export function resolveDelegationResumeTargetTx(
   } else {
     return {
       ok: false,
+      resumeFailure: 'native_thread_missing',
       code: 'invalid_arguments',
       message: 'A completed read-only delegation or run ID is required to resume.',
       nextStep: 'Omit resume target to start a fresh independent check.',
@@ -1039,7 +1055,7 @@ export function resolveDelegationResumeTargetTx(
       roleId: agentRuns.roleId,
       delegationId: agentRuns.delegationId,
       forkSourceRunId: agentRuns.forkSourceRunId,
-      nativeThreadPersisted: agentRuns.nativeThreadPersisted,
+      nativeThreadPersisted: sql<number>`(${agentRuns.nativeThreadPersisted} AND ${ordinaryReviewThread()})`,
       collaborationStage: agentRuns.collaborationStage,
       roleCapability: agentRuns.roleCapability,
       turnWriteAccess: agentRuns.turnWriteAccess,
@@ -1085,6 +1101,12 @@ export function resolveDelegationResumeTargetTx(
     ) {
       return {
         ok: false,
+        resumeFailure:
+          !linkedDelegation || linkedDelegation.status !== 'completed'
+            ? 'source_not_completed'
+            : linkedDelegation.targetAgentId !== targetRole.agentId
+              ? 'source_cli_changed'
+              : 'source_role_changed',
         code: 'invalid_arguments',
         message: 'The referenced delegation does not have a resumable native review thread.',
         nextStep: 'Start a fresh independent read-only check instead.',
@@ -1109,6 +1131,16 @@ export function resolveDelegationResumeTargetTx(
   ) {
     return {
       ok: false,
+      resumeFailure:
+        !sourceRun || sourceRun.status !== 'completed'
+          ? 'source_not_completed'
+          : sourceRun.agentId !== targetRole.agentId
+            ? 'source_cli_changed'
+            : sourceRun.roleId !== targetRole.id
+              ? 'source_role_changed'
+              : !targetNativeSessionId || !sourceRun.nativeThreadPersisted
+                ? 'native_thread_missing'
+                : 'source_role_changed',
       code: 'invalid_arguments',
       message: `The referenced review thread does not match a completed resumable read-only run for @${targetRole.slug} on its current CLI (${targetRole.agentId}).`,
       nextStep: 'Start a fresh independent read-only review instead.',
@@ -1117,6 +1149,7 @@ export function resolveDelegationResumeTargetTx(
   if (sourceRun.controlDisposition === 'abandoned') {
     return {
       ok: false,
+      resumeFailure: 'source_abandoned',
       code: 'delegation_resume_busy',
       message: 'The referenced review thread was abandoned and can no longer be resumed.',
       nextStep: 'Start a separate fresh review instead.',
@@ -1129,6 +1162,7 @@ export function resolveDelegationResumeTargetTx(
   ) {
     return {
       ok: false,
+      resumeFailure: 'native_effects_unsettled',
       code: 'delegation_resume_busy',
       message: 'The referenced review thread still has unsettled or unconfirmed native work.',
       nextStep: 'Wait for that review thread to settle, or start a separate fresh review.',
@@ -1193,6 +1227,7 @@ export function resolveDelegationResumeTargetTx(
     if (activeRunCollision) {
       return {
         ok: false,
+        resumeFailure: 'thread_busy',
         code: 'delegation_resume_busy',
         message:
           'This read-only review thread is still active, abandoned, or has unconfirmed prior native execution.',
@@ -1247,6 +1282,7 @@ export function resolveDelegationResumeTargetTx(
     if (activeDelegationCollision) {
       return {
         ok: false,
+        resumeFailure: 'thread_busy',
         code: 'delegation_resume_busy',
         message: 'Another active or queued delegation is already resuming this review thread.',
         nextStep:
@@ -1264,6 +1300,7 @@ export function resolveDelegationResumeTargetTx(
     ) {
       return {
         ok: false,
+        resumeFailure: 'thread_busy',
         code: 'delegation_resume_busy',
         message: 'Another queued follow-up is already waiting to resume this review thread.',
         nextStep: 'Wait for that queued follow-up to complete, or start a separate fresh review.',
@@ -1445,7 +1482,7 @@ function validateRoleDelegationCandidateTx(
     readonly roleSlug: string
     readonly goal: string
     readonly doneCriteria: string
-    readonly contextMode?: ContextMode | undefined
+    readonly brief?: string | undefined
     readonly resumeDelegationId?: string | undefined
   },
   forbidWriteRoles: boolean,
@@ -1609,11 +1646,10 @@ function validateRoleDelegationCandidateTx(
     }
   }
 
-  // Validate role execution policy (contextMode / resumeDelegationId compatibility) BEFORE
+  // Validate native resume eligibility before
   // turn-level write/mix conflict checks so semantically invalid arguments consistently report
   // `invalid_arguments` regardless of whether a prior call is still staged or already enqueued.
   const parentAuth = host.collaborationTurnAuthorization(input.parentRunId)
-  const inheritWorkflowScope = Boolean(parentAuth)
   const isStrictFrozen = Boolean(
     (wfTurn && !['implement', 'repair', 'collaborate'].includes(wfTurn.stage)) ||
     parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
@@ -1624,11 +1660,9 @@ function validateRoleDelegationCandidateTx(
     roleId: activeRole.id,
     capability: activeRole.capability,
     turnWriteAccess,
-    delegated: true,
+    invocation: { kind: 'delegated', resumeDelegationId: parsedData.resumeDelegationId },
     strictFrozenReadOnly: isStrictFrozen,
-    requestedContextMode: parsedData.contextMode ?? input.contextMode,
-    resumeDelegationId: parsedData.resumeDelegationId,
-    inheritWorkflowScope,
+    collaborationStage: parentAuth?.stage,
   })
   if (!executionPolicy.ok) return executionPolicy
 
@@ -1657,6 +1691,15 @@ function validateRoleDelegationCandidateTx(
       message: `Role @${activeRole.slug} has file-editing capability and cannot be delegated during read-only or planning stages.`,
       nextStep: 'Delegate to a read-only role (such as @advisor) or finish the plan first.',
     }
+  }
+
+  if (activeRole.capability === 'write') {
+    const rejection = writerConflictRejection(
+      transaction,
+      { sessionId: input.sessionId, rootUserMessageId, targetRoleId: activeRole.id },
+      parsedData,
+    )
+    if (rejection) return rejection
   }
 
   const priorUnavailable = transaction
@@ -1755,19 +1798,20 @@ function validateRoleDelegationCandidateTx(
   }
 }
 
-function parseRoleDelegationInput(input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'>) {
-  return delegateRoleInputSchema.safeParse({
-    roleSlug: input.roleSlug,
-    goal: input.goal,
-    doneCriteria: input.doneCriteria,
-    ...(input.brief !== undefined ? { brief: input.brief } : {}),
-    ...(input.contextRefs !== undefined ? { contextRefs: [...input.contextRefs] } : {}),
-    ...(input.suggestedPaths !== undefined ? { suggestedPaths: [...input.suggestedPaths] } : {}),
-    ...(input.contextMode !== undefined ? { contextMode: input.contextMode } : {}),
-    ...(input.resumeDelegationId !== undefined
-      ? { resumeDelegationId: input.resumeDelegationId }
-      : {}),
-  })
+function parseRoleDelegationInput(
+  input: Omit<EnqueueRoleDelegationInput, 'nativeCallId'> & { nativeCallId?: string },
+) {
+  const {
+    sessionId: _session,
+    parentRunId: _parent,
+    rootUserMessageId: _root,
+    nativeCallId: _call,
+    expectedRole: _role,
+    forbidWriteRoles: _forbid,
+    allowCompletedWake: _wake,
+    ...request
+  } = input
+  return delegateRoleInputSchema.safeParse(request)
 }
 
 function resolveRoleDelegationCallerContextTx(
@@ -1844,7 +1888,7 @@ function resolveRoleDelegationCallerContextTx(
 export type RunDelegationResumeResolution =
   | { readonly kind: 'fresh' }
   | { readonly kind: 'resume'; readonly nativeSessionId: string }
-  | { readonly kind: 'invalid'; readonly message: string }
+  | { readonly kind: 'invalid'; readonly message: string; readonly failure: ResumeFailure }
 
 /**
  * Authoritative dispatch-time resolution of a specialist run's delegated resume target,
@@ -1891,7 +1935,7 @@ export function resolveDelegationResumeForRun(
   const storedRunResume = host.database
     .select({
       resumeFromRunId: agentRuns.resumeFromRunId,
-      nativeThreadPersisted: agentRuns.nativeThreadPersisted,
+      nativeThreadPersisted: sql<number>`(${agentRuns.nativeThreadPersisted} AND ${ordinaryReviewThread()})`,
     })
     .from(agentRuns)
     .where(and(eq(agentRuns.id, run.id), eq(agentRuns.sessionId, run.sessionId)))
@@ -1924,7 +1968,11 @@ export function resolveDelegationResumeForRun(
     run.rolePersistence !== 'ephemeral_cold' ||
     (storedRunResume && !storedRunResume.nativeThreadPersisted)
   ) {
-    return { kind: 'invalid', message: 'This run cannot resume a read-only review thread.' }
+    return {
+      kind: 'invalid',
+      failure: 'source_role_changed',
+      message: 'This run cannot resume a read-only review thread.',
+    }
   }
   if (run.delegationId) {
     if (
@@ -1938,6 +1986,8 @@ export function resolveDelegationResumeForRun(
     ) {
       return {
         kind: 'invalid',
+        failure:
+          delegation?.targetAgentId !== run.agentId ? 'source_cli_changed' : 'source_role_changed',
         message: 'This delegated run cannot resume the referenced review thread.',
       }
     }
@@ -1956,7 +2006,11 @@ export function resolveDelegationResumeForRun(
     })
     return resolved.ok
       ? { kind: 'resume', nativeSessionId: resolved.nativeSessionId }
-      : { kind: 'invalid', message: resolved.message }
+      : {
+          kind: 'invalid',
+          failure: resolved.resumeFailure ?? 'native_resume_rejected',
+          message: resolved.message,
+        }
   }
   const resolved = resolveDelegationResumeTargetTx(host.database, {
     sessionId: run.sessionId,
@@ -1971,7 +2025,11 @@ export function resolveDelegationResumeForRun(
   })
   return resolved.ok
     ? { kind: 'resume', nativeSessionId: resolved.nativeSessionId }
-    : { kind: 'invalid', message: resolved.message }
+    : {
+        kind: 'invalid',
+        failure: resolved.resumeFailure ?? 'native_resume_rejected',
+        message: resolved.message,
+      }
 }
 
 /**
@@ -2064,73 +2122,16 @@ export function enqueueRoleDelegation(
       )
       .get()
 
-    const isWorkflowParent = Boolean(host.collaborationTurnAuthorization(input.parentRunId))
-
     if (existingSameCall) {
-      const targetForPolicy =
-        existingSameCall.targetRoleSlug === parsed.data.roleSlug
-          ? {
-              id: existingSameCall.targetRoleId,
-              capability: existingSameCall.capability,
-              turnWriteAccess: existingSameCall.turnWriteAccess,
-            }
-          : (() => {
-              const role = transaction
-                .select({ id: sessionRoles.id, capability: sessionRoles.capability })
-                .from(sessionRoles)
-                .where(
-                  and(
-                    eq(sessionRoles.sessionId, input.sessionId),
-                    eq(sessionRoles.slug, parsed.data.roleSlug),
-                    isNull(sessionRoles.retiredAt),
-                  ),
-                )
-                .get()
-              return role
-                ? {
-                    id: role.id,
-                    capability: role.capability,
-                    turnWriteAccess:
-                      role.capability === 'write' ? ('write' as const) : ('read_only' as const),
-                  }
-                : {
-                    id: existingSameCall.targetRoleId,
-                    capability: existingSameCall.capability,
-                    turnWriteAccess: existingSameCall.turnWriteAccess,
-                  }
-            })()
-      const requestedPolicy = resolveRoleExecutionPolicy({
-        roleId: targetForPolicy.id,
-        capability: targetForPolicy.capability,
-        turnWriteAccess: targetForPolicy.turnWriteAccess,
-        delegated: true,
-        requestedContextMode: parsed.data.contextMode ?? input.contextMode,
-        resumeDelegationId: parsed.data.resumeDelegationId,
-        inheritWorkflowScope: isWorkflowParent,
-      })
-      if (!requestedPolicy.ok) return requestedPolicy
-      const existingPolicy = resolveRoleExecutionPolicy({
-        roleId: existingSameCall.targetRoleId,
-        capability: existingSameCall.capability,
-        turnWriteAccess: existingSameCall.turnWriteAccess,
-        delegated: true,
-        requestedContextMode: existingSameCall.contextMode,
-        resumeDelegationId: existingSameCall.resumeFromDelegationId,
-        resumeFromRunId: existingSameCall.resumeFromRunId,
-        inheritWorkflowScope: isWorkflowParent,
-        normalizeLegacy: true,
-      })
       const existingResumeRef =
         existingSameCall.resumeFromDelegationId ?? existingSameCall.resumeFromRunId ?? null
       const samePayload =
-        existingPolicy.ok &&
         existingSameCall.targetRoleSlug === parsed.data.roleSlug &&
         existingSameCall.goal === parsed.data.goal &&
         existingSameCall.doneCriteria === parsed.data.doneCriteria &&
         (existingSameCall.brief ?? null) === (parsed.data.brief ?? null) &&
         existingSameCall.contextRefsJson === contextRefsJson &&
         existingSameCall.suggestedPathsJson === suggestedPathsJson &&
-        existingPolicy.contextMode === requestedPolicy.contextMode &&
         (existingResumeRef === (parsed.data.resumeDelegationId ?? null) ||
           (existingSameCall.resumeFromRunId !== null &&
             existingSameCall.resumeFromRunId === (parsed.data.resumeDelegationId ?? null))) &&

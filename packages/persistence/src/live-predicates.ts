@@ -1,12 +1,58 @@
-import { and, eq, isNull, ne, type SQL } from 'drizzle-orm'
+import { and, eq, isNull, ne, sql, type SQL, type SQLWrapper } from 'drizzle-orm'
 
-import { projects, sessions } from './schema/index.js'
+import { LEAD_ROLE_ID } from '@pact/contracts'
+
+import { conversationMessages, projects, sessions } from './schema/index.js'
 
 /**
  * Shared Drizzle liveness predicates for Projects and Sessions (inspired by emdash ADR 0002).
  * Centralizes archived/parent/sidebar-visibility filters so catalog, native presence,
  * side-chat, archive, and run queries never drift or silently surface archived rows.
  */
+
+// Match the transcript's silent Lead micro-turn identity, including historical null role IDs.
+export function isSilentClarification(message: SQLWrapper = conversationMessages): SQL {
+  return sql`(coalesce(${message}.role,'')='assistant' AND ${message}.delegation_id IS NOT NULL AND
+    coalesce(${message}.role_id,(SELECT coalesce(r.role_id,'lead') FROM agent_runs r WHERE r.id=${message}.run_id
+      AND r.session_id=${message}.session_id AND r.role_persistence='ephemeral_cold'),'')=${LEAD_ROLE_ID})`
+}
+
+// A later ordinary tip cannot launder a workflow-scoped native review thread.
+export function ordinaryReviewThread(run: SQLWrapper = sql`agent_runs`): SQL {
+  return sql`NOT EXISTS (SELECT 1 FROM agent_runs origin
+    WHERE origin.session_id=${run}.session_id AND origin.agent_id=${run}.agent_id
+      AND origin.native_session_id=${run}.native_session_id
+      AND (origin.collaboration_stage IS NOT NULL OR EXISTS(
+        SELECT 1 FROM workflow_turns w WHERE w.run_id=origin.id
+        OR w.run_id=(SELECT d.parent_run_id FROM role_delegations d WHERE d.id=origin.delegation_id))))`
+}
+
+export function askOnlyAuthorization(auth: SQLWrapper): SQL {
+  return sql`(coalesce(json_extract(${auth}, '$.replyIntentBasis.kind'),'') = 'ask_only'
+    OR coalesce(json_extract(${auth}, '$.historicalInputKind'),'') = 'ask_only')`
+}
+
+// Use the originating User turn for detached background reports.
+function historyRunId(m: SQLWrapper): SQL {
+  return sql`coalesce(${m}.run_id, CASE WHEN ${m}.role = 'assistant' THEN (
+      SELECT origin.run_id FROM conversation_messages origin
+      WHERE origin.id = ${m}.source_message_id AND origin.session_id = ${m}.session_id AND origin.role = 'user'
+    ) END)`
+}
+
+export function askOnlySource(m: SQLWrapper = conversationMessages): SQL {
+  return sql`EXISTS (SELECT 1 FROM workflow_turns question
+    WHERE question.run_id = ${historyRunId(m)}
+    AND ${askOnlyAuthorization(sql`question.authorization_json`)})`
+}
+
+export function historyAllowed(m: SQLWrapper = conversationMessages): SQL {
+  return sql`(NOT ${isSilentClarification(m)} AND NOT ${askOnlySource(m)}
+    AND NOT EXISTS (SELECT 1 FROM conversation_input_batches b
+      WHERE b.session_id = ${m}.session_id AND b.client_message_id = ${m}.id AND b.body_state = 'withdrawn')
+    AND NOT EXISTS (SELECT 1 FROM conversation_input_batches b INDEXED BY conversation_input_batches_run_idx
+      WHERE b.run_id = ${historyRunId(m)} AND b.body_state = 'withdrawn'))`
+}
 
 export function liveProjects(): SQL {
   return isNull(projects.archivedAt)

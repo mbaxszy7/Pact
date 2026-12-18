@@ -66,7 +66,7 @@ import {
 import { createClaudeTurnMcpServer } from './claude/turn-mcp-server.js'
 import { CodexAgentAdapter } from './codex-agent-adapter.js'
 import { applyCodexWorkflowMcpToolCall, confirmPermissionMode } from './codex/types.js'
-import { planRunInput } from './collaboration-fixture.test-support.js'
+import { fixtureSourceReader, planRunInput } from './collaboration-fixture.test-support.js'
 import {
   CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
   collaborationToolAllowed,
@@ -3616,16 +3616,15 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       false,
       undefined,
       false,
-      () => ({
+      { runId, grant },
+      fixtureSourceReader({ runId, grant }, () => ({
         source: 'cutoff',
         offset: 0,
         nextOffset: null,
         totalBytes: 5,
         complete: true,
         text: 'hello',
-      }),
-      { runId, grant },
-      undefined,
+      })),
       undefined,
       undefined,
       {
@@ -3670,7 +3669,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       false,
       undefined,
       false,
-      undefined,
       undefined,
       undefined,
       undefined,
@@ -4118,7 +4116,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       undefined,
       undefined,
       undefined,
-      undefined,
       {
         serverTier: PACT_MCP_SERVER_NAMES.specialistDirect,
         sideChat: false,
@@ -4479,7 +4476,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       false,
       undefined,
       false,
-      undefined,
       undefined,
       undefined,
       undefined,
@@ -4910,7 +4906,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         undefined,
         undefined,
         undefined,
-        undefined,
         {
           serverTier: PACT_MCP_SERVER_NAMES.lead,
           sideChat: false,
@@ -5293,7 +5288,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         false,
         undefined,
         false,
-        undefined,
         undefined,
         undefined,
         undefined,
@@ -5793,7 +5787,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         undefined,
         undefined,
         undefined,
-        undefined,
         {
           serverTier: PACT_MCP_SERVER_NAMES.lead,
           sideChat: false,
@@ -5941,7 +5934,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         false,
         undefined,
         false,
-        undefined,
         undefined,
         undefined,
         undefined,
@@ -7698,7 +7690,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     }
   })
 
-  it('M3: elevates 3-CLI Lead routing (Claude systemPrompt/MCP + compact workflowCalls under 4x12KiB brief, Codex proactive MCP + dynamic description, AGY systemPrompt dedup + brief/contextMode correlation)', async () => {
+  it('M3: elevates 3-CLI Lead routing (Claude systemPrompt/MCP + compact workflowCalls under 4x12KiB brief, Codex proactive MCP + dynamic description, AGY systemPrompt dedup + brief correlation)', async () => {
     const cwd = await makeTempDir('pact-m3-cwd-')
     const sessionId = randomUUID()
     const compactRoster = buildLeadCompactRosterPrompt([
@@ -7931,7 +7923,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         undefined,
         undefined,
         undefined,
-        undefined,
         {
           serverTier: PACT_MCP_SERVER_NAMES.lead,
           sideChat: false,
@@ -8021,7 +8012,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         false,
         undefined,
         undefined,
-        undefined,
         plan.collaborationAuthorization,
         undefined,
         {
@@ -8086,7 +8076,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       await peerServer.dispose()
     }
 
-    // 3. AGY: fingerprint preserves brief & contextMode, tools/list includes dynamic @advisor description,
+    // 3. AGY: fingerprint preserves brief, tools/list includes dynamic @advisor description,
     //    and non-read-only Lead systemPrompt.append receives compactRoster without duplicating it in prompt text.
     const fpWithBrief = buildCompactArgsFingerprint(
       {
@@ -8094,7 +8084,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         goal: 'AGY brief test',
         doneCriteria: 'Done',
         brief: 'Multi-line\nbrief content',
-        contextMode: 'clean_brief',
       },
       true,
     )
@@ -8104,7 +8093,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         goal: 'AGY brief test',
         doneCriteria: 'Done',
         brief: 'Different\nbrief content',
-        contextMode: 'clean_brief',
       },
       true,
     )
@@ -8212,7 +8200,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           brief: '"\\n'.repeat(3_500),
           contextRefs: Array.from({ length: 8 }, (_, idx) => `ref-${idx}-${'r'.repeat(200)}`),
           suggestedPaths: Array.from({ length: 8 }, (_, idx) => `src/p-${idx}-${'p'.repeat(200)}`),
-          contextMode: 'clean_brief',
         },
       })
       expect(perCallBytes * 4).toBeLessThan(AGY_MCP_MAX_CORRELATION_BYTES)

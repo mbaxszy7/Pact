@@ -731,18 +731,6 @@ export class CodexTurnSession {
         false,
         workflow,
         subagentDepth === 0 && input.promptEnvelope.requestSessionTitle === true,
-        hasSourceReader
-          ? (raw) => {
-              if (
-                background.closed ||
-                background.rootTerminal ||
-                signal.aborted ||
-                !connection?.isOpen
-              )
-                throw new Error('This source reader belongs to a retired root Turn.')
-              return input.host!.workflow!.sourceReader!.read(raw).page
-            }
-          : undefined,
         sourceGrant,
         input.host?.workflow?.sourceReader,
         input.promptEnvelope.collaborationAuthorization,
@@ -1486,7 +1474,12 @@ export class CodexTurnSession {
           isTurnRootCurrent,
         )
       }
-      if (sourceGrant && background.sourceReadForm === 'nativeRoot' && !background.rootTerminal)
+      if (
+        sourceGrant &&
+        (background.sourceReadForm === 'nativeRoot' ||
+          capabilities?.nativeTurnIdentity === 'supported') &&
+        !background.rootTerminal
+      )
         this.runtime.peerToolServer.bindNativeSourceRoot(
           sourceGrant,
           { executorId: connection.executorId, threadId, turnId: resolvedTurnId },

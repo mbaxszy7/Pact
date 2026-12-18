@@ -193,6 +193,7 @@ describe('validateReviewFixComposerDraft & buildFindingsRefreshKey', () => {
 
   it('changes buildFindingsRefreshKey when latestRun, taskRevision, worktreeStatus, workspaceChanges, or restore dividers update', () => {
     const baseRun: AgentRun = {
+      contextMode: 'incremental_handoff',
       id: '00000000-0000-4000-8000-000000000099',
       sessionId: '00000000-0000-4000-8000-000000000001',
       userMessageId: '00000000-0000-4000-8000-000000000098',

@@ -35,6 +35,7 @@ import {
   listSessionsToolInputSchema,
   listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
+  projectAssistantDisplayText,
   proposeLeadSessionActionToolInputSchema,
   readPactLogsToolInputSchema,
   readParentSessionToolInputSchema,
@@ -90,6 +91,7 @@ export interface SessionControlCallerContext {
   readonly subagentDepth: number
   readonly isSideChat: boolean
   readonly delegationId?: string | undefined
+  readonly sameSessionThroughSequence?: number | undefined
   readonly hasReviewTool: boolean
   readonly canCreateOrMessage?: boolean | undefined
   readonly canOrganize?: boolean | undefined
@@ -886,7 +888,17 @@ export class SessionControlToolBroker {
           )
         }
         try {
-          const result = this.deps.sessions.readForSessionControl(parsed.data)
+          const same = parsed.data.sessionId === context.sessionId
+          if (same && !Number.isSafeInteger(context.sameSessionThroughSequence)) {
+            return makeToolError(
+              'unauthorized_caller',
+              'This Turn has no current-session history grant.',
+            )
+          }
+          const result = this.deps.sessions.readForSessionControl(
+            parsed.data,
+            same ? context.sameSessionThroughSequence : undefined,
+          )
           if (!result) {
             return makeToolError('not_found', 'Session not found.')
           }
@@ -2363,11 +2375,12 @@ export class SessionControlToolBroker {
       : undefined
     const rawExcerpt =
       run.status === 'completed' && run.responseMessageId
-        ? (this.deps.conversations.messageTail(
-            run.responseMessageId,
-            run.sessionId,
-            SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS,
-          ) ?? '')
+        ? projectAssistantDisplayText(
+            this.deps.conversations.messageTail(run.responseMessageId, run.sessionId, 8192) ?? '',
+            { phase: 'preview' },
+          )
+            .slice(-SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS)
+            .replace(/^[\uDC00-\uDFFF]/u, '')
         : sanitizeDiagnosticFailureText(
             run.failureMessage ?? `Run failed (${run.failureKind ?? 'unknown'}).`,
             SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS,

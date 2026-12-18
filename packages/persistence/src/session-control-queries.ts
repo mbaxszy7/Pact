@@ -7,6 +7,7 @@ import {
   LEAD_ROLE_ID,
   leadHandoffProposalSchema,
   originCrossSessionSchema,
+  projectAssistantDisplayText,
   sanitizeDiagnosticFailureText,
   SESSION_CONTROL_ACTION_SUMMARY_MAX_BYTES,
   SESSION_CONTROL_FAILURE_SUMMARY_MAX_CHARS,
@@ -44,7 +45,7 @@ import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { hydrateLinkedTargetStates } from './conversation-repository/cross-session-inbox-queries.js'
 import { RunOperationConflictError } from './conversation-repository/types.js'
-import { liveProjects, liveRootSessions } from './live-predicates.js'
+import { historyAllowed, liveProjects, liveRootSessions } from './live-predicates.js'
 import {
   agentRuns,
   collaborationTasks,
@@ -380,7 +381,11 @@ function collectBudgetedSessionMessages<TEntry extends ReadSessionMessageExcerpt
     // Reserve conservative JSON escaping headroom for message content.
     const preClipped = row.fullLength > row.content.length
     const rawBudget = Math.max(16, remainingBytes - shellOverhead)
-    let contentSlice = truncateUtf8Safely(row.content, rawBudget)
+    const visible =
+      row.role === 'assistant'
+        ? projectAssistantDisplayText(row.content, { phase: 'preview' })
+        : row.content
+    let contentSlice = truncateUtf8Safely(visible, rawBudget)
     let entry = buildEntry(
       row,
       authorLabel,
@@ -391,7 +396,7 @@ function collectBudgetedSessionMessages<TEntry extends ReadSessionMessageExcerpt
       Buffer.byteLength(JSON.stringify(entry), 'utf8') + (selected.length > 0 ? 1 : 0)
     while (encodedEntryBytes > remainingBytes && contentSlice.text.length > 0) {
       const nextBudget = Math.floor((Buffer.byteLength(contentSlice.text, 'utf8') * 3) / 4)
-      contentSlice = truncateUtf8Safely(row.content, nextBudget)
+      contentSlice = truncateUtf8Safely(visible, nextBudget)
       entry = buildEntry(row, authorLabel, contentSlice.text, true)
       encodedEntryBytes =
         Buffer.byteLength(JSON.stringify(entry), 'utf8') + (selected.length > 0 ? 1 : 0)
@@ -453,6 +458,7 @@ function querySessionHeaderForControl(database: PactDrizzleDatabase, sessionId: 
 export function querySessionControlRead(
   database: PactDrizzleDatabase,
   input: ReadSessionToolInput,
+  throughSequence?: number,
 ): ReadSessionToolResult | undefined {
   const header = querySessionHeaderForControl(database, input.sessionId)
   if (!header) return undefined
@@ -462,15 +468,21 @@ export function querySessionControlRead(
     SESSION_CONTROL_READ_MAX_MESSAGES,
   )
 
+  const visible = and(
+    eq(conversationMessages.sessionId, input.sessionId),
+    eq(conversationMessages.isVisible, true),
+    historyAllowed(),
+    throughSequence === undefined
+      ? undefined
+      : and(
+          eq(conversationMessages.state, 'complete'),
+          sql`${conversationMessages.sequence} <= ${throughSequence}`,
+        ),
+  )
   const countRow = database
     .select({ count: sql<number>`COUNT(*)` })
     .from(conversationMessages)
-    .where(
-      and(
-        eq(conversationMessages.sessionId, input.sessionId),
-        eq(conversationMessages.isVisible, true),
-      ),
-    )
+    .where(visible)
     .get()
   const totalVisibleMessages = countRow?.count ?? 0
 
@@ -489,18 +501,15 @@ export function querySessionControlRead(
       createdAt: conversationMessages.createdAt,
     })
     .from(conversationMessages)
-    .where(
-      and(
-        eq(conversationMessages.sessionId, input.sessionId),
-        eq(conversationMessages.isVisible, true),
-      ),
-    )
+    .where(visible)
     .orderBy(desc(conversationMessages.sequence))
     .limit(limit + 1)
     .all()
 
   const latestPlan =
-    input.includePlan === false ? null : readLatestPlanExcerpt(database, input.sessionId)
+    throughSequence !== undefined || input.includePlan === false
+      ? null
+      : readLatestPlanExcerpt(database, input.sessionId)
 
   const sessionMeta: ReadSessionToolResult['session'] = {
     sessionId: header.sessionId,
@@ -610,6 +619,7 @@ export function queryParentSessionIncrementalRead(
   const visibleFilter = and(
     eq(conversationMessages.sessionId, header.sessionId),
     eq(conversationMessages.isVisible, true),
+    historyAllowed(),
   )
   const nonEmptyVisibleFilter = and(
     visibleFilter,
@@ -780,7 +790,11 @@ export function queryParentSessionIncrementalRead(
     }
     const preClipped = row.fullLength > row.content.length
     const rawBudget = Math.max(16, remainingBytes - shellOverhead)
-    let contentSlice = truncateUtf8Safely(row.content, rawBudget)
+    const visible =
+      row.role === 'assistant'
+        ? projectAssistantDisplayText(row.content, { phase: 'preview' })
+        : row.content
+    let contentSlice = truncateUtf8Safely(visible, rawBudget)
     // Defer a second+ message intact to the next page when it would only be clipped due to
     // remaining page budget rather than exceeding a single-page excerpt cap.
     if (messages.length > 0 && contentSlice.truncated && !preClipped) {
@@ -807,7 +821,7 @@ export function queryParentSessionIncrementalRead(
     }
     while (encodedEntryBytes > remainingBytes && contentSlice.text.length > 0) {
       const nextBudget = Math.floor((Buffer.byteLength(contentSlice.text, 'utf8') * 3) / 4)
-      contentSlice = truncateUtf8Safely(row.content, nextBudget)
+      contentSlice = truncateUtf8Safely(visible, nextBudget)
       entry.content = contentSlice.text
       entry.truncated = true
       encodedEntryBytes =

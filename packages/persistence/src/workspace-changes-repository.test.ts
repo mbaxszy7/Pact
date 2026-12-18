@@ -12,7 +12,13 @@ import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import type { PersistedWorkspaceFileChange } from './workspace-changes-repository.js'
 
 import { PactDatabase } from './pact-database.js'
-import { agentEventJournal, workspaceRestoreOps } from './schema/index.js'
+import {
+  agentRuns,
+  workspaceFileChanges,
+  workspaceChangeSets,
+  agentEventJournal,
+  workspaceRestoreOps,
+} from './schema/index.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const settings: DefaultSessionSettings = {
@@ -361,7 +367,92 @@ describe('WorkspaceChangesRepository (Git-ref Session Checkpoints)', () => {
     }
   })
 
-  it('supports recentPeerWorkspaceChangeCandidates on 0108 schema, degrades unanchored rounds on prune, paginates checkpoints, and reconciles interrupted restore ops', async () => {
+  it('counts the overflow sentinel only for changes beyond the review watermark', async () => {
+    const { db, projectId, sessionId, run } = await fixture()
+    try {
+      const repo = db.conversationRepository
+      const start = repo.latestJournalSequence(sessionId)! + 1
+      const peers = Array.from({ length: 66 }, () => randomUUID())
+      db.drizzle.transaction((tx) => {
+        for (const [i, id] of peers.entries()) {
+          const createdAt = new Date(Date.UTC(2026, 0, 1) + i).toISOString()
+          tx.insert(agentRuns)
+            .values({
+              id,
+              sessionId,
+              userMessageId: run.userMessageId,
+              agentId: 'codex',
+              status: 'completed',
+              attemptCount: 1,
+              settingsRevision: 1,
+              contextMode: 'incremental_handoff',
+              createdAt,
+              updatedAt: createdAt,
+            })
+            .run()
+          tx.insert(workspaceChangeSets)
+            .values({
+              id,
+              runId: id,
+              sessionId,
+              projectId,
+              agentId: 'codex',
+              root: '/fixture',
+              state: 'ready',
+              fileCount: 1,
+              createdAt,
+            })
+            .run()
+          tx.insert(workspaceFileChanges)
+            .values({
+              changeSetId: id,
+              path: 'peer.ts',
+              kind: 'modified',
+              beforeBytes: 2,
+              afterBytes: 4,
+              beforeMode: 420,
+              afterMode: 420,
+            })
+            .run()
+          tx.insert(agentEventJournal)
+            .values({
+              sessionId,
+              sequence: start + i * 2,
+              runId: id,
+              eventType: 'workspace.changes_updated',
+              payload: '{}',
+              createdAt,
+            })
+            .run()
+        }
+        tx.insert(agentEventJournal)
+          .values({
+            sessionId,
+            runId: run.id,
+            eventType: 'turn.started',
+            sequence: start + 129,
+            payload: '{}',
+            createdAt: new Date().toISOString(),
+          })
+          .run()
+      })
+      const target = {
+        ...run,
+        id: randomUUID(),
+        roleId: 'builtin:advisor',
+        agentId: 'claude' as const,
+        rolePersistence: 'ephemeral_cold' as const,
+      }
+      expect(repo.workspaceDelivery(target).truncated).toBe(true)
+      const resumed = repo.workspaceDelivery({ ...target, resumeFromRunId: run.id })
+      expect(resumed.candidates.map((row) => row.runId)).toEqual([peers[65]])
+      expect(resumed.truncated).toBe(false)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('selects peers from the workspace journal, degrades unanchored rounds on prune, paginates checkpoints, and reconciles interrupted restore ops', async () => {
     const f = await fixture()
     try {
       const post = f.repo.recordCheckpoint({
@@ -403,11 +494,12 @@ describe('WorkspaceChangesRepository (Git-ref Session Checkpoints)', () => {
       const assistantMsgId = msgPage.messages.find((m) => m.message.role === 'assistant')?.message
         .id
       expect(assistantMsgId).toBeDefined()
-      const candidatesBefore = f.db.conversationRepository.recentPeerWorkspaceChangeCandidates({
-        sessionId: f.sessionId,
-        messageIds: [assistantMsgId!],
-        limit: 5,
-      })
+      const candidatesBefore = f.db.conversationRepository.workspaceDelivery({
+        ...f.run,
+        id: randomUUID(),
+        roleId: 'builtin:advisor',
+        agentId: 'claude',
+      }).candidates
       expect(candidatesBefore).toHaveLength(1)
       expect(candidatesBefore[0]?.changeSetId).toBe(f.run.id)
 

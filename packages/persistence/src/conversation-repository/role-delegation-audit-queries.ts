@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 
 import {
   delegationClarificationSchema,
+  type DelegationOutcome,
   LEAD_ROLE_ID,
   MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS,
   writeApprovalGrantSchema,
@@ -17,6 +18,74 @@ import { appendAgentEvent } from '../agent-event-journal.js'
 import { agentEventJournal, agentRuns, roleDelegations } from '../schema/index.js'
 
 type DbHandle = ConversationRepositoryHost['database']
+
+type WriterScope = Pick<
+  typeof roleDelegations.$inferSelect,
+  'sessionId' | 'rootUserMessageId' | 'targetRoleId'
+>
+type Brief = { goal: string; doneCriteria: string; brief?: string | null | undefined }
+
+// Take consecutive completed attempts before checking their codes. Declined or
+// unstarted requests and other roles cannot clear a writer's conflict.
+function recentWriterAttempts(db: DbHandle, scope: WriterScope) {
+  return db.all<Brief & { outcomeCode: string | null }>(sql`
+    SELECT outcome_code AS outcomeCode, goal, done_criteria AS doneCriteria,
+      CASE WHEN outcome_code='brief_conflict' THEN brief END AS brief
+    FROM role_delegations INDEXED BY role_delegations_session_root_ordinal_idx
+    WHERE session_id=${scope.sessionId} AND root_user_message_id=${scope.rootUserMessageId}
+      AND target_role_id=${scope.targetRoleId} AND capability='write' AND status='completed'
+    ORDER BY turn_sequence_ordinal DESC LIMIT 2`)
+}
+
+const normalizeBriefField = (value?: string | null) =>
+  (value ?? '').normalize('NFC').trim().replaceAll(/\s+/gu, ' ')
+
+export function writerConflictRejection(db: DbHandle, scope: WriterScope, proposed: Brief) {
+  const [last, previous] = recentWriterAttempts(db, scope)
+  if (last?.outcomeCode !== 'brief_conflict') return undefined
+  const stop = previous?.outcomeCode === 'brief_conflict'
+  if (
+    !stop &&
+    (['goal', 'doneCriteria', 'brief'] as const).some(
+      (key) => normalizeBriefField(last[key]) !== normalizeBriefField(proposed[key]),
+    )
+  )
+    return undefined
+  return {
+    ok: false,
+    code: 'duplicate_brief_conflict',
+    message: stop
+      ? 'This role reported two consecutive conflicts with user requirements.'
+      : 'The unchanged brief still conflicts with user requirements.',
+    nextStep: stop
+      ? 'Stop automatic delegation and ask the user to resolve the conflict.'
+      : 'Revise the conflicting requirements in goal, doneCriteria or brief, or ask the user.',
+  } as const
+}
+
+export function briefConflictOutcome(
+  db: DbHandle,
+  scope: WriterScope,
+  runId: string,
+  writeUsed: number,
+): DelegationOutcome {
+  const [, previous] = recentWriterAttempts(db, scope)
+  const recorded = db.get<{
+    count: number
+  }>(sql`SELECT file_count AS count FROM workspace_change_sets
+    WHERE run_id=${runId} AND session_id=${scope.sessionId} AND file_count>0`)
+  const unchanged =
+    !recorded &&
+    db.get(sql`SELECT 1 FROM agent_event_journal
+    WHERE run_id=${runId} AND session_id=${scope.sessionId} AND event_type='workspace.unchanged' LIMIT 1`)
+  return {
+    kind: 'blocked',
+    writeUsed,
+    conflictCount: previous?.outcomeCode === 'brief_conflict' ? 2 : 1,
+    workspaceEvidence: recorded ? 'recorded' : unchanged ? 'none' : 'unavailable',
+    changedFileCount: recorded?.count ?? (unchanged ? 0 : null),
+  }
+}
 
 const MAX_STORED_DISPLAY_PATHS = 32
 // Each delegation runs at most 2 executions (initial + 1 clarification round), and each Git

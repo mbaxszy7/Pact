@@ -57,6 +57,7 @@ import {
   defaultBuiltInSessionAdvisorRole,
   defaultLeadPermissionMode,
   LEAD_ROLE_ID,
+  projectAssistantDisplayText,
   SESSION_CATALOG_PAGE_BYTES,
   SESSION_CATALOG_PAGE_ITEMS,
   sessionPermissionModeSchema,
@@ -522,8 +523,14 @@ export class SessionRepository {
               AND r.status IN ('starting', 'running', 'recovering')
             LIMIT 1
           )`,
-          previewRaw: sql<string | null>`(
-            SELECT substr(m.content, 1, 512)
+          previewRole: conversationMessages.role,
+          previewRaw: sql<string | null>`substr(${conversationMessages.content}, 1, 512)`,
+        })
+        .from(sessions)
+        .leftJoin(
+          conversationMessages,
+          sql`${conversationMessages.id} = (
+            SELECT m.id
             FROM conversation_messages m
             WHERE m.session_id = "sessions"."id"
               AND m.is_visible = 1
@@ -531,8 +538,7 @@ export class SessionRepository {
             ORDER BY m.sequence DESC
             LIMIT 1
           )`,
-        })
-        .from(sessions)
+        )
         .where(and(scopeFilter, cursorBoundary))
         .orderBy(
           direction === 'older' ? desc(sessions.createdAt) : asc(sessions.createdAt),
@@ -545,8 +551,12 @@ export class SessionRepository {
       const ordered = direction === 'newer' ? sliced.toReversed() : sliced
       const items: SideChatSummary[] = ordered.map((row) => {
         const title = projectSessionTitle(row.title, row.titleSource, 'side_chat')
-        const normalizedPreview = row.previewRaw
-          ? trimToSurrogateSafePrefix(row.previewRaw.replace(/\s+/gu, ' ').trim(), 240)
+        const preview =
+          row.previewRole === 'assistant'
+            ? projectAssistantDisplayText(row.previewRaw ?? '', { phase: 'preview' })
+            : row.previewRaw
+        const normalizedPreview = preview
+          ? trimToSurrogateSafePrefix(preview.replace(/\s+/gu, ' ').trim(), 240)
           : ''
         const effectiveNeedsAttention =
           row.needsAttention && !liveProjection?.clearBackgroundAttentionIds.has(row.id)
@@ -1886,8 +1896,11 @@ export class SessionRepository {
     return querySessionControlList(this.database, input)
   }
 
-  readForSessionControl(input: ReadSessionToolInput): ReadSessionToolResult | undefined {
-    return querySessionControlRead(this.database, input)
+  readForSessionControl(
+    input: ReadSessionToolInput,
+    throughSequence?: number,
+  ): ReadSessionToolResult | undefined {
+    return querySessionControlRead(this.database, input, throughSequence)
   }
 
   readParentForSideChat(
