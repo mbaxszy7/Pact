@@ -135,7 +135,7 @@ describe('readLocalTelemetrySessionState', () => {
             doneCriteria: secretMarker,
             brief: secretMarker,
             status: 'cancelled',
-            declineReason: 'background_work_active',
+            declineCode: 'background_work_active',
             createdAt: now,
             updatedAt: now,
           },
@@ -165,6 +165,30 @@ describe('readLocalTelemetrySessionState', () => {
           },
         ])
         .run()
+
+      const fingerprint = 'a'.repeat(64)
+      const promptId = randomUUID()
+      db.drizzle.run(sql`UPDATE role_delegations SET status='awaiting_approval', capability='write',
+        turn_write_access='write', role_persistence='persistent', approval_prompt_json=${JSON.stringify(
+          {
+            promptId,
+            baseKind: 'write_non_git',
+            noGitUndo: true,
+            unconfirmedPriorWrite: true,
+            risk: { bindingGeneration: 1, fingerprint },
+          },
+        )} WHERE target_role_slug='builder'`)
+      const approval = readLocalTelemetrySessionState(db.drizzle, sessionId)
+      expect(approval.recentDelegations.find((d) => d.targetRoleSlug === 'builder')).toMatchObject({
+        approvalBaseKind: 'write_non_git',
+        unconfirmedPriorWrite: true,
+        noGitUndo: true,
+      })
+      expect(JSON.stringify(approval)).not.toContain(fingerprint)
+      expect(JSON.stringify(approval)).not.toContain(promptId)
+      db.drizzle.run(
+        sql`UPDATE role_delegations SET status='failed',approval_prompt_json=NULL WHERE target_role_slug='builder'`,
+      )
 
       const snapshot = readLocalTelemetrySessionState(db.drizzle, sessionId)
       expect(snapshot.session?.id).toBe(sessionId)
@@ -327,7 +351,7 @@ describe('readLocalTelemetrySessionState', () => {
             goal: 'g',
             doneCriteria: 'd',
             brief: 'b',
-            declineReason: 'prep_timeout',
+            declineCode: 'prep_timeout',
             status: 'failed',
             createdAt: now,
             updatedAt: now,
@@ -351,7 +375,8 @@ describe('readLocalTelemetrySessionState', () => {
             goal: 'g',
             doneCriteria: 'd',
             brief: 'b',
-            declineReason: 'handoff_failed: Worktree missing',
+            declineCode: 'handoff_failed',
+            declineReason: 'Worktree missing',
             status: 'failed',
             createdAt: now,
             updatedAt: now,

@@ -980,14 +980,28 @@ export const enConversationCatalog = {
   'conversation.delegation.skip_consult_title': 'Skip consultation',
   'conversation.delegation.write.headline': 'Lead wants {slug} to edit files',
   'conversation.delegation.allow_once': 'Allow once',
+  'conversation.delegation.continue_once': 'Continue once',
   'conversation.delegation.allow_session': 'Allow {slug} in session',
   'conversation.delegation.decline': 'Decline',
   'conversation.delegation.decline_title': 'Decline edit delegation',
+  'conversation.delegation.unconfirmed.headline':
+    '{role}’s previous edit run was interrupted before finishing',
+  'conversation.delegation.unconfirmed.detail': ' — Confirm to continue editing once: {goal}',
+  'conversation.delegation.write_unconfirmed.detail':
+    ' — previous edit run was interrupted before finishing; only one-time approval is available: {goal}',
   'conversation.delegation.write_non_git.detail':
-    ' — not a Git repo, so edits can’t be undone in Pact.',
+    ' — not a Git repo, so edits can’t be undone in Pact: {goal}',
+  'conversation.delegation.write_non_git_unconfirmed.detail':
+    ' — not a Git repo (no Undo in Pact), and the previous edit run was interrupted before finishing: {goal}',
   'conversation.delegation.write_non_git.primary': 'Allow once without Undo',
   'conversation.delegation.limit_write.headline': '{limit} edit delegations reached',
   'conversation.delegation.limit_write.detail': ' — Lead wants {slug} to {goal}',
+  'conversation.delegation.limit_write_unconfirmed.detail':
+    ' — {slug}’s previous edit run was interrupted before finishing; only one-time approval is available: {goal}',
+  'conversation.delegation.limit_write_non_git.detail':
+    ' — not a Git repo (no Undo); only one-time approval is available for {slug}: {goal}',
+  'conversation.delegation.limit_write_non_git_unconfirmed.detail':
+    ' — {slug} is not in a Git repo (no Undo), and its previous edit run was interrupted before finishing: {goal}',
   'conversation.delegation.no_limit_session': 'No limit in this session',
   'conversation.delegation.skip_finish_title': 'Skip and let Lead finish',
   'conversation.delegation.starting': 'Starting…',
@@ -1535,11 +1549,24 @@ export const enConversationCatalog = {
   'conversation.notice.dismiss_aria': 'Dismiss notice',
   'conversation.system.context_carryover':
     'Previous session unavailable · continued with prior context',
+  'conversation.system.continued_in_new_thread': 'Continued in a new thread',
   'conversation.background.strip_hint':
     'Results will arrive automatically; you can still send a message now',
   'conversation.background.strip_hint_queued':
     'Results will arrive automatically; new messages will queue until it finishes',
+  'conversation.background.strip_hint_waiting_write':
+    'Waiting to start {roles}; a new message cancels the waiting {roles}',
+  'conversation.background.strip_hint_waiting_write_queued':
+    'Waiting to start {roles}; new messages will queue until it finishes',
   'conversation.background.stop_button': 'Stop background',
+  'conversation.background.stop_tooltip_waiting_write':
+    'Stop background work and cancel waiting {roles}',
+  'conversation.background.stop_tooltip_running_readonly':
+    'Stop background work only; running {roles} continues',
+  'conversation.background.stop_tooltip_waiting_write_and_running_readonly':
+    'Stop background work and cancel waiting {waitingRoles}; running {runningRoles} continues',
+  'conversation.context_mode.thread_unavailable': 'Unavailable',
+  'conversation.run.preparing': 'Preparing…',
   'conversation.composer.send_again': 'Send again',
   'conversation.queue.paused_background_unconfirmed':
     'Background work could not be confirmed. Resume when ready, or edit or remove this message.',

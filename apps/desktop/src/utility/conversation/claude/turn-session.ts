@@ -406,7 +406,6 @@ export class ClaudeTurnSession {
       },
     })
 
-    runtime.latestExecutorId = this.nativeExecutorId
     runtime.nativeEvidence.delete(input.runId)
     runtime.admitEvidenceCache()
 
@@ -448,6 +447,7 @@ export class ClaudeTurnSession {
 
   private recordEvidence(fact: ClaudeRecordableEvidence): void {
     this.runtime.recordEvidence(this.input, this.resolvedSessionId, fact, {
+      executorId: this.nativeExecutorId,
       includeTurnId: fact.kind === 'missing' ? false : this.turnStarted,
     })
   }
@@ -793,8 +793,7 @@ export class ClaudeTurnSession {
       if (trigger !== 'session_state') this.wakeState = 'confirmed'
       return
     }
-    // In `background_active`, mid-background assistant text without a wake candidate is a
-    // progress update rather than a post-empty wake turn; only tool/control/candidate signals start a wake.
+    // Mid-background text alone is progress. Tool, control or candidate signals start a wake.
     const canStartInBackgroundActive =
       this.postTerminalPhase === 'background_active' &&
       (this.nativeWork.hasWakeCandidate ||
@@ -886,9 +885,7 @@ export class ClaudeTurnSession {
 
   private backgroundWork(): 'working' | 'stoppable' | undefined {
     this.syncLiveBackgroundHandoff()
-    if (this.actorExited || this.readerSettled || this.transportReleased) {
-      return undefined
-    }
+    if (this.actorExited || this.readerSettled || this.transportReleased) return undefined
     if (!this.terminalKnown) {
       if (this.nativeWork.activeTaskCount === 0) return undefined
       return !this.nativeWork.isUnconfirmed &&
@@ -1426,7 +1423,7 @@ export class ClaudeTurnSession {
     })
   }
 
-  /** Bounded `user_stop` exit: awaits drain, Claude 2.1 PID exit (lock release), and query release. */
+  /** Bounded user Stop waits for drain, process exit and Query release. */
   private async awaitUserStopSettlement(stopAbort: RunStopAbortReason): Promise<boolean> {
     this.foregroundReleased = true
     this.cancelWakeTimers('wake')
@@ -1855,6 +1852,7 @@ export class ClaudeTurnSession {
   private registerBackgroundRun(): void {
     this.runtime.backgroundRuns.set(this.input.runId, {
       observation: this.observation,
+      isWakeRunning: () => this.wakeState !== 'idle' || this.postTerminalPhase === 'wake_running',
       isDetached: () => this.foregroundReleased,
       sourceGrant: this.sourceGrant,
       sourceReader: this.sourceReader,
@@ -2381,8 +2379,9 @@ export class ClaudeTurnSession {
       )
     } catch (error) {
       if (this.inputWithheldError) throw this.inputWithheldError
+      const handoffUnavailable = error instanceof ClaudeHandoffUnavailableError
       if (
-        (error instanceof ClaudeHandoffUnavailableError ||
+        (handoffUnavailable ||
           error instanceof NativeInputWithheldError ||
           (error instanceof AgentExecutionError &&
             error.kind === 'user_stopped' &&
@@ -2391,7 +2390,8 @@ export class ClaudeTurnSession {
         !this.session
       ) {
         this.nativeNotStarted = true
-        this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
+        if (!handoffUnavailable || !this.input.expectedBackgroundHandoff)
+          this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
         throw error
       }
       const failure = classifyAgentError(error)

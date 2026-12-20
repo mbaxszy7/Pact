@@ -734,9 +734,7 @@ export class SessionControlToolBroker {
       }
       if (
         this.deps.conversations.archives.blocksSession(targetSession.id) ||
-        this.deps.conversations.nativeRecoveryBlocksInput(targetSession.id, {
-          allowUnconfirmedHistory: true,
-        })
+        this.deps.conversations.nativeRecoveryBlocksInput(targetSession.id, 'interactive_send')
       ) {
         return makeToolError(
           'conflict',

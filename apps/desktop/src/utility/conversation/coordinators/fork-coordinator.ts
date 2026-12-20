@@ -107,7 +107,9 @@ export class ForkCoordinator {
     this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (
       this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
-      this.core.gate.hasSessionOperation(sourceSessionId, input.action !== 'check')
+      this.core.gate.hasSessionOperation(sourceSessionId, {
+        includeBackground: input.action !== 'check',
+      })
     )
       return {
         ok: false,
@@ -182,7 +184,10 @@ export class ForkCoordinator {
         if (input.action === 'prepare')
           return { ok: true, value: { kind: 'prepared', prepared: selection.prepared } }
         if (
-          this.core.gate.hasSessionOperation(sourceSessionId, true, owner) ||
+          this.core.gate.hasSessionOperation(sourceSessionId, {
+            includeBackground: true,
+            ignoreFork: owner,
+          }) ||
           this.core.conversations.sessionHasNativeWork(sourceSessionId)
         )
           throw new Error('The source session started native work. No fork was created.')
@@ -225,7 +230,10 @@ export class ForkCoordinator {
           throw new Error('The source session is being archived or deleted.')
         }
         if (
-          this.core.gate.hasSessionOperation(operation.sourceSessionId, true, owner) ||
+          this.core.gate.hasSessionOperation(operation.sourceSessionId, {
+            includeBackground: true,
+            ignoreFork: owner,
+          }) ||
           this.core.conversations.sessionHasNativeWork(operation.sourceSessionId)
         ) {
           throw new Error(
@@ -240,8 +248,10 @@ export class ForkCoordinator {
       } else {
         continued = true
         owner.completion = this.runForkSide(owner, input.agentId, input.action).finally(() => {
-          if (this.core.nativeForks.get(sourceSessionId) === owner)
+          if (this.core.nativeForks.get(sourceSessionId) === owner) {
             this.core.nativeForks.delete(sourceSessionId)
+            this.core.recovery.scheduleDrainPendingSilentChecks()
+          }
           this.publishMetadataIfExists(input.sessionId)
           if (owner.sourceSessionId !== input.sessionId) {
             this.publishMetadataIfExists(owner.sourceSessionId)
@@ -268,6 +278,7 @@ export class ForkCoordinator {
     } finally {
       if (!continued && this.core.nativeForks.get(sourceSessionId) === owner) {
         this.core.nativeForks.delete(sourceSessionId)
+        this.core.recovery.scheduleDrainPendingSilentChecks()
         this.publishMetadataIfExists(sourceSessionId)
       }
     }
@@ -368,7 +379,7 @@ export class ForkCoordinator {
     this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (
       this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
-      this.core.gate.hasSessionOperation(input.sessionId, true)
+      this.core.gate.hasSessionOperation(input.sessionId, { includeBackground: true })
     ) {
       return {
         ok: false,
@@ -475,7 +486,10 @@ export class ForkCoordinator {
         throw new Error('Restore and fork preparation was cancelled.')
       }
       if (
-        this.core.gate.hasSessionOperation(input.sessionId, true, owner) ||
+        this.core.gate.hasSessionOperation(input.sessionId, {
+          includeBackground: true,
+          ignoreFork: owner,
+        }) ||
         this.core.conversations.sessionHasNativeWork(input.sessionId)
       ) {
         throw new Error('The source session started native work. No files were changed.')
@@ -528,7 +542,10 @@ export class ForkCoordinator {
                 throw new Error('Restore completed, but forking was cancelled.')
               }
               if (
-                this.core.gate.hasSessionOperation(input.sessionId, true, owner) ||
+                this.core.gate.hasSessionOperation(input.sessionId, {
+                  includeBackground: true,
+                  ignoreFork: owner,
+                }) ||
                 this.core.conversations.sessionHasNativeWork(input.sessionId)
               ) {
                 throw new Error(
@@ -633,6 +650,7 @@ export class ForkCoordinator {
     } finally {
       if (!continued && this.core.nativeForks.get(input.sessionId) === owner) {
         this.core.nativeForks.delete(input.sessionId)
+        this.core.recovery.scheduleDrainPendingSilentChecks()
         this.publishMetadataIfExists(input.sessionId)
       }
     }
@@ -705,8 +723,10 @@ export class ForkCoordinator {
     )
       .then(() => undefined)
       .finally(() => {
-        if (this.core.nativeForks.get(sourceSessionId) === owner)
+        if (this.core.nativeForks.get(sourceSessionId) === owner) {
           this.core.nativeForks.delete(sourceSessionId)
+          this.core.recovery.scheduleDrainPendingSilentChecks()
+        }
         this.publishMetadataIfExists(sourceSessionId)
       })
   }
@@ -1013,7 +1033,10 @@ export class ForkCoordinator {
           )
         const operation = this.core.conversations.forkOperation(sessionId)!
         if (
-          this.core.gate.hasSessionOperation(operation.sourceSessionId, true, owner) ||
+          this.core.gate.hasSessionOperation(operation.sourceSessionId, {
+            includeBackground: true,
+            ignoreFork: owner,
+          }) ||
           this.core.conversations.sessionHasNativeWork(operation.sourceSessionId)
         )
           throw new Error(

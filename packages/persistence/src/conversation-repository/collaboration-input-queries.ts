@@ -76,6 +76,7 @@ import {
   saveCollaboration,
   finishCollaboration,
 } from './collaboration-stage-queries.js'
+import { supersedeUnstartedWriteDelegationsForUserInputTx } from './delegation-user-input.js'
 import { storedReceivedMetadata } from './helpers.js'
 import {
   recoverInterruptedReadOnlyGitAudits,
@@ -128,7 +129,7 @@ export function assertDecisionInput(
     previous &&
     ((previous.dispatchPhase === 'ended' && previous.nativeEffectsState === 'settled') ||
       workflowInputWasNotSent(repo, previous)) &&
-    !repo.nativeRecoveryBlocksInput(input.sessionId, { allowUnconfirmedHistory: true })
+    !repo.nativeRecoveryBlocksInput(input.sessionId, 'interactive_send')
   if (
     !task ||
     !decision ||
@@ -314,7 +315,7 @@ function freezeReplyCheckpoint(
     status === 'complete' ||
     (mode === 'ask_only' && actor !== collaborationAskActor(task)) ||
     !collaborationAskAvailable(task) ||
-    repo.nativeRecoveryBlocksInput(task.sessionId, { allowUnconfirmedHistory: true }) ||
+    repo.nativeRecoveryBlocksInput(task.sessionId, 'interactive_send') ||
     repo.hasPendingRoutedContinuation(task.sessionId)
   )
     return undefined
@@ -805,8 +806,24 @@ export function receiveCollaborationInput(
         throw new RunOperationConflictError(resolvedResume.message)
       }
     }
+    const now = new Date().toISOString()
+    const superseded =
+      !session.parentSessionId &&
+      !isExternalOrigin &&
+      !inTaskReview &&
+      !input.replyToDecision &&
+      !askOnly
+        ? supersedeUnstartedWriteDelegationsForUserInputTx(
+            repo,
+            repo.database,
+            input.sessionId,
+            now,
+            { anchorRunId },
+          )
+        : undefined
     const metadata = JSON.stringify(
       collaborationReceivedMetadataSchema.parse({
+        ...superseded,
         workflowCommand,
         ...(inTaskReview ? { inTaskReview: true } : {}),
         ...(input.routeIntent ? { routeIntent: input.routeIntent } : {}),
@@ -837,7 +854,6 @@ export function receiveCollaborationInput(
     )
     if (Buffer.byteLength(metadata) > 64 * 1024)
       throw new RunOperationConflictError('Received metadata exceeds 64 KiB.')
-    const now = new Date().toISOString()
     const queuedReturnId =
       input.returnedInputOperationId ??
       (!isExternalOrigin && freezeDrafts
@@ -962,32 +978,6 @@ export function receiveCollaborationInput(
       repo.consumeQueuedReturn(input.sessionId, input.queueReturnOperationId)
     }
     if (effectiveTask && !workflowCommand && !inTaskReview) {
-      if (!askOnly && effectiveTask.awaitingDelegationId) {
-        const cancelled = repo.database
-          .update(roleDelegations)
-          .set({
-            status: 'cancelled',
-            declineReason: 'superseded_by_user_input',
-            resumeClaimedAt: now,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(roleDelegations.id, effectiveTask.awaitingDelegationId),
-              eq(roleDelegations.sessionId, input.sessionId),
-              inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
-            ),
-          )
-          .returning({ id: roleDelegations.id })
-          .get()
-        if (cancelled) {
-          saveCollaboration(repo, {
-            ...effectiveTask,
-            awaitingDelegationId: undefined,
-            revision: effectiveTask.revision + 1,
-          })
-        }
-      }
       repo.registerWorkflowInput(input.sessionId, input.clientMessageId, askOnly)
     }
     const handoffUpdatedRunIds = input.leadHandoffRunId
@@ -1356,8 +1346,9 @@ export function recoverCollaborationTasks(repo: ConversationRepositoryHost): voi
   repo.database
     .update(roleDelegations)
     .set({
+      approvalPromptJson: null,
       status: 'cancelled',
-      declineReason: 'application_restarted',
+      declineCode: 'application_restarted',
       clarificationJson: sql`CASE WHEN json_extract(${roleDelegations.clarificationJson}, '$.status') IN ('pending_user', 'pending_lead') THEN NULL ELSE ${roleDelegations.clarificationJson} END`,
       resumeClaimedAt: restartNow,
       updatedAt: restartNow,

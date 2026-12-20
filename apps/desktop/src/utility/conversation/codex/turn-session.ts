@@ -800,227 +800,242 @@ export class CodexTurnSession {
           signal,
           waitForLocalWriterRelease: this.runtime.writerReleaseTracker
             ? async (occupiedThreadId, waitSignal) => {
-                const released = await this.runtime.writerReleaseTracker!.waitForRelease(
-                  occupiedThreadId,
-                  activeConnection.executorId,
-                  waitSignal,
-                )
-                if (released) {
-                  const hash = createHash('sha256')
-                    .update(occupiedThreadId)
-                    .digest('hex')
-                    .slice(0, 16)
-                  recordDiagnostic({
-                    operation: 'native_check',
-                    phase: 'completed',
-                    level: 'info',
-                    scope: 'run',
-                    sessionId: input.sessionId,
-                    runId: input.runId,
-                    agentId: 'codex',
-                    codexOccupied: {
-                      nativeSessionHash: hash,
-                      bindingGeneration: input.bindingGeneration ?? 1,
-                      occupiedRecoveryMode: 'internal_retry',
-                    },
-                  })
+                const waitStartedAt = Date.now()
+                const hash = createHash('sha256')
+                  .update(occupiedThreadId)
+                  .digest('hex')
+                  .slice(0, 16)
+                input.host?.lifecycle?.onPreparationWait?.(true)
+                let released = false
+                try {
+                  released = await this.runtime.writerReleaseTracker!.waitForRelease(
+                    occupiedThreadId,
+                    activeConnection.executorId,
+                    waitSignal,
+                  )
+                } finally {
+                  input.host?.lifecycle?.onPreparationWait?.(false)
                 }
+                recordDiagnostic({
+                  operation: 'native_check',
+                  phase: waitSignal.aborted ? 'interrupted' : released ? 'completed' : 'timeout',
+                  level: 'info',
+                  scope: 'run',
+                  sessionId: input.sessionId,
+                  runId: input.runId,
+                  agentId: 'codex',
+                  ...(released || waitSignal.aborted ? {} : { code: 'native_session_occupied' }),
+                  durationMs: Date.now() - waitStartedAt,
+                  codexOccupied: {
+                    nativeSessionHash: hash,
+                    bindingGeneration: input.bindingGeneration ?? 1,
+                    occupiedRecoveryMode: 'internal_retry',
+                  },
+                })
                 return released
               }
             : undefined,
           tryAutoForkOccupied:
             input.host?.lifecycle?.commitOccupiedForkRebind && !expectedRecovery
               ? async (occupiedThreadId, forkSignal) => {
+                  const forkStartedAt = Date.now()
                   const hash = createHash('sha256')
                     .update(occupiedThreadId)
                     .digest('hex')
                     .slice(0, 16)
+                  input.host?.lifecycle?.onPreparationWait?.(true)
                   try {
-                    const readResp = await activeConnection.request(
-                      'thread/read',
-                      { threadId: occupiedThreadId, includeTurns: false },
-                      { timeoutMs: 1_500, signal: forkSignal },
-                    )
-                    if (Reflect.get(readResp, 'error')) {
+                    try {
+                      const readResp = await activeConnection.request(
+                        'thread/read',
+                        { threadId: occupiedThreadId, includeTurns: false },
+                        { timeoutMs: 1_500, signal: forkSignal },
+                      )
+                      if (Reflect.get(readResp, 'error')) {
+                        return { status: 'unavailable' }
+                      }
+                      const readResult = Reflect.get(readResp, 'result')
+                      const readThread =
+                        readResult && typeof readResult === 'object'
+                          ? Reflect.get(readResult, 'thread')
+                          : undefined
+                      if (
+                        !readThread ||
+                        typeof readThread !== 'object' ||
+                        Reflect.get(readThread, 'id') !== occupiedThreadId
+                      ) {
+                        return { status: 'unavailable' }
+                      }
+                      const statusObj = Reflect.get(readThread, 'status')
+                      const statusType =
+                        statusObj && typeof statusObj === 'object'
+                          ? Reflect.get(statusObj, 'type')
+                          : undefined
+                      // Only silently auto-fork when thread/read positively proves `idle`.
+                      // Cross-process writers appear as `notLoaded` on our own app-server and may
+                      // still be actively mutating the workspace; require explicit user `fork_continue`.
+                      if (statusType !== 'idle') {
+                        const reportedStatus =
+                          statusType === 'active'
+                            ? 'active'
+                            : statusType === 'notLoaded'
+                              ? 'not_loaded'
+                              : statusType === 'systemError'
+                                ? 'system_error'
+                                : 'unknown'
+                        recordDiagnostic({
+                          operation: 'native_check',
+                          phase: 'blocked',
+                          level: 'info',
+                          scope: 'run',
+                          sessionId: input.sessionId,
+                          runId: input.runId,
+                          agentId: 'codex',
+                          code: 'native_session_occupied',
+                          durationMs: Date.now() - forkStartedAt,
+                          codexOccupied: {
+                            nativeSessionHash: hash,
+                            bindingGeneration: input.bindingGeneration ?? 1,
+                            occupiedRemoteStatus: reportedStatus,
+                          },
+                        })
+                        return { status: 'remote_active' }
+                      }
+                    } catch (readError) {
+                      if (forkSignal.aborted) throw readError
                       return { status: 'unavailable' }
                     }
-                    const readResult = Reflect.get(readResp, 'result')
-                    const readThread =
-                      readResult && typeof readResult === 'object'
-                        ? Reflect.get(readResult, 'thread')
+                    if (forkSignal.aborted) {
+                      throw forkSignal.reason instanceof Error
+                        ? forkSignal.reason
+                        : new Error('Auto-fork cancelled.')
+                    }
+
+                    const cleanupUncommittedFork = (uncommittedId: string): void => {
+                      void unsubscribeAndConfirmCodexThreadUnload(
+                        activeConnection,
+                        uncommittedId,
+                        1_000,
+                      ).then((unloaded) => {
+                        if (!unloaded) {
+                          this.runtime.connections.rememberThread(uncommittedId)
+                          this.runtime.loadedThreadOwnersEvicted = true
+                        }
+                        return undefined
+                      })
+                    }
+
+                    const forkConfig = Object.fromEntries(
+                      Object.entries(toolConfig.config).filter(
+                        ([key, value]) =>
+                          key !== 'sandbox_workspace_write' ||
+                          (value !== null && typeof value === 'object' && !Array.isArray(value)),
+                      ),
+                    )
+                    const forkParams: Record<string, unknown> = {
+                      threadId: occupiedThreadId,
+                      cwd: input.cwd,
+                      excludeTurns: true,
+                      deferGoalContinuation: true,
+                      config: {
+                        ...forkConfig,
+                        ...(input.effort ? { model_reasoning_effort: input.effort } : {}),
+                      },
+                      ...toolConfig.nativePolicy,
+                      ...(input.model ? { model: input.model } : {}),
+                    }
+
+                    let forkResp: object
+                    try {
+                      const forkOp = activeConnection.requestOwned('thread/fork', forkParams, {
+                        timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
+                        signal: forkSignal,
+                        onLateReply: (lateMsg) => {
+                          if (Reflect.get(lateMsg, 'error')) return
+                          const lateRes = Reflect.get(lateMsg, 'result')
+                          const lateThread =
+                            lateRes && typeof lateRes === 'object'
+                              ? Reflect.get(lateRes, 'thread')
+                              : undefined
+                          const lateId =
+                            lateThread && typeof lateThread === 'object'
+                              ? Reflect.get(lateThread, 'id')
+                              : undefined
+                          if (typeof lateId === 'string' && lateId && lateId !== occupiedThreadId) {
+                            cleanupUncommittedFork(lateId)
+                          }
+                        },
+                      })
+                      forkResp = await forkOp.result
+                    } catch (forkError) {
+                      if (forkSignal.aborted) throw forkError
+                      return { status: 'unavailable' }
+                    }
+                    if (Reflect.get(forkResp, 'error')) return { status: 'unavailable' }
+                    const forkResult = Reflect.get(forkResp, 'result')
+                    const forkThread =
+                      forkResult && typeof forkResult === 'object'
+                        ? Reflect.get(forkResult, 'thread')
+                        : undefined
+                    const forkedThreadId =
+                      forkThread && typeof forkThread === 'object'
+                        ? Reflect.get(forkThread, 'id')
                         : undefined
                     if (
-                      !readThread ||
-                      typeof readThread !== 'object' ||
-                      Reflect.get(readThread, 'id') !== occupiedThreadId
+                      typeof forkedThreadId !== 'string' ||
+                      !forkedThreadId ||
+                      forkedThreadId === occupiedThreadId
                     ) {
                       return { status: 'unavailable' }
                     }
-                    const statusObj = Reflect.get(readThread, 'status')
-                    const statusType =
-                      statusObj && typeof statusObj === 'object'
-                        ? Reflect.get(statusObj, 'type')
-                        : undefined
-                    // Only silently auto-fork when thread/read positively proves `idle`.
-                    // Cross-process writers appear as `notLoaded` on our own app-server and may
-                    // still be actively mutating the workspace; require explicit user `fork_continue`.
-                    if (statusType !== 'idle') {
-                      const reportedStatus =
-                        statusType === 'active'
-                          ? 'active'
-                          : statusType === 'notLoaded'
-                            ? 'not_loaded'
-                            : statusType === 'systemError'
-                              ? 'system_error'
-                              : 'unknown'
-                      recordDiagnostic({
-                        operation: 'native_check',
-                        phase: 'blocked',
-                        level: 'info',
-                        scope: 'run',
-                        sessionId: input.sessionId,
-                        runId: input.runId,
-                        agentId: 'codex',
-                        code: 'native_session_occupied',
-                        codexOccupied: {
-                          nativeSessionHash: hash,
-                          bindingGeneration: input.bindingGeneration ?? 1,
-                          occupiedRemoteStatus: reportedStatus,
-                        },
-                      })
-                      return { status: 'remote_active' }
+                    if (forkSignal.aborted) {
+                      cleanupUncommittedFork(forkedThreadId)
+                      throw forkSignal.reason instanceof Error
+                        ? forkSignal.reason
+                        : new Error('Auto-fork cancelled before commit.')
                     }
-                  } catch (readError) {
-                    if (forkSignal.aborted) throw readError
-                    return { status: 'unavailable' }
-                  }
-                  if (forkSignal.aborted) {
-                    throw forkSignal.reason instanceof Error
-                      ? forkSignal.reason
-                      : new Error('Auto-fork cancelled.')
-                  }
-
-                  const cleanupUncommittedFork = (uncommittedId: string): void => {
-                    void unsubscribeAndConfirmCodexThreadUnload(
-                      activeConnection,
-                      uncommittedId,
-                      1_000,
-                    ).then((unloaded) => {
-                      if (!unloaded) {
-                        this.runtime.connections.rememberThread(uncommittedId)
-                        this.runtime.loadedThreadOwnersEvicted = true
-                      }
-                      return undefined
-                    })
-                  }
-
-                  const forkConfig = Object.fromEntries(
-                    Object.entries(toolConfig.config).filter(
-                      ([key, value]) =>
-                        key !== 'sandbox_workspace_write' ||
-                        (value !== null && typeof value === 'object' && !Array.isArray(value)),
-                    ),
-                  )
-                  const forkParams: Record<string, unknown> = {
-                    threadId: occupiedThreadId,
-                    cwd: input.cwd,
-                    excludeTurns: true,
-                    deferGoalContinuation: true,
-                    config: {
-                      ...forkConfig,
-                      ...(input.effort ? { model_reasoning_effort: input.effort } : {}),
-                    },
-                    ...toolConfig.nativePolicy,
-                    ...(input.model ? { model: input.model } : {}),
-                  }
-
-                  let forkResp: object
-                  try {
-                    const forkOp = activeConnection.requestOwned('thread/fork', forkParams, {
-                      timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
-                      signal: forkSignal,
-                      onLateReply: (lateMsg) => {
-                        if (Reflect.get(lateMsg, 'error')) return
-                        const lateRes = Reflect.get(lateMsg, 'result')
-                        const lateThread =
-                          lateRes && typeof lateRes === 'object'
-                            ? Reflect.get(lateRes, 'thread')
-                            : undefined
-                        const lateId =
-                          lateThread && typeof lateThread === 'object'
-                            ? Reflect.get(lateThread, 'id')
-                            : undefined
-                        if (typeof lateId === 'string' && lateId && lateId !== occupiedThreadId) {
-                          cleanupUncommittedFork(lateId)
-                        }
+                    let committed:
+                      | { readonly ok: true; readonly bindingGeneration: number }
+                      | { readonly ok: false }
+                      | undefined
+                    try {
+                      committed = input.host?.lifecycle?.commitOccupiedForkRebind?.({
+                        oldNativeSessionId: occupiedThreadId,
+                        newNativeSessionId: forkedThreadId,
+                        executorId: activeConnection.executorId,
+                      })
+                    } catch (commitError) {
+                      cleanupUncommittedFork(forkedThreadId)
+                      throw commitError
+                    }
+                    if (!committed?.ok) {
+                      cleanupUncommittedFork(forkedThreadId)
+                      return { status: 'unavailable' }
+                    }
+                    recordDiagnostic({
+                      operation: 'native_check',
+                      phase: 'completed',
+                      level: 'info',
+                      scope: 'run',
+                      sessionId: input.sessionId,
+                      runId: input.runId,
+                      agentId: 'codex',
+                      durationMs: Date.now() - forkStartedAt,
+                      codexOccupied: {
+                        nativeSessionHash: hash,
+                        bindingGeneration: committed.bindingGeneration,
+                        occupiedRecoveryMode: 'auto_fork',
+                        occupiedRemoteStatus: 'idle',
                       },
                     })
-                    forkResp = await forkOp.result
-                  } catch (forkError) {
-                    if (forkSignal.aborted) throw forkError
-                    return { status: 'unavailable' }
-                  }
-                  if (Reflect.get(forkResp, 'error')) return { status: 'unavailable' }
-                  const forkResult = Reflect.get(forkResp, 'result')
-                  const forkThread =
-                    forkResult && typeof forkResult === 'object'
-                      ? Reflect.get(forkResult, 'thread')
-                      : undefined
-                  const forkedThreadId =
-                    forkThread && typeof forkThread === 'object'
-                      ? Reflect.get(forkThread, 'id')
-                      : undefined
-                  if (
-                    typeof forkedThreadId !== 'string' ||
-                    !forkedThreadId ||
-                    forkedThreadId === occupiedThreadId
-                  ) {
-                    return { status: 'unavailable' }
-                  }
-                  if (forkSignal.aborted) {
-                    cleanupUncommittedFork(forkedThreadId)
-                    throw forkSignal.reason instanceof Error
-                      ? forkSignal.reason
-                      : new Error('Auto-fork cancelled before commit.')
-                  }
-                  let committed:
-                    | { readonly ok: true; readonly bindingGeneration: number }
-                    | { readonly ok: false }
-                    | undefined
-                  try {
-                    committed = input.host?.lifecycle?.commitOccupiedForkRebind?.({
-                      oldNativeSessionId: occupiedThreadId,
-                      newNativeSessionId: forkedThreadId,
-                      executorId: activeConnection.executorId,
-                    })
-                  } catch (commitError) {
-                    cleanupUncommittedFork(forkedThreadId)
-                    throw commitError
-                  }
-                  if (!committed?.ok) {
-                    cleanupUncommittedFork(forkedThreadId)
-                    return { status: 'unavailable' }
-                  }
-                  recordDiagnostic({
-                    operation: 'native_check',
-                    phase: 'completed',
-                    level: 'info',
-                    scope: 'run',
-                    sessionId: input.sessionId,
-                    runId: input.runId,
-                    agentId: 'codex',
-                    codexOccupied: {
-                      nativeSessionHash: hash,
-                      bindingGeneration: committed.bindingGeneration,
-                      occupiedRecoveryMode: 'auto_fork',
-                      occupiedRemoteStatus: 'idle',
-                    },
-                  })
-                  return {
-                    status: 'forked',
-                    response: forkResp,
-                    forkedThreadId,
-                    newBindingGeneration: committed.bindingGeneration,
+                    return {
+                      status: 'forked',
+                      response: forkResp,
+                      forkedThreadId,
+                      newBindingGeneration: committed.bindingGeneration,
+                    }
+                  } finally {
+                    input.host?.lifecycle?.onPreparationWait?.(false)
                   }
                 }
               : undefined,

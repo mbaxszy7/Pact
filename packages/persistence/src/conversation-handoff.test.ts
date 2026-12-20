@@ -672,7 +672,7 @@ describe('Conversation handoff through the repository Interface', () => {
       complete(f, second.run.id, 'codex', 'Second answer')
 
       f.repo.markNativeContextsMissing(f.sessionId, ['codex'])
-      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(true)
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true)
       const rebuildId = randomUUID()
       expect(
         f.repo.beginNativeRebuild({
@@ -741,7 +741,7 @@ describe('Conversation handoff through the repository Interface', () => {
           rebuiltThroughSequence: throughSequence,
         },
       ])
-      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(false)
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(false)
 
       const interrupted = start(f, 'codex', 'Interrupted after recovery')
       f.repo.applyEvent(f.sessionId, interrupted.run.id, {

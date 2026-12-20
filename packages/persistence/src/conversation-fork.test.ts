@@ -746,7 +746,9 @@ describe('Frozen Fork through ConversationRepository', () => {
     db.conversationRepository.recoverForkIntents()
     expect(db.sessionRepository.find(operation.sessionId)!.activity.state).toBe('error')
     expect(db.conversationRepository.read(operation.sessionId).messages).toHaveLength(4)
-    expect(db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId)).toBe(true)
+    expect(db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId, 'strict')).toBe(
+      true,
+    )
     expect(
       db.conversationRepository
         .forkOperation(operation.sessionId)!
@@ -768,10 +770,14 @@ describe('Frozen Fork through ConversationRepository', () => {
       )
     }
     expect(db.conversationRepository.forkOperation(operation.sessionId)!.ready).toBe(true)
-    expect(db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId)).toBe(false)
+    expect(db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId, 'strict')).toBe(
+      false,
+    )
     db.drizzle.delete(nativeAgentContexts).where(eq(nativeAgentContexts.agentId, 'claude')).run()
     expect(db.conversationRepository.forkOperation(operation.sessionId)!.ready).toBe(false)
-    expect(db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId)).toBe(true)
+    expect(db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId, 'strict')).toBe(
+      true,
+    )
     expect(db.sessionRepository.find(operation.sessionId)!.activity.state).toBe('error')
   })
 

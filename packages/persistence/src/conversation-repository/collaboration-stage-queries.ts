@@ -47,6 +47,7 @@ import {
   workflowInputWasNotSent,
 } from './collaboration-document-queries.js'
 import { storedReceivedMetadata } from './helpers.js'
+import { hasOutputUnavailable } from './run-lifecycle-recovery-queries.js'
 import { RunOperationConflictError } from './types.js'
 
 function incompleteWrite(row: { kind: string | null; code: string | null }) {
@@ -859,7 +860,19 @@ export function finishCollaboration(
       }
       return
     }
-    if (nativeCompleted && !repo.hasCompleteResponse(runId) && run.status !== 'completed') return
+    const coldMissingOutput =
+      run.rolePersistence === 'ephemeral_cold' &&
+      run.status === 'interrupted' &&
+      run.dispatchPhase === 'ended' &&
+      run.nativeOutcome === 'completed' &&
+      !hasOutputUnavailable(repo, runId)
+    if (
+      nativeCompleted &&
+      !repo.hasCompleteResponse(runId) &&
+      run.status !== 'completed' &&
+      !coldMissingOutput
+    )
+      return
     if (!nativeCompleted) {
       const ended = run.dispatchPhase === 'ended'
       Object.assign(
@@ -967,8 +980,9 @@ export function finishCollaboration(
         repo.database
           .update(roleDelegations)
           .set({
+            approvalPromptJson: null,
             status: 'cancelled',
-            declineReason: supersededInput
+            declineCode: supersededInput
               ? 'superseded_by_user_input'
               : planCaptureFailed
                 ? 'superseded_by_plan_capture_failure'
@@ -1104,8 +1118,9 @@ export function finishCollaboration(
         repo.database
           .update(roleDelegations)
           .set({
+            approvalPromptJson: null,
             status: 'cancelled',
-            declineReason: supersededInput
+            declineCode: supersededInput
               ? 'superseded_by_user_input'
               : 'superseded_by_plan_submission',
             resumeClaimedAt: now,
@@ -1219,8 +1234,9 @@ export function finishCollaboration(
         repo.database
           .update(roleDelegations)
           .set({
+            approvalPromptJson: null,
             status: 'cancelled',
-            declineReason: supersededInput
+            declineCode: supersededInput
               ? 'superseded_by_user_input'
               : 'superseded_by_plan_submission',
             resumeClaimedAt: now,

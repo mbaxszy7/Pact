@@ -1618,7 +1618,7 @@ describe('Conversation resident window', () => {
     const del5Skipped: RoleDelegationSummary = {
       ...initial6[4]!,
       status: 'declined',
-      declineReason: USER_SKIPPED_QUEUED_REASON,
+      declineCode: USER_SKIPPED_QUEUED_REASON,
       updatedAt: '2026-09-26T00:02:00.000Z',
     }
     const wSkipped = mergeConversationPatch(w0, {
@@ -1705,7 +1705,7 @@ describe('Conversation resident window', () => {
     const del5CancelledAfterRunA: RoleDelegationSummary = {
       ...del5Pending,
       status: 'cancelled',
-      declineReason: 'loop_breaker_paused',
+      declineCode: 'loop_breaker_paused',
       updatedAt: '2026-09-26T00:03:05.000Z',
     }
     const pCancelled = page([user], { observationSequence: 1 })

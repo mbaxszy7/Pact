@@ -11,11 +11,10 @@ import type {
   NativeInputValues,
   NativePermissionRequest,
   RevokeDelegationPolicyInput,
-  RoleDelegationApprovalKind,
-  RoleDelegationDecision,
   RpcResult,
   RuntimeAgentId,
   SessionCatalogChange,
+  SessionRoleDelegationRespondInput,
   SkillSelection,
   TerminalAttachmentDraft,
 } from '@pact/contracts'
@@ -816,12 +815,7 @@ export interface ConversationFlow {
     decision: import('@pact/contracts').NativePermissionDecision,
   ): Promise<boolean>
   respondNativeInput(input: import('@pact/contracts').NativeInputRespond): Promise<boolean>
-  respondRoleDelegation?(
-    delegationId: string,
-    decision: RoleDelegationDecision,
-    expectedApprovalKind?: RoleDelegationApprovalKind,
-    answer?: string | { optionIndex: number },
-  ): Promise<boolean>
+  respondRoleDelegation?(input: SessionRoleDelegationRespondInput): Promise<boolean>
   revokeDelegationPolicy?(input: Omit<RevokeDelegationPolicyInput, 'sessionId'>): Promise<boolean>
   nativeInputDrafts: Record<string, NativeInputDraft>
   setNativeInputDraft(

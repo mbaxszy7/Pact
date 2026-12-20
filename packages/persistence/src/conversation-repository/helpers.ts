@@ -50,6 +50,17 @@ import {
 } from './types.js'
 
 export const CONTEXT_CARRYOVER_MARKER = 'pact:system:context_carryover'
+export const CONTINUED_IN_NEW_THREAD_MARKER = 'pact:system:continued_in_new_thread'
+
+export function systemKindForMessage(
+  role: string,
+  content: string,
+): 'context_carryover' | 'continued_in_new_thread' | undefined {
+  if (role !== 'system') return undefined
+  if (content === CONTEXT_CARRYOVER_MARKER) return 'context_carryover'
+  if (content === CONTINUED_IN_NEW_THREAD_MARKER) return 'continued_in_new_thread'
+  return undefined
+}
 
 export function clearStaleDelegationResumeFailuresTx(
   transaction: Pick<PactDrizzleDatabase, 'update'>,

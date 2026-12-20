@@ -57,6 +57,10 @@ export {
   type SessionSearchMessageHit,
   type SessionSearchMessagesResult,
 } from './conversation-repository/context-engine-queries.js'
+export type {
+  NativeRecoveryBlockMode,
+  NativeRecoveryScope,
+} from './conversation-repository/native-recovery-block-queries.js'
 export { ProjectCatalogRepository } from './project-catalog-repository.js'
 export {
   ProjectScriptsLimitError,
@@ -108,7 +112,7 @@ export {
 export { fitTextToBudget } from './side-chat-cutoff-storage.js'
 export type { SessionHistoryScope } from './conversation-repository/session-history-queries.js'
 export { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
-export { resolveWriteDelegationApprovalKind } from './conversation-repository/role-delegation-queries.js'
+export { resolveWriteDelegationApprovalBaseKind } from './conversation-repository/role-delegation-queries.js'
 export {
   WorkspaceChangesRepository,
   compareUtf8Path,

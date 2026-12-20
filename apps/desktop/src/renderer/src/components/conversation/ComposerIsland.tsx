@@ -18,6 +18,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -870,6 +871,21 @@ function InteractiveComposerIsland({
       })
   }, [activeSkillId, skillComposer.revealActive])
 
+  const suppressedUnconfirmedRoleIds = useMemo(() => {
+    if (isSideChat || !delegationProposalBar) return undefined
+    const roleIds = new Set<string>()
+    for (const entry of snapshot?.delegations ?? []) {
+      if (
+        entry.status === 'awaiting_approval' &&
+        entry.clarification?.status !== 'pending_user' &&
+        entry.approvalPrompt?.unconfirmedPriorWrite
+      ) {
+        roleIds.add(entry.targetRoleId)
+      }
+    }
+    return roleIds.size > 0 ? roleIds : undefined
+  }, [delegationProposalBar, isSideChat, snapshot?.delegations])
+
   return (
     <div
       data-pact-surface
@@ -985,6 +1001,7 @@ function InteractiveComposerIsland({
           <SessionWarningCard
             value={visibleSessionIssues}
             enabled={agentActionsEnabled}
+            suppressedUnconfirmedRoleIds={suppressedUnconfirmedRoleIds}
             stoppingBackgroundRunId={stoppingBackgroundRunId}
             onStopBackground={onStopBackground}
             onOpenSetup={onOpenSetup}

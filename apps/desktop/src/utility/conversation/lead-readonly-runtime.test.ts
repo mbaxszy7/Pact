@@ -948,7 +948,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       sessionId: f.sessionId,
       delegationId: initDel.id,
       decision: 'allow_once',
-      expectedApprovalKind: 'write_git',
+      expectedPromptId: initDel.approvalPrompt!.promptId,
     })
     await f.waitForIdle()
 
@@ -986,7 +986,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       sessionId: f.sessionId,
       delegationId: skipDel.id,
       decision: 'decline',
-      expectedApprovalKind: 'write_git',
+      expectedPromptId: skipDel.approvalPrompt!.promptId,
     })
     await f.waitForIdle(f.sessionId, 'outcomeA-skip')
     task = f.db.conversationRepository.collaboration(f.sessionId)!
@@ -1013,7 +1013,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       sessionId: f.sessionId,
       delegationId: failDel.id,
       decision: 'allow_once',
-      expectedApprovalKind: 'write_git',
+      expectedPromptId: failDel.approvalPrompt!.promptId,
     })
     await f.waitForIdle(f.sessionId, 'outcomeB-fail')
     task = f.db.conversationRepository.collaboration(f.sessionId)!
@@ -1043,7 +1043,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       sessionId: f.sessionId,
       delegationId: stopDel.id,
       decision: 'allow_once',
-      expectedApprovalKind: 'write_git',
+      expectedPromptId: stopDel.approvalPrompt!.promptId,
     })
     const stoppedCoderRun = await f.waitUntilEvent('outcomeC-coder-running', () => {
       const latest = harness.runs.at(-1)
@@ -1101,7 +1101,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       sessionId: f.sessionId,
       delegationId: okDel.id,
       decision: 'allow_once',
-      expectedApprovalKind: 'write_git',
+      expectedPromptId: okDel.approvalPrompt!.promptId,
     })
     await f.waitForIdle(f.sessionId, 'outcomeD-ok')
     task = f.db.conversationRepository.collaboration(f.sessionId)!

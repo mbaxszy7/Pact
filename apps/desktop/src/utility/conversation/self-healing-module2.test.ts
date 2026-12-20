@@ -773,9 +773,7 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
           hasUnsettledRun: false,
         }),
       ).toBe(true)
-      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, { allowUnconfirmedHistory: true })).toBe(
-        false,
-      )
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'interactive_send')).toBe(false)
 
       // Fresh /plan workflow start must succeed and reset continuationState from passive recovery_required back to ready.
       expect((await f.send('/plan Continue after disconnect')).ok).toBe(true)
@@ -1108,12 +1106,8 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
         `INSERT INTO native_rebuild_operations (id, session_id, role_id, agent_id, old_generation, stage, native_work_state, abandon, created_at, updated_at)
          VALUES ('${randomUUID()}', '${f.sessionId}', 'legacy:claude', 'claude', 1, 'unconfirmed', 'unknown', 0, '${now}', '${now}')`,
       )
-      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, { allowUnconfirmedHistory: true })).toBe(
-        false,
-      )
-      expect(
-        f.repo.nativeRecoveryBlocksInput(f.sessionId, { allowUnconfirmedHistory: false }),
-      ).toBe(true)
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'interactive_send')).toBe(false)
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true)
       const sent = await f.send('Explicit Lead Send succeeds despite legacy unconfirmed rebuild')
       expect(sent.ok).toBe(true)
       await f.waitIdle()
@@ -1415,11 +1409,20 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
           answer: 'Yes',
           resolvedBy: 'lead',
         })
+        expect(
+          db1.conversationRepository.getRoleDelegation(delegationAId)?.approvalPrompt,
+        ).toMatchObject({
+          baseKind: 'read_only_ask',
+          promptId: expect.any(String),
+        })
         const attempt2 = db1.conversationRepository.beginDelegatedSpecialistRun({
           delegationId: delegationAId,
           authorization: { mode: 'user_approved', isGitRepo: true },
         })
         if (!attempt2.ok) throw new Error(`Expected attempt2 ok: ${attempt2.reason}`)
+        expect(
+          db1.conversationRepository.getRoleDelegation(delegationAId)?.approvalPrompt,
+        ).toBeUndefined()
         db1.conversationRepository.applyEvent(sessionId, attempt2.run.id, {
           type: 'turn.completed',
           agentId: 'codex',
@@ -1473,17 +1476,17 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
           { fanoutBatchId: persistedBatchId, delegationIds: [delegationAId] },
         )
         expect(unsettled).toEqual([{ id: firstAttemptRunId, nativeEffectsState: 'unknown' }])
-        // Automatic Lead resumption (allowUnconfirmedHistory=false) MUST reject despite attempt #2 being settled!
+        // Automatic Lead resumption MUST reject despite attempt #2 being settled!
         expect(() =>
           db2.conversationRepository.beginDelegationResumeLeadRun({
             delegationId: delegationAId,
           }),
         ).toThrow(/could not be confirmed/i)
-        // Explicit manual retry (allowUnconfirmedHistory=true) is still permitted.
+        // Explicit manual retry is still permitted.
         expect(
           db2.conversationRepository.beginDelegationResumeLeadRun({
             delegationId: delegationAId,
-            allowUnconfirmedHistory: true,
+            trigger: 'manual_retry',
           }),
         ).toBeDefined()
       } finally {
@@ -1628,6 +1631,7 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
       expect(handled).toBe(true)
       const after = f.repo.getRoleDelegation(queued.delegationId)!
       expect(after.clarification?.status).toBe('pending_user')
+      expect(after.approvalPrompt).toBeUndefined()
       expect(f.repo.findRun(clarifyLead.run.id)?.nativeEffectsState).toBe('unknown')
     } finally {
       await f.dispose()

@@ -323,12 +323,10 @@ export class Conversation {
   }
 
   hasActiveSessionWork(sessionId: string): boolean {
-    return (
-      this.core.gate.hasSessionOperation(sessionId, true, undefined, false, true) ||
-      this.core.activeExecutions.has(sessionId) ||
-      this.core.preparingContinuations.has(sessionId) ||
-      [...this.core.preparingSends.values()].some((entry) => entry.input.sessionId === sessionId)
-    )
+    return this.core.gate.hasSessionOperation(sessionId, {
+      includeBackground: true,
+      ignoreWorkspaceSwitch: true,
+    })
   }
 
   hasActiveWorkInWorkspaceRoot(projectId: string, canonicalRoot: string): boolean {

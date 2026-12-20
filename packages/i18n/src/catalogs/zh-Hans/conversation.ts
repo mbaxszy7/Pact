@@ -890,13 +890,27 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.delegation.skip_consult_title': '跳过此次咨询',
   'conversation.delegation.write.headline': '主 Agent 希望由 {slug} 编辑文件',
   'conversation.delegation.allow_once': '仅允许本次',
+  'conversation.delegation.continue_once': '仅允许本次',
   'conversation.delegation.allow_session': '本会话允许 {slug}',
   'conversation.delegation.decline': '拒绝',
   'conversation.delegation.decline_title': '拒绝此次编辑委派',
-  'conversation.delegation.write_non_git.detail': ' — 非 Git 仓库，编辑后无法在 Pact 中撤销。',
+  'conversation.delegation.unconfirmed.headline': '{role} 上一次编辑任务中断且状态未确认',
+  'conversation.delegation.unconfirmed.detail': ' — 确认后仅继续执行本次：{goal}',
+  'conversation.delegation.write_unconfirmed.detail':
+    ' — 上一次编辑任务中断且状态未确认，本次仅支持单次放行：{goal}',
+  'conversation.delegation.write_non_git.detail':
+    ' — 非 Git 仓库，编辑后无法在 Pact 中撤销：{goal}',
+  'conversation.delegation.write_non_git_unconfirmed.detail':
+    ' — 非 Git 仓库（编辑后无法在 Pact 中撤销），且上一次编辑任务中断、状态未确认：{goal}',
   'conversation.delegation.write_non_git.primary': '仅本次允许（无撤销）',
   'conversation.delegation.limit_write.headline': '已达到 {limit} 次编辑委派上限',
   'conversation.delegation.limit_write.detail': ' — 主 Agent 希望由 {slug} 执行：{goal}',
+  'conversation.delegation.limit_write_unconfirmed.detail':
+    ' — {slug} 上一次编辑任务中断且状态未确认，本次仅支持单次放行：{goal}',
+  'conversation.delegation.limit_write_non_git.detail':
+    ' — 非 Git 仓库（无法撤销），本次仅支持由 {slug} 单次执行：{goal}',
+  'conversation.delegation.limit_write_non_git_unconfirmed.detail':
+    ' — {slug} 处于非 Git 仓库（无法撤销），且上一次编辑任务中断、状态未确认：{goal}',
   'conversation.delegation.no_limit_session': '本会话不限次数',
   'conversation.delegation.skip_finish_title': '跳过并由主 Agent 完成',
   'conversation.delegation.starting': '启动中…',
@@ -1383,9 +1397,21 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.notice.check_setup': '检查设置',
   'conversation.notice.dismiss_aria': '关闭提示',
   'conversation.system.context_carryover': '原会话已失效，已自动携带前文上下文继续',
+  'conversation.system.continued_in_new_thread': '已自动在新线程继续',
   'conversation.background.strip_hint': '完成后会自动汇总结果，你现在仍可直接发消息',
   'conversation.background.strip_hint_queued': '完成后会自动汇总结果，新消息将在结束后发出',
+  'conversation.background.strip_hint_waiting_write':
+    '等待启动 {roles}；发新消息将取消待启动的 {roles}',
+  'conversation.background.strip_hint_waiting_write_queued':
+    '等待启动 {roles}；新消息将在后台结束后发出',
   'conversation.background.stop_button': '停止后台',
+  'conversation.background.stop_tooltip_waiting_write': '停止后台任务并取消等待中的 {roles}',
+  'conversation.background.stop_tooltip_running_readonly':
+    '仅停止后台任务，不中断正在进行的 {roles}',
+  'conversation.background.stop_tooltip_waiting_write_and_running_readonly':
+    '停止后台任务并取消等待中的 {waitingRoles}；运行中的 {runningRoles} 会继续执行',
+  'conversation.context_mode.thread_unavailable': '暂不可用',
+  'conversation.run.preparing': '准备中…',
   'conversation.composer.send_again': '再次发送',
   'conversation.queue.paused_background_unconfirmed':
     '未能确认后台任务是否已结束。确认后可继续发送，或编辑/移除此消息。',

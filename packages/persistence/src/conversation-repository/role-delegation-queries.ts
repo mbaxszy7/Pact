@@ -13,6 +13,7 @@ import {
   USER_SKIPPED_QUEUED_REASON,
   delegateRoleInputSchema,
   delegationOutcomeCodeSchema,
+  roleDelegationDeclineCodeSchema,
   normalizeDelegationOutcomeKind,
   resolveLeadDelegationPolicy,
   resolveRoleExecutionPolicy,
@@ -25,8 +26,9 @@ import {
   type DelegationOutcomeKind,
   type DelegationResumeFailureCode,
   type LeadDelegationPolicy,
-  type RoleDelegationApprovalKind,
+  type RoleDelegationApprovalBaseKind,
   type RoleDelegationSummary,
+  type RoleDelegationDeclineCode,
   type RoleExecutionPolicyResult,
   type ResumeFailure,
   type SessionPermissionMode,
@@ -37,7 +39,6 @@ import type { ConversationRepositoryHost } from './context.js'
 import { ordinaryReviewThread } from '../live-predicates.js'
 import {
   agentRuns,
-  collaborationInputs,
   conversationInputBatches,
   conversationMessages,
   conversationRunSourceRefs,
@@ -50,7 +51,15 @@ import {
 } from '../schema/index.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
+import { publicApprovalPrompt } from './delegation-approval-prompt.js'
 import { findQueuedDirectResumeCollisionTx } from './delegation-report-queries.js'
+import {
+  unstartedWriteFilter,
+  hasNewerIndependentUserTurnTx,
+  hasSupersedingUserInputTx,
+  supersededWriteRejection,
+  cancelSupersededWriteTx,
+} from './delegation-user-input.js'
 import { quotedSource } from './handoff-source-queries.js'
 import {
   writerConflictRejection,
@@ -218,45 +227,6 @@ export function findRestartPausedWorkflowTaskForDelegation(
   return undefined
 }
 
-export function hasNewerIndependentUserTurnTx(
-  transaction: DbHandle,
-  sessionId: string,
-  rootUserMessageId: string,
-  visibleOnly = false,
-): boolean {
-  const rootMsg = transaction
-    .select({ sequence: conversationMessages.sequence })
-    .from(conversationMessages)
-    .where(
-      and(
-        eq(conversationMessages.id, rootUserMessageId),
-        eq(conversationMessages.sessionId, sessionId),
-      ),
-    )
-    .get()
-  if (!rootMsg) return false
-  const newer = transaction
-    .select({ id: conversationMessages.id })
-    .from(conversationMessages)
-    .where(
-      and(
-        eq(conversationMessages.sessionId, sessionId),
-        eq(conversationMessages.role, 'user'),
-        ...(visibleOnly ? [eq(conversationMessages.isVisible, true)] : []),
-        sql`${conversationMessages.sequence} > ${rootMsg.sequence}`,
-        sql`(${conversationMessages.runId} IS NULL OR NOT EXISTS (
-          SELECT 1 FROM agent_runs r_steer
-          WHERE r_steer.id = ${conversationMessages.runId}
-            AND r_steer.session_id = ${sessionId}
-            AND r_steer.user_message_id = ${rootUserMessageId}
-        ))`,
-      ),
-    )
-    .limit(1)
-    .get()
-  return Boolean(newer)
-}
-
 /**
  * Shared bounded column projection for every delegation summary query (headers, history pages,
  * parent-run lookups, session listings, and fan-out batch summaries). Never selects the up-to-16 KiB
@@ -285,7 +255,7 @@ export const delegationSummaryColumns = {
   resumeFromRunId: roleDelegations.resumeFromRunId,
   fanoutBatchId: roleDelegations.fanoutBatchId,
   status: roleDelegations.status,
-  approvalKind: roleDelegations.approvalKind,
+  approvalPromptJson: roleDelegations.approvalPromptJson,
   goal: roleDelegations.goal,
   doneCriteria: roleDelegations.doneCriteria,
   contextRefsJson: roleDelegations.contextRefsJson,
@@ -297,6 +267,7 @@ export const delegationSummaryColumns = {
   resumeFailureReason: roleDelegations.resumeFailureReason,
   resumeFailedAt: roleDelegations.resumeFailedAt,
   resultSummary: roleDelegations.resultSummary,
+  declineCode: roleDelegations.declineCode,
   declineReason: roleDelegations.declineReason,
   clarificationJson: roleDelegations.clarificationJson,
   createdAt: roleDelegations.createdAt,
@@ -330,6 +301,8 @@ export function toDelegationSummary(row: RoleDelegationSummaryRow): RoleDelegati
   const normalizedOutcomeKind = normalizeDelegationOutcomeKind(row.outcomeKind)
   return buildBoundedDelegationSummary({
     ...row,
+    approvalPrompt: publicApprovalPrompt(row.approvalPromptJson),
+    declineCode: roleDelegationDeclineCodeSchema.safeParse(row.declineCode).data,
     outcomeKind: normalizedOutcomeKind ?? null,
     outcomeCode: row.outcomeCode
       ? delegationOutcomeCodeSchema.safeParse(row.outcomeCode).data
@@ -544,14 +517,14 @@ function countRootDelegationUsageTx(
   return { readOnlyUsed, writeUsed }
 }
 
-export function resolveWriteDelegationApprovalKind(input: {
+export function resolveWriteDelegationApprovalBaseKind(input: {
   readonly leadPermissionMode: SessionPermissionMode
   readonly parentRunPermissionMode?: SessionPermissionMode | undefined
   readonly isGitRepo: boolean
   readonly writeUsed: number
   readonly limitDisabled: boolean
   readonly hasValidWriteGrant: boolean
-}): RoleDelegationApprovalKind | undefined {
+}): RoleDelegationApprovalBaseKind | undefined {
   if (isEffectiveFullDelegationPermission(input)) {
     return undefined
   }
@@ -564,7 +537,7 @@ export function resolveWriteDelegationApprovalKind(input: {
     return 'write_non_git'
   }
   if (input.writeUsed >= DELEGATION_WRITE_MAX_LIMIT && !input.limitDisabled) {
-    return 'limit_write'
+    return 'limit_exceeded'
   }
   if (effectiveGitAuto || input.hasValidWriteGrant) {
     return undefined
@@ -572,7 +545,7 @@ export function resolveWriteDelegationApprovalKind(input: {
   return 'write_git'
 }
 
-export function evaluateRequiredApprovalKindTx(
+export function evaluateApprovalBaseKindTx(
   transaction: DbHandle,
   delegation: Pick<
     RoleDelegationSummary,
@@ -585,7 +558,7 @@ export function evaluateRequiredApprovalKindTx(
     | 'targetAgentId'
   >,
   isGitRepo: boolean,
-): RoleDelegationApprovalKind | undefined {
+): RoleDelegationApprovalBaseKind | undefined {
   if (delegation.capability === 'read_only') return undefined
   const leadSettings = transaction
     .select({
@@ -633,7 +606,7 @@ export function evaluateRequiredApprovalKindTx(
       grant.definitionRevision === delegation.targetRoleRevision &&
       grant.agentId === delegation.targetAgentId,
   )
-  return resolveWriteDelegationApprovalKind({
+  return resolveWriteDelegationApprovalBaseKind({
     leadPermissionMode,
     parentRunPermissionMode,
     isGitRepo,
@@ -727,7 +700,10 @@ function awaitingNativeUnknownRecoveryFor(alias: string) {
 export function hasPendingDelegationForSession(
   host: ConversationRepositoryHost,
   sessionId: string,
-  options?: { readonly forNativeRecoveryRunId?: string | undefined },
+  options?: {
+    readonly forNativeRecoveryRunId?: string | undefined
+    readonly excludeUnstartedWrites?: boolean
+  },
 ): boolean {
   // When checking busy state specifically to recover/abandon a terminated `unknown` fan-out run,
   // sibling `running/pending_lead` delegations in the SAME fan-out batch whose own specialist has
@@ -802,6 +778,7 @@ export function hasPendingDelegationForSession(
     .where(
       and(
         eq(roleDelegations.sessionId, sessionId),
+        options?.excludeUnstartedWrites ? sql`NOT (${unstartedWriteFilter(sessionId)})` : undefined,
         or(
           inArray(roleDelegations.status, ['queued_on_turn', 'awaiting_approval', 'approved']),
           and(
@@ -1354,7 +1331,6 @@ export function isLeadRunSupersededTx(
     readonly nativeEffectsState?: string | null | undefined
   },
   options?: {
-    readonly checkPendingQueue?: boolean | undefined
     readonly retryDeliveryFor?: string
   },
 ): boolean {
@@ -1455,21 +1431,6 @@ export function isLeadRunSupersededTx(
     return true
   }
 
-  if (options?.checkPendingQueue) {
-    const queuedFollowUp = transaction
-      .select({ id: collaborationInputs.id })
-      .from(collaborationInputs)
-      .where(
-        and(
-          eq(collaborationInputs.sessionId, parentRun.sessionId),
-          inArray(collaborationInputs.state, ['accepted', 'blocked']),
-          inArray(collaborationInputs.queueState, ['queued', 'dispatching', 'paused', 'unknown']),
-        ),
-      )
-      .limit(1)
-      .get()
-    if (queuedFollowUp) return true
-  }
   return false
 }
 
@@ -1503,6 +1464,23 @@ function validateRoleDelegationCandidateTx(
       readonly resumeSourceRunId?: string | null | undefined
     }
   | Extract<DelegateRoleResult, { readonly ok: false }> {
+  const activeRole = transaction
+    .select()
+    .from(sessionRoles)
+    .where(
+      and(
+        eq(sessionRoles.sessionId, input.sessionId),
+        eq(sessionRoles.slug, parsedData.roleSlug),
+        isNull(sessionRoles.retiredAt),
+      ),
+    )
+    .get()
+
+  if (
+    activeRole?.capability === 'write' &&
+    hasSupersedingUserInputTx(transaction, input.sessionId, input.parentRunId)
+  )
+    return supersededWriteRejection
   const allowCompletedWake = input.allowCompletedWake === true
   const parentRunStatus = parentRun.status
   const parentIsReadOnly = parentRun.turnWriteAccess === 'read_only'
@@ -1515,7 +1493,10 @@ function validateRoleDelegationCandidateTx(
         nextStep: 'Wait for the next user message.',
       }
     }
-    if (isLeadRunSupersededTx(host, transaction, parentRun, { checkPendingQueue: true })) {
+    if (
+      isLeadRunSupersededTx(host, transaction, parentRun) ||
+      hasSupersedingUserInputTx(transaction, input.sessionId, input.parentRunId)
+    ) {
       return {
         ok: false,
         code: 'turn_superseded',
@@ -1569,6 +1550,7 @@ function validateRoleDelegationCandidateTx(
 
   const existingOnParent = transaction
     .select({
+      nativeCallId: roleDelegations.nativeCallId,
       id: roleDelegations.id,
       status: roleDelegations.status,
       capability: roleDelegations.capability,
@@ -1577,26 +1559,19 @@ function validateRoleDelegationCandidateTx(
     .from(roleDelegations)
     .where(eq(roleDelegations.parentRunId, input.parentRunId))
     .all()
-  if (allowCompletedWake && existingOnParent.some((row) => row.status !== 'queued_on_turn')) {
+  if (
+    allowCompletedWake &&
+    existingOnParent.some(
+      (row) => row.status !== 'queued_on_turn' || !row.nativeCallId.startsWith('claude:wake:'),
+    )
+  ) {
     return {
       ok: false,
       code: 'turn_superseded',
-      message: 'This Lead turn already advanced prior delegations and cannot accept wake staging.',
+      message: 'This Lead turn already has foreground or advanced delegations.',
       nextStep: 'Do not delegate from this background notification; wait for the next user turn.',
     }
   }
-  const activeRole = transaction
-    .select()
-    .from(sessionRoles)
-    .where(
-      and(
-        eq(sessionRoles.sessionId, input.sessionId),
-        eq(sessionRoles.slug, parsedData.roleSlug),
-        isNull(sessionRoles.retiredAt),
-      ),
-    )
-    .get()
-
   if (!activeRole) {
     const retiredRole = transaction
       .select({ id: sessionRoles.id })
@@ -1712,6 +1687,7 @@ function validateRoleDelegationCandidateTx(
         eq(roleDelegations.targetRoleId, activeRole.id),
         eq(roleDelegations.targetRoleRevision, activeRole.definitionRevision),
         eq(roleDelegations.status, 'failed'),
+        eq(roleDelegations.declineCode, 'role_cli_unavailable'),
         isNull(roleDelegations.specialistRunId),
       ),
     )
@@ -1740,7 +1716,7 @@ function validateRoleDelegationCandidateTx(
         eq(roleDelegations.rootUserMessageId, rootUserMessageId),
         eq(roleDelegations.targetRoleId, activeRole.id),
         eq(roleDelegations.status, 'declined'),
-        sql`${roleDelegations.declineReason} IS NOT ${USER_SKIPPED_QUEUED_REASON}`,
+        sql`${roleDelegations.declineCode} IS NOT ${USER_SKIPPED_QUEUED_REASON}`,
         activeRole.capability === 'write' || parentIsReadOnly
           ? undefined
           : sql`trim(${roleDelegations.goal}, ${trimChars}) = ${parsedData.goal.trim()}`,
@@ -2123,6 +2099,12 @@ export function enqueueRoleDelegation(
       .get()
 
     if (existingSameCall) {
+      if (
+        existingSameCall.declineCode === 'superseded_by_user_input' ||
+        (existingSameCall.status === 'queued_on_turn' &&
+          cancelSupersededWriteTx(host, transaction, existingSameCall))
+      )
+        return supersededWriteRejection
       const existingResumeRef =
         existingSameCall.resumeFromDelegationId ?? existingSameCall.resumeFromRunId ?? null
       const samePayload =
@@ -2243,7 +2225,7 @@ export function enqueueRoleDelegation(
         contextRefsJson,
         suggestedPathsJson,
         status: 'queued_on_turn',
-        approvalKind: null,
+        approvalPromptJson: null,
         specialistRunId: null,
         resumeLeadRunId: null,
         resumeClaimedAt: null,
@@ -2267,7 +2249,7 @@ export function enqueueRoleDelegation(
 /**
  * Stages a `delegate_role` call emitted during a valid post-terminal Claude background wake turn
  * onto the completed Lead Run, atomically rejecting with `turn_superseded` if any newer run,
- * user message, queued follow-up, stop, or prior delegation advancement has superseded it.
+ * user turn, stop, or prior advancement has superseded it. Queued instructions also fence new writes.
  */
 export function enqueueWakeRoleDelegation(
   host: ConversationRepositoryHost,
@@ -2286,8 +2268,9 @@ export function cancelStaleRoleDelegationTx(
   const cancelled = transaction
     .update(roleDelegations)
     .set({
+      approvalPromptJson: null,
       status: 'cancelled',
-      declineReason: 'role_definition_changed',
+      declineCode: 'role_definition_changed',
       clarificationJson: null,
       resumeClaimedAt: now,
       updatedAt: now,
@@ -2315,15 +2298,16 @@ export function supersedeUnstartedDelegationsForParentRun(
   host: ConversationRepositoryHost,
   parentRunId: string,
   task?: CollaborationTask,
-  declineReason = 'superseded_by_plan_submission',
+  declineCode: RoleDelegationDeclineCode = 'superseded_by_plan_submission',
 ): boolean {
   const now = new Date().toISOString()
   const cancelled = host.database
     .update(roleDelegations)
     .set({
+      approvalPromptJson: null,
       status: 'cancelled',
       clarificationJson: sql`CASE WHEN ${roleDelegations.clarificationJson} IS NOT NULL AND json_extract(${roleDelegations.clarificationJson}, '$.status') IN ('pending_lead', 'pending_user') THEN NULL ELSE ${roleDelegations.clarificationJson} END`,
-      declineReason,
+      declineCode,
       resumeClaimedAt: now,
       updatedAt: now,
     })
@@ -2359,7 +2343,7 @@ export function supersedeUnstartedDelegationsForParentRun(
 export function cancelUnstartedDelegationsForParentRun(
   host: ConversationRepositoryHost,
   parentRunId: string,
-  declineReason: string,
+  declineCode: RoleDelegationDeclineCode,
 ): ConversationPatch | undefined {
   const sessionId = host.database.transaction((transaction) => {
     const unstarted = transaction
@@ -2385,7 +2369,7 @@ export function cancelUnstartedDelegationsForParentRun(
       host,
       parentRunId,
       currentTask,
-      declineReason,
+      declineCode,
     )
     if (cleared && currentTask) {
       currentTask.revision += 1
@@ -2464,13 +2448,9 @@ export function reconcileLeadTurnDelegations(
       .from(agentRuns)
       .where(eq(agentRuns.id, parentRunId))
       .get()
-    const hasWakeDelegation = queuedRows.some((row) => row.nativeCallId.startsWith('claude:wake:'))
-    if (
-      parentRun &&
-      isLeadRunSupersededTx(host, transaction, parentRun, {
-        checkPendingQueue: hasWakeDelegation,
-      })
-    ) {
+    if (cancelSupersededWriteTx(host, transaction, queued))
+      return { supersededDelegationId: queued.id }
+    if (parentRun && isLeadRunSupersededTx(host, transaction, parentRun)) {
       const currentTask = collaboration(host, queued.sessionId)
       const cleared = supersedeUnstartedDelegationsForParentRun(
         host,

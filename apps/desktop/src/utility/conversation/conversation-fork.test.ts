@@ -328,12 +328,16 @@ it('commits before native dispatch, returns one durable receipt, and gates Send 
   })
   expect(blocked.ok).toBe(false)
   expect(native.modelCalls).toBe(0)
-  expect(f.db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId)).toBe(true)
+  expect(f.db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId, 'strict')).toBe(
+    true,
+  )
   native.pending.get('codex')!()
   await vi.waitFor(() =>
     expect(f.db.conversationRepository.forkOperation(operation.sessionId)!.ready).toBe(true),
   )
-  expect(f.db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId)).toBe(false)
+  expect(f.db.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId, 'strict')).toBe(
+    false,
+  )
   expect(native.modelCalls).toBe(0)
   expect(f.db.conversationRepository.read(f.sourceId).messages).toHaveLength(4)
 })
@@ -423,9 +427,9 @@ it('releases Fork owners and preserves one committed child through 100 success/f
             reopened.sessionRepository.find(f.sourceId)!.projectId,
           ).sessions,
         ).toHaveLength(2)
-        expect(reopened.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId)).toBe(
-          cycle % 3 !== 0,
-        )
+        expect(
+          reopened.conversationRepository.nativeRecoveryBlocksInput(operation.sessionId, 'strict'),
+        ).toBe(cycle % 3 !== 0)
       } finally {
         reopened.close()
       }

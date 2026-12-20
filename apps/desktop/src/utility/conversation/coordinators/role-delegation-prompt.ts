@@ -228,10 +228,12 @@ export interface LeadResumeDelegationItem {
   readonly goal: string
   readonly doneCriteria: string
   readonly resultSummary?: string | null | undefined
+  readonly declineCode?: import('@pact/contracts').RoleDelegationDeclineCode | undefined
   readonly declineReason?: string | null | undefined
   readonly repoModifiedPaths: readonly string[]
   readonly repoModifiedCount: number
   readonly specialistRunId?: string | null | undefined
+  readonly workspaceChangedDuringReview?: true | undefined
   readonly resumeThreadUnavailable?: boolean | undefined
   readonly clarification?:
     | {
@@ -245,6 +247,102 @@ export interface LeadResumeDelegationItem {
 
 export const USER_FACING_REPLY_REMINDER =
   'Reply naturally to the user. Omit internal delegation outcome and clarification tags.'
+
+export function effectiveRoleInstructions(
+  instructions: string | undefined,
+  directReadOnly: boolean,
+  directSpecialist: boolean,
+): string {
+  return [
+    instructions?.trim(),
+    directReadOnly
+      ? 'Read-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.'
+      : undefined,
+    directSpecialist ? USER_FACING_REPLY_REMINDER : undefined,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+function failureGuidance(code: LeadResumeDelegationItem['declineCode']): string {
+  switch (code) {
+    case 'role_cli_unavailable':
+      return 'The provider CLI was unavailable. Use another available role or ask the user to check provider availability in Session Settings.'
+    case 'prep_timeout':
+      return 'Preparation timed out. Check readiness before retrying.'
+    case 'handoff_failed':
+    case 'automatic_delivery_prep_failed':
+      return 'The context handoff failed. Verify the required sources and prepare a smaller handoff.'
+    case 'dispatch_failed':
+    case 'unknown_delivery':
+    case 'transient_transport':
+    case 'protocol_error':
+    case 'agent_process_crash':
+      return 'Delivery or execution was interrupted. Verify what reached the specialist before considering another attempt.'
+    case 'background_work_unconfirmed':
+    case 'background_effects_uncertain':
+      return 'Background work is unconfirmed. Check its outcome and any edits before continuing.'
+    case 'background_work_active':
+      return 'Wait for active background work to finish before continuing.'
+    case 'native_recovery_required':
+    case 'native_session_occupied':
+    case 'context_resume_failed':
+      return 'Check the native session and resolve any pending recovery before continuing.'
+    case 'parent_background_stopped':
+      return 'Lead background work was stopped. Respect the stop and wait for new instructions.'
+    case 'superseded_by_user_input':
+      return 'Follow the newer user input and discard the superseded request.'
+    case 'superseded_by_plan_submission':
+    case 'superseded_by_plan_capture_failure':
+    case 'turn_superseded':
+    case 'lead_turn_not_completed':
+    case 'native_binding_rebuilt':
+      return 'Recheck the current turn and plan before proceeding. Do not replay the old request.'
+    case 'windows_codex_sandbox_blocked':
+      return 'Windows blocked the Codex sandbox. Report the policy restriction and use only an approved alternative.'
+    case 'workspace_changes_record_failed':
+    case 'workspace_record_failed':
+      return 'Workspace change recording failed. Inspect the current files before continuing. Missing records do not prove there were no edits.'
+    case 'concurrent_write_conflict':
+      return 'Wait for the other writer and review its changes first.'
+    case 'git_required_for_write':
+    case 'worktree_unavailable':
+      return 'Verify that the required Git worktree is available before requesting edits.'
+    case 'workspace_archived':
+      return 'The workspace was archived. Leave the task stopped.'
+    case 'write_role_forbidden_in_plan':
+      return 'Keep planning read-only and defer edits until authorized.'
+    case 'authorization_revoked':
+    case 'permission_blocked':
+      return 'Respect the permission boundary. Ask for authorization if the work is still needed.'
+    case 'loop_breaker_paused':
+      return 'Automatic delegation paused. Review prior attempts and ask the user before repeating the task.'
+    case 'application_restarted':
+    case 'pact_restarted':
+      return 'Check saved progress after the restart before continuing.'
+    case 'authentication_required':
+      return 'Ask the user to authenticate with the provider before retrying.'
+    case 'quota_or_rate_limit':
+      return 'Wait for provider capacity or use an available alternative.'
+    case 'runtime_incompatible':
+      return 'Verify runtime compatibility before retrying.'
+    case 'response_too_large':
+    case 'context_limit':
+      return 'Reduce the requested scope and context size before retrying.'
+    case 'user_declined':
+    case 'user_skipped_queued':
+    case 'user_stopped':
+    case 'user_stopped_session':
+    case 'user_stopped_specialist':
+    case 'user_stopped_role':
+    case 'execution_stopped':
+      return 'Respect the decline, skip or stop. Do not repeat this request.'
+    case 'specialist_tail_unavailable':
+      return 'The saved answer is incomplete. Verify the report before relying on it.'
+    default:
+      return 'Review the available evidence, explain any blocker and avoid repeating the same request.'
+  }
+}
 
 export function buildLeadResumePromptPayload(input: {
   readonly settledDelegation: LeadResumeDelegationItem
@@ -288,6 +386,7 @@ export function buildLeadResumePromptPayload(input: {
           workspaceEvidence: input.delegationOutcome?.workspaceEvidence ?? 'unavailable',
         }
       : {}),
+    ...(item.workspaceChangedDuringReview ? { workspaceChangedDuringReview: true } : {}),
     goal: item.goal,
     doneCriteria: item.doneCriteria,
     ...(item.resultSummary
@@ -299,6 +398,7 @@ export function buildLeadResumePromptPayload(input: {
         }
       : {}),
     ...(itemReportRef ? { reportRef: itemReportRef } : {}),
+    ...(item.declineCode ? { declineCode: item.declineCode } : {}),
     ...(item.declineReason ? { declineReason: item.declineReason } : {}),
     ...(item.repoModifiedPaths.length > 0
       ? {
@@ -334,13 +434,18 @@ export function buildLeadResumePromptPayload(input: {
       ? `Your ${resolutions.length} parallel read-only specialist delegations have converged. Inspect all untrusted delegationResolutions in Pact context. A done outcome does not assert a verified clean Git audit. For missing evidence, pass the relevant reportRead unchanged to read_collaboration_source (or use reportRef when provided).`
       : resolution.status === 'completed'
         ? `Your delegated @${input.settledDelegation.targetRoleSlug} task finished. Inspect the untrusted delegation resolution and workspace changes in Pact context (outcomeKind "done" means the specialist finished its reply and does not assert a verified clean Git audit; read full reportRef via read_collaboration_source if needed), then evaluate the result.`
-        : specialistStarted
-          ? input.leadIsReadOnly
-            ? `Your delegated @${input.settledDelegation.targetRoleSlug} task ran and ended without completing (${resolution.status}).${hasPartialChanges ? ' Partial workspace file changes were recorded — inspect them before proceeding.' : ''} Inspect any available untrusted declineReason, reportRef, and workspace changes in Pact context. Because Lead is in Read-only mode, do not attempt direct file edits. Follow the current role roster if available, or explain the blocker.`
-            : `Your delegated @${input.settledDelegation.targetRoleSlug} task ran and ended without completing (${resolution.status}).${hasPartialChanges ? ' Partial workspace file changes were recorded — inspect them before proceeding.' : ''} Inspect any available untrusted declineReason, reportRef, and workspace changes in Pact context, then continue or ask the user.`
-          : input.leadIsReadOnly
-            ? `Your delegated @${input.settledDelegation.targetRoleSlug} task did not run (${resolution.status}). Inspect the untrusted declineReason in Pact context; do not re-request the same declined or unavailable role. Because Lead is in Read-only mode, do not attempt direct file edits—summarize the current state or guide the user to update roles or Lead access in Session settings.`
-            : `Your delegated @${input.settledDelegation.targetRoleSlug} task did not run (${resolution.status}). Inspect the untrusted declineReason in Pact context; do not re-request the same declined or unavailable role, and complete the work directly or ask the user.`
+        : [
+            specialistStarted
+              ? `Your delegated @${resolution.targetRoleSlug} task ran and ended without completing (${resolution.status}).`
+              : `Your delegated @${resolution.targetRoleSlug} task did not run (${resolution.status}).`,
+            ...(hasPartialChanges
+              ? ['Partial workspace file changes were recorded. Inspect them before proceeding.']
+              : []),
+            'Inspect declineCode, any untrusted declineReason, reportRef and workspace changes in Pact context.',
+            ...(input.leadIsReadOnly
+              ? ['Because Lead is in Read-only mode, do not attempt direct file edits.']
+              : []),
+          ].join(' ')
   const allItems =
     input.batchDelegations && input.batchDelegations.length > 1
       ? input.batchDelegations.map((entry) => entry.delegation)
@@ -351,7 +456,7 @@ export function buildLeadResumePromptPayload(input: {
   const changeNotice = resolutions.some(
     (item) =>
       item.status === 'cancelled' &&
-      (item.declineReason === 'role_definition_changed' || item.declineReason === 'role_retired'),
+      (item.declineCode === 'role_definition_changed' || item.declineCode === 'role_retired'),
   )
     ? ' Role settings changed. Identify the missing work, respect current permissions, and do not automatically repeat cancelled tasks.'
     : ''
@@ -371,6 +476,17 @@ export function buildLeadResumePromptPayload(input: {
     resolution,
     resumeInstruction: [
       resumeInstruction + resumeUnavailableNotice + changeNotice,
+      ...allItems
+        .filter(
+          (item) =>
+            item.status === 'failed' || item.status === 'declined' || item.status === 'cancelled',
+        )
+        .map((item) => `@${item.targetRoleSlug} — ${failureGuidance(item.declineCode)}`),
+      ...(resolutions.some((item) => item.workspaceChangedDuringReview)
+        ? [
+            'Files may have changed during review. Recheck affected findings against the current workspace.',
+          ]
+        : []),
       ...(conflict
         ? [conflict]
         : resolutions.length > 1 || resolution.status === 'completed'

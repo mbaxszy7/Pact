@@ -9,6 +9,7 @@ import { agentRuns, nativeAgentContexts, sessions } from '@pact/persistence/sche
 
 import type { CodexAppServerConnection } from '../codex-app-server-connection'
 
+import { createCommitOccupiedForkRebind } from '../coordinators/occupied-context-recovery'
 import { unsubscribeAndConfirmCodexThreadUnload } from './thread-open'
 import { CodexWriterReleaseTracker } from './writer-release-tracker'
 
@@ -150,7 +151,7 @@ describe('Codex occupied-writer lock self-healing (Module B)', () => {
     ).toBe(false)
   })
 
-  it('rebindOccupiedThreadToFork enforces strict SQLite CAS (rejects possibly_sent/pending/unknown) and detachNativeContextForCarryover resets cleanly', async () => {
+  it('rebinds only a live pending, unsent Codex owner and detaches only after settlement', async () => {
     const db = await PactDatabase.open({
       filePath: ':memory:',
       migrationsFolder: resolve(
@@ -227,7 +228,7 @@ describe('Codex occupied-writer lock self-healing (Module B)', () => {
         })
         .run()
 
-      // Second turn starts (`not_sent`, `not_dispatched`) and hits an occupied writer lock before dispatch
+      // RunExecutor marks effects pending before Codex binds the executor and opens the thread.
       const blockedRun = repo.beginRun({
         sessionId,
         clientMessageId: randomUUID(),
@@ -241,42 +242,77 @@ describe('Codex occupied-writer lock self-healing (Module B)', () => {
         route: { type: 'agent', agentId: 'codex' },
       })
 
-      // Mutating dispatchPhase to 'possibly_sent' MUST cause CAS rejection
-      db.drizzle
-        .update(agentRuns)
-        .set({ dispatchPhase: 'possibly_sent' })
-        .where(eq(agentRuns.id, blockedRun.run.id))
-        .run()
-      expect(
-        repo.rebindOccupiedThreadToFork({
-          sessionId,
-          agentId: 'codex',
-          expectedGeneration: 1,
-          expectedNativeSessionId: 'thread-orig',
-          newNativeSessionId: 'thread-fork-1',
-          activeRunId: blockedRun.run.id,
-          continuationState: 'responding',
-        }),
-      ).toEqual({ committed: false })
-
-      // Restore to not_sent + not_dispatched -> CAS succeeds atomically and bumps bindingGeneration to 2
-      db.drizzle
-        .update(agentRuns)
-        .set({ dispatchPhase: 'not_sent', nativeEffectsState: 'not_dispatched' })
-        .where(eq(agentRuns.id, blockedRun.run.id))
-        .run()
-      const rebound = repo.rebindOccupiedThreadToFork({
+      const run = blockedRun.run
+      const executorId = randomUUID()
+      repo.recordNativeEffects(run.id, 'pending')
+      repo.recordExecutor(run.id, executorId)
+      const rebind = {
         sessionId,
         agentId: 'codex',
         expectedGeneration: 1,
         expectedNativeSessionId: 'thread-orig',
         newNativeSessionId: 'thread-fork-1',
-        executorId: 'exec-fork',
-        activeRunId: blockedRun.run.id,
+        executorId,
+        activeRunId: run.id,
         continuationState: 'responding',
+      } as const
+      const reject = (override: Partial<Parameters<typeof repo.rebindOccupiedThreadToFork>[0]>) =>
+        expect(repo.rebindOccupiedThreadToFork({ ...rebind, ...override })).toEqual({
+          committed: false,
+        })
+      reject({ executorId: 'stale' })
+      reject({ executorId: undefined })
+      const original = db.drizzle.select().from(agentRuns).where(eq(agentRuns.id, run.id)).get()!
+      expect(original).toMatchObject({
+        dispatchPhase: 'not_sent',
+        nativeEffectsState: 'pending',
+        executorId,
       })
-      expect(rebound.committed).toBe(true)
-      expect(rebound.bindingGeneration).toBe(2)
+      for (const override of [
+        { dispatchPhase: 'possibly_sent' },
+        { dispatchPhase: 'accepted' },
+        { nativeTurnId: 'turn-2' },
+        { nativeOutcome: 'completed' },
+        { controlDisposition: 'abandoned' },
+        { executorId: null },
+        { status: 'failed' },
+        { nativeEffectsState: 'not_dispatched' },
+        { nativeEffectsState: 'unknown' },
+        { bindingGeneration: 2 },
+      ] as const) {
+        db.drizzle.update(agentRuns).set(override).where(eq(agentRuns.id, run.id)).run()
+        reject({})
+        db.drizzle.update(agentRuns).set(original).where(eq(agentRuns.id, run.id)).run()
+      }
+
+      const core = { conversations: repo, disposed: false, publish: vi.fn<() => void>() }
+      const controller = new AbortController()
+      let owned = true
+      const commit = createCommitOccupiedForkRebind(core, run, controller.signal, () => owned)!
+      const input = {
+        oldNativeSessionId: 'thread-orig',
+        newNativeSessionId: 'thread-fork-1',
+        executorId,
+      }
+      owned = false
+      expect(commit(input)).toEqual({ ok: false })
+      owned = true
+      controller.abort()
+      expect(commit(input)).toEqual({ ok: false })
+      expect(core.publish).not.toHaveBeenCalled()
+      expect(repo.findRun(run.id)?.bindingGeneration).toBe(1)
+      const active = createCommitOccupiedForkRebind(
+        core,
+        run,
+        new AbortController().signal,
+        () => true,
+      )!
+      expect(active(input)).toEqual({ ok: true, bindingGeneration: 2 })
+      expect(run).toMatchObject({ bindingGeneration: 2, nativeSessionId: 'thread-fork-1' })
+      expect(repo.findRun(run.id)).toMatchObject({
+        bindingGeneration: 2,
+        nativeSessionId: 'thread-fork-1',
+      })
 
       const updatedCtx = db.drizzle
         .select()
@@ -285,6 +321,7 @@ describe('Codex occupied-writer lock self-healing (Module B)', () => {
         .get()
       expect(updatedCtx?.nativeSessionId).toBe('thread-fork-1')
       expect(updatedCtx?.bindingGeneration).toBe(2)
+      expect(updatedCtx?.occupiedFromGeneration).toBe(1)
       expect(updatedCtx?.forkThroughSequence).toBe(0)
 
       // Finish run cleanly, then verify detachNativeContextForCarryover rejects pending/unknown runs and commits when idle
@@ -318,6 +355,73 @@ describe('Codex occupied-writer lock self-healing (Module B)', () => {
         .set({ nativeEffectsState: 'settled' })
         .where(eq(agentRuns.id, blockedRun.run.id))
         .run()
+
+      // Terminal ephemeral_cold unknown run on role_id='lead' and prior gen-1 persistent unknown
+      // run must NOT block gen-2 fork/detach, whereas an abandoned live-pending run MUST block it.
+      const nowIso = new Date().toISOString()
+      const coldUnknownId = randomUUID()
+      const priorGenUnknownId = randomUUID()
+      const abandonedPendingId = randomUUID()
+      for (const extra of [
+        {
+          id: coldUnknownId,
+          rolePersistence: 'ephemeral_cold' as const,
+          bindingGeneration: 2,
+          nativeEffectsState: 'unknown' as const,
+          controlDisposition: 'retained' as const,
+        },
+        {
+          id: priorGenUnknownId,
+          rolePersistence: 'persistent' as const,
+          bindingGeneration: 1,
+          nativeEffectsState: 'unknown' as const,
+          controlDisposition: 'retained' as const,
+        },
+        {
+          id: abandonedPendingId,
+          rolePersistence: 'persistent' as const,
+          bindingGeneration: 2,
+          nativeEffectsState: 'pending' as const,
+          controlDisposition: 'abandoned' as const,
+        },
+      ]) {
+        db.drizzle
+          .insert(agentRuns)
+          .values({
+            id: extra.id,
+            sessionId,
+            userMessageId: blockedRun.run.userMessageId,
+            agentId: 'codex',
+            roleId: 'lead',
+            rolePersistence: extra.rolePersistence,
+            turnWriteAccess: 'read_only',
+            contextMode: 'clean_brief',
+            status: 'interrupted',
+            attemptCount: 1,
+            settingsRevision: 1,
+            bindingGeneration: extra.bindingGeneration,
+            dispatchPhase: 'ended',
+            nativeEffectsState: extra.nativeEffectsState,
+            controlDisposition: extra.controlDisposition,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          })
+          .run()
+      }
+      expect(
+        repo.detachNativeContextForCarryover({
+          sessionId,
+          agentId: 'codex',
+          expectedGeneration: 2,
+          expectedNativeSessionId: 'thread-fork-1',
+        }),
+      ).toEqual({ committed: false })
+      db.drizzle
+        .update(agentRuns)
+        .set({ nativeEffectsState: 'settled' })
+        .where(eq(agentRuns.id, abandonedPendingId))
+        .run()
+
       const detached = repo.detachNativeContextForCarryover({
         sessionId,
         agentId: 'codex',

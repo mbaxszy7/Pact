@@ -481,8 +481,9 @@ export function applySessionRoleReconciliationTx(
     const retiredDelegations = transaction
       .update(roleDelegations)
       .set({
+        approvalPromptJson: null,
         status: 'cancelled',
-        declineReason: 'role_retired',
+        declineCode: 'role_retired',
         clarificationJson: null,
         resumeClaimedAt: updatedAt,
         updatedAt,
@@ -573,8 +574,9 @@ export function applySessionRoleReconciliationTx(
           const stopped = transaction
             .update(roleDelegations)
             .set({
+              approvalPromptJson: null,
               status: 'cancelled',
-              declineReason: 'user_stopped_role',
+              declineCode: 'user_stopped_role',
               clarificationJson: null,
               resumeClaimedAt: updatedAt,
               updatedAt,
@@ -687,8 +689,9 @@ export function applySessionRoleReconciliationTx(
     const invalidatedDelegations = transaction
       .update(roleDelegations)
       .set({
+        approvalPromptJson: null,
         status: 'cancelled',
-        declineReason: 'role_definition_changed',
+        declineCode: 'role_definition_changed',
         clarificationJson: null,
         resumeClaimedAt: updatedAt,
         updatedAt,

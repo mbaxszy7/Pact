@@ -35,6 +35,7 @@ import type { I18nRuntime } from '@pact/i18n'
 import {
   BUILTIN_ADVISOR_DEFAULT_NAME,
   BUILTIN_ADVISOR_SLUG,
+  isConfirmedUnstartedRunFields,
   isConversationBackgroundReport,
   isLeadProgressEligible,
   LEAD_ROLE_ID,
@@ -331,13 +332,14 @@ function formatExpertRowMeta(
     capability?: 'read_only' | 'write' | undefined
     active: boolean
     resumed?: boolean | undefined
+    liveStep?: string | undefined
   },
   t: I18nRuntime['t'],
 ): { readonly accent?: string | undefined; readonly text: string } {
   if (input.active) {
     return {
       ...(input.resumed ? { accent: t('conversation.expert.continued') } : {}),
-      text: t('conversation.expert.working'),
+      text: input.liveStep?.trim() || t('conversation.expert.working'),
     }
   }
   const parts: string[] = []
@@ -737,6 +739,7 @@ export function EditorialMessageItem({
             matchingDelegation?.resumeFromDelegationId ??
             placeholderRun.resumeFromRunId,
           ),
+          liveStep: liveStepByRunId?.get(placeholderRun.id),
         },
         t,
       )
@@ -834,6 +837,7 @@ export function EditorialMessageItem({
                 ) ?? []
               }
               active={runActive}
+              fallbackLabel={placeholderRun.preparing ? t('conversation.run.preparing') : undefined}
               progressSteps={archivedLeadProgressSteps(placeholderRun, isSideChat)}
               history={history}
               onRead={onBeginDetailRead}
@@ -879,6 +883,19 @@ export function EditorialMessageItem({
   }
 
   if (message.role === 'system') {
+    if (message.systemKind === 'continued_in_new_thread') {
+      return (
+        <div
+          data-pact-message-id={message.id}
+          data-pact-continued-new-thread
+          tabIndex={-1}
+          ref={(element) => onRegisterMessageElement(message.id, element)}
+          className="flex items-center gap-1.5 py-1 text-caption text-tertiary select-none"
+        >
+          <span>{t('conversation.system.continued_in_new_thread')}</span>
+        </div>
+      )
+    }
     if (message.systemKind === 'context_carryover') {
       return (
         <div
@@ -1114,7 +1131,9 @@ export function EditorialMessageItem({
     isDirectResumedRun &&
     messageRun &&
     messageRun.status === 'failed' &&
-    messageRun.failureKind === 'context_resume_failed',
+    (messageRun.failureKind === 'context_resume_failed' ||
+      messageRun.failureKind === 'native_session_occupied') &&
+    isConfirmedUnstartedRunFields(messageRun, true),
   )
   const crossSessionOrigin = !isSideChat && isUser ? message.originCrossSession : undefined
   const runSessionControlActions =
@@ -1194,6 +1213,7 @@ export function EditorialMessageItem({
           matchingDelegation?.resumeFromDelegationId ??
           messageRun?.resumeFromRunId,
         ),
+        liveStep: messageRun ? liveStepByRunId?.get(messageRun.id) : undefined,
       },
       t,
     )
@@ -1941,6 +1961,7 @@ function RunWorkLog({
   agentId,
   activities,
   active,
+  fallbackLabel,
   progressSteps,
   history,
   onRead,
@@ -1953,6 +1974,7 @@ function RunWorkLog({
   agentId?: RuntimeAgentId | undefined
   activities: AgentActivity[]
   active: boolean
+  fallbackLabel?: string | undefined
   progressSteps?: readonly RunProgressStep[] | undefined
   history: ConversationHistoryControls
   onRead: () => void
@@ -1972,6 +1994,7 @@ function RunWorkLog({
         activities={activities}
         agentId={agentId}
         startedAt={startedAt ?? summary?.startedAt}
+        fallbackLabel={fallbackLabel}
         expanded={Boolean(residentSegment?.manual)}
         loading={loading}
         truncated={truncated}

@@ -225,7 +225,7 @@ test('Lead continues past 20 read-only consultations without approval or replay 
         .sync()
       expect(delegations).toHaveLength(48)
       expect(
-        delegations.every((row) => row.status === 'completed' && row.approvalKind === null),
+        delegations.every((row) => row.status === 'completed' && row.approvalPromptJson === null),
       ).toBe(true)
       expect(new Set(delegations.map((row) => row.rootUserMessageId)).size).toBe(2)
     } finally {
@@ -448,7 +448,7 @@ test('writable role edits enforce Git session approval, 6/6 limit, non-Git Undo 
     await expect(writeGitBar).toBeVisible({ timeout: 45_000 })
     await writeGitBar.getByRole('button', { name: 'Allow @worker in session', exact: true }).click()
 
-    const limitWriteBar = page.locator('[data-pact-delegation-bar="limit_write"]')
+    const limitWriteBar = page.locator('[data-pact-delegation-bar="limit_exceeded"]')
     await expect(limitWriteBar).toBeVisible({ timeout: 60_000 })
     await limitWriteBar
       .getByRole('button', { name: 'No limit in this session', exact: true })

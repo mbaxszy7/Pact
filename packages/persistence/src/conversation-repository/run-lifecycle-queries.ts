@@ -83,6 +83,10 @@ import {
   isNonGitRecordingUnavailableReason,
 } from './collaboration-stage-queries.js'
 import { sessionHasActiveWritableRoleTx } from './cross-session-inbox-queries.js'
+import {
+  supersedeUnstartedWriteDelegationsForUserInputTx,
+  verifiedSupersededDelegationsTx,
+} from './delegation-user-input.js'
 import { CONTEXT_CARRYOVER_MARKER, storedReceivedMetadata, toMessageRoute } from './helpers.js'
 import { resolvePersistentRoleId } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
@@ -353,6 +357,22 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       input.imageIds ?? [],
       input.imageOwnerKey,
     )
+    if (!input.receivedInputId) {
+      const pendingQueuedWithSameId = transaction
+        .select({ id: collaborationInputs.id })
+        .from(collaborationInputs)
+        .where(
+          and(
+            eq(collaborationInputs.id, input.clientMessageId),
+            eq(collaborationInputs.sessionId, input.sessionId),
+            inArray(collaborationInputs.state, ['accepted', 'blocked']),
+          ),
+        )
+        .get()
+      if (pendingQueuedWithSameId) {
+        throw new RunOperationConflictError('This message ID is already queued.')
+      }
+    }
     if (
       freezeDrafts &&
       !input.receivedInputId &&
@@ -578,6 +598,46 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         .run()
     }
     const messageSequence = allocateSessionMessageSequence(transaction, input.sessionId)
+    const ongoingUnfinishedTask = ongoingTask?.status === 'complete' ? undefined : ongoingTask
+    const inTaskReview =
+      Boolean(receivedMeta?.inTaskReview) ||
+      repo.isInTaskReviewCommand(ongoingUnfinishedTask, commandPrefix.pact)
+    const isNewOrReplacementWorkflowStart =
+      Boolean(commandPrefix.pact) &&
+      !inTaskReview &&
+      !input.collaborationActionReceiptId &&
+      !input.sourceMessageId &&
+      !input.replyToDecision
+    const nonTaskOrQualifyingTaskTurn =
+      !input.collaboration ||
+      isNewOrReplacementWorkflowStart ||
+      (Boolean(input.receivedInputId) &&
+        !receivedMeta?.inTaskReview &&
+        receivedMeta?.replyIntentBasis?.kind !== 'ask_only' &&
+        input.collaboration.stage !== 'reply' &&
+        input.collaboration.stage !== 'plan_review' &&
+        input.collaboration.stage !== 'code_review')
+    const independent =
+      !session.parentSessionId &&
+      !isExternalOrigin &&
+      nonTaskOrQualifyingTaskTurn &&
+      !inTaskReview &&
+      !input.collaborationActionReceiptId &&
+      !input.sourceMessageId &&
+      !input.delegationId &&
+      !input.resendFreshFromRunId &&
+      !input.resendSourceMessageId &&
+      !input.replyToDecision
+    const supersededDelegations = !independent
+      ? undefined
+      : input.receivedInputId
+        ? verifiedSupersededDelegationsTx(transaction, input.sessionId, receivedMeta)
+        : supersedeUnstartedWriteDelegationsForUserInputTx(
+            repo,
+            transaction,
+            input.sessionId,
+            createdAt,
+          )?.supersededDelegations
 
     if (input.receivedInputId) {
       const received = repo.receivedCollaborationInput(input.sessionId)
@@ -1189,6 +1249,13 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       preserveDraftComments: clonedResendCommentCount > 0 ? false : !freezeDrafts,
       ...(input.userInformation ? { userInformation: input.userInformation } : {}),
     })
+    if (supersededDelegations?.length && runRoleId === LEAD_ROLE_ID) {
+      input.assertSupersededDelegationsFit?.(supersededDelegations, {
+        id: batch.id,
+        revision: batch.revision,
+        memberCount: batch.memberCount,
+      })
+    }
     if (clonedResendCommentCount > 0) {
       transaction
         .update(anchoredComments)
@@ -1353,6 +1420,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         ...(askOnly ? { askOnly: true } : {}),
         ...(input.replaceTask ? { replaceTask: input.replaceTask } : {}),
         ...(input.resendFreshFromRunId ? { resendFreshFromRunId: input.resendFreshFromRunId } : {}),
+        ...(effectiveResumeFromRunId ? { resumeFromRunId: effectiveResumeFromRunId } : {}),
       }),
       createdAt,
     })
@@ -1371,6 +1439,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     ]
     return {
       run,
+      ...(supersededDelegations?.length ? { supersededDelegations } : {}),
       patch: repo.createPatch(input.sessionId, {
         resync: { messages: false, drafts: !isExternalOrigin, activityRunIds: [] },
         messages: [

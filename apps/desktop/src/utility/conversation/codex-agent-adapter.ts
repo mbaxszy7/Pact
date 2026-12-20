@@ -810,11 +810,18 @@ export class CodexAgentAdapter implements AgentAdapter {
     return disposal
   }
 
-  hasLiveBackgroundWork(runId?: string): boolean {
+  hasLiveBackgroundWork(runId?: string, executorId?: string): boolean {
     return (
       [...this.runtime.nativeBackground].some(
-        (background) => !runId || background.input.runId === runId,
-      ) || [...this.runtime.nativeForkOwners].some(([id]) => !runId || id === runId)
+        (background) =>
+          !runId ||
+          (background.input.runId === runId &&
+            (!executorId || background.connection?.executorId === executorId)),
+      ) ||
+      [...this.runtime.nativeForkOwners].some(
+        ([id, owner]) =>
+          !runId || (id === runId && (!executorId || owner.executorId === executorId)),
+      )
     )
   }
 
@@ -832,8 +839,8 @@ export class CodexAgentAdapter implements AgentAdapter {
     return this.connections.whenUnconfirmedClosingsReleased()
   }
 
-  hasActiveBackgroundWork(runId?: string): boolean {
-    return runId ? this.hasLiveBackgroundWork(runId) : this.hasActiveResources()
+  hasActiveBackgroundWork(runId?: string, executorId?: string): boolean {
+    return runId ? this.hasLiveBackgroundWork(runId, executorId) : this.hasActiveResources()
   }
 
   backgroundWork(runId: string, executorId: string): 'working' | 'stoppable' | undefined {

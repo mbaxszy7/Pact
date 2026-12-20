@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   AgentActivity,
+  AgentRun,
   BackgroundStopTarget,
   CollaborationSession,
   ConversationMessage,
@@ -78,6 +79,31 @@ function makeSessionFixture(sessionId: string): CollaborationSession {
     },
     createdAt: now,
     updatedAt: now,
+  }
+}
+
+function makeHistoryFixture(): ConversationHistoryControls {
+  return {
+    protectReading: vi.fn<ConversationHistoryControls['protectReading']>(),
+    readingPositionLost: false,
+    retryRead: vi.fn<ConversationHistoryControls['retryRead']>(),
+    loadingPage: false,
+    gapRecoveryPending: false,
+    draftLimitExceeded: false,
+    draftsLoading: false,
+    draftError: false,
+    retryDrafts: vi.fn<ConversationHistoryControls['retryDrafts']>(),
+    retryComments: vi.fn<ConversationHistoryControls['retryComments']>(),
+    oversizedActivities: {},
+    loadOlder: vi.fn<ConversationHistoryControls['loadOlder']>(async () => undefined),
+    loadLatest: vi.fn<ConversationHistoryControls['loadLatest']>(async () => undefined),
+    recoverFromGap: vi.fn<ConversationHistoryControls['recoverFromGap']>(async () => undefined),
+    historyResyncToken: 0,
+    ensureMessage: vi.fn<ConversationHistoryControls['ensureMessage']>(async () => undefined),
+    loadActivities: vi.fn<ConversationHistoryControls['loadActivities']>(async () => undefined),
+    loadRunArtifacts: vi.fn<ConversationHistoryControls['loadRunArtifacts']>(async () => undefined),
+    closeRunArtifacts: vi.fn<ConversationHistoryControls['closeRunArtifacts']>(),
+    loadMoreActivityBody: vi.fn<ConversationHistoryControls['loadMoreActivityBody']>(),
   }
 }
 
@@ -228,30 +254,7 @@ describe('Module 2 UI: Self-healing notices, carryover divider, background contr
       message: carryoverMessage,
       run: undefined,
     }
-    const historyFixture: ConversationHistoryControls = {
-      protectReading: vi.fn<ConversationHistoryControls['protectReading']>(),
-      readingPositionLost: false,
-      retryRead: vi.fn<ConversationHistoryControls['retryRead']>(),
-      loadingPage: false,
-      gapRecoveryPending: false,
-      draftLimitExceeded: false,
-      draftsLoading: false,
-      draftError: false,
-      retryDrafts: vi.fn<ConversationHistoryControls['retryDrafts']>(),
-      retryComments: vi.fn<ConversationHistoryControls['retryComments']>(),
-      oversizedActivities: {},
-      loadOlder: vi.fn<ConversationHistoryControls['loadOlder']>(async () => undefined),
-      loadLatest: vi.fn<ConversationHistoryControls['loadLatest']>(async () => undefined),
-      recoverFromGap: vi.fn<ConversationHistoryControls['recoverFromGap']>(async () => undefined),
-      historyResyncToken: 0,
-      ensureMessage: vi.fn<ConversationHistoryControls['ensureMessage']>(async () => undefined),
-      loadActivities: vi.fn<ConversationHistoryControls['loadActivities']>(async () => undefined),
-      loadRunArtifacts: vi.fn<ConversationHistoryControls['loadRunArtifacts']>(
-        async () => undefined,
-      ),
-      closeRunArtifacts: vi.fn<ConversationHistoryControls['closeRunArtifacts']>(),
-      loadMoreActivityBody: vi.fn<ConversationHistoryControls['loadMoreActivityBody']>(),
-    }
+    const historyFixture = makeHistoryFixture()
     const baseItemProps = {
       row,
       rows: [row],
@@ -619,30 +622,7 @@ describe('Module 2 UI: Self-healing notices, carryover divider, background contr
     const onCopyMessage = vi.fn<(messageId: string, content: string) => Promise<void>>(
       async () => undefined,
     )
-    const historyFixture: ConversationHistoryControls = {
-      protectReading: vi.fn<ConversationHistoryControls['protectReading']>(),
-      readingPositionLost: false,
-      retryRead: vi.fn<ConversationHistoryControls['retryRead']>(),
-      loadingPage: false,
-      gapRecoveryPending: false,
-      draftLimitExceeded: false,
-      draftsLoading: false,
-      draftError: false,
-      retryDrafts: vi.fn<ConversationHistoryControls['retryDrafts']>(),
-      retryComments: vi.fn<ConversationHistoryControls['retryComments']>(),
-      oversizedActivities: {},
-      loadOlder: vi.fn<ConversationHistoryControls['loadOlder']>(async () => undefined),
-      loadLatest: vi.fn<ConversationHistoryControls['loadLatest']>(async () => undefined),
-      recoverFromGap: vi.fn<ConversationHistoryControls['recoverFromGap']>(async () => undefined),
-      historyResyncToken: 0,
-      ensureMessage: vi.fn<ConversationHistoryControls['ensureMessage']>(async () => undefined),
-      loadActivities: vi.fn<ConversationHistoryControls['loadActivities']>(async () => undefined),
-      loadRunArtifacts: vi.fn<ConversationHistoryControls['loadRunArtifacts']>(
-        async () => undefined,
-      ),
-      closeRunArtifacts: vi.fn<ConversationHistoryControls['closeRunArtifacts']>(),
-      loadMoreActivityBody: vi.fn<ConversationHistoryControls['loadMoreActivityBody']>(),
-    }
+    const historyFixture = makeHistoryFixture()
 
     stubLocale('en')
     const { container } = render(
@@ -697,5 +677,351 @@ describe('Module 2 UI: Self-healing notices, carryover divider, background contr
       'msg-proto-1',
       'Discussing `<pact_outcome>` in prose stays visible.',
     )
+  })
+
+  it('M3A: renders waiting write delegation & Stop tooltips, dismissible non-Lead carryover, continued_in_new_thread note, and generic Preparing status in en & zh-Hans', async () => {
+    const sessionId = crypto.randomUUID()
+    const stopTarget = {
+      runId: crypto.randomUUID(),
+      nativeSessionId: 'native-bg-m3a',
+      bindingGeneration: 1,
+      executorId: 'exec-m3a',
+    }
+    const issues = makeSessionIssues(sessionId, [
+      {
+        agentId: 'claude',
+        generation: 1,
+        runId: stopTarget.runId,
+        phase: 'background_working',
+        title: 'Working in background',
+        titleKey: 'conversation.issue.background_working.title',
+        reason: 'Waiting to start @coder; a new message cancels the waiting @coder.',
+        reasonKey: 'conversation.background.strip_hint_waiting_write',
+        reasonParams: { roles: '@coder' },
+        waitingWriteRoleSlugs: ['coder'],
+        backgroundStop: stopTarget,
+        inputDisposition: 'submitted',
+        resultDisposition: 'pending',
+        action: 'none',
+      },
+      {
+        agentId: 'codex',
+        roleId: 'role-coder',
+        roleDisplayName: 'Code Implementer',
+        generation: 1,
+        phase: 'notice',
+        noticeTone: 'neutral',
+        title:
+          'Previous conversation history is no longer available locally. Send again to continue with prior context.',
+        titleKey: 'conversation.notice.context_carryover_pending',
+        reason: '',
+        inputDisposition: 'not_submitted',
+        resultDisposition: 'unavailable',
+        action: 'none',
+      },
+    ])
+
+    stubLocale('zh-Hans')
+    const { container } = render(
+      <LocaleProvider>
+        <SessionWarningCard
+          value={issues}
+          enabled
+          onStopBackground={vi.fn<() => Promise<boolean>>(async () => true)}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() =>
+      expect(screen.getByText(/等待启动 @coder；发新消息将取消待启动的 @coder/u)).toBeTruthy(),
+    )
+    const stopBtn = container.querySelector<HTMLButtonElement>('[data-pact-stop-background]')
+    expect(stopBtn?.getAttribute('title')).toBe('停止后台任务并取消等待中的 @coder')
+    const dismissBtn = container.querySelector<HTMLButtonElement>('[data-pact-notice-dismiss]')
+    expect(dismissBtn).not.toBeNull()
+    fireEvent.click(dismissBtn!)
+    expect(container.querySelector('[data-pact-session-notice="neutral"]')).toBeNull()
+    cleanup()
+
+    // Running read-only tooltip in English
+    const roIssues = makeSessionIssues(sessionId, [
+      {
+        agentId: 'claude',
+        generation: 1,
+        runId: stopTarget.runId,
+        phase: 'background_working',
+        title: 'Working in background',
+        titleKey: 'conversation.issue.background_working.title',
+        reason: '',
+        runningReadOnlyRoleSlugs: ['advisor'],
+        backgroundStop: stopTarget,
+        inputDisposition: 'submitted',
+        resultDisposition: 'pending',
+        action: 'none',
+      },
+    ])
+    stubLocale('en')
+    const roView = render(
+      <LocaleProvider>
+        <SessionWarningCard
+          value={roIssues}
+          enabled
+          onStopBackground={vi.fn<() => Promise<boolean>>(async () => true)}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() =>
+      expect(
+        roView.container
+          .querySelector<HTMLButtonElement>('[data-pact-stop-background]')
+          ?.getAttribute('title'),
+      ).toBe('Stop background work only; running @advisor continues'),
+    )
+    cleanup()
+
+    // Subtle continued_in_new_thread system note (zero warning card)
+    const noteMsg: ConversationMessage = {
+      id: 'msg-cont-1',
+      sessionId,
+      role: 'system',
+      systemKind: 'continued_in_new_thread',
+      content: 'pact:system:continued_in_new_thread',
+      contentRevision: 0,
+      state: 'complete',
+      sequence: 2,
+      createdAt: '2026-12-18T00:00:00.000Z',
+      updatedAt: '2026-12-18T00:00:00.000Z',
+    }
+    const baseSession = makeSessionFixture(sessionId)
+    const historyFixture = makeHistoryFixture()
+    stubLocale('zh-Hans')
+    const noteView = render(
+      <LocaleProvider>
+        <EditorialMessageItem
+          row={{ key: noteMsg.id, message: noteMsg, run: undefined }}
+          rows={[{ key: noteMsg.id, message: noteMsg, run: undefined }]}
+          session={baseSession}
+          history={historyFixture}
+          runsById={new Map()}
+          activitiesBySegment={new Map()}
+          activityOwnerMessageByRun={new Map()}
+          draftComments={[]}
+          isSideChat={false}
+          recoveryLocked={false}
+          inputTakeover={false}
+          disabled={false}
+          responseInProgress={false}
+          feedbackDraft={false}
+          loading={false}
+          sending={false}
+          stopping={false}
+          canFork={false}
+          onRegisterMessageElement={vi.fn<(id: string, el: HTMLElement | null) => void>()}
+          onBeginDetailRead={vi.fn<() => void>()}
+          onCopyMessage={vi.fn<() => Promise<void>>(async () => undefined)}
+          onRequestFork={vi.fn<(id: string) => void>()}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onCreateMessageComment={vi.fn<() => void>()}
+          onCreatePlanComment={vi.fn<() => void>()}
+          onOpenComment={vi.fn<() => void>()}
+          onOpenGallery={vi.fn<() => void>()}
+          onOpenRecordedPlan={vi.fn<() => void>()}
+          onReportReady={vi.fn<() => undefined>(() => undefined)}
+          onViewSavedResponse={vi.fn<() => void>()}
+          renderWorkspaceChanges={vi.fn<() => React.JSX.Element>(() => (
+            <div />
+          ))}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() => expect(noteView.getByText('已自动在新线程继续')).toBeTruthy())
+    expect(noteView.container.querySelector('[data-pact-continued-new-thread]')).not.toBeNull()
+    expect(noteView.container.querySelector('[data-pact-session-notice]')).toBeNull()
+    cleanup()
+
+    // B4: Direct resumed ephemeral_cold run that failed with confirmed-unstarted native_session_occupied
+    // renders the resend-in-fresh-thread bar (no recovery dead-end).
+    const advisorRole = baseSession.settings.roles[0]!
+    const occUserMsg: ConversationMessage = {
+      id: 'msg-occ-user-1',
+      sessionId,
+      runId: 'run-occ-unstarted-1',
+      role: 'user',
+      content: '@advisor check diff',
+      contentRevision: 0,
+      state: 'complete',
+      sequence: 3,
+      createdAt: '2026-12-18T00:01:00.000Z',
+      updatedAt: '2026-12-18T00:01:00.000Z',
+    }
+    const occUnstartedRun: AgentRun = {
+      id: 'run-occ-unstarted-1',
+      sessionId,
+      userMessageId: occUserMsg.id,
+      agentId: advisorRole.agentId,
+      roleId: advisorRole.id,
+      roleSlug: advisorRole.slug,
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      resumeFromRunId: 'run-prior-ro-1',
+      status: 'failed',
+      failureKind: 'native_session_occupied',
+      dispatchPhase: 'rejected',
+      nativeEffectsState: 'not_dispatched',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: '2026-12-18T00:01:00.000Z',
+      updatedAt: '2026-12-18T00:01:01.000Z',
+    }
+    const onResendFreshThread = vi.fn<(run: AgentRun) => void>()
+    stubLocale('en')
+    const occView = render(
+      <LocaleProvider>
+        <EditorialMessageItem
+          row={{ key: occUserMsg.id, message: occUserMsg, run: occUnstartedRun }}
+          rows={[{ key: occUserMsg.id, message: occUserMsg, run: occUnstartedRun }]}
+          session={baseSession}
+          history={historyFixture}
+          runsById={new Map([[occUnstartedRun.id, occUnstartedRun]])}
+          activitiesBySegment={new Map()}
+          activityOwnerMessageByRun={new Map()}
+          isSideChat={false}
+          recoveryLocked={false}
+          inputTakeover={false}
+          disabled={false}
+          responseInProgress={false}
+          feedbackDraft={false}
+          loading={false}
+          sending={false}
+          stopping={false}
+          canFork={false}
+          onRegisterMessageElement={vi.fn<(id: string, el: HTMLElement | null) => void>()}
+          onBeginDetailRead={vi.fn<() => void>()}
+          onCopyMessage={vi.fn<() => Promise<void>>(async () => undefined)}
+          onRequestFork={vi.fn<(id: string) => void>()}
+          onOpenProjectFile={vi.fn<() => void>()}
+          onCreateMessageComment={vi.fn<() => void>()}
+          onCreatePlanComment={vi.fn<() => void>()}
+          onOpenComment={vi.fn<() => void>()}
+          onOpenGallery={vi.fn<() => void>()}
+          onOpenRecordedPlan={vi.fn<() => void>()}
+          onReportReady={vi.fn<() => undefined>(() => undefined)}
+          onViewSavedResponse={vi.fn<() => void>()}
+          onResendFreshThread={onResendFreshThread}
+          renderWorkspaceChanges={vi.fn<() => React.JSX.Element>(() => (
+            <div />
+          ))}
+        />
+      </LocaleProvider>,
+    )
+    const resendBtn = await waitFor(() =>
+      occView.container.querySelector<HTMLButtonElement>(
+        `[data-pact-resend-fresh-thread="${occUnstartedRun.id}"]`,
+      ),
+    )
+    expect(resendBtn).not.toBeNull()
+    fireEvent.click(resendBtn!)
+    expect(onResendFreshThread).toHaveBeenCalledWith(occUnstartedRun)
+    cleanup()
+
+    // A1: Combined waiting write + running read-only tooltip renders both scopes accurately.
+    const dualIssues = makeSessionIssues(sessionId, [
+      {
+        agentId: 'claude',
+        generation: 1,
+        runId: stopTarget.runId,
+        phase: 'background_working',
+        title: 'Working in background',
+        titleKey: 'conversation.issue.background_working.title',
+        reason: '',
+        waitingWriteRoleSlugs: ['coder'],
+        runningReadOnlyRoleSlugs: ['advisor'],
+        backgroundStop: stopTarget,
+        inputDisposition: 'submitted',
+        resultDisposition: 'pending',
+        action: 'none',
+      },
+    ])
+    const dualView = render(
+      <LocaleProvider>
+        <SessionWarningCard
+          value={dualIssues}
+          enabled
+          onStopBackground={vi.fn<() => Promise<boolean>>(async () => true)}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() =>
+      expect(
+        dualView.container
+          .querySelector<HTMLButtonElement>('[data-pact-stop-background]')
+          ?.getAttribute('title'),
+      ).toBe('Stop background work and cancel waiting @coder; running @advisor continues'),
+    )
+    cleanup()
+
+    // Duplicate unconfirmed notice dedup: suppress passive interrupted_unconfirmed notice only for
+    // roles covered by an active unconfirmedPriorWrite DelegationProposalBar, keeping other roles visible.
+    const dedupIssues = makeSessionIssues(sessionId, [
+      {
+        agentId: 'codex',
+        roleId: 'role-coder',
+        roleDisplayName: 'Code Implementer',
+        generation: 1,
+        runId: 'run-coder-interrupted',
+        phase: 'notice',
+        noticeTone: 'neutral',
+        title:
+          'The previous run was interrupted before finishing and won’t be re-sent automatically. You can continue below.',
+        titleKey: 'conversation.notice.interrupted_unconfirmed',
+        reason: '',
+        inputDisposition: 'possibly_submitted',
+        resultDisposition: 'incomplete',
+        action: 'none',
+      },
+      {
+        agentId: 'claude',
+        roleId: 'role-reviewer',
+        roleDisplayName: 'Reviewer',
+        generation: 1,
+        runId: 'run-reviewer-interrupted',
+        phase: 'notice',
+        noticeTone: 'neutral',
+        title:
+          'The previous run was interrupted before finishing and won’t be re-sent automatically. You can continue below.',
+        titleKey: 'conversation.notice.interrupted_unconfirmed',
+        reason: '',
+        inputDisposition: 'possibly_submitted',
+        resultDisposition: 'incomplete',
+        action: 'none',
+      },
+    ])
+    const suppressedView = render(
+      <LocaleProvider>
+        <SessionWarningCard
+          value={dedupIssues}
+          enabled
+          suppressedUnconfirmedRoleIds={new Set(['role-coder'])}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() => {
+      const notices = suppressedView.container.querySelectorAll('[data-pact-session-notice]')
+      expect(notices).toHaveLength(1)
+      expect(notices[0]?.textContent).toContain('Reviewer')
+      expect(suppressedView.container.textContent).not.toContain('Code Implementer')
+    })
+    suppressedView.rerender(
+      <LocaleProvider>
+        <SessionWarningCard value={dedupIssues} enabled />
+      </LocaleProvider>,
+    )
+    await waitFor(() => {
+      const notices = suppressedView.container.querySelectorAll('[data-pact-session-notice]')
+      expect(notices).toHaveLength(2)
+    })
   })
 })

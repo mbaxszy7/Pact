@@ -1300,9 +1300,9 @@ export class ArchiveAndQuitCoordinator {
           for (const task of work.tasks) {
             this.core.conversations.setReceivedInputState(task.sessionId, 'cancelled')
             this.core.conversations.pauseCollaboration(task.sessionId, 'user')
-            const cancelledDelegations = this.core.conversations.cancelActiveDelegationsForStop(
+            const cancelledDelegations = this.core.conversations.cancelDelegationsForStop(
               task.sessionId,
-              'workspace_archived',
+              { scope: 'session', reason: 'workspace_archived' },
             )
             retiredPatches.push(
               this.core.conversations.cancelPendingRoutedContinuation(task.sessionId),
@@ -1586,6 +1586,8 @@ export class ArchiveAndQuitCoordinator {
       }
       for (const archivedId of archivedSessionIds) {
         this.core.clearSessionBreaker(archivedId)
+        this.core.gate.clearSession(archivedId)
+        this.core.recovery.clearSession(archivedId)
         this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(archivedId)
       }
       if (scope.kind === 'project') {
@@ -2161,6 +2163,8 @@ export class ArchiveAndQuitCoordinator {
     this.core.seenBreakerToolStarts.clear()
     this.core.seenBreakerToolEnds.clear()
     this.core.notificationProjector.dispose()
+    this.core.gate.dispose()
+    this.core.recovery.dispose()
     this.core.notificationListeners.clear()
     await this.core.images?.dispose()
     const baseRejected = baseCleanupResults.find((result) => result.status === 'rejected')

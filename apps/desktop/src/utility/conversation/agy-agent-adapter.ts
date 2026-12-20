@@ -273,10 +273,10 @@ export class AgyAgentAdapter implements AgentAdapter {
     if (active) active.retireSourceReader?.()
   }
 
-  hasLiveBackgroundWork(runId?: string): boolean {
+  hasLiveBackgroundWork(runId?: string, executorId?: string): boolean {
     if (runId !== undefined) {
       const run = this.runtime.activeRuns.get(runId)
-      if (!run) return false
+      if (!run || (executorId && run.executorId !== executorId)) return false
       return (
         run.backgroundUnconfirmed ||
         run.activeBackgroundTasks.size > 0 ||
@@ -303,8 +303,8 @@ export class AgyAgentAdapter implements AgentAdapter {
     )
   }
 
-  hasActiveBackgroundWork(runId?: string): boolean {
-    return runId ? this.hasLiveBackgroundWork(runId) : this.hasActiveResources()
+  hasActiveBackgroundWork(runId?: string, executorId?: string): boolean {
+    return runId ? this.hasLiveBackgroundWork(runId, executorId) : this.hasActiveResources()
   }
 
   backgroundWork(runId: string, executorId: string): 'working' | 'stoppable' | undefined {

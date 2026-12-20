@@ -1383,12 +1383,13 @@ export function ConversationView({
       if (title) map.set(activity.runId, title)
     }
     for (const run of snapshot?.runs ?? []) {
-      if (!map.has(run.id) && run.steerSummary?.workLogSummary?.latestTitle) {
-        map.set(run.id, run.steerSummary.workLogSummary.latestTitle)
-      }
+      const step =
+        run.steerSummary?.workLogSummary?.latestTitle ??
+        (run.preparing ? t('conversation.run.preparing') : undefined)
+      if (!map.has(run.id) && step) map.set(run.id, step)
     }
     return map
-  }, [snapshot?.activities, snapshot?.runs])
+  }, [snapshot?.activities, snapshot?.runs, t])
 
   const pendingClarificationDelegations = useMemo(
     () =>
@@ -1406,7 +1407,8 @@ export function ConversationView({
         : (snapshot?.delegations?.filter(
             (entry) =>
               entry.status === 'awaiting_approval' &&
-              entry.clarification?.status !== 'pending_user',
+              entry.clarification?.status !== 'pending_user' &&
+              Boolean(entry.approvalPrompt),
           ) ?? []),
     [isSideChat, snapshot?.delegations],
   )
@@ -1511,7 +1513,7 @@ export function ConversationView({
   const handleRetryResumeDelegation = useCallback(
     (delegationId: string): Promise<boolean> => {
       if (!onRespondRoleDelegation) return Promise.resolve(false)
-      return onRespondRoleDelegation(delegationId, 'retry_resume')
+      return onRespondRoleDelegation({ delegationId, decision: 'retry_resume' })
     },
     [onRespondRoleDelegation],
   )
@@ -1519,7 +1521,7 @@ export function ConversationView({
   const handleSkipQueuedDelegation = useCallback(
     (delegationId: string): Promise<boolean> => {
       if (!onRespondRoleDelegation) return Promise.resolve(false)
-      return onRespondRoleDelegation(delegationId, 'skip_queued')
+      return onRespondRoleDelegation({ delegationId, decision: 'skip_queued' })
     },
     [onRespondRoleDelegation],
   )

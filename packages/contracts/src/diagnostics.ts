@@ -449,6 +449,15 @@ export const delegationOutcomeSchema = z
 export type DelegationOutcome = z.infer<typeof delegationOutcomeSchema>
 
 export const diagnosticEventSchema = z.strictObject({
+  conflictReason: z
+    .enum([
+      'active_execution',
+      'pending_delegation',
+      'live_background',
+      'archive_blocked',
+      'session_operation',
+    ])
+    .optional(),
   inputAdviceResult: z
     .enum([
       'clarify_prepared_input',
@@ -742,7 +751,13 @@ export const diagnosticEventSchema = z.strictObject({
         .optional(),
       bindingGeneration: boundedCount.optional(),
       occupiedRecoveryMode: z
-        .enum(['internal_retry', 'auto_fork', 'manual_fork', 'carryover_detach'])
+        .enum([
+          'internal_retry',
+          'auto_fork',
+          'manual_fork',
+          'carryover_detach',
+          'fresh_thread_auto',
+        ])
         .optional(),
       occupiedRemoteStatus: z
         .enum(['idle', 'active', 'not_loaded', 'system_error', 'unknown'])
@@ -779,6 +794,32 @@ export const diagnosticEventSchema = z.strictObject({
     ])
     .optional(),
   nativeWillRetry: z.boolean().optional(),
+  admissionDecision: z
+    .enum(['immediate', 'handoff', 'queue', 'blocked', 'concurrent_read', 'deferred'])
+    .optional(),
+  blockingReason: z
+    .string()
+    .regex(/^[a-z0-9_:-]{1,64}$/u)
+    .optional(),
+  blockingRunId: z.uuid().optional(),
+  delegationId: z.uuid().optional(),
+  roleSlug: z
+    .string()
+    .regex(/^[a-z0-9_-]{1,64}$/u)
+    .optional(),
+  nativeCheckOutcome: z
+    .enum([
+      'ended',
+      'running',
+      'missing',
+      'no_evidence',
+      'timeout',
+      'error',
+      'preempted',
+      'negative_cached',
+      'local_converged',
+    ])
+    .optional(),
   executorId: z.uuid().optional(),
   operation: z.enum([
     'app',

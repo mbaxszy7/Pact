@@ -80,10 +80,6 @@ export interface DelegationReconcilerHost {
     readonly sessionId: string
     readonly fanoutBatchId?: string | null | undefined
   }): boolean
-  hasBackgroundWorkBlockingDelegation(
-    sessionId: string,
-    ignoreFanoutBatchId?: string | null,
-  ): boolean
   hasUnsettledBatchEffectsForClarification(delegation: {
     readonly id: string
     readonly sessionId: string
@@ -149,7 +145,7 @@ export interface DelegationReconcilerHost {
       readonly fanoutBatchId?: string | null | undefined
     },
     reason: string,
-    diagnosticReason: 'background_work_unconfirmed',
+    diagnosticReason: 'background_work_unconfirmed' | 'background_work_active',
   ): void
   runSilentLeadClarification(delegationId: string, inheritedSlot?: PrepSlotHandle): Promise<boolean>
   dispatchApprovedSpecialist(
@@ -361,6 +357,26 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
     }
 
     if (
+      clarificationStatus === 'pending_lead' &&
+      !bookkeepingSessions.has(candidate.sessionId) &&
+      !host.isAdvancingOrPreparing(candidate.sessionId) &&
+      !core.activeExecutions.has(candidate.sessionId)
+    ) {
+      const clarifyBg = core.gate.delegationBackgroundAdmission(candidate, 'read')
+      if (clarifyBg.kind === 'blocked' && clarifyBg.reason === 'background_work_unconfirmed') {
+        const converged = core.conversations.cancelUnstartedDelegationsForParentRun(
+          candidate.parentRunId,
+          'background_effects_uncertain',
+        )
+        if (converged) {
+          core.publish(converged)
+          bookkeepingSessions.add(candidate.sessionId)
+        }
+        continue
+      }
+    }
+
+    if (
       isDelegationResult(candidate) &&
       candidate.resumeClaimedAt === null &&
       !bookkeepingSessions.has(candidate.sessionId) &&
@@ -385,6 +401,20 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
           )
           continue
         }
+      }
+      const resumeBg = core.gate.delegationBackgroundAdmission(candidate, 'resume_prep')
+      if (
+        resumeBg.kind === 'blocked' &&
+        (!candidate.fanoutBatchId ||
+          (!host.hasActivePreparationForBatch(candidate.sessionId, candidate.fanoutBatchId) &&
+            isBatchSettled(candidate.sessionId, candidate.fanoutBatchId))) &&
+        (!candidate.specialistRunId ||
+          (!core.executor.isFinalizingWorkspaceChanges(candidate.specialistRunId) &&
+            specialistRun?.nativeEffectsState !== 'pending'))
+      ) {
+        bookkeepingSessions.add(candidate.sessionId)
+        host.recordResumeFailureAndPause(candidate, resumeBg.reason, resumeBg.reason)
+        continue
       }
     }
 
@@ -473,8 +503,10 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
 
         if (clarificationStatus === 'pending_lead') {
           if (!pendingLeadCompatible || host.isDelegationBreakerPaused(candidate)) continue
+          const clarifyBg = core.gate.delegationBackgroundAdmission(candidate, 'read')
           if (
-            host.hasBackgroundWorkBlockingDelegation(sessionId, candidate.fanoutBatchId) ||
+            clarifyBg.kind === 'blocked' ||
+            clarifyBg.kind === 'deferred' ||
             host.isAdvancingOrPreparing(sessionId) ||
             host.hasUnsettledBatchEffectsForClarification(candidate)
           ) {
@@ -509,6 +541,8 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
         }
 
         if (candidate.status === 'queued_on_turn' || candidate.status === 'approved') {
+          if (candidate.capability === 'write' && core.gate.hasPreparingMainInstruction(sessionId))
+            continue
           if (host.isDelegationBreakerPaused(candidate)) continue
           const isQueued = candidate.status === 'queued_on_turn'
           if (isQueued) {
@@ -516,19 +550,10 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
             if (parentVerdict !== 'ready') continue
           } else {
             if (core.executor.isFinalizingWorkspaceChanges(candidate.parentRunId)) continue
-            const parentRun = core.conversations.findRun(candidate.parentRunId)
-            if (parentRun?.nativeEffectsState === 'pending') continue
           }
           const isParallelReadOnly =
             Boolean(candidate.fanoutBatchId) && candidate.turnWriteAccess === 'read_only'
-          if (
-            host.hasBackgroundWorkBlockingDelegation(
-              sessionId,
-              isParallelReadOnly ? candidate.fanoutBatchId : undefined,
-            )
-          ) {
-            continue
-          }
+          if (core.gate.delegationBackgroundBlocked(candidate)) continue
           if (isParallelReadOnly && candidate.fanoutBatchId) {
             if (
               !host.canStartParallelFanoutSlot(
@@ -588,10 +613,12 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
         }
 
         if (isDelegationResult(candidate) && candidate.resumeClaimedAt === null) {
+          const resumeBg = core.gate.delegationBackgroundAdmission(candidate, 'resume_prep')
           if (
             core.activeExecutions.has(sessionId) ||
             host.isAdvancingOrPreparing(sessionId) ||
-            host.hasBackgroundWorkBlockingDelegation(sessionId)
+            resumeBg.kind === 'blocked' ||
+            resumeBg.kind === 'deferred'
           ) {
             continue
           }

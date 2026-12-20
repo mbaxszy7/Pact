@@ -6,13 +6,13 @@ import type {
   AgentRun,
   ConversationMessage,
   DesktopBridge,
-  RoleDelegationApprovalKind,
-  RoleDelegationDecision,
   RoleDelegationSummary,
+  SessionRoleDelegationRespondInput,
 } from '@pact/contracts'
 
 import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { DelegationClarificationDock } from './DelegationClarificationDock'
+import { DelegationProposalBar } from './DelegationProposalBar'
 import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
 import { SpecialistDetailPanel } from './SpecialistDetailPanel'
 import { useScopedCleanBriefState } from './useConversationComposerController'
@@ -97,7 +97,9 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
         delegation: makeDelegation({
           id,
           status: 'cancelled',
-          declineReason: index === 7 ? 'unknown_reason' : 'role_definition_changed',
+          ...(index === 7
+            ? { declineReason: 'unknown_reason' }
+            : { declineCode: 'role_definition_changed' }),
         }),
       }
     })
@@ -111,9 +113,9 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
         batchId="batch"
         entries={[
           entries[0]!,
-          ...['user_stopped_specialist', 'user_stopped_session', 'user_stopped'].map(
-            (declineReason) => ({
-              delegation: makeDelegation({ id: declineReason, status: 'cancelled', declineReason }),
+          ...(['user_stopped_specialist', 'user_stopped_session', 'user_stopped'] as const).map(
+            (declineCode) => ({
+              delegation: makeDelegation({ id: declineCode, status: 'cancelled', declineCode }),
             }),
           ),
         ]}
@@ -192,14 +194,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
 
   it('submits DelegationClarificationDock recommended choice or custom text via answer_clarification', async () => {
     const onRespond = vi
-      .fn<
-        (
-          delegationId: string,
-          decision: RoleDelegationDecision,
-          expectedApprovalKind?: RoleDelegationApprovalKind,
-          answer?: string | { optionIndex: number },
-        ) => Promise<boolean>
-      >()
+      .fn<(input: SessionRoleDelegationRespondInput) => Promise<boolean>>()
       .mockResolvedValue(true)
     const delegation = makeDelegation({
       id: 'del-sec',
@@ -235,8 +230,10 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       fireEvent.click(choice)
       await Promise.resolve()
     })
-    expect(onRespond).toHaveBeenCalledWith('del-sec', 'answer_clarification', undefined, {
-      optionIndex: 0,
+    expect(onRespond).toHaveBeenCalledWith({
+      delegationId: 'del-sec',
+      decision: 'answer_clarification',
+      answer: { optionIndex: 0 },
     })
 
     onRespond.mockClear()
@@ -246,12 +243,11 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       fireEvent.submit(input.closest('form')!)
       await Promise.resolve()
     })
-    expect(onRespond).toHaveBeenCalledWith(
-      'del-sec',
-      'answer_clarification',
-      undefined,
-      'Allow 1s read-only grace',
-    )
+    expect(onRespond).toHaveBeenCalledWith({
+      delegationId: 'del-sec',
+      decision: 'answer_clarification',
+      answer: 'Allow 1s read-only grace',
+    })
 
     // Only options with explicit `recommended: true` show the Recommended badge (never fabricate on index 0)
     cleanup()
@@ -979,5 +975,208 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     expect(writerView.container.textContent).toContain('Implemented unified policy.')
     expect(writerView.container.textContent).not.toContain('No prior chat')
     expect(writerView.container.textContent).not.toContain('brief_on_demand')
+  })
+
+  it('locks DelegationProposalBar actions via authoritative approvalPrompt and expectedPromptId', async () => {
+    const onRespond = vi
+      .fn<(input: SessionRoleDelegationRespondInput) => Promise<boolean>>()
+      .mockResolvedValue(true)
+
+    // 1. Missing approvalPrompt renders nothing (zero fallback to write_git).
+    const missing = render(
+      <LocaleProvider>
+        <DelegationProposalBar
+          delegation={makeDelegation({
+            id: 'del-missing-prompt',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            status: 'awaiting_approval',
+          })}
+          onRespond={onRespond}
+        />
+      </LocaleProvider>,
+    )
+    expect(missing.container.querySelector('[data-pact-delegation-bar]')).toBeNull()
+    cleanup()
+
+    // 2. Pure unconfirmedPriorWrite renders neutral surface, Continue once + Decline ONLY.
+    const pure = render(
+      <LocaleProvider>
+        <DelegationProposalBar
+          delegation={makeDelegation({
+            id: 'del-pure-unconfirmed',
+            targetRoleSlug: 'coder',
+            targetRoleDisplayName: 'Code Implementer',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            goal: 'Fix compile conflicts',
+            status: 'awaiting_approval',
+            approvalPrompt: {
+              promptId: 'prompt-unconfirmed-1',
+              unconfirmedPriorWrite: true,
+            },
+          })}
+          onRespond={onRespond}
+        />
+      </LocaleProvider>,
+    )
+    const pureBar = pure.container.querySelector(
+      '[data-pact-delegation-bar="unconfirmed_prior_write"]',
+    )
+    expect(pureBar).not.toBeNull()
+    expect(pureBar?.getAttribute('data-pact-delegation-unconfirmed-prior-write')).toBe('true')
+    expect(pureBar?.getAttribute('data-pact-delegation-no-git-undo')).toBeNull()
+    expect(pure.queryByRole('button', { name: /Allow @coder in session/i })).toBeNull()
+    expect(pure.queryByRole('button', { name: /No limit in this session/i })).toBeNull()
+    await act(async () => {
+      fireEvent.click(pure.getByRole('button', { name: 'Continue once' }))
+      await Promise.resolve()
+    })
+    expect(onRespond).toHaveBeenCalledWith({
+      delegationId: 'del-pure-unconfirmed',
+      decision: 'allow_once',
+      expectedPromptId: 'prompt-unconfirmed-1',
+    })
+    cleanup()
+    onRespond.mockClear()
+
+    // 3. Stacked limit_exceeded + unconfirmedPriorWrite locks out disable_limit_and_allow.
+    const stackedLimit = render(
+      <LocaleProvider>
+        <DelegationProposalBar
+          delegation={makeDelegation({
+            id: 'del-limit-unconfirmed',
+            targetRoleSlug: 'coder',
+            targetRoleDisplayName: 'Code Implementer',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            goal: 'Finish tests',
+            status: 'awaiting_approval',
+            approvalPrompt: {
+              promptId: 'prompt-limit-unconfirmed-2',
+              baseKind: 'limit_exceeded',
+              unconfirmedPriorWrite: true,
+            },
+          })}
+          onRespond={onRespond}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      stackedLimit.container.querySelector('[data-pact-delegation-bar="limit_exceeded"]'),
+    ).not.toBeNull()
+    expect(stackedLimit.queryByRole('button', { name: 'No limit in this session' })).toBeNull()
+    expect(stackedLimit.getByRole('button', { name: 'Continue once' })).toBeTruthy()
+    await act(async () => {
+      fireEvent.click(stackedLimit.getByRole('button', { name: 'Decline' }))
+      await Promise.resolve()
+    })
+    expect(onRespond).toHaveBeenCalledWith({
+      delegationId: 'del-limit-unconfirmed',
+      decision: 'decline',
+      expectedPromptId: 'prompt-limit-unconfirmed-2',
+    })
+    cleanup()
+    onRespond.mockClear()
+
+    // 4. Stacked write_non_git + unconfirmedPriorWrite uses warning ochre + Allow once without Undo.
+    const stackedNonGit = render(
+      <LocaleProvider>
+        <DelegationProposalBar
+          delegation={makeDelegation({
+            id: 'del-nongit-unconfirmed',
+            targetRoleSlug: 'coder',
+            targetRoleDisplayName: 'Code Implementer',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            goal: 'Patch config',
+            status: 'awaiting_approval',
+            approvalPrompt: {
+              promptId: 'prompt-nongit-3',
+              baseKind: 'write_non_git',
+              noGitUndo: true,
+              unconfirmedPriorWrite: true,
+            },
+          })}
+          onRespond={onRespond}
+        />
+      </LocaleProvider>,
+    )
+    const nonGitBar = stackedNonGit.container.querySelector(
+      '[data-pact-delegation-bar="write_non_git"]',
+    )
+    expect(nonGitBar).not.toBeNull()
+    expect(nonGitBar?.getAttribute('data-pact-delegation-no-git-undo')).toBe('true')
+    expect(stackedNonGit.queryByRole('button', { name: /Allow @coder in session/i })).toBeNull()
+    expect(stackedNonGit.getByRole('button', { name: 'Allow once without Undo' })).toBeTruthy()
+    cleanup()
+
+    // 5. Normal limit_exceeded without prior risk still allows disable_limit_and_allow.
+    const normalLimit = render(
+      <LocaleProvider>
+        <DelegationProposalBar
+          delegation={makeDelegation({
+            id: 'del-limit-normal',
+            targetRoleSlug: 'coder',
+            targetRoleDisplayName: 'Code Implementer',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            goal: 'Seventh edit',
+            status: 'awaiting_approval',
+            approvalPrompt: {
+              promptId: 'prompt-limit-4',
+              baseKind: 'limit_exceeded',
+            },
+          })}
+          onRespond={onRespond}
+        />
+      </LocaleProvider>,
+    )
+    await act(async () => {
+      fireEvent.click(normalLimit.getByRole('button', { name: 'No limit in this session' }))
+      await Promise.resolve()
+    })
+    expect(onRespond).toHaveBeenCalledWith({
+      delegationId: 'del-limit-normal',
+      decision: 'disable_limit_and_allow',
+      expectedPromptId: 'prompt-limit-4',
+    })
+    cleanup()
+
+    // 6. zh-Hans locale renders localized unconfirmedPriorWrite headline and one-shot CTA.
+    vi.stubGlobal('pact', {
+      getLocaleSettings: async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'zh-Hans', revision: 1 },
+          effective: { locale: 'zh-Hans', systemLocale: 'zh-Hans', direction: 'ltr', revision: 1 },
+        },
+      }),
+      updateLocaleSettings: async () => ({ ok: true, value: undefined }),
+      onLocaleChanged: () => () => undefined,
+    })
+    const zhView = render(
+      <LocaleProvider>
+        <DelegationProposalBar
+          delegation={makeDelegation({
+            id: 'del-zh-unconfirmed',
+            targetRoleSlug: 'coder',
+            targetRoleDisplayName: 'Code Implementer',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            goal: '修复编译冲突',
+            status: 'awaiting_approval',
+            approvalPrompt: {
+              promptId: 'prompt-zh-5',
+              unconfirmedPriorWrite: true,
+            },
+          })}
+          onRespond={onRespond}
+        />
+      </LocaleProvider>,
+    )
+    expect(await zhView.findByText(/上一次编辑任务中断且状态未确认/)).toBeTruthy()
+    expect(zhView.getByRole('button', { name: '仅允许本次' })).toBeTruthy()
+    expect(zhView.queryByRole('button', { name: /本会话允许/ })).toBeNull()
   })
 })

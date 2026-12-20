@@ -1,8 +1,10 @@
-import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm'
+import { randomUUID } from 'node:crypto'
 
 import {
   collaborationReceivedMetadataSchema,
   frozenSkillInvocationSchema,
+  isConfirmedUnstartedRunFields,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   terminalAttachmentSnapshotsSchema,
@@ -10,6 +12,7 @@ import {
   type ConversationGetInput,
   type ConversationObservation,
   type ConversationPage,
+  type ConversationPatch,
   type ResumableReadOnlyThreadSummary,
   type RuntimeAgentId,
   type SkillSelection,
@@ -19,6 +22,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
+import { appendAgentEvent } from '../agent-event-journal.js'
 import { ordinaryReviewThread } from '../live-predicates.js'
 import {
   agentRuns,
@@ -30,6 +34,9 @@ import {
   sessionRoles,
   sessions,
 } from '../schema/index.js'
+import { allocateSessionMessageSequence } from '../side-chat-persistence.js'
+import { CONTINUED_IN_NEW_THREAD_MARKER } from './helpers.js'
+import { HANDOFF_SOURCE_IDS_BYTES, HandoffTooLargeError, type HandoffSourceRef } from './types.js'
 
 const RESUMABLE_THREAD_TITLE_MAX_CHARS = 72
 const MAX_RESUMABLE_THREAD_ITEMS = 5
@@ -287,6 +294,188 @@ export function readResumableReadOnlyThreadsPage(
     )`,
   )
 
+  const pendingQueuedInputs = repo.database
+    .select({ metadataJson: collaborationInputs.metadataJson })
+    .from(collaborationInputs)
+    .where(
+      and(
+        eq(collaborationInputs.sessionId, input.sessionId),
+        inArray(collaborationInputs.state, ['accepted', 'blocked']),
+        inArray(collaborationInputs.queueState, ['queued', 'dispatching', 'paused', 'unknown']),
+      ),
+    )
+    .all()
+  const queuedResumeRunIds: string[] = []
+  for (const row of pendingQueuedInputs) {
+    try {
+      const parsed = collaborationReceivedMetadataSchema.safeParse(JSON.parse(row.metadataJson))
+      if (parsed.success && parsed.data.resumeFromRunId) {
+        queuedResumeRunIds.push(parsed.data.resumeFromRunId)
+      }
+    } catch {
+      /* Ignore malformed historical metadata. */
+    }
+  }
+  const queuedBusyNativeSessionIds = new Set<string>()
+  if (queuedResumeRunIds.length > 0) {
+    const queuedTargetRuns = repo.database
+      .select({ nativeSessionId: agentRuns.nativeSessionId })
+      .from(agentRuns)
+      .where(
+        and(
+          eq(agentRuns.sessionId, input.sessionId),
+          eq(agentRuns.agentId, activeRole.agentId),
+          isNull(agentRuns.forkSourceRunId),
+          inArray(agentRuns.id, queuedResumeRunIds),
+          isNotNull(agentRuns.nativeSessionId),
+        ),
+      )
+      .all()
+    for (const targetRow of queuedTargetRuns) {
+      const trimmed = targetRow.nativeSessionId?.trim()
+      if (trimmed) queuedBusyNativeSessionIds.add(trimmed)
+    }
+  }
+
+  const threadUnavailableSql = (
+    nativeSessionIdExpr: SQL,
+    runIdExpr: SQL,
+    delegationIdExpr: SQL,
+    updatedAtExpr: SQL,
+  ) => sql<number>`CASE WHEN
+    EXISTS (
+      SELECT 1 FROM agent_runs busy
+      WHERE busy.session_id = ${input.sessionId}
+        AND busy.agent_id = ${activeRole.agentId}
+        AND busy.fork_source_run_id IS NULL
+        AND (
+          busy.control_disposition = 'abandoned'
+          OR busy.status IN ('starting', 'running', 'recovering')
+          OR busy.native_effects_state IN ('pending', 'unknown')
+          OR (busy.dispatch_phase IN ('possibly_sent', 'accepted') AND busy.native_outcome IS NULL)
+        )
+        AND (
+          trim(coalesce(busy.native_session_id, '')) = trim(${nativeSessionIdExpr})
+          OR (
+            busy.native_session_id IS NULL
+            AND busy.resume_from_run_id IS NOT NULL
+            AND (
+              busy.resume_from_run_id = ${runIdExpr}
+              OR EXISTS (
+                SELECT 1 FROM agent_runs anc
+                WHERE anc.session_id = ${input.sessionId}
+                  AND anc.agent_id = ${activeRole.agentId}
+                  AND anc.fork_source_run_id IS NULL
+                  AND trim(coalesce(anc.native_session_id, '')) = trim(${nativeSessionIdExpr})
+                  AND busy.resume_from_run_id = anc.id
+              )
+            )
+          )
+          OR (
+            busy.native_session_id IS NULL
+            AND busy.delegation_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM role_delegations bd
+              LEFT JOIN role_delegations bsrc
+                ON bsrc.id = bd.resume_from_delegation_id
+                AND bsrc.session_id = ${input.sessionId}
+              JOIN agent_runs bsr
+                ON bsr.id = coalesce(bd.resume_from_run_id, bsrc.specialist_run_id)
+              WHERE bd.id = busy.delegation_id
+                AND bd.specialist_run_id = busy.id
+                AND bd.session_id = ${input.sessionId}
+                AND bsr.session_id = ${input.sessionId}
+                AND bsr.agent_id = ${activeRole.agentId}
+                AND trim(coalesce(bsr.native_session_id, '')) = trim(${nativeSessionIdExpr})
+            )
+          )
+        )
+    )
+    OR EXISTS (
+      SELECT 1 FROM role_delegations d_busy
+      WHERE d_busy.session_id = ${input.sessionId}
+        AND d_busy.status IN ('queued_on_turn', 'awaiting_approval', 'approved', 'running')
+        AND (
+          d_busy.resume_from_run_id = ${runIdExpr}
+          OR (${delegationIdExpr} IS NOT NULL AND d_busy.resume_from_delegation_id = ${delegationIdExpr})
+          OR EXISTS (
+            SELECT 1 FROM agent_runs anc
+            WHERE anc.session_id = ${input.sessionId}
+              AND anc.agent_id = ${activeRole.agentId}
+              AND anc.fork_source_run_id IS NULL
+              AND trim(coalesce(anc.native_session_id, '')) = trim(${nativeSessionIdExpr})
+              AND (
+                d_busy.resume_from_run_id = anc.id
+                OR (anc.delegation_id IS NOT NULL AND d_busy.resume_from_delegation_id = anc.delegation_id)
+              )
+          )
+        )
+    )
+    OR EXISTS (
+      SELECT 1 FROM agent_runs occ
+      WHERE occ.session_id = ${input.sessionId}
+        AND occ.agent_id = ${activeRole.agentId}
+        AND occ.fork_source_run_id IS NULL
+        AND occ.failure_kind = 'native_session_occupied'
+        AND occ.updated_at >= coalesce(
+          (
+            SELECT MAX(ok_r.updated_at) FROM agent_runs ok_r
+            WHERE ok_r.session_id = ${input.sessionId}
+              AND ok_r.agent_id = ${activeRole.agentId}
+              AND ok_r.fork_source_run_id IS NULL
+              AND ok_r.status = 'completed'
+              AND ok_r.dispatch_phase = 'ended'
+              AND ok_r.native_outcome = 'completed'
+              AND coalesce(ok_r.native_effects_state, 'settled') IN ('settled', 'not_dispatched')
+              AND trim(coalesce(ok_r.native_session_id, '')) = trim(${nativeSessionIdExpr})
+          ),
+          ${updatedAtExpr}
+        )
+        AND (
+          trim(coalesce(occ.native_session_id, '')) = trim(${nativeSessionIdExpr})
+          OR occ.resume_from_run_id = ${runIdExpr}
+          OR EXISTS (
+            SELECT 1 FROM agent_runs anc
+            WHERE anc.session_id = ${input.sessionId}
+              AND anc.agent_id = ${activeRole.agentId}
+              AND anc.fork_source_run_id IS NULL
+              AND trim(coalesce(anc.native_session_id, '')) = trim(${nativeSessionIdExpr})
+              AND occ.resume_from_run_id = anc.id
+          )
+        )
+    )
+    OR EXISTS (
+      SELECT 1 FROM agent_event_journal fb
+      WHERE fb.session_id = ${input.sessionId}
+        AND fb.event_type = 'native.occupied_thread_fallback'
+        AND fb.created_at >= coalesce(
+          (
+            SELECT MAX(ok_r.updated_at) FROM agent_runs ok_r
+            WHERE ok_r.session_id = ${input.sessionId}
+              AND ok_r.agent_id = ${activeRole.agentId}
+              AND ok_r.fork_source_run_id IS NULL
+              AND ok_r.status = 'completed'
+              AND ok_r.dispatch_phase = 'ended'
+              AND ok_r.native_outcome = 'completed'
+              AND coalesce(ok_r.native_effects_state, 'settled') IN ('settled', 'not_dispatched')
+              AND trim(coalesce(ok_r.native_session_id, '')) = trim(${nativeSessionIdExpr})
+          ),
+          ${updatedAtExpr}
+        )
+        AND (
+          json_extract(fb.payload, '$.fromRunId') = ${runIdExpr}
+          OR EXISTS (
+            SELECT 1 FROM agent_runs anc
+            WHERE anc.session_id = ${input.sessionId}
+              AND anc.agent_id = ${activeRole.agentId}
+              AND anc.fork_source_run_id IS NULL
+              AND trim(coalesce(anc.native_session_id, '')) = trim(${nativeSessionIdExpr})
+              AND json_extract(fb.payload, '$.fromRunId') = anc.id
+          )
+        )
+    )
+  THEN 1 ELSE 0 END`
+
   interface RankedResumableThreadRow {
     readonly id: string
     readonly userMessageId: string
@@ -295,6 +484,7 @@ export function readResumableReadOnlyThreadsPage(
     readonly updatedAt: string
     readonly delegationGoal: string | null
     readonly userContentPreview: string | null
+    readonly unavailable: number
   }
 
   const topRows = repo.database.all<RankedResumableThreadRow>(sql`
@@ -354,7 +544,13 @@ export function readResumableReadOnlyThreadsPage(
       r.nativeSessionId AS nativeSessionId,
       r.updatedAt AS updatedAt,
       rd.goal AS delegationGoal,
-      substr(cm.content, 1, 256) AS userContentPreview
+      substr(cm.content, 1, 256) AS userContentPreview,
+      ${threadUnavailableSql(
+        sql`r.nativeSessionId`,
+        sql`r.id`,
+        sql`r.delegationId`,
+        sql`r.updatedAt`,
+      )} AS unavailable
     FROM ranked AS r
     LEFT JOIN role_delegations AS rd
       ON rd.id = r.delegationId AND rd.session_id = ${input.sessionId}
@@ -365,18 +561,24 @@ export function readResumableReadOnlyThreadsPage(
     LIMIT ${MAX_RESUMABLE_THREAD_ITEMS}
   `)
 
-  const toSummary = (row: RankedResumableThreadRow): ResumableReadOnlyThreadSummary => ({
-    runId: row.id,
-    roleId: activeRole.id,
-    roleSlug: activeRole.slug,
-    agentId: activeRole.agentId,
-    title: row.delegationId
-      ? normalizeResumableThreadTitle(row.delegationGoal || `@${activeRole.slug}`)
-      : deriveDirectRunThreadTitle(row.userContentPreview ?? '', activeRole.slug),
-    updatedAt: row.updatedAt,
-    source: row.delegationId ? 'delegated' : 'direct',
-    ...(row.delegationId ? { delegationId: row.delegationId } : {}),
-  })
+  const toSummary = (row: RankedResumableThreadRow): ResumableReadOnlyThreadSummary => {
+    const isUnavailable =
+      Boolean(row.unavailable) ||
+      Boolean(row.nativeSessionId && queuedBusyNativeSessionIds.has(row.nativeSessionId.trim()))
+    return {
+      runId: row.id,
+      roleId: activeRole.id,
+      roleSlug: activeRole.slug,
+      agentId: activeRole.agentId,
+      title: row.delegationId
+        ? normalizeResumableThreadTitle(row.delegationGoal || `@${activeRole.slug}`)
+        : deriveDirectRunThreadTitle(row.userContentPreview ?? '', activeRole.slug),
+      updatedAt: row.updatedAt,
+      source: row.delegationId ? 'delegated' : 'direct',
+      ...(row.delegationId ? { delegationId: row.delegationId } : {}),
+      ...(isUnavailable ? { unavailable: true as const } : {}),
+    }
+  }
 
   const threads: ResumableReadOnlyThreadSummary[] = topRows.map(toSummary)
 
@@ -395,6 +597,12 @@ export function readResumableReadOnlyThreadsPage(
           updatedAt: agentRuns.updatedAt,
           delegationGoal: roleDelegations.goal,
           userContentPreview: sql<string | null>`substr(${conversationMessages.content}, 1, 256)`,
+          unavailable: threadUnavailableSql(
+            sql`${agentRuns.nativeSessionId}`,
+            sql`${agentRuns.id}`,
+            sql`${agentRuns.delegationId}`,
+            sql`${agentRuns.updatedAt}`,
+          ),
         })
         .from(agentRuns)
         .leftJoin(
@@ -463,24 +671,46 @@ export function readFailedDirectResumeSource(
       roleId: agentRuns.roleId,
       status: agentRuns.status,
       failureKind: agentRuns.failureKind,
+      dispatchPhase: agentRuns.dispatchPhase,
+      nativeTurnId: agentRuns.nativeTurnId,
+      nativeOutcome: agentRuns.nativeOutcome,
+      nativeEffectsState: agentRuns.nativeEffectsState,
+      nativeEffectsReason: agentRuns.nativeEffectsReason,
+      controlDisposition: agentRuns.controlDisposition,
+      roleCapability: agentRuns.roleCapability,
+      turnWriteAccess: agentRuns.turnWriteAccess,
+      rolePersistence: agentRuns.rolePersistence,
       resumeFromRunId: agentRuns.resumeFromRunId,
       delegationId: agentRuns.delegationId,
       forkSourceRunId: agentRuns.forkSourceRunId,
       collaborationStage: agentRuns.collaborationStage,
     })
     .from(agentRuns)
-    .where(and(eq(agentRuns.id, failedRunId), eq(agentRuns.sessionId, sessionId)))
+    .where(
+      and(
+        eq(agentRuns.id, failedRunId),
+        eq(agentRuns.sessionId, sessionId),
+        ordinaryReviewThread(),
+      ),
+    )
     .get()
   if (
     !failedRun ||
     failedRun.status !== 'failed' ||
-    failedRun.failureKind !== 'context_resume_failed' ||
+    (failedRun.failureKind !== 'context_resume_failed' &&
+      failedRun.failureKind !== 'native_session_occupied') ||
     !failedRun.resumeFromRunId ||
     failedRun.delegationId !== null ||
     failedRun.forkSourceRunId !== null ||
     failedRun.collaborationStage !== null ||
+    failedRun.controlDisposition === 'abandoned' ||
+    failedRun.roleCapability !== 'read_only' ||
+    failedRun.turnWriteAccess !== 'read_only' ||
+    failedRun.rolePersistence !== 'ephemeral_cold' ||
     !failedRun.roleId ||
-    failedRun.roleId === LEAD_ROLE_ID
+    failedRun.roleId === LEAD_ROLE_ID ||
+    !isConfirmedUnstartedRunFields(failedRun, true) ||
+    repo.hasCommittedUserStop(failedRun.id)
   ) {
     return undefined
   }
@@ -716,4 +946,145 @@ export function readSourceRows(
     ORDER BY d.turn_sequence_ordinal LIMIT ${limit - rows.length}`)
   for (const row of reports) rows.push(Object.assign(row, { cursor: base + row.ordinal }))
   return { rows, nextWindow: end < cutoff ? base + end : null }
+}
+
+function isConfirmedUnstartedInFlightOccupiedRun(
+  run: Parameters<typeof isConfirmedUnstartedRunFields>[0],
+): boolean {
+  if (isConfirmedUnstartedRunFields(run, false)) return true
+  return (
+    run.nativeEffectsState === 'pending' &&
+    run.nativeEffectsReason == null &&
+    isConfirmedUnstartedRunFields({ ...run, nativeEffectsState: 'not_dispatched' }, false)
+  )
+}
+
+/**
+ * Atomically pivots an unstarted direct ephemeral read-only resumed run to a fresh read-only
+ * thread after hitting `native_session_occupied`, freezing its new handoff sources, recording
+ * a single subtle system marker (`continued_in_new_thread`), and clearing `resumeFromRunId` so
+ * the fallback is strictly capped at once.
+ */
+export function recordContinuedInNewThreadFallback(
+  repo: ConversationRepositoryHost,
+  runId: string,
+  handoffSourceRefs: ReadonlyArray<HandoffSourceRef> = [],
+):
+  | {
+      readonly patch: ConversationPatch
+      readonly userMessageSequence: number | undefined
+    }
+  | undefined {
+  const handoffSourceIds = JSON.stringify(handoffSourceRefs)
+  if (Buffer.byteLength(handoffSourceIds, 'utf8') > HANDOFF_SOURCE_IDS_BYTES) {
+    throw new HandoffTooLargeError('The required Agent context is too large to save safely.')
+  }
+  return repo.database.transaction((transaction) => {
+    const run = transaction
+      .select({
+        id: agentRuns.id,
+        sessionId: agentRuns.sessionId,
+        userMessageId: agentRuns.userMessageId,
+        agentId: agentRuns.agentId,
+        roleId: agentRuns.roleId,
+        status: agentRuns.status,
+        failureKind: agentRuns.failureKind,
+        dispatchPhase: agentRuns.dispatchPhase,
+        nativeTurnId: agentRuns.nativeTurnId,
+        nativeOutcome: agentRuns.nativeOutcome,
+        nativeEffectsState: agentRuns.nativeEffectsState,
+        nativeEffectsReason: agentRuns.nativeEffectsReason,
+        controlDisposition: agentRuns.controlDisposition,
+        roleCapability: agentRuns.roleCapability,
+        turnWriteAccess: agentRuns.turnWriteAccess,
+        rolePersistence: agentRuns.rolePersistence,
+        resumeFromRunId: agentRuns.resumeFromRunId,
+        delegationId: agentRuns.delegationId,
+        forkSourceRunId: agentRuns.forkSourceRunId,
+        collaborationStage: agentRuns.collaborationStage,
+      })
+      .from(agentRuns)
+      .where(and(eq(agentRuns.id, runId), ordinaryReviewThread()))
+      .get()
+    if (
+      !run ||
+      !['starting', 'running', 'recovering'].includes(run.status) ||
+      !run.resumeFromRunId ||
+      run.delegationId !== null ||
+      run.forkSourceRunId !== null ||
+      run.collaborationStage !== null ||
+      run.controlDisposition === 'abandoned' ||
+      run.roleCapability !== 'read_only' ||
+      run.turnWriteAccess !== 'read_only' ||
+      run.rolePersistence !== 'ephemeral_cold' ||
+      !run.roleId ||
+      run.roleId === LEAD_ROLE_ID ||
+      !isConfirmedUnstartedInFlightOccupiedRun(run) ||
+      repo.hasCommittedUserStop(run.id)
+    ) {
+      return undefined
+    }
+    const now = new Date().toISOString()
+    const userMsgRow = transaction
+      .select({ sequence: conversationMessages.sequence })
+      .from(conversationMessages)
+      .where(
+        and(
+          eq(conversationMessages.id, run.userMessageId),
+          eq(conversationMessages.sessionId, run.sessionId),
+        ),
+      )
+      .get()
+    const originalResumeFromRunId = run.resumeFromRunId
+    transaction
+      .update(agentRuns)
+      .set({
+        resumeFromRunId: null,
+        nativeSessionId: null,
+        contextMode: 'incremental_handoff',
+        dispatchPhase: 'not_sent',
+        nativeEffectsState: 'pending',
+        nativeEffectsReason: null,
+        handoffSourceIds,
+        handoffMessageCount: handoffSourceRefs.length,
+        updatedAt: now,
+      })
+      .where(eq(agentRuns.id, run.id))
+      .run()
+    appendAgentEvent(transaction, {
+      sessionId: run.sessionId,
+      runId: run.id,
+      eventType: 'native.occupied_thread_fallback',
+      payload: JSON.stringify({ fromRunId: originalResumeFromRunId }),
+      createdAt: now,
+    })
+    repo.freezeRunSources(run.id, handoffSourceRefs)
+    const markerId = randomUUID()
+    const markerSeq = allocateSessionMessageSequence(transaction, run.sessionId)
+    transaction
+      .insert(conversationMessages)
+      .values({
+        id: markerId,
+        sessionId: run.sessionId,
+        role: 'system',
+        agentId: run.agentId,
+        roleId: run.roleId,
+        content: CONTINUED_IN_NEW_THREAD_MARKER,
+        state: 'complete',
+        isVisible: true,
+        sequence: markerSeq,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run()
+    const updatedRun = repo.findRun(run.id)
+    if (!updatedRun) return undefined
+    return {
+      patch: repo.createPatch(run.sessionId, {
+        messages: [repo.messageChange(markerId, 'replace', CONTINUED_IN_NEW_THREAD_MARKER)],
+        runs: [updatedRun],
+      }),
+      userMessageSequence: userMsgRow?.sequence,
+    }
+  })
 }

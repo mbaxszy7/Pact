@@ -393,6 +393,7 @@ export class ClaudeLifecycleCoordinator {
         observation,
         executorId,
         isDetached: () => true,
+        isWakeRunning: () => false,
       })
       const owned = session
       const work = (async (): Promise<AgentNativeForkResult> => {

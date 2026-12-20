@@ -39,12 +39,13 @@ import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-setti
 import { conversationImageSchema, conversationImagesSchema } from './images.js'
 import { appErrorSchema, CONVERSATION_INTEREST_ITEMS } from './ipc-and-health.js'
 import { projectImageMimeTypeSchema } from './local-image-path.js'
-import {
-  errorMessageKeySchema,
-  errorMessageParamsSchema,
-  titlePlaceholderKindSchema,
-} from './locale.js'
+import { errorMessageKeySchema, titlePlaceholderKindSchema } from './locale.js'
 import { nativePermissionRequestSchema, NATIVE_PERMISSION_REQUESTS } from './native-permissions.js'
+import {
+  backgroundStopTargetSchema,
+  sessionIssuesSchema,
+  type BackgroundStopTarget,
+} from './native-presence.js'
 import { loopBreakerStateSchema, runUsageMetricsSchema } from './observability.js'
 import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
@@ -60,6 +61,7 @@ import {
   ROLE_SLUG_PATTERN,
   roleCapabilitySchema,
   roleDelegationSummarySchema,
+  supersededDelegationReceiptFields,
   delegationClarificationSchema,
   roleIdSchema,
   rolePersistenceSchema,
@@ -454,7 +456,7 @@ const conversationMessageBaseSchema = z.strictObject({
   originCrossSession: originCrossSessionSchema.optional(),
   workspaceRestore: workspaceRestoreMessageMetaSchema.optional(),
   workflowHandoff: workflowHandoffMessageMetaSchema.optional(),
-  systemKind: z.enum(['context_carryover']).optional(),
+  systemKind: z.enum(['context_carryover', 'continued_in_new_thread']).optional(),
   content: z.string(),
   contentRevision: z.number().int().nonnegative(),
   state: z.enum(['complete', 'streaming', 'incomplete']),
@@ -777,6 +779,8 @@ export const agentRunSchema = z.strictObject({
   resumable: z.boolean().optional(),
   fanoutBatchId: z.string().uuid().optional(),
   status: z.enum(['starting', 'running', 'recovering', 'completed', 'failed', 'interrupted']),
+  /** Transient non-persisted live marker shown as generic "Preparing…" while waiting pre-launch. */
+  preparing: z.literal(true).optional(),
   attemptCount: z.number().int().positive(),
   settingsRevision: z.number().int().positive(),
   model: z.string().min(1).nullable(),
@@ -843,54 +847,6 @@ export const nativeAgentContextSchema = z.strictObject({
   updatedAt: z.string().datetime(),
 })
 export type NativeAgentContext = z.infer<typeof nativeAgentContextSchema>
-
-export const backgroundStopTargetSchema = z.strictObject({
-  runId: z.string().uuid(),
-  nativeSessionId: z.string().min(1).max(1024),
-  bindingGeneration: z.number().int().positive(),
-  executorId: z.string().min(1).max(1024),
-})
-export type BackgroundStopTarget = z.infer<typeof backgroundStopTargetSchema>
-
-export const sessionIssueSchema = z.strictObject({
-  agentId: runtimeAgentIdSchema,
-  roleId: roleIdSchema.optional(),
-  roleDisplayName: z.string().min(1).max(MAX_ROLE_DISPLAY_NAME_CHARS).optional(),
-  generation: z.number().int().positive(),
-  nativeSessionId: z.string().min(1).max(1024).optional(),
-  runId: z.string().uuid().optional(),
-  phase: z.enum([
-    'notice',
-    'warning',
-    'checking',
-    'resolved',
-    'background_working',
-    'background_stopping',
-    'background_check',
-    'background_checking',
-  ]),
-  noticeTone: z.enum(['neutral', 'warn']).optional(),
-  backgroundStartedAt: z.string().datetime().optional(),
-  backgroundStop: backgroundStopTargetSchema.optional(),
-  title: z.string().max(120),
-  titleKey: errorMessageKeySchema.optional(),
-  titleParams: errorMessageParamsSchema.optional(),
-  reason: z.string().max(1024),
-  reasonKey: errorMessageKeySchema.optional(),
-  reasonParams: errorMessageParamsSchema.optional(),
-  inputDisposition: z.enum(['not_submitted', 'possibly_submitted', 'submitted']),
-  resultDisposition: z.enum(['pending', 'complete', 'incomplete', 'unavailable']),
-  action: z.enum(['none', 'open_setup', 'fork_continue', 'continue_fresh']),
-  actionReason: z.string().max(512).optional(),
-})
-export type SessionIssue = z.infer<typeof sessionIssueSchema>
-export const sessionIssuesSchema = z.strictObject({
-  sessionId: z.string().uuid(),
-  inputGate: z.enum(['open', 'send_blocked', 'read_only']),
-  agents: z.array(sessionIssueSchema).max(MAX_NATIVE_CONTEXT_PATCH_ITEMS),
-  stoppingAgentId: runtimeAgentIdSchema.optional(),
-})
-export type SessionIssues = z.infer<typeof sessionIssuesSchema>
 
 export const rebuildInputRecoverySchema = z.strictObject({
   inputBatchRef: z
@@ -1284,6 +1240,7 @@ export const resumableReadOnlyThreadSummarySchema = z.strictObject({
   updatedAt: z.string().min(1),
   source: z.enum(['direct', 'delegated']),
   delegationId: z.string().uuid().optional(),
+  unavailable: z.literal(true).optional(),
 })
 export type ResumableReadOnlyThreadSummary = z.infer<typeof resumableReadOnlyThreadSummarySchema>
 
@@ -2001,6 +1958,7 @@ const queuedCollaborationRouteSchema = z.union([
 ])
 
 export const collaborationReceivedMetadataSchema = z.strictObject({
+  ...supersededDelegationReceiptFields,
   steerSkillInvocation: collaborationDocumentSchema.optional(),
   replyIntentBasis: collaborationReplyIntentBasisSchema.optional(),
   workflowCommand: z.boolean().default(false),

@@ -34,6 +34,8 @@ import { resolveDelegationRoleTx } from '../session-repository/session-role-quer
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
+import { clarificationApprovalJson } from './delegation-approval-prompt.js'
+import { admitsDelegationBackground } from './delegation-background.js'
 import {
   cancelStaleRoleDelegationTx,
   delegationSummaryColumns,
@@ -250,12 +252,14 @@ function parkQuestionTx(
   const nextRow = transaction
     .update(roleDelegations)
     .set({
+      approvalPromptJson: null,
       status: input.status === 'pending_user' ? 'awaiting_approval' : 'running',
       ...(row.status === 'completed'
         ? {
             resumeClaimedAt: null,
             resumeFailedAt: null,
             resumeFailureReason: null,
+            declineCode: null,
             declineReason: null,
             outcomeKind: null,
             outcomeCode: null,
@@ -309,7 +313,7 @@ export function restoreTailClarificationTx(
 ) {
   if (
     !row.specialistRunId ||
-    row.declineReason !== 'specialist_tail_unavailable' ||
+    row.declineCode !== 'specialist_tail_unavailable' ||
     cancelSupersededClarificationTx(host, tx, row)
   )
     throw new RunOperationConflictError('The original specialist role is unavailable.')
@@ -357,9 +361,7 @@ export function cancelSupersededClarificationTx(
     !parentRun ||
     parentRun.status === 'failed' ||
     parentRun.status === 'interrupted' ||
-    isLeadRunSupersededTx(host, transaction, parentRun, {
-      checkPendingQueue: delegation.nativeCallId.startsWith('claude:wake:'),
-    })
+    isLeadRunSupersededTx(host, transaction, parentRun)
   ) {
     const now = new Date().toISOString()
     const currentTask = collaboration(host, delegation.sessionId)
@@ -372,9 +374,10 @@ export function cancelSupersededClarificationTx(
     transaction
       .update(roleDelegations)
       .set({
+        approvalPromptJson: null,
         status: 'cancelled',
         clarificationJson: null,
-        declineReason: 'turn_superseded',
+        declineCode: 'turn_superseded',
         resumeClaimedAt: now,
         updatedAt: now,
       })
@@ -452,7 +455,7 @@ export function resolveDelegationClarification(
       throw new RunOperationConflictError('This delegation has already been cancelled or settled.')
     }
     const existing = parseDelegationClarification(row.clarificationJson)
-    if (!existing) {
+    if (!existing || row.capability !== 'read_only' || row.turnWriteAccess !== 'read_only') {
       throw new RunOperationConflictError('This delegation is not waiting for a clarification.')
     }
     const index = input.optionIndex
@@ -514,12 +517,7 @@ export function resolveDelegationClarification(
       .update(roleDelegations)
       .set({
         status: holdForRestartApproval ? 'awaiting_approval' : 'approved',
-        ...(holdForRestartApproval
-          ? {
-              approvalKind:
-                row.approvalKind ?? (row.capability === 'write' ? 'write_git' : 'read_only_ask'),
-            }
-          : {}),
+        approvalPromptJson: clarificationApprovalJson(),
         specialistRunId: null,
         clarificationJson: JSON.stringify(nextClarification),
         updatedAt: now,
@@ -600,6 +598,7 @@ export function beginFanoutClarificationLeadRun(
   input: {
     readonly delegationId: string
     readonly runId?: string | undefined
+    readonly expectedBackground?: import('@pact/contracts').ExpectedBackgroundHandoff | undefined
     readonly expectedLeadAgentId?: 'claude' | 'codex' | 'agy' | undefined
     readonly expectedSettingsRevision?: number | undefined
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
@@ -626,6 +625,7 @@ export function beginFanoutClarificationLeadRun(
     }
     const clarification = parseDelegationClarification(delegation.clarificationJson)
     if (!clarification || clarification.status !== 'pending_lead') return undefined
+    if (!admitsDelegationBackground(host, delegation, input.expectedBackground)) return undefined
     if (findRestartPausedWorkflowTaskForDelegation(host, transaction, delegation)) {
       return undefined
     }

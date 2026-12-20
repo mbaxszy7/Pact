@@ -21,6 +21,7 @@ import {
   workspaceChangeSets,
   workspaceFileChanges,
   agentEventJournal,
+  roleDelegations,
 } from '@pact/persistence/schema'
 
 import * as deliveryLog from '../../diagnostics/utility-log'
@@ -28,7 +29,7 @@ import { ProjectFileReader } from '../project-file/project-file-reader'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support'
 import { WorkspaceChanges } from '../workspace-changes/workspace-changes'
-import { AgentExecutionError } from './agent-execution-error'
+import { AgentExecutionError, NativeThreadOccupiedError } from './agent-execution-error'
 import {
   buildCompactArgsFingerprint,
   estimateStagedOutcomePayloadBytes,
@@ -3022,7 +3023,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
     expect(materialized.run.resumeFromRunId).toBe(directPersisted.run.id)
     // Fail materialized with `context_resume_failed` to verify full-fidelity `resendFreshFromRunId` (B1)!
     repo.failRun(materialized.run.id, 'context_resume_failed', 'Native thread missing.', false)
-    repo.recordNativeEffects(materialized.run.id, 'settled')
+    repo.recordNativeEffects(materialized.run.id, 'not_dispatched')
 
     // 5. Full-fidelity resendFreshFromRunId (B1 + A2-4/A2-5): `@security\n` + >128 KiB body + native `/review` skill + frozen terminal + >1 page (27) frozen comments!
     const oversizedSuffix = 'x'.repeat(135_000)
@@ -3122,7 +3123,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       body: 'Unrelated active draft comment',
     })
     repo.failRun(sentMsg.run.id, 'context_resume_failed', 'Thread expired.', false)
-    repo.recordNativeEffects(sentMsg.run.id, 'settled')
+    repo.recordNativeEffects(sentMsg.run.id, 'not_dispatched')
 
     const resendClientId = randomUUID()
     const resolvedResend = resolveResendFreshDirectInputOrThrow(repo, {
@@ -3206,7 +3207,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       effort: null,
     })
     repo.failRun(corruptRun.run.id, 'context_resume_failed', 'Missing.', false)
-    repo.recordNativeEffects(corruptRun.run.id, 'settled')
+    repo.recordNativeEffects(corruptRun.run.id, 'not_dispatched')
     db.drizzle.run(
       sql`UPDATE conversation_messages SET terminal_attachments_json = '{not-valid-json' WHERE id = ${corruptRun.run.userMessageId}`,
     )
@@ -3214,7 +3215,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
   })
 
   it('auto-dispatches queued direct read-only resume through Conversation without self-collision and handles lost-ACK resend idempotently (with terminal snapshots & userInformation)', async () => {
-    const { db, sessionId, settingsRevision, roles, createdAt } = await createFixture()
+    const { db, sessionId, roles, createdAt, settingsRevision } = await createFixture()
     const repo = db.conversationRepository
     const securityRoleId = randomUUID()
     const updated = db.sessionRepository.saveSettings(sessionId, {
@@ -3477,7 +3478,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       route: { type: 'agent', agentId: 'codex' },
     })
     repo.failRun(failedWithTerm.run.id, 'context_resume_failed', 'Native thread missing.', false)
-    repo.recordNativeEffects(failedWithTerm.run.id, 'settled')
+    repo.recordNativeEffects(failedWithTerm.run.id, 'not_dispatched')
 
     const resendNonce = randomUUID()
     const firstResend = await flow.send({
@@ -3552,7 +3553,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       route: { type: 'agent', agentId: 'codex' },
     })
     repo.failRun(failedWithUserInfo.run.id, 'context_resume_failed', 'Missing.', false)
-    repo.recordNativeEffects(failedWithUserInfo.run.id, 'settled')
+    repo.recordNativeEffects(failedWithUserInfo.run.id, 'not_dispatched')
 
     const wrongSourceReplay = await flow.send({
       sessionId,
@@ -3850,7 +3851,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       route: { type: 'agent', agentId: 'codex' },
     })
     repo.failRun(failedRun.run.id, 'context_resume_failed', 'Missing thread.', false)
-    repo.recordNativeEffects(failedRun.run.id, 'settled')
+    repo.recordNativeEffects(failedRun.run.id, 'not_dispatched')
 
     // Start an active Lead turn and queue an ordinary message with the exact same content/route under nonce `sharedNonce`.
     const leadActive = beginLeadTurn(db, sessionId, rev, 'Active lead turn')
@@ -3931,5 +3932,490 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
     })
     expect(collision).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
     expect(repo.receivedCollaborationInput(sessionId)?.id).toBe(sharedNonce)
+  })
+
+  it('M3A: auto-retries direct ephemeral read-only native_session_occupied once in a fresh thread with subtle marker, marks unavailable threads, and aligns readFailedDirectResumeSource', async () => {
+    const { db, sessionId, roles, createdAt } = await createFixture()
+    const repo = db.conversationRepository
+    const securityRoleId = randomUUID()
+    const updated = db.sessionRepository.saveSettings(sessionId, {
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: [
+        ...roles,
+        {
+          id: securityRoleId,
+          slug: 'security',
+          isBuiltin: false,
+          displayName: 'Security Auditor',
+          specialty: 'Security audits',
+          capability: 'read_only',
+          writeScope: null,
+          agentId: 'codex',
+          model: null,
+          effort: null,
+          speed: 'native',
+          instructions: 'Audit code safely.',
+          position: 2,
+          definitionRevision: 1,
+          retiredAt: null,
+        },
+      ],
+    })
+    const rev = updated.session.settingsRevision
+
+    const commentsRev = (): number => {
+      const drafts = repo.readPage({ scope: 'drafts', sessionId })
+      return drafts.scope === 'drafts' ? drafts.commentsRevision : 0
+    }
+
+    // Seed a prior main-chat turn so fresh fallback carries main-chat handoff context.
+    const leadSeed = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Main chat context: auth token refresh uses 30s timeout.',
+      expectedCommentsRevision: commentsRev(),
+      commentIds: [],
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: rev,
+      model: null,
+      effort: null,
+    })
+    repo.applyEvent(sessionId, leadSeed.run.id, {
+      type: 'session.started',
+      agentId: 'claude',
+      nativeSessionId: 'lead-native-1',
+    })
+    repo.applyEvent(sessionId, leadSeed.run.id, {
+      type: 'turn.started',
+      agentId: 'claude',
+      turnId: 'lead-t1',
+    })
+    repo.applyEvent(sessionId, leadSeed.run.id, {
+      type: 'text.completed',
+      agentId: 'claude',
+      turnId: 'lead-t1',
+      outputId: 'lead-out-1',
+      text: 'Noted: auth refresh timeout is 30s.',
+    })
+    repo.applyEvent(sessionId, leadSeed.run.id, {
+      type: 'turn.completed',
+      agentId: 'claude',
+      turnId: 'lead-t1',
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(leadSeed.run.id, 'settled')
+
+    // Seed a completed persisted read-only thread tip to resume.
+    const priorReview = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: '@security Check auth diff',
+      expectedCommentsRevision: commentsRev(),
+      commentIds: [],
+      agentId: 'codex',
+      roleId: securityRoleId,
+      roleSlug: 'security',
+      roleDisplayName: 'Security Auditor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      settingsRevision: rev,
+      model: null,
+      effort: null,
+      route: { type: 'agent', agentId: 'codex' },
+    })
+    repo.applyEvent(sessionId, priorReview.run.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'ro-thread-busy-1',
+    })
+    repo.applyEvent(sessionId, priorReview.run.id, {
+      type: 'turn.started',
+      agentId: 'codex',
+      turnId: 'ro-t1',
+    })
+    repo.applyEvent(sessionId, priorReview.run.id, {
+      type: 'text.completed',
+      agentId: 'codex',
+      turnId: 'ro-t1',
+      outputId: 'ro-out-1',
+      text: 'Initial audit complete.',
+    })
+    repo.applyEvent(sessionId, priorReview.run.id, {
+      type: 'turn.completed',
+      agentId: 'codex',
+      turnId: 'ro-t1',
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(priorReview.run.id, 'settled')
+
+    let failPreflightFresh = false
+    const seenInputs: AgentRunInput[] = []
+    const codexExecutorId = randomUUID()
+    const codexAdapter: AgentAdapter = {
+      id: 'codex',
+      preflightPrompt(input) {
+        if (failPreflightFresh && !input.nativeSessionId) {
+          throw new Error('preflight prompt rejected')
+        }
+      },
+      async probe() {
+        return { id: 'codex', available: true }
+      },
+      async *run(input: AgentRunInput): AsyncIterable<NormalizedAgentEvent> {
+        seenInputs.push(input)
+        if (input.nativeSessionId === 'ro-thread-busy-1') {
+          input.host?.lifecycle?.recordExecutor?.(codexExecutorId)
+          throw new NativeThreadOccupiedError({ remoteActive: true })
+        }
+        const freshTid = input.runId
+        input.host?.lifecycle?.recordExecutor?.(codexExecutorId)
+        input.host?.lifecycle?.recordDispatch?.(
+          'possibly_sent',
+          'ro-thread-fresh-2',
+          codexExecutorId,
+        )
+        yield { type: 'session.started', agentId: 'codex', nativeSessionId: 'ro-thread-fresh-2' }
+        input.host?.lifecycle?.recordDispatch?.('accepted', 'ro-thread-fresh-2', codexExecutorId)
+        yield { type: 'turn.started', agentId: 'codex', turnId: freshTid }
+        yield {
+          type: 'text.completed',
+          agentId: 'codex',
+          turnId: freshTid,
+          outputId: `${input.runId}:text`,
+          text: 'Re-checked auth diff in fresh thread.',
+        }
+        yield { type: 'turn.completed', agentId: 'codex', turnId: freshTid, outcome: 'completed' }
+        input.host?.effects?.reportNativeEffects?.({
+          runId: input.runId,
+          generation: input.nativeGeneration ?? '',
+          state: 'settled',
+          reason: 'native_work_drained',
+        })
+      },
+      async dispose() {},
+    }
+    const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
+      ok: true,
+      value: {
+        firstUse: false,
+        agents: [
+          {
+            agentId: 'claude',
+            state: 'ready',
+            executablePath: '/bin/claude',
+            checkedAt: createdAt,
+          },
+          { agentId: 'codex', state: 'ready', executablePath: '/bin/codex', checkedAt: createdAt },
+        ],
+      },
+    })
+    const claudeStub: AgentAdapter = {
+      id: 'claude',
+      async probe() {
+        return { id: 'claude', available: true }
+      },
+      async *run() {
+        yield* []
+      },
+      async dispose() {},
+    }
+    const flow = new Conversation(
+      repo,
+      db.sessionRepository,
+      db.projectCatalogRepository,
+      preparation,
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+    )
+    openFlows.push(flow)
+    vi.spyOn(ConversationRuntimeCore.prototype, 'adapterFor').mockImplementation(
+      async (_sid, agentId) => (agentId === 'codex' ? codexAdapter : claudeStub),
+    )
+
+    const sendRes = await flow.send({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: '@security Please double-check that auth diff again',
+      expectedCommentsRevision: commentsRev(),
+      commentIds: [],
+      freezeDrafts: false,
+      route: { type: 'agent', agentId: 'codex' },
+      resumeFromRunId: priorReview.run.id,
+    })
+    expect(sendRes.ok).toBe(true)
+    if (!sendRes.ok) throw new Error(sendRes.error.message)
+    const autoRunId = sendRes.value.runs[0]!.id
+    await vi.waitFor(() => expect(repo.findRun(autoRunId)?.status).toBe('completed'), {
+      timeout: 3_000,
+    })
+
+    // First attempt tried occupied thread; second attempt automatically ran fresh with main-chat handoff.
+    expect(seenInputs).toHaveLength(2)
+    expect(seenInputs[0]?.nativeSessionId).toBe('ro-thread-busy-1')
+    expect(seenInputs[1]?.nativeSessionId).toBeUndefined()
+    expect(serializeAgentPromptEnvelope(seenInputs[1]!.promptEnvelope)).toContain('30s timeout')
+
+    // B1(a): Retried run must freeze its new handoff sources into conversation_run_source_refs
+    // and update agent_runs.handoff_message_count for L2 source authorization.
+    const frozenSourceRows = db.drizzle.all<{ source_message_id: string }>(
+      sql`SELECT source_message_id FROM conversation_run_source_refs WHERE run_id = ${autoRunId}`,
+    )
+    expect(
+      frozenSourceRows.some((src) => src.source_message_id === leadSeed.run.userMessageId),
+    ).toBe(true)
+    const retriedRunRow = db.drizzle.all<{ handoff_message_count: number }>(
+      sql`SELECT handoff_message_count FROM agent_runs WHERE id = ${autoRunId}`,
+    )[0]
+    expect(retriedRunRow?.handoff_message_count).toBeGreaterThan(0)
+
+    const page = repo.readPage({ scope: 'messages', sessionId })
+    expect(page.scope).toBe('messages')
+    if (page.scope !== 'messages') throw new Error('expected messages page')
+    const markerMsg = page.messages.find((m) => m.message.systemKind === 'continued_in_new_thread')
+    expect(markerMsg).toBeDefined()
+    expect(page.header.sessionIssues?.agents ?? []).toHaveLength(0)
+
+    // B1(b): If preflight fails during auto-retry preparation, ZERO continued_in_new_thread marker
+    // is written and resumeFromRunId stays intact for explicit recovery.
+    const markerCountBeforePreflightFail = page.messages.filter(
+      (m) => m.message.systemKind === 'continued_in_new_thread',
+    ).length
+    failPreflightFresh = true
+    const preflightFailSend = await flow.send({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: '@security Check again when preflight fails',
+      expectedCommentsRevision: commentsRev(),
+      commentIds: [],
+      freezeDrafts: false,
+      route: { type: 'agent', agentId: 'codex' },
+      resumeFromRunId: priorReview.run.id,
+    })
+    expect(preflightFailSend.ok).toBe(true)
+    if (!preflightFailSend.ok) throw new Error(preflightFailSend.error.message)
+    const preflightFailRunId = preflightFailSend.value.runs[0]!.id
+    await vi.waitFor(() => expect(repo.findRun(preflightFailRunId)?.status).toBe('failed'), {
+      timeout: 3_000,
+    })
+    failPreflightFresh = false
+    const failedPreflightRun = repo.findRun(preflightFailRunId)
+    expect(failedPreflightRun?.failureKind).toBe('native_session_occupied')
+    expect(failedPreflightRun?.resumeFromRunId).toBe(priorReview.run.id)
+    const pageAfterPreflightFail = repo.readPage({ scope: 'messages', sessionId })
+    expect(pageAfterPreflightFail.scope).toBe('messages')
+    if (pageAfterPreflightFail.scope !== 'messages') throw new Error('expected messages page')
+    expect(
+      pageAfterPreflightFail.messages.filter(
+        (m) => m.message.systemKind === 'continued_in_new_thread',
+      ),
+    ).toHaveLength(markerCountBeforePreflightFail)
+    expect(repo.readFailedDirectResumeSource(sessionId, preflightFailRunId)?.failedRunId).toBe(
+      preflightFailRunId,
+    )
+
+    // B2: recordContinuedInNewThreadFallback must refuse runs with unknown or settled(non-unstarted) nativeEffectsState.
+    const unknownRun = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: '@security unknown effects check',
+      expectedCommentsRevision: commentsRev(),
+      commentIds: [],
+      agentId: 'codex',
+      roleId: securityRoleId,
+      roleSlug: 'security',
+      roleDisplayName: 'Security Auditor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      resumeFromRunId: priorReview.run.id,
+      settingsRevision: rev,
+      model: null,
+      effort: null,
+      route: { type: 'agent', agentId: 'codex' },
+    })
+    repo.recordNativeEffects(unknownRun.run.id, 'unknown')
+    expect(repo.recordContinuedInNewThreadFallback(unknownRun.run.id)).toBeUndefined()
+    expect(repo.findRun(unknownRun.run.id)?.nativeEffectsState).toBe('unknown')
+    expect(repo.findRun(unknownRun.run.id)?.resumeFromRunId).toBe(priorReview.run.id)
+    repo.recordNativeEffects(unknownRun.run.id, 'settled', 'native_work_drained')
+    expect(repo.recordContinuedInNewThreadFallback(unknownRun.run.id)).toBeUndefined()
+    repo.failRun(unknownRun.run.id, 'native_session_occupied', 'Thread occupied.', false)
+
+    // Verify readFailedDirectResumeSource supports unstarted native_session_occupied and rejects started runs,
+    // and readResumableReadOnlyThreadsPage marks occupied threads unavailable: true.
+    const occFailed = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: '@security occupied check',
+      expectedCommentsRevision: commentsRev(),
+      commentIds: [],
+      agentId: 'codex',
+      roleId: securityRoleId,
+      roleSlug: 'security',
+      roleDisplayName: 'Security Auditor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      resumeFromRunId: priorReview.run.id,
+      settingsRevision: rev,
+      model: null,
+      effort: null,
+      route: { type: 'agent', agentId: 'codex' },
+    })
+    repo.failRun(occFailed.run.id, 'native_session_occupied', 'Thread occupied.', false)
+    repo.recordNativeEffects(occFailed.run.id, 'not_dispatched')
+    expect(repo.readFailedDirectResumeSource(sessionId, occFailed.run.id)?.failedRunId).toBe(
+      occFailed.run.id,
+    )
+    const threadsPage = repo.readPage({
+      scope: 'resumable-readonly-threads',
+      sessionId,
+      roleId: securityRoleId,
+      agentId: 'codex',
+    })
+    expect(threadsPage.scope).toBe('resumable-readonly-threads')
+    if (threadsPage.scope !== 'resumable-readonly-threads') throw new Error('expected threads')
+    expect(threadsPage.threads.find((t) => t.runId === priorReview.run.id)?.unavailable).toBe(true)
+
+    // B6(b): Multi-round thread chain (R1 -> R2 direct follow-up on same nativeSessionId) must mark
+    // tip R2 unavailable when an ancestor run R1 is targeted by a queued delegation or queued direct resume.
+    const chainR1 = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: '@security Chain round 1',
+      expectedCommentsRevision: commentsRev(),
+      commentIds: [],
+      agentId: 'codex',
+      roleId: securityRoleId,
+      roleSlug: 'security',
+      roleDisplayName: 'Security Auditor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      settingsRevision: rev,
+      model: null,
+      effort: null,
+      route: { type: 'agent', agentId: 'codex' },
+    })
+    repo.applyEvent(sessionId, chainR1.run.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'ro-chain-thr-9',
+    })
+    repo.applyEvent(sessionId, chainR1.run.id, {
+      type: 'turn.started',
+      agentId: 'codex',
+      turnId: 'chain-t1',
+    })
+    repo.applyEvent(sessionId, chainR1.run.id, {
+      type: 'text.completed',
+      agentId: 'codex',
+      turnId: 'chain-t1',
+      outputId: 'chain-out-1',
+      text: 'Chain round 1 done.',
+    })
+    repo.applyEvent(sessionId, chainR1.run.id, {
+      type: 'turn.completed',
+      agentId: 'codex',
+      turnId: 'chain-t1',
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(chainR1.run.id, 'settled')
+
+    const chainR2 = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: '@security Chain round 2',
+      expectedCommentsRevision: commentsRev(),
+      commentIds: [],
+      agentId: 'codex',
+      roleId: securityRoleId,
+      roleSlug: 'security',
+      roleDisplayName: 'Security Auditor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      resumeFromRunId: chainR1.run.id,
+      settingsRevision: rev,
+      model: null,
+      effort: null,
+      route: { type: 'agent', agentId: 'codex' },
+    })
+    repo.applyEvent(sessionId, chainR2.run.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'ro-chain-thr-9',
+    })
+    repo.applyEvent(sessionId, chainR2.run.id, {
+      type: 'turn.started',
+      agentId: 'codex',
+      turnId: 'chain-t2',
+    })
+    repo.applyEvent(sessionId, chainR2.run.id, {
+      type: 'text.completed',
+      agentId: 'codex',
+      turnId: 'chain-t2',
+      outputId: 'chain-out-2',
+      text: 'Chain round 2 done.',
+    })
+    repo.applyEvent(sessionId, chainR2.run.id, {
+      type: 'turn.completed',
+      agentId: 'codex',
+      turnId: 'chain-t2',
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(chainR2.run.id, 'settled')
+
+    // Enqueue a delegation resuming ancestor chainR1; tip chainR2 must project unavailable: true.
+    const chainDelId = randomUUID()
+    db.drizzle
+      .insert(roleDelegations)
+      .values({
+        id: chainDelId,
+        sessionId,
+        rootUserMessageId: leadSeed.run.userMessageId,
+        parentRunId: leadSeed.run.id,
+        nativeCallId: `call-${chainDelId}`,
+        turnSequenceOrdinal: 0,
+        targetRoleId: securityRoleId,
+        targetRoleSlug: 'security',
+        targetRoleDisplayName: 'Security Auditor',
+        targetRoleRevision: 1,
+        targetAgentId: 'codex',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        contextMode: 'clean_brief',
+        resumeFromRunId: chainR1.run.id,
+        goal: 'Check ancestor lock',
+        doneCriteria: 'Done',
+        brief: 'Brief',
+        status: 'queued_on_turn',
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run()
+    const chainThreadsPage = repo.readPage({
+      scope: 'resumable-readonly-threads',
+      sessionId,
+      roleId: securityRoleId,
+      agentId: 'codex',
+    })
+    expect(chainThreadsPage.scope).toBe('resumable-readonly-threads')
+    if (chainThreadsPage.scope !== 'resumable-readonly-threads') throw new Error('expected threads')
+    expect(chainThreadsPage.threads.find((t) => t.runId === chainR2.run.id)?.unavailable).toBe(true)
+
+    // Once nativeTurnId is present, readFailedDirectResumeSource must reject (confirmed started).
+    db.drizzle.run(
+      sql`UPDATE agent_runs SET native_turn_id = 'started-turn-1' WHERE id = ${occFailed.run.id}`,
+    )
+    expect(repo.readFailedDirectResumeSource(sessionId, occFailed.run.id)).toBeUndefined()
   })
 })

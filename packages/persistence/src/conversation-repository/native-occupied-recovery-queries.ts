@@ -1,13 +1,44 @@
-import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import { and, desc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm'
 
 import { LEAD_ROLE_ID, type ConversationPatch, type RuntimeAgentId } from '@pact/contracts'
 
+import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
+import { isPersistentTurnNotSupersededSql } from '../native-presence-metadata.js'
 import { agentRuns, conversationMessages, nativeAgentContexts, sessions } from '../schema/index.js'
 import { buildResetRoleNativeContextValues } from '../session-repository/session-role-queries.js'
 import { truncateUtf16Safe } from './helpers.js'
 import { nativeMetadataTransaction, resolvePersistentRoleId } from './native-control-queries.js'
+import { unsettledNativeRunSql } from './native-recovery-block-queries.js'
+
+// Only a later settled persistent turn on this generation can clear a historical
+// uncertainty. Live owners and pending effects always survive the cursor check.
+function readOccupiedRecoveryBlockingRun(
+  database: PactDrizzleDatabase,
+  sessionId: string,
+  roleId: string,
+  currentBindingGeneration: number,
+  activeRunId?: string,
+) {
+  return database.get<{ id: string }>(sql`
+    SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
+    WHERE ${unsettledNativeRunSql(sessionId)}
+      AND ${agentRuns.roleId} = ${roleId}
+      AND (${agentRuns.controlDisposition} <> 'abandoned' OR ${agentRuns.nativeEffectsState} = 'pending')
+      ${activeRunId === undefined ? sql`` : sql`AND ${agentRuns.id} <> ${activeRunId}`}
+      AND (
+        ${agentRuns.nativeEffectsState} = 'pending'
+        OR ${agentRuns.status} IN ('starting', 'running', 'recovering')
+        OR (
+          ${agentRuns.rolePersistence} = 'persistent'
+          AND ${agentRuns.bindingGeneration} = ${currentBindingGeneration}
+          AND ${isPersistentTurnNotSupersededSql()}
+        )
+      )
+    LIMIT 1
+  `)
+}
 
 export interface RebindOccupiedThreadToForkInput {
   readonly sessionId: string
@@ -79,7 +110,7 @@ export function rebindOccupiedThreadToFork(
     ) {
       return
     }
-    if (input.activeRunId) {
+    if (input.activeRunId !== undefined) {
       const activeRun = transaction
         .select({
           id: agentRuns.id,
@@ -89,9 +120,20 @@ export function rebindOccupiedThreadToFork(
           nativeEffectsState: agentRuns.nativeEffectsState,
           nativeTurnId: agentRuns.nativeTurnId,
           status: agentRuns.status,
+          executorId: agentRuns.executorId,
+          nativeOutcome: agentRuns.nativeOutcome,
+          controlDisposition: agentRuns.controlDisposition,
         })
         .from(agentRuns)
-        .where(and(eq(agentRuns.id, input.activeRunId), eq(agentRuns.sessionId, input.sessionId)))
+        .where(
+          and(
+            eq(agentRuns.id, input.activeRunId),
+            eq(agentRuns.sessionId, input.sessionId),
+            eq(agentRuns.agentId, input.agentId),
+            eq(agentRuns.rolePersistence, 'persistent'),
+            isNull(agentRuns.forkSourceRunId),
+          ),
+        )
         .get()
       if (
         !activeRun ||
@@ -99,59 +141,37 @@ export function rebindOccupiedThreadToFork(
         activeRun.bindingGeneration !== existing.bindingGeneration ||
         activeRun.nativeTurnId !== null ||
         activeRun.dispatchPhase !== 'not_sent' ||
-        activeRun.nativeEffectsState !== 'not_dispatched' ||
+        activeRun.nativeEffectsState !== 'pending' ||
+        activeRun.executorId === null ||
+        input.executorId === undefined ||
+        activeRun.executorId !== input.executorId ||
+        activeRun.nativeOutcome !== null ||
+        activeRun.controlDisposition !== 'retained' ||
+        repo.hasCommittedUserStop(activeRun.id) ||
         (activeRun.status !== 'starting' &&
           activeRun.status !== 'running' &&
           activeRun.status !== 'recovering')
       ) {
         return
       }
-      const otherBlockingRun = transaction
-        .select({ id: agentRuns.id })
-        .from(agentRuns)
-        .where(
-          and(
-            eq(agentRuns.sessionId, input.sessionId),
-            eq(agentRuns.roleId, targetRoleId),
-            ne(agentRuns.id, input.activeRunId),
-            or(
-              inArray(agentRuns.status, ['starting', 'running', 'recovering']),
-              inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
-            ),
-          ),
-        )
-        .limit(1)
-        .get()
-      if (otherBlockingRun) {
-        return
-      }
-    } else {
-      if (
-        existing.continuationState === 'responding' ||
-        existing.continuationState === 'waiting_user' ||
-        existing.continuationState === 'checking' ||
-        existing.continuationState === 'rebuilding'
-      ) {
-        return
-      }
-      const blockingRun = transaction
-        .select({ id: agentRuns.id })
-        .from(agentRuns)
-        .where(
-          and(
-            eq(agentRuns.sessionId, input.sessionId),
-            eq(agentRuns.roleId, targetRoleId),
-            or(
-              inArray(agentRuns.status, ['starting', 'running', 'recovering']),
-              inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
-            ),
-          ),
-        )
-        .limit(1)
-        .get()
-      if (blockingRun) {
-        return
-      }
+    } else if (
+      existing.continuationState === 'responding' ||
+      existing.continuationState === 'waiting_user' ||
+      existing.continuationState === 'checking' ||
+      existing.continuationState === 'rebuilding'
+    ) {
+      return
+    }
+    if (
+      readOccupiedRecoveryBlockingRun(
+        transaction,
+        input.sessionId,
+        targetRoleId,
+        existing.bindingGeneration,
+        input.activeRunId,
+      )
+    ) {
+      return
     }
 
     const lastAccepted = transaction
@@ -210,7 +230,7 @@ export function rebindOccupiedThreadToFork(
       )
       .run()
 
-    if (input.activeRunId) {
+    if (input.activeRunId !== undefined) {
       transaction
         .update(agentRuns)
         .set({
@@ -313,22 +333,14 @@ export function detachNativeContextForCarryover(
     ) {
       return
     }
-    const blockingRun = transaction
-      .select({ id: agentRuns.id })
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.sessionId, input.sessionId),
-          eq(agentRuns.roleId, targetRoleId),
-          or(
-            inArray(agentRuns.status, ['starting', 'running', 'recovering']),
-            inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
-          ),
-        ),
+    if (
+      readOccupiedRecoveryBlockingRun(
+        transaction,
+        input.sessionId,
+        targetRoleId,
+        existing.bindingGeneration,
       )
-      .limit(1)
-      .get()
-    if (blockingRun) {
+    ) {
       return
     }
     retired = repo.retirePendingRoute(input.sessionId, 'native_session_detached')

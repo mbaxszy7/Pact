@@ -552,7 +552,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
     const leadCtx = repo.nativeContext(sessionId, 'agy', LEAD_ROLE_ID)
     expect(leadCtx?.bindingGeneration).toBe(2)
     expect(leadCtx?.nativeSessionId).toBeUndefined()
-    expect(repo.nativeRecoveryBlocksInput(sessionId)).toBe(false)
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'strict')).toBe(false)
 
     // When App or Project effective defaults are explicitly 'full', switching Lead CLI retains 'full' instead of resetting to 'ask'.
     const projectId = sessions.find(sessionId)!.projectId
@@ -2112,7 +2112,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
       ).toBe(false)
 
       // Replaced Lead's settled recovery_required MUST NOT block the new Lead from sending!
-      expect(repo.nativeRecoveryBlocksInput(sessionId)).toBe(false)
+      expect(repo.nativeRecoveryBlocksInput(sessionId, 'strict')).toBe(false)
       expect(nativeSessionIssueMetadata(db.drizzle, sessionId).issues.inputGate).toBe('open')
       const projectedAfterSwap = projectSessionIssues(
         sessionId,
@@ -2149,7 +2149,7 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
           ),
         )
         .run()
-      expect(repo.nativeRecoveryBlocksInput(sessionId)).toBe(true)
+      expect(repo.nativeRecoveryBlocksInput(sessionId, 'strict')).toBe(true)
       const unknownMeta = nativeSessionIssueMetadata(db.drizzle, sessionId)
       expect(unknownMeta.issues.inputGate).toBe('open')
       expect(unknownMeta.issues.agents).toEqual(

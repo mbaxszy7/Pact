@@ -103,11 +103,13 @@ import { latestActiveOrEligibleRun, readPendingQuestion } from './fanout-delegat
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
   CONTEXT_CARRYOVER_MARKER,
+  CONTINUED_IN_NEW_THREAD_MARKER,
   fitsPage,
   liveOriginSideChatTitles,
   liveProtectiveCheckpointIds,
   readProgressStepRunsForUsers,
   storedReceivedMetadata,
+  systemKindForMessage,
   toActivity,
   toComment,
   toMessageRoute,
@@ -1280,8 +1282,8 @@ export function readPage(
         ...toOriginSideChat(row, liveSideChatTitles),
         ...toOriginCrossSession(row, liveCrossSessionSources),
         ...toWorkspaceRestore(row, liveProtectiveIds),
-        ...(row.role === 'system' && row.content === CONTEXT_CARRYOVER_MARKER
-          ? { systemKind: 'context_carryover' as const }
+        ...(systemKindForMessage(row.role, row.content)
+          ? { systemKind: systemKindForMessage(row.role, row.content)! }
           : {}),
         ...toTerminalAttachments(row),
         ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
@@ -1939,7 +1941,10 @@ export function messageChange(
       createdAt: conversationMessages.createdAt,
       updatedAt: conversationMessages.updatedAt,
       contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
-      isCarryoverMarker: sql<number>`CASE WHEN ${conversationMessages.role} = 'system' AND ${conversationMessages.content} = ${CONTEXT_CARRYOVER_MARKER} THEN 1 ELSE 0 END`,
+      systemKindMarker: sql<string | null>`CASE
+        WHEN ${conversationMessages.role} = 'system' AND ${conversationMessages.content} = ${CONTEXT_CARRYOVER_MARKER} THEN 'context_carryover'
+        WHEN ${conversationMessages.role} = 'system' AND ${conversationMessages.content} = ${CONTINUED_IN_NEW_THREAD_MARKER} THEN 'continued_in_new_thread'
+        ELSE NULL END`,
       replacementText: sql<string | null>`CASE WHEN ${readReplacement ? 1 : 0} = 1 AND
           length(CAST(${conversationMessages.content} AS BLOB)) <= ${CONVERSATION_PATCH_TEXT_BYTES}
           THEN ${conversationMessages.content} ELSE NULL END`,
@@ -2002,7 +2007,10 @@ export function messageChange(
       ...toOriginSideChat(row, liveSideChatTitles),
       ...toOriginCrossSession(row, liveCrossSessionSources),
       ...toWorkspaceRestore(row, liveProtectiveIds),
-      ...(row.isCarryoverMarker ? { systemKind: 'context_carryover' as const } : {}),
+      ...(row.systemKindMarker === 'context_carryover' ||
+      row.systemKindMarker === 'continued_in_new_thread'
+        ? { systemKind: row.systemKindMarker }
+        : {}),
       ...toTerminalAttachments(row),
       ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
     },
@@ -2292,6 +2300,9 @@ export function submittedRunReceipt(
       resendFreshFromRunId: sql<
         string | null
       >`json_extract(${agentEventJournal.payload},'$.resendFreshFromRunId')`,
+      resumeFromRunId: sql<
+        string | null
+      >`json_extract(${agentEventJournal.payload},'$.resumeFromRunId')`,
     })
     .from(agentEventJournal)
     .where(
@@ -2339,7 +2350,8 @@ export function submittedRunReceipt(
     )
       throw new RunOperationConflictError('This message ID has a different Agent target.')
   }
-  if ((existingRun.resumeFromRunId ?? undefined) !== (input.resumeFromRunId ?? undefined))
+  const savedResumeFromRunId = receipt?.resumeFromRunId ?? existingRun.resumeFromRunId ?? undefined
+  if (savedResumeFromRunId !== (input.resumeFromRunId ?? undefined))
     throw new RunOperationConflictError('This message ID has a different review thread target.')
   const batch = repo.inputBatchForMessage(input.sessionId, existingMessage.id)
   if (!batch) throw new RunOperationConflictError('The original input Batch is unavailable.')
@@ -2477,8 +2489,8 @@ function toMessage(
     ...toOriginSideChat(row, resolvedTitles),
     ...toOriginCrossSession(row, resolvedCrossSessionSources),
     ...toWorkspaceRestore(row, resolvedProtectiveIds),
-    ...(row.role === 'system' && row.content === CONTEXT_CARRYOVER_MARKER
-      ? { systemKind: 'context_carryover' as const }
+    ...(systemKindForMessage(row.role, row.content)
+      ? { systemKind: systemKindForMessage(row.role, row.content)! }
       : {}),
     ...toTerminalAttachments(row),
     ...(resolvedHandoffs.get(row.id) ? { workflowHandoff: resolvedHandoffs.get(row.id)! } : {}),

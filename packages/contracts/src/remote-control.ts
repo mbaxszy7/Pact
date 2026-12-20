@@ -16,7 +16,7 @@ import {
 import { remoteTerminalAccessModeSchema } from './terminal.js'
 import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 
-export const REMOTE_PROTOCOL_VERSION = 2 as const
+export const REMOTE_PROTOCOL_VERSION = 3 as const
 
 /** Only classify a failed handshake. Version mismatches cannot be retried on the same connection. */
 export function remoteVersionMismatch(value: unknown): boolean {

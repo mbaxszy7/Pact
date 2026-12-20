@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { diagnosticEventSchema } from './diagnostics.js'
 import {
   advanceCollaboration,
   agentModelOptionSchema,
@@ -32,6 +33,7 @@ import {
   isConfirmedUnstartedRunFields,
   isEffectiveFullDelegationPermission,
   LEAD_ROLE_ID,
+  localTelemetryReasonCodeSchema,
   MAX_AGENT_OPERATIONS,
   MAX_COMPACT_ROSTER_BYTES,
   MAX_DELEGATION_BRIEF_BYTES,
@@ -47,6 +49,10 @@ import {
   pendingNativeInteractionSchema,
   requestedAgentsInputSchema,
   resolveRoleExecutionPolicy,
+  roleDelegationDeclineCodeSchema,
+  supersededDelegationsSchema,
+  allowedDecisionsForApprovalPrompt,
+  roleDelegationApprovalPromptSchema,
   roleDelegationRespondInputSchema,
   roleDelegationSummarySchema,
   USER_SKIPPED_QUEUED_REASON,
@@ -69,6 +75,44 @@ import {
 
 const uuid = (index: number): string =>
   `00000000-0000-4000-8000-${index.toString(16).padStart(12, '0')}`
+
+it('keeps delegation decline codes separate from outcomes and bounds trusted cancellation facts', () => {
+  for (const code of roleDelegationDeclineCodeSchema.options) {
+    expect(localTelemetryReasonCodeSchema.parse(code)).toBe(code)
+  }
+  expect(roleDelegationDeclineCodeSchema.safeParse('brief_conflict').success).toBe(false)
+  expect(roleDelegationDeclineCodeSchema.safeParse('diagnostic detail').success).toBe(false)
+  const fact = {
+    roleSlug: 'frontend',
+    status: 'cancelled',
+    reason: 'superseded_by_user_input',
+    started: false,
+  }
+  expect(supersededDelegationsSchema.parse([fact])).toEqual([fact])
+  expect(supersededDelegationsSchema.safeParse([{ ...fact, started: true }]).success).toBe(false)
+  expect(supersededDelegationsSchema.safeParse([{ ...fact, detail: 'raw output' }]).success).toBe(
+    false,
+  )
+  expect(
+    supersededDelegationsSchema.safeParse(Array.from({ length: 5 }, () => ({ ...fact }))).success,
+  ).toBe(false)
+})
+
+it('accepts the native effects reason for a live background handoff', () => {
+  expect(localTelemetryReasonCodeSchema.parse('background_handed_off')).toBe(
+    'background_handed_off',
+  )
+})
+
+it('allows only bounded send conflict codes in diagnostics', () => {
+  const event = { operation: 'send', phase: 'blocked', code: 'CONFLICT' }
+  expect(
+    diagnosticEventSchema.safeParse({ ...event, conflictReason: 'pending_delegation' }).success,
+  ).toBe(true)
+  expect(
+    diagnosticEventSchema.safeParse({ ...event, conflictReason: 'untrusted message text' }).success,
+  ).toBe(false)
+})
 
 describe('assistant protocol display', () => {
   const prefix = '  🧭  First line\n\t**证据** here'
@@ -1181,14 +1225,15 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       targetAgentId: 'claude',
       capability: 'read_only',
       turnWriteAccess: 'read_only',
-      status: 'completed',
-      approvalKind: 'read_only_ask',
+      status: 'awaiting_approval',
+      approvalPrompt: { promptId: uuid(251), baseKind: 'read_only_ask' },
       goal: '深入审查核心并发状态机与权限隔离边界'.repeat(30),
       doneCriteria: '输出完整根因与验证清单'.repeat(30),
       declineReason: '用户主动拒绝或达到上限'.repeat(20),
       createdAt: '2026-12-05T00:00:00.000Z',
       updatedAt: '2026-12-05T00:00:01.000Z',
     })
+    expect(boundedSummary.approvalPrompt?.promptId).toBe(uuid(251))
     expect(utf8ByteLength(JSON.stringify(boundedSummary))).toBeLessThanOrEqual(
       MAX_DELEGATION_SUMMARY_BYTES,
     )
@@ -1339,6 +1384,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       outcomeKind: 'blocked',
       goal: '深度排查整个工作区并发锁与持久化事务边界并给出完整修复方案'.repeat(8),
       doneCriteria: '输出完整证据链、受影响文件及最小化修复建议'.repeat(8),
+      declineCode: 'background_work_active',
       declineReason: '背景任务活跃或外部依赖不可用导致恢复暂停'.repeat(8),
       resumeFailureReason: '恢复主控代理前环境探测超时请点击重试继续'.repeat(8),
       resumeFailedAt: '2026-12-11T10:00:00.000Z',
@@ -2011,7 +2057,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       }).success,
     ).toBe(false)
 
-    // skip_queued validation: accepts plain skip_queued, rejects answer/expectedApprovalKind
+    // skip_queued validation: accepts plain skip_queued, rejects answer/expectedPromptId
     expect(
       roleDelegationRespondInputSchema.safeParse({
         sessionId: uuid(790),
@@ -2032,7 +2078,7 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
         sessionId: uuid(790),
         delegationId: uuid(791),
         decision: 'skip_queued',
-        expectedApprovalKind: 'read_only_ask',
+        expectedPromptId: 'read_only_ask',
       }).success,
     ).toBe(false)
     expect(USER_SKIPPED_QUEUED_REASON).toBe('user_skipped_queued')
@@ -2353,5 +2399,93 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       historyAccess: 'none',
       persistNativeThread: true,
     })
+  })
+})
+
+describe('Delegation approval prompts', () => {
+  it('allows only one-time consent for every prior-write risk', () => {
+    const promptId = 'one'
+    for (const baseKind of [undefined, 'write_git', 'limit_exceeded', 'write_non_git'] as const) {
+      for (const noGitUndo of [true, undefined] as const) {
+        if (baseKind === 'write_git' && noGitUndo) continue
+        const prompt = roleDelegationApprovalPromptSchema.parse({
+          promptId,
+          baseKind,
+          noGitUndo,
+          unconfirmedPriorWrite: true,
+        })
+        expect(allowedDecisionsForApprovalPrompt(prompt)).toEqual(['allow_once', 'decline'])
+      }
+    }
+    expect(
+      roleDelegationApprovalPromptSchema.safeParse({
+        promptId,
+        baseKind: 'write_git',
+        noGitUndo: true,
+        unconfirmedPriorWrite: true,
+      }).success,
+    ).toBe(false)
+    expect(
+      roleDelegationApprovalPromptSchema.safeParse({ promptId, noGitUndo: true }).success,
+    ).toBe(false)
+    expect(
+      roleDelegationApprovalPromptSchema.safeParse({
+        promptId,
+        unconfirmedPriorWrite: true,
+        risk: { fingerprint: 'private' },
+      }).success,
+    ).toBe(false)
+    for (const baseKind of ['read_only_ask', 'write_git'] as const)
+      expect(allowedDecisionsForApprovalPrompt({ promptId, baseKind })).toEqual([
+        'allow_once',
+        'allow_session',
+        'decline',
+      ])
+    expect(allowedDecisionsForApprovalPrompt({ promptId, baseKind: 'limit_exceeded' })).toEqual([
+      'allow_once',
+      'disable_limit_and_allow',
+      'decline',
+    ])
+    expect(allowedDecisionsForApprovalPrompt({ promptId, baseKind: 'write_non_git' })).toEqual([
+      'allow_once',
+      'decline',
+    ])
+  })
+
+  it('binds approval decisions exclusively to prompt IDs', () => {
+    const target = { sessionId: uuid(800), delegationId: uuid(801) }
+    for (const decision of ['allow_once', 'allow_session', 'decline', 'disable_limit_and_allow']) {
+      for (const expectedPromptId of [undefined, '', 'x'.repeat(65)]) {
+        expect(
+          roleDelegationRespondInputSchema.safeParse({ ...target, decision, expectedPromptId })
+            .success,
+        ).toBe(false)
+      }
+      expect(
+        roleDelegationRespondInputSchema.safeParse({ ...target, decision, expectedPromptId: 'id' })
+          .success,
+      ).toBe(true)
+    }
+    for (const response of [
+      { decision: 'skip_queued' },
+      { decision: 'retry_resume' },
+      { decision: 'answer_clarification', answer: 'ok' },
+      { decision: 'answer_clarification', answer: { optionIndex: 0 } },
+    ]) {
+      expect(roleDelegationRespondInputSchema.safeParse({ ...target, ...response }).success).toBe(
+        true,
+      )
+      expect(
+        roleDelegationRespondInputSchema.safeParse({
+          ...target,
+          ...response,
+          expectedPromptId: 'id',
+        }).success,
+      ).toBe(false)
+    }
+    expect(
+      roleDelegationRespondInputSchema.safeParse({ ...target, decision: 'answer_clarification' })
+        .success,
+    ).toBe(false)
   })
 })

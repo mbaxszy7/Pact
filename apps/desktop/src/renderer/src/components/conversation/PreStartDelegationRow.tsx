@@ -47,7 +47,9 @@ export function PreStartDelegationRow({
       : t('conversation.delegation.pre_start.no_reason_cancelled')
 
   const rawDeclineReason = delegation.declineReason?.trim()
-  const classifiedDeclineReason = classifyCollaborationNotice(rawDeclineReason)
+  const classifiedDeclineReason = classifyCollaborationNotice(
+    delegation.declineCode ?? rawDeclineReason,
+  )
   const reasonText = classifiedDeclineReason
     ? tKey(classifiedDeclineReason.messageKey, classifiedDeclineReason.messageParams)
     : rawDeclineReason || fallbackReason
