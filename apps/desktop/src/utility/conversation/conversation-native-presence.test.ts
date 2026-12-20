@@ -99,11 +99,11 @@ describe('Native metadata and quit through production owners', () => {
         model: null,
         effort: null,
       }).run
-      f.db.conversationRepository.recordDispatch(run.id, 'possibly_sent')
+      f.db.conversationRepository.recordDispatch(run.id, 'rejected')
       f.db.conversationRepository.failRun(
         run.id,
-        'unknown_delivery',
-        'Native delivery was not confirmed.',
+        'authentication_required',
+        'Sign in again to continue.',
         true,
       )
     }

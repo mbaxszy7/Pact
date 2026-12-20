@@ -733,6 +733,7 @@ describe('Owned physical process groups', () => {
     'auto-resolves whenReleased() on late POSIX child close after close() timeout without external polling',
     async () => {
       const fixture = await createFixture('normal')
+      await fixture.owner.observe()
       let resolved = false
       const released = fixture.owner.whenReleased().then(() => {
         resolved = true
@@ -745,6 +746,7 @@ describe('Owned physical process groups', () => {
       })
       expect(fixture.owner.released).toBe(false)
       expect(resolved).toBe(false)
+      fixture.child.kill('SIGTERM')
       await released
       expect(resolved).toBe(true)
       expect(fixture.owner.released).toBe(true)

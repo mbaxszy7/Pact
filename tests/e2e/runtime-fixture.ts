@@ -1830,7 +1830,13 @@ for await (const line of lines) {
         const own=Object.entries(native(threadId).config).find(([name,value])=>/^mcp_servers\\.pact_(?:lead|specialist_|peer)/u.test(name)&&value&&typeof value==='object'&&value.enabled!==false&&typeof value.url==='string')?.[1]
         const readSource=document=>readFixtureSource({...context.sourceGrant,document},async args=>{
           if(!own||!context.sourceGrant)throw Error('Missing frozen handoff source reader')
-          const rpc=await fetch(own.url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_collaboration_source',arguments:args}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json())
+          const meta={threadId,'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}
+          const callSource=async()=>await fetch(own.url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'read_collaboration_source',arguments:args,_meta:meta}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json())
+          let rpc=await callSource()
+          for(let attempt=0;attempt<12&&rpc?.result?.isError;attempt++){
+            await new Promise(resolve=>setTimeout(resolve,25))
+            rpc=await callSource()
+          }
           if(!rpc.result)throw Error('Handoff source MCP failed')
           return rpc.result
         })
@@ -1870,7 +1876,15 @@ for await (const line of lines) {
         const prefix = request.params.input.filter(item=>item.type==='text').map(item=>item.text).join('\\n')
         const own=Object.entries(native(threadId).config).find(([name,value])=>/^mcp_servers\\.pact_(?:lead|specialist_|peer)/u.test(name)&&value&&typeof value==='object'&&value.enabled!==false&&typeof value.url==='string')
         const call=async(name,args,meta)=>{const rpc=await fetch(own[1].url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args,...(meta?{_meta:meta}:{})}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json());if(!rpc.result)throw Error('Source MCP failed');return rpc.result}
-        const readSource = request=>readFixtureSource(request,args=>call('read_collaboration_source',args))
+        const turnMeta={threadId,'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}
+        const readSource = request=>readFixtureSource(request,async args=>{
+          let result=await call('read_collaboration_source',args,turnMeta)
+          for(let attempt=0;attempt<12&&result.isError;attempt++){
+            await new Promise(resolve=>setTimeout(resolve,25))
+            result=await call('read_collaboration_source',args,turnMeta)
+          }
+          return result
+        })
         const report = scenario === 'delegation'
           ? await delegationReport(prefix, state, readSource)
           : await collaborationReport(prefix, state, readSource)

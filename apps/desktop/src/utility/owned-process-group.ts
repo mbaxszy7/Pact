@@ -672,19 +672,23 @@ export class OwnedProcessGroup {
   }
 
   private syncPosixLateRelease(): void {
-    if (this.didRelease || this.windows || !this.cleanupSettled) return
+    if (this.didRelease || this.windows || !this.cleanupSettled || !this.resolvedRoot) return
     if (this.closing && this.inputClosed && this.childClosed) {
       this.settledAfterCloseTimeout()
     }
   }
 
   private startClosingInput(): Promise<void> {
+    if (!this.onCloseInput) {
+      this.inputClosed = true
+      this.inputCloseTask ??= Promise.resolve()
+      return this.inputCloseTask
+    }
     this.inputCloseTask ??= Promise.resolve()
       .then(() => this.onCloseInput?.())
       .then(() => {
         this.inputClosed = true
         this.syncWindowsLateRelease()
-        this.syncPosixLateRelease()
         return undefined
       })
     void this.inputCloseTask.catch(() => undefined)
