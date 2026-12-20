@@ -420,7 +420,7 @@ export class ProjectFileReader {
       }
 
       if (!allowFileUrl) {
-        if (/^(?:file|sandbox):/iu.test(input.path) || isAbsolute(input.path)) {
+        if (/^(?:file:\/\/|sandbox:)/iu.test(input.path) || isAbsolute(input.path)) {
           throw new ProjectFileError('File Comments must refer to a file inside this Project.')
         }
       }
@@ -608,12 +608,16 @@ export class ProjectFileReader {
           ino: currentStat.ino.toString(),
           ...(resolvedWorkspace.worktreeId ? { worktreeId: resolvedWorkspace.worktreeId } : {}),
         }
+        const resolvedRequested = resolve(requestedPath)
+        const resolvedEffectiveCwd = resolve(effectiveCwd)
+        const isLexicallyContained = (root: string): boolean => {
+          const r = relative(root, resolvedRequested)
+          return Boolean(r) && r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r)
+        }
         const lexicallyInsideProject =
           !isAbsolute(localPath) ||
-          (() => {
-            const r = relative(projectRoot, resolve(requestedPath))
-            return Boolean(r) && r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r)
-          })()
+          isLexicallyContained(projectRoot) ||
+          isLexicallyContained(resolvedEffectiveCwd)
         const siblingMatchPre =
           !lexicallyInsideProject && allowFileUrl
             ? await matchPathAgainstSameProjectRoots({
