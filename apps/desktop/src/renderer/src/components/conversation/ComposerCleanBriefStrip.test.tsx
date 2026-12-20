@@ -17,6 +17,7 @@ import type {
   ConversationMessage,
   ConversationPage,
   ConversationPatch,
+  ConversationQueueState,
   DesktopBridge,
   LocaleSnapshot,
   RoleDelegationSummary,
@@ -1218,6 +1219,10 @@ describe('ComposerCleanBriefStrip', () => {
         ok: true,
         value: enSnapshot,
       })),
+      cancelSkillCatalog: vi.fn<DesktopBridge['cancelSkillCatalog']>(async () => ({
+        ok: true,
+        value: { ready: true },
+      })),
       sendConversationMessage,
     })
 
@@ -1411,5 +1416,353 @@ describe('ComposerCleanBriefStrip', () => {
       resendFreshFromRunId: failedRun.id,
     })
     expect(composerStore.getPendingSubmission(session.id)).toBeUndefined()
+  })
+
+  it('M3A: disables unavailable read-only threads in the picker with a generic Unavailable badge', () => {
+    const onSelect = vi.fn<(runId: string | undefined) => void>()
+    const { container } = render(
+      <LocaleProvider>
+        <ComposerCleanBriefStrip
+          roleSlug="advisor"
+          enabled={false}
+          onToggle={vi.fn<() => void>()}
+          resumableThreads={[
+            {
+              runId: 'run-busy',
+              title: 'Audit merge commit a3ccf5f1',
+              updatedAt: new Date(Date.now() - 120_000).toISOString(),
+              unavailable: true,
+            },
+            {
+              runId: 'run-ready',
+              title: 'Check playwright shard config',
+              updatedAt: new Date(Date.now() - 600_000).toISOString(),
+            },
+          ]}
+          onSelectResumeRunId={onSelect}
+        />
+      </LocaleProvider>,
+    )
+    fireEvent.click(container.querySelector('[data-pact-readonly-thread-trigger]')!)
+    const busyOption = container.querySelector<HTMLButtonElement>(
+      '[data-pact-readonly-thread-option="run-busy"]',
+    )
+    const readyOption = container.querySelector<HTMLButtonElement>(
+      '[data-pact-readonly-thread-option="run-ready"]',
+    )
+    expect(busyOption?.disabled).toBe(true)
+    expect(busyOption?.getAttribute('data-pact-readonly-thread-unavailable')).toBe('true')
+    expect(
+      busyOption?.querySelector('[data-pact-readonly-thread-unavailable-badge]')?.textContent,
+    ).toBe('Unavailable')
+    fireEvent.click(busyOption!)
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(readyOption?.disabled).toBe(false)
+    fireEvent.click(readyOption!)
+    expect(onSelect).toHaveBeenCalledWith('run-ready')
+  })
+
+  it('M3A B6: unbinds selectedResumeRunId when authoritative selectedRun becomes unavailable and refuses selecting an unavailable thread', async () => {
+    const securityRole: SessionRole = {
+      id: 'role-sec-unavail',
+      slug: 'security',
+      isBuiltin: false,
+      displayName: 'Security Auditor',
+      specialty: 'Audits',
+      capability: 'read_only',
+      writeScope: null,
+      agentId: 'codex',
+      model: null,
+      effort: null,
+      speed: 'native',
+      instructions: '',
+      position: 1,
+      definitionRevision: 1,
+      retiredAt: null,
+    }
+    const baseSession: CollaborationSession = {
+      id: 'sess-unavail-unbind',
+      projectId: 'proj-1',
+      title: 'Unavailable unbind test',
+      titleSource: 'local',
+      status: 'discussing',
+      activity: { state: 'idle' },
+      hasUnread: false,
+      settingsRevision: 1,
+      settings: {
+        lead: {
+          agentId: 'claude',
+          capability: 'write',
+          permissionMode: 'ask',
+          model: null,
+          effort: null,
+          speed: 'native',
+        },
+        roles: [securityRole],
+      },
+      createdAt: '2026-12-18T00:00:00.000Z',
+      updatedAt: '2026-12-18T00:00:00.000Z',
+    }
+    const boundRun: AgentRun = {
+      id: 'run-bound-ro-1',
+      sessionId: baseSession.id,
+      userMessageId: 'msg-bound-ro-1',
+      agentId: 'codex',
+      roleId: securityRole.id,
+      roleSlug: securityRole.slug,
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      contextMode: 'clean_brief',
+      status: 'completed',
+      resumable: true,
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: '2026-12-18T00:00:00.000Z',
+      updatedAt: '2026-12-18T00:00:00.000Z',
+    }
+    let nextUnavailable = false
+    let obsSeq = 1
+    const enSnapshot: LocaleSnapshot = {
+      requested: { preference: 'en', revision: 1 },
+      effective: { locale: 'en', systemLocale: 'en', direction: 'ltr', revision: 1 },
+    }
+    vi.stubGlobal('pact', {
+      onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>(() => () => undefined),
+      getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+        ok: true,
+        value: enSnapshot,
+      })),
+      updateLocaleSettings: vi.fn<DesktopBridge['updateLocaleSettings']>(async () => ({
+        ok: true,
+        value: enSnapshot,
+      })),
+      cancelSkillCatalog: vi.fn<DesktopBridge['cancelSkillCatalog']>(async () => ({
+        ok: true,
+        value: { ready: true },
+      })),
+      getConversation: vi.fn<DesktopBridge['getConversation']>(async () => {
+        obsSeq += 1
+        const entry = {
+          runId: boundRun.id,
+          roleId: securityRole.id,
+          roleSlug: securityRole.slug,
+          agentId: 'codex' as const,
+          title: 'Security audit',
+          updatedAt: '2026-12-18T00:00:00.000Z',
+          source: 'direct' as const,
+          ...(nextUnavailable ? { unavailable: true as const } : {}),
+        }
+        return {
+          ok: true,
+          value: {
+            scope: 'resumable-readonly-threads',
+            sessionId: baseSession.id,
+            observation: { incarnation: 'inc-unavail', sequence: obsSeq },
+            threads: [entry],
+            selectedRun: entry,
+          },
+        }
+      }),
+    })
+    const historyStub = {
+      protectReading: vi.fn<() => void>(),
+      readingPositionLost: false,
+      retryRead: vi.fn<() => void>(),
+      loadingPage: false,
+      gapRecoveryPending: false,
+      draftLimitExceeded: false,
+      draftsLoading: false,
+      draftError: false,
+      retryDrafts: vi.fn<() => void>(),
+      retryComments: vi.fn<() => void>(),
+      oversizedActivities: {},
+      loadOlder: vi.fn<() => Promise<void>>(async () => undefined),
+      loadLatest: vi.fn<() => Promise<void>>(async () => undefined),
+      recoverFromGap: vi.fn<() => Promise<void>>(async () => undefined),
+      historyResyncToken: 0,
+      ensureMessage: vi.fn<() => Promise<void>>(async () => undefined),
+      loadActivities: vi.fn<() => Promise<void>>(async () => undefined),
+      loadRunArtifacts: vi.fn<() => Promise<void>>(async () => undefined),
+      closeRunArtifacts: vi.fn<() => void>(),
+      loadMoreActivityBody: vi.fn<() => void>(),
+    }
+    const { result, rerender } = renderHook(
+      ({
+        activeSession,
+        runs,
+        queue,
+      }: {
+        activeSession: CollaborationSession
+        runs: AgentRun[]
+        queue?: ConversationQueueState | undefined
+      }) => {
+        const { t } = useI18n()
+        const skillComposer = useSkillComposer({
+          session: activeSession,
+          text: '@security follow up',
+          selections: [],
+          disabled: true,
+        })
+        return useConversationComposerController({
+          session: activeSession,
+          snapshot: {
+            sessionId: activeSession.id,
+            session: activeSession,
+            observation: { incarnation: 'inc-unavail', sequence: obsSeq },
+            messages: [],
+            runs,
+            delegations: [],
+            activities: [],
+            draftComments: [],
+            commentsRevision: 0,
+            nativeContexts: [],
+            ...(queue ? { queue } : {}),
+          },
+          history: historyStub,
+          isSideChat: false,
+          activePair: ['claude', 'codex'] as const,
+          defaultRecipient: 'claude' as const,
+          composer: '@security follow up',
+          composerSkills: [],
+          composerRevision: 1,
+          composerImages: [],
+          composerTerminals: [],
+          draftComments: [],
+          composerDisabled: false,
+          disabled: false,
+          commonComposerBlocked: false,
+          mainSyncComposerBlocked: false,
+          sending: false,
+          responseInProgress: false,
+          queueEnabled: true,
+          inputTakeover: false,
+          decisionAnswersReady: false,
+          questionDisabled: false,
+          hasStagedReviewSelection: false,
+          submitStagedReviewFix: vi.fn<() => Promise<boolean>>(async () => true),
+          composerRef: { current: null },
+          skillComposer,
+          mentionQuery: undefined,
+          setMentionQuery: vi.fn<() => void>(),
+          setActiveMentionIndex: vi.fn<() => void>(),
+          setAnsweredDecisionKey: vi.fn<() => void>(),
+          setCommentEditorUndefined: vi.fn<() => void>(),
+          resetScrollForSubmit: vi.fn<() => void>(),
+          refreshTaskPlan: vi.fn<() => void>(),
+          onComposerChange: vi.fn<() => void>(),
+          onComposerSkillsChange: vi.fn<() => void>(),
+          onComposerMentionChange: vi.fn<() => void>(),
+          onSend: vi.fn<() => Promise<boolean>>(async () => true),
+          onNotice: vi.fn<() => void>(),
+          t,
+        })
+      },
+      {
+        initialProps: {
+          activeSession: baseSession,
+          runs: [boundRun],
+          queue: undefined as ConversationQueueState | undefined,
+        },
+        wrapper: ({ children }) => <LocaleProvider>{children}</LocaleProvider>,
+      },
+    )
+
+    await waitFor(() =>
+      expect(result.current.readOnlyThreadControl?.resumableThreads).toHaveLength(1),
+    )
+    act(() => {
+      result.current.readOnlyThreadControl?.onSelectResumeRunId(boundRun.id)
+    })
+    await waitFor(() =>
+      expect(result.current.readOnlyThreadControl?.selectedResumeRunId).toBe(boundRun.id),
+    )
+
+    // Thread becomes occupied/unavailable -> failureKind change triggers re-fetch -> controller must unbind!
+    nextUnavailable = true
+    const failedFollowUp: AgentRun = {
+      ...boundRun,
+      id: 'run-occ-follow',
+      status: 'failed',
+      failureKind: 'native_session_occupied',
+      nativeEffectsState: 'not_dispatched',
+      resumable: undefined,
+    }
+    rerender({ activeSession: baseSession, runs: [boundRun, failedFollowUp], queue: undefined })
+    await waitFor(() =>
+      expect(result.current.readOnlyThreadControl?.selectedResumeRunId).toBeUndefined(),
+    )
+    // Attempting to manually select the unavailable thread must be ignored.
+    act(() => {
+      result.current.readOnlyThreadControl?.onSelectResumeRunId(boundRun.id)
+    })
+    expect(result.current.readOnlyThreadControl?.selectedResumeRunId).toBeUndefined()
+
+    // Queue change (with runs unchanged): queuing a follow-up makes the thread unavailable and
+    // auto-unbinds; removing the queued item re-fetches and restores availability.
+    nextUnavailable = false
+    obsSeq += 1
+    rerender({
+      activeSession: baseSession,
+      runs: [boundRun],
+      queue: { enabled: true, revision: 1, input: null },
+    })
+    await waitFor(() =>
+      expect(
+        result.current.readOnlyThreadControl?.resumableThreads[0]?.unavailable,
+      ).toBeUndefined(),
+    )
+    act(() => {
+      result.current.readOnlyThreadControl?.onSelectResumeRunId(boundRun.id)
+    })
+    await waitFor(() =>
+      expect(result.current.readOnlyThreadControl?.selectedResumeRunId).toBe(boundRun.id),
+    )
+
+    nextUnavailable = true
+    obsSeq += 1
+    rerender({
+      activeSession: baseSession,
+      runs: [boundRun],
+      queue: {
+        enabled: true,
+        revision: 2,
+        input: {
+          id: '00000000-0000-4000-8000-000000000101',
+          revision: 1,
+          recipient: 'codex',
+          preview: '@security queued check',
+          workflowCommand: false,
+          state: 'queued',
+          imageCount: 0,
+          commentCount: 0,
+          skillCount: 0,
+        },
+      },
+    })
+    await waitFor(() =>
+      expect(result.current.readOnlyThreadControl?.selectedResumeRunId).toBeUndefined(),
+    )
+    expect(result.current.readOnlyThreadControl?.resumableThreads[0]?.unavailable).toBe(true)
+
+    // Removing the queued message (runs unchanged) must refresh and restore selectability.
+    nextUnavailable = false
+    obsSeq += 1
+    rerender({
+      activeSession: baseSession,
+      runs: [boundRun],
+      queue: { enabled: true, revision: 3, input: null },
+    })
+    await waitFor(() =>
+      expect(
+        result.current.readOnlyThreadControl?.resumableThreads[0]?.unavailable,
+      ).toBeUndefined(),
+    )
+    act(() => {
+      result.current.readOnlyThreadControl?.onSelectResumeRunId(boundRun.id)
+    })
+    expect(result.current.readOnlyThreadControl?.selectedResumeRunId).toBe(boundRun.id)
   })
 })

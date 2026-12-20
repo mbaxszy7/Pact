@@ -80,7 +80,7 @@ async function readSafeDelegationDiagnostics(ctx: RealWorkspace) {
     capability: row.capability,
     turnWriteAccess: row.turnWriteAccess,
     status: row.status,
-    approvalKind: row.approvalKind,
+    approvalPromptJson: row.approvalPromptJson,
     declineReason: row.declineReason,
     hasParent: Boolean(row.parentRunId),
     hasSpecialist: Boolean(row.specialistRunId),

@@ -744,6 +744,82 @@ export const writeApprovalGrantSchema = z.strictObject({
 })
 export type WriteApprovalGrant = z.infer<typeof writeApprovalGrantSchema>
 
+export const roleDelegationDeclineCodeSchema = z.enum([
+  'role_cli_unavailable',
+  'prep_timeout',
+  'handoff_failed',
+  'dispatch_failed',
+  'user_declined',
+  'user_skipped_queued',
+  'user_stopped',
+  'user_stopped_session',
+  'user_stopped_specialist',
+  'user_stopped_role',
+  'native_binding_rebuilt',
+  'parent_background_stopped',
+  'authorization_revoked',
+  'superseded_by_user_input',
+  'superseded_by_plan_submission',
+  'superseded_by_plan_capture_failure',
+  'role_definition_changed',
+  'role_retired',
+  'lead_turn_not_completed',
+  'turn_superseded',
+  'application_restarted',
+  'pact_restarted',
+  'write_role_forbidden_in_plan',
+  'git_required_for_write',
+  'worktree_unavailable',
+  'concurrent_write_conflict',
+  'workspace_archived',
+  'workspace_changes_record_failed',
+  'workspace_record_failed',
+  'background_effects_uncertain',
+  'background_work_active',
+  'background_work_unconfirmed',
+  'native_recovery_required',
+  'loop_breaker_paused',
+  'specialist_tail_unavailable',
+  'specialist_execution_failed',
+  'windows_codex_sandbox_blocked',
+  'execution_stopped',
+  'automatic_delivery_prep_failed',
+  'transient_transport',
+  'agent_process_crash',
+  'authentication_required',
+  'quota_or_rate_limit',
+  'runtime_incompatible',
+  'native_session_occupied',
+  'protocol_error',
+  'response_too_large',
+  'permission_blocked',
+  'unknown_delivery',
+  'context_resume_failed',
+  'context_limit',
+])
+export type RoleDelegationDeclineCode = z.infer<typeof roleDelegationDeclineCodeSchema>
+export type DelegationStopScope = 'session' | 'specialist' | 'parent_background'
+
+export const supersededDelegationsSchema = z
+  .array(
+    z.strictObject({
+      roleSlug: roleSlugSchema,
+      status: z.literal('cancelled'),
+      reason: z.literal('superseded_by_user_input'),
+      started: z.literal(false),
+    }),
+  )
+  .max(MAX_DELEGATION_PATCH_ITEMS)
+export type SupersededDelegations = z.infer<typeof supersededDelegationsSchema>
+
+export const supersededDelegationReceiptFields = {
+  supersededWriteDelegationIds: z
+    .array(z.string().uuid())
+    .max(MAX_DELEGATION_PATCH_ITEMS)
+    .optional(),
+  supersededDelegations: supersededDelegationsSchema.optional(),
+}
+
 export const roleDelegationStatusSchema = z.enum([
   'queued_on_turn',
   'awaiting_approval',
@@ -761,13 +837,61 @@ export function isDelegationResult(row: { readonly status: string }): boolean {
   return row.status === 'completed' || row.status === 'declined' || row.status === 'failed'
 }
 
-export const roleDelegationApprovalKindSchema = z.enum([
+export const roleDelegationApprovalBaseKindSchema = z.enum([
   'read_only_ask',
   'write_git',
   'write_non_git',
-  'limit_write',
+  'limit_exceeded',
 ])
-export type RoleDelegationApprovalKind = z.infer<typeof roleDelegationApprovalKindSchema>
+export type RoleDelegationApprovalBaseKind = z.infer<typeof roleDelegationApprovalBaseKindSchema>
+const promptIdSchema = z.string().min(1).max(64)
+export const roleDelegationApprovalPromptSchema = z
+  .strictObject({
+    promptId: promptIdSchema,
+    baseKind: roleDelegationApprovalBaseKindSchema.optional(),
+    unconfirmedPriorWrite: z.literal(true).optional(),
+    noGitUndo: z.literal(true).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (!value.baseKind && !value.unconfirmedPriorWrite) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Approval prompt must specify baseKind or unconfirmedPriorWrite.',
+      })
+    }
+    if (value.baseKind === 'read_only_ask' && (value.unconfirmedPriorWrite || value.noGitUndo)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'read_only_ask approval prompt cannot carry write risk flags.',
+      })
+    }
+    if (value.baseKind === 'write_git' && value.noGitUndo) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'write_git approval prompt cannot set noGitUndo.',
+      })
+    }
+  })
+export type RoleDelegationApprovalPrompt = z.infer<typeof roleDelegationApprovalPromptSchema>
+
+export const delegationApprovalDecisionSchema = z.enum([
+  'allow_once',
+  'allow_session',
+  'disable_limit_and_allow',
+  'decline',
+])
+export type DelegationApprovalDecision = z.infer<typeof delegationApprovalDecisionSchema>
+
+export function allowedDecisionsForApprovalPrompt(
+  prompt: RoleDelegationApprovalPrompt,
+): readonly DelegationApprovalDecision[] {
+  if (prompt.unconfirmedPriorWrite || prompt.noGitUndo || prompt.baseKind === 'write_non_git') {
+    return ['allow_once', 'decline']
+  }
+  return prompt.baseKind === 'limit_exceeded'
+    ? ['allow_once', 'disable_limit_and_allow', 'decline']
+    : ['allow_once', 'allow_session', 'decline']
+}
 
 export const delegationClarificationOptionSchema = z.strictObject({
   label: z.string().trim().min(1).max(120),
@@ -1293,12 +1417,13 @@ export const roleDelegationSummarySchema = z
     status: roleDelegationStatusSchema,
     outcomeKind: wireDelegationOutcomeKindSchema.nullable().optional(),
     outcomeCode: delegationOutcomeCodeSchema.optional(),
-    approvalKind: roleDelegationApprovalKindSchema.nullable().optional(),
+    approvalPrompt: roleDelegationApprovalPromptSchema.optional(),
     goal: z.string().min(1).max(240),
     doneCriteria: z.string().min(1).max(240),
     hasBrief: z.boolean().optional(),
     specialistRunId: z.string().uuid().nullable().optional(),
     resumeLeadRunId: z.string().uuid().nullable().optional(),
+    declineCode: roleDelegationDeclineCodeSchema.optional(),
     declineReason: z.string().max(160).nullable().optional(),
     resumeFailureCode: delegationResumeFailureCodeSchema.nullable().optional(),
     resumeFailureReason: z
@@ -1368,15 +1493,27 @@ export const fanoutMemberProjectionSchema = z.strictObject({
 })
 export type FanoutMemberProjection = z.infer<typeof fanoutMemberProjectionSchema>
 
-export function fanoutDeclineReason(
+export function fanoutDeclineCode(
   member: FanoutMemberProjection,
   previous: RoleDelegationSummary,
-) {
+): RoleDelegationDeclineCode | undefined {
   if (member.skipped) return USER_SKIPPED_QUEUED_REASON
   return (
     member.terminationReason ??
-    (member.status === previous.status ? previous.declineReason : undefined)
+    (member.status === previous.status ? previous.declineCode : undefined)
   )
+}
+
+export function fanoutDelegationDeclineFields(
+  member: FanoutMemberProjection,
+  previous: RoleDelegationSummary,
+): { readonly declineCode?: RoleDelegationDeclineCode; readonly declineReason?: string } {
+  const declineCode = fanoutDeclineCode(member, previous)
+  const declineReason = member.status === previous.status ? previous.declineReason : undefined
+  return {
+    ...(declineCode ? { declineCode } : {}),
+    ...(declineReason ? { declineReason } : {}),
+  }
 }
 
 export const fanoutBatchProjectionSchema = z
@@ -1705,9 +1842,10 @@ function truncateStringToJsonBytes(value: string, maxJsonBytes: number, fallback
 export function buildBoundedDelegationSummary(
   input: Omit<
     RoleDelegationSummary,
-    | 'approvalKind'
+    | 'approvalPrompt'
     | 'specialistRunId'
     | 'resumeLeadRunId'
+    | 'declineCode'
     | 'declineReason'
     | 'resumeFailureCode'
     | 'resumeFailureReason'
@@ -1726,9 +1864,10 @@ export function buildBoundedDelegationSummary(
     readonly contextMode?: ContextMode | null | undefined
     readonly resumeFromDelegationId?: string | null | undefined
     readonly outcomeKind?: DelegationOutcomeKind | 'verified' | null | undefined
-    readonly approvalKind?: RoleDelegationApprovalKind | null | undefined
+    readonly approvalPrompt?: RoleDelegationApprovalPrompt | undefined
     readonly specialistRunId?: string | null | undefined
     readonly resumeLeadRunId?: string | null | undefined
+    readonly declineCode?: RoleDelegationDeclineCode | null | undefined
     readonly declineReason?: string | null | undefined
     readonly resumeFailureCode?: DelegationResumeFailureCode | null | undefined
     readonly resumeFailureReason?: string | null | undefined
@@ -1827,12 +1966,13 @@ export function buildBoundedDelegationSummary(
     input.outcomeCode
       ? { outcomeCode: input.outcomeCode }
       : {}),
-    ...(input.approvalKind ? { approvalKind: input.approvalKind } : {}),
+    ...(input.approvalPrompt ? { approvalPrompt: input.approvalPrompt } : {}),
     goal: baseGoal,
     doneCriteria: baseDone,
     ...(input.hasBrief ? { hasBrief: true } : {}),
     ...(input.specialistRunId ? { specialistRunId: input.specialistRunId } : {}),
     ...(input.resumeLeadRunId ? { resumeLeadRunId: input.resumeLeadRunId } : {}),
+    ...(input.declineCode ? { declineCode: input.declineCode } : {}),
     ...(baseDecline ? { declineReason: baseDecline } : {}),
     ...(baseResumeFailureCode ? { resumeFailureCode: baseResumeFailureCode } : {}),
     ...(baseResumeFailure ? { resumeFailureReason: baseResumeFailure } : {}),
@@ -2071,6 +2211,7 @@ export const delegateRoleResultSchema = z.union([
   z.strictObject({
     ok: z.literal(false),
     code: delegateRoleErrorCodeSchema,
+    declineCode: roleDelegationDeclineCodeSchema.optional(),
     resumeFailure: resumeFailureSchema.optional(),
     message: z.string().min(1).max(320),
     nextStep: z.string().min(1).max(240),
@@ -2079,57 +2220,41 @@ export const delegateRoleResultSchema = z.union([
 export type DelegateRoleResult = z.infer<typeof delegateRoleResultSchema>
 
 export const roleDelegationDecisionSchema = z.enum([
-  'allow_once',
-  'allow_session',
-  'disable_limit_and_allow',
-  'decline',
+  ...delegationApprovalDecisionSchema.options,
   'skip_queued',
   'answer_clarification',
   'retry_resume',
 ])
 export type RoleDelegationDecision = z.infer<typeof roleDelegationDecisionSchema>
 
-export const roleDelegationRespondInputSchema = z
-  .strictObject({
-    sessionId: z.string().uuid(),
-    delegationId: z.string().uuid(),
-    decision: roleDelegationDecisionSchema,
-    expectedApprovalKind: roleDelegationApprovalKindSchema.optional(),
-    // There is only one immutable user question per delegation. Its original
-    // ordinal, scoped by delegationId, survives clipping, retries and restart.
-    optionIndex: z.number().int().min(0).max(3).optional(),
-    answer: z.string().trim().min(1).max(600).optional(),
-  })
-  .superRefine((value, ctx) => {
-    if (
-      value.decision === 'answer_clarification' &&
-      Boolean(value.answer) === (value.optionIndex !== undefined)
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['answer'],
-        message: 'Select one original option or provide one custom answer.',
-      })
-    }
-    if (
-      value.decision !== 'answer_clarification' &&
-      (value.answer !== undefined || value.optionIndex !== undefined)
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['answer'],
-        message: 'answer is only valid when decision is answer_clarification.',
-      })
-    }
-    if (value.decision === 'skip_queued' && value.expectedApprovalKind !== undefined) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['expectedApprovalKind'],
-        message: 'expectedApprovalKind is not valid when decision is skip_queued.',
-      })
-    }
-  })
+const delegationResponseTarget = {
+  sessionId: z.string().uuid(),
+  delegationId: z.string().uuid(),
+}
+export const roleDelegationRespondInputSchema = z.discriminatedUnion('decision', [
+  z.strictObject({
+    ...delegationResponseTarget,
+    decision: delegationApprovalDecisionSchema,
+    expectedPromptId: promptIdSchema,
+  }),
+  z.strictObject({ ...delegationResponseTarget, decision: z.literal('skip_queued') }),
+  z.strictObject({ ...delegationResponseTarget, decision: z.literal('retry_resume') }),
+  z.strictObject({
+    ...delegationResponseTarget,
+    decision: z.literal('answer_clarification'),
+    // The original ordinal survives clipping, retries and restart.
+    answer: z.union([
+      z.string().trim().min(1).max(600),
+      z.strictObject({ optionIndex: z.number().int().min(0).max(3) }),
+    ]),
+  }),
+])
 export type RoleDelegationRespondInput = z.infer<typeof roleDelegationRespondInputSchema>
+export type SessionRoleDelegationRespondInput = RoleDelegationRespondInput extends infer Variant
+  ? Variant extends RoleDelegationRespondInput
+    ? Omit<Variant, 'sessionId'>
+    : never
+  : never
 
 export const revokeDelegationPolicyInputSchema = z
   .strictObject({
@@ -2154,3 +2279,22 @@ export const revokeDelegationPolicyInputSchema = z
     }
   })
 export type RevokeDelegationPolicyInput = z.infer<typeof revokeDelegationPolicyInputSchema>
+
+export interface ExpectedBackgroundHandoff {
+  readonly runId: string
+  readonly executorId: string
+  readonly nativeSessionId: string
+  readonly bindingGeneration: number
+}
+
+export function isConcurrentReadDelegation(row: {
+  readonly capability: string
+  readonly turnWriteAccess: string
+  readonly rolePersistence: string
+}): boolean {
+  return (
+    row.capability === 'read_only' &&
+    row.turnWriteAccess === 'read_only' &&
+    row.rolePersistence === 'ephemeral_cold'
+  )
+}

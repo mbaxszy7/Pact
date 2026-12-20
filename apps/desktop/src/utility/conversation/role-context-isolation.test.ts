@@ -412,7 +412,7 @@ describe('Single-CLI ephemeral cold run isolation and recovery', () => {
       'Interrupted mid-send',
       true,
     )
-    expect(f.db.conversationRepository.nativeRecoveryBlocksInput(f.sessionId)).toBe(true)
+    expect(f.db.conversationRepository.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true)
 
     f.db.conversationRepository.abandonColdUnacknowledgedRun({
       sessionId: f.sessionId,
@@ -420,7 +420,7 @@ describe('Single-CLI ephemeral cold run isolation and recovery', () => {
       agentId: 'claude',
       abandon: true,
     })
-    expect(f.db.conversationRepository.nativeRecoveryBlocksInput(f.sessionId)).toBe(false)
+    expect(f.db.conversationRepository.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(false)
     const contexts = f.db.conversationRepository.nativeContexts(f.sessionId)
     expect(contexts).toHaveLength(1)
     expect(contexts[0]).toMatchObject({

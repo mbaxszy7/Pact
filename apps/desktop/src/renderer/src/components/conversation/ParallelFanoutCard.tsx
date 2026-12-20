@@ -137,7 +137,7 @@ export function DelegationResumeRecoveryBar({
   const effectiveCode: DelegationResumeFailureCode | undefined =
     delegation.resumeFailureCode ?? decoded.code
   const isLoopPaused =
-    effectiveCode === 'loop_breaker_paused' || delegation.declineReason === 'loop_breaker_paused'
+    effectiveCode === 'loop_breaker_paused' || delegation.declineCode === 'loop_breaker_paused'
   const localizedCodeReason =
     effectiveCode === 'loop_breaker_paused'
       ? t('conversation.delegation.resume_reason_loop_breaker')
@@ -261,7 +261,7 @@ function isEntrySkipped(entry: ParallelFanoutEntry): boolean {
   if (entry.member?.skipped) return true
   return (
     entry.delegation?.status === 'declined' &&
-    entry.delegation.declineReason === USER_SKIPPED_QUEUED_REASON
+    entry.delegation.declineCode === USER_SKIPPED_QUEUED_REASON
   )
 }
 
@@ -404,7 +404,7 @@ function resolveDurationLabel(entry: ParallelFanoutEntry, nowMs: number): string
 
 function terminationReason(entry: ParallelFanoutEntry) {
   const reason =
-    fanoutTerminationReason(entry.delegation?.declineReason) ?? entry.member?.terminationReason
+    fanoutTerminationReason(entry.delegation?.declineCode) ?? entry.member?.terminationReason
   if (!reason && entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped')
     return 'user_stopped'
   return reason

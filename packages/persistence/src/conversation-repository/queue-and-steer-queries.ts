@@ -500,6 +500,7 @@ export function verifyQueuedStopTargetSettledTx(
     readonly anchorRunId: string
     readonly inputId: string
     readonly digest: string
+    readonly taskId?: string | null | undefined
   },
   metadata: CollaborationReceivedMetadata | undefined,
 ): { readonly hasTarget: boolean; readonly settled: boolean } {
@@ -517,46 +518,76 @@ export function verifyQueuedStopTargetSettledTx(
   }
   const isSelfAnchored = row.anchorRunId === row.id
   if (!isSelfAnchored && targetRun.id !== row.anchorRunId) {
-    let effectiveAnchor = repo.findRun(row.anchorRunId)
-    const visited = new Set<string>(effectiveAnchor ? [effectiveAnchor.id] : [])
-    for (let hops = 0; hops < 32 && effectiveAnchor; hops += 1) {
-      if (
-        effectiveAnchor.status !== 'completed' ||
-        effectiveAnchor.nativeOutcome !== 'completed' ||
-        repo.hasCompleteResponse(effectiveAnchor.id) ||
-        effectiveAnchor.id === targetRun.id
-      ) {
-        break
+    const initialAnchor = repo.findRun(row.anchorRunId)
+    let matchesLineage = false
+    if (initialAnchor && initialAnchor.sessionId === sessionId && !row.taskId) {
+      const visited = new Set<string>([initialAnchor.id])
+      const queue: AgentRun[] = [initialAnchor]
+      if (initialAnchor.delegationId) {
+        const anchoredDel = repo.database
+          .select({
+            parentRunId: roleDelegations.parentRunId,
+            resumeLeadRunId: roleDelegations.resumeLeadRunId,
+          })
+          .from(roleDelegations)
+          .where(
+            and(
+              eq(roleDelegations.id, initialAnchor.delegationId),
+              eq(roleDelegations.sessionId, sessionId),
+            ),
+          )
+          .get()
+        if (anchoredDel) {
+          for (const linkedId of [anchoredDel.parentRunId, anchoredDel.resumeLeadRunId]) {
+            if (!linkedId || visited.has(linkedId)) continue
+            if (linkedId === targetRun.id) {
+              matchesLineage = true
+              break
+            }
+            visited.add(linkedId)
+            const linked = repo.findRun(linkedId)
+            if (linked && linked.sessionId === sessionId) queue.push(linked)
+          }
+        }
       }
-      const nextResumeId = repo.database
-        .select({ resumeLeadRunId: roleDelegations.resumeLeadRunId })
-        .from(roleDelegations)
-        .where(
-          and(
-            eq(roleDelegations.parentRunId, effectiveAnchor.id),
-            isNotNull(roleDelegations.resumeLeadRunId),
-          ),
-        )
-        .get()?.resumeLeadRunId
-      if (!nextResumeId || visited.has(nextResumeId)) break
-      visited.add(nextResumeId)
-      effectiveAnchor = repo.findRun(nextResumeId)
+      for (let hops = 0; hops < 32 && queue.length > 0 && !matchesLineage; hops += 1) {
+        const current = queue.shift()!
+        if (current.status !== 'completed' || current.nativeOutcome !== 'completed') continue
+        const nextRows = repo.database
+          .select({ resumeLeadRunId: roleDelegations.resumeLeadRunId })
+          .from(roleDelegations)
+          .where(
+            and(
+              eq(roleDelegations.parentRunId, current.id),
+              eq(roleDelegations.sessionId, sessionId),
+              isNotNull(roleDelegations.resumeLeadRunId),
+            ),
+          )
+          .limit(32)
+          .all()
+        for (const nextRow of nextRows) {
+          const nextId = nextRow.resumeLeadRunId
+          if (!nextId || visited.has(nextId)) continue
+          if (nextId === targetRun.id) {
+            matchesLineage = true
+            break
+          }
+          visited.add(nextId)
+          const nextRun = repo.findRun(nextId)
+          if (nextRun && nextRun.sessionId === sessionId) queue.push(nextRun)
+        }
+      }
     }
-    const matchesEffectiveAnchor = Boolean(
-      effectiveAnchor &&
-      effectiveAnchor.sessionId === sessionId &&
-      effectiveAnchor.id === targetRun.id,
-    )
     const validFanoutSibling = Boolean(
-      effectiveAnchor &&
-      effectiveAnchor.sessionId === sessionId &&
-      effectiveAnchor.fanoutBatchId &&
-      targetRun.fanoutBatchId === effectiveAnchor.fanoutBatchId &&
-      effectiveAnchor.status === 'completed' &&
-      (effectiveAnchor.nativeEffectsState === 'settled' ||
-        effectiveAnchor.nativeEffectsState === 'not_dispatched'),
+      initialAnchor &&
+      initialAnchor.sessionId === sessionId &&
+      initialAnchor.fanoutBatchId &&
+      targetRun.fanoutBatchId === initialAnchor.fanoutBatchId &&
+      initialAnchor.status === 'completed' &&
+      (initialAnchor.nativeEffectsState === 'settled' ||
+        initialAnchor.nativeEffectsState === 'not_dispatched'),
     )
-    if (!matchesEffectiveAnchor && !validFanoutSibling) {
+    if (!matchesLineage && !validFanoutSibling) {
       return { hasTarget: true, settled: false }
     }
   }
@@ -597,10 +628,7 @@ export function resumeConversationQueue(
         )
         .limit(1)
         .get()
-      if (
-        unsettled ||
-        repo.nativeRecoveryBlocksInput(input.sessionId, { allowUnconfirmedHistory: true })
-      ) {
+      if (unsettled || repo.nativeRecoveryBlocksInput(input.sessionId, 'interactive_send')) {
         throw new RunOperationConflictError(
           'The original work has not settled. Check it, or use Edit message or Remove for this queued input.',
         )

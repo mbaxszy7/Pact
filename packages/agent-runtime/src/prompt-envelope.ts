@@ -13,6 +13,8 @@ import type {
   FrozenSkillInvocation,
   HandoffCrossSessionOrigin,
   OriginCrossSession,
+  RoleDelegationDeclineCode,
+  SupersededDelegations,
   TerminalAttachmentSnapshot,
   UserClarification,
   WorkspaceStateSyncEvent,
@@ -85,11 +87,13 @@ export interface AgentDelegationResolution {
   conflictCount?: number | undefined
   writeUsed?: number | undefined
   changedFileCount?: number | null | undefined
+  workspaceChangedDuringReview?: true | undefined
   workspaceEvidence?: DelegationOutcome['workspaceEvidence'] | undefined
   goal: string
   doneCriteria: string
   summary?: string | undefined
   reportRef?: CollaborationDocument | undefined
+  declineCode?: RoleDelegationDeclineCode | undefined
   declineReason?: string | undefined
   repoModifiedPaths?: readonly string[] | undefined
   repoModifiedCount?: number | undefined
@@ -114,6 +118,7 @@ export interface AgentDelegationResolution {
 }
 
 export interface AgentPromptEnvelope {
+  supersededDelegations?: SupersededDelegations | undefined
   /** Ephemeral exact-root source capability, independent of historical frozen duty identities. */
   hasSessionHistory?: boolean | undefined
   foldedImageOmittedCount?: number | undefined
@@ -746,6 +751,9 @@ export function serializeAgentPromptEnvelope(
       ? { delegationResolution: envelope.delegationResolution }
       : {}),
     ...(batch ? { delegationResolutions: batch } : {}),
+    ...(envelope.supersededDelegations?.length
+      ? { supersededDelegations: envelope.supersededDelegations }
+      : {}),
     ...(envelope.originCrossSession
       ? {
           originCrossSession: {

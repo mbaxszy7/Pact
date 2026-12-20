@@ -304,6 +304,23 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     fireEvent.click(screen.getByRole('button'))
     expect(screen.getByText('Provider binary missing')).toBeTruthy()
 
+    const codeOnlyDelegation: RoleDelegationSummary = {
+      ...delegation,
+      id: crypto.randomUUID(),
+      status: 'cancelled',
+      declineCode: 'loop_breaker_paused',
+      declineReason: undefined,
+    }
+    const { unmount: unmountCodeOnly } = render(
+      <LocaleProvider>
+        <PreStartDelegationRow delegation={codeOnlyDelegation} />
+      </LocaleProvider>,
+    )
+    const buttons = screen.getAllByRole('button')
+    fireEvent.click(buttons[buttons.length - 1]!)
+    expect(screen.getByText(/paused automatic Lead resumption/i)).toBeTruthy()
+    unmountCodeOnly()
+
     const messages: ConversationMessage[] = [
       {
         id: rootUserId,
@@ -733,7 +750,7 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     const freshSkippedDel5: RoleDelegationSummary = {
       ...staleDel5,
       status: 'declined',
-      declineReason: USER_SKIPPED_QUEUED_REASON,
+      declineCode: USER_SKIPPED_QUEUED_REASON,
       updatedAt: '2026-12-10T16:00:15.000Z',
     }
     const staleDel6 = {
@@ -830,7 +847,7 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     // and keeps answered (`approved` without specialistRunId) awaiting slot unbound from old Run A.
     const delCancelledAfterRunA: RoleDelegationSummary = {
       ...makeDelegation(5, 'cancelled', run6AId),
-      declineReason: 'loop_breaker_paused',
+      declineCode: 'loop_breaker_paused',
       clarification: { status: 'pending_user', question: 'Old question?' },
       updatedAt: '2026-12-10T16:00:08.000Z',
     }

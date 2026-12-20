@@ -28,6 +28,7 @@ export interface ResumableReadOnlyThread {
   readonly runId: string
   readonly title: string
   readonly updatedAt: string
+  readonly unavailable?: boolean | undefined
 }
 
 export interface ComposerReadOnlyThreadControl {
@@ -768,6 +769,7 @@ export function ComposerReadOnlyThreadPicker({
 
             {threads.map((thread) => {
               const selected = selectedRunId === thread.runId
+              const threadUnavailable = Boolean(thread.unavailable)
               const relativeAge = formatCompactRelativeAge(thread.updatedAt, formatters, t)
               return (
                 <button
@@ -775,21 +777,36 @@ export function ComposerReadOnlyThreadPicker({
                   type="button"
                   role="menuitemradio"
                   aria-checked={selected}
-                  disabled={disabled}
+                  aria-disabled={threadUnavailable ? 'true' : undefined}
+                  disabled={disabled || threadUnavailable}
                   data-pact-readonly-thread-option={thread.runId}
+                  data-pact-readonly-thread-unavailable={threadUnavailable ? 'true' : undefined}
                   title={thread.title}
                   onClick={() => {
+                    if (threadUnavailable) return
                     onSelect(thread.runId)
                     closeMenu(true)
                   }}
-                  className={`flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${
-                    selected ? 'font-medium text-primary' : 'text-secondary'
+                  className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-focus ${
+                    threadUnavailable
+                      ? 'cursor-not-allowed opacity-55 text-secondary'
+                      : `cursor-pointer hover:bg-row-hover hover:text-primary disabled:cursor-default disabled:opacity-45 ${
+                          selected ? 'font-medium text-primary' : 'text-secondary'
+                        }`
                   }`}
                 >
                   <span className="min-w-0 flex-1 truncate text-[12.5px] leading-snug">
                     {thread.title}
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
+                    {threadUnavailable ? (
+                      <span
+                        data-pact-readonly-thread-unavailable-badge
+                        className="rounded-pill border border-status-warning/30 bg-status-warning-muted px-2 py-0.5 text-[11px] font-medium text-status-warning-foreground"
+                      >
+                        {t('conversation.context_mode.thread_unavailable')}
+                      </span>
+                    ) : null}
                     {relativeAge ? (
                       <span className="text-[11px] font-normal tabular-nums text-tertiary">
                         {relativeAge}

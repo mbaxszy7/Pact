@@ -462,7 +462,7 @@ export function useConversationComposerController({
     for (const run of snapshot?.runs ?? []) {
       if (run.roleId === roleId || run.agentId === agentId) {
         runParts.push(
-          `${run.id}:${run.status}:${run.resumable ? '1' : '0'}:${run.controlDisposition ?? ''}:${run.delegationId ?? ''}`,
+          `${run.id}:${run.status}:${run.resumable ? '1' : '0'}:${run.controlDisposition ?? ''}:${run.delegationId ?? ''}:${run.failureKind ?? ''}:${run.nativeEffectsState ?? ''}:${run.nativeSessionId ?? ''}:${run.resumeFromRunId ?? ''}`,
         )
       }
     }
@@ -472,7 +472,10 @@ export function useConversationComposerController({
         delegationParts.push(`${del.id}:${del.status}:${del.specialistRunId ?? ''}`)
       }
     }
-    return `${session.settingsRevision}|${runParts.join(',')}|${delegationParts.join(',')}`
+    const queuePart = snapshot?.queue
+      ? `${snapshot.queue.revision}:${snapshot.queue.input?.id ?? ''}:${snapshot.queue.input?.revision ?? ''}:${snapshot.queue.input?.state ?? ''}`
+      : ''
+    return `${session.settingsRevision}|${runParts.join(',')}|${delegationParts.join(',')}|${queuePart}`
   }, [
     isSideChat,
     singleReadOnlyTargetRole,
@@ -480,6 +483,7 @@ export function useConversationComposerController({
     session.settingsRevision,
     snapshot?.runs,
     snapshot?.delegations,
+    snapshot?.queue,
   ])
   const resumableRefreshKey = authoritativeLookupKey
     ? `${authoritativeLookupKey}|${resumableEligibilitySignature}`
@@ -539,12 +543,14 @@ export function useConversationComposerController({
           runId: entry.runId,
           title: entry.title,
           updatedAt: entry.updatedAt,
+          ...(entry.unavailable ? { unavailable: true } : {}),
         }))
         const nextSelectedRun: ResumableReadOnlyThread | undefined = result.value.selectedRun
           ? {
               runId: result.value.selectedRun.runId,
               title: result.value.selectedRun.title,
               updatedAt: result.value.selectedRun.updatedAt,
+              ...(result.value.selectedRun.unavailable ? { unavailable: true } : {}),
             }
           : undefined
         const responseIncarnation = result.value.observation.incarnation
@@ -570,7 +576,7 @@ export function useConversationComposerController({
           threads: nextThreads,
           selectedRun: nextSelectedRun,
         })
-        if (requested.runId && !nextSelectedRun) {
+        if (requested.runId && (!nextSelectedRun || nextSelectedRun.unavailable)) {
           setScopedResumeTarget((current) => {
             if (
               current &&
@@ -656,7 +662,9 @@ export function useConversationComposerController({
   // Keep an explicit binding active across pagination evictions until authoritative validation
   // confirms it is no longer eligible; never silently downgrade a bound follow-up to a fresh chat.
   const selectedResumeRunId =
-    activeScopedResumeRunId && (!matchedAuthoritative || Boolean(matchedAuthoritative.selectedRun))
+    activeScopedResumeRunId &&
+    (!matchedAuthoritative ||
+      Boolean(matchedAuthoritative.selectedRun && !matchedAuthoritative.selectedRun.unavailable))
       ? activeScopedResumeRunId
       : undefined
   const selectResumeRunId = (runId: string | undefined): void => {
@@ -666,6 +674,7 @@ export function useConversationComposerController({
       return
     }
     const summary = resumableThreads.find((thread) => thread.runId === runId)
+    if (summary?.unavailable) return
     setScopedQuoteChip(undefined)
     resetCleanBrief()
     setScopedResumeTarget({

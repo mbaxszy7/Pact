@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 
 import {
   delegationPermissionMode,
+  isConcurrentReadDelegation,
   type SessionRole,
   type DelegatedWorkflowSources,
   defaultLeadPermissionMode,
@@ -11,7 +12,7 @@ import {
   MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS,
   resolveRoleExecutionPolicy,
   USER_SKIPPED_QUEUED_REASON,
-  delegationClarificationSchema,
+  allowedDecisionsForApprovalPrompt,
   type AgentRun,
   type ContextMode,
   type ConversationPatch,
@@ -19,8 +20,8 @@ import {
   type DelegationOutcomeCode,
   type DelegationOutcome,
   type RevokeDelegationPolicyInput,
-  type RoleDelegationApprovalKind,
-  type RoleDelegationDecision,
+  type DelegationApprovalDecision,
+  type RoleDelegationDeclineCode,
   type SessionPermissionMode,
   type WriteApprovalGrant,
 } from '@pact/contracts'
@@ -30,7 +31,6 @@ import type { HandoffSourceRef } from './types.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
 import {
-  agentEventJournal,
   agentRuns,
   collaborationInputs,
   delegationRoleSnapshots,
@@ -48,8 +48,11 @@ import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
 import { freezeDelegatedWorkflowSources } from './delegated-workflow-sources.js'
+import { reconcileApprovalTx, storedApprovalPrompt } from './delegation-approval-prompt.js'
+import { admitsDelegationBackground, ordinaryLiveParent } from './delegation-background.js'
+import { cancelSupersededWriteTx } from './delegation-user-input.js'
 import { cancelSupersededClarificationTx } from './fanout-delegation-queries.js'
-import { hasUnsettledPersistentBindingWork } from './native-control-queries.js'
+import { bindingWriteGate } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
 import {
   briefConflictOutcome,
@@ -61,7 +64,7 @@ import {
   cancelStaleRoleDelegationTx,
   resolveDelegationResumeTargetTx,
   clearAwaitingDelegationOnPlanTx,
-  evaluateRequiredApprovalKindTx,
+  evaluateApprovalBaseKindTx,
   findRestartPausedWorkflowTaskForDelegation,
   isLeadRunSupersededTx,
   MAX_RESULT_SUMMARY_CHARS,
@@ -80,41 +83,44 @@ import {
   RunOperationConflictError,
 } from './types.js'
 
-export function markDelegationAwaitingApproval(
+function checkApprovalTx(
+  host: ConversationRepositoryHost,
+  transaction: ConversationRepositoryHost['database'],
+  row: typeof roleDelegations.$inferSelect,
+  isGitRepo: boolean,
+  now: string,
+) {
+  const gate =
+    row.turnWriteAccess === 'write' && row.rolePersistence === 'persistent'
+      ? bindingWriteGate(host, row.sessionId, row.targetRoleId)
+      : { kind: 'clear' as const }
+  const baseKind =
+    row.capability === 'read_only'
+      ? 'read_only_ask'
+      : evaluateApprovalBaseKindTx(transaction, row, isGitRepo)
+  return reconcileApprovalTx(transaction, row, baseKind, isGitRepo, gate, now)
+}
+
+export function prepareDelegationApproval(
   host: ConversationRepositoryHost,
   delegationId: string,
-  approvalKind: RoleDelegationApprovalKind,
-):
-  | { readonly delegation: StoredRoleDelegationRecord; readonly patch: ConversationPatch }
-  | undefined {
-  const updated = host.database.transaction((transaction) => {
-    const now = new Date().toISOString()
-    const row = transaction
-      .update(roleDelegations)
-      .set({ status: 'awaiting_approval', approvalKind, updatedAt: now })
-      .where(
-        and(eq(roleDelegations.id, delegationId), eq(roleDelegations.status, 'queued_on_turn')),
-      )
-      .returning()
-      .get()
-    if (!row) return undefined
-    appendAgentEvent(transaction, {
-      sessionId: row.sessionId,
-      runId: row.parentRunId,
-      eventType: 'delegation.awaiting_approval',
-      payload: JSON.stringify({
-        delegationId: row.id,
-        targetRoleSlug: row.targetRoleSlug,
-        approvalKind,
-      }),
-      createdAt: now,
-    })
-    return row
+  isGitRepo: boolean,
+) {
+  const waiting = host.database.transaction((tx) => {
+    const row = tx.select().from(roleDelegations).where(eq(roleDelegations.id, delegationId)).get()
+    if (
+      !row ||
+      row.specialistRunId ||
+      !['queued_on_turn', 'approved', 'awaiting_approval'].includes(row.status)
+    )
+      return undefined
+    const updated = checkApprovalTx(host, tx, row, isGitRepo, new Date().toISOString())
+    return updated ?? (row.status === 'awaiting_approval' ? row : undefined)
   })
-  if (!updated) return undefined
+  if (!waiting) return undefined
   return {
-    delegation: toDelegationRecord(updated),
-    patch: host.metadataPatch(updated.sessionId),
+    delegation: toDelegationRecord(waiting),
+    patch: host.metadataPatch(waiting.sessionId),
   }
 }
 
@@ -143,17 +149,12 @@ function checkDelegationParent(
     .where(eq(agentRuns.id, delegation.parentRunId))
     .get()
 
-  // Defence-in-depth (M4 + delayed refill): evaluate full parent-turn supersession (including
-  // Lead CLI switches, binding-generation changes, newer foreign runs, and pending user turns
-  // for background wakes) BEFORE capacity/unknown-effects conflicts so stale delegations
-  // deterministically settle as `turn_superseded` with zero quota consumed.
-  const isWakeDelegation = delegation.nativeCallId.startsWith('claude:wake:')
+  const superseded = cancelSupersededWriteTx(host, transaction, delegation)
+  if (superseded) return { cancelled: superseded }
   if (
     !parentRun ||
     parentRun.status !== 'completed' ||
-    isLeadRunSupersededTx(host, transaction, parentRun, {
-      checkPendingQueue: isWakeDelegation,
-    })
+    isLeadRunSupersededTx(host, transaction, parentRun)
   ) {
     const currentTask = collaboration(host, delegation.sessionId)
     const cleared = supersedeUnstartedDelegationsForParentRun(
@@ -177,50 +178,9 @@ function checkDelegationParent(
 }
 
 export type DelegationDecisionOutcome = {
-  readonly action:
-    | 'approved'
-    | 'declined'
-    | 'already_started'
-    | 'already_declined'
-    | 'stale_cancelled'
-    | 'reclassified'
+  readonly action: 'approved' | 'declined' | 'already_started' | 'stale_cancelled' | 'reclassified'
   readonly delegation: StoredRoleDelegationRecord
   readonly patch: ConversationPatch
-}
-
-// The same consent can become stale before the click or while the approved
-// delegation is waiting for a slot. Journal both so a legacy replay without
-// expectedApprovalKind cannot approve the replacement prompt.
-function reclassifyApprovalTx(
-  transaction: ConversationRepositoryHost['database'],
-  row: typeof roleDelegations.$inferSelect,
-  required: RoleDelegationApprovalKind | undefined,
-  now: string,
-) {
-  if (required === row.approvalKind || (required !== 'write_non_git' && required !== 'limit_write'))
-    return undefined
-  const updated = transaction
-    .update(roleDelegations)
-    .set({ status: 'awaiting_approval', approvalKind: required, updatedAt: now })
-    .where(and(eq(roleDelegations.id, row.id), eq(roleDelegations.status, row.status)))
-    .returning()
-    .get()
-  if (!updated)
-    throw new RunOperationConflictError(
-      'The delegation changed before its approval could be updated.',
-    )
-  appendAgentEvent(transaction, {
-    sessionId: row.sessionId,
-    runId: row.parentRunId,
-    eventType: 'delegation.prompt_reclassified',
-    payload: JSON.stringify({
-      delegationId: row.id,
-      previousApprovalKind: row.approvalKind,
-      nextApprovalKind: required,
-    }),
-    createdAt: now,
-  })
-  return updated
 }
 
 /**
@@ -232,20 +192,11 @@ export function recordDelegationDecision(
   input: {
     readonly sessionId: string
     readonly delegationId: string
-    readonly decision: RoleDelegationDecision
+    readonly decision: DelegationApprovalDecision
     readonly isGitRepo: boolean
-    readonly expectedApprovalKind?: RoleDelegationApprovalKind | undefined
+    readonly expectedPromptId: string
   },
 ): DelegationDecisionOutcome {
-  if (
-    input.decision === 'answer_clarification' ||
-    input.decision === 'retry_resume' ||
-    input.decision === 'skip_queued'
-  ) {
-    throw new RunOperationConflictError(
-      `Decision "${input.decision}" cannot be recorded through approval resolution.`,
-    )
-  }
   const result = host.database.transaction((transaction) => {
     assertSessionAvailable(transaction, input.sessionId)
     const row = transaction
@@ -261,79 +212,46 @@ export function recordDelegationDecision(
     if (!row) {
       throw new RunOperationConflictError('This delegation request is no longer available.')
     }
+    const prompt = storedApprovalPrompt(row.approvalPromptJson)
     if (
-      (row.status === 'approved' || row.status === 'running' || row.status === 'completed') &&
-      input.decision !== 'decline'
+      !row.approvalPromptJson ||
+      !prompt ||
+      input.expectedPromptId !== prompt.promptId ||
+      row.specialistRunId !== null
     ) {
-      return { action: 'already_started' as const, row }
-    }
-    if (row.status === 'declined' && input.decision === 'decline') {
-      return { action: 'already_declined' as const, row }
-    }
-    if (row.status !== 'awaiting_approval') {
       throw new RunOperationConflictError(
-        'This delegation prompt is no longer waiting for a decision.',
+        'This delegation approval has expired. Refresh the prompt.',
       )
     }
-
-    // If this delegation already started and is now waiting on a user clarification (`pending_user`),
-    // isolate replayed pre-execution approval responses (`allow_once` / `allow_session`) so they
-    // return an idempotent already_started receipt instead of mutating session policy or clobbering
-    // the clarification into `approved` with a non-null `specialistRunId`.
-    const pendingClarification = (() => {
-      if (!row.clarificationJson) return undefined
-      try {
-        const parsed = delegationClarificationSchema.safeParse(JSON.parse(row.clarificationJson))
-        return parsed.success ? parsed.data : undefined
-      } catch {
-        return undefined
-      }
-    })()
-    if (pendingClarification?.status === 'pending_user' && input.decision !== 'decline') {
+    if (!allowedDecisionsForApprovalPrompt(prompt).includes(input.decision)) {
+      throw new RunOperationConflictError(
+        'This decision is unavailable for the current delegation prompt.',
+      )
+    }
+    if (row.status === 'approved' && input.decision !== 'decline') {
       return { action: 'already_started' as const, row }
     }
-
-    const now = new Date().toISOString()
-
-    // Bind user consent strictly to the approval prompt kind the user actually confirmed (F2-F4 / G1-1),
-    // including decline and requiring explicit kind after any in-place reclassification.
-    if (row.approvalKind !== null) {
-      const wasReclassified =
-        input.expectedApprovalKind === undefined &&
-        Boolean(
-          transaction
-            .select({ sequence: agentEventJournal.sequence })
-            .from(agentEventJournal)
-            .where(
-              and(
-                eq(agentEventJournal.sessionId, row.sessionId),
-                eq(agentEventJournal.runId, row.parentRunId),
-                eq(agentEventJournal.eventType, 'delegation.prompt_reclassified'),
-                sql`json_extract(${agentEventJournal.payload}, '$.delegationId') = ${row.id}`,
-              ),
-            )
-            .limit(1)
-            .get(),
-        )
-      if (
-        (input.expectedApprovalKind !== undefined &&
-          row.approvalKind !== input.expectedApprovalKind) ||
-        wasReclassified
-      ) {
-        return { action: 'reclassified' as const, row }
-      }
+    if (row.status !== 'awaiting_approval') {
+      throw new RunOperationConflictError('This delegation is no longer waiting for approval.')
     }
-
+    const now = new Date().toISOString()
+    const currentPrompt = and(
+      eq(roleDelegations.id, row.id),
+      eq(roleDelegations.status, 'awaiting_approval'),
+      eq(roleDelegations.approvalPromptJson, row.approvalPromptJson),
+      isNull(roleDelegations.specialistRunId),
+    )
     if (input.decision === 'decline') {
       const declined = transaction
         .update(roleDelegations)
         .set({
+          approvalPromptJson: null,
           status: 'declined',
-          declineReason: 'user_declined',
+          declineCode: 'user_declined',
           clarificationJson: null,
           updatedAt: now,
         })
-        .where(and(eq(roleDelegations.id, row.id), eq(roleDelegations.status, 'awaiting_approval')))
+        .where(currentPrompt)
         .returning()
         .get()
       if (!declined) {
@@ -393,18 +311,12 @@ export function recordDelegationDecision(
 
     // Re-evaluate live Git and quota conditions so stale approval prompts cannot grant invalid
     // session policies or launch non-Git writes under an outdated Git-with-Undo prompt (I12).
-    const liveApprovalKind = evaluateRequiredApprovalKindTx(transaction, row, input.isGitRepo)
-    const updatedPrompt = reclassifyApprovalTx(transaction, row, liveApprovalKind, now)
+    const updatedPrompt = checkApprovalTx(host, transaction, row, input.isGitRepo, now)
     if (updatedPrompt) return { action: 'reclassified' as const, row: updatedPrompt }
 
     if (input.decision === 'allow_session') {
-      if (row.approvalKind === 'limit_write') {
-        throw new RunOperationConflictError(
-          'Use Allow once or No limit in this session to continue past the turn limit.',
-        )
-      }
       if (row.capability === 'write') {
-        if (!input.isGitRepo || row.approvalKind === 'write_non_git') {
+        if (!input.isGitRepo || prompt.baseKind !== 'write_git') {
           throw new RunOperationConflictError(
             'Session-wide edit auto-approval is unavailable outside a Git repository.',
           )
@@ -434,7 +346,7 @@ export function recordDelegationDecision(
           .run()
       }
     } else if (input.decision === 'disable_limit_and_allow') {
-      if (row.capability !== 'write' || row.approvalKind !== 'limit_write') {
+      if (row.capability !== 'write' || prompt.baseKind !== 'limit_exceeded') {
         throw new RunOperationConflictError(
           'Session limit override is only available when a delegation limit has been reached.',
         )
@@ -457,7 +369,7 @@ export function recordDelegationDecision(
         status: 'approved',
         updatedAt: now,
       })
-      .where(and(eq(roleDelegations.id, row.id), eq(roleDelegations.status, 'awaiting_approval')))
+      .where(currentPrompt)
       .returning()
       .get()
     if (!approvedRow) {
@@ -468,7 +380,7 @@ export function recordDelegationDecision(
         .update(roleDelegations)
         .set({
           status: 'queued_on_turn',
-          approvalKind: null,
+          approvalPromptJson: null,
           updatedAt: now,
         })
         .where(
@@ -482,7 +394,8 @@ export function recordDelegationDecision(
             eq(roleDelegations.status, 'awaiting_approval'),
             eq(roleDelegations.capability, 'read_only'),
             eq(roleDelegations.turnWriteAccess, 'read_only'),
-            eq(roleDelegations.approvalKind, 'read_only_ask'),
+            sql`json_extract(${roleDelegations.approvalPromptJson}, '$.baseKind') = 'read_only_ask'`,
+            sql`json_extract(${roleDelegations.approvalPromptJson}, '$.unconfirmedPriorWrite') IS NULL`,
             isNull(roleDelegations.specialistRunId),
             isNull(roleDelegations.clarificationJson),
             isNull(roleDelegations.resumeClaimedAt),
@@ -553,7 +466,7 @@ export function skipQueuedReadOnlyDelegation(
     if (!row) {
       throw new RunOperationConflictError('This delegation request is no longer available.')
     }
-    if (row.status === 'declined' && row.declineReason === USER_SKIPPED_QUEUED_REASON) {
+    if (row.status === 'declined' && row.declineCode === USER_SKIPPED_QUEUED_REASON) {
       return { action: 'already_skipped' as const, row }
     }
     const parentRun = transaction
@@ -578,11 +491,10 @@ export function skipQueuedReadOnlyDelegation(
       !parentRun ||
       parentRun.status !== 'completed' ||
       parentRun.controlDisposition === 'abandoned' ||
-      parentRun.nativeEffectsState === 'pending' ||
+      (parentRun.nativeEffectsState === 'pending' &&
+        !ordinaryLiveParent(host, row.sessionId, row.parentRunId)) ||
       parentRun.nativeEffectsState === 'unknown' ||
-      isLeadRunSupersededTx(host, transaction, parentRun, {
-        checkPendingQueue: row.nativeCallId.startsWith('claude:wake:'),
-      })
+      isLeadRunSupersededTx(host, transaction, parentRun)
     ) {
       throw new RunOperationConflictError(
         'This queued delegation can only be skipped after its Lead turn has settled.',
@@ -598,8 +510,8 @@ export function skipQueuedReadOnlyDelegation(
       .update(roleDelegations)
       .set({
         status: 'declined',
-        declineReason: USER_SKIPPED_QUEUED_REASON,
-        approvalKind: null,
+        declineCode: USER_SKIPPED_QUEUED_REASON,
+        approvalPromptJson: null,
         updatedAt: now,
       })
       .where(
@@ -609,6 +521,7 @@ export function skipQueuedReadOnlyDelegation(
           isNotNull(roleDelegations.fanoutBatchId),
           eq(roleDelegations.capability, 'read_only'),
           eq(roleDelegations.turnWriteAccess, 'read_only'),
+          eq(roleDelegations.rolePersistence, 'ephemeral_cold'),
           inArray(roleDelegations.status, ['queued_on_turn', 'approved']),
           isNull(roleDelegations.specialistRunId),
           isNull(roleDelegations.clarificationJson),
@@ -718,6 +631,7 @@ export function beginDelegatedSpecialistRun(
   input: {
     readonly delegationId: string
     readonly runId?: string | undefined
+    readonly expectedBackground?: import('@pact/contracts').ExpectedBackgroundHandoff | undefined
     readonly effectivePermissionMode?: SessionPermissionMode | undefined
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
     readonly authorization:
@@ -770,7 +684,7 @@ export function beginDelegatedSpecialistRun(
       )
       .all()
     const isParallelReadOnlyFanout =
-      Boolean(delegation.fanoutBatchId) && delegation.turnWriteAccess === 'read_only'
+      Boolean(delegation.fanoutBatchId) && isConcurrentReadDelegation(delegation)
     if (activeRuns.length > 0) {
       const compatibleFanout =
         isParallelReadOnlyFanout &&
@@ -783,10 +697,7 @@ export function beginDelegatedSpecialistRun(
       }
     }
 
-    if (
-      parentRun &&
-      (parentRun.nativeEffectsState === 'pending' || parentRun.nativeEffectsState === 'unknown')
-    ) {
+    if (!admitsDelegationBackground(host, delegation, input.expectedBackground)) {
       throw new RunOperationConflictError(
         'Wait for Lead background work to settle before starting delegation.',
       )
@@ -821,8 +732,9 @@ export function beginDelegatedSpecialistRun(
       const blocked = transaction
         .update(roleDelegations)
         .set({
+          approvalPromptJson: null,
           status: 'cancelled',
-          declineReason: 'write_role_forbidden_in_plan',
+          declineCode: 'write_role_forbidden_in_plan',
           resumeClaimedAt: now,
           updatedAt: now,
         })
@@ -926,60 +838,36 @@ export function beginDelegatedSpecialistRun(
       }
     }
 
-    // Re-verify auto-approval policies, final CWD Git status & per-message quota atomically (I12).
-    const isClarificationResume =
-      parseStoredClarification(delegation.clarificationJson)?.status === 'answered'
-    if (input.authorization.mode === 'user_approved' && !isClarificationResume) {
-      const liveIsGitRepo = input.authorization.isGitRepo ?? true
-      const requiredApprovalKind = evaluateRequiredApprovalKindTx(
+    // No asynchronous work between this last check and consuming the prompt.
+    if (input.authorization.mode === 'user_approved' || delegation.capability === 'write') {
+      const waiting = checkApprovalTx(
+        host,
         transaction,
         delegation,
-        liveIsGitRepo,
+        input.authorization.isGitRepo ?? false,
+        now,
       )
-      const reverted = reclassifyApprovalTx(transaction, delegation, requiredApprovalKind, now)
-      if (reverted)
+      if (waiting)
         return {
           kind: 'blocked' as const,
           reason: 'reapproval_required' as const,
-          delegation: reverted,
+          delegation: waiting,
         }
     }
-    if (input.authorization.mode === 'auto') {
-      if (
-        delegation.turnWriteAccess === 'write' &&
-        hasUnsettledPersistentBindingWork(host, delegation.sessionId, delegation.targetRoleId)
-      ) {
-        throw new RunOperationConflictError(
-          'Wait for target role background work to settle before automatic write delegation.',
-        )
-      }
-      const requiredApprovalKind = evaluateRequiredApprovalKindTx(
-        transaction,
-        delegation,
-        input.authorization.isGitRepo,
+
+    if (
+      host.nativeRecoveryBlocksInput(
+        delegation.sessionId,
+        delegation.turnWriteAccess === 'read_only' ? 'delegated_read_only' : 'delegated_write',
+        {
+          parentRunId: delegation.parentRunId,
+          fanoutBatchId: delegation.fanoutBatchId,
+          expectedHandoff: input.expectedBackground,
+          approvedDelegationId: delegation.status === 'approved' ? delegation.id : undefined,
+        },
       )
-      if (requiredApprovalKind) {
-        const reverted = transaction
-          .update(roleDelegations)
-          .set({
-            status: 'awaiting_approval',
-            approvalKind: requiredApprovalKind,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(roleDelegations.id, delegation.id),
-              eq(roleDelegations.status, 'queued_on_turn'),
-            ),
-          )
-          .returning()
-          .get()
-        return {
-          kind: 'blocked' as const,
-          reason: 'reapproval_required' as const,
-          delegation: reverted ?? delegation,
-        }
-      }
+    ) {
+      throw new RunOperationConflictError('Native recovery is required before starting delegation.')
     }
 
     const revRow = transaction
@@ -1172,6 +1060,7 @@ export function beginDelegatedSpecialistRun(
     const updatedDelegation = transaction
       .update(roleDelegations)
       .set({
+        approvalPromptJson: null,
         status: 'running',
         specialistRunId: runId,
         rolePersistence,
@@ -1182,6 +1071,7 @@ export function beginDelegatedSpecialistRun(
         and(
           eq(roleDelegations.id, delegation.id),
           eq(roleDelegations.status, expectedStatus),
+          sql`${roleDelegations.approvalPromptJson} IS ${delegation.approvalPromptJson}`,
           isNull(roleDelegations.specialistRunId),
         ),
       )
@@ -1202,6 +1092,7 @@ export function beginDelegatedSpecialistRun(
       runId,
       eventType: 'delegation.specialist_started',
       payload: JSON.stringify({
+        ...(input.expectedBackground ? { workspaceChangedDuringReview: true } : {}),
         delegationId: delegation.id,
         targetRoleId: activeRole.id,
         targetRoleSlug: activeRole.slug,
@@ -1272,6 +1163,7 @@ export function settleDelegatedSpecialistRun(
     readonly expectedSpecialistRunId?: string | undefined
     readonly unansweredLead?: true
     readonly resultSummary?: string | undefined
+    readonly declineCode?: RoleDelegationDeclineCode | undefined
     readonly declineReason?: string | undefined
     readonly suppressLeadResume?: boolean | undefined
     readonly pauseNotice?: string | undefined
@@ -1380,7 +1272,7 @@ export function settleDelegatedSpecialistRun(
     // The settlement trigger drops the last active role snapshot. An unreadable
     // first answer can still reopen that exact role revision for clarification.
     const pausedReader =
-      input.declineReason === 'specialist_tail_unavailable' &&
+      input.declineCode === 'specialist_tail_unavailable' &&
       existingRow.capability === 'read_only' &&
       !existingClarStatus
         ? transaction
@@ -1396,6 +1288,7 @@ export function settleDelegatedSpecialistRun(
     const row = transaction
       .update(roleDelegations)
       .set({
+        approvalPromptJson: null,
         status: input.status,
         ...(input.unansweredLead || (input.status === 'cancelled' && awaitingClarification)
           ? { clarificationJson: null }
@@ -1411,6 +1304,7 @@ export function settleDelegatedSpecialistRun(
             : null,
         ...(mergedEvidence !== undefined ? { repoModifiedPathsJson: mergedEvidence.json } : {}),
         ...(summary !== undefined ? { resultSummary: summary } : {}),
+        declineCode: input.declineCode ?? null,
         ...(input.declineReason !== undefined
           ? { declineReason: input.declineReason.slice(0, 160) }
           : {}),
@@ -1463,7 +1357,7 @@ export function settleDelegatedSpecialistRun(
       return undefined
     }
     if (input.status === 'cancelled') {
-      if (input.declineReason === 'loop_breaker_paused') {
+      if (input.declineCode === 'loop_breaker_paused') {
         appendAgentEvent(transaction, {
           sessionId: row.sessionId,
           runId: row.specialistRunId ?? row.parentRunId,
@@ -1476,13 +1370,13 @@ export function settleDelegatedSpecialistRun(
           createdAt: now,
         })
       }
-      const pauseReason = input.declineReason === 'user_stopped' ? 'stopped' : 'user'
+      const pauseReason = input.declineCode === 'user_stopped' ? 'stopped' : 'user'
       const reasonText =
-        input.declineReason === 'role_definition_changed'
+        input.declineCode === 'role_definition_changed'
           ? 'because the role settings changed'
-          : input.declineReason === 'lead_turn_not_completed'
+          : input.declineCode === 'lead_turn_not_completed'
             ? 'because the Lead turn did not finish'
-            : input.declineReason === 'superseded_by_plan_submission'
+            : input.declineCode === 'superseded_by_plan_submission'
               ? 'because a Plan was submitted'
               : 'before completion'
       repointOrClearAwaitingDelegationOnPlanTx(
@@ -1562,7 +1456,7 @@ export function settleDelegatedSpecialistRun(
         delegationOutcome,
         delegationId: row.id,
         targetRoleSlug: row.targetRoleSlug,
-        ...(input.declineReason ? { reason: input.declineReason } : {}),
+        ...(input.declineCode ? { reason: input.declineCode } : {}),
       }),
       createdAt: now,
     })

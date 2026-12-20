@@ -2007,13 +2007,8 @@ function App(): React.JSX.Element {
             conversation.respondNativePermission(operationId, permissionId, decision)
           }
           onRespondNativeInput={(input) => conversation.respondNativeInput(input)}
-          onRespondRoleDelegation={(delegationId, decision, expectedApprovalKind, answer) =>
-            conversation.respondRoleDelegation?.(
-              delegationId,
-              decision,
-              expectedApprovalKind,
-              answer,
-            ) ?? Promise.resolve(false)
+          onRespondRoleDelegation={(input) =>
+            conversation.respondRoleDelegation?.(input) ?? Promise.resolve(false)
           }
           onRevokeDelegationPolicy={(input) =>
             conversation.revokeDelegationPolicy?.(input) ?? Promise.resolve(false)

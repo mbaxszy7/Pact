@@ -333,6 +333,11 @@ export const BODY_APP_PARTS = 131_072
 export const BODY_INTERNAL_READ_BYTES = 8 * 1024 * 1024
 
 export interface BeginRunInput {
+  /** Synchronous pre-commit budget check. Throwing rolls back all input and delegation writes. */
+  assertSupersededDelegationsFit?: (
+    facts: import('@pact/contracts').SupersededDelegations,
+    batch: CollaborationInputBatchReference,
+  ) => void
   userInformation?: UserInformationDeclaration | undefined
   collaborationActionReceiptId?: string | undefined
   replyToDecision?: import('@pact/contracts').ConversationSendInput['replyToDecision'] | undefined
@@ -385,6 +390,7 @@ export interface BeginRunInput {
 }
 
 export interface BeginRunResult {
+  supersededDelegations?: import('@pact/contracts').SupersededDelegations
   run: AgentRun
   patch: ConversationPatch
   created: boolean

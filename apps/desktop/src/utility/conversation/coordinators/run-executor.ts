@@ -11,7 +11,6 @@ import type { AgentRun, RuntimeAgentId, SessionSettings } from '@pact/contracts'
 
 import {
   isCollaborationOpenMode,
-  isLeadSessionControlWriteStageAllowed,
   LEAD_ROLE_ID,
   deriveRolePersistence,
   nativeBackgroundReportIdentitySchema,
@@ -40,10 +39,10 @@ import {
   collaborationReadOnly,
   collaborationReviewMode,
   collaborationReviewOrInputCommand,
-  isLeadSessionControlReadOnlySource,
 } from '../collaboration-prompt'
 import {
   applyUnknownNativeEffectsCleanup,
+  hasQueuedDelegationHandoff,
   recordResumeRejection,
   recordClosingNativeEvidence,
   resolveSessionRoleConfig,
@@ -66,6 +65,11 @@ import {
   RunOutputArchiver,
   type CompletedNativeReceipt,
 } from '../run-output-archiver'
+import {
+  buildRunSessionControlPort,
+  createRunDelegationPortHelpers,
+  tryPrepareDirectReadOnlyOccupiedFreshRetry,
+} from './direct-readonly-occupied-retry'
 import { createCommitOccupiedForkRebind } from './occupied-context-recovery'
 import {
   awaitOverlappingReadOnlyAuditEntries,
@@ -77,7 +81,7 @@ import {
   type ReadOnlyGitAuditEntry,
   type ReadOnlyGitAuditOutcome,
 } from './read-only-dirty-check'
-import { categorizeSuggestedPaths, USER_FACING_REPLY_REMINDER } from './role-delegation-prompt'
+import { effectiveRoleInstructions as buildRoleInstructions } from './role-delegation-prompt'
 
 /**
  * Autonomous coordinator owning Run lifecycle execution, single-writer output archiving
@@ -259,7 +263,10 @@ export class RunExecutor {
           if (owner) {
             owner.foregroundExited = true
             if (
-              !owner.adapter.hasActiveBackgroundWork?.(execution.run.id) &&
+              !owner.adapter.hasActiveBackgroundWork?.(
+                execution.run.id,
+                this.core.conversations.findRun(execution.run.id)?.executorId,
+              ) &&
               !(owner.backgroundReportTasks?.size ?? 0)
             ) {
               if (
@@ -317,14 +324,6 @@ export class RunExecutor {
             execution.streamBuffer = undefined
             finished = this.core.conversations.findRun(execution.run.id)
             const task = this.core.conversations.collaboration(run.sessionId)
-            const hasQueuedDelegationHandoff =
-              finished?.status === 'completed' &&
-              finished.dispatchPhase === 'ended' &&
-              finished.nativeOutcome === 'completed' &&
-              (finished.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
-              this.core.conversations
-                .listDelegationsForParentRun(execution.run.id)
-                .some((entry) => entry.status === 'queued_on_turn')
             const queuedReceived = this.core.conversations.receivedCollaborationInput(run.sessionId)
             const isSingleFanoutSiblingStop = Boolean(
               finished?.fanoutBatchId &&
@@ -340,6 +339,12 @@ export class RunExecutor {
             if (
               !this.core.disposed &&
               !isSingleFanoutSiblingStop &&
+              !(
+                finished &&
+                this.core.delegations.isRunConfirmedUnstartedTerminal(finished) &&
+                (execution.promptEnvelope?.delegationResolution ||
+                  this.core.conversations.hasDelegationsForResumeLeadRun(finished.id))
+              ) &&
               this.core.conversations.queueState(run.sessionId).input?.state === 'queued' &&
               !queuedReceived?.taskId &&
               (finished?.status !== 'completed' ||
@@ -347,7 +352,7 @@ export class RunExecutor {
                 finished.nativeOutcome !== 'completed' ||
                 (!this.core.conversations.hasCompleteResponse(execution.run.id) &&
                   !this.core.conversations.hasCompleteBackgroundReport(execution.run.id) &&
-                  !hasQueuedDelegationHandoff &&
+                  !hasQueuedDelegationHandoff(this.core.conversations, finished) &&
                   !awaitingBackgroundCompletion) ||
                 finished.nativeEffectsState === 'unknown' ||
                 (task?.runId === execution.run.id && task.status === 'failed'))
@@ -479,7 +484,7 @@ export class RunExecutor {
     const activeAdapter =
       this.core.nativeObservations.get(runId)?.adapter ??
       this.core.adapters.get(this.core.adapterSlotKeyForRun(run))?.adapter
-    if (activeAdapter?.hasActiveBackgroundWork?.(runId)) {
+    if (activeAdapter?.hasActiveBackgroundWork?.(runId, run.executorId)) {
       const recorded = this.core.workspaceChanges?.summary(runId)
       if (run.dispatchPhase === 'ended' && recorded && recorded.fileCount > 0) {
         this.core.publish(this.core.conversations.recordWorkspaceChanges(recorded))
@@ -538,9 +543,9 @@ export class RunExecutor {
                 ),
               )
             }
-          } else {
-            this.core.collaboration.schedulePendingRoutedContinuations()
           }
+          this.core.collaboration.schedulePendingRoutedContinuations()
+          this.core.gate.publishIfLiveBackgroundProjectionChanged(run.sessionId)
         }
       }
     })
@@ -550,6 +555,7 @@ export class RunExecutor {
       readOnlyAudit,
       ...(canonicalCwd ? { canonicalCwd } : {}),
     })
+    this.core.gate.publishIfLiveBackgroundProjectionChanged(run.sessionId)
     return task
   }
 
@@ -734,6 +740,7 @@ export class RunExecutor {
     const diagnosticStartedAt = Date.now()
     // Keep this Run's reserved adapter pinned across asynchronous preflight.
     execution.deliveryPossible = false
+    if (promptEnvelope.delegationResolution) execution.promptEnvelope = promptEnvelope
     execution.enteredNativeAdapter = false
     if (execution.run.id !== run.id) execution.adapter = undefined
     execution.streamBuffer = undefined
@@ -817,7 +824,7 @@ export class RunExecutor {
         this.settleUnstartedAutoPausedRun(execution, run)
         return
       }
-      this.retireChangedSourceGrants(run.sessionId, run.agentId)
+      if (!isEphemeralCold) this.retireChangedSourceGrants(run.sessionId, run.agentId)
       if (this.core.nativeObservations.size >= 40 && !this.core.nativeObservations.has(run.id)) {
         throw new NativeCapacityError('Native observation capacity is occupied.')
       }
@@ -1060,6 +1067,8 @@ export class RunExecutor {
         : undefined
     }
 
+    const hasRunBackground = () =>
+      adapter.hasActiveBackgroundWork?.(run.id, this.core.conversations.findRun(run.id)?.executorId)
     let enteredNativeAdapter = false
     let runDeliveryPossible = false
 
@@ -1074,7 +1083,7 @@ export class RunExecutor {
         return
       }
       if (
-        adapter.hasActiveBackgroundWork?.(run.id) ||
+        hasRunBackground() ||
         (!allowWithheldWithoutUserStop &&
           this.core.interactions.pendingNativeInteractions(run.sessionId).length > 0)
       ) {
@@ -1099,7 +1108,7 @@ export class RunExecutor {
         readonly message: string
         readonly nativeRejectionKind?: 'occupied' | 'archived' | undefined
       },
-      options?: { readonly provenUnsent?: boolean; readonly unchangedReadyBinding?: boolean },
+      options?: Parameters<typeof settleRunPreDispatchFailure>[0]['options'],
     ): void =>
       settleRunPreDispatchFailure({
         core: this.core,
@@ -1124,7 +1133,7 @@ export class RunExecutor {
         savedRun.dispatchPhase === 'rejected' ||
         (!runDeliveryPossible && savedRun.dispatchPhase === 'not_sent')
       if (!provenUnsent || savedRun.nativeEffectsState === 'unknown') return
-      if (savedRun.nativeEffectsState === 'pending' && !adapter.hasActiveBackgroundWork?.(run.id)) {
+      if (savedRun.nativeEffectsState === 'pending' && !hasRunBackground()) {
         this.core.publish(
           this.core.conversations.recordNativeEffects(
             run.id,
@@ -1140,7 +1149,7 @@ export class RunExecutor {
       if (
         !stillOwned() ||
         !owner.foregroundExited ||
-        adapter.hasActiveBackgroundWork?.(run.id) ||
+        hasRunBackground() ||
         (owner.backgroundReportTasks?.size ?? 0) > 0
       )
         return
@@ -1245,9 +1254,8 @@ export class RunExecutor {
       roleId: run.roleId ?? LEAD_ROLE_ID,
       rolePersistence: run.rolePersistence,
       bindingGeneration: run.bindingGeneration ?? 1,
-      executorId: this.core.conversations.findRun(run.id)?.executorId ?? adapter.executorId,
-      valid: () =>
-        stillOwned() && (currentControl() || Boolean(adapter.hasActiveBackgroundWork?.(run.id))),
+      executorId: this.core.conversations.findRun(run.id)?.executorId,
+      valid: () => stillOwned() && (currentControl() || Boolean(hasRunBackground())),
     })
 
     try {
@@ -1394,19 +1402,11 @@ export class RunExecutor {
         isDirectFrozenWorkflow ||
         isClarificationLeadMicroTurn ||
         isDelegatedFromFrozenWorkflow
-      const directRoleReadOnlyReminder =
-        effectiveTurnWriteAccess === 'read_only' && !strictFrozenReadOnly && !run.delegationId
-          ? 'Read-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.'
-          : undefined
-      const effectiveRoleInstructions = [
-        resolvedRoleConfig.instructions?.trim(),
-        directRoleReadOnlyReminder,
-        !run.delegationId && effectiveRoleId !== LEAD_ROLE_ID
-          ? USER_FACING_REPLY_REMINDER
-          : undefined,
-      ]
-        .filter((part): part is string => Boolean(part))
-        .join('\n\n')
+      const effectiveRoleInstructions = buildRoleInstructions(
+        resolvedRoleConfig.instructions,
+        effectiveTurnWriteAccess === 'read_only' && !strictFrozenReadOnly && !run.delegationId,
+        !run.delegationId && effectiveRoleId !== LEAD_ROLE_ID,
+      )
       const resumeResolution = context?.nativeSessionId
         ? undefined
         : this.core.conversations.resolveDelegationResumeForRun(run)
@@ -1480,35 +1480,13 @@ export class RunExecutor {
         ),
       })
       const forbidWriteRolesForLead = leadDelegationPolicy === 'read_only_only'
-      const attachDroppedSuggestedPaths = <
-        T extends {
-          readonly ok: boolean
-          readonly resumeFailure?: import('@pact/contracts').ResumeFailure | undefined
-        },
-      >(
-        result: T,
-        suggestedPaths?: readonly string[],
-      ): T => {
-        if (!result.ok && 'code' in result && result.code === 'duplicate_brief_conflict')
-          this.core.delegations.recordBriefConflictRejection(run)
-        if (!result.ok && result.resumeFailure)
-          recordResumeRejection(run, 'delegated', result.resumeFailure)
-        if (!result.ok || !suggestedPaths?.length) return result
-        const droppedPaths = categorizeSuggestedPaths(cwd, suggestedPaths, {
-          allowTmpdir: !strictFrozenReadOnly,
-        }).droppedPaths
-        return droppedPaths.length > 0 ? { ...result, droppedPaths } : result
-      }
-      const toDelegationPayload = (
-        req: Omit<import('@pact/agent-runtime').AgentDelegationEnqueueInput, 'nativeCallId'>,
-      ) => ({
-        ...req,
-        sessionId: run.sessionId,
-        parentRunId: run.id,
-        rootUserMessageId: run.userMessageId,
-        expectedRole:
-          settings.roles.find((role) => !role.retiredAt && role.slug === req.roleSlug) ?? null,
-        forbidWriteRoles: forbidWriteRolesForLead,
+      const { attachDroppedSuggestedPaths, toDelegationPayload } = createRunDelegationPortHelpers({
+        core: this.core,
+        run,
+        roles: settings.roles,
+        cwd,
+        strictFrozenReadOnly,
+        forbidWriteRolesForLead,
       })
       const hasReviewOrInputCmd = collaborationReviewOrInputCommand(
         promptEnvelope.collaboration,
@@ -1587,7 +1565,21 @@ export class RunExecutor {
               }
             }
           },
-          commitOccupiedForkRebind: createCommitOccupiedForkRebind(this.core, run),
+          onPreparationWait: (active) => {
+            if (stillOwned() && !this.core.disposed)
+              this.core.gate.setRunPreparing(run.sessionId, run.id, active)
+          },
+          commitOccupiedForkRebind: createCommitOccupiedForkRebind(
+            this.core,
+            run,
+            signal,
+            () =>
+              !dispatchAcceptedOrEnded &&
+              !runDeliveryPossible &&
+              !execution.cancelledByUser &&
+              stillOwned() &&
+              ownsCurrentNativeRun(),
+          ),
           recordNativeEvidence: (evidence) => {
             if (this.core.disposed) {
               recordClosingNativeEvidence(
@@ -1737,6 +1729,8 @@ export class RunExecutor {
           },
           backgroundWorkChanged: () => {
             if (stillOwned()) {
+              if (owner.foregroundExited)
+                this.core.collaboration.schedulePendingRoutedContinuations()
               this.core.publish(this.core.conversations.metadataPatch(run.sessionId))
             }
           },
@@ -2006,45 +2000,24 @@ export class RunExecutor {
           requestUserInput: (request, ioSignal) =>
             this.core.interactions.requestNativeUserInput(interactionOwner(), request, ioSignal),
         },
-        sessionControl: this.core.sessionControlTools.createPortForRun({
-          sameSessionThroughSequence: maxSearchSequence,
-          sessionId: run.sessionId,
-          runId: run.id,
-          roleId: effectiveRoleId,
-          subagentDepth: effectiveSubagentDepth,
+        sessionControl: buildRunSessionControlPort({
+          core: this.core,
+          run,
+          effectiveRoleId,
+          effectiveSubagentDepth,
+          effectiveRoleCapability,
+          effectiveTurnWriteAccess,
           isSideChat,
-          delegationId: run.delegationId,
-          hasReviewTool: hasReviewOrInputCmd,
-          canOrganize:
-            effectiveRoleId === LEAD_ROLE_ID &&
-            !isSideChat &&
-            effectiveSubagentDepth === 0 &&
-            !run.delegationId,
-          canCreateOrMessage:
-            effectiveRoleId === LEAD_ROLE_ID &&
-            !isSideChat &&
-            effectiveSubagentDepth === 0 &&
-            !run.delegationId &&
-            isLeadSessionControlWriteStageAllowed({
-              stage: promptEnvelope.collaboration?.stage,
-              openMode: promptEnvelope.collaboration
-                ? isCollaborationOpenMode(promptEnvelope.collaboration)
-                : undefined,
-              replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
-              isReviewCommand: hasReviewOrInputCmd,
-            }),
-          sourcePermissionMode: run.permissionMode,
-          sourceReadOnly: isLeadSessionControlReadOnlySource({
-            effectiveTurnWriteAccess,
-            effectiveRoleCapability,
-            effectiveRoleId,
-            effectiveSubagentDepth,
-            isSideChat,
-            strictFrozenReadOnly,
-            roles: settings.roles,
-          }),
-          contextMode: run.contextMode,
-          runSignal: signal,
+          strictFrozenReadOnly,
+          hasReviewOrInputCmd,
+          maxSearchSequence,
+          collaborationStage: promptEnvelope.collaboration?.stage,
+          collaborationOpenMode: promptEnvelope.collaboration
+            ? isCollaborationOpenMode(promptEnvelope.collaboration)
+            : undefined,
+          replyIntentKind: promptEnvelope.collaborationAuthorization?.replyIntentBasis?.kind,
+          roles: settings.roles,
+          signal,
           isTurnActive: () => stillOwned() && !signal.aborted,
         }),
       }
@@ -2133,25 +2106,64 @@ export class RunExecutor {
       execution.enteredNativeAdapter = true
 
       let notifiedParentTurnStarted = false
-      for await (const event of adapter.run(runInput, signal)) {
-        if (this.core.disposed) return
-        await archiver.admitEvent(event, 'foreground', signal)
-        if (
-          !notifiedParentTurnStarted &&
-          event.type === 'turn.started' &&
-          !promptEnvelope.collaboration &&
-          effectiveRoleId === LEAD_ROLE_ID
-        ) {
-          notifiedParentTurnStarted = true
-          this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(run.sessionId)
+      const consumeAdapterStream = async (attemptInput: AgentRunInput): Promise<void> => {
+        for await (const event of adapter.run(attemptInput, signal)) {
+          if (this.core.disposed) return
+          if (
+            event.type === 'turn.started' ||
+            event.type === 'text.delta' ||
+            event.type === 'tool.started'
+          ) {
+            this.core.gate.setRunPreparing(run.sessionId, run.id, false)
+          }
+          await archiver.admitEvent(event, 'foreground', signal)
+          if (
+            !notifiedParentTurnStarted &&
+            event.type === 'turn.started' &&
+            !promptEnvelope.collaboration &&
+            effectiveRoleId === LEAD_ROLE_ID
+          ) {
+            notifiedParentTurnStarted = true
+            this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(run.sessionId)
+          }
+          this.core.observeBreakerEvent(
+            run.sessionId,
+            run.id,
+            effectiveRoleId,
+            effectiveRoleSlug,
+            event,
+          )
         }
-        this.core.observeBreakerEvent(
-          run.sessionId,
-          run.id,
-          effectiveRoleId,
-          effectiveRoleSlug,
-          event,
-        )
+      }
+      try {
+        await consumeAdapterStream(runInput)
+      } catch (streamError) {
+        const retryInput = await tryPrepareDirectReadOnlyOccupiedFreshRetry({
+          core: this.core,
+          run,
+          execution,
+          owner,
+          runInput,
+          promptEnvelope,
+          adapter,
+          generation,
+          isEphemeralCold,
+          isSideChat,
+          resumingReview,
+          effectiveRoleCapability,
+          effectiveTurnWriteAccess,
+          effectiveRoleInstructions,
+          signal,
+          streamError,
+          runDeliveryPossible,
+          hasRunBackground,
+          stillOwned,
+          ownsFrozenSourceRoot: () => this.ownsFrozenSourceRoot(run),
+        })
+        if (!retryInput) throw streamError
+        resumingReview = false
+        execution.promptEnvelope = retryInput.promptEnvelope
+        await consumeAdapterStream(retryInput)
       }
 
       archiver.flushForeground()
@@ -2339,20 +2351,22 @@ export class RunExecutor {
           this.core.conversations.failRun(run.id, failure.kind, failure.message, false),
         )
         this.core.gate.recordSettledBatchSandboxFailure(run.id)
+        const ownPendingInteraction = this.core.interactions
+          .pendingNativeInteractions(run.sessionId)
+          .some((item) => item.request.operationId === run.id)
         const provenUnsentWithheld =
           error instanceof NativeInputWithheldError &&
           (!runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
-          !this.core.interactions.pendingNativeInteractions(run.sessionId).length
+          !ownPendingInteraction
         const withheldSettled =
           provenUnsentWithheld &&
-          !adapter.hasActiveBackgroundWork?.(run.id) &&
+          !hasRunBackground() &&
           (saved.nativeEffectsState === undefined ||
             ['not_dispatched', 'settled'].includes(saved.nativeEffectsState))
-        if (withheldSettled) {
+        if (withheldSettled)
           restorePreDispatchBinding(this.core.conversations.findRun(run.id)!, true)
-        }
         const currentContext = isEphemeralCold
           ? undefined
           : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
@@ -2360,8 +2374,8 @@ export class RunExecutor {
           (!runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
-          !adapter.hasActiveBackgroundWork?.(run.id) &&
-          !this.core.interactions.pendingNativeInteractions(run.sessionId).length
+          !hasRunBackground() &&
+          !ownPendingInteraction
         if (preDispatchProvenUnsent && saved.nativeEffectsState === 'pending') {
           this.core.publish(
             this.core.conversations.recordNativeEffects(
@@ -2379,15 +2393,14 @@ export class RunExecutor {
             : saved.nativeEffectsState
         const provenUnsent =
           preDispatchProvenUnsent &&
-          (refreshedEffectsState === undefined ||
-            ['not_dispatched', 'settled'].includes(refreshedEffectsState))
+          (!refreshedEffectsState || ['not_dispatched', 'settled'].includes(refreshedEffectsState))
         const awaitingDelayedPhysicalSettlement = Boolean(
           !provenUnsent &&
           (!runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
-          !this.core.interactions.pendingNativeInteractions(run.sessionId).length &&
-          (saved.nativeEffectsState === 'pending' || adapter.hasActiveBackgroundWork?.(run.id)),
+          !ownPendingInteraction &&
+          (saved.nativeEffectsState === 'pending' || hasRunBackground()),
         )
         const nativeRejectionKind =
           error instanceof NativeThreadOccupiedError
@@ -2410,32 +2423,13 @@ export class RunExecutor {
           provenUnsent &&
           RETURNABLE_PRE_DISPATCH_FAILURE_KINDS.has(failure.kind),
         )
-        if (confirmedUnsentBinding) {
-          this.core.publish(
-            this.core.conversations.setContinuation(
-              run.sessionId,
-              run.agentId,
-              'ready',
-              safeNativePermissionText(failure.message, 240),
-              run.bindingGeneration,
-              {
-                kind: failure.kind,
-                message: safeNativePermissionText(failure.message, 1024),
-                action: 'none',
-              },
-              run.roleId,
-            ),
-          )
-          const returnedPatch = this.core.conversations.returnUnsentRunInput(run.sessionId, run.id)
-          if (returnedPatch) this.core.publish(returnedPatch)
-        }
         const capacityRefusedBeforeStartup =
           error instanceof NativeCapacityError &&
           saved.dispatchPhase === 'not_sent' &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
           !runDeliveryPossible &&
-          !adapter.hasActiveBackgroundWork?.(run.id)
+          !hasRunBackground()
         if (capacityRefusedBeforeStartup) {
           this.core.publish(
             this.core.conversations.recordNativeEffects(
@@ -2446,10 +2440,14 @@ export class RunExecutor {
           )
         }
         const handoffUnavailable =
-          error instanceof ClaudeHandoffUnavailableError &&
-          provenUnsent &&
-          !adapter.hasActiveBackgroundWork?.(run.id)
-        if (handoffUnavailable) {
+          error instanceof ClaudeHandoffUnavailableError && provenUnsent && !hasRunBackground()
+        if (
+          handoffUnavailable &&
+          expectedBackgroundHandoff &&
+          promptEnvelope.delegationResolution
+        ) {
+          this.core.delegations.deferUnsentHandoff(saved, failure.message)
+        } else if (handoffUnavailable && !promptEnvelope.delegationResolution) {
           const returnedPatch = this.core.conversations.returnUnsentRunInput(run.sessionId, run.id)
           if (returnedPatch) this.core.publish(returnedPatch)
         }
@@ -2462,7 +2460,7 @@ export class RunExecutor {
             currentContext.nativeSessionId === context.nativeSessionId &&
             currentContext.bindingGeneration === context.bindingGeneration &&
             ((error instanceof PermissionModeRejectedError &&
-              (!adapter.hasActiveBackgroundWork?.() ||
+              (!hasRunBackground() ||
                 (run.agentId === 'claude' &&
                   saved.dispatchPhase === 'rejected' &&
                   !saved.nativeTurnId &&
@@ -2476,7 +2474,11 @@ export class RunExecutor {
             message: failure.message,
             nativeRejectionKind,
           },
-          { provenUnsent, unchangedReadyBinding },
+          {
+            provenUnsent,
+            unchangedReadyBinding,
+            confirmedUnsentBinding: confirmedUnsentBinding && !promptEnvelope.delegationResolution,
+          },
         )
       } else {
         this.core.workspaceChanges?.observeUncertainEffects(run.id)
@@ -2488,6 +2490,7 @@ export class RunExecutor {
         )
       }
     } finally {
+      this.core.gate.setRunPreparing(run.sessionId, run.id, false)
       archiver.flushForeground()
       owner.foregroundExited = true
       release()

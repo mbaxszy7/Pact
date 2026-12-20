@@ -25,6 +25,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { ActiveExecution, AdapterSlotReservation } from '../conversation-types'
 import type { NativeObservation } from '../conversation-types'
 
+import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { AgentExecutionError, classifyAgentError } from '../agent-execution-error'
 import {
   BACKGROUND_STOP_TIMEOUT_MS,
@@ -33,9 +34,19 @@ import {
   MAX_AGENT_OPERATIONS,
   resolveSessionRoleConfig,
 } from '../conversation-types'
+import { buildClaudeConfirmedTerminal, waitForSilentPreemption } from '../native-check-operation'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { executeRecoverOccupiedNativeContext } from './occupied-context-recovery'
 import { setBoundedMapEntry } from './read-only-dirty-check'
+
+export type PreviousRunCheckMode = 'explicit' | 'steer_receipts' | 'silent_recovery'
+
+const MAX_COLD_SILENT_SCAN_PER_LOAD = 8
+const MAX_COLD_SILENT_PROBES_PER_LOAD = 2
+const COLD_SILENT_PROBE_TIMEOUT_MS = 2_000
+const COLD_NEGATIVE_CACHE_MAX_ENTRIES = 64
+const COLD_NEGATIVE_CACHE_NO_EVIDENCE_TTL_MS = 60_000
+const COLD_NEGATIVE_CACHE_ERROR_TTL_MS = 15_000
 
 export class NativeRecoveryCoordinator {
   private readonly activeOccupiedRecoveries = new Set<string>()
@@ -50,8 +61,79 @@ export class NativeRecoveryCoordinator {
   private readonly timedOutSilentCheckKeys = new Map<string, number>()
   private readonly chainedSilentCheckKeys = new Map<string, number>()
   private readonly pendingSilentCheckSessions = new Map<string, number>()
+  private readonly coldNegativeCache = new Map<
+    string,
+    {
+      readonly sessionId: string
+      readonly expiresAt: number
+      readonly reason: 'no_evidence' | 'error'
+    }
+  >()
+  private readonly coldProbesThisLoad = new Map<string, number>()
+  private readonly coldLoadCandidateIds = new Map<string, readonly string[]>()
+  private readonly explicitPreemptingAdapters = new Map<string, number>()
+  private explicitPreemptingAll = 0
+  private readonly explicitCapacityWaiters = new Set<() => void>()
 
   constructor(private readonly core: ConversationRuntimeCore) {}
+
+  clearSession(sessionId: string): void {
+    this.pendingStopRevocations.delete(sessionId)
+    this.pendingSilentCheckSessions.delete(sessionId)
+    this.coldProbesThisLoad.delete(sessionId)
+    this.coldLoadCandidateIds.delete(sessionId)
+    const prefix = `${sessionId}:`
+    for (const key of this.timedOutSilentCheckKeys.keys()) {
+      if (key.startsWith(prefix)) this.timedOutSilentCheckKeys.delete(key)
+    }
+    for (const key of this.chainedSilentCheckKeys.keys()) {
+      if (key.startsWith(prefix)) this.chainedSilentCheckKeys.delete(key)
+    }
+    for (const [runId, entry] of this.coldNegativeCache.entries()) {
+      if (entry.sessionId === sessionId) this.coldNegativeCache.delete(runId)
+    }
+  }
+
+  dispose(): void {
+    this.activeOccupiedRecoveries.clear()
+    this.pendingStopRevocations.clear()
+    this.timedOutSilentCheckKeys.clear()
+    this.chainedSilentCheckKeys.clear()
+    this.pendingSilentCheckSessions.clear()
+    this.coldNegativeCache.clear()
+    this.coldProbesThisLoad.clear()
+    this.coldLoadCandidateIds.clear()
+    this.explicitPreemptingAdapters.clear()
+    this.explicitPreemptingAll = 0
+    this.explicitCapacityWaiters.clear()
+  }
+
+  private getColdNegativeCacheEntry(runId: string, now = Date.now()) {
+    const entry = this.coldNegativeCache.get(runId)
+    if (!entry) return undefined
+    if (entry.expiresAt <= now) {
+      this.coldNegativeCache.delete(runId)
+      return undefined
+    }
+    return entry
+  }
+
+  private setColdNegativeCacheEntry(
+    sessionId: string,
+    runId: string,
+    reason: 'no_evidence' | 'error',
+    now = Date.now(),
+  ): void {
+    const ttlMs =
+      reason === 'no_evidence'
+        ? COLD_NEGATIVE_CACHE_NO_EVIDENCE_TTL_MS
+        : COLD_NEGATIVE_CACHE_ERROR_TTL_MS
+    setBoundedMapEntry(this.coldNegativeCache, COLD_NEGATIVE_CACHE_MAX_ENTRIES, runId, {
+      sessionId,
+      expiresAt: now + ttlMs,
+      reason,
+    })
+  }
 
   private silentCandidateKey(
     sessionId: string,
@@ -109,12 +191,25 @@ export class NativeRecoveryCoordinator {
     }
   }
 
-  private pauseSessionForStop(
-    sessionId: string,
-    queueReason = 'The execution was stopped. Resume the queued message when ready.',
-  ): void {
-    if (this.core.conversations.receivedCollaborationInput(sessionId))
-      this.core.publish(this.core.conversations.pauseConversationQueue(sessionId, queueReason))
+  private pauseSessionForStop(sessionId: string, backgroundRunId?: string): void {
+    const queued = this.core.conversations.receivedCollaborationInput(sessionId)
+    if (
+      queued &&
+      (!backgroundRunId ||
+        this.core.gate.queuedAnchorDependsOnRun(
+          sessionId,
+          queued.anchorRunId,
+          Boolean(queued.taskId),
+          backgroundRunId,
+        ))
+    )
+      this.core.publish(
+        this.core.conversations.pauseConversationQueue(
+          sessionId,
+          backgroundRunId ? '' : 'The execution was stopped. Resume the queued message when ready.',
+        ),
+      )
+    if (backgroundRunId) return
     this.core.conversations.pauseCollaboration(sessionId, 'stopped')
     this.core.collaboration.abortPreparedWorkflow(sessionId)
   }
@@ -171,6 +266,13 @@ export class NativeRecoveryCoordinator {
       .catch(() => unconfirmed())
   }
 
+  private cancelBackgroundDelegations(run: AgentRun): void {
+    this.core.delegations.cancelDelegationsForStop(run.sessionId, {
+      scope: run.delegationId && run.roleId !== LEAD_ROLE_ID ? 'specialist' : 'parent_background',
+      runId: run.id,
+    })
+  }
+
   private stopBackground(
     sessionId: string,
     target: NonNullable<ConversationStopInput['background']>,
@@ -185,11 +287,13 @@ export class NativeRecoveryCoordinator {
       run.nativeSessionId === target.nativeSessionId &&
       run.executorId === executorId,
     )
+    const activeEntry = this.core.activeExecutions.getByRunId(runId)
     const activeForegroundMatch = Boolean(
       run &&
+      run.dispatchPhase !== 'ended' &&
       targetMatchesRun &&
       !dispatchQueuedInput &&
-      this.core.activeExecutions.get(sessionId)?.run.id === run.id,
+      activeEntry?.run.sessionId === sessionId,
     )
     const foregroundOwner = activeForegroundMatch
       ? this.core.nativeObservations.get(runId)
@@ -203,6 +307,7 @@ export class NativeRecoveryCoordinator {
       foregroundOwner.adapter.stopBackgroundWork &&
       foregroundOwner.adapter.backgroundWork?.(runId, executorId) === 'stoppable'
     ) {
+      if (!run.delegationId || run.roleId === LEAD_ROLE_ID) this.cancelBackgroundDelegations(run)
       this.stopBackgroundOnly(sessionId, runId, executorId, foregroundOwner)
       return this.core.recoveryResult(sessionId)
     }
@@ -218,11 +323,14 @@ export class NativeRecoveryCoordinator {
           'The background task no longer matches the queued message.',
         )
       }
-      const effectiveAnchor = this.core.gate.resolveEffectiveAnchorRun(
-        anchorRun,
-        Boolean(queuedRow.taskId),
-      )
-      if (!this.core.gate.queuedStopTargetMatchesAnchor(sessionId, effectiveAnchor, target)) {
+      if (
+        !this.core.gate.queuedStopTargetMatchesAnchor(
+          sessionId,
+          anchorRun,
+          target,
+          Boolean(queuedRow.taskId),
+        )
+      ) {
         throw new RunOperationConflictError(
           'The background task no longer matches the queued message.',
         )
@@ -260,6 +368,7 @@ export class NativeRecoveryCoordinator {
         try {
           const armedPatch = armCompoundStop()!
           this.core.publish(armedPatch)
+          this.cancelBackgroundDelegations(run)
           this.core.collaboration.schedulePendingRoutedContinuations()
           return { ok: true, value: armedPatch }
         } catch (error) {
@@ -277,7 +386,7 @@ export class NativeRecoveryCoordinator {
           this.core.publish(armedPatch)
         } else {
           this.core.bumpStopEpoch(sessionId)
-          this.pauseSessionForStop(sessionId, '')
+          this.pauseSessionForStop(sessionId, runId)
         }
         return this.core.recoveryResult(sessionId)
       } catch (error) {
@@ -316,14 +425,10 @@ export class NativeRecoveryCoordinator {
         // Composite action: atomically persist one-shot dispatchAfterStop intent bound to this
         // exact target BEFORE sending Stop, keeping the single-slot message queued (not paused).
         armedPatch = armCompoundStop()
-        this.core.conversations.pauseCollaboration(sessionId, 'stopped')
-        this.core.collaboration.abortPreparedWorkflow(sessionId)
       } else {
         this.core.bumpStopEpoch(sessionId)
-        this.pauseSessionForStop(sessionId, '')
+        this.pauseSessionForStop(sessionId, runId)
       }
-      this.core.delegations.cancelForRunStop(sessionId, runId)
-      const cancelRoutingPatch = this.core.conversations.cancelPendingRoutedContinuation(sessionId)
       // Install Stop owner BEFORE publishing non-authoritative projections so any subscriber
       // exception rolls back the armed one-shot intent cleanly.
       owner.backgroundStop = {
@@ -331,7 +436,7 @@ export class NativeRecoveryCoordinator {
         deadline: setTimeout(unconfirmed, BACKGROUND_STOP_TIMEOUT_MS),
       }
       if (armedPatch) this.core.publish(armedPatch)
-      this.core.publish(cancelRoutingPatch)
+      this.cancelBackgroundDelegations(run)
       const result = this.core.recoveryResult(sessionId)
       // The RPC acknowledges this request. Only the existing native effects owner
       // can confirm that work has ended and clear the stopping projection.
@@ -373,7 +478,10 @@ export class NativeRecoveryCoordinator {
       target.abortController.abort(createRunStopAbortReason('user_stop'))
     }
     if (!alreadyCancelled)
-      this.core.delegations.cancelForRunStop(target.run.sessionId, target.run.id, 'specialist')
+      this.core.delegations.cancelDelegationsForStop(target.run.sessionId, {
+        scope: 'specialist',
+        runId: target.run.id,
+      })
     const current = this.core.conversations.findRun(target.run.id)
     if (current && ['starting', 'running', 'recovering'].includes(current.status)) {
       const outputFailure = target.lastArchiver?.outputFailure
@@ -408,8 +516,8 @@ export class NativeRecoveryCoordinator {
         if (
           target &&
           target.run.sessionId === input.sessionId &&
-          target.run.fanoutBatchId &&
-          target.run.turnWriteAccess === 'read_only'
+          ((target.run.delegationId && target.run.roleId !== LEAD_ROLE_ID) ||
+            (target.run.fanoutBatchId && target.run.turnWriteAccess === 'read_only'))
         ) {
           return { ok: true, value: this.stopSpecialist(target, false) }
         }
@@ -690,7 +798,9 @@ export class NativeRecoveryCoordinator {
     if (!run) return
     // The page RPC never waits for native I/O. Record dedup synchronously upon probe completion
     // inside inspectPreviousRun before startNativeCheck cleanup notifies presence listeners.
-    void this.inspectPreviousRun(run, true, intent).catch(() => undefined)
+    void this.inspectPreviousRun(run, 'steer_receipts', { receiptIntent: intent }).catch(
+      () => undefined,
+    )
   }
 
   private async probeSteerInputs(
@@ -773,6 +883,12 @@ export class NativeRecoveryCoordinator {
     const MAX_CONCURRENT_SILENT_NATIVE_CHECKS = 2
     const MAX_PHYSICAL_NATIVE_CHECKS = 8
     const adapterKey = `${sessionId}:${agentId}`
+    if (
+      this.explicitPreemptingAll > 0 ||
+      (this.explicitPreemptingAdapters.get(adapterKey) ?? 0) > 0
+    ) {
+      return { kind: 'denied' }
+    }
     const adapterPrefix = `${adapterKey}:`
     for (const [existingKey, existingOwner] of this.core.nativeChecks.entries()) {
       if (existingKey === adapterKey || existingKey.startsWith(adapterPrefix)) {
@@ -790,7 +906,11 @@ export class NativeRecoveryCoordinator {
     if (
       this.core.nativeChecks.size >= MAX_PHYSICAL_NATIVE_CHECKS ||
       activeSilentCount >= MAX_CONCURRENT_SILENT_NATIVE_CHECKS ||
-      this.core.gate.hasSessionOperation(sessionId, true, undefined, true) ||
+      this.core.gate.hasSessionOperation(sessionId, {
+        includeBackground: true,
+        allowUnresolvedArchive: true,
+        delegationScope: 'in_flight_only',
+      }) ||
       this.core.gate.availableSlots('background_read_only') <= 0
     ) {
       return { kind: 'denied' }
@@ -802,18 +922,159 @@ export class NativeRecoveryCoordinator {
     return { kind: 'admitted', reservation }
   }
 
+  private preemptSilentChecksForExplicit(
+    sessionId: string,
+    adapterKey: string,
+    timeoutMs: number,
+    continueCheck: (remainingMs: number) => Promise<RpcResult<ConversationPatch>>,
+  ): Promise<RpcResult<ConversationPatch>> | undefined {
+    const adapterPrefix = `${adapterKey}:`
+    const needsCapacityPreemption =
+      this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
+      this.core.pinnedAdapterSlotCount() >= MAX_ADAPTER_SLOTS
+    const sameAdapterPeers: Array<Promise<unknown>> = []
+    const otherPeers: Array<Promise<unknown>> = []
+    const silentControllers: AbortController[] = []
+    for (const [existingKey, owner] of this.core.nativeChecks.entries()) {
+      if (!owner.silent) continue
+      if (existingKey === adapterKey || existingKey.startsWith(adapterPrefix)) {
+        sameAdapterPeers.push(owner.physicalCompletion)
+        silentControllers.push(owner.controller)
+      } else if (needsCapacityPreemption) {
+        otherPeers.push(owner.physicalCompletion)
+        silentControllers.push(owner.controller)
+      }
+    }
+    if (silentControllers.length === 0) return undefined
+    this.pendingSilentCheckSessions.delete(sessionId)
+    const deadlineAt = Date.now() + Math.max(0, timeoutMs)
+    this.explicitPreemptingAdapters.set(
+      adapterKey,
+      (this.explicitPreemptingAdapters.get(adapterKey) ?? 0) + 1,
+    )
+    if (needsCapacityPreemption) this.explicitPreemptingAll += 1
+    for (const controller of silentControllers) controller.abort()
+    const unconfirmedResult: RpcResult<ConversationPatch> = {
+      ok: false,
+      error: {
+        code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED',
+        message: 'Native state could not be confirmed. No task was reexecuted.',
+      },
+    }
+    return (async () => {
+      let nextTask: Promise<RpcResult<ConversationPatch>> | undefined
+      try {
+        const cleaned = await waitForSilentPreemption(
+          sameAdapterPeers,
+          otherPeers,
+          () =>
+            !needsCapacityPreemption ||
+            (this.core.gate.operationCount() < MAX_AGENT_OPERATIONS &&
+              this.core.pinnedAdapterSlotCount() < MAX_ADAPTER_SLOTS),
+          deadlineAt - Date.now(),
+          needsCapacityPreemption
+            ? (wake) => {
+                this.explicitCapacityWaiters.add(wake)
+                return () => this.explicitCapacityWaiters.delete(wake)
+              }
+            : undefined,
+        )
+        if (this.core.disposed) return this.core.shuttingDown()
+        const remainingAfterMs = deadlineAt - Date.now()
+        if (!cleaned || remainingAfterMs <= 0) return unconfirmedResult
+        nextTask = continueCheck(remainingAfterMs)
+      } finally {
+        const remainingFence = (this.explicitPreemptingAdapters.get(adapterKey) ?? 1) - 1
+        if (remainingFence <= 0) this.explicitPreemptingAdapters.delete(adapterKey)
+        else this.explicitPreemptingAdapters.set(adapterKey, remainingFence)
+        if (needsCapacityPreemption) {
+          this.explicitPreemptingAll = Math.max(0, this.explicitPreemptingAll - 1)
+        }
+        if (!nextTask && this.pendingSilentCheckSessions.size > 0) {
+          this.scheduleDrainPendingSilentChecks()
+        }
+      }
+      return nextTask
+    })()
+  }
+
   inspectPreviousRun(
     run: AgentRun,
-    receiptsOnly = false,
-    receiptIntent?: string,
+    mode: PreviousRunCheckMode = 'explicit',
+    options?: {
+      readonly receiptIntent?: string | undefined
+      readonly timeoutMs?: number | undefined
+      readonly onPhysicalCompletion?: (() => void) | undefined
+      readonly reservation?: AdapterSlotReservation | undefined
+      readonly preempted?: boolean | undefined
+    },
   ): Promise<RpcResult<ConversationPatch>> {
-    const key = `${run.sessionId}:${run.agentId}:${run.id}`
+    const isSilent = mode !== 'explicit'
+    const receiptsOnly = mode === 'steer_receipts'
+    const isSilentRecovery = mode === 'silent_recovery'
+    const receiptIntent = options?.receiptIntent
+    const adapterKey = `${run.sessionId}:${run.agentId}`
+    const key = `${adapterKey}:${run.id}`
+    const timeoutMs =
+      options?.timeoutMs ??
+      (isSilentRecovery ? COLD_SILENT_PROBE_TIMEOUT_MS : DELIVERY_RECONCILIATION_TIMEOUT_MS)
+    const releasePreReserved = (): void => {
+      options?.reservation?.release()
+    }
+    if (mode === 'explicit' && !options?.preempted) {
+      const preemptedTask = this.preemptSilentChecksForExplicit(
+        run.sessionId,
+        adapterKey,
+        timeoutMs,
+        (remainingMs) =>
+          this.inspectPreviousRun(run, 'explicit', {
+            ...(options?.receiptIntent ? { receiptIntent: options.receiptIntent } : {}),
+            ...(options?.onPhysicalCompletion
+              ? { onPhysicalCompletion: options.onPhysicalCompletion }
+              : {}),
+            timeoutMs: remainingMs,
+            preempted: true,
+          }),
+      )
+      if (preemptedTask) {
+        releasePreReserved()
+        return preemptedTask
+      }
+    }
     const pending = this.core.nativeChecks.get(key)
-    if (pending)
-      return !receiptsOnly && pending.receiptSessionId
-        ? pending.physicalCompletion.then(() => this.inspectPreviousRun(run))
-        : pending.task
-    if (!run.nativeSessionId)
+    if (pending) {
+      releasePreReserved()
+      return pending.task
+    }
+    if (mode === 'explicit') {
+      this.coldNegativeCache.delete(run.id)
+    } else if (isSilentRecovery) {
+      const cached = this.getColdNegativeCacheEntry(run.id)
+      if (cached) {
+        releasePreReserved()
+        recordDiagnostic({
+          operation: 'native_check',
+          phase: 'dropped',
+          level: 'debug',
+          scope: 'run',
+          sessionId: run.sessionId,
+          runId: run.id,
+          agentId: run.agentId,
+          ...(run.delegationId ? { delegationId: run.delegationId } : {}),
+          ...(run.roleSlug ? { roleSlug: run.roleSlug } : {}),
+          nativeCheckOutcome: 'negative_cached',
+        })
+        return Promise.resolve({
+          ok: false,
+          error: {
+            code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED',
+            message: 'The previous native result was recently unconfirmed. No task was reexecuted.',
+          },
+        })
+      }
+    }
+    if (!run.nativeSessionId) {
+      releasePreReserved()
       return Promise.resolve({
         ok: false,
         error: {
@@ -822,19 +1083,55 @@ export class NativeRecoveryCoordinator {
             'The previous task has no confirmed native identity. The current binding was not changed.',
         },
       })
-    let reservation: AdapterSlotReservation | undefined
-    if (receiptsOnly) {
-      const admission = this.admitSilentNativeCheck(run.sessionId, run.agentId, key)
-      if (admission.kind === 'existing') return admission.task
-      if (admission.kind === 'denied') return Promise.resolve(this.core.capacityFailure())
-      reservation = admission.reservation
+    }
+    let reservation: AdapterSlotReservation | undefined = options?.reservation
+    if (isSilent) {
+      if (!reservation) {
+        const admission = this.admitSilentNativeCheck(run.sessionId, run.agentId, key)
+        if (admission.kind === 'existing') return admission.task
+        if (admission.kind === 'denied') {
+          if (isSilentRecovery && this.core.interestedSessionIds.has(run.sessionId)) {
+            setBoundedMapEntry(this.pendingSilentCheckSessions, 64, run.sessionId, Date.now())
+          }
+          return Promise.resolve(this.core.capacityFailure())
+        }
+        reservation = admission.reservation
+      }
     } else if (
-      this.core.gate.hasSessionOperation(run.sessionId, false, undefined, true) ||
+      this.core.gate.hasSessionOperation(run.sessionId, {
+        includeBackground: false,
+        allowUnresolvedArchive: true,
+        delegationScope: 'in_flight_only',
+      }) ||
       this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS
     ) {
+      releasePreReserved()
       return Promise.resolve(this.core.capacityFailure())
     }
     const controller = new AbortController()
+    const startedAt = Date.now()
+    let timedOut = false
+    let diagnosticRecorded = false
+    const recordColdDiagnostic = (
+      phase: 'completed' | 'timeout' | 'failed' | 'interrupted',
+      outcome: 'ended' | 'running' | 'missing' | 'no_evidence' | 'timeout' | 'error' | 'preempted',
+    ): void => {
+      if (!isSilentRecovery || diagnosticRecorded) return
+      diagnosticRecorded = true
+      recordDiagnostic({
+        operation: 'native_check',
+        phase,
+        level: 'info',
+        scope: 'run',
+        sessionId: run.sessionId,
+        runId: run.id,
+        agentId: run.agentId,
+        ...(run.delegationId ? { delegationId: run.delegationId } : {}),
+        ...(run.roleSlug ? { roleSlug: run.roleSlug } : {}),
+        durationMs: Math.max(0, Date.now() - startedAt),
+        nativeCheckOutcome: outcome,
+      })
+    }
     try {
       return this.startNativeCheck(
         key,
@@ -886,42 +1183,50 @@ export class NativeRecoveryCoordinator {
               }
               return { ok: true, value: this.core.conversations.metadataPatch(run.sessionId) }
             }
-            const evidence = await this.runNativeCheck(controller, (checkContext, checkSignal) => {
-              if (!adapter.beginNativeStatusCheck)
-                throw new Error('The runtime cannot own a native check.')
-              return adapter.beginNativeStatusCheck(
-                {
-                  sessionId: run.sessionId,
-                  agentId: run.agentId,
-                  runId: run.id,
-                  requestId: run.id,
-                  nativeSessionId: run.nativeSessionId!,
-                  bindingGeneration: run.bindingGeneration ?? 1,
-                  ...(run.nativeTurnId ? { nativeTurnId: run.nativeTurnId } : {}),
-                  nativeInputIds: this.core.conversations.nativeInputIdsForRun(run.id),
-                  planSource: this.core.conversations.workflowPlanSourceExpected(run.id),
-                  ...(this.core.conversations.needsWorkflowPlanRecovery(run.id) ||
-                  this.core.conversations.workflowPlanRecoveryState(run.id)?.recoveryRequired ||
-                  this.core.conversations.workflowOpenPlanPublishIntents(run.id).length > 0
-                    ? { inspectMissingPlan: true }
-                    : {}),
-                  planCheckpoint: this.core.conversations.workflowPlanCheckpoint(
-                    run.id,
-                    run.nativeSessionId!,
-                  ),
-                  ...(run.executorId ? { executorId: run.executorId } : {}),
-                  cwd: effectiveCwd,
-                  model: run.model,
-                  effort: run.effort,
-                },
-                checkSignal,
-                checkContext,
-              )
-            })
+            const generation = run.bindingGeneration ?? 1
+            const evidence = await this.runNativeCheck(
+              controller,
+              (checkContext, checkSignal) => {
+                if (!adapter.beginNativeStatusCheck)
+                  throw new Error('The runtime cannot own a native check.')
+                return adapter.beginNativeStatusCheck(
+                  {
+                    sessionId: run.sessionId,
+                    agentId: run.agentId,
+                    runId: run.id,
+                    requestId: run.id,
+                    nativeSessionId: run.nativeSessionId!,
+                    bindingGeneration: generation,
+                    ...(run.nativeTurnId ? { nativeTurnId: run.nativeTurnId } : {}),
+                    nativeInputIds: this.core.conversations.nativeInputIdsForRun(run.id),
+                    planSource: this.core.conversations.workflowPlanSourceExpected(run.id),
+                    ...(this.core.conversations.needsWorkflowPlanRecovery(run.id) ||
+                    this.core.conversations.workflowPlanRecoveryState(run.id)?.recoveryRequired ||
+                    this.core.conversations.workflowOpenPlanPublishIntents(run.id).length > 0
+                      ? { inspectMissingPlan: true }
+                      : {}),
+                    planCheckpoint: this.core.conversations.workflowPlanCheckpoint(
+                      run.id,
+                      run.nativeSessionId!,
+                    ),
+                    ...(run.executorId ? { executorId: run.executorId } : {}),
+                    ...buildClaudeConfirmedTerminal(run, run.nativeSessionId!, generation),
+                    cwd: effectiveCwd,
+                    model: run.model,
+                    effort: run.effort,
+                  },
+                  checkSignal,
+                  checkContext,
+                )
+              },
+              false,
+              timeoutMs,
+            )
             const archiveTail = this.core.nativeObservations.get(run.id)?.archiver.archiveTail
             if (archiveTail) await archiveTail
-            if (!evidence || this.core.disposed || controller.signal.aborted)
+            if (!evidence || this.core.disposed || controller.signal.aborted) {
               throw new Error('The previous native result could not be checked.')
+            }
             this.core.executor.flushRunOutput(run)
             this.core.publish(this.core.conversations.recordNativeEvidence(evidence, 'retry'))
             if ('output' in evidence && evidence.output)
@@ -934,6 +1239,14 @@ export class NativeRecoveryCoordinator {
               )
             if (evidence.kind === 'ended') {
               this.core.publish(this.core.conversations.settleKnownNativeEnding(run.id))
+              const hasSettledOutput =
+                this.core.conversations.hasCompleteResponse(run.id) ||
+                this.core.conversations.hasCompleteBackgroundReport(run.id)
+              if (isSilentRecovery && evidence.outcome === 'completed' && !hasSettledOutput) {
+                this.setColdNegativeCacheEntry(run.sessionId, run.id, 'no_evidence')
+              } else {
+                this.coldNegativeCache.delete(run.id)
+              }
               if (
                 evidence.outcome === 'completed' &&
                 evidence.output?.completeness === 'complete' &&
@@ -946,18 +1259,39 @@ export class NativeRecoveryCoordinator {
                     ? { executorId: evidence.identity.executorId }
                     : {}),
                 })
+              recordColdDiagnostic('completed', 'ended')
+              return { ok: true, value: this.core.conversations.contextPatch(run.sessionId) }
             }
-            return evidence.kind === 'ended'
-              ? { ok: true, value: this.core.conversations.contextPatch(run.sessionId) }
-              : {
-                  ok: false,
-                  error: {
-                    code: 'CONFLICT',
-                    message:
-                      'The previous native result was not confirmed. The current binding was not changed.',
-                  },
-                }
+            if (isSilentRecovery) {
+              const outcome =
+                evidence.kind === 'missing' || evidence.kind === 'running'
+                  ? evidence.kind
+                  : 'no_evidence'
+              if (outcome !== 'running') {
+                this.setColdNegativeCacheEntry(run.sessionId, run.id, 'no_evidence')
+              }
+              recordColdDiagnostic('completed', outcome)
+            }
+            return {
+              ok: false,
+              error: {
+                code: 'CONFLICT',
+                message:
+                  'The previous native result was not confirmed. The current binding was not changed.',
+              },
+            }
           } catch {
+            if (isSilentRecovery) {
+              if (timedOut) {
+                this.setColdNegativeCacheEntry(run.sessionId, run.id, 'error')
+                recordColdDiagnostic('timeout', 'timeout')
+              } else if (controller.signal.aborted || this.core.disposed) {
+                recordColdDiagnostic('interrupted', 'preempted')
+              } else {
+                this.setColdNegativeCacheEntry(run.sessionId, run.id, 'error')
+                recordColdDiagnostic('failed', 'error')
+              }
+            }
             return {
               ok: false,
               error: {
@@ -970,7 +1304,30 @@ export class NativeRecoveryCoordinator {
         },
         receiptsOnly
           ? { receiptSessionId: run.sessionId, silent: true, releaseSlot: reservation?.release }
-          : {},
+          : isSilentRecovery
+            ? {
+                targetRunId: run.id,
+                silent: true,
+                releaseSlot: reservation?.release,
+                onLogicalTimeout: () => {
+                  timedOut = true
+                  this.setColdNegativeCacheEntry(run.sessionId, run.id, 'error')
+                  recordColdDiagnostic('timeout', 'timeout')
+                },
+                onPhysicalCompletion: () => {
+                  if (!controller.signal.aborted) {
+                    setBoundedMapEntry(
+                      this.chainedSilentCheckKeys,
+                      64,
+                      this.silentCandidateKey(run.sessionId, run.agentId, run.roleId, run.id),
+                      Date.now(),
+                    )
+                    if (!timedOut) options?.onPhysicalCompletion?.()
+                    this.scheduleSessionLoadNativeChecksForSession(run.sessionId, true)
+                  }
+                },
+              }
+            : {},
       )
     } catch (syncError) {
       reservation?.release()
@@ -999,6 +1356,7 @@ export class NativeRecoveryCoordinator {
   private pendingSilentCheckDrainScheduled = false
 
   scheduleDrainPendingSilentChecks(): void {
+    for (const wake of Array.from(this.explicitCapacityWaiters)) wake()
     if (
       this.pendingSilentCheckDrainScheduled ||
       this.pendingSilentCheckSessions.size === 0 ||
@@ -1015,16 +1373,24 @@ export class NativeRecoveryCoordinator {
   }
 
   private drainPendingSilentChecks(): void {
+    for (const wake of Array.from(this.explicitCapacityWaiters)) wake()
     if (this.core.disposed || this.core.gate.nativeQuitSealed()) {
       this.pendingSilentCheckSessions.clear()
       return
     }
+    if (this.explicitPreemptingAll > 0) return
     for (const pendingSessionId of Array.from(this.pendingSilentCheckSessions.keys())) {
       if (!this.core.interestedSessionIds.has(pendingSessionId)) {
         this.pendingSilentCheckSessions.delete(pendingSessionId)
         continue
       }
-      if (this.core.gate.hasSessionOperation(pendingSessionId, true, undefined, true)) {
+      if (
+        this.core.gate.hasSessionOperation(pendingSessionId, {
+          includeBackground: true,
+          allowUnresolvedArchive: true,
+          delegationScope: 'in_flight_only',
+        })
+      ) {
         continue
       }
       this.pendingSilentCheckSessions.delete(pendingSessionId)
@@ -1135,16 +1501,51 @@ export class NativeRecoveryCoordinator {
     )
   }
 
+  private locallyConvergeEndedRun(run: AgentRun, logColdConvergence = false): void {
+    try {
+      this.core.publish(this.core.conversations.settleKnownNativeEnding(run.id))
+      if (run.nativeTurnId && this.core.conversations.hasCompleteResponse(run.id)) {
+        this.core.executor.reconcileOwnedCompletedCollaboration(run.id, {
+          nativeTurnId: run.nativeTurnId,
+          source: 'stored_terminal',
+          ...(run.executorId ? { executorId: run.executorId } : {}),
+        })
+      }
+      if (logColdConvergence) {
+        recordDiagnostic({
+          operation: 'native_check',
+          phase: 'completed',
+          level: 'info',
+          scope: 'run',
+          sessionId: run.sessionId,
+          runId: run.id,
+          agentId: run.agentId,
+          ...(run.delegationId ? { delegationId: run.delegationId } : {}),
+          ...(run.roleSlug ? { roleSlug: run.roleSlug } : {}),
+          nativeCheckOutcome: 'local_converged',
+        })
+      }
+    } catch {
+      // Best-effort local convergence; leave untouched if SQLite is transiently unavailable.
+    }
+  }
+
   private scheduleSessionLoadNativeChecksForSession(sessionId: string, skipChained: boolean): void {
     if (
       !this.core.interestedSessionIds.has(sessionId) ||
       this.core.disposed ||
       this.core.gate.nativeQuitSealed() ||
-      this.core.gate.hasSessionOperation(sessionId, true, undefined, true)
+      this.core.gate.hasSessionOperation(sessionId, {
+        includeBackground: true,
+        allowUnresolvedArchive: true,
+        delegationScope: 'in_flight_only',
+      })
     ) {
       return
     }
     if (!skipChained) {
+      this.coldProbesThisLoad.delete(sessionId)
+      this.coldLoadCandidateIds.delete(sessionId)
       const prefix = `${sessionId}:`
       for (const existingKey of this.chainedSilentCheckKeys.keys()) {
         if (existingKey.startsWith(prefix)) this.chainedSilentCheckKeys.delete(existingKey)
@@ -1174,18 +1575,7 @@ export class NativeRecoveryCoordinator {
         (this.core.conversations.hasCompleteResponse(run.id) ||
           this.core.conversations.hasCompleteBackgroundReport(run.id))
       ) {
-        try {
-          this.core.publish(this.core.conversations.settleKnownNativeEnding(run.id))
-          if (run.nativeTurnId && this.core.conversations.hasCompleteResponse(run.id)) {
-            this.core.executor.reconcileOwnedCompletedCollaboration(run.id, {
-              nativeTurnId: run.nativeTurnId,
-              source: 'stored_terminal',
-              ...(run.executorId ? { executorId: run.executorId } : {}),
-            })
-          }
-        } catch {
-          // Best-effort local convergence; leave untouched if SQLite is transiently unavailable.
-        }
+        this.locallyConvergeEndedRun(run)
         continue
       }
       if (!this.needsSilentRecovery(context, run) || !run) continue
@@ -1220,6 +1610,94 @@ export class NativeRecoveryCoordinator {
         2_000,
       )
     }
+
+    let coldProbesUsed = this.coldProbesThisLoad.get(sessionId) ?? 0
+    const coldScheduledAdapters = new Set<string>(byAdapter.keys())
+    const snapshotIds = this.coldLoadCandidateIds.get(sessionId)
+    const coldCandidates = snapshotIds
+      ? snapshotIds
+          .map((id) => this.core.conversations.findRun(id))
+          .filter((r): r is AgentRun => Boolean(r))
+      : (() => {
+          const rows = this.core.conversations.listSilentColdRecoveryCandidates(
+            sessionId,
+            MAX_COLD_SILENT_SCAN_PER_LOAD,
+          )
+          setBoundedMapEntry(
+            this.coldLoadCandidateIds,
+            64,
+            sessionId,
+            rows.map((r) => r.id),
+          )
+          return rows
+        })()
+    const probeCandidates: AgentRun[] = []
+    for (const coldRun of coldCandidates) {
+      if (
+        !coldRun.nativeSessionId ||
+        coldRun.forkSourceRunId ||
+        coldRun.controlDisposition === 'abandoned' ||
+        this.core.nativeObservations.has(coldRun.id) ||
+        coldRun.failureKind === 'user_stopped' ||
+        this.core.conversations.hasCommittedUserStop(coldRun.id)
+      )
+        continue
+      const hasCompleteOutput =
+        this.core.conversations.hasCompleteResponse(coldRun.id) ||
+        this.core.conversations.hasCompleteBackgroundReport(coldRun.id)
+      if (
+        coldRun.status === 'interrupted' &&
+        coldRun.dispatchPhase === 'ended' &&
+        coldRun.nativeOutcome === 'completed' &&
+        hasCompleteOutput
+      ) {
+        this.locallyConvergeEndedRun(coldRun, true)
+        continue
+      }
+      if (
+        hasCompleteOutput ||
+        this.core.conversations.workflowPlanSettled(coldRun.id) ||
+        this.core.conversations.hasOutputUnavailable(coldRun.id)
+      )
+        continue
+      probeCandidates.push(coldRun)
+    }
+    for (const coldRun of probeCandidates) {
+      if (coldProbesUsed >= MAX_COLD_SILENT_PROBES_PER_LOAD) break
+      const candidateKey = this.silentCandidateKey(
+        sessionId,
+        coldRun.agentId,
+        coldRun.roleId,
+        coldRun.id,
+      )
+      if (skipChained && this.chainedSilentCheckKeys.has(candidateKey)) continue
+      if (this.getColdNegativeCacheEntry(coldRun.id)) continue
+      const adapterKey = `${sessionId}:${coldRun.agentId}`
+      if (coldScheduledAdapters.has(adapterKey)) continue
+      const probeKey = `${adapterKey}:${coldRun.id}`
+      const admission = this.admitSilentNativeCheck(sessionId, coldRun.agentId, probeKey)
+      if (admission.kind === 'existing') {
+        coldScheduledAdapters.add(adapterKey)
+        continue
+      }
+      if (admission.kind === 'denied') {
+        if (this.core.interestedSessionIds.has(sessionId)) {
+          setBoundedMapEntry(this.pendingSilentCheckSessions, 64, sessionId, Date.now())
+        }
+        continue
+      }
+      coldScheduledAdapters.add(adapterKey)
+      coldProbesUsed += 1
+      setBoundedMapEntry(this.coldProbesThisLoad, 64, sessionId, coldProbesUsed)
+      try {
+        void this.inspectPreviousRun(coldRun, 'silent_recovery', {
+          timeoutMs: COLD_SILENT_PROBE_TIMEOUT_MS,
+          reservation: admission.reservation,
+        }).catch(() => undefined)
+      } catch {
+        admission.reservation.release()
+      }
+    }
   }
 
   scheduleSessionLoadNativeChecks(page: Extract<ConversationPage, { scope: 'messages' }>): void {
@@ -1237,6 +1715,7 @@ export class NativeRecoveryCoordinator {
       readonly timeoutMs?: number | undefined
       readonly onPhysicalCompletion?: (() => void) | undefined
       readonly reservation?: AdapterSlotReservation | undefined
+      readonly preempted?: boolean | undefined
     },
   ): Promise<RpcResult<ConversationPatch>> {
     const reservation = options?.reservation
@@ -1267,6 +1746,7 @@ export class NativeRecoveryCoordinator {
       readonly timeoutMs?: number | undefined
       readonly onPhysicalCompletion?: (() => void) | undefined
       readonly reservation?: AdapterSlotReservation | undefined
+      readonly preempted?: boolean | undefined
     },
   ): Promise<RpcResult<ConversationPatch>> {
     const reservation = options?.reservation
@@ -1297,7 +1777,7 @@ export class NativeRecoveryCoordinator {
           },
         })
       }
-      return this.inspectPreviousRun(coldTarget)
+      return this.inspectPreviousRun(coldTarget, 'explicit')
     }
     const checkedRoleId = expectedRoleId ?? explicitRun?.roleId
     const backgroundOwner = background?.owner
@@ -1318,53 +1798,26 @@ export class NativeRecoveryCoordinator {
         )
     }
     const adapterKey = `${sessionId}:${agentId}`
-    const adapterPrefix = `${adapterKey}:`
     const key =
       checkedRoleId && checkedRoleId !== LEAD_ROLE_ID
         ? `${adapterKey}:${checkedRoleId}`
         : adapterKey
-    if (!silent) {
-      // Explicit user checks preempt any silent probe sharing this Adapter and wait boundedly
-      // for its physical probe cleanup before launching a full-timeout explicit check.
-      const silentPeers = [...this.core.nativeChecks.entries()]
-        .filter(
-          ([existingKey, owner]) =>
-            owner.silent && (existingKey === adapterKey || existingKey.startsWith(adapterPrefix)),
-        )
-        .map(([, owner]) => owner)
-      if (silentPeers.length > 0) {
-        for (const peer of silentPeers) {
-          peer.controller.abort()
-        }
-        return (async () => {
-          const startedAt = Date.now()
-          let timer: ReturnType<typeof setTimeout> | undefined
-          const cleaned = await Promise.race([
-            Promise.allSettled(silentPeers.map((peer) => peer.physicalCompletion)).then(() => true),
-            new Promise<boolean>((resolve) => {
-              timer = setTimeout(() => resolve(false), timeoutMs)
-            }),
-          ])
-          if (timer !== undefined) clearTimeout(timer)
-          if (!cleaned) {
-            return {
-              ok: false,
-              error: {
-                code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED',
-                message: 'Native state could not be confirmed. No task was reexecuted.',
-              },
-            }
-          }
-          const remainingMs = Math.max(1_000, timeoutMs - (Date.now() - startedAt))
-          return this.checkNativeBinding(
-            sessionId,
-            agentId,
-            expectedRunId,
-            background,
-            expectedRoleId,
-            { ...options, silent: false, timeoutMs: remainingMs },
-          )
-        })()
+    if (!silent && !options?.preempted) {
+      const preemptedTask = this.preemptSilentChecksForExplicit(
+        sessionId,
+        adapterKey,
+        timeoutMs,
+        (remainingMs) =>
+          this.checkNativeBinding(sessionId, agentId, expectedRunId, background, expectedRoleId, {
+            ...options,
+            silent: false,
+            timeoutMs: remainingMs,
+            preempted: true,
+          }),
+      )
+      if (preemptedTask) {
+        releaseSlot?.()
+        return preemptedTask
       }
       this.preemptSilentNativeChecksForCapacity()
     }
@@ -1379,7 +1832,11 @@ export class NativeRecoveryCoordinator {
           })
     }
     if (
-      this.core.gate.hasSessionOperation(sessionId, false, undefined, true) ||
+      this.core.gate.hasSessionOperation(sessionId, {
+        includeBackground: false,
+        allowUnresolvedArchive: true,
+        delegationScope: 'in_flight_only',
+      }) ||
       backgroundOwner?.backgroundStop
     ) {
       releaseSlot?.()
@@ -1673,30 +2130,7 @@ export class NativeRecoveryCoordinator {
                     : {}),
                   bindingGeneration: generation,
                   ...(run?.executorId ? { executorId: run.executorId } : {}),
-                  ...(agentId === 'claude' &&
-                  run?.dispatchPhase === 'ended' &&
-                  run.controlDisposition !== 'abandoned' &&
-                  run.nativeSessionId === targetNativeSessionId &&
-                  run.bindingGeneration === generation &&
-                  run.nativeTurnId
-                    ? {
-                        confirmedTerminal: {
-                          kind: 'ended' as const,
-                          source: 'stored_terminal' as const,
-                          identity: {
-                            sessionId,
-                            agentId,
-                            requestId: run.id,
-                            runId: run.id,
-                            nativeSessionId: targetNativeSessionId,
-                            nativeTurnId: run.nativeTurnId,
-                            bindingGeneration: generation,
-                            ...(run.executorId ? { executorId: run.executorId } : {}),
-                          },
-                          ...(run.nativeOutcome ? { outcome: run.nativeOutcome } : {}),
-                        },
-                      }
-                    : {}),
+                  ...buildClaudeConfirmedTerminal(run, targetNativeSessionId, generation),
                   cwd: effectiveCwd,
                   model: checkedRoleConfig.model,
                   effort: checkedRoleConfig.effort,

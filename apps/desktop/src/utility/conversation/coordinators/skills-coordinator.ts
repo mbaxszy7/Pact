@@ -392,6 +392,7 @@ export class SkillsCoordinator {
       .finally(() => {
         clearTimeout(timer)
         this.core.skillDiscoveries.delete(key)
+        this.core.recovery.scheduleDrainPendingSilentChecks()
       })
     const owner = {
       sessionId,

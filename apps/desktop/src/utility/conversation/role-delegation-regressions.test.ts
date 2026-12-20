@@ -343,6 +343,81 @@ async function createFixture(
 }
 
 describe('Module 1 audit regressions (S1/S2/S4)', () => {
+  it('7759fcf1 resumes a persistent writer after one explicit risk confirmation through Utility', async () => {
+    const f = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [makeCustomRole({ slug: 'coder', capability: 'write', agentId: 'codex' })],
+    })
+    const { db, sessionId, flow } = f
+    const repo = db.conversationRepository
+    const coder = db.sessionRepository
+      .find(sessionId)!
+      .settings.roles.find((role) => role.slug === 'coder')!
+    const prior = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Previous edit',
+      agentId: coder.agentId,
+      roleId: coder.id,
+      roleSlug: coder.slug,
+      roleDisplayName: coder.displayName,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    repo.applyEvent(sessionId, prior.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'previous-coder',
+    })
+    repo.recordDispatch(prior.id, 'accepted', 'previous-coder', randomUUID())
+    repo.recordNativeEffects(prior.id, 'pending')
+    repo.recoverInterruptedRuns()
+    repo.setContinuation(sessionId, 'codex', 'recovery_required', 'unknown', 1, undefined, coder.id)
+    harness.queue.push(
+      { delegate: { roleSlug: 'coder', goal: 'Edit README', doneCriteria: 'Report changes' } },
+      { answer: 'Checked and edited README.' },
+      { answer: 'Lead reviewed.' },
+    )
+    expect((await flow.send(f.makeSendInput('Continue editing'))).ok).toBe(true)
+    await vi.waitFor(
+      () =>
+        expect(repo.findPendingDelegationForSession(sessionId)?.approvalPrompt).toMatchObject({
+          baseKind: 'write_non_git',
+          noGitUndo: true,
+          unconfirmedPriorWrite: true,
+        }),
+      { timeout: 5000 },
+    )
+    const pending = repo.findPendingDelegationForSession(sessionId)!
+    const response = {
+      sessionId,
+      delegationId: pending.id,
+      expectedPromptId: pending.approvalPrompt!.promptId,
+    }
+    expect((await flow.respondRoleDelegation({ ...response, decision: 'allow_session' })).ok).toBe(
+      false,
+    )
+    expect(harness.runs.filter((run) => run.roleId === coder.id)).toHaveLength(0)
+    expect((await flow.respondRoleDelegation({ ...response, decision: 'allow_once' })).ok).toBe(
+      true,
+    )
+    await vi.waitFor(() => expect(repo.getRoleDelegation(pending.id)?.status).toBe('completed'), {
+      timeout: 5000,
+    })
+    expect(harness.runs.filter((run) => run.roleId === coder.id)).toHaveLength(1)
+    expect(repo.getRoleDelegation(pending.id)?.approvalPrompt).toBeUndefined()
+    expect(repo.nativeContext(sessionId, 'codex', coder.id)?.continuationState).toBe('ready')
+    expect(repo.findRun(prior.id)?.nativeEffectsState).toBe('unknown')
+    expect(db.sessionRepository.readDelegationPolicy(sessionId).autoApproveWriteGrants).toEqual([])
+  })
+
   it('S2-F1 / S2-F2 / S2-F9: derives specialist permission atomically from live Lead settings, checks project.kind === git, and reclassifies stale write_git approval on disk change', async () => {
     // 1. S2-F2: directory-kind project with .git on disk MUST still be classified as write_non_git
     const dirWithGit = await createFixture({
@@ -362,7 +437,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
         dirWithGit.sessionId,
       )
       expect(pending?.status).toBe('awaiting_approval')
-      expect(pending?.approvalKind).toBe('write_non_git')
+      expect(pending?.approvalPrompt?.baseKind).toBe('write_non_git')
     })
 
     // 2. S2-F1 & S2-F9: Git-kind project starts as write_git; removing .git before approving always_allow_write_role
@@ -387,7 +462,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
         gitFix.sessionId,
       )
       expect(pending?.status).toBe('awaiting_approval')
-      expect(pending?.approvalKind).toBe('write_git')
+      expect(pending?.approvalPrompt?.baseKind).toBe('write_git')
     })
     const pendingBefore = gitFix.db.conversationRepository.findPendingDelegationForSession(
       gitFix.sessionId,
@@ -399,14 +474,27 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       sessionId: gitFix.sessionId,
       delegationId: pendingBefore.id,
       decision: 'allow_session',
-      expectedApprovalKind: 'write_git',
+      expectedPromptId: pendingBefore.approvalPrompt!.promptId,
     })
     expect(reclassified.ok).toBe(true)
     const pendingAfterReclass = gitFix.db.conversationRepository.findPendingDelegationForSession(
       gitFix.sessionId,
     )!
     expect(pendingAfterReclass.status).toBe('awaiting_approval')
-    expect(pendingAfterReclass.approvalKind).toBe('write_non_git')
+    expect(pendingAfterReclass.approvalPrompt?.baseKind).toBe('write_non_git')
+    expect(pendingAfterReclass.approvalPrompt?.promptId).not.toBe(
+      pendingBefore.approvalPrompt!.promptId,
+    )
+    expect(
+      (
+        await gitFix.flow.respondRoleDelegation({
+          sessionId: gitFix.sessionId,
+          delegationId: pendingBefore.id,
+          decision: 'allow_once',
+          expectedPromptId: pendingBefore.approvalPrompt!.promptId,
+        })
+      ).ok,
+    ).toBe(false)
     expect(
       gitFix.db.sessionRepository.readDelegationPolicy(gitFix.sessionId).autoApproveWriteGrants,
     ).toHaveLength(0)
@@ -440,7 +528,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
           sessionId: gitFix.sessionId,
           delegationId: pendingBefore.id,
           decision: 'allow_once',
-          expectedApprovalKind: 'write_non_git',
+          expectedPromptId: pendingAfterReclass.approvalPrompt!.promptId,
         })
       ).ok,
     ).toBe(true)
@@ -587,16 +675,16 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     expect(quitPrep.ok ? quitPrep.value.state : 'idle_prepared').toBe('confirmation_required')
     f.flow.cancelNativeQuit({ operationId: quitOperationId })
 
-    // S2-F5 / S4-F8: Cancelling via cancelDelegationsForRunStop settles active delegation cleanly
+    // S2-F5 / S4-F8: Cancelling via cancelDelegationsForStop settles active delegation cleanly
     const activeDelegation = f.db.drizzle
       .select()
       .from(roleDelegations)
       .where(eq(roleDelegations.sessionId, f.sessionId))
       .get()!
-    const cancelled = f.db.conversationRepository.cancelDelegationsForRunStop(
-      f.sessionId,
-      activeDelegation.specialistRunId!,
-    )
+    const cancelled = f.db.conversationRepository.cancelDelegationsForStop(f.sessionId, {
+      scope: 'specialist',
+      runId: activeDelegation.specialistRunId!,
+    })
     expect(cancelled.cancelledIds).toContain(activeDelegation.id)
     releaseSpecialist()
     await f.waitForIdle()
@@ -818,11 +906,13 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     })
 
     // 2. R2-F6: A specialist run that already started and failed/cancelled still counts toward root delegation quota
-    f.db.conversationRepository.markDelegationAwaitingApproval(enq.delegationId, 'read_only_ask')
+    f.db.conversationRepository.prepareDelegationApproval(enq.delegationId, true)
     f.db.conversationRepository.recordDelegationDecision({
       sessionId: f.sessionId,
       delegationId: enq.delegationId,
       decision: 'allow_once',
+      expectedPromptId: f.db.conversationRepository.getRoleDelegation(enq.delegationId)!
+        .approvalPrompt!.promptId,
       isGitRepo: true,
     })
     const startedSpec = f.db.conversationRepository.beginDelegatedSpecialistRun({
@@ -833,7 +923,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     f.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: enq.delegationId,
       status: 'cancelled',
-      declineReason: 'Stopped by user',
+      declineCode: 'user_stopped',
     })
     const usage = f.db.conversationRepository.countRootDelegationUsage(
       f.sessionId,

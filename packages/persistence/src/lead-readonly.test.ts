@@ -23,11 +23,20 @@ import {
 } from '@pact/contracts'
 
 import { NON_GIT_RECORDING_UNAVAILABLE_REASON } from './conversation-repository/collaboration-stage-queries.js'
+import {
+  hasSupersedingUserInputTx,
+  supersedingUserInputQuery,
+  unstartedWriteFilter,
+} from './conversation-repository/delegation-user-input.js'
+import { recoveryBlockingRunQuery } from './conversation-repository/native-recovery-block-queries.js'
 import { PactDatabase } from './pact-database.js'
 import {
   agentRuns,
+  collaborationTasks,
   conversationInputBatches,
   conversationMessages,
+  nativeAgentContexts,
+  roleDelegations,
   workspaceChangeSets,
 } from './schema/index.js'
 import { SessionSettingsConflictError } from './session-repository.js'
@@ -193,6 +202,355 @@ function expectSqliteCheckConstraint(work: () => unknown): void {
   expect(detail).toMatch(/CHECK constraint/iu)
 }
 
+describe('Native recovery admission', () => {
+  it('keeps the original occupied generation across rebinds and rejects a committed Stop', async () => {
+    const { db, sessionId } = await openMemoryDb()
+    const repo = db.conversationRepository
+    const begin = () =>
+      beginLeadRun(db, sessionId, 'Continue', {
+        agentId: 'codex',
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+    const first = begin()
+    completeRun(db, sessionId, first.id, 'codex', 'First', 'settled', 'original')
+    const later = begin()
+    completeRun(db, sessionId, later.id, 'codex', 'Later', 'settled', 'original')
+    const active = begin()
+    const executorId = randomUUID()
+    repo.recordNativeEffects(active.id, 'pending')
+    repo.recordExecutor(active.id, executorId)
+    const rebind = (generation: number, from: string, to: string) =>
+      repo.rebindOccupiedThreadToFork({
+        sessionId,
+        agentId: 'codex',
+        expectedGeneration: generation,
+        expectedNativeSessionId: from,
+        newNativeSessionId: to,
+        activeRunId: active.id,
+        executorId,
+        continuationState: 'responding',
+      })
+    repo.recordNativeEffects(later.id, 'unknown')
+    expect(rebind(1, 'original', 'fork1')).toEqual({ committed: false })
+    repo.recordNativeEffects(later.id, 'settled')
+    repo.recordNativeEffects(first.id, 'pending')
+    expect(rebind(1, 'original', 'fork1')).toEqual({ committed: false })
+    repo.recordNativeEffects(first.id, 'unknown')
+    expect(rebind(1, 'original', 'fork1')).toMatchObject({ committed: true, bindingGeneration: 2 })
+    expect(rebind(2, 'fork1', 'fork2')).toMatchObject({ committed: true, bindingGeneration: 3 })
+    const binding = db.drizzle
+      .select()
+      .from(nativeAgentContexts)
+      .where(eq(nativeAgentContexts.sessionId, sessionId))
+      .get()
+    expect(binding).toMatchObject({ bindingGeneration: 3, occupiedFromGeneration: 1 })
+    expect(repo.findRun(first.id)?.nativeEffectsState).toBe('unknown')
+    db.drizzle.run(sql`
+      INSERT INTO agent_event_journal(session_id,sequence,run_id,event_type,payload,created_at)
+      SELECT ${sessionId}, coalesce(max(sequence),0)+1, ${active.id}, 'run.interrupted',
+        '{"userStopped":true}', ${now} FROM agent_event_journal WHERE session_id=${sessionId}
+    `)
+    expect(repo.hasCommittedUserStop(active.id)).toBe(true)
+    expect(rebind(3, 'fork2', 'fork3')).toEqual({ committed: false })
+    expect(repo.findRun(active.id)?.nativeSessionId).toBe('fork2')
+  })
+
+  it('isolates only unrelated terminal cold reads, including retired and unacknowledged history', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      extraRoles: [{ ...makeCoderRole(), capability: 'read_only', writeScope: null }],
+    })
+    const repo = db.conversationRepository
+    const parent = beginLeadRun(db, sessionId, 'Check')
+    const request = repo.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: parent.id,
+      rootUserMessageId: parent.userMessageId,
+      roleSlug: 'coder',
+      nativeCallId: 'check',
+      goal: 'Check',
+      doneCriteria: 'Report',
+    })
+    if (!request.ok) throw new Error(request.code)
+    completeRun(db, sessionId, parent.id, 'claude')
+    const specialist = repo.beginDelegatedSpecialistRun({
+      delegationId: request.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!specialist.ok) throw new Error(specialist.reason)
+    const runId = specialist.run.id
+    const batch = randomUUID()
+    const update = (values: Partial<typeof agentRuns.$inferSelect>) =>
+      db.drizzle.update(agentRuns).set(values).where(eq(agentRuns.id, runId)).run()
+    completeRun(db, sessionId, runId, 'codex')
+    repo.settleDelegatedSpecialistRun({
+      delegationId: request.delegationId,
+      expectedSpecialistRunId: runId,
+      status: 'completed',
+      outcomeKind: 'done',
+    })
+    update({
+      status: 'interrupted',
+      nativeEffectsState: 'unknown',
+      dispatchPhase: 'possibly_sent',
+      nativeOutcome: null,
+      fanoutBatchId: batch,
+    })
+    const scope: { parentRunId: string; fanoutBatchId: string } = {
+      parentRunId: randomUUID(),
+      fanoutBatchId: randomUUID(),
+    }
+    const modes = ['delegated_write', 'delegation_lead_resume'] as const
+    const expectBoth = (blocked: boolean, current = scope) => {
+      for (const mode of modes)
+        expect(repo.nativeRecoveryBlocksInput(sessionId, mode, current)).toBe(blocked)
+    }
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'strict')).toBe(true)
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'interactive_send')).toBe(false)
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'delegated_read_only')).toBe(false)
+    expectBoth(false)
+    expectBoth(true, { ...scope, parentRunId: parent.id })
+    expectBoth(true, { ...scope, fanoutBatchId: batch })
+    expect(() => repo.beginDelegationResumeLeadRun({ delegationId: request.delegationId })).toThrow(
+      /could not be confirmed/u,
+    )
+    update({ turnWriteAccess: 'write' })
+    expectBoth(true)
+    update({ turnWriteAccess: 'read_only', status: 'recovering' })
+    expectBoth(true)
+    update({ status: 'running', nativeEffectsState: 'pending' })
+    // Actively executing foreground cold turn must NOT trigger interactive_send recovery block.
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'interactive_send')).toBe(false)
+    update({ status: 'failed', nativeEffectsState: 'pending' })
+    expectBoth(true)
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'interactive_send')).toBe(true)
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'live_background_queue')).toBe(false)
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'delegated_read_only')).toBe(true)
+    expect(
+      repo.nativeRecoveryBlocksInput(sessionId, 'delegated_read_only', {
+        ignoreFanoutBatchId: batch,
+      }),
+    ).toBe(false)
+    const taskId = randomUUID()
+    db.drizzle
+      .insert(collaborationTasks)
+      .values({
+        id: taskId,
+        sessionId,
+        stateJson: '{"status":"waiting"}',
+        updatedAt: now,
+      })
+      .run()
+    update({ nativeEffectsState: 'unknown', collaborationTaskId: taskId })
+    expectBoth(true)
+    update({ collaborationTaskId: null })
+    db.drizzle.run(sql`UPDATE agent_runs SET collaboration_task_id=${taskId} WHERE id=${parent.id}`)
+    expectBoth(true)
+    // Completed workflows keep active=1 in SQLite; status='complete' must unblock cold history.
+    db.drizzle.run(
+      sql`UPDATE collaboration_tasks SET state_json='{"status":"complete"}' WHERE id=${taskId}`,
+    )
+    expectBoth(false)
+    db.drizzle.run(
+      sql`UPDATE session_roles SET retired_at=${now} WHERE session_id=${sessionId} AND id=${specialist.run.roleId}`,
+    )
+    expectBoth(false)
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'delegated_read_only')).toBe(false)
+    update({ nativeEffectsState: 'pending' })
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'live_background_queue')).toBe(true)
+    expectBoth(true)
+    update({ nativeEffectsState: 'unknown', rolePersistence: 'persistent' })
+    expectBoth(true)
+    expect(repo.nativeRecoveryBlocksInput(sessionId, 'delegated_read_only')).toBe(false)
+    const plan = db.drizzle
+      .all<{ detail: string }>(
+        sql`EXPLAIN QUERY PLAN ${recoveryBlockingRunQuery(sessionId, 'delegated_write', scope)}`,
+      )
+      .map((row) => row.detail)
+      .join(' ')
+    expect(plan).toContain('agent_runs_native_quit_unsettled_idx')
+    expect(plan).toContain('agent_runs_native_role_generation_latest_idx')
+    expect(plan).not.toMatch(/SCAN (agent_runs|d|parent|t)\b/u)
+  })
+
+  it('blocks active checks for every mode and passive recovery only for conservative admission', async () => {
+    const { db, sessionId } = await openMemoryDb({ leadAgentId: 'claude' })
+    const repo = db.conversationRepository
+    const lead = beginLeadRun(db, sessionId, 'Check')
+    completeRun(db, sessionId, lead.id, 'claude')
+    for (const state of ['recovery_required', 'checking', 'rebuilding'] as const) {
+      db.drizzle
+        .update(nativeAgentContexts)
+        .set({ continuationState: state })
+        .where(eq(nativeAgentContexts.sessionId, sessionId))
+        .run()
+      for (const mode of ['strict', 'delegated_write', 'delegation_lead_resume'] as const)
+        expect(repo.nativeRecoveryBlocksInput(sessionId, mode)).toBe(true)
+      for (const mode of [
+        'interactive_send',
+        'live_background_queue',
+        'delegated_read_only',
+      ] as const)
+        expect(repo.nativeRecoveryBlocksInput(sessionId, mode)).toBe(state !== 'recovery_required')
+    }
+  })
+
+  it.each(['role_cli_unavailable', 'prep_timeout', 'handoff_failed'] as const)(
+    'classifies previous pre-launch failures by exact code (%s)',
+    async (declineCode) => {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+      })
+      const repo = db.conversationRepository
+      const parent = beginLeadRun(db, sessionId, 'Review')
+      const request = {
+        sessionId,
+        rootUserMessageId: parent.userMessageId,
+        roleSlug: 'advisor',
+        goal: 'Review',
+        doneCriteria: 'Report',
+      }
+      const first = repo.enqueueRoleDelegation({
+        ...request,
+        parentRunId: parent.id,
+        nativeCallId: 'first',
+      })
+      if (!first.ok) throw new Error(first.code)
+      completeRun(db, sessionId, parent.id, 'claude')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: first.delegationId,
+        status: 'failed',
+        declineCode,
+        declineReason: 'role_cli_unavailable: untrusted detail',
+      })
+      const resume = repo.beginDelegationResumeLeadRun({ delegationId: first.delegationId })!
+      const next = repo.enqueueRoleDelegation({
+        ...request,
+        parentRunId: resume.run.id,
+        nativeCallId: 'next',
+      })
+      const expectedNext =
+        declineCode === 'role_cli_unavailable'
+          ? { ok: false, code: 'role_cli_unavailable' }
+          : { ok: true }
+      expect(next).toMatchObject(expectedNext)
+    },
+  )
+
+  it('allows manual_retry past persistent writer unknown+recovery_required and allows automatic read-only Lead resume past historical write unknown', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+      extraRoles: [makeCoderRole()],
+    })
+    const repo = db.conversationRepository
+    // 1. Manual retry after persistent write specialist ends unknown + Lead/coder passive recovery_required.
+    const lead1 = beginLeadRun(db, sessionId, 'Implement patch')
+    const writeDel = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: lead1.userMessageId,
+      parentRunId: lead1.id,
+      nativeCallId: 'coder-retry',
+      roleSlug: 'coder',
+      goal: 'Edit file',
+      doneCriteria: 'Done',
+    })
+    if (!writeDel.ok) throw new Error(writeDel.code)
+    completeRun(db, sessionId, lead1.id, 'claude')
+    repo.prepareDelegationApproval(writeDel.delegationId, true)
+    repo.recordDelegationDecision({
+      sessionId,
+      delegationId: writeDel.delegationId,
+      decision: 'allow_once',
+      expectedPromptId: repo.getRoleDelegation(writeDel.delegationId)!.approvalPrompt!.promptId,
+      isGitRepo: true,
+    })
+    const writer = repo.beginDelegatedSpecialistRun({
+      delegationId: writeDel.delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: true },
+    })
+    if (!writer.ok) throw new Error(writer.reason)
+    db.drizzle.run(sql`
+      UPDATE agent_runs
+      SET status = 'interrupted', dispatch_phase = 'ended', native_effects_state = 'unknown'
+      WHERE id = ${writer.run.id}
+    `)
+    repo.settleDelegatedSpecialistRun({
+      delegationId: writeDel.delegationId,
+      status: 'failed',
+      expectedSpecialistRunId: writer.run.id,
+      declineCode: 'background_work_unconfirmed',
+    })
+    db.drizzle.run(sql`
+      UPDATE native_agent_contexts
+      SET continuation_state = 'recovery_required'
+      WHERE session_id = ${sessionId}
+    `)
+    expect(() =>
+      repo.beginDelegationResumeLeadRun({ delegationId: writeDel.delegationId }),
+    ).toThrow(/could not be confirmed/u)
+    const manualResumed = repo.beginDelegationResumeLeadRun({
+      delegationId: writeDel.delegationId,
+      trigger: 'manual_retry',
+    })
+    expect(manualResumed?.run.id).toBeTruthy()
+    expect(repo.nativeContext(sessionId, 'claude', LEAD_ROLE_ID)?.continuationState).toBe('ready')
+    completeRun(db, sessionId, manualResumed!.run.id, 'claude')
+
+    // 2. Automatic read-only Lead resume succeeds past an earlier write run left unknown.
+    const { db: db2, sessionId: sid2 } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+    })
+    const repo2 = db2.conversationRepository
+    const priorWrite = beginLeadRun(db2, sid2, 'Interrupted write')
+    db2.drizzle.run(sql`
+      UPDATE agent_runs
+      SET status = 'interrupted', dispatch_phase = 'ended', native_effects_state = 'unknown'
+      WHERE id = ${priorWrite.id}
+    `)
+    const roLead = repo2.beginRun({
+      sessionId: sid2,
+      clientMessageId: randomUUID(),
+      content: 'Read-only planning',
+      agentId: 'claude',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: repo2.read(sid2).commentsRevision,
+      turnWriteAccess: 'read_only',
+    }).run
+    const advDel = repo2.enqueueRoleDelegation({
+      sessionId: sid2,
+      rootUserMessageId: roLead.userMessageId,
+      parentRunId: roLead.id,
+      nativeCallId: 'adv-ro',
+      roleSlug: 'advisor',
+      goal: 'Review plan',
+      doneCriteria: 'Done',
+    })
+    if (!advDel.ok) throw new Error(advDel.code)
+    completeRun(db2, sid2, roLead.id, 'claude')
+    const advRun = repo2.beginDelegatedSpecialistRun({
+      delegationId: advDel.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!advRun.ok) throw new Error(advRun.reason)
+    completeRun(db2, sid2, advRun.run.id, 'codex')
+    repo2.settleDelegatedSpecialistRun({
+      delegationId: advDel.delegationId,
+      status: 'completed',
+      expectedSpecialistRunId: advRun.run.id,
+      outcomeKind: 'done',
+      resultSummary: 'Looks solid.',
+    })
+    const roResumed = repo2.beginDelegationResumeLeadRun({ delegationId: advDel.delegationId })
+    expect(roResumed?.run.turnWriteAccess).toBe('read_only')
+  })
+})
+
 describe('Delegation decision and delivery boundaries', () => {
   it.each([
     ['ask', 'full', 'ask'],
@@ -265,15 +623,20 @@ describe('Delegation decision and delivery boundaries', () => {
       if (!request.ok) throw new Error(request.code)
       completeRun(db, sessionId, lead.id, 'claude')
       const { delegationId } = request
-      const expectedApprovalKind = decision === 'allow_session' ? 'write_git' : 'limit_write'
-      repo.markDelegationAwaitingApproval(delegationId, expectedApprovalKind)
+      const waiting = repo.prepareDelegationApproval(delegationId, true)!
+      const expectedPromptId = waiting.delegation.approvalPrompt!.promptId
+      if (decision === 'disable_limit_and_allow') {
+        db.drizzle.run(
+          sql`UPDATE role_delegations SET approval_prompt_json=json_set(approval_prompt_json,'$.baseKind','limit_exceeded') WHERE id=${delegationId}`,
+        )
+      }
       db.drizzle.run(
         sql`UPDATE native_agent_contexts SET binding_generation=binding_generation+1 WHERE session_id=${sessionId} AND role_id='lead'`,
       )
       const outcome = repo.recordDelegationDecision({
         sessionId,
         delegationId,
-        expectedApprovalKind,
+        expectedPromptId,
         decision,
         isGitRepo: true,
       })
@@ -282,7 +645,7 @@ describe('Delegation decision and delivery boundaries', () => {
         autoApproveWriteGrants: [],
         delegationLimitDisabled: false,
       })
-      expect(repo.getRoleDelegation(delegationId)?.declineReason).toBe('turn_superseded')
+      expect(repo.getRoleDelegation(delegationId)?.declineCode).toBe('turn_superseded')
     },
   )
 
@@ -438,6 +801,1111 @@ describe('Delegation decision and delivery boundaries', () => {
     return { db, repo, sessionId, ids, save, start, snapshots, lead, affected }
   }
 
+  it('M1C fences mixed Wake, scopes pending exemption to the live Lead and caps deferrals per batch', async () => {
+    const { db, sessionId } = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const repo = db.conversationRepository
+    const prior = beginLeadRun(db, sessionId, 'Prior work')
+    completeRun(db, sessionId, prior.id, 'claude')
+    const lead = beginLeadRun(db, sessionId, 'Review both', {
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    })
+    const executorId = randomUUID()
+    repo.recordExecutor(lead.id, executorId)
+    const request = {
+      sessionId,
+      parentRunId: lead.id,
+      rootUserMessageId: lead.userMessageId,
+      roleSlug: 'advisor',
+      goal: 'Check both files',
+      doneCriteria: 'Cite evidence',
+    }
+    const ids = [1, 2].map((index) => {
+      const result = repo.enqueueRoleDelegation({ ...request, nativeCallId: 'ordinary-' + index })
+      if (!result.ok) throw new Error(result.code)
+      return result.delegationId
+    })
+    completeRun(db, sessionId, lead.id, 'claude', 'Reviewing', 'pending')
+    const expectedHandoff = {
+      runId: lead.id,
+      executorId,
+      nativeSessionId: repo.findRun(lead.id)!.nativeSessionId!,
+      bindingGeneration: 1,
+    }
+    expect(
+      repo.enqueueWakeRoleDelegation({ ...request, nativeCallId: 'claude:wake:late' }),
+    ).toMatchObject({ ok: false, code: 'turn_superseded' })
+    expect(repo.listDelegationsForParentRun(lead.id)).toHaveLength(2)
+    const gate = () => repo.bindingWriteGate(sessionId, LEAD_ROLE_ID, { expectedHandoff })
+    expect(repo.bindingWriteGate(sessionId, LEAD_ROLE_ID)).toEqual({
+      kind: 'active',
+      blockingRunId: lead.id,
+    })
+    expect(
+      repo.bindingWriteGate(sessionId, LEAD_ROLE_ID, {
+        expectedHandoff: { ...expectedHandoff, executorId: randomUUID() },
+      }).kind,
+    ).toBe('active')
+    expect(gate()).toEqual({ kind: 'clear' })
+    for (const mode of ['delegated_read_only', 'delegation_lead_resume'] as const) {
+      const scope = { parentRunId: lead.id, expectedHandoff }
+      expect(repo.nativeRecoveryBlocksInput(sessionId, mode)).toBe(true)
+      expect(repo.nativeRecoveryBlocksInput(sessionId, mode, scope)).toBe(false)
+      expect(
+        repo.nativeRecoveryBlocksInput(sessionId, mode, {
+          ...scope,
+          expectedHandoff: { ...expectedHandoff, executorId: randomUUID() },
+        }),
+      ).toBe(true)
+    }
+    expect(repo.metadataPatch(sessionId).fanoutBatch?.members.map((m) => m.canSkip)).toEqual([
+      true,
+      true,
+    ])
+    expect(repo.skipQueuedReadOnlyDelegation({ sessionId, delegationId: ids[1]! }).action).toBe(
+      'skipped',
+    )
+    const delegationId = ids[0]!
+    const authorization = { mode: 'auto' as const, isGitRepo: true }
+    expect(() => repo.beginDelegatedSpecialistRun({ delegationId, authorization })).toThrow(
+      /background/u,
+    )
+    const started = repo.beginDelegatedSpecialistRun({
+      delegationId,
+      authorization,
+      expectedBackground: expectedHandoff,
+    })
+    if (!started.ok) throw new Error(started.reason)
+    completeRun(db, sessionId, started.run.id, 'codex')
+    repo.settleDelegatedSpecialistRun({
+      delegationId,
+      expectedSpecialistRunId: started.run.id,
+      status: 'completed',
+      outcomeKind: 'done',
+    })
+    repo.recordNativeEffects(prior.id, 'unknown')
+    expect(gate()).toMatchObject({
+      kind: 'unconfirmed',
+      blockingRunId: prior.id,
+      bindingGeneration: 1,
+      riskFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
+    })
+    const resume = () => repo.beginDelegationResumeLeadRun({ delegationId, expectedHandoff })!
+    expect(resume).toThrow(/could not be confirmed/u)
+    repo.recordNativeEffects(prior.id, 'pending')
+    expect(gate()).toEqual({ kind: 'active', blockingRunId: prior.id })
+    repo.recordNativeEffects(prior.id, 'settled')
+    for (const attempt of [1, 2]) {
+      const { run } = resume()
+      expect(run.turnWriteAccess).toBe('write')
+      expect(repo.returnUnsentRunInput(sessionId, run.id)).toBeUndefined()
+      expect(
+        repo.revertUnstartedDelegationResumeLeadRun({
+          sessionId,
+          runId: run.id,
+          disposition: 'defer_handoff',
+          reason: 'handoff unavailable',
+        }).reverted,
+      ).toBe(true)
+      for (const id of ids) {
+        const row = repo.getRoleDelegation(id)!
+        expect(row.resumeLeadRunId).toBeNull()
+        expect(Boolean(row.resumeFailedAt)).toBe(attempt === 2)
+        expect(Boolean(row.resumeClaimedAt)).toBe(attempt === 2)
+      }
+    }
+  })
+
+  it('M1C keeps a writer queued even with the exact live parent identity', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      extraRoles: [makeCoderRole()],
+    })
+    const repo = db.conversationRepository
+    const lead = beginLeadRun(db, sessionId, 'Change a file')
+    const executorId = randomUUID()
+    repo.recordExecutor(lead.id, executorId)
+    const request = {
+      sessionId,
+      parentRunId: lead.id,
+      rootUserMessageId: lead.userMessageId,
+      nativeCallId: 'ordinary-write',
+      roleSlug: 'coder',
+      goal: 'Edit docs',
+      doneCriteria: 'Review changes',
+    }
+    const writer = repo.enqueueRoleDelegation(request)
+    if (!writer.ok) throw new Error(writer.code)
+    completeRun(db, sessionId, lead.id, 'claude', 'Working', 'pending')
+    expect(() =>
+      repo.beginDelegatedSpecialistRun({
+        delegationId: writer.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+        expectedBackground: {
+          runId: lead.id,
+          executorId,
+          bindingGeneration: 1,
+          nativeSessionId: repo.findRun(lead.id)!.nativeSessionId!,
+        },
+      }),
+    ).toThrow(/background/u)
+    const queued = repo.getRoleDelegation(writer.delegationId)!
+    expect(queued.status).toBe('queued_on_turn')
+    expect(queued.specialistRunId).toBeUndefined()
+    expect(repo.read(sessionId).runs.map((run) => run.id)).toEqual([lead.id])
+  })
+
+  it('0137 upgrades populated 0136 approvals without granting consent to prior writes', () => {
+    const raw = new Database(':memory:')
+    try {
+      raw.transaction(() => {
+        for (const migration of allMigrations.slice(0, 137))
+          for (const statement of migration.sql) raw.exec(statement)
+      })()
+      raw.exec(`
+        INSERT INTO projects(id,name,directory_path,kind,created_at)
+          VALUES('p','Fixture','/tmp/pact-0137','git','${now}');
+        INSERT INTO sessions(id,project_id,title,status,settings_revision,last_seen_message_sequence,created_at,updated_at)
+          VALUES('s','p','Fixture','idle',1,0,'${now}','${now}');
+        INSERT INTO conversation_messages(id,session_id,role,content,state,sequence,created_at,updated_at)
+          VALUES('m','s','user','Review','complete',1,'${now}','${now}');
+        INSERT INTO agent_runs(id,session_id,user_message_id,agent_id,status,attempt_count,settings_revision,
+          permission_mode,role_id,role_capability,role_persistence,turn_write_access,context_mode,created_at,updated_at)
+          VALUES('r','s','m','claude','completed',1,1,'ask','lead','write','persistent','write','incremental_handoff','${now}','${now}');
+      `)
+      const insert = raw.prepare(`INSERT INTO role_delegations
+        (id,session_id,root_user_message_id,parent_run_id,native_call_id,turn_sequence_ordinal,target_role_id,
+        target_role_slug,target_role_display_name,target_role_revision,target_agent_id,capability,role_persistence,
+        turn_write_access,context_mode,goal,done_criteria,status,approval_kind,clarification_json,created_at,updated_at)
+        VALUES (?,'s','m','r',?,?,'coder','coder','Coder',1,'codex','write','persistent',
+          'write','incremental_handoff','Edit','Done',?,?,?, ?,?)`)
+      const cases = [
+        ['awaiting_approval', 'write_non_git', null],
+        ['approved', 'write_git', null],
+        ['awaiting_approval', 'limit_write', null],
+        ['awaiting_approval', 'read_only_ask', 'pending_user'],
+        ['running', 'read_only_ask', 'pending_lead'],
+        ...['completed', 'declined', 'failed', 'cancelled'].map((status) => [
+          status,
+          'write_git',
+          null,
+        ]),
+      ]
+      cases.forEach(([status, kind, clar], index) =>
+        insert.run(
+          randomUUID(),
+          randomUUID(),
+          index + 1,
+          status,
+          kind,
+          clar ? JSON.stringify({ status: clar, question: 'Which?' }) : null,
+          now,
+          now,
+        ),
+      )
+      raw.transaction(() => {
+        for (const statement of allMigrations[137]!.sql) raw.exec(statement)
+      })()
+      const tableInfo = raw.pragma('table_info(role_delegations)')
+      expect(tableInfo).not.toContainEqual(expect.objectContaining({ name: 'approval_kind' }))
+      expect(raw.pragma('foreign_key_check')).toEqual([])
+      const rows = raw
+        .prepare('SELECT approval_prompt_json FROM role_delegations ORDER BY turn_sequence_ordinal')
+        .pluck()
+        .all()
+      const prompts = rows.slice(0, 3).map((value) => JSON.parse(String(value)))
+      expect(prompts).toEqual([
+        { promptId: expect.any(String), baseKind: 'write_non_git', noGitUndo: true },
+        { promptId: expect.any(String), baseKind: 'write_git' },
+        { promptId: expect.any(String), baseKind: 'limit_exceeded' },
+      ])
+      expect(new Set(prompts.map((prompt) => prompt.promptId)).size).toBe(3)
+      expect(rows.slice(3)).toEqual(Array(cases.length - 3).fill(null))
+    } finally {
+      raw.close()
+    }
+  })
+
+  it.each(['same', 'changed', 'settled', 'pure', 'new'] as const)(
+    '7759fcf1 binds one-shot consent to the %s writer risk',
+    async (variant) => {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        leadPermissionMode: variant === 'pure' ? 'auto' : 'ask',
+        extraRoles: [makeCoderRole()],
+      })
+      const repo = db.conversationRepository
+      const role = db.sessionRepository
+        .find(sessionId)!
+        .settings.roles.find((r) => r.slug === 'coder')!
+      const prior = beginLeadRun(db, sessionId, 'Previous edit', {
+        agentId: 'codex',
+        roleId: role.id,
+        roleSlug: role.slug,
+        roleDisplayName: role.displayName,
+      })
+      repo.applyEvent(sessionId, prior.id, {
+        type: 'session.started',
+        agentId: 'codex',
+        nativeSessionId: 'prior-writer',
+      })
+      repo.recordDispatch(prior.id, 'accepted', 'prior-writer', randomUUID())
+      repo.recordNativeEffects(prior.id, 'pending')
+      repo.recoverInterruptedRuns()
+      repo.setContinuation(
+        sessionId,
+        'codex',
+        'recovery_required',
+        'unknown',
+        1,
+        undefined,
+        role.id,
+      )
+      expect(repo.findRun(prior.id)).toMatchObject({
+        status: 'interrupted',
+        nativeEffectsState: 'unknown',
+      })
+      const parent = beginLeadRun(db, sessionId, 'New edit', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      const requested = repo.enqueueRoleDelegation({
+        sessionId,
+        parentRunId: parent.id,
+        rootUserMessageId: parent.userMessageId,
+        nativeCallId: 'next',
+        roleSlug: 'coder',
+        goal: 'Implement',
+        doneCriteria: 'Test',
+      })
+      if (!requested.ok) throw new Error(requested.code)
+      const { delegationId } = requested
+      completeRun(db, sessionId, parent.id, 'claude')
+      const start = (mode: 'auto' | 'user_approved') =>
+        repo.beginDelegatedSpecialistRun({
+          delegationId,
+          authorization: { mode, isGitRepo: true },
+        })
+      let preApprovalSummary: {
+        readonly hadPriorWrite?: boolean
+        readonly reclassifiedAction?: string
+        readonly rotatedPromptId?: boolean
+        readonly autoStartResult?: unknown
+      }
+      if (variant === 'new') {
+        db.drizzle
+          .update(agentRuns)
+          .set({
+            dispatchPhase: 'ended',
+            nativeEffectsState: 'settled',
+            nativeOutcome: 'interrupted',
+          })
+          .where(eq(agentRuns.id, prior.id))
+          .run()
+        const first = repo.prepareDelegationApproval(delegationId, true)!.delegation.approvalPrompt!
+        repo.recordNativeEffects(prior.id, 'unknown')
+        const reclassified = repo.recordDelegationDecision({
+          sessionId,
+          delegationId,
+          decision: 'allow_session',
+          expectedPromptId: first.promptId,
+          isGitRepo: true,
+        })
+        preApprovalSummary = {
+          hadPriorWrite: Boolean(first.unconfirmedPriorWrite),
+          reclassifiedAction: reclassified.action,
+          rotatedPromptId:
+            repo.getRoleDelegation(delegationId)?.approvalPrompt?.promptId !== first.promptId,
+        }
+      } else {
+        preApprovalSummary = {
+          autoStartResult: start('auto'),
+        }
+      }
+      expect(preApprovalSummary).toMatchObject(
+        variant === 'new'
+          ? { hadPriorWrite: false, reclassifiedAction: 'reclassified', rotatedPromptId: true }
+          : { autoStartResult: { ok: false, reason: 'reapproval_required' } },
+      )
+      const read = () => repo.getRoleDelegation(delegationId)!
+      const raw = () =>
+        db.drizzle
+          .select({ value: roleDelegations.approvalPromptJson })
+          .from(roleDelegations)
+          .where(eq(roleDelegations.id, delegationId))
+          .get()!.value
+      const initial = read().approvalPrompt!
+      expect(initial).toEqual({
+        promptId: expect.any(String),
+        ...(variant === 'pure' ? {} : { baseKind: 'write_git' }),
+        unconfirmedPriorWrite: true,
+      })
+      expect(JSON.parse(raw()!).risk).toMatchObject({
+        bindingGeneration: 1,
+        fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/u),
+      })
+      expect(repo.prepareDelegationApproval(delegationId, true)?.delegation.approvalPrompt).toEqual(
+        initial,
+      )
+      const decide = (
+        expectedPromptId: string,
+        decision: 'allow_once' | 'allow_session' | 'disable_limit_and_allow' | 'decline',
+      ) =>
+        repo.recordDelegationDecision({
+          sessionId,
+          delegationId,
+          decision,
+          expectedPromptId,
+          isGitRepo: true,
+        })
+      expect(() => decide('stale', 'decline')).toThrow(/expired/u)
+      expect(() => decide(initial.promptId, 'allow_session')).toThrow(/unavailable/u)
+      expect(() => decide(initial.promptId, 'disable_limit_and_allow')).toThrow(/unavailable/u)
+      expect(decide(initial.promptId, 'allow_once').action).toBe('approved')
+      expect(read().approvalPrompt).toEqual(initial)
+      expect(db.sessionRepository.readDelegationPolicy(sessionId)).toMatchObject({
+        autoApproveWriteGrants: [],
+        delegationLimitDisabled: false,
+      })
+      const blocked = () =>
+        repo.nativeRecoveryBlocksInput(sessionId, 'delegated_write', {
+          approvedDelegationId: delegationId,
+          parentRunId: parent.id,
+        })
+      expect(blocked()).toBe(false)
+      expect(
+        repo.nativeRecoveryBlocksInput(sessionId, 'delegated_write', {
+          approvedDelegationId: delegationId,
+          parentRunId: randomUUID(),
+        }),
+      ).toBe(true)
+      repo.recordNativeEffects(prior.id, 'pending')
+      expect(blocked()).toBe(true)
+      expect(() => start('user_approved')).toThrow(/background/u)
+      repo.recordNativeEffects(prior.id, 'unknown')
+      repo.setContinuation(sessionId, 'codex', 'checking', undefined, 1, undefined, role.id)
+      expect(blocked()).toBe(true)
+      repo.setContinuation(
+        sessionId,
+        'codex',
+        'recovery_required',
+        'unknown',
+        1,
+        undefined,
+        role.id,
+      )
+      repo.recordNativeEffects(parent.id, 'unknown')
+      expect(blocked()).toBe(true)
+      repo.recordNativeEffects(parent.id, 'settled')
+      let postApprovalSummary: Record<string, unknown> = {}
+      if (variant === 'changed') {
+        db.drizzle
+          .update(agentRuns)
+          .set({ executorId: randomUUID() })
+          .where(eq(agentRuns.id, prior.id))
+          .run()
+        const blockedAfterChange = blocked()
+        const startAfterChange = start('user_approved')
+        const fresh = read().approvalPrompt!
+        const statusAfterChange = read().status
+        let staleRejected = false
+        try {
+          decide(initial.promptId, 'allow_once')
+        } catch (error) {
+          staleRejected = /expired/u.test(String(error))
+        }
+        const freshDecision = decide(fresh.promptId, 'allow_once').action
+        postApprovalSummary = {
+          blockedAfterChange,
+          startAfterChange,
+          statusAfterChange,
+          rotated: fresh.promptId !== initial.promptId,
+          staleRejected,
+          freshDecision,
+        }
+      } else if (variant === 'settled') {
+        db.drizzle
+          .update(agentRuns)
+          .set({
+            nativeEffectsState: 'settled',
+            nativeOutcome: 'interrupted',
+            dispatchPhase: 'ended',
+          })
+          .where(eq(agentRuns.id, prior.id))
+          .run()
+        postApprovalSummary = {
+          gateKind: repo.bindingWriteGate(sessionId, role.id).kind,
+        }
+      }
+      expect(postApprovalSummary).toMatchObject(
+        variant === 'changed'
+          ? {
+              blockedAfterChange: true,
+              startAfterChange: { ok: false, reason: 'reapproval_required' },
+              statusAfterChange: 'awaiting_approval',
+              rotated: true,
+              staleRejected: true,
+              freshDecision: 'approved',
+            }
+          : variant === 'settled'
+            ? { gateKind: 'clear' }
+            : {},
+      )
+      expect(start('user_approved')).toMatchObject({ ok: true, run: { roleId: role.id } })
+      expect(raw()).toBeNull()
+      expect(read().approvalPrompt).toBeUndefined()
+      expect(repo.nativeContext(sessionId, 'codex', role.id)?.continuationState).toBe('ready')
+      expect(() => start('user_approved')).toThrow(/already started/u)
+    },
+  )
+
+  it('7759fcf1 fingerprints all unsuperseded passive runs on repeated crashes and unblocks Continue once', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+      leadPermissionMode: 'auto',
+      extraRoles: [makeCoderRole()],
+    })
+    const repo = db.conversationRepository
+    const role = db.sessionRepository
+      .find(sessionId)!
+      .settings.roles.find((r) => r.slug === 'coder')!
+
+    // 1. Run 1 interrupts with unknown effects (gen 1).
+    const run1 = beginLeadRun(db, sessionId, 'First edit', {
+      agentId: 'codex',
+      roleId: role.id,
+      roleSlug: role.slug,
+      roleDisplayName: role.displayName,
+    })
+    repo.applyEvent(sessionId, run1.id, {
+      type: 'session.started',
+      agentId: 'codex',
+      nativeSessionId: 'coder-thread-1',
+    })
+    repo.recordDispatch(run1.id, 'accepted', 'coder-thread-1', randomUUID())
+    repo.recordNativeEffects(run1.id, 'pending')
+    repo.recoverInterruptedRuns()
+    repo.setContinuation(sessionId, 'codex', 'recovery_required', 'unknown', 1, undefined, role.id)
+
+    // 2. Delegation A approved via Continue once -> Run 2 ALSO crashes with unknown effects (gen 1).
+    const parentA = beginLeadRun(db, sessionId, 'Lead asks coder A', {
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    })
+    const delA = repo.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: parentA.id,
+      rootUserMessageId: parentA.userMessageId,
+      nativeCallId: 'call-a',
+      roleSlug: 'coder',
+      goal: 'Fix A',
+      doneCriteria: 'Done A',
+    })
+    if (!delA.ok) throw new Error(delA.code)
+    completeRun(db, sessionId, parentA.id, 'claude')
+    expect(
+      repo.beginDelegatedSpecialistRun({
+        delegationId: delA.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      }),
+    ).toMatchObject({ ok: false, reason: 'reapproval_required' })
+    const promptA = repo.getRoleDelegation(delA.delegationId)!.approvalPrompt!
+    expect(
+      repo.recordDelegationDecision({
+        sessionId,
+        delegationId: delA.delegationId,
+        decision: 'allow_once',
+        expectedPromptId: promptA.promptId,
+        isGitRepo: true,
+      }).action,
+    ).toBe('approved')
+    const startedA = repo.beginDelegatedSpecialistRun({
+      delegationId: delA.delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: true },
+    })
+    expect(startedA.ok).toBe(true)
+    if (!startedA.ok) throw new Error('expected run2')
+    const run2 = startedA.run
+    repo.recordDispatch(run2.id, 'accepted', 'coder-thread-1', randomUUID())
+    repo.recordNativeEffects(run2.id, 'pending')
+    repo.recoverInterruptedRuns()
+    repo.setContinuation(sessionId, 'codex', 'recovery_required', 'unknown', 1, undefined, role.id)
+    repo.settleDelegatedSpecialistRun({
+      delegationId: delA.delegationId,
+      expectedSpecialistRunId: run2.id,
+      status: 'failed',
+      declineReason: 'interrupted',
+    })
+    expect(repo.getRoleDelegation(delA.delegationId)?.status).toBe('failed')
+
+    // 3. Now BOTH Run 1 and Run 2 are unsuperseded unknown runs in gen 1.
+    // Delegation B must fingerprint BOTH, approve cleanly, unblock nativeRecoveryBlocksInput,
+    // still invalidate if OLDER Run 1 mutates, and launch Run 3 once fresh prompt is approved.
+    const parentB = beginLeadRun(db, sessionId, 'Lead asks coder B', {
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    })
+    const delB = repo.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: parentB.id,
+      rootUserMessageId: parentB.userMessageId,
+      nativeCallId: 'call-b',
+      roleSlug: 'coder',
+      goal: 'Fix B',
+      doneCriteria: 'Done B',
+    })
+    if (!delB.ok) throw new Error(delB.code)
+    completeRun(db, sessionId, parentB.id, 'claude')
+    expect(
+      repo.beginDelegatedSpecialistRun({
+        delegationId: delB.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      }),
+    ).toMatchObject({ ok: false, reason: 'reapproval_required' })
+    const promptB1 = repo.getRoleDelegation(delB.delegationId)!.approvalPrompt!
+    expect(
+      repo.recordDelegationDecision({
+        sessionId,
+        delegationId: delB.delegationId,
+        decision: 'allow_once',
+        expectedPromptId: promptB1.promptId,
+        isGitRepo: true,
+      }).action,
+    ).toBe('approved')
+    expect(
+      repo.nativeRecoveryBlocksInput(sessionId, 'delegated_write', {
+        approvedDelegationId: delB.delegationId,
+        parentRunId: parentB.id,
+      }),
+    ).toBe(false)
+
+    // Mutating OLDER Run 1 changes the aggregate risk fingerprint -> blocks & forces fresh prompt.
+    db.drizzle
+      .update(agentRuns)
+      .set({ executorId: randomUUID() })
+      .where(eq(agentRuns.id, run1.id))
+      .run()
+    expect(
+      repo.nativeRecoveryBlocksInput(sessionId, 'delegated_write', {
+        approvedDelegationId: delB.delegationId,
+        parentRunId: parentB.id,
+      }),
+    ).toBe(true)
+    expect(
+      repo.beginDelegatedSpecialistRun({
+        delegationId: delB.delegationId,
+        authorization: { mode: 'user_approved', isGitRepo: true },
+      }),
+    ).toMatchObject({ ok: false, reason: 'reapproval_required' })
+    const promptB2 = repo.getRoleDelegation(delB.delegationId)!.approvalPrompt!
+    expect(promptB2.promptId).not.toBe(promptB1.promptId)
+    expect(
+      repo.recordDelegationDecision({
+        sessionId,
+        delegationId: delB.delegationId,
+        decision: 'allow_once',
+        expectedPromptId: promptB2.promptId,
+        isGitRepo: true,
+      }).action,
+    ).toBe('approved')
+    expect(
+      repo.nativeRecoveryBlocksInput(sessionId, 'delegated_write', {
+        approvedDelegationId: delB.delegationId,
+        parentRunId: parentB.id,
+      }),
+    ).toBe(false)
+    expect(
+      repo.beginDelegatedSpecialistRun({
+        delegationId: delB.delegationId,
+        authorization: { mode: 'user_approved', isGitRepo: true },
+      }),
+    ).toMatchObject({ ok: true, run: { roleId: role.id } })
+  })
+
+  it('0136 splits historical machine codes without changing diagnostic text or outcomes', () => {
+    const raw = new Database(':memory:')
+    try {
+      raw.exec('CREATE TABLE role_delegations (decline_reason TEXT, outcome_code TEXT)')
+      const insert = raw.prepare('INSERT INTO role_delegations VALUES (?, ?)')
+      insert.run('role_cli_unavailable: no binary: local', null)
+      insert.run('handoff_failed: cannot read', null)
+      insert.run('user_declined', null)
+      insert.run('unrecognized_text', 'brief_conflict')
+      insert.run(null, null)
+      for (const statement of allMigrations[136]!.sql) raw.exec(statement)
+      expect(
+        raw
+          .prepare(
+            'SELECT decline_code, decline_reason, outcome_code FROM role_delegations ORDER BY rowid',
+          )
+          .raw()
+          .all(),
+      ).toEqual([
+        ['role_cli_unavailable', 'no binary: local', null],
+        ['handoff_failed', 'cannot read', null],
+        ['user_declined', null, null],
+        [null, 'unrecognized_text', 'brief_conflict'],
+        [null, null, null],
+      ])
+    } finally {
+      raw.close()
+    }
+  })
+
+  async function pendingWriter(coldId?: string) {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+      extraRoles: [makeCoderRole()],
+    })
+    const repo = db.conversationRepository
+    // Row order is authoritative for supersession. Seed old work before the parent.
+    if (coldId) {
+      db.drizzle
+        .insert(agentRuns)
+        .values({
+          id: coldId,
+          sessionId,
+          userMessageId: randomUUID(),
+          agentId: 'codex',
+          roleId: BUILTIN_ADVISOR_ROLE_ID,
+          rolePersistence: 'ephemeral_cold',
+          turnWriteAccess: 'read_only',
+          contextMode: 'clean_brief',
+          status: 'interrupted',
+          attemptCount: 1,
+          settingsRevision: 1,
+          dispatchPhase: 'possibly_sent',
+          nativeEffectsState: 'pending',
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run()
+    }
+    const lead = beginLeadRun(db, sessionId, 'First instruction')
+    const request = {
+      sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      nativeCallId: 'coder-1',
+      roleSlug: 'coder',
+      goal: 'Change a file',
+      doneCriteria: 'Review it',
+    }
+    const result = repo.enqueueRoleDelegation(request)
+    if (!result.ok) throw new Error(result.code)
+    completeRun(db, sessionId, lead.id, 'claude')
+    const next = {
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'New direction',
+      agentId: 'claude' as const,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    }
+    const queue = () => {
+      const { inputId } = repo.writeConversationInput(
+        { type: 'begin', sessionId, clientMessageId: next.clientMessageId },
+        'sender',
+      )
+      repo.writeConversationInput(
+        { type: 'append', sessionId, inputId, offset: 0, text: next.content },
+        'sender',
+      )
+      repo.writeConversationInput({ type: 'seal', sessionId, inputId }, 'sender')
+      return repo.receiveQueuedInput({ ...next, inputId }, inputId, 'claude', 'sender', lead.id)
+    }
+    return { db, repo, sessionId, lead, request, delegationId: result.delegationId, next, queue }
+  }
+
+  it('admits the writer and Lead past unrelated cold history but rechecks pending work on each claim', async () => {
+    const coldId = randomUUID()
+    const { db, repo, sessionId, delegationId } = await pendingWriter(coldId)
+    repo.prepareDelegationApproval(delegationId, true)
+    repo.recordDelegationDecision({
+      sessionId,
+      delegationId,
+      decision: 'allow_once',
+      expectedPromptId: repo.getRoleDelegation(delegationId)!.approvalPrompt!.promptId,
+      isGitRepo: true,
+    })
+    const start = () =>
+      repo.beginDelegatedSpecialistRun({
+        delegationId,
+        authorization: { mode: 'user_approved', isGitRepo: true },
+      })
+    expect(() => start()).toThrow(/recovery/u)
+    repo.recordNativeEffects(coldId, 'unknown')
+    const writer = start()
+    if (!writer.ok) throw new Error(writer.reason)
+    completeRun(db, sessionId, writer.run.id, 'codex')
+    repo.settleDelegatedSpecialistRun({
+      delegationId,
+      expectedSpecialistRunId: writer.run.id,
+      status: 'completed',
+      outcomeKind: 'done',
+    })
+    repo.recordNativeEffects(coldId, 'pending')
+    expect(() => repo.beginDelegationResumeLeadRun({ delegationId })).toThrow(
+      /could not be confirmed/u,
+    )
+    expect(repo.getRoleDelegation(delegationId)?.resumeClaimedAt).toBeNull()
+    repo.recordNativeEffects(coldId, 'unknown')
+    expect(repo.beginDelegationResumeLeadRun({ delegationId })?.run.roleId).toBe(LEAD_ROLE_ID)
+    expect(repo.findRun(coldId)?.nativeEffectsState).toBe('unknown')
+  })
+
+  it('commits the direct write revocation and its bounded fact only if the new Run commits', async () => {
+    const { repo, sessionId, delegationId, request, next } = await pendingWriter()
+    repo.prepareDelegationApproval(delegationId, true)
+    const facts = [
+      {
+        roleSlug: 'coder',
+        status: 'cancelled',
+        reason: 'superseded_by_user_input',
+        started: false,
+      },
+    ]
+    expect(() =>
+      repo.beginRun({
+        ...next,
+        assertSupersededDelegationsFit: () => {
+          throw new Error('budget exceeded')
+        },
+      }),
+    ).toThrow('budget exceeded')
+    expect(repo.getRoleDelegation(delegationId)?.status).toBe('awaiting_approval')
+    const started = repo.beginRun(next)
+    expect(started.supersededDelegations).toEqual(facts)
+    expect(repo.getRoleDelegation(delegationId)).toMatchObject({
+      status: 'cancelled',
+      declineCode: 'superseded_by_user_input',
+      resumeClaimedAt: expect.any(String),
+    })
+    expect(
+      repo.enqueueWakeRoleDelegation({ ...request, nativeCallId: 'claude:wake:old' }),
+    ).toMatchObject({ ok: false, declineCode: 'superseded_by_user_input' })
+    expect(repo.beginRun(next).created).toBe(false)
+    expect(repo.listDelegationsForSession(sessionId)).toHaveLength(1)
+  })
+
+  it('revokes an approved write on queue receipt, rejects stale claims and never revives it on removal', async () => {
+    const { repo, sessionId, delegationId, request, next, queue } = await pendingWriter()
+    repo.prepareDelegationApproval(delegationId, true)
+    repo.recordDelegationDecision({
+      sessionId,
+      delegationId,
+      decision: 'allow_once',
+      expectedPromptId: repo.getRoleDelegation(delegationId)!.approvalPrompt!.promptId,
+      isGitRepo: true,
+    })
+    expect(repo.getRoleDelegation(delegationId)?.status).toBe('approved')
+    queue()
+    expect(repo.readReceivedInput(sessionId)?.metadata.supersededWriteDelegationIds).toEqual([
+      delegationId,
+    ])
+    expect(repo.enqueueRoleDelegation({ ...request, nativeCallId: 'late' })).toMatchObject({
+      ok: false,
+      declineCode: 'superseded_by_user_input',
+    })
+    repo.removeQueuedConversationMessage({
+      sessionId,
+      inputId: next.clientMessageId,
+      expectedRevision: repo.queueState(sessionId).revision,
+      operationId: randomUUID(),
+    })
+    expect(repo.getRoleDelegation(delegationId)).toMatchObject({
+      status: 'cancelled',
+      declineCode: 'superseded_by_user_input',
+    })
+    expect(() =>
+      repo.beginDelegatedSpecialistRun({
+        delegationId,
+        authorization: { mode: 'user_approved', isGitRepo: true },
+      }),
+    ).toThrow(/settled/)
+  })
+
+  it('rolls back write cancellation on failed queue insertion and uses indexed authorization checks', async () => {
+    const { db, repo, sessionId, lead, delegationId, queue } = await pendingWriter()
+    const queryPlan = db.drizzle
+      .all<{ detail: string }>(
+        sql`EXPLAIN QUERY PLAN ${supersedingUserInputQuery(sessionId, lead.id)}`,
+      )
+      .map((row) => row.detail)
+      .join('\n')
+    expect(queryPlan).toContain('collaboration_inputs_pending_session')
+    expect(queryPlan).not.toMatch(/SCAN (m|r|ev|parent|i)\b/u)
+    const filterPlan = db.drizzle.all<{ detail: string }>(
+      sql`EXPLAIN QUERY PLAN SELECT id FROM role_delegations WHERE ${unstartedWriteFilter(sessionId)}`,
+    )
+    expect(
+      filterPlan.some((row) => row.detail.includes('role_delegations_session_status_created_idx')),
+    ).toBe(true)
+    db.drizzle.run(sql`CREATE TRIGGER reject_receipt BEFORE INSERT ON collaboration_inputs
+      BEGIN SELECT RAISE(ABORT,'queue failure'); END`)
+    expect(queue).toThrow('queue failure')
+    expect(repo.getRoleDelegation(delegationId)?.status).toBe('queued_on_turn')
+    expect(repo.readReceivedInput(sessionId)).toBeUndefined()
+  })
+
+  it('does not treat side-chat sync or cross-session input as a new main user instruction', async () => {
+    const { db, repo, sessionId, lead, delegationId, next } = await pendingWriter()
+    const side = repo.beginRun({
+      ...next,
+      originSideChat: {
+        sideChatId: randomUUID(),
+        cutoffId: randomUUID(),
+        sideChatTitle: 'Side chat',
+      },
+    })
+    expect(side.supersededDelegations).toBeUndefined()
+    completeRun(db, sessionId, side.run.id, 'claude')
+    const cross = repo.beginRun({
+      ...next,
+      clientMessageId: randomUUID(),
+      originCrossSession: {
+        kind: 'sent',
+        sourceSessionId: randomUUID(),
+        sourceProjectId: randomUUID(),
+        sourceSessionTitle: 'From',
+        sourceProjectName: 'Project',
+        sourceRunId: null,
+        actionId: randomUUID(),
+        crossProject: false,
+        hopDepth: 1,
+      },
+    })
+    expect(cross.supersededDelegations).toBeUndefined()
+    expect(hasSupersedingUserInputTx(db.drizzle, sessionId, lead.id)).toBe(false)
+    expect(repo.getRoleDelegation(delegationId)?.status).toBe('queued_on_turn')
+  })
+
+  it('preserves a started writer on queue receipt and parent background stop', async () => {
+    const { repo, sessionId, lead, delegationId, queue } = await pendingWriter()
+    repo.prepareDelegationApproval(delegationId, true)
+    repo.recordDelegationDecision({
+      sessionId,
+      delegationId,
+      decision: 'allow_once',
+      expectedPromptId: repo.getRoleDelegation(delegationId)!.approvalPrompt!.promptId,
+      isGitRepo: true,
+    })
+    const writer = repo.beginDelegatedSpecialistRun({
+      delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: true },
+    })
+    if (!writer.ok) throw new Error(writer.reason)
+    queue()
+    expect(repo.readReceivedInput(sessionId)?.metadata.supersededDelegations).toBeUndefined()
+    repo.cancelDelegationsForStop(sessionId, { scope: 'parent_background', runId: lead.id })
+    expect(repo.getRoleDelegation(delegationId)).toMatchObject({
+      status: 'running',
+      specialistRunId: writer.run.id,
+    })
+  })
+
+  it('checks a queued instruction inside the last specialist claim transaction', async () => {
+    const { db, repo, delegationId, queue } = await pendingWriter()
+    queue()
+    // Model an older database where a receipt and a stale unclaimed write coexist.
+    db.drizzle.run(
+      sql`UPDATE role_delegations SET status='queued_on_turn', decline_code=NULL, resume_claimed_at=NULL WHERE id=${delegationId}`,
+    )
+    const result = repo.beginDelegatedSpecialistRun({
+      delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    expect(result).toMatchObject({
+      ok: false,
+      delegation: { status: 'cancelled', declineCode: 'superseded_by_user_input' },
+    })
+    expect(repo.getRoleDelegation(delegationId)?.specialistRunId).toBeUndefined()
+  })
+
+  it('distinguishes parent background, specialist and session Stop without crossing sibling scopes', async () => {
+    const writer = await pendingWriter()
+    writer.repo.cancelDelegationsForStop(writer.sessionId, {
+      scope: 'parent_background',
+      runId: randomUUID(),
+    })
+    expect(writer.repo.getRoleDelegation(writer.delegationId)?.status).toBe('queued_on_turn')
+    writer.repo.cancelDelegationsForStop(writer.sessionId, {
+      scope: 'parent_background',
+      runId: writer.lead.id,
+    })
+    expect(writer.repo.getRoleDelegation(writer.delegationId)?.declineCode).toBe(
+      'parent_background_stopped',
+    )
+
+    const { db, repo, sessionId, lead, ids, start } = await queuedBatch(3)
+    const question = start(ids[0]!)
+    if (!question.ok) throw new Error(question.reason)
+    completeRun(db, sessionId, question.run.id, 'codex')
+    repo.recordDelegationClarification({
+      delegationId: ids[0]!,
+      expectedSpecialistRunId: question.run.id,
+      status: 'pending_user',
+      question: 'Which section?',
+    })
+    const running = start(ids[1]!)
+    if (!running.ok) throw new Error(running.reason)
+    expect(
+      repo.cancelDelegationsForStop(sessionId, { scope: 'parent_background', runId: lead.id })
+        .cancelledIds,
+    ).toEqual([])
+    expect(repo.getRoleDelegation(ids[1]!)?.status).toBe('running')
+    repo.cancelDelegationsForStop(sessionId, { scope: 'specialist', runId: running.run.id })
+    expect(repo.getRoleDelegation(ids[1]!)?.declineCode).toBe('user_stopped_specialist')
+    expect(repo.getRoleDelegation(ids[0]!)?.clarification?.status).toBe('pending_user')
+    expect(repo.getRoleDelegation(ids[2]!)?.status).toBe('queued_on_turn')
+    repo.cancelDelegationsForStop(sessionId, { scope: 'session' })
+    expect(repo.getRoleDelegation(ids[2]!)?.declineCode).toBe('user_stopped_session')
+  })
+
+  it('supersedes task-mode awaiting write delegation and clears awaitingDelegationId while preserving read-only', async () => {
+    const { db, repo, sessionId, lead, delegationId, queue } = await pendingWriter()
+    repo.prepareDelegationApproval(delegationId, true)
+    const taskNow = new Date().toISOString()
+    const baseTask = {
+      protocol: 'native-workflow-v1',
+      kind: 'plan',
+      revision: 1,
+      owner: 'claude',
+      reviewer: 'codex',
+      task: 'Implement feature',
+      stage: 'implement',
+      actor: 'claude',
+      status: 'waiting',
+      automation: 'active',
+      inputSequence: 0,
+      handledInputSequence: 0,
+      planVersion: 1,
+      discussionRounds: 0,
+      reviewCycles: 0,
+      repairAttempts: 0,
+    }
+    const taskId = randomUUID()
+    db.drizzle.run(sql`
+      INSERT INTO collaboration_tasks (id, session_id, state_json, active, updated_at)
+      VALUES (${taskId}, ${sessionId}, ${JSON.stringify({ ...baseTask, id: taskId, sessionId, runId: lead.id, taskMessageId: lead.userMessageId, awaitingDelegationId: delegationId })}, 1, ${taskNow})
+    `)
+    expect(repo.collaboration(sessionId)?.awaitingDelegationId).toBe(delegationId)
+    queue()
+    expect(repo.getRoleDelegation(delegationId)).toMatchObject({
+      status: 'cancelled',
+      declineCode: 'superseded_by_user_input',
+    })
+    expect(repo.collaboration(sessionId)?.awaitingDelegationId).toBeUndefined()
+
+    const roBatch = await queuedBatch(1)
+    const roId = roBatch.ids[0]!
+    roBatch.repo.prepareDelegationApproval(roId, true)
+    const roTaskId = randomUUID()
+    roBatch.db.drizzle.run(sql`
+      INSERT INTO collaboration_tasks (id, session_id, state_json, active, updated_at)
+      VALUES (${roTaskId}, ${roBatch.sessionId}, ${JSON.stringify({ ...baseTask, id: roTaskId, sessionId: roBatch.sessionId, runId: roBatch.lead.id, taskMessageId: roBatch.lead.userMessageId, awaitingDelegationId: roId })}, 1, ${taskNow})
+    `)
+    expect(roBatch.repo.collaboration(roBatch.sessionId)?.awaitingDelegationId).toBe(roId)
+    const roMsgId = randomUUID()
+    const { inputId: roInputId } = roBatch.repo.writeConversationInput(
+      { type: 'begin', sessionId: roBatch.sessionId, clientMessageId: roMsgId },
+      'sender',
+    )
+    roBatch.repo.writeConversationInput(
+      {
+        type: 'append',
+        sessionId: roBatch.sessionId,
+        inputId: roInputId,
+        offset: 0,
+        text: 'Follow-up instruction',
+      },
+      'sender',
+    )
+    roBatch.repo.writeConversationInput(
+      { type: 'seal', sessionId: roBatch.sessionId, inputId: roInputId },
+      'sender',
+    )
+    roBatch.repo.receiveQueuedInput(
+      {
+        sessionId: roBatch.sessionId,
+        clientMessageId: roMsgId,
+        inputId: roInputId,
+        content: 'Follow-up instruction',
+        commentIds: [],
+        expectedCommentsRevision: roBatch.repo.read(roBatch.sessionId).commentsRevision,
+      },
+      roInputId,
+      'claude',
+      'sender',
+      roBatch.lead.id,
+      true,
+    )
+    expect(roBatch.repo.getRoleDelegation(roId)?.status).toBe('awaiting_approval')
+    expect(roBatch.repo.collaboration(roBatch.sessionId)?.awaitingDelegationId).toBe(roId)
+  })
+
+  it('rejects new wake read-only delegation when a main user input is queued while preserving already-queued wake read-only', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+    })
+    const repo = db.conversationRepository
+    const lead = beginLeadRun(db, sessionId, 'First instruction')
+    completeRun(db, sessionId, lead.id, 'claude')
+    const beforeQueue = repo.enqueueWakeRoleDelegation({
+      sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      nativeCallId: 'claude:wake:before-queue',
+      roleSlug: 'advisor',
+      goal: 'Already queued read-only',
+      doneCriteria: 'Report',
+    })
+    if (!beforeQueue.ok) throw new Error(beforeQueue.code)
+    const nextMsgId = randomUUID()
+    const { inputId } = repo.writeConversationInput(
+      { type: 'begin', sessionId, clientMessageId: nextMsgId },
+      'sender',
+    )
+    repo.writeConversationInput(
+      { type: 'append', sessionId, inputId, offset: 0, text: 'New user instruction' },
+      'sender',
+    )
+    repo.writeConversationInput({ type: 'seal', sessionId, inputId }, 'sender')
+    repo.receiveQueuedInput(
+      {
+        sessionId,
+        clientMessageId: nextMsgId,
+        inputId,
+        content: 'New user instruction',
+        commentIds: [],
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      },
+      inputId,
+      'claude',
+      'sender',
+      lead.id,
+      true,
+    )
+    const afterQueue = repo.enqueueWakeRoleDelegation({
+      sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      nativeCallId: 'claude:wake:after-queue',
+      roleSlug: 'advisor',
+      goal: 'Late wake read-only',
+      doneCriteria: 'Report',
+    })
+    expect(afterQueue).toMatchObject({ ok: false, code: 'turn_superseded' })
+    const launched = repo.beginDelegatedSpecialistRun({
+      delegationId: beforeQueue.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    expect(launched).toMatchObject({ ok: true })
+  })
+
   it('shares one original definition across six active and ten queued tasks and releases it at settlement', async () => {
     const { db, repo, sessionId, ids, save, start, snapshots } = await queuedBatch()
     const original = db.sessionRepository.find(sessionId)!.settings.roles[0]!
@@ -521,7 +1989,7 @@ describe('Delegation decision and delivery boundaries', () => {
     for (const id of ids)
       expect(repo.getRoleDelegation(id)).toMatchObject({
         status: 'cancelled',
-        declineReason: 'user_stopped_role',
+        declineCode: 'user_stopped_role',
       })
     expect(repo.beginDelegationResumeLeadRun({ delegationId: ids[0]! })).toBeUndefined()
   })
@@ -551,7 +2019,7 @@ describe('Delegation decision and delivery boundaries', () => {
     ).toThrow(/cancelled or settled/)
     expect(repo.getRoleDelegation(ids[0]!)).toMatchObject({
       status: 'cancelled',
-      declineReason: 'role_definition_changed',
+      declineCode: 'role_definition_changed',
     })
   })
 
@@ -562,7 +2030,7 @@ describe('Delegation decision and delivery boundaries', () => {
     for (const id of ids)
       expect(repo.getRoleDelegation(id)).toMatchObject({
         status: 'cancelled',
-        declineReason: 'role_definition_changed',
+        declineCode: 'role_definition_changed',
       })
     repo.recoverCollaborationTasks()
     expect(repo.beginDelegationResumeLeadRun({ delegationId: ids[0]! })).toBeUndefined()
@@ -690,7 +2158,7 @@ describe('Delegation decision and delivery boundaries', () => {
   it('respects Stop between system cancellation and delivery', async () => {
     const { repo, ids, sessionId, save } = await queuedBatch(2)
     save('Switch providers', false, 'agy')
-    repo.cancelActiveDelegationsForStop(sessionId)
+    repo.cancelDelegationsForStop(sessionId, { scope: 'session' })
     expect(repo.listExecutableDelegationCandidates().items).toHaveLength(0)
     expect(repo.beginDelegationResumeLeadRun({ delegationId: ids[0]! })).toBeUndefined()
     expect(() => repo.retryDelegationResume({ sessionId, delegationId: ids[0]! })).toThrow(
@@ -735,7 +2203,7 @@ describe('Delegation decision and delivery boundaries', () => {
       authorization: { mode: 'auto', isGitRepo: true },
     })
     expect(started).toMatchObject({ ok: true, executionRole: session.settings.roles[0] })
-    repo.cancelActiveDelegationsForStop(sessionId)
+    repo.cancelDelegationsForStop(sessionId, { scope: 'session' })
     expect(reopened.drizzle.all(sql`SELECT revision FROM delegation_role_snapshots`)).toHaveLength(
       0,
     )
@@ -824,7 +2292,7 @@ describe('Delegation decision and delivery boundaries', () => {
     const row = repo.getRoleDelegation(delegationId)
     expect(row).toMatchObject({
       status: 'cancelled',
-      declineReason: 'turn_superseded',
+      declineCode: 'turn_superseded',
       repoModifiedPaths: ['artifact.txt'],
     })
     expect(row?.clarification).toBeUndefined()
@@ -878,7 +2346,7 @@ describe('Delegation decision and delivery boundaries', () => {
     })
     expect(result.delegation).toMatchObject({
       status: 'cancelled',
-      declineReason: 'turn_superseded',
+      declineCode: 'turn_superseded',
     })
     return { repo, sessionId, delegationId, siblingId }
   }
@@ -1009,12 +2477,12 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     for (const id of ids.slice(0, 2)) {
       expect(db.conversationRepository.getRoleDelegation(id)).toMatchObject({
         status: 'cancelled',
-        declineReason: 'application_restarted',
+        declineCode: 'application_restarted',
       })
-      expect(db.conversationRepository.getRoleDelegation(id)?.approvalKind).toBeUndefined()
+      expect(db.conversationRepository.getRoleDelegation(id)?.approvalPrompt).toBeUndefined()
     }
     expect(
-      db.drizzle.all(sql`SELECT id FROM role_delegations WHERE approval_kind IS NOT NULL`),
+      db.drizzle.all(sql`SELECT id FROM role_delegations WHERE approval_prompt_json IS NOT NULL`),
     ).toHaveLength(0)
     expect(db.conversationRepository.getRoleDelegation(ids[2]!)?.status).toBe('declined')
     expect(
@@ -1689,13 +3157,14 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     db.conversationRepository.reconcileLeadTurnDelegations(implRun1.run.id, {
       planSubmitted: false,
     })
-    db.conversationRepository.markDelegationAwaitingApproval(del1.delegationId, 'write_non_git')
+    db.conversationRepository.prepareDelegationApproval(del1.delegationId, false)
     db.conversationRepository.recordDelegationDecision({
       sessionId,
       delegationId: del1.delegationId,
       decision: 'allow_once',
       isGitRepo: false,
-      expectedApprovalKind: 'write_non_git',
+      expectedPromptId: db.conversationRepository.getRoleDelegation(del1.delegationId)!
+        .approvalPrompt!.promptId,
     })
     const spec1 = db.conversationRepository.beginDelegatedSpecialistRun({
       delegationId: del1.delegationId,
@@ -1749,13 +3218,14 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     db.conversationRepository.reconcileLeadTurnDelegations(resume1.run.id, {
       planSubmitted: false,
     })
-    db.conversationRepository.markDelegationAwaitingApproval(del2.delegationId, 'write_non_git')
+    db.conversationRepository.prepareDelegationApproval(del2.delegationId, false)
     db.conversationRepository.recordDelegationDecision({
       sessionId,
       delegationId: del2.delegationId,
       decision: 'allow_once',
       isGitRepo: false,
-      expectedApprovalKind: 'write_non_git',
+      expectedPromptId: db.conversationRepository.getRoleDelegation(del2.delegationId)!
+        .approvalPrompt!.promptId,
     })
     const spec2 = db.conversationRepository.beginDelegatedSpecialistRun({
       delegationId: del2.delegationId,
@@ -1928,13 +3398,13 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
         const delegationId = proposed.delegationId
         completeRun(db, sessionId, lead.id, 'codex', 'Delegating')
         repo.reconcileLeadTurnDelegations(lead.id, { planSubmitted: false })
-        repo.markDelegationAwaitingApproval(delegationId, 'write_non_git')
+        repo.prepareDelegationApproval(delegationId, false)
         repo.recordDelegationDecision({
           sessionId,
           delegationId,
           decision: 'allow_once',
           isGitRepo: false,
-          expectedApprovalKind: 'write_non_git',
+          expectedPromptId: repo.getRoleDelegation(delegationId)!.approvalPrompt!.promptId,
         })
         const spec = repo.beginDelegatedSpecialistRun({
           delegationId,
@@ -1988,16 +3458,14 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     db.conversationRepository.reconcileLeadTurnDelegations(fixRun.run.id, {
       planSubmitted: false,
     })
-    db.conversationRepository.markDelegationAwaitingApproval(
-      declinedDel.delegationId,
-      'write_non_git',
-    )
+    db.conversationRepository.prepareDelegationApproval(declinedDel.delegationId, false)
     db.conversationRepository.recordDelegationDecision({
       sessionId,
       delegationId: declinedDel.delegationId,
       decision: 'decline',
       isGitRepo: false,
-      expectedApprovalKind: 'write_non_git',
+      expectedPromptId: db.conversationRepository.getRoleDelegation(declinedDel.delegationId)!
+        .approvalPrompt!.promptId,
     })
 
     const resumeAfterDecline = db.conversationRepository.beginDelegationResumeLeadRun({
@@ -2081,16 +3549,14 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     db.conversationRepository.reconcileLeadTurnDelegations(missingBatchRun.run.id, {
       planSubmitted: false,
     })
-    db.conversationRepository.markDelegationAwaitingApproval(
-      missingBatchDel.delegationId,
-      'read_only_ask',
-    )
+    db.conversationRepository.prepareDelegationApproval(missingBatchDel.delegationId, true)
     db.conversationRepository.recordDelegationDecision({
       sessionId,
       delegationId: missingBatchDel.delegationId,
       decision: 'decline',
       isGitRepo: false,
-      expectedApprovalKind: 'read_only_ask',
+      expectedPromptId: db.conversationRepository.getRoleDelegation(missingBatchDel.delegationId)!
+        .approvalPrompt!.promptId,
     })
     // Simulate corrupted/deleted workflow input batches for this session
     db.drizzle
@@ -2186,9 +3652,8 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     })
   })
 
-  it('enforces wake supersession in launch tx, /plan restart retry anchor recovery, and >4 settled pageDelegations hydration', async () => {
-    // 1. S1-3: Ordinary-chat claude:wake: delegation superseded by queued user message AFTER reconcile
-    //    is cancelled atomically in beginDelegatedSpecialistRun without consuming quota.
+  it('preserves queued read-only wake work during launch, /plan restart retry anchor recovery, and >4 settled pageDelegations hydration', async () => {
+    // A new queued instruction cannot revoke a read-only wake delegation.
     const { db, sessionId } = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
     const lead = db.conversationRepository.beginRun({
       sessionId,
@@ -2259,14 +3724,14 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       delegationId: wakeEnq.delegationId,
       authorization: { mode: 'auto', isGitRepo: true },
     })
-    expect(wakeLaunch).toMatchObject({ ok: false, reason: 'plan_superseded' })
-    const wakeAfter = db.conversationRepository.getRoleDelegation(wakeEnq.delegationId)!
-    expect(wakeAfter.status).toBe('cancelled')
-    expect(wakeAfter.declineReason).toBe('turn_superseded')
+    expect(wakeLaunch.ok).toBe(true)
+    expect(db.conversationRepository.getRoleDelegation(wakeEnq.delegationId)?.status).toBe(
+      'running',
+    )
     expect(
       db.conversationRepository.countRootDelegationUsage(sessionId, lead.userMessageId)
         .readOnlyUsed,
-    ).toBe(0)
+    ).toBe(1)
 
     // 2. S1-4: /plan Lead resume failure -> recoverCollaborationTasks() sets pauseReason='restart' ->
     //    manual retryDelegationResume() restores awaitingDelegationId and beginDelegationResumeLeadRun creates Lead Run.
@@ -2587,7 +4052,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       upgradedDb.conversationRepository.getRoleDelegation(upDelStopped)?.resumeFailedAt,
     ).toBeNull()
     // Post-0129 Stop permanently revokes retry eligibility even across repeated restarts!
-    upgradedDb.conversationRepository.cancelActiveDelegationsForStop(upSessId, 'user_stopped')
+    upgradedDb.conversationRepository.cancelDelegationsForStop(upSessId, { scope: 'session' })
     upgradedDb.conversationRepository.recoverCollaborationTasks()
     upgradedDb.conversationRepository.recoverCollaborationTasks()
     expect(
@@ -2971,7 +4436,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       delegationId: d2.delegationId,
       reason: 'transient pause',
     })
-    env1.db.conversationRepository.cancelActiveDelegationsForStop(env1.sessionId, 'user_stopped')
+    env1.db.conversationRepository.cancelDelegationsForStop(env1.sessionId, { scope: 'session' })
     env1.db.conversationRepository.failRun(s2.run.id, 'user_stopped', 'Stopped by user', false)
     expect(env1.db.conversationRepository.getRoleDelegation(d2.delegationId)?.status).toBe(
       'cancelled',
@@ -3190,10 +4655,9 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       'Failed before send',
       true,
     )
-    envStop.db.conversationRepository.cancelActiveDelegationsForStop(
-      envStop.sessionId,
-      'user_stopped',
-    )
+    envStop.db.conversationRepository.cancelDelegationsForStop(envStop.sessionId, {
+      scope: 'session',
+    })
     const afterStopDel = envStop.db.conversationRepository.getRoleDelegation(stopEnq.delegationId)!
     expect(afterStopDel.resumeLeadRunId).toBeNull()
     expect(afterStopDel.resumeFailedAt).toBeNull()
@@ -3255,7 +4719,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     envCanc.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: cancEnq.delegationId,
       status: 'cancelled',
-      declineReason: 'user_stopped',
+      declineCode: 'user_stopped',
     })
     envCanc.db.conversationRepository.recordReadOnlyGitAuditResult({
       sessionId: envCanc.sessionId,
@@ -3362,7 +4826,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     envBrk.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: bd2.delegationId,
       status: 'cancelled',
-      declineReason: 'loop_breaker_paused',
+      declineCode: 'loop_breaker_paused',
     })
     envBrk.db.conversationRepository.pausePlanOnDelegationResumeFailure({
       delegationId: bd1.delegationId,
@@ -3394,9 +4858,9 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
         delegationId: bd1.delegationId,
       }),
     ).toBe(false)
-    expect(
-      envBrk.db.conversationRepository.getRoleDelegation(bd2.delegationId)?.declineReason,
-    ).toBe('loop_breaker_paused')
+    expect(envBrk.db.conversationRepository.getRoleDelegation(bd2.delegationId)?.declineCode).toBe(
+      'loop_breaker_paused',
+    )
     // A NEW breaker pause after retry MUST re-block resumption!
     envBrk.db.conversationRepository.pausePlanOnDelegationResumeFailure({
       delegationId: bd1.delegationId,
@@ -3512,6 +4976,8 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       sessionId: envPlan.sessionId,
       delegationId: pDel.delegationId,
       decision: 'allow_once',
+      expectedPromptId: envPlan.db.conversationRepository.getRoleDelegation(pDel.delegationId)!
+        .approvalPrompt!.promptId,
       isGitRepo: true,
     })
     expect(envPlan.db.conversationRepository.collaboration(envPlan.sessionId)?.automation).toBe(
@@ -3865,7 +5331,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     env2.db.conversationRepository.settleDelegatedSpecialistRun({
       delegationId: fiveIds[4]!,
       status: 'failed',
-      declineReason: 'workspace_record_failed',
+      declineCode: 'workspace_record_failed',
       suppressLeadResume: true,
     })
     const a2Patch = env2.db.conversationRepository.metadataPatch(env2.sessionId)

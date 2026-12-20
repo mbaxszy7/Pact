@@ -13,7 +13,12 @@ import type { ChildProcess } from 'node:child_process'
 
 import { createHash, randomUUID } from 'node:crypto'
 
-import type { AgentCollaborationSourceReader, AgentRunInput } from '@pact/agent-runtime'
+import type {
+  LiveBackgroundHandoffProjectionState,
+  LiveBackgroundTurn,
+  AgentCollaborationSourceReader,
+  AgentRunInput,
+} from '@pact/agent-runtime'
 import type { RunEffectiveExecutionSettings, SessionPermissionMode } from '@pact/contracts'
 
 import { LEAD_ROLE_ID } from '@pact/contracts'
@@ -22,7 +27,11 @@ import type { ClaudeNativeWorkHandoffState } from './wake-lease'
 
 import { AgentExecutionError, ClaudeHandoffUnavailableError } from '../agent-execution-error'
 import { buildClaudeChromeProcessEnv, resolveClaudeInChromeLaunch } from './chrome-default'
-import { withDeadline, type ClaudeTurnPolicy } from './permissions-and-settings'
+import {
+  resolveClaudeTurnPolicy,
+  withDeadline,
+  type ClaudeTurnPolicy,
+} from './permissions-and-settings'
 
 export const CLAUDE_IDLE_SESSION_TTL_MS = 180_000
 
@@ -364,32 +373,63 @@ export class ClaudeLiveSession {
     return !this.closed && this.owner === undefined && this.backgroundHandoffHandler === undefined
   }
 
-  canHandOffBackground(target: {
-    readonly cwd: string
-    readonly nativeSessionId?: string | undefined
-    readonly model?: string | undefined
-    readonly effort?: string | undefined
-    readonly permissionMode?: SessionPermissionMode | undefined
-    readonly speed?: 'standard' | 'fast' | 'native' | undefined
-    readonly chromeEnabled?: boolean | undefined
-  }): boolean {
-    if (this.closed || !this.backgroundHandoffHandler || !this.query || !this.iterator) {
-      return false
-    }
-    if (this.signature.cwd !== target.cwd) return false
-    if (target.nativeSessionId && this.signature.nativeSessionId !== target.nativeSessionId) {
-      return false
-    }
-    if (this.signature.effort !== target.effort) return false
-    if (this.signature.permissionMode !== target.permissionMode) return false
-    if (this.signature.speed !== target.speed) return false
+  projectHandOffBackground(
+    target: LiveBackgroundTurn & {
+      readonly chromeEnabled: boolean | undefined
+    },
+  ): LiveBackgroundHandoffProjectionState {
+    const current = this.owner?.input
     if (
-      target.chromeEnabled === undefined ||
-      this.signature.chromeEnabled !== target.chromeEnabled
-    ) {
-      return false
+      this.closed ||
+      !this.backgroundHandoffHandler ||
+      !this.query ||
+      !this.iterator ||
+      !current ||
+      current.runId !== target.runId ||
+      this.executorId !== target.executorId ||
+      !target.nativeSessionId ||
+      Boolean(current.host?.workflow?.sourceReader) !== target.hasSourceReader
+    )
+      return 'unavailable'
+    // Retain the actual host ports. Only the next turn's frozen settings and roster change.
+    const candidate: AgentRunInput = {
+      ...current,
+      cwd: target.cwd,
+      bindingGeneration: target.bindingGeneration,
+      nativeSessionId: target.nativeSessionId,
+      roleCapability: target.roleCapability,
+      turnWriteAccess: target.turnWriteAccess,
+      roleInstructions: target.roleInstructions,
+      model: target.model ?? null,
+      effort: target.effort ?? null,
+      permissionMode: target.permissionMode,
+      ...(target.speed ? { speed: target.speed } : {}),
+      promptEnvelope: { ...current.promptEnvelope, compactRoster: target.compactRoster },
     }
-    return this.signature.model === target.model
+    if (target.requestSessionTitle) candidate.promptEnvelope.requestSessionTitle = true
+    else delete candidate.promptEnvelope.requestSessionTitle
+    if (!target.speed) delete candidate.speed
+    const policy = resolveClaudeTurnPolicy(candidate, target.hasSourceReader)
+    if (!policy.persistentEligible) return 'unavailable'
+    const effectiveChrome = target.chromeEnabled ?? this.signature.chromeEnabled
+    const signature = buildClaudeSessionReuseSignature(
+      candidate,
+      policy,
+      target.nativeSessionId,
+      effectiveChrome,
+    )
+    if (decideClaudeSessionTransition(this.signature, signature, false).type !== 'reuse') {
+      return 'unavailable'
+    }
+    return target.chromeEnabled === undefined ? 'unconfirmed' : 'available'
+  }
+
+  canHandOffBackground(
+    target: LiveBackgroundTurn & {
+      readonly chromeEnabled: boolean | undefined
+    },
+  ): boolean {
+    return this.projectHandOffBackground(target) === 'available'
   }
 
   addExitListener(
@@ -712,6 +752,15 @@ export async function acquireClaudeLiveSession(params: {
     resolvedSessionId,
     chrome.enabled,
   )
+  if (
+    input.expectedBackgroundHandoff &&
+    (!policy.persistentEligible ||
+      input.expectedBackgroundHandoff.bindingGeneration !== (input.bindingGeneration ?? 1))
+  ) {
+    throw new ClaudeHandoffUnavailableError(
+      'The original Claude binding is no longer eligible for handoff.',
+    )
+  }
   if (!policy.persistentEligible) {
     for (const existing of Array.from(liveSessions.values())) {
       const sameTarget =

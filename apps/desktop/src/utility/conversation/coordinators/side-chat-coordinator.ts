@@ -103,14 +103,17 @@ export class SideChatCoordinator {
     const parentFinalizing = Boolean(
       this.core.executor.finalizingWorkspaceRunForSession(parentSessionId),
     )
+    const parentLive = parentLiveBackground || this.core.activeExecutions.has(parentSessionId)
+    const sideLive = this.core.activeExecutions.has(sideChatId)
     if (
-      this.core.conversations.nativeRecoveryBlocksInput(sideChatId, {
-        allowUnconfirmedHistory: true,
-      }) ||
-      this.core.conversations.nativeRecoveryBlocksInput(parentSessionId, {
-        allowUnconfirmedHistory: true,
-        allowLiveBackgroundQueue: parentLiveBackground,
-      })
+      this.core.conversations.nativeRecoveryBlocksInput(
+        sideChatId,
+        sideLive ? 'live_background_queue' : 'interactive_send',
+      ) ||
+      this.core.conversations.nativeRecoveryBlocksInput(
+        parentSessionId,
+        parentLive ? 'live_background_queue' : 'interactive_send',
+      )
     ) {
       return this.core.nativeRecoveryRequired()
     }
@@ -148,15 +151,17 @@ export class SideChatCoordinator {
           )
         }
         if (
-          this.core.conversations.nativeRecoveryBlocksInput(input.parentSessionId, {
-            allowUnconfirmedHistory: true,
-          })
+          this.core.conversations.nativeRecoveryBlocksInput(
+            input.parentSessionId,
+            'interactive_send',
+          )
         ) {
           return this.core.nativeRecoveryRequired()
         }
         const issues = this.core.gate.sessionIssues(
           input.parentSessionId,
           this.core.conversations.nativeContexts(input.parentSessionId),
+          false,
         )
         if (issues.inputGate === 'send_blocked') {
           throw new RunOperationConflictError(
@@ -248,7 +253,7 @@ export class SideChatCoordinator {
     )
     if (
       this.core.conversations.archives.blocksSession(input.sideChatId) ||
-      this.core.gate.hasSessionOperation(input.sideChatId, true) ||
+      this.core.gate.hasSessionOperation(input.sideChatId, { includeBackground: true }) ||
       hasCachedAdapter
     ) {
       return { ok: true, value: { discarded: false } }

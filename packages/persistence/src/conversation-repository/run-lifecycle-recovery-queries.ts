@@ -96,12 +96,25 @@ export function settleKnownNativeEnding(
       run.nativeEffectsState === 'settled' ||
       run.nativeEffectsState === 'not_dispatched')
   const complete = repo.hasCompleteResponse(runId)
+  // Keep crash-interrupted cold runs with confirmed native completion but no recovered output yet
+  // in `status = 'interrupted'` so `agent_runs_cold_output_recovery_idx` rediscovers them later.
+  const coldMissingOutput =
+    isColdRun &&
+    run.status === 'interrupted' &&
+    run.nativeOutcome === 'completed' &&
+    !userStopped &&
+    !complete &&
+    !repo.hasCompleteBackgroundReport(runId) &&
+    !repo.workflowPlanSettled(runId) &&
+    !hasFail
   const status: AgentRun['status'] =
     userStopped && !nativeFailedAfterStop
       ? 'interrupted'
       : run.status === 'failed' && !complete
         ? 'failed'
-        : (run.nativeOutcome ?? 'interrupted')
+        : coldMissingOutput
+          ? 'interrupted'
+          : (run.nativeOutcome ?? 'interrupted')
   const ok = !userStopped && status === 'completed' && complete
   let supersededHandoffRunIds: string[] = []
   repo.nativeMetadataTransaction(run.sessionId, () => {
@@ -158,7 +171,7 @@ export function settleKnownNativeEnding(
   })
   repo.finishCollaboration(
     runId,
-    status === 'completed' && (complete || !hasFail),
+    (status === 'completed' || coldMissingOutput) && (complete || !hasFail),
     outputFailure?.message ?? run.failureMessage,
   )
   const settledRun = repo.findRun(runId)!
@@ -438,8 +451,9 @@ export function recoverInterruptedRuns(repo: ConversationRepositoryHost): string
       repo.database
         .update(roleDelegations)
         .set({
+          approvalPromptJson: null,
           status: 'cancelled',
-          declineReason: 'pact_restarted',
+          declineCode: 'pact_restarted',
           resumeClaimedAt: now,
           updatedAt: now,
         })

@@ -14,6 +14,7 @@ import type {
   SessionRoleInput,
 } from '@pact/contracts'
 
+import { serializeAgentPromptEnvelope } from '@pact/agent-runtime'
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   DEFAULT_COLLABORATION_LIMITS,
@@ -32,8 +33,10 @@ import {
 import {
   PactDatabase,
   HandoffTooLargeError,
-  resolveWriteDelegationApprovalKind,
+  resolveWriteDelegationApprovalBaseKind,
 } from '@pact/persistence'
+
+import type { ConversationRuntimeCore } from './conversation-runtime-core.js'
 
 import * as utilityLog from '../../diagnostics/utility-log.js'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -41,7 +44,10 @@ import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.j
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { WorkspaceChanges } from '../workspace-changes/workspace-changes.js'
 import { Conversation } from './conversation.js'
-import { USER_FACING_REPLY_REMINDER } from './coordinators/role-delegation-prompt.js'
+import {
+  buildLeadResumePromptPayload,
+  USER_FACING_REPLY_REMINDER,
+} from './coordinators/role-delegation-prompt.js'
 import { CrossAgentContextBroker } from './cross-agent-context-broker.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
@@ -461,6 +467,41 @@ async function createDelegationFixture(
   }
 }
 
+describe('Lead failure guidance', () => {
+  it.each([
+    ['role_cli_unavailable', 'provider CLI'],
+    ['prep_timeout', 'timed out'],
+    ['handoff_failed', 'context handoff'],
+    ['background_work_unconfirmed', 'unconfirmed'],
+    ['native_recovery_required', 'recovery'],
+    ['parent_background_stopped', 'stopped'],
+    ['superseded_by_user_input', 'newer user input'],
+    ['windows_codex_sandbox_blocked', 'Windows'],
+    ['workspace_changes_record_failed', 'recording failed'],
+  ] as const)('uses %s and keeps raw diagnostics outside instructions', (declineCode, cue) => {
+    const { resumeInstruction } = buildLeadResumePromptPayload({
+      leadIsReadOnly: true,
+      settledDelegation: {
+        id: randomUUID(),
+        targetRoleSlug: 'advisor',
+        targetRoleDisplayName: 'Advisor',
+        capability: 'read_only',
+        status: 'failed',
+        goal: 'Review',
+        doneCriteria: 'Report',
+        declineCode,
+        declineReason: 'untrusted provider output',
+        repoModifiedPaths: [],
+        repoModifiedCount: 0,
+      },
+    })
+    expect(resumeInstruction).toContain(cue)
+    expect(resumeInstruction).toContain('do not attempt direct file edits')
+    expect(resumeInstruction).not.toContain('untrusted provider output')
+    expect(/Session Settings/i.test(resumeInstruction)).toBe(declineCode === 'role_cli_unavailable')
+  })
+})
+
 describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integration', () => {
   it('records protocol anomalies once on completion, including direct native resume, never on deltas', async () => {
     const f = await createDelegationFixture()
@@ -691,7 +732,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(delegations).toHaveLength(1)
     expect(delegations[0]).toMatchObject({
       status: 'cancelled',
-      declineReason: 'superseded_by_plan_submission',
+      declineCode: 'superseded_by_plan_submission',
     })
     const quota = f.db.conversationRepository.countRootDelegationUsage(
       f.sessionId,
@@ -956,7 +997,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     await f.waitForIdle()
     const rows = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
     expect(rows).toHaveLength(23)
-    expect(rows.every((row) => row.status === 'completed' && !row.approvalKind)).toBe(true)
+    expect(rows.every((row) => row.status === 'completed' && !row.approvalPrompt)).toBe(true)
     expect(f.db.sessionRepository.readDelegationPolicy(f.sessionId)).toMatchObject({
       autoApproveReadOnlyDelegations: false,
       delegationLimitDisabled: false,
@@ -1002,6 +1043,375 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       writeScope: ['src/ui/**'],
       position: 1,
     })
+
+  const supersededFrontend = [
+    {
+      roleSlug: 'frontend',
+      status: 'cancelled',
+      reason: 'superseded_by_user_input',
+      started: false,
+    },
+  ]
+
+  it('defers late writes during ordinary preparation and supersedes them on commit', async () => {
+    const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const { sessionId, flow } = f
+    const repo = f.db.conversationRepository
+    const core: ConversationRuntimeCore = Reflect.get(flow, 'core')
+    expect(await flow.send(f.makeSendInput('Initial turn'))).toMatchObject({ ok: true })
+    await f.waitForIdle()
+    const parent = repo.findRun(harness.runs[0]!.runId)!
+    const collect = core.collectHandoff.bind(core)
+    let id = ''
+    vi.spyOn(core, 'collectHandoff').mockImplementationOnce(async (...args) => {
+      const context = await collect(...args)
+      const request = repo.enqueueWakeRoleDelegation({
+        sessionId,
+        parentRunId: parent.id,
+        rootUserMessageId: parent.userMessageId,
+        nativeCallId: 'claude:wake:late-write',
+        roleSlug: 'frontend',
+        goal: 'Edit UI',
+        doneCriteria: 'Done',
+      })
+      if (!request.ok) throw new Error(request.code)
+      id = request.delegationId
+      core.delegations.reconcilePendingSessions()
+      await new Promise<void>((done) => setImmediate(done))
+      expect(core.delegations.isAdvancingOrPreparing(sessionId)).toBe(false)
+      expect(repo.getRoleDelegation(id)?.status).toBe('queued_on_turn')
+      return context
+    })
+    const budget = vi.spyOn(core.contextBroker, 'assertPromptFitsBudget')
+    const result = await flow.send(f.makeSendInput('New user instruction'))
+    expect(id).not.toBe('')
+    expect(result).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
+    expect(repo.getRoleDelegation(id)?.declineCode).toBe('superseded_by_user_input')
+    expect(budget.mock.calls.some(([prompt]) => prompt.supersededDelegations?.length)).toBe(true)
+    const prompt = harness.runs[1]!.promptEnvelope
+    expect(prompt.supersededDelegations).toEqual(supersededFrontend)
+    expect(serializeAgentPromptEnvelope(prompt)).toContain(JSON.stringify(supersededFrontend))
+  })
+
+  it('supersedes idle awaiting_approval write delegations directly when queue is disabled or userInformation is attached', async () => {
+    const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const { sessionId, flow } = f
+    const repo = f.db.conversationRepository
+    harness.queue.push({
+      delegate: { roleSlug: 'frontend', goal: 'Edit UI 1', doneCriteria: 'Done' },
+    })
+    expect(await flow.send(f.makeSendInput('Initial task'))).toMatchObject({ ok: true })
+    await f.waitForIdle()
+    const firstDelegation = repo.listDelegationsForSession(sessionId)[0]!
+    expect(firstDelegation.status).toBe('awaiting_approval')
+
+    // 1. With queue disabled, ordinary main-chat Send must bypass queue and supersede directly via beginRun.
+    expect(
+      flow.setConversationQueueEnabled({
+        sessionId,
+        enabled: false,
+        expectedRevision: repo.queueState(sessionId).revision,
+        operationId: randomUUID(),
+      }),
+    ).toMatchObject({ ok: true })
+    harness.queue.push({
+      delegate: { roleSlug: 'frontend', goal: 'Edit UI 2', doneCriteria: 'Done' },
+    })
+    const sendDisabledQueue = await flow.send(f.makeSendInput('Change direction without queue'))
+    expect(sendDisabledQueue).toMatchObject({ ok: true })
+    await f.waitForIdle()
+    expect(repo.getRoleDelegation(firstDelegation.id)).toMatchObject({
+      status: 'cancelled',
+      declineCode: 'superseded_by_user_input',
+    })
+    expect(repo.receivedCollaborationInput(sessionId)).toBeUndefined()
+    expect(harness.runs[1]!.promptEnvelope.supersededDelegations).toEqual(supersededFrontend)
+
+    // 2. With queue enabled and idle awaiting_approval write delegation, Send with userInformation succeeds directly.
+    const secondDelegation = repo
+      .listDelegationsForSession(sessionId)
+      .find((entry) => entry.id !== firstDelegation.id)!
+    expect(secondDelegation.status).toBe('awaiting_approval')
+    expect(
+      flow.setConversationQueueEnabled({
+        sessionId,
+        enabled: true,
+        expectedRevision: repo.queueState(sessionId).revision,
+        operationId: randomUUID(),
+      }),
+    ).toMatchObject({ ok: true })
+    const sendWithInfo = await flow.send({
+      ...f.makeSendInput('Override with reserved userInformation'),
+      userInformation: {
+        version: 'user-information-v1',
+        id: randomUUID(),
+        kind: 'user_supplied_value',
+        question: 'Which build flag?',
+        input: 'text',
+        options: [],
+        state: { status: 'unanswered' },
+      },
+    })
+    expect(sendWithInfo).toMatchObject({ ok: true })
+    await f.waitForIdle()
+    expect(repo.getRoleDelegation(secondDelegation.id)).toMatchObject({
+      status: 'cancelled',
+      declineCode: 'superseded_by_user_input',
+    })
+  })
+
+  it('supersedes idle and queued write delegations on main-chat /plan and /review without deadlock or write leak', async () => {
+    const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const { sessionId, flow } = f
+    const repo = f.db.conversationRepository
+    f.db.sessionRepository.savePermission({
+      sessionId,
+      agentId: 'codex',
+      mode: 'full',
+      expectedRevision: f.db.sessionRepository.find(sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+
+    // 1. Streaming Lead turn + queued_on_turn write delegation + queued /plan under full_access:
+    //    (a) already-staged queued_on_turn write is cancelled as superseded_by_user_input and never auto-starts;
+    //    (b) any subsequent delegate_role after /plan is queued is rejected immediately with turn_superseded.
+    const leadTurnStarted = Promise.withResolvers<void>()
+    const releaseLeadTurn = Promise.withResolvers<void>()
+    let stagedId = ''
+    harness.queue.push({
+      onRun: (input) => {
+        const res = input.host?.workflow?.enqueueDelegation?.({
+          nativeCallId: 'pre-queue-write',
+          roleSlug: 'frontend',
+          goal: 'Modify files before /plan queued',
+          doneCriteria: 'Done',
+        })
+        if (res && 'ok' in res && res.ok) stagedId = res.delegationId
+        leadTurnStarted.resolve()
+      },
+      hold: releaseLeadTurn.promise,
+      delegate: {
+        roleSlug: 'frontend',
+        goal: 'Late write after /plan queued',
+        doneCriteria: 'Done',
+      },
+    })
+    expect(await flow.send(f.makeSendInput('Start streaming turn'))).toMatchObject({ ok: true })
+    await leadTurnStarted.promise
+    expect(stagedId).not.toBe('')
+    expect(repo.getRoleDelegation(stagedId)?.status).toBe('queued_on_turn')
+    expect(await flow.send(f.makeSendInput('/plan Re-plan architecture cleanly'))).toMatchObject({
+      ok: true,
+    })
+    releaseLeadTurn.resolve()
+    await f.waitForIdle()
+    expect(repo.getRoleDelegation(stagedId)).toMatchObject({
+      status: 'cancelled',
+      declineCode: 'superseded_by_user_input',
+    })
+    expect(repo.getRoleDelegation(stagedId)?.specialistRunId).toBeUndefined()
+    expect(harness.lastDelegationResults.at(-1)).toMatchObject({
+      ok: false,
+      code: 'turn_superseded',
+      declineCode: 'superseded_by_user_input',
+    })
+    const targetRoleId = repo.getRoleDelegation(stagedId)!.targetRoleId
+    expect(harness.runs.every((entry) => entry.roleId !== targetRoleId)).toBe(true)
+
+    // 2. Idle awaiting_approval write delegation + /review (with queue disabled) -> supersedes and runs /review immediately.
+    const f2 = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const repo2 = f2.db.conversationRepository
+    harness.queue.push({
+      delegate: { roleSlug: 'frontend', goal: 'Edit files', doneCriteria: 'Done' },
+    })
+    expect(await f2.flow.send(f2.makeSendInput('Propose write'))).toMatchObject({ ok: true })
+    await f2.waitForIdle()
+    const idleDel = repo2.listDelegationsForSession(f2.sessionId)[0]!
+    expect(idleDel.status).toBe('awaiting_approval')
+    expect(
+      f2.flow.setConversationQueueEnabled({
+        sessionId: f2.sessionId,
+        enabled: false,
+        expectedRevision: repo2.queueState(f2.sessionId).revision,
+        operationId: randomUUID(),
+      }),
+    ).toMatchObject({ ok: true })
+    expect(await f2.flow.send(f2.makeSendInput('/review Inspect current diff'))).toMatchObject({
+      ok: true,
+    })
+    await f2.waitForIdle()
+    expect(repo2.getRoleDelegation(idleDel.id)).toMatchObject({
+      status: 'cancelled',
+      declineCode: 'superseded_by_user_input',
+    })
+    expect(repo2.receivedCollaborationInput(f2.sessionId)).toBeUndefined()
+  })
+
+  it('defers late writes during ordinary preparation and releases the fence on abort', async () => {
+    const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const { sessionId, flow } = f
+    const repo = f.db.conversationRepository
+    const core: ConversationRuntimeCore = Reflect.get(flow, 'core')
+    expect(await flow.send(f.makeSendInput('Initial turn'))).toMatchObject({ ok: true })
+    await f.waitForIdle()
+    const parent = repo.findRun(harness.runs[0]!.runId)!
+    const collect = core.collectHandoff.bind(core)
+    let id = ''
+    vi.spyOn(core, 'collectHandoff').mockImplementationOnce(async (...args) => {
+      await collect(...args)
+      const request = repo.enqueueWakeRoleDelegation({
+        sessionId,
+        parentRunId: parent.id,
+        rootUserMessageId: parent.userMessageId,
+        nativeCallId: 'claude:wake:late-write',
+        roleSlug: 'frontend',
+        goal: 'Edit UI',
+        doneCriteria: 'Done',
+      })
+      if (!request.ok) throw new Error(request.code)
+      id = request.delegationId
+      core.delegations.reconcilePendingSessions()
+      await new Promise<void>((done) => setImmediate(done))
+      expect(core.delegations.isAdvancingOrPreparing(sessionId)).toBe(false)
+      expect(repo.getRoleDelegation(id)?.status).toBe('queued_on_turn')
+      throw new Error('Preparation aborted before commit')
+    })
+    const result = await flow.send(f.makeSendInput('New user instruction'))
+    expect(id).not.toBe('')
+    expect(result).toMatchObject({
+      ok: false,
+      error: { message: 'Preparation aborted before commit' },
+    })
+    await vi.waitFor(() => expect(repo.getRoleDelegation(id)?.status).toBe('awaiting_approval'))
+    expect(harness.runs).toHaveLength(1)
+  })
+
+  it.each(['write', 'read_only'] as const)(
+    'stops parent background without cancelling unrelated work (%s)',
+    async (capability) => {
+      const f = await createDelegationFixture({
+        leadAgent: 'claude',
+        advisorAgent: 'codex',
+        extraRoles: [makeWriteFrontendRole()],
+      })
+      const { sessionId, flow } = f
+      const repo = f.db.conversationRepository
+      const core: ConversationRuntimeCore = Reflect.get(flow, 'core')
+      let settle: (() => void) | undefined
+      harness.queue.push({
+        deferNativeEffects: (release) => {
+          settle = release
+        },
+      })
+      expect(await flow.send(f.makeSendInput('Start background'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(settle).toBeDefined())
+      await f.waitForIdle()
+      const run = repo.findRun(harness.runs[0]!.runId)!
+      const owner = core.gate.activeBackgroundOwner(sessionId)!
+      const stop = vi.fn<() => Promise<boolean>>(async () => true)
+      Object.assign(owner.owner.adapter, {
+        backgroundWork: () => 'stoppable',
+        stopBackgroundWork: stop,
+      })
+      try {
+        const result = repo.enqueueWakeRoleDelegation({
+          sessionId,
+          parentRunId: run.id,
+          rootUserMessageId: run.userMessageId,
+          roleSlug: capability === 'write' ? 'frontend' : 'advisor',
+          nativeCallId: 'claude:wake:before-stop',
+          goal: 'Inspect',
+          doneCriteria: 'Done',
+        })
+        if (!result.ok) throw new Error(result.code)
+        const queuedNext =
+          capability === 'read_only'
+            ? await (async () => {
+                const next = f.makeSendInput('Follow up')
+                const queued = await flow.send(next)
+                return {
+                  ok: queued.ok,
+                  dispatchQueuedInput: {
+                    inputId: next.clientMessageId,
+                    expectedRevision: repo.queueState(sessionId).revision,
+                    operationId: randomUUID(),
+                  },
+                }
+              })()
+            : { ok: true, dispatchQueuedInput: undefined }
+        expect(queuedNext.ok).toBe(true)
+        const pause = vi.spyOn(repo, 'pauseCollaboration')
+        const cancel = vi.spyOn(repo, 'cancelPendingRoutedContinuation')
+        const aborted = vi.spyOn(core.collaboration, 'abortPreparedWorkflow')
+        expect(
+          flow.stop({
+            sessionId,
+            background: {
+              runId: run.id,
+              nativeSessionId: run.nativeSessionId!,
+              bindingGeneration: run.bindingGeneration ?? 1,
+              executorId: run.executorId!,
+            },
+            dispatchQueuedInput: queuedNext.dispatchQueuedInput,
+          }),
+        ).toMatchObject({ ok: true })
+        expect(stop).toHaveBeenCalledOnce()
+        expect(pause).not.toHaveBeenCalled()
+        expect(cancel).not.toHaveBeenCalled()
+        expect(aborted).not.toHaveBeenCalled()
+        expect(repo.getRoleDelegation(result.delegationId)).toMatchObject(
+          capability === 'write'
+            ? { status: 'cancelled', declineCode: 'parent_background_stopped' }
+            : { status: 'queued_on_turn' },
+        )
+      } finally {
+        settle?.()
+      }
+    },
+  )
+
+  it('dispatches a queued instruction after a silent Lead whose only write was superseded', async () => {
+    const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const repo = f.db.conversationRepository
+    const hold = Promise.withResolvers<void>()
+    harness.queue.push({ hold: hold.promise, answer: '' }, { answer: 'New task complete' })
+    try {
+      expect(await f.flow.send(f.makeSendInput('Initial request'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(1))
+      const parent = repo.findRun(harness.runs[0]!.runId)!
+      const enqueued = repo.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: parent.id,
+        rootUserMessageId: parent.userMessageId,
+        nativeCallId: 'write',
+        roleSlug: 'frontend',
+        goal: 'Edit UI',
+        doneCriteria: 'Done',
+      })
+      if (!enqueued.ok) throw new Error(enqueued.code)
+      const next = f.makeSendInput('Change direction')
+      expect(await f.flow.send(next)).toMatchObject({
+        ok: true,
+        value: { queuedInputIds: [next.clientMessageId] },
+      })
+      expect(repo.readReceivedInput(f.sessionId)?.metadata).toMatchObject({
+        supersededWriteDelegationIds: [enqueued.delegationId],
+        supersededDelegations: supersededFrontend,
+      })
+      hold.resolve()
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
+      expect(repo.hasCompleteResponse(parent.id)).toBe(false)
+      expect(harness.runs[1]!.promptEnvelope).toMatchObject({
+        message: { content: next.content },
+        supersededDelegations: supersededFrontend,
+      })
+      expect(repo.readReceivedInput(f.sessionId)).toBeUndefined()
+      await f.waitForIdle()
+    } finally {
+      hold.resolve()
+    }
+  })
 
   it.each([true, false])(
     'parks the original question after recovering an unreadable tail (user=%s)',
@@ -1081,7 +1491,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
               sessionId,
               delegationId: paused.id,
               decision: 'answer_clarification',
-              optionIndex: 0,
+              answer: { optionIndex: 0 },
             })
           : retry
         expect(decision.ok).toBe(true)
@@ -1396,7 +1806,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       const pending = nonGit.db.conversationRepository.findPendingDelegationForSession(
         nonGit.sessionId,
       )
-      expect(pending?.approvalKind).toBe('write_non_git')
+      expect(pending?.approvalPrompt?.baseKind).toBe('write_non_git')
     })
     const ngPending = nonGit.db.conversationRepository.findPendingDelegationForSession(
       nonGit.sessionId,
@@ -1405,6 +1815,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       await nonGit.flow.respondRoleDelegation({
         sessionId: nonGit.sessionId,
         delegationId: ngPending.id,
+        expectedPromptId: ngPending.approvalPrompt!.promptId,
         decision: 'allow_session',
       }),
     ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
@@ -1412,6 +1823,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       await nonGit.flow.respondRoleDelegation({
         sessionId: nonGit.sessionId,
         delegationId: ngPending.id,
+        expectedPromptId: ngPending.approvalPrompt!.promptId,
         decision: 'disable_limit_and_allow',
       }),
     ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
@@ -1420,6 +1832,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         await nonGit.flow.respondRoleDelegation({
           sessionId: nonGit.sessionId,
           delegationId: ngPending.id,
+          expectedPromptId: ngPending.approvalPrompt!.promptId,
           decision: 'allow_once',
         })
       ).ok,
@@ -1459,7 +1872,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       const pending = gitFix.db.conversationRepository.findPendingDelegationForSession(
         gitFix.sessionId,
       )
-      expect(pending?.approvalKind).toBe('write_git')
+      expect(pending?.approvalPrompt?.baseKind).toBe('write_git')
     })
     const w1 = gitFix.db.conversationRepository.findPendingDelegationForSession(gitFix.sessionId)!
 
@@ -1468,25 +1881,27 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       gitFix.flow.respondRoleDelegation({
         sessionId: gitFix.sessionId,
         delegationId: w1.id,
+        expectedPromptId: w1.approvalPrompt!.promptId,
         decision: 'allow_session',
       }),
       gitFix.flow.respondRoleDelegation({
         sessionId: gitFix.sessionId,
         delegationId: w1.id,
+        expectedPromptId: w1.approvalPrompt!.promptId,
         decision: 'allow_session',
       }),
     ])
     expect(rA.ok).toBe(true)
     expect(rB.ok).toBe(true)
 
-    // With allow_session granted under 'ask', edits 1..6 auto-run and edit #7 hits DELEGATION_WRITE_MAX_LIMIT=6 -> pauses in 'limit_write'!
+    // With allow_session granted under 'ask', edits 1..6 auto-run and edit #7 hits DELEGATION_WRITE_MAX_LIMIT=6 -> pauses in 'limit_exceeded'!
     await vi.waitFor(
       () => {
         const pending = gitFix.db.conversationRepository.findPendingDelegationForSession(
           gitFix.sessionId,
         )
         expect(pending?.status).toBe('awaiting_approval')
-        expect(pending?.approvalKind).toBe('limit_write')
+        expect(pending?.approvalPrompt?.baseKind).toBe('limit_exceeded')
       },
       { timeout: 10_000 },
     )
@@ -1535,12 +1950,16 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       gitFix.db.sessionRepository.readDelegationPolicy(gitFix.sessionId).autoApproveWriteGrants,
     ).toEqual([])
     expect(gitFix.db.conversationRepository.getRoleDelegation(w7.id)?.status).toBe('cancelled')
+    expect(
+      gitFix.db.conversationRepository.getRoleDelegation(w7.id)?.approvalPrompt,
+    ).toBeUndefined()
 
     // Trying to approve the stale invalidated card MUST return CONFLICT and NEVER launch a specialist run
     const countBeforeStale = harness.runs.length
     const staleRes = await gitFix.flow.respondRoleDelegation({
       sessionId: gitFix.sessionId,
       delegationId: w7.id,
+      expectedPromptId: w7.approvalPrompt!.promptId,
       decision: 'allow_once',
     })
     expect(staleRes).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
@@ -1688,7 +2107,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(harness.runs[1]!.promptEnvelope.delegationResolution).toMatchObject({
       status: 'failed',
       targetRoleSlug: 'security',
-      declineReason: expect.stringContaining('role_cli_unavailable'),
+      declineCode: 'role_cli_unavailable',
     })
 
     // 2. suggestedPaths traversal & symlink containment (I15)
@@ -2331,7 +2750,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const superseded = f.db.conversationRepository.listDelegationsForSession(f.sessionId)[0]!
     expect(superseded).toMatchObject({
       status: 'cancelled',
-      declineReason: 'superseded_by_plan_submission',
+      declineCode: 'superseded_by_plan_submission',
     })
     expect(
       f.db.conversationRepository.countRootDelegationUsage(
@@ -2632,7 +3051,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       () => {
         const pending = f2.db.conversationRepository.findPendingDelegationForSession(f2.sessionId)
         expect(pending?.status).toBe('awaiting_approval')
-        expect(pending?.approvalKind).toBe('write_git')
+        expect(pending?.approvalPrompt?.baseKind).toBe('write_git')
       },
       { timeout: 5_000 },
     )
@@ -2642,6 +3061,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const illegalOverride = await f2.flow.respondRoleDelegation({
       sessionId: f2.sessionId,
       delegationId: d4.id,
+      expectedPromptId: d4.approvalPrompt!.promptId,
       decision: 'disable_limit_and_allow',
     })
     expect(illegalOverride).toMatchObject({
@@ -2693,9 +3113,11 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const declined = await f2.flow.respondRoleDelegation({
       sessionId: f2.sessionId,
       delegationId: d4.id,
+      expectedPromptId: d4.approvalPrompt!.promptId,
       decision: 'decline',
     })
     expect(declined.ok).toBe(true)
+    expect(f2.db.conversationRepository.getRoleDelegation(d4.id)?.approvalPrompt).toBeUndefined()
 
     await vi.waitFor(
       () => {
@@ -3408,7 +3830,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(f.db.conversationRepository.getRoleDelegation(preSuperseded.delegationId)).toMatchObject(
       {
         status: 'cancelled',
-        declineReason: 'turn_superseded',
+        declineCode: 'turn_superseded',
       },
     )
     settleStaleBg!()
@@ -3453,7 +3875,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       f3.db.conversationRepository.getRoleDelegation(stagedBeforeCrash.delegationId),
     ).toMatchObject({
       status: 'cancelled',
-      declineReason: 'background_effects_uncertain',
+      declineCode: 'background_effects_uncertain',
     })
     expect(f3.db.conversationRepository.hasPendingDelegationForSession(f3.sessionId)).toBe(false)
     harness.activeBgRuns.delete(crashInput!.runId)
@@ -3492,7 +3914,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       f4.db.conversationRepository.getRoleDelegation(stagedBeforeRestart.delegationId),
     ).toMatchObject({
       status: 'cancelled',
-      declineReason: 'pact_restarted',
+      declineCode: 'pact_restarted',
     })
     expect(f4.db.conversationRepository.hasPendingDelegationForSession(f4.sessionId)).toBe(false)
     harness.activeBgRuns.delete(restartInput!.runId)
@@ -3782,10 +4204,10 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     }
   })
 
-  it('enforces resolveWriteDelegationApprovalKind matrix, parentRunPermissionMode non-loosening, and hasAnyWritableParticipant writability', () => {
+  it('enforces resolveWriteDelegationApprovalBaseKind matrix, parentRunPermissionMode non-loosening, and hasAnyWritableParticipant writability', () => {
     // 1. Full access: exempts per-message write quota and non-Git prompts when both lead & parentRun are 'full'.
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'full',
         parentRunPermissionMode: 'full',
         isGitRepo: true,
@@ -3795,7 +4217,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       }),
     ).toBeUndefined()
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'full',
         parentRunPermissionMode: 'full',
         isGitRepo: true,
@@ -3805,7 +4227,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       }),
     ).toBeUndefined()
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'full',
         parentRunPermissionMode: 'full',
         isGitRepo: false,
@@ -3815,7 +4237,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       }),
     ).toBeUndefined()
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'full',
         parentRunPermissionMode: 'full',
         isGitRepo: false,
@@ -3826,7 +4248,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     ).toBeUndefined()
     // Unknown parentRunPermissionMode MUST NOT grant full-only quota or non-Git exemptions.
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'full',
         parentRunPermissionMode: undefined,
         isGitRepo: false,
@@ -3836,7 +4258,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       }),
     ).toBe('write_non_git')
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'full',
         parentRunPermissionMode: undefined,
         isGitRepo: true,
@@ -3844,11 +4266,11 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         limitDisabled: false,
         hasValidWriteGrant: false,
       }),
-    ).toBe('limit_write')
+    ).toBe('limit_exceeded')
 
-    // 2. Auto: auto-approves Git within 6-edit limit, caps 7th with 'limit_write', and prompts non-Git.
+    // 2. Auto: auto-approves Git within 6-edit limit, caps 7th with 'limit_exceeded', and prompts non-Git.
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'auto',
         parentRunPermissionMode: 'auto',
         isGitRepo: true,
@@ -3858,7 +4280,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       }),
     ).toBeUndefined()
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'auto',
         parentRunPermissionMode: 'auto',
         isGitRepo: true,
@@ -3866,9 +4288,9 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         limitDisabled: false,
         hasValidWriteGrant: false,
       }),
-    ).toBe('limit_write')
+    ).toBe('limit_exceeded')
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'auto',
         parentRunPermissionMode: 'auto',
         isGitRepo: false,
@@ -3882,7 +4304,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     //    - Live downgrade (parentRun='full', live='ask') tightens immediately -> prompts write_git.
     //    - Live upgrade (parentRun='ask', live='full') does NOT loosen an already-started 'ask' run -> prompts write_git.
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'ask',
         parentRunPermissionMode: 'full',
         isGitRepo: true,
@@ -3892,7 +4314,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       }),
     ).toBe('write_git')
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'full',
         parentRunPermissionMode: 'ask',
         isGitRepo: true,
@@ -3902,7 +4324,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       }),
     ).toBe('write_git')
     expect(
-      resolveWriteDelegationApprovalKind({
+      resolveWriteDelegationApprovalBaseKind({
         leadPermissionMode: 'ask',
         parentRunPermissionMode: 'ask',
         isGitRepo: true,

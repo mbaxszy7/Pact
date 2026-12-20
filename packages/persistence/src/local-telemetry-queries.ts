@@ -17,6 +17,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { publicApprovalPrompt } from './conversation-repository/delegation-approval-prompt.js'
 import {
   agentRunActivities,
   agentRuns,
@@ -95,9 +96,6 @@ const TARGET_ROLE_CHANGED_RE =
 
 const PLAN_REVIEWER_CHANGED_RE =
   /^Plan reviewer @[a-z0-9][a-z0-9-]{0,31} must be a read-only role\. Edit the queued message before sending\.$/u
-
-const WINDOWS_CODEX_SANDBOX_RE =
-  /(?:error(?:\s+code)?\s*1260|blocked by group policy|createappcontainerprofile)/iu
 
 /**
  * Strictly allows ONLY known finite canonical Pact business reason codes.
@@ -225,30 +223,6 @@ function resolveQueuePauseReasonCode(
   }
 
   return trimmed.length > 0 ? 'dynamic_error_redacted' : null
-}
-
-function sanitizeDeclineReason(value: string | null | undefined): LocalTelemetryReasonCode | null {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  if (trimmed.length === 0) return null
-  const exact = localTelemetryReasonCodeSchema.safeParse(trimmed)
-  if (exact.success) return exact.data
-  if (trimmed.startsWith('role_cli_unavailable:')) return 'role_cli_unavailable'
-  if (trimmed.startsWith('prep_timeout:') || trimmed === 'prep_timeout') return 'prep_timeout'
-  if (trimmed.startsWith('handoff_failed:') || trimmed === 'handoff_failed') return 'handoff_failed'
-  if (trimmed === 'Stopped by user') return 'user_stopped'
-  if (
-    trimmed.includes('Windows blocked Codex read-only sandbox setup') ||
-    (trimmed.toLowerCase().includes('codex') && WINDOWS_CODEX_SANDBOX_RE.test(trimmed))
-  ) {
-    return 'windows_codex_sandbox_blocked'
-  }
-  const decoded = decodeDelegationResumeFailure(trimmed).code
-  if (decoded) {
-    const parsedDecoded = localTelemetryReasonCodeSchema.safeParse(decoded)
-    if (parsedDecoded.success) return parsedDecoded.data
-  }
-  return 'dynamic_error_redacted'
 }
 
 /**
@@ -464,10 +438,11 @@ export function readLocalTelemetrySessionState(
         contextMode: roleDelegations.contextMode,
         status: roleDelegations.status,
         outcomeKind: roleDelegations.outcomeKind,
-        approvalKind: roleDelegations.approvalKind,
+        approvalPromptJson: roleDelegations.approvalPromptJson,
         specialistRunId: roleDelegations.specialistRunId,
         resumeLeadRunId: roleDelegations.resumeLeadRunId,
-        declineReason: roleDelegations.declineReason,
+        declineCode: roleDelegations.declineCode,
+        hasDeclineDetail: sql<number>`${roleDelegations.declineReason} IS NOT NULL`,
         resumeFailureReason: roleDelegations.resumeFailureReason,
         createdAt: roleDelegations.createdAt,
         updatedAt: roleDelegations.updatedAt,
@@ -562,28 +537,35 @@ export function readLocalTelemetrySessionState(
       rebuildMessageCount: row.rebuildMessageCount,
       updatedAt: row.updatedAt,
     })),
-    recentDelegations: delegationRows.map((row) => ({
-      id: row.id,
-      parentRunId: row.parentRunId,
-      fanoutBatchId: row.fanoutBatchId,
-      targetRoleSlug: row.targetRoleSlug.slice(0, 128),
-      targetAgentId: row.targetAgentId,
-      capability: row.capability,
-      turnWriteAccess: row.turnWriteAccess,
-      rolePersistence: row.rolePersistence,
-      contextMode: row.contextMode,
-      status: row.status,
-      outcomeKind: row.outcomeKind,
-      approvalKind: row.approvalKind,
-      specialistRunId: row.specialistRunId,
-      resumeLeadRunId: row.resumeLeadRunId,
-      declineReason: sanitizeDeclineReason(row.declineReason),
-      resumeFailureReason: sanitizeReasonCode(row.resumeFailureReason, {
-        decodeLegacyResume: true,
-      }),
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    })),
+    recentDelegations: delegationRows.map((row) => {
+      const prompt = publicApprovalPrompt(row.approvalPromptJson)
+      return {
+        id: row.id,
+        parentRunId: row.parentRunId,
+        fanoutBatchId: row.fanoutBatchId,
+        targetRoleSlug: row.targetRoleSlug.slice(0, 128),
+        targetAgentId: row.targetAgentId,
+        capability: row.capability,
+        turnWriteAccess: row.turnWriteAccess,
+        rolePersistence: row.rolePersistence,
+        contextMode: row.contextMode,
+        status: row.status,
+        outcomeKind: row.outcomeKind,
+        approvalBaseKind: prompt?.baseKind ?? null,
+        unconfirmedPriorWrite: Boolean(prompt?.unconfirmedPriorWrite),
+        noGitUndo: Boolean(prompt?.noGitUndo),
+        specialistRunId: row.specialistRunId,
+        resumeLeadRunId: row.resumeLeadRunId,
+        declineReason:
+          sanitizeReasonCode(row.declineCode) ??
+          (row.hasDeclineDetail ? 'dynamic_error_redacted' : null),
+        resumeFailureReason: sanitizeReasonCode(row.resumeFailureReason, {
+          decodeLegacyResume: true,
+        }),
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      }
+    }),
     recentFailedActivities: failedActivityRows
       .filter(
         (row): row is typeof row & { readonly status: 'failed' | 'interrupted' } =>

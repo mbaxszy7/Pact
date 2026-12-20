@@ -1,6 +1,10 @@
 import { isDeepStrictEqual } from 'node:util'
 
-import type { AgentAdapter, AgentPromptEnvelope } from '@pact/agent-runtime'
+import type {
+  AgentAdapter,
+  AgentPromptEnvelope,
+  ExpectedBackgroundHandoff,
+} from '@pact/agent-runtime'
 import type {
   AgentRun,
   AgentSpeed,
@@ -36,6 +40,7 @@ import type {
 import type { ConversationRepository, SessionRepository } from '@pact/persistence'
 
 import {
+  collaborationReceivedMetadataSchema,
   BUILTIN_ADVISOR_ROLE_ID,
   defaultLeadPermissionMode,
   LEAD_ROLE_ID,
@@ -52,6 +57,7 @@ import { RunOperationConflictError } from '@pact/persistence'
 
 import type { AgentStreamBuffer } from './agent-stream-buffer'
 import type { AgyAcpConnectionPool } from './agy-acp-connection'
+import type { SessionOperationOptions } from './conversation-admission-gate'
 import type { FrozenSourceReader } from './frozen-source-reader'
 import type { NativeMemoryReservation } from './native-working-memory'
 import type { RunOutputArchiver } from './run-output-archiver'
@@ -632,6 +638,51 @@ export function preparingSendMatchesInput(
   )
 }
 
+export function resolveConcurrentSendOwner(
+  preparingSends: ReadonlyMap<string, PreparingSend>,
+  conversations: ConversationRepository,
+  publish: (patch: ConversationPatch) => void,
+  input: ConversationSendInput,
+  options: SendOptions,
+  ownEntry?: PreparingSend,
+): Promise<RpcResult<ConversationPatch>> | undefined {
+  if (!options.receivedInputId && !options.resendFreshFromRunId) {
+    const queued = conversations.receivedInputReceipt(
+      input.sessionId,
+      input.clientMessageId,
+      input,
+      true,
+    )
+    if (queued) {
+      if (input.userInformation) {
+        throw new RunOperationConflictError(
+          'A queued message cannot acquire a user declaration. Your draft was kept.',
+        )
+      }
+      return Promise.resolve({ ok: true, value: queued })
+    }
+  }
+  const preparing = preparingSends.get(input.clientMessageId)
+  if (preparing && preparing !== ownEntry) {
+    return preparingSendMatchesInput(preparing, input, options)
+      ? preparing.task
+      : Promise.resolve({
+          ok: false,
+          error: { code: 'CONFLICT', message: 'This message ID already has different content.' },
+        })
+  }
+  const existing = conversations.submittedRunReceipt({
+    ...input,
+    ...(options.resolvedTerminalAttachments?.length
+      ? { terminalAttachmentSnapshots: options.resolvedTerminalAttachments }
+      : {}),
+    ...(options.resendFreshFromRunId ? { resendFreshFromRunId: options.resendFreshFromRunId } : {}),
+  })
+  if (!existing) return undefined
+  publish(existing.patch)
+  return Promise.resolve({ ok: true, value: existing.patch })
+}
+
 export function recordResumeRejection(
   input: { sessionId: string; agentId: RuntimeAgentId; id?: string },
   invocation: 'direct' | 'delegated',
@@ -863,7 +914,8 @@ export interface SendOptions {
   imageOwnerKey?: string
   preserveDraftComments?: boolean
   sourceMessageId?: string
-  allowLiveBackgroundHandoff?: boolean | undefined
+  expectedBackgroundHandoff?: ExpectedBackgroundHandoff | undefined
+  baselineStopEpoch?: number | undefined
   expectedSettingsRevision?: number | undefined
   collaboration?: CollaborationTask | undefined
   expectedCollaborationRevision?: number | undefined
@@ -1281,6 +1333,63 @@ export function resolveComposerRoleOrThrow(
   return explicitRole
 }
 
+// A cancelled delegation only explains a silent Lead for the particular input
+// that revoked its authorization. Never infer completion from cancellation alone.
+export function supersededWriteExplainsAnchor(
+  conversations: ConversationRepository,
+  run: AgentRun,
+  ids?: readonly string[],
+): boolean {
+  if (
+    (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
+    run.status !== 'completed' ||
+    run.dispatchPhase !== 'ended' ||
+    run.nativeOutcome !== 'completed'
+  )
+    return false
+  if (!ids) {
+    const receipt = conversations.receivedCollaborationInput(run.sessionId)
+    if (!receipt) return false
+    try {
+      ids = collaborationReceivedMetadataSchema.parse(
+        JSON.parse(receipt.metadataJson),
+      ).supersededWriteDelegationIds
+    } catch {
+      // An invalid receipt cannot turn an incomplete response into a successful one.
+      return false
+    }
+  }
+  if (!ids?.length) return false
+  const entries = conversations.listDelegationsForParentRun(run.id)
+  return (
+    entries.length > 0 &&
+    entries.every(
+      (entry) =>
+        entry.capability === 'write' &&
+        !entry.specialistRunId &&
+        entry.status === 'cancelled' &&
+        entry.declineCode === 'superseded_by_user_input' &&
+        ids.includes(entry.id),
+    )
+  )
+}
+
+export function hasQueuedDelegationHandoff(
+  conversations: ConversationRepository,
+  run: AgentRun | undefined,
+) {
+  return (
+    run?.status === 'completed' &&
+    run.dispatchPhase === 'ended' &&
+    run.nativeOutcome === 'completed' &&
+    (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+    (conversations
+      .listDelegationsForParentRun(run.id)
+      .some((entry) => entry.status === 'queued_on_turn') ||
+      supersededWriteExplainsAnchor(conversations, run))
+  )
+}
+
 export function classifyWaitAnchorRun(
   conversations: ConversationRepository,
   run: AgentRun | undefined,
@@ -1307,9 +1416,9 @@ export function classifyWaitAnchorRun(
     ) {
       return 'completed'
     }
-    let cursorRunId = run.id
+    let cursor = run
     for (let hop = 0; hop < 32; hop += 1) {
-      const delegations = conversations.listDelegationsForParentRun(cursorRunId)
+      const delegations = conversations.listDelegationsForParentRun(cursor.id)
       if (delegations.length === 0) return 'abnormal'
       if (
         delegations.some(
@@ -1324,6 +1433,7 @@ export function classifyWaitAnchorRun(
       }
       const resumed = delegations.find((delegation) => Boolean(delegation.resumeLeadRunId))
       if (!resumed?.resumeLeadRunId) {
+        if (supersededWriteExplainsAnchor(conversations, cursor)) return 'completed'
         if (
           delegations.some(
             (delegation) =>
@@ -1356,7 +1466,7 @@ export function classifyWaitAnchorRun(
       ) {
         return 'completed'
       }
-      cursorRunId = nextLead.id
+      cursor = nextLead
     }
     return 'abnormal'
   }
@@ -1474,7 +1584,7 @@ export function settleRunPreDispatchFailure(input: {
     readonly interactions: { pendingNativeInteractions(sessionId: string): readonly unknown[] }
     publish(patch: ConversationPatch | undefined): void
   }
-  readonly adapter: { hasActiveBackgroundWork?(runId?: string): boolean }
+  readonly adapter: { hasActiveBackgroundWork?(runId?: string, executorId?: string): boolean }
   readonly run: Pick<AgentRun, 'id' | 'sessionId' | 'agentId' | 'roleId' | 'bindingGeneration'>
   readonly isEphemeralCold: boolean
   readonly savedRun: AgentRun
@@ -1485,7 +1595,11 @@ export function settleRunPreDispatchFailure(input: {
   }
   readonly formatMessage: (text: string, maxChars: number) => string
   readonly options?:
-    | { readonly provenUnsent?: boolean; readonly unchangedReadyBinding?: boolean }
+    | {
+        readonly provenUnsent?: boolean
+        readonly unchangedReadyBinding?: boolean
+        readonly confirmedUnsentBinding?: boolean
+      }
     | undefined
 }): void {
   const { core, adapter, run, isEphemeralCold, savedRun, info, formatMessage, options } = input
@@ -1494,9 +1608,10 @@ export function settleRunPreDispatchFailure(input: {
     (!savedRun.nativeTurnId &&
       !savedRun.nativeOutcome &&
       ['not_sent', 'rejected'].includes(savedRun.dispatchPhase ?? '') &&
-      !adapter.hasActiveBackgroundWork?.(run.id) &&
+      !adapter.hasActiveBackgroundWork?.(run.id, savedRun.executorId) &&
       core.interactions.pendingNativeInteractions(run.sessionId).length === 0)
   const maybeReturnInput = () => {
+    if (core.conversations.hasDelegationsForResumeLeadRun(savedRun.id)) return
     core.publish(core.conversations.returnUnsentRunInput(run.sessionId, savedRun.id))
   }
   const returnablePreDispatchKind = RETURNABLE_PRE_DISPATCH_FAILURE_KINDS.has(info.kind)
@@ -1517,6 +1632,11 @@ export function settleRunPreDispatchFailure(input: {
         run.roleId,
       ),
     )
+  }
+  if (options?.confirmedUnsentBinding) {
+    publishContinuation(info.kind)
+    maybeReturnInput()
+    return
   }
   if (info.nativeRejectionKind === 'occupied' || info.nativeRejectionKind === 'archived') {
     publishContinuation(
@@ -1636,7 +1756,7 @@ export async function retryFailedFinalizationsBeforeSend(
     }
     readonly gate: {
       nativeQuitSealed(): boolean
-      hasSessionOperation(sessionId: string): boolean
+      hasSessionOperation(sessionId: string, options?: SessionOperationOptions): boolean
       activeBackgroundOwner(
         sessionId: string,
         options?: { includeEndingForeground?: boolean },

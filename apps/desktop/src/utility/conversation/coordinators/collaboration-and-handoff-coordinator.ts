@@ -37,7 +37,11 @@ import type { ConversationImages } from '../conversation-images'
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { SendOptions } from '../conversation-types'
 
-import { MAX_AGENT_OPERATIONS, resolveSessionLeadAndAdvisor } from '../conversation-types'
+import {
+  MAX_AGENT_OPERATIONS,
+  resolveSessionLeadAndAdvisor,
+  supersededWriteExplainsAnchor,
+} from '../conversation-types'
 import { SessionDeliveryLoop } from './session-delivery-loop'
 
 export async function loadCollaborationBasis(
@@ -432,11 +436,7 @@ export class CollaborationAndHandoffCoordinator {
           'Restore the saved native plan before continuing collaboration.',
         )
       }
-      if (
-        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
-          allowUnconfirmedHistory: true,
-        })
-      ) {
+      if (this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, 'interactive_send')) {
         return this.core.nativeRecoveryRequired()
       }
       const prepared = this.core.conversations.prepareCollaborationAction(
@@ -484,12 +484,10 @@ export class CollaborationAndHandoffCoordinator {
     return (
       !this.core.disposed &&
       !this.core.gate.nativeQuitSealed() &&
-      !this.core.gate.hasSessionOperation(sessionId, true) &&
+      !this.core.gate.hasSessionOperation(sessionId, { includeBackground: true }) &&
       this.core.gate.operationCount() < MAX_AGENT_OPERATIONS &&
       !this.core.conversations.receivedCollaborationInput(sessionId) &&
-      !this.core.conversations.nativeRecoveryBlocksInput(sessionId, {
-        allowUnconfirmedHistory: true,
-      }) &&
+      !this.core.conversations.nativeRecoveryBlocksInput(sessionId, 'interactive_send') &&
       !this.core.conversations.hasPendingRoutedContinuation(sessionId) &&
       this.core.interactions.pendingNativeInteractions(sessionId).length === 0
     )
@@ -613,9 +611,7 @@ export class CollaborationAndHandoffCoordinator {
       this.core.gate.nativeQuitSealed() ||
       this.core.routingOpenInputs.has(sessionId) ||
       this.core.executor.isSessionFinalizingWorkspaceChanges(sessionId) ||
-      this.core.conversations.nativeRecoveryBlocksInput(sessionId, {
-        allowUnconfirmedHistory: true,
-      })
+      this.core.conversations.nativeRecoveryBlocksInput(sessionId, 'interactive_send')
     ) {
       return
     }
@@ -649,7 +645,7 @@ export class CollaborationAndHandoffCoordinator {
         return
       }
     }
-    if (this.core.gate.hasSessionOperation(sessionId, true)) {
+    if (this.core.gate.hasSessionOperation(sessionId, { includeBackground: true })) {
       return
     }
     this.core.recovery.preemptSilentNativeChecksForCapacity()
@@ -698,15 +694,13 @@ export class CollaborationAndHandoffCoordinator {
       isCrossSessionInput && input.anchorRunId === input.id
         ? undefined
         : this.core.conversations.findRun(input.anchorRunId)
-    const effectiveAnchorForDispatch = anchorRunForGate
-      ? this.core.gate.resolveEffectiveAnchorRun(anchorRunForGate, Boolean(input.taskId))
-      : undefined
     const stopTargetDispatchState =
-      effectiveStopTarget && effectiveAnchorForDispatch
+      effectiveStopTarget && anchorRunForGate
         ? this.core.gate.classifyQueuedStopTargetForDispatch(
             sessionId,
-            effectiveAnchorForDispatch,
+            anchorRunForGate,
             effectiveStopTarget,
+            Boolean(input.taskId),
           )
         : effectiveStopTarget
           ? ('mismatch' as const)
@@ -766,9 +760,7 @@ export class CollaborationAndHandoffCoordinator {
       ) ||
       Boolean(
         input.taskId &&
-        this.core.conversations.nativeRecoveryBlocksInput(sessionId, {
-          allowUnconfirmedHistory: true,
-        }),
+        this.core.conversations.nativeRecoveryBlocksInput(sessionId, 'interactive_send'),
       )
     const allowFinalizationWait = Boolean(input.metadata.allowFinalizationWait)
     if (
@@ -925,7 +917,12 @@ export class CollaborationAndHandoffCoordinator {
         (effectiveAnchor.status !== 'completed' ||
           effectiveAnchor.nativeOutcome !== 'completed' ||
           (!this.core.conversations.hasCompleteResponse(effectiveAnchor.id) &&
-            !this.core.conversations.hasCompleteBackgroundReport(effectiveAnchor.id)))
+            !this.core.conversations.hasCompleteBackgroundReport(effectiveAnchor.id) &&
+            !supersededWriteExplainsAnchor(
+              this.core.conversations,
+              effectiveAnchor,
+              input.metadata.supersededWriteDelegationIds ?? [],
+            )))
       ) {
         this.core.publish(
           this.core.conversations.pauseConversationQueue(

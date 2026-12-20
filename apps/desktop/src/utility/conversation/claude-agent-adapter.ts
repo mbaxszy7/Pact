@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto'
 
 import type {
   AgentAdapter,
+  LiveBackgroundHandoffProjectionState,
+  LiveBackgroundTurn,
   AgentNativeCheckContext,
   AgentNativeCheckOperation,
   AgentNativeForkBoundary,
@@ -17,12 +19,7 @@ import type {
   AgentSteerResult,
   AgentTitleEnrichmentInput,
 } from '@pact/agent-runtime'
-import type {
-  NativeProbeResult,
-  NormalizedAgentEvent,
-  SessionPermissionMode,
-  SkillBinding,
-} from '@pact/contracts'
+import type { NativeProbeResult, NormalizedAgentEvent, SkillBinding } from '@pact/contracts'
 
 import { LEAD_ROLE_ID } from '@pact/contracts'
 
@@ -197,28 +194,35 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     await owner.stopWork(signal)
   }
 
-  canAcceptTurnWithLiveBackground(input: {
-    readonly sessionId: string
-    readonly roleId?: string | undefined
-    readonly cwd: string
-    readonly nativeSessionId?: string | undefined
-    readonly model?: string | undefined
-    readonly effort?: string | undefined
-    readonly permissionMode?: SessionPermissionMode | undefined
-    readonly speed?: 'standard' | 'fast' | 'native' | undefined
-  }): boolean {
+  isBackgroundWakeRunning(runId: string, executorId: string): boolean {
+    const owner = this.runtime.backgroundRuns.get(runId)
+    return owner?.executorId !== executorId || owner.isWakeRunning()
+  }
+
+  hasExecutor(executorId: string, runId?: string): boolean {
+    if (runId) return this.runtime.backgroundRuns.get(runId)?.executorId === executorId
+    return [...this.runtime.backgroundRuns.values()].some(
+      (owner) => owner.executorId === executorId,
+    )
+  }
+
+  projectTurnWithLiveBackground(input: LiveBackgroundTurn): LiveBackgroundHandoffProjectionState {
+    if (this.isBackgroundWakeRunning(input.runId, input.executorId)) return 'unavailable'
     const roleId = input.roleId ?? LEAD_ROLE_ID
     const chromeEnabled = peekCachedClaudeInChromeEnabled({ allowChrome: true, cwd: input.cwd })
+    let sawUnconfirmed = false
     for (const live of this.runtime.liveSessions.values()) {
-      if (
-        live.signature.sessionId === input.sessionId &&
-        live.signature.roleId === roleId &&
-        live.canHandOffBackground({ ...input, chromeEnabled })
-      ) {
-        return true
+      if (live.signature.sessionId === input.sessionId && live.signature.roleId === roleId) {
+        const state = live.projectHandOffBackground({ ...input, chromeEnabled })
+        if (state === 'available') return 'available'
+        if (state === 'unconfirmed') sawUnconfirmed = true
       }
     }
-    return false
+    return sawUnconfirmed ? 'unconfirmed' : 'unavailable'
+  }
+
+  canAcceptTurnWithLiveBackground(input: LiveBackgroundTurn): boolean {
+    return this.projectTurnWithLiveBackground(input) === 'available'
   }
 
   run(input: AgentRunInput, signal: AbortSignal): AsyncIterable<NormalizedAgentEvent> {
@@ -272,9 +276,10 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     }
   }
 
-  hasLiveBackgroundWork(runId?: string): boolean {
+  hasLiveBackgroundWork(runId?: string, executorId?: string): boolean {
     if (runId) {
-      return this.runtime.backgroundRuns.has(runId)
+      const owner = this.runtime.backgroundRuns.get(runId)
+      return !!owner && (!executorId || owner.executorId === executorId)
     }
     for (const owner of this.runtime.backgroundRuns.values()) {
       if (owner.isDetached()) return true
@@ -292,8 +297,8 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     )
   }
 
-  hasActiveBackgroundWork(runId?: string): boolean {
-    return runId ? this.hasLiveBackgroundWork(runId) : this.hasActiveResources()
+  hasActiveBackgroundWork(runId?: string, executorId?: string): boolean {
+    return runId ? this.hasLiveBackgroundWork(runId, executorId) : this.hasActiveResources()
   }
 
   diagnostics(): { activeQueries: number; activeSessions: number } {
@@ -328,9 +333,12 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     input: AgentRunInput,
     nativeSessionId: string,
     fact: ClaudeRecordableEvidence,
-    options?: { readonly includeTurnId?: boolean | undefined },
+    options?: { readonly includeTurnId?: boolean | undefined; readonly executorId?: string },
   ): void {
     const includeTurnId = fact.kind === 'missing' ? false : (options?.includeTurnId ?? false)
+    const owner = this.runtime.backgroundRuns.get(input.runId)
+    const executorId = options?.executorId ?? owner?.executorId
+    if (!executorId || (owner && owner.executorId !== executorId)) return
     const evidence: NativeProbeResult = {
       ...fact,
       identity: {
@@ -340,7 +348,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
         requestId: input.runId,
         nativeSessionId,
         bindingGeneration: input.bindingGeneration ?? 1,
-        executorId: this.runtime.backgroundRuns.get(input.runId)?.executorId ?? this.executorId,
+        executorId,
         ...(includeTurnId ? { nativeTurnId: input.runId } : {}),
       },
     }

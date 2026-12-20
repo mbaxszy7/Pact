@@ -2159,7 +2159,7 @@ test(
         slug: row.targetRoleSlug,
         capability: row.capability,
         status: row.status,
-        approvalKind: row.approvalKind,
+        approvalPromptJson: row.approvalPromptJson,
         declineReason: row.declineReason,
         hasSpecialist: Boolean(row.specialistRunId),
         hasResume: Boolean(row.resumeLeadRunId),

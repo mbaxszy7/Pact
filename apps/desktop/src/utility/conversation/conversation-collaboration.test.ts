@@ -506,7 +506,10 @@ async function fixture(
       { timeout: 5_000 },
     )
     await vi.waitFor(
-      () => expect(db.conversationRepository.nativeRecoveryBlocksInput(sessionId)).toBe(false),
+      () =>
+        expect(db.conversationRepository.nativeRecoveryBlocksInput(sessionId, 'strict')).toBe(
+          false,
+        ),
       { timeout: 5_000 },
     )
     await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0), { timeout: 5_000 })
@@ -2135,7 +2138,7 @@ describe('Explicit Plan questions', () => {
           : {
               running: recovered.status === 'running',
               pending: recovered.inputProcessing?.pending,
-              blocksInput: reopened.repo.nativeRecoveryBlocksInput(f.sessionId),
+              blocksInput: reopened.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict'),
             }
       expect(delivery).toEqual(
         state === 'unknown'
@@ -2329,12 +2332,16 @@ describe('Open Mode actions and failure recovery', () => {
       hold.resolve()
     }
     await vi.waitFor(() => expect(f.repo.collaboration(f.sessionId)?.status).not.toBe('running'))
-    await vi.waitFor(() => expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(true))
+    await vi.waitFor(() =>
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true),
+    )
     await rebuildNative({ repo: f.repo, sessionId: f.sessionId }, 'codex', true)
     if (f.repo.nativeContext(f.sessionId, 'claude')) {
       await rebuildNative({ repo: f.repo, sessionId: f.sessionId }, 'claude', true)
     }
-    await vi.waitFor(() => expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(false))
+    await vi.waitFor(() =>
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(false),
+    )
     const interrupted = f.repo.collaboration(f.sessionId)!
     expect(interrupted).toMatchObject({ stage: 'collaborate', status: 'failed', openMode: true })
     expect(pactRepairActions(f)).toEqual(['retry'])

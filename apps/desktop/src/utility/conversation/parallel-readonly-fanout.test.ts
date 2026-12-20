@@ -49,6 +49,7 @@ interface TurnDirective {
   readonly triggerBreakerLoopAfterHold?: boolean
   readonly onRun?: (input: AgentRunInput) => unknown
   readonly onStarted?: (input: AgentRunInput) => unknown
+  readonly onDelegated?: (runId: string) => void
 }
 
 const harness = vi.hoisted(() => ({
@@ -204,6 +205,7 @@ async function* runMockAgent(
         ),
       )
       harness.delegationResults.push(...results)
+      directive.onDelegated?.(input.runId)
     }
 
     const answer = directive?.answer ?? `${input.roleSlug ?? agentId} completed.`
@@ -772,6 +774,55 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         ).toHaveLength(16)
       },
     )
+  })
+
+  it('reports concurrent_write_overlap on the resumed review without blaming the advisor', async () => {
+    const f = await createFanoutFixture({ gitRepo: true })
+    const writer = randomUUID()
+    f.db.sessionRepository.create(
+      { id: writer, projectId: f.projectId, title: 'Writer', createdAt: new Date().toISOString() },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    const hold = Promise.withResolvers<void>()
+    const started = Promise.withResolvers<void>()
+    harness.handler = (input) => {
+      if (input.sessionId === writer)
+        return { hold: hold.promise, onStarted: () => started.resolve() }
+      if (input.roleId !== LEAD_ROLE_ID)
+        return {
+          onStarted: () => writeFile(join(f.directory, 'README.md'), 'changed during review\n'),
+          answer: 'Reviewed.\n<pact_outcome status="done"/>',
+        }
+      if (input.promptEnvelope.delegationResolution) return { answer: 'Review received.' }
+      return {
+        delegates: [{ roleSlug: 'advisor', goal: 'Check files', doneCriteria: 'Report changes' }],
+      }
+    }
+    try {
+      expect((await f.flow.send(f.makeSendInput('Write documentation', writer))).ok).toBe(true)
+      await started.promise
+      expect((await f.flow.send(f.makeSendInput('Review documentation'))).ok).toBe(true)
+      await vi.waitFor(
+        () =>
+          expect(harness.runs.at(-1)?.promptEnvelope.delegationResolution).toMatchObject({
+            workspaceChangedDuringReview: true,
+          }),
+        { timeout: 5000 },
+      )
+      const advisor = harness.runs.find((input) => input.delegationId)!
+      expect(
+        f.db.conversationRepository.readPersistedRunAuditEvidence(advisor.runId).gitAuditResult,
+      ).toMatchObject({ status: 'unavailable', reason: 'concurrent_write_overlap' })
+      expect(
+        harness.runs.at(-1)?.promptEnvelope.delegationResolution?.repoModifiedPaths,
+      ).toBeUndefined()
+    } finally {
+      hold.resolve()
+    }
+    await f.waitForIdle()
   })
 
   it('settles the pre-dispatch Run without releasing its execution while a Git baseline is pending', async () => {
@@ -1663,14 +1714,17 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       expect((await f.flow.send(f.makeSendInput('Update README'))).ok).toBe(true)
       await vi.waitFor(
         () =>
-          expect(repo.findPendingDelegationForSession(f.sessionId)?.approvalKind).toBe('write_git'),
+          expect(repo.findPendingDelegationForSession(f.sessionId)?.approvalPrompt?.baseKind).toBe(
+            'write_git',
+          ),
         { timeout: 5000 },
       )
       const request = {
         sessionId: f.sessionId,
         delegationId: repo.findPendingDelegationForSession(f.sessionId)!.id,
         decision: 'allow_once',
-        expectedApprovalKind: 'write_git',
+        expectedPromptId: repo.findPendingDelegationForSession(f.sessionId)!.approvalPrompt!
+          .promptId,
       } as const
       for (const id of busy)
         f.db.sessionRepository.create(
@@ -1700,7 +1754,10 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       if (action === 'workspace change') {
         await vi.waitFor(
           () => {
-            if (repo.getRoleDelegation(request.delegationId)?.approvalKind !== 'write_non_git')
+            if (
+              repo.getRoleDelegation(request.delegationId)?.approvalPrompt?.baseKind !==
+              'write_non_git'
+            )
               throw new Error('Expected reclassification')
           },
           { timeout: 5000 },
@@ -1708,6 +1765,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         await f.flow.respondRoleDelegation({
           sessionId: f.sessionId,
           delegationId: request.delegationId,
+          expectedPromptId: request.expectedPromptId,
           decision: 'allow_once',
         })
         if (repo.getRoleDelegation(request.delegationId)?.status !== 'awaiting_approval')
@@ -2004,7 +2062,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       const entries = f.db.conversationRepository.listDelegationsForSession(f.sessionId, total)
       expect(entries).toHaveLength(total)
       expect(new Set(entries.map((e) => e.goal)).size).toBe(total)
-      expect(entries.every((e) => e.status === 'completed' && !e.approvalKind)).toBe(true)
+      expect(entries.every((e) => e.status === 'completed' && !e.approvalPrompt)).toBe(true)
       expect(harness.runs.filter((r) => r.roleId !== LEAD_ROLE_ID)).toHaveLength(total)
       expect(harness.peakConcurrency).toBeLessThanOrEqual(6)
       const preparations = f.readiness.mock.calls.filter(([, agents]) => agents?.includes('codex'))
@@ -2101,6 +2159,14 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
               { roleSlug: 'triage', goal: 'Follow-up triage', doneCriteria: 'd21' },
               { roleSlug: 'docs', goal: 'Follow-up docs', doneCriteria: 'd22' },
             ],
+            // Only approval prompts can be declined. The other sibling asks for clarification.
+            onDelegated: (runId) => {
+              const repo = f.db.conversationRepository
+              const docs = repo
+                .listDelegationsForParentRun(runId)
+                .find((row) => row.targetRoleSlug === 'docs')!
+              repo.prepareDelegationApproval(docs.id, false)
+            },
           }
         }
         return { answer: 'Converged after declined sibling.' }
@@ -2153,6 +2219,8 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     const declineRes = await f.flow.respondRoleDelegation({
       sessionId: f.sessionId,
       delegationId: awaitingDocsId!,
+      expectedPromptId: f.db.conversationRepository.getRoleDelegation(awaitingDocsId!)!
+        .approvalPrompt!.promptId,
       decision: 'decline',
     })
     expect(declineRes.ok).toBe(true)
@@ -2631,7 +2699,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(skippedRes.ok).toBe(true)
     const skippedRow = f.db.conversationRepository.getRoleDelegation(queuedMember.delegationId)!
     expect(skippedRow.status).toBe('declined')
-    expect(skippedRow.declineReason).toBe(USER_SKIPPED_QUEUED_REASON)
+    expect(skippedRow.declineCode).toBe(USER_SKIPPED_QUEUED_REASON)
     expect(skippedRow.specialistRunId).toBeUndefined()
 
     // 5. Release holds -> remaining 15 siblings finish and converge into 1 Lead synthesis turn with all 16 resolutions.
@@ -2972,7 +3040,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     const dRows = f.db.conversationRepository.listDelegationsForSession(sessionD)
     const secRow = dRows.find((r) => r.targetRoleSlug === 'security')!
     expect(secRow.status).toBe('cancelled')
-    expect(secRow.declineReason).toBe('loop_breaker_paused')
+    expect(secRow.declineCode).toBe('loop_breaker_paused')
     const ansRes = await f.flow.respondRoleDelegation({
       sessionId: sessionD,
       delegationId: secRow.id,
@@ -3272,7 +3340,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     const cDelegations = f.db.conversationRepository.listDelegationsForSession(sessionC)
     const clarRow = cDelegations.find((d) => d.targetRoleSlug === 'advisor')!
     expect(clarRow.status).toBe('cancelled')
-    expect(clarRow.declineReason).toBe('loop_breaker_paused')
+    expect(clarRow.declineCode).toBe('loop_breaker_paused')
     expect(
       cDelegations.every(
         (d) => d.status !== 'approved' && d.clarification?.status !== 'pending_user',
@@ -3354,7 +3422,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(doomedMicro).toBeUndefined()
     const dAfter = f.db.conversationRepository.getRoleDelegation(dEnq.delegationId)!
     expect(dAfter.status).toBe('cancelled')
-    expect(dAfter.declineReason).toBe('turn_superseded')
+    expect(dAfter.declineCode).toBe('turn_superseded')
 
     // 4. R3 Bucket B: Same-batch A (older, pending_lead) blocked by sibling B's `unknown` native
     // effects must NOT reserve a slot or block sibling C (newer, approved after user answer).

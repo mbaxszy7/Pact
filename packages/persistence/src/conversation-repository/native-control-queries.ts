@@ -1,10 +1,12 @@
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm'
+import { createHash } from 'node:crypto'
 
 import {
   LEAD_ROLE_ID,
   nativeInitializationWitnessSchema,
   nativeProbeResultSchema,
   type AgentRun,
+  type ExpectedBackgroundHandoff,
   type AgentSpeed,
   type ConversationPatch,
   type NativeAgentContext,
@@ -994,52 +996,120 @@ export function bindingHasUnsettledWork(
   )
 }
 
-export function hasUnsettledPersistentBindingWork(
+export type BindingWriteGate =
+  | { readonly kind: 'clear' }
+  | { readonly kind: 'active'; readonly blockingRunId: string }
+  | {
+      readonly kind: 'unconfirmed'
+      readonly blockingRunId: string
+      readonly bindingGeneration: number
+      readonly riskFingerprint: string
+    }
+
+export function liveLeadBackground(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  runId: string,
+  expected?: ExpectedBackgroundHandoff,
+): boolean {
+  const run = repo.findRun(runId)
+  return Boolean(
+    run &&
+    run.sessionId === sessionId &&
+    run.roleId === LEAD_ROLE_ID &&
+    run.agentId === 'claude' &&
+    run.rolePersistence === 'persistent' &&
+    !run.delegationId &&
+    run.status === 'completed' &&
+    run.dispatchPhase === 'ended' &&
+    run.nativeOutcome === 'completed' &&
+    run.nativeEffectsState === 'pending' &&
+    run.controlDisposition === 'retained' &&
+    run.executorId &&
+    run.nativeSessionId &&
+    (!expected ||
+      (run.id === expected.runId &&
+        run.executorId === expected.executorId &&
+        run.nativeSessionId === expected.nativeSessionId &&
+        run.bindingGeneration === expected.bindingGeneration)) &&
+    !repo.hasCommittedUserStop(run.id) &&
+    ownsBackgroundControl(repo, run.id),
+  )
+}
+
+export type BindingWriteArgs = [sessionId: string, roleId: string, options?: BindingWriteOptions]
+
+export interface BindingWriteOptions {
+  readonly expectedHandoff?: ExpectedBackgroundHandoff | undefined
+}
+
+export function readBindingWriteGate(
+  repo: ConversationRepositoryHost,
+  ...args: BindingWriteArgs
+): BindingWriteGate {
+  return repo.database.transaction(() => bindingWriteGate(repo, ...args))
+}
+
+/** Check the current persistent binding, including generation one before a context exists.
+ * Callers creating Runs use this inside their existing write transaction. */
+export function bindingWriteGate(
   repo: ConversationRepositoryHost,
   sessionId: string,
   roleId?: string,
-): boolean {
-  const rows = repo.database
-    .select({
-      agentId: nativeAgentContexts.agentId,
-      roleId: nativeAgentContexts.roleId,
-      bindingGeneration: nativeAgentContexts.bindingGeneration,
-    })
-    .from(nativeAgentContexts)
-    .where(
-      roleId
-        ? and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.roleId, roleId))
-        : eq(nativeAgentContexts.sessionId, sessionId),
-    )
-    .all()
-  if (
-    rows.some((row) =>
-      bindingHasUnsettledWork(repo, sessionId, row.agentId, row.bindingGeneration, row.roleId),
-    )
-  ) {
-    return true
+  { expectedHandoff }: BindingWriteOptions = {},
+): BindingWriteGate {
+  const excluded =
+    expectedHandoff &&
+    roleId === LEAD_ROLE_ID &&
+    liveLeadBackground(repo, sessionId, expectedHandoff.runId, expectedHandoff)
+      ? expectedHandoff.runId
+      : undefined
+  const rows = repo.database.all<{
+    id: string
+    generation: number
+    active: number
+    phase: string
+    effects: string
+    executor: string | null
+    nativeId: string | null
+  }>(sql`
+    SELECT id, binding_generation AS generation, dispatch_phase AS phase,
+      native_effects_state AS effects, executor_id AS executor, native_session_id AS nativeId,
+      (native_effects_state = 'pending' OR status IN ('starting','running','recovering')) AS active
+    FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
+    WHERE ${agentRuns.sessionId} = ${sessionId} AND ${agentRuns.forkSourceRunId} IS NULL
+      AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+        OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+        OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+      AND ${agentRuns.rolePersistence} = 'persistent'
+      AND ${agentRuns.controlDisposition} <> 'abandoned'
+      ${roleId ? sql`AND ${agentRuns.roleId} = ${roleId}` : sql``}
+      ${excluded ? sql`AND ${agentRuns.id} <> ${excluded}` : sql``}
+      AND ${agentRuns.bindingGeneration} = coalesce((
+        SELECT c.binding_generation FROM ${nativeAgentContexts} c
+        WHERE c.session_id = ${agentRuns.sessionId} AND c.role_id = ${agentRuns.roleId}
+      ), 1)
+      AND ${isPersistentTurnNotSupersededSql()}
+    ORDER BY active DESC, rowid DESC
+  `)
+  const first = rows[0]
+  if (!first) return { kind: 'clear' }
+  if (first.active) return { kind: 'active', blockingRunId: first.id }
+  return {
+    kind: 'unconfirmed',
+    blockingRunId: first.id,
+    bindingGeneration: first.generation,
+    riskFingerprint: createHash('sha256').update(JSON.stringify(rows)).digest('hex'),
   }
-  const roleFilter = roleId ? sql`AND ${agentRuns.roleId} = ${roleId}` : sql``
+}
+
+// Resume links are cleared on revert. The journal remains authoritative for input ownership.
+export function isDelegationResume(repo: ConversationRepositoryHost, runId: string): boolean {
   return Boolean(
-    repo.database.get<{ id: string }>(sql`
-      SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
-      WHERE ${agentRuns.sessionId} = ${sessionId} AND ${agentRuns.forkSourceRunId} IS NULL
-        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
-          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
-        AND ${agentRuns.rolePersistence} = 'persistent'
-        AND ${agentRuns.bindingGeneration} = 1
-        AND ${agentRuns.controlDisposition} <> 'abandoned'
-        ${roleFilter}
-        AND (${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
-          OR (${agentRuns.nativeOutcome} IS NULL AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')))
-        AND NOT EXISTS (
-          SELECT 1 FROM ${nativeAgentContexts} c
-          WHERE c.session_id = ${agentRuns.sessionId} AND c.role_id = ${agentRuns.roleId}
-        )
-        AND ${isPersistentTurnNotSupersededSql()}
-      LIMIT 1
-    `),
+    repo.database.get(sql`
+    SELECT 1 FROM agent_event_journal
+    WHERE run_id=${runId} AND event_type='delegation.lead_resumed' LIMIT 1
+  `),
   )
 }
 
@@ -1275,7 +1345,6 @@ export function unsettledColdNativeRun(
   sessionId: string,
   agentId?: RuntimeAgentId,
   excludePendingFanoutBatchId?: string | null,
-  includeUnknown = true,
 ): AgentRun | undefined {
   const row = repo.database
     .select(publicRunColumns)
@@ -1288,9 +1357,7 @@ export function unsettledColdNativeRun(
         ne(agentRuns.controlDisposition, 'abandoned'),
         isNull(agentRuns.forkSourceRunId),
         inArray(agentRuns.status, ['completed', 'failed', 'interrupted', 'recovering']),
-        includeUnknown
-          ? inArray(agentRuns.nativeEffectsState, ['pending', 'unknown'])
-          : eq(agentRuns.nativeEffectsState, 'pending'),
+        inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
         ...(excludePendingFanoutBatchId
           ? [
               or(
@@ -1306,6 +1373,92 @@ export function unsettledColdNativeRun(
     .limit(1)
     .get()
   return row ? repo.toRun(row) : undefined
+}
+
+const MAX_COLD_SILENT_RECOVERY_CANDIDATES = 8
+
+/**
+ * Bounded indexed query for `ephemeral_cold` runs eligible for silent native recovery or local
+ * convergence on session load. Matches the exact predicate of `agent_runs_native_quit_unsettled_idx`
+ * so SQLite scans only unsettled runs for the session, covers mid-flight crashed cold runs even when
+ * `native_effects_state` stayed `'not_dispatched'`, and excludes already-complete `completed` rows
+ * so settled historical runs never crowd out the 8-row scan budget.
+ */
+export function listSilentColdRecoveryCandidates(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  limit = MAX_COLD_SILENT_RECOVERY_CANDIDATES,
+): AgentRun[] {
+  const normalizedLimit = Number.isFinite(limit)
+    ? Math.floor(limit)
+    : MAX_COLD_SILENT_RECOVERY_CANDIDATES
+  const boundedLimit = Math.max(1, Math.min(MAX_COLD_SILENT_RECOVERY_CANDIDATES, normalizedLimit))
+  const idRows = repo.database.all<{ id: string }>(sql`
+    WITH candidates(id, created_at, rid) AS (
+      SELECT ${agentRuns.id} AS id, ${agentRuns.createdAt} AS created_at, ${agentRuns}.rowid AS rid
+      FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
+      WHERE ${agentRuns.sessionId} = ${sessionId}
+        AND ${agentRuns.forkSourceRunId} IS NULL
+        AND ((${agentRuns.status} IN ('starting', 'running', 'recovering') AND ${agentRuns.controlDisposition} <> 'abandoned')
+          OR ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+          OR (${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${agentRuns.nativeOutcome} IS NULL))
+        AND ${agentRuns.rolePersistence} = 'ephemeral_cold'
+        AND ${agentRuns.controlDisposition} <> 'abandoned'
+        AND ${agentRuns.nativeSessionId} IS NOT NULL
+        AND length(trim(${agentRuns.nativeSessionId})) > 0
+        AND (${agentRuns.failureKind} IS NULL OR ${agentRuns.failureKind} <> 'user_stopped')
+        AND (
+          (
+            ${agentRuns.status} IN ('failed', 'interrupted', 'recovering')
+            AND ${agentRuns.nativeOutcome} IS NULL
+            AND (${agentRuns.nativeEffectsReason} = 'pact_restarted' OR ${agentRuns.dispatchPhase} IN ('accepted', 'possibly_sent'))
+          )
+          OR (
+            ${agentRuns.status} IN ('interrupted', 'completed')
+            AND ${agentRuns.dispatchPhase} = 'ended'
+            AND ${agentRuns.nativeOutcome} = 'completed'
+            AND ${agentRuns.nativeEffectsState} IN ('pending', 'unknown')
+            AND (
+              ${agentRuns.status} = 'interrupted'
+              OR NOT EXISTS (
+                SELECT 1 FROM ${conversationMessages} AS cm
+                WHERE cm.session_id = ${agentRuns.sessionId}
+                  AND cm.run_id = ${agentRuns.id}
+                  AND cm.role = 'assistant'
+                  AND cm.is_visible = 1
+                  AND cm.state = 'complete'
+                  AND length(cm.content) > 0
+              )
+            )
+          )
+        )
+      UNION
+      SELECT ${agentRuns.id} AS id, ${agentRuns.createdAt} AS created_at, ${agentRuns}.rowid AS rid
+      FROM ${agentRuns} INDEXED BY agent_runs_cold_output_recovery_idx
+      WHERE ${agentRuns.sessionId} = ${sessionId}
+        AND ${agentRuns.rolePersistence} = 'ephemeral_cold'
+        AND ${agentRuns.forkSourceRunId} IS NULL
+        AND ${agentRuns.controlDisposition} <> 'abandoned'
+        AND ${agentRuns.status} = 'interrupted'
+        AND ${agentRuns.dispatchPhase} = 'ended'
+        AND ${agentRuns.nativeOutcome} = 'completed'
+        AND ${agentRuns.nativeSessionId} IS NOT NULL
+        AND length(trim(${agentRuns.nativeSessionId})) > 0
+        AND (${agentRuns.failureKind} IS NULL OR ${agentRuns.failureKind} <> 'user_stopped')
+    )
+    SELECT id FROM candidates
+    ORDER BY created_at DESC, rid DESC
+    LIMIT ${boundedLimit}
+  `)
+  if (idRows.length === 0) return []
+  const ids = idRows.map((row) => row.id)
+  const rows = repo.database
+    .select(publicRunColumns)
+    .from(agentRuns)
+    .where(inArray(agentRuns.id, ids))
+    .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
+    .all()
+  return rows.map((row) => repo.toRun(row))
 }
 
 export function nativeContext(

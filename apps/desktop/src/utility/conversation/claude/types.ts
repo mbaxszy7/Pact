@@ -96,6 +96,7 @@ export type PlanSubmissionRejection = {
 export interface ClaudeBackgroundRunOwner {
   observation: AbortController
   executorId: string
+  isWakeRunning: () => boolean
   isDetached: () => boolean
   sourceGrant?: { runId: string; grant: string; active: boolean } | undefined
   sourceReader?: AgentCollaborationSourceReader | undefined
@@ -137,7 +138,7 @@ export interface ClaudeAdapterRuntime {
     input: AgentRunInput,
     nativeSessionId: string,
     fact: ClaudeRecordableEvidence,
-    options?: { readonly includeTurnId?: boolean | undefined },
+    options?: { readonly includeTurnId?: boolean | undefined; readonly executorId?: string },
   ): void
 }
 

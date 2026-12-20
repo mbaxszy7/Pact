@@ -3,6 +3,7 @@ import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'dri
 import {
   buildBoundedFanoutBatchProjection,
   fanoutTerminationReason,
+  isConcurrentReadDelegation,
   CONVERSATION_PAGE_ITEMS,
   LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
@@ -30,6 +31,7 @@ import {
   roleDelegations,
 } from '../schema/index.js'
 import { collaboration } from './collaboration-document-queries.js'
+import { ordinaryLiveParent } from './delegation-background.js'
 import {
   delegationSummaryColumns,
   isLeadRunSupersededTx,
@@ -619,11 +621,12 @@ export function projectFanoutBatchById(
       targetRoleId: roleDelegations.targetRoleId,
       targetAgentId: roleDelegations.targetAgentId,
       capability: roleDelegations.capability,
+      rolePersistence: roleDelegations.rolePersistence,
       turnWriteAccess: roleDelegations.turnWriteAccess,
       status: roleDelegations.status,
       goal: roleDelegations.goal,
       outcomeKind: roleDelegations.outcomeKind,
-      declineReason: roleDelegations.declineReason,
+      declineCode: roleDelegations.declineCode,
       specialistRunId: roleDelegations.specialistRunId,
       resumeClaimedAt: roleDelegations.resumeClaimedAt,
       resumeLeadRunId: roleDelegations.resumeLeadRunId,
@@ -662,16 +665,14 @@ export function projectFanoutBatchById(
     .from(agentRuns)
     .where(eq(agentRuns.id, first.parentRunId))
     .get()
-  const hasWakeDelegation = rows.some((row) => row.nativeCallId.startsWith('claude:wake:'))
   const parentSettled =
     parentRun !== undefined &&
     parentRun.status === 'completed' &&
     parentRun.controlDisposition !== 'abandoned' &&
-    parentRun.nativeEffectsState !== 'pending' &&
+    (parentRun.nativeEffectsState !== 'pending' ||
+      ordinaryLiveParent(repo, sessionId, first.parentRunId)) &&
     parentRun.nativeEffectsState !== 'unknown' &&
-    !isLeadRunSupersededTx(repo, repo.database, parentRun, {
-      checkPendingQueue: hasWakeDelegation,
-    })
+    !isLeadRunSupersededTx(repo, repo.database, parentRun)
   const restartPaused =
     options?.restartPaused ??
     (() => {
@@ -702,12 +703,11 @@ export function projectFanoutBatchById(
           ? undefined
           : rawClarificationStatus
       const outcomeKind = normalizeDelegationOutcomeKind(row.outcomeKind)
-      const skipped = row.status === 'declined' && row.declineReason === USER_SKIPPED_QUEUED_REASON
+      const skipped = row.status === 'declined' && row.declineCode === USER_SKIPPED_QUEUED_REASON
       const canSkip =
         parentSettled &&
         !restartPaused &&
-        row.capability === 'read_only' &&
-        row.turnWriteAccess === 'read_only' &&
+        isConcurrentReadDelegation(row) &&
         (row.status === 'queued_on_turn' || row.status === 'approved') &&
         row.specialistRunId === null &&
         clarificationStatus === undefined &&
@@ -734,7 +734,7 @@ export function projectFanoutBatchById(
       if (clarificationStatus) member.clarificationStatus = clarificationStatus
       if (outcomeKind) member.outcomeKind = outcomeKind
       if (skipped) member.skipped = true
-      const reason = isTerminalStatus && fanoutTerminationReason(row.declineReason)
+      const reason = isTerminalStatus && fanoutTerminationReason(row.declineCode)
       if (reason) member.terminationReason = reason
       return member
     }),

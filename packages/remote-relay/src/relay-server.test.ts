@@ -135,7 +135,7 @@ async function registerHost(
 ): Promise<{ readonly client: TestWsClient; readonly relayOrigin: string }> {
   const client = await TestWsClient.connect(url, options?.headers)
   const challengeMsg = await client.nextMessage()
-  expect(challengeMsg).toMatchObject({ type: 'relay.challenge', version: 2 })
+  expect(challengeMsg).toMatchObject({ type: 'relay.challenge', version: CRYPTO_PROTOCOL_VERSION })
   const challenge = String(challengeMsg.challenge)
   const relayOrigin = String(challengeMsg.relayOrigin)
   const timestampMs = options?.nowMs ?? Date.now()

@@ -795,6 +795,7 @@ export function recoverInterruptedReadOnlyGitAudits(host: ConversationRepository
 
 export interface PersistedRunAuditEvidence {
   readonly permissionDeniedCount: number
+  readonly workspaceChangedDuringReview?: true
   readonly gitAuditRequired: boolean
   readonly gitAuditResult?: PersistedReadOnlyGitAuditResult | undefined
   readonly hasAuditGap?: boolean | undefined
@@ -867,6 +868,7 @@ export function readPersistedRunAuditEvidence(
       and(
         inArray(agentEventJournal.runId, targetRunIds),
         inArray(agentEventJournal.eventType, [
+          'delegation.specialist_started',
           'run.readonly_audit_required',
           'run.readonly_audit_result',
           'run.readonly_audit_unavailable',
@@ -893,6 +895,7 @@ export function readPersistedRunAuditEvidence(
     return state
   }
 
+  let workspaceChangedDuringReview = false
   for (const row of auditEvents) {
     if (!row.runId) continue
     const state = ensureRun(row.runId)
@@ -903,6 +906,13 @@ export function readPersistedRunAuditEvidence(
     try {
       const parsed: unknown = JSON.parse(row.payload)
       if (!parsed || typeof parsed !== 'object') continue
+      if (
+        Reflect.get(parsed, 'workspaceChangedDuringReview') === true ||
+        Reflect.get(parsed, 'reason') === 'concurrent_write_overlap' ||
+        Reflect.get(parsed, 'auditGapReason') === 'concurrent_write_overlap'
+      ) {
+        workspaceChangedDuringReview = true
+      }
       if (row.eventType === 'run.readonly_audit_result') {
         const status = Reflect.get(parsed, 'status')
         if (status === 'clean') {
@@ -1021,6 +1031,7 @@ export function readPersistedRunAuditEvidence(
     permissionDeniedCount: Math.max(0, deniedRow?.count ?? 0),
     gitAuditRequired,
     gitAuditResult,
+    ...(workspaceChangedDuringReview ? { workspaceChangedDuringReview: true as const } : {}),
     ...(hasAuditGap ? { hasAuditGap: true } : {}),
   }
 }

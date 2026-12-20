@@ -10,6 +10,7 @@ import * as mediaAndBodyQueries from './media-and-body-queries.js'
 import * as messageWindowQueries from './message-window-queries.js'
 import * as nativeControlQueries from './native-control-queries.js'
 import * as nativeRebuildQueries from './native-rebuild-queries.js'
+import { nativeRecoveryBlocksInput } from './native-recovery-block-queries.js'
 import * as queueAndSteerQueries from './queue-and-steer-queries.js'
 import * as reviewFindingsQueries from './review-findings-queries.js'
 import * as runLifecycleQueries from './run-lifecycle-queries.js'
@@ -208,8 +209,7 @@ export function createConversationRepositoryHost(
     findRun: (...args) => runLifecycleQueries.findRun(host, ...args),
     commitEvents: (...args) => eventStreamQueries.commitEvents(host, ...args),
     nativeContexts: (...args) => nativeRebuildQueries.nativeContexts(host, ...args),
-    nativeRecoveryBlocksInput: (...args) =>
-      nativeRebuildQueries.nativeRecoveryBlocksInput(host, ...args),
+    nativeRecoveryBlocksInput: (...args) => nativeRecoveryBlocksInput(host, ...args),
     nativeContext: (...args) => nativeControlQueries.nativeContext(host, ...args),
     toRun: (...args) => messageWindowQueries.toRun(host, ...args),
     rebuildOperations: (...args) => nativeRebuildQueries.rebuildOperations(host, ...args),

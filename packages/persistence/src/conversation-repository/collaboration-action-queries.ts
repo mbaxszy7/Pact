@@ -1096,7 +1096,7 @@ export function prepareCollaborationAction(
       throw new RunOperationConflictError('This collaboration action is no longer current.')
     if (
       receivedCollaborationInput(repo, input.sessionId) ||
-      repo.nativeRecoveryBlocksInput(input.sessionId, { allowUnconfirmedHistory: true })
+      repo.nativeRecoveryBlocksInput(input.sessionId, 'interactive_send')
     )
       throw new RunOperationConflictError(
         'Finish the active input or pending native operation before starting this action.',

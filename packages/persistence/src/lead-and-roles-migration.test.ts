@@ -1167,14 +1167,14 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
       'Cold delivery unknown',
       true,
     )
-    expect(db.conversationRepository.nativeRecoveryBlocksInput(sessionId)).toBe(true)
+    expect(db.conversationRepository.nativeRecoveryBlocksInput(sessionId, 'strict')).toBe(true)
     db.conversationRepository.abandonColdUnacknowledgedRun({
       sessionId,
       runId: coldStuck.run.id,
       agentId: 'claude',
       abandon: true,
     })
-    expect(db.conversationRepository.nativeRecoveryBlocksInput(sessionId)).toBe(false)
+    expect(db.conversationRepository.nativeRecoveryBlocksInput(sessionId, 'strict')).toBe(false)
     expect(
       db.drizzle
         .select()

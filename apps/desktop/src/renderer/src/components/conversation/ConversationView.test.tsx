@@ -3320,7 +3320,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       goal: 'Update README',
       doneCriteria: 'Check text',
       status: 'approved',
-      approvalKind: 'write_git',
+      approvalPrompt: { promptId: 'prompt-approved-1', baseKind: 'write_git' },
       createdAt: base.session.createdAt,
       updatedAt: base.session.createdAt,
     } as const
@@ -4718,7 +4718,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
               goal: 'Check edge cases',
               doneCriteria: 'Return verified summary.',
               status: 'awaiting_approval',
-              approvalKind: 'read_only_ask',
+              approvalPrompt: { promptId: 'prompt-readonly-1', baseKind: 'read_only_ask' },
               createdAt,
               updatedAt: createdAt,
             },
@@ -5502,7 +5502,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         specialistRunId: singleRunId,
         goal: 'Review init barrier patch',
         doneCriteria: 'Done',
-        declineReason: 'loop_breaker_paused',
+        declineCode: 'loop_breaker_paused',
         resumeFailedAt: createdAt,
         resumeFailureReason: 'Loop breaker paused automatic Lead resumption.',
         createdAt,
@@ -5550,7 +5550,10 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(retryBtn).not.toBeNull()
     fireEvent.click(retryBtn!)
     await waitFor(() => {
-      expect(onRespondRoleDelegation).toHaveBeenCalledWith(singleDelId, 'retry_resume')
+      expect(onRespondRoleDelegation).toHaveBeenCalledWith({
+        delegationId: singleDelId,
+        decision: 'retry_resume',
+      })
     })
   })
 

@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import type {
   DelegationClarification,
-  RoleDelegationApprovalKind,
-  RoleDelegationDecision,
   RoleDelegationSummary,
+  SessionRoleDelegationRespondInput,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -13,12 +12,7 @@ import { speakerCrestClasses } from './conversation-view-helpers'
 export interface DelegationClarificationDockProps {
   readonly delegation: RoleDelegationSummary
   readonly disabled?: boolean | undefined
-  readonly onRespond: (
-    delegationId: string,
-    decision: RoleDelegationDecision,
-    expectedApprovalKind?: RoleDelegationApprovalKind,
-    answer?: string | { optionIndex: number },
-  ) => Promise<boolean>
+  readonly onRespond: (input: SessionRoleDelegationRespondInput) => Promise<boolean>
 }
 
 /**
@@ -34,6 +28,7 @@ export function DelegationClarificationDock({
   const { id, sessionId } = delegation
   const pending = delegation.clarification?.status === 'pending_user'
   const [submitting, setSubmitting] = useState(false)
+  const inFlightIdRef = useRef<string | null>(null)
   const [customReply, setCustomReply] = useState('')
   const [attempt, retry] = useState(0)
   const [original, setOriginal] = useState<{
@@ -102,14 +97,22 @@ export function DelegationClarificationDock({
 
   const submitAnswer = (answer: string | { optionIndex: number }): void => {
     const trimmed = typeof answer === 'string' ? answer.trim() : answer
-    if (!trimmed || controlsDisabled) return
+    if (!trimmed || controlsDisabled || inFlightIdRef.current === delegation.id) return
+    inFlightIdRef.current = delegation.id
     setSubmitting(true)
-    void onRespond(delegation.id, 'answer_clarification', undefined, trimmed)
+    void onRespond({
+      delegationId: delegation.id,
+      decision: 'answer_clarification',
+      answer: trimmed,
+    })
       .then((ok) => {
         if (ok) setCustomReply('')
         return ok
       })
-      .finally(() => setSubmitting(false))
+      .finally(() => {
+        if (inFlightIdRef.current === delegation.id) inFlightIdRef.current = null
+        setSubmitting(false)
+      })
   }
 
   return (

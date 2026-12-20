@@ -8,8 +8,7 @@ import type {
   ConversationSendInput,
   ConversationStopInput,
   RevokeDelegationPolicyInput,
-  RoleDelegationApprovalKind,
-  RoleDelegationDecision,
+  SessionRoleDelegationRespondInput,
   SkillSelection,
   TerminalAttachmentSnapshot,
 } from '@pact/contracts'
@@ -1128,19 +1127,13 @@ export function useConversationActions(host: ConversationActionsHost) {
   }
 
   const respondRoleDelegation = async (
-    delegationId: string,
-    decision: RoleDelegationDecision,
-    expectedApprovalKind?: RoleDelegationApprovalKind,
-    answer?: string | { optionIndex: number },
+    input: SessionRoleDelegationRespondInput,
   ): Promise<boolean> => {
     if (!sessionId) return false
     try {
       const result = await window.pact.respondRoleDelegation({
         sessionId,
-        delegationId,
-        decision,
-        ...(expectedApprovalKind ? { expectedApprovalKind } : {}),
-        ...(typeof answer === 'string' ? { answer } : answer),
+        ...input,
       })
       if (!result.ok) {
         onErrorNotice(localizeError(result.error))

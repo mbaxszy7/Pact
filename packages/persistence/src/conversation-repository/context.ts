@@ -56,6 +56,10 @@ import type {
 import type { WorkspaceArchiveRepository } from '../workspace-archive-repository.js'
 import type { SourceQueries } from './helpers.js'
 import type {
+  NativeRecoveryBlockMode,
+  NativeRecoveryScope,
+} from './native-recovery-block-queries.js'
+import type {
   BeginRunInput,
   BeginRunResult,
   ConversationInputReceipt,
@@ -528,12 +532,8 @@ export interface ConversationRepositoryHost {
   nativeContexts(sessionId: string): NativeAgentContext[]
   nativeRecoveryBlocksInput(
     sessionId: string,
-    options?: {
-      readonly ignoreFanoutBatchId?: string | null | undefined
-      readonly allowUnconfirmedHistory?: boolean | undefined
-      readonly allowLiveBackgroundQueue?: boolean | undefined
-      readonly allowPassiveRecovery?: boolean | undefined
-    },
+    mode: NativeRecoveryBlockMode,
+    scope?: NativeRecoveryScope,
   ): boolean
   nativeContext(
     sessionId: string,

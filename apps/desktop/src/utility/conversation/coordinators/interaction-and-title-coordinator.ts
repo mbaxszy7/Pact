@@ -232,7 +232,7 @@ export class InteractionAndTitleCoordinator {
       const adapter = this.core.adapters.get(`${pending.sessionId}:${pending.agentId}`)?.adapter
       return (
         pending.bindingGeneration === 1 &&
-        (adapter?.hasActiveBackgroundWork?.(pending.operationId) === true ||
+        (adapter?.hasActiveBackgroundWork?.(pending.operationId, pending.executorId) === true ||
           [...this.core.nativeForks.values()].some(
             (owner) =>
               owner.sessionId === pending.sessionId && owner.operationId === pending.operationId,
@@ -712,19 +712,16 @@ export class InteractionAndTitleCoordinator {
       if (!session || session.status === 'archived') {
         return { ok: false, error: { code: 'VALIDATION', message: 'Session is unavailable.' } }
       }
-      if (
-        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
-          allowUnconfirmedHistory: true,
-        })
-      )
-        return this.core.nativeRecoveryRequired()
+      const checkDraftRecovery = (): boolean =>
+        this.core.conversations.nativeRecoveryBlocksInput(
+          input.sessionId,
+          this.core.activeExecutions.has(input.sessionId)
+            ? 'live_background_queue'
+            : 'interactive_send',
+        )
+      if (checkDraftRecovery()) return this.core.nativeRecoveryRequired()
       if (input.mode === 'create') await this.validateCommentAnchor(input.sessionId, input.anchor)
-      if (
-        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
-          allowUnconfirmedHistory: true,
-        })
-      )
-        return this.core.nativeRecoveryRequired()
+      if (checkDraftRecovery()) return this.core.nativeRecoveryRequired()
       if (this.core.disposed) return this.core.shuttingDown()
       const patch = this.core.conversations.saveCommentDraft(input)
       this.core.publish(patch)
@@ -748,9 +745,12 @@ export class InteractionAndTitleCoordinator {
   removeCommentDraft(input: CommentDraftRemoveInput): RpcResult<ConversationPatch> {
     try {
       if (
-        this.core.conversations.nativeRecoveryBlocksInput(input.sessionId, {
-          allowUnconfirmedHistory: true,
-        })
+        this.core.conversations.nativeRecoveryBlocksInput(
+          input.sessionId,
+          this.core.activeExecutions.has(input.sessionId)
+            ? 'live_background_queue'
+            : 'interactive_send',
+        )
       )
         return this.core.nativeRecoveryRequired()
       const patch = this.core.conversations.removeCommentDraft(input)

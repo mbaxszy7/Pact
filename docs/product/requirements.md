@@ -79,7 +79,7 @@ Avoid using `completed`, `accepted`, `ready`, `responded` and `resolved` interch
 
 ## Current capability boundary
 
-Remote control requires matching protocol version 2 endpoints. The handshake rejects incompatible versions before a remote request or conversation update can be delivered.
+Remote control requires matching protocol version 3 endpoints. The handshake rejects incompatible versions before a remote request or conversation update can be delivered.
 
 The code includes runtime preparation, App and per-Project Session Defaults (with one-click direct creation), Project/Session management (groups and pinning), optional Git worktrees & offline delivery, 1 Lead + Custom Roles & `delegate_role`, streaming, `@file` mentions, Skills, images, Comments, native interactions, recovery/Rebuild, Changes/Undo & uncommitted Git working-tree Diff, external editor launcher, Lead native Fork, side chats (`/btw`, `@Main`), `/plan`/`/review` (with read-only historical `/build` viewing), global FTS5 `Cmd+K` search, integrated `MessagePort` terminals & quick verification scripts, session context/role usage observability, loop circuit breaker, sandboxed rich media & local workspace image preview, `en`/`zh-Hans` localization, and bounded diagnostics.
 

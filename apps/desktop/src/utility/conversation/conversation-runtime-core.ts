@@ -334,7 +334,7 @@ export class ConversationRuntimeCore {
       publishCatalogPush: (event) => this.publishSessionCatalogPush(event),
       scheduleTargetContinuations: () => this.collaboration?.schedulePendingRoutedContinuations(),
       hasActiveSessionWork: (sessionId) =>
-        this.activeExecutions.has(sessionId) || this.gate.hasSessionOperation(sessionId, true),
+        this.gate.hasSessionOperation(sessionId, { includeBackground: true }),
       canSteerTarget: (sessionId) => this.sendAndSteer?.canLiveSteerSession(sessionId) ?? false,
       steerQueuedTarget: (p) =>
         this.sendAndSteer?.steerCrossSessionQueuedTarget(p) ?? Promise.resolve(false),
@@ -1755,7 +1755,7 @@ export class ConversationRuntimeCore {
           input.sessionId,
         )
         page.header.forkBlocked = this.gate.forkBlocked(input.sessionId)
-        page.header.session = this.gate.decorateSessionActivity(page.header.session)
+        this.gate.decorateLivePage(page)
         page.header.sessionIssues = this.gate.sessionIssues(
           input.sessionId,
           page.header.nativeContexts ?? [],
@@ -1865,8 +1865,8 @@ export class ConversationRuntimeCore {
       if (!this.workspaceChanges || this.disposed) {
         throw new Error('Protected Undo is unavailable.')
       }
-      const runSessionId = this.conversations.findRun(input.changeSetId)?.sessionId
-      if (runSessionId && this.gate.hasSessionOperation(runSessionId, true)) {
+      const sessionId = this.conversations.findRun(input.changeSetId)?.sessionId
+      if (sessionId && this.gate.hasSessionOperation(sessionId, { includeBackground: true })) {
         return {
           ok: false,
           error: {
@@ -1958,7 +1958,7 @@ export class ConversationRuntimeCore {
       if (!this.workspaceChanges || this.disposed) {
         throw new Error('Session Checkpoints are unavailable.')
       }
-      if (this.gate.hasSessionOperation(input.sessionId, true)) {
+      if (this.gate.hasSessionOperation(input.sessionId, { includeBackground: true })) {
         return {
           ok: false,
           error: {
@@ -2367,9 +2367,7 @@ export class ConversationRuntimeCore {
     if (streamTrace) this.bumpStreamTrace(streamTrace, streamTrace.data.publication, 'attempts')
     let notificationEvents: SessionNotificationEvent[] = []
     try {
-      if (this.nativeObservations.size > 0) {
-        patch.session = this.gate.decorateSessionActivity(patch.session)
-      }
+      this.gate.decorateLivePatch(patch)
       if (!progress) {
         this.archiveAndQuit.nativeMetadataChanged()
         this.collaboration.schedulePendingRoutedContinuations()

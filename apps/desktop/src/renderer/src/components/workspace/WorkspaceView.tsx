@@ -353,12 +353,7 @@ export interface WorkspaceViewProps {
     decision: import('@pact/contracts').NativePermissionDecision,
   ) => Promise<boolean>
   onRespondRoleDelegation?:
-    | ((
-        delegationId: string,
-        decision: import('@pact/contracts').RoleDelegationDecision,
-        expectedApprovalKind?: import('@pact/contracts').RoleDelegationApprovalKind,
-        answer?: string | { optionIndex: number },
-      ) => Promise<boolean>)
+    | ((input: import('@pact/contracts').SessionRoleDelegationRespondInput) => Promise<boolean>)
     | undefined
   onRevokeDelegationPolicy?:
     | ((

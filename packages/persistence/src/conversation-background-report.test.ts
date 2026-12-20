@@ -1061,7 +1061,8 @@ it('retains an unclassified legacy cursor for recovery without granting executor
     .set({ executorId: null })
     .where(eq(nativeAgentContexts.sessionId, f.sessionId))
     .run()
-  expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(false)
+  expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'interactive_send')).toBe(false)
+  expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true)
   expect(f.repo.isCurrentBackgroundCursor(f.root.id)).toBe(true)
   expect(f.repo.ownsBackgroundControl(f.root.id)).toBe(false)
   const issue = nativeSessionIssueMetadata(f.db.drizzle, f.sessionId).issues.agents[0]!

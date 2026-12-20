@@ -9,7 +9,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import type { AgentRunInput } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent } from '@pact/contracts'
@@ -17,11 +17,16 @@ import type { NormalizedAgentEvent } from '@pact/contracts'
 import { defaultBuiltInAdvisorRole, LEAD_ROLE_ID } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
+import type { ConversationRuntimeCore } from '../conversation-runtime-core'
+
+import * as utilityLog from '../../../diagnostics/utility-log'
 import { ProjectFileReader } from '../../project-file/project-file-reader'
 import { RuntimePreparation } from '../../runtime-preparation/runtime-preparation'
 import { runDirectoryWorker } from '../../workspace-changes/directory-worker.test-support'
 import { ClaudeAgentAdapter } from '../claude-agent-adapter'
 import { Conversation } from '../conversation'
+import { writeChunkedConversationInput } from '../conversation-types'
+import { resetClaudeInChromeExtensionCacheForTests } from './chrome-default'
 import {
   CLAUDE_IDLE_SESSION_TTL_MS,
   ClaudeLiveSession,
@@ -234,6 +239,23 @@ async function disposeControlledLiveContext(ctx: {
   ctx.harness.closeStream()
   ctx.harness.child.emit('close', 0, null)
   await ctx.adapter.dispose()
+}
+
+async function finishChild(child: ControlledLiveHarness, answer: string) {
+  await vi.waitFor(() => expect(child.receivedPrompts).toHaveLength(1))
+  const msg = child.receivedPrompts[0]!
+  child.push({ type: 'system', subtype: 'init', session_id: msg.session_id } as SDKMessage)
+  child.push({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    session_id: msg.session_id,
+    user_message_uuid: msg.uuid,
+    result: answer,
+  } as SDKMessage)
+  child.closeStream()
+  await vi.waitFor(() => expect(child.isPromptClosed()).toBe(true))
+  child.close()
 }
 
 describe('Claude persistent live session & slim wake lease', () => {
@@ -884,7 +906,7 @@ describe('Claude persistent live session & slim wake lease', () => {
     }
   })
 
-  it('reuses one real ClaudeLiveSession across Conversation.send turns, hands off live background work immediately without queuing, and lets Stop background run independently during Turn 3', async () => {
+  async function startLiveBackground(ordinaryAdvisors = 0) {
     const dir = await mkdtemp(join(tmpdir(), 'pact-claude-e2e-live-'))
     const realDir = realpathSync(dir)
     const migrationsFolder = resolvePath(
@@ -906,7 +928,7 @@ describe('Claude persistent live session & slim wake lease', () => {
       { id: sessionId, projectId, title: 'Live Integration Session', createdAt: now },
       {
         lead: { agentId: 'claude', model: 'claude-sonnet-5-5', effort: null },
-        roles: [defaultBuiltInAdvisorRole('codex')],
+        roles: [defaultBuiltInAdvisorRole(ordinaryAdvisors ? 'claude' : 'codex')],
       },
     )
     const preparation = new RuntimePreparation(db.runtimePreparationRepository)
@@ -922,19 +944,46 @@ describe('Claude persistent live session & slim wake lease', () => {
       },
     })
     const harness = createControlledLiveHarness()
-    const adapter = new ClaudeAgentAdapter('/fake/claude', {
-      query: harness.query,
-      spawn: harness.spawn as never,
-      getSessionInfo: vi.fn() as never,
-    })
+    const children: ControlledLiveHarness[] = []
+    let spawning = harness
+    const makeAdapter = () =>
+      new ClaudeAgentAdapter('/fake/claude', {
+        query: (params) => {
+          spawning = harness.spawnCount() === 0 ? harness : createControlledLiveHarness()
+          if (spawning !== harness) children.push(spawning)
+          return spawning.query(params)
+        },
+        spawn: (() => spawning.child) as never,
+        getSessionInfo: vi.fn() as never,
+      })
+    const adapter = makeAdapter()
     const flow = new Conversation(
       db.conversationRepository,
       db.sessionRepository,
       db.projectCatalogRepository,
       preparation,
       new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+      undefined,
+      undefined,
+      undefined,
+      {
+        listBlockingProjectSummaries: () => [],
+        acquireProjectArchiveLock: () => () => undefined,
+        releaseIdleProjectTerminals: async () => undefined,
+        findTerminalOwnership: (terminalId) => ({
+          terminalId,
+          projectId,
+          title: 'Output',
+          cwd: realDir,
+        }),
+      },
     )
-    const coreObj = Reflect.get(flow, 'core') as { adapters: Map<string, unknown> }
+    onTestFinished(async () => {
+      await flow.dispose()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    })
+    const coreObj = Reflect.get(flow, 'core') as ConversationRuntimeCore
     coreObj.adapters.set(`${sessionId}:claude`, {
       sessionId,
       agentId: 'claude',
@@ -954,143 +1003,824 @@ describe('Claude persistent live session & slim wake lease', () => {
       })
     }
 
-    try {
-      // Turn 1: real Conversation.send (freezes inputBatchRef + FrozenSourceReader)
-      const send1 = await sendMsg('First real persistent turn')
-      expect(send1.ok).toBe(true)
-      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
-      const nativeSessionId = harness.receivedPrompts[0]!.session_id
-      const run1 = db.conversationRepository.latestAgentRun(
-        sessionId,
-        'claude',
-        undefined,
-        LEAD_ROLE_ID,
-      )!
-      harness.push({
-        type: 'system',
-        subtype: 'init',
-        session_id: nativeSessionId,
-        model: 'claude-sonnet-5-5',
-      } as unknown as SDKMessage)
-      harness.push({
-        type: 'result',
-        subtype: 'success',
-        is_error: false,
-        session_id: nativeSessionId,
-        user_message_uuid: run1.id,
-        result: 'Turn 1 complete',
-      } as SDKMessage)
-      await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
-      expect(harness.spawnCount()).toBe(1)
-
-      // Turn 2: real Conversation.send reuses the SAME ClaudeLiveSession and starts a live background task
-      const send2 = await sendMsg('Second turn starts background watcher')
-      expect(send2.ok).toBe(true)
-      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
-      expect(harness.spawnCount()).toBe(1)
-      const run2 = db.conversationRepository.latestAgentRun(
-        sessionId,
-        'claude',
-        undefined,
-        LEAD_ROLE_ID,
-      )!
-      expect(run2.executorId).toBe(run1.executorId)
-      harness.push({
-        type: 'system',
-        subtype: 'task_started',
-        task_id: 'bg-live-1',
-        session_id: nativeSessionId,
-        user_message_uuid: run2.id,
-      } as unknown as SDKMessage)
-      harness.push({
-        type: 'result',
-        subtype: 'success',
-        is_error: false,
-        session_id: nativeSessionId,
-        user_message_uuid: run2.id,
-        result: 'Background task started',
-      } as SDKMessage)
-      await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
-
-      const pageAfterT2 = await flow.load({ scope: 'messages', sessionId })
-      if (!pageAfterT2.ok || pageAfterT2.value.scope !== 'messages') {
-        throw new Error('Expected messages page')
-      }
-      const bgIssueAfterT2 = pageAfterT2.value.header.sessionIssues?.agents.find(
-        (issue) => issue.phase === 'background_working',
-      )
-      expect(bgIssueAfterT2?.backgroundStop?.runId).toBe(run2.id)
-      // Live background work projects `agent_working` onto session activity so Sidebar & Header stay active.
-      expect(pageAfterT2.value.header.session.activity).toEqual({
-        state: 'agent_working',
-        agentId: 'claude',
+    if (ordinaryAdvisors > 1) {
+      const acquire = coreObj.adapterFor.bind(coreObj)
+      vi.spyOn(coreObj, 'adapterFor').mockImplementation((...args) => {
+        const suffix = args[6]
+        if (suffix)
+          coreObj.adapters.set(`${sessionId}:claude:${suffix}`, {
+            sessionId,
+            agentId: 'claude',
+            executablePath: '/fake/claude',
+            cwd: realDir,
+            adapter: makeAdapter(),
+          })
+        return acquire(...args)
       })
+    }
+    // Turn 1: real Conversation.send (freezes inputBatchRef + FrozenSourceReader)
+    const send1 = await sendMsg('First real persistent turn')
+    expect(send1.ok).toBe(true)
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+    const nativeSessionId = harness.receivedPrompts[0]!.session_id
+    const run1 = db.conversationRepository.latestAgentRun(
+      sessionId,
+      'claude',
+      undefined,
+      LEAD_ROLE_ID,
+    )!
+    harness.push({
+      type: 'system',
+      subtype: 'init',
+      session_id: nativeSessionId,
+      model: 'claude-sonnet-5-5',
+    } as unknown as SDKMessage)
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: nativeSessionId,
+      user_message_uuid: run1.id,
+      result: 'Turn 1 complete',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+    expect(harness.spawnCount()).toBe(1)
 
-      // Turn 3: user sends immediately while bg-live-1 is STILL running -> NO queue, immediate execution on SAME live session!
-      const send3 = await sendMsg('Follow-up while background task keeps running')
-      expect(send3.ok).toBe(true)
-      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
-      expect(harness.spawnCount()).toBe(1)
-      const run3 = db.conversationRepository.latestAgentRun(
+    // Turn 2: real Conversation.send reuses the SAME ClaudeLiveSession and starts a live background task
+    const send2 = await sendMsg('Second turn starts background watcher')
+    expect(send2.ok).toBe(true)
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
+    expect(harness.spawnCount()).toBe(1)
+    const run2 = db.conversationRepository.latestAgentRun(
+      sessionId,
+      'claude',
+      undefined,
+      LEAD_ROLE_ID,
+    )!
+    expect(run2.executorId).toBe(run1.executorId)
+    for (let index = 0; index < ordinaryAdvisors; index++) {
+      const request = db.conversationRepository.enqueueRoleDelegation({
         sessionId,
-        'claude',
-        undefined,
-        LEAD_ROLE_ID,
-      )!
-      expect(run3.id).not.toBe(run2.id)
-      expect(run3.executorId).toBe(run1.executorId)
-
-      const pageDuringT3 = await flow.load({ scope: 'messages', sessionId })
-      if (!pageDuringT3.ok || pageDuringT3.value.scope !== 'messages') {
-        throw new Error('Expected messages page')
-      }
-      expect(pageDuringT3.value.header.queue?.input ?? null).toBeNull()
-      const bgIssueDuringT3 = pageDuringT3.value.header.sessionIssues?.agents.find(
-        (issue) => issue.phase === 'background_working',
-      )
-      expect(bgIssueDuringT3?.backgroundStop?.runId).toBe(run3.id)
-      // While Turn 3 foreground is actively streaming, the banner must honestly indicate queued send.
-      expect(bgIssueDuringT3?.reasonKey).toBe('conversation.background.strip_hint_queued')
-
-      // User independently clicks Stop background WHILE Turn 3 is streaming -> stops ONLY bg-live-1 without aborting Turn 3!
-      const stopResult = flow.stop({
-        sessionId,
-        background: bgIssueDuringT3!.backgroundStop!,
+        parentRunId: run2.id,
+        rootUserMessageId: run2.userMessageId,
+        roleSlug: 'advisor',
+        nativeCallId: 'foreground-' + index,
+        goal: 'Review section ' + index,
+        doneCriteria: 'List the findings',
       })
-      expect(stopResult.ok).toBe(true)
-      await vi.waitFor(() => expect(harness.stopTask).toHaveBeenCalledWith('bg-live-1'))
-      expect(harness.interrupt).not.toHaveBeenCalled()
-      expect(harness.isPromptClosed()).toBe(false)
+      expect(request.ok).toBe(true)
+    }
+    harness.push({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'bg-live-1',
+      session_id: nativeSessionId,
+      user_message_uuid: run2.id,
+    } as unknown as SDKMessage)
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: nativeSessionId,
+      user_message_uuid: run2.id,
+      result: 'Background task started',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(coreObj.activeExecutions.getByRunId(run2.id)).toBeUndefined())
+
+    const pageAfterT2 = await flow.load({ scope: 'messages', sessionId })
+    if (!pageAfterT2.ok || pageAfterT2.value.scope !== 'messages') {
+      throw new Error('Expected messages page')
+    }
+    const bgIssueAfterT2 = pageAfterT2.value.header.sessionIssues?.agents.find(
+      (issue) => issue.phase === 'background_working',
+    )
+    expect(bgIssueAfterT2?.backgroundStop?.runId).toBe(run2.id)
+    // Live background work projects `agent_working` onto session activity so Sidebar & Header stay active.
+    const expectedActivity = ordinaryAdvisors
+      ? pageAfterT2.value.header.session.activity
+      : { state: 'agent_working', agentId: 'claude' }
+    expect(pageAfterT2.value.header.session.activity).toEqual(expectedActivity)
+
+    const repo = db.conversationRepository
+    const stageDelegation = () => {
+      const result = repo.enqueueWakeRoleDelegation({
+        sessionId,
+        rootUserMessageId: run2.userMessageId,
+        parentRunId: run2.id,
+        nativeCallId: 'claude:wake:review',
+        roleSlug: 'advisor',
+        goal: 'Review wake output',
+        doneCriteria: 'Return findings',
+      })
+      expect(result).toMatchObject({ ok: true, status: 'queued_on_turn' })
+    }
+    return {
+      db,
+      repo,
+      core: coreObj,
+      flow,
+      adapter,
+      harness,
+      sessionId,
+      nativeSessionId,
+      run1,
+      run2,
+      sendMsg,
+      stageDelegation,
+      children,
+    }
+  }
+
+  it.each([1, 2])(
+    '384f0aa3 hands the same live Query to Lead after %i same-CLI advisors and silent clarification',
+    async (count) => {
+      const { repo, adapter, run2, harness, children, nativeSessionId } =
+        await startLiveBackground(count)
+      const dispatch = vi.spyOn(adapter, 'run')
+      const rows = () => repo.listDelegationsForParentRun(run2.id)
+      await vi.waitFor(() => expect(children.length).toBe(count))
+      expect(repo.findRun(run2.id)?.nativeEffectsState).toBe('pending')
+      expect(adapter.hasLiveBackgroundWork(run2.id, randomUUID())).toBe(false)
+      expect(adapter.backgroundWork(run2.id, run2.executorId!)).toBe('stoppable')
+      const done = 'Review complete.\n<pact_outcome status="done"/>'
+      await Promise.all(
+        children.map((child, i) =>
+          finishChild(
+            child,
+            i === 0 ? '<pact_needs_lead>{"question":"Which edition?"}</pact_needs_lead>' : done,
+          ),
+        ),
+      )
+      await vi.waitFor(() => expect(children.length).toBe(count + 1))
+      await finishChild(
+        children[count]!,
+        '<pact_lead_clarification>Latest.</pact_lead_clarification>',
+      )
+      await vi.waitFor(() => expect(children.length).toBe(count + 2))
+      expect(
+        children.every((child) => child.receivedPrompts[0]?.session_id !== nativeSessionId),
+      ).toBe(true)
+      expect(harness.close).not.toHaveBeenCalled()
+      await finishChild(children[count + 1]!, done)
+      await vi.waitFor(() => expect(harness.receivedPrompts.length).toBe(3))
+      const resume = dispatch.mock.calls.at(-1)![0]
+      expect(resume.expectedBackgroundHandoff).toEqual({
+        runId: run2.id,
+        executorId: run2.executorId,
+        nativeSessionId,
+        bindingGeneration: run2.bindingGeneration,
+      })
+      expect(resume.promptEnvelope.delegationResolution?.workspaceChangedDuringReview).toBe(true)
+      expect(
+        count > 1
+          ? resume.promptEnvelope.delegationResolutions?.map((r) => r.workspaceChangedDuringReview)
+          : [true],
+      ).toEqual(Array.from({ length: count }, () => true))
+      expect(rows().every((r) => r.resumeLeadRunId === resume.runId)).toBe(true)
+      expect(harness.spawnCount()).toBe(1)
+      expect(adapter.backgroundWork(resume.runId, run2.executorId!)).toBe('stoppable')
+      expect(adapter.backgroundWork(run2.id, run2.executorId!)).toBeUndefined()
       harness.push({
         type: 'system',
         subtype: 'task_notification',
         task_id: 'bg-live-1',
-        status: 'stopped',
+        status: 'completed',
         session_id: nativeSessionId,
-        user_message_uuid: run3.id,
+        user_message_uuid: resume.runId,
       } as unknown as SDKMessage)
-
-      // Turn 3 finishes normally with its reply!
       harness.push({
         type: 'result',
         subtype: 'success',
         is_error: false,
         session_id: nativeSessionId,
-        user_message_uuid: run3.id,
-        result: 'Turn 3 completed without interruption',
+        user_message_uuid: resume.runId,
+        result: 'Reviewed.',
       } as SDKMessage)
-      await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
-      expect(db.conversationRepository.findRun(run3.id)?.status).toBe('completed')
-      expect(db.conversationRepository.findRun(run3.id)?.nativeEffectsState).toBe('settled')
-      const pageAfterT3 = await flow.load({ scope: 'messages', sessionId })
-      if (!pageAfterT3.ok || pageAfterT3.value.scope !== 'messages') {
-        throw new Error('Expected messages page after Turn 3')
-      }
-      expect(pageAfterT3.value.header.session.activity.state).toBe('idle')
+      await vi.waitFor(() => expect(repo.findRun(resume.runId)?.status).toBe('completed'))
+    },
+  )
+
+  it('defers write Lead handoff resume when an older Lead run is unknown, then auto-resumes on normal path once live background settles', async () => {
+    const { db, repo, core, sessionId, adapter, run1, run2, harness, children, nativeSessionId } =
+      await startLiveBackground(1)
+    const dispatch = vi.spyOn(adapter, 'run')
+    const rows = () => repo.listDelegationsForParentRun(run2.id)
+    await vi.waitFor(() => expect(children.length).toBe(1))
+    // Mark older persistent Lead run P0 as unknown while P1 is still pending.
+    db.drizzle.run(sql`
+      UPDATE agent_runs SET native_effects_state = 'unknown' WHERE id = ${run1.id}
+    `)
+    await finishChild(children[0]!, 'Review complete.\n<pact_outcome status="done"/>')
+    await vi.waitFor(() => expect(rows()[0]?.status).toBe('completed'))
+    await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
+    await new Promise<void>((done) => setImmediate(done))
+    // Must neither start a handoff resume while P0 is unconfirmed nor hard-fail with resumeFailedAt.
+    expect(rows()[0]?.resumeFailedAt).toBeUndefined()
+    expect(rows()[0]?.resumeLeadRunId).toBeUndefined()
+    expect(harness.receivedPrompts).toHaveLength(2)
+
+    // Once P1 settles cleanly, P1 supersedes P0 and normal cold Lead Resume starts automatically.
+    harness.push({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-live-1',
+      status: 'completed',
+      session_id: nativeSessionId,
+      user_message_uuid: run2.id,
+    } as unknown as SDKMessage)
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: nativeSessionId,
+      result: 'Background finished.',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(repo.findRun(run2.id)?.nativeEffectsState).toBe('settled'))
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+    const resume = dispatch.mock.calls.at(-1)![0]
+    expect(resume.expectedBackgroundHandoff).toBeUndefined()
+    expect(repo.findRun(resume.runId)?.turnWriteAccess).toBe('write')
+    expect(rows()[0]?.resumeLeadRunId).toBe(resume.runId)
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: nativeSessionId,
+      user_message_uuid: resume.runId,
+      result: 'Summarized.',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(repo.findRun(resume.runId)?.status).toBe('completed'))
+  })
+
+  it('compares the live Claude config, including the source reader, policy, role instructions and roster', async () => {
+    const { core, adapter, sessionId } = await startLiveBackground()
+    const check = vi.spyOn(adapter, 'canAcceptTurnWithLiveBackground')
+    expect(core.gate.canProjectImmediateSendWithLiveBackground(sessionId)).toBe(true)
+    const [target] = check.mock.calls.at(-1)!
+    for (const change of [
+      { hasSourceReader: false },
+      { bindingGeneration: target.bindingGeneration + 1 },
+      { roleInstructions: 'New instructions' },
+      { compactRoster: 'New roster' },
+      { turnWriteAccess: 'read_only' as const },
+      { executorId: randomUUID() },
+      { runId: randomUUID() },
+    ]) {
+      expect(adapter.canAcceptTurnWithLiveBackground({ ...target, ...change })).toBe(false)
+      expect(adapter.projectTurnWithLiveBackground({ ...target, ...change })).toBe('unavailable')
+    }
+    // Expired Chrome preference cache projects `unconfirmed` (neutral UI) instead of false `unavailable`.
+    resetClaudeInChromeExtensionCacheForTests()
+    const prevEnv = process.env['CLAUDE_CODE_ENABLE_CFC']
+    delete process.env['CLAUDE_CODE_ENABLE_CFC']
+    try {
+      expect(adapter.canAcceptTurnWithLiveBackground(target)).toBe(false)
+      expect(adapter.projectTurnWithLiveBackground(target)).toBe('unconfirmed')
+      expect(core.gate.projectImmediateSendWithLiveBackground(sessionId)).toBe('unconfirmed')
+      expect(core.gate.canProjectImmediateSendWithLiveBackground(sessionId)).toBe(true)
     } finally {
-      await flow.dispose()
-      db.close()
-      await rm(dir, { recursive: true, force: true })
+      if (prevEnv !== undefined) process.env['CLAUDE_CODE_ENABLE_CFC'] = prevEnv
+    }
+  })
+
+  it('admits sixteen concurrent reviews in bounded waves and skips a queued sibling under live background', async () => {
+    const { repo, run2, harness, children, sessionId, nativeSessionId } =
+      await startLiveBackground(16)
+    await vi.waitFor(() => expect(children).toHaveLength(6), { timeout: 3000 })
+    const batch = repo.metadataPatch(sessionId).fanoutBatch!
+    const queued = batch.members.filter((member) => member.canSkip)
+    expect(queued).toHaveLength(10)
+    expect(
+      repo.skipQueuedReadOnlyDelegation({
+        sessionId,
+        delegationId: queued[0]!.delegationId,
+      }).action,
+    ).toBe('skipped')
+    for (const start of [0, 6, 12]) {
+      const end = Math.min(start + 6, 15)
+      // oxlint-disable-next-line no-await-in-loop -- Each wave holds its six real slots.
+      await vi.waitFor(() => expect(children).toHaveLength(end), { timeout: 3000 })
+      // oxlint-disable-next-line no-await-in-loop -- Releasing the wave admits the next set.
+      await Promise.all(children.slice(start, end).map((child) => finishChild(child, 'Reviewed.')))
+    }
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+    const all = repo.listDelegationsForParentRun(run2.id)
+    const resumeId = all[0]!.resumeLeadRunId
+    expect(resumeId).toBeTruthy()
+    expect(all.every((row) => row.resumeLeadRunId === resumeId)).toBe(true)
+    expect(harness.spawnCount()).toBe(1)
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: nativeSessionId,
+      user_message_uuid: resumeId,
+      result: 'Reviewed all.',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(repo.findRun(resumeId!)?.status).toBe('completed'))
+  }, 12000)
+
+  it('defers exactly one unavailable handoff and never returns Lead resume input', async () => {
+    const { repo, adapter, run2, children, sendMsg, sessionId } = await startLiveBackground(1)
+    await vi.waitFor(() => expect(children).toHaveLength(1))
+    expect((await sendMsg('Keep queued follow-up')).ok).toBe(true)
+    const queued = repo.queueState(sessionId).input
+    expect(queued?.state).toBe('queued')
+    const returned = vi.spyOn(repo, 'returnUnsentRunInput')
+    const original = adapter.run.bind(adapter)
+    const dispatch = vi.spyOn(adapter, 'run').mockImplementation((input, signal) => {
+      // Make the real native acquire lose the admitted executor, before reading input.
+      if (!input.expectedBackgroundHandoff) return original(input, signal)
+      return original(
+        {
+          ...input,
+          expectedBackgroundHandoff: {
+            ...input.expectedBackgroundHandoff,
+            executorId: randomUUID(),
+          },
+        },
+        signal,
+      )
+    })
+    await finishChild(children[0]!, 'Findings.\n<pact_outcome status="done"/>')
+    const row = () => repo.listDelegationsForParentRun(run2.id)[0]!
+    await vi.waitFor(() => expect(row().resumeFailedAt).toBeTruthy())
+    expect(dispatch.mock.calls.filter(([i]) => i.expectedBackgroundHandoff)).toHaveLength(2)
+    expect(returned).not.toHaveBeenCalled()
+    expect(repo.queueState(sessionId).input).toEqual(queued)
+    for (const [attempt] of dispatch.mock.calls) {
+      expect(repo.findRun(attempt.runId)).toMatchObject({
+        status: 'failed',
+        dispatchPhase: 'not_sent',
+        nativeEffectsState: 'not_dispatched',
+      })
+    }
+    expect(repo.getRoleDelegation(row().id)?.resumeLeadRunId).toBeNull()
+    expect(adapter.backgroundWork(run2.id, run2.executorId!)).toBe('stoppable')
+  })
+
+  it('reuses one real ClaudeLiveSession across Conversation.send turns, hands off live background work immediately without queuing, and lets Stop background run independently during Turn 3', async () => {
+    const { db, flow, adapter, harness, sessionId, nativeSessionId, run1, run2, sendMsg } =
+      await startLiveBackground()
+    // Turn 3: user sends immediately while bg-live-1 is STILL running -> NO queue, immediate execution on SAME live session!
+    const dispatch = vi.spyOn(adapter, 'run')
+    const send3 = await sendMsg('Follow-up while background task keeps running')
+    expect(send3.ok).toBe(true)
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+    expect(harness.spawnCount()).toBe(1)
+    const run3 = db.conversationRepository.latestAgentRun(
+      sessionId,
+      'claude',
+      undefined,
+      LEAD_ROLE_ID,
+    )!
+    expect(dispatch.mock.calls[0]?.[0].expectedBackgroundHandoff).toEqual({
+      runId: run2.id,
+      executorId: run2.executorId,
+      nativeSessionId,
+      bindingGeneration: run2.bindingGeneration ?? 1,
+    })
+    expect(run3.id).not.toBe(run2.id)
+    expect(run3.executorId).toBe(run1.executorId)
+
+    const pageDuringT3 = await flow.load({ scope: 'messages', sessionId })
+    if (!pageDuringT3.ok || pageDuringT3.value.scope !== 'messages') {
+      throw new Error('Expected messages page')
+    }
+    expect(pageDuringT3.value.header.queue?.input ?? null).toBeNull()
+    const bgIssueDuringT3 = pageDuringT3.value.header.sessionIssues?.agents.find(
+      (issue) => issue.phase === 'background_working',
+    )
+    expect(bgIssueDuringT3?.backgroundStop?.runId).toBe(run3.id)
+    // While Turn 3 foreground is actively streaming, the banner must honestly indicate queued send.
+    expect(bgIssueDuringT3?.reasonKey).toBe('conversation.background.strip_hint_queued')
+
+    // User independently clicks Stop background WHILE Turn 3 is streaming -> stops ONLY bg-live-1 without aborting Turn 3!
+    const stopResult = flow.stop({
+      sessionId,
+      background: bgIssueDuringT3!.backgroundStop!,
+    })
+    expect(stopResult.ok).toBe(true)
+    await vi.waitFor(() => expect(harness.stopTask).toHaveBeenCalledWith('bg-live-1'))
+    expect(harness.interrupt).not.toHaveBeenCalled()
+    expect(harness.isPromptClosed()).toBe(false)
+    harness.push({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-live-1',
+      status: 'stopped',
+      session_id: nativeSessionId,
+      user_message_uuid: run3.id,
+    } as unknown as SDKMessage)
+
+    // Turn 3 finishes normally with its reply!
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: nativeSessionId,
+      user_message_uuid: run3.id,
+      result: 'Turn 3 completed without interruption',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+    expect(db.conversationRepository.findRun(run3.id)?.status).toBe('completed')
+    expect(db.conversationRepository.findRun(run3.id)?.nativeEffectsState).toBe('settled')
+    const pageAfterT3 = await flow.load({ scope: 'messages', sessionId })
+    if (!pageAfterT3.ok || pageAfterT3.value.scope !== 'messages') {
+      throw new Error('Expected messages page after Turn 3')
+    }
+    expect(pageAfterT3.value.header.session.activity.state).toBe('idle')
+  })
+
+  it('384f0aa3 queues Send behind a queued_on_turn wake delegation and projects the same decision', async () => {
+    const { core, repo, sessionId, stageDelegation, sendMsg, harness } = await startLiveBackground()
+    expect(core.gate.canProjectImmediateSendWithLiveBackground(sessionId)).toBe(true)
+    stageDelegation()
+    expect(core.gate.hasSessionOperation(sessionId, { allowUnresolvedArchive: true })).toBe(true)
+    expect(core.gate.hasSessionOperation(sessionId, { delegationScope: 'in_flight_only' })).toBe(
+      false,
+    )
+    expect(core.gate.canProjectImmediateSendWithLiveBackground(sessionId)).toBe(false)
+    const result = await sendMsg('Wait for the delegation')
+    expect(result).toMatchObject({ ok: true })
+    expect(repo.readReceivedInput(sessionId)?.content).toBe('Wait for the delegation')
+    expect(harness.receivedPrompts).toHaveLength(2)
+  })
+
+  it('falls back before reserving preparation when a delegation arrives at enqueue', async () => {
+    const { core, repo, sessionId, stageDelegation, sendMsg } = await startLiveBackground()
+    const enqueue = core.sendAndSteer.enqueueSend.bind(core.sendAndSteer)
+    const prepare = vi.spyOn(core, 'prepareSession')
+    vi.spyOn(core.sendAndSteer, 'enqueueSend').mockImplementationOnce((...args) => {
+      expect(args[1].expectedBackgroundHandoff).toBeDefined()
+      stageDelegation()
+      return enqueue(...args)
+    })
+    const result = await sendMsg('Queue at admission')
+    expect(result).toMatchObject({ ok: true })
+    expect(prepare).not.toHaveBeenCalled()
+    expect(repo.readReceivedInput(sessionId)?.content).toBe('Queue at admission')
+  })
+
+  it.each(['delegation', 'replacement'] as const)(
+    'queues the original body and attachment once if a %s appears during preparation',
+    async (race) => {
+      const { core, flow, repo, sessionId, stageDelegation, run1, run2, harness } =
+        await startLiveBackground()
+      const collect = core.collectHandoff.bind(core)
+      const preparation = vi
+        .spyOn(core, 'collectHandoff')
+        .mockImplementationOnce(async (...args) => {
+          const context = await collect(...args)
+          if (race === 'delegation') stageDelegation()
+          else {
+            // Same adapter, executor, native session and generation, different Run.
+            const owner = core.gate.activeBackgroundOwner(sessionId)!
+            vi.spyOn(core.gate, 'listLiveBackgroundOwners').mockReturnValue([
+              { ...owner, run: { ...owner.run, id: run1.id } },
+            ])
+          }
+          return context
+        })
+      const clientMessageId = randomUUID()
+      const content = 'preserve this chunked message '.repeat(350).trim()
+      const inputId = writeChunkedConversationInput(
+        repo,
+        sessionId,
+        clientMessageId,
+        content,
+        'sender',
+      )
+      const terminalId = randomUUID()
+      const consume = vi.spyOn(repo, 'consumeConversationInput')
+      const receive = vi.spyOn(repo, 'receiveQueuedInput')
+      const input = {
+        sessionId,
+        clientMessageId,
+        inputId,
+        content: '',
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+        commentIds: [],
+        terminalAttachments: [
+          { terminalId, title: 'Output', capturedText: 'frozen terminal output' },
+        ],
+      }
+      const result = await flow.send(input, 'sender')
+      expect(await flow.send(input, 'sender')).toMatchObject({
+        ok: true,
+        value: { receivedInputIds: [clientMessageId] },
+      })
+      expect(preparation).toHaveBeenCalledOnce()
+      expect(result).toMatchObject({ ok: true, value: { queuedInputIds: [clientMessageId] } })
+      expect(receive).toHaveBeenCalledOnce()
+      expect(consume).not.toHaveBeenCalled()
+      expect(repo.readReceivedInput(sessionId)).toMatchObject({
+        id: clientMessageId,
+        inputId,
+        content,
+        anchorRunId: race === 'replacement' ? run1.id : run2.id,
+        metadata: { terminalAttachments: [{ terminalId, excerpt: 'frozen terminal output' }] },
+      })
+      expect(harness.receivedPrompts).toHaveLength(2)
+    },
+  )
+
+  it('starts directly when the admitted background naturally drains during preparation', async () => {
+    const { core, repo, harness, sessionId, adapter, run2, nativeSessionId, sendMsg } =
+      await startLiveBackground()
+    const dispatch = vi.spyOn(adapter, 'run')
+    const collect = core.collectHandoff.bind(core)
+    vi.spyOn(core, 'collectHandoff').mockImplementationOnce(async (...args) => {
+      const context = await collect(...args)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        result: 'Background work finished.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(run2.id)?.nativeEffectsState).toBe('settled'))
+      return context
+    })
+    expect(await sendMsg('After natural drain')).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
+    expect(dispatch.mock.calls[0]?.[0].expectedBackgroundHandoff).toBeUndefined()
+    expect(repo.readReceivedInput(sessionId)).toBeUndefined()
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: nativeSessionId,
+      user_message_uuid: dispatch.mock.calls[0]![0].runId,
+      result: 'Done',
+    } as SDKMessage)
+    await vi.waitFor(() => expect(core.activeExecutions.size).toBe(0))
+  })
+
+  it('never starts immediately after natural background drain when strict sendBlock would fail', async () => {
+    const { db, core, repo, harness, sessionId, adapter, run2, nativeSessionId, sendMsg } =
+      await startLiveBackground()
+    const dispatch = vi.spyOn(adapter, 'run')
+    const collect = core.collectHandoff.bind(core)
+    vi.spyOn(core, 'collectHandoff').mockImplementationOnce(async (...args) => {
+      const context = await collect(...args)
+      const now = new Date().toISOString()
+      db.drizzle.run(sql`
+        INSERT INTO agent_runs (
+          id, session_id, user_message_id, agent_id, role_id, role_persistence, turn_write_access,
+          context_mode, status, attempt_count, settings_revision,
+          dispatch_phase, native_effects_state, control_disposition, created_at, updated_at
+        ) VALUES (
+          ${randomUUID()}, ${sessionId}, ${run2.userMessageId}, 'codex', 'builtin:advisor', 'ephemeral_cold', 'read_only',
+          'clean_brief', 'completed', 1, 1,
+          'ended', 'pending', 'retained', ${now}, ${now}
+        )
+      `)
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        result: 'Background work finished.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(run2.id)?.nativeEffectsState).toBe('settled'))
+      return context
+    })
+    const result = await sendMsg('Should not bypass strict sendBlock after drain')
+    expect(dispatch).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ ok: true })
+    expect(repo.readReceivedInput(sessionId)?.content).toBe(
+      'Should not bypass strict sendBlock after drain',
+    )
+
+    // Also verify the drain -> immediate branch explicitly re-runs the interactive send gate.
+    const strictSpy = vi
+      .spyOn(repo, 'nativeRecoveryBlocksInput')
+      .mockImplementation((_sid, mode) => mode !== 'live_background_queue')
+    try {
+      const admission = core.gate.resolveSendAdmission(sessionId, {
+        expectedBackgroundHandoff: {
+          runId: run2.id,
+          executorId: run2.executorId!,
+          nativeSessionId: run2.nativeSessionId!,
+          bindingGeneration: run2.bindingGeneration ?? 1,
+        },
+      })
+      // Clear the cold pending row so canStartAfterBackgroundDrain reaches the strict sendBlock check.
+      db.drizzle.run(sql`
+        UPDATE agent_runs
+        SET native_effects_state = 'settled'
+        WHERE session_id = ${sessionId} AND role_persistence = 'ephemeral_cold'
+      `)
+      expect(admission).toEqual({ kind: 'queue', reason: 'live_background' })
+      expect(
+        core.gate.resolveSendAdmission(sessionId, {
+          expectedBackgroundHandoff: {
+            runId: run2.id,
+            executorId: run2.executorId!,
+            nativeSessionId: run2.nativeSessionId!,
+            bindingGeneration: run2.bindingGeneration ?? 1,
+          },
+        }),
+      ).toEqual({ kind: 'blocked', reason: 'native_recovery_required' })
+    } finally {
+      strictSpy.mockRestore()
+    }
+  })
+
+  it('publishes only the final visible handoff change when delegation advances drain', async () => {
+    const { core, flow, repo, sessionId, stageDelegation, run2, adapter } =
+      await startLiveBackground()
+    // The wake still owns the Query during staging. Its release and cancellation coalesce.
+    const wake = vi.spyOn(adapter, 'isBackgroundWakeRunning').mockReturnValue(true)
+    const listener = vi.fn<Parameters<Conversation['subscribe']>[0]>()
+    const unsubscribe = flow.subscribe(listener)
+    try {
+      stageDelegation()
+      core.publish(repo.metadataPatch(sessionId))
+      expect(
+        listener.mock.calls[0]?.[0].sessionIssues?.agents.find((item) => item.runId === run2.id)
+          ?.reasonKey,
+      ).toBe('conversation.background.strip_hint_queued')
+      listener.mockClear()
+      core.delegations.onRunSettled(run2)
+      await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
+      expect(listener).not.toHaveBeenCalled()
+      expect(repo.listDelegationsForParentRun(run2.id)[0]?.status).toBe('queued_on_turn')
+      wake.mockRestore()
+      core.delegations.onRunSettled(run2)
+      core.delegations.onRunSettled(run2)
+      repo.cancelUnstartedDelegationsForParentRun(run2.id, 'user_skipped_queued')
+      expect(core.gate.canProjectImmediateSendWithLiveBackground(sessionId)).toBe(false)
+      await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(core.gate.canProjectImmediateSendWithLiveBackground(sessionId)).toBe(true)
+      expect(listener).toHaveBeenCalledOnce()
+      const issue = listener.mock.calls[0]?.[0].sessionIssues?.agents.find(
+        (item) => item.runId === run2.id,
+      )
+      expect(issue?.phase).toBe('background_working')
+      expect(issue?.reasonKey).toBeUndefined()
+      expect(core.delegations.isAdvancingOrPreparing(sessionId)).toBe(false)
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('re-publishes live background projection when workspace finalization barrier clears after Turn 2', async () => {
+    const { core, flow, repo, sessionId, run1, run2 } = await startLiveBackground()
+    const listener = vi.fn<Parameters<Conversation['subscribe']>[0]>()
+    const unsubscribe = flow.subscribe(listener)
+    const originalWorkspaceChanges = core.workspaceChanges
+    const finishGate = Promise.withResolvers<void>()
+    Object.defineProperty(core, 'workspaceChanges', {
+      configurable: true,
+      writable: true,
+      value: {
+        finish: async () => {
+          await finishGate.promise
+          return undefined
+        },
+        pendingSessionIds: () => [],
+      },
+    })
+    try {
+      // Start finalizeWorkspaceChanges on completed non-background run1 so RunExecutor holds
+      // finalizingWorkspaceChanges for sessionId while run2 keeps live background active.
+      const finalizePromise = core.executor.finalizeWorkspaceChanges(run1.id)
+      // While the workspace finalization barrier is held, live background strip must warn messages will queue.
+      core.publish(repo.metadataPatch(sessionId))
+      expect(
+        listener.mock.calls.at(-1)?.[0].sessionIssues?.agents.find((item) => item.runId === run2.id)
+          ?.reasonKey,
+      ).toBe('conversation.background.strip_hint_queued')
+      listener.mockClear()
+
+      // Resolving finalizeWorkspaceChanges clears the barrier and must emit a fresh metadataPatch dropping reasonKey.
+      finishGate.resolve()
+      await finalizePromise
+      expect(listener).toHaveBeenCalledOnce()
+      const issue = listener.mock.calls[0]?.[0].sessionIssues?.agents.find(
+        (item) => item.runId === run2.id,
+      )
+      expect(issue?.phase).toBe('background_working')
+      expect(issue?.reasonKey).toBeUndefined()
+    } finally {
+      unsubscribe()
+      Object.defineProperty(core, 'workspaceChanges', {
+        configurable: true,
+        writable: true,
+        value: originalWorkspaceChanges,
+      })
+    }
+  })
+
+  it('does not publish metadata or self-requeue when no-progress advances drain without visible handoff changes', async () => {
+    const { db, core, flow, repo, sessionId, run2 } = await startLiveBackground()
+    const enqueued = repo.enqueueWakeRoleDelegation({
+      sessionId,
+      rootUserMessageId: run2.userMessageId,
+      parentRunId: run2.id,
+      nativeCallId: 'claude:wake:settled-specialist',
+      roleSlug: 'advisor',
+      goal: 'Check diff',
+      doneCriteria: 'Report issues',
+    })
+    if (!enqueued.ok) throw new Error('expected wake delegation')
+    const specialistRunId = randomUUID()
+    const now = new Date().toISOString()
+    db.drizzle.run(sql`
+      INSERT INTO agent_runs (
+        id, session_id, user_message_id, agent_id, role_id, role_persistence, turn_write_access,
+        context_mode, delegation_id, status, attempt_count, settings_revision,
+        dispatch_phase, native_effects_state, control_disposition, created_at, updated_at
+      ) VALUES (
+        ${specialistRunId}, ${sessionId}, ${run2.userMessageId}, 'codex', 'advisor', 'ephemeral_cold', 'read_only',
+        'clean_brief', ${enqueued.delegationId}, 'failed', 1, 1,
+        'ended', 'unknown', 'retained', ${now}, ${now}
+      )
+    `)
+    db.drizzle.run(sql`
+      UPDATE role_delegations
+      SET status = 'cancelled', specialist_run_id = ${specialistRunId}
+      WHERE id = ${enqueued.delegationId}
+    `)
+    const specialistRun = repo.findRun(specialistRunId)!
+    const listener = vi.fn<Parameters<Conversation['subscribe']>[0]>()
+    const scheduleSpy = vi.spyOn(core.collaboration, 'schedulePendingRoutedContinuations')
+    const unsubscribe = flow.subscribe(listener)
+    try {
+      core.delegations.onRunSettled(run2)
+      await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
+      core.delegations.onRunSettled(specialistRun)
+      await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
+      core.delegations.onRunSettled(specialistRun)
+      await Promise.all(core.delegations.preparationCompletionsForSession(sessionId))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(listener).not.toHaveBeenCalled()
+      expect(scheduleSpy).not.toHaveBeenCalled()
+      expect(core.delegations.isAdvancingOrPreparing(sessionId)).toBe(false)
+    } finally {
+      unsubscribe()
+      scheduleSpy.mockRestore()
+    }
+  })
+
+  it('returns a bounded conflict reason when an internal send cannot queue', async () => {
+    const { core, repo, sessionId, stageDelegation, run2 } = await startLiveBackground()
+    const diagnostic = vi.spyOn(utilityLog, 'recordDiagnostic')
+    try {
+      stageDelegation()
+      const result = await core.sendAndSteer.enqueueSend(
+        {
+          sessionId,
+          clientMessageId: randomUUID(),
+          content: 'private message',
+          expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+          commentIds: [],
+        },
+        {
+          sourceMessageId: run2.userMessageId,
+          expectedBackgroundHandoff: {
+            runId: run2.id,
+            executorId: run2.executorId!,
+            nativeSessionId: run2.nativeSessionId!,
+            bindingGeneration: run2.bindingGeneration ?? 1,
+          },
+        },
+      )
+      expect(result).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+      expect(diagnostic).toHaveBeenCalledWith({
+        operation: 'send',
+        phase: 'blocked',
+        level: 'warn',
+        scope: 'request',
+        sessionId,
+        code: 'CONFLICT',
+        conflictReason: 'pending_delegation',
+        admissionDecision: 'queue',
+        blockingReason: 'pending_delegation',
+        blockingRunId: run2.id,
+      })
+      expect(repo.readReceivedInput(sessionId)).toBeUndefined()
+    } finally {
+      diagnostic.mockRestore()
     }
   })
 
@@ -1144,6 +1874,13 @@ describe('Claude persistent live session & slim wake lease', () => {
       await vi.waitFor(() =>
         expect(
           adapter.canAcceptTurnWithLiveBackground({
+            runId: run1Id,
+            executorId: adapter.executorId,
+            bindingGeneration: 1,
+            roleCapability: 'write',
+            turnWriteAccess: 'write',
+            hasSourceReader: false,
+            requestSessionTitle: false,
             sessionId,
             cwd: '/tmp/pact-claude-live-test',
             nativeSessionId,
@@ -1164,6 +1901,13 @@ describe('Claude persistent live session & slim wake lease', () => {
       await vi.waitFor(() =>
         expect(
           adapter.canAcceptTurnWithLiveBackground({
+            runId: run1Id,
+            executorId: adapter.executorId,
+            bindingGeneration: 1,
+            roleCapability: 'write',
+            turnWriteAccess: 'write',
+            hasSourceReader: false,
+            requestSessionTitle: false,
             sessionId,
             cwd: '/tmp/pact-claude-live-test',
             nativeSessionId,

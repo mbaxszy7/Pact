@@ -1238,7 +1238,15 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         capability: idx % 2 === 0 ? ('write' as const) : ('read_only' as const),
         turnWriteAccess: idx % 2 === 0 ? ('write' as const) : ('read_only' as const),
         status: 'awaiting_approval' as const,
-        approvalKind: idx % 2 === 0 ? ('write_git' as const) : ('read_only_ask' as const),
+        approvalPrompt:
+          idx % 2 === 0
+            ? {
+                promptId: randomUUID(),
+                baseKind: 'write_non_git' as const,
+                noGitUndo: true as const,
+                unconfirmedPriorWrite: true as const,
+              }
+            : { promptId: randomUUID(), baseKind: 'read_only_ask' as const },
         goal: 'g'.repeat(240),
         doneCriteria: 'c'.repeat(240),
         createdAt: fixedTimestamp,
@@ -1311,6 +1319,7 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
       sessionId: randomUUID(),
       delegationId: randomUUID(),
       decision: 'disable_limit_and_allow',
+      expectedPromptId: randomUUID(),
     })
     assertFitsBudget('delegation.respond.request input', respondInput, 1024)
 

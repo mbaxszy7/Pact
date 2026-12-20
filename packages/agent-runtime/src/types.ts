@@ -2,6 +2,7 @@ import type {
   AgentNativeForkBoundary,
   AgentNativeForkWitness,
   AgentSpeed,
+  ExpectedBackgroundHandoff,
   ClaudePlanCheckpoint,
   CollaborationInputObservation,
   CollaborationRetainedPlan,
@@ -74,16 +75,35 @@ export interface AgentNativeCheckContext {
   recordPhysicalOwner: (owner: NativeCheckPhysicalOwner) => void
 }
 
+export interface LiveBackgroundTurn extends ExpectedBackgroundHandoff {
+  readonly sessionId: string
+  readonly roleId?: string | undefined
+  readonly cwd: string
+  readonly hasSourceReader: boolean
+  readonly requestSessionTitle: boolean
+  readonly roleCapability: RoleCapability
+  readonly turnWriteAccess: TurnWriteAccess
+  readonly roleInstructions?: string | undefined
+  readonly compactRoster?: string | undefined
+  readonly model?: string | undefined
+  readonly effort?: string | undefined
+  readonly permissionMode?: SessionPermissionMode | undefined
+  readonly speed?: AgentSpeed | undefined
+}
+
+export type LiveBackgroundHandoffProjectionState = 'available' | 'unavailable' | 'unconfirmed'
+
 export interface AgentAdapter {
   readonly id: AgentId
   readonly executorId?: string
-  hasActiveBackgroundWork?(runId?: string): boolean
+  hasActiveBackgroundWork?(runId?: string, executorId?: string): boolean
   /** True only while a physically unexited background run owner still exists. */
-  hasLiveBackgroundWork?(runId?: string): boolean
+  hasLiveBackgroundWork?(runId?: string, executorId?: string): boolean
   /** True while this adapter still holds any active run, check, fork, or settings resource. */
   hasActiveResources?(): boolean
   /** Resolves once any unconfirmed closing native processes owned by this adapter exit. */
   whenPhysicallyReleased?(): Promise<void> | undefined
+  isBackgroundWakeRunning?(runId: string, executorId: string): boolean
   /** Observable work retained by this exact executor after its root reply ends. */
   backgroundWork?(runId: string, executorId: string): 'working' | 'stoppable' | undefined
   /** Send native cancellation to that owner. The observation still proves settlement. */
@@ -92,16 +112,13 @@ export interface AgentAdapter {
    * Returns true when a live persistent session can immediately accept a new foreground Turn
    * in the same process while keeping existing background tasks alive untouched.
    */
-  canAcceptTurnWithLiveBackground?(input: {
-    readonly sessionId: string
-    readonly roleId?: string | undefined
-    readonly cwd: string
-    readonly nativeSessionId?: string | undefined
-    readonly model?: string | undefined
-    readonly effort?: string | undefined
-    readonly permissionMode?: SessionPermissionMode | undefined
-    readonly speed?: 'standard' | 'fast' | 'native' | undefined
-  }): boolean
+  canAcceptTurnWithLiveBackground?(input: LiveBackgroundTurn): boolean
+  /**
+   * Tri-state projection for UI hints while background work runs: distinguishes confirmed
+   * compatibility (`available`), incompatibility (`unavailable`), and an expired/unconfirmed
+   * local launch preference cache (`unconfirmed`).
+   */
+  projectTurnWithLiveBackground?(input: LiveBackgroundTurn): LiveBackgroundHandoffProjectionState
   probe(signal?: AbortSignal): Promise<AgentProbeResult>
   discoverSkills?(cwd: string, signal: AbortSignal): Promise<SkillBinding[]>
   setSkillCatalogListener?(listener: (() => void) | undefined): void
@@ -295,6 +312,8 @@ export interface RunRecoveryPort {
 
 export interface RunLifecycleSink {
   recordExecutor?: ((executorId: string) => void) | undefined
+  /** Signals transient pre-launch internal wait state (e.g. lock wait) for calm generic UI feedback. */
+  onPreparationWait?: ((active: boolean) => void) | undefined
   recordDispatch?:
     | ((
         phase: 'possibly_sent' | 'accepted' | 'rejected',
@@ -472,12 +491,7 @@ export interface RunExecutionHost {
   readonly sessionControl?: RunSessionControlPort | undefined
 }
 
-export interface ExpectedBackgroundHandoff {
-  readonly runId: string
-  readonly executorId: string
-  readonly nativeSessionId: string
-  readonly bindingGeneration: number
-}
+export type { ExpectedBackgroundHandoff } from '@pact/contracts'
 
 export interface AgentRunInput {
   /** Grouped host ports (lifecycle, effects, workflow, interactions, recovery). */

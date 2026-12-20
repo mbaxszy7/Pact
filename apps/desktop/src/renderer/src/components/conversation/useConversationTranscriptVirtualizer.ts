@@ -27,7 +27,7 @@ import type {
 import {
   buildBoundedFanoutBatchProjection,
   fanoutTerminationReason,
-  fanoutDeclineReason,
+  fanoutDeclineCode,
   compareConversationDisplayOrder,
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
@@ -631,7 +631,7 @@ export function useConversationTranscriptVirtualizer(
             ? undefined
             : rawClarStatus
         const skipped =
-          status === 'declined' && delegation.declineReason === USER_SKIPPED_QUEUED_REASON
+          status === 'declined' && delegation.declineCode === USER_SKIPPED_QUEUED_REASON
         const awaitingSlotAfterAnswer =
           status === 'approved' && !validRun && delegation.specialistRunId == null
         const hasHistoricalAttempt =
@@ -664,7 +664,7 @@ export function useConversationTranscriptVirtualizer(
           ...(outcomeKind ? { outcomeKind } : {}),
           ...(skipped ? { skipped: true } : {}),
           terminationReason: isTerminal
-            ? fanoutTerminationReason(delegation.declineReason)
+            ? fanoutTerminationReason(delegation.declineCode)
             : undefined,
         })
       }
@@ -728,6 +728,7 @@ export function useConversationTranscriptVirtualizer(
                 specialistRunId: _dropRun,
                 clarification: _dropClar,
                 outcomeKind: _dropOutcome,
+                declineCode: _dropDeclineCode,
                 declineReason: _dropDecline,
                 ...rest
               } = rawDelegation
@@ -751,14 +752,17 @@ export function useConversationTranscriptVirtualizer(
                 return undefined
               })()
               const nextOutcome = member.outcomeKind ?? rawDelegation.outcomeKind
-              const nextDecline = fanoutDeclineReason(member, rawDelegation)
+              const nextDeclineCode = fanoutDeclineCode(member, rawDelegation)
+              const nextDeclineReason =
+                member.status === rawDelegation.status ? rawDelegation.declineReason : undefined
               return {
                 ...rest,
                 status: member.status,
                 ...(nextRunId ? { specialistRunId: nextRunId } : {}),
                 ...(nextClar ? { clarification: nextClar } : {}),
                 ...(nextOutcome ? { outcomeKind: nextOutcome } : {}),
-                ...(nextDecline ? { declineReason: nextDecline } : {}),
+                ...(nextDeclineCode ? { declineCode: nextDeclineCode } : {}),
+                ...(nextDeclineReason ? { declineReason: nextDeclineReason } : {}),
               }
             })()
           : undefined

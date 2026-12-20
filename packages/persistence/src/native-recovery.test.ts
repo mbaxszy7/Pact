@@ -507,7 +507,7 @@ describe('Durable Native recovery ownership', () => {
         nativeOutcome: 'completed',
         dispatchPhase: 'ended',
       })
-      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(false)
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(false)
     } finally {
       f.db.close()
     }
@@ -701,12 +701,12 @@ describe('Durable Native recovery ownership', () => {
         dispatchPhase: 'accepted',
       })
       expect(reopened.repo.findRun(run.id)).not.toHaveProperty('nativeOutcome')
-      expect(reopened.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(true)
+      expect(reopened.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true)
       reopened.repo.recordNativeEvidence(evidenceFor(reopened, run.id, 'no_evidence'))
-      expect(reopened.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(true)
+      expect(reopened.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true)
       reopened.repo.recordNativeEvidence(evidenceFor(reopened, run.id, 'ended'))
       reopened.repo.settleKnownNativeEnding(run.id)
-      expect(reopened.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(false)
+      expect(reopened.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(false)
       expect(reopened.repo.findRun(run.id)).toMatchObject({
         status: 'completed',
         nativeOutcome: 'completed',
@@ -747,7 +747,7 @@ describe('Durable Native recovery ownership', () => {
         dispatchPhase: 'accepted',
       })
       expect(f.repo.findRun(run.id)).not.toHaveProperty('nativeOutcome')
-      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId)).toBe(true)
+      expect(f.repo.nativeRecoveryBlocksInput(f.sessionId, 'strict')).toBe(true)
     } finally {
       f.db.close()
     }
@@ -2196,6 +2196,186 @@ describe('clean user stop persistence and issue projection', () => {
       f.repo.recordNativeEffects(roSettled.id, 'settled', 'native_work_drained')
       expect(f.repo.bindingHasUnsettledWork(f.sessionId, 'claude', 2, LEAD_ROLE_ID)).toBe(false)
       expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(false)
+    } finally {
+      f.db.close()
+    }
+  })
+
+  it('bounds listSilentColdRecoveryCandidates to 8 indexed rows and excludes settled/stopped/persistent runs', async () => {
+    const f = await fixture()
+    try {
+      const baseTs = Date.parse('2026-12-18T12:00:00.000Z')
+      const seedColdRun = (
+        index: number,
+        overrides: Partial<{
+          rolePersistence: 'ephemeral_cold' | 'persistent'
+          status: 'completed' | 'failed' | 'interrupted' | 'recovering'
+          dispatchPhase: 'not_sent' | 'possibly_sent' | 'accepted' | 'ended' | 'rejected'
+          nativeOutcome: 'completed' | 'failed' | 'interrupted' | null
+          nativeEffectsState: 'not_dispatched' | 'pending' | 'settled' | 'unknown'
+          nativeEffectsReason: string | null
+          failureKind: string | null
+          controlDisposition: 'retained' | 'abandoned'
+          nativeSessionId: string | null
+          withCompleteAssistant: boolean
+        }> = {},
+      ): string => {
+        const ts = new Date(baseTs + index * 1000).toISOString()
+        const userMessageId = randomUUID()
+        const runId = randomUUID()
+        f.db.drizzle.run(sql`
+          INSERT INTO conversation_messages (
+            id, session_id, sequence, role, state, content, is_visible, created_at, updated_at
+          ) VALUES (
+            ${userMessageId}, ${f.sessionId}, ${index * 2 + 1}, 'user', 'complete',
+            ${`Cold prompt ${index}`}, 1, ${ts}, ${ts}
+          )
+        `)
+        const rolePersistence = overrides.rolePersistence ?? 'ephemeral_cold'
+        const status = overrides.status ?? 'interrupted'
+        const dispatchPhase = overrides.dispatchPhase ?? 'accepted'
+        const nativeOutcome = overrides.nativeOutcome ?? null
+        const nativeEffectsState = overrides.nativeEffectsState ?? 'not_dispatched'
+        const nativeEffectsReason = overrides.nativeEffectsReason ?? null
+        const failureKind = overrides.failureKind ?? 'transient_transport'
+        const controlDisposition = overrides.controlDisposition ?? 'retained'
+        const nativeSessionId =
+          overrides.nativeSessionId === undefined
+            ? `cold-native-${index}`
+            : overrides.nativeSessionId
+        f.db.drizzle.run(sql`
+          INSERT INTO agent_runs (
+            id, session_id, user_message_id, agent_id, role_id, role_persistence, turn_write_access,
+            context_mode, status, attempt_count, settings_revision,
+            dispatch_phase, native_session_id, native_outcome, native_effects_state,
+            native_effects_reason, failure_kind, control_disposition, created_at, updated_at
+          ) VALUES (
+            ${runId}, ${f.sessionId}, ${userMessageId}, 'codex', 'builtin:advisor', ${rolePersistence},
+            'read_only', 'clean_brief', ${status}, 1, 1,
+            ${dispatchPhase}, ${nativeSessionId}, ${nativeOutcome}, ${nativeEffectsState},
+            ${nativeEffectsReason}, ${failureKind}, ${controlDisposition}, ${ts}, ${ts}
+          )
+        `)
+        if (overrides.withCompleteAssistant) {
+          f.db.drizzle.run(sql`
+            INSERT INTO conversation_messages (
+              id, session_id, run_id, sequence, role, state, content, is_visible, created_at, updated_at
+            ) VALUES (
+              ${randomUUID()}, ${f.sessionId}, ${runId}, ${index * 2 + 2}, 'assistant', 'complete',
+              ${`Complete reply ${index}`}, 1, ${ts}, ${ts}
+            )
+          `)
+        }
+        return runId
+      }
+
+      // Excluded rows (must never crowd out eligible candidates):
+      seedColdRun(1, { rolePersistence: 'persistent' })
+      seedColdRun(2, { failureKind: 'user_stopped', nativeEffectsState: 'unknown' })
+      seedColdRun(3, { controlDisposition: 'abandoned', nativeEffectsState: 'unknown' })
+      seedColdRun(4, { nativeSessionId: null, nativeEffectsState: 'unknown' })
+      seedColdRun(5, {
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'unknown',
+        withCompleteAssistant: true,
+      })
+
+      // Eligible rows (10 total -> must be capped at 8, newest first):
+      const eligibleIds: string[] = []
+      // 1. Mid-flight crashed cold run with native_effects_state = 'not_dispatched' (accepted + no outcome)
+      eligibleIds.push(
+        seedColdRun(10, {
+          status: 'interrupted',
+          dispatchPhase: 'accepted',
+          nativeOutcome: null,
+          nativeEffectsState: 'not_dispatched',
+        }),
+      )
+      // 2. Restarted cold run with pact_restarted + unknown
+      eligibleIds.push(
+        seedColdRun(11, {
+          status: 'interrupted',
+          dispatchPhase: 'possibly_sent',
+          nativeOutcome: null,
+          nativeEffectsState: 'unknown',
+          nativeEffectsReason: 'pact_restarted',
+        }),
+      )
+      // 3. Interrupted ended+completed cold run with complete assistant (eligible for local convergence)
+      eligibleIds.push(
+        seedColdRun(12, {
+          status: 'interrupted',
+          dispatchPhase: 'ended',
+          nativeOutcome: 'completed',
+          nativeEffectsState: 'unknown',
+          withCompleteAssistant: true,
+        }),
+      )
+      // 4. Completed ended+completed cold run missing its complete assistant message
+      eligibleIds.push(
+        seedColdRun(13, {
+          status: 'completed',
+          dispatchPhase: 'ended',
+          nativeOutcome: 'completed',
+          nativeEffectsState: 'unknown',
+          withCompleteAssistant: false,
+        }),
+      )
+      // 5..10. Six more accepted mid-flight cold runs to exercise the hard 8-row cap
+      for (let i = 14; i <= 19; i += 1) {
+        eligibleIds.push(
+          seedColdRun(i, {
+            status: 'interrupted',
+            dispatchPhase: 'accepted',
+            nativeOutcome: null,
+            nativeEffectsState: 'unknown',
+          }),
+        )
+      }
+
+      const capped = f.repo.listSilentColdRecoveryCandidates(f.sessionId, 25)
+      expect(capped).toHaveLength(8)
+      expect(capped.map((r) => r.id)).toEqual(eligibleIds.slice(-8).toReversed())
+      expect(f.repo.listSilentColdRecoveryCandidates(f.sessionId, Number.NaN)).toHaveLength(8)
+
+      // Also verify earlier mid-flight not_dispatched row is returned when total <= 8.
+      f.db.drizzle.run(sql`
+        UPDATE agent_runs SET control_disposition = 'abandoned'
+        WHERE id IN (${eligibleIds[8]!}, ${eligibleIds[9]!})
+      `)
+      const allEight = f.repo.listSilentColdRecoveryCandidates(f.sessionId)
+      expect(allEight).toHaveLength(8)
+      expect(allEight.map((r) => r.id)).toContain(eligibleIds[0])
+      expect(allEight.map((r) => r.id)).toContain(eligibleIds[1])
+      expect(allEight.map((r) => r.id)).toContain(eligibleIds[2])
+      expect(allEight.map((r) => r.id)).toContain(eligibleIds[3])
+
+      // Verify EXPLAIN QUERY PLAN against the exact production SQL (including NOT EXISTS subquery).
+      const sqlite: unknown = Reflect.get(f.db.drizzle, '$client')
+      if (!(sqlite instanceof Database)) throw new Error('Missing fixture SQLite client.')
+      const captured: { query: string; params: unknown[] }[] = []
+      const traced = drizzle(sqlite, {
+        schema,
+        logger: {
+          logQuery: (query, params) => {
+            captured.push({ query, params })
+          },
+        },
+      })
+      const productionRepo = new ConversationRepository(traced)
+      expect(productionRepo.listSilentColdRecoveryCandidates(f.sessionId)).toHaveLength(8)
+      const candidateQuery = captured.find((item) =>
+        item.query.includes('agent_runs_native_quit_unsettled_idx'),
+      )
+      if (!candidateQuery) throw new Error('Production cold-candidate query was not observed.')
+      const plan = sqlite
+        .prepare(`EXPLAIN QUERY PLAN ${candidateQuery.query}`)
+        .all(...candidateQuery.params)
+      const planText = JSON.stringify(plan)
+      expect(planText).toContain('agent_runs_native_quit_unsettled_idx')
+      expect(planText).not.toContain('SCAN agent_runs')
     } finally {
       f.db.close()
     }

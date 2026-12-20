@@ -37,8 +37,10 @@ export function createCodexWriterReleaseTrackerForCore(
 }
 
 export function createCommitOccupiedForkRebind(
-  core: ConversationRuntimeCore,
+  core: Pick<ConversationRuntimeCore, 'conversations' | 'disposed' | 'publish'>,
   run: AgentRun,
+  signal: AbortSignal,
+  ownsUndeliveredRun: () => boolean,
 ):
   | ((input: {
       readonly oldNativeSessionId: string
@@ -50,43 +52,41 @@ export function createCommitOccupiedForkRebind(
   // `native_agent_contexts`; skip Codex auto-fork rebind so occupied threads fail cleanly
   // without spawning orphan rollouts.
   if (run.rolePersistence !== 'persistent') return undefined
-  return (rebind) => commitAutoForkRebindForRun(core, run, rebind)
-}
-
-export function commitAutoForkRebindForRun(
-  core: ConversationRuntimeCore,
-  run: AgentRun,
-  input: {
-    readonly oldNativeSessionId: string
-    readonly newNativeSessionId: string
-    readonly executorId: string
-  },
-): { readonly ok: true; readonly bindingGeneration: number } | { readonly ok: false } {
-  if (core.disposed || run.rolePersistence !== 'persistent') return { ok: false }
-  const result = core.conversations.rebindOccupiedThreadToFork({
-    sessionId: run.sessionId,
-    agentId: run.agentId,
-    roleId: run.roleId,
-    expectedGeneration: run.bindingGeneration ?? 1,
-    expectedNativeSessionId: input.oldNativeSessionId,
-    newNativeSessionId: input.newNativeSessionId,
-    executorId: input.executorId,
-    activeRunId: run.id,
-    continuationState: 'responding',
-  })
-  if (!result.committed || result.bindingGeneration === undefined) {
-    return { ok: false }
-  }
-  run.nativeSessionId = input.newNativeSessionId
-  run.bindingGeneration = result.bindingGeneration
-  if (result.patch) {
-    try {
-      core.publish(result.patch)
-    } catch {
-      // Post-commit projection publish is non-authoritative; keep committed run identity.
+  return (input) => {
+    if (core.disposed || signal.aborted || !ownsUndeliveredRun()) return { ok: false }
+    const saved = core.conversations.findRun(run.id)
+    if (
+      saved?.dispatchPhase !== 'not_sent' ||
+      saved.nativeTurnId !== undefined ||
+      saved.executorId !== input.executorId
+    ) {
+      return { ok: false }
     }
+    const result = core.conversations.rebindOccupiedThreadToFork({
+      sessionId: run.sessionId,
+      agentId: run.agentId,
+      roleId: run.roleId,
+      expectedGeneration: run.bindingGeneration ?? 1,
+      expectedNativeSessionId: input.oldNativeSessionId,
+      newNativeSessionId: input.newNativeSessionId,
+      executorId: input.executorId,
+      activeRunId: run.id,
+      continuationState: 'responding',
+    })
+    if (!result.committed || result.bindingGeneration === undefined) {
+      return { ok: false }
+    }
+    run.nativeSessionId = input.newNativeSessionId
+    run.bindingGeneration = result.bindingGeneration
+    if (result.patch) {
+      try {
+        core.publish(result.patch)
+      } catch {
+        // Post-commit projection publish is non-authoritative; keep committed run identity.
+      }
+    }
+    return { ok: true, bindingGeneration: result.bindingGeneration }
   }
-  return { ok: true, bindingGeneration: result.bindingGeneration }
 }
 
 function validateRecoveryEligibility(

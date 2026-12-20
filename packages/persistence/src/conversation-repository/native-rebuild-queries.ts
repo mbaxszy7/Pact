@@ -50,7 +50,6 @@ import type { PactDrizzleDatabase } from '../drizzle-database.js'
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
-import * as forkFacts from '../conversation-fork.js'
 import {
   agentEventJournal,
   agentRuns,
@@ -68,8 +67,6 @@ import {
   workflowTurns,
 } from '../schema/index.js'
 import { deleteMessageSearchDocTx, syncMessageSearchDocTx } from '../search-index-mutations.js'
-import { isRetiredAgentRecoverySettled } from '../session-issues.js'
-import { SessionRepository } from '../session-repository.js'
 import { buildResetRoleNativeContextValues } from '../session-repository/session-role-queries.js'
 import {
   allocateSessionMessageSequence,
@@ -79,14 +76,13 @@ import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { toMessageRoute, toTerminalAttachments, truncateUtf16Safe } from './helpers.js'
 import {
   bindingHasUnsettledWork,
+  isDelegationResume,
   latestAgentRun,
   nativeContext,
   nativeFact,
   nativeMetadataTransaction,
   nativeRecoveryRun,
   resolvePersistentRoleId,
-  unacknowledgedNativeRun,
-  unsettledColdNativeRun,
   verifyRebuildReceipt,
 } from './native-control-queries.js'
 import { supersedeUnstartedDelegationsForParentRun } from './role-delegation-queries.js'
@@ -597,6 +593,7 @@ export function parseReturnedInput(
 }
 
 function freezeReturnedInput(repo: ConversationRepositoryHost, run: AgentRun): string | null {
+  if (run.delegationId || isDelegationResume(repo, run.id)) return null
   if (rebuildInputRecovery(repo, run.sessionId)) return null
   const message = repo.database
     .select({
@@ -1808,135 +1805,6 @@ export function nativeContexts(
     )
     .all()
     .map((context) => repo.projectNativeContext(context))
-}
-
-export function nativeRecoveryBlocksInput(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-  options?: {
-    readonly ignoreFanoutBatchId?: string | null | undefined
-    readonly allowUnconfirmedHistory?: boolean | undefined
-    readonly allowLiveBackgroundQueue?: boolean | undefined
-    readonly allowPassiveRecovery?: boolean | undefined
-  },
-): boolean {
-  if (forkFacts.forkBlocksInput(repo.database, sessionId)) return true
-  const allowUnconfirmedHistory = options?.allowUnconfirmedHistory === true
-  const allowPassiveRecovery = allowUnconfirmedHistory || options?.allowPassiveRecovery === true
-  const allowLiveBackgroundQueue = options?.allowLiveBackgroundQueue === true
-  const activeRoleRows = repo.database
-    .select({ id: sessionRoles.id })
-    .from(sessionRoles)
-    .where(and(eq(sessionRoles.sessionId, sessionId), isNull(sessionRoles.retiredAt)))
-    .all()
-  const activeRoleIds = new Set([LEAD_ROLE_ID, ...activeRoleRows.map((row) => row.id)])
-  const contexts = repo.database
-    .select({
-      roleId: nativeAgentContexts.roleId,
-      state: nativeAgentContexts.state,
-      continuationState: nativeAgentContexts.continuationState,
-      recoveryAction: nativeAgentContexts.recoveryAction,
-      recoveryFailureKind: nativeAgentContexts.recoveryFailureKind,
-      permissionRequestsJson: nativeAgentContexts.permissionRequestsJson,
-    })
-    .from(nativeAgentContexts)
-    .where(eq(nativeAgentContexts.sessionId, sessionId))
-    .all()
-  for (const ctx of contexts) {
-    if (activeRoleIds.has(ctx.roleId)) {
-      if (ctx.continuationState === 'checking' || ctx.continuationState === 'rebuilding') {
-        return true
-      }
-      if (ctx.continuationState === 'recovery_required') {
-        if (!allowPassiveRecovery) return true
-      }
-      continue
-    }
-    const hasPendingPermission =
-      ctx.permissionRequestsJson !== null && ctx.permissionRequestsJson !== '[]'
-    if (allowUnconfirmedHistory) {
-      if (
-        ctx.continuationState === 'checking' ||
-        ctx.continuationState === 'rebuilding' ||
-        ctx.continuationState === 'responding' ||
-        ctx.continuationState === 'waiting_user' ||
-        hasPendingPermission
-      ) {
-        return true
-      }
-      const hasLiveRetiredRebuild = Boolean(
-        repo.database
-          .select({ id: nativeRebuildOperations.id })
-          .from(nativeRebuildOperations)
-          .where(
-            and(
-              eq(nativeRebuildOperations.sessionId, sessionId),
-              eq(nativeRebuildOperations.roleId, ctx.roleId),
-              or(
-                inArray(nativeRebuildOperations.stage, ['preparing', 'creating', 'seeding']),
-                eq(nativeRebuildOperations.nativeWorkState, 'pending'),
-              ),
-            ),
-          )
-          .limit(1)
-          .get(),
-      )
-      if (hasLiveRetiredRebuild) return true
-      const hasLiveRetiredRun = Boolean(
-        repo.database
-          .select({ id: agentRuns.id })
-          .from(agentRuns)
-          .where(
-            and(
-              eq(agentRuns.sessionId, sessionId),
-              eq(agentRuns.roleId, ctx.roleId),
-              isNull(agentRuns.forkSourceRunId),
-              or(
-                and(
-                  inArray(agentRuns.status, ['starting', 'running', 'recovering']),
-                  ne(agentRuns.controlDisposition, 'abandoned'),
-                ),
-                eq(agentRuns.nativeEffectsState, 'pending'),
-              ),
-            ),
-          )
-          .limit(1)
-          .get(),
-      )
-      if (hasLiveRetiredRun) return true
-      continue
-    }
-    const retiredGate = SessionRepository.replacementGateQueries(sessionId, [ctx.roleId])
-      .retired[0]!
-    const hasPendingRebuild = Boolean(
-      repo.database.get(retiredGate.pendingRebuildStage) ||
-      repo.database.get(retiredGate.pendingRebuildWork),
-    )
-    const hasUnsettledRun = Boolean(repo.database.get(retiredGate.unsettledRun))
-    if (
-      !isRetiredAgentRecoverySettled({
-        continuationState: ctx.continuationState,
-        recoveryAction: ctx.recoveryAction,
-        recoveryFailureKind: ctx.recoveryFailureKind,
-        hasPendingPermission,
-        hasPendingRebuild,
-        hasUnsettledRun,
-      })
-    ) {
-      return true
-    }
-  }
-  if (allowUnconfirmedHistory) {
-    if (allowLiveBackgroundQueue) return false
-    return (
-      unsettledColdNativeRun(repo, sessionId, undefined, options?.ignoreFanoutBatchId, false) !==
-      undefined
-    )
-  }
-  return (
-    unacknowledgedNativeRun(repo, sessionId) !== undefined ||
-    unsettledColdNativeRun(repo, sessionId, undefined, options?.ignoreFanoutBatchId) !== undefined
-  )
 }
 
 export function markNativeContextsMissing(

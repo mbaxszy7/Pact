@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 
 import {
   agentDisplayName,
+  LEAD_ROLE_ID,
   type BackgroundStopTarget,
   type RecoverOccupiedContextInput,
   type SessionIssue,
@@ -34,6 +35,7 @@ function formatElapsedMmSs(startedAt: string | undefined, nowMs: number): string
 export function SessionWarningCard({
   value,
   enabled,
+  suppressedUnconfirmedRoleIds,
   stoppingBackgroundRunId,
   onStopBackground,
   onOpenSetup,
@@ -42,6 +44,7 @@ export function SessionWarningCard({
 }: {
   value: SessionIssues
   enabled: boolean
+  suppressedUnconfirmedRoleIds?: ReadonlySet<string> | undefined
   stoppingBackgroundRunId?: string | undefined
   onStopBackground?: ((target: BackgroundStopTarget) => Promise<boolean>) | undefined
   onOpenSetup?: (() => void) | undefined
@@ -49,15 +52,27 @@ export function SessionWarningCard({
   onNotice?: ((message: string) => void) | undefined
 }): React.JSX.Element | null {
   const { t, tKey } = useI18n()
-  const [dismissedNotices, setDismissedNotices] = useState<ReadonlySet<string>>(() => new Set())
+  const [dismissedState, setDismissedState] = useState<{
+    readonly sessionId: string
+    readonly keys: ReadonlySet<string>
+  }>(() => ({ sessionId: value.sessionId, keys: new Set() }))
   const [stoppingTargetKey, setStoppingTargetKey] = useState<string>()
   const [recoveringKey, setRecoveringKey] = useState<string>()
   const [error, setError] = useState<string>()
   const inFlight = useRef(false)
+  const dismissedNotices =
+    dismissedState.sessionId === value.sessionId ? dismissedState.keys : undefined
 
   const visibleIssues = value.agents.filter((issue) => {
     if (issue.phase !== 'notice') return true
-    return !dismissedNotices.has(noticeDismissKeyOf(value.sessionId, issue))
+    if (
+      issue.titleKey === 'conversation.notice.interrupted_unconfirmed' &&
+      issue.roleId &&
+      suppressedUnconfirmedRoleIds?.has(issue.roleId)
+    ) {
+      return false
+    }
+    return !dismissedNotices?.has(noticeDismissKeyOf(value.sessionId, issue))
   })
 
   const hasLiveTimer = visibleIssues.some(
@@ -184,6 +199,21 @@ export function SessionWarningCard({
             ? formatElapsedMmSs(issue.backgroundStartedAt, nowMs)
             : undefined
           const stopTarget = issue.backgroundStop
+          const stopTooltip =
+            issue.waitingWriteRoleSlugs?.length && issue.runningReadOnlyRoleSlugs?.length
+              ? t('conversation.background.stop_tooltip_waiting_write_and_running_readonly', {
+                  waitingRoles: issue.waitingWriteRoleSlugs.map((slug) => `@${slug}`).join(', '),
+                  runningRoles: issue.runningReadOnlyRoleSlugs.map((slug) => `@${slug}`).join(', '),
+                })
+              : issue.waitingWriteRoleSlugs?.length
+                ? t('conversation.background.stop_tooltip_waiting_write', {
+                    roles: issue.waitingWriteRoleSlugs.map((slug) => `@${slug}`).join(', '),
+                  })
+                : issue.runningReadOnlyRoleSlugs?.length
+                  ? t('conversation.background.stop_tooltip_running_readonly', {
+                      roles: issue.runningReadOnlyRoleSlugs.map((slug) => `@${slug}`).join(', '),
+                    })
+                  : t('conversation.background.stop_button')
           return (
             <output
               key={key}
@@ -235,6 +265,7 @@ export function SessionWarningCard({
                 <button
                   type="button"
                   data-pact-stop-background
+                  title={stopTooltip}
                   disabled={!enabled || busy}
                   onClick={() => void performStopBackground(issue, stopTarget)}
                   className="inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 text-[12px] font-medium text-primary transition-colors hover:border-danger/30 hover:bg-danger-muted hover:text-status-danger-foreground focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
@@ -364,17 +395,23 @@ export function SessionWarningCard({
                   {t('conversation.notice.check_setup')}
                 </button>
               ) : null}
-              {!isCarryover ? (
+              {!(isCarryover && (!issue.roleId || issue.roleId === LEAD_ROLE_ID)) ? (
                 <button
                   type="button"
                   data-pact-notice-dismiss
                   aria-label={t('conversation.notice.dismiss_aria')}
                   title={t('conversation.notice.dismiss_aria')}
                   onClick={() =>
-                    setDismissedNotices((prev) => {
-                      const next = new Set(prev)
+                    setDismissedState((prev) => {
+                      const next =
+                        prev.sessionId === value.sessionId ? new Set(prev.keys) : new Set<string>()
+                      while (next.size >= 64) {
+                        const oldest = next.values().next().value
+                        if (!oldest) break
+                        next.delete(oldest)
+                      }
                       next.add(dismissKey)
-                      return next
+                      return { sessionId: value.sessionId, keys: next }
                     })
                   }
                   className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md opacity-70 transition-colors hover:bg-surface-hover hover:opacity-100 focus-visible:outline-2 focus-visible:outline-focus"

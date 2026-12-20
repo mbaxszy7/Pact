@@ -70,6 +70,7 @@ import type {
   FrozenCollaborationAuthorization,
   FrozenInputBatchPage,
   HandoffBundle,
+  HandoffSourceRef,
   ImageAssetRecord,
   StreamDeltaEvent,
   SubmittedRunReceiptInput,
@@ -92,6 +93,10 @@ import * as collaborationQueries from './conversation-repository/collaboration-q
 import * as contextEngineQueries from './conversation-repository/context-engine-queries.js'
 import { createConversationRepositoryHost } from './conversation-repository/create-host.js'
 import * as crossSessionInboxQueries from './conversation-repository/cross-session-inbox-queries.js'
+import {
+  convergeInvalidatedParentDelegations,
+  listLiveBackgroundDelegationRoles,
+} from './conversation-repository/delegation-background.js'
 import * as delegationReportQueries from './conversation-repository/delegation-report-queries.js'
 import * as eventStreamQueries from './conversation-repository/event-stream-queries.js'
 import * as fanoutDelegationQueries from './conversation-repository/fanout-delegation-queries.js'
@@ -1461,8 +1466,12 @@ export class ConversationRepository {
     return nativeControlQueries.isCurrentBackgroundCursor(this.host, runId)
   }
 
+  bindingWriteGate(...args: nativeControlQueries.BindingWriteArgs) {
+    return nativeControlQueries.readBindingWriteGate(this.host, ...args)
+  }
+
   hasUnsettledPersistentBindingWork(sessionId: string, roleId?: string): boolean {
-    return nativeControlQueries.hasUnsettledPersistentBindingWork(this.host, sessionId, roleId)
+    return nativeControlQueries.bindingWriteGate(this.host, sessionId, roleId).kind !== 'clear'
   }
 
   ownsBackgroundControl(runId: string): boolean {
@@ -1973,15 +1982,9 @@ export class ConversationRepository {
   }
 
   nativeRecoveryBlocksInput(
-    sessionId: string,
-    options?: {
-      readonly ignoreFanoutBatchId?: string | null | undefined
-      readonly allowUnconfirmedHistory?: boolean | undefined
-      readonly allowLiveBackgroundQueue?: boolean | undefined
-      readonly allowPassiveRecovery?: boolean | undefined
-    },
+    ...args: Parameters<ConversationRepositoryHost['nativeRecoveryBlocksInput']>
   ): boolean {
-    return nativeRebuildQueries.nativeRecoveryBlocksInput(this.host, sessionId, options)
+    return this.host.nativeRecoveryBlocksInput(...args)
   }
 
   unacknowledgedNativeRun(
@@ -2003,6 +2006,10 @@ export class ConversationRepository {
       agentId,
       excludePendingFanoutBatchId,
     )
+  }
+
+  listSilentColdRecoveryCandidates(sessionId: string, limit?: number): AgentRun[] {
+    return nativeControlQueries.listSilentColdRecoveryCandidates(this.host, sessionId, limit)
   }
 
   markNativeContextsMissing(
@@ -2090,6 +2097,12 @@ export class ConversationRepository {
   readFailedDirectResumeSource(sessionId: string, failedRunId: string) {
     return delegationReportQueries.readFailedDirectResumeSource(this.host, sessionId, failedRunId)
   }
+  recordContinuedInNewThreadFallback(runId: string, refs?: ReadonlyArray<HandoffSourceRef>) {
+    return delegationReportQueries.recordContinuedInNewThreadFallback(this.host, runId, refs)
+  }
+  listLiveBackgroundDelegationRoles(sessionId: string) {
+    return listLiveBackgroundDelegationRoles(this.host, sessionId)
+  }
   enqueueRoleDelegation(input: EnqueueRoleDelegationInput): DelegateRoleResult {
     return roleDelegationQueries.enqueueRoleDelegation(this.host, input)
   }
@@ -2099,36 +2112,41 @@ export class ConversationRepository {
   enqueueWakeRoleDelegation(input: Omit<EnqueueRoleDelegationInput, 'allowCompletedWake'>) {
     return roleDelegationQueries.enqueueWakeRoleDelegation(this.host, input)
   }
-  cancelUnstartedDelegationsForParentRun(parentRunId: string, declineReason: string) {
-    return roleDelegationQueries.cancelUnstartedDelegationsForParentRun(
+  cancelUnstartedDelegationsForParentRun(
+    parentRunId: string,
+    declineCode: import('@pact/contracts').RoleDelegationDeclineCode,
+  ) {
+    const cancelPatch = roleDelegationQueries.cancelUnstartedDelegationsForParentRun(
       this.host,
       parentRunId,
-      declineReason,
+      declineCode,
     )
+    const convergedPatch = convergeInvalidatedParentDelegations(
+      this.host,
+      parentRunId,
+      declineCode,
+      (input) => roleDelegationResumeQueries.pausePlanOnDelegationResumeFailure(this.host, input),
+    )
+    return convergedPatch ?? cancelPatch
   }
   listDelegationsForParentRun(parentRunId: string): RoleDelegationSummary[] {
     return roleDelegationResumeQueries.listDelegationsForParentRun(this.host, parentRunId)
   }
-
   listDelegationsForSession(sessionId: string, limit = 64): RoleDelegationSummary[] {
     return roleDelegationResumeQueries.listDelegationsForSession(this.host, sessionId, limit)
   }
-
   getRoleDelegation(delegationId: string) {
     return roleDelegationQueries.getRoleDelegation(this.host, delegationId)
   }
-
   findPendingDelegationForSession(sessionId: string) {
     return roleDelegationQueries.findPendingDelegationForSession(this.host, sessionId)
   }
-
   hasPendingDelegationForSession(
     sessionId: string,
-    options?: { readonly forNativeRecoveryRunId?: string | undefined },
+    options?: Parameters<typeof roleDelegationQueries.hasPendingDelegationForSession>[2],
   ): boolean {
     return roleDelegationQueries.hasPendingDelegationForSession(this.host, sessionId, options)
   }
-
   isDelegationBatchBreakerPaused(
     sessionId: string,
     target: {
@@ -2138,52 +2156,37 @@ export class ConversationRepository {
   ): boolean {
     return roleDelegationResumeQueries.isDelegationBatchBreakerPaused(this.host, sessionId, target)
   }
-
-  requiredDelegationApproval(row: RoleDelegationSummary, isGitRepo: boolean) {
-    return roleDelegationQueries.evaluateRequiredApprovalKindTx(this.host.database, row, isGitRepo)
-  }
-
   countRootDelegationUsage(sessionId: string, rootUserMessageId: string) {
     return roleDelegationQueries.countRootDelegationUsage(this.host, sessionId, rootUserMessageId)
   }
-
   reconcileLeadTurnDelegations(parentRunId: string, options: { readonly planSubmitted: boolean }) {
     return roleDelegationQueries.reconcileLeadTurnDelegations(this.host, parentRunId, options)
   }
-
-  markDelegationAwaitingApproval(
-    delegationId: string,
-    approvalKind: import('@pact/contracts').RoleDelegationApprovalKind,
-  ) {
-    return roleDelegationLifecycleQueries.markDelegationAwaitingApproval(
+  prepareDelegationApproval(delegationId: string, isGitRepo: boolean) {
+    return roleDelegationLifecycleQueries.prepareDelegationApproval(
       this.host,
       delegationId,
-      approvalKind,
+      isGitRepo,
     )
   }
-
   recordDelegationDecision(
     input: Parameters<typeof roleDelegationLifecycleQueries.recordDelegationDecision>[1],
   ) {
     return roleDelegationLifecycleQueries.recordDelegationDecision(this.host, input)
   }
-
   skipQueuedReadOnlyDelegation(
     input: Parameters<typeof roleDelegationLifecycleQueries.skipQueuedReadOnlyDelegation>[1],
   ) {
     return roleDelegationLifecycleQueries.skipQueuedReadOnlyDelegation(this.host, input)
   }
-
   revokeDelegationPolicy(input: import('@pact/contracts').RevokeDelegationPolicyInput) {
     return roleDelegationLifecycleQueries.revokeDelegationPolicy(this.host, input)
   }
-
   beginDelegatedSpecialistRun(
     input: Parameters<typeof roleDelegationLifecycleQueries.beginDelegatedSpecialistRun>[1],
   ) {
     return roleDelegationLifecycleQueries.beginDelegatedSpecialistRun(this.host, input)
   }
-
   settleDelegatedSpecialistRun(
     input: Parameters<typeof roleDelegationLifecycleQueries.settleDelegatedSpecialistRun>[1],
   ): ReturnType<typeof roleDelegationLifecycleQueries.settleDelegatedSpecialistRun> {
@@ -2249,17 +2252,11 @@ export class ConversationRepository {
     return this.host.workflowInputResult(runId)
   }
 
-  cancelActiveDelegationsForStop(sessionId: string, reason = 'user_stopped') {
-    return roleDelegationResumeQueries.cancelActiveDelegationsForStop(this.host, sessionId, reason)
-  }
-
-  cancelDelegationsForRunStop(sessionId: string, runId: string, reason = 'user_stopped') {
-    return roleDelegationResumeQueries.cancelDelegationsForRunStop(
-      this.host,
-      sessionId,
-      runId,
-      reason,
-    )
+  cancelDelegationsForStop(
+    sessionId: string,
+    target: roleDelegationResumeQueries.DelegationStopTarget,
+  ) {
+    return roleDelegationResumeQueries.cancelDelegationsForStop(this.host, sessionId, target)
   }
 
   listExecutableDelegations(limit = 128) {

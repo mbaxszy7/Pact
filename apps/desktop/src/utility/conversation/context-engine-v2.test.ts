@@ -335,13 +335,13 @@ describe('Phase 1 Context Engine v2', () => {
       })
       repo.reconcileLeadTurnDelegations(parent.id, { planSubmitted: false })
       if (roleSlug === 'writer') {
-        repo.markDelegationAwaitingApproval(enqueued.delegationId, 'write_non_git')
+        repo.prepareDelegationApproval(enqueued.delegationId, false)
         repo.recordDelegationDecision({
           sessionId,
           delegationId: enqueued.delegationId,
           decision: 'allow_once',
           isGitRepo: false,
-          expectedApprovalKind: 'write_non_git',
+          expectedPromptId: repo.getRoleDelegation(enqueued.delegationId)!.approvalPrompt!.promptId,
         })
       }
       const auth = repo.collaborationTurnAuthorization(parent.id)!
@@ -1298,14 +1298,14 @@ describe('Phase 1 Context Engine v2', () => {
       outcome: 'completed',
     })
 
-    const waiting = repo.markDelegationAwaitingApproval(enq.delegationId, 'write_git')
+    const waiting = repo.prepareDelegationApproval(enq.delegationId, true)
     expect(waiting).toBeTruthy()
     repo.recordDelegationDecision({
       sessionId,
       delegationId: enq.delegationId,
       decision: 'allow_once',
       isGitRepo: true,
-      expectedApprovalKind: 'write_git',
+      expectedPromptId: repo.getRoleDelegation(enq.delegationId)!.approvalPrompt!.promptId,
     })
     const started = repo.beginDelegatedSpecialistRun({
       delegationId: enq.delegationId,

@@ -1,4 +1,4 @@
-import type { AgentRun, RuntimeAgentId } from '@pact/contracts'
+import type { AgentRun, RuntimeAgentId, RoleDelegationDeclineCode } from '@pact/contracts'
 
 import {
   decodeDelegationResumeFailure,
@@ -345,7 +345,11 @@ export function hasOwnFanoutBatchDrainingInCore(
     if (!specialistRun || specialistRun.nativeEffectsState === 'unknown') continue
     if (specialistRun.nativeEffectsState === 'pending') return true
     const slotKey = core.adapterSlotKeyForRun(specialistRun)
-    if (core.adapters.get(slotKey)?.adapter.hasActiveBackgroundWork?.(specialistRun.id)) {
+    if (
+      core.adapters
+        .get(slotKey)
+        ?.adapter.hasActiveBackgroundWork?.(specialistRun.id, specialistRun.executorId)
+    ) {
       return true
     }
   }
@@ -362,13 +366,22 @@ export function hasOwnFanoutBatchDrainingInCore(
     if (
       obsRun.nativeEffectsState === 'pending' ||
       (owner.adapter.hasLiveBackgroundWork
-        ? owner.adapter.hasLiveBackgroundWork(obsRunId)
-        : owner.adapter.hasActiveBackgroundWork?.(obsRunId))
+        ? owner.adapter.hasLiveBackgroundWork(obsRunId, obsRun.executorId)
+        : owner.adapter.hasActiveBackgroundWork?.(obsRunId, obsRun.executorId))
     ) {
       return true
     }
   }
   return false
+}
+
+export interface DelegationPreparationFailure {
+  readonly kind: 'prep_error'
+  readonly code: Extract<
+    RoleDelegationDeclineCode,
+    'prep_timeout' | 'role_cli_unavailable' | 'dispatch_failed' | 'handoff_failed'
+  >
+  readonly detail?: string | undefined
 }
 
 export async function prepareSessionForDelegationSlot(
@@ -381,11 +394,10 @@ export async function prepareSessionForDelegationSlot(
     readonly timeoutSymbol: symbol
     readonly timeoutReason: string
     readonly fallbackError: string
-    readonly unavailablePrefix?: string | undefined
   },
 ): Promise<
   | { readonly kind: 'cancelled' }
-  | { readonly kind: 'prep_error'; readonly reason: string }
+  | DelegationPreparationFailure
   | {
       readonly kind: 'ok'
       readonly value: Extract<
@@ -401,7 +413,8 @@ export async function prepareSessionForDelegationSlot(
     if (input.isPrepCancelled(input.prepSignal)) return { kind: 'cancelled' }
     return {
       kind: 'prep_error',
-      reason:
+      code: input.prepSignal.reason === input.timeoutSymbol ? 'prep_timeout' : 'dispatch_failed',
+      detail:
         input.prepSignal.reason === input.timeoutSymbol
           ? input.timeoutReason
           : error instanceof Error
@@ -410,11 +423,13 @@ export async function prepareSessionForDelegationSlot(
     }
   }
   if (input.isPrepCancelled(input.prepSignal)) return { kind: 'cancelled' }
-  if (input.prepSignal.aborted) return { kind: 'prep_error', reason: input.timeoutReason }
+  if (input.prepSignal.aborted)
+    return { kind: 'prep_error', code: 'prep_timeout', detail: input.timeoutReason }
   if (!prepared.ok) {
     return {
       kind: 'prep_error',
-      reason: `${input.unavailablePrefix ?? ''}${prepared.error.message}`,
+      code: prepared.error.code === 'TIMEOUT' ? 'prep_timeout' : 'role_cli_unavailable',
+      detail: prepared.error.message,
     }
   }
   return { kind: 'ok', value: prepared.value }
@@ -512,7 +527,6 @@ export function findHeldFanoutBatchSibling<
   T extends {
     readonly status: string
     readonly capability: string
-    readonly declineReason?: string | null | undefined
     readonly resumeFailedAt?: string | null | undefined
     readonly resumeLeadRunId?: string | null | undefined
   },

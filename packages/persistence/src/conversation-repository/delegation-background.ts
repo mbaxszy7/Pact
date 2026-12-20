@@ -1,0 +1,287 @@
+import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
+import { createHash } from 'node:crypto'
+
+import {
+  type ConversationPatch,
+  type ExpectedBackgroundHandoff,
+  isConcurrentReadDelegation,
+  LEAD_ROLE_ID,
+  type RoleDelegationDeclineCode,
+} from '@pact/contracts'
+
+import type { ConversationRepositoryHost } from './context.js'
+
+import { appendAgentEvent } from '../agent-event-journal.js'
+import { roleDelegations } from '../schema/index.js'
+import { collaboration } from './collaboration-document-queries.js'
+import { saveCollaboration } from './collaboration-stage-queries.js'
+import { liveLeadBackground } from './native-control-queries.js'
+
+type Member = Parameters<typeof isConcurrentReadDelegation>[0] & {
+  readonly sessionId: string
+  readonly parentRunId: string
+  readonly fanoutBatchId: string | null
+}
+
+export function ordinaryLiveParent(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  parentRunId: string,
+  expected?: ExpectedBackgroundHandoff,
+): boolean {
+  const task = collaboration(host, sessionId)
+  if (task && task.status !== 'complete') return false
+  const ordinary = host.database.get(sql`
+    SELECT 1 FROM agent_runs r JOIN sessions s ON s.id=r.session_id
+    WHERE r.id=${parentRunId} AND s.id=${sessionId} AND s.parent_session_id IS NULL
+      AND r.collaboration_stage IS NULL AND r.collaboration_task_id IS NULL
+  `)
+  return Boolean(ordinary) && liveLeadBackground(host, sessionId, parentRunId, expected)
+}
+
+/** Recheck the observation supplied by Utility at the SQLite claim boundary. */
+export function admitsDelegationBackground(
+  host: ConversationRepositoryHost,
+  member: Member,
+  expected?: ExpectedBackgroundHandoff,
+): boolean {
+  const { sessionId, parentRunId, fanoutBatchId } = member
+  const parent = host.findRun(parentRunId)
+  if (!parent || parent.nativeEffectsState === 'unknown') return false
+  if (parent.nativeEffectsState !== 'pending') return !expected
+  if (
+    !expected ||
+    !isConcurrentReadDelegation(member) ||
+    !ordinaryLiveParent(host, sessionId, parentRunId, expected)
+  )
+    return false
+  return !host.database.get(sql`
+    SELECT 1 FROM agent_runs INDEXED BY agent_runs_session_unsettled_work_idx
+    WHERE session_id=${sessionId} AND id<>${parentRunId}
+      AND native_effects_state IN ('pending', 'unknown')
+      AND fork_source_run_id IS NULL AND native_effects_state='pending'
+      AND NOT (fanout_batch_id IS ${fanoutBatchId} AND fanout_batch_id IS NOT NULL
+        AND turn_write_access='read_only' AND role_persistence='ephemeral_cold'
+        AND status IN ('starting','running','recovering'))
+    LIMIT 1
+  `)
+}
+
+export type ResumeRevertDisposition = 'manual_retry' | 'defer_handoff'
+
+export function handoffKey(target: ExpectedBackgroundHandoff): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        target.runId,
+        target.executorId,
+        target.nativeSessionId,
+        target.bindingGeneration,
+      ]),
+    )
+    .digest('hex')
+}
+
+/** The parent journal survives release, retry and changes of the selected batch member. */
+export function claimHandoffDeferral(
+  host: ConversationRepositoryHost,
+  run: {
+    id: string
+    sessionId: string
+    dispatchPhase: string | null
+    nativeEffectsState: string | null
+  },
+  parentRunId: string,
+  batchId: string,
+  now: string,
+): boolean {
+  if (
+    run.dispatchPhase !== 'not_sent' ||
+    run.nativeEffectsState !== 'not_dispatched' ||
+    host.hasCommittedUserStop(parentRunId)
+  )
+    return false
+  const key = host.database.get<{ key: string | null }>(sql`
+    SELECT json_extract(payload,'$.handoffKey') AS key FROM agent_event_journal
+    WHERE run_id=${run.id} AND event_type='delegation.lead_resumed' LIMIT 1
+  `)?.key
+  if (!key) return false
+  const previous = host.database.get(sql`
+    SELECT 1 FROM agent_event_journal WHERE run_id=${parentRunId}
+      AND event_type='delegation.handoff_deferred'
+      AND json_extract(payload,'$.batchId')=${batchId}
+      AND json_extract(payload,'$.handoffKey')=${key} LIMIT 1
+  `)
+  if (previous) return false
+  appendAgentEvent(host.database, {
+    sessionId: run.sessionId,
+    runId: parentRunId,
+    eventType: 'delegation.handoff_deferred',
+    payload: JSON.stringify({ batchId, handoffKey: key, resumeRunId: run.id }),
+    createdAt: now,
+  })
+  return true
+}
+
+export function listLiveBackgroundDelegationRoles(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+): {
+  readonly waitingWriteRoleSlugs: string[]
+  readonly runningReadOnlyRoleSlugs: string[]
+} {
+  const waitingRows = host.database.all<{ slug: string }>(sql`
+    SELECT target_role_slug AS slug
+    FROM role_delegations
+    WHERE session_id = ${sessionId}
+      AND capability = 'write'
+      AND status IN ('queued_on_turn', 'approved')
+      AND specialist_run_id IS NULL
+    GROUP BY target_role_slug
+    ORDER BY MIN(created_at) ASC, MIN(rowid) ASC
+    LIMIT 4
+  `)
+  const runningRows = host.database.all<{ slug: string }>(sql`
+    SELECT target_role_slug AS slug
+    FROM role_delegations
+    WHERE session_id = ${sessionId}
+      AND capability = 'read_only'
+      AND status = 'running'
+    GROUP BY target_role_slug
+    ORDER BY MIN(created_at) ASC, MIN(rowid) ASC
+    LIMIT 16
+  `)
+  return {
+    waitingWriteRoleSlugs: waitingRows.map((row) => row.slug),
+    runningReadOnlyRoleSlugs: runningRows.map((row) => row.slug),
+  }
+}
+
+/**
+ * Converges unclaimed terminal delegation results whose parent Run lost live handoff authority
+ * (e.g. parent background became `unknown` or was abandoned) so they cannot pin `pending_delegation`
+ * permanently after unstarted siblings are cancelled.
+ */
+export function convergeInvalidatedParentDelegations(
+  host: ConversationRepositoryHost,
+  parentRunId: string,
+  declineCode: RoleDelegationDeclineCode,
+  pauseOnResumeFailure: (input: {
+    readonly delegationId: string
+    readonly reason: string
+  }) => ConversationPatch | undefined,
+): ConversationPatch | undefined {
+  const parent = host.findRun(parentRunId)
+  const shouldConverge =
+    declineCode === 'background_effects_uncertain' || parent?.controlDisposition === 'abandoned'
+  if (!shouldConverge) return undefined
+  let lastPatch: ConversationPatch | undefined
+  const cancelledClarification = host.database.transaction((transaction) => {
+    const parkedLeadRows = transaction
+      .select({
+        id: roleDelegations.id,
+        sessionId: roleDelegations.sessionId,
+        fanoutBatchId: roleDelegations.fanoutBatchId,
+      })
+      .from(roleDelegations)
+      .where(
+        and(
+          eq(roleDelegations.parentRunId, parentRunId),
+          eq(roleDelegations.status, 'running'),
+          isNull(roleDelegations.resumeClaimedAt),
+          sql`json_extract(${roleDelegations.clarificationJson}, '$.status') = 'pending_lead'`,
+          sql`NOT EXISTS (
+            SELECT 1 FROM agent_runs lr
+            WHERE lr.session_id = ${roleDelegations.sessionId}
+              AND lr.delegation_id = ${roleDelegations.id}
+              AND lr.role_id = ${LEAD_ROLE_ID}
+              AND (lr.status IN ('starting', 'running', 'recovering')
+                OR coalesce(lr.native_effects_state, 'settled') = 'pending')
+              AND lr.control_disposition <> 'abandoned'
+          )`,
+          sql`(
+            ${roleDelegations.specialistRunId} IS NULL
+            OR EXISTS (
+              SELECT 1 FROM agent_runs sr
+              WHERE sr.id = ${roleDelegations.specialistRunId}
+                AND sr.status IN ('completed', 'failed', 'interrupted')
+                AND coalesce(sr.native_effects_state, 'settled') NOT IN ('pending', 'unknown')
+            )
+          )`,
+        ),
+      )
+      .all()
+    if (parkedLeadRows.length === 0) return undefined
+    const now = new Date().toISOString()
+    const targetSessionId = parkedLeadRows[0]!.sessionId
+    const affectedFanoutBatchId =
+      parkedLeadRows.find((row) => row.fanoutBatchId !== null)?.fanoutBatchId ?? undefined
+    const cancelledIds: string[] = []
+    for (const row of parkedLeadRows) {
+      const updated = transaction
+        .update(roleDelegations)
+        .set({
+          approvalPromptJson: null,
+          status: 'cancelled',
+          clarificationJson: null,
+          declineCode,
+          resumeClaimedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(roleDelegations.id, row.id),
+            ne(roleDelegations.status, 'cancelled'),
+            isNull(roleDelegations.resumeClaimedAt),
+          ),
+        )
+        .returning({ id: roleDelegations.id })
+        .get()
+      if (updated) cancelledIds.push(updated.id)
+    }
+    if (cancelledIds.length === 0) return undefined
+    const currentTask = collaboration(host, targetSessionId)
+    if (
+      currentTask?.awaitingDelegationId &&
+      cancelledIds.includes(currentTask.awaitingDelegationId)
+    ) {
+      currentTask.awaitingDelegationId = undefined
+      currentTask.revision += 1
+      saveCollaboration(host, currentTask)
+    }
+    return { sessionId: targetSessionId, fanoutBatchId: affectedFanoutBatchId }
+  })
+  if (cancelledClarification) {
+    lastPatch = host.metadataPatch(cancelledClarification.sessionId, {
+      fanoutBatchId: cancelledClarification.fanoutBatchId,
+    })
+  }
+  const unclaimed = host.database
+    .select({
+      id: roleDelegations.id,
+      sessionId: roleDelegations.sessionId,
+      fanoutBatchId: roleDelegations.fanoutBatchId,
+    })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.parentRunId, parentRunId),
+        inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
+        isNull(roleDelegations.resumeClaimedAt),
+        isNull(roleDelegations.resumeLeadRunId),
+      ),
+    )
+    .all()
+  if (unclaimed.length === 0) return lastPatch
+  const reason =
+    declineCode === 'background_effects_uncertain' ? 'background_work_unconfirmed' : declineCode
+  const seenGroups = new Set<string>()
+  for (const row of unclaimed) {
+    const groupKey = row.fanoutBatchId ?? row.id
+    if (seenGroups.has(groupKey)) continue
+    seenGroups.add(groupKey)
+    const patch = pauseOnResumeFailure({ delegationId: row.id, reason })
+    if (patch) lastPatch = patch
+  }
+  return lastPatch
+}

@@ -251,6 +251,11 @@ export const agentRuns = sqliteTable(
       .where(
         sql`${table.forkSourceRunId} IS NULL AND ((${table.status} IN ('starting', 'running', 'recovering') AND ${table.controlDisposition} <> 'abandoned') OR ${table.nativeEffectsState} IN ('pending', 'unknown') OR (${table.dispatchPhase} IN ('possibly_sent', 'accepted', 'ended') AND ${table.nativeOutcome} IS NULL))`,
       ),
+    index('agent_runs_cold_output_recovery_idx')
+      .on(table.sessionId, table.createdAt)
+      .where(
+        sql`${table.rolePersistence} = 'ephemeral_cold' AND ${table.forkSourceRunId} IS NULL AND ${table.controlDisposition} <> 'abandoned' AND ${table.status} = 'interrupted' AND ${table.dispatchPhase} = 'ended' AND ${table.nativeOutcome} = 'completed'`,
+      ),
     index('agent_runs_session_agent_generation_idx').on(
       table.sessionId,
       table.agentId,
@@ -774,9 +779,7 @@ export const roleDelegations = sqliteTable(
     outcomeKind: text('outcome_kind', { enum: ['done', 'partial', 'blocked'] }),
     outcomeCode: text('outcome_code'),
     repoModifiedPathsJson: text('repo_modified_paths_json'),
-    approvalKind: text('approval_kind', {
-      enum: ['read_only_ask', 'write_git', 'write_non_git', 'limit_write'],
-    }),
+    approvalPromptJson: text('approval_prompt_json'),
     specialistRunId: text('specialist_run_id').references(() => agentRuns.id, {
       onDelete: 'set null',
     }),
@@ -787,6 +790,7 @@ export const roleDelegations = sqliteTable(
     resumeFailureReason: text('resume_failure_reason'),
     resumeFailedAt: text('resume_failed_at'),
     resultSummary: text('result_summary'),
+    declineCode: text('decline_code').$type<import('@pact/contracts').RoleDelegationDeclineCode>(),
     declineReason: text('decline_reason'),
     clarificationJson: text('clarification_json'),
     createdAt: text('created_at').notNull(),

@@ -472,6 +472,7 @@ export function projectSessionIssues(
       if (phase !== 'background_checking') titleParams = { agent: name }
       reason = ''
     } else if (currentFailure === 'native_session_occupied') {
+      if (!context && run?.rolePersistence === 'ephemeral_cold') continue
       phase = 'notice'
       noticeTone = 'warn'
       action = agentId === 'codex' && context?.nativeSessionId ? 'fork_continue' : 'none'
