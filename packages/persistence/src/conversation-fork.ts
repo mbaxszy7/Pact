@@ -644,7 +644,8 @@ export function forkResponse(
     SELECT max(sequence) AS sequence FROM ${conversationMessages}
     WHERE session_id=(SELECT session_id FROM ${agentRuns} WHERE id=${runId})
       AND sequence<=${throughSequence}
-      AND (id=(SELECT user_message_id FROM ${agentRuns} WHERE id=${runId}) OR
+      AND (sequence=(SELECT handoff_cursor_sequence FROM ${agentRuns} WHERE id=${runId}) OR
+        id=(SELECT user_message_id FROM ${agentRuns} WHERE id=${runId}) OR
         (run_id=${runId} AND role='user' AND state='complete') OR
         id IN (SELECT json_extract(value,'$.id') FROM json_each(
           (SELECT handoff_source_ids FROM ${agentRuns} WHERE id=${runId}))))
@@ -831,6 +832,7 @@ export function commitFork(
     const messageSet = new Set(messageIds)
     const runPredicate = and(
       eq(agentRuns.sessionId, source.id),
+      ne(agentRuns.runPurpose, 'incremental_triage'),
       sql`NOT EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id=${agentRuns.id} AND m.is_visible=1 AND m.sequence>${prepared.sequence}) AND (EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id = ${agentRuns.id} AND m.sequence <= ${prepared.sequence}) OR (${agentRuns.userMessageId} IN (SELECT id FROM ${conversationMessages} WHERE session_id=${source.id} AND sequence<=${prepared.sequence}) AND ${agentRuns.createdAt} < ${messages.at(-1)?.updatedAt ?? now} AND NOT EXISTS (SELECT 1 FROM ${conversationMessages} m WHERE m.run_id=${agentRuns.id} AND m.is_visible=1 AND m.sequence>${prepared.sequence})))`,
     )
     preflight(agentRuns, runPredicate)

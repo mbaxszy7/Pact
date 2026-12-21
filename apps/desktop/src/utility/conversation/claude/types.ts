@@ -121,6 +121,7 @@ export interface ClaudeAdapterRuntime {
   readonly activeSessions: Set<ReturnType<typeof query>>
   readonly liveSessions: Map<string, ClaudeLiveSession>
   readonly backgroundDrains: Set<Promise<void>>
+  readonly coldExits: Set<Promise<void>>
   readonly backgroundRuns: Map<string, ClaudeBackgroundRunOwner>
   readonly nativeForkFiles: NativeForkFiles
   readonly nativeCheck: NativeCheckOperation

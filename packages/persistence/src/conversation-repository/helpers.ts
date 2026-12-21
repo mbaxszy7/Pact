@@ -65,6 +65,7 @@ export function systemKindForMessage(
 export function clearStaleDelegationResumeFailuresTx(
   transaction: Pick<PactDrizzleDatabase, 'update'>,
   sessionId: string,
+  runId: string,
   now: string,
 ): void {
   transaction
@@ -79,6 +80,11 @@ export function clearStaleDelegationResumeFailuresTx(
         eq(roleDelegations.sessionId, sessionId),
         isNotNull(roleDelegations.resumeFailedAt),
         isNull(roleDelegations.resumeLeadRunId),
+        sql`EXISTS (SELECT 1 FROM agent_runs r
+          JOIN conversation_messages input ON input.id=r.user_message_id
+          JOIN conversation_messages origin ON origin.id=${roleDelegations.rootUserMessageId}
+          WHERE r.id=${runId} AND r.run_purpose='ordinary' AND r.fork_source_run_id IS NULL
+            AND input.session_id=origin.session_id AND input.sequence>origin.sequence)`,
       ),
     )
     .run()
@@ -185,6 +191,7 @@ export function createSourceQueries(database: PactDrizzleDatabase) {
           and(
             eq(agentRuns.sessionId, sql.placeholder('sessionId')),
             ne(agentRuns.controlDisposition, 'abandoned'),
+            ne(agentRuns.runPurpose, 'incremental_triage'),
             isNull(agentRuns.forkSourceRunId),
             sql`NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.role_id=${agentRuns.roleId} AND ${agentRuns.rolePersistence}='persistent' AND n.binding_generation<>${agentRuns.bindingGeneration})`,
           ),

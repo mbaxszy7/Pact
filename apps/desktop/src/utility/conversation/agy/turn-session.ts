@@ -4,6 +4,7 @@ import type { AgentRunInput } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent, SessionPermissionMode } from '@pact/contracts'
 
 import {
+  isRequestedStop,
   readRunStopAbortReason,
   remainingStopBudgetMs,
   resolveReadOnlyModeFlags,
@@ -284,6 +285,7 @@ export class AgyTurnSession {
       roleId: input.roleId,
       subagentDepth: input.subagentDepth,
       delegationId: input.delegationId,
+      taskControl: input.host?.taskControl,
       sessionControl: input.host?.sessionControl,
       getNativeSessionId: () => resolvedSessionId,
       getExecutorId: () => activeExecutorId,
@@ -583,7 +585,7 @@ export class AgyTurnSession {
           if (!isEmergency) {
             const stopAbort = readRunStopAbortReason(signal)
             await closeZeroInputSessionOnce(
-              stopAbort?.reason === 'user_stop' ? remainingStopBudgetMs(stopAbort) : undefined,
+              isRequestedStop(stopAbort) ? remainingStopBudgetMs(stopAbort) : undefined,
             ).catch(() => undefined)
           }
           runIsolated(() => {
@@ -792,6 +794,8 @@ export class AgyTurnSession {
       })
 
       lease = await this.runtime.pool.acquire({
+        runId: input.runId,
+        backgroundOperation: input.backgroundOperation,
         cwd: input.cwd,
         permissionScope,
         permissionMode: effectivePermissionMode,
@@ -1421,7 +1425,7 @@ export class AgyTurnSession {
         if (promptSettled || promptRpcCompleted) return
         void requestTurnCancel({
           onError: () => {
-            if (!rootTerminal && stopAbort?.reason !== 'user_stop') {
+            if (!rootTerminal && !isRequestedStop(stopAbort)) {
               reportUnknown(
                 'Native Antigravity cancellation could not be confirmed; observation remains active.',
               )
@@ -1430,10 +1434,9 @@ export class AgyTurnSession {
         })
         if (!clearCancelGraceTimer) {
           // A3: Explicit user Stop shares one monotonic 10s deadline; plain abort() preserves 1.5s grace.
-          const cancelGraceMs =
-            stopAbort?.reason === 'user_stop'
-              ? Math.max(1, remainingStopBudgetMs(stopAbort))
-              : AGY_PHYSICAL_SETTLEMENT_GRACE_MS
+          const cancelGraceMs = isRequestedStop(stopAbort)
+            ? Math.max(1, remainingStopBudgetMs(stopAbort))
+            : AGY_PHYSICAL_SETTLEMENT_GRACE_MS
           clearCancelGraceTimer = foregroundScope.setTimeout(
             'cancel_grace_timer',
             () => {
@@ -1720,7 +1723,7 @@ export class AgyTurnSession {
             acceptRootTurn()
           },
           canAdmitForegroundDelta: () => this.kernel.canAdmitEffect('stream_delta'),
-          retainHiddenAnswerAfterFreeze: readRunStopAbortReason(signal)?.reason === 'user_stop',
+          retainHiddenAnswerAfterFreeze: isRequestedStop(readRunStopAbortReason(signal)),
           canAdmitWorkflowEffect: () => this.kernel.canAdmitEffect('open_plan_publish'),
           onForegroundDeltaDropped: () => {
             foregroundDeltaDropped = true
@@ -2111,10 +2114,9 @@ export class AgyTurnSession {
         if (promptError) {
           promptRpcAbort.abort()
           const stopAbort = readRunStopAbortReason(signal)
-          const physicalBudgetMs =
-            stopAbort?.reason === 'user_stop'
-              ? remainingStopBudgetMs(stopAbort)
-              : AGY_PHYSICAL_SETTLEMENT_GRACE_MS
+          const physicalBudgetMs = isRequestedStop(stopAbort)
+            ? remainingStopBudgetMs(stopAbort)
+            : AGY_PHYSICAL_SETTLEMENT_GRACE_MS
           const physical =
             physicalBudgetMs <= 0
               ? 'timeout'
@@ -2400,8 +2402,7 @@ export class AgyTurnSession {
         yield* collaboration.promoteArtifactsIfEligible({
           outcome,
           unknownReported: effectsReporter.isUnknownReported,
-          incompleteVisiblePrefix:
-            incompleteVisiblePrefix || activeStopAbort?.reason === 'user_stop',
+          incompleteVisiblePrefix: incompleteVisiblePrefix || isRequestedStop(activeStopAbort),
           resolvedSessionId,
           mcpServer,
         })

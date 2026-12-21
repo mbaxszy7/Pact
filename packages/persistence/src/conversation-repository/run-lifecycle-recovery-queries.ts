@@ -1,6 +1,7 @@
 import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
+import { isStopFailure } from '@pact/contracts'
 import {
   LEAD_ROLE_ID,
   type AgentRun,
@@ -45,21 +46,24 @@ export function hasOutputUnavailable(repo: ConversationRepositoryHost, runId: st
 }
 
 export function hasCommittedUserStop(repo: ConversationRepositoryHost, runId: string): boolean {
-  const recorded = repo.database
-    .select({ sequence: agentEventJournal.sequence })
-    .from(agentEventJournal)
-    .where(
-      and(
-        eq(agentEventJournal.runId, runId),
-        eq(agentEventJournal.eventType, 'run.interrupted'),
-        sql`(json_extract(${agentEventJournal.payload}, '$.userStopped') = 1 OR json_extract(${agentEventJournal.payload}, '$.failureKind') = 'user_stopped')`,
-      ),
-    )
-    .limit(1)
-    .get()
+  return hasCommittedStop(repo, runId, true)
+}
+export function hasCommittedStop(
+  repo: ConversationRepositoryHost,
+  runId: string,
+  userOnly = false,
+): boolean {
+  const recorded = repo.database.get(sql`SELECT 1 FROM agent_event_journal
+    WHERE run_id=${runId} AND event_type IN ('run.interrupted','delegation.lead_stop_committed') AND (
+      (event_type='run.interrupted' AND (json_extract(payload,'$.userStopped')=1 OR json_extract(payload,'$.failureKind')='user_stopped'))
+      OR (${userOnly ? 0 : 1}=1 AND (event_type='delegation.lead_stop_committed' OR json_extract(payload,'$.failureKind')='lead_cancelled'))
+    ) LIMIT 1`)
   if (recorded) return true
   const run = repo.findRun(runId)
-  return run?.status === 'interrupted' && run.failureKind === 'user_stopped'
+  return (
+    run?.status === 'interrupted' &&
+    (userOnly ? run.failureKind === 'user_stopped' : isStopFailure(run.failureKind))
+  )
 }
 
 export function settleKnownNativeEnding(
@@ -70,8 +74,11 @@ export function settleKnownNativeEnding(
   const run = repo.findRun(runId)
   if (!run || run.dispatchPhase !== 'ended')
     throw new RunOperationConflictError('The native ending has no evidence.')
-  const userStopped = hasCommittedUserStop(repo, runId)
-  const outputFailure = failure && failure.kind !== 'user_stopped' ? failure : undefined
+  const userStopped = hasCommittedStop(repo, runId)
+  const outputFailure =
+    failure && failure.kind !== 'user_stopped' && failure.kind !== 'lead_cancelled'
+      ? failure
+      : undefined
   if (outputFailure) recordOutputFailure(repo, runId, outputFailure)
   const hasFail = Boolean(outputFailure) || hasOutputUnavailable(repo, runId)
   const isColdRun = run.rolePersistence === 'ephemeral_cold'
@@ -88,7 +95,7 @@ export function settleKnownNativeEnding(
   const nativeFailedAfterStop = userStopped && run.nativeOutcome === 'failed'
   const cleanUserStopped =
     userStopped &&
-    run.failureKind === 'user_stopped' &&
+    (run.failureKind === 'user_stopped' || run.failureKind === 'lead_cancelled') &&
     !hasFail &&
     bindingHealthy &&
     (run.nativeOutcome === 'interrupted' || run.nativeOutcome === 'completed') &&
@@ -228,9 +235,9 @@ export function restorePreDispatchContext(
     }
     const recoverableWithheldContext =
       current.lastRunId === run.id &&
-      run.failureKind === 'user_stopped' &&
+      isStopFailure(run.failureKind) &&
       (current.state === 'active' || current.state === 'interrupted') &&
-      (!current.recoveryFailureKind || current.recoveryFailureKind === 'user_stopped') &&
+      (!current.recoveryFailureKind || isStopFailure(current.recoveryFailureKind)) &&
       (!current.recoveryAction ||
         current.recoveryAction === 'none' ||
         current.recoveryAction === 'retry')
@@ -337,6 +344,10 @@ export function restorePreDispatchContext(
 }
 
 export function recoverInterruptedRuns(repo: ConversationRepositoryHost): string[] {
+  // T1 capture is process-local. A crash cannot turn an abandoned capture into approval.
+  repo.database.run(
+    sql`UPDATE workspace_review_evidence SET completion='null' WHERE formal=1 AND completion IS NULL AND verified=0`,
+  )
   const recovered = new Set<string>()
   while (true) {
     const page = repo.database.all<{ sessionId: string }>(sql`WITH pending(session_id) AS (

@@ -222,6 +222,7 @@ export const sessions = sqliteTable(
       .default(false),
     queueEnabled: integer('queue_enabled', { mode: 'boolean' }).notNull().default(true),
     queueRevision: integer('queue_revision').notNull().default(0),
+    intentRevision: integer('intent_revision').notNull().default(0),
     nextMessageSequence: integer('next_message_sequence').notNull().default(0),
     queuePauseReason: text('queue_pause_reason'),
     commentsRevision: integer('comments_revision').notNull().default(0),

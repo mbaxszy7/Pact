@@ -22,6 +22,7 @@ import type {
   AgentRun,
   AnchoredComment,
   CollaborationSession,
+  IncrementalTriage,
   MessageCommentAnchor,
   RoleDelegationSummary,
   RunProgressStep,
@@ -60,6 +61,7 @@ import {
   agentName,
   canStopSpecialistIndividually,
   formatElapsedDuration,
+  formatLeadCancelLabel,
   formatMessageDateTime,
   formatMessageTime,
   hasRecordingWarning,
@@ -98,6 +100,7 @@ export interface ConversationTranscriptRow {
     | {
         readonly batchId: string
         readonly entries: readonly ParallelFanoutEntry[]
+        readonly incrementalTriage?: IncrementalTriage | undefined
       }
     | undefined
 }
@@ -153,6 +156,7 @@ export interface EditorialMessageItemProps {
   resendFreshDisabled?: boolean | undefined
   onResendFreshThread?: ((failedRun: AgentRun) => Promise<void> | void) | undefined
   onSkipQueuedDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
+  onCancelWaitingWrite?: ((delegationId: string) => Promise<boolean> | void) | undefined
   onFocusPendingForRun?: ((runId: string) => void) | undefined
   onRetryResumeDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
   selectedLinkedActionId?: string | undefined
@@ -326,6 +330,19 @@ function extractExpertRowSummary(
   return t('conversation.expert.completed')
 }
 
+function formatLeadCancelledLabel(
+  run: AgentRun | undefined,
+  delegation: RoleDelegationSummary | undefined,
+  t: I18nRuntime['t'],
+): string | undefined {
+  const isLeadCancelled =
+    run?.failureKind === 'lead_cancelled' ||
+    delegation?.cancelledBy === 'lead' ||
+    delegation?.declineCode === 'lead_cancelled'
+  if (!isLeadCancelled) return undefined
+  return formatLeadCancelLabel(delegation?.cancelReason ?? delegation?.declineReason, t)
+}
+
 function formatExpertRowMeta(
   input: {
     run?: AgentRun | undefined
@@ -422,6 +439,7 @@ export function EditorialMessageItem({
   resendFreshDisabled,
   onResendFreshThread: enabledOnResendFreshThread,
   onSkipQueuedDelegation: enabledOnSkipQueuedDelegation,
+  onCancelWaitingWrite: enabledOnCancelWaitingWrite,
   onFocusPendingForRun,
   onRetryResumeDelegation: enabledOnRetryResumeDelegation,
   selectedLinkedActionId,
@@ -449,6 +467,7 @@ export function EditorialMessageItem({
   const onStopSpecialistRun = archived ? undefined : enabledOnStopSpecialistRun
   const onResendFreshThread = archived ? undefined : enabledOnResendFreshThread
   const onSkipQueuedDelegation = archived ? undefined : enabledOnSkipQueuedDelegation
+  const onCancelWaitingWrite = archived ? undefined : enabledOnCancelWaitingWrite
   const onRetryResumeDelegation = archived ? undefined : enabledOnRetryResumeDelegation
   const onInspectLinkedWorktree = archived ? undefined : enabledOnInspectLinkedWorktree
   const onRequestRestoreCheckpoint = archived ? undefined : enabledOnRequestRestoreCheckpoint
@@ -517,6 +536,7 @@ export function EditorialMessageItem({
       <ParallelFanoutCard
         batchId={row.fanout.batchId}
         entries={row.fanout.entries}
+        incrementalTriage={row.fanout.incrementalTriage}
         selectedRunId={selectedSpecialistRunId}
         pendingApprovalRunIds={pendingApprovalRunIds}
         liveStepByRunId={liveStepByRunId}
@@ -524,6 +544,7 @@ export function EditorialMessageItem({
         onSelectSpecialist={onSelectSpecialistRun}
         onStopSpecialist={onStopSpecialistRun}
         onSkipQueuedDelegation={onSkipQueuedDelegation}
+        onCancelWaitingWrite={onCancelWaitingWrite}
         onFocusPendingForRun={onFocusPendingForRun}
         onRetryResume={onRetryResumeDelegation}
       />
@@ -542,7 +563,11 @@ export function EditorialMessageItem({
     const preStart = row.preStartDelegation
     const card = (
       <>
-        <PreStartDelegationRow delegation={preStart} />
+        <PreStartDelegationRow
+          delegation={preStart}
+          disabled={disabled || recoveryLocked}
+          onCancelWaitingWrite={onCancelWaitingWrite}
+        />
         {!preStart.fanoutBatchId && onRetryResumeDelegation ? (
           <DelegationResumeRecoveryBar
             delegation={preStart}
@@ -743,6 +768,10 @@ export function EditorialMessageItem({
         },
         t,
       )
+      const leadCancelledLabel = formatLeadCancelledLabel(placeholderRun, matchingDelegation, t)
+      const metaText = leadCancelledLabel
+        ? [leadCancelledLabel, meta.text].filter(Boolean).join(' · ')
+        : meta.text
       return (
         <article
           className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
@@ -759,7 +788,7 @@ export function EditorialMessageItem({
             }
             agentId={placeholderRun.agentId}
             summary={summary}
-            meta={meta.text}
+            meta={metaText}
             metaAccent={meta.accent}
             active={runActive}
             selected={selectedSpecialistRunId === placeholderRun.id}
@@ -1217,8 +1246,10 @@ export function EditorialMessageItem({
       },
       t,
     )
-    const meta = outcomeLabel
-      ? [outcomeLabel, baseMeta.text].filter(Boolean).join(' · ')
+    const leadCancelledLabel = formatLeadCancelledLabel(messageRun, matchingDelegation, t)
+    const metaPrefix = leadCancelledLabel ?? outcomeLabel
+    const meta = metaPrefix
+      ? [metaPrefix, baseMeta.text].filter(Boolean).join(' · ')
       : baseMeta.text
     const targetRunId = messageRun?.id ?? message.runId
     const stopSlug =

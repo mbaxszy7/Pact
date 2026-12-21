@@ -430,6 +430,36 @@ describe('AgyAcpConnectionPool lifecycle, CWD canonicalization, and Full access 
     await pool.dispose()
   })
 
+  it('reserves two foreground leases while background acquisitions are still preparing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pact-agy-background-'))
+    tempDirs.push(root)
+    const pool = new AgyAcpConnectionPool({
+      executablePath: '/usr/local/bin/agy',
+      processFactory: () => fakeAcpChild().child,
+    })
+    const acquire = (backgroundOperation: boolean) =>
+      pool.acquire({
+        cwd: root,
+        permissionScope: 'standard',
+        permissionMode: 'ask',
+        backgroundOperation,
+      })
+    try {
+      const pending = Array.from({ length: 6 }, () => acquire(true))
+      await expect(acquire(true)).rejects.toThrow(/background capacity/u)
+      const leases = await Promise.all([...pending, acquire(false), acquire(false)])
+      expect(pool.activeLeaseCount).toBe(8)
+      expect(pool.backgroundLeaseCount).toBe(6)
+      await expect(acquire(false)).rejects.toThrow(/too many active/u)
+      for (const lease of leases) lease.release()
+      expect(pool.backgroundLeaseCount).toBe(0)
+      const next = await acquire(true)
+      next.release()
+    } finally {
+      await pool.dispose()
+    }
+  })
+
   it('reserves the 8-lease ceiling synchronously before await realpath and releases failed reservations', async () => {
     const root = await mkdtemp(join(tmpdir(), 'pact-agy-sync-cap-'))
     tempDirs.push(root)
@@ -2335,7 +2365,11 @@ describe('session/close positive confirmation and retiring connection state mach
     expect(failurePhysicalCount).toBe(0)
     expect(pool.unconfirmedClosingCount).toBe(1)
 
+    const pendingRelease = pool.whenPhysicallyReleased()
+    expect(pendingRelease).toBeDefined()
     failureGate.resolve()
+    await pendingRelease
+    expect(pool.whenPhysicallyReleased()).toBeUndefined()
     await expect(failureOp.physicalCompletion).resolves.toBe('connection_closed')
     expect(failurePhysicalCount).toBe(1)
     await vi.waitFor(() => {

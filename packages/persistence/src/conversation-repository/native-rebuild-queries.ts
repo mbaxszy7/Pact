@@ -753,6 +753,7 @@ function returnedInputWasNotSubmitted(repo: ConversationRepositoryHost, run: Age
       and(
         eq(agentRuns.sessionId, run.sessionId),
         eq(agentRuns.userMessageId, run.userMessageId),
+        ne(agentRuns.runPurpose, 'incremental_triage'),
         or(
           ne(agentRuns.status, 'failed'),
           sql`${agentRuns.dispatchPhase} NOT IN ('not_sent', 'rejected')`,
@@ -1634,6 +1635,7 @@ function restoreWaitingSessionStatus(
         and(
           eq(agentRuns.sessionId, sessionId),
           ne(agentRuns.controlDisposition, 'abandoned'),
+          ne(agentRuns.runPurpose, 'incremental_triage'),
           isNull(agentRuns.forkSourceRunId),
         ),
       )
@@ -2317,6 +2319,7 @@ function undispatchedRoutedHistoryBoundary(
     .where(
       and(
         eq(agentRuns.userMessageId, message.id),
+        ne(agentRuns.runPurpose, 'incremental_triage'),
         eq(agentRuns.agentId, agentId),
         or(
           sql`${agentRuns.dispatchPhase} NOT IN ('not_sent', 'rejected')`,

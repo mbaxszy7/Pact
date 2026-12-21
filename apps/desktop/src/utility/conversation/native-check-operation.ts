@@ -1,6 +1,8 @@
 import type { AgentNativeCheckOperation, AgentNativeCheckContext } from '@pact/agent-runtime'
 import type { AgentRun, NativeCheckPhysicalOwner } from '@pact/contracts'
 
+import type { ActiveNativeCheck } from './conversation-types'
+
 import { AgentExecutionError } from './agent-execution-error'
 
 /** One read-only check per Adapter; the Conversation retains the shared operation slot. */
@@ -174,5 +176,69 @@ export function buildClaudeConfirmedTerminal(
       },
       ...(run.nativeOutcome ? { outcome: run.nativeOutcome } : {}),
     },
+  }
+}
+
+/** A stage may time out logically while the owning check still has to drain its transport. */
+export async function runNativeCheckStage<T>(
+  checks: ReadonlyMap<string, ActiveNativeCheck>,
+  controller: AbortController,
+  begin: (
+    context: AgentNativeCheckContext | undefined,
+    signal: AbortSignal,
+  ) => AgentNativeCheckOperation<T>,
+  receiptStage: boolean,
+  timeoutMs: number,
+): Promise<T> {
+  const owner = [...checks.values()].find((entry) => entry.controller === controller)
+  if (!owner || controller.signal.aborted) throw new Error('The native check is no longer current.')
+  const child = new AbortController()
+  const checkSignal = AbortSignal.any([controller.signal, child.signal])
+  const interruption = Promise.withResolvers<never>(),
+    ownerInterruption = Promise.withResolvers<never>()
+  const interrupted = () => interruption.reject(new Error('The native check was interrupted.'))
+  const ownerAborted = () =>
+    ownerInterruption.reject(new Error('The native check owner was cancelled.'))
+  checkSignal.addEventListener('abort', interrupted, { once: true })
+  controller.signal.addEventListener('abort', ownerAborted, { once: true })
+  // Both rejections are also observed while the result/physical branch is awaiting its peer.
+  void interruption.promise.catch(() => undefined)
+  void ownerInterruption.promise.catch(() => undefined)
+  const timer = setTimeout(() => {
+    try {
+      if (!receiptStage) owner.logicalTimeout()
+    } finally {
+      child.abort()
+    }
+  }, timeoutMs)
+  try {
+    const operation = begin(undefined, checkSignal)
+    owner.physicalOperations.add(operation.physicalCompletion)
+    void operation.physicalCompletion.then(
+      () => owner.physicalOperations.delete(operation.physicalCompletion),
+      () => undefined,
+    )
+    try {
+      const result = await Promise.race([
+        operation.result.then(
+          (value) => ({ ok: true as const, value }),
+          (error) => ({ ok: false as const, error }),
+        ),
+        interruption.promise,
+      ])
+      // Serial stages cannot overlap a still-owned RPC, reader, encoder, or cleanup.
+      await Promise.race([operation.physicalCompletion, interruption.promise])
+      controller.signal.throwIfAborted()
+      if (!result.ok) throw result.error
+      return result.value
+    } catch (error) {
+      if (child.signal.aborted && !controller.signal.aborted)
+        await Promise.race([operation.physicalCompletion, ownerInterruption.promise])
+      throw error
+    }
+  } finally {
+    clearTimeout(timer)
+    checkSignal.removeEventListener('abort', interrupted)
+    controller.signal.removeEventListener('abort', ownerAborted)
   }
 }

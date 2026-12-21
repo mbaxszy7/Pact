@@ -2,6 +2,8 @@ import { and, asc, desc, eq, inArray, isNull, max, ne, or, sql } from 'drizzle-o
 import { randomUUID } from 'node:crypto'
 
 import {
+  canJoinFanout,
+  fanoutParticipant,
   delegationClarificationSchema,
   LEAD_ROLE_ID,
   MAX_PARALLEL_READ_ONLY_FANOUT,
@@ -361,7 +363,7 @@ export function cancelSupersededClarificationTx(
     !parentRun ||
     parentRun.status === 'failed' ||
     parentRun.status === 'interrupted' ||
-    isLeadRunSupersededTx(host, transaction, parentRun)
+    isLeadRunSupersededTx(host, transaction, parentRun, { existingTask: true })
   ) {
     const now = new Date().toISOString()
     const currentTask = collaboration(host, delegation.sessionId)
@@ -625,7 +627,8 @@ export function beginFanoutClarificationLeadRun(
     }
     const clarification = parseDelegationClarification(delegation.clarificationJson)
     if (!clarification || clarification.status !== 'pending_lead') return undefined
-    if (!admitsDelegationBackground(host, delegation, input.expectedBackground)) return undefined
+    if (!admitsDelegationBackground(host, delegation, false, input.expectedBackground))
+      return undefined
     if (findRestartPausedWorkflowTaskForDelegation(host, transaction, delegation)) {
       return undefined
     }
@@ -686,7 +689,8 @@ export function beginFanoutClarificationLeadRun(
 
     const activeRuns = transaction
       .select({
-        id: agentRuns.id,
+        delegationId: agentRuns.delegationId,
+        rolePersistence: agentRuns.rolePersistence,
         roleId: agentRuns.roleId,
         turnWriteAccess: agentRuns.turnWriteAccess,
         fanoutBatchId: agentRuns.fanoutBatchId,
@@ -702,16 +706,12 @@ export function beginFanoutClarificationLeadRun(
       )
       .all()
     if (
-      activeRuns.some(
-        (r) =>
-          r.roleId === LEAD_ROLE_ID ||
-          r.turnWriteAccess !== 'read_only' ||
-          !delegation.fanoutBatchId ||
-          r.fanoutBatchId !== delegation.fanoutBatchId,
-      )
-    ) {
+      !canJoinFanout(activeRuns.map(fanoutParticipant), {
+        fanoutBatchId: delegation.fanoutBatchId,
+        actor: 'clarification',
+      })
+    )
       return undefined
-    }
 
     const now = new Date().toISOString()
     const runId = input.runId ?? randomUUID()
@@ -731,6 +731,7 @@ export function beginFanoutClarificationLeadRun(
         contextMode: 'incremental_handoff',
         delegationId: delegation.id,
         fanoutBatchId: delegation.fanoutBatchId,
+        runPurpose: 'delegation_clarification',
         status: 'starting',
         bindingGeneration: 1,
         nativeEffectsState: 'not_dispatched',

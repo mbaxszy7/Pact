@@ -172,6 +172,13 @@ async function createReviewFixture(
       repo.recordWorkflowPlan(runId, { nativeId: `plan-${runId}`, text: opts.plan })
     }
     if (opts.review) {
+      repo.writes.save({
+        runId,
+        checkoutId: 'fixture',
+        formal: true,
+        verified: true,
+        completion: '{}',
+      })
       repo.recordWorkflowReview(runId, opts.review)
     }
     repo.applyEvent(sessionId, runId, {

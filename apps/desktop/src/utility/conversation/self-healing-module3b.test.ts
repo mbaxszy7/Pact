@@ -350,6 +350,47 @@ describe('Module 3B: Bounded silent cold recovery, negative cache, preemption, a
     }
   })
 
+  it('keeps a second cold thread on the same CLI behind physical cleanup after logical timeout', async () => {
+    const f = await createModule3bFixture()
+    const sibling = f.seedColdRun({ agentId: 'codex' })
+    const first = f.seedColdRun({ agentId: 'codex' })
+    const drain = Promise.withResolvers<void>()
+    fakeAdapterState.statusCheck = async (input) => {
+      if (input.runId === first.id) await drain.promise
+      return {
+        kind: 'no_evidence',
+        reason: 'No receipt.',
+        identity: {
+          sessionId: input.sessionId,
+          agentId: input.agentId,
+          requestId: input.requestId,
+          nativeSessionId: input.nativeSessionId,
+          bindingGeneration: input.bindingGeneration,
+        },
+      }
+    }
+    try {
+      const probe = f.core.recovery.inspectPreviousRun(first, 'silent_recovery', { timeoutMs: 50 })
+      expect((await probe).ok).toBe(false)
+      await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+      expect([...f.core.nativeChecks.values()].map((check) => check.targetRunId)).toEqual([
+        first.id,
+      ])
+      expect(fakeAdapterState.statusChecks.map((check) => check.runId)).toEqual([first.id])
+      drain.resolve()
+      await vi.waitFor(() =>
+        expect(fakeAdapterState.statusChecks.map((check) => check.runId)).toEqual([
+          first.id,
+          sibling.id,
+        ]),
+      )
+      await vi.waitFor(() => expect(f.core.nativeChecks.size).toBe(0))
+    } finally {
+      drain.resolve()
+      await f.dispose()
+    }
+  })
+
   it('enforces max 2 cold silent probes per session load and honors 60s no_evidence / 15s error negative cache TTLs', async () => {
     const f = await createModule3bFixture()
     const diagnostics: DiagnosticEvent[] = []
@@ -727,7 +768,7 @@ describe('Module 3B: Bounded silent cold recovery, negative cache, preemption, a
       // while claude silent check is still active, explicit check on agyRun must preempt silent checks instead of hitting AGENT_CAPACITY.
       const opCountSpy = vi
         .spyOn(f.core.gate, 'operationCount')
-        .mockImplementation(() => (f.core.nativeChecks.size > 0 ? 8 : 0))
+        .mockImplementation(() => (f.core.nativeChecks.size > 0 ? 12 : 0))
       fakeAdapterState.statusCheck = async (input) => ({
         kind: 'ended',
         source: 'stored_terminal',

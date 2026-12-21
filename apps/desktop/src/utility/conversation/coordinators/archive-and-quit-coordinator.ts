@@ -91,6 +91,7 @@ export class ArchiveAndQuitCoordinator {
 
   nativeMetadataChanged(): void {
     if (this.core.disposed) return
+    this.core.trimIdleAdapters()
     this.core.nativeRevision += 1
     const version = this.nativePresenceVersion()
     for (const listener of this.core.nativeListeners) {
@@ -131,6 +132,8 @@ export class ArchiveAndQuitCoordinator {
     const add = (id: string, state: NativeSessionRow['state']): void => {
       if (!states.has(id) || state === 'recovering') states.set(id, state)
     }
+    for (const id of this.core.triage.activeSessions())
+      if (this.core.triage.isWaking(id)) add(id, 'preparing')
     const referenced = new Set<AgentAdapter>()
     for (const owner of this.core.activeExecutions.values())
       if (owner.adapter) referenced.add(owner.adapter)
@@ -142,7 +145,11 @@ export class ArchiveAndQuitCoordinator {
     if ([...referenced].some((adapter) => !cached.has(adapter)))
       throw new Error('An active native Adapter is absent from its physical owner.')
     for (const entry of this.core.adapters.values()) {
-      if (!referenced.has(entry.adapter) && !entry.adapter.hasActiveBackgroundWork?.()) continue
+      if (
+        this.core.triage.owns(entry.adapter) ||
+        (!referenced.has(entry.adapter) && !entry.adapter.hasActiveBackgroundWork?.())
+      )
+        continue
       const recovering =
         [...this.core.nativeChecks.values()].some((owner) => owner.adapter === entry.adapter) ||
         [...this.core.nativeForks.values()].some((owner) =>
@@ -329,6 +336,7 @@ export class ArchiveAndQuitCoordinator {
     try {
       const rows = this.liveNativeRows()
       const identities = new Set([...rows.running, ...rows.attention].map((row) => row.sessionId))
+      for (const id of this.core.triage.activeSessions()) identities.add(id)
       for (const owner of this.core.preparingSends.values()) identities.add(owner.input.sessionId)
       for (const owner of this.core.sendAndSteer.directFanoutSnapshots())
         identities.add(owner.sessionId)
@@ -1088,6 +1096,13 @@ export class ArchiveAndQuitCoordinator {
       else identities.set(sessionId, { ids: [identity], state })
     }
     const runs: string[] = []
+    for (const id of this.core.triage.activeSessions()) {
+      const owner = this.core.triage.ownerId(id)
+      if (owner && belongs(id)) {
+        add(id, `run:${owner}:triage`, 'running')
+        runs.push(owner)
+      }
+    }
     for (const entry of this.core.activeExecutions.values()) {
       add(entry.run.sessionId, `run:${entry.run.id}:${entry.run.bindingGeneration}`, 'running')
       if (belongs(entry.run.sessionId)) runs.push(entry.run.id)
@@ -1139,7 +1154,12 @@ export class ArchiveAndQuitCoordinator {
       ) ||
       [...this.core.nativeChecks.keys()].some((key) => belongs(key.split(':')[0]!)) ||
       [...this.core.adapters.values()].some((entry) => {
-        if (!belongs(entry.sessionId) || !entry.adapter.hasActiveBackgroundWork?.()) return false
+        if (
+          !belongs(entry.sessionId) ||
+          this.core.triage.owns(entry.adapter) ||
+          !entry.adapter.hasActiveBackgroundWork?.()
+        )
+          return false
         const foregrounds = this.core.activeExecutions.forSession(entry.sessionId)
         return foregrounds.every((fg) =>
           Boolean(this.core.conversations.findRun(fg.run.id)?.nativeOutcome),
@@ -1284,6 +1304,10 @@ export class ArchiveAndQuitCoordinator {
       const ownedRunIds = [...this.core.activeExecutions.values()]
         .filter((entry) => work.tasks.some((task) => task.sessionId === entry.run.sessionId))
         .map((entry) => entry.run.id)
+      for (const task of work.tasks) {
+        const owner = this.core.triage.ownerId(task.sessionId)
+        if (owner) ownedRunIds.push(owner)
+      }
       const retiredPatches: ConversationPatch[] = []
       const cancelledFanoutBatches: {
         readonly sessionId: string
@@ -1396,6 +1420,7 @@ export class ArchiveAndQuitCoordinator {
         const delegationPreparations =
           this.core.delegations.preparationCompletionsForSession(sessionId)
         const promises = [
+          this.core.triage.awaitSettled(sessionId),
           ...executions.map((entry) => entry.completion),
           ...fanouts.map((entry) => entry.completion),
           continuation?.completion,
@@ -1434,7 +1459,8 @@ export class ArchiveAndQuitCoordinator {
       while (!this.core.disposed && performance.now() < deadline) {
         const current = [...scopeSessionIds].some(
           (sessionId) =>
-            this.core.activeExecutions.has(sessionId) ||
+            this.core.triage.hasActive(sessionId) ||
+            this.core.activeExecutions.hasAnyExecution(sessionId) ||
             this.core.sendAndSteer.hasDirectFanout(sessionId) ||
             this.core.preparingContinuations.has(sessionId) ||
             this.core.delegations.isAdvancingOrPreparing(sessionId) ||
@@ -1473,7 +1499,8 @@ export class ArchiveAndQuitCoordinator {
             [],
             { destructive, strictRunIds: archiveStrictRunIds },
           ) ||
-          this.core.activeExecutions.has(task.sessionId) ||
+          this.core.triage.hasActive(task.sessionId) ||
+          this.core.activeExecutions.hasAnyExecution(task.sessionId) ||
           [...this.core.adapters.values()].some(
             (entry) =>
               entry.sessionId === task.sessionId && entry.adapter.hasActiveBackgroundWork?.(),
@@ -1586,7 +1613,7 @@ export class ArchiveAndQuitCoordinator {
       }
       for (const archivedId of archivedSessionIds) {
         this.core.clearSessionBreaker(archivedId)
-        this.core.gate.clearSession(archivedId)
+        this.core.liveProjection.clearSession(archivedId)
         this.core.recovery.clearSession(archivedId)
         this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(archivedId)
       }
@@ -1652,7 +1679,8 @@ export class ArchiveAndQuitCoordinator {
                 [],
                 { destructive, strictRunIds: taskStrictRunIds },
               ) ||
-              this.core.activeExecutions.has(task.sessionId) ||
+              this.core.triage.hasActive(task.sessionId) ||
+              this.core.activeExecutions.hasAnyExecution(task.sessionId) ||
               this.core.sendAndSteer.hasDirectFanout(task.sessionId) ||
               [...this.core.preparingSends.values()].some(
                 (entry) => entry.input.sessionId === task.sessionId,
@@ -1825,6 +1853,7 @@ export class ArchiveAndQuitCoordinator {
     this.core.sessionControlTools.dispose()
     this.core.codexWriterReleaseTracker.dispose()
     this.core.disposed = true
+    this.core.triage.dispose()
     this.core.drainingForClose = true
     if (this.core.pendingContinuationImmediate)
       clearImmediate(this.core.pendingContinuationImmediate)
@@ -1936,6 +1965,7 @@ export class ArchiveAndQuitCoordinator {
         pool.capShutdownDeadline(flushDeadlineAt)
       }
       for (const { adapter } of this.core.adapters.values()) {
+        if (this.core.triage.owns(adapter)) continue
         if ((adapter.id !== 'codex' && adapter.id !== 'agy') || foregroundDisposals.has(adapter))
           continue
         let disposal: Promise<void>
@@ -1961,8 +1991,11 @@ export class ArchiveAndQuitCoordinator {
     for (const pending of this.core.permissions.values()) pending.withdraw('aborted')
     await Promise.allSettled([...this.core.skillDiscoveries.values()].map((owner) => owner.task))
     if (this.core.skillDocumentOwner) await this.core.skillDocumentOwner.task
+    if (!(await this.core.triage.settleShutdown(flushDeadlineAt))) flushed = false
     await this.core.adapterSlotTail
-    const adapters = [...this.core.adapters.values()]
+    const adapters = [...this.core.adapters.values()].filter(
+      (entry) => !this.core.triage.owns(entry.adapter),
+    )
     this.core.adapters.clear()
     const agyPoolEntries = [...this.core.agyConnectionPools.entries()]
     const agyForkFiles = this.core.agyForkFiles
@@ -2163,6 +2196,7 @@ export class ArchiveAndQuitCoordinator {
     this.core.seenBreakerToolStarts.clear()
     this.core.seenBreakerToolEnds.clear()
     this.core.notificationProjector.dispose()
+    this.core.liveProjection.dispose()
     this.core.gate.dispose()
     this.core.recovery.dispose()
     this.core.notificationListeners.clear()

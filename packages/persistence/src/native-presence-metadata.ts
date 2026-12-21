@@ -1,6 +1,7 @@
 import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm'
 
-import { LEAD_ROLE_ID } from '@pact/contracts'
+import { isStopFailure } from '@pact/contracts'
+import { LEAD_ROLE_ID, MAX_AGENT_OPERATIONS } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
@@ -163,7 +164,7 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
       ),
     )
     .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
-    .limit(8)
+    .limit(MAX_AGENT_OPERATIONS)
     .all()
 
   const rebuildRoleRows = database
@@ -288,7 +289,7 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
   }
   const incomplete = [...candidateRunsById.values()].flatMap((run) => {
     if (run.dispatchPhase !== 'ended') return []
-    if (run.status === 'interrupted' && run.failureKind === 'user_stopped') {
+    if (run.status === 'interrupted' && isStopFailure(run.failureKind)) {
       return database.get(sql`
         SELECT sequence FROM agent_event_journal WHERE run_id=${run.id} AND event_type='pact.output_unavailable' LIMIT 1
       `)

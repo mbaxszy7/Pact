@@ -218,7 +218,10 @@ export function metadataPatch(
   if (current) runIds.add(current.runId)
   const runs = [...runIds]
     .map((id) => repo.findRun(id))
-    .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
+    .filter(
+      (entry): entry is NonNullable<typeof entry> =>
+        !!entry && entry.runPurpose !== 'incremental_triage',
+    )
   return createPatch(repo, sessionId, {
     runs,
     ...(options.fanoutBatchId ? { fanoutBatchId: options.fanoutBatchId } : {}),
@@ -296,7 +299,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
   const runs = repo.database
     .select(publicRunColumns)
     .from(agentRuns)
-    .where(eq(agentRuns.sessionId, sessionId))
+    .where(and(eq(agentRuns.sessionId, sessionId), ne(agentRuns.runPurpose, 'incremental_triage')))
     .orderBy(asc(agentRuns.createdAt))
     .all()
     .map((run) => toRun(repo, run))
@@ -733,7 +736,6 @@ export function readPage(
   if (input.scope === 'timeline') return readConversationTimelinePage(repo, input, observation)
   if (input.scope === 'resumable-readonly-threads')
     return readResumableReadOnlyThreadsPage(repo, input, observation)
-
   if (input.scope === 'run-artifacts') {
     requireIncarnation(repo, input.sessionId, input.incarnation)
     const matchingGroups = repo
@@ -767,6 +769,7 @@ export function readPage(
           .where(
             and(
               eq(agentRuns.sessionId, input.sessionId),
+              ne(agentRuns.runPurpose, 'incremental_triage'),
               eq(agentRuns.userMessageId, input.userMessageId),
               eq(agentRuns.agentId, input.agentId),
               ...(input.roleId !== undefined ? [eq(agentRuns.roleId, input.roleId)] : []),
@@ -805,7 +808,6 @@ export function readPage(
     if (!fitsPage(page)) throw new OversizedConversationEntityError()
     return page
   }
-
   if (input.scope === 'messages') {
     requireIncarnation(repo, input.sessionId, input.incarnation)
     if (
@@ -1157,6 +1159,7 @@ export function readPage(
         .where(
           and(
             eq(agentRuns.sessionId, input.sessionId),
+            ne(agentRuns.runPurpose, 'incremental_triage'),
             inArray(agentRuns.fanoutBatchId, liveFanoutBatchIds),
             isNull(agentRuns.forkSourceRunId),
             ne(agentRuns.controlDisposition, 'abandoned'),
@@ -1575,7 +1578,6 @@ export function readPage(
     if (target && input.includeHistoricalSource && !target.visible) page.hasNewer = true
     return page
   }
-
   if (input.scope === 'activity-body') {
     const source = repo.database
       .select({
@@ -1608,7 +1610,6 @@ export function readPage(
     if (!fitsPage(page)) throw new OversizedConversationEntityError()
     return page
   }
-
   if (input.scope === 'drafts' || input.scope === 'comments') {
     if (
       input.scope === 'drafts' &&
@@ -1662,7 +1663,6 @@ export function readPage(
     page.hasMore = rows.length > page.comments.length
     return page
   }
-
   const rows = repo.database
     .select({
       id: agentRunActivities.id,
@@ -2132,7 +2132,6 @@ export function createPatch(
   if (Buffer.byteLength(JSON.stringify(patch), 'utf8') <= CONVERSATION_PATCH_BYTES) {
     return conversationPatchSchema.parse(patch)
   }
-
   let receivedInputIds = patch.receivedInputIds
   if (!receivedInputIds?.length) {
     for (let i = patch.messages.length - 1; i >= 0; i -= 1) {

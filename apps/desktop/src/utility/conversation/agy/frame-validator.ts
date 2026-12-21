@@ -11,6 +11,7 @@ import type {
 } from '@pact/contracts'
 
 import { sanitizeNativeTerminalFailure } from '@pact/agent-runtime'
+import { readTaskResultInputSchema, cancelTaskInputSchema } from '@pact/contracts'
 
 import type { AgyIngress } from '../agy-acp-connection'
 
@@ -267,6 +268,9 @@ export function parseRootProgressToken(raw: unknown): StructuredProgressToken | 
 }
 
 const PACT_SEMANTIC_ARG_KEYS = new Set([
+  'cursor',
+  'taskId',
+  'executionVersion',
   'verdict',
   'questions',
   'findings',
@@ -1697,6 +1701,34 @@ export function estimateCompactBackgroundRecordBytes(
   charge(record.explicitMsgId)
   charge(record.rawText)
   return bytes
+}
+
+// A permission follow-up can omit args already verified for this exact ACP call.
+export function validTaskPermission(
+  tool: string | undefined,
+  evidence: ValidatedAgyFrame['argsEvidence'],
+  previous?: {
+    mergedArgs?: Record<string, unknown> | undefined
+    argsConflicted?: boolean | undefined
+  },
+): boolean {
+  if (tool !== 'cancel_task' && tool !== 'read_task_result') return true
+  if (previous?.argsConflicted || evidence.kind === 'invalid_or_conflict') return false
+  const prior = previous?.mergedArgs
+  const args = evidence.kind === 'present' ? evidence.args : undefined
+  if (!prior && !args) return false
+  if (
+    prior &&
+    args &&
+    Object.keys(args).some(
+      (k) => k !== 'toolSummary' && Object.hasOwn(prior, k) && prior[k] !== args[k],
+    )
+  )
+    return false
+  const { toolSummary: _summary, ...input } = { ...prior, ...args }
+  return (tool === 'cancel_task' ? cancelTaskInputSchema : readTaskResultInputSchema).safeParse(
+    input,
+  ).success
 }
 
 export type AcpMcpCallLifecycle = 'open' | 'completed' | 'failed' | 'revoked'

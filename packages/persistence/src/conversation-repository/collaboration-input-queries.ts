@@ -394,6 +394,7 @@ export function receiveCollaborationInput(
     initialQueueReason?: string
     initialQueueReasonCode?: 'cross_session_permission'
     initialQueueReasonKey?: string
+    writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
     allowBackgroundWait?: boolean
     allowFinalizationWait?: boolean
     syncMainOperationId?: string
@@ -553,6 +554,7 @@ export function receiveCollaborationInput(
         slug: sessionRoles.slug,
         agentId: sessionRoles.agentId,
         capability: sessionRoles.capability,
+        definitionRevision: sessionRoles.definitionRevision,
       })
       .from(sessionRoles)
       .where(and(eq(sessionRoles.sessionId, input.sessionId), isNull(sessionRoles.retiredAt)))
@@ -725,6 +727,25 @@ export function receiveCollaborationInput(
         : frozenTargetRoleId
           ? activeRoles.find((role) => role.id === frozenTargetRoleId)?.capability
           : undefined
+    if (options?.writeLeaseWait) {
+      const route = input.route ?? prefix.route
+      const writer =
+        explicitRole ??
+        (route?.type === 'agent' && route.agentId === actor && actor !== settings.leadAgentId
+          ? activeRoles.find((role) => role.id === frozenTargetRoleId)
+          : undefined)
+      if (
+        !writer ||
+        writer.id !== frozenTargetRoleId ||
+        writer.agentId !== actor ||
+        writer.capability !== 'write' ||
+        writer.definitionRevision !== options.writeLeaseWait.definitionRevision ||
+        task ||
+        workflowCommand ||
+        isExternalOrigin
+      )
+        throw new RunOperationConflictError('The queued writer changed before receipt.')
+    }
     const frozenPlanReviewerRoleId =
       prefix.pact === 'plan' && explicitRole ? explicitRole.id : undefined
     const frozenParallelTargets =
@@ -848,6 +869,7 @@ export function receiveCollaborationInput(
         ...(originCrossSession ? { originCrossSession } : {}),
         ...(initialQueueReasonCode ? { pauseReasonCode: initialQueueReasonCode } : {}),
         ...(initialQueueReasonKey ? { pauseReasonKey: initialQueueReasonKey } : {}),
+        ...(options?.writeLeaseWait ? { writeLeaseWait: options.writeLeaseWait } : {}),
         ...(allowBackgroundWait ? { allowBackgroundWait: true } : {}),
         ...(allowFinalizationWait ? { allowFinalizationWait: true } : {}),
       }),
@@ -896,19 +918,21 @@ export function receiveCollaborationInput(
         sessionId: input.sessionId,
         taskId: effectiveTask?.id ?? null,
         anchorRunId:
-          anchorRunId ??
-          task?.runId ??
-          repo.database
-            .select({ id: agentRuns.id })
-            .from(agentRuns)
-            .where(
-              and(
-                eq(agentRuns.sessionId, input.sessionId),
-                inArray(agentRuns.status, [...activeRunStatuses]),
-              ),
-            )
-            .get()?.id ??
-          input.clientMessageId,
+          options?.writeLeaseWait && !anchorRunId
+            ? input.clientMessageId
+            : (anchorRunId ??
+              task?.runId ??
+              repo.database
+                .select({ id: agentRuns.id })
+                .from(agentRuns)
+                .where(
+                  and(
+                    eq(agentRuns.sessionId, input.sessionId),
+                    inArray(agentRuns.status, [...activeRunStatuses]),
+                  ),
+                )
+                .get()?.id ??
+              input.clientMessageId),
         preview: repo.receivedBodyPreview(body.id),
         queueRevision: session.queueRevision + 1,
         queueState: initialQueueState,

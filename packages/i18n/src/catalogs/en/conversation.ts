@@ -223,6 +223,23 @@ export const enConversationCatalog = {
   'conversation.fanout.turn_superseded': 'Original turn is no longer active',
   'conversation.fanout.authorization_revoked': 'Authorization revoked',
   'conversation.fanout.session_stopped': 'Session stopped by the user',
+  'conversation.fanout.lead_cancelled': 'Cancelled by Lead',
+  'conversation.fanout.lead_cancelled_with_reason': 'Cancelled by Lead · {reason}',
+  'conversation.fanout.triage_redundant': 'Cancelled as redundant',
+  'conversation.fanout.incremental.analyzing':
+    'Reviewing {arrived}/{total} results as they arrive…',
+  'conversation.fanout.incremental.waiting':
+    'Reviewed {arrived}/{total} results — waiting for the rest',
+  'conversation.fanout.incremental.waiting_summary': 'Reviewed {arrived}/{total} — {summary}',
+  'conversation.fanout.incremental.escalated':
+    'Early finding from {arrived}/{total} — alerting Lead',
+  'conversation.fanout.incremental.escalated_summary':
+    'Early finding ({arrived}/{total}) — {summary}',
+  'conversation.fanout.status.waiting_to_edit': 'Waiting to edit',
+  'conversation.fanout.waiting_to_edit_detail': 'Waiting for current file edits to finish…',
+  'conversation.fanout.cancel_waiting_aria': 'Cancel waiting @{slug} edit',
+  'conversation.fanout.cancel_waiting_title': 'Cancel waiting @{slug} edit',
+  'conversation.delegation.waiting_to_edit.cancel': 'Cancel',
   'conversation.fanout.done_title': 'Parallel checks complete ({total} specialists)',
   'conversation.fanout.failed_title': 'Parallel checks failed ({total} specialists)',
   'conversation.fanout.stopped_title': 'Parallel checks stopped ({total} specialists)',
@@ -574,6 +591,10 @@ export const enConversationCatalog = {
     'Sending your current draft replaces the returned message.',
   'conversation.composer.placeholder_repair': 'Optional note for {role}, or press Send…',
   'conversation.composer.placeholder_default': 'What should we tackle next?',
+  'conversation.composer.placeholder_workers_active':
+    'Roles are checking in the background — message Lead anytime…',
+  'conversation.composer.placeholder_writer_active':
+    'Files are being updated — message Lead anytime (read-only while edits finish)…',
   'conversation.composer.placeholder_main_only': 'Mention @Main to send to main chat',
   'conversation.composer.placeholder_paused': 'Agent actions are paused',
   'conversation.composer.message_aria': 'Message',
@@ -1583,6 +1604,14 @@ export const enConversationCatalog = {
   'conversation.error.read_timeout': 'Reading messages timed out. Try again.',
   'conversation.error.subscribe_failed': 'Could not subscribe to session updates. Try again.',
   'conversation.error.load_failed': 'Could not load conversation messages. Try again.',
+  'conversation.capacity.execution':
+    'All {limit} Agent operation slots are busy. Try again when an operation finishes.',
+  'conversation.capacity.adapter':
+    'All {limit} Agent runtime slots are busy or closing. Try again in a moment.',
+  'conversation.capacity.provider':
+    'Antigravity reached its concurrency limit ({limit}). Try again when a task finishes.',
+  'conversation.native.context_busy':
+    'A task is currently running or waiting for input in this session.',
 
   // ConversationTurnTimeline
   'conversation.timeline.nav_aria': 'Conversation turn timeline',

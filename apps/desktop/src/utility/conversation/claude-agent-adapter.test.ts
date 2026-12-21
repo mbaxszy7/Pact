@@ -2232,6 +2232,30 @@ describe('Claude Agent lifecycle', () => {
       await adapter.dispose()
     }
   })
+  it('retains a cold triage physical owner through disposal until child close', async () => {
+    const f = cancellationFixture(undefined, {
+      rolePersistence: 'ephemeral_cold',
+      runPurpose: 'incremental_triage',
+      persistNativeThread: false,
+      turnWriteAccess: 'read_only',
+      strictFrozenReadOnly: true,
+    })
+    try {
+      await f.ready()
+      f.controller.abort()
+      await f.outcome
+      f.finishResult({ done: true, value: undefined })
+      await f.adapter.dispose()
+      const released = f.adapter.whenPhysicallyReleased()
+      expect(released).toBeDefined()
+      expect(f.adapter.hasActiveResources()).toBe(true)
+      f.child.emit('close', 1, null)
+      await released
+      expect(f.adapter.whenPhysicallyReleased()).toBeUndefined()
+    } finally {
+      await f.dispose()
+    }
+  })
   it('drains custom-spawn stderr, absorbs stream errors and retires the listener only at actor close', async () => {
     const f = cancellationFixture()
     try {
@@ -6181,6 +6205,114 @@ describe('Claude structured review findings settlement', () => {
     })
   })
 
+  it('binds a fresh protected Claude session before prompt dispatch even without any SDK frame', async () => {
+    const init = Promise.withResolvers<unknown>()
+    const events: string[] = []
+    const input: AgentRunInput = {
+      ...runInput(),
+      roleId: 'lead',
+      roleCapability: 'write',
+      turnWriteAccess: 'read_only',
+      strictFrozenReadOnly: true,
+      requireBlockingReadOnlyHook: true,
+      host: { lifecycle: { recordDispatch: (phase, id) => events.push(phase + ' ' + id) } },
+    }
+    delete input.nativeSessionId
+    const initialize = vi.fn(() => init.promise)
+    const query = ((request: Parameters<typeof sdkQuery>[0]) => {
+      if (typeof request.prompt === 'string') throw Error('Streaming prompt required')
+      const prompt = request.prompt[Symbol.asyncIterator]().next()
+      return {
+        initializationResult: initialize,
+        [Symbol.asyncIterator]: () => ({
+          next: async () => {
+            await prompt
+            throw Error('transport closed before first frame')
+          },
+        }),
+        close: vi.fn(),
+        return: async () => ({ done: true }),
+      }
+    }) as unknown as typeof sdkQuery
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query,
+      getSessionInfo: vi.fn() as never,
+    })
+    const consume = (async () => {
+      for await (const event of adapter.run(input, new AbortController().signal))
+        if (event.type === 'session.started') events.push('bound ' + event.nativeSessionId)
+    })()
+    try {
+      await vi.waitFor(() => expect(initialize).toHaveBeenCalledOnce())
+      expect(events).toEqual([])
+      init.resolve({})
+      await expect(consume).rejects.toMatchObject({ kind: 'unknown_delivery' })
+      expect(events[0]).toMatch(/^bound [0-9a-f-]+$/u)
+      expect(events[1]).toBe('possibly_sent ' + events[0]!.slice(6))
+      expect(events.filter((e) => e.startsWith('bound '))).toHaveLength(1)
+    } finally {
+      init.resolve({})
+      await adapter.dispose()
+    }
+  })
+  it('refuses a protected downgrade before dispatch on first and cached unsupported blocking hook receipts', async () => {
+    const unsupported = new Error(
+      'The process answering initialize does not honor onFailure on hook matchers',
+    )
+    const query = vi.fn(() => ({
+      async *[Symbol.asyncIterator]() {
+        await Promise.reject(unsupported)
+        yield undefined
+      },
+      initializationResult: async () => {
+        throw unsupported
+      },
+      close: vi.fn(),
+      return: async () => ({ done: true }),
+    }))
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: query as unknown as typeof sdkQuery,
+      getSessionInfo: vi.fn() as never,
+    })
+    const attempt = async () => {
+      const dispatch = vi.fn(),
+        effects = vi.fn()
+      const input: AgentRunInput = {
+        ...runInput(),
+        runId: randomUUID(),
+        roleId: 'lead',
+        roleCapability: 'write',
+        turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: true,
+        requireBlockingReadOnlyHook: true,
+        host: {
+          lifecycle: { recordDispatch: dispatch },
+          effects: { reportNativeEffects: effects },
+        },
+      }
+      delete input.nativeSessionId
+      const events: string[] = []
+      const consume = async () => {
+        for await (const event of adapter.run(input, new AbortController().signal))
+          events.push(event.type)
+      }
+      await expect(consume()).rejects.toMatchObject({ kind: 'runtime_incompatible' })
+      expect(events).not.toContain('session.started')
+      expect(dispatch.mock.calls.every(([, id]) => id === undefined)).toBe(true)
+      expect(dispatch.mock.calls.map((args) => args[0])).toContain('rejected')
+      expect(effects.mock.calls.map((args) => args[0])).toContainEqual(
+        expect.objectContaining({ state: 'settled', reason: 'native_turn_not_started' }),
+      )
+      expect(effects.mock.calls.some((args) => args[0].state === 'unknown')).toBe(false)
+    }
+    try {
+      await attempt()
+      await attempt()
+      expect(query).toHaveBeenCalledTimes(1)
+    } finally {
+      await adapter.dispose()
+    }
+  })
   it('retries once without onFailure:block and caches compatibility when legacy Claude CLI (e.g. 2.1.272) rejects hook_on_failure_supported', async () => {
     const observedOnFailures: Array<string | undefined> = []
     const closedHandles = vi.fn()
@@ -6251,7 +6383,12 @@ describe('Claude structured review findings settlement', () => {
     try {
       // Turn 1: /plan (nativePlanning + effectiveReadOnly) fails initialize on Attempt 1,
       // retries cleanly without onFailure:'block', and completes with a single session.started.
-      const planInput = planRunInput('claude')
+      const planInput = {
+        ...planRunInput('claude'),
+        roleCapability: 'write' as const,
+        strictFrozenReadOnly: true,
+        turnWriteAccess: 'read_only' as const,
+      }
       const planEvents: import('@pact/contracts').NormalizedAgentEvent[] = []
       for await (const event of adapter.run(planInput, new AbortController().signal)) {
         planEvents.push(event)

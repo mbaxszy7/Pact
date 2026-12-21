@@ -21,7 +21,7 @@ import { join } from 'node:path'
 import type { AgentRun, ConversationPatch } from '@pact/contracts'
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
-import { pathsOverlap } from '../../session-workspace/session-workspace-root'
+import { rootsOverlap } from '../../session-workspace/workspace-identity'
 import {
   resolveHeadSubtreeOid,
   verifyGitWorktreeRoot,
@@ -1913,7 +1913,7 @@ export async function awaitOverlappingReadOnlyAuditEntries(
   const overlapping: Promise<void>[] = []
   for (const entry of entries) {
     if (!entry.readOnlyAudit || !entry.canonicalCwd) continue
-    if (pathsOverlap(entry.canonicalCwd, canonicalRoot)) {
+    if (rootsOverlap(entry.canonicalCwd, canonicalRoot)) {
       overlapping.push(entry.promise.catch(() => undefined))
     }
   }
@@ -2001,7 +2001,7 @@ export function hasOverlappingPathEntry(
   ignoreKey?: string,
 ): boolean {
   for (const [key, entryRoot] of entries.entries()) {
-    if (key !== ignoreKey && pathsOverlap(entryRoot, canonicalRoot)) return true
+    if (key !== ignoreKey && rootsOverlap(entryRoot, canonicalRoot)) return true
   }
   return false
 }
@@ -2033,6 +2033,7 @@ export interface ReadOnlyGitAuditEntry {
   readonly canonicalCwd: string
   baseline?: ReadOnlyGitSnapshotResult | undefined
   concurrentWriteOverlapped: boolean
+  completion?: ReadOnlyGitSnapshotResult | undefined
   computedAudit?: ReadOnlyGitAuditOutcome | undefined
 }
 
@@ -2041,7 +2042,7 @@ export function markOverlappingReadOnlyAudits(
   canonicalWriteRoot: string,
 ): void {
   for (const entry of audits) {
-    if (pathsOverlap(entry.canonicalCwd, canonicalWriteRoot)) {
+    if (rootsOverlap(entry.canonicalCwd, canonicalWriteRoot)) {
       entry.concurrentWriteOverlapped = true
     }
   }
@@ -2070,7 +2071,9 @@ export async function evaluateReadOnlyGitAuditEntry(
     hasOverlappingPathEntry(activeWriteCheckouts, entry.canonicalCwd, runId)
   const rawAudit: ReadOnlyGitAuditOutcome = overlappedBefore
     ? { status: 'unavailable', reason: 'concurrent_write_overlap', stage: 'final' }
-    : await computeReadOnlyGitAuditOutcome({ cwd: entry.cwd, baseline })
+    : entry.completion?.status === 'captured'
+      ? diffReadOnlyGitSnapshots(baseline.snapshot, entry.completion.snapshot)
+      : await computeReadOnlyGitAuditOutcome({ cwd: entry.cwd, baseline })
   const audit = resolvePostCheckReadOnlyAuditOutcome(rawAudit, {
     overlappedAfter:
       !overlappedBefore &&

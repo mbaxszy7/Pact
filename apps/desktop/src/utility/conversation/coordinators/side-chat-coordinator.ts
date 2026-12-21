@@ -103,8 +103,9 @@ export class SideChatCoordinator {
     const parentFinalizing = Boolean(
       this.core.executor.finalizingWorkspaceRunForSession(parentSessionId),
     )
-    const parentLive = parentLiveBackground || this.core.activeExecutions.has(parentSessionId)
-    const sideLive = this.core.activeExecutions.has(sideChatId)
+    const parentLive =
+      parentLiveBackground || this.core.activeExecutions.hasAnyExecution(parentSessionId)
+    const sideLive = this.core.activeExecutions.hasAnyExecution(sideChatId)
     if (
       this.core.conversations.nativeRecoveryBlocksInput(
         sideChatId,
@@ -158,7 +159,7 @@ export class SideChatCoordinator {
         ) {
           return this.core.nativeRecoveryRequired()
         }
-        const issues = this.core.gate.sessionIssues(
+        const issues = this.core.liveProjection.sessionIssues(
           input.parentSessionId,
           this.core.conversations.nativeContexts(input.parentSessionId),
           false,
@@ -233,7 +234,9 @@ export class SideChatCoordinator {
       if (parent.parentSessionId) {
         throw new RunOperationConflictError('Side chats cannot contain nested side chats.')
       }
-      const liveProjection = this.core.gate.liveBackgroundSideChatProjection(input.parentSessionId)
+      const liveProjection = this.core.liveProjection.liveBackgroundSideChatProjection(
+        input.parentSessionId,
+      )
       const page = this.core.sessions.listSideChatsPage(
         input,
         liveProjection.liveBackgroundIds.size > 0 ? liveProjection : undefined,
@@ -392,7 +395,7 @@ export class SideChatCoordinator {
 
       const parentStopWatch = this.core.beginStopEpochWatch(parentSessionId)
       releaseParentStopWatch = parentStopWatch.release
-      const parentInitialActive = this.core.activeExecutions.get(parentSessionId)?.run
+      const parentInitialActive = this.core.activeExecutions.firstForSession(parentSessionId)?.run
       const parentInitialBg = this.core.gate.activeBackgroundOwner(parentSessionId, {
         includeEndingForeground: true,
       })
@@ -406,7 +409,7 @@ export class SideChatCoordinator {
           Boolean(parentInitialBg?.stopping) ||
           this.core.activeExecutions
             .forSession(parentSessionId)
-            .some((entry) => entry.cancelledByUser),
+            .some((entry) => entry.stopRequested),
       }
       const parentSavedTask = this.core.conversations.collaboration(parentSessionId)
       const parentTask = parentSavedTask?.status === 'complete' ? undefined : parentSavedTask
@@ -452,7 +455,7 @@ export class SideChatCoordinator {
           throw new RunOperationConflictError('The queue is disabled. Your draft was preserved.')
         }
         const anchor =
-          this.core.activeExecutions.get(parentSessionId)?.run ??
+          this.core.activeExecutions.firstForSession(parentSessionId)?.run ??
           parentInitialBg?.run ??
           parentInitialFinalizing ??
           (parentTask ? this.core.conversations.findRun(parentTask.runId) : undefined) ??
@@ -470,17 +473,7 @@ export class SideChatCoordinator {
             'Wait for or stop the remaining @all response before sending another message.',
           )
         }
-        if (
-          this.core.conversations
-            .nativeContexts(parentSessionId)
-            .some(
-              (context) =>
-                context.continuationState === 'responding' ||
-                context.continuationState === 'waiting_user',
-            )
-        ) {
-          return this.core.capacityFailure()
-        }
+        if (this.core.gate.hasBusyNativeContext(parentSessionId)) return this.core.nativeBusy()
         this.core.recovery.preemptSilentNativeChecksForCapacity()
         if (this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS) {
           return this.core.capacityFailure()

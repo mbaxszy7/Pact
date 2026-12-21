@@ -73,6 +73,7 @@ export interface ConversationViewProjection {
   pendingNativeInteractions?: ConversationSnapshot['pendingNativeInteractions']
   forkOperation?: ConversationSnapshot['forkOperation']
   forkBlocked?: boolean | undefined
+  writerActiveReadOnly?: boolean | undefined
   rebuildOperations?: ConversationSnapshot['rebuildOperations']
   delegations?: RoleDelegationSummary[] | undefined
   fanoutBatches?: FanoutBatchProjection[] | undefined
@@ -728,6 +729,7 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
           : undefined,
         forkOperation: page.header.forkOperation,
         forkBlocked: page.header.forkBlocked,
+        writerActiveReadOnly: page.header.writerActiveReadOnly,
         rebuildInputRecovery: page.header.rebuildInputRecovery,
         sessionIssues: page.header.sessionIssues,
         queue: page.header.queue,
@@ -916,7 +918,10 @@ export function mergeMessagePage(
           const run = runs.get(activity.runId)
           if (run?.status === 'completed')
             return Object.assign({}, activity, { status: 'completed' as const })
-          if (run?.status === 'interrupted' && run.failureKind === 'user_stopped')
+          if (
+            run?.status === 'interrupted' &&
+            (run.failureKind === 'user_stopped' || run.failureKind === 'lead_cancelled')
+          )
             return Object.assign({}, activity, { status: 'interrupted' as const })
           if (run?.status === 'failed' || run?.status === 'interrupted')
             return Object.assign({}, activity, { status: 'failed' as const })
@@ -963,6 +968,9 @@ export function mergeMessagePage(
         forkBlocked: keepCurrentValues
           ? current.view.forkBlocked
           : (page.header.forkBlocked ?? current.view.forkBlocked),
+        writerActiveReadOnly: keepCurrentValues
+          ? current.view.writerActiveReadOnly
+          : (page.header.writerActiveReadOnly ?? current.view.writerActiveReadOnly),
         rebuildOperations: keepCurrentValues
           ? current.view.rebuildOperations
           : (page.header.rebuildOperations ?? current.view.rebuildOperations),
@@ -1900,6 +1908,10 @@ export function mergeConversationPatch(
       ),
       forkOperation: patch.forkOperation ?? current.view.forkOperation,
       forkBlocked: patch.forkBlocked ?? current.view.forkBlocked,
+      writerActiveReadOnly:
+        patch.writerActiveReadOnly === undefined
+          ? current.view.writerActiveReadOnly
+          : patch.writerActiveReadOnly,
       rebuildInputRecovery:
         patch.rebuildInputRecovery === undefined
           ? current.view.rebuildInputRecovery

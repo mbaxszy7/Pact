@@ -335,7 +335,7 @@ export class CollaborationAndHandoffCoordinator {
     if (this.core.conversations.archives.blocksSession(input.sessionId)) {
       return this.core.archiveBusy()
     }
-    await this.core.sendAndSteer.awaitSettlingExecution(input.sessionId)
+    await this.core.awaitSettlingExecution(input.sessionId)
     if (this.core.disposed) return this.core.shuttingDown()
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
     if (this.core.conversations.archives.blocksSession(input.sessionId)) {
@@ -611,7 +611,9 @@ export class CollaborationAndHandoffCoordinator {
       this.core.gate.nativeQuitSealed() ||
       this.core.routingOpenInputs.has(sessionId) ||
       this.core.executor.isSessionFinalizingWorkspaceChanges(sessionId) ||
-      this.core.conversations.nativeRecoveryBlocksInput(sessionId, 'interactive_send')
+      this.core.conversations.nativeRecoveryBlocksInput(sessionId, 'interactive_send', {
+        liveReaderIds: this.core.gate.liveReaderIds(sessionId),
+      })
     ) {
       return
     }
@@ -645,9 +647,13 @@ export class CollaborationAndHandoffCoordinator {
         return
       }
     }
-    if (this.core.gate.hasSessionOperation(sessionId, { includeBackground: true })) {
+    if (
+      this.core.gate.hasSessionOperation(sessionId, {
+        includeBackground: true,
+        allowDelegatedReaders: true,
+      })
+    )
       return
-    }
     this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS) {
       return
@@ -690,6 +696,19 @@ export class CollaborationAndHandoffCoordinator {
     }
     const effectiveStopTarget = activeQueuedStopTarget(input.metadata, input.inputId, input.digest)
     const targetRoleId = input.metadata.targetRoleId ?? LEAD_ROLE_ID
+    const allowDelegatedReaders =
+      targetRoleId === LEAD_ROLE_ID &&
+      !input.taskId &&
+      !session.parentSessionId &&
+      !isCrossSessionInput &&
+      !input.metadata.workflowCommand &&
+      !input.metadata.originSideChat &&
+      !input.metadata.replyToDecision
+    if (
+      !allowDelegatedReaders &&
+      this.core.gate.hasSessionOperation(sessionId, { includeBackground: true })
+    )
+      return
     const anchorRunForGate =
       isCrossSessionInput && input.anchorRunId === input.id
         ? undefined
@@ -844,8 +863,9 @@ export class CollaborationAndHandoffCoordinator {
       )
       return
     }
-    const isSelfAnchoredCrossSession = isCrossSessionInput && input.anchorRunId === input.id
-    if (!isSelfAnchoredCrossSession) {
+    const leaseWait = input.metadata.writeLeaseWait
+    const selfAnchored = (isCrossSessionInput || !!leaseWait) && input.anchorRunId === input.id
+    if (!selfAnchored) {
       const anchor = this.core.conversations.findRun(input.anchorRunId)
       if (!anchor || (input.taskId && input.taskId !== task?.id)) {
         this.core.publish(
@@ -997,6 +1017,22 @@ export class CollaborationAndHandoffCoordinator {
       frozenTargetRoleId && frozenTargetRoleId !== LEAD_ROLE_ID
         ? resolveRoleById(activeRoles, frozenTargetRoleId)
         : undefined
+    if (
+      leaseWait &&
+      (!frozenRole ||
+        frozenRole.definitionRevision !== leaseWait.definitionRevision ||
+        frozenRole.agentId !== input.actor ||
+        frozenRole.capability !== 'write' ||
+        this.core.writes.checkoutId(sessionId) !== leaseWait.checkoutId)
+    ) {
+      this.core.publish(
+        this.core.conversations.pauseConversationQueue(
+          sessionId,
+          'The queued writer or checkout changed. Edit or remove the queued message.',
+        ),
+      )
+      return
+    }
     if (frozenTargetRoleId && frozenTargetRoleId !== LEAD_ROLE_ID) {
       if (!frozenRole) {
         this.core.publish(
@@ -1115,6 +1151,26 @@ export class CollaborationAndHandoffCoordinator {
     } else if (frozenTargetRoleId === LEAD_ROLE_ID) {
       targetActor = session.settings.lead.agentId
     }
+    if (
+      !next &&
+      !prefix.pact &&
+      !isCrossSessionInput &&
+      !input.metadata.originSideChat &&
+      frozenRole?.capability === 'write'
+    ) {
+      if (
+        !leaseWait &&
+        !this.core.conversations.writes.pinQueuedWriter(
+          sessionId,
+          input.id,
+          input.queueRevision,
+          this.core.writes.checkoutId(sessionId),
+          frozenRole.definitionRevision,
+        )
+      )
+        return
+      if (this.core.writes.directBlocked(sessionId)) return
+    }
     const resolvedQueuedRoleId =
       prefix.pact === 'plan'
         ? LEAD_ROLE_ID
@@ -1201,6 +1257,7 @@ export class CollaborationAndHandoffCoordinator {
           : {}),
         preserveDraftComments: true,
         receivedInputId: input.id,
+        allowDelegatedReaders,
         expectedReceivedQueueRevision: input.queueRevision,
         expectedReceivedBodyInputId: input.inputId,
         receivedComments: input.comments,

@@ -102,12 +102,14 @@ import * as eventStreamQueries from './conversation-repository/event-stream-quer
 import * as fanoutDelegationQueries from './conversation-repository/fanout-delegation-queries.js'
 import * as handoffSourceQueries from './conversation-repository/handoff-source-queries.js'
 import * as handoffWorkflowQueries from './conversation-repository/handoff-workflow-queries.js'
+import { IncrementalTriageQueries } from './conversation-repository/incremental-triage-queries.js'
 import * as mediaAndBodyQueries from './conversation-repository/media-and-body-queries.js'
 import * as messageWindowQueries from './conversation-repository/message-window-queries.js'
 import * as nativeControlQueries from './conversation-repository/native-control-queries.js'
 import * as nativeOccupiedRecoveryQueries from './conversation-repository/native-occupied-recovery-queries.js'
 import * as nativeRebuildQueries from './conversation-repository/native-rebuild-queries.js'
 import * as queueAndSteerQueries from './conversation-repository/queue-and-steer-queries.js'
+import { getResultDelivery } from './conversation-repository/result-delivery.js'
 import * as roleDelegationLifecycleQueries from './conversation-repository/role-delegation-lifecycle-queries.js'
 import * as roleDelegationQueries from './conversation-repository/role-delegation-queries.js'
 import * as roleDelegationResumeQueries from './conversation-repository/role-delegation-resume-queries.js'
@@ -116,8 +118,10 @@ import {
   readSessionHistory,
   type SessionHistoryScope,
 } from './conversation-repository/session-history-queries.js'
+import { TaskControlQueries } from './conversation-repository/task-control-queries.js'
 import * as usageQueries from './conversation-repository/usage-queries.js'
 import * as workflowPlanQueries from './conversation-repository/workflow-plan-queries.js'
+import { WorkspaceWriteLeaseQueries } from './conversation-repository/workspace-write-lease-queries.js'
 import {
   countRecentCrossSessionSends,
   countSessionControlActionsForRun,
@@ -163,38 +167,36 @@ export {
 } from './conversation-repository/types.js'
 
 export class ConversationRepository {
+  readonly triage: IncrementalTriageQueries
+  readonly writes: WorkspaceWriteLeaseQueries
+  readonly tasks: TaskControlQueries
   readonly archives: WorkspaceArchiveRepository
   private readonly host: ConversationRepositoryHost
-
   constructor(database: PactDrizzleDatabase) {
     this.archives = new WorkspaceArchiveRepository(database)
     this.host = createConversationRepositoryHost(database, this.archives)
+    this.tasks = new TaskControlQueries(this.host)
+    this.writes = new WorkspaceWriteLeaseQueries(this.host)
+    this.triage = new IncrementalTriageQueries(this.host)
   }
-
   recoverAbandonedBodyInputs(): void {
     return mediaAndBodyQueries.recoverAbandonedBodyInputs(this.host)
   }
-
   nativeIssueMetadata(sessionId: string): import('@pact/contracts').SessionIssues {
     return nativeControlQueries.nativeIssueMetadata(this.host, sessionId)
   }
-
   nativeRunStatus(runId: string): AgentRun['status'] | undefined {
     return nativeControlQueries.nativeRunStatus(this.host, runId)
   }
-
   refreshNativeAttention(sessionId: string): void {
     return nativeControlQueries.refreshNativeAttention(this.host, sessionId)
   }
-
   initializeNativeAttention(sessionIds: string[]): void {
     return nativeControlQueries.initializeNativeAttention(this.host, sessionIds)
   }
-
   nativeQuitUnsettled(excludedIds: string[]): { count: number; sessionIds: string[] } {
     return nativeControlQueries.nativeQuitUnsettled(this.host, excludedIds)
   }
-
   imageRecord(id: string): ImageAssetRecord | undefined {
     return mediaAndBodyQueries.imageRecord(this.host, id)
   }
@@ -213,20 +215,15 @@ export class ConversationRepository {
   }
 
   advanceImage(
-    id: string,
-    sessionId: string,
-    ownerKey: string,
-    expectedOffset: number,
-    nextOffset: number,
-  ): ImageAssetRecord {
-    return mediaAndBodyQueries.advanceImage(
-      this.host,
-      id,
-      sessionId,
-      ownerKey,
-      expectedOffset,
-      nextOffset,
-    )
+    ...args: [
+      id: string,
+      sessionId: string,
+      ownerKey: string,
+      expectedOffset: number,
+      nextOffset: number,
+    ]
+  ) {
+    return mediaAndBodyQueries.advanceImage(this.host, ...args)
   }
 
   sealImage(
@@ -647,7 +644,9 @@ export class ConversationRepository {
   }
 
   read(sessionId: string): ConversationSnapshot {
-    return messageWindowQueries.read(this.host, sessionId)
+    const snapshot = messageWindowQueries.read(this.host, sessionId)
+    snapshot.writerActiveReadOnly = this.writes.occupiedSession(sessionId)
+    return snapshot
   }
 
   handoffRange(
@@ -997,6 +996,7 @@ export class ConversationRepository {
       initialQueueReason?: string
       initialQueueReasonCode?: 'cross_session_permission'
       initialQueueReasonKey?: string
+      writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
       allowBackgroundWait?: boolean
       allowFinalizationWait?: boolean
       syncMainOperationId?: string
@@ -2135,6 +2135,9 @@ export class ConversationRepository {
   listDelegationsForSession(sessionId: string, limit = 64): RoleDelegationSummary[] {
     return roleDelegationResumeQueries.listDelegationsForSession(this.host, sessionId, limit)
   }
+  getResultDelivery(taskId: string) {
+    return getResultDelivery(this.host.database, taskId)
+  }
   getRoleDelegation(delegationId: string) {
     return roleDelegationQueries.getRoleDelegation(this.host, delegationId)
   }
@@ -2323,9 +2326,8 @@ export class ConversationRepository {
   readConservativeParentRunCutoff = (sessionId: string, parentRunId: string | undefined) =>
     fanoutDelegationQueries.readConservativeParentRunCutoff(this.host, sessionId, parentRunId)
 
-  hasCommittedUserStop(runId: string): boolean {
-    return this.host.hasCommittedUserStop(runId)
-  }
+  hasCommittedUserStop = (id: string) => this.host.hasCommittedUserStop(id)
+  hasCommittedStop = (id: string) => this.host.hasCommittedStop(id)
 
   recordReadOnlyGitAuditRequired = (
     input: Parameters<typeof roleDelegationQueries.recordReadOnlyGitAuditRequired>[1],

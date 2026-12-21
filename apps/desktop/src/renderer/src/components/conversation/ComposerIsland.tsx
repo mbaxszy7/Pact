@@ -75,6 +75,7 @@ import {
   agentName,
   commentSourceLabel,
   CONVERSATION_WIDTH,
+  resolveComposerIdlePlaceholder,
   resolveSessionRoleLabel,
   speakerCrestClasses,
   type MentionOption,
@@ -1534,7 +1535,7 @@ function InteractiveComposerIsland({
                               ),
                             })
                           : agentActionsEnabled
-                            ? t('conversation.composer.placeholder_default')
+                            ? resolveComposerIdlePlaceholder(snapshot, responseInProgress, t)
                             : isSideChat && effectiveMainSyncEnabled
                               ? t('conversation.composer.placeholder_main_only')
                               : t('conversation.composer.placeholder_paused')

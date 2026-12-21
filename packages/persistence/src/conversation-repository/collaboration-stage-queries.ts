@@ -860,6 +860,15 @@ export function finishCollaboration(
       }
       return
     }
+    // Terminal receipts, archived output and effect settlement can arrive before T1.
+    // Do not consume the one-shot workflow transition while capture is in flight.
+    const proof =
+      nativeCompleted && (auth.stage === 'plan_review' || auth.stage === 'code_review')
+        ? repo.database.get<{ verified: number; completion: string | null }>(
+            sql`SELECT verified,completion FROM workspace_review_evidence WHERE run_id=${runId} AND formal=1`,
+          )
+        : undefined
+    if (proof?.completion === null && !proof.verified) return
     const coldMissingOutput =
       run.rolePersistence === 'ephemeral_cold' &&
       run.status === 'interrupted' &&
@@ -1030,7 +1039,9 @@ export function finishCollaboration(
         }),
       )
     } else if (auth.stage === 'plan_review' || auth.stage === 'code_review') {
-      const hasAuthenticatedReview = Boolean(!turn.verdictConflict && turn.verdict && report?.chars)
+      const hasAuthenticatedReview = Boolean(
+        proof?.verified === 1 && !turn.verdictConflict && turn.verdict && report?.chars,
+      )
       const verdict = hasAuthenticatedReview && turn.verdict ? turn.verdict : 'incomplete'
       const rawObservation = hasAuthenticatedReview ? repo.workflowReviewResult(runId) : undefined
       const observation =

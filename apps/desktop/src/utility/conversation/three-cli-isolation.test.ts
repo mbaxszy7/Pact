@@ -42,6 +42,7 @@ import { configureAgyStorageChildScriptForTesting } from './agy-storage-runner.j
 import {
   buildCompactArgsFingerprint,
   compareArgsFingerprints,
+  validTaskPermission,
   estimateStagedOutcomePayloadBytes,
 } from './agy/frame-validator.js'
 import {
@@ -151,6 +152,14 @@ function getFirstTextContent(response: Record<string, unknown>): string {
   const content = getField(getField(response, 'result'), 'content')
   if (!Array.isArray(content) || content.length === 0) return ''
   return getStringField(content[0], 'text') ?? ''
+}
+
+const taskControlsOnly = {
+  listActiveTasks: () => ({ ok: true as const, tasks: [], hasMore: false }),
+  readTaskResult: async () => ({ ok: false as const, code: 'not_ready' as const }),
+  cancelTask: () => {
+    throw Error('Unexpected cancellation')
+  },
 }
 
 function getRegisteredToolMap(mcpServer: unknown): Record<string, unknown> {
@@ -3050,11 +3059,13 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
               message: { id: randomUUID(), content: 'Lead write turn 1' },
               comments: [],
             },
+            host: { taskControl: taskControlsOnly },
           },
           new AbortController().signal,
         ),
       )
       expect(firstTurnToolsList).toContain('delegate_role')
+      expect(firstTurnToolsList).toContain('cancel_task')
       expect(firstTurnDelegateError).toBe(true)
 
       // 2. Lead Turn 2 (resumes th-lead-owner with enqueueDelegation on 0.167.0):
@@ -3171,33 +3182,36 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
 
       // 4. Resuming th-lead-owner as Lead in read_only mode (with external user_writer MCP configured)
       //    MUST trigger a clean cold reconnect (spawnCount === 2) so mcp_servers.user_writer.enabled=false takes physical effect!
-      await collectEvents(
-        adapter.run(
-          {
-            runId: randomUUID(),
-            sessionId,
-            roleId: LEAD_ROLE_ID,
-            roleSlug: LEAD_ROLE_ID,
-            roleCapability: 'write',
-            rolePersistence: 'persistent',
-            turnWriteAccess: 'read_only',
-            strictFrozenReadOnly: true,
-            subagentDepth: 0,
-            nativeSessionId: 'th-lead-owner',
-            permissionMode: 'full',
-            cwd,
-            model: 'gpt-5.4',
-            effort: 'high',
-            promptEnvelope: {
-              version: 'pact-agent-prompt-v1',
+      const resumeReadOnly = (withControls: boolean) =>
+        collectEvents(
+          adapter.run(
+            {
+              runId: randomUUID(),
               sessionId,
-              message: { id: randomUUID(), content: 'Lead read-only turn on loaded thread' },
-              comments: [],
+              roleId: LEAD_ROLE_ID,
+              roleSlug: LEAD_ROLE_ID,
+              roleCapability: 'write',
+              rolePersistence: 'persistent',
+              turnWriteAccess: 'read_only',
+              strictFrozenReadOnly: true,
+              subagentDepth: 0,
+              host: withControls ? { taskControl: taskControlsOnly } : {},
+              nativeSessionId: 'th-lead-owner',
+              permissionMode: 'full',
+              cwd,
+              model: 'gpt-5.4',
+              effort: 'high',
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId,
+                message: { id: randomUUID(), content: 'Lead read-only turn on loaded thread' },
+                comments: [],
+              },
             },
-          },
-          new AbortController().signal,
-        ),
-      )
+            new AbortController().signal,
+          ),
+        )
+      await resumeReadOnly(false)
       expect(spawnCount).toBe(2)
       const coldResume = resumeParamsBySpawn.find((entry) => entry.spawn === 2)
       expect(coldResume).toBeDefined()
@@ -3214,6 +3228,14 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       })
       const coldSettingsUpdate = settingsUpdatesBySpawn.find((entry) => entry.spawn === 2)
       expect(coldSettingsUpdate).toBeUndefined()
+
+      // This loaded read-only thread lacks task tools. Add them once, then alternate
+      // ordinary and synthesis grants without reconnecting or losing the catalog.
+      await resumeReadOnly(true)
+      expect(spawnCount).toBe(3)
+      await resumeReadOnly(false)
+      await resumeReadOnly(true)
+      expect(spawnCount).toBe(3)
     } finally {
       await adapter.dispose()
     }
@@ -4792,6 +4814,30 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       noMetaAdmittedAccepted: true,
       noMetaReplayRejected: true,
     })
+    const taskSession = randomUUID()
+    await collectEvents(
+      claudeFullAdapter.run(
+        {
+          runId: randomUUID(),
+          sessionId: taskSession,
+          roleId: LEAD_ROLE_ID,
+          subagentDepth: 0,
+          permissionMode: 'full',
+          cwd,
+          model: null,
+          effort: null,
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId: taskSession,
+            message: { id: randomUUID(), content: 'List tasks' },
+            comments: [],
+          },
+          host: { taskControl: taskControlsOnly },
+        },
+        new AbortController().signal,
+      ),
+    )
+    expect(fullModeCaptured[1]?.onFailure).toBe('block')
     await claudeFullAdapter.dispose()
   })
 
@@ -5856,6 +5902,432 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       cancelPeerServer.endTurn(cancelReceipt)
     } finally {
       await cancelPeerServer.dispose()
+    }
+  })
+
+  it('checks loaded Codex external MCP isolation without modifying the app-server', async () => {
+    const adapter = new CodexAgentAdapter('/fake/codex')
+    const runtime: import('./codex/types').CodexAdapterRuntime = Reflect.get(adapter, 'runtime')
+    const target = {
+      sessionId: randomUUID(),
+      roleId: 'lead',
+      roleCapability: 'write',
+      turnWriteAccess: 'read_only',
+      runId: randomUUID(),
+      nativeSessionId: 'thread',
+      executorId: adapter.executorId,
+      bindingGeneration: 1,
+      cwd: '/tmp',
+      hasSourceReader: true,
+      requestSessionTitle: false,
+      taskControls: true,
+    } as const
+    const owner = {
+      sessionId: target.sessionId,
+      roleId: target.roleId,
+      mcpServerName: PACT_MCP_SERVER_NAMES.lead,
+      sideChat: false,
+      taskControls: true,
+      externalMcpDisabled: false,
+      loadedWithExternalMcpServers: true,
+    }
+    try {
+      runtime.loadedThreadOwners.set('thread', owner)
+      expect(adapter.canCoordinateWithLiveBackground(target)).toBe(false)
+      runtime.loadedThreadOwners.set('thread', { ...owner, loadedWithExternalMcpServers: false })
+      expect(adapter.canCoordinateWithLiveBackground(target)).toBe(true)
+      expect(runtime.connection).toBeUndefined()
+    } finally {
+      await adapter.dispose()
+    }
+  })
+  it('pins AGY task identity and version through summary metadata and follow-up permission frames', () => {
+    const args = {
+      taskId: randomUUID(),
+      executionVersion: 'a'.repeat(64),
+      reason: 'Duplicate',
+      toolSummary: 'Cancel duplicate',
+    }
+    const fingerprint = buildCompactArgsFingerprint(args, true)!
+    expect(validTaskPermission('cancel_task', { kind: 'present', args, fingerprint })).toBe(true)
+    expect(validTaskPermission('cancel_task', { kind: 'absent' }, { mergedArgs: args })).toBe(true)
+    expect(
+      validTaskPermission(
+        'cancel_task',
+        { kind: 'absent' },
+        { mergedArgs: args, argsConflicted: true },
+      ),
+    ).toBe(false)
+    expect(
+      validTaskPermission('cancel_task', { kind: 'invalid_or_conflict' }, { mergedArgs: args }),
+    ).toBe(false)
+    expect(validTaskPermission('cancel_task', { kind: 'absent' })).toBe(false)
+    const summary = { toolSummary: 'Read a report' }
+    const advisory = {
+      kind: 'present' as const,
+      args: summary,
+      fingerprint: buildCompactArgsFingerprint(summary, true)!,
+    }
+    expect(
+      validTaskPermission('read_task_result', advisory, { mergedArgs: { taskId: args.taskId } }),
+    ).toBe(true)
+    expect(validTaskPermission('read_task_result', advisory)).toBe(false)
+    expect(validTaskPermission('cancel_task', advisory, { mergedArgs: args })).toBe(true)
+    expect(
+      validTaskPermission(
+        'cancel_task',
+        { kind: 'present', args, fingerprint },
+        { mergedArgs: { taskId: randomUUID() } },
+      ),
+    ).toBe(false)
+    const { taskId, reason, executionVersion } = args
+    expect(
+      compareArgsFingerprints(
+        fingerprint,
+        buildCompactArgsFingerprint({ taskId, reason, executionVersion }, false)!,
+      ),
+    ).toBe('exact')
+    for (const dropped of [
+      { taskId, reason },
+      { executionVersion, reason },
+    ]) {
+      expect(
+        compareArgsFingerprints(fingerprint, buildCompactArgsFingerprint(dropped, false)!),
+      ).toBe('mismatch')
+    }
+  })
+
+  it('authenticates immediate task controls on Codex, Claude and AGY independently of session messaging', async () => {
+    const taskId = randomUUID()
+    const args = { taskId, reason: 'Redundant' }
+    const calls: string[] = []
+    const taskControl = {
+      listActiveTasks: () => ({ ok: true as const, tasks: [], hasMore: false }),
+      readTaskResult: async () => ({ ok: false as const, code: 'not_ready' as const }),
+      cancelTask: (_input: unknown, options: { nativeCallId: string }) => {
+        calls.push(options.nativeCallId)
+        return { ok: true as const, taskId, status: 'cancelling' as const }
+      },
+    }
+    const names = ['list_active_tasks', 'read_task_result', 'cancel_task']
+    const server = new PactPeerToolServer()
+    server.setCodexNativeTurnRootSupported(true)
+    const url = await server.start(PACT_MCP_SERVER_NAMES.lead, { sideChat: false })
+    const list = async (endpoint: string) =>
+      readToolNames(await postMcpJson(endpoint, { jsonrpc: '2.0', method: 'tools/list', id: 1 }))
+    const call = (endpoint: string, name: string, argumentsValue: object, meta: object) =>
+      postMcpJson(
+        endpoint,
+        {
+          jsonrpc: '2.0',
+          id: randomUUID(),
+          method: 'tools/call',
+          params: { name, arguments: argumentsValue, _meta: meta },
+        },
+        { 'Content-Type': 'application/json' },
+      )
+    const begin = (delegationId?: string) =>
+      server.beginTurn(
+        'codex',
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          requireNativeTurnRoot: true,
+          serverTier: PACT_MCP_SERVER_NAMES.lead,
+          roleId: LEAD_ROLE_ID,
+          taskControl,
+          delegationId,
+        },
+      )
+    try {
+      const first = begin()
+      server.bindNativeTurnRoot(
+        first,
+        { executorId: 'exec', threadId: 'thread', turnId: 'turn' },
+        () => true,
+      )
+      expect(await list(url)).toEqual(expect.arrayContaining(names))
+      const meta = {
+        threadId: 'thread',
+        'x-codex-turn-metadata': { thread_id: 'thread', turn_id: 'turn' },
+        toolCallId: 'tc',
+      }
+      expect(
+        readResultIsError(await call(url, 'cancel_task', args, { ...meta, toolCallId: undefined })),
+      ).toBe(true)
+      expect(readResultIsError(await call(url, 'list_active_tasks', {}, meta))).toBe(false)
+      expect(readResultIsError(await call(url, 'read_task_result', { taskId }, meta))).toBe(false)
+      expect(readResultIsError(await call(url, 'read_task_result', args, meta))).toBe(true)
+      expect(readResultIsError(await call(url, 'cancel_task', args, meta))).toBe(false)
+      expect(calls).toHaveLength(1)
+      server.endTurn(first)
+      const next = begin(randomUUID())
+      expect(await list(url)).not.toContain('cancel_task')
+      expect(readResultIsError(await call(url, 'cancel_task', args, meta))).toBe(true)
+      server.endTurn(next)
+    } finally {
+      await server.dispose()
+    }
+
+    const runId = randomUUID()
+    const resolvedSessionId = randomUUID()
+    const claudeAbort = new AbortController()
+    const memory = new NativeWorkingMemory()
+    const coordinator = new ClaudePlanCaptureCoordinator({
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal runtime double for PreToolUse/PostToolUseFailure unit test.
+      runtime: {
+        nativeEvidence: new Map(),
+        recordEvidence: () => undefined,
+        nativeForkFiles: {},
+      } as unknown as ConstructorParameters<typeof ClaudePlanCaptureCoordinator>[0]['runtime'],
+      input: {
+        sessionId: resolvedSessionId,
+        runId,
+        cwd: '/tmp/claude-admission-test',
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId: resolvedSessionId,
+          message: { id: randomUUID(), content: 'test' },
+          comments: [],
+        },
+        model: null,
+        effort: null,
+        permissionMode: 'ask',
+        roleId: LEAD_ROLE_ID,
+        host: { taskControl },
+      },
+      resolvedSessionId,
+      workflow: undefined,
+      authorization: undefined,
+      nativePlanning: false,
+      nativeRetention: false,
+      nativeOpenPlanPublish: false,
+      nativeReview: false,
+      nativeInputResult: false,
+      readOnlyStage: false,
+      effectiveReadOnly: true,
+      allowLeadInteractiveQuestions: false,
+      allowReadOnlySubagents: false,
+      delegateRoleAllowed: false,
+      sessionControlReadAllowed: false,
+      sessionControlCreateOrMessageAllowed: false,
+      sessionControlOrganizeAllowed: true,
+      sessionControlProposeLeadHandoffAllowed: false,
+      peerServerName: PACT_MCP_SERVER_NAMES.lead,
+      titleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__set_session_title`,
+      reviewToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_review`,
+      inputResultToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_input_result`,
+      retentionToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__retain_frozen_plan`,
+      publishPlanToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__submit_plan_chunk`,
+      delegateRoleToolName: `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+      signal: claudeAbort.signal,
+      observationSignal: claudeAbort.signal,
+      permissionWait: new NativePermissionWait(),
+      queryMemory: memory,
+      isTerminalOrReleased: () => false,
+      getProjectionFailure: () => undefined,
+      setProjectionFailure: () => undefined,
+      failProjection: () => undefined,
+    })
+
+    try {
+      const input = {
+        sessionId: resolvedSessionId,
+        runId,
+        cwd: '/tmp/test',
+        model: null,
+        effort: null,
+        roleId: LEAD_ROLE_ID,
+        permissionMode: 'ask' as const,
+        host: { taskControl },
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1' as const,
+          sessionId: resolvedSessionId,
+          message: { id: randomUUID(), content: 'task' },
+          comments: [],
+        },
+      }
+      const makeClaude = (side: boolean) =>
+        createClaudeTurnMcpServer({
+          serverName: PACT_MCP_SERVER_NAMES.lead,
+          input: { ...input, isSideChat: side },
+          workflow: undefined,
+          authorization: undefined,
+          hasSourceReader: false,
+          sourceReader: undefined,
+          sourceGrant: undefined,
+          nativeInputResult: false,
+          nativeReview: false,
+          nativeOpenPlanPublish: false,
+          nativeRetention: false,
+          delegateRoleAllowed: false,
+          consumeAdmittedSessionControlCall: (id, tool, raw) =>
+            coordinator.consumeAdmittedSessionControlCall(id, tool, raw),
+          openPlanPublish: { chunks: [], byteLength: 0 },
+          permissionWait: new NativePermissionWait(),
+          isRetired: () => false,
+          canRetainPlan: () => false,
+        })
+      expect(Object.keys(getRegisteredToolMap(makeClaude(true)))).not.toContain('cancel_task')
+      const tools = getRegisteredToolMap(makeClaude(false))
+      expect(Object.keys(tools)).toEqual(expect.arrayContaining(names))
+      for (const name of names)
+        expect(JSON.stringify(tools[name])).toContain('anthropic/alwaysLoad')
+      const pre = coordinator.buildSdkHooks().PreToolUse![0]!.hooks[0]!
+      const hook = {
+        hook_event_name: 'PreToolUse' as const,
+        session_id: resolvedSessionId,
+        transcript_path: '/tmp/transcript',
+        cwd: '/tmp/test',
+        tool_name: 'mcp__pact_lead__cancel_task',
+        tool_use_id: 'task-id',
+        tool_input: args,
+      }
+      expect(
+        await pre({ ...hook, agent_id: 'child' }, 'task-id', { signal: claudeAbort.signal }),
+      ).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
+      expect(await pre(hook, 'task-id', { signal: claudeAbort.signal })).toEqual({})
+      const read = tools.read_task_result
+      if (!isObjectRecord(read) || typeof read.handler !== 'function')
+        throw Error('missing Claude read')
+      const readHook = {
+        ...hook,
+        tool_use_id: 'read-id',
+        tool_name: 'mcp__pact_lead__read_task_result',
+        tool_input: { taskId },
+      }
+      expect(await pre(readHook, 'read-id', { signal: claudeAbort.signal })).toEqual({})
+      expect(
+        await read.handler({ taskId }, { _meta: { 'claudecode/toolUseId': 'read-id' } }),
+      ).toMatchObject({ isError: false })
+      const entry = tools.cancel_task
+      if (!isObjectRecord(entry) || typeof entry.handler !== 'function')
+        throw Error('missing Claude handler')
+      const extra = { _meta: { 'claudecode/toolUseId': 'task-id' } }
+      expect(await entry.handler({ ...args, taskId: randomUUID() }, extra)).toMatchObject({
+        isError: true,
+      })
+      expect(await entry.handler(args, extra)).toMatchObject({ isError: false })
+      expect(await entry.handler(args, extra)).toMatchObject({ isError: true })
+      expect(calls.at(-1)).toBe('claude:task-id')
+    } finally {
+      coordinator.dispose()
+    }
+
+    const makeAgy = (isSideChat: boolean) =>
+      new AgyRunMcpServer({
+        runId: randomUUID(),
+        roleId: LEAD_ROLE_ID,
+        subagentDepth: 0,
+        isSideChat,
+        getNativeSessionId: () => 'agy-root',
+        getExecutorId: () => 'exec',
+        getRootStepIdx: () => 0,
+        hasZeroTurnStepBoundary: () => true,
+        bindingGeneration: 1,
+        isRootCurrent: () => true,
+        isSourceCurrent: () => true,
+        workflow: undefined,
+        authorization: undefined,
+        requestSessionTitle: false,
+        sourceGrant: undefined,
+        sourceReader: undefined,
+        isPlanRetentionCurrent: () => false,
+        taskControl,
+      })
+    const side = makeAgy(true)
+    expect(side.allowedToolNames.has('cancel_task')).toBe(false)
+    await side.close()
+    const agy = makeAgy(false)
+    const descriptor = await agy.start()
+    try {
+      expect(await list(descriptor.url)).toEqual(expect.arrayContaining(names))
+      agy.pinRootTrajectoryId('traj')
+      const meta = {
+        'antigravity.google/root_conversation_id': 'agy-root',
+        'antigravity.google/conversation_id': 'agy-root',
+        progressToken: 'traj:1',
+      }
+      agy.observeAcpToolCall({
+        toolCallId: 'read-result',
+        rawToolName: `mcp_${agy.serverName}_read_task_result`,
+        status: 'in_progress',
+        progressToken: 'traj:3',
+        args: { taskId },
+      })
+      expect(
+        readResultIsError(
+          await call(
+            descriptor.url,
+            'read_task_result',
+            { taskId },
+            { ...meta, progressToken: 'traj:3' },
+          ),
+        ),
+      ).toBe(false)
+      agy.observeAcpToolCall({
+        toolCallId: 'cancel',
+        rawToolName: `mcp_${agy.serverName}_cancel_task`,
+        status: 'in_progress',
+        progressToken: 'traj:1',
+        args,
+      })
+      expect(
+        readResultIsError(
+          await call(descriptor.url, 'cancel_task', args, {
+            ...meta,
+            'antigravity.google/conversation_id': 'child',
+          }),
+        ),
+      ).toBe(true)
+      expect(readResultIsError(await call(descriptor.url, 'cancel_task', args, meta))).toBe(false)
+      agy.observeAcpToolCall({
+        toolCallId: 'pinned',
+        rawToolName: `mcp_${agy.serverName}_cancel_task`,
+        status: 'in_progress',
+        progressToken: 'traj:2',
+        args: { ...args, executionVersion: 'b'.repeat(64), toolSummary: 'Cancel duplicate' },
+      })
+      expect(
+        readResultIsError(
+          await call(descriptor.url, 'cancel_task', args, { ...meta, progressToken: 'traj:2' }),
+        ),
+      ).toBe(true)
+      expect(calls.at(-1)).toBe('agy:cancel')
+      expect(calls).toHaveLength(3)
+      const entered = Promise.withResolvers<AbortSignal>(),
+        finish = Promise.withResolvers<void>()
+      const delayed = async (_input: unknown, signal?: AbortSignal) => {
+        entered.resolve(signal!)
+        await finish.promise
+        return { ok: false as const, code: 'not_ready' as const }
+      }
+      Object.assign(taskControl, { readTaskResult: delayed })
+      agy.observeAcpToolCall({
+        toolCallId: 'revoked-read',
+        rawToolName: `mcp_${agy.serverName}_read_task_result`,
+        status: 'in_progress',
+        progressToken: 'traj:4',
+        args: { taskId },
+      })
+      const reading = call(
+        descriptor.url,
+        'read_task_result',
+        { taskId },
+        { ...meta, progressToken: 'traj:4' },
+      )
+      const signal = await entered.promise
+      agy.revokeAcpToolCall('revoked-read', 'traj:4')
+      finish.resolve()
+      expect(signal.aborted).toBe(true)
+      expect(readResultIsError(await reading)).toBe(true)
+    } finally {
+      await agy.close()
     }
   })
 

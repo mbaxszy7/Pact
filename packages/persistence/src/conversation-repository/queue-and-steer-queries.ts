@@ -62,6 +62,7 @@ import {
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { sessionHasActiveWritableRoleTx } from './cross-session-inbox-queries.js'
 import { fitsPage, storedReceivedMetadata, toComment } from './helpers.js'
+import { advanceIntent } from './result-delivery.js'
 import {
   COLLABORATION_INDEX_ITEMS,
   OversizedConversationEntityError,
@@ -241,6 +242,7 @@ export function queueState(
             : {}),
           ...(row.anchorRunId ? { anchorRunId: row.anchorRunId } : {}),
           ...(metadata?.allowBackgroundWait ? { waitingForBackground: true } : {}),
+          ...(metadata?.writeLeaseWait ? { waitingForWriteLease: true } : {}),
           ...(metadata?.dispatchAfterStop
             ? { dispatchAfterStopTarget: metadata.dispatchAfterStop }
             : {}),
@@ -288,6 +290,7 @@ export function receiveQueuedInput(
     initialQueueReason?: string
     initialQueueReasonCode?: 'cross_session_permission'
     initialQueueReasonKey?: string
+    writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
     allowBackgroundWait?: boolean
     syncMainOperationId?: string
     targetRoleId?: string
@@ -295,11 +298,15 @@ export function receiveQueuedInput(
     terminalAttachments?: TerminalAttachmentSnapshot[]
   },
 ): ConversationPatch {
+  if (input.userInformation)
+    throw new RunOperationConflictError(
+      'Reserved information cannot be queued. Your draft was kept.',
+    )
   if (anchorRunId !== undefined) {
     const run = repo.findRun(anchorRunId)
     if (!run || run.sessionId !== input.sessionId)
       throw new RunOperationConflictError('The queue anchor Run is unavailable.')
-  } else if (!options?.originCrossSession) {
+  } else if (!options?.originCrossSession && !options?.writeLeaseWait) {
     throw new RunOperationConflictError('The queue anchor Run is unavailable.')
   }
   return repo.database.transaction(() => {
@@ -1742,6 +1749,8 @@ export function markQueuedSteerAccepted(
         updatedAt: now,
       })
       .run()
+    if (!received.metadata.originSideChat && !received.metadata.originCrossSession)
+      advanceIntent(repo.database, op.sessionId)
     syncMessageSearchDocTx(repo.database, row.id)
     const { frozenSourceId, movedActivities } = freezeOutputAtSteer(
       repo.database,

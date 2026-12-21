@@ -47,6 +47,7 @@ export interface ClaudeSessionReuseSignature {
   readonly cwd: string
   readonly nativeSessionId: string
   readonly configHash: string
+  readonly taskControls?: boolean
   readonly model: string | undefined
   readonly effort: string | undefined
   readonly permissionMode: SessionPermissionMode | undefined
@@ -76,6 +77,7 @@ export function decideClaudeSessionTransition(
     current.cwd !== target.cwd ||
     current.nativeSessionId !== target.nativeSessionId ||
     current.configHash !== target.configHash ||
+    (target.taskControls && !current.taskControls) ||
     current.effort !== target.effort ||
     current.permissionMode !== target.permissionMode ||
     current.speed !== target.speed ||
@@ -171,6 +173,7 @@ export function wrapClaudeLiveSessionHooks(
   live: ClaudeLiveSession,
   enableBlockOnFailure: boolean,
 ): Partial<Record<HookEvent, HookCallbackMatcher[]>> {
+  live.blockingHooks = enableBlockOnFailure
   return {
     PreToolUse: [
       {
@@ -179,13 +182,23 @@ export function wrapClaudeLiveSessionHooks(
           async (hook, toolUseId, options) => {
             try {
               if (hook.hook_event_name !== 'PreToolUse') return {}
-              if (!live.owner) {
+              const turn = live.owner?.input
+              if (
+                !live.owner ||
+                (turn?.expectedBackgroundHandoff &&
+                  turn.turnWriteAccess === 'read_only' &&
+                  (!enableBlockOnFailure ||
+                    hook.agent_id ||
+                    !/^(?:Read|Grep|Glob|mcp__pact_lead__(?:delegate_role|list_active_tasks|read_task_result|cancel_task|read_collaboration_source))$/u.test(
+                      hook.tool_name,
+                    )))
+              ) {
                 void Reflect.get(hook, 'tool_name')
                 return {
                   hookSpecificOutput: {
                     hookEventName: 'PreToolUse' as const,
                     permissionDecision: 'deny' as const,
-                    permissionDecisionReason: 'No active Pact turn owns this Claude session.',
+                    permissionDecisionReason: 'This Claude turn does not authorize that tool.',
                   },
                 }
               }
@@ -280,6 +293,7 @@ export class ClaudeLiveSession {
   readonly inbox = new ClaudePromptInbox()
   readonly abortController = new AbortController()
   signature: ClaudeSessionReuseSignature
+  blockingHooks = false
   // A new Query receives the system append. A compacted Query needs a fresh
   // copy in its next input. A late ACK for an earlier input cannot restore it.
   private rosterState: 'new' | 'sent' | 'accepted' | 'invalidated' = 'new'
@@ -365,6 +379,10 @@ export class ClaudeLiveSession {
     return this.closed
   }
 
+  whenPhysicallyReleased(): Promise<void> | undefined {
+    return this.isRetiring ? this.actorExitDeferred.promise : undefined
+  }
+
   get isRetiring(): boolean {
     return this.closed && this.actorObserved && !this.actorExited
   }
@@ -391,7 +409,11 @@ export class ClaudeLiveSession {
       Boolean(current.host?.workflow?.sourceReader) !== target.hasSourceReader
     )
       return 'unavailable'
-    // Retain the actual host ports. Only the next turn's frozen settings and roster change.
+    // Retain the live host ports, but derive the access policy from the next turn.
+    const downgradedLead =
+      (target.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+      target.roleCapability === 'write' &&
+      target.turnWriteAccess === 'read_only'
     const candidate: AgentRunInput = {
       ...current,
       cwd: target.cwd,
@@ -399,6 +421,8 @@ export class ClaudeLiveSession {
       nativeSessionId: target.nativeSessionId,
       roleCapability: target.roleCapability,
       turnWriteAccess: target.turnWriteAccess,
+      strictFrozenReadOnly: downgradedLead,
+      requireBlockingReadOnlyHook: downgradedLead && !current.isSideChat,
       roleInstructions: target.roleInstructions,
       model: target.model ?? null,
       effort: target.effort ?? null,
@@ -418,7 +442,13 @@ export class ClaudeLiveSession {
       target.nativeSessionId,
       effectiveChrome,
     )
-    if (decideClaudeSessionTransition(this.signature, signature, false).type !== 'reuse') {
+    if (
+      decideClaudeSessionTransition(
+        this.signature,
+        { ...signature, taskControls: target.taskControls ?? signature.taskControls ?? false },
+        false,
+      ).type !== 'reuse'
+    ) {
       return 'unavailable'
     }
     return target.chromeEnabled === undefined ? 'unconfirmed' : 'available'
@@ -598,8 +628,10 @@ export function buildClaudeSessionReuseSignature(
   input: AgentRunInput,
   policy: ClaudeTurnPolicy,
   resolvedSessionId: string,
-  chromeEnabled = false,
+  chromePreference = false,
 ): ClaudeSessionReuseSignature {
+  // Strict Queries launch without Chrome, even when the user's default is enabled.
+  const chromeEnabled = !policy.strictFrozenReadOnly && chromePreference
   const roleId = input.roleId ?? LEAD_ROLE_ID
   const key = `${input.sessionId}:${roleId}:${input.isSideChat ? 'side' : 'main'}:${input.delegationId ?? ''}:${input.subagentDepth ?? 0}`
   return {
@@ -614,6 +646,9 @@ export function buildClaudeSessionReuseSignature(
     speed: input.speed,
     chromeEnabled,
     requestSessionTitle: Boolean(input.promptEnvelope.requestSessionTitle),
+    // A synthesis can reuse an ordinary Query. Its current owner still has to
+    // authorize each call. Never reuse a Query missing newly required tools.
+    taskControls: Boolean(policy.taskControlToolNames?.length),
     configHash: computeClaudeSessionConfigHash({
       bindingGeneration: input.bindingGeneration ?? 1,
       cwd: input.cwd,
@@ -622,7 +657,7 @@ export function buildClaudeSessionReuseSignature(
       delegationId: input.delegationId ?? null,
       subagentDepth: input.subagentDepth ?? 0,
       hasSourceReader: Boolean(input.host?.workflow?.sourceReader),
-      policy,
+      policy: { ...policy, taskControlToolNames: undefined },
       chromeEnabled,
       roleInstructions: input.roleInstructions ?? null,
       compactRoster:
@@ -735,7 +770,8 @@ export async function acquireClaudeLiveSession(params: {
   }
   throwIfCancelled()
   const chrome = await resolveClaudeInChromeLaunch({
-    allowChrome: !policy.strictFrozenReadOnly && !policy.nativePlanning,
+    allowChrome:
+      (!policy.strictFrozenReadOnly || !!input.expectedBackgroundHandoff) && !policy.nativePlanning,
     cwd: input.cwd,
     signal,
   })
@@ -852,9 +888,40 @@ export async function acquireClaudeLiveSession(params: {
   if (existing && !existing.isClosed) {
     throwIfCancelled()
     if (existing.backgroundHandoffHandler) {
+      // The loaded SDK Query has immutable launch settings. Only its fail-closed,
+      // per-owner PreToolUse hook can narrow access without killing live children.
+      let launchSignature = candidateSignature
+      if (
+        expectedHandoff &&
+        input.turnWriteAccess === 'read_only' &&
+        input.roleCapability === 'write' &&
+        policy.strictFrozenReadOnly &&
+        existing.owner?.input.turnWriteAccess === 'write'
+      ) {
+        if (!existing.blockingHooks)
+          throw new ClaudeHandoffUnavailableError(
+            'This Claude session cannot enforce read-only handoff.',
+          )
+        const launch = {
+          ...input,
+          turnWriteAccess: 'write' as const,
+          strictFrozenReadOnly: false,
+          requireBlockingReadOnlyHook: false,
+          host: existing.owner.input.host,
+        }
+        launchSignature = {
+          ...buildClaudeSessionReuseSignature(
+            launch,
+            resolveClaudeTurnPolicy(launch, Boolean(input.host?.workflow?.sourceReader)),
+            resolvedSessionId,
+            chrome.enabled,
+          ),
+          taskControls: candidateSignature.taskControls ?? false,
+        }
+      }
       const transition = decideClaudeSessionTransition(
         existing.signature,
-        candidateSignature,
+        launchSignature,
         typeof existing.query?.setModel === 'function',
       )
       if (transition.type === 'reuse') {
@@ -863,7 +930,7 @@ export async function acquireClaudeLiveSession(params: {
         if (received && !existing.isClosed) {
           handoff = received
           reuseLive = existing
-          persistentSignature = candidateSignature
+          persistentSignature = launchSignature
         } else {
           throwIfCancelled()
         }

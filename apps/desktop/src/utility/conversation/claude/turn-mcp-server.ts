@@ -9,6 +9,7 @@ import type {
   PactMcpServerName,
 } from '@pact/contracts'
 
+import { taskInputSchemas } from '@pact/contracts'
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
@@ -57,6 +58,7 @@ import {
 } from '../frozen-source-reader'
 import { BoundedSourceReadQueue } from '../source-read-queue'
 import { resolveSourceToolResult, SourceResponseDrains } from '../source-tool-result'
+import { invokeTaskTool, taskToolCatalog } from '../task-control-mcp'
 import { claudeTurnInstructions } from './permissions-and-settings'
 
 interface ClaudeOpenPlanPublishState {
@@ -130,17 +132,17 @@ function extractClaudeToolUseId(extra: unknown): string | undefined {
   if (meta && typeof meta === 'object') {
     const namespacedId = Reflect.get(meta, 'claudecode/toolUseId')
     if (typeof namespacedId === 'string' && namespacedId.trim().length > 0) {
-      return namespacedId.trim().slice(0, 200)
+      return namespacedId.length <= 200 ? namespacedId.trim() : undefined
     }
   }
   const toolUseId = Reflect.get(extra, 'toolUseId')
   if (typeof toolUseId === 'string' && toolUseId.trim().length > 0) {
-    return toolUseId.trim().slice(0, 200)
+    return toolUseId.length <= 200 ? toolUseId.trim() : undefined
   }
   if (meta && typeof meta === 'object') {
     const metaToolUseId = Reflect.get(meta, 'toolUseId')
     if (typeof metaToolUseId === 'string' && metaToolUseId.trim().length > 0) {
-      return metaToolUseId.trim().slice(0, 200)
+      return metaToolUseId.length <= 200 ? metaToolUseId.trim() : undefined
     }
   }
   return undefined
@@ -296,6 +298,37 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         ? LEAD_DELEGATION_MCP_INSTRUCTION
         : 'Complete the current user request directly.'),
     tools: [
+      ...(isMainLeadRoot &&
+      (!input.runPurpose || input.runPurpose === 'ordinary') &&
+      !workflow &&
+      !authorization &&
+      input.host?.taskControl &&
+      consumeAdmittedSessionControlCall
+        ? taskToolCatalog.map(({ name, description, annotations }) =>
+            tool(
+              name,
+              description,
+              taskInputSchemas[name].shape,
+              async (raw, extra) => {
+                const callId = extractClaudeToolUseId(extra)
+                const admitted =
+                  callId && !isRetired()
+                    ? consumeAdmittedSessionControlCall(callId, name, raw)
+                    : undefined
+                return invokeTaskTool(
+                  currentInput().runPurpose === 'delegation_synthesis'
+                    ? undefined
+                    : currentInput().host?.taskControl,
+                  name,
+                  raw,
+                  admitted ? `claude:${admitted}` : undefined,
+                  mergeSessionControlSignal(extra),
+                )
+              },
+              { annotations, alwaysLoad: true },
+            ),
+          )
+        : []),
       ...(allowInputResultTool
         ? [
             tool(

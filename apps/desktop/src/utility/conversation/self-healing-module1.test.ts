@@ -474,6 +474,7 @@ describe('Module 1 P0/P1 self-healing, single-writer queue, composite stop, and 
       })
       const queueSnapshot = pageDuringBg.value.header.queue!
       const queuedInput = queueSnapshot.input!
+      expect(queuedInput.waitingForWriteLease).toBeUndefined()
 
       // Composite Stop-and-Send: stops background and dispatches the queued message once serially.
       const composite = f.flow.stop({

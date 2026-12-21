@@ -136,14 +136,29 @@ export function QueueMessageBar({
   const formatAgentOrRole = (
     agentId: RuntimeAgentId,
     style: 'display' | 'badge' = 'badge',
+    roleHint?: { readonly id: string; readonly slug: string },
   ): string =>
     sessionSettings
-      ? resolveSessionRoleLabel(sessionSettings, { agentId }, { style, t })
+      ? resolveSessionRoleLabel(
+          sessionSettings,
+          roleHint ? { roleId: roleHint.id, roleSlug: roleHint.slug, agentId } : { agentId },
+          { style, t },
+        )
       : agentDisplayName(agentId)
+  const previewMentionMatch = /^@([a-z0-9][a-z0-9_-]*)(?:\s|$)/iu.exec(entry.preview.trim())
+  const matchedPreviewRole =
+    entry.recipient !== 'all' && previewMentionMatch && sessionSettings
+      ? sessionSettings.roles.find(
+          (role) =>
+            !role.retiredAt &&
+            role.agentId === entry.recipient &&
+            role.slug.toLowerCase() === previewMentionMatch[1]?.toLowerCase(),
+        )
+      : undefined
   const name =
     entry.recipient === 'all'
       ? t('conversation.role.all_agents')
-      : formatAgentOrRole(entry.recipient, 'badge')
+      : formatAgentOrRole(entry.recipient, 'badge', matchedPreviewRole)
   const respondingLabel =
     respondingRoleLabel ??
     (respondingAgentId ? formatAgentOrRole(respondingAgentId, 'display') : undefined)
@@ -161,13 +176,20 @@ export function QueueMessageBar({
   const isSending = entry.state === 'dispatching' || pending
   const isPaused = entry.state === 'paused'
   const isUnknown = entry.state === 'unknown'
+  const isWaitingForWriteLease =
+    !isSending && entry.state === 'queued' && entry.waitingForWriteLease === true
   const isWaitingForBackground =
     !isSending &&
+    !isWaitingForWriteLease &&
     entry.state === 'queued' &&
     (entry.waitingForBackground === true ||
       backgroundStatus === 'waiting' ||
       backgroundStatus === 'waiting_incomplete')
-  const isQueueDisabled = !queue.enabled && !entry.originCrossSession && !isWaitingForBackground
+  const isQueueDisabled =
+    !queue.enabled &&
+    !entry.originCrossSession &&
+    !isWaitingForBackground &&
+    !isWaitingForWriteLease
   const stateLabel = stoppingBackground
     ? t('conversation.queue.stopping_background_to_send')
     : entry.state === 'dispatching'
@@ -178,11 +200,13 @@ export function QueueMessageBar({
           ? t('conversation.queue.state.paused')
           : isQueueDisabled
             ? t('conversation.queue.disabled')
-            : backgroundStatus === 'waiting_incomplete'
-              ? t('conversation.queue.state.waiting_incomplete')
-              : isWaitingForBackground
-                ? t('conversation.queue.state.waiting')
-                : t('conversation.queue.state.queued')
+            : isWaitingForWriteLease
+              ? t('conversation.fanout.status.waiting_to_edit')
+              : backgroundStatus === 'waiting_incomplete'
+                ? t('conversation.queue.state.waiting_incomplete')
+                : isWaitingForBackground
+                  ? t('conversation.queue.state.waiting')
+                  : t('conversation.queue.state.queued')
   const attachments = [
     entry.terminalCount
       ? t('conversation.queue.attachments.terminals', { count: entry.terminalCount })
@@ -227,15 +251,17 @@ export function QueueMessageBar({
           ? t('conversation.queue.paused_cross_session_permission')
           : localizedEntryReason
             ? localizedEntryReason
-            : backgroundStatus === 'waiting_incomplete'
-              ? t('conversation.queue.state.waiting_incomplete')
-              : isWaitingForBackground
-                ? t('conversation.queue.waiting_after_background')
-                : !isSending && entry.state === 'queued' && showSteer && !canSteer
-                  ? agentMismatchReason
-                  : isPaused && isQueueDisabled
-                    ? t('conversation.queue.disabled')
-                    : undefined
+            : isWaitingForWriteLease
+              ? t('conversation.fanout.waiting_to_edit_detail')
+              : backgroundStatus === 'waiting_incomplete'
+                ? t('conversation.queue.state.waiting_incomplete')
+                : isWaitingForBackground
+                  ? t('conversation.queue.waiting_after_background')
+                  : !isSending && entry.state === 'queued' && showSteer && !canSteer
+                    ? agentMismatchReason
+                    : isPaused && isQueueDisabled
+                      ? t('conversation.queue.disabled')
+                      : undefined
   const attachmentDetail = attachments && entry.preview ? attachments : undefined
   const hasSubRow = Boolean(supplementaryText || attachmentDetail)
 
@@ -253,19 +279,23 @@ export function QueueMessageBar({
             : undefined
           : isQueueDisabled
             ? stateLabel
-            : backgroundStatus === 'waiting_incomplete'
-              ? t('conversation.queue.state.waiting')
-              : isWaitingForBackground
-                ? stateLabel
-                : !showSteerAction
+            : isWaitingForWriteLease
+              ? stateLabel
+              : backgroundStatus === 'waiting_incomplete'
+                ? t('conversation.queue.state.waiting')
+                : isWaitingForBackground
                   ? stateLabel
-                  : undefined
+                  : !showSteerAction
+                    ? stateLabel
+                    : undefined
 
   const rowPillTone = isSending
     ? 'bg-accent-soft text-focus'
     : isUnknown || isPaused || isQueueDisabled
       ? 'bg-status-warning-muted text-status-warning-foreground'
-      : 'bg-surface-muted text-secondary'
+      : isWaitingForWriteLease
+        ? 'border border-status-info/30 bg-status-info-muted/60 text-status-info-foreground'
+        : 'bg-surface-muted text-secondary'
 
   const iconButton =
     'grid size-[26px] shrink-0 cursor-pointer place-items-center rounded-[7px] text-tertiary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40'
@@ -277,6 +307,9 @@ export function QueueMessageBar({
   return (
     <div
       data-pact-queue-bar={entry.state}
+      data-pact-queue-wait={
+        isWaitingForWriteLease ? 'write_lease' : isWaitingForBackground ? 'background' : undefined
+      }
       className="relative mx-2 mb-1.5 rounded-xl border border-border bg-surface-raised py-1.5 pr-2 pl-2.5 text-caption shadow-sheet"
     >
       <div className="flex min-h-[26px] min-w-0 items-center gap-2">

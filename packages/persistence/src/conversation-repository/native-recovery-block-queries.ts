@@ -8,6 +8,7 @@ import { forkBlocksInput } from '../conversation-fork.js'
 import { isPersistentTurnNotSupersededSql } from '../native-presence-metadata.js'
 import { agentRuns } from '../schema/index.js'
 import { confirmedWriteRisk } from './delegation-approval-prompt.js'
+import { provenBackgroundReader } from './delegation-background.js'
 import { liveLeadBackground } from './native-control-queries.js'
 
 export type NativeRecoveryBlockMode =
@@ -19,6 +20,8 @@ export type NativeRecoveryBlockMode =
   | 'delegation_lead_resume'
 
 export interface NativeRecoveryScope {
+  readonly liveWriterId?: string | undefined
+  readonly liveReaderIds?: readonly string[] | undefined
   readonly ignoreFanoutBatchId?: string | null | undefined
   readonly parentRunId?: string | undefined
   readonly fanoutBatchId?: string | null | undefined
@@ -100,6 +103,13 @@ export function recoveryBlockingRunQuery(
       blocker = sql`((${retired}) AND ${live}) OR (
         native_effects_state = 'pending'
         ${handoffRunId ? sql`AND id <> ${handoffRunId}` : sql``}
+        ${
+          scope.parentRunId
+            ? sql`AND NOT (role_id='lead' AND role_persistence='persistent' AND run_purpose='ordinary'
+          AND collaboration_task_id IS NULL AND delegation_id IS NULL AND status IN ('starting','running')
+          AND EXISTS(SELECT 1 FROM agent_runs parent WHERE parent.id=${scope.parentRunId} AND parent.session_id=${sessionId} AND parent.collaboration_task_id IS NULL))`
+            : sql``
+        }
         ${batch ? sql`AND (fanout_batch_id IS NOT ${batch} OR turn_write_access <> 'read_only' OR role_persistence <> 'ephemeral_cold')` : sql``}
       )`
       break
@@ -139,6 +149,31 @@ export function recoveryBlockingRunQuery(
     SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
     WHERE ${unsettledNativeRunSql(sessionId)}
       AND (control_disposition <> 'abandoned' OR native_effects_state = 'pending')
+      ${
+        mode === 'delegated_read_only' && scope.liveWriterId
+          ? sql`AND NOT (
+        id=${scope.liveWriterId} AND role_id<>'lead' AND role_capability='write' AND turn_write_access='write'
+        AND status IN ('starting','running') AND native_effects_state<>'unknown' AND control_disposition='retained'
+        AND collaboration_task_id IS NULL AND fanout_batch_id IS NULL
+        AND EXISTS(SELECT 1 FROM workspace_write_leases l WHERE l.run_id=agent_runs.id AND l.session_id=agent_runs.session_id AND l.effect_run_id IS NULL))`
+          : sql``
+      }
+      ${mode === 'delegated_write' ? sql`AND NOT (run_purpose='delegated_specialist' AND role_persistence='ephemeral_cold' AND turn_write_access='read_only' AND role_capability IS 'read_only' AND status IN ('starting','running') AND collaboration_task_id IS NULL)` : sql``}
+      ${
+        (mode === 'interactive_send' || mode === 'delegated_write') && scope.liveReaderIds?.length
+          ? sql`AND NOT (
+        id IN (${sql.join(
+          scope.liveReaderIds.map((id) => sql`${id}`),
+          sql`, `,
+        )})
+        AND run_purpose='delegated_specialist' AND delegation_id IS NOT NULL AND role_id<>'lead'
+        AND role_persistence='ephemeral_cold' AND turn_write_access='read_only' AND role_capability IS 'read_only'
+        AND status='completed' AND dispatch_phase='ended' AND native_outcome IS 'completed'
+        AND native_effects_state='pending' AND control_disposition='retained' AND collaboration_task_id IS NULL
+        AND NOT (${retired})
+      )`
+          : sql``
+      }
       AND (${blocker})
     LIMIT 1
   `
@@ -202,12 +237,16 @@ export function nativeRecoveryBlocksInput(
     return true
   const handoff = scope.expectedHandoff
   const handoffRunId =
-    (mode === 'delegation_lead_resume' || mode === 'delegated_read_only') &&
-    handoff &&
-    handoff.runId === scope.parentRunId &&
-    liveLeadBackground(repo, sessionId, handoff.runId, handoff)
-      ? handoff.runId
-      : undefined
+    mode === 'delegated_write' &&
+    scope.parentRunId &&
+    provenBackgroundReader(repo, sessionId, scope.parentRunId)
+      ? scope.parentRunId
+      : (mode === 'delegation_lead_resume' || mode === 'delegated_read_only') &&
+          handoff &&
+          handoff.runId === scope.parentRunId &&
+          liveLeadBackground(repo, sessionId, handoff.runId, handoff)
+        ? handoff.runId
+        : undefined
   return Boolean(db.get(recoveryBlockingRunQuery(sessionId, mode, scope, handoffRunId, confirmed)))
 }
 

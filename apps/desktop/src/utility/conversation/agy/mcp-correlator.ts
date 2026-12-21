@@ -42,6 +42,8 @@ import {
 
 const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
   'read_collaboration_source',
+  'list_active_tasks',
+  'read_task_result',
   'list_sessions',
   'read_session',
   'read_parent_session',
@@ -51,6 +53,7 @@ const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
 ])
 
 const SESSION_CONTROL_WRITE_MCP_TOOLS = new Set<string>([
+  'cancel_task',
   'create_session',
   'send_session_message',
   'organize_session',

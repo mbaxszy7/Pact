@@ -72,7 +72,9 @@ export function deriveSpecialistSegmentOutcome(
   if (message?.segmentFrozen) return 'completed'
   if (
     run.status === 'interrupted' &&
-    (run.failureKind === 'user_stopped' || run.nativeOutcome === 'interrupted')
+    (run.failureKind === 'user_stopped' ||
+      run.failureKind === 'lead_cancelled' ||
+      run.nativeOutcome === 'interrupted')
   ) {
     return 'stopped'
   }
@@ -650,7 +652,10 @@ export function SpecialistDetailPanel({
           </div>
         ) : null}
 
-        {delegation?.repoModifiedPaths?.length || (delegation?.repoModifiedCount ?? 0) > 0 ? (
+        {(delegation?.capability === 'read_only' ||
+          delegation?.turnWriteAccess === 'read_only' ||
+          run.turnWriteAccess === 'read_only') &&
+        (delegation?.repoModifiedPaths?.length || (delegation?.repoModifiedCount ?? 0) > 0) ? (
           <div className="overflow-hidden rounded-control border border-status-warning/35">
             <ReadOnlyRepoChangedStrip
               paths={delegation?.repoModifiedPaths ?? []}

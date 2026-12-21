@@ -199,6 +199,7 @@ export function toRun(
   repo: ConversationRepositoryHost,
   row: Omit<
     typeof agentRuns.$inferSelect,
+    | 'handoffCursorSequence'
     | 'handoffSourceIds'
     | 'nativeInputIdsJson'
     | 'answerFormat'
@@ -266,6 +267,7 @@ export function toRun(
     ...(row.roleSlug ? { roleSlug: row.roleSlug } : {}),
     ...(row.roleDisplayName ? { roleDisplayName: row.roleDisplayName } : {}),
     ...(row.roleCapability ? { roleCapability: row.roleCapability } : {}),
+    ...(row.runPurpose && row.runPurpose !== 'ordinary' ? { runPurpose: row.runPurpose } : {}),
     ...(row.rolePersistence ? { rolePersistence: row.rolePersistence } : {}),
     ...(row.turnWriteAccess ? { turnWriteAccess: row.turnWriteAccess } : {}),
     contextMode: row.contextMode,

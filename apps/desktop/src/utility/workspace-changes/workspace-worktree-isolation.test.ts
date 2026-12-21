@@ -15,6 +15,10 @@ import { sessions } from '@pact/persistence/schema'
 
 import type { DefaultSessionSettings } from '../default-session-settings/default-session-settings'
 
+import {
+  overlaps,
+  workspaceIdentity,
+} from '../conversation/coordinators/workspace-write-lease-coordinator'
 import { ProjectFileReader } from '../project-file/project-file-reader'
 import { SessionWorkspace } from '../session-workspace/session-workspace'
 import {
@@ -27,7 +31,7 @@ import {
   listCheckpointRefsForSession,
   verifyGitWorktreeRoot,
 } from './git-checkpoint-store'
-import { WorkspaceChanges } from './workspace-changes'
+import { RECORDING_RUNS, WorkspaceChanges } from './workspace-changes'
 import {
   CancellableSemaphore,
   readRepoDriverDisableArgs,
@@ -172,6 +176,30 @@ function createRun(
 }
 
 describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
+  it('allows two writer reservations in linked checkouts sharing one Git common directory', async () => {
+    const f = await createWorktreeFixture()
+    const writes = f.db.conversationRepository.writes
+    const reserve = async (sessionId: string, cwd: string) => {
+      const { gitCommonDir } = await verifyGitWorktreeRoot(cwd, new AbortController().signal)
+      return writes.acquire(
+        { ...workspaceIdentity(cwd), gitCommonDir, sessionId, recording: true },
+        overlaps,
+        RECORDING_RUNS,
+        () => false,
+      )
+    }
+    const main = await reserve(f.mainSessionId, f.mainRoot)
+    const linked = await reserve(f.wtSessionId, f.worktreeRoot)
+    if (main.kind !== 'acquired' || linked.kind !== 'acquired')
+      throw Error('Expected both checkouts to admit a writer')
+    const owners = writes.owners()
+    expect(new Set(owners.map((o) => o.checkoutId)).size).toBe(2)
+    expect(new Set(owners.map((o) => o.gitCommonDir)).size).toBe(1)
+    expect((await reserve(f.wtSessionId, f.mainRoot)).kind).toBe('occupied')
+    expect(writes.abandonPreparation(main.token)).toBe(true)
+    expect(writes.abandonPreparation(linked.token)).toBe(true)
+  })
+
   it('isolates concurrent recording and diffs in Main and its linked worktree', async () => {
     const f = await createWorktreeFixture()
     // 1. Start two concurrent Runs under the SAME projectId (main dir vs linked worktree).

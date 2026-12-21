@@ -449,6 +449,18 @@ export const delegationOutcomeSchema = z
 export type DelegationOutcome = z.infer<typeof delegationOutcomeSchema>
 
 export const diagnosticEventSchema = z.strictObject({
+  capacity: z
+    .strictObject({
+      resource: z.enum(['execution', 'adapter', 'provider']),
+      active: boundedCount,
+      preparing: boundedCount,
+      background: boundedCount,
+      pinned: boundedCount,
+      idle: boundedCount,
+      retiring: boundedCount,
+      limit: boundedCount,
+    })
+    .optional(),
   conflictReason: z
     .enum([
       'active_execution',
@@ -899,6 +911,7 @@ export const diagnosticEventSchema = z.strictObject({
       'context_limit',
       'context_resume_failed',
       'user_stopped',
+      'lead_cancelled',
       'authentication_required',
       'quota_or_rate_limit',
       'permission_blocked',

@@ -86,6 +86,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
       liveSessions,
       backgroundDrains,
       backgroundRuns,
+      coldExits: new Set(),
       nativeForkFiles,
       nativeCheck,
       forkInitializing,
@@ -276,6 +277,14 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     }
   }
 
+  whenPhysicallyReleased(): Promise<void> | undefined {
+    const exits = [...this.runtime.liveSessions.values()].flatMap(
+      (session) => session.whenPhysicallyReleased() ?? [],
+    )
+    exits.push(...this.runtime.coldExits)
+    return exits.length ? Promise.all(exits).then(() => undefined) : undefined
+  }
+
   hasLiveBackgroundWork(runId?: string, executorId?: string): boolean {
     if (runId) {
       const owner = this.runtime.backgroundRuns.get(runId)
@@ -289,6 +298,7 @@ export class ClaudeAgentAdapter implements AgentAdapter {
 
   hasActiveResources(): boolean {
     return (
+      this.runtime.coldExits.size > 0 ||
       this.runtime.nativeCheck.active ||
       this.runtime.nativeForkFiles.active ||
       this.runtime.forkInitializing.size > 0 ||

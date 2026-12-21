@@ -273,6 +273,10 @@ export class AgyAgentAdapter implements AgentAdapter {
     if (active) active.retireSourceReader?.()
   }
 
+  whenPhysicallyReleased(): Promise<void> | undefined {
+    return this.runtime.ownsPool ? this.runtime.pool.whenPhysicallyReleased() : undefined
+  }
+
   hasLiveBackgroundWork(runId?: string, executorId?: string): boolean {
     if (runId !== undefined) {
       const run = this.runtime.activeRuns.get(runId)

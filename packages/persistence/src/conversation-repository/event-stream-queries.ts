@@ -66,6 +66,7 @@ import {
   validBodyText,
 } from './helpers.js'
 import {
+  hasCommittedStop,
   hasCommittedUserStop,
   hasOutputUnavailable,
   recordSystemMessage,
@@ -73,7 +74,9 @@ import {
   restorePreDispatchContext,
   settleKnownNativeEnding,
 } from './run-lifecycle-recovery-queries.js'
+import { hasActivePeer, ownsParallelRun } from './task-control-queries.js'
 export {
+  hasCommittedStop,
   hasCommittedUserStop,
   hasOutputUnavailable,
   recordSystemMessage,
@@ -676,7 +679,12 @@ export function commitEvents(
                 turnWriteAccess: agentRuns.turnWriteAccess,
               })
               .from(agentRuns)
-              .where(eq(agentRuns.sessionId, sessionId))
+              .where(
+                and(
+                  eq(agentRuns.sessionId, sessionId),
+                  ne(agentRuns.runPurpose, 'incremental_triage'),
+                ),
+              )
               .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
               .limit(1)
               .get()
@@ -695,6 +703,7 @@ export function commitEvents(
         const ownsSession =
           archive ||
           latest?.id === runId ||
+          ownsParallelRun(transaction, sessionId, runId) ||
           Boolean(
             current?.fanoutBatchId &&
             current.turnWriteAccess === 'read_only' &&
@@ -1061,7 +1070,9 @@ function applyEventWithinTransaction(
       .select({ id: agentRuns.id })
       .from(agentRuns)
       .innerJoin(conversationMessages, eq(conversationMessages.id, agentRuns.userMessageId))
-      .where(eq(agentRuns.sessionId, sessionId))
+      .where(
+        and(eq(agentRuns.sessionId, sessionId), ne(agentRuns.runPurpose, 'incremental_triage')),
+      )
       .orderBy(
         desc(conversationMessages.sequence),
         desc(agentRuns.createdAt),
@@ -1123,7 +1134,7 @@ function applyEventWithinTransaction(
       .returning({ delegationId: agentRuns.delegationId })
       .get()
     if (!archive && startedRun && !startedRun.delegationId) {
-      clearStaleDelegationResumeFailuresTx(transaction, sessionId, now)
+      clearStaleDelegationResumeFailuresTx(transaction, sessionId, runId, now)
     }
   } else if (event.type === 'interaction.requested') {
     // Audited in agent_event_journal above; live session waiting_for_user status is owned
@@ -1697,7 +1708,7 @@ function applyEventWithinTransaction(
         ? 'completed'
         : event.outcome
     const nativeFailed = nextNativeOutcome === 'failed'
-    const userStopped = hasCommittedUserStop(repo, runId)
+    const userStopped = hasCommittedStop(repo, runId)
     const effectiveOutcome: 'completed' | 'failed' | 'interrupted' =
       userStopped && !nativeFailed ? 'interrupted' : event.outcome
     if (!archive && existingRunOutcome?.rolePersistence !== 'ephemeral_cold')
@@ -1756,7 +1767,7 @@ function applyEventWithinTransaction(
       .where(eq(agentRuns.id, runId))
       .run()
     if (!archive && existingRunOutcome && !existingRunOutcome.delegationId) {
-      clearStaleDelegationResumeFailuresTx(transaction, sessionId, now)
+      clearStaleDelegationResumeFailuresTx(transaction, sessionId, runId, now)
     }
     if (effectiveOutcome !== 'completed' && !archive) {
       supersededHandoffRunIds = supersedePendingLeadHandoffProposalsTx(transaction, sessionId)
@@ -1971,25 +1982,7 @@ function applyEventWithinTransaction(
       status: nextActivityStatus,
     })
     if (!archive) {
-      const hasActiveSiblingFanout = Boolean(
-        existingRunOutcome?.fanoutBatchId &&
-        existingRunOutcome.turnWriteAccess === 'read_only' &&
-        transaction
-          .select({ id: agentRuns.id })
-          .from(agentRuns)
-          .where(
-            and(
-              eq(agentRuns.sessionId, sessionId),
-              eq(agentRuns.fanoutBatchId, existingRunOutcome.fanoutBatchId),
-              ne(agentRuns.id, runId),
-              inArray(agentRuns.status, ['starting', 'running', 'recovering']),
-              ne(agentRuns.controlDisposition, 'abandoned'),
-              isNull(agentRuns.forkSourceRunId),
-            ),
-          )
-          .limit(1)
-          .get(),
-      )
+      const hasActiveSiblingFanout = hasActivePeer(repo.database, sessionId, runId)
       if (!hasActiveSiblingFanout) {
         transaction
           .update(sessions)
@@ -2029,12 +2022,15 @@ export function failRun(
       turnWriteAccess: agentRuns.turnWriteAccess,
     })
     .from(agentRuns)
-    .where(eq(agentRuns.sessionId, run.sessionId))
+    .where(
+      and(eq(agentRuns.sessionId, run.sessionId), ne(agentRuns.runPurpose, 'incremental_triage')),
+    )
     .orderBy(desc(agentRuns.createdAt), desc(sql`rowid`))
     .limit(1)
     .get()
   const ownsFailureSettlement =
     latest?.id === runId ||
+    ownsParallelRun(repo.database, run.sessionId, runId) ||
     Boolean(
       run.fanoutBatchId &&
       run.turnWriteAccess === 'read_only' &&
@@ -2059,7 +2055,9 @@ export function failRun(
     isUserStop && run.failureKind && run.failureKind !== 'user_stopped'
       ? (run.failureMessage ?? failureMessage)
       : failureMessage
-  const cleanStop = interrupted && effectiveFailureKind === 'user_stopped'
+  const cleanStop =
+    interrupted &&
+    (effectiveFailureKind === 'user_stopped' || effectiveFailureKind === 'lead_cancelled')
   let supersededHandoffRunIds: string[] = []
   const nextActivityStatus: 'failed' | 'interrupted' = cleanStop ? 'interrupted' : 'failed'
   repo.nativeMetadataTransaction(run.sessionId, (transaction) => {
@@ -2146,23 +2144,7 @@ export function failRun(
         )
         .run()
     supersededHandoffRunIds = supersedePendingLeadHandoffProposalsTx(transaction, run.sessionId)
-    const hasActiveSiblingFanout = Boolean(
-      run.fanoutBatchId &&
-      run.turnWriteAccess === 'read_only' &&
-      transaction
-        .select({ id: agentRuns.id })
-        .from(agentRuns)
-        .where(
-          and(
-            eq(agentRuns.sessionId, run.sessionId),
-            eq(agentRuns.fanoutBatchId, run.fanoutBatchId),
-            ne(agentRuns.id, runId),
-            inArray(agentRuns.status, ['starting', 'running', 'recovering']),
-          ),
-        )
-        .limit(1)
-        .get(),
-    )
+    const hasActiveSiblingFanout = hasActivePeer(transaction, run.sessionId, runId)
     if (!hasActiveSiblingFanout) {
       transaction
         .update(sessions)

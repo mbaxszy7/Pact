@@ -9,6 +9,8 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/sqlite-core'
 
+import { resultDeliveryStates, runPurposes } from '@pact/contracts'
+
 import { conversationImageAssets } from './foundation.js'
 import { sessions } from './projects-and-sessions.js'
 
@@ -94,6 +96,8 @@ export const conversationMessages = sqliteTable(
 export const agentRuns = sqliteTable(
   'agent_runs',
   {
+    runPurpose: text('run_purpose', { enum: runPurposes }).notNull().default('ordinary'),
+    handoffCursorSequence: integer('handoff_cursor_sequence'),
     collaborationTaskId: text('collaboration_task_id'),
     answerFormat: text('answer_format', {
       enum: ['collaboration_envelope_v5'],
@@ -193,6 +197,7 @@ export const agentRuns = sqliteTable(
         'context_resume_failed',
         'context_limit',
         'user_stopped',
+        'lead_cancelled',
       ],
     }),
     failureMessage: text('failure_message'),
@@ -230,7 +235,12 @@ export const agentRuns = sqliteTable(
     uniqueIndex('agent_runs_one_active_exclusive_per_session')
       .on(table.sessionId)
       .where(
-        sql`${table.status} IN ('starting', 'running', 'recovering') AND ${table.controlDisposition} <> 'abandoned' AND (${table.fanoutBatchId} IS NULL OR ${table.turnWriteAccess} <> 'read_only')`,
+        sql`${table.status} IN ('starting', 'running', 'recovering') AND ${table.controlDisposition} <> 'abandoned' AND (${table.fanoutBatchId} IS NULL OR ${table.turnWriteAccess} <> 'read_only') AND NOT (${table.roleId} = 'lead' AND ${table.rolePersistence} = 'persistent' AND ${table.runPurpose} = 'ordinary' AND ${table.turnWriteAccess} = 'read_only' AND ${table.collaborationTaskId} IS NULL AND ${table.delegationId} IS NULL) AND NOT (${table.runPurpose} = 'delegated_specialist' AND ${table.delegationId} IS NOT NULL AND ${table.roleId} <> 'lead' AND ${table.roleCapability} IS 'read_only' AND ${table.rolePersistence} = 'ephemeral_cold' AND ${table.turnWriteAccess} = 'read_only')`,
+      ),
+    uniqueIndex('agent_runs_one_persistent_lead')
+      .on(table.sessionId)
+      .where(
+        sql`${table.status} IN ('starting','running','recovering') AND ${table.controlDisposition} <> 'abandoned' AND ${table.roleId}='lead' AND ${table.rolePersistence}='persistent'`,
       ),
     index('agent_runs_active_per_session_idx')
       .on(table.sessionId)
@@ -418,6 +428,9 @@ export const conversationBodyInputs = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
+    index('conversation_body_inputs_committed_answer_idx')
+      .on(table.committedMessageId)
+      .where(sql`${table.committedMessageId} IS NOT NULL AND ${table.purpose}='answer'`),
     uniqueIndex('conversation_body_inputs_owner_nonce_idx')
       .on(table.ownerKey, table.sessionId, table.clientMessageId, table.purpose)
       .where(sql`${table.committedMessageId} IS NULL`),
@@ -599,6 +612,7 @@ export const nativeAgentContexts = sqliteTable(
         'context_resume_failed',
         'context_limit',
         'user_stopped',
+        'lead_cancelled',
       ],
     }),
     recoveryFailureMessage: text('recovery_failure_message'),
@@ -735,6 +749,10 @@ export const delegationRoleSnapshots = sqliteTable(
 export const roleDelegations = sqliteTable(
   'role_delegations',
   {
+    intentRevision: integer('intent_revision').notNull().default(0),
+    waitingForWriteLease: integer('waiting_for_write_lease', { mode: 'boolean' })
+      .notNull()
+      .default(false),
     id: text('id').primaryKey(),
     sessionId: text('session_id')
       .notNull()
@@ -841,7 +859,7 @@ export const roleDelegations = sqliteTable(
     index('role_delegations_session_settled_summary_idx')
       .on(table.sessionId, table.updatedAt, table.id)
       .where(
-        sql`${table.resumeClaimedAt} IS NOT NULL AND ${table.resumeFailedAt} IS NULL AND ((${table.status} IN ('completed', 'failed', 'declined') AND ((${table.fanoutBatchId} IS NOT NULL AND ${table.clarificationJson} IS NOT NULL) OR ${table.outcomeKind} IS NOT NULL OR ${table.repoModifiedPathsJson} IS NOT NULL)) OR (${table.status} = 'cancelled' AND ${table.repoModifiedPathsJson} IS NOT NULL))`,
+        sql`${table.resumeClaimedAt} IS NOT NULL AND ${table.resumeFailedAt} IS NULL AND ((${table.status} IN ('completed', 'failed', 'declined') AND ((${table.fanoutBatchId} IS NOT NULL AND ${table.clarificationJson} IS NOT NULL) OR ${table.outcomeKind} IS NOT NULL OR ${table.repoModifiedPathsJson} IS NOT NULL)) OR (${table.status} = 'cancelled' AND (${table.repoModifiedPathsJson} IS NOT NULL OR ${table.declineCode} = 'lead_cancelled')))`,
       ),
     check('role_delegations_agent_check', sql.raw("target_agent_id IN ('claude', 'codex', 'agy')")),
     check('role_delegations_capability_check', sql.raw("capability IN ('read_only', 'write')")),
@@ -1099,5 +1117,126 @@ export const sessionControlActions = sqliteTable(
       sql.raw('length(CAST(summary_json AS BLOB)) <= 16384'),
     ),
     check('session_control_actions_hop_depth_check', sql.raw('hop_depth >= 0 AND hop_depth <= 2')),
+  ],
+)
+
+export const resultDeliveries = sqliteTable(
+  'result_deliveries',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => roleDelegations.id, { onDelete: 'cascade' }),
+    originRunId: text('origin_run_id').notNull(),
+    intentRevision: integer('intent_revision').notNull(),
+    resultRevision: integer('result_revision').notNull(),
+    triagedRevision: integer('triaged_revision').notNull().default(0),
+    leadDeliveryState: text('lead_delivery_state', { enum: resultDeliveryStates })
+      .notNull()
+      .default('pending'),
+    deliveryRunId: text('delivery_run_id'),
+    deliveryIntentRevision: integer('delivery_intent_revision'),
+    revokedAt: text('revoked_at'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.taskId, table.resultRevision] }),
+    index('result_deliveries_consumer_idx')
+      .on(table.deliveryRunId)
+      .where(sql`${table.deliveryRunId} IS NOT NULL`),
+    index('result_deliveries_pending_idx')
+      .on(table.sessionId, table.originRunId, table.taskId)
+      .where(sql`${table.leadDeliveryState}='pending'`),
+    check(
+      'delivery_revisions',
+      sql.raw(
+        'intent_revision >= 0 AND result_revision >= 1 AND triaged_revision BETWEEN 0 AND result_revision',
+      ),
+    ),
+    check(
+      'delivery_owner',
+      sql.raw(
+        `(lead_delivery_state IN ('pending','superseded') AND delivery_run_id IS NULL AND delivery_intent_revision IS NULL) OR (lead_delivery_state IN ('claimed','accepted','unknown') AND delivery_run_id IS NOT NULL AND delivery_intent_revision IS NOT NULL AND delivery_intent_revision >= 0)`,
+      ),
+    ),
+  ],
+)
+
+export const workspaceWriteLeases = sqliteTable(
+  'workspace_write_leases',
+  {
+    token: text('token').primaryKey(),
+    sessionId: text('session_id').notNull(),
+    checkoutId: text('checkout_id').notNull(),
+    canonicalRoot: text('canonical_root').notNull(),
+    gitCommonDir: text('git_common_dir'),
+    runId: text('run_id').unique(),
+    effectRunId: text('effect_run_id'),
+    priorRunId: text('prior_run_id'),
+    recording: integer('recording', { mode: 'boolean' }).notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (t) => [
+    uniqueIndex('workspace_write_leases_checkout_id_unique')
+      .on(t.checkoutId)
+      .where(sql`${t.priorRunId} IS NULL AND substr(${t.token},1,7)<>'legacy:'`),
+  ],
+)
+export const workspaceReviewEvidence = sqliteTable(
+  'workspace_review_evidence',
+  {
+    runId: text('run_id')
+      .primaryKey()
+      .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    checkoutId: text('checkout_id').notNull(),
+    baseline: text('baseline'),
+    completion: text('completion'),
+    delivery: text('delivery'),
+    formal: integer('formal', { mode: 'boolean' }).notNull().default(false),
+    verified: integer('verified', { mode: 'boolean' }).notNull().default(false),
+    partialPaths: text('partial_paths'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => [
+    index('workspace_partial_writes')
+      .on(t.checkoutId, t.updatedAt)
+      .where(sql`${t.partialPaths} IS NOT NULL`),
+  ],
+)
+
+// An in-flight cold invocation owns no conversation cursor. Its terminal usage
+// is materialized as an agent_run in the same transaction as its decision.
+export const incrementalTriages = sqliteTable(
+  'incremental_triages',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    batchId: text('batch_id').notNull(),
+    originRunId: text('origin_run_id')
+      .notNull()
+      .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    intentRevision: integer('intent_revision').notNull(),
+    settingsRevision: integer('settings_revision').notNull(),
+    startedMs: integer('started_ms').notNull(),
+    attempt: integer('attempt').notNull(),
+    observedJson: text('observed_json').notNull(),
+    phase: text('phase', {
+      enum: ['analyzing', 'waiting', 'escalated', 'invalidated', 'failed'],
+    }).notNull(),
+    decisionJson: text('decision_json'),
+    leadRunId: text('lead_run_id'),
+  },
+  (t) => [
+    uniqueIndex('triage_session_active')
+      .on(t.sessionId)
+      .where(sql`${t.phase}='analyzing'`),
+    uniqueIndex('triage_batch_attempt').on(t.sessionId, t.batchId, t.attempt),
+    index('triage_pending_escalations')
+      .on(t.sessionId, t.startedMs)
+      .where(sql`${t.phase}='escalated' AND ${t.leadRunId} IS NULL`),
+    check('triage_attempt_cap', sql`attempt IN (1,2)`),
   ],
 )

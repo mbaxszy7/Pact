@@ -177,6 +177,147 @@ describe('complete migration compatibility through PactDatabase.open', () => {
     next.close()
   })
 
+  it('upgrades 0140 without losing abandoned or concurrent unknown checkout owners', async () => {
+    const { directory, filePath } = await fixture()
+    historical(filePath, 141)
+    const raw = new Database(filePath)
+    try {
+      raw
+        .prepare(
+          "INSERT INTO projects(id,name,directory_path,kind,created_at) VALUES ('p','P',?,'git','t')",
+        )
+        .run(directory)
+      raw.exec(`INSERT INTO sessions(id,project_id,title,status,settings_revision,last_seen_message_sequence,created_at,updated_at) VALUES ('s','p','S','idle',1,0,'t','t');
+        INSERT INTO conversation_messages(id,session_id,role,content,state,sequence,created_at,updated_at) VALUES ('m','s','user','Request','complete',4,'t','t');`)
+      const insert =
+        raw.prepare(`INSERT INTO agent_runs(id,session_id,user_message_id,agent_id,status,attempt_count,settings_revision,permission_mode,role_id,role_capability,role_persistence,turn_write_access,context_mode,created_at,updated_at,dispatch_phase,native_effects_state,control_disposition)
+      VALUES (?,'s','m','claude','interrupted',1,1,'ask','lead','write','persistent','write','incremental_handoff','t','t','possibly_sent',?,?)`)
+      for (let i = 0; i < 5; i++)
+        insert.run('old-' + i, 'unknown', i === 0 ? 'abandoned' : 'retained')
+      insert.run('settled', 'settled', 'retained')
+    } finally {
+      raw.close()
+    }
+    const db = await PactDatabase.open({
+      filePath,
+      migrationsFolder: folder,
+      backupFilePath: join(directory, 'backup.sqlite'),
+    })
+    try {
+      const store = db.conversationRepository.writes
+      expect(store.owners()).toHaveLength(5)
+      store.recover((root) => ({ canonicalRoot: root, checkoutId: 'shared', gitCommonDir: null }))
+      expect(store.owners('/sibling', 'shared')).toHaveLength(5)
+      expect(store.owner('old-0')).toMatchObject({ recording: false, checkoutId: 'shared' })
+      expect(
+        store.acquire(
+          {
+            canonicalRoot: '/independent',
+            checkoutId: 'independent',
+            gitCommonDir: null,
+            recording: true,
+            sessionId: 's',
+          },
+          (x, y) => x.checkoutId === y.checkoutId,
+          5,
+          () => false,
+        ).kind,
+      ).toBe('acquired')
+    } finally {
+      db.close()
+    }
+  })
+  it('upgrades populated 0138 results without fabricating acceptance or replaying an uncertain Run', async () => {
+    const { directory, filePath } = await fixture()
+    historical(filePath, 139)
+    const raw = new Database(filePath)
+    try {
+      raw.exec(`INSERT INTO projects(id,name,directory_path,kind,created_at) VALUES ('p','P','/fixture','git','t');
+        INSERT INTO sessions(id,project_id,title,status,settings_revision,last_seen_message_sequence,created_at,updated_at) VALUES ('s','p','S','idle',1,0,'t','t');
+        INSERT INTO conversation_messages(id,session_id,role,content,state,sequence,created_at,updated_at) VALUES ('m','s','user','Request','complete',4,'t','t');`)
+      const run =
+        raw.prepare(`INSERT INTO agent_runs(id,session_id,user_message_id,agent_id,status,attempt_count,settings_revision,
+        permission_mode,role_id,role_capability,role_persistence,turn_write_access,context_mode,created_at,updated_at,dispatch_phase,native_turn_id)
+        VALUES (?,'s','m','claude','completed',1,1,'ask','lead','write','persistent','write','incremental_handoff','t','t',?,?)`)
+      run.run('origin', 'ended', 'first')
+      run.run('receipt', 'ended', 'second')
+      run.run('uncertain', 'possibly_sent', null)
+      const result =
+        raw.prepare(`INSERT INTO role_delegations(id,session_id,root_user_message_id,parent_run_id,native_call_id,turn_sequence_ordinal,target_role_id,
+        target_role_slug,target_role_display_name,target_role_revision,target_agent_id,capability,role_persistence,turn_write_access,context_mode,goal,done_criteria,status,created_at,updated_at,resume_lead_run_id,resume_claimed_at)
+        VALUES (?,'s','m','origin',?,?,'advisor','advisor','Advisor',1,'codex','read_only','ephemeral_cold','read_only','clean_brief','Check','Finish','completed','t','t',?,?)`)
+      result.run('a', 'one', 1, 'receipt', 't')
+      result.run('b', 'two', 2, 'uncertain', 't')
+      result.run('c', 'three', 3, null, null)
+      result.run('d', 'four', 4, null, 't')
+      const cases = [
+        ['unknown', 'failed', 'unknown', null, null],
+        ['pending', 'failed', 'pending', null, null],
+        ['unexplained', 'failed', 'settled', 'other', null],
+        ['ended', 'completed', 'not_dispatched', null, null],
+        ['stopped', 'failed', 'not_dispatched', null, 'user_stopped'],
+        ['uncertain_failure', 'failed', 'not_dispatched', null, 'unknown_delivery'],
+        ['unsent', 'failed', 'not_dispatched', null, null],
+        ['withheld', 'failed', 'settled', 'workflow_input_withheld', null],
+        ['not_started', 'failed', 'settled', 'native_turn_not_started', null],
+      ] as const
+      const update = raw.prepare(
+        'UPDATE agent_runs SET status=?,native_effects_state=?,native_effects_reason=?,failure_kind=? WHERE id=?',
+      )
+      for (const [offset, [id, status, effects, reason, failure]] of cases.entries()) {
+        run.run(id, 'not_sent', null)
+        update.run(status, effects, reason, failure, id)
+        result.run(id, id, offset + 5, id, 't')
+      }
+    } finally {
+      raw.close()
+    }
+    const upgraded = await PactDatabase.open({
+      filePath,
+      migrationsFolder: folder,
+      backupFilePath: join(directory, 'backup.sqlite'),
+    })
+    try {
+      const repo = upgraded.conversationRepository
+      expect(repo.getResultDelivery('a')).toMatchObject({
+        leadDeliveryState: 'accepted',
+        deliveryRunId: 'receipt',
+        originRunId: 'origin',
+        intentRevision: 5,
+      })
+      expect(repo.getResultDelivery('b')).toMatchObject({
+        leadDeliveryState: 'unknown',
+        deliveryRunId: 'uncertain',
+      })
+      expect(repo.getResultDelivery('c')?.leadDeliveryState).toBe('pending')
+      expect(repo.getResultDelivery('d')?.leadDeliveryState).toBe('superseded')
+      for (const id of [
+        'unknown',
+        'pending',
+        'unexplained',
+        'ended',
+        'stopped',
+        'uncertain_failure',
+      ])
+        expect(repo.getResultDelivery(id)).toMatchObject({
+          deliveryRunId: id,
+          leadDeliveryState: 'unknown',
+        })
+      for (const id of ['unsent', 'withheld', 'not_started'])
+        expect(repo.getResultDelivery(id)).toMatchObject({
+          deliveryRunId: id,
+          leadDeliveryState: 'claimed',
+        })
+      expect(upgraded.drizzle.all('PRAGMA foreign_key_check')).toEqual([])
+      const plan = upgraded.drizzle.all(
+        "EXPLAIN QUERY PLAN SELECT task_id FROM result_deliveries WHERE delivery_run_id='receipt'",
+      )
+      expect(JSON.stringify(plan)).toContain('result_deliveries_consumer_idx')
+    } finally {
+      upgraded.close()
+    }
+  })
+
   it('opens identical ordered NULL-id Drizzle history without making a backup', async () => {
     const { directory, filePath } = await fixture()
     historical(filePath)

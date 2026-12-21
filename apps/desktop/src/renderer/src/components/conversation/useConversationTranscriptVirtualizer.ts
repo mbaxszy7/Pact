@@ -19,6 +19,7 @@ import type {
   ConversationMessage,
   FanoutBatchProjection,
   FanoutMemberProjection,
+  IncrementalTriage,
   MessageCommentAnchor,
   RoleDelegationStatus,
   RoleDelegationSummary,
@@ -45,9 +46,12 @@ import type { ConversationMessageNavigation } from './useConversationPlanPreview
 
 import {
   buildTranscriptVirtualRange,
+  findStandaloneSpecialistInsertIndex,
   hasRecordingWarning,
   hasVisibleChanges,
   isDelegatedSpecialistMessage,
+  needsStandaloneSpecialistPlaceholderRow,
+  rowBelongsToTurnBeforeDelegation,
   OLDER_HISTORY_SCROLL_THRESHOLD,
   TRANSCRIPT_OVERSCAN,
   useTranscriptHandoff,
@@ -357,9 +361,10 @@ export function useConversationTranscriptVirtualizer(
     const isSilentClarificationLeadRun = (run: AgentRun | undefined): boolean =>
       Boolean(
         run &&
-        run.delegationId &&
-        (run.roleId === LEAD_ROLE_ID ||
-          (run.roleId == null && run.rolePersistence === 'ephemeral_cold')),
+        (run.runPurpose === 'incremental_triage' ||
+          (run.delegationId &&
+            (run.roleId === LEAD_ROLE_ID ||
+              (run.roleId == null && run.rolePersistence === 'ephemeral_cold')))),
       )
 
     const lastAssistantMessageByRunId = new Map<string, ConversationMessage>()
@@ -399,6 +404,7 @@ export function useConversationTranscriptVirtualizer(
         readonly parentRunId?: string | undefined
         readonly rootUserMessageId?: string | undefined
         readonly entries: readonly ParallelFanoutEntry[]
+        readonly incrementalTriage?: IncrementalTriage | undefined
       }
     >()
     const groupedRunToBatch = new Map<string, string>()
@@ -663,6 +669,9 @@ export function useConversationTranscriptVirtualizer(
           ...(clarificationStatus ? { clarificationStatus } : {}),
           ...(outcomeKind ? { outcomeKind } : {}),
           ...(skipped ? { skipped: true } : {}),
+          ...(delegation.cancelledBy ? { cancelledBy: delegation.cancelledBy } : {}),
+          ...(delegation.cancelReason ? { cancelReason: delegation.cancelReason } : {}),
+          ...(delegation.waitingForWriteLease ? { waitingForWriteLease: true } : {}),
           terminationReason: isTerminal
             ? fanoutTerminationReason(delegation.declineCode)
             : undefined,
@@ -785,6 +794,7 @@ export function useConversationTranscriptVirtualizer(
         parentRunId: batch.parentRunId,
         rootUserMessageId: batch.rootUserMessageId,
         entries,
+        ...(batch.incrementalTriage ? { incrementalTriage: batch.incrementalTriage } : {}),
       })
     }
 
@@ -977,62 +987,60 @@ export function useConversationTranscriptVirtualizer(
         result.push(placeholder)
       }
     }
+    for (const run of snapshot?.runs ?? []) {
+      if (
+        run.id === activeRun?.id ||
+        groupedRunToBatch.has(run.id) ||
+        isSilentClarificationLeadRun(run) ||
+        result.some(
+          (row) =>
+            row.run?.id === run.id ||
+            (row.message?.role === 'assistant' && row.message.runId === run.id),
+        )
+      )
+        continue
+      const matchingDelegation = run.delegationId
+        ? delegationsById.get(run.delegationId)
+        : undefined
+      if (!needsStandaloneSpecialistPlaceholderRow(run, matchingDelegation)) continue
+      const insertAt = findStandaloneSpecialistInsertIndex(result, run, runsById)
+      result.splice(insertAt, 0, {
+        key: `reply:${run.userMessageId}:${run.agentId}:${run.id}`,
+        message: undefined,
+        run,
+      })
+    }
 
     const renderedDelegationIds = new Set<string>(
       (snapshot?.runs ?? []).flatMap((run) => (run.delegationId ? [run.delegationId] : [])),
     )
-    const rowBelongsToTurnBeforeDelegation = (
-      candidate: ConversationTranscriptRow,
-      delegation: NonNullable<ConversationViewProjection['terminalPreStartDelegations']>[number],
-      parentRunCreatedAt: string | undefined,
-    ): boolean => {
-      if (candidate.preStartDelegation) {
-        if (candidate.preStartDelegation.parentRunId === delegation.parentRunId) return true
-        if (candidate.preStartDelegation.rootUserMessageId !== delegation.rootUserMessageId)
-          return false
-        return (
-          candidate.preStartDelegation.createdAt < delegation.createdAt ||
-          (candidate.preStartDelegation.createdAt === delegation.createdAt &&
-            candidate.preStartDelegation.turnSequenceOrdinal <= delegation.turnSequenceOrdinal)
-        )
-      }
-      if (candidate.postSteerTailRun) {
-        if (candidate.postSteerTailRun.id === delegation.parentRunId) return true
-        if (candidate.postSteerTailRun.userMessageId !== delegation.rootUserMessageId) return false
-        const cutoff = parentRunCreatedAt ?? delegation.createdAt
-        return candidate.postSteerTailRun.createdAt <= cutoff
-      }
-      if (candidate.run) {
-        if (candidate.key === `changes:${delegation.parentRunId}`) return true
-        if (candidate.run.userMessageId !== delegation.rootUserMessageId) return false
-        const cutoff = parentRunCreatedAt ?? delegation.createdAt
-        return candidate.run.createdAt <= cutoff
-      }
-      if (candidate.message) {
-        if (candidate.message.role === 'user') {
-          const msgRun = candidate.message.runId ? runsById.get(candidate.message.runId) : undefined
-          if (msgRun?.userMessageId !== delegation.rootUserMessageId) return false
-          return candidate.message.createdAt <= delegation.createdAt
-        }
-        const msgRun = candidate.message.runId ? runsById.get(candidate.message.runId) : undefined
-        const sameRoot =
-          candidate.message.replyToMessageId === delegation.rootUserMessageId ||
-          msgRun?.userMessageId === delegation.rootUserMessageId
-        if (!sameRoot) return false
-        const cutoff = parentRunCreatedAt ?? delegation.createdAt
-        return (msgRun?.createdAt ?? candidate.message.createdAt) <= cutoff
-      }
-      return false
-    }
-    for (const delegation of snapshot?.terminalPreStartDelegations ?? []) {
+    const waitingWriteDelegations = (snapshot?.delegations ?? []).filter(
+      (item) =>
+        item.waitingForWriteLease &&
+        !item.fanoutBatchId &&
+        item.specialistRunId == null &&
+        ['queued_on_turn', 'approved'].includes(item.status),
+    )
+    const preStartCandidates = [
+      ...(snapshot?.terminalPreStartDelegations ?? []),
+      ...waitingWriteDelegations,
+    ]
+    const seenPreStartIds = new Set<string>()
+    for (const delegation of preStartCandidates) {
       if (
+        seenPreStartIds.has(delegation.id) ||
         delegation.specialistRunId != null ||
         renderedDelegationIds.has(delegation.id) ||
         groupedDelegationIds.has(delegation.id) ||
-        !['failed', 'declined', 'cancelled'].includes(delegation.status)
+        !(
+          ['failed', 'declined', 'cancelled'].includes(delegation.status) ||
+          (delegation.waitingForWriteLease &&
+            ['queued_on_turn', 'approved'].includes(delegation.status))
+        )
       ) {
         continue
       }
+      seenPreStartIds.add(delegation.id)
       const parentMessageIndex = result.findLastIndex(
         (row) => row.message?.role === 'assistant' && row.message.runId === delegation.parentRunId,
       )
@@ -1060,7 +1068,7 @@ export function useConversationTranscriptVirtualizer(
           next.preStartDelegation?.parentRunId === delegation.parentRunId ||
           (parentMessageIndex < 0 &&
             parentTailIndex < 0 &&
-            rowBelongsToTurnBeforeDelegation(next, delegation, parentRunCreatedAt))
+            rowBelongsToTurnBeforeDelegation(next, delegation, runsById, parentRunCreatedAt))
         ) {
           insertAt += 1
           continue
@@ -1105,7 +1113,11 @@ export function useConversationTranscriptVirtualizer(
         key: `fanout:${batchId}`,
         message: undefined,
         run: undefined,
-        fanout: { batchId: group.batchId, entries: group.entries },
+        fanout: {
+          batchId: group.batchId,
+          entries: group.entries,
+          ...(group.incrementalTriage ? { incrementalTriage: group.incrementalTriage } : {}),
+        },
       }
       const parentMsgIndex = group.parentRunId
         ? collapsed.findLastIndex(

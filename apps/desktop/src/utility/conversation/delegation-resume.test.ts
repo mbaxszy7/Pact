@@ -1298,7 +1298,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       turnWriteAccess: 'read_only' as const,
       rolePersistence: 'ephemeral_cold' as const,
     }
-    expect(runAdapterSlotSuffix(singleCodexSpecialist)).toBe(`delegation:${runId}`)
+    expect(runAdapterSlotSuffix(singleCodexSpecialist)).toBe(`run:${runId}`)
     expect(
       runAdapterKey(sessionId, 'codex', null, runId, {
         delegationId,
@@ -1307,18 +1307,27 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
         turnWriteAccess: 'read_only',
         rolePersistence: 'ephemeral_cold',
       }),
-    ).toBe(`${sessionId}:codex:delegation:${runId}`)
+    ).toBe(`${sessionId}:codex:run:${runId}`)
 
-    // Parallel fanout Codex specialist continues using fanout:<runId>.
-    expect(runAdapterSlotSuffix({ ...singleCodexSpecialist, fanoutBatchId: 'batch-1' })).toBe(
-      `fanout:${runId}`,
-    )
-
-    // Silent Lead clarification (non-fanout) stays on the session adapter (and runs ephemeral).
-    expect(runAdapterSlotSuffix({ ...singleCodexSpecialist, roleId: LEAD_ROLE_ID })).toBeUndefined()
-
-    // Non-Codex single delegation keeps session adapter.
-    expect(runAdapterSlotSuffix({ ...singleCodexSpecialist, agentId: 'claude' })).toBeUndefined()
+    for (const agentId of ['claude', 'codex', 'agy'] as const) {
+      const specialist = { ...singleCodexSpecialist, agentId }
+      expect(runAdapterSlotSuffix({ ...specialist, fanoutBatchId: 'batch-1' })).toBe(`run:${runId}`)
+      expect(runAdapterSlotSuffix({ ...specialist, roleId: LEAD_ROLE_ID })).toBe(`run:${runId}`)
+      const writer = {
+        ...specialist,
+        rolePersistence: 'persistent' as const,
+        roleCapability: 'write' as const,
+        turnWriteAccess: 'write' as const,
+      }
+      expect(runAdapterSlotSuffix(writer)).toBe(`role:${writer.roleId}`)
+      expect(runAdapterSlotSuffix({ ...writer, id: randomUUID() })).toBe(
+        runAdapterSlotSuffix(writer),
+      )
+      expect(runAdapterSlotSuffix({ ...writer, roleId: LEAD_ROLE_ID })).toBeUndefined()
+      expect(runAdapterSlotSuffix({ ...writer, roleId: randomUUID() })).not.toBe(
+        runAdapterSlotSuffix(writer),
+      )
+    }
   })
 
   it('blocks resuming unconfirmed/interrupted/abandoned prior attempts on the same thread while allowing settled/unsent and independent threads', async () => {
@@ -1702,7 +1711,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       rolePersistence: 'ephemeral_cold' as const,
     }
     const adapterKey = core.adapterSlotKeyForRun(runRef)
-    expect(adapterKey).toBe(`${sessionId}:codex:delegation:${runId}`)
+    expect(adapterKey).toBe(`${sessionId}:codex:run:${runId}`)
     core.adapters.set(adapterKey, {
       sessionId,
       agentId: 'codex',
@@ -1712,7 +1721,7 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
     })
 
     // First eviction attempt marks `evicting` synchronously BEFORE adapterSlotTail resolves,
-    // then fails with unconfirmed_process -> MUST stay pinned as background_read_only without looping!
+    // then fails with unconfirmed_process -> MUST stay pinned as background without looping!
     const evictionTask = core.evictIdleFanoutAdapterForRun(runRef)
     expect(core.adapters.get(adapterKey)?.disposalState?.status).toBe('evicting')
     expect(core.pinnedAdapterSlotCount()).toBe(1)
@@ -1744,26 +1753,24 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       ),
     ).toBe(false)
 
-    // With 1 unconfirmed background adapter pinned, at most 5 more background_read_only slots fit,
-    // while 2 foreground slots remain strictly reserved (8/6/2 budget invariant).
-    const bgReservations = Array.from({ length: 5 }, (_, idx) =>
+    // With 1 unconfirmed background adapter pinned, at most 7 more background slots fit,
+    // while 4 foreground slots remain reserved.
+    const bgReservations = Array.from({ length: 7 }, (_, idx) =>
       core.tryReserveAdapterSlot(`other-bg-${idx}:codex`, {
-        admissionClass: 'background_read_only',
+        admissionClass: 'background',
       }),
     )
     expect(bgReservations.every(Boolean)).toBe(true)
     expect(
       core.tryReserveAdapterSlot('other-bg-overflow:codex', {
-        admissionClass: 'background_read_only',
+        admissionClass: 'background',
       }),
     ).toBeUndefined()
-    const fg1 = core.tryReserveAdapterSlot('fg-1:claude', { admissionClass: 'foreground' })
-    const fg2 = core.tryReserveAdapterSlot('fg-2:claude', { admissionClass: 'foreground' })
-    expect(fg1).toBeDefined()
-    expect(fg2).toBeDefined()
-    expect(
-      core.tryReserveAdapterSlot('fg-3:claude', { admissionClass: 'foreground' }),
-    ).toBeUndefined()
+    const foreground = Array.from({ length: 4 }, (_, i) =>
+      core.tryReserveAdapterSlot(`fg-${i}:claude`),
+    )
+    expect(foreground.every(Boolean)).toBe(true)
+    expect(core.tryReserveAdapterSlot('fg-overflow:claude')).toBeUndefined()
 
     // Once the OS confirms physical process exit, the adapter converges out of cache in exactly ONE retry!
     physicallyReleased = true
@@ -1781,11 +1788,11 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       ),
     ).toBe(false)
     const recoveredBgSlot = core.tryReserveAdapterSlot('other-bg-recovered:codex', {
-      admissionClass: 'background_read_only',
+      admissionClass: 'background',
     })
     expect(recoveredBgSlot).toBeDefined()
 
-    for (const r of [...bgReservations, fg1, fg2, recoveredBgSlot]) r?.release()
+    for (const r of [...bgReservations, ...foreground, recoveredBgSlot]) r?.release()
     expect(core.pinnedAdapterSlotCount()).toBe(0)
 
     // Non-physical dispose failure (whenPhysicallyReleased returns undefined) MUST NOT spin in a retry loop!
@@ -2521,13 +2528,13 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
     expect(projectedDirect1?.resumable).toBe(true)
 
     // Codex direct read-only run MUST receive isolated `readonly:<runId>` slot suffix + rebind allowance.
-    expect(runAdapterSlotSuffix(direct1.run)).toBe(`readonly:${direct1.run.id}`)
+    expect(runAdapterSlotSuffix(direct1.run)).toBe(`run:${direct1.run.id}`)
     expect(
       canRebindIsolatedAdapterSlot(
         { key: `${sessionId}:codex:readonly-init:msg-1`, allowFanoutRebind: true },
         sessionId,
         'codex',
-        `${sessionId}:codex:readonly:${direct1.run.id}`,
+        `${sessionId}:codex:run:${direct1.run.id}`,
       ),
     ).toBe(true)
 

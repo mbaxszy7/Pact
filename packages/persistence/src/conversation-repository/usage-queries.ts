@@ -35,6 +35,7 @@ export function readSessionUsageSnapshot(
       roleDisplayName: agentRuns.roleDisplayName,
       agentId: agentRuns.agentId,
       roleCapability: agentRuns.roleCapability,
+      runPurpose: agentRuns.runPurpose,
       rolePersistence: agentRuns.rolePersistence,
       inputTokens: agentRuns.inputTokens,
       outputTokens: agentRuns.outputTokens,
@@ -53,15 +54,19 @@ export function readSessionUsageSnapshot(
   const totalsMap = new Map<string, RoleSessionUsageTotals>()
   const contextsMap = new Map<string, RoleContextUsage>()
 
+  const leadCapability = rows.find(
+    (r) => (r.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && r.runPurpose !== 'incremental_triage',
+  )?.roleCapability
   for (const row of rows) {
     const roleId = row.roleId || LEAD_ROLE_ID
     const isLead = roleId === LEAD_ROLE_ID
     const roleSlug = (row.roleSlug || (isLead ? LEAD_ROLE_ID : roleId)).slice(0, 32)
     const roleDisplayName = (row.roleDisplayName || (isLead ? 'Lead' : roleSlug)).slice(0, 48)
-    const capability = row.roleCapability ?? (isLead ? 'write' : 'read_only')
+    const capability = isLead ? (leadCapability ?? 'write') : (row.roleCapability ?? 'read_only')
 
     // Latest-first order: first non-null contextUsedTokens on a persistent role wins.
-    const isPersistent = isLead || row.rolePersistence === 'persistent'
+    const isPersistent =
+      row.rolePersistence === 'persistent' || (isLead && row.rolePersistence !== 'ephemeral_cold')
     if (
       isPersistent &&
       !contextsMap.has(roleId) &&

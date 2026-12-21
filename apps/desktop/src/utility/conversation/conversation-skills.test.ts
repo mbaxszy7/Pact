@@ -279,6 +279,32 @@ describe('Skill admission through Conversation', () => {
     expect(native.inputs).toHaveLength(0)
   })
 
+  it('requires a background reservation before an independent reader can outlive its Send', async () => {
+    const f = await fixture()
+    const core: import('./conversation-runtime-core').ConversationRuntimeCore = Reflect.get(
+      f.conversation,
+      'core',
+    )
+    const blocked = Promise.withResolvers<void>(),
+      controller = new AbortController()
+    native.blocked = blocked.promise
+    const send = core.skills.skillBindings(f.sessionId, 'codex', controller.signal, false, true)
+    await vi.waitFor(() => expect(native.discoveries).toHaveLength(1))
+    const owner = [...core.skillDiscoveries.values()][0]!
+    vi.spyOn(core.gate, 'backgroundOperationCount').mockReturnValueOnce(8)
+    await expect(core.skills.skillBindings(f.sessionId, 'codex')).rejects.toThrow(/busy/)
+    expect(owner.independent).toBe(false)
+    const joined = core.skills.skillBindings(f.sessionId, 'codex')
+    expect(core.gate.backgroundOperationCount()).toBe(1)
+    controller.abort()
+    await expect(send).rejects.toThrow(/cancelled/)
+    expect(core.gate.backgroundOperationCount()).toBe(1)
+    const wake = vi.spyOn(core.collaboration, 'schedulePendingRoutedContinuations')
+    blocked.resolve()
+    await joined
+    expect(core.gate.backgroundOperationCount()).toBe(0)
+    expect(wake).toHaveBeenCalled()
+  })
   it('cancels discovery, releases its signal, and permits a fresh metadata read', async () => {
     const f = await fixture(),
       blocked = Promise.withResolvers<void>()
@@ -291,6 +317,12 @@ describe('Skill admission through Conversation', () => {
       refresh: false,
     })
     await vi.waitFor(() => expect(native.discoveries).toHaveLength(1))
+    const core: import('./conversation-runtime-core').ConversationRuntimeCore = Reflect.get(
+      f.conversation,
+      'core',
+    )
+    const wake = vi.spyOn(core.collaboration, 'schedulePendingRoutedContinuations')
+    expect([...core.skillDiscoveries.values()][0]?.independent).toBe(true)
     f.conversation.cancelSkillCatalog(f.sessionId)
     expect((await read).ok).toBe(false)
     expect(native.discoveries[0]?.aborted).toBe(true)
@@ -298,6 +330,7 @@ describe('Skill admission through Conversation', () => {
     native.blocked = undefined
     // Logical cancellation precedes physical actor settlement. Let its Promise cleanup finish.
     await new Promise<void>((done) => setImmediate(done))
+    expect(wake).toHaveBeenCalled()
     expect((await f.catalog()).skills.map((entry) => entry.name)).toEqual(['x'])
     expect(native.inputs).toHaveLength(0)
   })

@@ -24,7 +24,11 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { PreparedSession } from '../conversation-types'
 
 import { CHECKPOINT_RESTORE_NOTICE } from '../../workspace-changes/workspace-restore-engine'
-import { MAX_AGENT_OPERATIONS, resolveSessionRoleConfig } from '../conversation-types'
+import {
+  adapterKeyForSlot,
+  MAX_AGENT_OPERATIONS,
+  resolveSessionRoleConfig,
+} from '../conversation-types'
 import { safeNativePermissionText } from '../native-permission-wait'
 
 export class ForkCoordinator {
@@ -750,20 +754,39 @@ export class ForkCoordinator {
     ])
     if (!prepared.ok) throw new Error(prepared.error.message)
     let releaseAdapter: (() => void) | undefined
-    const adapter = await this.core.adapterFor(
-      owner.sessionId!,
-      agentId,
-      prepared.value.executablePaths[agentId],
-      owner.controller.signal,
-      prepared.value.projectDirectory,
-      (acquired) => {
-        releaseAdapter = this.holdForkAdapter(owner, acquired)
-      },
-    )
-    return {
-      adapter,
-      prepared: prepared.value,
-      releaseAdapter: releaseAdapter ?? (() => undefined),
+    const path = prepared.value.executablePaths[agentId]
+    const key = adapterKeyForSlot(owner.sessionId!, agentId)
+    const cached = this.core.adapters.get(key)?.adapter
+    const reserve = agentId === 'agy' && !(cached && owner.activeAdapters?.has(cached))
+    const slot = reserve
+      ? this.core.tryReserveAdapterSlot(key, {
+          agyExecutable: path,
+        })
+      : undefined
+    if (reserve && !slot) throw new Error('Antigravity fork capacity is occupied.')
+    try {
+      const adapter = await this.core.adapterFor(
+        owner.sessionId!,
+        agentId,
+        path,
+        owner.controller.signal,
+        prepared.value.projectDirectory,
+        (acquired) => {
+          releaseAdapter = this.holdForkAdapter(owner, acquired)
+        },
+        undefined,
+        slot,
+      )
+      return {
+        adapter,
+        prepared: prepared.value,
+        releaseAdapter: releaseAdapter ?? (() => undefined),
+      }
+    } catch (error) {
+      releaseAdapter?.()
+      throw error
+    } finally {
+      slot?.release()
     }
   }
 

@@ -11,6 +11,7 @@ import {
   type RunSessionControlPort,
   type RunWorkflowSink,
 } from '@pact/agent-runtime'
+import { isTaskTool, taskToolNames } from '@pact/contracts'
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
@@ -69,6 +70,7 @@ import {
 import { safeNativePermissionText } from '../native-permission-wait'
 import { BoundedSourceReadQueue } from '../source-read-queue'
 import { resolveSourceToolResult, SourceResponseDrains } from '../source-tool-result'
+import { invokeTaskTool, taskToolCatalog } from '../task-control-mcp'
 import {
   buildCompactArgsFingerprint,
   canonicalizeProgressToken,
@@ -99,6 +101,7 @@ export interface AgyMcpServerConfig {
   roleId?: string | undefined
   subagentDepth?: number | undefined
   delegationId?: string | undefined
+  taskControl?: import('@pact/agent-runtime').RunTaskControlPort | undefined
   sessionControl?: RunSessionControlPort | undefined
   getNativeSessionId: () => string | undefined
   getExecutorId: () => string
@@ -221,6 +224,8 @@ export class AgyRunMcpServer {
     ) {
       this.allowedToolNames.add('delegate_role')
     }
+    if (isMainLeadRoot && !config.workflow && !config.authorization && config.taskControl)
+      for (const name of taskToolNames) this.allowedToolNames.add(name)
     if ((isMainLeadRoot || isDirectSpecialist) && config.sessionControl != null) {
       this.allowedToolNames.add('list_sessions')
       this.allowedToolNames.add('read_session')
@@ -488,6 +493,12 @@ export class AgyRunMcpServer {
         `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, brief?: string, resumeDelegationId?: uuid, contextRefs?: string[], suggestedPaths?: string[] })`,
       )
     }
+    if (this.allowedToolNames.has('cancel_task'))
+      contracts.push(
+        `${prefix}list_active_tasks({cursor?})`,
+        `${prefix}read_task_result({taskId})`,
+        `${prefix}cancel_task({taskId, executionVersion, reason})`,
+      )
     if (this.allowedToolNames.has('list_sessions')) {
       contracts.push(
         `${prefix}list_sessions({ projectId?: uuid, includeArchived?: boolean, search?: string, limit?: integer(1..20) })`,
@@ -861,7 +872,7 @@ export class AgyRunMcpServer {
   }
 
   private describeTools(): object[] {
-    const tools: object[] = []
+    const tools: object[] = taskToolCatalog.filter((tool) => this.allowedToolNames.has(tool.name))
     if (this.allowedToolNames.has('read_collaboration_source')) {
       const inputSchema = this.buildSourceToolInputSchema()
       tools.push({
@@ -1220,6 +1231,42 @@ export class AgyRunMcpServer {
       return rejectClaimedTool(liveClaim.error)
     }
 
+    if (isTaskTool(toolName)) {
+      if (
+        !this.config.taskControl ||
+        !this.isLeadRoot ||
+        this.config.isSideChat ||
+        !liveClaim.ownerKey.startsWith('call:') ||
+        auth.checkRootProof() !== 'ok'
+      )
+        return rejectClaimedTool('Task control requires a verified main Lead call.')
+      const callAbort = new AbortController()
+      const signal = requestSignal
+        ? AbortSignal.any([requestSignal, callAbort.signal])
+        : callAbort.signal
+      try {
+        this.correlator.markTokenConsumedKeepCallAlive(auth.progressToken, liveClaim.ownerKey, () =>
+          callAbort.abort(),
+        )
+        const result = await invokeTaskTool(
+          this.config.taskControl,
+          toolName,
+          rawArgs,
+          `agy:${liveClaim.ownerKey.slice(5)}`,
+          signal,
+        )
+        if (
+          signal.aborted ||
+          !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||
+          auth.checkRootProof() !== 'ok' ||
+          !isCurrent()
+        )
+          return this.toolError('Task control call is no longer current.')
+        return result
+      } finally {
+        this.correlator.retireLiveCallOwner(liveClaim.ownerKey)
+      }
+    }
     if (facts) {
       if (!this.config.sourceGrant) {
         return rejectClaimedTool('No source capability is bound to this root.')

@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
@@ -37,17 +38,24 @@ import {
 } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from './conversation-runtime-core.js'
+import type {
+  ReadOnlyGitSnapshot,
+  ReadOnlyGitSubmoduleEntry,
+} from './coordinators/read-only-dirty-check'
 
 import * as utilityLog from '../../diagnostics/utility-log.js'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
+import * as gitStore from '../workspace-changes/git-checkpoint-store.js'
 import { WorkspaceChanges } from '../workspace-changes/workspace-changes.js'
 import { Conversation } from './conversation.js'
+import { stamp } from './coordinators/freshness-evidence-coordinator'
 import {
   buildLeadResumePromptPayload,
   USER_FACING_REPLY_REMINDER,
 } from './coordinators/role-delegation-prompt.js'
+import { workspaceIdentity, overlaps } from './coordinators/workspace-write-lease-coordinator'
 import { CrossAgentContextBroker } from './cross-agent-context-broker.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
@@ -63,6 +71,7 @@ interface TurnDirective {
   }
   readonly submitPlan?: string
   readonly planBeforeDelegate?: boolean
+  readonly archiveReview?: boolean
   readonly reviewVerdict?: 'accepted' | 'changes_requested' | 'needs_user'
   readonly recordInputNeedsUser?: readonly string[]
   readonly recordInputProcessed?: boolean
@@ -70,6 +79,7 @@ interface TurnDirective {
   readonly answer?: string
   readonly streamBeforeHold?: string
   readonly hold?: Promise<void>
+  readonly confirmStop?: Promise<void>
   readonly throwError?: Error
   readonly deferNativeEffects?: (settle: () => void, input: AgentRunInput) => void
   readonly onRun?: (input: AgentRunInput) => void
@@ -159,6 +169,16 @@ async function* runMockAgent(
         else signal.addEventListener('abort', () => done(), { once: true })
       }),
     ])
+  }
+  if (signal.aborted && directive?.confirmStop) {
+    await directive.confirmStop
+    yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'interrupted' }
+    input.host?.effects?.reportNativeEffects?.({
+      runId: input.runId,
+      generation: input.nativeGeneration!,
+      state: 'settled',
+    })
+    return
   }
   if (signal.aborted) {
     throw Object.assign(new Error('Stopped by the user.'), { kind: 'user_stopped' })
@@ -281,7 +301,29 @@ async function* runMockAgent(
     outputId: input.runId,
     text: answer,
   }
-  yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
+  if (directive?.archiveReview) {
+    input.host?.lifecycle?.recordNativeEvidence?.({
+      kind: 'ended',
+      source: 'live_terminal',
+      outcome: 'completed',
+      identity: {
+        agentId,
+        sessionId: input.sessionId,
+        runId: input.runId,
+        requestId: input.runId,
+        nativeSessionId,
+        nativeTurnId: input.runId,
+        executorId,
+        bindingGeneration: input.bindingGeneration ?? 1,
+      },
+    })
+    input.host?.effects?.recordArchivedEvent?.({
+      agentId,
+      type: 'turn.completed',
+      turnId: input.runId,
+      outcome: 'completed',
+    })
+  } else yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
   if (directive?.deferNativeEffects) {
     harness.activeBgRuns.add(input.runId)
     input.host?.effects?.reportNativeEffects?.({
@@ -347,6 +389,8 @@ async function createDelegationFixture(
     extraRoles?: SessionRoleInput[]
     gitRepo?: boolean
     recorder?: boolean
+    readOnlyLead?: boolean
+    autoEdits?: boolean
     readyAgents?: RuntimeAgentId[]
   } = {},
 ) {
@@ -376,7 +420,13 @@ async function createDelegationFixture(
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Delegation Session', createdAt },
     {
-      lead: { agentId: leadAgent, model: null, effort: null },
+      lead: {
+        agentId: leadAgent,
+        model: null,
+        effort: null,
+        ...(options.readOnlyLead ? { capability: 'read_only' as const } : {}),
+        ...(options.autoEdits ? { permissionMode: 'auto' as const } : {}),
+      },
       roles: [defaultBuiltInAdvisorRole(advisorAgent), ...(options.extraRoles ?? [])],
     },
   )
@@ -1044,6 +1094,1511 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       position: 1,
     })
 
+  it('verifies complete submodule snapshots and detects nested drift and capture gaps', () => {
+    const tree: ReadOnlyGitSnapshot = {
+      rootDevice: '1',
+      rootInode: '1',
+      subtreeTreeOid: 'root',
+      entries: new Map(),
+    }
+    const snapshot = (fields: Partial<ReadOnlyGitSubmoduleEntry>) =>
+      stamp({
+        status: 'captured',
+        snapshot: {
+          ...tree,
+          submodules: new Map([
+            ['key', { displayPath: 'lib', gitlinkOid: 'nested', initialized: true, ...fields }],
+          ]),
+        },
+      })!
+    const clean = snapshot({ nestedSnapshot: tree })
+    expect(clean.complete).toBe(true)
+    expect(snapshot({ nestedSnapshot: { ...tree, headCommitOid: 'other' } }).tree).not.toBe(
+      clean.tree,
+    )
+    expect(snapshot({}).complete).toBe(false)
+    expect(snapshot({ unavailableReason: 'capture_failed' }).complete).toBe(false)
+    expect(snapshot({ initialized: false }).complete).toBe(true)
+  })
+
+  it.each(['resume', 'edit'] as const)(
+    'pins an initially active-execution queued writer and checks its definition on %s',
+    async (mode) => {
+      const f = await createDelegationFixture({ gitRepo: true, recorder: true })
+      const repo = f.db.conversationRepository,
+        core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+      const second = randomUUID()
+      f.db.sessionRepository.create(
+        {
+          id: second,
+          projectId: f.projectId,
+          title: 'Coordinating',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude'), makeWriteFrontendRole()],
+        },
+      )
+      const writer = Promise.withResolvers<void>(),
+        lead = Promise.withResolvers<void>()
+      harness.queue.push(
+        { hold: writer.promise },
+        { hold: lead.promise, answer: 'Status' },
+        { answer: 'Updated' },
+      )
+      try {
+        await f.flow.send(f.makeSendInput('Working'))
+        await vi.waitFor(() => expect(harness.runs.length).toBe(1))
+        await f.flow.send(f.makeSendInput('Progress', second))
+        await vi.waitFor(() => expect(harness.runs.length).toBe(2))
+        expect(await f.flow.send(f.makeSendInput('@frontend Update', second))).toMatchObject({
+          ok: true,
+        })
+        const queued = repo.readReceivedInput(second)!
+        expect(queued.anchorRunId).toBe(harness.runs[1]!.runId)
+        expect(queued.metadata.writeLeaseWait).toBeDefined()
+        const prepare = vi.spyOn(core, 'prepareSession')
+        lead.resolve()
+        await vi.waitUntil(() => !core.activeExecutions.hasAnyExecution(second))
+        await new Promise((done) => setTimeout(done, 80))
+        expect(prepare).not.toHaveBeenCalled()
+        expect(repo.queueState(second).input?.state).toBe('queued')
+        const collect = core.collectHandoff.bind(core)
+        if (mode === 'edit')
+          vi.spyOn(core, 'collectHandoff').mockImplementationOnce(async (...args) => {
+            const value = await collect(...args)
+            f.db.drizzle.run(
+              sql`UPDATE session_roles SET definition_revision=definition_revision+1,instructions='Changed' WHERE session_id=${second} AND slug='frontend'`,
+            )
+            return value
+          })
+        writer.resolve()
+        await vi.waitFor(
+          () =>
+            expect(repo.queueState(second).input?.state ?? 'sent').toBe(
+              mode === 'edit' ? 'paused' : 'sent',
+            ),
+          { timeout: 4500 },
+        )
+        await vi.waitUntil(() => !core.activeExecutions.hasAnyExecution(second), { timeout: 4000 })
+        expect(repo.read(second).runs).toHaveLength(mode === 'edit' ? 1 : 2)
+        expect(repo.writes.owners()).toHaveLength(0)
+      } finally {
+        writer.resolve()
+        lead.resolve()
+      }
+    },
+    12000,
+  )
+  it('rejects a replacement writer with the same slug and revision at queue fallback', async () => {
+    const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const original = core.sessions
+      .find(f.sessionId)!
+      .settings.roles.find((role) => role.slug === 'frontend')!
+    vi.spyOn(core.writes, 'reserve').mockImplementationOnce(() => {
+      f.db.drizzle.run(
+        sql`UPDATE session_roles SET id=${randomUUID()} WHERE session_id=${f.sessionId} AND id=${original.id}`,
+      )
+      return { kind: 'occupied' }
+    })
+    expect(await f.flow.send(f.makeSendInput('@frontend Edit'))).toMatchObject({
+      ok: false,
+      error: { code: 'CONFLICT' },
+    })
+    const replacement = core.sessions
+      .find(f.sessionId)!
+      .settings.roles.find((role) => role.slug === 'frontend')!
+    expect(replacement.id).not.toBe(original.id)
+    expect(replacement.definitionRevision).toBe(original.definitionRevision)
+    expect(core.conversations.queueState(f.sessionId).input).toBeNull()
+    expect(core.conversations.read(f.sessionId).runs).toHaveLength(0)
+  })
+  it.each(['checkout', 'capacity', 'race', 'agent'] as const)(
+    'queues direct writers for %s, cancels and wakes without starting a Run early',
+    async (kind) => {
+      const f = await createDelegationFixture({ gitRepo: true, recorder: true })
+      const repo = f.db.conversationRepository,
+        core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+      const second = randomUUID()
+      f.db.sessionRepository.create(
+        {
+          id: second,
+          projectId: f.projectId,
+          title: 'Waiting',
+          createdAt: new Date().toISOString(),
+        },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [
+            defaultBuiltInAdvisorRole('claude'),
+            kind === 'agent'
+              ? { ...makeWriteFrontendRole(), agentId: 'agy' }
+              : makeWriteFrontendRole(),
+          ],
+        },
+      )
+      const hold = Promise.withResolvers<void>()
+      const tokens: string[] = []
+      try {
+        if (kind === 'capacity') {
+          for (let i = 0; i < 5; i++) {
+            const result = repo.writes.acquire(
+              {
+                checkoutId: String(i),
+                canonicalRoot: f.directory + '-' + i,
+                gitCommonDir: null,
+                recording: true,
+                sessionId: randomUUID(),
+              },
+              overlaps,
+              5,
+              () => false,
+            )
+            if (result.kind !== 'acquired') throw Error('No recorder')
+            tokens.push(result.token)
+          }
+        } else {
+          harness.queue.push({ hold: hold.promise })
+          await f.flow.send(f.makeSendInput('Working'))
+          await vi.waitUntil(() => harness.runs.length === 1)
+        }
+        if (kind === 'race') vi.spyOn(core.writes, 'directBlocked').mockReturnValueOnce(false)
+        const send = () =>
+          f.flow.send(
+            kind === 'agent'
+              ? { ...f.makeSendInput('Edit', second), route: { type: 'agent', agentId: 'agy' } }
+              : f.makeSendInput('@frontend Edit', second),
+          )
+        expect(await send()).toMatchObject({ ok: true })
+        const queued = repo.queueState(second)
+        expect(queued.input?.state).toBe('queued')
+        expect(queued.input?.waitingForWriteLease).toBe(true)
+        expect(repo.read(second).runs).toHaveLength(0)
+        expect(core.activeExecutions.hasAnyExecution(second)).toBe(false)
+        expect(
+          f.flow.removeQueuedConversationMessage({
+            sessionId: second,
+            operationId: randomUUID(),
+            expectedRevision: queued.revision,
+            inputId: queued.input!.id,
+          }).ok,
+        ).toBe(true)
+        expect(repo.queueState(second).input).toBeNull()
+        expect(await send()).toMatchObject({ ok: true })
+        expect(repo.read(second).runs).toHaveLength(0)
+        hold.resolve()
+        if (tokens.length) {
+          repo.writes.abandonPreparation(tokens.pop()!)
+          core.writes.wake()
+        }
+        await vi.waitFor(() => expect(repo.read(second).runs[0]?.status).toBe('completed'), {
+          timeout: 6500,
+        })
+        expect(harness.runs.filter((r) => r.sessionId === second).map((r) => r.roleSlug)).toEqual([
+          'frontend',
+        ])
+        expect(repo.queueState(second).input).toBeNull()
+      } finally {
+        hold.resolve()
+        for (const token of tokens) repo.writes.abandonPreparation(token)
+      }
+    },
+    12000,
+  )
+  it('scopes offline legacy leases to their roots and normalizes them on remount', async () => {
+    const f = await createDelegationFixture({ gitRepo: true })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const offline = join(f.directory + '-offline', 'sub')
+    const id = randomUUID()
+    const store = f.db.conversationRepository.writes
+    f.db.drizzle
+      .run(sql`INSERT INTO workspace_write_leases(token,session_id,checkout_id,canonical_root,run_id,recording,created_at)
+      VALUES(${'legacy:' + id},${f.sessionId},${'legacy:' + id},${offline},${id},0,'2026-12-01')`)
+    core.writes.recover()
+    expect(core.writes.directBlocked(f.sessionId)).toBe(false)
+    expect(store.owners(join(offline, 'nested'))).toHaveLength(1)
+    expect(store.owner(id)?.checkoutId).toBe('legacy:' + id)
+    await mkdir(f.directory + '-offline')
+    cleanups.push(() => rm(f.directory + '-offline', { recursive: true, force: true }))
+    await symlink(f.directory, offline, 'dir')
+    expect(core.writes.directBlocked(f.sessionId)).toBe(true)
+    expect(store.owner(id)?.checkoutId).toBe(workspaceIdentity(f.directory).checkoutId)
+  })
+  it('normalizes multiple legacy fences and excludes sibling checkout operations both ways', async () => {
+    const f = await createDelegationFixture({ gitRepo: true, recorder: true })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const a = join(f.directory, 'packages/a'),
+      b = join(f.directory, 'packages/b')
+    await Promise.all([mkdir(a, { recursive: true }), mkdir(b, { recursive: true })])
+    const alias = join(f.directory, 'alias')
+    await symlink(a, alias, 'dir')
+    const ids = [randomUUID(), randomUUID()]
+    for (const id of ids)
+      f.db.drizzle
+        .run(sql`INSERT INTO workspace_write_leases(token,session_id,checkout_id,canonical_root,run_id,recording,created_at)
+      VALUES(${'legacy:' + id},${f.sessionId},${'legacy:' + id},${alias},${id},1,'2026-12-01')`)
+    core.writes.recover()
+    const identity = workspaceIdentity(b)
+    const store = f.db.conversationRepository.writes
+    expect(store.owners(b, identity.checkoutId).map((o) => o.canonicalRoot)).toEqual([a, a])
+    expect(
+      store.acquire(
+        { ...identity, sessionId: randomUUID(), recording: true },
+        overlaps,
+        5,
+        () => false,
+      ).kind,
+    ).toBe('occupied')
+    expect(core.gate.workspaceRootHasNativeWork(f.projectId, b)).toBe(true)
+    f.db.drizzle.run(sql`DELETE FROM workspace_write_leases`)
+    const ops: Set<unknown> = Reflect.get(f.recorder!, 'activeWriteOps')
+    ops.add({ ...workspaceIdentity(a), phase: 'applying' })
+    expect(f.recorder!.mutationActive(b)).toBe(true)
+    ops.clear()
+    const linked = join(f.directory, 'linked')
+    await mkdir(linked)
+    await writeFile(join(linked, '.git'), 'gitdir: ../.git/worktrees/linked')
+    expect(overlaps(workspaceIdentity(linked), identity)).toBe(false)
+  })
+  it('keeps a confirmed non-Git write leased after a Git marker disappears with a real recorder', async () => {
+    const f = await createDelegationFixture({
+      gitRepo: true,
+      recorder: true,
+      extraRoles: [makeWriteFrontendRole()],
+    })
+    const repo = f.db.conversationRepository
+    const hold = Promise.withResolvers<void>()
+    harness.queue.push(
+      { delegate: { roleSlug: 'frontend', goal: 'Update', doneCriteria: 'Report' } },
+      { hold: hold.promise },
+      { answer: 'Done' },
+    )
+    await f.flow.send(f.makeSendInput('Edit'))
+    const task = () => repo.listDelegationsForSession(f.sessionId)[0]!
+    await vi.waitFor(() => expect(task()?.approvalPrompt?.baseKind).toBe('write_git'), {
+      timeout: 4000,
+    })
+    const approve = () =>
+      f.flow.respondRoleDelegation({
+        sessionId: f.sessionId,
+        delegationId: task().id,
+        decision: 'allow_once',
+        expectedPromptId: task().approvalPrompt!.promptId,
+      })
+    await rm(join(f.directory, '.git'), { recursive: true })
+    try {
+      expect((await approve()).ok).toBe(true)
+      expect(task().approvalPrompt?.baseKind).toBe('write_non_git')
+      expect((await approve()).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.runs[1]?.roleSlug).toBe('frontend'), { timeout: 4000 })
+      const id = harness.runs[1]!.runId
+      expect(repo.writes.owner(id)?.recording).toBe(false)
+      expect(repo.findRun(id)?.workspaceRecordingUnavailableReason).toBeTruthy()
+    } finally {
+      hold.resolve()
+    }
+    await f.waitForIdle()
+  })
+  it('fails closed when a Full-access writer cannot verify the Git checkout', async () => {
+    const f = await createDelegationFixture({
+      gitRepo: true,
+      recorder: true,
+      extraRoles: [makeWriteFrontendRole()],
+    })
+    const session = f.db.sessionRepository.find(f.sessionId)!
+    f.db.sessionRepository.savePermission({
+      sessionId: f.sessionId,
+      agentId: session.settings.lead.agentId,
+      mode: 'full',
+      expectedRevision: session.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const verify = core.writes.probeGitWorkspace.bind(core.writes)
+    const probe = vi.spyOn(core.writes, 'probeGitWorkspace').mockImplementation(async (...args) => {
+      const io = vi
+        .spyOn(gitStore, 'verifyGitWorktreeRoot')
+        .mockRejectedValueOnce(new Error('Git probe deadline exceeded'))
+      try {
+        return await verify(...args)
+      } finally {
+        io.mockRestore()
+      }
+    })
+    harness.queue.push(
+      { delegate: { roleSlug: 'frontend', goal: 'Edit', doneCriteria: 'Done' } },
+      { answer: 'Stopped' },
+    )
+    expect(await f.flow.send(f.makeSendInput('Edit'))).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(probe).toHaveBeenCalled(), { timeout: 4000 })
+    await f.waitForIdle()
+    expect(harness.runs.some((r) => r.roleSlug === 'frontend')).toBe(false)
+    expect(
+      f.db.conversationRepository.listDelegationsForSession(f.sessionId)[0]?.specialistRunId,
+    ).toBeFalsy()
+  })
+  it('dispatches a writer beside a proven read-only Lead background', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      readOnlyLead: true,
+      gitRepo: true,
+      autoEdits: true,
+      extraRoles: [makeWriteFrontendRole()],
+    })
+    let release: (() => void) | undefined
+    const hold = Promise.withResolvers<void>()
+    harness.queue.push(
+      {
+        delegate: { roleSlug: 'frontend', goal: 'Update', doneCriteria: 'Report' },
+        deferNativeEffects: (done) => {
+          release = done
+        },
+      },
+      { hold: hold.promise },
+      { answer: 'Done' },
+    )
+    try {
+      expect((await f.flow.send(f.makeSendInput('Delegate edit'))).ok).toBe(true)
+      await vi.waitFor(() => expect(release).toBeDefined())
+      await vi.waitFor(() => expect(harness.runs[1]?.roleSlug).toBe('frontend'), { timeout: 4000 })
+      const repo = f.db.conversationRepository
+      expect(repo.findRun(harness.runs[0]!.runId)).toMatchObject({
+        turnWriteAccess: 'read_only',
+        nativeEffectsState: 'pending',
+      })
+      expect(harness.runs[1]?.turnWriteAccess).toBe('write')
+      hold.resolve()
+      const task = () => repo.listDelegationsForSession(f.sessionId)[0]
+      await vi.waitFor(() => expect(task()?.status).toBe('completed'), { timeout: 4000 })
+      expect(repo.getRoleDelegation(task()!.id)).toMatchObject({
+        resumeClaimedAt: null,
+        resumeFailedAt: null,
+      })
+      expect(harness.runs).toHaveLength(2)
+    } finally {
+      release?.()
+      hold.resolve()
+    }
+    await vi.waitFor(() => expect(harness.runs[2]?.runPurpose).toBe('delegation_synthesis'), {
+      timeout: 4000,
+    })
+    await f.waitForIdle()
+  })
+  it.each(['before', 'after'] as const)(
+    'checks frozen repair evidence %s a delegated edit without losing delivery',
+    async (phase) => {
+      const f = await createDelegationFixture({
+        gitRepo: true,
+        recorder: true,
+        autoEdits: true,
+        readOnlyLead: phase === 'before',
+        extraRoles: [makeWriteFrontendRole()],
+      })
+      const repo = f.db.conversationRepository
+      const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+      harness.queue.push(
+        { reviewVerdict: 'changes_requested' },
+        { delegate: { roleSlug: 'frontend', goal: 'Fix a finding', doneCriteria: 'Updated' } },
+        { answer: 'Fixed' },
+        { answer: 'Delivered' },
+      )
+      expect(await f.flow.send(f.makeSendInput('/review Inspect README'))).toMatchObject({
+        ok: true,
+      })
+      await vi.waitFor(
+        () => expect(repo.collaboration(f.sessionId)?.review?.verdict).toBe('changes_requested'),
+        { timeout: 4000 },
+      )
+      await f.waitForIdle()
+      const task = repo.collaboration(f.sessionId)!
+      const start = core.writes.start.bind(core.writes)
+      vi.spyOn(core.writes, 'start').mockImplementation(async (run, cwd, signal) => {
+        await start(run, cwd, signal)
+        if (run.delegationId && phase === 'before')
+          await writeFile(join(cwd, 'README.md'), 'Changed during wait')
+      })
+      const writer = Promise.withResolvers<void>()
+      harness.queue[1] = { answer: 'Updated', hold: writer.promise }
+      try {
+        expect(
+          await f.flow.actOnCollaboration({
+            sessionId: f.sessionId,
+            taskId: task.id,
+            revision: task.revision,
+            clientMessageId: randomUUID(),
+            action: 'fix',
+          }),
+        ).toMatchObject({ ok: true })
+        await vi.waitFor(
+          () =>
+            expect(repo.listDelegationsForSession(f.sessionId)[0]?.specialistRunId).toBeDefined(),
+          { timeout: 4500 },
+        )
+        const id = repo.listDelegationsForSession(f.sessionId)[0]!.specialistRunId!
+        expect(repo.writes.autoWriteSource(id)?.reviewId).toBe(task.review!.runId)
+        if (phase === 'before') {
+          await vi.waitUntil(() => repo.findRun(id)?.status === 'failed', { timeout: 5000 })
+          await vi.waitUntil(() => !repo.writes.owner(id))
+        } else {
+          await vi.waitUntil(() => harness.runs.some((i) => i.runId === id))
+          await writeFile(join(f.directory, 'README.md'), 'Authorized edit')
+        }
+        expect(
+          f.db.drizzle.get(
+            sql`SELECT 1 FROM agent_event_journal WHERE run_id=${id} AND event_type='workspace.unchanged'`,
+          ),
+        ).toBeUndefined()
+        expect(
+          Boolean(f.db.drizzle.get(sql`SELECT id FROM workspace_change_sets WHERE run_id=${id}`)),
+        ).toBe(phase === 'after')
+        expect(harness.runs.some((i) => i.runId === id)).toBe(phase === 'after')
+        writer.resolve()
+        await vi.waitFor(
+          () =>
+            expect(
+              harness.runs.find((r) => r.runPurpose === 'delegation_synthesis')?.turnWriteAccess,
+            ).toBe('read_only'),
+          { timeout: 5000 },
+        )
+      } finally {
+        writer.resolve()
+      }
+      await f.waitForIdle()
+    },
+    15000,
+  )
+  it.each([
+    ['reader', 'reader'],
+    ['reader', 'writer'],
+    ['writer', 'writer'],
+  ] as const)(
+    'admits %s first and defers delivery when %s finishes first',
+    async (first, settleFirst) => {
+      const f = await createDelegationFixture({
+        gitRepo: true,
+        autoEdits: true,
+        extraRoles: [makeWriteFrontendRole()],
+      })
+      const repo = f.db.conversationRepository
+      const holds = { reader: Promise.withResolvers<void>(), writer: Promise.withResolvers<void>() }
+      const other = { reader: 'writer', writer: 'reader' } as const
+      const start = async (which: 'reader' | 'writer') => {
+        const roleSlug = which === 'reader' ? 'advisor' : 'frontend'
+        harness.queue.push(
+          { delegate: { roleSlug, goal: 'Check ' + which, doneCriteria: 'Report' } },
+          { hold: holds[which].promise, answer: 'Report ' + which },
+        )
+        const sent = await f.flow.send(f.makeSendInput('Start ' + which))
+        expect(sent).toMatchObject({ ok: true })
+        expect(repo.queueState(f.sessionId).input).toBeNull()
+        await vi.waitFor(
+          () => expect(harness.runs.some((r) => r.roleSlug === roleSlug)).toBe(true),
+          { timeout: 4500 },
+        )
+      }
+      try {
+        await start(first)
+        await start(other[first])
+        const rows = () =>
+          repo.listDelegationsForSession(f.sessionId).map((row) => repo.getRoleDelegation(row.id)!)
+        expect(rows().filter((r) => r.status === 'running')).toHaveLength(2)
+        holds[settleFirst].resolve()
+        await vi.waitFor(
+          () => expect(rows().filter((r) => r.status === 'completed')).toHaveLength(1),
+          { timeout: 4000 },
+        )
+        expect(rows().find((r) => r.status === 'completed')).toMatchObject({
+          resumeFailedAt: null,
+          resumeClaimedAt: null,
+        })
+        expect(harness.runs.filter((r) => r.runPurpose === 'delegation_synthesis')).toHaveLength(0)
+        holds[other[settleFirst]].resolve()
+        await vi.waitFor(
+          () =>
+            expect(rows().every((r) => r.resumeLeadRunId && r.resumeFailedAt === null)).toBe(true),
+          { timeout: 7000 },
+        )
+        await f.waitForIdle()
+      } finally {
+        holds.reader.resolve()
+        holds.writer.resolve()
+      }
+    },
+    18000,
+  )
+
+  it('admits a coordinating Lead while only a delegated reader T1 is draining', async () => {
+    const f = await createDelegationFixture({ gitRepo: true })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const done = Promise.withResolvers<void>(),
+      audit = Promise.withResolvers<void>()
+    const complete = core.freshness.complete.bind(core.freshness)
+    vi.spyOn(core.freshness, 'complete').mockImplementation(async (run, entry) => {
+      if (run.runPurpose === 'delegated_specialist') {
+        audit.resolve()
+        await done.promise
+      }
+      return complete(run, entry)
+    })
+    harness.queue.push(
+      { delegate: { roleSlug: 'advisor', goal: 'Check', doneCriteria: 'Report' } },
+      { answer: 'T1-window-unique-report' },
+      { answer: 'Status' },
+      { answer: 'Final' },
+    )
+    try {
+      await f.flow.send(f.makeSendInput('Review'))
+      await audit.promise
+      expect(core.executor.isSessionFinalizingWorkspaceChanges(f.sessionId)).toBe(true)
+      const sent = await f.flow.send(f.makeSendInput('Check progress'))
+      expect(sent).toMatchObject({ ok: true })
+      expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeNull()
+      expect(core.activeExecutions.getActiveLead(f.sessionId)).toBeDefined()
+    } finally {
+      done.resolve()
+    }
+    await vi.waitFor(() => expect(harness.runs.length).toBe(4), { timeout: 6500 })
+    await f.waitForIdle()
+    expect(JSON.stringify(harness.runs[2]?.promptEnvelope)).not.toContain('T1-window-unique-report')
+    expect(JSON.stringify(harness.runs[3]?.promptEnvelope.delegationResolution)).toContain(
+      'T1-window-unique-report',
+    )
+  }, 10000)
+
+  it.each(['immediate', 'queued'])(
+    'gives a preparing %s user priority over a single result without speculative adapter churn',
+    async (kind) => {
+      const f = await createDelegationFixture()
+      const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+      const repo = f.db.conversationRepository
+      const reader = Promise.withResolvers<void>(),
+        user = Promise.withResolvers<void>(),
+        preparing = Promise.withResolvers<void>()
+      harness.queue.push(
+        { delegate: { roleSlug: 'advisor', goal: 'Check', doneCriteria: 'Report' } },
+        { hold: reader.promise },
+        { answer: 'Progress' },
+        { answer: 'Final' },
+      )
+      await f.flow.send(f.makeSendInput('Review'))
+      await vi.waitFor(() => expect(harness.runs.length).toBe(2), { timeout: 4000 })
+      const prep = core.prepareSession.bind(core)
+      vi.spyOn(core, 'prepareSession').mockImplementationOnce(async (...args) => {
+        preparing.resolve()
+        await user.promise
+        return prep(...args)
+      })
+      const reserve = vi.spyOn(core, 'tryReserveAdapterSlot')
+      try {
+        const input = f.makeSendInput('User takes priority')
+        const send =
+          kind === 'queued'
+            ? core.sendAndSteer.enqueueSend(input, { allowDelegatedReaders: true })
+            : f.flow.send(input)
+        await preparing.promise
+        reader.resolve()
+        const task = () => repo.listDelegationsForSession(f.sessionId)[0]
+        await vi.waitFor(() => expect(task()?.status).toBe('completed'), { timeout: 4000 })
+        await new Promise<void>((done) => setTimeout(done, 60))
+        expect(reserve).not.toHaveBeenCalled()
+        expect(repo.getRoleDelegation(task()!.id)).toMatchObject({
+          resumeFailedAt: null,
+          resumeClaimedAt: null,
+        })
+        user.resolve()
+        expect(await send).toMatchObject({ ok: true })
+        expect(repo.queueState(f.sessionId).input).toBeNull()
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(4), { timeout: 4000 })
+        expect(harness.runs[2]?.promptEnvelope.message.content).toContain('User takes priority')
+        expect(harness.runs[3]?.runPurpose).toBe('delegation_synthesis')
+      } finally {
+        reader.resolve()
+        user.resolve()
+      }
+      await f.waitForIdle()
+    },
+    12000,
+  )
+
+  it('rechecks formal review after a late native background settles', async () => {
+    const f = await createDelegationFixture({ gitRepo: true })
+    const repo = f.db.conversationRepository
+    let release: (() => void) | undefined
+    harness.queue.push({
+      reviewVerdict: 'accepted',
+      deferNativeEffects: (done) => {
+        release = done
+      },
+    })
+    expect((await f.flow.send(f.makeSendInput('/review Check README'))).ok).toBe(true)
+    try {
+      await vi.waitFor(() => expect(release).toBeDefined())
+      await f.waitForIdle()
+      await writeFile(join(f.directory, 'README.md'), 'Drift during review drain')
+    } finally {
+      release?.()
+    }
+    await vi.waitFor(
+      () => expect(repo.writes.evidence(harness.runs[0]!.runId)?.completion).toBeTruthy(),
+      { timeout: 5000 },
+    )
+    expect(repo.writes.evidence(harness.runs[0]!.runId)?.verified).toBe(false)
+    expect(repo.collaboration(f.sessionId)?.review?.verdict).not.toBe('accepted')
+  })
+  it('discards the untouched synthesis recorder when adapter acquisition fails after baseline', async () => {
+    const f = await createDelegationFixture({ gitRepo: true, recorder: true })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const start = core.writes.start.bind(core.writes)
+    const reached = Promise.withResolvers<string>()
+    vi.spyOn(core.writes, 'start').mockImplementation(async (run, cwd, signal) => {
+      await start(run, cwd, signal)
+      if (run.runPurpose === 'delegation_synthesis') {
+        vi.spyOn(core, 'adapterFor').mockImplementationOnce(async () => {
+          reached.resolve(run.id)
+          await writeFile(join(cwd, 'README.md'), 'external change')
+          throw Error('Adapter preparation failed')
+        })
+      }
+    })
+    harness.queue.push(
+      { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
+      { answer: 'OK' },
+      { answer: 'Delivery' },
+    )
+    expect((await f.flow.send(f.makeSendInput('Review README'))).ok).toBe(true)
+    const id = await reached.promise
+    await vi.waitUntil(() => !core.conversations.writes.owner(id), { timeout: 5000 })
+    expect(f.recorder!.recordingOwners().has(id)).toBe(false)
+    expect(
+      f.db.drizzle.get(sql`SELECT id FROM workspace_change_sets WHERE run_id=${id}`),
+    ).toBeUndefined()
+    expect(
+      f.db.drizzle.get(
+        sql`SELECT 1 FROM agent_event_journal WHERE run_id=${id} AND event_type='workspace.unchanged'`,
+      ),
+    ).toBeUndefined()
+    expect(harness.runs.some((run) => run.runId === id)).toBe(false)
+  }, 10000)
+  it('narrows synthesis on drift during adapter prep and discards the unstarted recording', async () => {
+    const f = await createDelegationFixture({ gitRepo: true, recorder: true })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const start = core.writes.start.bind(core.writes)
+    const changed = vi.spyOn(core.writes, 'start').mockImplementation(async (run, cwd, signal) => {
+      await start(run, cwd, signal)
+      if (run.runPurpose === 'delegation_synthesis')
+        await writeFile(join(cwd, 'README.md'), 'Changed during baseline')
+    })
+    const delivery = Promise.withResolvers<void>()
+    harness.queue.push(
+      { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
+      { answer: 'OK' },
+      { answer: 'Deliver', hold: delivery.promise },
+    )
+    expect((await f.flow.send(f.makeSendInput('Review README'))).ok).toBe(true)
+    await vi.waitFor(() => expect(harness.runs.length).toBe(3), { timeout: 6000 })
+    const final = harness.runs[2]!
+    try {
+      expect(changed.mock.calls.some(([run]) => run.id === final.runId)).toBe(true)
+      expect(final.turnWriteAccess).toBe('read_only')
+      expect(f.recorder!.recordingOwners().has(final.runId)).toBe(false)
+      expect(f.db.conversationRepository.writes.owner(final.runId)).toBeUndefined()
+    } finally {
+      delivery.resolve()
+    }
+    await f.waitForIdle()
+  })
+  it('M4 serializes realpath aliases and nested roots, caps reservations and never pins a declined acquisition', async () => {
+    const f = await createDelegationFixture({ gitRepo: true })
+    const nested = join(f.directory, 'packages', 'a')
+    await mkdir(nested, { recursive: true })
+    const alias = join(f.directory, 'alias')
+    await symlink(nested, alias, 'dir')
+    const root = workspaceIdentity(f.directory)
+    expect(workspaceIdentity(nested)).toEqual(workspaceIdentity(alias))
+    expect(overlaps(root, workspaceIdentity(alias))).toBe(true)
+    const store = f.db.conversationRepository.writes
+    const reserve = (workspace: typeof root) =>
+      store.acquire(
+        { ...workspace, sessionId: f.sessionId, recording: true },
+        overlaps,
+        5,
+        () => false,
+      )
+    const first = reserve(root)
+    if (first.kind !== 'acquired') throw Error('Expected a free checkout')
+    expect(reserve(workspaceIdentity(nested)).kind).toBe('occupied')
+    for (let i = 1; i < 5; i++)
+      expect(
+        reserve({ ...root, canonicalRoot: f.directory + '-' + i, checkoutId: String(i) }).kind,
+      ).toBe('acquired')
+    expect(reserve({ ...root, canonicalRoot: f.directory + '-6', checkoutId: 'six' }).kind).toBe(
+      'recording_capacity',
+    )
+    expect(store.owners()).toHaveLength(5)
+    store.abandonPreparation(first.token)
+    expect(reserve(root).kind).toBe('acquired')
+  })
+
+  it('refuses a sixth independent recorder without silently narrowing a free Lead or consuming its draft', async () => {
+    const f = await createDelegationFixture({ gitRepo: true, recorder: true })
+    const repo = f.db.conversationRepository
+    for (let i = 0; i < 5; i++) {
+      const claim = repo.writes.acquire(
+        {
+          checkoutId: String(i),
+          canonicalRoot: f.directory + '-' + i,
+          gitCommonDir: null,
+          sessionId: randomUUID(),
+          recording: true,
+        },
+        overlaps,
+        5,
+        () => false,
+      )
+      expect(claim.kind).toBe('acquired')
+    }
+    const input = f.makeSendInput('Edit on a free checkout')
+    expect(await f.flow.send(input)).toMatchObject({
+      ok: false,
+      error: { code: 'CONFLICT', message: expect.stringContaining('recording slots') },
+    })
+    expect(repo.read(f.sessionId).runs).toEqual([])
+    expect(repo.queueState(f.sessionId).input).toBeNull()
+    expect(harness.runs).toHaveLength(0)
+    repo.writes.abandonPreparation(repo.writes.owners()[0]!.token)
+    expect(await f.flow.send(input)).toMatchObject({ ok: true })
+    await f.waitForIdle()
+    expect(harness.runs[0]?.turnWriteAccess).toBe('write')
+  })
+
+  async function pendingWriter() {
+    const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const repo = f.db.conversationRepository
+    harness.queue.push({ delegate: { roleSlug: 'frontend', goal: 'Edit', doneCriteria: 'Done' } })
+    expect(await f.flow.send(f.makeSendInput('Edit'))).toMatchObject({ ok: true })
+    const task = () => repo.listDelegationsForSession(f.sessionId)[0]!
+    await vi.waitFor(() => expect(task()?.status).toBe('awaiting_approval'))
+    const approve = () =>
+      f.flow.respondRoleDelegation({
+        sessionId: f.sessionId,
+        delegationId: task().id,
+        decision: 'allow_once',
+        expectedPromptId: task().approvalPrompt!.promptId,
+      })
+    return { f, core, repo, task, approve }
+  }
+
+  it('does not self-wake or flood metadata when an approved writer cannot reserve an Adapter', async () => {
+    const { core, repo, task, approve } = await pendingWriter()
+    const reserve = vi.spyOn(core, 'tryReserveAdapterSlot').mockReturnValue(undefined)
+    const acquire = vi.spyOn(repo.writes, 'acquire')
+    const metadata = vi.spyOn(repo, 'metadataPatch')
+    expect(await approve()).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(reserve).toHaveBeenCalled())
+    const attempts = reserve.mock.calls.length,
+      patches = metadata.mock.calls.length
+    await new Promise((done) => setTimeout(done, 80))
+    expect(reserve).toHaveBeenCalledTimes(attempts)
+    expect(metadata).toHaveBeenCalledTimes(patches)
+    expect(acquire).not.toHaveBeenCalled()
+    expect(task().status).toBe('approved')
+    expect(repo.writes.owners()).toHaveLength(0)
+    reserve.mockRestore()
+    core.collaboration.schedulePendingRoutedContinuations()
+    await vi.waitFor(() => expect(task().status).toBe('completed'))
+  })
+
+  it('releases a bound writer after synchronous launch failure and reaps not-dispatched leftovers', async () => {
+    const { core, repo, task, approve, f } = await pendingWriter()
+    let bound = false
+    vi.spyOn(core.executor, 'execute').mockImplementationOnce((run) => {
+      bound = !!repo.writes.owner(run.id)
+      throw Error('synthetic pre-launch failure')
+    })
+    expect(await approve()).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(task().status).toBe('failed'))
+    expect(bound).toBe(true)
+    const id = task().specialistRunId!
+    expect(repo.findRun(id)?.nativeEffectsState).toBe('not_dispatched')
+    expect(repo.writes.owner(id)).toBeUndefined()
+    await f.waitForIdle()
+    const orphan = core.writes.reserve(f.sessionId)
+    if (orphan.kind !== 'acquired') throw Error('Lease leaked')
+    orphan.ticket.bind(repo.findRun(id)!)
+    repo.writes.retireRecovered(workspaceIdentity(f.directory), () => false)
+    expect(repo.writes.owner(id)).toBeUndefined()
+  })
+
+  it('marks an overlapping host mutation during a Git read without blaming the specialist', async () => {
+    const f = await createDelegationFixture({ gitRepo: true, recorder: true })
+    const reader = Promise.withResolvers<void>()
+    harness.queue.push(
+      { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
+      { hold: reader.promise },
+      { answer: 'Read' },
+    )
+    try {
+      expect(await f.flow.send(f.makeSendInput('Review'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs.length).toBe(2), { timeout: 5000 })
+      f.recorder!.onMutationChanged!(f.directory)
+      await writeFile(join(f.directory, 'README.md'), 'Restored by host\n')
+      f.recorder!.onMutationChanged!(f.directory)
+    } finally {
+      reader.resolve()
+    }
+    await vi.waitFor(() => expect(harness.runs.length).toBe(3), { timeout: 5000 })
+    const run = harness.runs[1]!
+    expect(
+      f.db.conversationRepository.readPersistedRunAuditEvidence(run.runId).gitAuditResult,
+    ).toMatchObject({ status: 'unavailable', reason: 'concurrent_write_overlap' })
+    expect(
+      f.db.conversationRepository.getRoleDelegation(run.delegationId!)?.repoModifiedPaths,
+    ).toEqual([])
+    await f.waitForIdle()
+  }, 15000)
+
+  it.each(['codex', 'claude', 'agy'] as const)(
+    'M4 enforces native read-only for %s during a direct writer',
+    async (leadAgent) => {
+      const f = await createDelegationFixture({ leadAgent, extraRoles: [makeWriteFrontendRole()] })
+      const writer = Promise.withResolvers<void>()
+      const lead = Promise.withResolvers<void>()
+      harness.queue.push({ hold: writer.promise }, { hold: lead.promise })
+      try {
+        expect(await f.flow.send(f.makeSendInput('@frontend Edit'))).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(1))
+        const loaded = await f.flow.load({ sessionId: f.sessionId, scope: 'messages' })
+        expect(loaded).toMatchObject({
+          ok: true,
+          value: { header: { writerActiveReadOnly: true } },
+        })
+        expect(await f.flow.send(f.makeSendInput('Status?'))).toMatchObject({ ok: true })
+        expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeNull()
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
+        const second = harness.runs[1]!
+        expect(second).toMatchObject({
+          turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: true,
+          rolePersistence: 'persistent',
+        })
+        expect(second.host?.taskControl).toBeDefined()
+        expect(second.host?.workflow?.enqueueDelegation).toBeTypeOf('function')
+        expect(second.host?.taskControl?.listActiveTasks({}).tasks).toEqual([])
+      } finally {
+        writer.resolve()
+        lead.resolve()
+      }
+      await f.waitForIdle()
+      expect(f.db.conversationRepository.writes.owners()).toHaveLength(0)
+    },
+  )
+
+  it.each(['cancel', 'release'])(
+    'M4 waits behind a cross-session writer without a Run or prep slot then handles %s',
+    async (action) => {
+      const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+      const repo = f.db.conversationRepository,
+        other = randomUUID()
+      f.db.sessionRepository.create(
+        { id: other, projectId: f.projectId, title: 'Writer', createdAt: new Date().toISOString() },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      const hold = Promise.withResolvers<void>()
+      harness.queue.push(
+        { hold: hold.promise },
+        { delegate: { roleSlug: 'frontend', goal: 'Edit', doneCriteria: 'Done' } },
+      )
+      try {
+        expect(await f.flow.send(f.makeSendInput('Edit', other))).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(1))
+        expect(await f.flow.send(f.makeSendInput('Ask frontend to edit'))).toMatchObject({
+          ok: true,
+        })
+        const task = () => repo.listDelegationsForSession(f.sessionId)[0]
+        await vi.waitFor(() => expect(task()?.waitingForWriteLease).toBe(true), { timeout: 3000 })
+        expect(task()?.specialistRunId).toBeUndefined()
+        expect(repo.read(f.sessionId).writerActiveReadOnly).toBe(true)
+        const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+        if (!page.ok || page.value.scope !== 'messages') throw Error('Expected a message page')
+        expect(page.value.header.writerActiveReadOnly).toBe(true)
+        expect(page.value.header.delegations).toContainEqual(
+          expect.objectContaining({
+            id: task()!.id,
+            waitingForWriteLease: true,
+            status: 'queued_on_turn',
+          }),
+        )
+        const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+        expect(core.delegations.activePreparationCount()).toBe(0)
+        expect(repo.writes.owners()).toHaveLength(1)
+        if (action === 'cancel') {
+          const result = await f.flow.respondRoleDelegation({
+            sessionId: f.sessionId,
+            delegationId: task()!.id,
+            decision: 'cancel_waiting_write',
+          })
+          if (!result.ok) throw Error(result.error.message)
+        }
+        hold.resolve()
+        await vi.waitFor(
+          () =>
+            expect(task()?.status).toBe(action === 'cancel' ? 'cancelled' : 'awaiting_approval'),
+          { timeout: 3000 },
+        )
+        expect(task()?.waitingForWriteLease).toBeUndefined()
+        expect(harness.runs).toHaveLength(2)
+      } finally {
+        hold.resolve()
+      }
+      await f.waitForIdle()
+    },
+  )
+
+  it('M4 promotes a deferred write after native background settlement and preserves a coordinating Lead', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      extraRoles: [makeWriteFrontendRole()],
+    })
+    const repo = f.db.conversationRepository
+    let release: (() => void) | undefined
+    harness.queue.push(
+      {
+        deferNativeEffects: (done) => {
+          release = done
+        },
+      },
+      { delegate: { roleSlug: 'frontend', goal: 'Write', doneCriteria: 'Done' } },
+    )
+    try {
+      expect(await f.flow.send(f.makeSendInput('Run background'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(release).toBeDefined())
+      await f.waitForIdle()
+      expect(repo.writes.owners()).toHaveLength(1)
+      expect(await f.flow.send(f.makeSendInput('Ask frontend to edit'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
+      expect(harness.runs[1]).toMatchObject({
+        turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: true,
+      })
+      const task = () => repo.listDelegationsForSession(f.sessionId)[0]
+      await vi.waitFor(() => expect(task()?.waitingForWriteLease).toBe(true), { timeout: 3000 })
+      expect(task()?.specialistRunId).toBeUndefined()
+      release?.()
+      release = undefined
+      await vi.waitFor(() => expect(task()?.status).toBe('awaiting_approval'), { timeout: 5000 })
+    } finally {
+      release?.()
+    }
+  }, 15000)
+
+  it('M4 delivers bounded T0/T1/T2 evidence for an authorized concurrent edit and a colon filename', async () => {
+    const f = await createDelegationFixture({ gitRepo: true, recorder: true })
+    const repo = f.db.conversationRepository
+    const hold = Promise.withResolvers<void>(),
+      edit = Promise.withResolvers<void>()
+    harness.queue.push(
+      { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
+      { hold: hold.promise },
+      { hold: edit.promise },
+      { answer: 'Done' },
+    )
+    try {
+      expect(await f.flow.send(f.makeSendInput('Review'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(2), { timeout: 5000 })
+      expect(await f.flow.send(f.makeSendInput('Write'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 5000 })
+      await writeFile(join(f.directory, 'README.md'), 'Changed by Lead\n')
+      await writeFile(join(f.directory, 'file:notes.ts'), 'changed\n')
+      edit.resolve()
+      await vi.waitFor(() => expect(repo.writes.owners()).toHaveLength(0), { timeout: 5000 })
+      hold.resolve()
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(4), { timeout: 8000 })
+      const evidence = harness.runs[3]!.promptEnvelope.workspaceFreshness!
+      expect(evidence.reports[0]).toMatchObject({ duringReview: true, verified: false })
+      expect(evidence.paths).toContainEqual(expect.objectContaining({ path: 'file:notes.ts' }))
+      expect(evidence.diff).toContain('Changed by Lead')
+      const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+      const controller = new AbortController()
+      const preview = vi
+        .spyOn(f.recorder!, 'readFile')
+        .mockImplementation(async (_input, options) => {
+          if (!options?.signal) throw Error('Expected parent signal')
+          await Promise.resolve()
+          controller.abort(Error('User superseded preview'))
+          throw controller.signal.reason
+        })
+      const final = repo.findRun(harness.runs[3]!.runId)!
+      const report = harness.runs[3]!.promptEnvelope.delegationResolution!
+      await expect(
+        core.freshness.inspect(
+          final,
+          f.directory,
+          [{ delegationId: report.delegationId, index: 0 }],
+          controller.signal,
+        ),
+      ).rejects.toThrow('User superseded preview')
+      expect(preview).toHaveBeenCalledTimes(2)
+      expect(preview.mock.calls.map((call) => call[1]?.signal)).toEqual([
+        controller.signal,
+        controller.signal,
+      ])
+      expect(new Set(preview.mock.calls.map((call) => call[1]?.deadlineAt)).size).toBe(1)
+      preview.mockRestore()
+      expect(Buffer.byteLength(JSON.stringify(evidence))).toBeLessThanOrEqual(12288)
+      expect(
+        repo.readPersistedRunAuditEvidence(harness.runs[1]!.runId).gitAuditResult,
+      ).toMatchObject({ status: 'unavailable', reason: 'concurrent_write_overlap' })
+    } finally {
+      edit.resolve()
+      hold.resolve()
+    }
+    await f.waitForIdle()
+  }, 25000)
+
+  it('M4 fences stale auto-edits after a T1 to T2 external change and bounds the entire batch', async () => {
+    const f = await createDelegationFixture({
+      gitRepo: true,
+      autoEdits: true,
+      extraRoles: [makeWriteFrontendRole()],
+    })
+    const repo = f.db.conversationRepository
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const start = vi.spyOn(core.writes, 'start')
+    const prepare = core.freshness.prepare.bind(core.freshness)
+    vi.spyOn(core.freshness, 'prepare').mockImplementation(async (run, cwd, prompt, signal) => {
+      if (prompt.delegationResolution) {
+        await Promise.all(
+          Array.from({ length: 20 }, (_, i) =>
+            writeFile(join(f.directory, 'external' + i + '.ts'), 'external'),
+          ),
+        )
+      }
+      await prepare(run, cwd, prompt, signal)
+    })
+    harness.queue.push(
+      { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
+      { answer: 'Reviewed' },
+      { delegate: { roleSlug: 'frontend', goal: 'Edit after review', doneCriteria: 'Done' } },
+    )
+    expect(await f.flow.send(f.makeSendInput('Check and edit'))).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(harness.runs.length).toBe(3), { timeout: 6000 })
+    const evidence = harness.runs[2]!.promptEnvelope.workspaceFreshness!
+    expect(start.mock.calls.map(([run]) => run.id)).not.toContain(harness.runs[2]!.runId)
+    expect(repo.writes.owner(harness.runs[2]!.runId)).toBeUndefined()
+    expect(harness.runs[2]).toMatchObject({
+      turnWriteAccess: 'read_only',
+      strictFrozenReadOnly: true,
+    })
+    expect(evidence.reports[0]).toMatchObject({
+      duringReview: false,
+      afterReview: true,
+      verified: false,
+    })
+    expect(evidence.paths).toHaveLength(16)
+    expect(evidence.coverage).toBe('partial')
+    expect(evidence.diff).toBe('')
+    expect(Buffer.byteLength(JSON.stringify(evidence))).toBeLessThanOrEqual(4096)
+    await vi.waitFor(
+      () =>
+        expect(
+          repo.listDelegationsForSession(f.sessionId).find((d) => d.capability === 'write'),
+        ).toMatchObject({ status: 'awaiting_approval' }),
+      { timeout: 4000 },
+    )
+    expect(harness.runs).toHaveLength(3)
+  }, 15000)
+
+  it('M4 preserves a declared field when a non-Lead follow-up would queue', async () => {
+    const f = await createDelegationFixture()
+    const hold = Promise.withResolvers<void>()
+    harness.queue.push(
+      { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
+      { hold: hold.promise },
+    )
+    try {
+      expect(await f.flow.send(f.makeSendInput('Review'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
+      expect(
+        await f.flow.send({
+          ...f.makeSendInput('@advisor More detail'),
+          userInformation: {
+            version: 'user-information-v1',
+            id: randomUUID(),
+            kind: 'user_supplied_value',
+            question: 'Target?',
+            input: 'text',
+            options: [],
+            state: { status: 'answered', value: 'Desktop' },
+          },
+        }),
+      ).toMatchObject({ ok: false, error: { code: 'CONFLICT' } })
+      expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeNull()
+    } finally {
+      hold.resolve()
+    }
+    await f.waitForIdle()
+  })
+
+  it('defers archive-only formal results through settled effects until T1 completes', async () => {
+    const f = await createDelegationFixture({ gitRepo: true })
+    const repo = f.db.conversationRepository
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const release = Promise.withResolvers<void>()
+    const complete = core.freshness.complete.bind(core.freshness)
+    const capture = vi.spyOn(core.freshness, 'complete').mockImplementationOnce(async (...args) => {
+      await release.promise
+      return complete(...args)
+    })
+    harness.queue.push({ archiveReview: true, reviewVerdict: 'accepted' })
+    try {
+      expect(await f.flow.send(f.makeSendInput('/review Check README'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(capture).toHaveBeenCalledOnce(), {
+        timeout: 5000,
+      })
+      const id = harness.runs[0]!.runId
+      expect(repo.findRun(id)?.nativeEffectsState).toBe('settled')
+      expect(repo.writes.evidence(id)).toMatchObject({
+        formal: true,
+        completion: null,
+        verified: false,
+      })
+      expect(repo.collaboration(f.sessionId)?.status).toBe('running')
+      release.resolve()
+      await f.waitForIdle()
+      expect(repo.writes.evidence(id)?.verified).toBe(true)
+      expect(repo.collaboration(f.sessionId)?.review?.verdict).toBe('accepted')
+    } finally {
+      release.resolve()
+    }
+  }, 15000)
+
+  it('M4 refuses stale formal review receipts on every attempt', async () => {
+    const f = await createDelegationFixture({ gitRepo: true })
+    const repo = f.db.conversationRepository
+    const hold = Promise.withResolvers<void>()
+    harness.queue.push({ hold: hold.promise, reviewVerdict: 'accepted' })
+    try {
+      expect(await f.flow.send(f.makeSendInput('/review Check README'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(1), { timeout: 5000 })
+      const id = harness.runs[0]!.runId
+      await writeFile(join(f.directory, 'README.md'), 'External edit\n')
+      hold.resolve()
+      await f.waitForIdle()
+      expect(repo.writes.evidence(id)).toMatchObject({ formal: true, verified: false })
+      expect(repo.collaboration(f.sessionId)?.review?.verdict).not.toBe('accepted')
+      const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+      const signal = new AbortController().signal
+      expect(await core.freshness.revalidate(id, f.directory, signal)).toBe(false)
+      expect(await core.freshness.revalidate(id, f.directory, signal)).toBe(false)
+    } finally {
+      hold.resolve()
+    }
+  }, 15000)
+
+  it.each(['foreground', 'background'])(
+    'M4 admits an approved writer beside a proven read-only worker in %s',
+    async (phase) => {
+      const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+      const repo = f.db.conversationRepository
+      let settleReader: (() => void) | undefined
+      const reader = Promise.withResolvers<void>(),
+        writer = Promise.withResolvers<void>()
+      harness.queue.push(
+        { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
+        phase === 'background'
+          ? {
+              deferNativeEffects: (release) => {
+                settleReader = release
+              },
+            }
+          : { hold: reader.promise },
+        { delegate: { roleSlug: 'frontend', goal: 'Edit UI', doneCriteria: 'Done' } },
+        { hold: writer.promise },
+      )
+      try {
+        expect(await f.flow.send(f.makeSendInput('Review'))).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
+        await vi.waitFor(() => expect(Boolean(settleReader)).toBe(phase === 'background'))
+        const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+        const workerId = harness.runs[1]!.runId
+        expect(core.gate.liveReaderIds(f.sessionId)).toEqual(
+          phase === 'background' ? [workerId] : [],
+        )
+        expect(repo.nativeRecoveryBlocksInput(f.sessionId, 'delegated_write')).toBe(
+          phase === 'background',
+        )
+        expect(
+          repo.nativeRecoveryBlocksInput(f.sessionId, 'delegated_write', {
+            liveReaderIds: [randomUUID()],
+          }),
+        ).toBe(phase === 'background')
+        expect(
+          repo.nativeRecoveryBlocksInput(f.sessionId, 'delegated_write', {
+            liveReaderIds: core.gate.liveReaderIds(f.sessionId),
+          }),
+        ).toBe(false)
+        expect(
+          await f.flow.send({
+            ...f.makeSendInput('Edit concurrently'),
+            userInformation: {
+              version: 'user-information-v1',
+              id: randomUUID(),
+              kind: 'user_supplied_value',
+              question: 'Which target?',
+              input: 'text',
+              options: [],
+              state: { status: 'answered', value: 'Desktop' },
+            },
+          }),
+        ).toMatchObject({ ok: true })
+        const task = () =>
+          repo.listDelegationsForSession(f.sessionId).find((d) => d.capability === 'write')
+        await vi.waitFor(() => expect(task()?.status).toBe('awaiting_approval'), { timeout: 4000 })
+        expect(
+          await f.flow.respondRoleDelegation({
+            sessionId: f.sessionId,
+            delegationId: task()!.id,
+            decision: 'allow_once',
+            expectedPromptId: task()!.approvalPrompt!.promptId,
+          }),
+        ).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(4), { timeout: 4000 })
+        expect(repo.writes.owner(harness.runs[3]!.runId)).toBeTruthy()
+        expect(repo.findRun(harness.runs[1]!.runId)?.status).toBe(
+          phase === 'foreground' ? 'running' : 'completed',
+        )
+        expect(repo.findRun(harness.runs[1]!.runId)?.nativeEffectsState).toBe('pending')
+      } finally {
+        settleReader?.()
+        reader.resolve()
+        writer.resolve()
+      }
+      await f.waitForIdle()
+    },
+    15000,
+  )
+
+  it('M4 drains queued Lead input only while the pending reader still has a live owner', async () => {
+    const f = await createDelegationFixture()
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const repo = f.db.conversationRepository
+    const hold = Promise.withResolvers<void>()
+    let settle: (() => void) | undefined
+    harness.queue.push(
+      { delegate: { roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' } },
+      {
+        deferNativeEffects: (release) => {
+          settle = release
+        },
+      },
+      { hold: hold.promise },
+      { answer: 'Follow-up' },
+    )
+    try {
+      expect(await f.flow.send(f.makeSendInput('Review'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(settle).toBeDefined())
+      const id = harness.runs[1]!.runId
+      expect(core.gate.canProjectImmediateSendWithLiveBackground(f.sessionId)).toBe(true)
+      harness.activeBgRuns.delete(id)
+      expect(core.gate.liveReaderIds(f.sessionId)).toEqual([])
+      expect(
+        core.gate.resolveSendAdmission(f.sessionId, { allowDelegatedReaders: true }),
+      ).toMatchObject({ kind: 'blocked' })
+      harness.activeBgRuns.add(id)
+      expect(await f.flow.send(f.makeSendInput('Status'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(3))
+      expect(await f.flow.send(f.makeSendInput('Follow-up'))).toMatchObject({ ok: true })
+      expect(repo.queueState(f.sessionId).input).toBeTruthy()
+      expect(repo.queueState(f.sessionId).input?.waitingForWriteLease).toBeUndefined()
+      hold.resolve()
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(4), { timeout: 3000 })
+      expect(repo.queueState(f.sessionId).input).toBeNull()
+      expect(repo.findRun(id)?.nativeEffectsState).toBe('pending')
+    } finally {
+      hold.resolve()
+      settle?.()
+    }
+    await f.waitForIdle()
+  }, 10000)
+
+  it('M4 pins unknown exit across recovery, releases only with settlement and excludes host mutation', async () => {
+    const f = await createDelegationFixture({ recorder: true, gitRepo: true })
+    const repo = f.db.conversationRepository
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const busy = vi.spyOn(f.recorder!, 'mutationActive').mockReturnValue(true)
+    expect(await f.flow.send(f.makeSendInput('Progress'))).toMatchObject({ ok: true })
+    await f.waitForIdle()
+    expect(harness.runs[0]).toMatchObject({
+      strictFrozenReadOnly: true,
+      turnWriteAccess: 'read_only',
+    })
+    busy.mockRestore()
+    const hold = Promise.withResolvers<void>()
+    harness.queue.push({ hold: hold.promise })
+    try {
+      expect(await f.flow.send(f.makeSendInput('Write'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
+      const id = harness.runs[1]!.runId
+      expect(repo.writes.owner(id)?.recording).toBe(true)
+      expect(f.recorder!.recordingOwners().has(id)).toBe(true)
+      expect(repo.writes.release(id)).toBe(false)
+      f.flow.stop({ sessionId: f.sessionId })
+      hold.resolve()
+      await f.waitForIdle()
+      expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
+      expect(repo.writes.owner(id)?.recording).toBe(false)
+      repo.writes.recover()
+      expect(repo.writes.owner(id)?.recording).toBe(false)
+      expect(core.writes.occupied(f.sessionId)).toBe(true)
+      expect(repo.writes.release(id)).toBe(false)
+      repo.recordNativeEffects(id, 'settled', 'verified_exit')
+      expect(repo.writes.release(id)).toBe(true)
+    } finally {
+      hold.resolve()
+    }
+  })
+
+  it.each(['direct', 'handoff'])(
+    'M4 cancels a running writer and pins its lease through physical exit and Git finalization (%s)',
+    async (mode) => {
+      const f = await createDelegationFixture({
+        leadAgent: mode === 'handoff' ? 'claude' : 'codex',
+        extraRoles: [makeWriteFrontendRole()],
+        gitRepo: true,
+        recorder: true,
+      })
+      const repo = f.db.conversationRepository
+      const exit = Promise.withResolvers<void>(),
+        hold = Promise.withResolvers<void>()
+      harness.queue.push(
+        { delegate: { roleSlug: 'frontend', goal: 'Edit', doneCriteria: 'Done' } },
+        { hold: hold.promise, confirmStop: exit.promise },
+        { hold: hold.promise },
+      )
+      try {
+        expect(await f.flow.send(f.makeSendInput('Make an edit'))).toMatchObject({ ok: true })
+        const task = () => repo.listDelegationsForSession(f.sessionId)[0]
+        await vi.waitFor(() => expect(task()?.status).toBe('awaiting_approval'), { timeout: 5000 })
+        expect(
+          await f.flow.respondRoleDelegation({
+            sessionId: f.sessionId,
+            delegationId: task()!.id,
+            decision: 'allow_once',
+            expectedPromptId: task()!.approvalPrompt!.promptId,
+          }),
+        ).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(2), { timeout: 5000 })
+        const writerId = harness.runs[1]!.runId
+        await writeFile(join(f.directory, 'README.md'), 'Partial work\n')
+        expect(await f.flow.send(f.makeSendInput('Stop this edit'))).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 5000 })
+        const lead = harness.runs[2]!
+        const port = lead.host!.taskControl!
+        const item = port.listActiveTasks({}).tasks[0]!
+        expect(
+          port.cancelTask(
+            { taskId: item.taskId, reason: 'Direction changed' },
+            { nativeCallId: 'stop' },
+          ).status,
+        ).toBe('cancelling')
+        expect(repo.writes.owner(writerId)).toBeDefined()
+        const verifyInheritedWrite = () => {
+          const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+          const parent = repo.findRun(lead.runId)!
+          expect(parent.turnWriteAccess).toBe('read_only')
+          expect(core.writes.protects(parent)).toBe(true)
+          expect(
+            core.gate.delegationBackgroundAdmission({
+              ...repo.getRoleDelegation(item.taskId)!,
+              parentRunId: lead.runId,
+            }).kind,
+          ).toBe('deferred')
+        }
+        if (mode === 'handoff') {
+          repo.recordNativeEffects(writerId, 'settled', 'background_handed_off')
+          verifyInheritedWrite()
+          if (repo.writes.effectOwner(lead.runId)?.runId !== writerId)
+            throw Error('Expected original recording owner')
+          exit.resolve()
+          await vi.waitFor(() => {
+            if (f.flow.diagnostics().activeExecutions !== 1) throw Error('Waiting for writer exit')
+          })
+          hold.resolve()
+        }
+        exit.resolve()
+        await vi.waitFor(() => expect(repo.writes.owner(writerId)).toBeUndefined(), {
+          timeout: 5000,
+        })
+        expect(f.recorder!.summary(writerId)).toMatchObject({
+          fileCount: 1,
+          undoUnavailableReason: null,
+          undoableFileCount: 1,
+        })
+        expect(repo.getRoleDelegation(item.taskId)?.repoModifiedPaths).toEqual([])
+        expect(repo.getResultDelivery(item.taskId)).toMatchObject({
+          leadDeliveryState: 'superseded',
+          partialModifiedPaths: ['README.md'],
+        })
+        expect(
+          repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId)?.paths,
+        ).toContain('README.md')
+        f.db.drizzle.run(
+          sql`UPDATE workspace_file_changes SET undone=1 WHERE change_set_id=${writerId}`,
+        )
+        expect(
+          repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId),
+        ).toBeUndefined()
+        f.db.drizzle.run(
+          sql`UPDATE workspace_file_changes SET undone=0,hidden=1 WHERE change_set_id=${writerId}`,
+        )
+        expect(
+          repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId),
+        ).toBeUndefined()
+        expect(repo.getResultDelivery(item.taskId)?.partialModifiedPaths).toEqual(['README.md'])
+        f.db.drizzle.run(
+          sql`UPDATE workspace_file_changes SET hidden=0 WHERE change_set_id=${writerId}`,
+        )
+      } finally {
+        exit.resolve()
+        hold.resolve()
+      }
+      await f.waitForIdle()
+      harness.queue.push(
+        { delegate: { roleSlug: 'frontend', goal: 'Continue', doneCriteria: 'Done' } },
+        { answer: 'Continued' },
+        { answer: 'Delivered' },
+      )
+      expect(await f.flow.send(f.makeSendInput('Continue the edit'))).toMatchObject({ ok: true })
+      const next = () =>
+        repo.listDelegationsForSession(f.sessionId).find((d) => d.status === 'awaiting_approval')
+      await vi.waitFor(() => expect(next()).toBeDefined(), { timeout: 5000 })
+      expect(
+        await f.flow.respondRoleDelegation({
+          sessionId: f.sessionId,
+          delegationId: next()!.id,
+          decision: 'allow_once',
+          expectedPromptId: next()!.approvalPrompt!.promptId,
+        }),
+      ).toMatchObject({ ok: true })
+      await vi.waitFor(
+        () => expect(harness.runs[4]?.promptEnvelope.partialWritePaths).toContain('README.md'),
+        { timeout: 5000 },
+      )
+      expect(harness.runs[3]?.promptEnvelope.partialWritePaths).toEqual(['README.md'])
+      await f.waitForIdle()
+      expect(repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId)).toBeUndefined()
+      expect(harness.runs[5]?.promptEnvelope.partialWritePaths).toBeUndefined()
+    },
+    20000,
+  )
+
   const supersededFrontend = [
     {
       roleSlug: 'frontend',
@@ -1328,7 +2883,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         const queuedNext =
           capability === 'read_only'
             ? await (async () => {
-                const next = f.makeSendInput('Follow up')
+                const next = f.makeSendInput('@advisor Follow up')
                 const queued = await flow.send(next)
                 return {
                   ok: queued.ok,
@@ -2163,8 +3718,8 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       expect(harness.runs[1]!.roleId).toBe(BUILTIN_ADVISOR_ROLE_ID)
     })
 
-    // Queue a message while specialist is running, then attempt Steer -> MUST be rejected (Lead-only Steer)!
-    const queuedInput = f.makeSendInput('Follow up while specialist runs')
+    // A direct consultation retains its queue and cannot steer a delegated specialist.
+    const queuedInput = f.makeSendInput('@advisor Follow up while specialist runs')
     const queuedRes = await f.flow.send(queuedInput)
     expect(queuedRes.ok).toBe(true)
     const queueState = f.db.conversationRepository.queueState(f.sessionId)
@@ -2181,7 +3736,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     })
 
     // Stop during active specialist -> cancels delegation and NEVER auto-resumes Lead!
-    const stopRes = f.flow.stop({ sessionId: f.sessionId })
+    const stopRes = f.flow.stop({ sessionId: f.sessionId, scope: 'session' })
     expect(stopRes.ok).toBe(true)
     holdSpecialist.resolve()
     await f.waitForIdle()
@@ -2472,7 +4027,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       })
       expect((await f.flow.send(f.makeSendInput('Start and stop during prep'))).ok).toBe(true)
       await handoffStartedPromise
-      const stopRes = f.flow.stop({ sessionId: f.sessionId })
+      const stopRes = f.flow.stop({ sessionId: f.sessionId, scope: 'session' })
       expect(stopRes.ok).toBe(true)
       releaseHandoff()
       await f.waitForIdle()

@@ -31,6 +31,7 @@ import { setBoundedMapEntry } from './coordinators/read-only-dirty-check.js'
 
 const fakeAdapterState = vi.hoisted(() => ({
   calls: [] as AgentRunInput[],
+  onStarted: undefined as ((input: AgentRunInput) => Promise<void>) | undefined,
   nextError: undefined as Error | undefined,
   nextRejectBeforeDispatch: false,
   statusCheck: undefined as
@@ -63,6 +64,7 @@ async function* scriptedRun(
   yield { type: 'session.started', agentId, nativeSessionId }
   input.host?.lifecycle?.recordDispatch?.('accepted', nativeSessionId, executorId)
   yield { type: 'turn.started', agentId, turnId: `turn:${input.runId}` }
+  if (fakeAdapterState.onStarted) await fakeAdapterState.onStarted(input)
   yield {
     type: 'text.completed',
     agentId,
@@ -138,6 +140,7 @@ const cleanupDirs: string[] = []
 
 afterEach(async () => {
   fakeAdapterState.calls = []
+  fakeAdapterState.onStarted = undefined
   fakeAdapterState.nextError = undefined
   fakeAdapterState.nextRejectBeforeDispatch = false
   fakeAdapterState.statusCheck = undefined
@@ -1771,102 +1774,56 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
       })
       expect(f.repo.hasUnsettledPersistentBindingWork(f.sessionId, LEAD_ROLE_ID)).toBe(false)
 
-      // 3. Start a subsequent Lead fanout turn on the same binding generation, enqueue two parallel
-      //    read-only specialist delegations while the parent run is active, then complete & settle parentLead.
-      const parentLead = f.repo.beginRun({
-        sessionId: f.sessionId,
-        clientMessageId: randomUUID(),
-        content: '派发两路并行只读核查',
-        commentIds: [],
-        expectedCommentsRevision: f.repo.read(f.sessionId).commentsRevision,
-        agentId: 'claude',
-        settingsRevision: 1,
-        model: null,
-        effort: null,
-      }).run
-      const advisor = f.db.sessionRepository.find(f.sessionId)!.settings.roles[0]!
-      const delA = f.repo.enqueueRoleDelegation({
-        sessionId: f.sessionId,
-        parentRunId: parentLead.id,
-        rootUserMessageId: parentLead.userMessageId,
-        nativeCallId: 'call-fanout-a',
-        roleSlug: advisor.slug,
-        goal: 'Inspect shard A',
-        doneCriteria: 'Report shard A findings',
-        brief: 'Check shard A',
-      })
-      const delB = f.repo.enqueueRoleDelegation({
-        sessionId: f.sessionId,
-        parentRunId: parentLead.id,
-        rootUserMessageId: parentLead.userMessageId,
-        nativeCallId: 'call-fanout-b',
-        roleSlug: advisor.slug,
-        goal: 'Inspect shard B',
-        doneCriteria: 'Report shard B findings',
-        brief: 'Check shard B',
-      })
-      if (!delA.ok || !delB.ok) {
-        throw new Error(
-          `Expected both fanout delegations to enqueue: delA=${delA.ok ? 'ok' : delA.code}, delB=${delB.ok ? 'ok' : delB.code}`,
+      // Drive both readers through RunExecutor so the real T0/T1 snapshots
+      // and the automatic T2 decision are part of this recovery regression.
+      const releaseReaders = Promise.withResolvers<void>()
+      let ids: string[] = []
+      fakeAdapterState.onStarted = async (input) => {
+        if (input.delegationId) return releaseReaders.promise
+        const enqueue = input.host?.workflow?.enqueueDelegation
+        if (!enqueue) throw Error('Expected the recovered Lead to be able to delegate')
+        ids = await Promise.all(
+          ['A', 'B'].map(async (shard) => {
+            const result = await enqueue({
+              nativeCallId: 'call-fanout-' + shard,
+              roleSlug: 'advisor',
+              goal: 'Inspect shard ' + shard,
+              doneCriteria: 'Report shard ' + shard + ' findings',
+              brief: 'Check shard ' + shard,
+            })
+            if (!result.ok) throw Error(result.code)
+            return result.delegationId
+          }),
         )
       }
-      f.repo.applyEvent(f.sessionId, parentLead.id, {
-        type: 'turn.completed',
-        agentId: 'claude',
-        turnId: 'lead-fanout-parent-1',
-        outcome: 'completed',
-      })
-      f.repo.recordNativeEffects(parentLead.id, 'settled', 'native_work_drained')
-      for (const delId of [delA.delegationId, delB.delegationId]) {
-        const started = f.repo.beginDelegatedSpecialistRun({
-          delegationId: delId,
-          authorization: { mode: 'auto', isGitRepo: true },
-        })
-        if (!started.ok) throw new Error(`Expected specialist start ok: ${started.reason}`)
-        f.repo.applyEvent(f.sessionId, started.run.id, {
-          type: 'turn.completed',
-          agentId: advisor.agentId,
-          turnId: `spec:${started.run.id}`,
-          outcome: 'completed',
-        })
-        f.repo.recordNativeEffects(started.run.id, 'settled', 'native_work_drained')
-        f.repo.settleDelegatedSpecialistRun({
-          delegationId: delId,
-          status: 'completed',
-          outcomeKind: 'done',
-          resultSummary: `Done ${delId}`,
-          expectedSpecialistRunId: started.run.id,
-        })
+      try {
+        expect((await f.send('派发两路并行只读核查')).ok).toBe(true)
+        await vi.waitFor(
+          () => expect(fakeAdapterState.calls.filter((c) => c.delegationId)).toHaveLength(2),
+          { timeout: 5000 },
+        )
+        expect(ids).toHaveLength(2)
+      } finally {
+        fakeAdapterState.onStarted = undefined
+        releaseReaders.resolve()
       }
-
-      // 4. Automatic (non-manualRetry) write Lead resumption MUST succeed without `background_work_unconfirmed`!
-      const coreObj: unknown = Reflect.get(f.flow, 'core')
-      const delegationsObj: unknown =
-        coreObj && typeof coreObj === 'object' ? Reflect.get(coreObj, 'delegations') : undefined
-      const executionObj: unknown =
-        delegationsObj && typeof delegationsObj === 'object'
-          ? Reflect.get(delegationsObj, 'execution')
-          : undefined
-      const resumeFn: unknown =
-        executionObj && typeof executionObj === 'object'
-          ? Reflect.get(executionObj, 'resumeLeadAfterDelegation')
-          : undefined
-      if (typeof resumeFn !== 'function') {
-        throw new Error('Expected resumeLeadAfterDelegation on execution coordinator')
-      }
-      const resumed: unknown = await Promise.resolve(
-        Reflect.apply(resumeFn, executionObj, [delA.delegationId]),
+      await vi.waitFor(
+        () => expect(f.repo.getRoleDelegation(ids[0]!)?.resumeLeadRunId).toBeTruthy(),
+        { timeout: 5000 },
       )
-      expect(resumed).toBe(true)
       await f.waitIdle()
-
-      const finalA = f.repo.getRoleDelegation(delA.delegationId)!
-      const finalB = f.repo.getRoleDelegation(delB.delegationId)!
+      const finalA = f.repo.getRoleDelegation(ids[0]!)!
+      const finalB = f.repo.getRoleDelegation(ids[1]!)!
+      expect(finalA.fanoutBatchId).toBeTruthy()
+      expect(finalB.fanoutBatchId).toBe(finalA.fanoutBatchId)
       expect(finalA.resumeFailureReason).toBeNull()
       expect(finalB.resumeFailureReason).toBeNull()
       expect(finalA.resumeLeadRunId).toBeTruthy()
       expect(finalB.resumeLeadRunId).toBe(finalA.resumeLeadRunId)
+      expect(f.repo.writes.evidence(finalA.resumeLeadRunId!)?.verified).toBe(true)
       expect(f.repo.findRun(finalA.resumeLeadRunId!)).toMatchObject({
+        bindingGeneration: 1,
+        runPurpose: 'delegation_synthesis',
         status: 'completed',
         turnWriteAccess: 'write',
         nativeEffectsState: 'settled',

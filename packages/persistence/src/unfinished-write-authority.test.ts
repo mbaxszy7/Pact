@@ -111,7 +111,16 @@ function finish(
   })
   repo.applyEvent(run.sessionId, runId, { type: 'turn.started', agentId: run.agentId, turnId })
   if (plan) repo.recordWorkflowPlan(runId, { nativeId: `plan-${runId}`, text: plan })
-  if (verdict) repo.recordWorkflowReview(runId, { verdict })
+  if (verdict) {
+    repo.writes.save({
+      runId,
+      checkoutId: 'fixture',
+      formal: true,
+      verified: true,
+      completion: '{}',
+    })
+    repo.recordWorkflowReview(runId, { verdict })
+  }
   if (processed) repo.recordWorkflowInputResult(runId, { outcome: 'processed' })
   repo.applyEvent(run.sessionId, runId, {
     type: 'text.completed',

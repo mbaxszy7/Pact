@@ -682,6 +682,7 @@ export function hydrateLinkedTargetStates(
           eq(agentRuns.sessionId, targetId),
           isNull(agentRuns.forkSourceRunId),
           ne(agentRuns.controlDisposition, 'abandoned'),
+          ne(agentRuns.runPurpose, 'incremental_triage'),
           sql`NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id = ${agentRuns.sessionId} AND n.role_id = ${agentRuns.roleId} AND ${agentRuns.rolePersistence} = 'persistent' AND n.binding_generation <> ${agentRuns.bindingGeneration})`,
         ),
       )

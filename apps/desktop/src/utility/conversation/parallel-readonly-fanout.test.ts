@@ -18,6 +18,8 @@ import { serializeAgentPromptEnvelope, type AgentRunInput } from '@pact/agent-ru
 import {
   CONVERSATION_PATCH_BYTES,
   defaultBuiltInAdvisorRole,
+  canJoinFanout,
+  fanoutParticipant,
   LEAD_ROLE_ID,
   MAX_FANOUT_BATCH_PROJECTION_BYTES,
   MAX_PARALLEL_READ_ONLY_FANOUT,
@@ -28,10 +30,13 @@ import { PactDatabase, HandoffTooLargeError, RunOperationConflictError } from '@
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
+import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core.js'
 import { Conversation } from './conversation.js'
+import { FreshnessEvidenceCoordinator } from './coordinators/freshness-evidence-coordinator'
 import * as dirtyCheck from './coordinators/read-only-dirty-check.js'
 import { RoleDelegationCoordinator } from './coordinators/role-delegation-coordinator.js'
+import { RoleDelegationExecution } from './coordinators/role-delegation-execution.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
 
 interface DelegationCall {
@@ -43,6 +48,8 @@ interface DelegationCall {
 
 interface TurnDirective {
   readonly delegates?: readonly DelegationCall[]
+  readonly segments?: string[]
+  readonly afterAbort?: () => Promise<void>
   readonly answer?: string
   readonly omitResponse?: boolean
   readonly hold?: Promise<void>
@@ -54,6 +61,7 @@ interface TurnDirective {
 
 const harness = vi.hoisted(() => ({
   runs: [] as AgentRunInput[],
+  onTriage: undefined as ((input: AgentRunInput) => TurnDirective) | undefined,
   handler: undefined as ((input: AgentRunInput) => TurnDirective | undefined) | undefined,
   delegationResults: [] as Array<{ readonly ok: boolean }>,
   activeRunIds: new Set<string>(),
@@ -135,7 +143,10 @@ async function* runMockAgent(
   harness.activeRunIds.add(input.runId)
   harness.peakConcurrency = Math.max(harness.peakConcurrency, harness.activeRunIds.size)
   try {
-    const directive = harness.handler?.(input)
+    const directive =
+      input.runPurpose === 'incremental_triage'
+        ? (harness.onTriage?.(input) ?? { answer: '{"action":"wait","summary":"Continue checks"}' })
+        : harness.handler?.(input)
     if (directive?.onRun) {
       await directive.onRun(input)
     }
@@ -171,6 +182,15 @@ async function* runMockAgent(
       }
     }
     if (signal.aborted) {
+      if (directive?.afterAbort) {
+        await directive.afterAbort()
+        yield {
+          agentId,
+          type: 'run.usage.updated',
+          turnId: input.runId,
+          usage: { inputTokens: 31, outputTokens: 5 },
+        }
+      }
       const isAutoPause =
         typeof signal.reason === 'object' &&
         signal.reason !== null &&
@@ -210,13 +230,14 @@ async function* runMockAgent(
 
     const answer = directive?.answer ?? `${input.roleSlug ?? agentId} completed.`
     if (!directive?.omitResponse)
-      yield {
-        agentId,
-        type: 'text.completed',
-        turnId: input.runId,
-        outputId: input.runId,
-        text: answer,
-      }
+      for (const text of directive?.segments ?? [answer])
+        yield {
+          agentId,
+          type: 'text.completed',
+          turnId: input.runId,
+          outputId: input.runId,
+          text,
+        }
     yield { agentId, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
     input.host?.effects?.reportNativeEffects?.({
       runId: input.runId,
@@ -233,6 +254,7 @@ const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   harness.runs.length = 0
   harness.handler = undefined
+  harness.onTriage = undefined
   harness.delegationResults.length = 0
   harness.activeRunIds.clear()
   harness.peakConcurrency = 0
@@ -329,9 +351,13 @@ async function createFanoutFixture(options?: {
   )
 
   cleanups.push(async () => {
-    await flow.dispose()
-    db.close()
-    await rm(directory, { recursive: true, force: true })
+    const core: ConversationRuntimeCore = Reflect.get(flow, 'core')
+    try {
+      if (!core.baseShutdownDone) await flow.dispose()
+    } finally {
+      db.close()
+      await rm(directory, { recursive: true, force: true })
+    }
   })
 
   const makeSendInput = (
@@ -351,7 +377,7 @@ async function createFanoutFixture(options?: {
     }
   }
 
-  const waitForIdle = async (targetSessionId = sessionId) => {
+  const waitForIdle = async (targetSessionId: string = sessionId) => {
     await vi.waitFor(
       () => {
         expect(flow.diagnostics().activeExecutions).toBe(0)
@@ -380,7 +406,1306 @@ async function createFanoutFixture(options?: {
   }
 }
 
+// A six-worker Session no longer exhausts the global background budget.
+async function holdTwoBackgroundWorkers(f: Awaited<ReturnType<typeof createFanoutFixture>>) {
+  const id = randomUUID()
+  f.db.sessionRepository.create(
+    { id, projectId: f.projectId, title: 'Background load', createdAt: new Date().toISOString() },
+    {
+      lead: { agentId: 'claude', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('codex')],
+    },
+  )
+  const original = harness.handler
+  const hold = Promise.withResolvers<void>()
+  let started = 0
+  let launched = false
+  harness.handler = (input) => {
+    if (input.sessionId !== id) return original?.(input)
+    if (input.roleId === LEAD_ROLE_ID) {
+      if (launched) return { answer: 'Done' }
+      launched = true
+      return {
+        delegates: [1, 2].map((i) => ({
+          roleSlug: 'advisor',
+          goal: `Hold ${i}`,
+          doneCriteria: 'Report',
+        })),
+      }
+    }
+    return { hold: hold.promise, onStarted: () => started++, answer: 'Checked' }
+  }
+  cleanups.push(async () => {
+    hold.resolve()
+  })
+  expect((await f.flow.send(f.makeSendInput('Start load', id))).ok).toBe(true)
+  await vi.waitFor(() => expect(started).toBe(2), { timeout: 5000 })
+  return () => hold.resolve()
+}
+
+describe('Incremental triage', () => {
+  async function start(count = 3, action = 'wait', holdTriage = false) {
+    const f = await createFanoutFixture()
+    const repo = f.db.conversationRepository
+    const holds = Array.from({ length: count }, () => Promise.withResolvers<void>())
+    const release = Promise.withResolvers<void>()
+    const interim = Promise.withResolvers<void>()
+    let issued = false
+    const workers: AgentRunInput[] = []
+    const analyses: AgentRunInput[] = []
+    const leads: AgentRunInput[] = []
+    harness.onTriage = (input) => {
+      analyses.push(input)
+      const data = JSON.parse(input.promptEnvelope.message.content)
+      return {
+        answer: JSON.stringify({
+          action,
+          summary: 'Inspect conflict',
+          ...(action !== 'wait' ? { evidenceIds: [data.summaries[0][0]] } : {}),
+          ...(action === 'cancel_redundant' ? { targetIds: [workers[1]!.delegationId] } : {}),
+        }),
+        ...(holdTriage ? { hold: release.promise } : {}),
+      }
+    }
+    harness.handler = (input) => {
+      if (input.roleId !== LEAD_ROLE_ID) {
+        const index = workers.push(input) - 1
+        return { hold: holds[index]!.promise, answer: 'original report ' + index }
+      }
+      if (!issued) {
+        issued = true
+        return {
+          delegates: holds.map((_, i) => ({
+            roleSlug: 'advisor',
+            goal: 'Review item ' + i,
+            doneCriteria: 'Report',
+          })),
+        }
+      }
+      leads.push(input)
+      return input.promptEnvelope.delegationResolutions
+        ? { answer: 'Final' }
+        : { answer: 'Interim', hold: interim.promise }
+    }
+    const end = () => {
+      for (const h of holds) h.resolve()
+      release.resolve()
+      interim.resolve()
+    }
+    cleanups.push(async () => end())
+    expect(await f.flow.send(f.makeSendInput('Inspect project'))).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(workers.length).toBe(Math.min(6, count)), { timeout: 5000 })
+    const batch = repo.listDelegationsForSession(f.sessionId)[0]!.fanoutBatchId!
+    const current = () => repo.triage.snapshot(f.sessionId, batch)
+    expect(current()?.current).toBe(true)
+    return { ...f, repo, holds, release, interim, workers, analyses, leads, end, current, batch }
+  }
+  it('counts six readers and a draining analysis once, leaving the eighth slot for the Lead', async () => {
+    const f = await start(7, 'wait', true)
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.workers).toHaveLength(7), { timeout: 5000 })
+      await vi.waitFor(() => expect(f.analyses).toHaveLength(1), { timeout: 4000 })
+      expect(core.gate.operationCount()).toBe(7)
+      expect(core.gate.availableSlots('background', f.sessionId)).toBe(0)
+      expect(core.gate.availableSlots('foreground', f.sessionId)).toBe(1)
+      await expect(core.skills.skillBindings(f.sessionId, 'agy')).rejects.toThrow(/busy/)
+      expect((await f.flow.send(f.makeSendInput('Status'))).ok).toBe(true)
+      await vi.waitFor(() => expect(f.leads).toHaveLength(1))
+      expect(core.gate.operationCount()).toBeLessThanOrEqual(8)
+      expect(f.repo.queueState(f.sessionId).input).toBeNull()
+    } finally {
+      f.end()
+    }
+    await f.waitForIdle()
+  }, 15000)
+  it('retains paged task observations, rejects changed versions and never reads reopened results', async () => {
+    const f = await start(2)
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    try {
+      f.holds[0]!.resolve()
+      const taskId = f.workers[0]!.delegationId!
+      await vi.waitFor(() => expect(f.repo.getRoleDelegation(taskId)?.status).toBe('completed'), {
+        timeout: 3500,
+      })
+      expect((await f.flow.send(f.makeSendInput('Status'))).ok).toBe(true)
+      await vi.waitFor(() => expect(f.leads.length).toBe(1))
+      const lead = f.leads[0]!,
+        port = lead.host!.taskControl!
+      const ids = Array.from({ length: 38 }, () => randomUUID())
+      for (const [i, id] of ids.entries()) {
+        f.db.drizzle
+          .run(sql`INSERT INTO role_delegations(id,session_id,root_user_message_id,parent_run_id,native_call_id,turn_sequence_ordinal,target_role_id,target_role_slug,target_role_display_name,target_role_revision,target_agent_id,capability,role_persistence,turn_write_access,context_mode,goal,done_criteria,status,created_at,updated_at)
+       SELECT ${id},session_id,root_user_message_id,parent_run_id,${id},${i + 3},target_role_id,target_role_slug,target_role_display_name,target_role_revision,target_agent_id,capability,role_persistence,turn_write_access,context_mode,goal,done_criteria,'awaiting_approval','2025-01-01T00:00:00.000Z',updated_at FROM role_delegations WHERE id=${taskId}`)
+      }
+      const first = port.listActiveTasks({})
+      expect(first.tasks).toHaveLength(32)
+      expect(first.hasMore).toBe(true)
+      expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(48 * 1024)
+      const second = port.listActiveTasks({ cursor: first.nextCursor })
+      expect(second.hasMore).toBe(false)
+      expect(new Set([...first.tasks, ...second.tasks].map((t) => t.taskId)).size).toBe(39)
+      for (const item of [first.tasks[0]!, second.tasks[0]!]) {
+        const args = { taskId: item.taskId, reason: 'Redundant' },
+          call = { nativeCallId: randomUUID() }
+        const receipt = port.cancelTask(args, call)
+        expect(receipt.status).toBe('cancelled')
+        expect(port.cancelTask(args, call)).toEqual(receipt)
+      }
+      const changed = first.tasks[1]!
+      f.db.drizzle.run(
+        sql`UPDATE role_delegations SET status='approved' WHERE id=${changed.taskId}`,
+      )
+      expect(
+        port.cancelTask({ taskId: changed.taskId, reason: 'stale' }, { nativeCallId: 'stale' })
+          .status,
+      ).toBe('not_found_or_forbidden')
+      const inspect = core.freshness.inspect.bind(core.freshness)
+      const spy = vi.spyOn(core.freshness, 'inspect').mockImplementationOnce(async (...args) => {
+        const value = await inspect(...args)
+        f.db.drizzle.run(
+          sql`UPDATE role_delegations SET status='awaiting_approval',decline_code='specialist_tail_unavailable',clarification_json='{"status":"pending_user"}' WHERE id=${taskId}`,
+        )
+        return value
+      })
+      expect(await port.readTaskResult({ taskId })).toEqual({
+        ok: false,
+        code: 'not_ready',
+        status: 'not_ready',
+      })
+      expect(f.repo.tasks.hasParkedQuestion(f.sessionId)).toBe(true)
+      for (const status of ['awaiting_approval', 'approved', 'running']) {
+        f.db.drizzle.run(sql`UPDATE role_delegations SET status=${status} WHERE id=${taskId}`)
+        // oxlint-disable-next-line no-await-in-loop -- Test each transition before changing the same row.
+        const result = await port.readTaskResult({ taskId })
+        expect(result).toEqual({ ok: false, code: 'not_ready', status: 'not_ready' })
+      }
+      expect(spy).toHaveBeenCalledOnce()
+      spy.mockRestore()
+      f.db.drizzle.run(
+        sql`DELETE FROM role_delegations WHERE session_id=${f.sessionId} AND turn_sequence_ordinal>=3`,
+      )
+      f.db.drizzle.run(
+        sql`UPDATE role_delegations SET status='completed',decline_code=NULL,clarification_json=NULL WHERE id=${taskId}`,
+      )
+    } finally {
+      f.end()
+    }
+  }, 10000)
+  it('concatenates bounded response segments and returns a surrogate-safe full report excerpt', async () => {
+    const f = await start(2)
+    try {
+      harness.onTriage = (input) => {
+        f.analyses.push(input)
+        return { segments: ['{"action":"wait",', '"summary":"Two segments"}'] }
+      }
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.current()?.attempts[0]?.phase).toBe('waiting'), {
+        timeout: 3000,
+      })
+      const taskId = f.workers[0]!.delegationId!
+      const prefix = 'A'.repeat(4090) + '👍'
+      const report = prefix + '🚀'.repeat(60)
+      f.db.drizzle.run(
+        sql`UPDATE conversation_messages SET content=${report} WHERE run_id=${f.workers[0]!.runId} AND role='assistant'`,
+      )
+      expect((await f.flow.send(f.makeSendInput('Read it'))).ok).toBe(true)
+      await vi.waitFor(() => expect(f.leads.length).toBe(1))
+      const result = await f.leads[0]!.host!.taskControl!.readTaskResult({ taskId })
+      if (!result.ok) throw Error(result.code)
+      expect(result.excerpt).toBe(prefix)
+      expect(result.truncated).toBe(true)
+      expect(Buffer.byteLength(JSON.stringify(result.excerpt))).toBe(4096)
+      expect(f.repo.getResultDelivery(taskId)?.leadDeliveryState).toBe('pending')
+      f.end()
+      await f.waitForIdle()
+    } finally {
+      f.end()
+    }
+  })
+  async function holdDrain() {
+    const f = await start(2)
+    const core: unknown = Reflect.get(f.flow, 'core')
+    if (!(core instanceof ConversationRuntimeCore)) throw Error('Expected runtime')
+    const abort = Promise.withResolvers<void>(),
+      drain = Promise.withResolvers<void>()
+    harness.onTriage = (input) => {
+      f.analyses.push(input)
+      return {
+        hold: f.release.promise,
+        afterAbort: () => {
+          abort.resolve()
+          return drain.promise
+        },
+      }
+    }
+    const timers = vi.spyOn(globalThis, 'setTimeout')
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.analyses.length).toBe(1), { timeout: 4000 })
+      const deadline = timers.mock.calls.findLast(([, ms]) => ms === 30000)?.[0]
+      return { ...f, abort, drain, core, deadline }
+    } finally {
+      timers.mockRestore()
+    }
+  }
+  it('bounds a wedged analytical shutdown without claiming a successful physical flush', async () => {
+    const f = await holdDrain()
+    try {
+      const slot = [...f.core.adapters.values()].find((a) => f.core.triage.owns(a.adapter))!
+      const close = vi.spyOn(slot.adapter, 'dispose').mockImplementation(() => f.drain.promise)
+      const started = Date.now()
+      await expect(f.flow.dispose({ flushDeadlineAt: started + 350 })).rejects.toThrow(
+        /cleanup|shutdown/,
+      )
+      expect(Date.now() - started).toBeLessThan(1800)
+      expect(close).toHaveBeenCalledOnce()
+      expect(f.core.triage.hasActive()).toBe(true)
+    } finally {
+      f.drain.resolve()
+      f.end()
+      await f.core.triage.awaitSettled()
+    }
+  }, 4000)
+  it('keeps a draining analysis private while protecting shutdown and the checkout', async () => {
+    const f = await holdDrain()
+    try {
+      f.holds[1]!.resolve()
+      await f.abort.promise
+      await f.waitForIdle()
+      expect(f.core.activeExecutions.size).toBe(0)
+      await f.flow.initializeNativePresence()
+      expect(f.flow.getNativePresence()).toMatchObject({ ok: true, value: { running: [] } })
+      expect(f.flow.hasActiveSessionWork(f.sessionId)).toBe(true)
+      expect(f.core.gate.forkBlocked(f.sessionId)).toBe(false)
+      expect(f.core.gate.projectHasNativeWork(f.projectId)).toBe(true)
+      expect(f.flow.hasActiveWorkInWorkspaceRoot(f.projectId, f.directory)).toBe(true)
+      expect(f.core.archiveAndQuit.liveNativeRows().running.map((r) => r.sessionId)).not.toContain(
+        f.sessionId,
+      )
+      const quit = { operationId: randomUUID() }
+      expect(f.flow.prepareNativeQuit(quit)).toMatchObject({ ok: true, value: { activeCount: 1 } })
+      f.flow.cancelNativeQuit(quit)
+      f.drain.resolve()
+      await f.core.triage.awaitSettled()
+      expect(f.flow.hasActiveSessionWork(f.sessionId)).toBe(false)
+    } finally {
+      f.drain.resolve()
+      f.end()
+    }
+  })
+  it.each(['provider', 'claim'])(
+    'rolls back a refused %s escalation without scheduling itself',
+    async (kind) => {
+      const f = await start(2, 'escalate_to_lead', true)
+      const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+      try {
+        f.holds[0]!.resolve()
+        await vi.waitFor(() => expect(f.analyses).toHaveLength(1), { timeout: 4000 })
+        const wait = vi.spyOn(f.repo.writes, 'hasWaitingWriter').mockReturnValue(true)
+        const wake = vi.spyOn(core.writes, 'wake')
+        const reserve = vi.spyOn(core, 'tryReserveAdapterSlot')
+        const claim = vi.spyOn(f.repo.triage, 'escalate')
+        if (kind === 'provider') reserve.mockReturnValue(undefined)
+        else claim.mockReturnValue(undefined)
+        f.release.resolve()
+        await vi.waitFor(() => expect(reserve).toHaveBeenCalled(), { timeout: 3000 })
+        const n = reserve.mock.calls.length
+        await new Promise((done) => setTimeout(done, 65))
+        expect(reserve).toHaveBeenCalledTimes(n)
+        expect(wake).not.toHaveBeenCalled()
+        expect(f.repo.writes.owners()).toHaveLength(0)
+        expect(f.current()?.attempts[0]?.leadRunId).toBeNull()
+        reserve.mockRestore()
+        claim.mockRestore()
+        wait.mockRestore()
+        core.writes.wake()
+        await vi.waitFor(() => expect(f.leads).toHaveLength(1), { timeout: 3000 })
+      } finally {
+        f.end()
+      }
+    },
+    10000,
+  )
+  it('leaves escalation pending without adapter churn at the recorder cap', async () => {
+    const f = await start(2, 'escalate_to_lead', true)
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const tokens: string[] = []
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.analyses).toHaveLength(1), { timeout: 4000 })
+      for (let i = 0; i < 5; i++) {
+        const claim = f.repo.writes.acquire(
+          {
+            sessionId: randomUUID(),
+            checkoutId: String(i),
+            canonicalRoot: '/test-recorder-' + i,
+            recording: true,
+            gitCommonDir: null,
+          },
+          () => false,
+          5,
+          () => false,
+        )
+        if (claim.kind !== 'acquired') throw Error('No recorder')
+        tokens.push(claim.token)
+      }
+      const loc = core.writes.location(f.sessionId)!
+      const location = vi.spyOn(core.writes, 'location').mockReturnValue({ ...loc, git: true })
+      const reserve = vi.spyOn(core, 'tryReserveAdapterSlot')
+      const checkout = vi.spyOn(core.writes, 'reserve')
+      f.release.resolve()
+      await vi.waitFor(() => expect(checkout).toHaveBeenCalled(), { timeout: 3000 })
+      await new Promise((done) => setTimeout(done, 70))
+      expect(reserve).not.toHaveBeenCalled()
+      expect(checkout.mock.calls.length).toBeLessThan(4)
+      expect(f.current()?.attempts[0]?.leadRunId).toBeNull()
+      location.mockRestore()
+      f.repo.writes.abandonPreparation(tokens.pop()!)
+      core.writes.wake()
+      await vi.waitFor(() => expect(f.leads.length).toBe(1), { timeout: 3000 })
+    } finally {
+      f.end()
+      for (const token of tokens) f.repo.writes.abandonPreparation(token)
+    }
+  }, 10000)
+  it('tracks and aborts escalation handoff preparation when the last reader finishes', async () => {
+    const f = await start(2, 'escalate_to_lead', true)
+    const core: unknown = Reflect.get(f.flow, 'core')
+    if (!(core instanceof ConversationRuntimeCore)) throw Error('Expected runtime')
+    const preparing = Promise.withResolvers<AbortSignal>(),
+      drain = Promise.withResolvers<void>()
+    const handoff = vi
+      .spyOn(core, 'collectHandoff')
+      .mockImplementationOnce(async (_sid, _agent, signal) => {
+        preparing.resolve(signal)
+        await drain.promise
+        throw Error('Handoff cancelled')
+      })
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.analyses).toHaveLength(1), { timeout: 3000 })
+      f.release.resolve()
+      const signal = await preparing.promise
+      expect(core.triage.hasActive(f.sessionId)).toBe(true)
+      f.holds[1]!.resolve()
+      await vi.waitFor(() => expect(signal.aborted).toBe(true), { timeout: 3000 })
+      expect(core.triage.hasActive(f.sessionId)).toBe(true)
+      drain.resolve()
+      await core.triage.awaitSettled(f.sessionId)
+      await f.waitForIdle()
+      expect(f.leads.map((l) => l.runPurpose)).toEqual(['delegation_synthesis'])
+    } finally {
+      handoff.mockRestore()
+      drain.resolve()
+      f.end()
+    }
+  })
+  it('holds analytical capacity and native ownership until the cold adapter physically drains', async () => {
+    const f = await start(2, 'wait', true)
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const exited = Promise.withResolvers<void>()
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.analyses.length).toBe(1), { timeout: 3000 })
+      const slot = [...core.adapters.values()].find((v) => core.triage.owns(v.adapter))!
+      const dispose = vi.spyOn(slot.adapter, 'dispose').mockRejectedValueOnce(Error('Exit delayed'))
+      slot.adapter.whenPhysicallyReleased = () => exited.promise
+      f.release.resolve()
+      await vi.waitFor(() => expect(dispose).toHaveBeenCalledOnce())
+      expect(core.triage.hasActive(f.sessionId)).toBe(true)
+      expect(f.current()?.attempts[0]?.phase).toBe('analyzing')
+      expect(core.gate.backgroundOperationCount()).toBeGreaterThanOrEqual(2)
+      exited.resolve()
+      await core.triage.awaitSettled()
+      expect(f.current()?.attempts[0]?.phase).toBe('waiting')
+      expect([...core.adapters.values()]).not.toContain(slot)
+    } finally {
+      exited.resolve()
+      f.end()
+    }
+    await f.waitForIdle()
+  })
+  it('accounts the timeout once after late usage and physical teardown', async () => {
+    const f = await holdDrain()
+    const finish = vi.spyOn(f.repo.triage, 'finish')
+    try {
+      if (typeof f.deadline !== 'function') throw Error('Missing triage deadline')
+      f.deadline()
+      await f.abort.promise
+      expect(finish).not.toHaveBeenCalled()
+      expect(f.core.triage.hasActive(f.sessionId)).toBe(true)
+      f.drain.resolve()
+      await f.core.triage.awaitSettled(f.sessionId)
+      expect(finish).toHaveBeenCalledTimes(1)
+      expect(f.repo.findRun(f.analyses[0]!.runId)).toMatchObject({
+        status: 'failed',
+        usage: { inputTokens: 31, outputTokens: 5 },
+      })
+      expect(f.current()?.attempts[0]?.phase).toBe('failed')
+      f.end()
+      await f.waitForIdle()
+    } finally {
+      finish.mockRestore()
+      f.drain.resolve()
+      f.end()
+    }
+  })
+  it.each(['close', 'archive', 'delete'] as const)(
+    'keeps the physical owner until %s drains triage',
+    async (operation) => {
+      const f = await holdDrain()
+      const { sessionId, core, flow } = f
+      const scope = { kind: 'session' as const, sessionId }
+      const operationId = randomUUID()
+      const actions = {
+        close: async () => {
+          await flow.dispose()
+          return { ok: true }
+        },
+        archive: async () => {
+          const preview = flow.prepareWorkspaceArchive({ scope, operationId })
+          if (!preview.ok || preview.value.blockedReason) throw Error(JSON.stringify(preview))
+          return flow.archiveWorkspace(
+            scope,
+            operationId,
+            (id) => {
+              f.db.sessionRepository.archive(sessionId, id)
+              return { ok: true as const, value: sessionId }
+            },
+            () => ({ ok: true as const, value: sessionId }),
+          )
+        },
+        delete: async () => {
+          const preview = await flow.prepareDeleteSession({ sessionId, operationId })
+          if (!preview.ok || preview.value.blockedReason) throw Error(JSON.stringify(preview))
+          return flow.confirmDeleteSession({ sessionId, operationId })
+        },
+      }
+      try {
+        expect(core.triage.activeSessions()).toEqual([sessionId])
+        expect(core.gate.forkBlocked(sessionId)).toBe(true)
+        expect(core.gate.projectHasNativeWork(f.projectId)).toBe(true)
+        expect(flow.hasActiveWorkInWorkspaceRoot(f.projectId, f.directory)).toBe(true)
+        expect(flow.canPresentUpdateNotice()).toBe(false)
+        expect(core.archiveAndQuit.liveNativeRows().running.map((r) => r.sessionId)).toContain(
+          sessionId,
+        )
+        const quit = { operationId: randomUUID() }
+        expect(flow.prepareNativeQuit(quit)).toMatchObject({
+          ok: true,
+          value: { state: 'confirmation_required', activeCount: 1 },
+        })
+        flow.cancelNativeQuit(quit)
+        let done = false
+        const pending = actions[operation]().finally(() => {
+          done = true
+        })
+        await Promise.race([
+          f.abort.promise,
+          pending.then((result) => {
+            throw Error(JSON.stringify(result))
+          }),
+        ])
+        expect(done).toBe(false)
+        expect(core.triage.hasActive()).toBe(true)
+        expect([...core.adapters.values()].some((a) => core.triage.owns(a.adapter))).toBe(true)
+        f.drain.resolve()
+        expect(await pending).toMatchObject({ ok: true })
+        expect(core.triage.hasActive()).toBe(false)
+      } finally {
+        f.drain.resolve()
+        f.end()
+      }
+    },
+  )
+
+  it('keeps silent analysis isolated, advances only observed revisions, and delivers every raw report', async () => {
+    const f = await start(3, 'wait', true)
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.analyses.length).toBe(1), { timeout: 3000 })
+      const a = f.analyses[0]!
+      expect(a).toMatchObject({
+        strictFrozenReadOnly: true,
+        rolePersistence: 'ephemeral_cold',
+        persistNativeThread: false,
+        backgroundOperation: true,
+      })
+      expect(a.host).toBeUndefined()
+      expect(Buffer.byteLength(a.promptEnvelope.message.content)).toBeLessThanOrEqual(16384)
+      f.holds[1]!.resolve()
+      await vi.waitFor(() => expect(f.current()?.deliveries).toHaveLength(2))
+      f.release.resolve()
+      await vi.waitFor(() => expect(f.repo.findRun(a.runId)?.status).toBe('completed'))
+      expect(f.repo.findRun(a.runId)?.runPurpose).toBe('incremental_triage')
+      expect(f.repo.read(f.sessionId).runs.map((r) => r.id)).not.toContain(a.runId)
+      expect(
+        f.repo.read(f.sessionId).messages.some((m) => m.content.includes('Inspect conflict')),
+      ).toBe(false)
+      expect(
+        f
+          .current()
+          ?.deliveries.map((d) => d.triagedRevision)
+          .toSorted(),
+      ).toEqual([0, 1])
+      expect(f.current()?.deliveries.every((d) => d.leadDeliveryState === 'pending')).toBe(true)
+      f.end()
+      await f.waitForIdle()
+      expect(f.leads).toHaveLength(1)
+      expect(f.leads[0]?.promptEnvelope.triageNotes?.[0]?.summary).toBe('Inspect conflict')
+      expect(
+        f.leads[0]?.promptEnvelope.delegationResolutions?.map((r) => r.summary).toSorted(),
+      ).toEqual(['original report 0', 'original report 1', 'original report 2'])
+    } finally {
+      f.end()
+    }
+  })
+  it('admits only two analyses across three Sessions and rechecks the third on slot release', async () => {
+    const f = await createFanoutFixture()
+    const ids = [f.sessionId, randomUUID(), randomUUID()]
+    const repo = f.db.conversationRepository
+    const active = new Set<string>()
+    const done = Promise.withResolvers<void>()
+    const first = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const workers = new Map<string, number>()
+    const analyses: string[] = []
+    harness.handler = (input) => {
+      if (input.roleId !== LEAD_ROLE_ID) {
+        const ordinal = workers.get(input.sessionId) ?? 0
+        workers.set(input.sessionId, ordinal + 1)
+        return { hold: ordinal ? done.promise : first.promise, answer: 'Report' }
+      }
+      if (active.has(input.sessionId)) return { answer: 'Final' }
+      active.add(input.sessionId)
+      return {
+        delegates: [1, 2].map((i) => ({
+          roleSlug: 'advisor',
+          goal: 'Check ' + i,
+          doneCriteria: 'Report',
+        })),
+      }
+    }
+    harness.onTriage = (input) => {
+      analyses.push(input.sessionId)
+      return { hold: release.promise, answer: '{"action":"wait","summary":"Continue"}' }
+    }
+    try {
+      for (const id of ids) {
+        if (id !== f.sessionId)
+          f.db.sessionRepository.create(
+            { id, projectId: f.projectId, title: 'Other', createdAt: new Date().toISOString() },
+            {
+              lead: { agentId: 'claude', model: null, effort: null },
+              roles: [defaultBuiltInAdvisorRole('codex')],
+            },
+          )
+        // oxlint-disable-next-line no-await-in-loop -- Stage each pair before releasing its first result.
+        const sent = await f.flow.send(f.makeSendInput('Check reports', id))
+        expect(sent.ok).toBe(true)
+        // oxlint-disable-next-line no-await-in-loop -- The barrier rules out foreground admission races.
+        await vi.waitFor(() => expect(workers.get(id)).toBe(2), { timeout: 5000 })
+      }
+      first.resolve()
+      await vi.waitFor(() => expect(analyses).toHaveLength(2), { timeout: 4000 })
+      expect(new Set(analyses).size).toBe(2)
+      expect(
+        ids.flatMap((id) =>
+          repo
+            .listDelegationsForSession(id)
+            .slice(0, 1)
+            .flatMap((r) => repo.triage.snapshot(id, r.fanoutBatchId!)?.attempts ?? []),
+        ),
+      ).toHaveLength(2)
+      release.resolve()
+      await vi.waitFor(() => expect(new Set(analyses).size).toBe(3), { timeout: 4000 })
+      done.resolve()
+      await Promise.all(ids.map((id) => f.waitForIdle(id)))
+    } finally {
+      first.resolve()
+      release.resolve()
+      done.resolve()
+    }
+  })
+  it('skips the coalescing delay and all analysis for simultaneous settlement', async () => {
+    const f = await start()
+    f.end()
+    await f.waitForIdle()
+    expect(f.analyses).toHaveLength(0)
+    expect(f.leads).toHaveLength(1)
+  })
+  type Running = Awaited<ReturnType<typeof start>>
+  const revoke = {
+    last: (f: Running) => f.holds[1]!.resolve(),
+    stop: (f: Running) => {
+      expect(f.flow.stop({ sessionId: f.sessionId }).ok).toBe(true)
+    },
+    user: async (f: Running) => {
+      expect((await f.flow.send(f.makeSendInput('Change scope'))).ok).toBe(true)
+      await vi.waitFor(() => expect(f.leads).toHaveLength(1))
+      const taskId = f.workers[0]!.delegationId!
+      const read = f.leads[0]!.host!.taskControl!
+      expect(await read.readTaskResult({ taskId })).toMatchObject({
+        ok: true,
+        excerpt: 'original report 0',
+        freshness: { provenance: 'untrusted_workspace' },
+      })
+      expect(f.repo.getResultDelivery(taskId)?.leadDeliveryState).toBe('pending')
+      expect(await read.readTaskResult({ taskId: randomUUID() })).toMatchObject({
+        ok: false,
+        code: 'not_found_or_forbidden',
+      })
+      f.release.resolve()
+    },
+  }
+  it.each(['last', 'stop', 'user'] as const)('revokes a late escalation on %s', async (reason) => {
+    const f = await start(2, 'escalate_to_lead', true)
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.analyses.length).toBe(1), { timeout: 3000 })
+      await revoke[reason](f)
+      await vi.waitFor(
+        () => expect(f.repo.findRun(f.analyses[0]!.runId)?.status).toBe('interrupted'),
+        { timeout: 3000 },
+      )
+      f.end()
+      await f.waitForIdle()
+      expect(f.leads.filter((l) => l.promptEnvelope.delegationResolutions)).toHaveLength(1)
+      expect(f.leads).toHaveLength(reason === 'user' ? 2 : 1)
+    } finally {
+      f.end()
+    }
+  })
+  it('merges a persisted escalation into the final synthesis when Lead admission is busy', async () => {
+    const f = await start(2, 'escalate_to_lead', true)
+    const gate = vi
+      .spyOn(ConversationAdmissionGate.prototype, 'resolveSendAdmission')
+      .mockReturnValue({ kind: 'queue', reason: 'active_execution' })
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.analyses).toHaveLength(1), { timeout: 3000 })
+      f.release.resolve()
+      await vi.waitFor(
+        () =>
+          expect(f.current()?.attempts[0]).toMatchObject({ phase: 'escalated', leadRunId: null }),
+        { timeout: 3000 },
+      )
+      expect(f.leads).toHaveLength(0)
+      f.holds[1]!.resolve()
+      await f.waitForIdle()
+      expect(f.leads).toHaveLength(1)
+      expect(f.leads[0]?.promptEnvelope.triageNotes?.[0]?.action).toBe('escalate_to_lead')
+      expect(f.leads[0]?.promptEnvelope.delegationResolutions).toHaveLength(2)
+    } finally {
+      gate.mockRestore()
+      f.end()
+    }
+  })
+  it('queues a user message after native acceptance without replaying the same reports', async () => {
+    const f = await start(2)
+    const accepted = Promise.withResolvers<void>()
+    const handler = harness.handler!
+    harness.handler = (input) => {
+      const directive = handler(input)
+      return input.runPurpose === 'delegation_synthesis'
+        ? { ...directive, hold: accepted.promise }
+        : directive
+    }
+    try {
+      f.end()
+      const taskId = f.workers[0]!.delegationId!
+      await vi.waitFor(
+        () => expect(f.repo.getResultDelivery(taskId)?.leadDeliveryState).toBe('accepted'),
+        { timeout: 4000 },
+      )
+      const id = f.repo.getResultDelivery(taskId)!.deliveryRunId
+      expect((await f.flow.send(f.makeSendInput('After synthesis'))).ok).toBe(true)
+      expect(f.repo.queueState(f.sessionId).input).toBeTruthy()
+      accepted.resolve()
+      await vi.waitFor(() => expect(f.leads.length).toBe(2), { timeout: 4000 })
+      await f.waitForIdle()
+      expect(f.leads[1]?.promptEnvelope.delegationResolution).toBeUndefined()
+      expect(f.repo.getResultDelivery(taskId)?.deliveryRunId).toBe(id)
+    } finally {
+      accepted.resolve()
+      f.end()
+    }
+  })
+  it('preserves unsent synthesis when a command is rejected or an explicit recipient is selected', async () => {
+    const f = await start(2)
+    const reached = Promise.withResolvers<void>(),
+      resume = Promise.withResolvers<void>()
+    const revert = vi.spyOn(f.repo, 'revertUnstartedDelegationResumeLeadRun')
+    const spy = vi
+      .spyOn(FreshnessEvidenceCoordinator.prototype, 'prepare')
+      .mockImplementationOnce(async (_run, _cwd, _prompt, signal) => {
+        reached.resolve()
+        await Promise.race([
+          resume.promise,
+          new Promise<void>((done) =>
+            signal.addEventListener('abort', () => done(), { once: true }),
+          ),
+        ])
+      })
+    try {
+      f.end()
+      await reached.promise
+      expect((await f.flow.send(f.makeSendInput('/btw hello'))).ok).toBe(false)
+      expect(
+        (await f.flow.send({ ...f.makeSendInput('Stale draft'), expectedCommentsRevision: 88 })).ok,
+      ).toBe(false)
+      await f.flow.send(f.makeSendInput('@advisor check'))
+      expect(revert).not.toHaveBeenCalled()
+      resume.resolve()
+      await vi.waitFor(() => expect(f.leads[0]?.runPurpose).toBe('delegation_synthesis'), {
+        timeout: 3000,
+      })
+    } finally {
+      spy.mockRestore()
+      revert.mockRestore()
+      resume.resolve()
+      f.end()
+    }
+  })
+  it('preflights carried reports and triage notes before accepting a simultaneous user message', async () => {
+    const f = await start(2)
+    const core: unknown = Reflect.get(f.flow, 'core')
+    if (!(core instanceof ConversationRuntimeCore)) throw Error('Expected runtime')
+    const validate = core.contextBroker.assertPromptFitsBudget.bind(core.contextBroker)
+    const budget = vi
+      .spyOn(core.contextBroker, 'assertPromptFitsBudget')
+      .mockImplementation((prompt, ...rest) => {
+        if (
+          prompt.message.content.includes('Too large') &&
+          prompt.delegationResolutions?.length === 2 &&
+          prompt.triageNotes?.length
+        )
+          throw new HandoffTooLargeError('Combined context exceeds budget')
+        validate(prompt, ...rest)
+      })
+    let leave: (() => void) | undefined
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.current()?.attempts[0]?.phase).toBe('waiting'), {
+        timeout: 4000,
+      })
+      leave = core.triage.enterUser(f.sessionId)
+      f.holds[1]!.resolve()
+      await vi.waitFor(() => expect(f.repo.triage.ready(f.sessionId)).toBeDefined(), {
+        timeout: 4000,
+      })
+      const sent = await f.flow.send(f.makeSendInput('Too large'))
+      expect(sent.ok).toBe(false)
+      expect(f.repo.read(f.sessionId).messages.some((m) => m.content === 'Too large')).toBe(false)
+      expect(f.current()?.deliveries.map((d) => d.leadDeliveryState)).toEqual([
+        'pending',
+        'pending',
+      ])
+      expect(f.current()?.attempts[0]?.leadRunId).toBeNull()
+    } finally {
+      leave?.()
+      budget.mockRestore()
+      f.end()
+    }
+    await f.waitForIdle()
+    expect(f.leads.map((l) => l.runPurpose)).toEqual(['delegation_synthesis'])
+  })
+  it('yields an unstarted automatic synthesis to a new user and delivers raw reports once with T2 evidence', async () => {
+    const f = await start(2)
+    const reached = Promise.withResolvers<void>()
+    const spy = vi
+      .spyOn(FreshnessEvidenceCoordinator.prototype, 'prepare')
+      .mockImplementationOnce(async (run, _cwd, _prompt, signal) => {
+        if (run.runPurpose !== 'delegation_synthesis') throw Error('Unexpected dispatch')
+        reached.resolve()
+        await new Promise<void>((done) =>
+          signal.addEventListener('abort', () => done(), { once: true }),
+        )
+        signal.throwIfAborted()
+      })
+    try {
+      f.end()
+      await reached.promise
+      expect(
+        await f.flow.send({
+          ...f.makeSendInput('Use the results now'),
+          route: { type: 'primary' },
+        }),
+      ).toMatchObject({ ok: true })
+      await f.waitForIdle()
+      expect(f.leads).toHaveLength(1)
+      expect(f.leads[0]?.promptEnvelope.message.content).toContain('Use the results now')
+      expect(f.leads[0]?.promptEnvelope.delegationResolutions).toHaveLength(2)
+      expect(JSON.stringify(f.leads[0]?.promptEnvelope.handoffContext ?? [])).not.toContain(
+        'original report',
+      )
+      expect(f.leads[0]?.promptEnvelope.workspaceFreshness?.reports).toHaveLength(2)
+      expect(f.repo.queueState(f.sessionId).input).toBeNull()
+    } finally {
+      spy.mockRestore()
+      f.end()
+    }
+  })
+  it('converts cancellation of a running sibling into a single urgent Lead wake', async () => {
+    const f = await start(2, 'cancel_redundant')
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(f.leads.length).toBe(1), { timeout: 3000 })
+      expect(f.leads[0]?.promptEnvelope.triageNotes?.[0]?.action).toBe('escalate_to_lead')
+      expect(f.leads[0]?.strictFrozenReadOnly).toBe(false)
+      expect(f.repo.getRoleDelegation(f.workers[1]!.delegationId!)?.status).toBe('running')
+      f.end()
+      await f.waitForIdle()
+      expect(f.leads.length).toBe(2)
+    } finally {
+      f.end()
+    }
+  })
+})
+
 describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clarification', () => {
+  it.each([1, 2, 6])(
+    'starts an interactive Lead beside %i delegated readers and cancels only the observed task',
+    async (count) => {
+      const f = await createFanoutFixture()
+      const workers = Promise.withResolvers<void>(),
+        lead = Promise.withResolvers<void>()
+      let turns = 0,
+        started = 0
+      harness.handler = (input) => {
+        if (input.roleId !== LEAD_ROLE_ID)
+          return { hold: workers.promise, onStarted: () => started++, answer: 'Report' }
+        if (++turns === 1)
+          return {
+            delegates: Array.from({ length: count }, (_, i) => ({
+              roleSlug: 'advisor',
+              goal: `Review ${i}`,
+              doneCriteria: 'Report',
+            })),
+          }
+        if (turns === 2) return { hold: lead.promise, answer: 'Status' }
+        return { answer: 'Final' }
+      }
+      const repo = f.db.conversationRepository
+      try {
+        expect((await f.flow.send(f.makeSendInput('Review'))).ok).toBe(true)
+        await vi.waitFor(() => expect(started).toBe(count), { timeout: 5000 })
+        expect(f.flow.stop({ sessionId: f.sessionId }).ok).toBe(true)
+        expect(
+          repo.listDelegationsForSession(f.sessionId).filter((d) => d.status === 'running'),
+        ).toHaveLength(count)
+        expect(await f.flow.send(f.makeSendInput('Progress?'))).toMatchObject({ ok: true })
+        expect(repo.queueState(f.sessionId).input).toBeNull()
+        await vi.waitFor(() => expect(turns).toBe(2))
+        expect(harness.activeRunIds.size).toBe(count + 1)
+        const caller = harness.runs.at(-1)!
+        const port = caller.host?.taskControl
+        if (!port) throw Error('Missing task controls')
+        await vi.waitFor(() =>
+          expect(repo.findRun(caller.runId)).toMatchObject({
+            status: 'running',
+            dispatchPhase: 'accepted',
+          }),
+        )
+        expect(repo.ownsNativeControl(caller.runId)).toBe(true)
+        const tasks = port.listActiveTasks({}).tasks
+        expect(tasks).toHaveLength(count)
+        const task = tasks[0]!
+        const args = { taskId: task.taskId, reason: 'No longer needed' }
+        const invoke = () => port.cancelTask(args, { nativeCallId: 'cancel-1' })
+        const targetId = repo.getRoleDelegation(task.taskId)!.specialistRunId!
+        if (count === 2) {
+          const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+          vi.spyOn(
+            core.activeExecutions.getByRunId(targetId)!.lastArchiver!,
+            'freezeForeground',
+          ).mockReturnValue(false)
+        }
+        const result = invoke()
+        expect(repo.hasCommittedStop(targetId)).toBe(true)
+        expect(result.status).toBe('cancelling')
+        expect(invoke()).toEqual(result)
+        expect(repo.getRoleDelegation(task.taskId)).toMatchObject({
+          status: 'cancelled',
+          cancelledBy: 'lead',
+          cancelReason: args.reason,
+        })
+        const page = repo.readPage({ scope: 'messages', sessionId: f.sessionId })
+        if (page.scope !== 'messages') throw Error('Missing messages')
+        const card =
+          count === 1
+            ? page.header.delegations?.find((entry) => entry.id === task.taskId)
+            : page.header.fanoutBatch?.members.find((entry) => entry.delegationId === task.taskId)
+        expect(card).toMatchObject({ cancelledBy: 'lead', cancelReason: args.reason })
+        expect(repo.findRun(caller.runId)?.status).toBe('running')
+        await vi.waitFor(() => expect(harness.activeRunIds.size).toBe(count))
+        const cancelledRun = harness.runs.find((r) => r.delegationId === task.taskId)!
+        expect(repo.findRun(cancelledRun.runId)?.failureKind).toBe(
+          count === 2 ? 'protocol_error' : 'lead_cancelled',
+        )
+        expect(repo.hasCommittedUserStop(cancelledRun.runId)).toBe(false)
+        expect(port.listActiveTasks({}).tasks).toHaveLength(count - 1)
+        expect(harness.runs.filter((r) => r.delegationId).every((r) => !r.host?.taskControl)).toBe(
+          true,
+        )
+        expect(await f.flow.send(f.makeSendInput('Queued while Lead answers'))).toMatchObject({
+          ok: true,
+        })
+        expect(repo.queueState(f.sessionId).input).toBeTruthy()
+        expect(f.flow.stop({ sessionId: f.sessionId }).ok).toBe(true)
+        expect(
+          repo.listDelegationsForSession(f.sessionId).filter((d) => d.status === 'running'),
+        ).toHaveLength(count - 1)
+        expect(() => port.listActiveTasks({})).toThrow(/ended/)
+      } finally {
+        workers.resolve()
+        lead.resolve()
+      }
+      await f.waitForIdle()
+      expect(turns).toBe(count === 1 ? 2 : 3)
+    },
+    20000,
+  )
+
+  it.each(['active', 'stopping'] as const)(
+    'accepts a Lead declaration beside a %s reader without queueing',
+    async (state) => {
+      const f = await createFanoutFixture()
+      const reader = Promise.withResolvers<void>()
+      const ready = Promise.withResolvers<void>()
+      const response = Promise.withResolvers<void>()
+      let turns = 0
+      harness.handler = (input) => {
+        if (input.delegationId)
+          return {
+            onStarted: () => {
+              ready.resolve()
+              return reader.promise
+            },
+            answer: 'Reviewed',
+          }
+        if (++turns === 1)
+          return { delegates: [{ roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' }] }
+        return { hold: response.promise, answer: 'Thanks' }
+      }
+      try {
+        expect((await f.flow.send(f.makeSendInput('Review'))).ok).toBe(true)
+        await ready.promise
+        const runId = harness.runs.at(-1)!.runId
+        const core: unknown = Reflect.get(f.flow, 'core')
+        if (!(core instanceof ConversationRuntimeCore)) throw Error('Missing core')
+        const advancing = vi.spyOn(core.delegations, 'isAdvancingSession').mockReturnValue(true)
+        expect(core.gate.hasSessionOperation(f.sessionId, { allowDelegatedReaders: true })).toBe(
+          true,
+        )
+        advancing.mockRestore()
+        if (state === 'stopping') {
+          const stopped = f.flow.stop({ sessionId: f.sessionId, runId })
+          if (!stopped.ok) throw Error(stopped.error.message)
+        }
+        const result = await f.flow.send({
+          ...f.makeSendInput('My decision'),
+          userInformation: {
+            version: 'user-information-v1',
+            id: randomUUID(),
+            kind: 'user_supplied_value',
+            question: 'Which target?',
+            input: 'text',
+            options: [],
+            state: { status: 'answered', value: 'desktop' },
+          },
+        })
+        expect(result).toMatchObject({ ok: true })
+        expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeNull()
+        await vi.waitFor(() => expect(turns).toBe(2))
+        expect(harness.activeRunIds.has(runId)).toBe(true)
+      } finally {
+        reader.resolve()
+        response.resolve()
+      }
+      await f.waitForIdle()
+    },
+    15000,
+  )
+
+  it('drains queued Lead input while a reader runs and defers synthesis across a concurrent write', async () => {
+    const f = await createFanoutFixture({ gitRepo: true })
+    const review = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<void>()
+    const writing = Promise.withResolvers<void>()
+    let turns = 0
+    harness.handler = (input) => {
+      if (input.delegationId)
+        return { hold: review.promise, answer: 'Reviewed.\n<pact_outcome status="done"/>' }
+      if (++turns === 1)
+        return { delegates: [{ roleSlug: 'advisor', goal: 'Review', doneCriteria: 'Report' }] }
+      if (turns === 2) return { hold: response.promise, answer: 'Working' }
+      if (turns === 3) return { hold: writing.promise, answer: 'Written' }
+      return { answer: 'Final' }
+    }
+    const repo = f.db.conversationRepository
+    try {
+      expect((await f.flow.send(f.makeSendInput('Review'))).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.runs.at(-1)?.delegationId).toBeTruthy())
+      const advisor = harness.runs.at(-1)!
+      expect((await f.flow.send(f.makeSendInput('Progress?'))).ok).toBe(true)
+      await vi.waitFor(() => expect(turns).toBe(2))
+      expect((await f.flow.send(f.makeSendInput('Write'))).ok).toBe(true)
+      expect(repo.queueState(f.sessionId).input).toBeTruthy()
+      response.resolve()
+      await vi.waitFor(() => expect(turns).toBe(3), { timeout: 3000 })
+      expect(repo.queueState(f.sessionId).input).toBeNull()
+      await writeFile(join(f.directory, 'README.md'), 'Written by Lead\n')
+      review.resolve()
+      await vi.waitFor(
+        () =>
+          expect(repo.readPersistedRunAuditEvidence(advisor.runId).gitAuditResult).toMatchObject({
+            status: 'unavailable',
+            reason: 'concurrent_write_overlap',
+          }),
+        { timeout: 3000 },
+      )
+      expect(turns).toBe(3)
+    } finally {
+      review.resolve()
+      response.resolve()
+      writing.resolve()
+    }
+    await f.waitForIdle()
+    const id = repo.listDelegationsForSession(f.sessionId)[0]!.id
+    expect(repo.getResultDelivery(id)?.leadDeliveryState).toBe('accepted')
+    expect(turns).toBe(4)
+    expect(harness.runs.at(-1)?.promptEnvelope.delegationResolution).toMatchObject({
+      workspaceChangedDuringReview: true,
+    })
+  }, 15000)
+
+  it('cancels a waiting sibling immediately and fences a stale list after a refill beside Lead', async () => {
+    const f = await createFanoutFixture()
+    const first = Promise.withResolvers<void>()
+    const others = Promise.withResolvers<void>()
+    let turns = 0,
+      started = 0
+    harness.handler = (input) => {
+      if (input.delegationId)
+        return { hold: ++started === 1 ? first.promise : others.promise, answer: 'Reviewed' }
+      if (++turns === 1)
+        return {
+          delegates: Array.from({ length: 8 }, (_, i) => ({
+            roleSlug: 'advisor',
+            goal: 'Review ' + i,
+            doneCriteria: 'Report',
+          })),
+        }
+      return { hold: others.promise, answer: 'Thanks' }
+    }
+    const repo = f.db.conversationRepository
+    try {
+      expect((await f.flow.send(f.makeSendInput('Review'))).ok).toBe(true)
+      await vi.waitFor(() => expect(started).toBe(6), { timeout: 3000 })
+      const initial = harness.runs.find((r) => r.delegationId)!
+      expect((await f.flow.send(f.makeSendInput('Stop a pending review'))).ok).toBe(true)
+      await vi.waitFor(() => expect(turns).toBe(2))
+      const caller = harness.runs.at(-1)!
+      const port = caller.host!.taskControl!
+      await vi.waitFor(() => expect(repo.findRun(caller.runId)?.dispatchPhase).toBe('accepted'))
+      const waiting = port.listActiveTasks({}).tasks.filter((t) => t.status !== 'running')
+      expect(waiting).toHaveLength(2)
+      const cancel = (
+        taskId: string,
+        executionVersion?: string,
+        nativeCallId = randomUUID() as string,
+      ) =>
+        port.cancelTask({ taskId, reason: 'Redundant', executionVersion }, { nativeCallId }).status
+      expect(cancel(randomUUID())).toBe('not_found_or_forbidden')
+      const pending = waiting[0]!,
+        refill = waiting[1]!
+      expect(cancel(pending.taskId, pending.executionVersion, 'once')).toBe('cancelled')
+      expect(() => cancel(refill.taskId, refill.executionVersion, 'once')).toThrow(/Changed task/)
+      expect(cancel(pending.taskId)).toBe('already_cancelled')
+      const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+      if (!page.ok || page.value.scope !== 'messages') throw Error('Missing messages')
+      expect(page.value.header.fanoutBatch?.members).toContainEqual(
+        expect.objectContaining({ cancelledBy: 'lead', cancelReason: 'Redundant' }),
+      )
+      first.resolve()
+      await vi.waitFor(() => expect(started).toBe(7), { timeout: 3000 })
+      expect(cancel(refill.taskId, refill.executionVersion)).toBe('not_found_or_forbidden')
+      expect(
+        port.listActiveTasks({}).tasks.find((t) => t.taskId === refill.taskId)?.executionVersion,
+      ).not.toBe(refill.executionVersion)
+      expect(cancel(refill.taskId)).toBe('not_found_or_forbidden')
+      expect(cancel(initial.delegationId!)).toBe('already_completed')
+      expect(repo.getRoleDelegation(refill.taskId)?.status).toBe('running')
+    } finally {
+      first.resolve()
+      others.resolve()
+    }
+    await f.waitForIdle()
+    expect(turns).toBe(3)
+    expect(harness.runs.at(-1)?.promptEnvelope.delegationResolutions).toContainEqual(
+      expect.objectContaining({
+        status: 'cancelled',
+        declineCode: 'lead_cancelled',
+        declineReason: 'Redundant',
+      }),
+    )
+  }, 15000)
+
+  it('normalizes legacy Lead identity and rejects overlapping batches or a second clarification', () => {
+    const cold = {
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      fanoutBatchId: 'batch',
+      delegationId: 'task',
+    }
+    const specialist = fanoutParticipant({ ...cold, roleId: 'advisor' })
+    const lead = fanoutParticipant({ ...cold, roleId: null })
+    expect(lead.actor).toBe('clarification')
+    expect(canJoinFanout([lead], fanoutParticipant(cold))).toBe(false)
+    expect(
+      canJoinFanout([specialist], fanoutParticipant({ ...cold, rolePersistence: 'persistent' })),
+    ).toBe(false)
+    expect(
+      canJoinFanout([specialist], fanoutParticipant({ ...cold, turnWriteAccess: 'write' })),
+    ).toBe(false)
+    expect(
+      canJoinFanout([specialist], fanoutParticipant({ ...cold, fanoutBatchId: 'other' })),
+    ).toBe(false)
+    expect(canJoinFanout([specialist], fanoutParticipant({ ...cold, delegationId: null }))).toBe(
+      false,
+    )
+    expect(canJoinFanout([lead, ...Array.from({ length: 6 }, () => specialist)], specialist)).toBe(
+      false,
+    )
+  })
+
+  it('admits a cold clarification beside six readers and refills a reader while the clarification runs', async () => {
+    const f = await createFanoutFixture()
+    const core: unknown = Reflect.get(f.flow, 'core')
+    if (!(core instanceof ConversationRuntimeCore)) throw Error('Missing runtime')
+    const conflict = vi.spyOn(core.activeExecutions, 'hasConflictForRun')
+    const releaseQuestion = Promise.withResolvers<void>()
+    const releaseLead = Promise.withResolvers<void>()
+    const releaseOne = Promise.withResolvers<void>()
+    const readers = Promise.withResolvers<void>()
+    // Simulate an earlier attempt draining. Release that barrier after refill to exercise
+    // both arrival orders without overriding any admission or execution decision.
+    const draining = vi
+      .spyOn(RoleDelegationExecution.prototype, 'hasUnsettledBatchEffectsForClarification')
+      .mockReturnValue(true)
+    let leadTurns = 0
+    let specialistStarts = 0
+    let clarifications = 0
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        if (input.delegationId) {
+          clarifications++
+          return {
+            hold: releaseLead.promise,
+            answer:
+              '<pact_lead_clarification>{"answer":"Only check the API."}</pact_lead_clarification>',
+          }
+        }
+        if (++leadTurns === 1)
+          return {
+            delegates: Array.from({ length: 8 }, (_, i) => ({
+              roleSlug: 'advisor',
+              goal: `Check ${i}`,
+              doneCriteria: 'Report',
+            })),
+          }
+        return { answer: 'Done' }
+      }
+      specialistStarts++
+      if (specialistStarts === 1)
+        return {
+          hold: releaseQuestion.promise,
+          answer: '<pact_needs_lead>{"question":"Which scope?"}</pact_needs_lead>',
+        }
+      return {
+        hold: specialistStarts === 2 ? releaseOne.promise : readers.promise,
+        answer: 'Reviewed',
+      }
+    }
+    try {
+      expect((await f.flow.send(f.makeSendInput('Check all eight'))).ok).toBe(true)
+      await vi.waitFor(() => expect(specialistStarts).toBe(6), { timeout: 5000 })
+      releaseQuestion.resolve()
+      await vi.waitFor(() => expect(specialistStarts).toBe(7), { timeout: 5000 })
+      expect(clarifications).toBe(0)
+      draining.mockRestore()
+      core.collaboration.schedulePendingRoutedContinuations()
+      await vi.waitFor(() => expect(clarifications).toBe(1), { timeout: 5000 })
+      expect(core.activeExecutions.forSession(f.sessionId)).toHaveLength(7)
+      releaseOne.resolve()
+      await vi.waitFor(() => expect(specialistStarts).toBe(8), { timeout: 5000 })
+      expect(core.activeExecutions.forSession(f.sessionId)).toHaveLength(7)
+      expect(core.activeExecutions.getActiveLead(f.sessionId)).toBeUndefined()
+    } finally {
+      releaseQuestion.resolve()
+      draining.mockRestore()
+      releaseOne.resolve()
+      readers.resolve()
+      releaseLead.resolve()
+    }
+    await f.waitForIdle()
+    expect(conflict.mock.results.every((result) => result.type === 'return' && !result.value)).toBe(
+      true,
+    )
+    expect([leadTurns, clarifications, specialistStarts]).toEqual([2, 1, 9])
+    const tasks = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+    expect(tasks).toHaveLength(8)
+    expect(tasks.every((t) => t.status === 'completed')).toBe(true)
+  }, 25000)
+
+  it('admits four interactive sends after four Sessions start eight delegated operations', async () => {
+    const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sessions: string[] = Array.from({ length: 9 }, () => randomUUID())
+    for (const id of sessions)
+      f.db.sessionRepository.create(
+        { id, projectId: f.projectId, title: id, createdAt: new Date().toISOString() },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+    const hold = Promise.withResolvers<void>()
+    const started = new Set<string>()
+    const delegated = new Set<string>()
+    harness.handler = (input) => {
+      if (sessions.slice(0, 4).includes(input.sessionId) && input.roleId === LEAD_ROLE_ID) {
+        if (delegated.has(input.sessionId)) return { answer: 'Final' }
+        delegated.add(input.sessionId)
+        return {
+          delegates: [1, 2].map((i) => ({
+            roleSlug: 'advisor',
+            goal: `Check ${i}`,
+            doneCriteria: 'Report',
+          })),
+        }
+      }
+      return { hold: hold.promise, answer: 'Done', onStarted: () => started.add(input.runId) }
+    }
+    try {
+      const send = (id: string) => f.flow.send(f.makeSendInput('Check', id))
+      expect((await Promise.all(sessions.slice(0, 4).map(send))).every((r) => r.ok)).toBe(true)
+      await vi.waitFor(() => expect(started.size).toBe(8), { timeout: 5000 })
+      expect((await Promise.all(sessions.slice(4, 8).map(send))).every((r) => r.ok)).toBe(true)
+      await vi.waitFor(() => expect(started.size).toBe(12), { timeout: 5000 })
+      expect(f.flow.diagnostics().adapterSlots).toBe(12)
+      expect(await send(sessions[8]!)).toMatchObject({
+        ok: false,
+        error: { code: 'AGENT_CAPACITY', messageKey: 'conversation.capacity.execution' },
+      })
+    } finally {
+      hold.resolve()
+    }
+    await f.waitForIdle(sessions[0])
+  }, 15000)
+
   it('runs 3 read-only specialists concurrently (including 2 on the same CLI), holds Barrier until all settle, and resumes Lead once with 3 delegationResolutions', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
@@ -680,7 +2005,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     }
     await f.flow.send(f.makeSendInput('Run 2 checks then stop whole session'))
     await vi.waitFor(() => expect(started2.size).toBe(2), { timeout: 5_000 })
-    const stopAll = f.flow.stop({ sessionId: f.sessionId })
+    const stopAll = f.flow.stop({ sessionId: f.sessionId, scope: 'session' })
     expect(stopAll.ok).toBe(true)
     await f.waitForIdle()
     await new Promise((r) => setTimeout(r, 150))
@@ -906,6 +2231,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         answer: 'Reviewed.',
       }
     }
+    const freeLoad = await holdTwoBackgroundWorkers(f)
     try {
       await f.flow.send(f.makeSendInput('Occupy all background slots'))
       await vi.waitFor(() => expect(active).toBe(6), { timeout: 6000 })
@@ -955,6 +2281,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       ).toBe(true)
     } finally {
       hold.resolve()
+      freeLoad()
     }
     await f.waitForIdle()
     await f.waitForIdle(sid)
@@ -1008,6 +2335,12 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         },
         { timeout: 5000 },
       )
+      const core: unknown = Reflect.get(f.flow, 'core')
+      if (!(core instanceof ConversationRuntimeCore)) throw Error('Missing core')
+      await vi.waitFor(() => expect(core.delegations.isAdvancingSession(f.sessionId)).toBe(false))
+      expect(
+        core.gate.resolveSendAdmission(f.sessionId, { allowDelegatedReaders: true }),
+      ).toMatchObject({ kind: 'queue' })
     } finally {
       hold.resolve()
     }
@@ -1690,7 +3023,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
   })
 
   it.each(['release', 'stop', 'workspace change'])(
-    'persists a write decision with eight busy slots and honors %s before dispatch',
+    'persists a write decision with twelve busy slots and honors %s before dispatch',
     async (action) => {
       const f = await createFanoutFixture({
         gitRepo: true,
@@ -1699,7 +3032,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           makeRole({ slug: 'editor', agentId: 'codex', capability: 'write', position: 2 }),
         ],
       })
-      const busy: string[] = Array.from({ length: 8 }, () => randomUUID())
+      const busy: string[] = Array.from({ length: 12 }, () => randomUUID())
       const hold = Promise.withResolvers<void>()
       let turns = 0
       harness.handler = (input) => {
@@ -1737,7 +3070,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       try {
         const sends = await Promise.all(busy.map((id) => f.flow.send(f.makeSendInput('Busy', id))))
         expect(sends.every((r) => r.ok)).toBe(true)
-        await vi.waitFor(() => expect(harness.activeRunIds.size).toBe(8), { timeout: 5000 })
+        await vi.waitFor(() => expect(harness.activeRunIds.size).toBe(12), { timeout: 5000 })
         expect(await f.flow.respondRoleDelegation(request)).toMatchObject({ ok: true })
         expect(repo.getRoleDelegation(request.delegationId)).toMatchObject({
           status: 'approved',
@@ -1779,13 +3112,13 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       expect(harness.runs.filter((r) => r.roleSlug === 'editor')).toHaveLength(
         action === 'release' ? 1 : 0,
       )
-      expect(harness.peakConcurrency).toBeLessThanOrEqual(8)
+      expect(harness.peakConcurrency).toBeLessThanOrEqual(12)
       expect(turns).toBe(action === 'release' ? 2 : 1)
     },
     20000,
   )
 
-  it('enforces unified 8/6/2 global admission without starving foreground sessions, then drains remaining fan-out specialists', async () => {
+  it('enforces unified 12/8/4 global admission without starving foreground sessions, then drains remaining fan-out specialists', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
       advisorAgent: 'codex',
@@ -1795,9 +3128,9 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       ],
     })
     const createdAt = new Date().toISOString()
-    // 6 busy sibling foreground sessions leave min(8 - 6, 6 - 0) = 2 slots for background read-only fan-out
-    // (total peak concurrency bounded by 8, with the 3rd specialist queued until capacity frees).
-    const siblingSessionIds: string[] = Array.from({ length: 6 }, () => randomUUID())
+    // 10 busy sibling foreground sessions leave min(12 - 10, 8 - 0) = 2 slots for background read-only fan-out
+    // (total peak concurrency bounded by 12, with the 3rd specialist queued until capacity frees).
+    const siblingSessionIds: string[] = Array.from({ length: 10 }, () => randomUUID())
     for (const [index, siblingId] of siblingSessionIds.entries()) {
       f.db.sessionRepository.create(
         { id: siblingId, projectId: f.projectId, title: `Busy Sibling ${index + 1}`, createdAt },
@@ -1846,26 +3179,26 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       }
     }
 
-    // Occupy 6 foreground operation slots in sibling sessions (2 global slots remain for background read-only).
+    // Occupy 10 foreground operation slots in sibling sessions (2 global slots remain for background read-only).
     const siblingResults = await Promise.all(
       siblingSessionIds.map((siblingId) =>
         f.flow.send(f.makeSendInput('Long sibling work', siblingId)),
       ),
     )
     expect(siblingResults.every((r) => r.ok)).toBe(true)
-    await vi.waitFor(() => expect(startedSiblings.size).toBe(6), { timeout: 2_500 })
+    await vi.waitFor(() => expect(startedSiblings.size).toBe(10), { timeout: 2_500 })
 
-    // Trigger 3-way read-only fan-out in main session while 6 foreground slots are occupied.
+    // Trigger 3-way read-only fan-out in main session while 10 foreground slots are occupied.
     const mainRes = await f.flow.send(f.makeSendInput('Fan out 3 checks under load'))
     expect(mainRes.ok).toBe(true)
 
     await vi.waitFor(() => expect(startedSpecialists.size).toBe(2), { timeout: 2_500 })
-    // Give microtasks a brief tick to prove the 8-slot global cap holds at 2 active specialists (8 total ops).
+    // Give microtasks a brief tick to prove the 12-slot global cap holds at 2 active specialists (12 total ops).
     await new Promise((r) => setTimeout(r, 120))
     expect(startedSpecialists.size).toBe(2)
-    expect(harness.peakConcurrency).toBeLessThanOrEqual(8)
+    expect(harness.peakConcurrency).toBeLessThanOrEqual(12)
 
-    // Release the 6 busy sibling sessions -> 3rd fan-out specialist drains and Lead converges!
+    // Release the 10 busy sibling sessions -> 3rd fan-out specialist drains and Lead converges!
     for (const gate of busyGates) gate.resolve()
     await vi.waitFor(
       () => expect([...startedSpecialists].toSorted()).toEqual(['advisor', 'perf', 'security']),
@@ -2053,9 +3386,11 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       expect((await f.flow.send(f.makeSendInput('Check independent sources'))).ok).toBe(true)
       await vi.waitFor(
         () =>
-          expect(harness.runs.filter((r) => r.roleId === LEAD_ROLE_ID)).toHaveLength(
-            1 + Math.ceil(total / 16),
-          ),
+          expect(
+            harness.runs.filter(
+              (r) => r.roleId === LEAD_ROLE_ID && r.runPurpose !== 'incremental_triage',
+            ),
+          ).toHaveLength(1 + Math.ceil(total / 16)),
         { timeout: 45000 },
       )
       await f.waitForIdle()
@@ -2076,7 +3411,9 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         sql`SELECT count(*) AS total FROM conversation_run_source_refs ref JOIN conversation_messages m ON m.id=ref.source_message_id JOIN agent_runs a ON a.id=m.run_id WHERE a.delegation_id IS NOT NULL AND m.role='assistant' AND ref.batch_id IS NULL`,
       )
       expect(reportCount?.total).toBe(total)
-      const resumes = harness.runs.filter((r) => r.roleId === LEAD_ROLE_ID).slice(1)
+      const resumes = harness.runs
+        .filter((r) => r.roleId === LEAD_ROLE_ID && r.runPurpose !== 'incremental_triage')
+        .slice(1)
       for (const [idx, run] of resumes.entries()) {
         const envelope = run.promptEnvelope
         const results = envelope.delegationResolutions!
@@ -2578,7 +3915,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(triageRes?.repoModifiedCount).toBeGreaterThanOrEqual(1)
   }, 15_000)
 
-  it('runs 16-member fan-out under 8/6/2 foreground reserve, enforces skip_queued CAS + non-ban, fits 64 KiB patch & 8 KiB batch projection, and preserves Lead warm adapter', async () => {
+  it('runs 16-member fan-out under 12/8/4 foreground reserve, enforces skip_queued CAS + non-ban, fits 64 KiB patch & 8 KiB batch projection, and preserves Lead warm adapter', async () => {
     const f = await createFanoutFixture({
       leadAgent: 'claude',
       advisorAgent: 'codex',
@@ -2652,12 +3989,12 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     const mainRes = await f.flow.send(f.makeSendInput('Run 16-member read-only audit'))
     expect(mainRes.ok).toBe(true)
 
-    // 1. Background read-only concurrency caps at 6 (leaving 10 queued and 2 foreground slots open).
+    // The per-session ceiling still leaves 10 queued.
     await vi.waitFor(() => expect(peakBg).toBe(6), { timeout: 4_000 })
     await new Promise((r) => setTimeout(r, 120))
     expect(peakBg).toBe(6)
 
-    // 2. Both reserved foreground slots immediately admit user sends while 6 specialists are active!
+    // Foreground requests can start alongside the six specialists.
     const fgResults = await Promise.all(
       fgSessions.map((sid) => f.flow.send(f.makeSendInput('Urgent foreground task', sid))),
     )
@@ -2883,6 +4220,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       return { answer: `B done` }
     }
 
+    const freeLoad = await holdTwoBackgroundWorkers(f)
     expect((await f.flow.send(f.makeSendInput('Start A fanout', sessionA))).ok).toBe(true)
     await vi.waitFor(
       () => {
@@ -2909,6 +4247,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       },
       { timeout: 10_000 },
     )
+    freeLoad()
     // Release remaining A slots and drain cleanly.
     const releaseAll = () => {
       while (releaseA.length > 0) releaseA.shift()!()
@@ -3154,6 +4493,131 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     }
   }, 30_000)
 
+  it('admits six readers, a leased writer and one coordinating Lead at the eight-operation session ceiling', async () => {
+    const f = await createFanoutFixture({
+      gitRepo: true,
+      leadPermissionMode: 'auto',
+      extraRoles: [
+        {
+          ...makeRole({ slug: 'editor', position: 2, capability: 'write', agentId: 'codex' }),
+          writeScope: ['src/**'],
+        },
+      ],
+    })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const readers = Promise.withResolvers<void>(),
+      writer = Promise.withResolvers<void>(),
+      lead = Promise.withResolvers<void>()
+    let turns = 0
+    harness.handler = (input) => {
+      if (input.roleSlug === 'editor') return { hold: writer.promise }
+      if (input.roleId !== LEAD_ROLE_ID) return { hold: readers.promise }
+      if (++turns === 1)
+        return {
+          delegates: Array.from({ length: 6 }, (_, i) => ({
+            roleSlug: 'advisor',
+            goal: 'Read ' + i,
+            doneCriteria: 'Report',
+          })),
+        }
+      if (turns === 2)
+        return { delegates: [{ roleSlug: 'editor', goal: 'Edit', doneCriteria: 'Test' }] }
+      return { hold: lead.promise }
+    }
+    try {
+      expect((await f.flow.send(f.makeSendInput('Check'))).ok).toBe(true)
+      await vi.waitFor(() => expect(harness.runs.filter((r) => r.delegationId)).toHaveLength(6), {
+        timeout: 6000,
+      })
+      expect((await f.flow.send(f.makeSendInput('Delegate edit'))).ok).toBe(true)
+      await vi.waitFor(() => expect(core.gate.liveWriterId(f.sessionId)).toBeTruthy(), {
+        timeout: 6000,
+      })
+      expect(core.gate.availableSlots('background', f.sessionId)).toBe(0)
+      expect((await f.flow.send(f.makeSendInput('Status'))).ok).toBe(true)
+      await vi.waitFor(() => expect(turns).toBe(3))
+      expect(harness.runs.at(-1)).toMatchObject({
+        requireBlockingReadOnlyHook: true,
+        turnWriteAccess: 'read_only',
+      })
+      expect(core.gate.operationCount()).toBe(8)
+      expect(core.gate.availableSlots('foreground', f.sessionId)).toBe(0)
+    } finally {
+      writer.resolve()
+      lead.resolve()
+      readers.resolve()
+    }
+    await f.waitForIdle()
+  }, 20000)
+  it('reserves the last background slot for the next eligible writer ahead of reader refill', async () => {
+    const f = await createFanoutFixture({ gitRepo: true })
+    const id = randomUUID()
+    const lead = {
+      agentId: 'claude' as const,
+      permissionMode: 'auto' as const,
+      model: null,
+      effort: null,
+    }
+    f.db.sessionRepository.create(
+      { id, projectId: f.projectId, title: 'Ready writer', createdAt: new Date().toISOString() },
+      {
+        lead,
+        roles: [
+          defaultBuiltInAdvisorRole('codex'),
+          {
+            ...makeRole({ slug: 'writer', agentId: 'codex', capability: 'write', position: 2 }),
+            writeScope: ['src/**'],
+          },
+        ],
+      },
+    )
+    const workers: ReturnType<typeof Promise.withResolvers<void>>[] = []
+    const issued = new Set<string>()
+    const order: string[] = []
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID) {
+        if (issued.has(input.sessionId)) return { answer: 'Complete' }
+        issued.add(input.sessionId)
+        return {
+          delegates:
+            input.sessionId === id
+              ? [{ roleSlug: 'writer', goal: 'Edit', doneCriteria: 'Report' }]
+              : Array.from({ length: 10 }, (_, i) => ({
+                  roleSlug: 'advisor',
+                  goal: 'Check ' + i,
+                  doneCriteria: 'Report',
+                })),
+        }
+      }
+      order.push(input.sessionId)
+      if (input.sessionId === id) return { answer: 'Writer done' }
+      const hold = Promise.withResolvers<void>()
+      workers.push(hold)
+      return { hold: hold.promise }
+    }
+    const releaseLoad = await holdTwoBackgroundWorkers(f)
+    try {
+      expect((await f.flow.send(f.makeSendInput('Check sources'))).ok).toBe(true)
+      await vi.waitFor(() => expect(workers).toHaveLength(6), { timeout: 6000 })
+      expect((await f.flow.send(f.makeSendInput('Edit', id))).ok).toBe(true)
+      await vi.waitFor(
+        () =>
+          expect(f.db.conversationRepository.listDelegationsForSession(id)[0]?.status).toBe(
+            'queued_on_turn',
+          ),
+        { timeout: 3000 },
+      )
+      workers[0]!.resolve()
+      await vi.waitFor(() => expect(order.length).toBeGreaterThan(6), { timeout: 6000 })
+      expect(order[6]).toBe(id)
+    } finally {
+      releaseLoad()
+      for (const w of workers) w.resolve()
+      harness.handler = () => ({ answer: 'Done' })
+    }
+    await f.waitForIdle()
+  }, 20000)
+
   it('closes Astra R2 runtime invariants: live pending_lead exiting during auto-pause converges (R2-6), single non-batch delegation wins fair slot over batch refill (R2-8), and Lead CLI switch cancels superseded clarification without doomed micro-turn (R2-9)', async () => {
     const extraRoles = [
       makeRole({ slug: 'security', agentId: 'codex', capability: 'read_only', position: 2 }),
@@ -3177,7 +4641,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       return id
     }
 
-    // 1. R2-8: Session A has 8-item fan-out batch saturating all 6 background slots; Session B has
+    // 1. R2-8: Session A has 8-item fan-out batch saturating all 6 remaining background slots; Session B has
     // a SINGLE non-batch read-only delegation (fanoutBatchId = null). Releasing 1 slot of A must
     // synchronously award the freed slot to Session B instead of letting A steal it.
     const sessionA = f.sessionId
@@ -3225,6 +4689,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       return { answer: 'ok' }
     }
 
+    const freeLoad = await holdTwoBackgroundWorkers(f)
     expect((await f.flow.send(f.makeSendInput('Start A 8-batch', sessionA))).ok).toBe(true)
     await vi.waitFor(() => expect(releaseA.length).toBe(6), { timeout: 10_000 })
 
@@ -3243,6 +4708,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     await vi.waitFor(() => expect(launchOrder.includes('B')).toBe(true), { timeout: 10_000 })
     // B must be the 7th launch (index 6), before A refills its 7th sibling!
     expect(launchOrder[6]).toBe('B')
+    freeLoad()
     const drainA = () => {
       while (releaseA.length > 0) releaseA.shift()!()
     }

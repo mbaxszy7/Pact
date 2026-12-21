@@ -349,6 +349,7 @@ export class AgyLifecycleCoordinator {
       )
     }
     const lease = await this.runtime.pool.acquire({
+      runId: input.operationId,
       cwd: input.cwd,
       permissionScope: 'standard',
       permissionMode: input.permissionMode,
@@ -455,6 +456,7 @@ export class AgyLifecycleCoordinator {
       )
     }
     const lease = await this.runtime.pool.acquire({
+      runId: input.operationId,
       cwd: input.cwd,
       permissionScope: 'standard',
       permissionMode: input.permissionMode,

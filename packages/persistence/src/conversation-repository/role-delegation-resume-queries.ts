@@ -8,6 +8,7 @@ import {
   type DelegationOutcomeCode,
   type DelegationOutcomeKind,
   isDelegationResult,
+  isDelegationEntryUnsettled,
   delegationPermissionMode,
   CONFIRMED_UNSTARTED_SETTLED_EFFECTS_REASONS,
   decodeDelegationResumeFailure,
@@ -33,7 +34,6 @@ import {
   collaborationActionReceipts,
   collaborationInputs,
   conversationInputBatches,
-  conversationRunSourceRefs,
   roleDelegations,
   sessions,
   sessionSettingsRevisions,
@@ -42,18 +42,29 @@ import {
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
+import { handoffRange } from './context-engine-queries.js'
 import {
   claimHandoffDeferral,
   handoffKey,
   admitsDelegationBackground,
   type ResumeRevertDisposition,
 } from './delegation-background.js'
-import { hasNewerIndependentUserTurnTx, unstartedWriteFilter } from './delegation-user-input.js'
+import { freezeReportRef } from './delegation-report-queries.js'
+import { unstartedWriteFilter } from './delegation-user-input.js'
 import {
   parseDelegationClarification,
   restoreTailClarificationTx,
 } from './fanout-delegation-queries.js'
+import { claimTriageNotes } from './incremental-triage-queries.js'
 import { clearPassiveLeadRecoveryForManualResumeTx } from './native-recovery-block-queries.js'
+import {
+  claimResultDeliveries,
+  recoverResultDeliveries,
+  hasAcceptedDelivery,
+  supersedeResults,
+  revokeOrdinaryDeliveries,
+  getResultDelivery,
+} from './result-delivery.js'
 import { briefConflictOutcome } from './role-delegation-audit-queries.js'
 import {
   countRootDelegationUsage,
@@ -77,17 +88,10 @@ import {
 export { clearStaleDelegationResumeFailuresTx } from './helpers.js'
 
 function isDelegationUnsettled(row: typeof roleDelegations.$inferSelect): boolean {
-  if (row.status === 'cancelled') return false
-  if (
-    row.status === 'queued_on_turn' ||
-    row.status === 'awaiting_approval' ||
-    row.status === 'approved' ||
-    row.status === 'running'
-  ) {
-    return true
-  }
-  const clar = parseDelegationClarification(row.clarificationJson)
-  return clar?.status === 'pending_lead' || clar?.status === 'pending_user'
+  return isDelegationEntryUnsettled({
+    status: row.status,
+    clarification: parseDelegationClarification(row.clarificationJson),
+  })
 }
 
 /**
@@ -194,12 +198,15 @@ export function beginDelegationResumeLeadRun(
     readonly delegationId: string
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
     readonly yieldOnly?: boolean | undefined
+    readonly writerActiveReadOnly?: boolean
+    readonly expectedResultRevision?: number | undefined
     readonly expectedHandoff?: import('@pact/contracts').ExpectedBackgroundHandoff | undefined
     readonly trigger?: 'automatic' | 'manual_retry'
   },
 ):
   | {
       readonly run: AgentRun
+      readonly intentChanged: boolean
       readonly delegation: StoredRoleDelegationRecord
       readonly delegationOutcome?: DelegationOutcome | undefined
       readonly patch: ConversationPatch
@@ -226,6 +233,11 @@ export function beginDelegationResumeLeadRun(
       .where(eq(roleDelegations.id, input.delegationId))
       .get()
     if (!candidate) return undefined
+    if (
+      input.expectedResultRevision !== undefined &&
+      getResultDelivery(transaction, candidate.id)?.resultRevision !== input.expectedResultRevision
+    )
+      throw new RunOperationConflictError('The selected result changed during preparation.')
 
     let delegation: typeof roleDelegations.$inferSelect | undefined
     let batchRows: Array<typeof roleDelegations.$inferSelect> = []
@@ -271,6 +283,7 @@ export function beginDelegationResumeLeadRun(
         !siblings.some(isDelegationResult) ||
         hasSupersededParent(siblings, candidate.parentRunId)
       ) {
+        supersedeResults(transaction, siblings)
         transaction
           .update(roleDelegations)
           .set({ resumeClaimedAt: now, updatedAt: now })
@@ -373,6 +386,7 @@ export function beginDelegationResumeLeadRun(
         LIMIT 1
       `)
       if (stopRevokedRow) {
+        supersedeResults(transaction, siblings)
         transaction
           .update(roleDelegations)
           .set({ resumeClaimedAt: now, updatedAt: now })
@@ -431,7 +445,10 @@ export function beginDelegationResumeLeadRun(
       if (delegation) batchRows = [delegation]
     }
     if (!delegation) return undefined
-    if (deliveryParentExpired(host, transaction, delegation)) return undefined
+    if (deliveryParentExpired(host, transaction, delegation)) {
+      supersedeResults(transaction, batchRows)
+      return undefined
+    }
 
     const activeRun = transaction
       .select({ id: agentRuns.id })
@@ -452,6 +469,7 @@ export function beginDelegationResumeLeadRun(
     const session = transaction
       .select({
         id: sessions.id,
+        intentRevision: sessions.intentRevision,
         parentSessionId: sessions.parentSessionId,
         status: sessions.status,
         settingsRevision: sessions.settingsRevision,
@@ -460,6 +478,7 @@ export function beginDelegationResumeLeadRun(
       .where(eq(sessions.id, delegation.sessionId))
       .get()
     if (!session || session.status === 'archived') {
+      supersedeResults(transaction, batchRows)
       return undefined
     }
 
@@ -520,6 +539,7 @@ export function beginDelegationResumeLeadRun(
         host.workflowInputResult(delegation.parentRunId) !== undefined ||
         host.workflowPlanHasUnansweredInput(delegation.parentRunId)
       if (parentWorkflowProgressed) {
+        supersedeResults(transaction, batchRows)
         if (currentTask && awaitingMatch) {
           saveCollaboration(host, {
             ...currentTask,
@@ -599,6 +619,7 @@ export function beginDelegationResumeLeadRun(
         (!currentTask.openMode && currentTask.automation === 'paused') ||
         inputSequenceAdvanced
       if (planResumeInvalidated) {
+        supersedeResults(transaction, batchRows)
         // Clear stale awaitingDelegationId while preserving reviewerRebindRequired / pending input
         // so the rebind action or queued M2 reply dispatcher takes over cleanly (S2-F4).
         saveCollaboration(host, {
@@ -626,9 +647,13 @@ export function beginDelegationResumeLeadRun(
     // if either the parent Lead Run or the current committed revision is read-only, or while
     // an unfinished non-Open Mode /plan or /review task is active on this session.
     const parentRun = host.findRun(delegation.parentRunId)
-    if (!admitsDelegationBackground(host, delegation, input.expectedHandoff))
+    if (!admitsDelegationBackground(host, delegation, false, input.expectedHandoff))
       throw new RunOperationConflictError('Lead background ownership changed before resume.')
+    const intentChanged = batchRows.some((row) => row.intentRevision !== session.intentRevision)
     const forceReadOnly = Boolean(
+      input.expectedHandoff ||
+      input.writerActiveReadOnly ||
+      intentChanged ||
       revRow.leadCapability === 'read_only' ||
       parentRun?.turnWriteAccess === 'read_only' ||
       parentRun?.roleCapability === 'read_only' ||
@@ -639,7 +664,9 @@ export function beginDelegationResumeLeadRun(
         !currentTask.openMode),
     )
     const resumedRoleCapability =
-      revRow.leadCapability === 'read_only' || parentRun?.roleCapability === 'read_only'
+      intentChanged ||
+      revRow.leadCapability === 'read_only' ||
+      parentRun?.roleCapability === 'read_only'
         ? 'read_only'
         : 'write'
     const leadBindingGeneration =
@@ -722,6 +749,7 @@ export function beginDelegationResumeLeadRun(
         parentReceipt.taskId !== nextTask.id ||
         parentReceipt.rootReceiptId !== parentAuth.userAuthority.rootReceiptId)
     ) {
+      supersedeResults(transaction, batchRows)
       saveCollaboration(host, {
         ...currentTask,
         awaitingDelegationId: undefined,
@@ -783,6 +811,7 @@ export function beginDelegationResumeLeadRun(
           })()
         : undefined
     if (nextTask && currentTask && !resolvedWorkflowBatch) {
+      supersedeResults(transaction, batchRows)
       saveCollaboration(host, {
         ...currentTask,
         awaitingDelegationId: undefined,
@@ -796,6 +825,7 @@ export function beginDelegationResumeLeadRun(
     }
 
     const strictFrozenResume = Boolean(
+      intentChanged ||
       session.parentSessionId !== null ||
       resumingPlanDraft ||
       (nextTask && !['implement', 'repair', 'collaborate'].includes(nextTask.stage)) ||
@@ -819,6 +849,13 @@ export function beginDelegationResumeLeadRun(
         roleId: LEAD_ROLE_ID,
         roleSlug: LEAD_ROLE_ID,
         roleDisplayName: 'Lead',
+        runPurpose: 'delegation_synthesis',
+        handoffCursorSequence: handoffRange(
+          host,
+          delegation.sessionId,
+          revRow.leadAgentId,
+          LEAD_ROLE_ID,
+        ).afterSequence,
         roleCapability: resumedRoleCapability,
         rolePersistence: 'persistent',
         contextMode: 'incremental_handoff',
@@ -841,6 +878,8 @@ export function beginDelegationResumeLeadRun(
         updatedAt: now,
       })
       .run()
+    const deliveries = claimResultDeliveries(transaction, batchRows, runId, session.intentRevision)
+    claimTriageNotes(transaction, delegation.sessionId, delegation.fanoutBatchId, runId)
     host.freezeRunSources(runId, input.handoffSourceRefs ?? [])
     ensureRootUserBatchGrantTx(
       host,
@@ -951,6 +990,10 @@ export function beginDelegationResumeLeadRun(
       payload: JSON.stringify({
         ...(input.expectedHandoff ? { handoffKey: handoffKey(input.expectedHandoff) } : {}),
         delegationId: delegation.id,
+        originRunId: delegation.parentRunId,
+        intentRevision: session.intentRevision,
+        intentChanged,
+        results: deliveries.map(({ taskId, resultRevision }) => ({ taskId, resultRevision })),
         targetRoleSlug: delegation.targetRoleSlug,
         delegationStatus: delegation.status,
         ...(delegation.fanoutBatchId
@@ -960,72 +1003,10 @@ export function beginDelegationResumeLeadRun(
       createdAt: now,
     })
 
-    const freezeReportRef = (
-      row: typeof roleDelegations.$inferSelect,
-    ): import('@pact/contracts').CollaborationDocument | undefined => {
-      if (!row.specialistRunId) return undefined
-      const specialistRun = host.findRun(row.specialistRunId)
-      if (!specialistRun?.responseMessageId) return undefined
-      const doc = host.messageDocument(
-        row.sessionId,
-        specialistRun.id,
-        specialistRun.responseMessageId,
-      )
-      if (!doc) return undefined
-      const existingRef = transaction
-        .select({
-          sourceRevision: conversationRunSourceRefs.sourceRevision,
-          batchId: conversationRunSourceRefs.batchId,
-          documentsJson: conversationRunSourceRefs.documentsJson,
-        })
-        .from(conversationRunSourceRefs)
-        .where(
-          and(
-            eq(conversationRunSourceRefs.runId, runId),
-            eq(conversationRunSourceRefs.sourceMessageId, specialistRun.responseMessageId),
-          ),
-        )
-        .get()
-      const existingDocs: unknown[] = []
-      if (existingRef?.documentsJson) {
-        try {
-          const parsed: unknown = JSON.parse(existingRef.documentsJson)
-          if (Array.isArray(parsed)) {
-            existingDocs.push(...parsed)
-          }
-        } catch {
-          // Ignore malformed legacy document metadata and append reportRef cleanly.
-        }
-      }
-      const alreadyHasReport = existingDocs.some((entry) => {
-        if (!entry || typeof entry !== 'object') return false
-        const source: unknown = Reflect.get(entry, 'source')
-        return Boolean(source && typeof source === 'object' && Reflect.get(source, 'id') === doc.id)
-      })
-      const mergedDocumentsJson = alreadyHasReport
-        ? existingRef!.documentsJson
-        : JSON.stringify([...existingDocs, { key: 'body', source: doc }])
-      transaction
-        .insert(conversationRunSourceRefs)
-        .values({
-          runId,
-          sourceMessageId: specialistRun.responseMessageId,
-          sourceRevision: existingRef?.sourceRevision ?? 1,
-          batchId: existingRef?.batchId ?? null,
-          documentsJson: mergedDocumentsJson,
-        })
-        .onConflictDoUpdate({
-          target: [conversationRunSourceRefs.runId, conversationRunSourceRefs.sourceMessageId],
-          set: { documentsJson: mergedDocumentsJson },
-        })
-        .run()
-      return doc
-    }
-
     const batchDelegations = batchRows.map((row) => ({
       row:
         row.id === delegation.id ? (updatedDelegation ?? row) : { ...row, resumeLeadRunId: runId },
-      reportRef: freezeReportRef(row),
+      reportRef: freezeReportRef(host, transaction, runId, row),
     }))
     const reportRef = batchDelegations.find((entry) => entry.row.id === delegation.id)?.reportRef
 
@@ -1045,6 +1026,7 @@ export function beginDelegationResumeLeadRun(
         : undefined
     return {
       run: startedRun,
+      intentChanged,
       delegationOutcome: event
         ? delegationOutcomeSchema.safeParse(JSON.parse(event.payload).delegationOutcome).data
         : undefined,
@@ -1079,6 +1061,7 @@ export function beginDelegationResumeLeadRun(
   }
   return {
     run: claimed.run,
+    intentChanged: claimed.intentChanged,
     delegation: toDelegationRecord(claimed.delegation),
     delegationOutcome: claimed.delegationOutcome,
     patch,
@@ -1435,20 +1418,24 @@ export function retryDelegationResume(
       throw new RunOperationConflictError('Stopped delegations cannot be resumed automatically.')
     }
 
-    if (
-      activeRecoverableRows.every(
-        (entry) => entry.resumeClaimedAt === null && entry.resumeFailedAt === null,
-      )
-    ) {
-      return { action: 'already_pending' as const, row: activeTargetRow }
-    }
-
+    const alreadyPending = activeRecoverableRows.every(
+      (entry) => entry.resumeClaimedAt === null && entry.resumeFailedAt === null,
+    )
     const hasRecoverableFailure = activeRecoverableRows.some(
       (entry) => entry.resumeFailedAt !== null && entry.resumeLeadRunId === null,
     )
-    if (!hasRecoverableFailure) {
+    if (!alreadyPending && !hasRecoverableFailure) {
       throw new RunOperationConflictError('This delegation is not waiting for resume recovery.')
     }
+    // Retry is fenced by the result itself. A pre-dispatch failure of a late
+    // synthesis can legitimately occur after the next user input.
+    if (
+      activeRecoverableRows.some(
+        (row) => getResultDelivery(transaction, row.id)?.leadDeliveryState !== 'pending',
+      )
+    )
+      throw new RunOperationConflictError('The result is no longer available for retry.')
+    if (alreadyPending) return { action: 'already_pending' as const, row: activeTargetRow }
 
     const batchIds = activeBatchRows.map((entry) => entry.id)
     const wasBreakerPause =
@@ -1462,18 +1449,6 @@ export function retryDelegationResume(
         fanoutBatchId: activeTargetRow.fanoutBatchId,
         delegationId: activeTargetRow.id,
       })
-    if (
-      hasNewerIndependentUserTurnTx(
-        transaction,
-        input.sessionId,
-        activeTargetRow.rootUserMessageId,
-        true,
-      )
-    ) {
-      throw new RunOperationConflictError(
-        'A newer user message has already been sent in this Session.',
-      )
-    }
     if (deliveryParentExpired(host, transaction, activeTargetRow))
       throw new RunOperationConflictError(
         'A newer run has already started in this Session since this delegation paused.',
@@ -1769,6 +1744,8 @@ export function cancelDelegationsForStop(
     // confirmed-unstarted Lead resume Run (e.g., failed pre-dispatch before settlement revert ran)
     // so Stop-before-revert and revert-before-Stop converge to identical zero-retry durability.
     if (target.scope === 'session') {
+      revokeOrdinaryDeliveries(transaction, sessionId)
+      supersedeResults(transaction, unclaimedResumes)
       const boundRecoverableRows = transaction
         .select({
           id: roleDelegations.id,
@@ -2153,7 +2130,11 @@ function revertUnstartedDelegationResumeLeadRunTx(
     .from(agentRuns)
     .where(and(eq(agentRuns.id, input.runId), eq(agentRuns.sessionId, input.sessionId)))
     .get()
-  if (!run || !isRunConfirmedUnstartedForResumeRevert(host, run, Boolean(input.requireTerminal))) {
+  if (
+    !run ||
+    hasAcceptedDelivery(transaction, run.id) ||
+    !isRunConfirmedUnstartedForResumeRevert(host, run, Boolean(input.requireTerminal))
+  ) {
     return false
   }
   const matchingDelegations = transaction
@@ -2175,6 +2156,13 @@ function revertUnstartedDelegationResumeLeadRunTx(
     .orderBy(asc(roleDelegations.turnSequenceOrdinal), asc(roleDelegations.id))
     .all()
   if (matchingDelegations.length === 0) return false
+  const yieldUser = input.disposition === 'yield_user'
+  if (
+    yieldUser &&
+    (matchingDelegations.length < 2 ||
+      matchingDelegations.some((t) => t.capability !== 'read_only' || !t.fanoutBatchId))
+  )
+    return false
   const now = new Date().toISOString()
   transaction
     .update(agentRuns)
@@ -2212,9 +2200,10 @@ function revertUnstartedDelegationResumeLeadRunTx(
     .map((row) => row.id)
   const first = matchingDelegations[0]!
   const defer =
-    input.disposition === 'defer_handoff' &&
     recoverableIds.length > 0 &&
-    claimHandoffDeferral(host, run, first.parentRunId, first.fanoutBatchId ?? first.id, now)
+    (yieldUser ||
+      (input.disposition === 'defer_handoff' &&
+        claimHandoffDeferral(host, run, first.parentRunId, first.fanoutBatchId ?? first.id, now)))
   let reissuedRetryCount = 0
   if (recoverableIds.length > 0) {
     const reissuedRows = transaction
@@ -2239,6 +2228,14 @@ function revertUnstartedDelegationResumeLeadRunTx(
       )
       .returning({ id: roleDelegations.id })
       .all()
+    recoverResultDeliveries(
+      transaction,
+      run.id,
+      reissuedRows.map((row) => row.id),
+    )
+    transaction.run(
+      sql`UPDATE incremental_triages SET lead_run_id=NULL WHERE session_id=${input.sessionId} AND batch_id=${first.fanoutBatchId ?? null} AND lead_run_id=${run.id}`,
+    )
     reissuedRetryCount = reissuedRows.length
   }
 
@@ -2336,7 +2333,7 @@ function revertUnstartedDelegationResumeLeadRunTx(
     payload: JSON.stringify({
       delegationId: input.delegationId ?? matchingDelegations[0]!.id,
       batchDelegationIds: allMatchedIds,
-      disposition: defer ? 'defer_handoff' : 'manual_retry',
+      disposition: defer ? input.disposition : 'manual_retry',
       reason: safeReason,
     }),
     createdAt: now,

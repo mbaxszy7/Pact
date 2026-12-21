@@ -11,9 +11,16 @@ import type {
 } from '@pact/contracts'
 
 import { LocaleProvider } from '../../i18n/LocaleProvider'
+import {
+  canStopSpecialistIndividually,
+  hasActiveDelegatedReadOnlyWorkers,
+  needsStandaloneSpecialistPlaceholderRow,
+  resolveActiveConversationRun,
+} from './conversation-view-helpers'
 import { DelegationClarificationDock } from './DelegationClarificationDock'
 import { DelegationProposalBar } from './DelegationProposalBar'
 import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
+import { PreStartDelegationRow } from './PreStartDelegationRow'
 import { SpecialistDetailPanel } from './SpecialistDetailPanel'
 import { useScopedCleanBriefState } from './useConversationComposerController'
 
@@ -1178,5 +1185,417 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     expect(await zhView.findByText(/上一次编辑任务中断且状态未确认/)).toBeTruthy()
     expect(zhView.getByRole('button', { name: '仅允许本次' })).toBeTruthy()
     expect(zhView.queryByRole('button', { name: /本会话允许/ })).toBeNull()
+  })
+
+  it('decouples Lead busy state from active delegated read-only workers and preserves Lead Stop isolation', () => {
+    const readonlyWorker = makeRun({
+      id: 'run-worker-ro-1',
+      status: 'running',
+      roleId: 'builtin:advisor',
+      roleSlug: 'advisor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      delegationId: 'del-ro-1',
+      fanoutBatchId: 'batch-ro-1',
+    })
+    const clarificationRun = makeRun({
+      id: 'run-clarify-1',
+      status: 'running',
+      roleId: 'lead',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      delegationId: 'del-ro-1',
+      fanoutBatchId: undefined,
+    })
+    const leadRun = makeRun({
+      id: 'run-lead-active',
+      status: 'running',
+      roleId: 'lead',
+      roleSlug: undefined,
+      roleDisplayName: undefined,
+      roleCapability: undefined,
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      delegationId: undefined,
+      fanoutBatchId: undefined,
+    })
+    const writerWorker = makeRun({
+      id: 'run-worker-write-1',
+      status: 'running',
+      roleId: 'role-coder',
+      roleSlug: 'coder',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      delegationId: 'del-w-1',
+      fanoutBatchId: undefined,
+    })
+
+    const baseSnapshot = {
+      runs: [readonlyWorker, clarificationRun],
+      delegations: [],
+      nativeContexts: [],
+    }
+
+    // Read-only specialists and ephemeral clarification runs must NOT lock Lead's Composer.
+    expect(resolveActiveConversationRun(baseSnapshot, readonlyWorker)).toBeUndefined()
+    expect(hasActiveDelegatedReadOnlyWorkers(baseSnapshot)).toBe(true)
+
+    // When Lead runs concurrently with read-only workers, Stop targets Lead only.
+    const concurrentSnapshot = {
+      runs: [readonlyWorker, leadRun],
+      delegations: [],
+      nativeContexts: [],
+    }
+    expect(resolveActiveConversationRun(concurrentSnapshot, readonlyWorker)?.id).toBe(
+      'run-lead-active',
+    )
+    expect(hasActiveDelegatedReadOnlyWorkers(concurrentSnapshot)).toBe(true)
+
+    // Delegated writable workers also keep Lead's Composer unlocked (writer-active read-only mode)
+    // and expose individual Stop + standalone placeholder rows, whereas direct user @coder stays foreground.
+    const writerSnapshot = {
+      runs: [writerWorker],
+      delegations: [],
+      nativeContexts: [],
+    }
+    expect(resolveActiveConversationRun(writerSnapshot, writerWorker)).toBeUndefined()
+    expect(hasActiveDelegatedReadOnlyWorkers(writerSnapshot)).toBe(false)
+    expect(canStopSpecialistIndividually(writerWorker)).toBe(true)
+    expect(needsStandaloneSpecialistPlaceholderRow(writerWorker, undefined)).toBe(true)
+
+    const directWriterRun = makeRun({
+      ...writerWorker,
+      id: 'run-direct-write-1',
+      delegationId: undefined,
+    })
+    expect(
+      resolveActiveConversationRun({ runs: [directWriterRun], nativeContexts: [] }, directWriterRun)
+        ?.id,
+    ).toBe('run-direct-write-1')
+    expect(canStopSpecialistIndividually(directWriterRun)).toBe(false)
+
+    // Single non-fanout delegated read-only specialist exposes individual Stop & live placeholder row.
+    const singleReadOnlyWorker = makeRun({
+      id: 'run-single-ro-1',
+      status: 'running',
+      roleId: 'builtin:advisor',
+      roleSlug: 'advisor',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      delegationId: 'del-single-ro-1',
+      fanoutBatchId: undefined,
+    })
+    expect(canStopSpecialistIndividually(singleReadOnlyWorker)).toBe(true)
+    expect(needsStandaloneSpecialistPlaceholderRow(singleReadOnlyWorker, undefined)).toBe(true)
+
+    // Pre-text lead_cancelled single specialist keeps a visible placeholder row.
+    const leadCancelledSingle = makeRun({
+      ...singleReadOnlyWorker,
+      id: 'run-single-cancelled',
+      status: 'interrupted',
+      failureKind: 'lead_cancelled',
+    })
+    expect(needsStandaloneSpecialistPlaceholderRow(leadCancelledSingle, undefined)).toBe(true)
+  })
+
+  it('renders localized Waiting to edit state with cancel_waiting_write action in PreStartDelegationRow and ParallelFanoutCard', async () => {
+    const waitingDelegation = makeDelegation({
+      id: 'del-wait-write-1',
+      fanoutBatchId: undefined,
+      targetRoleSlug: 'coder',
+      targetRoleDisplayName: 'Coder',
+      capability: 'write',
+      turnWriteAccess: 'write',
+      goal: 'Add jitter to OAuth token refresh',
+      status: 'queued_on_turn',
+      waitingForWriteLease: true,
+    })
+    const onCancelWaitingWrite = vi.fn<(delegationId: string) => Promise<boolean>>(async () => true)
+
+    const enRow = render(
+      <LocaleProvider>
+        <PreStartDelegationRow
+          delegation={waitingDelegation}
+          onCancelWaitingWrite={onCancelWaitingWrite}
+        />
+      </LocaleProvider>,
+    )
+    expect(enRow.getByText('Waiting to edit')).toBeTruthy()
+    await act(async () => {
+      fireEvent.click(enRow.getByRole('button', { name: 'Cancel waiting @coder edit' }))
+      await Promise.resolve()
+    })
+    expect(onCancelWaitingWrite).toHaveBeenCalledWith('del-wait-write-1')
+    cleanup()
+
+    const enFanout = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-wait-write"
+          entries={[
+            {
+              delegation: { ...waitingDelegation, fanoutBatchId: 'batch-wait-write' },
+              member: {
+                delegationId: waitingDelegation.id,
+                ordinal: 1,
+                roleSlug: 'coder',
+                roleId: waitingDelegation.targetRoleId,
+                agentId: 'claude',
+                status: 'queued_on_turn',
+                goal: waitingDelegation.goal,
+                canSkip: false,
+                waitingForWriteLease: true,
+              },
+            },
+          ]}
+          onCancelWaitingWrite={onCancelWaitingWrite}
+        />
+      </LocaleProvider>,
+    )
+    expect(enFanout.getByText('Waiting to edit')).toBeTruthy()
+    expect(enFanout.getByText('Waiting for current file edits to finish…')).toBeTruthy()
+    cleanup()
+
+    vi.stubGlobal('pact', {
+      getLocaleSettings: async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'zh-Hans', revision: 1 },
+          effective: { locale: 'zh-Hans', systemLocale: 'zh-Hans', direction: 'ltr', revision: 1 },
+        },
+      }),
+      updateLocaleSettings: async () => ({ ok: true, value: undefined }),
+      onLocaleChanged: () => () => undefined,
+    })
+    const zhRow = render(
+      <LocaleProvider>
+        <PreStartDelegationRow
+          delegation={waitingDelegation}
+          onCancelWaitingWrite={onCancelWaitingWrite}
+        />
+      </LocaleProvider>,
+    )
+    expect(await zhRow.findByText('等待写入')).toBeTruthy()
+    expect(zhRow.getByRole('button', { name: '取消等待中的 @coder 修改' })).toBeTruthy()
+    cleanup()
+
+    // B8a defense-in-depth: SpecialistDetailPanel must never show ReadOnlyRepoChangedStrip for writable roles.
+    const writableRun = makeRun({
+      id: 'run-write-cancelled',
+      roleId: 'role-coder',
+      roleSlug: 'coder',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      status: 'interrupted',
+      failureKind: 'lead_cancelled',
+    })
+    const writableDelegation = makeDelegation({
+      id: 'del-write-cancelled',
+      targetRoleId: 'role-coder',
+      targetRoleSlug: 'coder',
+      targetRoleDisplayName: 'Coder',
+      capability: 'write',
+      turnWriteAccess: 'write',
+      status: 'cancelled',
+      repoModifiedPaths: ['src/auth.ts'],
+      repoModifiedCount: 1,
+    })
+    const detail = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={writableRun}
+          delegation={writableDelegation}
+          activities={[]}
+          onOpenProjectFile={() => undefined}
+          onClose={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    expect(detail.container.querySelector('[data-pact-readonly-dirty-strip]')).toBeNull()
+  })
+
+  it('renders localized lead_cancelled status in ParallelFanoutCard and PreStartDelegationRow', async () => {
+    const cancelledDelegation = makeDelegation({
+      id: 'del-lead-cancelled',
+      targetRoleSlug: 'security',
+      targetRoleDisplayName: 'Security',
+      goal: 'Audit legacy XML parser',
+      status: 'cancelled',
+      declineCode: 'lead_cancelled',
+      declineReason: 'Scope narrowed to OAuth refresh',
+      cancelledBy: 'lead',
+      cancelReason: 'Scope narrowed to OAuth refresh',
+    })
+    const entries: ParallelFanoutEntry[] = [
+      {
+        delegation: cancelledDelegation,
+        member: {
+          delegationId: cancelledDelegation.id,
+          ordinal: 1,
+          roleSlug: 'security',
+          roleId: cancelledDelegation.targetRoleId,
+          agentId: 'claude',
+          status: 'cancelled',
+          goal: cancelledDelegation.goal,
+          canSkip: false,
+          cancelledBy: 'lead',
+          cancelReason: 'Scope narrowed to OAuth refresh',
+          terminationReason: 'lead_cancelled',
+        },
+      },
+    ]
+
+    const enCard = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-cancelled" entries={entries} />
+      </LocaleProvider>,
+    )
+    fireEvent.click(enCard.getByRole('button', { name: 'Details' }))
+    expect(enCard.getByText('Cancelled by Lead · Scope narrowed to OAuth refresh')).toBeTruthy()
+    cleanup()
+
+    const enPreStart = render(
+      <LocaleProvider>
+        <PreStartDelegationRow delegation={cancelledDelegation} />
+      </LocaleProvider>,
+    )
+    fireEvent.click(enPreStart.getByRole('button'))
+    expect(enPreStart.getByText('Cancelled by Lead · Scope narrowed to OAuth refresh')).toBeTruthy()
+    cleanup()
+
+    vi.stubGlobal('pact', {
+      getLocaleSettings: async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'zh-Hans', revision: 1 },
+          effective: { locale: 'zh-Hans', systemLocale: 'zh-Hans', direction: 'ltr', revision: 1 },
+        },
+      }),
+      updateLocaleSettings: async () => ({ ok: true, value: undefined }),
+      onLocaleChanged: () => () => undefined,
+    })
+    const zhCard = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-cancelled-zh" entries={entries} />
+      </LocaleProvider>,
+    )
+    fireEvent.click(await zhCard.findByRole('button', { name: '展开明细' }))
+    expect(
+      await zhCard.findByText('主 Agent 已取消 · Scope narrowed to OAuth refresh'),
+    ).toBeTruthy()
+  })
+
+  it('renders subtle 1-line incrementalTriage footer, triage_redundant reason, and excludes incremental_triage runs from foreground busy state', async () => {
+    const triageRun = makeRun({
+      id: 'run-triage-1',
+      roleId: 'lead',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      runPurpose: 'incremental_triage',
+      status: 'running',
+      delegationId: undefined,
+      fanoutBatchId: undefined,
+    })
+    expect(
+      resolveActiveConversationRun({ runs: [triageRun], nativeContexts: [] }, triageRun),
+    ).toBeUndefined()
+    expect(needsStandaloneSpecialistPlaceholderRow(triageRun, undefined)).toBe(false)
+
+    const redundantDelegation = makeDelegation({
+      id: 'del-redundant-1',
+      targetRoleSlug: 'docs',
+      targetRoleDisplayName: 'Docs',
+      goal: 'Duplicate auth check',
+      status: 'cancelled',
+      declineCode: 'triage_redundant',
+      declineReason: 'triage_redundant',
+    })
+    const entries: ParallelFanoutEntry[] = [
+      {
+        delegation: redundantDelegation,
+        member: {
+          delegationId: redundantDelegation.id,
+          ordinal: 1,
+          roleSlug: 'docs',
+          roleId: redundantDelegation.targetRoleId,
+          agentId: 'claude',
+          status: 'cancelled',
+          goal: redundantDelegation.goal,
+          canSkip: false,
+          terminationReason: 'triage_redundant',
+        },
+      },
+    ]
+
+    const enWaiting = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-m5"
+          entries={entries}
+          incrementalTriage={{
+            phase: 'waiting',
+            arrivedCount: 2,
+            totalCount: 4,
+            summary: 'Cache metrics look healthy',
+          }}
+        />
+      </LocaleProvider>,
+    )
+    expect(enWaiting.getByText('Reviewed 2/4 — Cache metrics look healthy')).toBeTruthy()
+    fireEvent.click(enWaiting.getByRole('button', { name: 'Details' }))
+    expect(enWaiting.getByText('Cancelled as redundant')).toBeTruthy()
+    cleanup()
+
+    const enEscalated = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-m5-esc"
+          entries={entries}
+          incrementalTriage={{
+            phase: 'escalated',
+            arrivedCount: 2,
+            totalCount: 4,
+            summary: 'Auth bypass found',
+          }}
+        />
+      </LocaleProvider>,
+    )
+    expect(enEscalated.getByText('Early finding (2/4) — Auth bypass found')).toBeTruthy()
+    cleanup()
+
+    const enPreStart = render(
+      <LocaleProvider>
+        <PreStartDelegationRow delegation={redundantDelegation} />
+      </LocaleProvider>,
+    )
+    fireEvent.click(enPreStart.getByRole('button'))
+    expect(enPreStart.getByText('Cancelled as redundant')).toBeTruthy()
+    cleanup()
+
+    vi.stubGlobal('pact', {
+      getLocaleSettings: async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'zh-Hans', revision: 1 },
+          effective: { locale: 'zh-Hans', systemLocale: 'zh-Hans', direction: 'ltr', revision: 1 },
+        },
+      }),
+      updateLocaleSettings: async () => ({ ok: true, value: undefined }),
+      onLocaleChanged: () => () => undefined,
+    })
+    const zhAnalyzing = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-m5-zh"
+          entries={entries}
+          incrementalTriage={{ phase: 'analyzing', arrivedCount: 1, totalCount: 3 }}
+        />
+      </LocaleProvider>,
+    )
+    expect(await zhAnalyzing.findByText('正在增量分析已返回的 1/3 份结果…')).toBeTruthy()
   })
 })

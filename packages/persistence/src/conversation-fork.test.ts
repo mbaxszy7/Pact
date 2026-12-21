@@ -207,7 +207,16 @@ async function fixture(filePath = ':memory:', withCollaboration = false, withSta
         turnId: runId,
       })
       if (run.agentId === 'claude') repo.recordWorkflowPlan(runId, { nativeId: runId, text: plan })
-      else repo.recordWorkflowReview(runId, { verdict: 'accepted' })
+      else {
+        repo.writes.save({
+          runId,
+          checkoutId: 'fixture',
+          formal: true,
+          verified: true,
+          completion: '{}',
+        })
+        repo.recordWorkflowReview(runId, { verdict: 'accepted' })
+      }
       repo.recordNativeEffects(runId, 'settled')
       repo.applyEvent(sourceId, runId, {
         type: 'text.completed',
@@ -381,6 +390,55 @@ function witness(
 }
 
 describe('Frozen Fork through ConversationRepository', () => {
+  it('excludes the silent accounting row from Fork, search, native control and Rebuild', async () => {
+    const f = await fixture()
+    const id = randomUUID()
+    const parent = f.db.drizzle
+      .select()
+      .from(agentRuns)
+      .where(eq(agentRuns.id, f.runIds[0]!))
+      .get()!
+    const before = f.select()
+    f.db.drizzle
+      .insert(agentRuns)
+      .values({
+        id,
+        sessionId: f.sourceId,
+        userMessageId: parent.userMessageId,
+        agentId: 'claude',
+        roleId: 'lead',
+        rolePersistence: 'ephemeral_cold',
+        turnWriteAccess: 'read_only',
+        status: 'completed',
+        contextMode: 'clean_brief',
+        runPurpose: 'incremental_triage',
+        attemptCount: 1,
+        settingsRevision: 1,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+        nativeOutcome: 'completed',
+        dispatchPhase: 'ended',
+        nativeEffectsState: 'settled',
+        inputTokens: 12,
+        outputTokens: 4,
+      })
+      .run()
+    expect(f.repo.ownsNativeControl(id)).toBe(false)
+    expect(f.repo.searchSessionMessages(f.sourceId, 'incremental_triage').hits).toHaveLength(0)
+    const chunks = []
+    for await (const chunk of f.repo.nativeContextRebuildSource(
+      f.sourceId,
+      new AbortController().signal,
+    ))
+      chunks.push(chunk)
+    expect(JSON.stringify(chunks)).not.toContain(id)
+    expect(f.select()).toEqual(before)
+    const child = f.commit()
+    expect(
+      f.db.drizzle.select().from(agentRuns).where(eq(agentRuns.forkSourceRunId, id)).all(),
+    ).toHaveLength(0)
+    expect(f.repo.read(child.sessionId).runs).toHaveLength(f.runIds.length)
+  })
   it('strips a parent Plan revision fence and its reply eligibility from inherited history', async () => {
     const f = await fixture(':memory:', true, true)
     const source = f.repo.collaboration(f.sourceId)!

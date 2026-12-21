@@ -48,15 +48,15 @@ async function seedSessions(fixture: RuntimeFixture, count: number): Promise<str
   return sessionIds
 }
 
-test('eight Sessions run while the ninth gets a warning and keeps its draft', async () => {
+test('twelve Sessions run while the thirteenth gets a warning and keeps its draft', async () => {
   const fixture = await createRuntimeFixture({ codexAppServer: 'shutdown_pending_delta' })
   let app: Awaited<ReturnType<typeof fixture.launch>> | undefined
   try {
-    const sessionIds = await seedSessions(fixture, 9)
+    const sessionIds = await seedSessions(fixture, 13)
     app = await fixture.launch()
     const window = await app.firstWindow()
     const accepted = await Promise.all(
-      sessionIds.slice(0, 8).map((sessionId) =>
+      sessionIds.slice(0, 12).map((sessionId) =>
         window.evaluate((id) => {
           const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
           return bridge.sendConversationMessage({
@@ -78,35 +78,37 @@ test('eight Sessions run while the ninth gets a warning and keeps its draft', as
         })
         return health.ok ? health.value.conversation?.activeExecutions : undefined
       })
-      .toBe(8)
+      .toBe(12)
 
-    await window.getByRole('button', { name: 'Capacity Session 8', exact: true }).click()
+    await window.getByRole('button', { name: 'Capacity Session 12', exact: true }).click()
     const composer = window.getByRole('combobox', { name: 'Message' })
-    await composer.fill('The ninth request stays here')
+    await composer.fill('The thirteenth request stays here')
     await window.getByRole('button', { name: 'Send message' }).click()
     await expect(window.locator('[data-pact-toast-tone="warning"]')).toContainText(
-      'At most 8 Sessions can run Agents at once.',
+      'All 12 Agent operation slots are busy.',
     )
-    await expect.poll(() => composer.textContent()).toBe('The ninth request stays here')
+    await expect.poll(() => composer.textContent()).toBe('The thirteenth request stays here')
     await expect(window.locator('article[data-pact-speaker="user"]')).toHaveCount(0)
-    const ninthPage = await window.evaluate((sessionId) => {
+    const thirteenthPage = await window.evaluate((sessionId) => {
       const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
       return bridge.getConversation({
         scope: 'messages',
         sessionId,
       })
-    }, sessionIds[8]!)
+    }, sessionIds[12]!)
     expect(
-      ninthPage.ok && ninthPage.value.scope === 'messages' && ninthPage.value.messages.length,
+      thirteenthPage.ok &&
+        thirteenthPage.value.scope === 'messages' &&
+        thirteenthPage.value.messages.length,
     ).toBe(0)
     const health = await window.evaluate(() => {
       const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
       return bridge.getRuntimeHealth()
     })
     expect(health.ok && health.value.conversation).toMatchObject({
-      activeExecutions: 8,
+      activeExecutions: 12,
       preparingExecutions: 0,
-      adapterSlots: 8,
+      adapterSlots: 12,
     })
   } finally {
     if (app) await closeRealWorkspace({ app, fixture })
@@ -114,7 +116,7 @@ test('eight Sessions run while the ninth gets a warning and keeps its draft', as
   }
 })
 
-test('sequential Sessions keep at most eight Adapter slots', async () => {
+test('sequential Sessions keep at most four idle Adapter slots', async () => {
   test.setTimeout(120_000)
   const fixture = await createRuntimeFixture({ codexAppServer: 'complete' })
   let app: Awaited<ReturnType<typeof fixture.launch>> | undefined
@@ -145,12 +147,22 @@ test('sequential Sessions keep at most eight Adapter slots', async () => {
           return health.ok ? health.value.conversation?.activeExecutions : undefined
         })
         .toBe(0)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Physical idle retirement may finish after the Run.
+      await expect
+        .poll(async () =>
+          window.evaluate(async () => {
+            const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+            const health = await bridge.getRuntimeHealth()
+            return health.ok ? health.value.conversation?.adapterSlots : undefined
+          }),
+        )
+        .toBeLessThanOrEqual(4)
       // oxlint-disable-next-line eslint/no-await-in-loop -- The high-water assertion belongs to each acquisition, not only the final state.
       const health = await window.evaluate(() => {
         const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
         return bridge.getRuntimeHealth()
       })
-      expect(health.ok && (health.value.conversation?.adapterSlots ?? 0) <= 8).toBe(true)
+      expect(health.ok && (health.value.conversation?.adapterSlots ?? 0) <= 12).toBe(true)
     }
   } finally {
     if (app) await quitPact(app)

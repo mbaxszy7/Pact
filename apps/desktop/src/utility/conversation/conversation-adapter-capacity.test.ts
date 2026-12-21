@@ -251,7 +251,7 @@ describe('bounded Conversation Adapter lifetime', () => {
           interval: 1,
           timeout: 10_000,
         })
-        expect(conversation.diagnostics().adapterSlots).toBeLessThanOrEqual(8)
+        expect(conversation.diagnostics().adapterSlots).toBeLessThanOrEqual(4)
       }
     } finally {
       await conversation.dispose()
@@ -266,7 +266,7 @@ describe('bounded Conversation Adapter lifetime', () => {
     expect(lifecycle.disposed).toBe(1_000)
     expect(lifecycle.disposedWhileRunning).toBe(0)
     expect(lifecycle.disposedWhileInspecting).toBe(0)
-    expect(lifecycle.highWater).toBeLessThanOrEqual(8)
+    expect(lifecycle.highWater).toBeLessThanOrEqual(5)
     expect(lifecycle.live).toBe(0)
   }, 240_000)
 

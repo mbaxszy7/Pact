@@ -176,6 +176,7 @@ export function nativeQuitUnsettled(
     : sql``
   const work = sql`WITH work(session_id) AS (
       SELECT session_id FROM agent_runs WHERE fork_source_run_id IS NULL AND ((status IN ('starting', 'running', 'recovering') AND control_disposition <> 'abandoned') OR native_effects_state IN ('pending', 'unknown') OR (dispatch_phase IN ('possibly_sent', 'accepted', 'ended') AND native_outcome IS NULL)) AND ((status IN ('starting', 'running', 'recovering') AND control_disposition <> 'abandoned') OR native_effects_state = 'pending')
+      UNION SELECT session_id FROM incremental_triages WHERE phase='analyzing'
       UNION SELECT session_id FROM native_agent_contexts WHERE continuation_state IN ('responding', 'waiting_user')
       UNION SELECT session_id FROM native_rebuild_operations WHERE native_work_state IN ('pending', 'unknown') AND native_work_state = 'pending'
       UNION SELECT coalesce(f.session_id, f.source_session_id) FROM native_fork_intents i JOIN session_fork_operations f ON f.id=i.operation_id WHERE i.native_work_state IN ('pending', 'unknown') AND i.native_work_state = 'pending'
@@ -206,6 +207,13 @@ export function recordNativeEffects(
       .set({ nativeEffectsState: state, nativeEffectsReason: reason?.slice(0, 128) ?? null })
       .where(eq(agentRuns.id, runId))
       .run()
+    if (state === 'settled' && reason === 'background_handed_off' && run.agentId === 'claude') {
+      transaction.run(sql`UPDATE workspace_write_leases SET effect_run_id=coalesce((
+       SELECT id FROM agent_runs WHERE session_id=${run.sessionId} AND agent_id='claude' AND role_id='lead'
+       AND role_persistence='persistent' AND turn_write_access='read_only' AND id<>${runId}
+       AND binding_generation=${run.bindingGeneration ?? 1} AND status IN ('starting','running') AND native_effects_state='pending'
+       LIMIT 1),'unconfirmed') WHERE coalesce(effect_run_id,run_id)=${runId}`)
+    }
     const observed = repo.findRun(runId)!
     if (
       observed.dispatchPhase === 'ended' ||
@@ -226,7 +234,13 @@ export function recordNativeEffects(
 
 export function ownsNativeControl(repo: ConversationRepositoryHost, runId: string): boolean {
   const run = repo.findRun(runId)
-  if (!run || run.forkSourceRunId || run.controlDisposition === 'abandoned') return false
+  if (
+    !run ||
+    run.runPurpose === 'incremental_triage' ||
+    run.forkSourceRunId ||
+    run.controlDisposition === 'abandoned'
+  )
+    return false
   if (run.rolePersistence === 'ephemeral_cold') return true
   const roleId = run.roleId ?? LEAD_ROLE_ID
   const rawContext = repo.sourceQueries.nativeContext().get({ sessionId: run.sessionId, roleId })
@@ -265,7 +279,7 @@ export function ownsBackgroundControl(repo: ConversationRepositoryHost, runId: s
 }
 
 export function mayProjectNativeBody(repo: ConversationRepositoryHost, run: AgentRun): boolean {
-  if (repo.hasCommittedUserStop(run.id)) return false
+  if (repo.hasCommittedStop(run.id)) return false
   if (run.rolePersistence === 'ephemeral_cold') return ownsNativeControl(repo, run.id)
   const roleId = run.roleId ?? LEAD_ROLE_ID
   const context = nativeContext(repo, run.sessionId, run.agentId, roleId)
@@ -425,7 +439,12 @@ export function recordDispatch(
       .where(eq(agentRuns.id, runId))
       .run()
     if (phase === 'accepted' && !run.delegationId) {
-      clearStaleDelegationResumeFailuresTx(repo.database, run.sessionId, new Date().toISOString())
+      clearStaleDelegationResumeFailuresTx(
+        repo.database,
+        run.sessionId,
+        runId,
+        new Date().toISOString(),
+      )
     }
     nativeFact(repo, runId, 'native.dispatch_observed', { phase, nativeSessionId, executorId })
   })
@@ -1032,7 +1051,7 @@ export function liveLeadBackground(
         run.executorId === expected.executorId &&
         run.nativeSessionId === expected.nativeSessionId &&
         run.bindingGeneration === expected.bindingGeneration)) &&
-    !repo.hasCommittedUserStop(run.id) &&
+    !repo.hasCommittedStop(run.id) &&
     ownsBackgroundControl(repo, run.id),
   )
 }
@@ -1406,7 +1425,7 @@ export function listSilentColdRecoveryCandidates(
         AND ${agentRuns.controlDisposition} <> 'abandoned'
         AND ${agentRuns.nativeSessionId} IS NOT NULL
         AND length(trim(${agentRuns.nativeSessionId})) > 0
-        AND (${agentRuns.failureKind} IS NULL OR ${agentRuns.failureKind} <> 'user_stopped')
+        AND (${agentRuns.failureKind} IS NULL OR ${agentRuns.failureKind} NOT IN ('user_stopped','lead_cancelled'))
         AND (
           (
             ${agentRuns.status} IN ('failed', 'interrupted', 'recovering')
@@ -1444,7 +1463,7 @@ export function listSilentColdRecoveryCandidates(
         AND ${agentRuns.nativeOutcome} = 'completed'
         AND ${agentRuns.nativeSessionId} IS NOT NULL
         AND length(trim(${agentRuns.nativeSessionId})) > 0
-        AND (${agentRuns.failureKind} IS NULL OR ${agentRuns.failureKind} <> 'user_stopped')
+        AND (${agentRuns.failureKind} IS NULL OR ${agentRuns.failureKind} NOT IN ('user_stopped','lead_cancelled'))
     )
     SELECT id FROM candidates
     ORDER BY created_at DESC, rid DESC

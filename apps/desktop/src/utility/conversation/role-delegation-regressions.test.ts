@@ -795,6 +795,9 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     )
     expect((await fRev.flow.send(fRev.makeSendInput('/review @sec-rev check auth'))).ok).toBe(true)
     await fRev.waitForIdle()
+    await vi.waitFor(() => expect(fRev.flow.diagnostics().activeExecutions).toBe(0), {
+      timeout: 5000,
+    })
     const firstReviewRun = harness.runs[0]!
     expect(firstReviewRun.roleId).toBe(createdRevRole.id)
     expect(firstReviewRun.promptEnvelope.targetAgentId).toBe('agy')

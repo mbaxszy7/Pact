@@ -128,7 +128,7 @@ export function loopBreakerForSession(
   if (core.loopBreakers.size >= MAX_LOOP_BREAKERS) {
     let evictKey: string | undefined
     for (const candidate of core.loopBreakers.keys()) {
-      if (!core.activeExecutions.has(candidate)) {
+      if (!core.activeExecutions.hasAnyExecution(candidate)) {
         evictKey = candidate
         break
       }

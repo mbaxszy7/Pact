@@ -96,7 +96,15 @@ export function hasSupersedingUserInputTx(
   sessionId: string,
   parentRunId: string,
 ): boolean {
-  return Boolean(tx.get(supersedingUserInputQuery(sessionId, parentRunId)))
+  return Boolean(
+    tx.get(supersedingUserInputQuery(sessionId, parentRunId)) ||
+    tx.get(sql`SELECT 1 FROM result_deliveries rd JOIN sessions s ON s.id=rd.session_id
+      JOIN agent_runs consumer ON consumer.id=rd.delivery_run_id
+      WHERE rd.delivery_run_id=${parentRunId} AND rd.session_id=${sessionId}
+        AND (rd.delivery_intent_revision<>s.intent_revision OR
+          (consumer.run_purpose='delegation_synthesis' AND rd.intent_revision<>rd.delivery_intent_revision))
+      LIMIT 1`),
+  )
 }
 
 export function supersedingUserInputQuery(sessionId: string, parentRunId: string) {
@@ -222,7 +230,10 @@ export function cancelSupersededWriteTx(
   if (
     row.capability !== 'write' ||
     row.specialistRunId !== null ||
-    !hasSupersedingUserInputTx(tx, row.sessionId, row.parentRunId)
+    (!hasSupersedingUserInputTx(tx, row.sessionId, row.parentRunId) &&
+      !tx.get(
+        sql`SELECT 1 FROM sessions WHERE id=${row.sessionId} AND intent_revision<>${row.intentRevision}`,
+      ))
   )
     return undefined
   const cancelled = supersedeUnstartedWriteDelegationsForUserInputTx(

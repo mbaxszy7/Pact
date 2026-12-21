@@ -1,6 +1,9 @@
+import { orderReadySessions } from '@pact/agent-runtime'
+import { isDelegatedReader } from '@pact/contracts'
 import {
   LEAD_ROLE_ID,
   isDelegationResult,
+  isDelegationEntryUnsettled,
   type AgentRun,
   type RuntimeAgentId,
 } from '@pact/contracts'
@@ -10,7 +13,7 @@ import type { PrepSlotHandle } from './delegation-prep-slots'
 
 import { MAX_AGENT_OPERATIONS, type AdmissionClass } from '../conversation-types'
 
-export type ExecutableDelegationCandidate = ReturnType<
+type ExecutableDelegationCandidate = ReturnType<
   ConversationRuntimeCore['conversations']['listExecutableDelegationCandidates']
 >['items'][number]
 
@@ -30,21 +33,6 @@ function parseCandidateClarificationStatus(
     return undefined
   }
   return undefined
-}
-
-export function isDelegationEntryUnsettled(entry: {
-  readonly status: string
-  readonly clarification?: { readonly status: string } | null | undefined
-}): boolean {
-  if (entry.status === 'cancelled') return false
-  return (
-    entry.status === 'queued_on_turn' ||
-    entry.status === 'awaiting_approval' ||
-    entry.status === 'approved' ||
-    entry.status === 'running' ||
-    entry.clarification?.status === 'pending_lead' ||
-    entry.clarification?.status === 'pending_user'
-  )
 }
 
 function compareScanCursor(
@@ -161,7 +149,7 @@ export interface DelegationReconcilerHost {
 /**
  * Bounded keyset-paginated scan + fair round-robin multi-session refill scheduler.
  * Runs zero-slot local bookkeeping transitions first, then rotates eligible sessions
- * launching at most one new preparation per session per pass under unified 8/6/2 admission.
+ * launching at most one new preparation per session per pass under unified 12/8/4 admission.
  */
 export function reconcilePendingDelegationSessions(host: DelegationReconcilerHost): void {
   const { core } = host
@@ -219,6 +207,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
     string,
     { runId?: string | null | undefined; delegationId?: string | null | undefined } | null
   >()
+  const observed = new Set<string>()
   const checkedParents = new Set<string>()
   const bookkeepingSessions = new Set<string>()
   const launchableBySession = new Map<string, ExecutableDelegationCandidate[]>()
@@ -228,11 +217,10 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
     const cacheKey = `${sessionId}:${fanoutBatchId}`
     const cached = batchSettledCache.get(cacheKey)
     if (cached !== undefined) return cached
-    const settled =
-      !core.conversations
-        .listDelegationsForFanoutBatch(sessionId, fanoutBatchId)
-        .some(isDelegationEntryUnsettled) &&
-      !host.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId)
+    const unsettled = core.conversations
+      .listDelegationsForFanoutBatch(sessionId, fanoutBatchId)
+      .some(isDelegationEntryUnsettled)
+    const settled = !unsettled && !host.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId)
     batchSettledCache.set(cacheKey, settled)
     return settled
   }
@@ -250,7 +238,30 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
   // Pass 1: Zero-slot local bookkeeping transitions & collect launchable candidates per session.
   for (const candidate of allCandidates) {
     if (core.conversations.archives.blocksSession(candidate.sessionId)) continue
+    if (
+      candidate.fanoutBatchId &&
+      candidate.resumeClaimedAt === null &&
+      isDelegationResult(candidate) &&
+      !observed.has(candidate.fanoutBatchId)
+    ) {
+      observed.add(candidate.fanoutBatchId)
+      core.triage?.observe(candidate.sessionId, candidate.fanoutBatchId)
+    }
     const clarificationStatus = parseCandidateClarificationStatus(candidate.clarificationJson)
+    if (
+      candidate.capability === 'write' &&
+      (candidate.status === 'queued_on_turn' || candidate.status === 'approved')
+    ) {
+      const parent = core.conversations.findRun(candidate.parentRunId)
+      if (
+        parent?.status === 'completed' &&
+        parent.controlDisposition !== 'abandoned' &&
+        core.writes.protects(parent)
+      ) {
+        core.writes.waiting(candidate)
+        continue
+      }
+    }
 
     if (
       candidate.status === 'queued_on_turn' &&
@@ -360,7 +371,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
       clarificationStatus === 'pending_lead' &&
       !bookkeepingSessions.has(candidate.sessionId) &&
       !host.isAdvancingOrPreparing(candidate.sessionId) &&
-      !core.activeExecutions.has(candidate.sessionId)
+      !core.gate.deferAutoResume(candidate.sessionId)
     ) {
       const clarifyBg = core.gate.delegationBackgroundAdmission(candidate, 'read')
       if (clarifyBg.kind === 'blocked' && clarifyBg.reason === 'background_work_unconfirmed') {
@@ -381,7 +392,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
       candidate.resumeClaimedAt === null &&
       !bookkeepingSessions.has(candidate.sessionId) &&
       !host.isAdvancingOrPreparing(candidate.sessionId) &&
-      !core.activeExecutions.has(candidate.sessionId)
+      !core.activeExecutions.hasAnyExecution(candidate.sessionId)
     ) {
       const specialistRun = candidate.specialistRunId
         ? core.conversations.findRun(candidate.specialistRunId)
@@ -437,8 +448,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
       hasMoreAfterWindow &&
       !reachedCycleOrigin &&
       bookkeepingSessions.size === 0 &&
-      (core.gate.availableSlots('foreground') > 0 ||
-        core.gate.availableSlots('background_read_only') > 0)
+      core.gate.availableSlots('background') > 0
     ) {
       host.setScanCycleOrigin(cycleOrigin)
       host.setScanCycleWrapped(wrappedInCycle)
@@ -451,13 +461,10 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
   }
 
   // Pass 2: Fair round-robin refill across eligible sessions (1 launch per session per pass).
-  const sessionOrder = [...launchableBySession.keys()]
-  if (host.lastRefilledSessionId) {
-    const idx = sessionOrder.indexOf(host.lastRefilledSessionId)
-    if (idx >= 0 && sessionOrder.length > 1) {
-      sessionOrder.push(...sessionOrder.splice(0, idx + 1))
-    }
-  }
+  const sessionOrder = orderReadySessions(
+    [...launchableBySession.keys()],
+    host.lastRefilledSessionId,
+  )
 
   const sessionCursors = new Map<string, number>()
   const exclusiveScheduledSessions = new Set<string>(bookkeepingSessions)
@@ -465,10 +472,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
   let anyProgress = false
 
   for (let round = 0; round < maxRounds; round += 1) {
-    if (
-      core.gate.availableSlots('foreground') <= 0 &&
-      core.gate.availableSlots('background_read_only') <= 0
-    ) {
+    if (core.gate.availableSlots('background') <= 0) {
       break
     }
     let roundProgress = false
@@ -521,12 +525,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
               continue
             }
           }
-          const slot = host.tryAcquireReconcilerSlot(
-            sessionId,
-            candidate,
-            'clarify',
-            'background_read_only',
-          )
+          const slot = host.tryAcquireReconcilerSlot(sessionId, candidate, 'clarify', 'background')
           if (!slot) continue
           exclusiveScheduledSessions.add(sessionId)
           host.enqueueSessionAdvance(
@@ -572,11 +571,31 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
             }
             continue
           }
-          if (core.activeExecutions.has(sessionId) || host.isAdvancingOrPreparing(sessionId)) {
+          const writer = candidate.capability === 'write'
+          const liveWriter = writer ? undefined : core.gate.liveWriterId(sessionId)
+          if (
+            activeInSession.some(({ run }) =>
+              writer ? !isDelegatedReader(run) : run.id !== liveWriter,
+            ) ||
+            host.isAdvancingOrPreparing(sessionId)
+          )
             continue
+          // Only probe the checkout here. Claim the fair preparation slot synchronously,
+          // then reserve checkout and recorder at the final SQLite launch boundary.
+          if (writer) {
+            const task = core.conversations.getRoleDelegation(candidate.id)
+            if (!task) continue
+            if (
+              !core.writes.canPrepare(
+                task,
+                task.approvalPrompt?.baseKind === 'write_non_git' ? false : undefined,
+              )
+            ) {
+              core.writes.waiting(task)
+              continue
+            }
           }
-          const admissionClass: AdmissionClass =
-            candidate.turnWriteAccess === 'read_only' ? 'background_read_only' : 'foreground'
+          const admissionClass: AdmissionClass = 'background'
           const slot = host.tryAcquireReconcilerSlot(
             sessionId,
             candidate,
@@ -615,7 +634,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
         if (isDelegationResult(candidate) && candidate.resumeClaimedAt === null) {
           const resumeBg = core.gate.delegationBackgroundAdmission(candidate, 'resume_prep')
           if (
-            core.activeExecutions.has(sessionId) ||
+            core.gate.deferAutoResume(sessionId) ||
             host.isAdvancingOrPreparing(sessionId) ||
             resumeBg.kind === 'blocked' ||
             resumeBg.kind === 'deferred'
@@ -637,7 +656,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
             const specialistRun = core.conversations.findRun(candidate.specialistRunId)
             if (specialistRun?.nativeEffectsState === 'pending') continue
           }
-          const slot = host.tryAcquireReconcilerSlot(sessionId, candidate, 'resume', 'foreground')
+          const slot = host.tryAcquireReconcilerSlot(sessionId, candidate, 'resume', 'background')
           if (!slot) continue
           exclusiveScheduledSessions.add(sessionId)
           host.enqueueSessionAdvance(
@@ -664,8 +683,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
     !reachedCycleOrigin &&
     !anyProgress &&
     bookkeepingSessions.size === 0 &&
-    (core.gate.availableSlots('foreground') > 0 ||
-      core.gate.availableSlots('background_read_only') > 0)
+    core.gate.availableSlots('background') > 0
   ) {
     host.setScanCycleOrigin(cycleOrigin)
     host.setScanCycleWrapped(wrappedInCycle)

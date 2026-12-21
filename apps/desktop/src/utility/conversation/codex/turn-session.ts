@@ -12,6 +12,7 @@ import { canonicalToolKey, resolveReadOnlyModeFlags, type AgentRunInput } from '
 import {
   awaitWithinStopBudget,
   createRunStopAbortReason,
+  isRequestedStop,
   readRunStopAbortReason,
   RunLifecycleKernel,
   sanitizeNativeTerminalFailure,
@@ -37,7 +38,7 @@ import { AgentAnswerAssembler } from '../agent-answer-assembler'
 import {
   AgentExecutionError,
   classifyAgentError,
-  isUserStopCancellationError,
+  isRequestedStopCancellationError,
   NativeCapacityError,
   NativeInputWithheldError,
   NativeThreadArchivedError,
@@ -114,8 +115,50 @@ import {
   threadTitle,
   toolFailed,
   type CodexAdapterRuntime,
+  type CodexLoadedThreadOwner,
   type NativeBackground,
 } from './types'
+
+export function codexSessionControlMask(
+  scPort:
+    | Pick<
+        import('@pact/agent-runtime').RunSessionControlPort,
+        'canCreateOrMessage' | 'canOrganize' | 'canProposeLeadHandoff' | 'canReadParentSession'
+      >
+    | undefined,
+  lead: boolean,
+  isSideChat: boolean,
+  root: boolean,
+) {
+  return [
+    scPort && !isSideChat && root ? '1' : '0',
+    scPort?.canCreateOrMessage && lead && !isSideChat ? '1' : '0',
+    scPort?.canOrganize && lead && !isSideChat ? '1' : '0',
+    scPort?.canProposeLeadHandoff && !lead && !isSideChat ? '1' : '0',
+    scPort?.canReadParentSession && isSideChat && root ? '1' : '0',
+  ].join('')
+}
+// The loaded catalog can serve a narrower caller. Each invocation still checks its live grant.
+export function codexRequiresColdCatalog(
+  owner: CodexLoadedThreadOwner,
+  target: Pick<
+    CodexLoadedThreadOwner,
+    'mcpServerName' | 'sideChat' | 'taskControls' | 'sessionControlMask' | 'delegateRoleDescription'
+  >,
+  strict: boolean,
+) {
+  return (
+    owner.mcpServerName !== target.mcpServerName ||
+    owner.sideChat !== target.sideChat ||
+    (target.taskControls && !owner.taskControls) ||
+    (owner.sessionControlMask !== undefined &&
+      owner.sessionControlMask !== target.sessionControlMask) ||
+    (target.mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
+      !target.sideChat &&
+      owner.delegateRoleDescription !== target.delegateRoleDescription) ||
+    (strict && owner.loadedWithExternalMcpServers)
+  )
+}
 
 /**
  * Explicit TurnSession FSM for a single Codex app-server Turn execution.
@@ -207,7 +250,7 @@ export class CodexTurnSession {
     if (signal.aborted) {
       const stopAbort = readRunStopAbortReason(signal)
       await rejectBeforeStart(
-        stopAbort?.reason === 'user_stop'
+        isRequestedStop(stopAbort)
           ? new AgentExecutionError('user_stopped', 'Stopped by the user.', false)
           : new AgentExecutionError('agent_process_crash', 'Codex was interrupted.', false),
       )
@@ -293,11 +336,7 @@ export class CodexTurnSession {
       background.foregroundCommands = new Map()
       background.foregroundCommandBytes = 0
       background.cancellationPending = true
-      if (
-        stopAbort?.reason === 'user_stop' &&
-        background.primaryTurnId &&
-        !background.rootTerminal
-      ) {
+      if (isRequestedStop(stopAbort) && background.primaryTurnId && !background.rootTerminal) {
         void observerRef?.maybeInterruptRoot(stoppedCommands, false, true, stopAbort.deadlineAt)
       }
     }
@@ -613,15 +652,20 @@ export class CodexTurnSession {
         sideChat: isSideChat,
       })
       const scPort = input.host?.sessionControl
-      const sessionControlMask = [
-        scPort && !isSideChat && !input.delegationId && subagentDepth === 0 ? '1' : '0',
-        scPort?.canCreateOrMessage && roleId === LEAD_ROLE_ID && !isSideChat ? '1' : '0',
-        scPort?.canOrganize && roleId === LEAD_ROLE_ID && !isSideChat ? '1' : '0',
-        scPort?.canProposeLeadHandoff && roleId !== LEAD_ROLE_ID && !isSideChat ? '1' : '0',
-        scPort?.canReadParentSession && isSideChat && !input.delegationId && subagentDepth === 0
-          ? '1'
-          : '0',
-      ].join('')
+      const taskControl =
+        input.runPurpose !== 'incremental_triage' &&
+        isLeadRoot &&
+        !isSideChat &&
+        !input.promptEnvelope.collaboration &&
+        !input.promptEnvelope.collaborationAuthorization
+          ? input.host?.taskControl
+          : undefined
+      const sessionControlMask = codexSessionControlMask(
+        scPort,
+        roleId === LEAD_ROLE_ID,
+        isSideChat,
+        !input.delegationId && subagentDepth === 0,
+      )
       const computeDelegateRoleDescription = (nativeRootSupported: boolean): string | undefined =>
         nativeRootSupported &&
         mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
@@ -645,34 +689,33 @@ export class CodexTurnSession {
       // Thread requires a clean cold reconnect BEFORE binding the final executor.
       let needsColdMcpReconnect = false
       if (loadedOwner) {
-        needsColdMcpReconnect =
-          loadedOwner.mcpServerName !== mcpServerName ||
-          loadedOwner.sideChat !== isSideChat ||
-          (loadedOwner.sessionControlMask !== undefined &&
-            loadedOwner.sessionControlMask !== sessionControlMask) ||
-          (mcpServerName === PACT_MCP_SERVER_NAMES.lead &&
-            !isSideChat &&
-            loadedOwner.delegateRoleDescription !== delegateRoleDescription)
+        needsColdMcpReconnect = codexRequiresColdCatalog(
+          loadedOwner,
+          {
+            mcpServerName,
+            sideChat: isSideChat,
+            taskControls: Boolean(taskControl),
+            sessionControlMask,
+            delegateRoleDescription,
+          },
+          strictFrozenReadOnly,
+        )
         if (!needsColdMcpReconnect && loadedOwner.externalMcpDisabled !== strictFrozenReadOnly) {
-          if (strictFrozenReadOnly && loadedOwner.loadedWithExternalMcpServers) {
-            needsColdMcpReconnect = true
-          } else {
-            await this.runtime.connections.initializeConnection(connection, signal)
-            toolConfig = await this.runtime.connections.pactToolConfig(
-              connection,
-              peerToolUrl,
-              input.cwd,
-              signal,
-              input.permissionMode,
-              {
-                serverName: mcpServerName,
-                readOnly: effectiveReadOnly,
-                strictFrozenReadOnly,
-                roleReadOnly,
-              },
-            )
-            needsColdMcpReconnect = toolConfig.hasExternalMcpServers
-          }
+          await this.runtime.connections.initializeConnection(connection, signal)
+          toolConfig = await this.runtime.connections.pactToolConfig(
+            connection,
+            peerToolUrl,
+            input.cwd,
+            signal,
+            input.permissionMode,
+            {
+              serverName: mcpServerName,
+              readOnly: effectiveReadOnly,
+              strictFrozenReadOnly,
+              roleReadOnly,
+            },
+          )
+          needsColdMcpReconnect = toolConfig.hasExternalMcpServers
         }
       } else if (input.nativeSessionId && this.runtime.loadedThreadOwnersEvicted) {
         needsColdMcpReconnect = true
@@ -751,6 +794,7 @@ export class CodexTurnSession {
           validateDelegation: canDelegate ? input.host?.workflow?.validateDelegation : undefined,
           enqueueDelegation: canDelegate ? input.host?.workflow?.enqueueDelegation : undefined,
           compactRoster: canDelegate ? input.promptEnvelope.compactRoster : undefined,
+          taskControl: capabilities?.nativeTurnIdentity === 'supported' ? taskControl : undefined,
           sessionControl:
             capabilities?.nativeTurnIdentity === 'supported' &&
             !input.delegationId &&
@@ -1122,6 +1166,7 @@ export class CodexTurnSession {
                         loadedWithExternalMcpServers:
                           !strictFrozenReadOnly && toolConfig.hasExternalMcpServers,
                         sideChat: isSideChat,
+                        taskControls: Boolean(taskControl),
                         sessionControlMask,
                         delegateRoleDescription,
                       },
@@ -1231,6 +1276,7 @@ export class CodexTurnSession {
             externalMcpDisabled: strictFrozenReadOnly,
             loadedWithExternalMcpServers: !strictFrozenReadOnly && toolConfig.hasExternalMcpServers,
             sideChat: isSideChat,
+            taskControls: Boolean(taskControl),
             sessionControlMask,
             delegateRoleDescription,
           },
@@ -2140,7 +2186,7 @@ export class CodexTurnSession {
         observer.markRootNotStartedIfUnsent()
       }
       const stopAbort = readRunStopAbortReason(signal)
-      const isUserStopCancelError = isUserStopCancellationError(error, signal)
+      const isUserStopCancelError = isRequestedStopCancellationError(error, signal)
       const drainBoundedRootStop = async (
         deadlineAt: number,
         exitEarlyOnRefusedInterrupt: boolean,
@@ -2228,7 +2274,7 @@ export class CodexTurnSession {
         !projectionFailure
       ) {
         await drainBoundedRootStop(performance.now() + 2_500, true)
-        if (signal.aborted && readRunStopAbortReason(signal)?.reason === 'user_stop') {
+        if (signal.aborted && isRequestedStop(readRunStopAbortReason(signal))) {
           // Concurrent User Stop arrived during policy drain; continue into User Stop handling.
         } else if (background.rootTerminal) {
           if (observer.getRootTerminalOutcome() === 'completed') {
@@ -2254,7 +2300,7 @@ export class CodexTurnSession {
       }
       const effectiveStopAbort = readRunStopAbortReason(signal) ?? stopAbort
       if (
-        effectiveStopAbort?.reason === 'user_stop' &&
+        isRequestedStop(effectiveStopAbort) &&
         (isUserStopCancelError || sandboxPolicyAbortTriggered) &&
         !inputWithheldError &&
         !projectionFailure

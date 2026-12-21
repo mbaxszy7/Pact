@@ -203,6 +203,21 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.fanout.turn_superseded': '原回合已失效',
   'conversation.fanout.authorization_revoked': '授权已撤销',
   'conversation.fanout.session_stopped': '用户已停止整个会话的任务',
+  'conversation.fanout.lead_cancelled': '主 Agent 已取消',
+  'conversation.fanout.lead_cancelled_with_reason': '主 Agent 已取消 · {reason}',
+  'conversation.fanout.triage_redundant': '确认重复，已自动取消',
+  'conversation.fanout.incremental.analyzing': '正在增量分析已返回的 {arrived}/{total} 份结果…',
+  'conversation.fanout.incremental.waiting': '已分析 {arrived}/{total} 份结果，继续等待其余角色',
+  'conversation.fanout.incremental.waiting_summary': '已分析 {arrived}/{total} — {summary}',
+  'conversation.fanout.incremental.escalated':
+    '已从 {arrived}/{total} 份结果中发现关键进展，正在通知主 Agent',
+  'conversation.fanout.incremental.escalated_summary':
+    '发现关键进展（{arrived}/{total}）— {summary}',
+  'conversation.fanout.status.waiting_to_edit': '等待写入',
+  'conversation.fanout.waiting_to_edit_detail': '正在等待当前文件修改完成…',
+  'conversation.fanout.cancel_waiting_aria': '取消等待中的 @{slug} 修改',
+  'conversation.fanout.cancel_waiting_title': '取消等待中的 @{slug} 修改',
+  'conversation.delegation.waiting_to_edit.cancel': '取消',
   'conversation.fanout.done_title': '并行核查已完成（{total} 位专家）',
   'conversation.fanout.failed_title': '并行核查失败（{total} 位专家）',
   'conversation.fanout.stopped_title': '并行核查已停止（{total} 位专家）',
@@ -519,6 +534,9 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.composer.sending_replaces_returned': '发送当前草稿将会替换退回的消息。',
   'conversation.composer.placeholder_repair': '给 {role} 补充说明（可选），或直接发送…',
   'conversation.composer.placeholder_default': '接下来想处理什么？',
+  'conversation.composer.placeholder_workers_active': '角色检查中，随时可直接向主 Agent 发消息…',
+  'conversation.composer.placeholder_writer_active':
+    '正在修改文件，随时可向主 Agent 发消息（修改完成前主 Agent 保持只读）…',
   'conversation.composer.placeholder_main_only': '输入 @Main 发送到主对话',
   'conversation.composer.placeholder_paused': 'Agent 操作已暂停',
   'conversation.composer.message_aria': '消息',
@@ -1427,6 +1445,12 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.error.read_timeout': '读取消息超时，请重试。',
   'conversation.error.subscribe_failed': '无法订阅会话更新，请重试。',
   'conversation.error.load_failed': '无法加载对话消息，请重试。',
+  'conversation.capacity.execution':
+    '当前有 {limit} 个 Agent 任务正在运行，已达并发上限，请等待任一任务完成后重试。',
+  'conversation.capacity.adapter': '当前 {limit} 个 Agent 运行实例均在忙碌或清理中，请稍候重试。',
+  'conversation.capacity.provider':
+    'Antigravity 已达并发上限（{limit} 个），请等待任务完成后重试。',
+  'conversation.native.context_busy': '当前会话有任务正在运行或等待回复，请先等待完成。',
 
   // ConversationTurnTimeline
   'conversation.timeline.nav_aria': '对话轮次时间轴',
