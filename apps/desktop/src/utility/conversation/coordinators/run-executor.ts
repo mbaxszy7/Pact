@@ -447,6 +447,7 @@ export class RunExecutor {
           } finally {
             if (this.core.activeExecutions.getByRunId(run.id) === execution) {
               this.core.activeExecutions.deleteByRunId(run.id)
+              this.core.writes.retire(execution.run.id)
             }
             this.core.clearLoopBreakerRun(run.sessionId, run.id)
             this.core.recovery.scheduleDrainPendingSilentChecks()
@@ -586,6 +587,7 @@ export class RunExecutor {
     })().finally(() => {
       if (this.finalizingWorkspaceChanges.get(runId)?.promise === task) {
         this.finalizingWorkspaceChanges.delete(runId)
+        this.core.writes.retire(runId)
         if (!this.core.disposed) {
           if (this.failedWorkspaceFinalizations.has(runId)) {
             if (this.core.conversations.queueState(run.sessionId).input?.state === 'queued') {
@@ -1425,6 +1427,10 @@ export class RunExecutor {
         await this.core.freshness.begin(run, cwd, auditEntry, formal, signal)
       signal.throwIfAborted()
       this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
+      if (expectedBackgroundHandoff) {
+        const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
+        if (previous?.adapter === adapter) previous.handoffToRunId = run.id
+      }
       dispatch.enteredNativeAdapter = true
       execution.enteredNativeAdapter = true
 

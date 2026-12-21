@@ -507,7 +507,54 @@ test('E2E-2 | Lead task control during parallel work and one root-authenticated 
     const card = j.page.locator('[data-pact-fanout-card]').first()
     await expect(card).toBeVisible({ timeout })
     const cancelled = j.tasks(s).find((d) => d.targetRoleSlug === 'redundant')!
-    await j.send('[pact-test:cancel:redundant]')
+    const unknown = await j.page.evaluateHandle(() => {
+      const attr = 'data-pact-background-strip'
+      const selector = '[data-pact-background-strip="unknown"]'
+      let hits = document.querySelectorAll(selector).length
+      const observer = new MutationObserver((records) => {
+        for (const record of records) {
+          if (
+            record.type === 'attributes' &&
+            (record.oldValue === 'unknown' ||
+              (record.target instanceof Element && record.target.matches(selector)))
+          )
+            hits++
+          for (const node of record.addedNodes)
+            if (node instanceof Element && (node.matches(selector) || node.querySelector(selector)))
+              hits++
+        }
+      })
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributeFilter: [attr],
+        attributeOldValue: true,
+      })
+      return () => {
+        observer.disconnect()
+        return hits
+      }
+    })
+    try {
+      await j.send('[pact-test:cancel:redundant]')
+      await expect
+        .poll(async () => (await facts(f, 'interrupt')).some((r) => r.job === 'redundant'), {
+          timeout,
+        })
+        .toBe(true)
+      expect(j.runs(s).find((r) => r.id === cancelled.specialistRunId)).toMatchObject({
+        status: 'interrupted',
+        nativeEffectsState: 'pending',
+      })
+      await j.page.evaluate(
+        () =>
+          new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done())),
+          ),
+      )
+    } finally {
+      await release(f, 'exit-redundant')
+    }
     await j.reply('Cancellation requested for redundant')
     await expect(j.page.locator('[data-pact-queue-bar]')).toHaveCount(0)
     expect(await facts(f, 'cancel')).toMatchObject([
@@ -519,6 +566,14 @@ test('E2E-2 | Lead task control during parallel work and one root-authenticated 
     )
     expect(j.tasks(s).find((d) => d.targetRoleSlug === 'survivor')?.status).toBe('running')
     expect(j.tasks(s).find((d) => d.id === cancelled.id)?.declineCode).toBe('lead_cancelled')
+    await expect
+      .poll(() => j.runs(s).find((r) => r.id === cancelled.specialistRunId)?.nativeEffectsState, {
+        timeout,
+      })
+      .toBe('settled')
+    await j.expectActive(1)
+    expect(await unknown.evaluate((finish) => finish())).toBe(0)
+    await unknown.dispose()
     await release(f, 'survivor')
     await j.reply('Joined reports:')
     await expect(card).toHaveAttribute('data-pact-fanout-state', 'settled', { timeout })
@@ -693,11 +748,20 @@ test('E2E-4 | sibling scopes serialize, cancel and promote, unknown predecessor 
       }),
     )
     await git('git', ['add', 'packages'], { cwd: root })
-    const { a, b, risk, prior } = await setup(f, (db) => {
+    const { a, b, risk, sibling, prior } = await setup(f, (db) => {
       const first = seed(db, roots[0]!, 'Package A', { writer: true }),
         second = seed(db, roots[1]!, 'Package B', { writer: true })
       const guarded = seed(db, riskRoot, 'Prior writer', { writer: true, claude: true })
-      return { a: first, b: second, risk: guarded, prior: seedPriorWriter(db, guarded) }
+      const peer = seed(db, riskRoot, 'Same checkout', {
+        projectId: db.sessionRepository.find(guarded.id)!.projectId,
+      })
+      return {
+        a: first,
+        b: second,
+        risk: guarded,
+        sibling: peer,
+        prior: seedPriorWriter(db, guarded),
+      }
     })
     await j.launch()
     await j.select(a)
@@ -750,8 +814,17 @@ test('E2E-4 | sibling scopes serialize, cancel and promote, unknown predecessor 
     await expect(
       j.page.getByText(/recording slots are busy|Undo is unavailable for these changes/),
     ).toHaveCount(0)
+    expect(j.leases().some((l) => l.runId === prior)).toBe(false)
+    await j.select(sibling)
+    await j.send('[pact-test:answer:sibling]')
+    await j.reply('Foreground reply sibling')
+    await j.expectActive(0)
+    expect(j.runs(sibling).find((r) => r.roleId === 'lead')?.turnWriteAccess).toBe('write')
     await j.select(risk)
-    expect(j.leases().some((l) => l.runId === prior)).toBe(true)
+    await j.send('[pact-test:answer:prior]')
+    await j.reply('Foreground reply prior')
+    await j.expectActive(0)
+    expect(j.runs(risk).find((r) => r.roleId === 'lead')?.turnWriteAccess).toBe('write')
     await j.send('[pact-test:edit:editrisk]')
     const bar = j.page.locator('[data-pact-delegation-bar="unconfirmed_prior_write"]')
     await expect(bar).toBeVisible({ timeout })
@@ -760,9 +833,11 @@ test('E2E-4 | sibling scopes serialize, cancel and promote, unknown predecessor 
     await expect(bar.getByRole('button', { name: /in session/i })).toHaveCount(0)
     await bar.getByRole('button', { name: 'Continue once', exact: true }).click()
     await waitJob(f, 'editrisk')
-    expect(j.leases().find((l) => l.priorRunId === prior)?.runId).toBe(
-      j.tasks(risk)[0]?.specialistRunId,
-    )
+    expect(j.leases().find((l) => l.sessionId === risk.id)).toMatchObject({
+      runId: j.tasks(risk)[0]!.specialistRunId,
+      recording: true,
+    })
+    expect(j.db.conversationRepository.findRun(prior)?.nativeEffectsState).toBe('unknown')
     await release(f, 'editrisk')
     await j.reply('Joined reports:')
     expect((await facts(f, 'job')).filter((r) => r.job === 'editrisk')).toHaveLength(1)

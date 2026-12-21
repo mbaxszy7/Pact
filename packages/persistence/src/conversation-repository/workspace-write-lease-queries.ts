@@ -12,7 +12,6 @@ import {
   workspaceWriteLeases as leases,
   workspaceReviewEvidence as evidence,
 } from '../schema/index.js'
-import { confirmedWriteRisk } from './delegation-approval-prompt.js'
 import { repointOrClearAwaitingDelegationOnPlanTx } from './role-delegation-queries.js'
 import { RunOperationConflictError } from './types.js'
 
@@ -29,8 +28,6 @@ type Evidence = typeof evidence.$inferInsert
 type Request = WorkspaceIdentity & {
   sessionId: string
   recording: boolean
-  delegationId?: string
-  parentRunId?: string
 }
 export class WorkspaceWriteLeaseQueries {
   constructor(private readonly host: ConversationRepositoryHost) {}
@@ -40,34 +37,29 @@ export class WorkspaceWriteLeaseQueries {
   // Utility is the sole execution owner. No pre-dispatch preparation survives startup.
   private resolveIdentity?: (root: string) => WorkspaceIdentity
   private checkoutRoot?: ((root: string) => string | undefined) | undefined
+  private intersects?: ((a: WorkspaceIdentity, b: WorkspaceIdentity) => boolean) | undefined
   private legacyCursor = ''
   recover(
     identity?: (root: string) => WorkspaceIdentity,
     held: ReadonlySet<string> = new Set(),
     checkoutRoot?: (root: string) => string | undefined,
+    intersects?: (a: WorkspaceIdentity, b: WorkspaceIdentity) => boolean,
   ) {
     this.checkoutRoot = checkoutRoot
+    this.intersects = intersects
+    this.legacyCursor = ''
     if (identity) this.resolveIdentity = identity
+    // No pre-restart execution or reservation survives. Native recovery and
+    // destructive-operation guards consult agent_runs, never the lease table.
     this.db.transaction((tx) => {
-      tx.run(sql`DELETE FROM workspace_write_leases WHERE run_id IS NULL`)
-      // Preserve each legacy owner, even when several roots normalize to the same checkout.
-      let after = ''
-      for (;;) {
-        const rows = tx
-          .select()
-          .from(leases)
-          .where(sql`token>${after}`)
-          .orderBy(leases.token)
-          .limit(64)
-          .all()
-        for (const row of rows) {
-          after = row.token
-          if (row.checkoutId.startsWith('legacy:')) this.normalizeLegacy(row)
-          if (!row.runId || held.has(row.runId)) continue
-          this.recordingSettled(row.runId)
-          this.release(row.runId)
-        }
-        if (rows.length < 64) break
+      tx.run(sql`DELETE FROM workspace_write_leases WHERE run_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM json_each(${JSON.stringify([...held])}) WHERE value=workspace_write_leases.run_id)`)
+      for (const id of held) {
+        const row = this.owner(id)
+        if (!row) continue
+        if (row.checkoutId.startsWith('legacy:')) this.normalizeLegacy(row)
+        if (row.effectRunId === 'unconfirmed')
+          tx.update(leases).set({ effectRunId: null }).where(eq(leases.token, row.token)).run()
       }
     })
   }
@@ -117,15 +109,16 @@ export class WorkspaceWriteLeaseQueries {
     } catch {
       root = resolve(scope.root)
     }
-    let checkoutId: string | undefined
     try {
-      checkoutId = this.resolveIdentity?.(root).checkoutId
+      const target = this.resolveIdentity?.(root)
+      const rows = this.owners(root, target?.checkoutId)
+      return (
+        rows.length > 64 ||
+        rows.some((row) => !target || !this.intersects || this.intersects(row, target))
+      )
     } catch {
       return true
     }
-    return !!this.db.get(
-      sql`SELECT 1 FROM workspace_write_leases WHERE ${this.scope(root, checkoutId)} LIMIT 1`,
-    )
   }
   narrowSynthesis(id: string) {
     if (
@@ -153,18 +146,19 @@ export class WorkspaceWriteLeaseQueries {
     return this.db.get<{ file: string }>(sql`PRAGMA database_list`)?.file
   }
   retireRecovered(identity: WorkspaceIdentity, live: (id: string) => boolean) {
-    for (const row of this.owners(identity.canonicalRoot, identity.checkoutId)) {
-      const id = row.effectRunId ?? row.runId
-      if (!id || live(id) || (row.runId && live(row.runId))) continue
-      const run = this.host.findRun(id)
-      if (!run || run.nativeEffectsState === 'pending') continue
-      if (
-        row.runId &&
-        (run.nativeEffectsState === 'settled' || run.nativeEffectsState === 'not_dispatched') &&
-        run.nativeEffectsReason !== 'background_handed_off'
-      )
-        this.release(row.runId)
-    }
+    return this.owners(identity.canonicalRoot, identity.checkoutId).filter(
+      (row) => !row.runId || !this.retire(row, live),
+    )
+  }
+  retire(row: Owner, live: (id: string) => boolean) {
+    if (
+      !row.runId ||
+      row.recording ||
+      live(row.runId) ||
+      (row.effectRunId && live(row.effectRunId))
+    )
+      return false
+    return this.remove(row.runId, true)
   }
   // Include a sentinel. Never infer availability from a truncated owner set.
   owners(root?: string, checkoutId?: string) {
@@ -192,48 +186,16 @@ export class WorkspaceWriteLeaseQueries {
     recordingLimit: number,
     live: (id: string) => boolean,
   ) {
-    const owners = this.owners(request.canonicalRoot, request.checkoutId)
-    const occupied = { kind: 'occupied' } as const
-    if (owners.length > 64 || owners.some((o) => o.checkoutId.startsWith('legacy:')))
-      return occupied
-    const conflicts = owners.filter((o) => overlaps(o, request))
-    const old = conflicts[0]
-    if (old) {
-      if (
-        conflicts.length !== 1 ||
-        !old.runId ||
-        old.effectRunId ||
-        old.recording ||
-        live(old.runId) ||
-        old.sessionId !== request.sessionId ||
-        old.canonicalRoot !== request.canonicalRoot ||
-        old.checkoutId !== request.checkoutId ||
-        !request.delegationId ||
-        !request.parentRunId
-      )
-        return occupied
-      const run = this.host.findRun(old.runId)
-      const consent = confirmedWriteRisk(
-        this.host,
-        old.sessionId,
-        request.delegationId,
-        request.parentRunId,
-      )
-      if (
-        !consent ||
-        run?.nativeEffectsState !== 'unknown' ||
-        run.roleId !== consent.roleId ||
-        run.bindingGeneration !== consent.generation
-      )
-        return occupied
-    }
+    const owners = this.retireRecovered(request, live)
+    if (owners.length > 64 || owners.some((o) => overlaps(o, request)))
+      return { kind: 'occupied' } as const
     if (request.recording) {
       const used = this.db.get<{ total: number }>(
         sql`SELECT count(*) total FROM workspace_write_leases WHERE recording=1`,
       ).total
       if (used >= recordingLimit) return { kind: 'recording_capacity' } as const
     }
-    return { kind: 'available', old } as const
+    return { kind: 'available' } as const
   }
   acquire(...args: Parameters<WorkspaceWriteLeaseQueries['availability']>) {
     return this.db.transaction(
@@ -241,13 +203,11 @@ export class WorkspaceWriteLeaseQueries {
         const ready = this.availability(...args)
         if (ready.kind !== 'available') return ready
         const { sessionId, canonicalRoot, gitCommonDir, checkoutId, recording } = args[0]
-        // A grant permits one additional owner. It never consumes the prior exit fence.
         const token = randomUUID()
         tx.insert(leases)
           .values({
             sessionId,
             canonicalRoot,
-            priorRunId: ready.old?.runId ?? null,
             gitCommonDir,
             checkoutId,
             recording,
@@ -265,11 +225,6 @@ export class WorkspaceWriteLeaseQueries {
       !this.db
         .run(sql`UPDATE workspace_write_leases SET run_id=${runId} WHERE token=${token} AND session_id=${sessionId}
    AND run_id IS NULL AND (${recording === undefined ? null : Number(recording)} IS NULL OR recording=${Number(recording)})
-   AND (prior_run_id IS NULL OR EXISTS(SELECT 1 FROM agent_runs old JOIN agent_runs next ON next.id=${runId}
-    JOIN role_delegations d ON d.specialist_run_id=next.id AND d.id=next.delegation_id
-    WHERE old.id=workspace_write_leases.prior_run_id AND old.native_effects_state='unknown'
-      AND old.role_id=next.role_id AND old.binding_generation=next.binding_generation
-      AND old.session_id=next.session_id AND d.capability='write' AND d.status='running'))
    AND EXISTS(SELECT 1 FROM agent_runs WHERE id=${runId} AND session_id=${sessionId} AND turn_write_access='write')`)
         .changes
     )
@@ -282,12 +237,16 @@ export class WorkspaceWriteLeaseQueries {
     )
   }
   release(runId: string) {
+    return this.remove(runId, false)
+  }
+  private remove(runId: string, physicallyDrained: boolean) {
     return (
       this.db.run(sql`DELETE FROM workspace_write_leases WHERE run_id=${runId} AND EXISTS(
     SELECT 1 FROM agent_runs WHERE id=coalesce(workspace_write_leases.effect_run_id,workspace_write_leases.run_id) AND (status NOT IN ('starting','running','recovering') OR
        (id=workspace_write_leases.run_id AND run_purpose='delegation_synthesis' AND turn_write_access='read_only'
         AND native_effects_state='not_dispatched' AND dispatch_phase='not_sent' AND native_turn_id IS NULL AND native_outcome IS NULL))
-    AND native_effects_state IN ('settled','not_dispatched') AND coalesce(native_effects_reason,'')<>'background_handed_off')
+    AND ((native_effects_state IN ('settled','not_dispatched') AND coalesce(native_effects_reason,'')<>'background_handed_off')
+      OR (${Number(physicallyDrained)}=1 AND recording=0 AND native_effects_state<>'pending')))
     AND NOT EXISTS(SELECT 1 FROM workspace_change_sets WHERE id=${runId} AND state='recording')`)
         .changes > 0
     )

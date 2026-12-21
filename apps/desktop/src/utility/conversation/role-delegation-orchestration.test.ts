@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRunInput } from '@pact/agent-runtime'
 import type {
   ConversationSendInput,
+  SessionIssues,
   NormalizedAgentEvent,
   RuntimeAgentId,
   SessionRoleInput,
@@ -1316,7 +1317,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     f.db.drizzle
       .run(sql`INSERT INTO workspace_write_leases(token,session_id,checkout_id,canonical_root,run_id,recording,created_at)
       VALUES(${'legacy:' + id},${f.sessionId},${'legacy:' + id},${offline},${id},0,'2026-12-01')`)
-    core.writes.recover()
+    store.recover(workspaceIdentity, new Set([id]), undefined, overlaps)
     expect(core.writes.directBlocked(f.sessionId)).toBe(false)
     expect(store.owners(join(offline, 'nested'))).toHaveLength(1)
     expect(store.owner(id)?.checkoutId).toBe('legacy:' + id)
@@ -1339,7 +1340,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       f.db.drizzle
         .run(sql`INSERT INTO workspace_write_leases(token,session_id,checkout_id,canonical_root,run_id,recording,created_at)
       VALUES(${'legacy:' + id},${f.sessionId},${'legacy:' + id},${alias},${id},1,'2026-12-01')`)
-    core.writes.recover()
+    f.db.conversationRepository.writes.recover(workspaceIdentity, new Set(ids), undefined, overlaps)
     const identity = workspaceIdentity(b)
     const store = f.db.conversationRepository.writes
     expect(store.owners(b, identity.checkoutId).map((o) => o.canonicalRoot)).toEqual([a, a])
@@ -2428,7 +2429,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     await f.waitForIdle()
   }, 10000)
 
-  it('M4 pins unknown exit across recovery, releases only with settlement and excludes host mutation', async () => {
+  it('releases a physically drained unknown writer without altering native evidence and excludes host mutations', async () => {
     const f = await createDelegationFixture({ recorder: true, gitRepo: true })
     const repo = f.db.conversationRepository
     const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
@@ -2453,19 +2454,84 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       hold.resolve()
       await f.waitForIdle()
       expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
-      expect(repo.writes.owner(id)?.recording).toBe(false)
-      repo.writes.recover()
-      expect(repo.writes.owner(id)?.recording).toBe(false)
-      expect(core.writes.occupied(f.sessionId)).toBe(true)
-      expect(repo.writes.release(id)).toBe(false)
-      repo.recordNativeEffects(id, 'settled', 'verified_exit')
-      expect(repo.writes.release(id)).toBe(true)
+      expect(repo.writes.owner(id)).toBeUndefined()
+      expect(core.writes.occupied(f.sessionId)).toBe(false)
+      expect(repo.bindingWriteGate(f.sessionId, LEAD_ROLE_ID).kind).toBe('unconfirmed')
+      expect(core.gate.workspaceRootHasNativeWork(f.projectId, f.directory)).toBe(true)
+      core.writes.recover()
+      expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
     } finally {
       hold.resolve()
     }
   })
 
-  it.each(['direct', 'handoff'])(
+  it('keeps an unknown writer exclusive until adapter close and recording finish, then wakes a queued writer', async () => {
+    const f = await createDelegationFixture({ recorder: true, gitRepo: true })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const repo = f.db.conversationRepository
+    const other = randomUUID()
+    f.db.sessionRepository.create(
+      { id: other, projectId: f.projectId, title: 'Other', createdAt: new Date().toISOString() },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude'), makeWriteFrontendRole()],
+      },
+    )
+    const hold = Promise.withResolvers<void>(),
+      exit = Promise.withResolvers<void>(),
+      finish = Promise.withResolvers<void>()
+    harness.queue.push(
+      { hold: hold.promise },
+      { answer: 'Read-only coordination' },
+      { answer: 'Edit' },
+    )
+    try {
+      expect(await f.flow.send(f.makeSendInput('Write'))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(1))
+      const id = harness.runs[0]!.runId
+      const adapter = core.nativeObservations.get(id)!.adapter
+      const physical = vi.fn<() => Promise<void>>(() => exit.promise)
+      adapter.whenPhysicallyReleased = physical
+      const original = f.recorder!.finish.bind(f.recorder)
+      const finalized = vi.fn<() => void>()
+      vi.spyOn(f.recorder!, 'finish').mockImplementation(async (runId) => {
+        if (runId === id) {
+          finalized()
+          await finish.promise
+        }
+        return original(runId)
+      })
+      expect(f.flow.stop({ sessionId: f.sessionId }).ok).toBe(true)
+      await vi.waitFor(() => expect(physical).toHaveBeenCalled())
+      expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
+      expect(finalized).not.toHaveBeenCalled()
+      expect(core.writes.occupied(other)).toBe(true)
+      expect(await f.flow.send(f.makeSendInput('Status', other))).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
+      expect(harness.runs[1]?.strictFrozenReadOnly).toBe(true)
+      await vi.waitFor(() => expect(core.activeExecutions.hasAnyExecution(other)).toBe(false))
+      expect(await f.flow.send(f.makeSendInput('@frontend Edit', other))).toMatchObject({
+        ok: true,
+      })
+      expect(repo.queueState(other).input?.waitingForWriteLease).toBe(true)
+      exit.resolve()
+      await vi.waitFor(() => expect(finalized).toHaveBeenCalled())
+      expect(core.writes.occupied(other)).toBe(true)
+      expect(harness.runs).toHaveLength(2)
+      finish.resolve()
+      await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 5000 })
+      expect(harness.runs[2]).toMatchObject({ roleSlug: 'frontend', turnWriteAccess: 'write' })
+      expect(repo.writes.owner(id)).toBeUndefined()
+      expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
+    } finally {
+      hold.resolve()
+      exit.resolve()
+      finish.resolve()
+    }
+    await f.waitForIdle()
+  }, 12000)
+
+  it.each(['direct', 'handoff', 'user'])(
     'M4 cancels a running writer and pins its lease through physical exit and Git finalization (%s)',
     async (mode) => {
       const f = await createDelegationFixture({
@@ -2502,13 +2568,28 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         const lead = harness.runs[2]!
         const port = lead.host!.taskControl!
         const item = port.listActiveTasks({}).tasks[0]!
-        expect(
-          port.cancelTask(
-            { taskId: item.taskId, reason: 'Direction changed' },
-            { nativeCallId: 'stop' },
-          ).status,
-        ).toBe('cancelling')
+        const seen: SessionIssues[] = []
+        const unsubscribe = f.flow.subscribe((patch) => {
+          if (patch.sessionIssues) seen.push(patch.sessionIssues)
+        })
+        const result =
+          mode === 'user'
+            ? f.flow.stop({ sessionId: f.sessionId, runId: writerId }).ok
+            : port.cancelTask(
+                { taskId: item.taskId, reason: 'Direction changed' },
+                { nativeCallId: 'stop' },
+              ).status
+        expect(result).toBe(mode === 'user' ? true : 'cancelling')
         expect(repo.writes.owner(writerId)).toBeDefined()
+        const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+        if (!page.ok || page.value.scope !== 'messages' || !page.value.header.sessionIssues)
+          throw Error('Missing issues')
+        expect(seen.length).toBeGreaterThan(0)
+        seen.push(page.value.header.sessionIssues)
+        expect(repo.findRun(writerId)).toMatchObject({
+          status: 'interrupted',
+          nativeEffectsState: 'pending',
+        })
         const verifyInheritedWrite = () => {
           const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
           const parent = repo.findRun(lead.runId)!
@@ -2522,7 +2603,11 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           ).toBe('deferred')
         }
         if (mode === 'handoff') {
-          repo.recordNativeEffects(writerId, 'settled', 'background_handed_off')
+          // A different active Lead must not inherit effects by coincidence.
+          repo.recordNativeEffects(writerId, 'settled', 'background_handed_off', randomUUID())
+          if (repo.writes.owner(writerId)?.effectRunId !== null)
+            throw Error('Unexpected effect transfer')
+          repo.recordNativeEffects(writerId, 'settled', 'background_handed_off', lead.runId)
           verifyInheritedWrite()
           if (repo.writes.effectOwner(lead.runId)?.runId !== writerId)
             throw Error('Expected original recording owner')
@@ -2536,6 +2621,14 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         await vi.waitFor(() => expect(repo.writes.owner(writerId)).toBeUndefined(), {
           timeout: 5000,
         })
+        unsubscribe()
+        expect(
+          seen.flatMap((p) =>
+            p.agents.filter(
+              (issue) => issue.runId === writerId && issue.phase === 'background_check',
+            ),
+          ),
+        ).toEqual([])
         expect(f.recorder!.summary(writerId)).toMatchObject({
           fileCount: 1,
           undoUnavailableReason: null,

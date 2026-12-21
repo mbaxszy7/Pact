@@ -2325,7 +2325,7 @@ describe('Open Mode actions and failure recovery', () => {
     expect(native.inputs).toHaveLength(1)
     expect(f.repo.collaboration(f.sessionId)?.status).toBe('failed')
   })
-  it('requires physical settlement after native rebuild before retrying a stopped Open Mode fix', async () => {
+  it('keeps stopped Open Mode evidence after Rebuild without fencing a physically drained checkout', async () => {
     const f = await reviewedCode()
     const reviewed = f.repo.collaboration(f.sessionId)!
     const hold = Promise.withResolvers<void>()
@@ -2362,10 +2362,9 @@ describe('Open Mode actions and failure recovery', () => {
     expect(interrupted).toMatchObject({ stage: 'collaborate', status: 'failed', openMode: true })
     expect(pactRepairActions(f)).toEqual(['retry'])
     const writer = native.inputs[1]!.runId
-    expect(f.repo.writes.owner(writer)).toBeDefined()
-    await expect(f.act('retry')).rejects.toThrow(/checkout is occupied/)
+    expect(f.repo.writes.owner(writer)).toBeUndefined()
+    expect(f.repo.findRun(writer)?.nativeEffectsState).toBe('unknown')
     expect(native.inputs).toHaveLength(2)
-    f.repo.recordNativeEffects(writer, 'settled', 'verified_exit')
     await f.act('retry')
     await f.act('review_code')
     expect(await f.settled()).toMatchObject({

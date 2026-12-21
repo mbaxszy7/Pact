@@ -977,6 +977,7 @@ export interface NativeObservation {
   background?: boolean | undefined
   archiver: RunOutputArchiver
   foregroundExited: boolean
+  handoffToRunId?: string
   observationController: AbortController
   released: Promise<void>
   markReleased: () => void

@@ -197,6 +197,7 @@ export function recordNativeEffects(
   runId: string,
   state: 'not_dispatched' | 'pending' | 'settled' | 'unknown',
   reason?: string,
+  handoffToRunId?: string,
 ): ConversationPatch {
   const run = repo.findRun(runId)
   if (!run) throw new RunOperationConflictError('The native observation owner is unavailable.')
@@ -207,12 +208,21 @@ export function recordNativeEffects(
       .set({ nativeEffectsState: state, nativeEffectsReason: reason?.slice(0, 128) ?? null })
       .where(eq(agentRuns.id, runId))
       .run()
-    if (state === 'settled' && reason === 'background_handed_off' && run.agentId === 'claude') {
-      transaction.run(sql`UPDATE workspace_write_leases SET effect_run_id=coalesce((
-       SELECT id FROM agent_runs WHERE session_id=${run.sessionId} AND agent_id='claude' AND role_id='lead'
-       AND role_persistence='persistent' AND turn_write_access='read_only' AND id<>${runId}
-       AND binding_generation=${run.bindingGeneration ?? 1} AND status IN ('starting','running') AND native_effects_state='pending'
-       LIMIT 1),'unconfirmed') WHERE coalesce(effect_run_id,run_id)=${runId}`)
+    if (
+      handoffToRunId &&
+      state === 'settled' &&
+      reason === 'background_handed_off' &&
+      run.agentId === 'claude'
+    ) {
+      // Only the single active persistent Lead on this binding can inherit the recorder.
+      // No matching recipient leaves the original owner intact for physical cleanup.
+      transaction.run(sql`UPDATE workspace_write_leases SET effect_run_id=next.id
+       FROM agent_runs AS next WHERE workspace_write_leases.session_id=${run.sessionId}
+       AND coalesce(effect_run_id,run_id)=${runId} AND next.session_id=${run.sessionId}
+       AND next.agent_id='claude' AND next.role_id='lead' AND next.role_persistence='persistent'
+       AND next.id=${handoffToRunId} AND next.turn_write_access='read_only' AND next.id<>${runId}
+       AND next.binding_generation=${run.bindingGeneration ?? 1} AND next.control_disposition='retained'
+       AND next.status IN ('starting','running','interrupted','failed') AND next.native_effects_state='pending'`)
     }
     const observed = repo.findRun(runId)!
     if (

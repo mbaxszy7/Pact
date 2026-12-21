@@ -1846,7 +1846,8 @@ for await (const line of lines) {
     note('interrupt',{job:stopped.job})
     // Hold the interrupt receipt too. An early ACK lets the cold adapter retire
     // the process before Fork preparation observes the pending interruption.
-    if(stopped.job==='analysis')await new Promise(done=>until('analysis',done).ref())
+    if(stopped.job==='analysis'||stopped.job==='redundant')
+      await new Promise(done=>until(stopped.job==='analysis'?'analysis':'exit-redundant',done).ref())
     send({id:request.id,result:{}})
     const end=()=>{
       native(stopped.threadId).status='idle'

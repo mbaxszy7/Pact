@@ -17,10 +17,11 @@ export function gitCheckout(cwd: string) {
 export function workspaceIdentity(cwd: string): WorkspaceIdentity {
   const canonicalRoot = canonicalizePathSync(cwd)
   const checkout = gitCheckout(canonicalRoot)
+  const root = checkout?.root ?? canonicalRoot
   return {
     canonicalRoot,
     checkoutId: createHash('sha256')
-      .update(checkout?.root ?? canonicalRoot)
+      .update(process.platform === 'win32' ? root.replaceAll('\\', '/').toLowerCase() : root)
       .digest('hex'),
     gitCommonDir: checkout?.gitCommonDir ?? null,
   }

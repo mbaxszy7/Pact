@@ -74,7 +74,32 @@ export class WorkspaceWriteLeaseCoordinator {
       workspaceIdentity,
       this.core.workspaceChanges?.recordingOwners?.(),
       (root) => gitCheckout(root)?.root,
+      overlaps,
     )
+  }
+  private adapter(run: AgentRun) {
+    return (
+      this.core.nativeObservations.get(run.id)?.adapter ??
+      this.core.activeExecutions.getByRunId(run.id)?.adapter ??
+      this.core.adapters.get(this.core.adapterSlotKeyForRun(run))?.adapter
+    )
+  }
+  private readonly live = (id: string) => {
+    if (
+      this.core.activeExecutions.getByRunId(id) ||
+      this.core.nativeObservations.has(id) ||
+      this.core.executor.isFinalizingWorkspaceChanges(id, true) ||
+      this.core.workspaceChanges?.recordingOwners?.().has(id)
+    )
+      return true
+    const run = this.core.conversations.findRun(id)
+    return !!run && !!this.adapter(run)?.hasActiveBackgroundWork?.(id, run.executorId)
+  }
+  // The execution and the finalizer can drain in either order, including after a handoff.
+  retire(runId: string) {
+    if (this.core.disposed) return
+    const row = this.store.owner(runId) ?? this.store.effectOwner(runId)
+    if (row && this.store.retire(row, this.live)) this.wake(row.sessionId)
   }
   private hostBusy(identity: WorkspaceIdentity) {
     return (
@@ -88,7 +113,7 @@ export class WorkspaceWriteLeaseCoordinator {
       if (!location) return false
       const identity = workspaceIdentity(location.cwd)
       if (this.hostBusy(identity)) return true
-      const owners = this.store.owners(identity.canonicalRoot, identity.checkoutId)
+      const owners = this.store.retireRecovered(identity, this.live)
       if (owners.length > 64) return true
       return owners.some((o) => (!ignoreRun || o.runId !== ignoreRun) && overlaps(o, identity))
     } catch {
@@ -140,29 +165,22 @@ export class WorkspaceWriteLeaseCoordinator {
     if (this.store.wait(row.id))
       this.core.publish(this.core.conversations.metadataPatch(row.sessionId))
   }
-  private request(sessionId: string, target?: Target, recording?: boolean) {
+  private request(sessionId: string, recording?: boolean) {
     const loc = this.location(sessionId)
     if (!loc) throw new RunOperationConflictError('Workspace is unavailable.')
     const identity = workspaceIdentity(loc.cwd)
     if (this.hostBusy(identity)) return undefined
     const held = this.core.workspaceChanges?.recordingOwners?.()
-    const live = (id: string) =>
-      !!this.core.activeExecutions.getByRunId(id) ||
-      this.core.nativeObservations.has(id) ||
-      this.core.executor.isFinalizingWorkspaceChanges(id, true) ||
-      !!held?.has(id)
-    this.store.retireRecovered(identity, live)
     const others = held ? [...held].filter((id) => !this.store.owner(id)).length : 0
     return [
       {
         ...identity,
         sessionId,
         recording: recording ?? loc.git,
-        ...(target ? { delegationId: target.id, parentRunId: target.parentRunId } : {}),
       },
       overlaps,
       RECORDING_RUNS - others,
-      live,
+      this.live,
     ] as const
   }
   checkoutId(sessionId: string) {
@@ -218,11 +236,11 @@ export class WorkspaceWriteLeaseCoordinator {
     return !args || this.store.availability(...args).kind !== 'available'
   }
   canPrepare(target: Target, recording?: boolean) {
-    const args = this.request(target.sessionId, target, recording)
+    const args = this.request(target.sessionId, recording)
     return !!args && this.store.availability(...args).kind === 'available'
   }
   reserve(sessionId: string, target?: Target, recording?: boolean) {
-    const args = this.request(sessionId, target, recording)
+    const args = this.request(sessionId, recording)
     if (!args) return { kind: 'occupied' } as const
     const claim = this.store.acquire(...args)
     if (claim.kind !== 'acquired') return claim
@@ -340,6 +358,19 @@ export class WorkspaceWriteLeaseCoordinator {
     const owner = source ?? this.store.effectOwner(run.id)
     if (owner && run.nativeEffectsState === 'pending') return undefined
     const recordingId = owner?.runId ?? run.id
+    // A timed-out transport may still own a retiring process after the observer detached.
+    // The executor's finalization barrier keeps the checkout and recorder pinned until close.
+    if (owner) {
+      const pool = this.core.adapters.get(this.core.adapterSlotKeyForRun(run))?.connectionPool
+      const exit =
+        pool && run.executorId
+          ? pool.whenPhysicallyReleased(run.executorId)
+          : this.adapter(run)?.whenPhysicallyReleased?.()
+      if (exit) {
+        await exit
+        if (this.core.disposed && !this.core.drainingForClose) return undefined
+      }
+    }
     const summary = await this.core.workspaceChanges?.finish(recordingId)
     if (!owner) return summary
     if (this.core.workspaceChanges?.recordingOwners?.().has(recordingId)) return summary
@@ -360,11 +391,7 @@ export class WorkspaceWriteLeaseCoordinator {
       // Expire it across nested scopes without deleting the cancellation receipt.
       this.store.save({ runId: recordingId, checkoutId: owner.checkoutId, partialPaths: '[]' })
     }
-    if (
-      (physicalState(run.nativeEffectsState) === 'settled' && this.store.release(recordingId)) ||
-      freed
-    )
-      this.wake(run.sessionId)
+    if (freed) this.wake(run.sessionId)
     return summary
   }
 }

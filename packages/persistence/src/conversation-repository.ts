@@ -1454,8 +1454,9 @@ export class ConversationRepository {
     runId: string,
     state: 'not_dispatched' | 'pending' | 'settled' | 'unknown',
     reason?: string,
+    handoffToRunId?: string,
   ): ConversationPatch {
-    return nativeControlQueries.recordNativeEffects(this.host, runId, state, reason)
+    return nativeControlQueries.recordNativeEffects(this.host, runId, state, reason, handoffToRunId)
   }
 
   ownsNativeControl(runId: string): boolean {
