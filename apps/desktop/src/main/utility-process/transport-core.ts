@@ -64,6 +64,7 @@ export interface UtilityProcessStartOptions {
   databaseFile: string
   migrationsFolder: string
   workspaceStorageRoot?: string
+  worktreesRoot?: string
   simulateAppearanceWriteFailure?: boolean
   localTelemetryEnabled?: boolean
   onExit?: () => void
@@ -275,6 +276,9 @@ export class UtilityTransportCore {
     if (options.workspaceStorageRoot && !isAbsolute(options.workspaceStorageRoot))
       throw new TypeError('Workspace storage must be an absolute private path.')
     if (options.workspaceStorageRoot) workspaceStorageRootSchema.parse(options.workspaceStorageRoot)
+    if (options.worktreesRoot && !isAbsolute(options.worktreesRoot))
+      throw new TypeError('Worktrees root must be an absolute private path.')
+    if (options.worktreesRoot) workspaceStorageRootSchema.parse(options.worktreesRoot)
 
     this.restartOptions = options
     this.diagnostics = options.diagnostics
@@ -312,6 +316,7 @@ export class UtilityTransportCore {
             )
           : '',
         options.localTelemetryEnabled ? '1' : '0',
+        options.worktreesRoot ?? '',
       ],
       { serviceName: 'Pact Utility Process' },
     )

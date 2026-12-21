@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readdir, realpath, rm, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 import {
   PROJECT_BRANCH_LIST_LIMIT,
@@ -52,16 +52,19 @@ import { copyGitignoredEnvFiles, createEnvCopyBudget, type EnvCopyResult } from 
 import { WorktreeOperations } from './worktree-operations'
 import {
   defaultBranchName,
+  formatNewWorktreeRelativeSegments,
   inspectManagedWorktreeCheckout,
   isEnoent,
+  ManagedWorktreeRoots,
   parsePorcelainV1ZCount,
   pathMissing,
   repoPrefixSegments,
   resolveManagedWorktreeTopLevel,
+  samePathForPlatform,
   SessionWorktreeError,
-  slugifySegment,
   verifyWorktreeBidirectionalOwnership,
   type ManagedWorktreeCheckoutState,
+  type WorktreesRootFallbackCode,
 } from './worktree-path-inspection'
 
 export { SessionWorktreeError, verifyWorktreeBidirectionalOwnership }
@@ -85,6 +88,8 @@ export interface SessionWorktreeManagerOptions {
   readonly sessions: SessionRepository
   readonly worktrees: SessionWorktreeRepository
   readonly storageRoot: string
+  readonly worktreesRoot?: string | undefined
+  readonly onWorktreesRootFallback?: ((code: WorktreesRootFallbackCode) => void) | undefined
   readonly lockPool: GitLockPool
   readonly assertSessionIdleForWorkspaceSwitch?: (sessionId: string) => void
   readonly hasActiveWorkInWorktree?: (worktreeId: string, canonicalPath: string) => boolean
@@ -94,18 +99,28 @@ export interface SessionWorktreeManagerOptions {
 
 /**
  * Sole Utility-process owner for Phase 1 Optional Git Worktree Isolation.
- * Owns managed checkout paths under `<storageRoot>/worktrees`, shares `GitLockPool` with
- * `WorkspaceChanges`, runs two-phase `--no-checkout --lock` + `reset --hard`, copies gitignored
- * root `.env*` regular files synchronously, and handles archive inspection/removal/recovery.
+ * Owns managed checkout paths (primary short root when configured plus `<storageRoot>/worktrees`
+ * compatibility), shares `GitLockPool` with `WorkspaceChanges`, runs two-phase `--no-checkout --lock`
+ * + `reset --hard`, copies gitignored root `.env*` regular files synchronously, and handles archive
+ * inspection/removal/recovery.
  */
 export class SessionWorktreeManager {
-  private managedRoot: string | undefined
+  private readonly managedRoots: ManagedWorktreeRoots
   private readonly inflightControllers = new Set<AbortController>()
   private readonly operations: WorktreeOperations
   private disposed = false
 
   constructor(private readonly options: SessionWorktreeManagerOptions) {
+    this.managedRoots = new ManagedWorktreeRoots({
+      storageRoot: options.storageRoot,
+      worktreesRoot: options.worktreesRoot,
+      onFallback: options.onWorktreesRootFallback,
+    })
     this.operations = new WorktreeOperations(options)
+  }
+
+  blockedInternalRoots(): string[] {
+    return this.managedRoots.blockedInternalRoots()
   }
 
   set onMutationChanged(handler: (root: string) => void) {
@@ -214,8 +229,11 @@ export class SessionWorktreeManager {
 
   async initialize(): Promise<void> {
     if (this.disposed) return
-    await this.ensureManagedRoot()
     const candidates = this.options.worktrees.listReconcileCandidates()
+    const ready = await this.managedRoots.initialize(
+      candidates.map(({ id, projectId, canonicalPath }) => ({ id, projectId, canonicalPath })),
+    )
+    if (!ready) return
     for (const record of candidates) {
       if (this.disposed) return
       // oxlint-disable-next-line no-await-in-loop -- Bounded startup reconciliation; serialized to respect Git child budgets.
@@ -323,8 +341,8 @@ export class SessionWorktreeManager {
   async handleReportedMissingWorktree(worktreeId: string): Promise<boolean> {
     const record = this.options.worktrees.findById(worktreeId)
     if (!record || record.status === 'removed' || record.status === 'removing') return false
-    const managedRoot = await this.ensureManagedRoot()
     try {
+      const managedRoot = await this.managedRoots.resolveOwningRoot(record.canonicalPath)
       const state = await inspectManagedWorktreeCheckout(managedRoot, record.canonicalPath)
       if (state.topLevelState !== 'missing') return false
     } catch {
@@ -381,14 +399,21 @@ export class SessionWorktreeManager {
           let status = row.status
           let dirtyFileCount: number | null | undefined
           if (status === 'active' || status === 'preserved') {
-            // oxlint-disable-next-line no-await-in-loop -- Bounded <= 64 worktrees; fast lstat check.
-            const managedRoot = await this.ensureManagedRoot()
-            // oxlint-disable-next-line no-await-in-loop -- Bounded <= 64 worktrees; fast lstat check.
-            const state = await inspectManagedWorktreeCheckout(managedRoot, row.canonicalPath)
-            if (state.topLevelState === 'missing') {
+            let state: ManagedWorktreeCheckoutState | undefined
+            try {
+              // oxlint-disable-next-line no-await-in-loop -- Bounded <= 64 worktrees; fast lstat check.
+              const managedRoot = await this.managedRoots.resolveOwningRoot(row.canonicalPath)
+              // oxlint-disable-next-line no-await-in-loop -- Bounded <= 64 worktrees; fast lstat check.
+              state = await inspectManagedWorktreeCheckout(managedRoot, row.canonicalPath)
+            } catch {
+              // Preserve row status when a historical/offline root cannot be verified without breaking the project list.
+              state = undefined
+            }
+            if (state?.topLevelState === 'missing') {
               this.options.worktrees.updateStatus(row.id, 'missing', { bumpCatalog: true })
               status = 'missing'
             } else if (
+              state &&
               status === 'preserved' &&
               state.topLevelState === 'valid' &&
               state.dotGitState === 'valid' &&
@@ -454,7 +479,7 @@ export class SessionWorktreeManager {
     if (!project || project.archivedAt) {
       throw new SessionWorktreeError('VALIDATION', 'This Project is no longer available.')
     }
-    const managedRoot = await this.ensureManagedRoot()
+    const managedRoot = await this.managedRoots.ensureCreateRoot()
 
     return await this.runThrowingWithDeadline(
       SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
@@ -482,11 +507,13 @@ export class SessionWorktreeManager {
         const branchName = input.branchName?.trim() || defaultBranchName(worktreeId)
         await this.validateNewBranchName(verifiedRoot.topLevel, branchName, signal)
 
-        const projectBucket = join(
-          managedRoot,
-          `${slugifySegment(project.name || basename(project.directoryPath), 'project')}-${project.id.slice(0, 8)}`,
+        const [projectSegment, worktreeSegment] = formatNewWorktreeRelativeSegments(
+          project,
+          worktreeId,
+          this.managedRoots.isCompactCreateLayout(),
         )
-        const targetPath = join(projectBucket, `wt-${worktreeId.slice(0, 8)}`)
+        const projectBucket = join(managedRoot, projectSegment)
+        const targetPath = join(projectBucket, worktreeSegment)
         this.assertManagedPath(targetPath, managedRoot)
         const prefixParts = repoPrefixSegments(verifiedRoot.repoPrefix)
         const initialScopePath =
@@ -823,7 +850,7 @@ export class SessionWorktreeManager {
     const record = this.options.worktrees.findForSession(sessionId, { includeRemoved: true })
     if (!record) return false
     if (record.status === 'removed' || record.status === 'creating') return true
-    const root = await this.ensureManagedRoot(false)
+    const root = await this.managedRoots.resolveOwningRoot(record.canonicalPath)
     const checkout = resolveManagedWorktreeTopLevel(root, record.canonicalPath)
     return await pathMissing(checkout)
   }
@@ -872,7 +899,9 @@ export class SessionWorktreeManager {
       if (!project || project.archivedAt) {
         throw new SessionWorktreeError('CONFLICT', 'This Project is archived or unavailable.')
       }
-      const managedRoot = await this.ensureManagedRoot()
+      const managedRoot = await this.managedRoots.resolveOwningRoot(record.canonicalPath, {
+        createIfMissing: allowRebuild,
+      })
       return await this.runThrowingWithDeadline(
         SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
         async (signal) => {
@@ -1056,7 +1085,9 @@ export class SessionWorktreeManager {
           error: { code: 'VALIDATION', message: 'This Project is no longer available.' },
         }
       }
-      const managedRoot = await this.ensureManagedRoot()
+      const managedRoot = await this.managedRoots.resolveOwningRoot(record.canonicalPath, {
+        createIfMissing: true,
+      })
       const wasCreatingStub = record.status === 'creating'
       const initialState = await inspectManagedWorktreeCheckout(managedRoot, record.canonicalPath)
       const worktreeTopLevel = initialState.worktreeTopLevel
@@ -1314,7 +1345,21 @@ export class SessionWorktreeManager {
     const record = this.options.worktrees.findForSession(sessionId)
     if (!record || record.status === 'removed') return undefined
 
-    const managedRoot = await this.ensureManagedRoot()
+    let managedRoot: string
+    try {
+      managedRoot = await this.managedRoots.resolveOwningRoot(record.canonicalPath)
+    } catch {
+      return {
+        id: record.id,
+        branchName: record.branchName,
+        baseRef: record.baseRef,
+        canonicalPath: record.canonicalPath,
+        status: record.status,
+        dirtyFileCount: null,
+        aheadCommitCount: null,
+        statusUnavailableReason: 'Worktree checkout root is currently unavailable.',
+      }
+    }
     const state = await inspectManagedWorktreeCheckout(managedRoot, record.canonicalPath)
     if (state.topLevelState === 'missing') {
       if (record.status !== 'missing') {
@@ -1431,7 +1476,7 @@ export class SessionWorktreeManager {
   async removeWorktreeForArchive(worktreeId: string): Promise<void> {
     const record = this.options.worktrees.findById(worktreeId)
     if (!record || record.status === 'removed') return
-    const managedRoot = await this.ensureManagedRoot()
+    const managedRoot = await this.managedRoots.resolveOwningRoot(record.canonicalPath)
     const worktreeTopLevel = resolveManagedWorktreeTopLevel(managedRoot, record.canonicalPath)
 
     if (
@@ -1580,9 +1625,10 @@ export class SessionWorktreeManager {
   }
 
   private async reconcileRecord(record: SessionWorktreeRecord): Promise<void> {
-    const managedRoot = await this.ensureManagedRoot()
+    let managedRoot: string
     let worktreeTopLevel: string
     try {
+      managedRoot = await this.managedRoots.resolveOwningRoot(record.canonicalPath)
       worktreeTopLevel = resolveManagedWorktreeTopLevel(managedRoot, record.canonicalPath)
     } catch {
       return
@@ -1772,7 +1818,7 @@ export class SessionWorktreeManager {
     record: SessionWorktreeRecord,
     options: { readonly missingMessage: string; readonly onMissing?: () => void },
   ): Promise<void> {
-    const managedRoot = await this.ensureManagedRoot()
+    const managedRoot = await this.managedRoots.resolveOwningRoot(record.canonicalPath)
     const state = await inspectManagedWorktreeCheckout(managedRoot, record.canonicalPath)
     if (state.topLevelState === 'missing') {
       this.options.worktrees.updateStatus(record.id, 'missing', { bumpCatalog: true })
@@ -2096,18 +2142,12 @@ export class SessionWorktreeManager {
     }
   }
 
-  private async ensureManagedRoot(create = true): Promise<string> {
-    const dir = join(this.options.storageRoot, 'worktrees')
-    if (!create) return realpath(dir)
-    if (this.managedRoot) return this.managedRoot
-    await mkdir(dir, { recursive: true, mode: 0o700 })
-    this.managedRoot = await realpath(dir)
-    return this.managedRoot
-  }
-
   private assertManagedPath(targetPath: string, managedRoot: string): void {
     const normalized = resolve(targetPath)
-    if (normalized === managedRoot || !isPathInsideRoot(normalized, managedRoot)) {
+    if (
+      samePathForPlatform(normalized, managedRoot) ||
+      !isPathInsideRoot(normalized, managedRoot)
+    ) {
       throw new SessionWorktreeError(
         'VALIDATION',
         'Worktree path lies outside Pact’s managed worktrees directory.',

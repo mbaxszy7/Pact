@@ -42,6 +42,8 @@ afterEach(async () => {
 })
 
 async function createFixture(options?: {
+  worktreesRoot?: string
+  onWorktreesRootFallback?: (code: string) => void
   hasActiveWork?: () => boolean
   assertIdle?: (sessionId: string) => void
   onStatusChanged?: (rootSessionId: string) => void
@@ -105,6 +107,10 @@ async function createFixture(options?: {
     sessions: db.sessionRepository,
     worktrees: db.sessionWorktreeRepository,
     storageRoot,
+    ...(options?.worktreesRoot ? { worktreesRoot: options.worktreesRoot } : {}),
+    ...(options?.onWorktreesRootFallback
+      ? { onWorktreesRootFallback: options.onWorktreesRootFallback }
+      : {}),
     lockPool,
     ...(options?.assertIdle ? { assertSessionIdleForWorkspaceSwitch: options.assertIdle } : {}),
     ...(options?.hasActiveWork ? { hasActiveWorkInWorktree: options.hasActiveWork } : {}),
@@ -321,5 +327,338 @@ describe('SessionWorktreeManager', () => {
     f.db.sessionWorktreeRepository.updateStatus(wt.id, 'removing')
     await f.manager.initialize()
     expect(f.db.sessionWorktreeRepository.findById(wt.id)?.status).toBe('missing')
+  })
+
+  it('creates compact worktrees under a separate worktreesRoot while preserving legacy checkout inspection, in-place rebuild, and removal', async () => {
+    const f = await createFixture()
+    const longProjectName = 'very-long-enterprise-project-name-exceeding-twelve-chars'
+    f.db.projectCatalogRepository.rename({ projectId: f.projectId, name: longProjectName })
+
+    // 1. Create a pre-existing legacy worktree under <storageRoot>/worktrees
+    const legacySessionId = randomUUID()
+    f.db.sessionRepository.create(
+      { id: legacySessionId, projectId: f.projectId, title: 'Legacy', createdAt },
+      defaultSettings,
+    )
+    const legacyBound = await f.manager.bindSessionWorktree({
+      sessionId: legacySessionId,
+      target: { mode: 'new', baseRef: 'dev', branchName: 'feat/legacy-wt' },
+    })
+    expect(legacyBound.ok).toBe(true)
+    if (!legacyBound.ok) return
+    const legacyWt = legacyBound.value.change.session.worktree!
+    expect(legacyWt.canonicalPath.startsWith(join(f.storageRoot, 'worktrees'))).toBe(true)
+
+    // 2. Restart with a separate compact worktreesRoot
+    const shortRoot = join(f.root, 'wt-short')
+    const shortManager = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      worktreesRoot: shortRoot,
+      lockPool: f.lockPool,
+    })
+    await shortManager.initialize()
+    try {
+      const canonicalShortRoot = await realpath(shortRoot)
+      expect(shortManager.blockedInternalRoots()).toContain(canonicalShortRoot)
+
+      // New worktree uses compact readable segments inside shortRoot
+      const shortSessionId = randomUUID()
+      f.db.sessionRepository.create(
+        { id: shortSessionId, projectId: f.projectId, title: 'Compact', createdAt },
+        defaultSettings,
+      )
+      const shortBound = await shortManager.bindSessionWorktree({
+        sessionId: shortSessionId,
+        target: { mode: 'new', baseRef: 'dev', branchName: 'feat/short-wt' },
+      })
+      expect(shortBound.ok).toBe(true)
+      if (!shortBound.ok) return
+      const shortWt = shortBound.value.change.session.worktree!
+      expect(shortWt.canonicalPath.startsWith(canonicalShortRoot)).toBe(true)
+      expect(shortWt.canonicalPath).toMatch(/very-long-en-[a-f0-9]{8}[/\\]wt-[a-f0-9]{8}$/u)
+
+      // Both short and legacy worktrees are listed and verified cleanly
+      const overview = await shortManager.listProjectWorktrees(f.projectId)
+      expect(overview.ok).toBe(true)
+      if (!overview.ok) return
+      expect(overview.value.worktrees.map((item) => item.id)).toEqual(
+        expect.arrayContaining([legacyWt.id, shortWt.id]),
+      )
+      await expect(
+        shortManager.assertSessionWorkspacePresent(legacySessionId),
+      ).resolves.toBeUndefined()
+
+      // Deleting the entire legacy worktrees/ dir still allows in-place archive restore without changing effectiveCwd
+      await rm(join(f.storageRoot, 'worktrees'), { recursive: true, force: true })
+      expect(await shortManager.archiveRestoreNeedsRebuild(legacySessionId)).toBe(true)
+      const blockedWithoutRebuild = await shortManager.withArchiveRestoreCheckout(
+        legacySessionId,
+        false,
+        () => ({ ok: true as const, value: 'restored' }),
+      )
+      expect(blockedWithoutRebuild.ok).toBe(false)
+      expect(existsSync(join(f.storageRoot, 'worktrees'))).toBe(false)
+
+      const rebuilt = await shortManager.withArchiveRestoreCheckout(
+        legacySessionId,
+        true,
+        (verifiedId) => ({ ok: true as const, value: verifiedId }),
+      )
+      expect(rebuilt).toEqual({ ok: true, value: legacyWt.id })
+      expect(existsSync(join(legacyWt.canonicalPath, 'src/app.ts'))).toBe(true)
+      expect(f.db.sessionWorktreeRepository.findById(legacyWt.id)?.canonicalPath).toBe(
+        legacyWt.canonicalPath,
+      )
+
+      // Removing both legacy and short checkouts succeeds cleanly
+      await shortManager.removeWorktreeForArchive(legacyWt.id)
+      await shortManager.removeWorktreeForArchive(shortWt.id)
+      expect(existsSync(legacyWt.canonicalPath)).toBe(false)
+      expect(existsSync(shortWt.canonicalPath)).toBe(false)
+    } finally {
+      await shortManager.dispose()
+    }
+  })
+
+  it('falls back to legacy worktrees root without failing startup when configured worktreesRoot is invalid or nested', async () => {
+    const baseRoot = await realpath(await mkdtemp(join(tmpdir(), 'pact-wt-fallback-')))
+    cleanupDirs.push(baseRoot)
+
+    // File-occupied path prevents mkdir -> fallback without throwing
+    const blockedFile = join(baseRoot, 'not-a-dir')
+    writeFileSync(blockedFile, 'occupied', 'utf8')
+    const fallbackCodes: string[] = []
+    const f1 = await createFixture({
+      worktreesRoot: blockedFile,
+      onWorktreesRootFallback: (code) => fallbackCodes.push(code),
+    })
+    expect(fallbackCodes.length).toBe(1)
+    const prepared1 = await f1.manager.prepareNewWorktree(f1.projectId, {
+      baseRef: 'dev',
+      branchName: 'feat/fallback-file',
+    })
+    expect(prepared1.canonicalPath.startsWith(join(f1.storageRoot, 'worktrees'))).toBe(true)
+    await prepared1.rollback()
+
+    // Nested worktreesRoot inside legacy worktrees dir -> rejected via CONFLICT fallback
+    const nestedCodes: string[] = []
+    const f2 = await createFixture()
+    const nestedManager = new SessionWorktreeManager({
+      projects: f2.db.projectCatalogRepository,
+      sessions: f2.db.sessionRepository,
+      worktrees: f2.db.sessionWorktreeRepository,
+      storageRoot: f2.storageRoot,
+      worktreesRoot: join(f2.storageRoot, 'worktrees', 'nested'),
+      onWorktreesRootFallback: (code) => nestedCodes.push(code),
+      lockPool: f2.lockPool,
+    })
+    await nestedManager.initialize()
+    try {
+      expect(nestedCodes).toEqual(['CONFLICT'])
+      const prepared2 = await nestedManager.prepareNewWorktree(f2.projectId, {
+        baseRef: 'dev',
+        branchName: 'feat/fallback-nested',
+      })
+      expect(prepared2.canonicalPath.startsWith(join(f2.storageRoot, 'worktrees'))).toBe(true)
+      await prepared2.rollback()
+    } finally {
+      await nestedManager.dispose()
+    }
+  })
+
+  it('preserves list availability, SQLite status, and historical blocked roots when short root disappears or legacy root is redirected', async () => {
+    const f = await createFixture()
+    const legacySessionId = randomUUID()
+    f.db.sessionRepository.create(
+      { id: legacySessionId, projectId: f.projectId, title: 'Legacy Still Valid', createdAt },
+      defaultSettings,
+    )
+    const legacyBound = await f.manager.bindSessionWorktree({
+      sessionId: legacySessionId,
+      target: { mode: 'new', baseRef: 'dev', branchName: 'feat/legacy-stays-valid' },
+    })
+    expect(legacyBound.ok).toBe(true)
+    if (!legacyBound.ok) return
+    const legacyWt = legacyBound.value.change.session.worktree!
+
+    // Create a short-root worktree through a junction whose physical target omits the 'pact-wt' segment
+    const physicalJunctionBase = join(f.root, 'alt-storage-volume')
+    mkdirSync(physicalJunctionBase, { recursive: true })
+    const localParent = join(f.root, 'local')
+    mkdirSync(localParent, { recursive: true })
+    symlinkSync(
+      physicalJunctionBase,
+      join(localParent, 'pact-wt'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+    const shortRoot = join(localParent, 'pact-wt', 'd-12345678')
+    const shortManager = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      worktreesRoot: shortRoot,
+      lockPool: f.lockPool,
+    })
+    await shortManager.initialize()
+    const shortSessionId = randomUUID()
+    f.db.sessionRepository.create(
+      { id: shortSessionId, projectId: f.projectId, title: 'Short Root Wt', createdAt },
+      defaultSettings,
+    )
+    const shortBound = await shortManager.bindSessionWorktree({
+      sessionId: shortSessionId,
+      target: { mode: 'new', baseRef: 'dev', branchName: 'feat/short-offline' },
+    })
+    await shortManager.dispose()
+    expect(shortBound.ok).toBe(true)
+    if (!shortBound.ok) return
+    const shortWt = shortBound.value.change.session.worktree!
+    expect(shortWt.canonicalPath.startsWith(await realpath(physicalJunctionBase))).toBe(true)
+
+    // 1. Restart WITHOUT worktreesRoot (simulates missing/changed LOCALAPPDATA):
+    //    project listing stays healthy, short-root status is NOT marked missing, and historical
+    //    canonical short root (even without a 'pact-wt' segment) stays in blockedInternalRoots.
+    const noShortRootManager = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      lockPool: f.lockPool,
+    })
+    await noShortRootManager.initialize()
+    try {
+      const overview = await noShortRootManager.listProjectWorktrees(f.projectId)
+      expect(overview.ok).toBe(true)
+      if (!overview.ok) return
+      expect(overview.value.worktrees.map((item) => item.id)).toEqual(
+        expect.arrayContaining([legacyWt.id, shortWt.id]),
+      )
+      expect(f.db.sessionWorktreeRepository.findById(shortWt.id)?.status).toBe('active')
+      expect(noShortRootManager.blockedInternalRoots()).toContain(await realpath(shortRoot))
+    } finally {
+      await noShortRootManager.dispose()
+    }
+
+    // 2. Restart when configured short root fails probe (e.g. file/offline):
+    //    must fail closed with RUNTIME_UNAVAILABLE without flipping active record to missing.
+    const canonicalShortRoot = await realpath(shortRoot)
+    const redirectedShort = join(f.root, 'offline-file')
+    writeFileSync(redirectedShort, 'offline', 'utf8')
+    const offlineFallback: string[] = []
+    const offlineManager = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      worktreesRoot: redirectedShort,
+      onWorktreesRootFallback: (code) => offlineFallback.push(code),
+      lockPool: f.lockPool,
+    })
+    await offlineManager.initialize()
+    try {
+      expect(offlineFallback.length).toBe(1)
+      expect(f.db.sessionWorktreeRepository.findById(shortWt.id)?.status).toBe('active')
+      expect(offlineManager.blockedInternalRoots()).toContain(canonicalShortRoot)
+    } finally {
+      await offlineManager.dispose()
+    }
+
+    // Clean up both worktrees cleanly before testing symlinked legacy root
+    const cleanupManager = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      worktreesRoot: shortRoot,
+      lockPool: f.lockPool,
+    })
+    await cleanupManager.initialize()
+    await cleanupManager.removeWorktreeForArchive(shortWt.id)
+    await cleanupManager.removeWorktreeForArchive(legacyWt.id)
+    await cleanupManager.dispose()
+
+    // 3. Redirected/symlinked legacy worktrees root must NOT crash Utility startup during initialize()
+    const symlinkTarget = join(f.root, 'redirect-target')
+    mkdirSync(symlinkTarget, { recursive: true })
+    await rm(join(f.storageRoot, 'worktrees'), { recursive: true, force: true })
+    symlinkSync(
+      symlinkTarget,
+      join(f.storageRoot, 'worktrees'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    )
+    const legacySymlinkCodes: string[] = []
+    const symlinkManager = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      onWorktreesRootFallback: (code) => legacySymlinkCodes.push(code),
+      lockPool: f.lockPool,
+    })
+    await expect(symlinkManager.initialize()).resolves.toBeUndefined()
+    expect(legacySymlinkCodes).toEqual(['CONFLICT'])
+    await expect(
+      symlinkManager.prepareNewWorktree(f.projectId, {
+        baseRef: 'dev',
+        branchName: 'feat/blocked-symlink',
+      }),
+    ).rejects.toThrow(/redirected or invalid/i)
+    await symlinkManager.dispose()
+  })
+
+  it('rejects repeated in-place archive restores without creating directories when createRoot parent is redirected', async () => {
+    const f = await createFixture()
+    const parentHolder = join(f.root, 'short-parent')
+    const shortRoot = join(parentHolder, 'd-abcdef01')
+    const mgr = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      worktreesRoot: shortRoot,
+      lockPool: f.lockPool,
+    })
+    await mgr.initialize()
+    try {
+      const s1 = randomUUID()
+      f.db.sessionRepository.create(
+        { id: s1, projectId: f.projectId, title: 'Redirect Guard', createdAt },
+        defaultSettings,
+      )
+      const bound = await mgr.bindSessionWorktree({
+        sessionId: s1,
+        target: { mode: 'new', baseRef: 'dev', branchName: 'feat/redirect-guard' },
+      })
+      expect(bound.ok).toBe(true)
+      if (!bound.ok) return
+      const wt = bound.value.change.session.worktree!
+
+      // Remove the worktree and its parent holder, then replace parentHolder with a junction to redirectedTarget
+      await mgr.removeWorktreeForArchive(wt.id)
+      f.db.sessionWorktreeRepository.updateStatus(wt.id, 'removed', { removedAt: createdAt })
+      await rm(parentHolder, { recursive: true, force: true })
+      const redirectedTarget = join(f.root, 'hijacked-target')
+      mkdirSync(redirectedTarget, { recursive: true })
+      symlinkSync(redirectedTarget, parentHolder, process.platform === 'win32' ? 'junction' : 'dir')
+
+      // Both first and second restore attempts must fail closed without creating any directory inside redirectedTarget
+      const first = await mgr.withArchiveRestoreCheckout(s1, true, (id) => ({
+        ok: true as const,
+        value: id,
+      }))
+      const second = await mgr.withArchiveRestoreCheckout(s1, true, (id) => ({
+        ok: true as const,
+        value: id,
+      }))
+      expect(first).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+      expect(second).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+      expect(existsSync(join(redirectedTarget, 'd-abcdef01'))).toBe(false)
+    } finally {
+      await mgr.dispose()
+    }
   })
 })

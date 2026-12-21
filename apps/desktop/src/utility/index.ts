@@ -85,6 +85,10 @@ function isRetryableUnconfirmedProcessError(error: unknown): boolean {
 const databaseFile = process.argv[2]
 const migrationsFolder = process.argv[3]
 const workspaceStorageRoot = workspaceStorageRootSchema.parse(process.argv[5])
+const rawWorktreesRootArg = process.argv[10] ?? ''
+const worktreesRoot = rawWorktreesRootArg
+  ? workspaceStorageRootSchema.parse(rawWorktreesRootArg)
+  : undefined
 let database: PactDatabase | undefined
 let conversation: Conversation | undefined
 let workspaceChanges: WorkspaceChanges | undefined
@@ -116,6 +120,12 @@ if (
   !/^pact-workspace-memory-[a-f\d-]{36}$/u.test(basename(workspaceStorageRoot))
 )
   throw new Error('Memory-only workspace storage requires an owned temporary directory.')
+if (worktreesRoot !== undefined && !isAbsolute(worktreesRoot)) {
+  throw new Error('Pact utility runtime requires an absolute worktrees root path')
+}
+if (databaseFile === ':memory:' && worktreesRoot !== undefined) {
+  throw new Error('Memory-only workspace storage cannot configure an external worktrees root.')
+}
 
 function performanceSnapshot(
   openedDatabase: PactDatabase,
@@ -151,6 +161,7 @@ async function bootstrap(
   runtimeDatabaseFile: string,
   runtimeMigrationsFolder: string,
   runtimeWorkspaceStorageRoot: string,
+  runtimeWorktreesRoot?: string,
 ): Promise<void> {
   if (process.platform === 'win32') {
     const windowsBridgeExecutable = process.argv[7]
@@ -211,6 +222,16 @@ async function bootstrap(
     sessions: openedDatabase.sessionRepository,
     worktrees: openedDatabase.sessionWorktreeRepository,
     storageRoot: runtimeWorkspaceStorageRoot,
+    ...(runtimeWorktreesRoot ? { worktreesRoot: runtimeWorktreesRoot } : {}),
+    onWorktreesRootFallback: (code) => {
+      recordDiagnostic({
+        operation: 'utility',
+        phase: 'failed',
+        level: 'warn',
+        blockingReason: 'worktrees_root_fallback',
+        code,
+      })
+    },
     lockPool: gitLockPool,
     assertSessionIdleForWorkspaceSwitch: (sessionId) => {
       if (conversation?.hasActiveSessionWork(sessionId)) {
@@ -311,8 +332,13 @@ async function bootstrap(
   )
   await projectCatalog.reconcileProjectKinds()
   const internalBlockedRoots = [
-    runtimeWorkspaceStorageRoot,
-    ...(runtimeDatabaseFile !== ':memory:' ? [join(dirname(runtimeDatabaseFile), 'backups')] : []),
+    ...new Set([
+      runtimeWorkspaceStorageRoot,
+      ...sessionWorktrees.blockedInternalRoots(),
+      ...(runtimeDatabaseFile !== ':memory:'
+        ? [join(dirname(runtimeDatabaseFile), 'backups')]
+        : []),
+    ]),
   ]
   const sessionCitedExternalPaths = new SessionCitedExternalPathIndex({
     resolveScopes: (sessionId) => resolveSessionCitationScopes(openedDatabase.drizzle, sessionId),
@@ -909,7 +935,7 @@ process.once('exit', () => {
   configureDefaultAgyStorageTransport(undefined)
 })
 
-void bootstrap(databaseFile, migrationsFolder, workspaceStorageRoot).catch(
+void bootstrap(databaseFile, migrationsFolder, workspaceStorageRoot, worktreesRoot).catch(
   async (cause: unknown) => {
     eventLoopProbe?.disable()
     directoryFiles?.dispose()
