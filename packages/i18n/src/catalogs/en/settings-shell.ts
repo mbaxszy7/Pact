@@ -675,6 +675,8 @@ export const enSettingsShellCatalog = {
   'remote_control.relay.error.unauthorized':
     'Relay access token was rejected. Check your token and try again.',
   'remote_control.relay.error.monthly_limit': 'Relay monthly bandwidth limit has been reached.',
+  'remote_control.relay.error.incompatible_version':
+    'Incompatible relay server version. Update Pact or your relay server.',
   'remote_control.relay.error.connection_failed':
     'Could not connect to the relay server. Check your network and relay URL.',
   'remote_control.storage_warning.unavailable':

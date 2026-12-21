@@ -16,7 +16,6 @@ import type {
   RpcResult,
   RuntimeAgentId,
   RuntimePreparationInvalidatedEvent,
-  SessionCatalogPage,
   SessionCatalogPushEvent,
   SessionGroup,
   SessionGroupPage,
@@ -32,16 +31,14 @@ import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 import {
   isConfirmedHardRuntimeFailure,
   projectCatalogStateSchema,
-  projectSessionDefaultsEditorStateSchema,
   REMOTE_RPC_TIMEOUT_MS,
   remoteProjectImageChunkResultSchema,
   runtimePreparationSchema,
-  sessionCatalogPageSchema,
   sessionGroupPageSchema,
   sessionPageSchema,
   sessionSettingsEditorStateSchema,
 } from '@pact/contracts'
-import { imageWriteInputSchema } from '@pact/contracts/images'
+import { imageWriteInputSchema, REMOTE_IMAGE_UPLOAD_BATCH_MAX_CHUNKS } from '@pact/contracts/images'
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 import type { RemoteHostService } from '../remote-host/remote-host-service'
@@ -55,9 +52,7 @@ import {
   IMAGE_UPLOAD_STEP_TIMEOUT_MS,
   MAX_REMOTE_IMAGE_SESSIONS,
   parseImageWriteStateReply,
-  remoteBatchLimitFor,
   uploadLocalImageFiles,
-  type RemoteBatchProbeState,
   type RemoteImageSession,
 } from './remote-image-upload'
 
@@ -339,8 +334,6 @@ export class ActiveHostRouter {
   private readonly remoteImageSessions = new Map<string, RemoteImageSession>()
   private readonly activeRemotePreviewAborts = new Map<string, AbortController>()
   private transportConnectionEpoch = 0
-  private legacySingleChunkEpoch: number | undefined
-  private appendBatchConfirmedEpoch: number | undefined
   private readonly runtimePreparationInvalidatedListeners = new Set<
     (event: RuntimePreparationInvalidatedEvent) => void
   >()
@@ -596,7 +589,6 @@ export class ActiveHostRouter {
 
     type ProjectReadStage = {
       projectId: string
-      isStub: boolean
       groupRevision: number | undefined
       catalogRevision: number | undefined
       groups: SessionGroup[]
@@ -617,7 +609,6 @@ export class ActiveHostRouter {
     ): Promise<ProjectReadStage | 'skew' | RpcResult<never>> => {
       const stage: ProjectReadStage = {
         projectId,
-        isStub: false,
         groupRevision: undefined,
         catalogRevision: undefined,
         groups: [],
@@ -639,10 +630,6 @@ export class ActiveHostRouter {
         })
         if (!isStillCurrent()) return superseded()
         if (!groupsRes.ok) {
-          if (gPage === 0 && groupsRes.error.message.startsWith('stub')) {
-            stage.isStub = true
-            break
-          }
           if (groupsRes.error.code === 'CONFLICT') return 'skew'
           return groupsRes
         }
@@ -712,10 +699,6 @@ export class ActiveHostRouter {
         })
         if (!isStillCurrent()) return superseded()
         if (!res.ok) {
-          if (page === 0 && res.error.message.startsWith('stub')) {
-            stage.isStub = true
-            return stage
-          }
           if (res.error.code === 'CONFLICT') return 'skew'
           return res
         }
@@ -771,43 +754,6 @@ export class ActiveHostRouter {
       stage: ProjectReadStage,
       maxBodySlots: number,
     ): Promise<'ok' | 'skew' | RpcResult<never>> => {
-      if (stage.isStub) {
-        let cursor: SessionCatalogPage['nextCursor']
-        let lastCursorKey: string | undefined
-        const seenBody = new Set<string>()
-        for (let page = 0; page < INITIAL_SCOPE_PAGES; page += 1) {
-          if (stage.bodySessions.length >= maxBodySlots) break
-          if (!isStillCurrent()) return superseded()
-          // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded stub fallback pagination.
-          const pageRes = await expectedTransport.call('session-catalog.get.request', {
-            input: cursor ? { projectId: stage.projectId, cursor } : { projectId: stage.projectId },
-          })
-          if (!isStillCurrent()) return superseded()
-          if (!pageRes.ok) return pageRes
-          const parsedPage = sessionCatalogPageSchema.safeParse(pageRes.value)
-          if (!parsedPage.success) return unavailable('Invalid remote session catalog page.')
-          for (const item of parsedPage.data.sessions) {
-            if (stage.bodySessions.length >= maxBodySlots) break
-            if (!seenBody.has(item.id)) {
-              seenBody.add(item.id)
-              stage.bodySessions.push(item)
-            }
-          }
-          const nextCursor = parsedPage.data.nextCursor
-          const nextCursorKey = nextCursor ? JSON.stringify(nextCursor) : undefined
-          if (
-            !nextCursor ||
-            nextCursorKey === lastCursorKey ||
-            stage.bodySessions.length >= maxBodySlots
-          ) {
-            break
-          }
-          cursor = nextCursor
-          lastCursorKey = nextCursorKey
-        }
-        return 'ok'
-      }
-
       const scopes: SessionPageScope[] = [
         ...stage.groups.map((g): SessionPageScope => ({ kind: 'group', groupId: g.id })),
         { kind: 'ungrouped' },
@@ -999,33 +945,10 @@ export class ActiveHostRouter {
     transport: RemoteClientTransport,
     forwardedInput?: Parameters<UtilityProcessClient['getRuntimePreparation']>[0],
   ): ReturnType<UtilityProcessClient['getRuntimePreparation']> {
-    let remoteRes = await transport.call(
+    const remoteRes = await transport.call(
       'runtime-preparation.get.request',
       forwardedInput ? { input: forwardedInput } : undefined,
     )
-    // Backward compatibility with older Remote Hosts whose strict schema only accepts
-    // `{ forceRefresh, scopeAgents }`: downgrade gracefully on VALIDATION when new optional fields were sent.
-    const hasNewFields = Boolean(
-      forwardedInput &&
-      (forwardedInput.cachedOnly !== undefined ||
-        forwardedInput.refreshShellPath !== undefined ||
-        (forwardedInput.agentIds && forwardedInput.agentIds.length > 0)),
-    )
-    if (!remoteRes.ok && remoteRes.error.code === 'VALIDATION' && hasNewFields && forwardedInput) {
-      const legacyForce = Boolean(
-        forwardedInput.forceRefresh ||
-        forwardedInput.refreshShellPath ||
-        (forwardedInput.agentIds && forwardedInput.agentIds.length > 0),
-      )
-      const legacyInput: Record<string, unknown> = {
-        ...(legacyForce ? { forceRefresh: true } : {}),
-        ...(forwardedInput.scopeAgents?.length ? { scopeAgents: forwardedInput.scopeAgents } : {}),
-      }
-      remoteRes = await transport.call(
-        'runtime-preparation.get.request',
-        Object.keys(legacyInput).length > 0 ? { input: legacyInput } : undefined,
-      )
-    }
     if (!remoteRes.ok) return remoteRes
     const parsedPrep = runtimePreparationSchema.safeParse(remoteRes.value)
     return parsedPrep.success
@@ -1141,68 +1064,23 @@ export class ActiveHostRouter {
     const hostId = this.activeHostId
     const workspaceEpoch = this.workspaceActivationEpoch
     const transport = this.activeTransport
-    const connEpoch = this.transportConnectionEpoch
     if (!hostId || !transport) {
       return unavailable('Remote host is not connected.')
     }
     const res = await transport.call('session-settings.get.request', { input })
-    if (!res.ok) return res
     if (
       this.disposed ||
       this.activeHostId !== hostId ||
-      this.workspaceActivationEpoch !== workspaceEpoch
+      this.workspaceActivationEpoch !== workspaceEpoch ||
+      this.activeTransport !== transport
     ) {
       return superseded()
     }
+    if (!res.ok) return res
     const parsedEditor = sessionSettingsEditorStateSchema.safeParse(res.value)
-    if (!parsedEditor.success) {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Remote host returned an invalid response for session-settings.get.request.',
-        },
-      }
-    }
-    const editor = parsedEditor.data
-    const sameLiveConnection = (): boolean =>
-      !this.disposed &&
-      this.activeHostId === hostId &&
-      this.workspaceActivationEpoch === workspaceEpoch &&
-      this.activeTransport === transport &&
-      this.transportConnectionEpoch === connEpoch &&
-      transport.getState() === 'connected'
-
-    if (
-      !editor.session.parentSessionId &&
-      editor.effectiveDefaultPermissionMode === undefined &&
-      editor.session.settings.lead.permissionMode === 'full' &&
-      sameLiveConnection()
-    ) {
-      const defaultsRes = await transport.call('project-session-defaults.get.request', {
-        input: {
-          projectId: editor.session.projectId,
-          requestedAgents: [editor.session.settings.lead.agentId],
-        },
-      })
-      if (
-        this.disposed ||
-        this.activeHostId !== hostId ||
-        this.workspaceActivationEpoch !== workspaceEpoch
-      ) {
-        return superseded()
-      }
-      if (sameLiveConnection() && defaultsRes.ok) {
-        const parsedDefaults = projectSessionDefaultsEditorStateSchema.safeParse(defaultsRes.value)
-        const fallbackMode = parsedDefaults.success
-          ? parsedDefaults.data.effective?.settings.permissionMode
-          : undefined
-        if (fallbackMode !== undefined) {
-          return { ok: true, value: { ...editor, effectiveDefaultPermissionMode: fallbackMode } }
-        }
-      }
-    }
-    return { ok: true, value: editor }
+    return parsedEditor.success
+      ? { ok: true, value: parsedEditor.data }
+      : unavailable('Remote host returned an invalid response for session-settings.get.request.')
   }
 
   /**
@@ -1488,10 +1366,6 @@ export class ActiveHostRouter {
         if (key === 'chooseConversationImages') {
           return (sessionId: string, filePaths: string[]) => {
             const epoch = this.transportConnectionEpoch
-            const batchState: RemoteBatchProbeState = {
-              singleChunk: this.legacySingleChunkEpoch === epoch,
-              batchConfirmed: this.appendBatchConfirmedEpoch === epoch,
-            }
             const isEpochAlive = (): boolean =>
               !this.disposed &&
               this.activeTransport === transport &&
@@ -1500,14 +1374,7 @@ export class ActiveHostRouter {
               transport,
               sessionId,
               filePaths,
-              batchState,
               isEpochAlive,
-              () => {
-                if (isEpochAlive()) this.legacySingleChunkEpoch = epoch
-              },
-              () => {
-                if (isEpochAlive()) this.appendBatchConfirmedEpoch = epoch
-              },
               (imageId) => {
                 if (isEpochAlive()) {
                   this.recordSealedRemoteImage(sessionId, imageId, transport, epoch)
@@ -1624,18 +1491,29 @@ export class ActiveHostRouter {
     clientIdentity: ReturnType<RemoteHostService['store']['getSnapshot']>['identity'],
   ): RemoteClientTransport {
     this.disposeTransport()
+    const configRevision = this.hostService.getConfigRevision()
     const transport = new RemoteClientTransport({
       host: target,
       relayUrl,
       relayToken,
       clientIdentity,
       recordDiagnostic: this.recordDiagnostic,
+      onRelayControlError: (relayControlError) => {
+        if (this.disposed || this.activeTransport !== transport) return
+        this.hostService.setTransportStatus({
+          hostId: target.hostId,
+          connectionState: transport.getState(),
+          ...(transport.getLatencyMs() !== undefined
+            ? { latencyMs: transport.getLatencyMs() }
+            : {}),
+          relayControlError,
+          configRevision,
+        })
+      },
       onStateChange: (state, latencyMs) => {
         if (this.activeTransport !== transport) return
         if (state !== 'connected') {
           this.transportConnectionEpoch += 1
-          this.legacySingleChunkEpoch = undefined
-          this.appendBatchConfirmedEpoch = undefined
           this.clearAllRemoteImageSessions()
         }
         this.hostService.setTransportStatus({
@@ -1921,16 +1799,6 @@ export class ActiveHostRouter {
       }
     }
 
-    const batchState: RemoteBatchProbeState = {
-      singleChunk: this.legacySingleChunkEpoch === epoch,
-      batchConfirmed: this.appendBatchConfirmedEpoch === epoch,
-    }
-    const markLegacy = (): void => {
-      if (isEpochAlive()) this.legacySingleChunkEpoch = epoch
-    }
-    const markBatchConfirmed = (): void => {
-      if (isEpochAlive()) this.appendBatchConfirmedEpoch = epoch
-    }
     const flushBuffered = async (
       startOffset: number,
       chunks: readonly string[],
@@ -1941,10 +1809,7 @@ export class ActiveHostRouter {
         session.imageId,
         startOffset,
         chunks,
-        batchState,
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
-        markLegacy,
-        markBatchConfirmed,
       )
       if (!flushed.ok) {
         this.markRemoteImageSessionFailed(session, bufferKey)
@@ -2012,7 +1877,7 @@ export class ActiveHostRouter {
     session.chunks.push(data.data)
     session.nextOffset = data.offset + chunkBytes
 
-    if (session.chunks.length < remoteBatchLimitFor(batchState)) {
+    if (session.chunks.length < REMOTE_IMAGE_UPLOAD_BATCH_MAX_CHUNKS) {
       return {
         ok: true,
         value: {
@@ -2057,50 +1922,13 @@ export class ActiveHostRouter {
     const transport = this.activeTransport
     if (!transport) return unavailable('Remote host is not connected.')
     const controller = this.trackRemotePreviewAbort(input.requestId)
-    const startedAtMs = performance.now()
     try {
-      let res = await transport.call(
+      return await transport.call(
         'project-file.read.request',
         { input },
         REMOTE_RPC_TIMEOUT_MS.media,
         controller?.signal,
       )
-      // Backward compatibility ONLY for older strictObject Remote Hosts returning the exact
-      // pre-Wave-4 input-schema rejection (never retry modern business VALIDATION errors).
-      const hasExtendedFields =
-        input.allowBinaryFallback !== undefined ||
-        input.rootScope !== undefined ||
-        input.backgroundCheck !== undefined ||
-        input.requestId !== undefined
-      if (
-        !res.ok &&
-        res.error.code === 'VALIDATION' &&
-        res.error.message === 'Invalid project file read input.' &&
-        hasExtendedFields &&
-        !input.backgroundCheck &&
-        !input.rootScope &&
-        !controller?.signal.aborted
-      ) {
-        const remainingMs = Math.ceil(
-          REMOTE_RPC_TIMEOUT_MS.media - (performance.now() - startedAtMs),
-        )
-        if (remainingMs > 0) {
-          const legacyInput: Record<string, unknown> = {
-            sessionId: input.sessionId,
-            path: input.path,
-            ...(input.lineStart !== undefined ? { lineStart: input.lineStart } : {}),
-            ...(input.lineEnd !== undefined ? { lineEnd: input.lineEnd } : {}),
-            ...(input.workspaceOnly !== undefined ? { workspaceOnly: input.workspaceOnly } : {}),
-          }
-          res = await transport.call(
-            'project-file.read.request',
-            { input: legacyInput },
-            remainingMs,
-            controller?.signal,
-          )
-        }
-      }
-      return res
     } finally {
       if (
         input.requestId &&
@@ -2116,46 +1944,13 @@ export class ActiveHostRouter {
     const transport = this.activeTransport
     if (!transport) return unavailable('Remote host is not connected.')
     const controller = this.trackRemotePreviewAbort(input.requestId)
-    const startedAtMs = performance.now()
     try {
-      let res = await transport.call(
+      return await transport.call(
         'project-image.read.request',
         { input },
         REMOTE_RPC_TIMEOUT_MS.media,
         controller?.signal,
       )
-      // Backward compatibility ONLY for older strictObject Remote Hosts returning the exact
-      // pre-Wave-4 input-schema rejection while preserving literalPath semantics.
-      const hasExtendedFields =
-        input.literalPath !== undefined ||
-        input.rootScope !== undefined ||
-        input.metadataOnly !== undefined ||
-        input.requestId !== undefined
-      const literalSemanticsCompatible =
-        input.literalPath !== true || !/^(?:file|sandbox):|[?#%]/iu.test(input.path.trim())
-      if (
-        !res.ok &&
-        res.error.code === 'VALIDATION' &&
-        res.error.message === 'Invalid project image read input.' &&
-        hasExtendedFields &&
-        literalSemanticsCompatible &&
-        !input.metadataOnly &&
-        !input.rootScope &&
-        !controller?.signal.aborted
-      ) {
-        const remainingMs = Math.ceil(
-          REMOTE_RPC_TIMEOUT_MS.media - (performance.now() - startedAtMs),
-        )
-        if (remainingMs > 0) {
-          res = await transport.call(
-            'project-image.read.request',
-            { input: { sessionId: input.sessionId, path: input.path } },
-            remainingMs,
-            controller?.signal,
-          )
-        }
-      }
-      return res
     } finally {
       if (
         input.requestId &&
@@ -2169,8 +1964,6 @@ export class ActiveHostRouter {
 
   private disposeTransport(): void {
     this.transportConnectionEpoch += 1
-    this.legacySingleChunkEpoch = undefined
-    this.appendBatchConfirmedEpoch = undefined
     for (const controller of this.activeRemotePreviewAborts.values()) {
       controller.abort()
     }

@@ -19,7 +19,6 @@ export const IMAGE_UPLOAD_BUFFER_TTL_MS = 60_000
 export const IMAGE_UPLOAD_STEP_TIMEOUT_MS = 35_000
 const IMAGE_UPLOAD_TOTAL_CEILING_MS = 180_000
 export const MAX_REMOTE_IMAGE_SESSIONS = 64
-const REMOTE_IMAGE_UPLOAD_PROBE_CHUNKS = 2
 
 export interface RemoteImageSession {
   readonly transport: RemoteClientTransport
@@ -31,18 +30,6 @@ export interface RemoteImageSession {
   nextOffset: number
   readonly chunks: string[]
   timer?: ReturnType<typeof setTimeout> | undefined
-}
-
-export interface RemoteBatchProbeState {
-  singleChunk: boolean
-  batchConfirmed: boolean
-}
-
-export function remoteBatchLimitFor(state: RemoteBatchProbeState): number {
-  if (state.singleChunk) return 1
-  return state.batchConfirmed
-    ? REMOTE_IMAGE_UPLOAD_BATCH_MAX_CHUNKS
-    : REMOTE_IMAGE_UPLOAD_PROBE_CHUNKS
 }
 
 export function parseImageWriteStateReply(
@@ -63,77 +50,16 @@ export function decodedBase64ByteLength(base64: string): number {
   return Math.max(0, Math.floor((len * 3) / 4) - padding)
 }
 
-async function flushSingleImageChunksSequentially(
-  transport: RemoteClientTransport,
-  sessionId: string,
-  imageId: string,
-  startOffset: number,
-  chunks: readonly string[],
-  stepTimeoutMs: number | (() => number),
-): Promise<RpcResult<ImageWriteState>> {
-  let cursor = startOffset
-  let lastState: ImageWriteState | undefined
-  const step = async (index: number): Promise<RpcResult<ImageWriteState>> => {
-    if (index >= chunks.length) {
-      return lastState
-        ? { ok: true, value: lastState }
-        : {
-            ok: false,
-            error: { code: 'VALIDATION', message: 'Empty image upload batch.' },
-          }
-    }
-    const timeoutMs = typeof stepTimeoutMs === 'function' ? stepTimeoutMs() : stepTimeoutMs
-    if (timeoutMs <= 0) {
-      return {
-        ok: false,
-        error: { code: 'TIMEOUT', message: 'Image upload took too long. Try again.' },
-      }
-    }
-    const chunk = chunks[index]!
-    const res = await transport.call(
-      'conversation.image.write.request',
-      { input: { type: 'append', sessionId, imageId, offset: cursor, data: chunk } },
-      timeoutMs,
-    )
-    const checked = parseImageWriteStateReply(res, 'Couldn’t finish uploading this image.')
-    if (!checked.ok) return checked
-    const stepBytes = decodedBase64ByteLength(chunk)
-    if (checked.value.offset !== cursor + stepBytes || checked.value.ready) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t finish uploading this image.' },
-      }
-    }
-    cursor = checked.value.offset
-    lastState = checked.value
-    return step(index + 1)
-  }
-  return step(0)
-}
-
 export async function flushImageChunks(
   transport: RemoteClientTransport,
   sessionId: string,
   imageId: string,
   startOffset: number,
   chunks: readonly string[],
-  batchState: RemoteBatchProbeState,
   stepTimeoutMs: number | (() => number),
-  onLegacyFallback?: () => void,
-  onBatchConfirmed?: () => void,
 ): Promise<RpcResult<ImageWriteState>> {
   if (chunks.length === 0) {
     return { ok: false, error: { code: 'VALIDATION', message: 'Empty image upload batch.' } }
-  }
-  if (chunks.length === 1 || batchState.singleChunk) {
-    return flushSingleImageChunksSequentially(
-      transport,
-      sessionId,
-      imageId,
-      startOffset,
-      chunks,
-      stepTimeoutMs,
-    )
   }
   const timeoutMs = typeof stepTimeoutMs === 'function' ? stepTimeoutMs() : stepTimeoutMs
   if (timeoutMs <= 0) {
@@ -142,23 +68,18 @@ export async function flushImageChunks(
       error: { code: 'TIMEOUT', message: 'Image upload took too long. Try again.' },
     }
   }
-  const res = await transport.call(
-    'conversation.image.write.request',
-    { input: { type: 'append_batch', sessionId, imageId, offset: startOffset, chunks } },
-    timeoutMs,
-  )
-  if (!res.ok && res.error.code === 'VALIDATION') {
-    batchState.singleChunk = true
-    onLegacyFallback?.()
-    return flushSingleImageChunksSequentially(
-      transport,
-      sessionId,
-      imageId,
-      startOffset,
-      chunks,
-      stepTimeoutMs,
-    )
-  }
+  const res =
+    chunks.length === 1
+      ? await transport.call(
+          'conversation.image.write.request',
+          { input: { type: 'append', sessionId, imageId, offset: startOffset, data: chunks[0]! } },
+          timeoutMs,
+        )
+      : await transport.call(
+          'conversation.image.write.request',
+          { input: { type: 'append_batch', sessionId, imageId, offset: startOffset, chunks } },
+          timeoutMs,
+        )
   const checked = parseImageWriteStateReply(res, 'Couldn’t finish uploading this image.')
   if (!checked.ok) return checked
   const expectedBytes = chunks.reduce((sum, chunk) => sum + decodedBase64ByteLength(chunk), 0)
@@ -168,8 +89,6 @@ export async function flushImageChunks(
       error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t finish uploading this image.' },
     }
   }
-  batchState.batchConfirmed = true
-  onBatchConfirmed?.()
   return checked
 }
 
@@ -177,10 +96,7 @@ async function uploadSingleLocalImage(
   transport: RemoteClientTransport,
   sessionId: string,
   filePath: string,
-  batchState: RemoteBatchProbeState,
   isEpochAlive: () => boolean,
-  onLegacyFallback: () => void,
-  onBatchConfirmed: () => void,
   onSealedImage: (imageId: string) => void,
 ): Promise<RpcResult<ConversationImage>> {
   const ext = extname(filePath).toLowerCase()
@@ -313,8 +229,7 @@ async function uploadSingleLocalImage(
       cursor: number,
       chunks: string[],
     ): Promise<RpcResult<{ readonly chunks: string[]; readonly nextOffset: number }>> => {
-      const batchLimit = remoteBatchLimitFor(batchState)
-      if (cursor >= stat.size || chunks.length >= batchLimit) {
+      if (cursor >= stat.size || chunks.length >= REMOTE_IMAGE_UPLOAD_BATCH_MAX_CHUNKS) {
         return { ok: true, value: { chunks, nextOffset: cursor } }
       }
       if (timedOut || !isEpochAlive()) {
@@ -386,10 +301,7 @@ async function uploadSingleLocalImage(
         imageId!,
         offset,
         chunks,
-        batchState,
         nextStepTimeout,
-        onLegacyFallback,
-        onBatchConfirmed,
       )
       if (!appendRes.ok) return appendRes
       if (appendRes.value.offset !== nextOffset || appendRes.value.ready) {
@@ -466,10 +378,7 @@ export async function uploadLocalImageFiles(
   transport: RemoteClientTransport,
   sessionId: string,
   filePaths: readonly string[],
-  batchState: RemoteBatchProbeState,
   isEpochAlive: () => boolean,
-  onLegacyFallback: () => void,
-  onBatchConfirmed: () => void,
   onSealedImage: (imageId: string) => void,
   onReleasedImage: (imageId: string) => void,
 ): Promise<RpcResult<ConversationImage[]>> {
@@ -490,10 +399,7 @@ export async function uploadLocalImageFiles(
       transport,
       sessionId,
       filePaths[index]!,
-      batchState,
       isEpochAlive,
-      onLegacyFallback,
-      onBatchConfirmed,
       onSealedImage,
     )
     if (!res.ok) {

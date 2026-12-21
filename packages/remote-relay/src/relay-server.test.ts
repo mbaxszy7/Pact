@@ -16,7 +16,12 @@ import {
   RemoteAeadChannel,
   signRelayHostAuth,
 } from './crypto.ts'
-import { createRemoteRelayServer, parseByteLimit, type RemoteRelayHandle } from './relay-server.ts'
+import {
+  createRemoteRelayServer,
+  parseByteLimit,
+  RELAY_WIRE_VERSION,
+  type RemoteRelayHandle,
+} from './relay-server.ts'
 import { truncateUtf8Bytes } from './ws-server.ts'
 
 function toRecord(raw: unknown): Record<string, unknown> {
@@ -135,7 +140,7 @@ async function registerHost(
 ): Promise<{ readonly client: TestWsClient; readonly relayOrigin: string }> {
   const client = await TestWsClient.connect(url, options?.headers)
   const challengeMsg = await client.nextMessage()
-  expect(challengeMsg).toMatchObject({ type: 'relay.challenge', version: CRYPTO_PROTOCOL_VERSION })
+  expect(challengeMsg).toMatchObject({ type: 'relay.challenge', version: RELAY_WIRE_VERSION })
   const challenge = String(challengeMsg.challenge)
   const relayOrigin = String(challengeMsg.relayOrigin)
   const timestampMs = options?.nowMs ?? Date.now()
@@ -146,7 +151,7 @@ async function registerHost(
   })
   client.send({
     type: 'relay.host_register',
-    version: CRYPTO_PROTOCOL_VERSION,
+    version: RELAY_WIRE_VERSION,
     hostId: identity.deviceId,
     ed25519PublicKey: identity.ed25519PublicKey,
     timestampMs,
@@ -201,31 +206,38 @@ describe('createRemoteRelayServer', () => {
     await Promise.all(handlesToClose.map((handle) => handle.close()))
   })
 
-  it('rejects v1 registration before creating a room even with a valid host signature', async () => {
+  it('rejects mismatched relay wire versions (including v1 and peer E2EE version) before creating a room', async () => {
     const relay = await createRemoteRelayServer()
     activeHandles.push(relay)
-    const ws = await TestWsClient.connect(relay.url)
-    activeClients.push(ws)
-    const hello = await ws.nextMessage()
-    const host = generateDeviceIdentity()
-    const timestampMs = Date.now()
-    ws.send({
-      type: 'relay.host_register',
-      version: 1,
-      hostId: host.deviceId,
-      ed25519PublicKey: host.ed25519PublicKey,
-      timestampMs,
-      signature: signRelayHostAuth(host.ed25519PrivateKeyDer, {
-        relayOrigin: String(hello.relayOrigin),
-        challenge: String(hello.challenge),
+    expect(RELAY_WIRE_VERSION).not.toBe(CRYPTO_PROTOCOL_VERSION)
+    for (const badVersion of [1, CRYPTO_PROTOCOL_VERSION]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Check each incompatible version sequentially.
+      const ws = await TestWsClient.connect(relay.url)
+      activeClients.push(ws)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Await challenge before sending registration.
+      const hello = await ws.nextMessage()
+      expect(hello).toMatchObject({ type: 'relay.challenge', version: RELAY_WIRE_VERSION })
+      const host = generateDeviceIdentity()
+      const timestampMs = Date.now()
+      ws.send({
+        type: 'relay.host_register',
+        version: badVersion,
+        hostId: host.deviceId,
+        ed25519PublicKey: host.ed25519PublicKey,
         timestampMs,
-      }),
-    })
-    expect(await ws.waitClose()).toMatchObject({
-      code: 4002,
-      reason: 'Incompatible Pact protocol version',
-    })
-    expect(relay.getMetrics().rooms).toBe(0)
+        signature: signRelayHostAuth(host.ed25519PrivateKeyDer, {
+          relayOrigin: String(hello.relayOrigin),
+          challenge: String(hello.challenge),
+          timestampMs,
+        }),
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Await deterministic 4002 close.
+      expect(await ws.waitClose()).toMatchObject({
+        code: 4002,
+        reason: 'Incompatible Pact protocol version',
+      })
+      expect(relay.getMetrics().rooms).toBe(0)
+    }
   })
 
   it('serves /healthz, enforces PACT_RELAY_TOKEN and PACT_ALLOWED_HOST_IDS', async () => {
@@ -241,6 +253,7 @@ describe('createRemoteRelayServer', () => {
     expect(healthRes.status).toBe(200)
     const health = toRecord(await healthRes.json())
     expect(health.ok).toBe(true)
+    expect(health.version).toBe(RELAY_WIRE_VERSION)
     expect(health.rooms).toBe(0)
 
     await expect(TestWsClient.connect(relay.url)).rejects.toThrow(/WebSocket connection failed/u)
@@ -261,7 +274,7 @@ describe('createRemoteRelayServer', () => {
     })
     badHostClient.send({
       type: 'relay.host_register',
-      version: CRYPTO_PROTOCOL_VERSION,
+      version: RELAY_WIRE_VERSION,
       hostId: rejectedHost.deviceId,
       ed25519PublicKey: rejectedHost.ed25519PublicKey,
       timestampMs: badHostTs,
@@ -507,7 +520,7 @@ describe('createRemoteRelayServer', () => {
     const ch5 = await fifthHost.nextMessage()
     fifthHost.send({
       type: 'relay.host_register',
-      version: CRYPTO_PROTOCOL_VERSION,
+      version: RELAY_WIRE_VERSION,
       hostId: hosts[4]!.deviceId,
       ed25519PublicKey: hosts[4]!.ed25519PublicKey,
       timestampMs: nowMs,

@@ -1,5 +1,8 @@
-import { randomUUID } from 'node:crypto'
+import type { Duplex } from 'node:stream'
+
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -9,6 +12,7 @@ import {
   defaultBuiltInAdvisorRole,
   defaultBuiltInSessionAdvisorRole,
   REMOTE_PROTOCOL_VERSION,
+  REMOTE_RELAY_WIRE_VERSION,
   REMOTE_ALLOWED_RPC_METHODS,
   remoteEncryptedAppMessageSchema,
   remoteImageWriteInputSchema,
@@ -87,6 +91,96 @@ async function waitFor(condition: () => boolean, timeoutMs = 4_000): Promise<boo
     await new Promise((r) => setTimeout(r, 25))
   }
   return condition()
+}
+
+function writeWsFrame(socket: Duplex, opcode: number, payload: Buffer): void {
+  const header =
+    payload.length < 126
+      ? Buffer.from([0x80 | opcode, payload.length])
+      : Buffer.from([0x80 | opcode, 126, (payload.length >> 8) & 0xff, payload.length & 0xff])
+  socket.write(Buffer.concat([header, payload]))
+}
+
+type FakeRelayMode = 'valid' | 'bad_challenge' | 'pre_challenge_4002' | 'post_challenge_4002'
+
+async function startFakeRelay4002(initialMode: FakeRelayMode): Promise<{
+  readonly url: string
+  setMode(next: FakeRelayMode): void
+  dropClients(): void
+  readonly close: () => Promise<void>
+}> {
+  let mode: FakeRelayMode = initialMode
+  const sockets = new Set<Duplex>()
+  const server = createServer()
+  server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key']
+    if (typeof key !== 'string') {
+      socket.destroy()
+      return
+    }
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    const accept = createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64')
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+    const addr = server.address()
+    const port = typeof addr === 'object' && addr !== null ? addr.port : 0
+    if (mode === 'valid' || mode === 'post_challenge_4002') {
+      const text = JSON.stringify({
+        type: 'relay.challenge',
+        version: REMOTE_RELAY_WIRE_VERSION,
+        challenge: randomNonce32(),
+        timestampMs: Date.now(),
+        relayOrigin: `ws://127.0.0.1:${String(port)}/v1`,
+        maxFrameBytes: 512 * 1024,
+      })
+      writeWsFrame(socket, 0x1, Buffer.from(text, 'utf8'))
+    } else if (mode === 'bad_challenge') {
+      const text = JSON.stringify({
+        type: 'relay.challenge',
+        version: REMOTE_RELAY_WIRE_VERSION + 1,
+        challenge: randomNonce32(),
+        timestampMs: Date.now(),
+        relayOrigin: `ws://127.0.0.1:${String(port)}/v1`,
+        maxFrameBytes: 512 * 1024,
+      })
+      writeWsFrame(socket, 0x1, Buffer.from(text, 'utf8'))
+      return
+    }
+    if (mode === 'valid') return
+    const sendClose = (): void => {
+      const reason = Buffer.from('Incompatible Pact protocol version', 'utf8')
+      const closePayload = Buffer.alloc(2 + reason.length)
+      closePayload.writeUInt16BE(4002, 0)
+      reason.copy(closePayload, 2)
+      writeWsFrame(socket, 0x8, closePayload)
+      socket.end()
+    }
+    if (mode === 'post_challenge_4002') {
+      socket.once('data', sendClose)
+    } else {
+      sendClose()
+    }
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  if (typeof addr !== 'object' || addr === null) throw new Error('Expected TCP listen address')
+  return {
+    url: `ws://127.0.0.1:${String(addr.port)}/v1`,
+    setMode: (next) => {
+      mode = next
+    },
+    dropClients: () => {
+      for (const socket of sockets) socket.destroy()
+    },
+    close: () => {
+      for (const socket of sockets) socket.destroy()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    },
+  }
 }
 
 describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () => {
@@ -283,9 +377,21 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           ],
         },
       }),
-      getSessionCatalog: async () => ({
+      getSessionGroups: async (input) => ({
         ok: true,
-        value: { kind: 'page', projectId: PROJECT_ID, revision: 1, sessions: [] },
+        value: { kind: 'groups', projectId: input.projectId, revision: 1, groups: [] },
+      }),
+      getSessionPage: async (input) => ({
+        ok: true,
+        value: {
+          kind: 'page',
+          projectId: input.projectId,
+          scope: input.scope,
+          groupRevision: 1,
+          revision: 1,
+          sessions: [],
+          hasGroups: false,
+        },
       }),
       readConversationImage: async (input) => {
         hostImageReadCalls += 1
@@ -578,7 +684,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           hostWs.send(
             JSON.stringify({
               type: 'relay.host_register',
-              version: REMOTE_PROTOCOL_VERSION,
+              version: REMOTE_RELAY_WIRE_VERSION,
               hostId: hostIdentity.deviceId,
               ed25519PublicKey: hostIdentity.ed25519PublicKey,
               timestampMs: ts,
@@ -773,9 +879,32 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         }
         return { ok: true, value: { imageId: input.imageId, offset: 0, ready: false } }
       },
-      getSessionCatalog: async (input) => {
+      getSessionGroups: async (input) => {
         if (failCatalogPage) {
           return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'page-failed' } }
+        }
+        return {
+          ok: true,
+          value: { kind: 'groups', projectId: input.projectId, revision: 1, groups: [] },
+        }
+      },
+      getSessionPage: async (input) => {
+        if (failCatalogPage) {
+          return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'page-failed' } }
+        }
+        if (input.scope.kind === 'pinned') {
+          return {
+            ok: true,
+            value: {
+              kind: 'page',
+              projectId: input.projectId,
+              scope: input.scope,
+              groupRevision: 1,
+              revision: 1,
+              sessions: [],
+              hasGroups: false,
+            },
+          }
         }
         // Project 1 has 6 sessions across 2 pages; Project 14 has 1 session
         if (input.projectId === projects[0]!.id) {
@@ -785,16 +914,21 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
               value: {
                 kind: 'page',
                 projectId: input.projectId,
+                scope: input.scope,
+                groupRevision: 1,
                 revision: 1,
                 sessions: Array.from({ length: 5 }, (_, idx) =>
                   makeSession(input.projectId, idx + 1),
                 ),
                 nextCursor: {
                   projectId: input.projectId,
+                  scope: input.scope,
                   revision: 1,
+                  direction: 'older',
                   createdAt: NOW,
                   id: makeSession(input.projectId, 5).id,
                 },
+                hasGroups: false,
               },
             }
           }
@@ -803,8 +937,11 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
             value: {
               kind: 'page',
               projectId: input.projectId,
+              scope: input.scope,
+              groupRevision: 1,
               revision: 1,
               sessions: [makeSession(input.projectId, 6)],
+              hasGroups: false,
             },
           }
         }
@@ -814,14 +951,25 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
             value: {
               kind: 'page',
               projectId: input.projectId,
+              scope: input.scope,
+              groupRevision: 1,
               revision: 1,
               sessions: [makeSession(input.projectId, 1)],
+              hasGroups: false,
             },
           }
         }
         return {
           ok: true,
-          value: { kind: 'page', projectId: input.projectId, revision: 1, sessions: [] },
+          value: {
+            kind: 'page',
+            projectId: input.projectId,
+            scope: input.scope,
+            groupRevision: 1,
+            revision: 1,
+            sessions: [],
+            hasGroups: false,
+          },
         }
       },
     })
@@ -1088,9 +1236,21 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           ],
         },
       }),
-      getSessionCatalog: async () => ({
+      getSessionGroups: async (input) => ({
         ok: true,
-        value: { kind: 'page', projectId: PROJECT_ID, revision: 1, sessions: [] },
+        value: { kind: 'groups', projectId: input.projectId, revision: 1, groups: [] },
+      }),
+      getSessionPage: async (input) => ({
+        ok: true,
+        value: {
+          kind: 'page',
+          projectId: input.projectId,
+          scope: input.scope,
+          groupRevision: 1,
+          revision: 1,
+          sessions: [],
+          hasGroups: false,
+        },
       }),
     })
 
@@ -1407,7 +1567,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     transport.dispose()
   })
 
-  it('probes 2-chunk append_batch then upgrades to 8-chunk batches, falls back on legacy VALIDATION, retries failed sealed release, and aborts pacing on disconnect', async () => {
+  it('uploads images directly in 8-chunk append_batch frames without legacy probing, retries failed sealed release, and aborts pacing on disconnect', async () => {
     const dir = await makeTempDir()
     const localUtilityStub = stubUtility({
       subscribeConversation: () => () => undefined,
@@ -1425,13 +1585,10 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     const ownerKey = '44444444-4444-4444-8444-444444444444'
     const clientImageId1 = '55555555-5555-4555-8555-000000000001'
     const serverImageId1 = '66666666-6666-4666-8666-000000000001'
-    const clientImageId2 = '55555555-5555-4555-8555-000000000002'
-    const serverImageId2 = '66666666-6666-4666-8666-000000000002'
     const chunk32k = Buffer.alloc(32 * 1024, 0x55).toString('base64')
 
     const wireInputs: RemoteImageWriteInput[] = []
     let failFirstRelease = true
-    let rejectBatchAsLegacy = false
     const makeFakeTransport = () => ({
       getState: () => 'connected',
       getLatencyMs: () => 5,
@@ -1440,16 +1597,9 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         const input = remoteImageWriteInputSchema.parse(payload?.input)
         wireInputs.push(input)
         if (input.type === 'begin') {
-          const imageId = input.clientImageId === clientImageId1 ? serverImageId1 : serverImageId2
-          return { ok: true, value: { imageId, offset: 0, ready: false } }
+          return { ok: true, value: { imageId: serverImageId1, offset: 0, ready: false } }
         }
         if (input.type === 'append_batch') {
-          if (rejectBatchAsLegacy) {
-            return {
-              ok: false,
-              error: { code: 'VALIDATION', message: 'Unknown image write type: append_batch' },
-            }
-          }
           const nextOffset =
             input.offset +
             input.chunks.reduce((sum, c) => sum + Buffer.from(c, 'base64').byteLength, 0)
@@ -1479,7 +1629,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       },
     })
 
-    // 1. Modern host: 2-chunk probe -> 8-chunk batch upgrade (10 chunks = 2 append_batch RPCs total) + sealed release retry.
+    // 1. Direct 8-chunk batching (10 chunks = [8, 2]) + sealed release retry.
     Reflect.set(router, 'activeHostId', 'host-1')
     Reflect.set(router, 'activeTransport', makeFakeTransport())
     Reflect.set(router, 'transportConnectionEpoch', 1)
@@ -1511,7 +1661,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     const batchSizes = wireInputs.flatMap((entry) =>
       entry.type === 'append_batch' ? [entry.chunks.length] : [],
     )
-    expect(batchSizes).toEqual([2, 8])
+    expect(batchSizes).toEqual([8, 2])
 
     // Failed release on sealed image preserves session for retry, then deletes once release succeeds.
     const relFail = await routed.writeConversationImage(
@@ -1525,37 +1675,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     )
     expect(relRetry.ok).toBe(true)
 
-    // 2. Legacy host (fresh epoch): VALIDATION on 2-chunk probe falls back to single-chunk append cleanly.
-    wireInputs.length = 0
-    rejectBatchAsLegacy = true
-    Reflect.set(router, 'transportConnectionEpoch', 2)
-    Reflect.set(router, 'activeTransport', makeFakeTransport())
-    expect(
-      (
-        await routed.writeConversationImage(
-          { type: 'begin', sessionId, clientImageId: clientImageId2, name: 'legacy.png' },
-          ownerKey,
-        )
-      ).ok,
-    ).toBe(true)
-    for (let i = 0; i < 3; i += 1) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- Ordered image chunks.
-      const legacyAppend = await routed.writeConversationImage(
-        {
-          type: 'append',
-          sessionId,
-          imageId: serverImageId2,
-          offset: i * 32 * 1024,
-          data: chunk32k,
-        },
-        ownerKey,
-      )
-      expect(legacyAppend.ok).toBe(true)
-    }
-    expect(wireInputs.filter((entry) => entry.type === 'append_batch')).toHaveLength(1)
-    expect(wireInputs.filter((entry) => entry.type === 'append')).toHaveLength(3)
-
-    // 3. RemoteClientTransport aborts queued outbound upload pacing immediately on disconnect/dispose.
+    // 2. RemoteClientTransport aborts queued outbound upload pacing immediately on disconnect/dispose.
     const clientIdentity = generateDeviceIdentity()
     const hostIdentity = generateDeviceIdentity()
     const transport = new RemoteClientTransport({
@@ -1582,7 +1702,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         input: {
           type: 'append',
           sessionId,
-          imageId: serverImageId2,
+          imageId: serverImageId1,
           offset: 0,
           data: chunk32k,
         },
@@ -2028,7 +2148,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     }
   })
 
-  it('hydrates remote full-session effectiveDefaultPermissionMode on the same connection only, without reconnecting on 4003 or disturbing host switches', async () => {
+  it('returns remote full-session effectiveDefaultPermissionMode in one RPC without fallback probes, reconnecting on 4003, or disturbing host switches', async () => {
     const relay = await createRemoteRelayServer({
       host: '127.0.0.1',
       port: 0,
@@ -2086,7 +2206,14 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           input.sessionId === fullSessionId
             ? makeSession(fullSessionId, 'full')
             : makeSession(askSessionId, 'ask')
-        return { ok: true, value: { session, modelCatalogs } }
+        return {
+          ok: true,
+          value: {
+            session,
+            modelCatalogs,
+            effectiveDefaultPermissionMode: 'full' as const,
+          },
+        }
       },
       getProjectSessionDefaultsEditorState: async () => {
         defaultsCallsA += 1
@@ -2189,17 +2316,17 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       expect(await router.activateHost(snapA.identity.deviceId)).toBe(true)
       const routed = router.createRoutedWorkspaceClient()
 
-      // 1. Remote full-access session hydrates effectiveDefaultPermissionMode on the same connection.
+      // 1. Remote full-access session receives effectiveDefaultPermissionMode directly in one RPC.
       const fullRes = await routed.getSessionSettings({ sessionId: fullSessionId })
       expect(fullRes.ok).toBe(true)
       if (!fullRes.ok) throw new Error(fullRes.error.message)
       expect(fullRes.value.effectiveDefaultPermissionMode).toBe('full')
-      expect(defaultsCallsA).toBe(1)
+      expect(defaultsCallsA).toBe(0)
 
-      // Non-full session does NOT issue a defaults fallback RPC.
+      // Non-full session also performs no fallback defaults RPC.
       const askRes = await routed.getSessionSettings({ sessionId: askSessionId })
       expect(askRes.ok).toBe(true)
-      expect(defaultsCallsA).toBe(1)
+      expect(defaultsCallsA).toBe(0)
 
       // 2. Host switch A -> B mid-flight MUST NOT reconnect A or tear down B.
       settingsModeA = 'switch_to_b_after_reply'
@@ -2218,9 +2345,9 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       expect(staleRes.ok).toBe(false)
       expect(Reflect.get(router, 'activeHostId')).toBe(snapB.identity.deviceId)
       expect(Reflect.get(router, 'activeTransport')).toBe(transportB)
-      expect(defaultsCallsA).toBe(1)
+      expect(defaultsCallsA).toBe(0)
 
-      // 3. Explicit 4003 disconnect from Host A MUST NOT be reconnected by fallback probe.
+      // 3. Explicit 4003 disconnect from Host A stays disconnected.
       onHostASettingsGate = undefined
       expect(await router.activateHost(snapA.identity.deviceId)).toBe(true)
       const transportA = Reflect.get(router, 'activeTransport')
@@ -2243,7 +2370,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         ),
       ).toBe(true)
       expect(Reflect.get(router, 'activeTransport')).toBe(transportA)
-      expect(defaultsCallsA).toBe(1)
+      expect(defaultsCallsA).toBe(0)
     } finally {
       router.dispose()
       clientService.dispose()
@@ -2372,7 +2499,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     // Wrong relayOrigin on relay.challenge -> dropped + closes + halts reconnect.
     const badOriginChallenge = JSON.stringify({
       type: 'relay.challenge',
-      version: REMOTE_PROTOCOL_VERSION,
+      version: REMOTE_RELAY_WIRE_VERSION,
       challenge: randomNonce32(),
       timestampMs: Date.now(),
       relayOrigin: 'https://evil.example',
@@ -2649,7 +2776,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     }
   })
 
-  it('aborts in-flight remote preview RPCs on cancelProjectPreviewRead and downgrades extended fields on legacy Host VALIDATION', async () => {
+  it('aborts in-flight remote preview RPCs on cancelProjectPreviewRead and propagates VALIDATION errors without legacy downgrade retries', async () => {
     const clientDir = await makeTempDir()
     const clientUtility = stubUtility({
       subscribeConversation: () => () => undefined,
@@ -2775,7 +2902,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       expect(await slowPromise).toMatchObject({ ok: false, error: { code: 'TIMEOUT' } })
       expect(seenCalls[0]?.aborted).toBe(true)
 
-      // 2. Modern business VALIDATION errors do NOT trigger legacy downgrade retries
+      // 2. VALIDATION errors on file & image reads return directly with zero legacy downgrade retries
       const callsBeforeBusinessErr = seenCalls.length
       const businessErr = await workspace.readProjectFile({
         sessionId,
@@ -2790,47 +2917,283 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       })
       expect(seenCalls.length).toBe(callsBeforeBusinessErr + 1)
 
-      // 3. Foreground file & image reads downgrade gracefully on exact legacy Host schema VALIDATION
-      const legacyFile = await workspace.readProjectFile({
+      const callsBeforeFileValidation = seenCalls.length
+      const rejectedFile = await workspace.readProjectFile({
         sessionId,
         path: 'docs/readme.md',
         requestId: randomUUID(),
         allowBinaryFallback: true,
       })
-      expect(legacyFile).toMatchObject({ ok: true, value: { content: 'legacy ok' } })
+      expect(rejectedFile).toMatchObject({
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid project file read input.' },
+      })
+      expect(seenCalls.length).toBe(callsBeforeFileValidation + 1)
 
-      const legacyImg = await workspace.readProjectImage({
+      const callsBeforeImgValidation = seenCalls.length
+      const rejectedImg = await workspace.readProjectImage({
         sessionId,
         path: 'docs/shot.png',
         literalPath: true,
         requestId: randomUUID(),
       })
-      expect(legacyImg).toMatchObject({ ok: true, value: { relativePath: 'docs/shot.png' } })
-
-      // 4. literalPath image containing '#' is NOT downgraded (would silently alter path semantics)
-      const callsBeforeLiteralHash = seenCalls.length
-      const hashImg = await workspace.readProjectImage({
-        sessionId,
-        path: 'docs/shot#1.png',
-        literalPath: true,
-        requestId: randomUUID(),
+      expect(rejectedImg).toMatchObject({
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid project image read input.' },
       })
-      expect(hashImg.ok).toBe(false)
-      expect(seenCalls.length).toBe(callsBeforeLiteralHash + 1)
-
-      // 5. Background freshness checks do NOT downgrade into full downloads on legacy Hosts
-      const callsBeforeBg = seenCalls.length
-      const bgFile = await workspace.readProjectFile({
-        sessionId,
-        path: 'docs/readme.md',
-        backgroundCheck: true,
-        requestId: randomUUID(),
-      })
-      expect(bgFile.ok).toBe(false)
-      expect(seenCalls.length).toBe(callsBeforeBg + 1)
+      expect(seenCalls.length).toBe(callsBeforeImgValidation + 1)
     } finally {
       router.dispose()
       clientService.dispose()
+    }
+  })
+
+  it('rejects settled remote getSessionSettings replies after A->local, A->B, A->local->A, and dispose races', async () => {
+    const dir = await makeTempDir()
+    const now = '2026-12-21T10:00:00.000Z'
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const hostAId = 'a'.repeat(32)
+    const hostBId = 'b'.repeat(32)
+    const validEditor = {
+      session: {
+        id: sessionId,
+        projectId,
+        title: 'Race Session',
+        titleSource: 'user' as const,
+        status: 'idle' as const,
+        activity: { state: 'idle' as const },
+        hasUnread: false,
+        settings: {
+          lead: {
+            agentId: 'claude' as const,
+            model: null,
+            effort: null,
+            permissionMode: 'full' as const,
+          },
+          roles: [defaultBuiltInSessionAdvisorRole('codex')],
+        },
+        settingsRevision: 1,
+        createdAt: now,
+        updatedAt: now,
+      },
+      modelCatalogs: {
+        claude: {
+          agentId: 'claude' as const,
+          status: 'available' as const,
+          models: [],
+          checkedAt: now,
+        },
+        codex: {
+          agentId: 'codex' as const,
+          status: 'available' as const,
+          models: [],
+          checkedAt: now,
+        },
+      },
+      effectiveDefaultPermissionMode: 'full' as const,
+    }
+
+    const runRaceCase = async (
+      mutateBeforeAwait: (router: ActiveHostRouter) => void,
+    ): Promise<void> => {
+      const localUtility = stubUtility({
+        subscribeConversation: () => () => undefined,
+        subscribeSessionCatalogPush: () => () => undefined,
+        subscribeRuntimePreparationInvalidated: () => () => undefined,
+      })
+      const clientService = new RemoteHostService({
+        userDataDir: dir,
+        utilityClient: localUtility,
+        secretStorage: memStorage,
+      })
+      const router = new ActiveHostRouter(localUtility, clientService)
+      try {
+        const settledTransport = {
+          getState: () => 'connected',
+          getLatencyMs: () => 5,
+          dispose: () => undefined,
+          // Resolves immediately as a fulfilled microtask (simulating already-settled pendingRpc before switch).
+          call: () => Promise.resolve({ ok: true as const, value: validEditor }),
+        }
+        Reflect.set(router, 'activeHostId', hostAId)
+        Reflect.set(router, 'activeTransport', settledTransport)
+        Reflect.set(router, 'workspaceActivationEpoch', 10)
+        const workspace = router.createRoutedWorkspaceClient()
+
+        const pending = workspace.getSessionSettings({ sessionId })
+        mutateBeforeAwait(router)
+        const result = await pending
+        expect(result).toMatchObject({
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
+        })
+      } finally {
+        router.dispose()
+        clientService.dispose()
+      }
+    }
+
+    // A -> local
+    await runRaceCase((router) => {
+      Reflect.set(router, 'activeHostId', null)
+      Reflect.set(router, 'workspaceActivationEpoch', 11)
+    })
+    // A -> B
+    await runRaceCase((router) => {
+      Reflect.set(router, 'activeHostId', hostBId)
+      Reflect.set(router, 'workspaceActivationEpoch', 11)
+    })
+    // A -> local -> A (same hostId, newer workspaceActivationEpoch)
+    await runRaceCase((router) => {
+      Reflect.set(router, 'activeHostId', hostAId)
+      Reflect.set(router, 'workspaceActivationEpoch', 12)
+    })
+    // dispose
+    await runRaceCase((router) => {
+      router.dispose()
+    })
+  })
+
+  it('propagates client-only relay incompatible_version to RemoteHostService status while isolating peer v3 mismatch', async () => {
+    const dir = await makeTempDir()
+    const localUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: dir,
+      utilityClient: localUtility,
+      secretStorage: memStorage,
+    })
+    const router = new ActiveHostRouter(localUtility, clientService)
+    const pre4002Relay = await startFakeRelay4002('pre_challenge_4002')
+    const post4002Relay = await startFakeRelay4002('post_challenge_4002')
+    const switchableRelay = await startFakeRelay4002('valid')
+
+    const hostIdentity = generateDeviceIdentity()
+    const hostId = hostIdentity.deviceId
+    clientService.store.setRelayConfig('ws://127.0.0.1:8787/v1', undefined)
+    clientService.store.upsertAddedHost({
+      hostId,
+      name: 'PeerHost',
+      platform: 'win32',
+      ed25519PublicKey: hostIdentity.ed25519PublicKey,
+      x25519PublicKey: hostIdentity.x25519PublicKey,
+      pairedAt: '2026-12-21T10:00:00.000Z',
+    })
+
+    const transports: RemoteClientTransport[] = []
+    try {
+      const openTransport: unknown = Reflect.get(router, 'openSingleTransport')
+      if (typeof openTransport !== 'function') throw new Error('expected openSingleTransport')
+      const snap = clientService.store.getSnapshot()
+      const createTransport = (relayUrl: string): RemoteClientTransport => {
+        const created: unknown = Reflect.apply(openTransport, router, [
+          snap.addedHosts[0]!,
+          relayUrl,
+          undefined,
+          snap.identity,
+        ])
+        if (!(created instanceof RemoteClientTransport)) {
+          throw new Error('expected RemoteClientTransport')
+        }
+        transports.push(created)
+        return created
+      }
+
+      // 1. Mismatched relay.challenge sets relayErrorCode='incompatible_version' in client-only mode.
+      const t1 = createTransport('ws://127.0.0.1:8787/v1')
+      const handleMsg1: unknown = Reflect.get(t1, 'handleRelayMessage')
+      if (typeof handleMsg1 !== 'function') throw new Error('expected handleRelayMessage')
+      Reflect.apply(handleMsg1, t1, [
+        JSON.stringify({
+          type: 'relay.challenge',
+          version: REMOTE_RELAY_WIRE_VERSION + 1,
+          challenge: randomNonce32(),
+          timestampMs: Date.now(),
+          relayOrigin: 'ws://127.0.0.1:8787/v1',
+          maxFrameBytes: 512 * 1024,
+        }),
+      ])
+      expect(clientService.getStatus().relayErrorCode).toBe('incompatible_version')
+      expect(t1.getState()).toBe('error')
+
+      // 2. Valid relay.challenge clears relayErrorCode, and a subsequent peer-version mismatch (session.host_hello)
+      //    sets transport error WITHOUT marking the relay server as incompatible_version.
+      const t2 = createTransport('ws://127.0.0.1:8787/v1')
+      const handleMsg2: unknown = Reflect.get(t2, 'handleRelayMessage')
+      if (typeof handleMsg2 !== 'function') throw new Error('expected handleRelayMessage')
+      Reflect.apply(handleMsg2, t2, [
+        JSON.stringify({
+          type: 'relay.challenge',
+          version: REMOTE_RELAY_WIRE_VERSION,
+          challenge: randomNonce32(),
+          timestampMs: Date.now(),
+          relayOrigin: 'ws://127.0.0.1:8787/v1',
+          maxFrameBytes: 512 * 1024,
+        }),
+      ])
+      expect(clientService.getStatus().relayErrorCode).toBeUndefined()
+      Reflect.apply(handleMsg2, t2, [
+        JSON.stringify({
+          type: 'relay.frame',
+          peerId: hostId,
+          payload: JSON.stringify({ kind: 'session.host_hello', version: 2 }),
+        }),
+      ])
+      expect(t2.getState()).toBe('error')
+      expect(clientService.getStatus().relayErrorCode).toBeUndefined()
+
+      // 3. Pre-challenge WS 4002 marks relay incompatible_version.
+      const t3 = createTransport(pre4002Relay.url)
+      expect(await waitFor(() => t3.getState() === 'error')).toBe(true)
+      expect(clientService.getStatus().relayErrorCode).toBe('incompatible_version')
+
+      // 4. Valid relay.challenge followed by post-challenge WS 4002 clears relayErrorCode and does NOT re-blame relay.
+      const t4 = createTransport(post4002Relay.url)
+      expect(await waitFor(() => t4.getState() === 'error')).toBe(true)
+      expect(clientService.getStatus().relayErrorCode).toBeUndefined()
+
+      // 5. Client-only identical re-save preserves configRevision so an existing transport still reports
+      //    incompatible_version on auto-reconnect (both mismatched challenge and pre-challenge WS 4002).
+      expect((await clientService.saveRelaySettings({ relayUrl: switchableRelay.url })).ok).toBe(
+        true,
+      )
+      const t5 = createTransport(switchableRelay.url)
+      expect(await waitFor(() => Reflect.get(t5, 'receivedRelayChallenge') === true)).toBe(true)
+      const revBeforeResave = clientService.getConfigRevision()
+      expect((await clientService.saveRelaySettings({ relayUrl: switchableRelay.url })).ok).toBe(
+        true,
+      )
+      expect(clientService.getConfigRevision()).toBe(revBeforeResave)
+      switchableRelay.setMode('bad_challenge')
+      switchableRelay.dropClients()
+      expect(await waitFor(() => t5.getState() === 'error')).toBe(true)
+      expect(clientService.getStatus().relayErrorCode).toBe('incompatible_version')
+      expect(Reflect.get(t5, 'haltReconnect')).toBe(true)
+
+      switchableRelay.setMode('valid')
+      expect((await clientService.saveRelaySettings({ relayUrl: switchableRelay.url })).ok).toBe(
+        true,
+      )
+      expect(clientService.getStatus().relayErrorCode).toBeUndefined()
+      const t6 = createTransport(switchableRelay.url)
+      expect(await waitFor(() => Reflect.get(t6, 'receivedRelayChallenge') === true)).toBe(true)
+      expect((await clientService.saveRelaySettings({ relayUrl: switchableRelay.url })).ok).toBe(
+        true,
+      )
+      switchableRelay.setMode('pre_challenge_4002')
+      switchableRelay.dropClients()
+      expect(await waitFor(() => t6.getState() === 'error')).toBe(true)
+      expect(clientService.getStatus().relayErrorCode).toBe('incompatible_version')
+      expect(Reflect.get(t6, 'haltReconnect')).toBe(true)
+    } finally {
+      for (const t of transports) t.dispose()
+      router.dispose()
+      clientService.dispose()
+      await Promise.all([pre4002Relay.close(), post4002Relay.close(), switchableRelay.close()])
     }
   })
 })

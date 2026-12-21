@@ -23,7 +23,6 @@ import type {
 import type { Spake2ClientSession } from '@pact/remote-relay/crypto'
 
 import {
-  conversationPatchSchema,
   imageReadInputSchema,
   imageReadPartSchema,
   parsePairingCode,
@@ -35,6 +34,8 @@ import {
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
   REMOTE_PAIRING_TTL_MS,
   REMOTE_PROTOCOL_VERSION,
+  REMOTE_RELAY_WIRE_VERSION,
+  remoteRelayVersionMismatch,
   remoteVersionMismatch,
   remoteEncryptedAppMessageSchema,
   remotePairHandshakeMessageSchema,
@@ -76,7 +77,7 @@ import type { MacSigningKind } from '../../application-identity'
 import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
-import { RemotePatchCoalescer, RemoteWireFanoutSyncTracker } from './remote-patch-coalescer'
+import { RemotePatchCoalescer } from './remote-patch-coalescer'
 import {
   RELAY_WS_MASKED_FRAME_HEADER_BYTES,
   RemoteHostRoomRateLimiter,
@@ -85,12 +86,9 @@ import {
 } from './remote-peer-frame-writer'
 import {
   createRemoteConnectionQuotaState,
-  omitNeutralDoneFromUnknownArray,
-  omitNeutralDoneOutcome,
   RemoteRpcExecutor,
   sanitizeConversationPageTerminalAttachmentsForRemoteWire,
   sanitizeConversationPatchTerminalAttachmentsForRemoteWire,
-  sanitizeSessionSettingsForRemoteWire,
   type RemoteConnectionQuotaState,
 } from './remote-rpc-executor'
 
@@ -126,175 +124,26 @@ const defaultPowerSave: PowerSaveAdapter = {
 }
 
 /**
- * Omits neutral `outcomeKind: 'done'` on remote wire delegation summaries so older remote clients
- * with strict pre-`done` enum validation parse cleanly and render their existing neutral "Done"
- * fallback, while preserving explicit `'partial'` and `'blocked'` outcomes verbatim. When
- * `fanoutWireSync` detects an authoritative `fanoutBatch` containing uncovered members or masked
- * state transitions beyond Remote v1's 4-item patch limit, attaches a deduplicated `resync.messages`
- * signal before stripping `fanoutBatch`.
+ * Sanitizes outbound `ConversationPatch` payloads before E2EE transmission so Host filesystem
+ * `cwd` paths in `terminalAttachments` are never exposed to remote peers.
  */
 export function sanitizeConversationPatchForRemoteWire(
   patch: ConversationPatch,
-  fanoutWireSync?: RemoteWireFanoutSyncTracker,
 ): ConversationPatch {
-  const needsResync = fanoutWireSync?.needsMessagesResyncForPatch(patch) ?? false
-  const nextDelegations = omitNeutralDoneOutcome(patch.delegations)
-  const nextTerminalPreStart = omitNeutralDoneOutcome(patch.terminalPreStartDelegations)
-  const hasFanoutBatch = 'fanoutBatch' in patch && patch.fanoutBatch !== undefined
-  if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch && !needsResync) {
-    return sanitizeConversationPatchTerminalAttachmentsForRemoteWire(patch)
-  }
-  const { fanoutBatch: _omittedFanoutBatch, ...rest } = patch
-  return sanitizeConversationPatchTerminalAttachmentsForRemoteWire({
-    ...rest,
-    ...(nextDelegations ? { delegations: nextDelegations } : {}),
-    ...(nextTerminalPreStart ? { terminalPreStartDelegations: nextTerminalPreStart } : {}),
-    ...(needsResync && !patch.resync?.messages
-      ? {
-          resync: {
-            messages: true,
-            drafts: Boolean(patch.resync?.drafts),
-            activityRunIds: patch.resync?.activityRunIds ?? [],
-            ...(patch.resync?.progressStepsOmitted ? { progressStepsOmitted: true } : {}),
-          },
-        }
-      : {}),
-  })
+  return sanitizeConversationPatchTerminalAttachmentsForRemoteWire(patch)
 }
 
 /**
- * Detects a message page whose pre-start terminal delegations were compacted into `fanoutBatches`
- * (due to the 25-item or 1 MiB page budget), making it unrepresentable to a Remote v1 client once
- * `fanoutBatches` is stripped on the wire.
+ * Sanitizes outbound RPC response payloads before E2EE transmission so Host filesystem `cwd`
+ * paths in `terminalAttachments` are never exposed to remote peers.
  */
-export function hasCompactedPreStartBatchesUnrepresentableInRemoteV1(value: unknown): boolean {
-  return Boolean(
-    value &&
-    typeof value === 'object' &&
-    Reflect.get(value, 'scope') === 'messages' &&
-    Reflect.get(value, 'preStartDelegationsCompacted') === true,
-  )
-}
-
-export function sanitizeRemoteRpcValueForRemoteWire(
-  method: string,
-  value: unknown,
-  options?: { readonly fanoutWireSync?: RemoteWireFanoutSyncTracker | undefined },
-): unknown {
+export function sanitizeRemoteRpcValueForRemoteWire(method: string, value: unknown): unknown {
   if (!value || typeof value !== 'object') return value
-  if (method === 'session-settings.get.request') {
-    return sanitizeSessionSettingsForRemoteWire(value)
-  }
-  if (
-    (method === 'provider-usage.get.request' || method === 'provider-usage.refresh.request') &&
-    'extraUsage' in value &&
-    Reflect.get(value, 'extraUsage') !== undefined
-  ) {
-    const { extraUsage: _extraUsage, ...snapshot } = value as Record<string, unknown>
-    const pools = snapshot['pools']
-    const hasWindow =
-      snapshot['fiveHour'] != null ||
-      snapshot['sevenDay'] != null ||
-      (Array.isArray(pools) &&
-        pools.some(
-          (pool: unknown) =>
-            pool !== null &&
-            typeof pool === 'object' &&
-            (Reflect.get(pool, 'fiveHour') != null || Reflect.get(pool, 'sevenDay') != null),
-        ))
-    const status = snapshot['status']
-    if (!hasWindow && (status === 'ready' || status === 'partial' || status === 'stale')) {
-      const { pools: _pools, ...withoutPools } = snapshot
-      return {
-        ...withoutPools,
-        status: 'not_applicable',
-        fiveHour: null,
-        sevenDay: null,
-        message: 'No plan limits',
-      }
-    }
-    return snapshot
-  }
   if (method === 'conversation.get.request') {
-    if (Reflect.get(value, 'scope') !== 'messages') {
-      return sanitizeConversationPageTerminalAttachmentsForRemoteWire(value)
-    }
-    const rawHeader: unknown = Reflect.get(value, 'header')
-    const nextHeaderDelegations =
-      rawHeader && typeof rawHeader === 'object'
-        ? omitNeutralDoneFromUnknownArray(Reflect.get(rawHeader, 'delegations'))
-        : undefined
-    const hasHeaderFanoutBatch =
-      rawHeader !== null &&
-      typeof rawHeader === 'object' &&
-      'fanoutBatch' in rawHeader &&
-      Reflect.get(rawHeader, 'fanoutBatch') !== undefined
-    const hasPageFanoutBatches =
-      'fanoutBatches' in value && Reflect.get(value, 'fanoutBatches') !== undefined
-    const hasCompactedFlag =
-      'preStartDelegationsCompacted' in value &&
-      Reflect.get(value, 'preStartDelegationsCompacted') !== undefined
-    const nextPageDelegations = omitNeutralDoneFromUnknownArray(
-      Reflect.get(value, 'pageDelegations'),
-    )
-    const nextTerminalPreStart = omitNeutralDoneFromUnknownArray(
-      Reflect.get(value, 'terminalPreStartDelegations'),
-    )
-    if (
-      !nextHeaderDelegations &&
-      !nextPageDelegations &&
-      !nextTerminalPreStart &&
-      !hasHeaderFanoutBatch &&
-      !hasPageFanoutBatches &&
-      !hasCompactedFlag
-    ) {
-      return sanitizeConversationPageTerminalAttachmentsForRemoteWire(value)
-    }
-    const nextValue = Object.fromEntries(
-      Object.entries(value).filter(
-        ([key]) =>
-          !(hasPageFanoutBatches && key === 'fanoutBatches') &&
-          !(hasCompactedFlag && key === 'preStartDelegationsCompacted'),
-      ),
-    )
-    if (
-      rawHeader &&
-      typeof rawHeader === 'object' &&
-      (nextHeaderDelegations || hasHeaderFanoutBatch)
-    ) {
-      const nextHeader = Object.fromEntries(
-        Object.entries(rawHeader).filter(
-          ([key]) => !(hasHeaderFanoutBatch && key === 'fanoutBatch'),
-        ),
-      )
-      if (nextHeaderDelegations) nextHeader.delegations = nextHeaderDelegations
-      nextValue.header = nextHeader
-    }
-    if (nextPageDelegations) nextValue.pageDelegations = nextPageDelegations
-    if (nextTerminalPreStart) nextValue.terminalPreStartDelegations = nextTerminalPreStart
-    return sanitizeConversationPageTerminalAttachmentsForRemoteWire(nextValue)
+    return sanitizeConversationPageTerminalAttachmentsForRemoteWire(value)
   }
   if (REMOTE_CONVERSATION_PATCH_RPC_METHODS.has(method)) {
-    if (options?.fanoutWireSync) {
-      const parsedPatch = conversationPatchSchema.safeParse(value)
-      if (parsedPatch.success) {
-        return sanitizeConversationPatchForRemoteWire(parsedPatch.data, options.fanoutWireSync)
-      }
-    }
-    const nextDelegations = omitNeutralDoneFromUnknownArray(Reflect.get(value, 'delegations'))
-    const nextTerminalPreStart = omitNeutralDoneFromUnknownArray(
-      Reflect.get(value, 'terminalPreStartDelegations'),
-    )
-    const hasFanoutBatch = 'fanoutBatch' in value && Reflect.get(value, 'fanoutBatch') !== undefined
-    if (!nextDelegations && !nextTerminalPreStart && !hasFanoutBatch) {
-      return sanitizeConversationPatchTerminalAttachmentsForRemoteWire(value)
-    }
-    const nextValue = Object.fromEntries(
-      Object.entries(value).filter(([key]) => !(hasFanoutBatch && key === 'fanoutBatch')),
-    )
-    if (nextDelegations) nextValue.delegations = nextDelegations
-    if (nextTerminalPreStart) nextValue.terminalPreStartDelegations = nextTerminalPreStart
-    return sanitizeConversationPatchTerminalAttachmentsForRemoteWire(nextValue)
+    return sanitizeConversationPatchTerminalAttachmentsForRemoteWire(value)
   }
   return value
 }
@@ -345,7 +194,6 @@ interface ActivePeerSession {
   readonly reassembler: RemoteMessageReassembler
   readonly quota: RemoteConnectionQuotaState
   readonly coalescer: RemotePatchCoalescer
-  readonly fanoutWireSync: RemoteWireFanoutSyncTracker
   readonly interestedSessionIds: Set<string>
   readonly activeImagePrefetches: Set<string>
   confirmed: boolean
@@ -403,7 +251,8 @@ export class RemoteHostService {
   private hostWs: WebSocket | undefined
   private hostRelayOrigin: string | undefined
   private relayConnected = false
-  private relayErrorCode: RemoteRelayErrorCode | undefined
+  private hostRelayErrorCode: RemoteRelayErrorCode | undefined
+  private clientRelayErrorCode: 'incompatible_version' | undefined
   private haltReconnect = false
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined
   private reconnectAttempt = 0
@@ -495,6 +344,10 @@ export class RemoteHostService {
     }
   }
 
+  getConfigRevision(): number {
+    return this.configRevision
+  }
+
   setActiveHostContext(next: RemoteActiveHostContext): void {
     this.activeHostContext = next
     this.emitStatus()
@@ -506,10 +359,26 @@ export class RemoteHostService {
           readonly hostId: string
           readonly connectionState: RemoteHostConnectionState
           readonly latencyMs?: number | undefined
+          readonly relayControlError?: 'incompatible_version' | null | undefined
+          readonly configRevision?: number | undefined
         }
       | undefined,
   ): void {
     this.transportStatus = next
+      ? {
+          hostId: next.hostId,
+          connectionState: next.connectionState,
+          ...(next.latencyMs !== undefined ? { latencyMs: next.latencyMs } : {}),
+        }
+      : undefined
+    if (
+      next?.relayControlError !== undefined &&
+      next.configRevision === this.configRevision &&
+      Boolean(this.store.getSnapshot().relayUrl)
+    ) {
+      this.clientRelayErrorCode =
+        next.relayControlError === 'incompatible_version' ? 'incompatible_version' : undefined
+    }
     this.emitStatus()
   }
 
@@ -569,12 +438,13 @@ export class RemoteHostService {
         }
       : undefined
 
+    const relayErrorCode = this.hostRelayErrorCode ?? this.clientRelayErrorCode
     return {
       relayConfigured: Boolean(snap.relayUrl),
       ...(snap.relayUrl ? { relayUrl: snap.relayUrl } : {}),
       hasRelayToken: snap.hasEncryptedRelayToken,
       relayConnected: this.relayConnected,
-      ...(this.relayErrorCode ? { relayErrorCode: this.relayErrorCode } : {}),
+      ...(relayErrorCode ? { relayErrorCode } : {}),
       hostEnabled: snap.hostEnabled,
       terminalAccess: snap.terminalAccess,
       hostDeviceId: snap.hostDeviceId,
@@ -636,29 +506,36 @@ export class RemoteHostService {
     const relayChanged =
       latest.relayUrl !== validated.value.normalizedUrl ||
       (!keepExistingEncryptedToken && latest.relayToken !== nextToken)
-    if (!relayChanged && this.relayConnected) {
-      this.relayErrorCode = undefined
+    if (!relayChanged) {
+      this.hostRelayErrorCode = undefined
+      this.clientRelayErrorCode = undefined
       this.haltReconnect = false
+      if (latest.hostEnabled && !this.relayConnected) {
+        this.invalidateActivePairingOnDisconnect('relay_disconnected')
+        this.disconnectHostRelay(true)
+        this.connectHostRelay()
+      }
       this.emitStatus()
       return { ok: true, value: this.getStatus() }
     }
 
     const committedRevision = ++this.configRevision
     this.invalidateActivePairingOnDisconnect('relay_disconnected')
-    if (relayChanged) {
-      this.cancelClientPairingInternal()
-    }
+    this.cancelClientPairingInternal()
     this.disconnectHostRelay(true)
-    if (relayChanged) {
-      await this.onActiveHostChangeRequested?.(null)
-      if (this.disposed || committedRevision !== this.configRevision) {
-        return {
-          ok: false,
-          error: { code: 'CONFLICT', message: 'Relay settings update was superseded.' },
-        }
+    await this.onActiveHostChangeRequested?.(null)
+    if (
+      this.disposed ||
+      probeSeq !== this.saveProbeSeq ||
+      committedRevision !== this.configRevision
+    ) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Relay settings update was superseded.' },
       }
     }
-    this.relayErrorCode = undefined
+    this.hostRelayErrorCode = undefined
+    this.clientRelayErrorCode = undefined
     this.haltReconnect = false
     if (
       !this.store.setRelayConfig(validated.value.normalizedUrl, nextToken, {
@@ -688,7 +565,8 @@ export class RemoteHostService {
     this.cancelClientPairingInternal()
     this.disconnectHostRelay(true)
     void this.onActiveHostChangeRequested?.(null)
-    this.relayErrorCode = undefined
+    this.hostRelayErrorCode = undefined
+    this.clientRelayErrorCode = undefined
     this.haltReconnect = false
     const persisted = this.store.clearRelayConfig()
     this.emitStatus()
@@ -730,7 +608,7 @@ export class RemoteHostService {
         error: { code: 'VALIDATION', message: 'Configure your relay server first.' },
       }
     }
-    this.relayErrorCode = undefined
+    this.hostRelayErrorCode = undefined
     this.haltReconnect = false
     if (!enabled) {
       this.cancelPairingInternal(false)
@@ -1011,6 +889,7 @@ export class RemoteHostService {
     const clientNonce = randomNonce32()
 
     let negotiatedOrigin = snap.relayOrigin
+    let receivedRelayChallenge = false
     let spakeClient: Spake2ClientSession | undefined
     let expectedHostInfo:
       | {
@@ -1049,7 +928,7 @@ export class RemoteHostService {
       failClientPairing('connection_failed')
     })
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (event) => {
       clearTimeout(timeout)
       if (
         this.clientPairingWs === ws &&
@@ -1058,6 +937,16 @@ export class RemoteHostService {
         this.clientPairing.phase !== 'failed' &&
         this.clientPairing.phase !== 'cancelled'
       ) {
+        if (
+          !receivedRelayChallenge &&
+          event.code === 4002 &&
+          this.configRevision === pairingRevision &&
+          Boolean(this.store.getSnapshot().relayUrl)
+        ) {
+          this.clientRelayErrorCode = 'incompatible_version'
+          failClientPairing('protocol_error')
+          return
+        }
         failClientPairing('relay_disconnected')
       }
     })
@@ -1074,7 +963,17 @@ export class RemoteHostService {
         return
       }
       const checked = remoteRelayServerMessageSchema.safeParse(raw)
-      if (!checked.success) return failClientPairing('protocol_error')
+      if (!checked.success) {
+        if (
+          remoteRelayVersionMismatch(raw) &&
+          this.configRevision === pairingRevision &&
+          Boolean(this.store.getSnapshot().relayUrl)
+        ) {
+          this.clientRelayErrorCode = 'incompatible_version'
+        }
+        failClientPairing('protocol_error')
+        return
+      }
       const msg = checked.data
 
       if (msg.type === 'relay.challenge') {
@@ -1083,6 +982,14 @@ export class RemoteHostService {
           clearTimeout(timeout)
           failClientPairing('protocol_error')
           return
+        }
+        receivedRelayChallenge = true
+        if (
+          this.configRevision === pairingRevision &&
+          this.clientRelayErrorCode === 'incompatible_version'
+        ) {
+          this.clientRelayErrorCode = undefined
+          this.emitStatus()
         }
         negotiatedOrigin = msg.relayOrigin
         try {
@@ -1425,15 +1332,21 @@ export class RemoteHostService {
             message:
               ev.code === 4029
                 ? 'Relay server reached its monthly bandwidth limit.'
-                : 'Relay server closed the connection during verification.',
+                : ev.code === 4002
+                  ? 'Incompatible relay server version. Update Pact or your relay server.'
+                  : 'Relay server closed the connection during verification.',
           })
         }
       })
       ws.addEventListener('message', (ev) => {
         try {
           const raw: unknown = JSON.parse(String(ev.data))
-          if (remoteVersionMismatch(raw))
-            return finish({ ok: false, message: 'Incompatible Pact protocol version.' })
+          if (remoteRelayVersionMismatch(raw)) {
+            return finish({
+              ok: false,
+              message: 'Incompatible relay server version. Update Pact or your relay server.',
+            })
+          }
           const parsed = remoteRelayServerMessageSchema.safeParse(raw)
           if (parsed.success && parsed.data.type === 'relay.challenge') {
             if (parsed.data.relayOrigin !== expectedOrigin) {
@@ -1480,7 +1393,7 @@ export class RemoteHostService {
     if (!snap.relayUrl || !snap.hostEnabled) return
     if (!unlocked) {
       this.relayConnected = false
-      this.relayErrorCode = 'unauthorized'
+      this.hostRelayErrorCode = 'unauthorized'
       this.haltReconnect = true
       this.emitStatus()
       return
@@ -1516,7 +1429,7 @@ export class RemoteHostService {
       this.hostWs = undefined
       this.relayConnected = false
       if (event.code === 4029 || event.code === 4002) {
-        this.relayErrorCode = event.code === 4029 ? 'monthly_limit' : 'connection_failed'
+        this.hostRelayErrorCode = event.code === 4029 ? 'monthly_limit' : 'incompatible_version'
         this.haltReconnect = true
       }
       this.invalidateActivePairingOnDisconnect('relay_disconnected')
@@ -1591,9 +1504,10 @@ export class RemoteHostService {
     }
     const checked = remoteRelayServerMessageSchema.safeParse(raw)
     if (!checked.success) {
-      if (remoteVersionMismatch(raw)) {
+      if (remoteRelayVersionMismatch(raw)) {
         this.haltReconnect = true
-        this.relayErrorCode = 'connection_failed'
+        this.hostRelayErrorCode = 'incompatible_version'
+        this.emitStatus()
         this.hostWs?.close(4002, 'Incompatible Pact protocol version')
       }
       return
@@ -1604,7 +1518,7 @@ export class RemoteHostService {
       const snap = this.store.getSnapshot()
       const expectedOrigin = snap.relayOrigin
       if (expectedOrigin && msg.relayOrigin !== expectedOrigin) {
-        this.relayErrorCode = 'unauthorized'
+        this.hostRelayErrorCode = 'unauthorized'
         this.haltReconnect = true
         this.emitStatus()
         this.hostWs?.close()
@@ -1619,7 +1533,7 @@ export class RemoteHostService {
       })
       this.sendHostWs({
         type: 'relay.host_register',
-        version: REMOTE_PROTOCOL_VERSION,
+        version: REMOTE_RELAY_WIRE_VERSION,
         hostId: snap.identity.deviceId,
         ed25519PublicKey: snap.identity.ed25519PublicKey,
         timestampMs,
@@ -1630,7 +1544,8 @@ export class RemoteHostService {
 
     if (msg.type === 'relay.host_registered') {
       this.relayConnected = true
-      this.relayErrorCode = undefined
+      this.hostRelayErrorCode = undefined
+      this.clientRelayErrorCode = undefined
       this.haltReconnect = false
       this.reconnectAttempt = 0
       this.emitStatus()
@@ -1639,21 +1554,21 @@ export class RemoteHostService {
 
     if (msg.type === 'relay.error') {
       if (msg.code === 'HOST_NOT_ALLOWED') {
-        this.relayErrorCode = 'host_not_allowed'
+        this.hostRelayErrorCode = 'host_not_allowed'
         this.haltReconnect = true
         this.invalidateActivePairingOnDisconnect('rejected')
         this.emitStatus()
         return
       }
       if (msg.code === 'UNAUTHORIZED') {
-        this.relayErrorCode = 'unauthorized'
+        this.hostRelayErrorCode = 'unauthorized'
         this.haltReconnect = true
         this.invalidateActivePairingOnDisconnect('connection_failed')
         this.emitStatus()
         return
       }
       if (msg.code === 'MONTHLY_LIMIT_EXCEEDED') {
-        this.relayErrorCode = 'monthly_limit'
+        this.hostRelayErrorCode = 'monthly_limit'
         this.haltReconnect = true
         this.invalidateActivePairingOnDisconnect('relay_disconnected')
         this.emitStatus()
@@ -2038,7 +1953,6 @@ export class RemoteHostService {
         getBufferedBytes: () => this.hostWs?.bufferedAmount ?? 0,
         onEmitMessage: (msg) => this.sendEncryptedToPeer(peerId, msg),
       }),
-      fanoutWireSync: new RemoteWireFanoutSyncTracker(),
       interestedSessionIds: new Set<string>(),
       activeImagePrefetches: new Set<string>(),
       confirmed: false,
@@ -2164,38 +2078,7 @@ export class RemoteHostService {
     }
     if (this.peers.get(peer.peerId) !== peer) return
     if (result.ok) {
-      if (
-        method === 'conversation.get.request' &&
-        hasCompactedPreStartBatchesUnrepresentableInRemoteV1(result.value)
-      ) {
-        this.sendEncryptedToPeer(peer.peerId, {
-          kind: 'rpc.response',
-          requestId,
-          ok: false,
-          error: {
-            code: 'CONFLICT',
-            message:
-              'This message page requires a newer Pact client to display all parallel delegations.',
-          },
-        })
-        return
-      }
-      if (method === 'conversation.get.request') {
-        const rawReqInput =
-          payload && payload['input'] !== undefined && typeof payload['input'] === 'object'
-            ? payload['input']
-            : payload
-        const isOlderHistoryPage = Boolean(
-          rawReqInput &&
-          typeof rawReqInput === 'object' &&
-          (Reflect.get(rawReqInput, 'beforeSequence') !== undefined ||
-            Reflect.get(rawReqInput, 'beforeDisplay') !== undefined),
-        )
-        peer.fanoutWireSync.recordMessagesPage(result.value, isOlderHistoryPage)
-      }
-      const responseValue = sanitizeRemoteRpcValueForRemoteWire(method, result.value, {
-        fanoutWireSync: peer.fanoutWireSync,
-      })
+      const responseValue = sanitizeRemoteRpcValueForRemoteWire(method, result.value)
       this.sendEncryptedToPeer(
         peer.peerId,
         { kind: 'rpc.response', requestId, ok: true, value: responseValue },
@@ -2256,10 +2139,10 @@ export class RemoteHostService {
 
   private broadcastConversationPatch(patch: ConversationPatch, progress: boolean): void {
     if (this.peers.size === 0) return
+    const wirePatch = sanitizeConversationPatchForRemoteWire(patch)
     for (const peer of this.peers.values()) {
       if (!peer.confirmed) continue
       if (progress && !peer.interestedSessionIds.has(patch.sessionId)) continue
-      const wirePatch = sanitizeConversationPatchForRemoteWire(patch, peer.fanoutWireSync)
       peer.coalescer.enqueue(wirePatch, progress)
     }
   }

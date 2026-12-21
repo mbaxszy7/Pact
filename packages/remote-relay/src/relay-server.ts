@@ -1,13 +1,15 @@
 import type { Duplex } from 'node:stream'
 
-import { CRYPTO_PROTOCOL_VERSION, verifyRelayHostAuth } from '#crypto'
+import { verifyRelayHostAuth } from '#crypto'
 import { acceptWebSocketUpgrade, MinimalWebSocket, rejectHttpUpgrade } from '#ws-server'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { dirname } from 'node:path'
 
-const PROTOCOL_VERSION = CRYPTO_PROTOCOL_VERSION
+/** Relay control-plane wire version (`/healthz`, `relay.challenge`, `relay.host_register`), decoupled from E2EE peer protocol versions. */
+export const RELAY_WIRE_VERSION = 2 as const
+const PROTOCOL_VERSION = RELAY_WIRE_VERSION
 const MAX_FRAME_BYTES = 512 * 1024
 // Envelope overhead around a 512 KiB ciphertext payload
 const MAX_WS_MESSAGE_BYTES = MAX_FRAME_BYTES + 8 * 1024

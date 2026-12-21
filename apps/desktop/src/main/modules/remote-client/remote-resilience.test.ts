@@ -184,9 +184,21 @@ describe('B-P4 Weak-network (~200ms RTT + injected WAN drops), cross-OS & deploy
           ],
         },
       }),
-      getSessionCatalog: async () => ({
+      getSessionGroups: async (input) => ({
         ok: true,
-        value: { kind: 'page', projectId: PROJECT_ID, revision: 1, sessions: [] },
+        value: { kind: 'groups', projectId: input.projectId, revision: 1, groups: [] },
+      }),
+      getSessionPage: async (input) => ({
+        ok: true,
+        value: {
+          kind: 'page',
+          projectId: input.projectId,
+          scope: input.scope,
+          groupRevision: 1,
+          revision: 1,
+          sessions: [],
+          hasGroups: false,
+        },
       }),
       getConversation: async () => ({
         ok: true,
