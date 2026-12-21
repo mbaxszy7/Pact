@@ -227,17 +227,13 @@ export function findRestartPausedWorkflowTaskForDelegation(
   return undefined
 }
 
-/**
- * Shared bounded column projection for every delegation summary query (headers, history pages,
- * parent-run lookups, session listings, and fan-out batch summaries). Never selects the up-to-16 KiB
- * `brief` blob and relies only on `brief IS NOT NULL` because `brief` is always normalized to NULL
- * when empty/whitespace on write.
- */
+// Shared projection omits the brief body and selects its presence flag instead.
 export const delegationSummaryColumns = {
   id: roleDelegations.id,
   sessionId: roleDelegations.sessionId,
   rootUserMessageId: roleDelegations.rootUserMessageId,
   parentRunId: roleDelegations.parentRunId,
+  intentRevision: roleDelegations.intentRevision,
   turnSequenceOrdinal: roleDelegations.turnSequenceOrdinal,
   nativeCallId: roleDelegations.nativeCallId,
   specialistRunId: roleDelegations.specialistRunId,
@@ -255,6 +251,7 @@ export const delegationSummaryColumns = {
   resumeFromRunId: roleDelegations.resumeFromRunId,
   fanoutBatchId: roleDelegations.fanoutBatchId,
   status: roleDelegations.status,
+  waitingForWriteLease: roleDelegations.waitingForWriteLease,
   approvalPromptJson: roleDelegations.approvalPromptJson,
   goal: roleDelegations.goal,
   doneCriteria: roleDelegations.doneCriteria,
@@ -282,7 +279,6 @@ export type RoleDelegationSummaryRow = Omit<typeof roleDelegations.$inferSelect,
 
 export function toDelegationSummary(row: RoleDelegationSummaryRow): RoleDelegationSummary {
   const rawClarification = parseStoredClarification(row.clarificationJson)
-  // Never project actionable pending clarification docks on already-cancelled/terminal rows;
   // preserve answered Q&A history while stripping stale pending_user/pending_lead states.
   const clarification =
     rawClarification &&
@@ -1331,6 +1327,7 @@ export function isLeadRunSupersededTx(
     readonly nativeEffectsState?: string | null | undefined
   },
   options?: {
+    readonly existingTask?: boolean
     readonly retryDeliveryFor?: string
   },
 ): boolean {
@@ -1338,6 +1335,9 @@ export function isLeadRunSupersededTx(
   const parentMeta = transaction
     .select({
       rowid: sql<number>`rowid`,
+      workflow: agentRuns.collaborationTaskId,
+      fork: agentRuns.forkSourceRunId,
+      role: agentRuns.roleId,
       agentId: agentRuns.agentId,
       bindingGeneration: agentRuns.bindingGeneration,
       controlDisposition: agentRuns.controlDisposition,
@@ -1372,13 +1372,25 @@ export function isLeadRunSupersededTx(
       leadContext &&
       (leadContext.agentId !== parentAgentId ||
         leadContext.continuationState === 'rebuilding' ||
-        leadContext.bindingGeneration >
+        leadContext.bindingGeneration !==
           (parentRun.bindingGeneration ?? parentMeta?.bindingGeneration ?? 1))
     ) {
       return true
     }
   }
 
+  // Already-admitted ordinary tasks survive another user turn. Never extend this
+  // exception to new wake calls, superseded native bindings or workflow authority.
+  if (
+    (options?.existingTask || options?.retryDeliveryFor) &&
+    parentMeta?.role === LEAD_ROLE_ID &&
+    !parentMeta.workflow &&
+    !parentMeta.fork &&
+    nativeEffectsState === 'settled'
+  ) {
+    const task = collaboration(host, parentRun.sessionId)
+    if (!task || task.status === 'complete') return false
+  }
   const parentRowid = parentMeta?.rowid
   const newerOrActiveRun = transaction
     .select({ id: agentRuns.id })
@@ -1387,6 +1399,11 @@ export function isLeadRunSupersededTx(
       and(
         eq(agentRuns.sessionId, parentRun.sessionId),
         ne(agentRuns.id, parentRun.id),
+        ne(agentRuns.runPurpose, 'incremental_triage'),
+        options?.existingTask === false && !parentMeta?.workflow
+          ? sql`NOT (role_id<>'lead' AND collaboration_task_id IS NULL AND
+          (run_purpose='delegated_specialist' OR (role_capability IS 'write' AND rowid<${parentRowid ?? 0})))`
+          : undefined,
         sql`NOT EXISTS (SELECT 1 FROM role_delegations d WHERE d.parent_run_id = ${parentRun.id} AND (d.specialist_run_id = "agent_runs"."id" OR d.id = "agent_runs"."delegation_id"))`,
         options?.retryDeliveryFor
           ? sql`NOT (
@@ -2202,6 +2219,11 @@ export function enqueueRoleDelegation(
       .insert(roleDelegations)
       .values({
         id: delegationId,
+        intentRevision: sql`coalesce(
+          (SELECT min(rd.intent_revision) FROM result_deliveries rd
+           JOIN agent_runs consumer ON consumer.id=rd.delivery_run_id AND consumer.run_purpose='delegation_synthesis'
+           WHERE rd.delivery_run_id=${input.parentRunId} AND rd.session_id=${input.sessionId}),
+          (SELECT intent_revision FROM sessions WHERE id=${input.sessionId}))`,
         sessionId: input.sessionId,
         rootUserMessageId,
         parentRunId: input.parentRunId,
@@ -2289,11 +2311,7 @@ export function cancelStaleRoleDelegationTx(
   return cancelled ?? row
 }
 
-/**
- * Cancels any unstarted (`queued_on_turn`, `awaiting_approval`, `approved`) delegations belonging
- * to `parentRunId` when that run's Plan or workflow decision wins (live or late recovery), and
- * clears a matching `awaitingDelegationId` on `task` without altering stage/decision/notice.
- */
+// Revoke unstarted tasks when the parent workflow settles independently.
 export function supersedeUnstartedDelegationsForParentRun(
   host: ConversationRepositoryHost,
   parentRunId: string,
@@ -2450,7 +2468,12 @@ export function reconcileLeadTurnDelegations(
       .get()
     if (cancelSupersededWriteTx(host, transaction, queued))
       return { supersededDelegationId: queued.id }
-    if (parentRun && isLeadRunSupersededTx(host, transaction, parentRun)) {
+    if (
+      parentRun &&
+      isLeadRunSupersededTx(host, transaction, parentRun, {
+        existingTask: queued.capability === 'read_only',
+      })
+    ) {
       const currentTask = collaboration(host, queued.sessionId)
       const cleared = supersedeUnstartedDelegationsForParentRun(
         host,

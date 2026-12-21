@@ -26,12 +26,14 @@ import {
   collaborationContinuationLimit,
   counterpartAgent,
   DEFAULT_COLLABORATION_LIMITS,
+  fanoutTerminationReason,
   isCollaborationOpenMode,
   isConversationBackgroundReport,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   resolveActiveRoles,
   resolveAdvisorRole,
+  USER_SKIPPED_QUEUED_REASON,
 } from '@pact/contracts'
 import { getCachedDateTimeFormat } from '@pact/i18n'
 
@@ -1024,13 +1026,175 @@ export function canStopSpecialistIndividually(run: AgentRun | undefined): boolea
     run &&
     ['starting', 'running', 'recovering'].includes(run.status) &&
     run.controlDisposition !== 'abandoned' &&
-    run.fanoutBatchId &&
-    run.turnWriteAccess === 'read_only',
+    ((run.delegationId && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID) ||
+      (run.fanoutBatchId && run.turnWriteAccess === 'read_only')),
   )
 }
 
+export function isDelegatedReadOnlyWorkerRun(
+  run: Pick<AgentRun, 'delegationId' | 'roleId' | 'turnWriteAccess' | 'rolePersistence'>,
+): boolean {
+  if (!run.delegationId || run.turnWriteAccess !== 'read_only') return false
+  return (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || run.rolePersistence === 'ephemeral_cold'
+}
+
+export function isDelegatedWorkerRun(
+  run: Pick<
+    AgentRun,
+    'delegationId' | 'roleId' | 'turnWriteAccess' | 'rolePersistence' | 'runPurpose'
+  >,
+): boolean {
+  if (run.runPurpose === 'incremental_triage') return true
+  if (!run.delegationId) return false
+  return (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || run.rolePersistence === 'ephemeral_cold'
+}
+
+export function needsStandaloneSpecialistPlaceholderRow(
+  run: AgentRun,
+  delegation: import('@pact/contracts').RoleDelegationSummary | undefined,
+): boolean {
+  if (run.runPurpose === 'incremental_triage') return false
+  const isActiveWorker =
+    run.controlDisposition !== 'abandoned' &&
+    ['starting', 'running', 'recovering'].includes(run.status) &&
+    isDelegatedWorkerRun(run)
+  if (isActiveWorker) return true
+  return (
+    Boolean(run.delegationId) &&
+    run.status === 'interrupted' &&
+    (run.failureKind === 'lead_cancelled' ||
+      delegation?.cancelledBy === 'lead' ||
+      delegation?.declineCode === 'lead_cancelled')
+  )
+}
+
+export function hasActiveDelegatedReadOnlyWorkers(
+  snapshot:
+    | Pick<import('./conversation-window').ConversationViewProjection, 'runs' | 'delegations'>
+    | undefined,
+): boolean {
+  if (!snapshot) return false
+  if (
+    snapshot.runs.some(
+      (run) =>
+        run.controlDisposition !== 'abandoned' &&
+        ['starting', 'running', 'recovering'].includes(run.status) &&
+        isDelegatedReadOnlyWorkerRun(run),
+    )
+  ) {
+    return true
+  }
+  return Boolean(
+    snapshot.delegations?.some(
+      (item) =>
+        item.capability === 'read_only' &&
+        (item.status === 'running' ||
+          item.status === 'queued_on_turn' ||
+          item.status === 'approved'),
+    ),
+  )
+}
+
+export function resolveComposerIdlePlaceholder(
+  snapshot:
+    | Pick<
+        import('./conversation-window').ConversationViewProjection,
+        'runs' | 'delegations' | 'writerActiveReadOnly'
+      >
+    | undefined,
+  responseInProgress: boolean,
+  t: I18nRuntime['t'],
+): string {
+  if (!responseInProgress && snapshot?.writerActiveReadOnly) {
+    return t('conversation.composer.placeholder_writer_active')
+  }
+  if (!responseInProgress && hasActiveDelegatedReadOnlyWorkers(snapshot)) {
+    return t('conversation.composer.placeholder_workers_active')
+  }
+  return t('conversation.composer.placeholder_default')
+}
+
+export function findStandaloneSpecialistInsertIndex(
+  rows: readonly import('./EditorialMessageItem').ConversationTranscriptRow[],
+  run: AgentRun,
+  runsById: ReadonlyMap<string, AgentRun>,
+): number {
+  const userIndex = rows.findIndex((row) => row.message?.id === run.userMessageId)
+  if (userIndex < 0) return rows.length
+  let index = userIndex + 1
+  while (index < rows.length) {
+    const next = rows[index]!
+    if (next.message?.role === 'user' && next.message.id !== run.userMessageId) break
+    const nextRun =
+      next.run ??
+      next.postSteerTailRun ??
+      (next.message?.runId ? runsById.get(next.message.runId) : undefined)
+    const sameTurn =
+      next.message?.replyToMessageId === run.userMessageId ||
+      nextRun?.userMessageId === run.userMessageId ||
+      next.preStartDelegation?.rootUserMessageId === run.userMessageId ||
+      Boolean(
+        next.fanout?.entries.some(
+          (entry) =>
+            entry.run?.userMessageId === run.userMessageId ||
+            entry.delegation?.rootUserMessageId === run.userMessageId,
+        ),
+      )
+    if (!sameTurn) break
+    index += 1
+  }
+  return index
+}
+
+export function rowBelongsToTurnBeforeDelegation(
+  candidate: import('./EditorialMessageItem').ConversationTranscriptRow,
+  delegation: import('@pact/contracts').RoleDelegationSummary,
+  runsById: ReadonlyMap<string, AgentRun>,
+  parentRunCreatedAt: string | undefined,
+): boolean {
+  if (candidate.preStartDelegation) {
+    if (candidate.preStartDelegation.parentRunId === delegation.parentRunId) return true
+    if (candidate.preStartDelegation.rootUserMessageId !== delegation.rootUserMessageId)
+      return false
+    return (
+      candidate.preStartDelegation.createdAt < delegation.createdAt ||
+      (candidate.preStartDelegation.createdAt === delegation.createdAt &&
+        candidate.preStartDelegation.turnSequenceOrdinal <= delegation.turnSequenceOrdinal)
+    )
+  }
+  if (candidate.postSteerTailRun) {
+    if (candidate.postSteerTailRun.id === delegation.parentRunId) return true
+    if (candidate.postSteerTailRun.userMessageId !== delegation.rootUserMessageId) return false
+    const cutoff = parentRunCreatedAt ?? delegation.createdAt
+    return candidate.postSteerTailRun.createdAt <= cutoff
+  }
+  if (candidate.run) {
+    if (candidate.key === `changes:${delegation.parentRunId}`) return true
+    if (candidate.run.userMessageId !== delegation.rootUserMessageId) return false
+    const cutoff = parentRunCreatedAt ?? delegation.createdAt
+    return candidate.run.createdAt <= cutoff
+  }
+  if (candidate.message) {
+    if (candidate.message.role === 'user') {
+      const msgRun = candidate.message.runId ? runsById.get(candidate.message.runId) : undefined
+      if (msgRun?.userMessageId !== delegation.rootUserMessageId) return false
+      return candidate.message.createdAt <= delegation.createdAt
+    }
+    const msgRun = candidate.message.runId ? runsById.get(candidate.message.runId) : undefined
+    const sameRoot =
+      candidate.message.replyToMessageId === delegation.rootUserMessageId ||
+      msgRun?.userMessageId === delegation.rootUserMessageId
+    if (!sameRoot) return false
+    const cutoff = parentRunCreatedAt ?? delegation.createdAt
+    return (msgRun?.createdAt ?? candidate.message.createdAt) <= cutoff
+  }
+  return false
+}
+
 export function resolveActiveConversationRun(
-  snapshot: import('./conversation-window').ConversationViewProjection | undefined,
+  snapshot:
+    | Pick<import('./conversation-window').ConversationViewProjection, 'runs' | 'nativeContexts'>
+    | undefined,
   latestRun: AgentRun | undefined,
 ): AgentRun | undefined {
   const newestActiveSnapshotRun = [...(snapshot?.runs ?? [])]
@@ -1038,9 +1202,12 @@ export function resolveActiveConversationRun(
     .find(
       (run) =>
         run.controlDisposition !== 'abandoned' &&
-        ['starting', 'running', 'recovering'].includes(run.status),
+        ['starting', 'running', 'recovering'].includes(run.status) &&
+        !isDelegatedWorkerRun(run),
     )
-  const candidate = newestActiveSnapshotRun ?? latestRun
+  const candidate =
+    newestActiveSnapshotRun ??
+    (latestRun && !isDelegatedWorkerRun(latestRun) ? latestRun : undefined)
   if (
     !candidate ||
     candidate.controlDisposition === 'abandoned' ||
@@ -1300,4 +1467,27 @@ export function transcriptRowSpacing(
 
   // Same-speaker Lead segments.
   return hasHoverSlot ? 'pb-3.5' : 'pb-3'
+}
+
+const EXTRA_INTERNAL_CANCEL_REASON_CODES = new Set([
+  USER_SKIPPED_QUEUED_REASON,
+  'waiting_write_cancelled',
+])
+
+export function formatLeadCancelLabel(
+  rawReason: string | null | undefined,
+  t: I18nRuntime['t'],
+): string {
+  const trimmed = rawReason?.trim()
+  const lower = trimmed?.toLowerCase()
+  const displayReason =
+    trimmed &&
+    lower &&
+    !fanoutTerminationReason(lower) &&
+    !EXTRA_INTERNAL_CANCEL_REASON_CODES.has(lower)
+      ? trimmed
+      : undefined
+  return displayReason
+    ? t('conversation.fanout.lead_cancelled_with_reason', { reason: displayReason })
+    : t('conversation.fanout.lead_cancelled')
 }

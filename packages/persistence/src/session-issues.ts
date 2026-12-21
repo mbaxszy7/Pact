@@ -1,3 +1,4 @@
+import { isStopFailure } from '@pact/contracts'
 import {
   LEAD_ROLE_ID,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
@@ -358,7 +359,7 @@ export function projectSessionIssues(
         (!context.recoveryAction || context.recoveryAction === 'none'))
     const cleanWithheldGuard =
       run?.status === 'failed' &&
-      run.failureKind === 'user_stopped' &&
+      isStopFailure(run.failureKind) &&
       (run.dispatchPhase === 'not_sent' || run.dispatchPhase === 'rejected') &&
       (run.nativeEffectsState === 'not_dispatched' ||
         (run.nativeEffectsState === 'settled' &&
@@ -375,7 +376,7 @@ export function projectSessionIssues(
       contextHealthy &&
       (cleanWithheldGuard ||
         (run?.status === 'interrupted' &&
-          run.failureKind === 'user_stopped' &&
+          isStopFailure(run.failureKind) &&
           ((run.dispatchPhase === 'ended' &&
             (run.nativeOutcome === 'interrupted' || run.nativeOutcome === 'completed') &&
             (run.nativeEffectsState === 'settled' ||
@@ -546,8 +547,8 @@ export function projectSessionIssues(
       !context.recoveryReason &&
       !context.recoveryFailureKind &&
       !context.recoveryFailureMessage &&
-      (!run.failureKind || run.failureKind === 'user_stopped') &&
-      (!run.failureMessage || run.failureKind === 'user_stopped')
+      (!run.failureKind || isStopFailure(run.failureKind)) &&
+      (!run.failureMessage || isStopFailure(run.failureKind))
     ) {
       phase = 'resolved'
       noticeTone = undefined

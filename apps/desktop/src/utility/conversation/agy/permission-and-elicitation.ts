@@ -549,6 +549,10 @@ export function buildAgyTurnSystemAppend(params: {
     systemAppendParts.push(`Role instructions:\n${trimmedRoleInstructions}`)
   }
   if (includedRoster) systemAppendParts.push(includedRoster)
+  if (mcpServer.allowedToolNames.has('cancel_task'))
+    systemAppendParts.push(
+      'List active tasks before cancelling. A cancelling receipt does not confirm termination.',
+    )
   if (mcpServer.hasTools) {
     systemAppendParts.push(mcpServer.formatToolUsageInstructions())
   }

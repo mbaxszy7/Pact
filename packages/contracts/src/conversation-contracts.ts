@@ -47,6 +47,7 @@ import {
   type BackgroundStopTarget,
 } from './native-presence.js'
 import { loopBreakerStateSchema, runUsageMetricsSchema } from './observability.js'
+import { runPurposes } from './orchestration.js'
 import { userInformationDeclarationSchema } from './prepared-input.js'
 import {
   contextModeSchema,
@@ -575,6 +576,7 @@ export const runFailureKindSchema = z.enum([
   'context_resume_failed',
   'context_limit',
   'user_stopped',
+  'lead_cancelled',
 ])
 export type RunFailureKind = z.infer<typeof runFailureKindSchema>
 
@@ -741,6 +743,7 @@ export const workLogSegmentSummarySchema = z.strictObject({
 export type WorkLogSegmentSummary = z.infer<typeof workLogSegmentSummarySchema>
 
 export const agentRunSchema = z.strictObject({
+  runPurpose: z.enum(runPurposes).optional(),
   steerSummary: z
     .strictObject({
       settled: z.boolean(),
@@ -920,6 +923,7 @@ export const conversationQueuedInputSchema = z.strictObject({
   pauseReasonCode: z.enum(['cross_session_permission']).optional(),
   anchorRunId: z.string().min(1).max(128).optional(),
   waitingForBackground: z.boolean().optional(),
+  waitingForWriteLease: z.boolean().optional(),
   dispatchAfterStopTarget: backgroundStopTargetSchema.optional(),
   originCrossSession: originCrossSessionSchema.optional(),
   /** Display-only projection of the task this queued command confirmed it replaces. */
@@ -979,6 +983,7 @@ export const conversationQueueEnabledInputSchema = z.strictObject({
 export type ConversationQueueEnabledInput = z.infer<typeof conversationQueueEnabledInputSchema>
 
 export const conversationSnapshotSchema = z.strictObject({
+  writerActiveReadOnly: z.boolean().optional(),
   observation: z.strictObject({
     incarnation: z.string().uuid(),
     sequence: z.number().int().positive(),
@@ -1298,6 +1303,7 @@ const conversationPageActivitySchema = z.discriminatedUnion('kind', [
 export type ConversationPageActivity = z.infer<typeof conversationPageActivitySchema>
 
 const conversationPageHeaderSchema = z.strictObject({
+  writerActiveReadOnly: z.boolean().optional(),
   queue: conversationQueueStateSchema.optional(),
   receivedInputIds: z.array(z.string().uuid()).max(1).optional(),
   session: conversationSnapshotSchema.shape.session,
@@ -1647,6 +1653,7 @@ export const conversationPatchSchema = z
       })
       .optional(),
     version: z.literal('conversation-patch-v1'),
+    writerActiveReadOnly: z.boolean().optional(),
     queue: conversationQueueStateSchema.optional(),
     commentDraftReceipt: z
       .strictObject({ requestId: z.string().uuid(), commentId: z.string().uuid() })
@@ -1995,6 +2002,12 @@ export const collaborationReceivedMetadataSchema = z.strictObject({
   originCrossSession: originCrossSessionSchema.optional(),
   pauseReasonCode: z.enum(['cross_session_permission']).optional(),
   pauseReasonKey: errorMessageKeySchema.optional(),
+  writeLeaseWait: z
+    .strictObject({
+      checkoutId: z.string().length(64),
+      definitionRevision: z.number().int().positive(),
+    })
+    .optional(),
   allowBackgroundWait: z.boolean().optional(),
   allowFinalizationWait: z.boolean().optional(),
   disabledByQueueToggle: z.boolean().optional(),
@@ -2098,6 +2111,7 @@ export const conversationStopInputSchema = z
   .strictObject({
     sessionId: z.string().uuid(),
     runId: z.string().uuid().optional(),
+    scope: z.literal('session').optional(),
     background: backgroundStopTargetSchema.optional(),
     dispatchQueuedInput: z
       .strictObject({
@@ -2110,6 +2124,10 @@ export const conversationStopInputSchema = z
   .refine(
     (value) => !value.dispatchQueuedInput || Boolean(value.background),
     'dispatchQueuedInput requires a matching background Stop target.',
+  )
+  .refine(
+    (v) => !v.scope || (!v.runId && !v.background),
+    'Session Stop cannot target an individual Run.',
   )
 export type ConversationStopInput = z.infer<typeof conversationStopInputSchema>
 

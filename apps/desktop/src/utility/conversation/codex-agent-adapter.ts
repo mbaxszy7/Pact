@@ -33,6 +33,7 @@ import type {
 import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
+  buildDelegateRoleToolDescription,
   nativeCodexSkillListSchema,
   resolvePactMcpServerName,
 } from '@pact/contracts'
@@ -52,7 +53,11 @@ import {
 } from './codex/connection-capabilities'
 import { CodexLifecycleCoordinator } from './codex/fork-and-rebuild'
 import { unsubscribeAndConfirmCodexThreadUnload } from './codex/thread-open'
-import { CodexTurnSession } from './codex/turn-session'
+import {
+  codexRequiresColdCatalog,
+  codexSessionControlMask,
+  CodexTurnSession,
+} from './codex/turn-session'
 import {
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TITLE_TIMEOUT_MS,
@@ -822,6 +827,41 @@ export class CodexAgentAdapter implements AgentAdapter {
         ([id, owner]) =>
           !runId || (id === runId && (!executorId || owner.executorId === executorId)),
       )
+    )
+  }
+
+  // A live child prevents reconnecting to remove external MCPs or add root tools.
+  canCoordinateWithLiveBackground(turn: import('@pact/agent-runtime').LiveBackgroundTurn): boolean {
+    const owner = this.runtime.loadedThreadOwners.get(turn.nativeSessionId)
+    if (
+      !owner ||
+      owner.sessionId !== turn.sessionId ||
+      owner.roleId !== turn.roleId ||
+      owner.sideChat ||
+      this.runtime.disposed
+    )
+      return false
+    const strict = turn.roleCapability === 'write' && turn.turnWriteAccess === 'read_only'
+    if (!strict && owner.externalMcpDisabled) return false
+    return !codexRequiresColdCatalog(
+      owner,
+      {
+        mcpServerName: PACT_MCP_SERVER_NAMES.lead,
+        sideChat: false,
+        taskControls: !!turn.taskControls,
+        // Ordinary Main Lead can inspect, create/message and organize sessions.
+        sessionControlMask: codexSessionControlMask(
+          { canCreateOrMessage: true, canOrganize: true },
+          true,
+          false,
+          true,
+        ),
+        delegateRoleDescription:
+          this.runtime.capabilities?.roleDelegation === 'supported'
+            ? buildDelegateRoleToolDescription(turn.compactRoster)
+            : undefined,
+      },
+      strict,
     )
   }
 

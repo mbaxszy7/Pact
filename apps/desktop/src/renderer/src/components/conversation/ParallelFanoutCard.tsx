@@ -22,12 +22,18 @@ import {
   type DelegationOutcomeKind,
   type DelegationResumeFailureCode,
   type FanoutMemberProjection,
+  type IncrementalTriage,
   type RoleDelegationSummary,
   type RuntimeAgentId,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { agentName, speakerCrestClasses, speakerForegroundClass } from './conversation-view-helpers'
+import {
+  agentName,
+  formatLeadCancelLabel,
+  speakerCrestClasses,
+  speakerForegroundClass,
+} from './conversation-view-helpers'
 import { formatCompactDuration } from './SessionUsageControl'
 
 export interface ParallelFanoutEntry {
@@ -45,6 +51,7 @@ function resolveEntryKey(entry: ParallelFanoutEntry, fallbackIndex = 0): string 
 export interface ParallelFanoutCardProps {
   readonly batchId: string
   readonly entries: readonly ParallelFanoutEntry[]
+  readonly incrementalTriage?: IncrementalTriage | undefined
   readonly selectedRunId?: string | undefined
   readonly pendingApprovalRunIds?: ReadonlySet<string> | undefined
   readonly liveStepByRunId?: ReadonlyMap<string, string> | undefined
@@ -52,6 +59,7 @@ export interface ParallelFanoutCardProps {
   readonly onSelectSpecialist?: ((runId: string) => void) | undefined
   readonly onStopSpecialist?: ((runId: string) => Promise<boolean> | void) | undefined
   readonly onSkipQueuedDelegation?: ((delegationId: string) => Promise<boolean> | void) | undefined
+  readonly onCancelWaitingWrite?: ((delegationId: string) => Promise<boolean> | void) | undefined
   readonly onFocusPendingForRun?: ((runId: string) => void) | undefined
   readonly onRetryResume?: ((delegationId: string) => Promise<boolean> | void) | undefined
 }
@@ -250,6 +258,13 @@ function isEntryQueued(entry: ParallelFanoutEntry): boolean {
   return false
 }
 
+function isEntryWaitingToEdit(entry: ParallelFanoutEntry): boolean {
+  return Boolean(
+    isEntryQueued(entry) &&
+    (entry.delegation?.waitingForWriteLease || entry.member?.waitingForWriteLease),
+  )
+}
+
 function isEntryAwaitingApproval(entry: ParallelFanoutEntry): boolean {
   if (isEntryRunning(entry)) return false
   const status = authoritativeMemberStatus(entry)
@@ -313,6 +328,9 @@ function resolveEntryDetailLine(
   if (isEntrySkipped(entry)) {
     return t('conversation.fanout.default_skipped_summary')
   }
+  if (isEntryWaitingToEdit(entry)) {
+    return t('conversation.fanout.waiting_to_edit_detail')
+  }
   if (isEntryQueued(entry)) {
     return t('conversation.fanout.default_queued_summary')
   }
@@ -367,6 +385,10 @@ function resolveEntryDetailLine(
       return t('conversation.fanout.authorization_revoked')
     case 'user_declined':
       return t('conversation.fanout.declined')
+    case 'triage_redundant':
+      return t('conversation.fanout.triage_redundant')
+    case 'lead_cancelled':
+      return formatLeadCancelLabel(entry.delegation?.cancelReason ?? entry.member?.cancelReason, t)
   }
   if (settledOutcome === 'stopped') return t('conversation.fanout.status.stopped')
   if (settledOutcome === 'cancelled') return t('conversation.fanout.cancelled')
@@ -405,6 +427,10 @@ function resolveDurationLabel(entry: ParallelFanoutEntry, nowMs: number): string
 function terminationReason(entry: ParallelFanoutEntry) {
   const reason =
     fanoutTerminationReason(entry.delegation?.declineCode) ?? entry.member?.terminationReason
+  if (!reason && (entry.delegation?.cancelledBy === 'lead' || entry.member?.cancelledBy === 'lead'))
+    return 'lead_cancelled'
+  if (!reason && entry.run?.status === 'interrupted' && entry.run.failureKind === 'lead_cancelled')
+    return 'lead_cancelled'
   if (!reason && entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped')
     return 'user_stopped'
   return reason
@@ -515,6 +541,13 @@ function statusBadgeMeta(
       label: t('conversation.fanout.status.running'),
       className: 'text-status-info-foreground',
       leadIndicator: 'running',
+    }
+  }
+  if (isEntryWaitingToEdit(entry)) {
+    return {
+      label: t('conversation.fanout.status.waiting_to_edit'),
+      className: 'text-status-info-foreground',
+      leadIndicator: 'queued',
     }
   }
   if (isEntryQueued(entry)) {
@@ -636,6 +669,7 @@ function renderEntryLeadIndicator(
 export function ParallelFanoutCard({
   batchId,
   entries,
+  incrementalTriage,
   selectedRunId,
   pendingApprovalRunIds,
   liveStepByRunId,
@@ -643,6 +677,7 @@ export function ParallelFanoutCard({
   onSelectSpecialist,
   onStopSpecialist,
   onSkipQueuedDelegation,
+  onCancelWaitingWrite,
   onFocusPendingForRun,
   onRetryResume,
 }: ParallelFanoutCardProps): React.JSX.Element {
@@ -792,10 +827,13 @@ export function ParallelFanoutCard({
     })
   }
 
-  const handleSkipQueued = (delegationId: string): void => {
-    if (!onSkipQueuedDelegation || disabled || skippingDelegationIds.has(delegationId)) return
+  const runPendingDelegationAction = (
+    delegationId: string,
+    action: ((id: string) => Promise<boolean> | void) | undefined,
+  ): void => {
+    if (!action || disabled || skippingDelegationIds.has(delegationId)) return
     setSkippingDelegationIds((prev) => new Set(prev).add(delegationId))
-    void Promise.resolve(onSkipQueuedDelegation(delegationId)).finally(() => {
+    void Promise.resolve(action(delegationId)).finally(() => {
       setSkippingDelegationIds((prev) => {
         if (!prev.has(delegationId)) return prev
         const next = new Set(prev)
@@ -803,6 +841,14 @@ export function ParallelFanoutCard({
         return next
       })
     })
+  }
+
+  const handleSkipQueued = (delegationId: string): void => {
+    runPendingDelegationAction(delegationId, onSkipQueuedDelegation)
+  }
+
+  const handleCancelWaiting = (delegationId: string): void => {
+    runPendingDelegationAction(delegationId, onCancelWaitingWrite)
   }
 
   const firstEntry = entries[0]
@@ -942,8 +988,14 @@ export function ParallelFanoutCard({
               const entryKey = resolveEntryKey(entry, entryIndex)
               const run = entry.run
               const stoppable = isEntryStoppable(entry)
+              const waitingWriteDelegationId =
+                !run && isEntryWaitingToEdit(entry)
+                  ? (entry.delegation?.id ?? entry.member?.delegationId)
+                  : undefined
               const skippableDelegationId =
-                !run && entry.member?.canSkip ? entry.member.delegationId : undefined
+                !run && !waitingWriteDelegationId && entry.member?.canSkip
+                  ? entry.member.delegationId
+                  : undefined
               const skipped = isEntrySkipped(entry)
               const slug = resolveRoleSlug(entry)
               const label = resolveRoleLabel(entry)
@@ -962,7 +1014,8 @@ export function ParallelFanoutCard({
               const selected = Boolean(run && selectedRunId === run.id)
               const stoppingThis = Boolean(run && stoppingRunIds.has(run.id))
               const skippingThis = Boolean(
-                skippableDelegationId && skippingDelegationIds.has(skippableDelegationId),
+                (waitingWriteDelegationId && skippingDelegationIds.has(waitingWriteDelegationId)) ||
+                (skippableDelegationId && skippingDelegationIds.has(skippableDelegationId)),
               )
               const agentId: RuntimeAgentId = resolveEntryAgentId(entry)
               const isMutedOutcome =
@@ -1061,6 +1114,18 @@ export function ParallelFanoutCard({
                     >
                       <Square aria-hidden="true" className="size-2.5 fill-current" />
                     </button>
+                  ) : waitingWriteDelegationId && onCancelWaitingWrite ? (
+                    <button
+                      type="button"
+                      data-pact-fanout-cancel-waiting={waitingWriteDelegationId}
+                      disabled={disabled || skippingThis}
+                      aria-label={t('conversation.fanout.cancel_waiting_aria', { slug })}
+                      title={t('conversation.fanout.cancel_waiting_title', { slug })}
+                      onClick={() => handleCancelWaiting(waitingWriteDelegationId)}
+                      className="pact-pressable inline-flex h-6 shrink-0 cursor-pointer items-center rounded-control border border-border bg-surface px-2 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+                    >
+                      {t('conversation.delegation.waiting_to_edit.cancel')}
+                    </button>
                   ) : skippableDelegationId && onSkipQueuedDelegation ? (
                     <button
                       type="button"
@@ -1134,6 +1199,56 @@ export function ParallelFanoutCard({
               ) : null}
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {incrementalTriage ? (
+        <div
+          data-pact-fanout-incremental={incrementalTriage.phase}
+          className={`flex items-center gap-2 border-t border-border/65 px-3.5 py-2 text-caption ${
+            incrementalTriage.phase === 'escalated'
+              ? 'bg-status-info-muted/45 text-status-info-foreground'
+              : 'bg-surface-muted/35 text-secondary'
+          }`}
+        >
+          <span
+            aria-hidden="true"
+            className={`size-1.5 shrink-0 rounded-full ${
+              incrementalTriage.phase === 'analyzing'
+                ? 'animate-pulse bg-status-info-foreground'
+                : incrementalTriage.phase === 'escalated'
+                  ? 'bg-status-info-foreground'
+                  : 'bg-tertiary'
+            }`}
+          />
+          <span className="min-w-0 truncate">
+            {incrementalTriage.phase === 'analyzing'
+              ? t('conversation.fanout.incremental.analyzing', {
+                  arrived: incrementalTriage.arrivedCount,
+                  total: incrementalTriage.totalCount,
+                })
+              : incrementalTriage.phase === 'escalated'
+                ? incrementalTriage.summary?.trim()
+                  ? t('conversation.fanout.incremental.escalated_summary', {
+                      arrived: incrementalTriage.arrivedCount,
+                      total: incrementalTriage.totalCount,
+                      summary: incrementalTriage.summary.trim(),
+                    })
+                  : t('conversation.fanout.incremental.escalated', {
+                      arrived: incrementalTriage.arrivedCount,
+                      total: incrementalTriage.totalCount,
+                    })
+                : incrementalTriage.summary?.trim()
+                  ? t('conversation.fanout.incremental.waiting_summary', {
+                      arrived: incrementalTriage.arrivedCount,
+                      total: incrementalTriage.totalCount,
+                      summary: incrementalTriage.summary.trim(),
+                    })
+                  : t('conversation.fanout.incremental.waiting', {
+                      arrived: incrementalTriage.arrivedCount,
+                      total: incrementalTriage.totalCount,
+                    })}
+          </span>
         </div>
       ) : null}
 

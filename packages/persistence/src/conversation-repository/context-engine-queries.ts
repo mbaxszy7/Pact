@@ -140,7 +140,9 @@ export function handoffRange(
   const lastAccepted =
     context && context.nativeSessionId && resolvedRoleId
       ? repo.database
-          .select({ sequence: conversationMessages.sequence })
+          .select({
+            sequence: sql<number>`max(${conversationMessages.sequence},coalesce(${agentRuns.handoffCursorSequence},-1))`,
+          })
           .from(agentRuns)
           .innerJoin(conversationMessages, eq(conversationMessages.id, agentRuns.userMessageId))
           .where(

@@ -30,6 +30,7 @@ import type {
 } from '@pact/contracts'
 
 import { agentPromptImageGroups, resolveReadOnlyModeFlags } from '@pact/agent-runtime'
+import { taskToolNames } from '@pact/contracts'
 import {
   LEAD_ROLE_ID,
   NATIVE_PERMISSION_REQUESTS,
@@ -1295,6 +1296,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   readonly hasWorkflow: boolean
   readonly hasSourceReader: boolean
   readonly delegateRoleAllowed: boolean
+  readonly taskControlToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed: boolean
@@ -1325,6 +1327,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
     !input.hasWorkflow &&
     !input.hasSourceReader &&
     !input.delegateRoleAllowed &&
+    !input.taskControlToolNames?.length &&
     !input.sessionControlReadAllowed &&
     !input.sessionControlReadParentAllowed &&
     !input.sessionControlCreateOrMessageAllowed &&
@@ -1335,6 +1338,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   }
   return {
     allowedTools: [
+      ...(input.taskControlToolNames ?? []),
       ...(input.requestSessionTitle && input.subagentDepth === 0 ? [input.titleToolName] : []),
       ...(input.nativeReview ? [input.reviewToolName] : []),
       ...(input.nativeInputResult &&
@@ -1545,6 +1549,7 @@ export interface ClaudeTurnPolicy {
   readonly authorization: CollaborationTurnAuthorization | undefined
   readonly persistentEligible: boolean
   readonly persistSession: boolean
+  readonly requireBlockingReadOnlyHook: boolean
   readonly isLeadRoot: boolean
   readonly showReasoningSummaries: boolean
   readonly nativePlanning: boolean
@@ -1561,6 +1566,7 @@ export interface ClaudeTurnPolicy {
   readonly effectivePermissionMode: SessionPermissionMode | undefined
   readonly mcpServerName: PactMcpServerName
   readonly delegateRoleAllowed: boolean
+  readonly taskControlToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed: boolean
   readonly sessionControlCreateOrMessageAllowed: boolean
@@ -1613,7 +1619,8 @@ export function resolveClaudeTurnPolicy(
   })
   const askOnlyStage = Boolean(workflow && collaborationAskMode(workflow, authorization))
   const allowLeadInteractiveQuestions = isLeadRoot && !askOnlyStage && !nativeReview
-  const allowReadOnlySubagents = !workflow && roFlags.effectiveReadOnly
+  const allowReadOnlySubagents =
+    input.runPurpose !== 'incremental_triage' && !workflow && roFlags.effectiveReadOnly
   const effectivePermissionMode = roFlags.strictFrozenReadOnly ? 'ask' : input.permissionMode
   const mcpServerName = resolvePactMcpServerName({
     roleId: input.roleId,
@@ -1667,6 +1674,7 @@ export function resolveClaudeTurnPolicy(
     persistentEligible:
       input.rolePersistence !== 'ephemeral_cold' && !workflow && !input.host?.recovery?.expected,
     persistSession,
+    requireBlockingReadOnlyHook: input.requireBlockingReadOnlyHook === true,
     isLeadRoot,
     showReasoningSummaries: supportsReasoningSummaries(input.model),
     nativePlanning,
@@ -1700,6 +1708,14 @@ export function resolveClaudeTurnPolicy(
     retentionToolName: `mcp__${mcpServerName}__retain_current_plan`,
     publishPlanToolName: `mcp__${mcpServerName}__publish_plan`,
     delegateRoleToolName: `mcp__${mcpServerName}__delegate_role`,
+    taskControlToolNames:
+      isLeadServer &&
+      (!input.runPurpose || input.runPurpose === 'ordinary') &&
+      !workflow &&
+      !authorization &&
+      input.host?.taskControl
+        ? taskToolNames.map((name) => `mcp__${mcpServerName}__${name}`)
+        : [],
     sessionControlReadToolNames: SESSION_CONTROL_READ_TOOL_NAMES.map(
       (name) => `mcp__${mcpServerName}__${name}`,
     ),

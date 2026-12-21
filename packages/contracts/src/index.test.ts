@@ -35,6 +35,9 @@ import {
   LEAD_ROLE_ID,
   localTelemetryReasonCodeSchema,
   MAX_AGENT_OPERATIONS,
+  MAX_BACKGROUND_READ_ONLY_OPERATIONS,
+  RESERVED_INTERACTIVE_OPERATIONS,
+  nativeAttentionCursorSchema,
   MAX_COMPACT_ROSTER_BYTES,
   MAX_DELEGATION_BRIEF_BYTES,
   MAX_DELEGATION_SUMMARY_BYTES,
@@ -2089,7 +2092,18 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       utf8ByteLength(buildLeadCompactRosterPrompt(roles, { readOnlyOnly: true })),
     )
 
-    // Astra R1 A6: runtimeHealthSchema aligns nativeForks & forkPreparations with MAX_AGENT_OPERATIONS (8).
+    expect([
+      MAX_AGENT_OPERATIONS,
+      MAX_BACKGROUND_READ_ONLY_OPERATIONS,
+      RESERVED_INTERACTIVE_OPERATIONS,
+    ]).toEqual([12, 8, 4])
+    const cursor = {
+      incarnation: '6dbceb75-1608-41b7-a44a-8aebbad37c29',
+      revision: 1,
+      liveOffset: 12,
+    }
+    expect(nativeAttentionCursorSchema.safeParse(cursor).success).toBe(true)
+    expect(nativeAttentionCursorSchema.safeParse({ ...cursor, liveOffset: 13 }).success).toBe(false)
     const healthBase = {
       status: 'ready' as const,
       database: 'ready' as const,
@@ -2467,6 +2481,7 @@ describe('Delegation approval prompts', () => {
       ).toBe(true)
     }
     for (const response of [
+      { decision: 'cancel_waiting_write' },
       { decision: 'skip_queued' },
       { decision: 'retry_resume' },
       { decision: 'answer_clarification', answer: 'ok' },

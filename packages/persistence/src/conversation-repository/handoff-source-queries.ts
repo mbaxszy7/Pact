@@ -198,6 +198,17 @@ function handoffRows(
       : forkOperation
         ? sql`(${runTable}.fork_source_run_id IS NOT NULL AND ${conversationMessages.sequence} > ${rebuiltThrough})`
         : sql`0`
+  // Delivery evidence is binding-specific. A missing binding must receive
+  // history again, even if a previous generation acknowledged a report.
+  const includeReport =
+    resolvedRoleId === LEAD_ROLE_ID && !isEphemeralCold
+      ? excludeDeliveredReports(
+          sessionId,
+          targetAgentId,
+          resumeParentRunId,
+          isMissingTargetContext ? undefined : targetContext,
+        )
+      : undefined
   const rows = repo.database
     .select({
       id: conversationMessages.id,
@@ -248,9 +259,7 @@ function handoffRows(
           and(
             eq(conversationMessages.role, 'assistant'),
             eq(conversationMessages.state, 'complete'),
-            resolvedRoleId === LEAD_ROLE_ID && !isEphemeralCold
-              ? excludeDeliveredReports(sessionId, targetAgentId, resumeParentRunId, targetContext)
-              : undefined,
+            includeReport,
             ...(isEphemeralCold
               ? []
               : [

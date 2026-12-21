@@ -39,7 +39,7 @@ const ALLOWED_TRANSITIONS: Readonly<Record<RunLifecyclePhase, readonly RunLifecy
 export type RunDispatchPhase = 'none' | 'possibly_sent' | 'accepted' | 'rejected'
 export type RunTerminalOutcome = 'completed' | 'failed' | 'interrupted'
 export type NativeEffectsState = 'pending' | 'settled' | 'unknown'
-export type RunStopReason = 'user_stop' | 'archive' | 'timeout' | 'quit'
+export type RunStopReason = 'lead_cancelled' | 'user_stop' | 'archive' | 'timeout' | 'quit'
 
 export const USER_STOP_SETTLEMENT_TIMEOUT_MS = 10_000
 
@@ -54,6 +54,12 @@ export function createRunStopAbortReason(
   deadlineAt = performance.now() + USER_STOP_SETTLEMENT_TIMEOUT_MS,
 ): RunStopAbortReason {
   return { kind: 'pact_run_stop', reason, deadlineAt }
+}
+
+export function isRequestedStop(
+  stop: RunStopAbortReason | undefined,
+): stop is RunStopAbortReason & { reason: 'user_stop' | 'lead_cancelled' } {
+  return stop?.reason === 'user_stop' || stop?.reason === 'lead_cancelled'
 }
 
 export function remainingStopBudgetMs(stopAbort: RunStopAbortReason): number {
@@ -101,7 +107,11 @@ export function readRunStopAbortReason(
   const deadlineAt = Reflect.get(candidate, 'deadlineAt')
   if (
     kind === 'pact_run_stop' &&
-    (reason === 'user_stop' || reason === 'archive' || reason === 'timeout' || reason === 'quit') &&
+    (reason === 'lead_cancelled' ||
+      reason === 'user_stop' ||
+      reason === 'archive' ||
+      reason === 'timeout' ||
+      reason === 'quit') &&
     typeof deadlineAt === 'number'
   ) {
     return { kind, reason, deadlineAt }

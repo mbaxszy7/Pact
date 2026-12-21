@@ -1294,7 +1294,7 @@ export class WorkspaceChangesRepository {
   }
 
   /** Drops an untouched 0-file recording row cleanly so read-only turns leave no ghost change set. */
-  discardEmptyRecording(id: string): boolean {
+  discardEmptyRecording(id: string, reason: 'unchanged' | 'unstarted' = 'unchanged'): boolean {
     return this.database.transaction(() => {
       const r = this.find(id)
       if (!r || r.state !== 'recording' || r.effectsUncertain || r.undoUnavailableReason !== null) {
@@ -1303,7 +1303,7 @@ export class WorkspaceChangesRepository {
       const run = this.recordingRun(r.runId)
       if (run?.summary != null) return false
       // A verified empty Git diff is distinct from a run with no recorder.
-      if (run?.contextMode === 'brief_on_demand')
+      if (reason === 'unchanged' && run?.contextMode === 'brief_on_demand')
         appendAgentEvent(this.database, {
           sessionId: r.sessionId,
           runId: r.runId,

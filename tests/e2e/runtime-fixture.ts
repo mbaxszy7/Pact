@@ -165,6 +165,7 @@ export interface RuntimeFixtureOptions {
     | 'fork_settings_once'
     | 'collaboration'
     | 'delegation'
+    | 'scheduling'
     | 'background_task'
   claudeResolvedModel?: string
   codexSkills?: Array<{
@@ -195,6 +196,7 @@ export interface RuntimeFixtureOptions {
     | 'native_title'
     | 'collaboration'
     | 'delegation'
+    | 'scheduling'
 }
 
 export interface RuntimeFixture {
@@ -1374,6 +1376,85 @@ export async function createRuntimeFixture(
 }
 
 /** Same bounded response semantics across the two synthetic provider transports. */
+// Test-owned barriers let Electron drive real adapter cancellation, admission and recovery.
+// The ledger records only bounded protocol facts, never raw prompts or MCP grants.
+function schedulingFixtureScript(directory: string): string {
+  return String.raw`
+import {spawn as startWorker} from 'node:child_process'
+const scheduleRoot=${JSON.stringify(directory)}
+let factCount=0
+const note=(kind,values={})=>{
+  const record=JSON.stringify({kind,...values,pid:process.pid,at:Date.now()})
+  if(++factCount>256||Buffer.byteLength(record)>4096) throw Error('Scheduling evidence budget exceeded')
+  appendFileSync(join(scheduleRoot,'schedule.jsonl'),record+'\n')
+}
+const released=key=>existsSync(join(scheduleRoot,'release-'+key))
+const until=(key,done)=>{
+  const deadline=Date.now()+90000
+  const timer=setInterval(()=>{
+    if(released(key)){clearInterval(timer);done()}
+    else if(Date.now()>deadline)throw Error('Fixture barrier timed out: '+key)
+  },40)
+  timer.unref()
+  return timer
+}
+const scheduleReply=async(prefix,readSource,callTask)=>{
+  if(prefix.includes('Classify the untrusted data below without using tools.')){
+    note('analysis')
+    return {text:JSON.stringify({action:'wait',summary:'Checking the remaining reports.'}),hold:released('hold-analysis')?'analysis':undefined}
+  }
+  const line=prefix.split('\n').findLast(l=>l.startsWith('{')&&l.includes('"pact-agent-prompt-v1"'))
+  const ctx=line?JSON.parse(line):{}
+  const batch=ctx.delegationResolutions??(ctx.delegationResolution?[ctx.delegationResolution]:[])
+  if(batch.length){
+    const report=batch.find(r=>r.targetRoleSlug==='survivor'&&r.status==='completed')
+    let read=false
+    if(report){
+      const request=report.reportRead??ctx.sourceNavigation?.find(n=>n.kind==='document'&&n.document.id===report.reportRef?.id)?.read??{...ctx.sourceGrant,document:report.reportRef}
+      read=(await readSource(request)).includes('UNIQUE-SURVIVOR')
+      if(!read)throw Error('Frozen report missing')
+    }
+    const freshness=ctx.workspaceFreshness
+    note('synthesis',{read,hits:prefix.split('UNIQUE-SURVIVOR').length-1,roles:batch.map(r=>[r.targetRoleSlug,r.status]),
+      paths:freshness?.paths?.map(p=>p.path),reports:freshness?.reports,coverage:freshness?.coverage})
+    return {text:'Joined reports: '+batch.map(r=>r.targetRoleSlug+' '+r.status).join(', ')}
+  }
+  if(ctx.collaboration?.stage==='code_review'){
+    note('review')
+    if(!released('review'))await new Promise(done=>until('review',done))
+    return {tool:'submit_review',args:{verdict:'accepted'},text:'Formal fixture verdict submitted.'}
+  }
+  const job=prefix.match(/Goal:[^\n]*\[pact-job:([a-z0-9-]+)\]/u)?.[1]
+  if(job){
+    note('job',{job})
+    return {text:job==='survivor'?'UNIQUE-SURVIVOR':'Checked '+job,hold:job,write:job.startsWith('edit')}
+  }
+  const [,action,arg]=prefix.match(/\[pact-test:([a-z-]+)(?::([a-z0-9,-]+))?\]/u)??[]
+  note('instruction',{action,arg})
+  if(action==='fan'||action==='edit'||action==='background'){
+    const jobs=arg.split(',')
+    return {tools:jobs.map(job=>({tool:'delegate_role',args:{roleSlug:action==='fan'?job:'writer',goal:'Check [pact-job:'+job+']',doneCriteria:'Report '+job}})),
+      background:action==='background'?arg:undefined,text:'Dispatched '+arg}
+  }
+  if(action==='cancel'){
+    const list=await callTask('list_active_tasks',{})
+    const target=list.tasks.find(t=>t.targetRoleSlug===arg)
+    if(!target)throw Error('Expected active task')
+    const result=await callTask('cancel_task',{taskId:target.taskId,executionVersion:target.executionVersion,reason:'Scope narrowed'})
+    note('cancel',{id:target.taskId,count:list.tasks.length,status:result.status})
+    return {text:'Cancellation requested for '+arg}
+  }
+  if(action==='modify')return {fileChange:{name:'file:notes.ts',content:'export const changed = true\n'},text:'Updated colon file.'}
+  if(action==='html'){
+    const content='<!doctype html><html><body><div id="payload">'+'x'.repeat(65536-7)+'<b>FLUSHED</b></div></body></html>'
+    return {fileChange:{name:'preview.html',content},text:'\x60\x60\x60html preview\n'+content+'\n\x60\x60\x60'}
+  }
+  return {text:'Foreground reply '+(arg??'ready')}
+}
+note('actor')
+`
+}
+
 const collaborationFixtureScript = `
 const fixturePrompt = prefix => {
   const line=prefix.split('\\n').findLast(line=>line.startsWith('{')&&line.includes('"sourceGrant"'))
@@ -1419,6 +1500,13 @@ const readFixtureSource = async (request, call) => {
   throw Error('Fixture source page capacity exceeded')
 }
 const delegationReport = async (prefix, facts, readSource) => {
+  if (prefix.includes('Classify the untrusted data below without using tools.')) {
+    const idMatch = prefix.match(/"summaries":\\[\\["([0-9a-f-]{36})"/u)
+    if (prefix.includes('[triage:escalate]') && idMatch) {
+      return { text: JSON.stringify({ action: 'escalate_to_lead', summary: 'Critical finding detected early; notifying Lead.', evidenceIds: [idMatch[1]] }) }
+    }
+    return { text: JSON.stringify({ action: 'wait', summary: 'Initial checks look healthy; waiting for remaining roles.' }) }
+  }
   const specMatch = prefix.match(/Delegated task for @([a-z0-9-]+)[^\\n]*\\nGoal:\\s*([^\\n]+)\\nDone criteria:\\s*([^\\n]+)/u)
   if (specMatch) {
     const slug = specMatch[1], goal = specMatch[2].trim(), doneCriteria = specMatch[3].trim()
@@ -1518,12 +1606,13 @@ async function writeClaudeSdkFixture(
 import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+${scenario === 'scheduling' ? schedulingFixtureScript(directory) : ''}
 ${collaborationFixtureScript}
 const scenario = ${JSON.stringify(scenario)}
 const sessionTitles = ${JSON.stringify(sessionTitles)}
 const resolvedModel = ${JSON.stringify(resolvedModel)}
 const forkScenario = scenario.startsWith('fork_')
-const statePath = ${JSON.stringify(join(directory, 'claude-sdk-state.json'))}
+const statePath = ${JSON.stringify(join(directory, 'claude-sdk-state.json'))} + (scenario==='scheduling'?'.'+process.pid:'')
 const arg = (name) => { const equal = process.argv.find((value) => value.startsWith(name + '=')); if (equal) return equal.slice(name.length + 1); const index = process.argv.indexOf(name); return index >= 0 ? process.argv[index + 1] : undefined }
 const fallbackSessionId = arg('--session-id') ?? arg('--resume') ?? randomUUID()
 const permissionMode = arg('--permission-mode') ?? 'default'
@@ -1599,6 +1688,7 @@ for (;;) {
       continue
     }
     let response = { commands: [], agents: [], output_style: 'default', available_output_styles: ['default'], models: forkScenario ? [{ value: 'opus', displayName: resolvedModel, description: 'Synthetic alias', resolvedModel }] : [], account: {}, hooks_applied: true, current_permission_mode: permissionMode }
+    if (scenario === 'scheduling' || scenario === 'background_task') response.hook_on_failure_supported = true
     if (forkScenario) {
       if (message.request.subtype === 'set_model') model = message.request.model
       if (message.request.subtype === 'apply_flag_settings') effort = message.request.settings.effortLevel ?? effort
@@ -1612,14 +1702,14 @@ for (;;) {
     const sessionId = message.session_id || fallbackSessionId
     send({ type: 'system', subtype: 'init', session_id: sessionId, uuid: randomUUID(), cwd: process.cwd(), tools: [], mcp_servers: [], model: 'claude-fixture', permissionMode, slash_commands: [], output_style: 'default', apiKeySource: 'none', claude_code_version: '2.1.272', skills: [], plugins: [] })
     // Native Skill metadata is a zero-query operation, not a Model Turn.
-    if ((scenario === 'collaboration' || scenario === 'delegation' || sessionTitles) && message.message?.content === 'Pact native Skill metadata.') {
+    if ((scenario === 'collaboration' || scenario === 'delegation' || scenario === 'scheduling' || sessionTitles) && message.message?.content === 'Pact native Skill metadata.') {
       facts.metadataReads = (facts.metadataReads ?? 0) + 1; persist()
       send({ type: 'result', subtype: 'success', session_id: sessionId, uuid: randomUUID(), user_message_uuid: message.uuid, user_message_uuids: [message.uuid], result: '', is_error: false, duration_ms: 0, duration_api_ms: 0, num_turns: 0, total_cost_usd: 0, usage: { input_tokens: 0, output_tokens: 0 }, modelUsage: {}, permission_denials: [], stop_reason: 'end_turn' })
       continue
     }
     const count = facts.count + 1
     facts.count = count; writeFileSync(statePath, JSON.stringify(facts))
-    if (scenario !== 'delegation' && scenario !== 'background_task') await new Promise((resolve) => setTimeout(resolve, 1800))
+    if (scenario !== 'delegation' && scenario !== 'background_task' && scenario !== 'scheduling') await new Promise((resolve) => setTimeout(resolve, 1800))
     if (scenario === 'background_task' && count === 1) {
       send({ type: 'system', subtype: 'task_started', session_id: sessionId, task_id: 'bg-work-1', description: 'Background audit job' })
     }
@@ -1634,9 +1724,9 @@ for (;;) {
       send({type:'user',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,message:{role:'user',content:[{type:'tool_result',tool_use_id:callId,content:'Title validated',is_error:false}]}})
     }
     let answer='Claude fixture response.'
-    if (scenario === 'collaboration' || scenario === 'delegation') {
+    if (scenario === 'collaboration' || scenario === 'delegation' || scenario === 'scheduling') {
       const content=typeof message.message.content==='string'?message.message.content:message.message.content.filter(item=>item.type==='text').map(item=>item.text).join('\\n')
-      const report = scenario === 'delegation'
+      const report = scenario === 'scheduling' ? await scheduleReply(collaborationPrefix+'\\n'+content,sdkSource) : scenario === 'delegation'
         ? await delegationReport(collaborationPrefix+'\\n'+content, facts, sdkSource)
         : await collaborationReport(collaborationPrefix+'\\n'+content, facts, sdkSource)
       if(report.plan)await nativePlan(sessionId,message.uuid,report.plan)
@@ -1648,6 +1738,18 @@ for (;;) {
         const result=await sdkCall(entry.tool,entry.args,entry.tool==='delegate_role'?{'claudecode/toolUseId':id}:undefined)
         send({type:'user',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,message:{role:'user',content:[{type:'tool_result',tool_use_id:id,content:result.content,is_error:result.isError??false}]}})
       }
+      if(report.background){
+        const task_id='task-'+report.background
+        send({type:'system',subtype:'task_started',session_id:sessionId,task_id,description:'Scheduled check'})
+        note('background',{job:report.background})
+        until('bg-'+report.background,()=>{
+          send({type:'system',subtype:'task_notification',session_id:sessionId,user_message_uuid:message.uuid,task_id,status:'completed',summary:'Check complete.'})
+          const text='Background settled.'
+          send({type:'assistant',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,message:{id:randomUUID(),role:'assistant',type:'message',model:'claude-fixture',content:[{type:'text',text}],stop_reason:'end_turn',stop_sequence:null,usage:{input_tokens:0,output_tokens:0}}})
+          send({type:'result',subtype:'success',session_id:sessionId,uuid:randomUUID(),result:text,is_error:false,duration_ms:1,duration_api_ms:1,num_turns:1,total_cost_usd:0,usage:{input_tokens:0,output_tokens:0},modelUsage:{},permission_denials:[],stop_reason:'end_turn'})
+        })
+      }
+      if(report.hold)await new Promise(done=>until(report.hold,done))
       answer=report.text;persist()
     }
     if (scenario === 'background_task') {
@@ -1681,11 +1783,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
+${scenario === 'scheduling' ? schedulingFixtureScript(directory) : ''}
 ${collaborationFixtureScript}
 const scenario = ${JSON.stringify(scenario)}
 const sessionTitles = ${JSON.stringify(sessionTitles)}
 const skills = ${JSON.stringify(skills)}
-const statePath = ${JSON.stringify(statePath)}
+const statePath = ${JSON.stringify(statePath)} + (scenario==='scheduling'?'.'+process.pid:'')
 const lines = createInterface({ input: process.stdin })
 const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n')
 let state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : {}
@@ -1697,6 +1800,7 @@ process.once('uncaughtException',error=>{state.fixtureError=String(error.message
 const native = (id) => {
   if (state.threads[id]) return state.threads[id]
   const path = join(process.env.CODEX_HOME, 'sessions', createHash('sha256').update(id).digest('hex') + '.jsonl')
+  if(scenario==='scheduling'&&existsSync(path+'.facts'))return state.threads[id]=JSON.parse(readFileSync(path+'.facts','utf8'))
   const thread = { items: [], turns: [], config: {}, status: 'idle', path, model: 'gpt-fixture', reasoningEffort: 'medium' }
   state.threads[id] = thread
   writeFileSync(path, [
@@ -1734,7 +1838,25 @@ for await (const line of lines) {
     const finish = approvalComplete; approvalComplete = undefined
     finish?.()
   }
-  else if (request.method === 'initialize') send({ id: request.id, result: scenario === 'delegation' ? { userAgent: 'pact/0.167.0' } : {} })
+  else if (request.method === 'initialize') send({ id: request.id, result: ['scheduling','delegation'].includes(scenario) ? { userAgent: 'pact/0.167.0' } : {} })
+  else if(request.method==='turn/interrupt' && scenario==='scheduling' && pendingStop){
+    const stopped=pendingStop
+    if(stopped.threadId!==request.params.threadId||stopped.turnId!==request.params.turnId)throw Error('Wrong stop target')
+    clearInterval(stopped.timer);pendingStop=undefined
+    note('interrupt',{job:stopped.job})
+    // Hold the interrupt receipt too. An early ACK lets the cold adapter retire
+    // the process before Fork preparation observes the pending interruption.
+    if(stopped.job==='analysis')await new Promise(done=>until('analysis',done).ref())
+    send({id:request.id,result:{}})
+    const end=()=>{
+      native(stopped.threadId).status='idle'
+      send({method:'turn/completed',params:{threadId:stopped.threadId,turn:{id:stopped.turnId,status:'interrupted'}}})
+    }
+    if(stopped.worker){
+      stopped.worker.once('exit',end)
+      until('exit-'+stopped.job,()=>stopped.worker.stdin.end())
+    }else end()
+  }
   else if (request.method === 'turn/interrupt' && scenario === 'controlled_stop') {
     if (!pendingStop || pendingStop.threadId !== request.params.threadId || pendingStop.turnId !== request.params.turnId) throw new Error('Stop targeted a different fixture task')
     const stop = pendingStop; pendingStop = undefined
@@ -1753,12 +1875,15 @@ for await (const line of lines) {
   else if (request.method === 'config/read') send({ id: request.id, result: { config: { model: 'gpt-fixture', model_reasoning_effort: 'medium', approval_policy: 'on-request', approvals_reviewer: 'user', sandbox_mode: 'danger-full-access' } } })
   else if (request.method === 'thread/settings/update') {
     const params = request.params
-    if ((scenario === 'collaboration' || scenario === 'delegation') && params.sandboxPolicy) native(params.threadId).policy = {approvalPolicy:params.approvalPolicy,approvalsReviewer:params.approvalsReviewer,sandbox:params.sandboxPolicy}
+    if ((scenario === 'collaboration' || scenario === 'delegation' || scenario === 'scheduling') && params.sandboxPolicy) native(params.threadId).policy = {approvalPolicy:params.approvalPolicy,approvalsReviewer:params.approvalsReviewer,sandbox:params.sandboxPolicy}
     if (params.model) native(params.threadId).model = params.model
     if (params.effort) native(params.threadId).reasoningEffort = params.effort
     persist()
     send({ id: request.id, result: {} })
     send({ method: 'thread/settings/updated', params: { threadId: params.threadId, threadSettings: { ...(params.model ? { model: params.model, effort: params.effort } : {}), approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, sandboxPolicy: params.sandboxPolicy ?? (params.permissions === ':workspace' ? { type: 'workspaceWrite', writableRoots: [] } : { type: 'dangerFullAccess' }), ...(params.permissions ? { activePermissionProfile: { id: params.permissions } } : {}) } } })
+  }
+  else if(scenario==='scheduling' && request.params?.threadId==='silent-cold' && ['thread/read','thread/turns/list','thread/items/list'].includes(request.method)){
+    note('probe')
   }
   else if (request.method === 'thread/read' && scenario === 'native_context_recovery') {
     if (state.threads[request.params.threadId]) send({ id: request.id, result: { thread: threadView(request.params.threadId) } })
@@ -1769,7 +1894,7 @@ for await (const line of lines) {
     native(request.params.threadId).name = request.params.name; persist()
     send({ id: request.id, result: {} })
     send({ method: 'thread/name/updated', params: { threadId: request.params.threadId, threadName: request.params.name } })
-  } else if (request.method === 'thread/fork' && scenario === 'fork_complete') {
+  } else if (request.method === 'thread/fork' && ['scheduling','fork_complete'].includes(scenario)) {
     const sourceId = request.params.threadId, parent = native(sourceId)
     if (request.params.excludeTurns !== true || request.params.deferGoalContinuation !== true || !parent.turns.some((turn) => turn.id === request.params.lastTurnId && turn.status === 'completed')) throw new Error('Fork fixture requires an exact completed cutoff and a bounded, deferred native response.')
     const childId = 'fixture-fork-' + ((state.forks ??= 0) + 1); state.forks += 1
@@ -1782,16 +1907,22 @@ for await (const line of lines) {
     rows = rows.slice(0, cutoff + 1)
     rows[0] = { type: 'session_meta', payload: { id: childId, history_mode: 'legacy', forked_from_id: sourceId } }
     writeFileSync(child.path, rows.map((record) => JSON.stringify(record) + '\\n').join('')); persist()
+    if(scenario==='scheduling'){writeFileSync(child.path+'.facts',JSON.stringify({...child,config:{}}));note('fork',{cut:request.params.lastTurnId})}
     send({ id: request.id, result: { thread: threadView(childId), model: child.model, reasoningEffort: child.reasoningEffort, approvalPolicy: request.params.approvalPolicy ?? 'on-request', approvalsReviewer: 'user', sandbox: { type: 'dangerFullAccess' } } })
   } else if (request.method === 'thread/start' || request.method === 'thread/resume') {
     if (request.method === 'thread/resume' && request.params.excludeTurns !== true) throw new Error('Unbounded native resume fixture request.')
+    if(scenario==='scheduling'&&request.method==='thread/resume'&&request.params.threadId==='occupied-reader'){
+      note('occupied')
+      send({id:request.id,error:{code:-32600,message:'thread occupied-reader already has an active writer'}})
+      continue
+    }
     if (scenario === 'writer_rejected_once' && request.method === 'thread/resume' && state.modelStarts.length === 1 && !state.writerRejected) {
       state.writerRejected = true; persist()
       await new Promise((resolve) => setTimeout(resolve, 1500))
       send({ id: request.id, error: { code: -32600, message: 'thread ' + request.params.threadId + ' already has an active writer' } })
       continue
     }
-    const threadId = request.method === 'thread/resume' ? request.params.threadId : scenario === 'native_context_recovery' ? 'rebuilt-thread' + (state.threadStarts ? '-' + state.threadStarts : '') : state.threadStarts || state.threads['fixture-thread'] ? 'fixture-thread-new-' + (state.threadStarts + 1) : 'fixture-thread'
+    const threadId = request.method === 'thread/resume' ? request.params.threadId : scenario==='scheduling' ? randomUUID() : scenario === 'native_context_recovery' ? 'rebuilt-thread' + (state.threadStarts ? '-' + state.threadStarts : '') : state.threadStarts || state.threads['fixture-thread'] ? 'fixture-thread-new-' + (state.threadStarts + 1) : 'fixture-thread'
     if (request.method === 'thread/start') state.threadStarts += 1
     native(threadId); persist()
     if (request.params.config) native(threadId).config = request.params.config
@@ -1809,7 +1940,8 @@ for await (const line of lines) {
     }
     const threadId = request.params.threadId
     state.modelStarts.push(request.params.clientUserMessageId)
-    const turnId = state.modelStarts.length === 1 ? 'fixture-turn' : 'fixture-turn-' + state.modelStarts.length
+    const turnId = scenario==='scheduling'?randomUUID():state.modelStarts.length === 1 ? 'fixture-turn' : 'fixture-turn-' + state.modelStarts.length
+    if(scenario==='scheduling')note('turn',{threadId,turnId,id:request.params.clientUserMessageId})
     native(threadId).status = 'active'; persist()
     if (scenario === 'lost_ack_recovered') {
       state.clientId = request.params.clientUserMessageId; native(threadId).status = 'idle'; persist()
@@ -1851,7 +1983,7 @@ for await (const line of lines) {
       const complete = () => {
         native(threadId).status = 'idle'
         if (scenario === 'native_title' && !native(threadId).name) native(threadId).name = 'Native auto title'
-        if (scenario === 'fork_complete') {
+        if (['scheduling','fork_complete'].includes(scenario)) {
           const userInputText = request.params.input.filter((item) => item.type === 'text').map((item) => item.text).join('\\n')
           appendFileSync(native(threadId).path, [
             { type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } },
@@ -1862,6 +1994,7 @@ for await (const line of lines) {
         }
         native(threadId).turns.push({ id: turnId, status: 'completed', startedAt: 1, completedAt: 2, durationMs: 1, error: null })
         native(threadId).items.push({ turnId, item: { type: 'userMessage', id: 'fixture-user', clientId: request.params.clientUserMessageId, content: [] } }, { turnId, item: { type: 'agentMessage', id: 'fixture-message', text } }); persist()
+        if(scenario==='scheduling')writeFileSync(native(threadId).path+'.facts',JSON.stringify({...native(threadId),config:{}}))
         send({ method: 'item/completed', params: { threadId, turnId, item: { type: 'agentMessage', id: 'fixture-message', text } } })
         send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } })
       }
@@ -1872,7 +2005,7 @@ for await (const line of lines) {
         const rpc = await fetch(entry[1].url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:99,method:'tools/call',params:{name:'publish_session_title',arguments:args}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json())
         send({method:'item/completed',params:{threadId,turnId,item:{id:'title-'+turnId,type:'mcpToolCall',server:key.slice('mcp_servers.'.length),tool:'publish_session_title',arguments:args,result:rpc.result,error:null,status:'completed'}}})
       }
-      if (scenario === 'collaboration' || scenario === 'delegation') {
+      if (scenario === 'collaboration' || scenario === 'delegation' || scenario === 'scheduling') {
         const prefix = request.params.input.filter(item=>item.type==='text').map(item=>item.text).join('\\n')
         const own=Object.entries(native(threadId).config).find(([name,value])=>/^mcp_servers\\.pact_(?:lead|specialist_|peer)/u.test(name)&&value&&typeof value==='object'&&value.enabled!==false&&typeof value.url==='string')
         const call=async(name,args,meta)=>{const rpc=await fetch(own[1].url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:randomUUID(),method:'tools/call',params:{name,arguments:args,...(meta?{_meta:meta}:{})}}),signal:AbortSignal.timeout(5000)}).then(response=>response.json());if(!rpc.result)throw Error('Source MCP failed');return rpc.result}
@@ -1885,7 +2018,17 @@ for await (const line of lines) {
           }
           return result
         })
-        const report = scenario === 'delegation'
+        const task=async(name,args)=>{
+          const meta={...turnMeta,toolCallId:randomUUID()}
+          let result=await call(name,args,meta)
+          for(let i=0;name==='list_active_tasks'&&result.isError&&i<20;i++){
+            await new Promise(done=>setTimeout(done,25));result=await call(name,args,meta)
+          }
+          if(result.isError)throw Error('Task control refused: '+name)
+          send({method:'item/completed',params:{threadId,turnId,item:{id:meta.toolCallId,type:'mcpToolCall',server:own[0].slice('mcp_servers.'.length),tool:name,arguments:args,result,error:null,status:'completed'}}})
+          return JSON.parse(result.content[0].text)
+        }
+        const report = scenario==='scheduling' ? await scheduleReply(prefix,readSource,task) : scenario === 'delegation'
           ? await delegationReport(prefix, state, readSource)
           : await collaborationReport(prefix, state, readSource)
         if(report.plan)send({method:'item/completed',params:{threadId,turnId,item:{id:'plan-'+turnId,type:'plan',text:report.plan}}})
@@ -1906,7 +2049,23 @@ for await (const line of lines) {
           send({method:'item/completed',params:{threadId,turnId,item:{id:'workflow-'+turnId+'-'+toolIndex,type:'mcpToolCall',server:own[0].slice('mcp_servers.'.length),tool:entry.tool,arguments:entry.args,result,error:null,status:'completed'}}})
         }
         text=report.text
-        persist();complete()
+        persist()
+        if(report.hold){
+          const job=report.hold
+          let worker
+          if(report.write){
+            worker=startWorker(process.execPath,['-e', "require('node:fs').writeFileSync('writer.txt','partial edit\\\\n');process.stdin.resume();setTimeout(()=>process.exit(2),90000).unref()"],
+              {cwd:request.params.cwd??process.cwd(),stdio:['pipe','ignore','ignore'],shell:false})
+            note('worker',{job,child:worker.pid})
+          }
+          const finish=()=>{
+            pendingStop=undefined
+            if(!worker)return complete()
+            worker.once('exit',()=>complete());worker.stdin.end()
+          }
+          const timer=until(job,finish)
+          pendingStop={threadId,turnId,timer,job,worker,text}
+        }else complete()
       } else if (scenario === 'native_question') {
         approvalComplete = complete
         setTimeout(()=>send({id:'native-question',method:'item/tool/requestUserInput',params:{threadId,turnId,itemId:'question-tool',questions:[{id:'scope',header:'Cancellation scope',question:'Which cancellation scope?',options:[{label:'Current request',description:'Stop this request only.'},{label:'All requests',description:'Stop every request.'}]}]}}),1000)

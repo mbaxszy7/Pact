@@ -39,7 +39,7 @@ function canonicalizePathWithAncestorsSync(targetPath: string): string | undefin
   }
 }
 
-export interface CategorizedSuggestedPaths {
+interface CategorizedSuggestedPaths {
   readonly workspacePaths: string[]
   readonly tmpPaths: string[]
   readonly droppedPaths: string[]
@@ -329,6 +329,8 @@ function failureGuidance(code: LeadResumeDelegationItem['declineCode']): string 
     case 'response_too_large':
     case 'context_limit':
       return 'Reduce the requested scope and context size before retrying.'
+    case 'lead_cancelled':
+      return 'The Lead cancelled this task. Do not restart it automatically.'
     case 'user_declined':
     case 'user_skipped_queued':
     case 'user_stopped':

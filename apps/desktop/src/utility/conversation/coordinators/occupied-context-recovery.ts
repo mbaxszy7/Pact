@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
 
+import type { AgentAdapter } from '@pact/agent-runtime'
+
 import {
   LEAD_ROLE_ID,
   type AgentRun,
@@ -13,6 +15,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { CodexAgentAdapter } from '../codex-agent-adapter'
 import { CodexWriterReleaseTracker } from '../codex/writer-release-tracker'
+import { persistentRoleSuffix } from '../conversation-types'
 import { resolveSessionRoleConfig } from '../conversation-types'
 
 const OCCUPIED_RECOVERY_TIMEOUT_MS = 15_000
@@ -131,7 +134,7 @@ function validateRecoveryEligibility(
       },
     }
   }
-  if (core.activeExecutions.has(input.sessionId)) {
+  if (core.activeExecutions.hasAnyExecution(input.sessionId)) {
     return {
       ok: false,
       result: {
@@ -288,6 +291,7 @@ export async function executeRecoverOccupiedNativeContext(
 
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), OCCUPIED_RECOVERY_TIMEOUT_MS)
+    let held: AgentAdapter | undefined
     try {
       const effectiveCwd = core.resolveSessionWorkspaceRoot(session, project).effectiveCwd
       const executable = await core.runtimePreparation.findRecoveryExecutable(
@@ -306,6 +310,11 @@ export async function executeRecoverOccupiedNativeContext(
         executable,
         controller.signal,
         effectiveCwd,
+        (acquired) => {
+          held = acquired
+          core.occupiedRecoveryAdapters.add(acquired)
+        },
+        persistentRoleSuffix(targetRoleId),
       )
       if (!(adapter instanceof CodexAgentAdapter)) {
         return {
@@ -438,6 +447,10 @@ export async function executeRecoverOccupiedNativeContext(
       return core.sendFailure(error)
     } finally {
       clearTimeout(timer)
+      if (held) {
+        core.occupiedRecoveryAdapters.delete(held)
+        core.trimIdleAdapters()
+      }
     }
   } finally {
     activeRecoveries.delete(recoveryKey)

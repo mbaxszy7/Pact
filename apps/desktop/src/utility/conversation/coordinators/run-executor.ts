@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto'
-
 import type {
   AgentAdapter,
   AgentPromptEnvelope,
@@ -13,22 +11,22 @@ import {
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   deriveRolePersistence,
-  nativeBackgroundReportIdentitySchema,
-  nativeBackgroundReportSchema,
   resolveLeadDelegationPolicy,
 } from '@pact/contracts'
 import { diagnosticEventSchema } from '@pact/contracts/diagnostics'
 import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
+import type { CompletedNativeReceipt } from '../run-output-archiver'
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
-import { canonicalizePathSync, pathsOverlap } from '../../session-workspace/session-workspace-root'
+import { canonicalizePathSync } from '../../session-workspace/session-workspace-root'
+import { rootsOverlap } from '../../session-workspace/workspace-identity'
 import {
   AgentExecutionError,
   ClaudeHandoffUnavailableError,
   classifyAgentError,
-  isUserStopCancellationError,
+  isRequestedStopCancellationError,
   NativeCapacityError,
   NativeInputWithheldError,
   NativeThreadArchivedError,
@@ -41,36 +39,26 @@ import {
   collaborationReviewOrInputCommand,
 } from '../collaboration-prompt'
 import {
-  applyUnknownNativeEffectsCleanup,
   hasQueuedDelegationHandoff,
   recordResumeRejection,
-  recordClosingNativeEvidence,
   resolveSessionRoleConfig,
   RETURNABLE_PRE_DISPATCH_FAILURE_KINDS,
   runAdapterSlotSuffix,
-  settleRunPreDispatchFailure,
   type ActiveExecution,
   type AdapterSlotReservation,
-  type NativeObservation,
 } from '../conversation-types'
 import { FrozenSourceReader } from '../frozen-source-reader'
 import {
   emitLocalTelemetryRunSettled,
-  observeLocalTelemetryDelta,
   observeLocalTelemetryExecutionStart,
 } from '../local-telemetry-tracker'
-import { safeNativePermissionText } from '../native-permission-wait'
-import {
-  recordProtocolAnomaly,
-  RunOutputArchiver,
-  type CompletedNativeReceipt,
-} from '../run-output-archiver'
+import { buildTaskControl, isStopFailure } from '../task-control-tools'
+import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
 import {
   buildRunSessionControlPort,
   createRunDelegationPortHelpers,
   tryPrepareDirectReadOnlyOccupiedFreshRetry,
 } from './direct-readonly-occupied-retry'
-import { createCommitOccupiedForkRebind } from './occupied-context-recovery'
 import {
   awaitOverlappingReadOnlyAuditEntries,
   finalizeReadOnlyGitSnapshotEntry,
@@ -82,10 +70,12 @@ import {
   type ReadOnlyGitAuditOutcome,
 } from './read-only-dirty-check'
 import { effectiveRoleInstructions as buildRoleInstructions } from './role-delegation-prompt'
+import { createRunObservation, settleOrphanedPendingEffects } from './run-observation'
+import { preStartIsReadOnly } from './workspace-write-lease-coordinator'
 
 /**
- * Autonomous coordinator owning Run lifecycle execution, single-writer output archiving
- * (`RunOutputArchiver`), workspace-change finalization, and grouped `RunExecutionHost` port construction.
+ * Owns foreground Run admission, dispatch, retry and workspace finalization.
+ * Native observations keep their own output and receipt lifetime after foreground exit.
  */
 export class RunExecutor {
   private readonly finalizingWorkspaceChanges = new Map<
@@ -103,6 +93,9 @@ export class RunExecutor {
 
   constructor(private readonly core: ConversationRuntimeCore) {}
 
+  markWorkspaceMutation(root: string) {
+    markOverlappingReadOnlyAudits(this.readOnlyGitSnapshots.values(), root)
+  }
   consumeReadOnlyGitAudit(runId: string): ReadOnlyGitAuditOutcome | undefined {
     const audit = this.settledReadOnlyGitAudits.get(runId)
     if (audit) this.settledReadOnlyGitAudits.delete(runId)
@@ -157,21 +150,102 @@ export class RunExecutor {
     })
   }
 
-  finalizingPromisesForCheckout(
-    matchesSession: (sessionId: string) => boolean,
-  ): Array<Promise<void>> {
-    const pending: Array<Promise<void>> = []
-    for (const entry of this.finalizingWorkspaceChanges.values()) {
-      if (matchesSession(entry.sessionId)) {
+  /**
+   * Awaits any settling (post-terminal-status) executions, draining non-background native
+   * observations, and in-flight workspace-change finalizations sharing the same physical checkout
+   * without blocking on active turns, detached background tasks, or independent worktrees.
+   */
+  async awaitSettlingCheckoutExecutions(sessionId: string): Promise<void> {
+    const SETTLING_OBSERVATION_DRAIN_TIMEOUT_MS = 2_000
+    const resolveCheckoutKey = (id: string): string | undefined => {
+      const session = this.core.sessions.find(id)
+      if (!session) return undefined
+      const worktreeId =
+        session.worktree?.id ??
+        (session.parentSessionId
+          ? this.core.sessions.find(session.parentSessionId)?.worktree?.id
+          : undefined)
+      return worktreeId ? `wt:${worktreeId}` : `proj:${session.projectId}`
+    }
+    const targetKey = resolveCheckoutKey(sessionId)
+    const matchesCheckout = (otherSessionId: string): boolean =>
+      otherSessionId === sessionId ||
+      (targetKey !== undefined && resolveCheckoutKey(otherSessionId) === targetKey)
+    const raceWithTimeout = async (promise: Promise<void>): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          promise.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, SETTLING_OBSERVATION_DRAIN_TIMEOUT_MS)
+          }),
+        ])
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    }
+    const waitedExecutionKeys = new Set<string>()
+    const waitedObservationRunIds = new Set<string>()
+    for (let pass = 0; pass < 3; pass += 1) {
+      if (this.core.disposed) return
+      const pending: Array<Promise<void>> = []
+      for (const [otherSessionId, execution] of this.core.activeExecutions) {
+        if (!matchesCheckout(otherSessionId)) continue
+        const otherRun = this.core.conversations.findRun(execution.run.id)
+        if (!otherRun || ['starting', 'running', 'recovering'].includes(otherRun.status)) continue
+        const waitKey = `${otherSessionId}:${execution.run.id}`
+        if (waitedExecutionKeys.has(waitKey)) continue
+        const barrier =
+          execution.currentRunSettled?.runId === execution.run.id
+            ? execution.currentRunSettled.promise
+            : execution.completion
+        if (!barrier) continue
+        waitedExecutionKeys.add(waitKey)
         pending.push(
-          entry.promise.then(
+          barrier.then(
             () => undefined,
             () => undefined,
           ),
         )
       }
+      for (const [runId, owner] of this.core.nativeObservations) {
+        if (waitedObservationRunIds.has(runId) || !matchesCheckout(owner.sessionId)) continue
+        const savedRun = this.core.conversations.findRun(runId)
+        if (!savedRun || ['starting', 'running', 'recovering'].includes(savedRun.status)) continue
+        const executorId = savedRun.executorId
+        if (executorId && owner.adapter.backgroundWork?.(runId, executorId)) continue
+        if (
+          savedRun.nativeEffectsState === 'unknown' &&
+          owner.adapter.hasActiveBackgroundWork?.(runId, executorId)
+        ) {
+          continue
+        }
+        waitedObservationRunIds.add(runId)
+        pending.push(raceWithTimeout(owner.released))
+      }
+      pending.push(...this.finalizingPromisesForCheckout(matchesCheckout))
+      const finishingPromise = this.core.workspaceChanges?.awaitFinishingForSession(sessionId)
+      if (pending.length === 0 && !finishingPromise) break
+      // oxlint-disable-next-line no-await-in-loop -- Bounded 3-pass fixed-point drain catches finalizations launched by release().
+      const [, waitedFinishing] = await Promise.all([
+        pending.length > 0 ? Promise.all(pending) : Promise.resolve(),
+        finishingPromise ? finishingPromise.catch(() => false) : Promise.resolve(false),
+      ])
+      if (pending.length === 0 && !waitedFinishing) break
     }
-    return pending
+  }
+
+  private finalizingPromisesForCheckout(
+    matchesSession: (sessionId: string) => boolean,
+  ): Array<Promise<void>> {
+    return [...this.finalizingWorkspaceChanges.values()]
+      .filter((entry) => matchesSession(entry.sessionId))
+      .map((entry) =>
+        entry.promise.then(
+          () => undefined,
+          () => undefined,
+        ),
+      )
   }
 
   execute(
@@ -204,13 +278,15 @@ export class RunExecutor {
         }
       },
       initialAdapter,
+      adapterReservation?.admissionClass === 'background' || Boolean(run.delegationId),
     )
   }
 
-  trackExecution(
+  private trackExecution(
     run: AgentRun,
     work: (execution: ActiveExecution) => Promise<void>,
     initialAdapter?: AgentAdapter,
+    background = Boolean(run.delegationId),
   ): Promise<void> {
     if (this.core.activeExecutions.hasConflictForRun(run)) {
       throw new RunOperationConflictError('This Session already has an active operation.')
@@ -219,6 +295,7 @@ export class RunExecutor {
       ...(initialAdapter ? { adapter: initialAdapter } : {}),
       run,
       protectedAgentId: run.agentId,
+      background,
       deliveryPossible: false,
       abortController: new AbortController(),
     }
@@ -231,7 +308,7 @@ export class RunExecutor {
       .catch((error: unknown) => {
         if (
           !this.core.disposed &&
-          !execution.cancelledByUser &&
+          !execution.stopRequested &&
           this.core.activeExecutions.getByRunId(execution.run.id) === execution &&
           this.core.conversations.findRun(execution.run.id)?.status !== 'completed'
         ) {
@@ -292,7 +369,8 @@ export class RunExecutor {
                   )
                 }
                 owner.observationController.abort()
-                this.settleOrphanedPendingEffects(
+                settleOrphanedPendingEffects(
+                  this.core,
                   execution.run.id,
                   Boolean(execution.enteredNativeAdapter) || execution.deliveryPossible,
                 )
@@ -326,7 +404,7 @@ export class RunExecutor {
             const task = this.core.conversations.collaboration(run.sessionId)
             const queuedReceived = this.core.conversations.receivedCollaborationInput(run.sessionId)
             const isSingleFanoutSiblingStop = Boolean(
-              finished?.fanoutBatchId &&
+              (finished?.fanoutBatchId || finished?.delegationId) &&
               finished.turnWriteAccess === 'read_only' &&
               queuedReceived?.anchorRunId &&
               queuedReceived.anchorRunId !== finished.id,
@@ -373,9 +451,7 @@ export class RunExecutor {
             this.core.clearLoopBreakerRun(run.sessionId, run.id)
             this.core.recovery.scheduleDrainPendingSilentChecks()
           }
-          if (runAdapterSlotSuffix(run)) {
-            void this.core.evictIdleFanoutAdapterForRun(run).catch(() => undefined)
-          }
+          this.core.releaseRunAdapter(run)
           if (!this.core.disposed && finished) {
             emitLocalTelemetryRunSettled(finished)
             const effectiveWorkspaceError =
@@ -446,33 +522,6 @@ export class RunExecutor {
     return failure
   }
 
-  private settleOrphanedPendingEffects(runId: string, deliveryPossible: boolean): void {
-    const saved = this.core.conversations.findRun(runId)
-    if (saved?.nativeEffectsState !== 'pending') return
-    if (
-      !deliveryPossible &&
-      (saved.dispatchPhase === 'not_sent' || saved.dispatchPhase === 'rejected') &&
-      !saved.nativeTurnId &&
-      !saved.nativeOutcome
-    ) {
-      this.core.publish(
-        this.core.conversations.recordNativeEffects(
-          runId,
-          'not_dispatched',
-          'stopped_before_native_dispatch',
-        ),
-      )
-      return
-    }
-    this.core.publish(
-      this.core.conversations.recordNativeEffects(
-        runId,
-        'unknown',
-        'observer_ended_without_settlement',
-      ),
-    )
-  }
-
   finalizeWorkspaceChanges(runId: string): Promise<void> {
     const existing = this.finalizingWorkspaceChanges.get(runId)
     if (existing) return existing.promise
@@ -497,8 +546,14 @@ export class RunExecutor {
     const task = (async () => {
       let recoveredFailure = false
       try {
+        const execution = this.core.activeExecutions.getByRunId(runId)
+        if (execution && !execution.enteredNativeAdapter && !execution.deliveryPossible)
+          this.core.writes.discardBeforeDispatch(run)
+        const formalCompleted = await this.core.freshness.complete(run, readOnlyEntry)
         await this.finalizeReadOnlyGitSnapshot(run)
-        const summary = await this.core.workspaceChanges?.finish(runId)
+        if (formalCompleted)
+          this.core.publish(this.core.conversations.reconcileCompletedCollaboration(run.id))
+        const summary = await this.core.writes.finish(run)
         if (this.core.disposed && !this.core.drainingForClose) return
         publishWorkspaceChangesFinishResult({
           conversations: this.core.conversations,
@@ -522,7 +577,7 @@ export class RunExecutor {
           settledRun &&
           !['starting', 'running', 'recovering'].includes(settledRun.status) &&
           settledRun.controlDisposition !== 'abandoned' &&
-          !this.core.activeExecutions.has(settledRun.sessionId) &&
+          !this.core.activeExecutions.hasAnyExecution(settledRun.sessionId) &&
           !this.core.nativeObservations.has(runId)
         ) {
           this.core.sessionControlTools.onChildRunSettled(settledRun)
@@ -545,7 +600,7 @@ export class RunExecutor {
             }
           }
           this.core.collaboration.schedulePendingRoutedContinuations()
-          this.core.gate.publishIfLiveBackgroundProjectionChanged(run.sessionId)
+          this.core.liveProjection.publishIfLiveBackgroundProjectionChanged(run.sessionId)
         }
       }
     })
@@ -555,7 +610,7 @@ export class RunExecutor {
       readOnlyAudit,
       ...(canonicalCwd ? { canonicalCwd } : {}),
     })
-    this.core.gate.publishIfLiveBackgroundProjectionChanged(run.sessionId)
+    this.core.liveProjection.publishIfLiveBackgroundProjectionChanged(run.sessionId)
     return task
   }
 
@@ -564,7 +619,7 @@ export class RunExecutor {
       if (
         entry.readOnlyAudit &&
         entry.canonicalCwd &&
-        pathsOverlap(entry.canonicalCwd, canonicalRoot)
+        rootsOverlap(entry.canonicalCwd, canonicalRoot)
       )
         return true
     }
@@ -598,7 +653,8 @@ export class RunExecutor {
     }))
   }
 
-  isFinalizingWorkspaceChanges(runId: string): boolean {
+  isFinalizingWorkspaceChanges(runId: string, includeFailed = false): boolean {
+    if (includeFailed && this.failedWorkspaceFinalizations.has(runId)) return true
     return this.finalizingWorkspaceChanges.has(runId)
   }
 
@@ -698,7 +754,7 @@ export class RunExecutor {
     if (
       this.core.disposed ||
       !execution.autoPausedByBreaker ||
-      execution.cancelledByUser ||
+      execution.stopRequested ||
       execution.enteredNativeAdapter
     ) {
       return
@@ -721,13 +777,13 @@ export class RunExecutor {
     return (
       !this.core.disposed &&
       !execution.abortController.signal.aborted &&
-      !execution.cancelledByUser &&
+      !execution.stopRequested &&
       this.core.activeExecutions.getByRunId(runId) === execution &&
       execution.run.id === runId
     )
   }
 
-  async executeAttempts(
+  private async executeAttempts(
     execution: ActiveExecution,
     run: AgentRun,
     promptEnvelope: AgentPromptEnvelope,
@@ -763,30 +819,16 @@ export class RunExecutor {
       context = isEphemeralCold
         ? undefined
         : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
-      const resolvedPreStartRole = resolveSessionRoleConfig(settings, run.agentId, run.roleId, {
-        allowLegacyFallback: true,
-      })
-      const preStartReadOnly =
-        run.turnWriteAccess === 'read_only' ||
-        (run.roleCapability ?? resolvedPreStartRole.roleCapability) === 'read_only' ||
-        collaborationReadOnly(
-          this.core.conversations.collaboration(run.sessionId, run.id, false),
-          this.core.conversations.collaborationTurnAuthorization(run.id),
-        )
+      await this.core.freshness.prepare(run, cwd, promptEnvelope, signal)
+      signal.throwIfAborted()
+      const preStartReadOnly = preStartIsReadOnly(this.core, run, settings)
       const canonicalWriteCwd = preStartReadOnly ? undefined : canonicalizePathSync(cwd)
       if (canonicalWriteCwd) {
         await this.awaitOverlappingReadOnlyAudits(canonicalWriteCwd, signal)
         this.activeWriteCheckouts.set(run.id, canonicalWriteCwd)
-        markOverlappingReadOnlyAudits(this.readOnlyGitSnapshots.values(), canonicalWriteCwd)
+        this.markWorkspaceMutation(canonicalWriteCwd)
       }
-      const recordingIssue = preStartReadOnly
-        ? undefined
-        : await this.core.workspaceChanges?.start(run, signal)
-      if (recordingIssue) {
-        this.core.publish(
-          this.core.conversations.recordWorkspaceRecordingUnavailable(run.id, recordingIssue),
-        )
-      }
+      if (!preStartReadOnly) await this.core.writes.start(run, cwd, signal)
       adapter = await this.core.adapterFor(
         run.sessionId,
         run.agentId,
@@ -832,7 +874,7 @@ export class RunExecutor {
       if (this.core.disposed) return
       if (
         execution.autoPausedByBreaker &&
-        !execution.cancelledByUser &&
+        !execution.stopRequested &&
         !execution.enteredNativeAdapter
       ) {
         this.settleUnstartedAutoPausedRun(execution, run)
@@ -840,9 +882,9 @@ export class RunExecutor {
       }
       const saved = this.core.conversations.findRun(run.id)
       if (
-        isUserStopCancellationError(error, signal, execution.cancelledByUser) &&
+        isRequestedStopCancellationError(error, signal, execution.stopRequested) &&
         saved?.status === 'interrupted' &&
-        saved.failureKind === 'user_stopped'
+        isStopFailure(saved.failureKind)
       ) {
         if (saved.nativeEffectsState === 'pending') {
           this.core.publish(
@@ -878,375 +920,19 @@ export class RunExecutor {
       }
       return
     }
-
-    const generation = randomUUID()
-    let cutoffsMarked = false
-    let workspaceSyncMarked = false
-    let dispatchAcceptedOrEnded = false
-    let injectedCutoffIds: string[] = []
-    let workspaceSyncThroughSeq = -1
-    let resumingReview = false
-    const markInjectedCutoffs = (options?: { onlyIfAccepted?: boolean }): void => {
-      if (isEphemeralCold) return
-      if (!options?.onlyIfAccepted) {
-        dispatchAcceptedOrEnded = true
-      } else if (!dispatchAcceptedOrEnded) {
-        const phase = this.core.conversations.findRun(run.id)?.dispatchPhase
-        if (phase !== 'accepted' && phase !== 'ended') return
-        dispatchAcceptedOrEnded = true
-      }
-      const currentBindingGen =
-        this.core.conversations.findRun(run.id)?.bindingGeneration ?? run.bindingGeneration ?? 1
-      if (!cutoffsMarked && injectedCutoffIds.length > 0) {
-        const marked = this.core.conversations.markCutoffsDelivered(
-          run.sessionId,
-          run.agentId,
-          currentBindingGen,
-          injectedCutoffIds,
-          run.roleId,
-        )
-        if (marked.length > 0) cutoffsMarked = true
-      }
-      if (!workspaceSyncMarked && workspaceSyncThroughSeq >= 0) {
-        workspaceSyncMarked = this.core.conversations.advanceWorkspaceSyncWatermark(
-          run.sessionId,
-          run.agentId,
-          currentBindingGen,
-          workspaceSyncThroughSeq,
-          run.roleId,
-        )
-      }
-    }
-
-    const ownsCurrentNativeRun = (): boolean =>
-      this.core.activeExecutions.getByRunId(run.id) === execution &&
-      execution.run.id === run.id &&
-      this.core.conversations.ownsNativeControl(run.id)
-    const ownsAdmittedForegroundBatch = (): boolean => {
-      if (!ownsCurrentNativeRun()) return false
-      const saved = this.core.conversations.findRun(run.id)
-      return Boolean(saved && ['starting', 'running', 'recovering'].includes(saved.status))
-    }
-    const ownsForegroundOutput = (): boolean => {
-      if (!this.ownsExecution(execution, run.id)) return false
-      return ownsAdmittedForegroundBatch()
-    }
-    const currentControl = (): boolean => !this.core.disposed && ownsCurrentNativeRun()
-
-    // Construct the single-writer RunOutputArchiver first, then bind it to NativeObservation.
-    let ownerRef!: NativeObservation
-    const stillOwned = (): boolean =>
-      !this.core.disposed && this.core.nativeObservations.get(run.id) === ownerRef
-    // A-3: Keep already-queued archive/background-report persistence alive during close() drain
-    // while `this.core.disposed = true` rejects new external requests.
-    const canDrainObservation = (): boolean =>
-      (!this.core.disposed || this.core.drainingForClose) &&
-      this.core.nativeObservations.get(run.id) === ownerRef
-
-    const archiver = new RunOutputArchiver({
+    const observation = createRunObservation(this.core, {
       run,
-      peerAssistanceAllowed,
-      isOwned: canDrainObservation,
-      isDisposed: () => this.core.disposed && !this.core.drainingForClose,
-      ownsCurrentControl: ownsForegroundOutput,
-      ownsAdmittedForegroundBatch,
-      isRunEnded: () => this.core.conversations.findRun(run.id)?.dispatchPhase === 'ended',
-      applyStreamBatch: (events, archive) =>
-        archive
-          ? this.core.conversations.applyArchivedBatch(run.sessionId, run.id, events)
-          : this.core.conversations.applyStreamBatch(run.sessionId, run.id, events),
-      applyEvent: (fact, archive) =>
-        archive
-          ? this.core.conversations.applyArchivedEvent(run.sessionId, run.id, fact)
-          : this.core.conversations.applyEvent(run.sessionId, run.id, fact),
-      completeAnswer: (metadata, parts, bodySignal, archive) =>
-        this.core.conversations.completeAnswer(
-          run.id,
-          metadata,
-          parts,
-          bodySignal,
-          archive ? { archive: true } : undefined,
-        ),
-      recordNativeEvidence: (evidence) =>
-        this.core.conversations.recordNativeEvidence(evidence, 'retry'),
-      recordOutputFailure: (failure) =>
-        this.core.conversations.recordOutputFailure(run.id, failure),
-      settleKnownNativeEnding: (failure) =>
-        this.core.conversations.settleKnownNativeEnding(run.id, failure),
-      recordWorkflowPlan: (plan) => {
-        this.core.conversations.recordWorkflowPlan(run.id, plan)
-      },
-      recordWorkflowReview: (review) => {
-        this.core.conversations.recordWorkflowReview(run.id, review)
-      },
-      publish: (patch, progress) => {
-        try {
-          this.core.publish(patch, progress, ownerRef)
-        } catch {
-          // Subscriber throw must not disrupt RunOutputArchiver persistence state.
-        }
-      },
-      observeNormalizedDelta: (fact, archived) => {
-        observeLocalTelemetryDelta(run.id, fact)
-        this.core.observeNormalizedDelta(ownerRef, fact, archived)
-      },
-      markInjectedCutoffs,
-      reconcileCompletedCollaboration: (receipt) => {
-        this.reconcileOwnedCompletedCollaboration(run.id, receipt)
-      },
-      observeUncertainEffects: () => {
-        this.core.workspaceChanges?.observeUncertainEffects(run.id)
-      },
-      onCodexTitleUpdated: () => {
-        if (isEphemeralCold || (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID) return
-        const binding = this.core.conversations.nativeContext(run.sessionId, 'codex', run.roleId)
-        if (binding?.nativeSessionId) {
-          this.core.interactions.observeNativeTitle(
-            run.sessionId,
-            adapter,
-            binding.nativeSessionId,
-            run.bindingGeneration ?? 1,
-          )
-        }
-      },
-      onSessionStartedOrTitleUpdated: () => {
-        this.core.interactions.scheduleNativeTitleSync(run.sessionId)
-      },
-    })
-
-    let markReleased!: () => void
-    const released = new Promise<void>((resolve) => {
-      markReleased = resolve
-    })
-    const owner: NativeObservation = {
-      generation,
-      sessionId: run.sessionId,
-      ...(run.delegationId ? { delegationId: run.delegationId } : {}),
+      execution,
+      promptEnvelope,
       adapter,
-      backgroundReadOnly: Boolean(run.delegationId && run.turnWriteAccess === 'read_only'),
-      archiver,
-      foregroundExited: false,
-      observationController: new AbortController(),
-      released,
-      markReleased,
-      backgroundReportTasks: new Set(),
-    }
-    ownerRef = owner
-    this.core.nativeObservations.set(run.id, owner)
-    owner.streamTrace = this.core.createStreamTrace(run, owner)
-    execution.streamBuffer = archiver.foregroundBuffer
-    execution.lastArchiver = archiver
-
-    const closingObservation = (): NativeObservation['shutdown'] => {
-      const shutdown = owner.shutdown
-      if (
-        !this.core.disposed ||
-        !shutdown ||
-        Date.now() >= shutdown.deadlineAt ||
-        this.core.nativeObservations.get(run.id) !== owner ||
-        owner.adapter !== adapter ||
-        !this.core.adapterOwnsExecutor(adapter, shutdown.executorId)
-      ) {
-        return undefined
-      }
-      const saved = this.core.conversations.findRun(run.id)
-      const closingContext = isEphemeralCold
-        ? undefined
-        : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
-      return saved &&
-        saved.controlDisposition !== 'abandoned' &&
-        saved.executorId === shutdown.executorId &&
-        saved.nativeSessionId === shutdown.nativeSessionId &&
-        saved.nativeTurnId === shutdown.nativeTurnId &&
-        saved.bindingGeneration === shutdown.bindingGeneration &&
-        (isEphemeralCold ||
-          (closingContext?.lastRunId === run.id &&
-            closingContext.nativeSessionId === shutdown.nativeSessionId &&
-            closingContext.bindingGeneration === shutdown.bindingGeneration))
-        ? shutdown
-        : undefined
-    }
-
-    const hasRunBackground = () =>
-      adapter.hasActiveBackgroundWork?.(run.id, this.core.conversations.findRun(run.id)?.executorId)
-    let enteredNativeAdapter = false
-    let runDeliveryPossible = false
-
-    const restorePreDispatchBinding = (
-      savedRun: AgentRun,
-      allowWithheldWithoutUserStop = false,
-    ): void => {
-      if (
-        !allowWithheldWithoutUserStop &&
-        (savedRun.status !== 'interrupted' || savedRun.failureKind !== 'user_stopped')
-      ) {
-        return
-      }
-      if (
-        hasRunBackground() ||
-        (!allowWithheldWithoutUserStop &&
-          this.core.interactions.pendingNativeInteractions(run.sessionId).length > 0)
-      ) {
-        return
-      }
-      const patch = this.core.conversations.restorePreDispatchContext(run.id)
-      this.core.publish(patch)
-    }
-
-    let pendingPreDispatchFailure:
-      | {
-          readonly kind: ReturnType<typeof classifyAgentError>['kind']
-          readonly message: string
-          readonly nativeRejectionKind?: 'occupied' | 'archived' | undefined
-        }
-      | undefined
-
-    const settlePreDispatchFailure = (
-      savedRun: AgentRun,
-      info: {
-        readonly kind: ReturnType<typeof classifyAgentError>['kind']
-        readonly message: string
-        readonly nativeRejectionKind?: 'occupied' | 'archived' | undefined
-      },
-      options?: Parameters<typeof settleRunPreDispatchFailure>[0]['options'],
-    ): void =>
-      settleRunPreDispatchFailure({
-        core: this.core,
-        adapter,
-        run,
-        isEphemeralCold,
-        savedRun,
-        info,
-        formatMessage: safeNativePermissionText,
-        options,
-      })
-
-    const settleDelayedPreDispatchFailure = (savedRun: AgentRun): void => {
-      const pending = pendingPreDispatchFailure
-      if (!pending) return
-      pendingPreDispatchFailure = undefined
-      settlePreDispatchFailure(savedRun, pending)
-    }
-
-    const settlePreDispatchUserStop = (savedRun: AgentRun): void => {
-      const provenUnsent =
-        savedRun.dispatchPhase === 'rejected' ||
-        (!runDeliveryPossible && savedRun.dispatchPhase === 'not_sent')
-      if (!provenUnsent || savedRun.nativeEffectsState === 'unknown') return
-      if (savedRun.nativeEffectsState === 'pending' && !hasRunBackground()) {
-        this.core.publish(
-          this.core.conversations.recordNativeEffects(
-            run.id,
-            'not_dispatched',
-            'stopped_before_native_dispatch',
-          ),
-        )
-      }
-      restorePreDispatchBinding(savedRun)
-    }
-
-    const release = (): void => {
-      if (
-        !stillOwned() ||
-        !owner.foregroundExited ||
-        hasRunBackground() ||
-        (owner.backgroundReportTasks?.size ?? 0) > 0
-      )
-        return
-      if (archiver.archiveTail) {
-        void archiver.archiveTail.then(release, release)
-        return
-      }
-      const terminal = this.core.conversations.findRun(run.id)
-      if (terminal && ['starting', 'running', 'recovering'].includes(terminal.status)) {
-        return
-      }
-      archiver.flush()
-      const disposedOk = archiver.dispose()
-      const unrecordedFailure =
-        archiver.failureRecordingError ?? owner.backgroundReportRecordingError
-      if (!disposedOk || archiver.outputFailure || unrecordedFailure !== undefined) {
-        this.core.workspaceChanges?.observeUncertainEffects(run.id)
-      }
-      if (unrecordedFailure !== undefined) {
-        this.core.recordUnrecordedArchiveFailure(run.id, run.sessionId, unrecordedFailure)
-        recordDiagnostic({
-          operation: 'native_check',
-          phase: 'failed',
-          level: 'warn',
-          scope: 'run',
-          sessionId: run.sessionId,
-          runId: run.id,
-          agentId: run.agentId,
-          runtimeBoundary: 'archive',
-          code: classifyAgentError(unrecordedFailure).kind,
-        })
-      }
-      owner.observationController.abort()
-      this.settleOrphanedPendingEffects(run.id, enteredNativeAdapter || runDeliveryPossible)
-      this.core.retireStreamTrace(owner, archiver.foregroundBuffer)
-      owner.sourceReader?.retire()
-      this.core.recovery.clearBackgroundStop(owner)
-      this.core.nativeObservations.delete(run.id)
-      if (terminal && !this.core.disposed)
-        recordProtocolAnomaly(
-          this.core.conversations,
-          terminal,
-          promptEnvelope,
-          context?.nativeSessionId,
-        )
-      this.activeWriteCheckouts.delete(run.id)
-      // When foreground execution is still active, trackExecution's finally owns workspace finalization.
-      if (this.core.activeExecutions.getByRunId(run.id)) return
-      const cleanupDeferredRun = (): void => {
-        this.core.clearLoopBreakerRun(run.sessionId, run.id)
-        if (runAdapterSlotSuffix(run)) {
-          void this.core.evictIdleFanoutAdapterForRun(run).catch(() => undefined)
-        }
-      }
-      void this.finalizeWorkspaceChanges(run.id).then(
-        () => {
-          if (this.core.disposed || this.core.activeExecutions.getByRunId(run.id)) return undefined
-          cleanupDeferredRun()
-          const sessionHasActiveRuns = this.core.activeExecutions.has(run.sessionId)
-          const settledRun = this.core.conversations.findRun(run.id)
-          if (settledRun) {
-            if (!sessionHasActiveRuns) this.core.sessionControlTools.onChildRunSettled(settledRun)
-            if (
-              !sessionHasActiveRuns ||
-              Boolean(settledRun.delegationId || settledRun.fanoutBatchId)
-            ) {
-              this.core.delegations.onRunSettled(settledRun)
-            }
-          }
-          return undefined
-        },
-        (error: unknown) => {
-          if (this.core.disposed) return undefined
-          const activeExecution = this.core.activeExecutions.getByRunId(run.id)
-          if (activeExecution) {
-            activeExecution.deferredWorkspaceFinalizeError = error
-            return undefined
-          }
-          cleanupDeferredRun()
-          const sessionHasActiveRuns = this.core.activeExecutions.has(run.sessionId)
-          const settledRun = this.core.conversations.findRun(run.id)
-          if (
-            settledRun &&
-            (!sessionHasActiveRuns || Boolean(settledRun.delegationId || settledRun.fanoutBatchId))
-          ) {
-            this.core.delegations.settleAfterWorkspaceRecordFailure(
-              settledRun,
-              error instanceof Error ? error.message : 'Workspace changes could not be recorded.',
-            )
-          }
-          return undefined
-        },
-      )
-      owner.markReleased()
-    }
-    owner.release = release
-
+      priorSessionId: context?.nativeSessionId,
+      isEphemeralCold,
+      peerAssistanceAllowed,
+      releaseWriteCheckout: () => this.activeWriteCheckouts.delete(run.id),
+    })
+    const { owner, stillOwned, currentControl, hasRunBackground, dispatch } = observation
+    const { archiver, generation } = owner
+    let resumingReview = false
     const interactionOwner = () => ({
       id: run.id,
       sessionId: run.sessionId,
@@ -1308,7 +994,7 @@ export class RunExecutor {
         skipChatHandoff || delegatedWorkflow
           ? []
           : broker.authorizedCutoffsForEnvelope(run, promptEnvelope, isSideChatRun)
-      injectedCutoffIds =
+      dispatch.injectedCutoffIds =
         skipChatHandoff || delegatedWorkflow
           ? []
           : broker.attachCutoffSupplement(
@@ -1336,7 +1022,7 @@ export class RunExecutor {
       )
       const { history, allowSessionSearch, maxSearchSequence } = access
       promptEnvelope.hasSessionHistory = !!history
-      workspaceSyncThroughSeq = broker.prepareDelivery(run, promptEnvelope, signal, access)
+      dispatch.workspaceSyncThroughSeq = broker.prepareDelivery(run, promptEnvelope, signal, access)
       const needsGrant = broker.needsSourceGrant(promptEnvelope, authorizedCutoffIds)
       promptEnvelope.sourceGrant = needsGrant ? { runId: run.id, grant: generation } : undefined
       if (promptEnvelope.sourceGrant) {
@@ -1358,19 +1044,33 @@ export class RunExecutor {
           },
         )
       }
+      if (promptEnvelope.collaboration && !promptEnvelope.collaborationBasis) {
+        promptEnvelope.collaborationBasis = await loadCollaborationBasis(
+          this.core.conversations,
+          this.core.images,
+          promptEnvelope.collaboration,
+          promptEnvelope.message.id,
+          signal,
+        )
+      }
+      if (run.turnWriteAccess === 'write' || run.runPurpose === 'delegation_synthesis') {
+        await this.core.freshness.assertDispatch(run, cwd, promptEnvelope, signal)
+        if (preStartIsReadOnly(this.core, run, settings)) this.activeWriteCheckouts.delete(run.id)
+      }
       const resolvedRoleConfig = resolveSessionRoleConfig(settings, run.agentId, run.roleId, {
         allowLegacyFallback: true,
       })
       const effectiveRoleId = run.roleId ?? resolvedRoleConfig.roleId
       const effectiveRoleSlug = run.roleSlug ?? resolvedRoleConfig.roleSlug
       const effectiveRoleCapability = run.roleCapability ?? resolvedRoleConfig.roleCapability
+      const isDirectFrozenWorkflow = collaborationReadOnly(
+        promptEnvelope.collaboration,
+        promptEnvelope.collaborationAuthorization,
+      )
       const effectiveTurnWriteAccess =
         run.turnWriteAccess === 'read_only' ||
         effectiveRoleCapability === 'read_only' ||
-        collaborationReadOnly(
-          promptEnvelope.collaboration,
-          promptEnvelope.collaborationAuthorization,
-        )
+        isDirectFrozenWorkflow
           ? 'read_only'
           : 'write'
       const effectiveRolePersistence =
@@ -1386,22 +1086,19 @@ export class RunExecutor {
       const effectiveSpeed = run.speed ?? resolvedRoleConfig.speed
 
       const isSideChat = Boolean(runSession?.parentSessionId)
-      const isDirectFrozenWorkflow = collaborationReadOnly(
-        promptEnvelope.collaboration,
-        promptEnvelope.collaborationAuthorization,
-      )
-      const isClarificationLeadMicroTurn = Boolean(
-        run.delegationId && effectiveRoleId === LEAD_ROLE_ID,
-      )
-      const isDelegatedFromFrozenWorkflow = Boolean(
-        delegatedWorkflow &&
-        !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
-      )
+      const downgradedLead =
+        effectiveRoleId === LEAD_ROLE_ID &&
+        effectiveRoleCapability === 'write' &&
+        effectiveTurnWriteAccess === 'read_only'
       const strictFrozenReadOnly =
+        downgradedLead ||
         (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
         isDirectFrozenWorkflow ||
-        isClarificationLeadMicroTurn ||
-        isDelegatedFromFrozenWorkflow
+        Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID) ||
+        Boolean(
+          delegatedWorkflow &&
+          !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
+        )
       const effectiveRoleInstructions = buildRoleInstructions(
         resolvedRoleConfig.instructions,
         effectiveTurnWriteAccess === 'read_only' && !strictFrozenReadOnly && !run.delegationId,
@@ -1455,13 +1152,6 @@ export class RunExecutor {
       ) {
         promptEnvelope.requestSessionTitle = true
       }
-      if (promptEnvelope.collaboration && !promptEnvelope.collaborationBasis) {
-        promptEnvelope.collaborationBasis = await this.core.sendAndSteer.collaborationBasis(
-          promptEnvelope.collaboration,
-          promptEnvelope.message.id,
-          signal,
-        )
-      }
       promptEnvelope.targetAgentId = run.agentId
 
       const leadDelegationPolicy = resolveLeadDelegationPolicy({
@@ -1494,385 +1184,7 @@ export class RunExecutor {
       )
 
       const host: RunExecutionHost = {
-        lifecycle: {
-          recordExecutor: (executorId) => {
-            if (stillOwned()) {
-              recordDiagnostic({
-                operation: 'process',
-                scope: 'run',
-                phase: 'started',
-                sessionId: run.sessionId,
-                runId: run.id,
-                agentId: run.agentId,
-                executorId,
-              })
-              this.core.publish(this.core.conversations.recordExecutor(run.id, executorId))
-            }
-          },
-          observeNativeTitle: (nativeSessionId, logicalTitle) => {
-            if (currentControl() && !logicalTitle) {
-              this.core.interactions.observeNativeTitle(
-                run.sessionId,
-                adapter,
-                nativeSessionId,
-                run.bindingGeneration ?? 1,
-              )
-              this.core.interactions.scheduleNativeTitleSync(run.sessionId)
-            }
-          },
-          observeNativeDelta: (value) => {
-            if (stillOwned()) this.core.observeNativeDelta(owner, value)
-          },
-          recordDispatch: (phase, nativeId, executorId) => {
-            if (phase === 'possibly_sent') {
-              try {
-                this.core.conversations.assertWorkflowDispatch(run.id)
-              } catch {
-                throw new NativeInputWithheldError()
-              }
-            }
-            if (stillOwned()) {
-              recordDiagnostic({
-                operation: 'send',
-                scope: 'run',
-                phase:
-                  phase === 'possibly_sent' || phase === 'accepted'
-                    ? 'dispatched'
-                    : phase === 'rejected'
-                      ? 'blocked'
-                      : 'started',
-                sessionId: run.sessionId,
-                runId: run.id,
-                agentId: run.agentId,
-                ...(executorId ? { executorId } : {}),
-              })
-            }
-            if (phase === 'possibly_sent' || phase === 'accepted') {
-              runDeliveryPossible = true
-              if (execution.run.id === run.id) {
-                execution.deliveryPossible = true
-              }
-            }
-            if (stillOwned()) {
-              this.core.publish(
-                this.core.conversations.recordDispatch(run.id, phase, nativeId, executorId),
-              )
-              if (phase === 'accepted') {
-                markInjectedCutoffs()
-                if (!promptEnvelope.collaboration && effectiveRoleId === LEAD_ROLE_ID) {
-                  this.core.sessionControlTools.notifyParentSessionsOfChildUpdate(run.sessionId)
-                }
-              }
-            }
-          },
-          onPreparationWait: (active) => {
-            if (stillOwned() && !this.core.disposed)
-              this.core.gate.setRunPreparing(run.sessionId, run.id, active)
-          },
-          commitOccupiedForkRebind: createCommitOccupiedForkRebind(
-            this.core,
-            run,
-            signal,
-            () =>
-              !dispatchAcceptedOrEnded &&
-              !runDeliveryPossible &&
-              !execution.cancelledByUser &&
-              stillOwned() &&
-              ownsCurrentNativeRun(),
-          ),
-          recordNativeEvidence: (evidence) => {
-            if (this.core.disposed) {
-              recordClosingNativeEvidence(
-                this.core.conversations,
-                run,
-                owner,
-                closingObservation(),
-                evidence,
-              )
-              return
-            }
-            if (
-              !stillOwned() ||
-              evidence.identity.bindingGeneration !== (run.bindingGeneration ?? 1) ||
-              evidence.identity.runId !== run.id ||
-              (this.core.conversations.findRun(run.id)?.executorId &&
-                evidence.identity.executorId !==
-                  this.core.conversations.findRun(run.id)?.executorId)
-            ) {
-              return
-            }
-            archiver.admitTerminalReceipt(evidence)
-          },
-          recordInputConsumption: (id, identity) => {
-            if (!stillOwned() || !identity.nativeTurnId) return
-            archiver.flush()
-            const steering = execution.steering
-            this.core.publish(
-              this.core.conversations.recordQueuedSteerConsumption(
-                {
-                  runId: run.id,
-                  sessionId: run.sessionId,
-                  bindingGeneration: run.bindingGeneration ?? 1,
-                  nativeSessionId: identity.nativeSessionId,
-                  nativeTurnId: identity.nativeTurnId,
-                  executorId: identity.executorId,
-                },
-                id,
-                steering?.inputId === id ? steering.invocation : undefined,
-              ),
-            )
-            this.core.sendAndSteer.refreshExecutionInputScope(execution)
-          },
-          recordOutputFailure: (error) => {
-            if (stillOwned()) archiver.markAborted(error)
-          },
-          waitForRootOutput: async () => {
-            if (stillOwned()) archiver.flush()
-            const pending = archiver.archiveTail
-            if (pending) await pending
-          },
-          currentPromptEnvelope: () => execution.promptEnvelope ?? promptEnvelope,
-        },
-        effects: {
-          recordArchivedEvent: (event) => {
-            archiver.admitArchiveEventSync(event)
-          },
-          recordBackgroundReportUnavailable: (value) => {
-            if (!stillOwned() || owner.observationController.signal.aborted) return
-            const report = nativeBackgroundReportIdentitySchema.parse(value)
-            if (
-              report.runId !== run.id ||
-              report.bindingGeneration !== (run.bindingGeneration ?? 1)
-            ) {
-              return
-            }
-            const patch = this.core.conversations.recordBackgroundReportUnavailable(report)
-            if (patch) this.core.publish(patch)
-          },
-          recordBackgroundReport: async (value) => {
-            if (!stillOwned() || owner.observationController.signal.aborted) return
-            const report = nativeBackgroundReportSchema.parse(value)
-            if (
-              report.runId !== run.id ||
-              report.bindingGeneration !== (run.bindingGeneration ?? 1)
-            ) {
-              return
-            }
-            const task = (async () => {
-              const recordUnavailableBestEffort = (
-                sourceError?: unknown,
-              ): { ok: true } | { ok: false; error: unknown } => {
-                try {
-                  const patch = this.core.conversations.recordBackgroundReportUnavailable(report)
-                  if (patch && stillOwned()) this.core.publish(patch)
-                  return { ok: true }
-                } catch (unavailableError) {
-                  if (
-                    sourceError instanceof RunOperationConflictError &&
-                    unavailableError instanceof RunOperationConflictError
-                  ) {
-                    return { ok: true }
-                  }
-                  owner.backgroundReportRecordingError ??= unavailableError
-                  this.core.workspaceChanges?.observeUncertainEffects(run.id)
-                  this.core.recordUnrecordedArchiveFailure(run.id, run.sessionId, unavailableError)
-                  return { ok: false, error: unavailableError }
-                }
-              }
-              try {
-                // A-3: Strictly await root answer `archiveTail` BEFORE allocating a background
-                // report sequence so background reports never invert ahead of a large root answer.
-                if (archiver.archiveTail) {
-                  await archiver.archiveTail.catch(() => undefined)
-                }
-                if (owner.observationController.signal.aborted || !canDrainObservation()) {
-                  recordUnavailableBestEffort()
-                  return
-                }
-                const patch = await this.core.conversations.recordBackgroundReport(
-                  report,
-                  (bodySignal) => RunOutputArchiver.answerParts(report.text, bodySignal),
-                  owner.observationController.signal,
-                )
-                if (patch && stillOwned()) this.core.publish(patch)
-              } catch (error) {
-                const unavailable = recordUnavailableBestEffort(error)
-                if (!this.core.disposed) {
-                  recordDiagnostic({
-                    operation: 'native_check',
-                    phase: 'failed',
-                    level: 'warn',
-                    scope: 'run',
-                    sessionId: run.sessionId,
-                    runId: run.id,
-                    agentId: run.agentId,
-                    runtimeBoundary: 'archive',
-                    code: classifyAgentError(error).kind,
-                  })
-                }
-                if (!unavailable.ok && !this.core.disposed && !this.core.drainingForClose) {
-                  throw unavailable.error
-                }
-              }
-            })()
-            owner.backgroundReportTasks?.add(task)
-            try {
-              await task
-            } finally {
-              owner.backgroundReportTasks?.delete(task)
-              if (owner.foregroundExited) owner.release?.()
-            }
-          },
-          recordUncertainEffects: () => {
-            if (!stillOwned()) return
-            this.core.workspaceChanges?.observeUncertainEffects(run.id)
-          },
-          backgroundWorkChanged: () => {
-            if (stillOwned()) {
-              if (owner.foregroundExited)
-                this.core.collaboration.schedulePendingRoutedContinuations()
-              this.core.publish(this.core.conversations.metadataPatch(run.sessionId))
-            }
-          },
-          reportNativeEffects: (report) => {
-            if (this.core.disposed) {
-              try {
-                const shutdown = closingObservation()
-                if (
-                  !shutdown ||
-                  report.runId !== run.id ||
-                  report.generation !== generation ||
-                  report.state !== 'settled' ||
-                  report.reason !== 'native_work_drained'
-                ) {
-                  return
-                }
-                shutdown.drained = true
-                if (shutdown.ended) {
-                  this.core.conversations.recordNativeEffects(run.id, report.state, report.reason)
-                  shutdown.complete()
-                }
-              } catch {
-                if (owner.shutdown) {
-                  owner.shutdown.failed = true
-                  owner.shutdown.complete()
-                }
-              }
-              return
-            }
-            if (!stillOwned() || report.runId !== run.id || report.generation !== generation) return
-            // A-4: When `recordOutputFailure` failed to persist into SQLite (`failureRecordingError`),
-            // retry recording it before settling effects; if it still cannot persist, converge to `unknown`
-            // so SQLite never shows clean `settled` with zero persistence-failure evidence.
-            let effectiveState = report.state
-            let effectiveReason = report.reason
-            if (report.state === 'settled') {
-              if (owner.archiver.failureRecordingError !== undefined) {
-                try {
-                  const failure =
-                    owner.archiver.outputFailure ??
-                    classifyAgentError(owner.archiver.failureRecordingError)
-                  this.core.publish(this.core.conversations.recordOutputFailure(run.id, failure))
-                  if (this.core.conversations.findRun(run.id)?.dispatchPhase === 'ended') {
-                    this.core.publish(
-                      this.core.conversations.settleKnownNativeEnding(run.id, failure),
-                    )
-                  }
-                  owner.archiver.clearFailureRecordingError()
-                  if (owner.backgroundReportRecordingError === undefined) {
-                    this.core.unrecordedArchiveFailures.delete(run.id)
-                  }
-                } catch {
-                  effectiveState = 'unknown'
-                  effectiveReason =
-                    owner.archiver.outputFailure?.message ??
-                    'Output archive failure could not be recorded before native effects settled.'
-                }
-              }
-              if (owner.backgroundReportRecordingError !== undefined) {
-                effectiveState = 'unknown'
-                effectiveReason =
-                  'Background report failure could not be recorded before native effects settled.'
-              }
-            }
-            if (owner.backgroundStop && effectiveState !== 'pending') {
-              this.core.recovery.clearBackgroundStop(owner)
-              if (effectiveState === 'unknown') owner.backgroundStopUnconfirmed = true
-            }
-            const applyTerminalEffects = (
-              stateToCommit: 'settled' | 'unknown' | 'not_dispatched',
-              reasonToCommit?: string,
-            ): boolean => {
-              let committedState: 'settled' | 'unknown' | 'not_dispatched' | undefined
-              try {
-                this.core.publish(
-                  this.core.conversations.recordNativeEffects(
-                    run.id,
-                    stateToCommit,
-                    reasonToCommit,
-                  ),
-                )
-                committedState = stateToCommit
-              } catch {
-                const dbState = this.core.conversations.findRun(run.id)?.nativeEffectsState
-                if (
-                  dbState === 'settled' ||
-                  dbState === 'unknown' ||
-                  dbState === 'not_dispatched'
-                ) {
-                  committedState = dbState
-                }
-              }
-              if (!committedState) return false
-              try {
-                if (committedState === 'unknown') {
-                  for (const patch of applyUnknownNativeEffectsCleanup(this.core, run)) {
-                    this.core.publish(patch)
-                  }
-                }
-                const saved = this.core.conversations.findRun(run.id)
-                if (
-                  committedState === 'settled' &&
-                  (reasonToCommit === 'workflow_input_withheld' ||
-                    reasonToCommit === 'native_turn_not_started') &&
-                  saved &&
-                  !saved.nativeTurnId &&
-                  !saved.nativeOutcome &&
-                  ['not_sent', 'rejected'].includes(saved.dispatchPhase ?? '') &&
-                  this.core.conversations.ownsNativeControl(run.id)
-                ) {
-                  restorePreDispatchBinding(saved, reasonToCommit === 'workflow_input_withheld')
-                }
-                if (committedState === 'settled' && saved) settleDelayedPreDispatchFailure(saved)
-                this.core.publish(this.core.conversations.reconcileCompletedCollaboration(run.id))
-              } finally {
-                release()
-                this.core.collaboration.schedulePendingRoutedContinuations()
-              }
-              return true
-            }
-            if (effectiveState === 'pending') {
-              this.core.publish(
-                this.core.conversations.recordNativeEffects(run.id, 'pending', effectiveReason),
-              )
-              return
-            }
-            if (!applyTerminalEffects(effectiveState, effectiveReason)) {
-              // Persist failed before commit: revoke compound Stop and release the in-memory
-              // observation owner so the session is never permanently wedged in RAM.
-              try {
-                this.core.recovery.safeRevokeCompoundStop(
-                  run.sessionId,
-                  run.id,
-                  'Background work could not be confirmed. Resume when ready, or edit or remove the queued message.',
-                )
-              } finally {
-                release()
-                this.core.collaboration.schedulePendingRoutedContinuations()
-              }
-            }
-          },
-        },
+        ...observation.ports(effectiveRoleId),
         workflow: delegatedWorkflow
           ? { sourceReader: owner.sourceReader }
           : {
@@ -2000,6 +1312,7 @@ export class RunExecutor {
           requestUserInput: (request, ioSignal) =>
             this.core.interactions.requestNativeUserInput(interactionOwner(), request, ioSignal),
         },
+        taskControl: buildTaskControl(this.core, run, () => stillOwned() && !signal.aborted),
         sessionControl: buildRunSessionControlPort({
           core: this.core,
           run,
@@ -2023,6 +1336,10 @@ export class RunExecutor {
       }
 
       const runInput: AgentRunInput = {
+        runPurpose: run.runPurpose,
+        requireBlockingReadOnlyHook:
+          downgradedLead && !isSideChat && !isDirectFrozenWorkflow && !run.delegationId,
+        backgroundOperation: execution.background,
         host,
         runId: run.id,
         sessionId: run.sessionId,
@@ -2101,8 +1418,14 @@ export class RunExecutor {
           )
         }
       }
+      const stage = promptEnvelope.collaborationAuthorization?.stage
+      const formal = stage === 'code_review' || stage === 'plan_review'
+      const auditEntry = this.readOnlyGitSnapshots.get(run.id)
+      if (effectiveTurnWriteAccess === 'read_only')
+        await this.core.freshness.begin(run, cwd, auditEntry, formal, signal)
+      signal.throwIfAborted()
       this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
-      enteredNativeAdapter = true
+      dispatch.enteredNativeAdapter = true
       execution.enteredNativeAdapter = true
 
       let notifiedParentTurnStarted = false
@@ -2114,7 +1437,7 @@ export class RunExecutor {
             event.type === 'text.delta' ||
             event.type === 'tool.started'
           ) {
-            this.core.gate.setRunPreparing(run.sessionId, run.id, false)
+            this.core.liveProjection.setRunPreparing(run.sessionId, run.id, false)
           }
           await archiver.admitEvent(event, 'foreground', signal)
           if (
@@ -2155,7 +1478,7 @@ export class RunExecutor {
           effectiveRoleInstructions,
           signal,
           streamError,
-          runDeliveryPossible,
+          runDeliveryPossible: dispatch.runDeliveryPossible,
           hasRunBackground,
           stillOwned,
           ownsFrozenSourceRoot: () => this.ownsFrozenSourceRoot(run),
@@ -2183,11 +1506,11 @@ export class RunExecutor {
         durationMs: Date.now() - diagnosticStartedAt,
       })
       if (
-        execution.cancelledByUser &&
+        execution.stopRequested &&
         saved &&
         (saved.dispatchPhase === 'not_sent' || saved.dispatchPhase === 'rejected')
       ) {
-        settlePreDispatchUserStop(saved)
+        observation.settlePreDispatchUserStop(saved)
       } else if (saved?.dispatchPhase !== 'ended') {
         this.core.publish(
           this.core.conversations.observationUnavailable(
@@ -2237,8 +1560,8 @@ export class RunExecutor {
       archiver.flushForeground()
       if (this.core.disposed) return
       const failure = classifyAgentError(error)
-      const stopped = execution.cancelledByUser
-      const userStopCancelError = isUserStopCancellationError(error, signal, stopped)
+      const stopped = execution.stopRequested
+      const userStopCancelError = isRequestedStopCancellationError(error, signal, stopped)
       if (
         !userStopCancelError &&
         (failure.kind === 'authentication_required' ||
@@ -2251,14 +1574,14 @@ export class RunExecutor {
       const saved = this.core.conversations.findRun(run.id)
       if (
         !userStopCancelError &&
-        (!enteredNativeAdapter ||
+        (!dispatch.enteredNativeAdapter ||
           saved?.dispatchPhase === 'not_sent' ||
           saved?.dispatchPhase === 'rejected')
       )
         broker.reportFanoutFailure(
           run,
           promptEnvelope,
-          enteredNativeAdapter ? 'execute' : 'preflight',
+          dispatch.enteredNativeAdapter ? 'execute' : 'preflight',
           error,
         )
       // Drain durable terminal output before settling collaboration, preserving completed snapshots.
@@ -2272,7 +1595,7 @@ export class RunExecutor {
         this.core.conversations.finishCollaboration(
           run.id,
           false,
-          execution.cancelledByUser ? 'Stopped by the user.' : failure.message,
+          execution.stopRequested ? 'Stopped by the user.' : failure.message,
         )
       }
       recordDiagnostic({
@@ -2293,10 +1616,10 @@ export class RunExecutor {
         durationMs: Date.now() - diagnosticStartedAt,
       })
       if (
-        !enteredNativeAdapter &&
+        !dispatch.enteredNativeAdapter &&
         userStopCancelError &&
         saved?.status === 'interrupted' &&
-        saved.failureKind === 'user_stopped'
+        isStopFailure(saved.failureKind)
       ) {
         if (saved.nativeEffectsState === 'pending') {
           this.core.publish(
@@ -2317,12 +1640,12 @@ export class RunExecutor {
         }
         const drainedSaved = this.core.conversations.findRun(run.id)
         const completedWithAnswer =
-          !execution.cancelledByUser &&
+          !execution.stopRequested &&
           drainedSaved?.nativeOutcome === 'completed' &&
           !archiver.outputFailure &&
           this.core.conversations.hasCompleteResponse(run.id)
         this.core.publish(
-          execution.cancelledByUser
+          execution.stopRequested
             ? this.core.conversations.settleKnownNativeEnding(run.id, archiver.outputFailure)
             : completedWithAnswer
               ? this.core.conversations.settleKnownNativeEnding(run.id)
@@ -2333,18 +1656,18 @@ export class RunExecutor {
         )
         this.core.gate.recordSettledBatchSandboxFailure(run.id)
         const completedReceipt = archiver.completedNativeReceipt
-        if (completedReceipt && !execution.cancelledByUser) {
+        if (completedReceipt && !execution.stopRequested) {
           this.reconcileOwnedCompletedCollaboration(run.id, completedReceipt)
         }
       } else if (saved?.dispatchPhase === 'rejected' || saved?.dispatchPhase === 'not_sent') {
         if (
-          execution.cancelledByUser &&
+          execution.stopRequested &&
           userStopCancelError &&
           !archiver.outputFailure &&
           saved.status === 'interrupted' &&
-          saved.failureKind === 'user_stopped'
+          isStopFailure(saved.failureKind)
         ) {
-          settlePreDispatchUserStop(saved)
+          observation.settlePreDispatchUserStop(saved)
           return
         }
         this.core.publish(
@@ -2356,7 +1679,7 @@ export class RunExecutor {
           .some((item) => item.request.operationId === run.id)
         const provenUnsentWithheld =
           error instanceof NativeInputWithheldError &&
-          (!runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
+          (!dispatch.runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
           !ownPendingInteraction
@@ -2366,12 +1689,12 @@ export class RunExecutor {
           (saved.nativeEffectsState === undefined ||
             ['not_dispatched', 'settled'].includes(saved.nativeEffectsState))
         if (withheldSettled)
-          restorePreDispatchBinding(this.core.conversations.findRun(run.id)!, true)
+          observation.restorePreDispatchBinding(this.core.conversations.findRun(run.id)!, true)
         const currentContext = isEphemeralCold
           ? undefined
           : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
         const preDispatchProvenUnsent =
-          (!runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
+          (!dispatch.runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
           !hasRunBackground() &&
@@ -2396,7 +1719,7 @@ export class RunExecutor {
           (!refreshedEffectsState || ['not_dispatched', 'settled'].includes(refreshedEffectsState))
         const awaitingDelayedPhysicalSettlement = Boolean(
           !provenUnsent &&
-          (!runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
+          (!dispatch.runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
           !ownPendingInteraction &&
@@ -2409,7 +1732,7 @@ export class RunExecutor {
               ? ('archived' as const)
               : undefined
         if (awaitingDelayedPhysicalSettlement) {
-          pendingPreDispatchFailure = {
+          dispatch.pendingPreDispatchFailure = {
             kind: failure.kind,
             message: failure.message,
             nativeRejectionKind,
@@ -2428,7 +1751,7 @@ export class RunExecutor {
           saved.dispatchPhase === 'not_sent' &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
-          !runDeliveryPossible &&
+          !dispatch.runDeliveryPossible &&
           !hasRunBackground()
         if (capacityRefusedBeforeStartup) {
           this.core.publish(
@@ -2465,9 +1788,9 @@ export class RunExecutor {
                   saved.dispatchPhase === 'rejected' &&
                   !saved.nativeTurnId &&
                   !saved.nativeOutcome &&
-                  !runDeliveryPossible))) ||
+                  !dispatch.runDeliveryPossible))) ||
               capacityRefusedBeforeStartup))
-        settlePreDispatchFailure(
+        observation.settlePreDispatchFailure(
           saved,
           {
             kind: failure.kind,
@@ -2490,10 +1813,10 @@ export class RunExecutor {
         )
       }
     } finally {
-      this.core.gate.setRunPreparing(run.sessionId, run.id, false)
+      this.core.liveProjection.setRunPreparing(run.sessionId, run.id, false)
       archiver.flushForeground()
       owner.foregroundExited = true
-      release()
+      observation.release()
       if (!this.core.nativeObservations.has(run.id)) this.activeWriteCheckouts.delete(run.id)
     }
   }

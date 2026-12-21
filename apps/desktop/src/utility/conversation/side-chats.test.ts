@@ -1291,7 +1291,7 @@ describe('discardEmptySideChat guards and nativeMetadataChanged emission', () =>
   })
 })
 
-describe('Priority-scored MAX_ADAPTER_SLOTS = 8 idle eviction', () => {
+describe('Priority-scored idle eviction under twelve-slot pressure', () => {
   it('evicts uninterested side chats (0) before uninterested main (1), interested side chat (2), and interested/parent main (3)', async () => {
     const f = await createFixture()
 
@@ -1300,37 +1300,13 @@ describe('Priority-scored MAX_ADAPTER_SLOTS = 8 idle eviction', () => {
     const mainUninterested = f.createMainSession('Main uninterested')
     const sideInterested = (await f.createSideChat(mainInterested)).sideChat.id
     const sideUninterested = (await f.createSideChat(mainUninterested)).sideChat.id
-    const mainInterested2 = f.createMainSession('Main interested 2')
-    const mainInterested3 = f.createMainSession('Main interested 3')
-    const mainInterested4 = f.createMainSession('Main interested 4')
-
-    // Warm 8 idle adapter slots in REVERSE eviction priority order so FIFO would fail.
-    for (const id of [
-      mainInterested,
-      mainInterested2,
-      mainInterested3,
-      mainInterested4,
-      mainParent,
-      sideInterested,
-      mainUninterested,
-      sideUninterested,
-    ]) {
-      // oxlint-disable-next-line no-await-in-loop -- Establish exact Map insertion order.
+    // Keep eight unrelated owners pinned. Only four idle entries can stay warm.
+    const held = Array.from({ length: 8 }, (_, i) => f.createMainSession(`Held ${i}`))
+    for (const id of [mainParent, sideInterested, mainUninterested, sideUninterested]) {
+      // oxlint-disable-next-line no-await-in-loop -- Reverse eviction priority in insertion order.
       await f.sendAndSettle(id, `Warm slot for ${id}`)
     }
-    expect(f.conversation.diagnostics().adapterSlots).toBe(8)
-    expect(mockState.disposedAdapters).toHaveLength(0)
-
-    // Mark mainInterested* and sideInterested as visible/interested.
-    // mainParent is NOT in interestedSessionIds, so it is protected ONLY as acquiringParentId (score 3).
-    f.conversation.setInterests([
-      mainInterested,
-      mainInterested2,
-      mainInterested3,
-      mainInterested4,
-      sideInterested,
-    ])
-
+    f.conversation.setInterests([sideInterested])
     // Create 4 new side chats under mainParent and hold each run active so newly acquired slots stay busy.
     const children = [
       (await f.createSideChat(mainParent)).sideChat.id,
@@ -1352,6 +1328,9 @@ describe('Priority-scored MAX_ADAPTER_SLOTS = 8 idle eviction', () => {
       await vi.waitFor(() => expect(mockState.heldRuns.has(sessionId)).toBe(true), { interval: 5 })
     }
 
+    await Promise.all(held.map(acquireAndHold))
+    expect(f.conversation.diagnostics().adapterSlots).toBe(12)
+    expect(mockState.disposedAdapters).toHaveLength(0)
     // Eviction 1: must evict score 0 (uninterested side chat).
     await acquireAndHold(children[0]!)
     expect(mockState.disposedAdapters.map((d) => d.sessionId)).toEqual([sideUninterested])
@@ -1363,7 +1342,7 @@ describe('Priority-scored MAX_ADAPTER_SLOTS = 8 idle eviction', () => {
       mainUninterested,
     ])
 
-    // Eviction 3: must evict score 2 (interested side chat), NOT mainInterested or mainParent (score 3).
+    // Eviction 3: must evict score 2 (interested side chat), NOT mainParent (score 3).
     await acquireAndHold(children[2]!)
     expect(mockState.disposedAdapters.map((d) => d.sessionId)).toEqual([
       sideUninterested,
@@ -1371,17 +1350,17 @@ describe('Priority-scored MAX_ADAPTER_SLOTS = 8 idle eviction', () => {
       sideInterested,
     ])
 
-    // Eviction 4: only score-3 slots (mainInterested, mainParent) remain idle; first score-3 slot evicts, mainParent survives.
+    // Eviction 4: the acquiring parent is the last eligible idle entry.
     await acquireAndHold(children[3]!)
     expect(mockState.disposedAdapters.map((d) => d.sessionId)).toEqual([
       sideUninterested,
       mainUninterested,
       sideInterested,
-      mainInterested,
+      mainParent,
     ])
-    expect(f.conversation.diagnostics().adapterSlots).toBe(8)
+    expect(f.conversation.diagnostics().adapterSlots).toBe(12)
 
-    for (const id of children) mockState.heldRuns.get(id)?.release()
+    for (const id of [...held, ...children]) mockState.heldRuns.get(id)?.release()
     await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0), {
       interval: 5,
     })

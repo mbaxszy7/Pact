@@ -1,6 +1,6 @@
 import { expect, type ElectronApplication, type Page } from '@playwright/test'
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -418,8 +418,16 @@ test('writable role edits enforce Git session approval, 6/6 limit, non-Git Undo 
       collaborationActionReceiptId: prepReview.receipt.id,
     })
     db.conversationRepository.recordWorkflowReview(reviewRun.run.id, { verdict: 'accepted' })
+    db.conversationRepository.writes.save({
+      runId: reviewRun.run.id,
+      checkoutId: createHash('sha256').update(gitDir).digest('hex'),
+      formal: true,
+      verified: true,
+      completion: '{}',
+    })
     finishSeed(reviewRun.run.id, 'codex', 'Approved Plan v1.')
     db.conversationRepository.finishCollaboration(reviewRun.run.id, true)
+    expect(db.conversationRepository.collaboration(planSessionId)?.status).toBe('ready')
   } finally {
     db.close()
   }

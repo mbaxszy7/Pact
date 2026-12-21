@@ -30,6 +30,7 @@ import {
   conversationInputBatches,
   conversationMessageImages,
   conversationMessages,
+  conversationRunSourceRefs,
   roleDelegations,
   sessionRoles,
   sessions,
@@ -833,19 +834,23 @@ export function excludeDeliveredReports(
     ? sql`EXISTS (
    SELECT 1 FROM agent_runs receipt
    JOIN conversation_run_source_refs ref ON ref.run_id=receipt.id AND ref.source_message_id=${conversationMessages.id}
-   WHERE receipt.id=d.resume_lead_run_id AND receipt.session_id=d.session_id
+   JOIN result_deliveries delivered ON delivered.delivery_run_id=receipt.id AND delivered.task_id=d.id
+     AND delivered.origin_run_id=d.parent_run_id AND delivered.lead_delivery_state='accepted'
+   WHERE receipt.session_id=d.session_id
     AND receipt.role_id='lead' AND receipt.agent_id=${agentId} AND receipt.native_turn_id IS NOT NULL
     AND receipt.binding_generation=${context.bindingGeneration} AND receipt.native_session_id=${context.nativeSessionId}
     AND receipt.status='completed' AND receipt.native_outcome='completed' AND receipt.control_disposition<>'abandoned'
-    AND receipt.fork_source_run_id IS NULL AND receipt.user_message_id=d.root_user_message_id
+    AND receipt.fork_source_run_id IS NULL
     AND ref.batch_id IS NULL)`
     : sql`0`
-  if (!parentId && !context?.nativeSessionId) return undefined
   return sql`NOT EXISTS (
      SELECT 1 FROM role_delegations d
      WHERE d.id=${agentRuns.delegationId} AND d.specialist_run_id=${agentRuns.id}
-       AND d.session_id=${sessionId} AND d.status='completed'
-       AND (d.parent_run_id=${parentId ?? null} OR ${received})
+       AND d.session_id=${sessionId}
+       AND ((d.status='completed' AND (d.parent_run_id=${parentId ?? null} OR ${received})) OR
+         (d.capability='read_only' AND NOT EXISTS(SELECT 1 FROM workflow_turns wf WHERE wf.run_id=d.parent_run_id)
+          AND (d.status='running' OR EXISTS(SELECT 1 FROM result_deliveries rd WHERE rd.task_id=d.id AND rd.session_id=d.session_id
+            AND rd.lead_delivery_state IN ('pending','claimed')))))
        AND ${conversationMessages.id}=(SELECT m.id FROM conversation_messages m
          WHERE m.run_id=d.specialist_run_id AND m.role='assistant' AND m.is_visible=1
          ORDER BY m.sequence DESC LIMIT 1)
@@ -866,7 +871,9 @@ function previousReports(runId: string, specialistId?: string, firstOrdinal = 1)
  FROM agent_runs current
  CROSS JOIN role_delegations d ${specialistId ? sql`INDEXED BY role_delegations_specialist_run_idx` : sql`INDEXED BY role_delegations_session_root_ordinal_idx`}
    ON d.session_id=current.session_id AND d.root_user_message_id=current.user_message_id
- CROSS JOIN agent_runs previous ON previous.id=d.resume_lead_run_id AND previous.session_id=d.session_id
+ CROSS JOIN result_deliveries receipt ON receipt.task_id=d.id AND receipt.origin_run_id=d.parent_run_id
+   AND receipt.lead_delivery_state='accepted'
+ CROSS JOIN agent_runs previous ON previous.id=receipt.delivery_run_id AND previous.session_id=d.session_id
  CROSS JOIN agent_runs specialist ON specialist.id=d.specialist_run_id AND specialist.delegation_id=d.id AND specialist.session_id=d.session_id
  CROSS JOIN conversation_messages m ON m.session_id=d.session_id AND m.run_id=specialist.id
  CROSS JOIN conversation_run_source_refs ref ON ref.run_id=previous.id AND ref.batch_id IS NULL AND ref.source_message_id=m.id
@@ -1087,4 +1094,66 @@ export function recordContinuedInNewThreadFallback(
       userMessageSequence: userMsgRow?.sequence,
     }
   })
+}
+
+// Resolve the exact sealed report independently of the chronological handoff page.
+export function freezeReportRef(
+  host: ConversationRepositoryHost,
+  transaction: ConversationRepositoryHost['database'],
+  runId: string,
+  row: typeof roleDelegations.$inferSelect,
+): CollaborationDocument | undefined {
+  if (!row.specialistRunId) return undefined
+  const specialistRun = host.findRun(row.specialistRunId)
+  if (!specialistRun?.responseMessageId) return undefined
+  const doc = host.messageDocument(row.sessionId, specialistRun.id, specialistRun.responseMessageId)
+  if (!doc) return undefined
+  const existingRef = transaction
+    .select({
+      sourceRevision: conversationRunSourceRefs.sourceRevision,
+      batchId: conversationRunSourceRefs.batchId,
+      documentsJson: conversationRunSourceRefs.documentsJson,
+    })
+    .from(conversationRunSourceRefs)
+    .where(
+      and(
+        eq(conversationRunSourceRefs.runId, runId),
+        eq(conversationRunSourceRefs.sourceMessageId, specialistRun.responseMessageId),
+      ),
+    )
+    .get()
+  const existingDocs: unknown[] = []
+  if (existingRef?.documentsJson) {
+    try {
+      const parsed: unknown = JSON.parse(existingRef.documentsJson)
+      if (Array.isArray(parsed)) {
+        existingDocs.push(...parsed)
+      }
+    } catch {
+      // Ignore malformed legacy document metadata and append reportRef cleanly.
+    }
+  }
+  const alreadyHasReport = existingDocs.some((entry) => {
+    if (!entry || typeof entry !== 'object') return false
+    const source: unknown = Reflect.get(entry, 'source')
+    return Boolean(source && typeof source === 'object' && Reflect.get(source, 'id') === doc.id)
+  })
+  const mergedDocumentsJson = alreadyHasReport
+    ? existingRef!.documentsJson
+    : JSON.stringify([...existingDocs, { key: 'body', source: doc }])
+  transaction
+    .insert(conversationRunSourceRefs)
+    .values({
+      runId,
+      sourceMessageId: specialistRun.responseMessageId,
+      sourceRevision: existingRef?.sourceRevision ?? 1,
+      batchId: existingRef?.batchId ?? null,
+      documentsJson: mergedDocumentsJson,
+    })
+    .onConflictDoUpdate({
+      target: [conversationRunSourceRefs.runId, conversationRunSourceRefs.sourceMessageId],
+      set: { documentsJson: mergedDocumentsJson },
+    })
+    .run()
+  return doc
 }

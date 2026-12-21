@@ -1,6 +1,11 @@
 import { expect, it } from 'vitest'
 
-import { conversationStreamTraceSchema, runtimeHealthSchema, STREAM_TRACE_BYTES } from './index.js'
+import {
+  conversationStreamTraceSchema,
+  runtimeHealthSchema,
+  STREAM_TRACE_BYTES,
+  MAX_AGENT_OPERATIONS,
+} from './index.js'
 
 const trace = () => ({
   runId: crypto.randomUUID(),
@@ -80,11 +85,12 @@ it('keeps the fixed diagnostic finite, bounded and free of output or native para
   ).toBe(false)
 })
 it('rejects duplicate, excessive and inconsistent health identities while preserving legacy health', () => {
-  const base = health(Array.from({ length: 9 }, trace))
+  const base = health(Array.from({ length: MAX_AGENT_OPERATIONS + 1 }, trace))
   expect(runtimeHealthSchema.safeParse(base).success).toBe(true)
-  expect(runtimeHealthSchema.safeParse(health(Array.from({ length: 10 }, trace))).success).toBe(
-    false,
-  )
+  expect(
+    runtimeHealthSchema.safeParse(health(Array.from({ length: MAX_AGENT_OPERATIONS + 2 }, trace)))
+      .success,
+  ).toBe(false)
   expect(
     runtimeHealthSchema.safeParse(
       health([base.conversation.streamTraces[0]!, base.conversation.streamTraces[0]!]),

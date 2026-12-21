@@ -26,6 +26,7 @@ import {
   AGY_IDLE_CONNECTION_TIMEOUT_MS,
   AGY_INITIALIZATION_TIMEOUT_MS,
   AGY_MAX_CONTEXTS,
+  AGY_BACKGROUND_CONTEXTS,
   DisposedSpawnCloseError,
   agyProcessEnvironment,
   buildAgySpawnArgs,
@@ -44,6 +45,11 @@ export class AgyAcpConnectionPool {
   private readonly entries = new Map<string, PooledConnectionEntry>()
   private readonly retiringEntries = new Set<PooledConnectionEntry>()
   private readonly unconfirmedClosedSessions = new Set<string>()
+  private readonly backgroundLeases = new Set<symbol>()
+  private readonly runLeases = new Map<symbol, string>()
+  holdsRun(runId: string) {
+    return [...this.runLeases.values()].includes(runId)
+  }
   private readonly pendingLeaseReservations = new Set<symbol>()
   private readonly capacityWaiters = new Set<PoolCapacityWaiter>()
   private readonly physicalOperationListeners = new Set<
@@ -109,6 +115,19 @@ export class AgyAcpConnectionPool {
     return false
   }
 
+  whenPhysicallyReleased(): Promise<void> | undefined {
+    const closing = new Set([
+      ...this.activeClosingConnections,
+      ...this.unconfirmedClosingConnections,
+    ])
+    const exits = [...closing].filter((connection) => !connection.isPhysicallyReleased)
+    return exits.length
+      ? Promise.all(exits.map((connection) => connection.whenPhysicallyReleased())).then(
+          () => undefined,
+        )
+      : undefined
+  }
+
   get unconfirmedClosingCount(): number {
     return this.unconfirmedClosingConnections.size
   }
@@ -123,6 +142,10 @@ export class AgyAcpConnectionPool {
 
   hasUnconfirmedClosedSession(sessionId: string): boolean {
     return this.unconfirmedClosedSessions.has(sessionId)
+  }
+
+  get backgroundLeaseCount(): number {
+    return this.backgroundLeases.size
   }
 
   get activeLeaseCount(): number {
@@ -269,6 +292,11 @@ export class AgyAcpConnectionPool {
         )
       }
     }
+    if (input.backgroundOperation && this.backgroundLeaseCount >= AGY_BACKGROUND_CONTEXTS) {
+      throw new NativeCapacityError(
+        'Antigravity background capacity is occupied. Two contexts are reserved for interactive work.',
+      )
+    }
     if (this.activeLeaseCount >= AGY_MAX_CONTEXTS) {
       throw new NativeCapacityError(
         'Antigravity has too many active native contexts. Wait for one to settle; no new task was submitted.',
@@ -277,6 +305,8 @@ export class AgyAcpConnectionPool {
 
     const leaseToken = Symbol('agy-pool-lease')
     this.pendingLeaseReservations.add(leaseToken)
+    if (input.runId) this.runLeases.set(leaseToken, input.runId)
+    if (input.backgroundOperation) this.backgroundLeases.add(leaseToken)
 
     let canonicalCwd: string
     let pooledEntry: PooledConnectionEntry
@@ -405,6 +435,8 @@ export class AgyAcpConnectionPool {
       pooledEntry.activeLeases.add(leaseToken)
     } catch (error) {
       this.pendingLeaseReservations.delete(leaseToken)
+      this.runLeases.delete(leaseToken)
+      this.backgroundLeases.delete(leaseToken)
       throw error
     }
 
@@ -413,6 +445,8 @@ export class AgyAcpConnectionPool {
       if (released) return
       released = true
       pooledEntry.activeLeases.delete(leaseToken)
+      this.runLeases.delete(leaseToken)
+      this.backgroundLeases.delete(leaseToken)
       this.onEntryUpdated(pooledEntry)
     }
 
@@ -870,6 +904,7 @@ export class AgyAcpConnectionPool {
         this.retiringEntries.clear()
         this.unconfirmedClosedSessions.clear()
         this.pendingLeaseReservations.clear()
+        this.backgroundLeases.clear()
         this.physicalOperationListeners.clear()
         this.rejectAllCapacityWaiters(
           new AgentExecutionError('agent_process_crash', 'Antigravity is shutting down.', false),

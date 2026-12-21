@@ -3338,6 +3338,57 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(screen.queryByRole('button', { name: 'Stop Editor response' })).toBeNull()
   })
 
+  it('keeps Lead Composer unlocked with writer-active placeholder when a delegated writer runs or waits for write lease', () => {
+    const base = fixture()
+    const writerContext = {
+      sessionId: base.session.id,
+      agentId: 'codex' as const,
+      roleId: 'role-coder',
+      state: 'active' as const,
+      nativeSessionId: 'native-coder-1',
+      continuationState: 'responding' as const,
+      updatedAt: base.session.createdAt,
+    }
+    const waitingWrite = {
+      id: 'del-waiting-write',
+      sessionId: base.session.id,
+      rootUserMessageId: 'user-msg-1',
+      parentRunId: 'lead-run-1',
+      nativeCallId: 'call-waiting-write',
+      turnSequenceOrdinal: 1,
+      targetRoleId: 'role-coder',
+      targetRoleSlug: 'coder',
+      targetRoleDisplayName: 'Coder',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex' as const,
+      capability: 'write' as const,
+      turnWriteAccess: 'write' as const,
+      goal: 'Refactor retry loop',
+      doneCriteria: 'Tests pass',
+      status: 'approved' as const,
+      waitingForWriteLease: true,
+      createdAt: base.session.createdAt,
+      updatedAt: base.session.createdAt,
+    }
+    render(
+      <ConversationView
+        {...base}
+        snapshot={{
+          ...base.snapshot!,
+          writerActiveReadOnly: true,
+          nativeContexts: [writerContext],
+          delegations: [waitingWrite],
+        }}
+      />,
+    )
+    const composer = screen.getByRole('combobox', { name: 'Message' })
+    expect(composer.getAttribute('aria-disabled')).toBe('false')
+    expect(composer.getAttribute('data-placeholder')).toBe(
+      'Files are being updated — message Lead anytime (read-only while edits finish)…',
+    )
+    expect(screen.queryByRole('button', { name: /Stop .*response/i })).toBeNull()
+  })
+
   it('renders neutral Stopped Work Log and keeps Stopping button visible without warning cards during clean user stop', () => {
     const base = fixture()
     const userId = crypto.randomUUID()

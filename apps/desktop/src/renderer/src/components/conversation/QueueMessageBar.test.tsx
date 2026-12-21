@@ -352,4 +352,97 @@ describe('QueueMessageBar compact floating tray states', () => {
     expect(screen.getByRole('button', { name: 'Queued message actions' })).toBeTruthy()
     expect(onCheckStatus).not.toHaveBeenCalled()
   })
+
+  it('renders unified Waiting to edit / 等待写入 copy when queued direct @write-role waits for workspace write lease', async () => {
+    stubLocale('en')
+    const onRemove = vi.fn<() => Promise<boolean>>(async () => true)
+    const writeLeaseQueueInput = {
+      id: '99999999-9999-4999-8999-999999999999',
+      revision: 1,
+      recipient: 'claude' as const,
+      preview: '@coder update the auth middleware timeout',
+      workflowCommand: false,
+      state: 'queued' as const,
+      waitingForWriteLease: true,
+      imageCount: 0,
+      commentCount: 0,
+      skillCount: 0,
+    }
+
+    const { container, unmount } = render(
+      <LocaleProvider>
+        <QueueMessageBar
+          queue={{ enabled: true, revision: 1, input: writeLeaseQueueInput }}
+          sessionSettings={{
+            ...sessionSettingsFixture,
+            roles: [
+              ...sessionSettingsFixture.roles,
+              {
+                id: 'role-coder',
+                slug: 'coder',
+                isBuiltin: false,
+                displayName: 'Coder',
+                specialty: 'Implement code changes',
+                capability: 'write',
+                writeScope: null,
+                agentId: 'claude',
+                model: null,
+                effort: null,
+                speed: 'native',
+                instructions: '',
+                position: 2,
+                definitionRevision: 1,
+              },
+            ],
+          }}
+          pending={false}
+          disabled={false}
+          showSteer={false}
+          canSteer={false}
+          steerUnavailableReason=""
+          onSteer={async () => true}
+          onEdit={async () => true}
+          onRemove={onRemove}
+          onResume={async () => true}
+          onSetEnabled={async () => true}
+        />
+      </LocaleProvider>,
+    )
+
+    await waitFor(() => expect(screen.getByText('Waiting to edit')).toBeTruthy())
+    expect(screen.getByText('@coder')).toBeTruthy()
+    expect(screen.queryByText('@advisor')).toBeNull()
+    expect(screen.getByText('Waiting for current file edits to finish…')).toBeTruthy()
+    expect(screen.queryByText(/Waiting for background work/u)).toBeNull()
+    expect(container.querySelector('[data-pact-queue-wait="write_lease"]')).not.toBeNull()
+    const removeButton = screen.getByRole('button', { name: 'Remove queued message' })
+    expect(removeButton.hasAttribute('disabled')).toBe(false)
+    fireEvent.click(removeButton)
+    expect(onRemove).toHaveBeenCalledOnce()
+
+    unmount()
+    stubLocale('zh-Hans')
+    render(
+      <LocaleProvider>
+        <QueueMessageBar
+          queue={{ enabled: true, revision: 1, input: writeLeaseQueueInput }}
+          sessionSettings={sessionSettingsFixture}
+          pending={false}
+          disabled={false}
+          showSteer={false}
+          canSteer={false}
+          steerUnavailableReason=""
+          onSteer={async () => true}
+          onEdit={async () => true}
+          onRemove={async () => true}
+          onResume={async () => true}
+          onSetEnabled={async () => true}
+        />
+      </LocaleProvider>,
+    )
+
+    await waitFor(() => expect(screen.getByText('等待写入')).toBeTruthy())
+    expect(screen.getByText('正在等待当前文件修改完成…')).toBeTruthy()
+    expect(screen.queryByText(/等待后台工作/u)).toBeNull()
+  })
 })

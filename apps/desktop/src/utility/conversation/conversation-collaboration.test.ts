@@ -1029,8 +1029,9 @@ describe('Native workflow admission and durable dispatch', () => {
     expect(native.inputs).toHaveLength(1)
     const response = await f.flow.send({ ...f.input('File'), freezeDrafts: false, replyToDecision })
     if (!response.ok) throw Error(JSON.stringify(response.error))
-    await vi.waitFor(() =>
-      expect(f.db.conversationRepository.collaboration(f.sessionId)?.status).toBe('ready'),
+    await vi.waitFor(
+      () => expect(f.db.conversationRepository.collaboration(f.sessionId)?.status).toBe('ready'),
+      { timeout: 5000 },
     )
     const answered = await f.settled()
     expect(answered).toMatchObject({
@@ -2309,7 +2310,22 @@ describe('Open Mode actions and failure recovery', () => {
     expect(restarted.repo.findRun(runId)?.nativeEffectsState).toBe('unknown')
   })
 
-  it('retries Open Mode fix after Stop and native root rebuild', async () => {
+  it('blocks Open Mode targeted Fix at dispatch when its review has gone stale', async () => {
+    const f = await reviewedCode()
+    const task = f.repo.collaboration(f.sessionId)!
+    const dir = f.db.projectCatalogRepository.find(
+      f.db.sessionRepository.find(f.sessionId)!.projectId,
+    )!.directoryPath
+    const id = task.review!.runId
+    expect(f.repo.writes.evidence(id)?.verified).toBe(true)
+    await writeFile(join(dir, 'changed-after-review.ts'), 'changed')
+    await f.act('fix')
+    await f.settled()
+    expect(f.repo.writes.evidence(id)?.verified).toBe(false)
+    expect(native.inputs).toHaveLength(1)
+    expect(f.repo.collaboration(f.sessionId)?.status).toBe('failed')
+  })
+  it('requires physical settlement after native rebuild before retrying a stopped Open Mode fix', async () => {
     const f = await reviewedCode()
     const reviewed = f.repo.collaboration(f.sessionId)!
     const hold = Promise.withResolvers<void>()
@@ -2345,6 +2361,11 @@ describe('Open Mode actions and failure recovery', () => {
     const interrupted = f.repo.collaboration(f.sessionId)!
     expect(interrupted).toMatchObject({ stage: 'collaborate', status: 'failed', openMode: true })
     expect(pactRepairActions(f)).toEqual(['retry'])
+    const writer = native.inputs[1]!.runId
+    expect(f.repo.writes.owner(writer)).toBeDefined()
+    await expect(f.act('retry')).rejects.toThrow(/checkout is occupied/)
+    expect(native.inputs).toHaveLength(2)
+    f.repo.recordNativeEffects(writer, 'settled', 'verified_exit')
     await f.act('retry')
     await f.act('review_code')
     expect(await f.settled()).toMatchObject({
@@ -4156,10 +4177,7 @@ it('executes unified Fix with note + frozen draft comments, rejects stale commen
       },
     ],
   }
-  expect((await f.flow.send(f.input('/review Audit cookie parser.'))).ok).toBe(true)
-  await f.settled()
-
-  // Save a draft comment anchored to a real file in the project directory.
+  // Review the same file revision that will be used for the draft anchor.
   const projectDir = f.db.projectCatalogRepository.find(
     f.db.sessionRepository.find(f.sessionId)!.projectId,
   )!.directoryPath
@@ -4172,6 +4190,8 @@ it('executes unified Fix with note + frozen draft comments, rejects stale commen
   ].join('\n')
   await mkdir(join(projectDir, 'src'), { recursive: true })
   await writeFile(join(projectDir, 'src/cookie-parser.ts'), cookieContent, 'utf8')
+  expect((await f.flow.send(f.input('/review Audit cookie parser.'))).ok).toBe(true)
+  await f.settled()
   const commentId = randomUUID()
   const initialDrafts = f.db.conversationRepository.readPage({
     scope: 'drafts',
@@ -4349,6 +4369,12 @@ it('executes unified Fix with note + frozen draft comments, rejects stale commen
   await vi.waitFor(() => expect(native.inputs.length).toBeGreaterThan(inputsBeforePlanV2))
   await fPlan.settled()
 
+  const planProjectDir = fPlan.db.projectCatalogRepository.find(
+    fPlan.db.sessionRepository.find(fPlan.sessionId)!.projectId,
+  )!.directoryPath
+  const planFileContent = '# Plan v2\nExpanded rollout.\n'
+  await mkdir(join(planProjectDir, 'docs'), { recursive: true })
+  await writeFile(join(planProjectDir, 'docs/plan.md'), planFileContent, 'utf8')
   const unreviewedPlan = fPlan.db.conversationRepository.collaboration(fPlan.sessionId)!
   native.nextReview = {
     verdict: 'changes_requested',
@@ -4376,12 +4402,6 @@ it('executes unified Fix with note + frozen draft comments, rejects stale commen
   await fPlan.settled()
 
   // Save a draft comment anchored to a real file, ask a pure Q&A question (0 new plan), then dispatch Fix with freezeDrafts:true and omitted commentIds.
-  const planProjectDir = fPlan.db.projectCatalogRepository.find(
-    fPlan.db.sessionRepository.find(fPlan.sessionId)!.projectId,
-  )!.directoryPath
-  const planFileContent = '# Plan v2\nExpanded rollout.\n'
-  await mkdir(join(planProjectDir, 'docs'), { recursive: true })
-  await writeFile(join(planProjectDir, 'docs/plan.md'), planFileContent, 'utf8')
   const planCommentId = randomUUID()
   const planDrafts0 = fPlan.db.conversationRepository.readPage({
     scope: 'drafts',

@@ -42,6 +42,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { ActiveNativeTitleSync, NativeInteractionOwner } from '../conversation-types'
 
 import { AgentExecutionError } from '../agent-execution-error'
+import { adapterKeyForSlot, persistentRoleSuffix } from '../conversation-types'
 
 const MAX_NATIVE_TITLE_SYNCS = 5
 
@@ -54,7 +55,7 @@ export class InteractionAndTitleCoordinator {
     nativeSessionId: string,
     bindingGeneration: number,
   ): void {
-    const cached = this.core.adapters.get(`${sessionId}:codex`)
+    const cached = this.core.adapters.get(adapterKeyForSlot(sessionId, 'codex'))
     const binding = this.core.conversations.nativeContext(sessionId, 'codex')
     if (
       this.core.disposed ||
@@ -73,7 +74,7 @@ export class InteractionAndTitleCoordinator {
   private nativeTitleState(sessionId: string, adapter: AgentAdapter) {
     if (this.core.gate.nativeQuitSealed()) return undefined
     if (this.core.conversations.archives.blocksSession(sessionId)) return undefined
-    const cached = this.core.adapters.get(`${sessionId}:codex`)
+    const cached = this.core.adapters.get(adapterKeyForSlot(sessionId, 'codex'))
     if (this.core.disposed || cached?.adapter !== adapter || !adapter.setNativeTitle)
       return undefined
     const session = this.core.sessions.find(sessionId)
@@ -125,7 +126,7 @@ export class InteractionAndTitleCoordinator {
   scheduleNativeTitleSync(sessionId: string): void {
     if (this.core.gate.nativeQuitSealed()) return
     if (this.core.conversations.archives.blocksSession(sessionId)) return
-    const cached = this.core.adapters.get(`${sessionId}:codex`)
+    const cached = this.core.adapters.get(adapterKeyForSlot(sessionId, 'codex'))
     if (!cached?.adapter.setNativeTitle || this.core.disposed) return
     const state = this.nativeTitleState(sessionId, cached.adapter)
     if (!state) return
@@ -229,7 +230,9 @@ export class InteractionAndTitleCoordinator {
         pending.executorId,
       )
     ) {
-      const adapter = this.core.adapters.get(`${pending.sessionId}:${pending.agentId}`)?.adapter
+      const adapter = this.core.adapters.get(
+        adapterKeyForSlot(pending.sessionId, pending.agentId, persistentRoleSuffix(pending.roleId)),
+      )?.adapter
       return (
         pending.bindingGeneration === 1 &&
         (adapter?.hasActiveBackgroundWork?.(pending.operationId, pending.executorId) === true ||
@@ -715,7 +718,7 @@ export class InteractionAndTitleCoordinator {
       const checkDraftRecovery = (): boolean =>
         this.core.conversations.nativeRecoveryBlocksInput(
           input.sessionId,
-          this.core.activeExecutions.has(input.sessionId)
+          this.core.activeExecutions.hasAnyExecution(input.sessionId)
             ? 'live_background_queue'
             : 'interactive_send',
         )
@@ -747,7 +750,7 @@ export class InteractionAndTitleCoordinator {
       if (
         this.core.conversations.nativeRecoveryBlocksInput(
           input.sessionId,
-          this.core.activeExecutions.has(input.sessionId)
+          this.core.activeExecutions.hasAnyExecution(input.sessionId)
             ? 'live_background_queue'
             : 'interactive_send',
         )

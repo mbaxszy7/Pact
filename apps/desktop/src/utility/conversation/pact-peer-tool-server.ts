@@ -7,6 +7,7 @@ import type {
   RunWorkflowSink,
 } from '@pact/agent-runtime'
 
+import { isTaskTool } from '@pact/contracts'
 import {
   LEAD_ROLE_ID,
   LEAD_DELEGATION_MCP_INSTRUCTION,
@@ -70,6 +71,7 @@ import {
 } from './frozen-source-reader'
 import { BoundedSourceReadQueue } from './source-read-queue'
 import { resolveSourceToolResult, SourceResponseDrains } from './source-tool-result'
+import { invokeTaskTool, taskToolCatalog } from './task-control-mcp'
 
 const jsonSha256 = (input: unknown) =>
   createHash('sha256').update(JSON.stringify(input)).digest('hex')
@@ -105,6 +107,7 @@ export interface PactTurnMcpOptions {
   readonly validateDelegation?: RunWorkflowSink['validateDelegation'] | undefined
   readonly enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
   readonly compactRoster?: string | undefined
+  readonly taskControl?: import('@pact/agent-runtime').RunTaskControlPort | undefined
   readonly sessionControl?: RunSessionControlPort | undefined
   readonly requireNativeTurnRoot?: boolean | undefined
 }
@@ -119,6 +122,7 @@ interface PactTurnState {
   readonly validateDelegation?: RunWorkflowSink['validateDelegation'] | undefined
   readonly enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
   readonly compactRoster?: string | undefined
+  readonly taskControl?: import('@pact/agent-runtime').RunTaskControlPort | undefined
   readonly sessionControl?: RunSessionControlPort | undefined
   readonly requireNativeTurnRoot: boolean
   stagedDelegationBytes: number
@@ -507,6 +511,10 @@ export class PactPeerToolServer {
       validateDelegation: isMainLeadRoot ? turnOptions?.validateDelegation : undefined,
       enqueueDelegation: isMainLeadRoot ? turnOptions?.enqueueDelegation : undefined,
       compactRoster: isMainLeadRoot ? turnOptions?.compactRoster : undefined,
+      taskControl:
+        isMainLeadRoot && !collaboration && !authorization && turnOptions?.requireNativeTurnRoot
+          ? turnOptions.taskControl
+          : undefined,
       sessionControl: scopedSessionControl,
       requireNativeTurnRoot: Boolean(turnOptions?.requireNativeTurnRoot),
       stagedDelegationBytes: 0,
@@ -1377,6 +1385,9 @@ export class PactPeerToolServer {
                 },
               ]
             : []),
+          ...(isMainLeadEndpoint && turn?.taskControl && !this.agyRoot
+            ? taskToolCatalog.map((t) => Object.assign({ agyEnabled: false }, t))
+            : []),
           ...(allowSessionControlReadCatalog
             ? [
                 {
@@ -2233,6 +2244,7 @@ export class PactPeerToolServer {
           }
         }
         if (
+          (typeof name === 'string' && isTaskTool(name)) ||
           name === 'create_session' ||
           name === 'send_session_message' ||
           name === 'organize_session'
@@ -2257,7 +2269,7 @@ export class PactPeerToolServer {
             turn.roleId !== LEAD_ROLE_ID ||
             turn.subagentDepth !== 0 ||
             Boolean(turn.delegationId) ||
-            !turn.sessionControl
+            (isTaskTool(name) ? !turn.taskControl : !turn.sessionControl)
           ) {
             return makeWriteError(
               'unauthorized_caller',
@@ -2296,6 +2308,20 @@ export class PactPeerToolServer {
           const nativeCallId = canonicalizeSessionControlCallId(
             `codex:${turn.nativeRoot?.turnId ?? turn.receipt}:${rawMetaCallId.trim()}`,
           )
+          if (isTaskTool(name))
+            return {
+              jsonrpc: '2.0',
+              id: request.id,
+              result: await invokeTaskTool(
+                turn.taskControl,
+                name,
+                args,
+                nativeCallId,
+                requestSignal,
+              ),
+            }
+          if (!turn.sessionControl)
+            return makeWriteError('unauthorized_caller', 'Session control is unavailable.')
           const result =
             name === 'create_session'
               ? turn.sessionControl.createSession

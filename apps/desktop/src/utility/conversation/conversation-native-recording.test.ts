@@ -72,7 +72,8 @@ async function* scriptedRun(
   input.host?.lifecycle?.recordDispatch?.('accepted', nativeSessionId, executorId)
   yield { type: 'turn.started', agentId, turnId: `turn:${input.runId}` }
   const path = `file-${native.actors}.ts`
-  await writeFile(join(input.cwd, path), 'export const value = 1\n')
+  if (input.turnWriteAccess !== 'read_only')
+    await writeFile(join(input.cwd, path), 'export const value = 1\n')
   if (native.actors === 1 || native.retainNext) native.background.add(input.runId)
   yield {
     type: 'text.completed',
@@ -105,6 +106,9 @@ async function* scriptedRun(
 vi.mock('./codex-agent-adapter.js', () => ({
   CodexAgentAdapter: class {
     readonly id = 'codex' as const
+    canCoordinateWithLiveBackground() {
+      return true
+    }
     readonly executorId = randomUUID()
     hasActiveBackgroundWork(runId?: string) {
       return runId ? native.background.has(runId) : native.background.size > 0
@@ -327,8 +331,107 @@ async function fixture(agentId: RuntimeAgentId, kind: 'git' | 'directory' = 'git
   }
 }
 
+it('checks Claude handoff with a verified background-only reader at both admission boundaries', async () => {
+  const f = await fixture('claude', 'directory')
+  try {
+    const id = await f.send()
+    const core: import('./conversation-runtime-core').ConversationRuntimeCore = Reflect.get(
+      f.flow,
+      'core',
+    )
+    const lead = core.gate.activeBackgroundOwner(f.sessionId)!
+    const readerId = randomUUID()
+    const reader = {
+      ...lead,
+      run: {
+        ...lead.run,
+        id: readerId,
+        roleId: 'advisor',
+        roleCapability: 'read_only' as const,
+        turnWriteAccess: 'read_only' as const,
+        rolePersistence: 'ephemeral_cold' as const,
+        runPurpose: 'delegated_specialist' as const,
+        delegationId: randomUUID(),
+      },
+    }
+    vi.spyOn(core.gate, 'listLiveBackgroundOwners').mockReturnValue([reader, lead])
+    vi.spyOn(core.delegations, 'hasPendingDelegation').mockReturnValue(true)
+    vi.spyOn(core.conversations.tasks, 'hasReaders').mockReturnValue(true)
+    const canAccept = vi.fn<() => boolean>(() => true)
+    const adapter = Object.assign(lead.owner.adapter, {
+      canAcceptTurnWithLiveBackground: canAccept,
+    })
+    const target = {
+      sessionId: f.sessionId,
+      targetAgentId: 'claude' as const,
+      targetRoleId: 'lead',
+    }
+    expect(core.gate.liveReaderIds(f.sessionId)).toEqual([readerId])
+    expect(core.gate.resolveImmediateLiveBackgroundHandoff(target)?.runId).toBe(id)
+    const prepared = {
+      ...target,
+      controller: new AbortController(),
+      cwd: f.projectDirectory,
+      adapter,
+    }
+    expect(core.gate.resolveImmediateLiveBackgroundHandoff(prepared)?.runId).toBe(id)
+    canAccept.mockReturnValue(false)
+    expect(core.gate.resolveImmediateLiveBackgroundHandoff(prepared)).toBeUndefined()
+  } finally {
+    await f.dispose()
+  }
+})
+it.each(['initial', 'prepared', 'reader-first'])(
+  'defers live Codex MCP downgrades before commit at the %s gate',
+  async (phase) => {
+    const f = await fixture('codex', 'directory')
+    try {
+      const first = await f.send()
+      const core: import('./conversation-runtime-core').ConversationRuntimeCore = Reflect.get(
+        f.flow,
+        'core',
+      )
+      const lead = core.gate.activeBackgroundOwner(f.sessionId)!
+      if (phase === 'reader-first') {
+        const reader = {
+          ...lead,
+          run: {
+            ...lead.run,
+            id: randomUUID(),
+            roleId: 'advisor',
+            roleCapability: 'read_only' as const,
+            turnWriteAccess: 'read_only' as const,
+            rolePersistence: 'ephemeral_cold' as const,
+            runPurpose: 'delegated_specialist' as const,
+            delegationId: randomUUID(),
+          },
+        }
+        vi.spyOn(core.gate, 'listLiveBackgroundOwners').mockReturnValue([reader, lead])
+        vi.spyOn(core.gate, 'liveReaderIds').mockReturnValue([reader.run.id])
+      }
+      const adapter = lead.owner.adapter
+      const probe = vi.spyOn(adapter, 'canCoordinateWithLiveBackground').mockReturnValue(false)
+      expect(core.gate.projectImmediateSendWithLiveBackground(f.sessionId)).toBe('unavailable')
+      expect(probe).toHaveBeenCalled()
+      if (phase === 'prepared') probe.mockReturnValueOnce(true).mockReturnValueOnce(true)
+      const result = await f.flow.send({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Coordinate while busy',
+        commentIds: [],
+        expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+      })
+      expect(result).toMatchObject({ ok: true })
+      expect(f.db.conversationRepository.queueState(f.sessionId).input?.state).toBe('queued')
+      expect(f.db.conversationRepository.read(f.sessionId).runs.map((r) => r.id)).toEqual([first])
+      expect(native.actors).toBe(1)
+    } finally {
+      await f.dispose()
+    }
+  },
+)
 it.each(['codex', 'claude'] as const)(
-  '%s publishes root-ended recording, queues Send serially while background is live, and dispatches only after background EOF and workspace finalization',
+  '%s keeps the writer recording through background EOF while admitting a native read-only Lead',
   async (agentId) => {
     const f = await fixture(agentId)
     try {
@@ -350,8 +453,7 @@ it.each(['codex', 'claude'] as const)(
       expect(await f.flow.undoWorkspaceChanges({ changeSetId: firstId })).toMatchObject({
         ok: false,
       })
-      // Single-writer invariant: sending while Run 1's background work is still live MUST persist
-      // into the single-slot queue instead of launching a second overlapping native actor.
+      // A coordinating Lead must not start a competing recording.
       const draftsBeforeSecond = await f.flow.load({ scope: 'drafts', sessionId: f.sessionId })
       if (!draftsBeforeSecond.ok || draftsBeforeSecond.value.scope !== 'drafts') {
         throw new Error('Draft fixture missing')
@@ -367,8 +469,16 @@ it.each(['codex', 'claude'] as const)(
       })
       expect(queuedReceipt.ok).toBe(true)
       if (!queuedReceipt.ok) throw new Error(queuedReceipt.error.message)
-      expect(queuedReceipt.value.queuedInputIds).toEqual([queuedMsgId])
-      expect(native.actors).toBe(1)
+      expect(queuedReceipt.value.queuedInputIds).toBeUndefined()
+      await vi.waitFor(() => expect(native.actors).toBe(2))
+      const secondId = queuedReceipt.value.runs[0]!.id
+      expect(native.inputs.get(secondId)).toMatchObject({
+        turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: true,
+      })
+      expect(f.workspace.summary(secondId)).toBeUndefined()
+      expect(f.db.conversationRepository.writes.owner(firstId)).toBeDefined()
+      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0))
       expect(native.background.has(firstId)).toBe(true)
       await writeFile(join(f.projectDirectory, 'late.ts'), 'export const late = true\n')
       await writeFile(join(f.projectDirectory, 'file-1.ts'), 'export const value = 2\n')
@@ -381,11 +491,10 @@ it.each(['codex', 'claude'] as const)(
         .all()
         .filter((event) => event.eventType === 'turn.completed').length
       f.endBackground(firstId)
-      // Once Run 1's background EOF AND workspace finalization complete, Run 2 dispatches serially.
-      await vi.waitFor(() => expect(native.actors).toBe(2), { timeout: 10_000 })
-      await vi.waitFor(() => expect(f.flow.diagnostics().activeExecutions).toBe(0), {
-        timeout: 10_000,
-      })
+      await vi.waitFor(
+        () => expect(f.db.conversationRepository.writes.owner(firstId)).toBeUndefined(),
+        { timeout: 10000 },
+      )
       expect(f.db.conversationRepository.findRun(firstId)?.nativeEffectsState).toBe('settled')
       const runs = f.db.conversationRepository.read(f.sessionId).runs
       const secondRun = runs.find((run) => run.id !== firstId)
@@ -412,7 +521,7 @@ it.each(['codex', 'claude'] as const)(
           .from(agentEventJournal)
           .all()
           .filter((event) => event.eventType === 'turn.completed').length,
-      ).toBeGreaterThanOrEqual(endingsBefore + 1)
+      ).toBe(endingsBefore)
       expect(
         f.db.conversationRepository.nativeContext(f.sessionId, agentId)?.continuationState,
       ).toBe('ready')
@@ -420,8 +529,6 @@ it.each(['codex', 'claude'] as const)(
       await f.dispose()
     }
   },
-  // Root ending and Composer admission are checked earlier; this wait covers
-  // asynchronous immutable-file finalization and serial follow-up dispatch after background EOF.
   30_000,
 )
 

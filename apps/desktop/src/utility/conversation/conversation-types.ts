@@ -70,43 +70,22 @@ export { MAX_AGENT_OPERATIONS, MAX_BACKGROUND_READ_ONLY_OPERATIONS }
 export const BACKGROUND_INPUT_REASON = 'Check the background work before sending another message.'
 export const MAX_ADAPTER_SLOTS = MAX_AGENT_OPERATIONS
 
-export type AdmissionClass = 'foreground' | 'background_read_only'
+export type AdmissionClass = 'foreground' | 'background'
 
 export interface AdapterSlotReservation {
   readonly token: symbol
   readonly adapterKey: string
   readonly admissionClass: AdmissionClass
-  readonly release: () => void
+  readonly release: (mode?: 'rollback') => void
 }
 
-export function isDelegatedReadOnlySpecialistRun(
-  run: Pick<
-    AgentRun,
-    'delegationId' | 'roleId' | 'roleCapability' | 'turnWriteAccess' | 'rolePersistence'
-  >,
-): boolean {
-  return (
-    Boolean(run.delegationId) &&
-    (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
-    run.roleCapability === 'read_only' &&
-    run.turnWriteAccess === 'read_only' &&
-    run.rolePersistence === 'ephemeral_cold'
-  )
-}
-
-export function isDirectReadOnlySpecialistRun(
-  run: Pick<
-    AgentRun,
-    'delegationId' | 'roleId' | 'roleCapability' | 'turnWriteAccess' | 'rolePersistence'
-  >,
-): boolean {
-  return (
-    !run.delegationId &&
-    (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
-    run.roleCapability === 'read_only' &&
-    run.turnWriteAccess === 'read_only' &&
-    run.rolePersistence === 'ephemeral_cold'
-  )
+export const MAX_IDLE_CACHED_ADAPTERS = 4
+export interface AdapterSlotIdentity {
+  sessionId: string
+  agentId: RuntimeAgentId
+  roleId: string
+  lifetime: 'persistent' | 'ephemeral'
+  runId?: string
 }
 
 export type AdapterSlotRunRef = Pick<
@@ -122,17 +101,37 @@ export type AdapterSlotRunRef = Pick<
   | 'rolePersistence'
 >
 
-export function runAdapterSlotSuffix(
-  run: Omit<AdapterSlotRunRef, 'sessionId'>,
-): string | undefined {
-  if (run.fanoutBatchId) return `fanout:${run.id}`
-  if (run.agentId === 'codex' && isDelegatedReadOnlySpecialistRun(run)) {
-    return `delegation:${run.id}`
+export function resolveAdapterSlotIdentity(run: AdapterSlotRunRef): AdapterSlotIdentity {
+  const ephemeral = run.rolePersistence === 'ephemeral_cold' || Boolean(run.fanoutBatchId)
+  return {
+    sessionId: run.sessionId,
+    agentId: run.agentId,
+    roleId: run.roleId ?? LEAD_ROLE_ID,
+    lifetime: ephemeral ? 'ephemeral' : 'persistent',
+    ...(ephemeral ? { runId: run.id } : {}),
   }
-  if (run.agentId === 'codex' && isDirectReadOnlySpecialistRun(run)) {
-    return `readonly:${run.id}`
-  }
-  return undefined
+}
+
+export function persistentRoleSuffix(roleId?: string | null): string | undefined {
+  return roleId && roleId !== LEAD_ROLE_ID ? `role:${roleId}` : undefined
+}
+
+export function adapterKeyForSlot(
+  sessionId: string,
+  agentId: RuntimeAgentId,
+  suffix?: string,
+): string {
+  return suffix ? `${sessionId}:${agentId}:${suffix}` : `${sessionId}:${agentId}`
+}
+
+export function runAdapterSlotSuffix(run: AdapterSlotRunRef): string | undefined {
+  const identity = resolveAdapterSlotIdentity(run)
+  if (identity.lifetime === 'persistent') return persistentRoleSuffix(identity.roleId)
+  return `run:${identity.runId}`
+}
+
+export function adapterKeyForRun(run: AdapterSlotRunRef): string {
+  return adapterKeyForSlot(run.sessionId, run.agentId, runAdapterSlotSuffix(run))
 }
 
 export function resolveIsolatedPreSendSlotPrefix(params: {
@@ -144,16 +143,7 @@ export function resolveIsolatedPreSendSlotPrefix(params: {
   readonly rolePersistence: RolePersistence
 }): 'fanout-init' | 'readonly-init' | undefined {
   if (params.isPreDirectFanout) return 'fanout-init'
-  if (
-    params.agentId === 'codex' &&
-    params.roleId !== LEAD_ROLE_ID &&
-    params.roleCapability === 'read_only' &&
-    params.turnWriteAccess === 'read_only' &&
-    params.rolePersistence === 'ephemeral_cold'
-  ) {
-    return 'readonly-init'
-  }
-  return undefined
+  return params.rolePersistence === 'ephemeral_cold' ? 'readonly-init' : undefined
 }
 
 export function canRebindIsolatedAdapterSlot(
@@ -165,11 +155,11 @@ export function canRebindIsolatedAdapterSlot(
   key: string,
 ): boolean {
   if (!liveReservationEntry?.allowFanoutRebind) return false
+  const prefix = adapterKeyForSlot(sessionId, agentId)
   return (
-    (liveReservationEntry.key.startsWith(`${sessionId}:${agentId}:fanout-`) &&
-      key.startsWith(`${sessionId}:${agentId}:fanout:`)) ||
-    (liveReservationEntry.key.startsWith(`${sessionId}:${agentId}:readonly-`) &&
-      key.startsWith(`${sessionId}:${agentId}:readonly:`))
+    (liveReservationEntry.key.startsWith(`${prefix}:fanout-`) ||
+      liveReservationEntry.key.startsWith(`${prefix}:readonly-`)) &&
+    key.startsWith(`${prefix}:run:`)
   )
 }
 
@@ -183,7 +173,8 @@ export function runAdapterKey(
     'delegationId' | 'roleId' | 'roleCapability' | 'turnWriteAccess' | 'rolePersistence'
   >,
 ): string {
-  const suffix = runAdapterSlotSuffix({
+  return adapterKeyForRun({
+    sessionId,
     id: runId,
     agentId,
     ...(fanoutBatchId ? { fanoutBatchId } : {}),
@@ -193,7 +184,6 @@ export function runAdapterKey(
     turnWriteAccess: delegationScope?.turnWriteAccess ?? 'write',
     rolePersistence: delegationScope?.rolePersistence ?? 'persistent',
   })
-  return suffix ? `${sessionId}:${agentId}:${suffix}` : `${sessionId}:${agentId}`
 }
 
 export function countOtherAdapterReservations(
@@ -219,7 +209,7 @@ export function countOtherAdapterReservations(
 
 export function computeAdapterEvictionPriority(
   candidateSessionId: string,
-  acquiringSessionId: string,
+  acquiringSessionId: string | undefined,
   acquiringParentId: string | null | undefined,
   interestedSessionIds: ReadonlySet<string>,
   findParentSessionId: (sessionId: string) => string | null | undefined,
@@ -236,14 +226,14 @@ export function selectIdleAdapterForEviction(
   adapters: ReadonlyMap<string, CachedAdapter>,
   failedEvictionKeys: ReadonlySet<string>,
   isIdleEligible: (candidate: CachedAdapter, key: string) => boolean,
-  evictionPriority: (candidateSessionId: string) => number,
+  evictionPriority: (candidateSessionId: string, key: string) => number,
 ): [string, CachedAdapter] | undefined {
   let idle: [string, CachedAdapter] | undefined
   let idleScore = Number.POSITIVE_INFINITY
   for (const entry of adapters) {
     const [entryKey, candidate] = entry
     if (failedEvictionKeys.has(entryKey) || !isIdleEligible(candidate, entryKey)) continue
-    const score = evictionPriority(candidate.sessionId)
+    const score = evictionPriority(candidate.sessionId, entryKey)
     if (score < idleScore) {
       idle = entry
       idleScore = score
@@ -292,16 +282,15 @@ export const AGY_PREPARATION_TIMEOUT_MS = 38_000
 export const AGY_SKILL_DISCOVERY_OPERATION_MS = 36_000
 export const AGY_SKILL_DOCUMENT_OPERATION_MS = 38_000
 export const BACKGROUND_STOP_TIMEOUT_MS = 5_000
-export const CAPACITY_NOTICE =
-  'At most 8 Sessions can run Agents at once. Try again when one finishes.'
 
 export interface ActiveExecution {
+  background?: boolean | undefined
   adapter?: AgentAdapter | undefined
   run: AgentRun
   protectedAgentId?: RuntimeAgentId | undefined
   deliveryPossible: boolean
   enteredNativeAdapter?: boolean | undefined
-  cancelledByUser?: boolean | undefined
+  stopRequested?: boolean | undefined
   autoPausedByBreaker?: boolean | undefined
   abortController: AbortController
   continuationAbortController?: AbortController | undefined
@@ -341,13 +330,11 @@ export function markIsolatedAdapterPendingEviction(input: {
   readonly isIdleEligible: (candidate: CachedAdapter, key: string) => boolean
 }): boolean {
   const { adapters, run, nativeSessionId, isIdleEligible } = input
-  const suffix = runAdapterSlotSuffix(run)
-  if (!suffix) return false
-  const targetKey = `${run.sessionId}:${run.agentId}:${suffix}`
+  if (resolveAdapterSlotIdentity(run).lifetime !== 'ephemeral') return false
+  const targetKey = adapterKeyForRun(run)
   const candidate = adapters.get(targetKey)
   if (!candidate || candidate.disposalState || !isIdleEligible(candidate, targetKey)) return false
-  const admissionClass: AdmissionClass =
-    run.delegationId && run.turnWriteAccess === 'read_only' ? 'background_read_only' : 'foreground'
+  const admissionClass: AdmissionClass = run.delegationId ? 'background' : 'foreground'
   candidate.disposalState = {
     status: 'evicting',
     admissionClass,
@@ -786,9 +773,8 @@ export async function disposeIsolatedCachedAdapter(input: {
   readonly onLateReleaseReady: () => void
 }): Promise<boolean> {
   const { adapters, run, allowRetry, nativeSessionId, onLateReleaseReady } = input
-  const suffix = runAdapterSlotSuffix(run)
-  if (!suffix) return false
-  const targetKey = `${run.sessionId}:${run.agentId}:${suffix}`
+  if (resolveAdapterSlotIdentity(run).lifetime !== 'ephemeral') return false
+  const targetKey = adapterKeyForRun(run)
   const candidate = adapters.get(targetKey)
   if (!candidate) return false
   const expectedStatus = allowRetry ? 'unconfirmed' : 'evicting'
@@ -883,6 +869,7 @@ export interface ActiveNativeTitleSync {
 }
 
 export interface PreparingSend {
+  transferredToRun?: boolean
   input: ConversationSendInput
   options: SendOptions
   adapter?: AgentAdapter | undefined
@@ -908,7 +895,15 @@ export interface SendSyncOptions {
   }
 }
 
+export interface DirectWriter {
+  sessionId: string
+  roleId: string
+  agentId: RuntimeAgentId
+  wait: { checkoutId: string; definitionRevision: number }
+}
 export interface SendOptions {
+  writerTarget?: DirectWriter | undefined
+  allowDelegatedReaders?: boolean | undefined
   collaborationActionReceiptId?: string | undefined
   preparationDeadlineAt?: number | undefined
   imageOwnerKey?: string
@@ -979,7 +974,7 @@ export interface NativeObservation {
   sessionId: string
   delegationId?: string | null | undefined
   adapter: AgentAdapter
-  backgroundReadOnly?: boolean | undefined
+  background?: boolean | undefined
   archiver: RunOutputArchiver
   foregroundExited: boolean
   observationController: AbortController
@@ -1064,6 +1059,7 @@ export interface SkillCatalogEntry {
 }
 
 export interface SkillDiscoveryEntry {
+  independent: boolean
   sessionId: string
   agentId: RuntimeAgentId
   adapter?: AgentAdapter | undefined
@@ -1882,4 +1878,13 @@ export function recordClosingNativeEvidence(
       owner.shutdown.complete()
     }
   }
+}
+
+export function silentCandidateKey(
+  sessionId: string,
+  agentId: RuntimeAgentId,
+  roleId: string | undefined,
+  runId: string,
+): string {
+  return `${sessionId}:${agentId}:${roleId ?? LEAD_ROLE_ID}:${runId}`
 }

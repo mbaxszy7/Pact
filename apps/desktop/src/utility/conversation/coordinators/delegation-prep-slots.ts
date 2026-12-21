@@ -4,6 +4,13 @@ import {
   decodeDelegationResumeFailure,
   isConfirmedUnstartedRunFields,
   isDelegationResult,
+  canJoinFanout,
+  fanoutParticipant,
+  isOrdinaryLeadActor,
+  isDelegatedReader,
+  isWorkspaceWriter,
+  type ExecutionActor,
+  type FanoutParticipant,
   MAX_DELEGATED_READ_ONLY_CONCURRENCY,
 } from '@pact/contracts'
 
@@ -12,6 +19,7 @@ import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import { type AdmissionClass } from '../conversation-types'
 
 interface PrepSlotEntry {
+  readonly lead: boolean
   readonly controller: AbortController
   readonly identity: string
   readonly delegationId?: string | undefined
@@ -28,21 +36,33 @@ export interface PrepSlotHandle {
   readonly release: () => void
 }
 
+export interface PrepSlotOptions {
+  readonly identity?: string | undefined
+  readonly delegationId?: string | undefined
+  readonly fanoutBatchId?: string | null | undefined
+  readonly turnWriteAccess?: 'read_only' | 'write' | undefined
+  readonly admissionClass?: AdmissionClass | undefined
+  readonly lead?: boolean
+  readonly inheritedSlot?: PrepSlotHandle | undefined
+}
+
 export interface PrepSlotAdmissionHost {
-  readonly availableSlots: (admissionClass: AdmissionClass) => number
+  readonly availableSlots: (admissionClass: AdmissionClass, sessionId: string) => number
   readonly activeExecutionsForSession: (sessionId: string) => ReadonlyArray<{
-    readonly run: {
-      readonly fanoutBatchId?: string | null | undefined
-      readonly turnWriteAccess?: 'read_only' | 'write' | undefined
-    }
+    readonly run: ExecutionActor
   }>
   readonly onSlotReleased?: () => void
 }
 
-/**
- * Unified synchronous global slot admission pool shared by delegation evaluation,
- * auto/manual specialist dispatch, silent Lead clarification, and Lead resumption.
- */
+function preparingParticipant(options?: PrepSlotOptions): FanoutParticipant {
+  if (!options?.fanoutBatchId || options.turnWriteAccess !== 'read_only')
+    return { actor: 'exclusive' }
+  return {
+    fanoutBatchId: options.fanoutBatchId,
+    actor: options.lead ? 'clarification' : 'specialist',
+  }
+}
+
 export class DelegationPrepSlotPool {
   private readonly preparingSlots = new Map<string, Set<PrepSlotEntry>>()
 
@@ -51,7 +71,8 @@ export class DelegationPrepSlotPool {
     private readonly timeoutReason: symbol,
   ) {}
 
-  activeCount(): number {
+  activeCount(sessionId?: string): number {
+    if (sessionId) return this.preparingSlots.get(sessionId)?.size ?? 0
     let count = 0
     for (const slots of this.preparingSlots.values()) {
       count += slots.size
@@ -59,11 +80,11 @@ export class DelegationPrepSlotPool {
     return count
   }
 
-  backgroundReadOnlyCount(): number {
+  backgroundCount(): number {
     let count = 0
     for (const slots of this.preparingSlots.values()) {
       for (const slot of slots) {
-        if (slot.admissionClass === 'background_read_only') count += 1
+        if (slot.admissionClass === 'background') count += 1
       }
     }
     return count
@@ -118,74 +139,56 @@ export class DelegationPrepSlotPool {
     }
   }
 
-  sessionOperationCount(sessionId: string): number {
-    return (
-      this.host.activeExecutionsForSession(sessionId).length +
-      (this.preparingSlots.get(sessionId)?.size ?? 0)
-    )
+  private participants(
+    sessionId: string,
+    includePreparing: boolean,
+    reader = false,
+    writer = false,
+  ): FanoutParticipant[] {
+    const participants = this.host
+      .activeExecutionsForSession(sessionId)
+      .filter(({ run }) =>
+        reader
+          ? !isOrdinaryLeadActor(run) && !isWorkspaceWriter(run)
+          : !writer || !isDelegatedReader(run),
+      )
+      .map(({ run }) => fanoutParticipant(run))
+    if (includePreparing) {
+      for (const slot of this.preparingSlots.get(sessionId) ?? [])
+        participants.push(preparingParticipant(slot))
+    }
+    return participants
   }
 
-  canAdmit(
-    sessionId: string,
-    options?: {
-      readonly fanoutBatchId?: string | null | undefined
-      readonly turnWriteAccess?: 'read_only' | 'write' | undefined
-      readonly admissionClass?: AdmissionClass | undefined
-    },
-    availableOverride?: number,
-  ): boolean {
-    const admissionClass: AdmissionClass =
-      options?.admissionClass ??
-      (options?.turnWriteAccess === 'read_only' && options?.fanoutBatchId
-        ? 'background_read_only'
-        : 'foreground')
-    const available = availableOverride ?? this.host.availableSlots(admissionClass)
-    if (available <= 0) return false
-    const activeExecs = this.host.activeExecutionsForSession(sessionId)
-    const activePreps = this.preparingSlots.get(sessionId)
-    const sessionOps = activeExecs.length + (activePreps?.size ?? 0)
-    if (sessionOps > 0) {
-      if (!options?.fanoutBatchId || options.turnWriteAccess !== 'read_only') return false
-      if (sessionOps >= MAX_DELEGATED_READ_ONLY_CONCURRENCY) return false
-      const execCompatible = activeExecs.every(
-        (entry) =>
-          entry.run.fanoutBatchId === options.fanoutBatchId &&
-          entry.run.turnWriteAccess === 'read_only',
+  canAdmit(sessionId: string, options?: PrepSlotOptions, availableOverride?: number): boolean {
+    const available = Math.min(
+      availableOverride ?? Infinity,
+      this.host.availableSlots(options?.admissionClass ?? 'background', sessionId),
+    )
+    return (
+      available > 0 &&
+      canJoinFanout(
+        this.participants(
+          sessionId,
+          true,
+          !options?.lead && options?.turnWriteAccess === 'read_only',
+          !options?.lead && options?.turnWriteAccess === 'write',
+        ),
+        preparingParticipant(options),
       )
-      if (!execCompatible) return false
-      if (activePreps) {
-        for (const prep of activePreps) {
-          if (
-            prep.fanoutBatchId !== options.fanoutBatchId ||
-            prep.turnWriteAccess !== 'read_only'
-          ) {
-            return false
-          }
-        }
-      }
-    }
-    return true
+    )
   }
 
   tryAcquire(
     sessionId: string,
     timeoutMs: number,
-    options?: {
-      readonly identity?: string | undefined
-      readonly delegationId?: string | undefined
-      readonly fanoutBatchId?: string | null | undefined
-      readonly turnWriteAccess?: 'read_only' | 'write' | undefined
-      readonly admissionClass?: AdmissionClass | undefined
-    },
+    options?: PrepSlotOptions,
   ): PrepSlotHandle | undefined {
     if (!this.canAdmit(sessionId, options)) return undefined
-    const admissionClass: AdmissionClass =
-      options?.admissionClass ??
-      (options?.turnWriteAccess === 'read_only' && options?.fanoutBatchId
-        ? 'background_read_only'
-        : 'foreground')
+    const admissionClass: AdmissionClass = options?.admissionClass ?? 'background'
     const controller = new AbortController()
     const entry: PrepSlotEntry = {
+      lead: options?.lead === true,
       controller,
       identity: options?.identity ?? `delegation:${sessionId}`,
       ...(options?.delegationId ? { delegationId: options.delegationId } : {}),
@@ -226,14 +229,7 @@ export class DelegationPrepSlotPool {
   async withSlot<T>(
     sessionId: string,
     timeoutMs: number,
-    options: {
-      readonly identity?: string | undefined
-      readonly delegationId?: string | undefined
-      readonly fanoutBatchId?: string | null | undefined
-      readonly turnWriteAccess?: 'read_only' | 'write' | undefined
-      readonly admissionClass?: AdmissionClass | undefined
-      readonly inheritedSlot?: PrepSlotHandle | undefined
-    },
+    options: PrepSlotOptions,
     work: (signal: AbortSignal, releaseSlot: () => void) => Promise<T>,
   ): Promise<{ readonly admitted: true; readonly value: T } | { readonly admitted: false }> {
     if (options.inheritedSlot) {
@@ -252,8 +248,10 @@ export class DelegationPrepSlotPool {
   }
 
   dynamicFanoutSlotBudget(sessionId: string): number {
-    const bgAvailable = this.host.availableSlots('background_read_only')
-    const sessionActive = this.sessionOperationCount(sessionId)
+    const bgAvailable = this.host.availableSlots('background', sessionId)
+    const sessionActive = this.participants(sessionId, true).filter(
+      (entry) => entry.actor === 'specialist',
+    ).length
     const roomInBatch = Math.max(0, MAX_DELEGATED_READ_ONLY_CONCURRENCY - sessionActive)
     return Math.min(roomInBatch, bgAvailable)
   }
@@ -263,13 +261,14 @@ export class DelegationPrepSlotPool {
     fanoutBatchId: string | null | undefined,
     turnWriteAccess: 'read_only' | 'write',
   ): boolean {
-    const active = this.host.activeExecutionsForSession(sessionId)
-    if (active.length === 0) return true
-    if (!fanoutBatchId || turnWriteAccess !== 'read_only') return false
-    if (active.length >= MAX_DELEGATED_READ_ONLY_CONCURRENCY) return false
-    return active.every(
-      (entry) =>
-        entry.run.fanoutBatchId === fanoutBatchId && entry.run.turnWriteAccess === 'read_only',
+    return canJoinFanout(
+      this.participants(
+        sessionId,
+        false,
+        turnWriteAccess === 'read_only',
+        turnWriteAccess === 'write',
+      ),
+      preparingParticipant({ fanoutBatchId, turnWriteAccess }),
     )
   }
 }

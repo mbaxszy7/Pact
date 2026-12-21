@@ -1,5 +1,6 @@
 import { z } from 'zod'
 
+import { MAX_AGENT_OPERATIONS } from './ipc-and-health.js'
 import {
   errorMessageKeySchema,
   errorMessageParamsSchema,
@@ -16,7 +17,8 @@ export type NativeResultSchema<Value> = z.ZodType<Value>
 
 export const NATIVE_MENU_ITEMS = 5
 export const NATIVE_MENU_BYTES = 32 * 1024
-export const NATIVE_RECENT_CANDIDATES = 21
+export const NATIVE_RECENT_CANDIDATES = NATIVE_MENU_ITEMS + 2 * MAX_AGENT_OPERATIONS
+export const NATIVE_ATTENTION_CANDIDATES = NATIVE_MENU_ITEMS + MAX_AGENT_OPERATIONS + 1
 export const NATIVE_METADATA_TIMEOUT_MS = 5_000
 export const NATIVE_QUIT_PREPARATION_MS = 15_000
 
@@ -48,7 +50,7 @@ export const nativePresenceSnapshotSchema = z.strictObject({
 export const nativeAttentionCursorSchema = z.strictObject({
   incarnation: z.string().uuid(),
   revision: z.number().int().nonnegative(),
-  liveOffset: z.number().int().min(0).max(8),
+  liveOffset: z.number().int().min(0).max(MAX_AGENT_OPERATIONS),
   after: z
     .strictObject({ ordinal: z.number().int().nonnegative(), id: z.string().uuid() })
     .optional(),

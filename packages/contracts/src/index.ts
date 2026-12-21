@@ -73,6 +73,8 @@ export {
 } from './agent-events.js'
 export * from './ipc-and-health.js'
 export * from './roles.js'
+export * from './orchestration.js'
+export * from './task-control.js'
 export * from './runtime-and-sessions.js'
 export * from './conversation-contracts.js'
 export * from './decision-physical-witness.js'

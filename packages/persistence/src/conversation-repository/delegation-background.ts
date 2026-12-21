@@ -2,6 +2,9 @@ import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
 import { createHash } from 'node:crypto'
 
 import {
+  physicalState,
+  protectsWorkspace,
+  workspaceEffect,
   type ConversationPatch,
   type ExpectedBackgroundHandoff,
   isConcurrentReadDelegation,
@@ -39,16 +42,44 @@ export function ordinaryLiveParent(
   return Boolean(ordinary) && liveLeadBackground(host, sessionId, parentRunId, expected)
 }
 
+export function provenBackgroundReader(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  id: string,
+) {
+  const run = host.findRun(id)
+  return (
+    run?.sessionId === sessionId &&
+    run.roleId === LEAD_ROLE_ID &&
+    !run.delegationId &&
+    !run.collaboration &&
+    run.status === 'completed' &&
+    run.nativeEffectsState === 'pending' &&
+    run.controlDisposition === 'retained' &&
+    !protectsWorkspace(
+      workspaceEffect(
+        run,
+        !!host.database.get(
+          sql`SELECT 1 FROM workspace_write_leases WHERE effect_run_id=${id} LIMIT 1`,
+        ),
+      ),
+      physicalState(run.nativeEffectsState),
+    )
+  )
+}
+
 /** Recheck the observation supplied by Utility at the SQLite claim boundary. */
 export function admitsDelegationBackground(
   host: ConversationRepositoryHost,
   member: Member,
+  launchingWriter: boolean,
   expected?: ExpectedBackgroundHandoff,
 ): boolean {
   const { sessionId, parentRunId, fanoutBatchId } = member
   const parent = host.findRun(parentRunId)
   if (!parent || parent.nativeEffectsState === 'unknown') return false
   if (parent.nativeEffectsState !== 'pending') return !expected
+  if (launchingWriter) return !expected && provenBackgroundReader(host, sessionId, parentRunId)
   if (
     !expected ||
     !isConcurrentReadDelegation(member) ||
@@ -67,7 +98,7 @@ export function admitsDelegationBackground(
   `)
 }
 
-export type ResumeRevertDisposition = 'manual_retry' | 'defer_handoff'
+export type ResumeRevertDisposition = 'manual_retry' | 'defer_handoff' | 'yield_user'
 
 export function handoffKey(target: ExpectedBackgroundHandoff): string {
   return createHash('sha256')

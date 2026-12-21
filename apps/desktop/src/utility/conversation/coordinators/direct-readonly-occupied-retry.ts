@@ -181,7 +181,7 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
     (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID ||
     ctx.effectiveRoleCapability !== 'read_only' ||
     ctx.effectiveTurnWriteAccess !== 'read_only' ||
-    execution.cancelledByUser ||
+    execution.stopRequested ||
     signal.aborted ||
     core.disposed ||
     core.gate.nativeQuitSealed() ||
@@ -244,7 +244,7 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
   if (
     core.disposed ||
     signal.aborted ||
-    execution.cancelledByUser ||
+    execution.stopRequested ||
     core.gate.nativeQuitSealed() ||
     ctx.hasRunBackground() ||
     !ctx.stillOwned() ||
@@ -362,7 +362,7 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
   if (
     core.disposed ||
     signal.aborted ||
-    execution.cancelledByUser ||
+    execution.stopRequested ||
     core.gate.nativeQuitSealed() ||
     ctx.hasRunBackground() ||
     !ctx.stillOwned() ||

@@ -36,6 +36,8 @@ import {
   WORKSPACE_STATE_SYNC_MAX_EVENTS,
   WORKTREE_DELIVERY_CONFLICT_PATH_LIMIT,
   WORKTREE_DELIVERY_STATUS_BYTES,
+  runtimeHealthSchema,
+  STREAM_TRACE_BYTES,
   conversationPageSchema,
   conversationPatchSchema,
   collaborationTaskSchema,
@@ -247,7 +249,72 @@ function makeBasePatch(sessionId: string, text: string): ConversationPatch {
   }
 }
 
+const capacityTrace = () => ({
+  runId: randomUUID(),
+  sessionId: randomUUID(),
+  generationSha256: 'f'.repeat(64),
+  capturedAfterMs: 1,
+  state: 'active',
+  nativeBound: true,
+  invalid: false,
+  outputFailed: false,
+  loop: {
+    text: 1,
+    reasoning: 1,
+    bytes: 2,
+    foreignThread: 0,
+    foreignTurn: 0,
+    missingIdentity: 0,
+    firstMs: 0,
+    lastMs: 1,
+  },
+  normalized: { text: 1, reasoning: 1, bytes: 2, current: 2, archived: 0, lastMs: 1 },
+  publication: { attempts: 1, suppressed: 0, published: 1, lastMs: 1 },
+  foregroundBuffer: null,
+  archiveBuffer: null,
+  transport: null,
+})
+
 describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
+  it('bounds health traces to twelve active runs and one retired run without expanding interest limits', () => {
+    const streamTraces = [
+      ...Array.from({ length: 12 }, capacityTrace),
+      { ...capacityTrace(), state: 'retired' },
+    ]
+    const conversation = {
+      interestedSessions: 8,
+      activeExecutions: 12,
+      adapterSlots: 12,
+      nativeForks: 0,
+      forkPreparations: 0,
+      suppressedProgress: 0,
+      publishedProgress: 0,
+      completeReads: 0,
+      streamTraces,
+    }
+    const health = {
+      status: 'ready',
+      database: 'ready',
+      pid: 1,
+      checkedAt: new Date().toISOString(),
+      conversation,
+    }
+    expect(runtimeHealthSchema.safeParse(health).success).toBe(true)
+    assertFitsBudget('13 bounded traces', streamTraces, 13 * STREAM_TRACE_BYTES + 14)
+    expect(
+      runtimeHealthSchema.safeParse({
+        ...health,
+        conversation: { ...conversation, interestedSessions: 9 },
+      }).success,
+    ).toBe(false)
+    expect(
+      runtimeHealthSchema.safeParse({
+        ...health,
+        conversation: { ...conversation, streamTraces: [...streamTraces, capacityTrace()] },
+      }).success,
+    ).toBe(false)
+  })
+
   it('enforces CONVERSATION_PAGE_BYTES (1 MiB) with live SQLite oversized descriptors, byte-budget splitting, and lossless pagination', async () => {
     const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
     try {

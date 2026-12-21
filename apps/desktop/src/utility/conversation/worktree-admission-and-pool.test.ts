@@ -4,7 +4,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -23,9 +23,11 @@ import {
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
+import { WorktreeOperations } from '../session-worktree/worktree-operations'
 import { AgyAcpConnectionPool } from './agy-acp/connection-pool'
 import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core'
+import { workspaceIdentity, overlaps } from './coordinators/workspace-write-lease-coordinator'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../../../packages/persistence/drizzle')
 const settings: DefaultSessionSettings = {
@@ -76,6 +78,85 @@ function fakeAcpChild() {
 }
 
 describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement', () => {
+  it('projects canonical occupancy through a symlink and inherited side-chat worktree, including lifecycle changes', async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-lease-scope-')))
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    cleanups.push(async () => {
+      db.close()
+      await rm(base, { recursive: true, force: true })
+    })
+    const repo = db.conversationRepository
+    const main = join(base, 'main'),
+      checkout = join(base, 'checkout'),
+      alias = join(base, 'alias')
+    await mkdir(main)
+    await mkdir(join(checkout, 'packages'), { recursive: true })
+    await symlink(checkout, alias, 'dir')
+    const projectId = randomUUID(),
+      sessionId = randomUUID(),
+      worktreeId = randomUUID(),
+      now = new Date().toISOString()
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Lease',
+      directoryPath: main,
+      kind: 'git',
+      createdAt: now,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Parent', createdAt: now },
+      settings,
+    )
+    const sideId = repo.createSideChat({
+      origin: 'btw',
+      operationId: randomUUID(),
+      parentSessionId: sessionId,
+    }).sideChat.id
+    db.drizzle
+      .run(sql`INSERT INTO session_worktrees(id,project_id,canonical_path,branch_name,base_ref,status,created_at,updated_at)
+      VALUES(${worktreeId},${projectId},${alias},'topic','main','active',${now},${now})`)
+    const operations = new WorktreeOperations({
+      sessions: db.sessionRepository,
+      worktrees: db.sessionWorktreeRepository,
+      projects: db.projectCatalogRepository,
+    })
+    const changes = vi.fn<(root: string) => void>()
+    operations.onMutationChanged = changes
+    const end = operations.beginLifecycle(sessionId, worktreeId)
+    expect(operations.hasActiveOperationOverlappingRoot(main)).toBe(true)
+    expect(operations.hasActiveOperationOverlappingRoot(join(checkout, 'packages'))).toBe(true)
+    db.drizzle.run(sql`UPDATE sessions SET worktree_id=${worktreeId} WHERE id=${sessionId}`)
+    expect(operations.hasActiveOperationOverlappingRoot(main)).toBe(true)
+    end()
+    expect(operations.hasActiveOperationOverlappingRoot(alias)).toBe(false)
+    expect(changes.mock.calls.map(([path]) => path)).toEqual([main, checkout, main, checkout])
+    const external = operations.beginExternalOperation({
+      rootSessionId: sessionId,
+      projectId,
+      worktreeId,
+      affectedRoots: [alias],
+    })
+    expect(changes).toHaveBeenLastCalledWith(checkout)
+    external.release()
+    const acquire = (cwd: string) =>
+      repo.writes.acquire(
+        { ...workspaceIdentity(cwd), sessionId: randomUUID(), recording: true },
+        overlaps,
+        5,
+        () => false,
+      )
+    const mainTicket = acquire(main)
+    if (mainTicket.kind !== 'acquired') throw Error('Missing main ticket')
+    expect(repo.read(sideId).writerActiveReadOnly).toBe(false)
+    const ticket = acquire(join(checkout, 'packages'))
+    if (ticket.kind !== 'acquired') throw Error('Missing worktree ticket')
+    expect(repo.read(sessionId).writerActiveReadOnly).toBe(true)
+    expect(repo.read(sideId).writerActiveReadOnly).toBe(true)
+    repo.writes.abandonPreparation(ticket.token)
+    expect(repo.read(sideId).writerActiveReadOnly).toBe(false)
+    repo.writes.abandonPreparation(mainTicket.token)
+  })
+
   it('workspaceRootHasNativeWork isolates disjoint linked worktrees while blocking same-root and overlapping child directories', async () => {
     const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-gate-wt-')))
     const mainDir = join(base, 'repo')
@@ -595,9 +676,15 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
     expect(core.adapters.has(`${sHealthyWtId}:claude`)).toBe(false)
     expect(core.adapters.has(`${sPoisonId}:codex`)).toBe(true)
 
-    // 2. Fill remaining adapter slots (total = 8) with healthy idle adapters; adapterFor for a 9th session
+    expect(core.adapters.get(`${sPoisonId}:codex`)?.disposalState?.status).toBe('unconfirmed')
+    await expect(
+      core.adapterFor(sPoisonId, 'codex', '/usr/bin/codex', undefined, wtDir),
+    ).rejects.toThrow(/Adapter is still closing/u)
+    expect(disposePoison).toHaveBeenCalledTimes(1)
+
+    // 2. Fill remaining adapter slots (total = 12) with healthy idle adapters; adapterFor for a 13th session
     //    must skip the poisoned adapter and evict a healthy idle slot cleanly instead of throwing.
-    for (let i = 0; i < 7; i += 1) {
+    for (let i = 0; i < 11; i += 1) {
       const sid = mkSession(`Filler-${i}`)
       core.adapters.set(`${sid}:claude`, {
         sessionId: sid,
@@ -611,7 +698,7 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
         } as unknown as AgentAdapter,
       })
     }
-    expect(core.adapters.size).toBe(8)
+    expect(core.adapters.size).toBe(12)
     const freshSessionId = mkSession('Fresh')
     const acquired = await core.adapterFor(
       freshSessionId,
@@ -621,7 +708,7 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
       mainDir,
     )
     expect(acquired.id).toBe('codex')
-    expect(core.adapters.size).toBe(8)
+    expect(core.adapters.size).toBe(12)
     expect(core.adapters.has(`${freshSessionId}:codex`)).toBe(true)
     expect(core.adapters.has(`${sPoisonId}:codex`)).toBe(true)
   })

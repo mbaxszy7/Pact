@@ -754,6 +754,8 @@ export const roleDelegationDeclineCodeSchema = z.enum([
   'user_stopped',
   'user_stopped_session',
   'user_stopped_specialist',
+  'triage_redundant',
+  'lead_cancelled',
   'user_stopped_role',
   'native_binding_rebuilt',
   'parent_background_stopped',
@@ -1425,6 +1427,9 @@ export const roleDelegationSummarySchema = z
     resumeLeadRunId: z.string().uuid().nullable().optional(),
     declineCode: roleDelegationDeclineCodeSchema.optional(),
     declineReason: z.string().max(160).nullable().optional(),
+    waitingForWriteLease: z.boolean().optional(),
+    cancelledBy: z.literal('lead').optional(),
+    cancelReason: z.string().max(120).optional(),
     resumeFailureCode: delegationResumeFailureCodeSchema.nullable().optional(),
     resumeFailureReason: z
       .string()
@@ -1468,6 +1473,8 @@ const fanoutTerminationReasonSchema = z.enum([
   'user_stopped',
   'user_stopped_session',
   'user_stopped_specialist',
+  'triage_redundant',
+  'lead_cancelled',
   'user_stopped_role',
   'authorization_revoked',
 ])
@@ -1490,6 +1497,9 @@ export const fanoutMemberProjectionSchema = z.strictObject({
   canSkip: z.boolean(),
   skipped: z.boolean().optional(),
   terminationReason: fanoutTerminationReasonSchema.optional(),
+  waitingForWriteLease: z.boolean().optional(),
+  cancelledBy: z.literal('lead').optional(),
+  cancelReason: z.string().max(120).optional(),
 })
 export type FanoutMemberProjection = z.infer<typeof fanoutMemberProjectionSchema>
 
@@ -1516,11 +1526,21 @@ export function fanoutDelegationDeclineFields(
   }
 }
 
+export const incrementalTriageSchema = z
+  .strictObject({
+    phase: z.enum(['analyzing', 'waiting', 'escalated']),
+    arrivedCount: z.number().int().min(1).max(16),
+    totalCount: z.number().int().min(2).max(16),
+    summary: z.string().max(160).optional(),
+  })
+  .refine((v) => v.arrivedCount <= v.totalCount)
+export type IncrementalTriage = z.infer<typeof incrementalTriageSchema>
 export const fanoutBatchProjectionSchema = z
   .strictObject({
     batchId: z.string().uuid(),
     parentRunId: z.string().uuid(),
     rootUserMessageId: z.string().uuid(),
+    incrementalTriage: incrementalTriageSchema.optional(),
     members: z.array(fanoutMemberProjectionSchema).min(1).max(MAX_READ_ONLY_DELEGATIONS_PER_TURN),
   })
   .superRefine((value, ctx) => {
@@ -1546,6 +1566,7 @@ export const fanoutBatchProjectionSchema = z
 export type FanoutBatchProjection = z.infer<typeof fanoutBatchProjectionSchema>
 
 export function buildBoundedFanoutBatchProjection(input: {
+  readonly incrementalTriage?: IncrementalTriage | undefined
   readonly batchId: string
   readonly parentRunId: string
   readonly rootUserMessageId: string
@@ -1574,6 +1595,7 @@ export function buildBoundedFanoutBatchProjection(input: {
         status: member.status,
         canSkip: member.canSkip,
       }
+      if (member.waitingForWriteLease) item.waitingForWriteLease = true
       if (member.roleId) item.roleId = member.roleId
       if (boundedGoal) item.goal = boundedGoal
       if (member.specialistRunId) item.specialistRunId = member.specialistRunId
@@ -1581,6 +1603,11 @@ export function buildBoundedFanoutBatchProjection(input: {
       if (member.outcomeKind) item.outcomeKind = member.outcomeKind
       if (member.skipped) item.skipped = true
       if (member.terminationReason) item.terminationReason = member.terminationReason
+      if (member.cancelledBy === 'lead') {
+        item.cancelledBy = 'lead'
+        if (member.cancelReason)
+          item.cancelReason = truncateStringToJsonBytes(member.cancelReason, 80, '…')
+      }
       return item
     })
   const candidate: FanoutBatchProjection = {
@@ -1588,6 +1615,7 @@ export function buildBoundedFanoutBatchProjection(input: {
     parentRunId: input.parentRunId,
     rootUserMessageId: input.rootUserMessageId,
     members: boundedMembers,
+    ...(input.incrementalTriage ? { incrementalTriage: input.incrementalTriage } : {}),
   }
   if (utf8ByteLength(JSON.stringify(candidate)) <= MAX_FANOUT_BATCH_PROJECTION_BYTES) {
     return fanoutBatchProjectionSchema.parse(candidate)
@@ -1597,6 +1625,11 @@ export function buildBoundedFanoutBatchProjection(input: {
     ...candidate,
     members: boundedMembers.map(({ goal: _goal, ...rest }) => rest),
   }
+  if (utf8ByteLength(JSON.stringify(stripped)) > MAX_FANOUT_BATCH_PROJECTION_BYTES) {
+    for (const member of stripped.members) delete member.cancelReason
+  }
+  if (utf8ByteLength(JSON.stringify(stripped)) > MAX_FANOUT_BATCH_PROJECTION_BYTES)
+    delete stripped.incrementalTriage
   return fanoutBatchProjectionSchema.parse(stripped)
 }
 
@@ -1967,13 +2000,24 @@ export function buildBoundedDelegationSummary(
       ? { outcomeCode: input.outcomeCode }
       : {}),
     ...(input.approvalPrompt ? { approvalPrompt: input.approvalPrompt } : {}),
+    ...(input.waitingForWriteLease &&
+    (input.status === 'queued_on_turn' || input.status === 'approved')
+      ? { waitingForWriteLease: true }
+      : {}),
     goal: baseGoal,
     doneCriteria: baseDone,
     ...(input.hasBrief ? { hasBrief: true } : {}),
     ...(input.specialistRunId ? { specialistRunId: input.specialistRunId } : {}),
     ...(input.resumeLeadRunId ? { resumeLeadRunId: input.resumeLeadRunId } : {}),
     ...(input.declineCode ? { declineCode: input.declineCode } : {}),
-    ...(baseDecline ? { declineReason: baseDecline } : {}),
+    ...(input.declineCode === 'lead_cancelled'
+      ? {
+          cancelledBy: 'lead' as const,
+          ...(baseDecline ? { cancelReason: baseDecline.slice(0, 120) } : {}),
+        }
+      : baseDecline
+        ? { declineReason: baseDecline }
+        : {}),
     ...(baseResumeFailureCode ? { resumeFailureCode: baseResumeFailureCode } : {}),
     ...(baseResumeFailure ? { resumeFailureReason: baseResumeFailure } : {}),
     ...(input.resumeFailedAt ? { resumeFailedAt: input.resumeFailedAt } : {}),
@@ -1987,6 +2031,11 @@ export function buildBoundedDelegationSummary(
   let excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
   if (excess <= 0) return summary
 
+  if (summary.cancelReason) {
+    delete summary.cancelReason
+    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    if (excess <= 0) return summary
+  }
   if (summary.repoModifiedPaths && summary.repoModifiedPaths.length > 0) {
     while (excess > 0 && summary.repoModifiedPaths.length > 1) {
       summary.repoModifiedPaths = summary.repoModifiedPaths.slice(0, -1)
@@ -2221,6 +2270,7 @@ export type DelegateRoleResult = z.infer<typeof delegateRoleResultSchema>
 
 export const roleDelegationDecisionSchema = z.enum([
   ...delegationApprovalDecisionSchema.options,
+  'cancel_waiting_write',
   'skip_queued',
   'answer_clarification',
   'retry_resume',
@@ -2237,6 +2287,7 @@ export const roleDelegationRespondInputSchema = z.discriminatedUnion('decision',
     decision: delegationApprovalDecisionSchema,
     expectedPromptId: promptIdSchema,
   }),
+  z.strictObject({ ...delegationResponseTarget, decision: z.literal('cancel_waiting_write') }),
   z.strictObject({ ...delegationResponseTarget, decision: z.literal('skip_queued') }),
   z.strictObject({ ...delegationResponseTarget, decision: z.literal('retry_resume') }),
   z.strictObject({
@@ -2285,6 +2336,46 @@ export interface ExpectedBackgroundHandoff {
   readonly executorId: string
   readonly nativeSessionId: string
   readonly bindingGeneration: number
+}
+
+export type FanoutParticipant = {
+  readonly fanoutBatchId?: string | null | undefined
+  readonly actor: 'specialist' | 'clarification' | 'exclusive'
+}
+
+export function fanoutParticipant(run: {
+  readonly roleId?: string | null | undefined
+  readonly delegationId?: string | null | undefined
+  readonly fanoutBatchId?: string | null | undefined
+  readonly rolePersistence?: string | null | undefined
+  readonly turnWriteAccess?: string | null | undefined
+}): FanoutParticipant {
+  const { fanoutBatchId } = run
+  if (
+    !fanoutBatchId ||
+    run.turnWriteAccess !== 'read_only' ||
+    run.rolePersistence !== 'ephemeral_cold'
+  )
+    return { actor: 'exclusive' }
+  if ((run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID) return { fanoutBatchId, actor: 'specialist' }
+  return run.delegationId ? { fanoutBatchId, actor: 'clarification' } : { actor: 'exclusive' }
+}
+
+/** Six independent readers and one cold clarification may share a batch. */
+export function canJoinFanout(
+  active: readonly FanoutParticipant[],
+  next: FanoutParticipant,
+): boolean {
+  if (!active.length) return true
+  if (!next.fanoutBatchId || next.actor === 'exclusive') return false
+  let readers = next.actor === 'specialist' ? 1 : 0
+  let leads = next.actor === 'clarification' ? 1 : 0
+  for (const entry of active) {
+    if (entry.fanoutBatchId !== next.fanoutBatchId || entry.actor === 'exclusive') return false
+    if (entry.actor === 'specialist') readers++
+    else leads++
+  }
+  return readers <= MAX_DELEGATED_READ_ONLY_CONCURRENCY && leads <= 1
 }
 
 export function isConcurrentReadDelegation(row: {

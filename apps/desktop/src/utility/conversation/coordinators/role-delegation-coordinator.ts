@@ -1,5 +1,3 @@
-import { lstat } from 'node:fs/promises'
-
 import type {
   AgentRun,
   ConversationPatch,
@@ -10,9 +8,11 @@ import type {
   RuntimeAgentId,
 } from '@pact/contracts'
 
+import { isDelegatedReader } from '@pact/contracts'
 import {
   classifySpecialistOutcome,
   isDelegationResult,
+  isDelegationEntryUnsettled,
   LEAD_ROLE_ID,
   resolveActiveRoles,
   resolveRoleById,
@@ -23,7 +23,6 @@ import { RunOperationConflictError } from '@pact/persistence'
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
-import { verifyGitWorktreeRoot } from '../../workspace-changes/git-checkpoint-store'
 import { MAX_AGENT_OPERATIONS, type AdmissionClass } from '../conversation-types'
 import {
   emitLocalTelemetryFanoutSettled,
@@ -40,19 +39,14 @@ import {
   prepareSessionForDelegationSlot,
   reconcileReadOnlyRepoAuditOutcome,
   type PrepSlotHandle,
+  type PrepSlotOptions,
 } from './delegation-prep-slots'
-import {
-  isDelegationEntryUnsettled,
-  reconcilePendingDelegationSessions,
-} from './delegation-reconciler'
+import { reconcilePendingDelegationSessions } from './delegation-reconciler'
 import { setBoundedMapEntry } from './read-only-dirty-check'
 import { RoleDelegationExecution, terminalSpecialistOutcome } from './role-delegation-execution'
 
-export { categorizeSuggestedPaths, type CategorizedSuggestedPaths } from './role-delegation-prompt'
-
 const DELEGATION_PREP_TIMEOUT_MS = 15_000
 const LEAD_RESUME_AUTO_RETRY_DELAY_MS = 2_000
-const GIT_CHECK_TIMEOUT_MS = 4_000
 // A decision checks Git metadata only. No runtime, adapter or Run is prepared.
 const MAX_APPROVAL_CHECKS = 2
 const SUMMARY_PREVIEW_CHARS = 240
@@ -121,7 +115,7 @@ export class RoleDelegationCoordinator {
       options?.leadResumeAutoRetryDelayMs ?? LEAD_RESUME_AUTO_RETRY_DELAY_MS
     this.prepSlots = new DelegationPrepSlotPool(
       {
-        availableSlots: (admissionClass) => this.core.gate.availableSlots(admissionClass),
+        availableSlots: (admissionClass, id) => this.core.gate.availableSlots(admissionClass, id),
         activeExecutionsForSession: (sessionId) => this.core.activeExecutions.forSession(sessionId),
         onSlotReleased: () => {
           if (!this.core.disposed && !this.core.gate.nativeQuitSealed()) {
@@ -148,8 +142,6 @@ export class RoleDelegationCoordinator {
         this.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId),
       isBreakerAutoPaused: (sessionId) => this.isBreakerAutoPaused(sessionId),
       isDelegationBreakerPaused: (delegation) => this.isDelegationBreakerPaused(delegation),
-      isGitWorkspace: (cwd, isGitProject, parentSignal) =>
-        this.isGitWorkspace(cwd, isGitProject, parentSignal),
       isPrepCancelled: (prepSignal) => this.isPrepCancelled(prepSignal),
       prepareSessionWithinSlot: (...args) => this.prepareSessionWithinSlot(...args),
       publish: (patch) => this.core.publish(patch),
@@ -180,12 +172,12 @@ export class RoleDelegationCoordinator {
     })
   }
 
-  activePreparationCount(): number {
-    return this.prepSlots.activeCount()
+  activePreparationCount(sessionId?: string): number {
+    return this.prepSlots.activeCount(sessionId)
   }
 
-  backgroundReadOnlyPreparationCount(): number {
-    return this.prepSlots.backgroundReadOnlyCount()
+  backgroundPreparationCount(): number {
+    return this.prepSlots.backgroundCount()
   }
 
   private hasActivePreparationForSession(sessionId: string): boolean {
@@ -254,8 +246,12 @@ export class RoleDelegationCoordinator {
     return out
   }
 
+  isAdvancingSession(sessionId: string): boolean {
+    return this.advancingSessions.has(sessionId)
+  }
+
   isAdvancingOrPreparing(sessionId: string): boolean {
-    return this.advancingSessions.has(sessionId) || this.hasActivePreparationForSession(sessionId)
+    return this.isAdvancingSession(sessionId) || this.hasActivePreparationForSession(sessionId)
   }
 
   hasActiveSessionDelegation(sessionId: string): boolean {
@@ -291,13 +287,7 @@ export class RoleDelegationCoordinator {
   private tryAcquirePrepSlot(
     sessionId: string,
     timeoutMs: number,
-    options?: {
-      readonly identity?: string | undefined
-      readonly delegationId?: string | undefined
-      readonly fanoutBatchId?: string | null | undefined
-      readonly turnWriteAccess?: 'read_only' | 'write' | undefined
-      readonly admissionClass?: AdmissionClass | undefined
-    },
+    options?: PrepSlotOptions,
   ): PrepSlotHandle | undefined {
     return this.prepSlots.tryAcquire(sessionId, timeoutMs, options)
   }
@@ -328,8 +318,7 @@ export class RoleDelegationCoordinator {
     }
     const session = this.core.sessions.find(delegation.sessionId)
     if (!session || session.status === 'archived') return false
-    const admissionClass: AdmissionClass =
-      delegation.turnWriteAccess === 'read_only' ? 'background_read_only' : 'foreground'
+    const admissionClass: AdmissionClass = 'background'
     const identity = `delegation:${delegation.id}:${mode}`
     const slot = this.tryAcquirePrepSlot(
       delegation.sessionId,
@@ -407,7 +396,7 @@ export class RoleDelegationCoordinator {
     // The native owner keeps its slot and settles effects through the usual Stop path.
     for (const active of this.core.activeExecutions.forSession(sessionId)) {
       const id = active.run.delegationId
-      if (!id || active.cancelledByUser) continue
+      if (!id || active.stopRequested) continue
       const row = this.core.conversations.getRoleDelegation(id)
       if (row?.status !== 'cancelled' || row.declineCode !== 'user_stopped_role') continue
       stoppedBatchId ??= row.fanoutBatchId ?? undefined
@@ -490,7 +479,7 @@ export class RoleDelegationCoordinator {
       },
       verifyParentTurnForFanoutDispatch: (sessionId, parentRunId) =>
         this.verifyParentTurnForFanoutDispatch(sessionId, parentRunId),
-      isAdvancingSession: (sessionId) => this.advancingSessions.has(sessionId),
+      isAdvancingSession: (sessionId) => this.isAdvancingSession(sessionId),
       isAdvancingOrPreparing: (sessionId) => this.isAdvancingOrPreparing(sessionId),
       hasActivePreparationForDelegation: (delegationId) =>
         this.activePreparations.has(delegationId),
@@ -513,8 +502,9 @@ export class RoleDelegationCoordinator {
             : candidate.targetAgentId
         return this.tryAcquirePrepSlot(sessionId, this.delegationPrepTimeoutMs(session, agentId), {
           identity: `delegation:${candidate.id}:${stage === 'clarify' ? 'clarification' : stage}`,
+          lead: stage === 'clarify',
           delegationId: candidate.id,
-          fanoutBatchId: candidate.fanoutBatchId,
+          fanoutBatchId: stage === 'resume' ? null : candidate.fanoutBatchId,
           turnWriteAccess: stage === 'clarify' ? 'read_only' : candidate.turnWriteAccess,
           admissionClass,
         })
@@ -980,11 +970,7 @@ export class RoleDelegationCoordinator {
       : this.core.gate.hasBlockingBackgroundWork(input.sessionId)
   }
 
-  /**
-   * Invoked strictly AFTER `RunExecutor.finally` releases `activeExecutions` and
-   * `finalizeWorkspaceChanges` completes (and again when background work settles) so
-   * turn-boundary transitions never contend on locks or race background file edits.
-   */
+  // Settle only after execution release and workspace finalization.
   onRunSettled(run: AgentRun): void {
     if (this.core.disposed || this.core.gate.nativeQuitSealed()) return
     const freshRun = this.core.conversations.findRun(run.id) ?? run
@@ -1005,7 +991,12 @@ export class RoleDelegationCoordinator {
             !entry.resumeLeadRunId &&
             !entry.resumeFailedAt),
       )
-    if (parentLostBackground) {
+    if (
+      parentLostBackground &&
+      !queuedForParent.some(
+        (row) => row.capability === 'write' && freshRun.controlDisposition !== 'abandoned',
+      )
+    ) {
       const converged = this.core.conversations.cancelUnstartedDelegationsForParentRun(
         freshRun.id,
         'background_effects_uncertain',
@@ -1145,6 +1136,11 @@ export class RoleDelegationCoordinator {
     for (const pending of this.pendingResponses.values()) {
       if (pending.sessionId === sessionId) pending.approvalCheck?.abort(reason)
     }
+  }
+
+  abortCancelledPreparation(sessionId: string, delegationId: string): void {
+    this.prepSlots.abortDelegation(sessionId, delegationId, DELEGATION_USER_STOP_REASON)
+    this.pendingResponses.get(delegationId)?.approvalCheck?.abort(DELEGATION_USER_STOP_REASON)
   }
 
   cancelOnUserStop(sessionId: string): void {
@@ -1352,7 +1348,9 @@ export class RoleDelegationCoordinator {
         for (const pending of this.pendingResponses.values()) {
           if (!pending.approvalCheck) continue
           if (pending.sessionId === input.sessionId || ++checks >= MAX_APPROVAL_CHECKS)
-            return this.core.capacityFailure()
+            return this.core.sendFailure(
+              new RunOperationConflictError('A delegation approval check is already in progress.'),
+            )
         }
         approvalCheck = new AbortController()
       }
@@ -1471,14 +1469,15 @@ export class RoleDelegationCoordinator {
         )
       }
       if (
-        this.core.activeExecutions.has(input.sessionId) ||
+        this.core.activeExecutions.hasAnyExecution(input.sessionId) ||
         this.isAdvancingOrPreparing(input.sessionId) ||
         this.core.preparingContinuations.has(input.sessionId)
       ) {
-        return this.core.capacityFailure()
+        return this.core.nativeBusy()
       }
       const slot = this.tryAcquirePrepSlot(input.sessionId, DELEGATION_PREP_TIMEOUT_MS, {
         identity: `delegation:${input.delegationId}:retry_resume`,
+        admissionClass: 'foreground',
       })
       if (!slot) {
         return this.core.capacityFailure()
@@ -1583,6 +1582,20 @@ export class RoleDelegationCoordinator {
         if (!transferredSlot) slot.release()
       }
     }
+    if (input.decision === 'cancel_waiting_write') {
+      try {
+        const patch = this.core.conversations.writes.cancelWaiting(
+          input.sessionId,
+          input.delegationId,
+        )
+        this.abortCancelledPreparation(input.sessionId, input.delegationId)
+        this.core.publish(patch)
+        this.core.collaboration.schedulePendingRoutedContinuations()
+        return { ok: true, value: patch }
+      } catch (error) {
+        return this.core.sendFailure(error)
+      }
+    }
     if (input.decision === 'skip_queued') {
       try {
         const outcome = this.core.conversations.skipQueuedReadOnlyDelegation({
@@ -1644,18 +1657,22 @@ export class RoleDelegationCoordinator {
       if (
         this.core.preparingContinuations.has(input.sessionId) ||
         this.core.gate.hasPreparingMainInstruction(input.sessionId) ||
-        this.core.activeExecutions.has(input.sessionId) ||
+        this.core.activeExecutions
+          .forSession(input.sessionId)
+          .some((e) => !isDelegatedReader(e.run)) ||
         this.prepSlots.hasSession(input.sessionId)
       )
-        return this.core.capacityFailure()
+        return this.core.nativeBusy()
     }
     try {
       let isGitRepo = false
       if (approvalSignal) {
-        const workspace = this.resolveSessionWorkspace(input.sessionId)
-        isGitRepo = workspace
-          ? await this.isGitWorkspace(workspace.cwd, workspace.isGitProject, approvalSignal)
-          : false
+        const probe = await this.core.writes.probeGitWorkspace(input.sessionId, approvalSignal)
+        if (probe === 'indeterminate')
+          throw new RunOperationConflictError(
+            'The checkout could not be verified. Retry the approval.',
+          )
+        isGitRepo = probe === 'git'
         if (this.core.disposed) return this.core.shuttingDown()
         if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
         if (this.core.conversations.archives.blocksSession(input.sessionId))
@@ -1710,14 +1727,7 @@ export class RoleDelegationCoordinator {
   private withPrepSlot<T>(
     sessionId: string,
     timeoutMs: number,
-    options: {
-      readonly identity?: string | undefined
-      readonly delegationId?: string | undefined
-      readonly fanoutBatchId?: string | null | undefined
-      readonly turnWriteAccess?: 'read_only' | 'write' | undefined
-      readonly admissionClass?: AdmissionClass | undefined
-      readonly inheritedSlot?: PrepSlotHandle | undefined
-    },
+    options: PrepSlotOptions,
     work: (signal: AbortSignal, releaseSlot: () => void) => Promise<T>,
   ): Promise<{ readonly admitted: true; readonly value: T } | { readonly admitted: false }> {
     return this.prepSlots.withSlot(sessionId, timeoutMs, options, work)
@@ -1810,7 +1820,7 @@ export class RoleDelegationCoordinator {
         }
         if (this.advancingSessions.get(sessionId) === next) {
           this.advancingSessions.delete(sessionId)
-          this.core.gate.publishIfLiveBackgroundProjectionChanged(sessionId)
+          this.core.liveProjection.publishIfLiveBackgroundProjectionChanged(sessionId)
         }
         if (
           (madeProgress || inheritedAborted) &&
@@ -1824,43 +1834,6 @@ export class RoleDelegationCoordinator {
     this.advancingSessions.set(sessionId, next)
   }
 
-  private resolveSessionWorkspace(
-    sessionId: string,
-  ): { readonly cwd: string; readonly isGitProject: boolean } | undefined {
-    const session = this.core.sessions.find(sessionId)
-    if (!session || session.status === 'archived') return undefined
-    const project = this.core.projects.find(session.projectId)
-    if (!project) return undefined
-    const resolved = this.core.resolveSessionWorkspaceRoot(session, project)
-    return { cwd: resolved.effectiveCwd, isGitProject: project.kind === 'git' }
-  }
-
-  private async isGitWorkspace(
-    cwd: string,
-    isGitProject: boolean,
-    parentSignal?: AbortSignal,
-  ): Promise<boolean> {
-    if (!isGitProject || parentSignal?.aborted) return false
-    const controller = new AbortController()
-    const onAbort = () => controller.abort(parentSignal?.reason)
-    parentSignal?.addEventListener('abort', onAbort, { once: true })
-    const timer = setTimeout(() => controller.abort(), GIT_CHECK_TIMEOUT_MS)
-    try {
-      const dirStat = await lstat(cwd)
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false
-      await verifyGitWorktreeRoot(cwd, controller.signal, {
-        allowSubdirectory: true,
-        requireCanonicalMatch: true,
-      })
-      return true
-    } catch {
-      return false
-    } finally {
-      clearTimeout(timer)
-      parentSignal?.removeEventListener('abort', onAbort)
-    }
-  }
-
   private async handleSettledRun(run: AgentRun): Promise<boolean> {
     const freshRun = this.core.conversations.findRun(run.id) ?? run
     if (this.core.executor.isFinalizingWorkspaceChanges(freshRun.id)) return false
@@ -1871,7 +1844,7 @@ export class RoleDelegationCoordinator {
     if (freshRun.delegationId) {
       const delegation = this.core.conversations.getRoleDelegation(freshRun.delegationId)
       if (!delegation) return false
-      const admission = this.core.gate.delegationBackgroundAdmission(delegation)
+      const admission = this.core.gate.delegationBackgroundAdmission(delegation, 'resume_prep')
       const otherOrUncertainBackgroundBlocked =
         freshRun.nativeEffectsState === 'unknown' ||
         admission.kind === 'blocked' ||
@@ -2073,7 +2046,10 @@ export class RoleDelegationCoordinator {
         )
       if (afterBookkeeping.resumeClaimedAt !== null || afterBookkeeping.status === 'cancelled')
         return false
-      if (ownRunBackgroundPending) return false
+      // A concurrent foreground turn owns the Lead until it settles. Leave the result
+      // pending for the reconciler instead of recording a background failure.
+      if (ownRunBackgroundPending || this.core.gate.deferAutoResume(freshRun.sessionId))
+        return false
       if (admission.kind === 'deferred') return false
       if (otherOrUncertainBackgroundBlocked) {
         const reason =
@@ -2116,9 +2092,7 @@ export class RoleDelegationCoordinator {
       return (await this.evaluateAndAdvanceDelegation(queuedBatch[0]!.id)) !== 'deferred'
     }
     const batchId = queuedBatch[0]?.fanoutBatchId ?? freshRun.fanoutBatchId
-    // Same-session parallel read-only fan-out (2-16 logical delegations bounded by unified 8/6/2
-    // background_read_only admission). Freeze the pre-batch context boundary ONCE before any
-    // sibling starts, then route all launches through the fair global round-robin scheduler.
+    // Freeze the batch before the first fair refill.
     if (batchId) {
       this.getOrFreezeFanoutContextCutoff(freshRun.sessionId, batchId)
     }
@@ -2167,6 +2141,7 @@ export class RoleDelegationCoordinator {
       }
       return 'superseded'
     }
+    if (this.core.writes.deferBackgroundWriter(parentRun)) return 'wait'
     const planOrDecisionSettled =
       this.core.conversations.workflowPlanSettled(parentRun.id) ||
       this.core.conversations.workflowPlanCaptureFailed(parentRun.id) ||
@@ -2189,13 +2164,12 @@ export class RoleDelegationCoordinator {
     const batchId = queuedBatch[0]?.fanoutBatchId ?? parentRun.fanoutBatchId
     if (parentRun.nativeEffectsState === 'pending') {
       const first = queuedBatch[0]
-      return first && this.core.gate.delegationBackgroundAdmission(first).kind === 'concurrent_read'
-        ? 'ready'
-        : 'wait'
+      return first && !this.core.gate.delegationBackgroundBlocked(first) ? 'ready' : 'wait'
     }
     const parentBackgroundBlocked =
       parentRun.nativeEffectsState === 'unknown' ||
-      this.core.gate.hasBlockingBackgroundWork(sessionId, { ignoreFanoutBatchId: batchId })
+      ((parentRun.collaboration || queuedBatch[0]?.capability !== 'write') &&
+        this.core.gate.hasBlockingBackgroundWork(sessionId, { ignoreFanoutBatchId: batchId }))
     if (parentBackgroundBlocked) {
       for (const item of queuedBatch) {
         const settled = this.core.conversations.settleDelegatedSpecialistRun({
@@ -2223,6 +2197,7 @@ export class RoleDelegationCoordinator {
       this.emitLocalTelemetryForSettledBatches(sessionId, [fanoutBatchId])
       return false
     }
+    this.core.triage.observe(sessionId, fanoutBatchId)
     let siblings = this.core.conversations.listDelegationsForFanoutBatch(sessionId, fanoutBatchId)
     if (siblings.length === 0) return false
 
@@ -2295,11 +2270,14 @@ export class RoleDelegationCoordinator {
       return await this.runSilentLeadClarification(pendingLeadSibling.id)
     }
 
-    // Wait until EVERY sibling run AND every in-flight batch preparation has settled.
-    if (this.core.activeExecutions.has(sessionId)) return false
+    // Wait for siblings, their physical owners and any interactive send.
+    if (this.core.gate.deferAutoResume(sessionId)) return false
     if (this.hasActivePreparationForBatch(sessionId, fanoutBatchId)) return false
-    if (siblings.some(isDelegationEntryUnsettled)) return false
-    if (this.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId)) return false
+    if (
+      siblings.some(isDelegationEntryUnsettled) ||
+      this.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId)
+    )
+      return false
     emitLocalTelemetryFanoutSettled(sessionId, fanoutBatchId, siblings)
 
     const resumeTarget = siblings.find(

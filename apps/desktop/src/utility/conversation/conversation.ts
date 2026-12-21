@@ -192,12 +192,13 @@ export class Conversation {
       collaboration: this.collaboration,
       delegations: this.delegations,
       sideChats: this.sideChats,
-      stopSession: (sessionId) => this.stop({ sessionId }),
+      stopSession: (sessionId) => this.stop({ sessionId, scope: 'session' }),
     })
 
     conversations.archives.recover(this.core.archiveOwnerId)
     conversations.expireNativePermissions()
     conversations.recoverInterruptedRuns()
+    this.core.writes.recover()
     conversations.recoverCollaborationTasks()
     conversations.recoverForkIntents()
     this.collaboration.schedulePendingRoutedContinuations()
@@ -283,7 +284,7 @@ export class Conversation {
   }
 
   liveBackgroundAgentForSession(sessionId: string): RuntimeAgentId | undefined {
-    return this.gate.liveBackgroundAgentForSession(sessionId)
+    return this.core.liveProjection.liveBackgroundAgentForSession(sessionId)
   }
 
   prepareWorkspaceArchive(input: WorkspaceArchivePrepareInput): RpcResult<WorkspaceArchivePreview> {
@@ -323,10 +324,13 @@ export class Conversation {
   }
 
   hasActiveSessionWork(sessionId: string): boolean {
-    return this.core.gate.hasSessionOperation(sessionId, {
-      includeBackground: true,
-      ignoreWorkspaceSwitch: true,
-    })
+    return (
+      this.core.triage.hasActive(sessionId) ||
+      this.core.gate.hasSessionOperation(sessionId, {
+        includeBackground: true,
+        ignoreWorkspaceSwitch: true,
+      })
+    )
   }
 
   hasActiveWorkInWorkspaceRoot(projectId: string, canonicalRoot: string): boolean {

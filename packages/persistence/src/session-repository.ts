@@ -1,4 +1,19 @@
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  gte,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  ne,
+  or,
+  sql,
+} from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import type {
@@ -70,6 +85,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { revokeOrdinaryDeliveries } from './conversation-repository/result-delivery.js'
 import {
   readEffectiveDefaultPermissionModeTx,
   saveProjectOverrideTx,
@@ -81,6 +97,7 @@ import {
   agentRuns,
   conversationMessages,
   nativeForkIntents,
+  resultDeliveries,
   roleDelegations,
   sessionCatalogRevisions,
   sessionRoles,
@@ -335,7 +352,7 @@ export class SessionRepository {
 
       const latestRunId = sql<string>`(
         SELECT id FROM agent_runs
-        WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND fork_source_run_id IS NULL
+        WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND run_purpose <> 'incremental_triage' AND fork_source_run_id IS NULL
           AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))
         ORDER BY CASE WHEN status IN ('starting', 'running', 'recovering') THEN 0 ELSE 1 END, created_at DESC, rowid DESC
         LIMIT 1
@@ -827,7 +844,7 @@ export class SessionRepository {
     if (candidates && !candidates.length) return []
     const latestRunId = sql<string>`(
       SELECT id FROM agent_runs
-      WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND fork_source_run_id IS NULL
+      WHERE session_id = ${sessions.id} AND control_disposition <> 'abandoned' AND run_purpose <> 'incremental_triage' AND fork_source_run_id IS NULL
         AND (role_persistence = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=agent_runs.session_id AND n.role_id=agent_runs.role_id AND n.binding_generation<>agent_runs.binding_generation))
       ORDER BY CASE WHEN status IN ('starting', 'running', 'recovering') THEN 0 ELSE 1 END, created_at DESC, rowid DESC
       LIMIT 1
@@ -1008,6 +1025,7 @@ export class SessionRepository {
         and(
           eq(agentRuns.sessionId, sessionId),
           ne(agentRuns.controlDisposition, 'abandoned'),
+          ne(agentRuns.runPurpose, 'incremental_triage'),
           sql`${agentRuns.forkSourceRunId} IS NULL`,
           sql`(${agentRuns.rolePersistence} = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${agentRuns.sessionId} AND n.role_id=${agentRuns.roleId} AND n.binding_generation<>${agentRuns.bindingGeneration}))`,
         ),
@@ -1519,14 +1537,31 @@ export class SessionRepository {
       }
       const archivedSessionIds = updated.map((row) => row.id)
       supersedePendingLeadHandoffProposalsTx(transaction, archivedSessionIds)
+      for (const id of archivedSessionIds) revokeOrdinaryDeliveries(transaction, id)
+      transaction
+        .update(resultDeliveries)
+        .set({ leadDeliveryState: 'superseded' })
+        .where(
+          and(
+            inArray(resultDeliveries.sessionId, archivedSessionIds),
+            eq(resultDeliveries.leadDeliveryState, 'pending'),
+          ),
+        )
+        .run()
       transaction
         .update(roleDelegations)
-        .set({ resumeClaimedAt: archivedAt, updatedAt: archivedAt })
+        .set({
+          resumeClaimedAt: archivedAt,
+          resumeFailedAt: null,
+          resumeFailureReason: null,
+          updatedAt: archivedAt,
+        })
         .where(
           and(
             inArray(roleDelegations.sessionId, archivedSessionIds),
             inArray(roleDelegations.status, ['completed', 'declined', 'failed']),
-            isNull(roleDelegations.resumeClaimedAt),
+            isNull(roleDelegations.resumeLeadRunId),
+            or(isNull(roleDelegations.resumeClaimedAt), isNotNull(roleDelegations.resumeFailedAt)),
           ),
         )
         .run()

@@ -76,7 +76,9 @@ function isUserStoppedRun(
 ): boolean {
   return (
     row.run_status === 'interrupted' &&
-    (row.run_failure_kind === 'user_stopped' || row.run_native_outcome === 'interrupted')
+    (row.run_failure_kind === 'user_stopped' ||
+      row.run_failure_kind === 'lead_cancelled' ||
+      row.run_native_outcome === 'interrupted')
   )
 }
 

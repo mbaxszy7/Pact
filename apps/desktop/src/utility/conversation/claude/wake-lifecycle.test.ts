@@ -906,7 +906,7 @@ describe('Claude persistent live session & slim wake lease', () => {
     }
   })
 
-  async function startLiveBackground(ordinaryAdvisors = 0) {
+  async function startParkedSession(ordinaryAdvisors = 0, readOnlyBackground = false) {
     const dir = await mkdtemp(join(tmpdir(), 'pact-claude-e2e-live-'))
     const realDir = realpathSync(dir)
     const migrationsFolder = resolvePath(
@@ -1003,7 +1003,8 @@ describe('Claude persistent live session & slim wake lease', () => {
       })
     }
 
-    if (ordinaryAdvisors > 1) {
+    // A single cold advisor and its clarification each use their own Adapter too.
+    if (ordinaryAdvisors > 0) {
       const acquire = coreObj.adapterFor.bind(coreObj)
       vi.spyOn(coreObj, 'adapterFor').mockImplementation((...args) => {
         const suffix = args[6]
@@ -1017,6 +1018,18 @@ describe('Claude persistent live session & slim wake lease', () => {
           })
         return acquire(...args)
       })
+    }
+    let otherLease
+    if (readOnlyBackground) {
+      const otherId = randomUUID()
+      db.sessionRepository.create(
+        { id: otherId, projectId, title: 'Checkout writer', createdAt: now },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      otherLease = coreObj.writes.reserveSend(otherId, 'write', false)
     }
     // Turn 1: real Conversation.send (freezes inputBatchRef + FrozenSourceReader)
     const send1 = await sendMsg('First real persistent turn')
@@ -1035,6 +1048,14 @@ describe('Claude persistent live session & slim wake lease', () => {
       session_id: nativeSessionId,
       model: 'claude-sonnet-5-5',
     } as unknown as SDKMessage)
+    if (readOnlyBackground)
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-live-1',
+        session_id: nativeSessionId,
+        user_message_uuid: run1.id,
+      } as unknown as SDKMessage)
     harness.push({
       type: 'result',
       subtype: 'success',
@@ -1044,8 +1065,65 @@ describe('Claude persistent live session & slim wake lease', () => {
       result: 'Turn 1 complete',
     } as SDKMessage)
     await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+    otherLease?.release()
     expect(harness.spawnCount()).toBe(1)
 
+    return {
+      db,
+      coreObj,
+      flow,
+      adapter,
+      harness,
+      sessionId,
+      nativeSessionId,
+      run1,
+      sendMsg,
+      children,
+      realDir,
+    }
+  }
+
+  it('quarantines a timed-out Claude eviction until the late process exit and admits a fresh adapter', async () => {
+    const { coreObj: core, adapter, harness, sessionId, realDir } = await startParkedSession()
+    const key = `${sessionId}:claude`
+    const acquire = () => core.adapterFor(sessionId, 'claude', '/fake/claude', undefined, realDir)
+    vi.useFakeTimers()
+    try {
+      harness.close.mockImplementation(() => harness.closeStream())
+      const evict = core.evictIdleAdaptersForSessions(new Set([sessionId]))
+      await vi.advanceTimersByTimeAsync(2100)
+      await evict
+      expect(core.adapters.get(key)?.disposalState?.status).toBe('unconfirmed')
+      expect(core.pinnedAdapterSlotCount()).toBe(1)
+      await expect(acquire()).rejects.toThrow(/still closing/u)
+      const exit = adapter.whenPhysicallyReleased()
+      expect(exit).toBeDefined()
+      harness.child.emit('close', 0, null)
+      await exit
+      await vi.advanceTimersByTimeAsync(0)
+      expect(core.adapters.has(key)).toBe(false)
+      expect(core.pinnedAdapterSlotCount()).toBe(0)
+      expect(await acquire()).not.toBe(adapter)
+    } finally {
+      harness.closeStream()
+      harness.child.emit('close', 0, null)
+      vi.useRealTimers()
+    }
+  })
+
+  async function startLiveBackground(ordinaryAdvisors = 0) {
+    const {
+      db,
+      coreObj,
+      flow,
+      adapter,
+      harness,
+      sessionId,
+      nativeSessionId,
+      run1,
+      sendMsg,
+      children,
+    } = await startParkedSession(ordinaryAdvisors)
     // Turn 2: real Conversation.send reuses the SAME ClaudeLiveSession and starts a live background task
     const send2 = await sendMsg('Second turn starts background watcher')
     expect(send2.ok).toBe(true)
@@ -1252,6 +1330,60 @@ describe('Claude persistent live session & slim wake lease', () => {
     await vi.waitFor(() => expect(repo.findRun(resume.runId)?.status).toBe('completed'))
   })
 
+  it.each(['0', '1'])(
+    'keeps the live Query read-only after checkout release (Chrome default %s)',
+    async (chrome) => {
+      vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', chrome)
+      const {
+        db,
+        coreObj: core,
+        adapter,
+        harness,
+        sessionId,
+        run1,
+        sendMsg,
+        nativeSessionId,
+        children,
+      } = await startParkedSession(0, true)
+      const repo = db.conversationRepository
+      expect(repo.findRun(run1.id)).toMatchObject({
+        turnWriteAccess: 'read_only',
+        nativeEffectsState: 'pending',
+      })
+      expect(core.writes.occupied(sessionId)).toBe(false)
+      const check = vi.spyOn(adapter, 'canAcceptTurnWithLiveBackground')
+      expect(core.gate.projectImmediateSendWithLiveBackground(sessionId)).toBe('available')
+      const [target] = check.mock.calls.at(-1)!
+      expect(adapter.projectTurnWithLiveBackground({ ...target, turnWriteAccess: 'write' })).toBe(
+        'unavailable',
+      )
+      expect(target.turnWriteAccess).toBe('read_only')
+      const dispatch = vi.spyOn(adapter, 'run')
+      expect(await sendMsg('Coordinate while the watcher runs')).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
+      const next = dispatch.mock.calls[0]![0]
+      expect(next).toMatchObject({
+        expectedBackgroundHandoff: { runId: run1.id, executorId: run1.executorId },
+        turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: true,
+        requireBlockingReadOnlyHook: true,
+      })
+      expect(next.roleInstructions).toBe(target.roleInstructions)
+      expect(repo.writes.owner(next.runId)).toBeUndefined()
+      expect(repo.readReceivedInput(sessionId)).toBeUndefined()
+      expect(children).toHaveLength(0)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nativeSessionId,
+        user_message_uuid: next.runId,
+        result: 'Still watching.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(repo.findRun(next.runId)?.status).toBe('completed'))
+    },
+  )
+
   it('compares the live Claude config, including the source reader, policy, role instructions and roster', async () => {
     const { core, adapter, sessionId } = await startLiveBackground()
     const check = vi.spyOn(adapter, 'canAcceptTurnWithLiveBackground')
@@ -1323,7 +1455,7 @@ describe('Claude persistent live session & slim wake lease', () => {
   it('defers exactly one unavailable handoff and never returns Lead resume input', async () => {
     const { repo, adapter, run2, children, sendMsg, sessionId } = await startLiveBackground(1)
     await vi.waitFor(() => expect(children).toHaveLength(1))
-    expect((await sendMsg('Keep queued follow-up')).ok).toBe(true)
+    expect((await sendMsg('@advisor Keep queued follow-up')).ok).toBe(true)
     const queued = repo.queueState(sessionId).input
     expect(queued?.state).toBe('queued')
     const returned = vi.spyOn(repo, 'returnUnsentRunInput')
@@ -1382,6 +1514,20 @@ describe('Claude persistent live session & slim wake lease', () => {
     })
     expect(run3.id).not.toBe(run2.id)
     expect(run3.executorId).toBe(run1.executorId)
+    expect(run3.turnWriteAccess).toBe('read_only')
+    expect(db.conversationRepository.writes.owner(run2.id)?.effectRunId).toBe(run3.id)
+    const denied = await harness.getPreToolUseHook()!(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: nativeSessionId,
+        tool_name: 'Write',
+        tool_use_id: 'guard',
+        tool_input: {},
+      },
+      'guard',
+      { signal: new AbortController().signal },
+    )
+    expect(denied).toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } })
 
     const pageDuringT3 = await flow.load({ scope: 'messages', sessionId })
     if (!pageDuringT3.ok || pageDuringT3.value.scope !== 'messages') {
@@ -1525,45 +1671,64 @@ describe('Claude persistent live session & slim wake lease', () => {
     },
   )
 
-  it('starts directly when the admitted background naturally drains during preparation', async () => {
-    const { core, repo, harness, sessionId, adapter, run2, nativeSessionId, sendMsg } =
-      await startLiveBackground()
-    const dispatch = vi.spyOn(adapter, 'run')
-    const collect = core.collectHandoff.bind(core)
-    vi.spyOn(core, 'collectHandoff').mockImplementationOnce(async (...args) => {
-      const context = await collect(...args)
-      harness.push({
-        type: 'system',
-        subtype: 'task_notification',
-        task_id: 'bg-live-1',
-        status: 'completed',
-        session_id: nativeSessionId,
-        user_message_uuid: run2.id,
-      } as unknown as SDKMessage)
-      harness.push({
+  it.each(['write', 'read_only'] as const)(
+    'starts directly when the admitted %s background naturally drains during preparation',
+    async (access) => {
+      vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
+      const ctx =
+        access === 'write' ? await startLiveBackground() : await startParkedSession(0, true)
+      const { db, harness, sessionId, adapter, nativeSessionId, sendMsg, children } = ctx
+      const core = 'core' in ctx ? ctx.core : ctx.coreObj
+      const background = 'run2' in ctx ? ctx.run2 : ctx.run1
+      const repo = db.conversationRepository
+      expect(background.turnWriteAccess).toBe(access)
+      const reserve = vi.spyOn(core.writes, 'reserveSend')
+      const dispatch = vi.spyOn(adapter, 'run')
+      const collect = core.collectHandoff.bind(core)
+      vi.spyOn(core, 'collectHandoff').mockImplementationOnce(async (...args) => {
+        const context = await collect(...args)
+        expect(reserve).not.toHaveBeenCalled()
+        harness.push({
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: 'bg-live-1',
+          status: 'completed',
+          session_id: nativeSessionId,
+          user_message_uuid: background.id,
+        } as unknown as SDKMessage)
+        harness.push({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: nativeSessionId,
+          result: 'Background work finished.',
+        } as SDKMessage)
+        await vi.waitFor(() =>
+          expect(repo.findRun(background.id)?.nativeEffectsState).toBe('settled'),
+        )
+        return context
+      })
+      expect(await sendMsg('After natural drain')).toMatchObject({ ok: true })
+      // A drained isolated Query must restart to regain write access.
+      const active = () => (access === 'write' ? harness : children[0])
+      await vi.waitFor(() =>
+        expect(active()?.receivedPrompts).toHaveLength(access === 'write' ? 3 : 1),
+      )
+      expect(dispatch.mock.calls[0]?.[0].turnWriteAccess).toBe('write')
+      expect(repo.writes.owner(dispatch.mock.calls[0]![0].runId)).toBeDefined()
+      expect(dispatch.mock.calls[0]?.[0].expectedBackgroundHandoff).toBeUndefined()
+      expect(repo.readReceivedInput(sessionId)).toBeUndefined()
+      active()!.push({
         type: 'result',
         subtype: 'success',
         is_error: false,
         session_id: nativeSessionId,
-        result: 'Background work finished.',
+        user_message_uuid: dispatch.mock.calls[0]![0].runId,
+        result: 'Done',
       } as SDKMessage)
-      await vi.waitFor(() => expect(repo.findRun(run2.id)?.nativeEffectsState).toBe('settled'))
-      return context
-    })
-    expect(await sendMsg('After natural drain')).toMatchObject({ ok: true })
-    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3))
-    expect(dispatch.mock.calls[0]?.[0].expectedBackgroundHandoff).toBeUndefined()
-    expect(repo.readReceivedInput(sessionId)).toBeUndefined()
-    harness.push({
-      type: 'result',
-      subtype: 'success',
-      is_error: false,
-      session_id: nativeSessionId,
-      user_message_uuid: dispatch.mock.calls[0]![0].runId,
-      result: 'Done',
-    } as SDKMessage)
-    await vi.waitFor(() => expect(core.activeExecutions.size).toBe(0))
-  })
+      await vi.waitFor(() => expect(core.activeExecutions.size).toBe(0))
+    },
+  )
 
   it('never starts immediately after natural background drain when strict sendBlock would fail', async () => {
     const { db, core, repo, harness, sessionId, adapter, run2, nativeSessionId, sendMsg } =
@@ -1841,12 +2006,15 @@ describe('Claude persistent live session & slim wake lease', () => {
       // (which revokes `backgroundHandoffHandler` while the live Query remains alive and busy).
       const turn1 = (async () => {
         for await (const ev of adapter.run(
-          makeRunInput({
-            runId: run1Id,
-            sessionId,
-            nativeSessionId,
-            permissionMode: 'full',
-          }),
+          {
+            ...makeRunInput({
+              runId: run1Id,
+              sessionId,
+              nativeSessionId,
+              permissionMode: 'full',
+            }),
+            runPurpose: 'delegation_synthesis',
+          },
           new AbortController().signal,
         )) {
           void ev
@@ -1889,6 +2057,61 @@ describe('Claude persistent live session & slim wake lease', () => {
           }),
         ).toBe(true),
       )
+      expect(
+        adapter.canAcceptTurnWithLiveBackground({
+          runId: run1Id,
+          executorId: adapter.executorId,
+          bindingGeneration: 1,
+          roleCapability: 'write',
+          turnWriteAccess: 'write',
+          hasSourceReader: false,
+          requestSessionTitle: false,
+          sessionId,
+          cwd: '/tmp/pact-claude-live-test',
+          nativeSessionId,
+          model: 'claude-sonnet-5-5',
+          permissionMode: 'full',
+          taskControls: true,
+        }),
+      ).toBe(false)
+      const blocked = async () => {
+        const input = makeRunInput({
+          runId: randomUUID(),
+          sessionId,
+          nativeSessionId,
+          permissionMode: 'full',
+        })
+        for await (const event of adapter.run(
+          {
+            ...input,
+            roleCapability: 'write',
+            turnWriteAccess: 'read_only',
+            requireBlockingReadOnlyHook: true,
+            strictFrozenReadOnly: true,
+            host: {
+              ...input.host,
+              taskControl: {
+                listActiveTasks: () => ({ ok: true, tasks: [], hasMore: false }),
+                readTaskResult: async () => ({ ok: false, code: 'not_ready' }),
+                cancelTask: () => {
+                  throw Error('Unexpected task call')
+                },
+              },
+            },
+            expectedBackgroundHandoff: {
+              runId: run1Id,
+              executorId: adapter.executorId,
+              nativeSessionId,
+              bindingGeneration: 1,
+            },
+          },
+          new AbortController().signal,
+        ))
+          void event
+      }
+      await expect(blocked()).rejects.toMatchObject({ name: 'ClaudeHandoffUnavailableError' })
+      expect(querySpy).toHaveBeenCalledTimes(1)
+      expect(harness.receivedPrompts).toHaveLength(1)
       // Background task completes and enters awaiting_wake -> revokes handoff eligibility while Query stays alive.
       harness.push({
         type: 'system',

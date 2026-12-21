@@ -14,6 +14,7 @@ import type {
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import { resolveReadOnlyModeFlags, type AgentRunInput } from '@pact/agent-runtime'
+import { LEAD_ROLE_ID, isTaskTool, taskInputSchemas } from '@pact/contracts'
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
@@ -161,6 +162,10 @@ function workflowCallEntryBytes(key: string, value: ClaudeWorkflowCallEntry): nu
 
 function normalizeSessionControlArgs(toolName: string, raw: unknown): unknown {
   const candidate = raw ?? {}
+  if (isTaskTool(toolName)) {
+    const normalized = taskInputSchemas[toolName].safeParse(candidate)
+    return normalized.success ? normalized.data : candidate
+  }
   if (toolName === 'list_sessions') {
     const parsed = listSessionsToolInputSchema.safeParse(candidate)
     return parsed.success ? parsed.data : candidate
@@ -1733,6 +1738,7 @@ export class ClaudePlanCaptureCoordinator {
     const enableBlockOnFailure =
       this.host.allowHookOnFailureBlock?.() !== false &&
       (effectiveReadOnly ||
+        Boolean(this.host.input.host?.taskControl) ||
         delegateRoleAllowed ||
         sessionControlReadAllowed ||
         sessionControlReadParentAllowed ||
@@ -1747,6 +1753,14 @@ export class ClaudePlanCaptureCoordinator {
           hooks: [
             async (hook, _toolUseId, hookOptions) => {
               if (hook.hook_event_name !== 'PreToolUse') return {}
+              if (this.host.input.runPurpose === 'incremental_triage')
+                return {
+                  hookSpecificOutput: {
+                    hookEventName: 'PreToolUse',
+                    permissionDecision: 'deny',
+                    permissionDecisionReason: 'This check only classifies the frozen reports.',
+                  },
+                }
               if (
                 !hook.agent_id &&
                 hook.session_id === resolvedSessionId &&
@@ -1833,23 +1847,33 @@ export class ClaudePlanCaptureCoordinator {
                   }
                 }
                 const sessionControlMatch =
-                  /^mcp__(pact_[a-z0-9_]+)__(list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|read_task_result|cancel_task|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
                     hook.tool_name,
                   )
                 if (sessionControlMatch) {
                   const matchedServer = sessionControlMatch[1]!
                   const matchedTool = sessionControlMatch[2]!
+                  const taskTool = isTaskTool(matchedTool)
                   const isWriteTool =
+                    taskTool ||
                     matchedTool === 'create_session' ||
                     matchedTool === 'send_session_message' ||
                     matchedTool === 'organize_session'
                   const isProposeLeadHandoff = matchedTool === 'propose_lead_session_action'
-                  const toolEnabled =
-                    matchedTool === 'list_sessions' ||
-                    matchedTool === 'read_session' ||
-                    matchedTool === 'read_pact_logs' ||
-                    matchedTool === 'list_terminals' ||
-                    matchedTool === 'read_terminal'
+                  const toolEnabled = taskTool
+                    ? Boolean(
+                        !workflow &&
+                        !this.host.input.isSideChat &&
+                        !this.host.input.delegationId &&
+                        (this.host.input.subagentDepth ?? 0) === 0 &&
+                        (this.host.input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+                        this.host.input.host?.taskControl,
+                      )
+                    : matchedTool === 'list_sessions' ||
+                        matchedTool === 'read_session' ||
+                        matchedTool === 'read_pact_logs' ||
+                        matchedTool === 'list_terminals' ||
+                        matchedTool === 'read_terminal'
                       ? Boolean(sessionControlReadAllowed)
                       : matchedTool === 'read_parent_session'
                         ? Boolean(sessionControlReadParentAllowed)
@@ -1871,6 +1895,8 @@ export class ClaudePlanCaptureCoordinator {
                       : undefined
                   if (
                     Boolean(hook.agent_id) ||
+                    (taskTool &&
+                      (typeof hook.tool_use_id !== 'string' || hook.tool_use_id.length > 200)) ||
                     !toolEnabled ||
                     !tierMatches ||
                     hook.session_id !== resolvedSessionId ||
@@ -1901,6 +1927,7 @@ export class ClaudePlanCaptureCoordinator {
                       },
                     }
                   }
+                  if (taskTool) return {}
                 }
                 if (!workflow) {
                   if (!effectiveReadOnly) return {}

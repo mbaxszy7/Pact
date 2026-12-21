@@ -32,6 +32,7 @@ export const AGY_QUEUE_HARD_LIMIT_BYTES = 8 * 1024 * 1024
 export const AGY_QUEUE_MESSAGE_LIMIT = 4_096
 export const AGY_PENDING_REQUEST_LIMIT = 64
 export const AGY_MAX_CONTEXTS = 8
+export const AGY_BACKGROUND_CONTEXTS = AGY_MAX_CONTEXTS - 2
 export const AGY_OUTBOUND_DRAIN_TIMEOUT_MS = 10_000
 export const AGY_INITIALIZATION_TIMEOUT_MS = 10_000
 export const AGY_CONTROL_RPC_TIMEOUT_MS = 15_000
@@ -526,6 +527,8 @@ export interface AgyPoolLease {
 }
 
 export interface AgyPoolAcquireInput {
+  readonly runId?: string
+  readonly backgroundOperation?: boolean | undefined
   cwd: string
   permissionScope: AgyPermissionScope
   permissionMode?: SessionPermissionMode | undefined

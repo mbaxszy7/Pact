@@ -1,6 +1,5 @@
-/* oxlint-disable no-await-in-loop -- Project Git operations and startup recovery pages are deliberately serialized to protect per-repo consistency and memory budgets. */
-
 import { statSync } from 'node:fs'
+/* oxlint-disable no-await-in-loop -- Project Git operations and startup recovery pages are deliberately serialized to protect per-repo consistency and memory budgets. */
 import { mkdir, realpath, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
@@ -59,11 +58,12 @@ import {
 } from '@pact/persistence'
 
 import {
+  pathsOverlap,
   canonicalizePathSync,
   defaultResolveSessionWorkspaceRoot,
-  pathsOverlap,
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
+import { rootsOverlap, workspaceIdentity } from '../session-workspace/workspace-identity'
 import {
   captureTreeSnapshot,
   checkpointRefNameFor,
@@ -107,7 +107,7 @@ export type WorkspaceBusyChecker = (projectId: string, canonicalRoot: string) =>
 
 export const NON_GIT_UNAVAILABLE_REASON = NON_GIT_RECORDING_UNAVAILABLE_REASON
 
-const RECORDING_RUNS = 5
+export const RECORDING_RUNS = 5
 const MAX_ACTIVE_WRITE_OPS = 5
 const RECOVERY_PAGE_LIMIT = 1024
 const MAX_ORPHAN_REFS_PER_PRUNE = 16
@@ -134,6 +134,8 @@ interface PendingTask<T> {
   sessionId: string
   projectId: string
   canonicalRoot?: string
+  checkoutId?: string
+  recording?: boolean
   attempt: Promise<T>
 }
 
@@ -141,6 +143,7 @@ interface ActiveWriteOperation {
   sessionId: string
   projectId: string
   canonicalRoot: string
+  checkoutId: string
   controller: AbortController
   phase: 'preflight' | 'applying'
   done: Promise<void>
@@ -205,6 +208,30 @@ export class WorkspaceChanges {
     this.onChangeSetsUpdated = handler
   }
 
+  onMutationChanged?: (canonicalRoot: string) => void
+  mutationActive(root: string, checkoutId = workspaceIdentity(root).checkoutId) {
+    return (
+      [...this.activeWriteOps].some(
+        (op) => op.checkoutId === checkoutId || rootsOverlap(op.canonicalRoot, root),
+      ) ||
+      [...this.finishingRuns.values()].some(
+        (entry) =>
+          entry.checkoutId === checkoutId ||
+          (entry.canonicalRoot && rootsOverlap(entry.canonicalRoot, root)),
+      )
+    )
+  }
+  private preparingRecorders() {
+    return [...this.preparingRuns].flatMap(([id, owner]) => (owner.recording ? [id] : []))
+  }
+  recordingOwners() {
+    return new Set([
+      ...this.runs.keys(),
+      ...this.preparingRecorders(),
+      ...this.finishingRuns.keys(),
+      ...this.failedFinalizations.keys(),
+    ])
+  }
   setArchiveBlockChecker(checker: (sessionId: string) => boolean): void {
     this.isSessionArchiveBlocked = checker
   }
@@ -216,21 +243,21 @@ export class WorkspaceChanges {
   hasActiveOrUnsettledWorkInRoot(_projectId: string, canonicalRoot: string): boolean {
     const targetRoot = canonicalizePathSync(canonicalRoot)
     for (const op of this.activeWriteOps) {
-      if (pathsOverlap(op.canonicalRoot, targetRoot)) return true
+      if (rootsOverlap(op.canonicalRoot, targetRoot)) return true
     }
     for (const run of this.activeNativeRuns.values()) {
-      if (pathsOverlap(run.canonicalRoot, targetRoot)) return true
+      if (rootsOverlap(run.canonicalRoot, targetRoot)) return true
     }
     for (const run of this.runs.values()) {
-      if (pathsOverlap(run.root, targetRoot)) return true
+      if (rootsOverlap(run.root, targetRoot)) return true
     }
     for (const pending of this.preparingRuns.values()) {
-      if (pending.canonicalRoot && pathsOverlap(pending.canonicalRoot, targetRoot)) {
+      if (pending.canonicalRoot && rootsOverlap(pending.canonicalRoot, targetRoot)) {
         return true
       }
     }
     for (const pending of this.finishingRuns.values()) {
-      if (pending.canonicalRoot && pathsOverlap(pending.canonicalRoot, targetRoot)) {
+      if (pending.canonicalRoot && rootsOverlap(pending.canonicalRoot, targetRoot)) {
         return true
       }
     }
@@ -247,7 +274,7 @@ export class WorkspaceChanges {
   ): boolean {
     const { entries, truncated } = this.repository.listOverlappingRecoveryRoots(canonicalRoot)
     for (const entry of entries) {
-      if (entry.root !== canonicalRoot && !pathsOverlap(entry.root, canonicalRoot)) continue
+      if (entry.root !== canonicalRoot && !rootsOverlap(entry.root, canonicalRoot)) continue
       if (entry.rootDevice === null && entry.rootInode === null) return true
       if (entry.root === canonicalRoot && rootDevice !== undefined && rootInode !== undefined) {
         if (matchesPhysicalRoot(entry.rootDevice, entry.rootInode, rootDevice, rootInode)) {
@@ -332,7 +359,7 @@ export class WorkspaceChanges {
 
   // Run lifecycle hooks (called by RunExecutor)
 
-  start(run: AgentRun, signal: AbortSignal): Promise<string | undefined> {
+  start(run: AgentRun, signal: AbortSignal, recording?: boolean): Promise<string | undefined> {
     if (run.turnWriteAccess === 'read_only' || run.roleCapability === 'read_only') {
       return Promise.resolve(undefined)
     }
@@ -353,13 +380,20 @@ export class WorkspaceChanges {
     }
     const deferred = Promise.withResolvers<string | undefined>()
     const preparation: PendingTask<string | undefined> = {
+      recording: recording ?? project.kind === 'git',
       sessionId: run.sessionId,
       projectId: project.id,
       canonicalRoot: initialCanonicalRoot!,
       attempt: deferred.promise,
     }
     this.preparingRuns.set(run.id, preparation)
-    void this.startInternal(run, project, workspace.effectiveCwd, preparation, signal)
+    void this.startInternal(
+      run,
+      recording === undefined ? project : { ...project, kind: recording ? 'git' : 'directory' },
+      workspace.effectiveCwd,
+      preparation,
+      signal,
+    )
       .then(deferred.resolve, deferred.reject)
       .finally(() => {
         if (this.preparingRuns.get(run.id) === preparation) {
@@ -397,7 +431,7 @@ export class WorkspaceChanges {
     this.markConcurrentRunsOverlapped(run.id, canonicalDir)
 
     if (project.kind !== 'git') return NON_GIT_UNAVAILABLE_REASON
-    const occupiedRecordingIds = new Set([...this.runs.keys(), ...this.preparingRuns.keys()])
+    const occupiedRecordingIds = new Set([...this.runs.keys(), ...this.preparingRecorders()])
     occupiedRecordingIds.delete(run.id)
     if (occupiedRecordingIds.size >= RECORDING_RUNS) {
       return 'File change recording is unavailable because its bounded recording slots are occupied. The native Agent can continue; these edits cannot be undone in Pact.'
@@ -506,6 +540,22 @@ export class WorkspaceChanges {
     }
   }
 
+  // The caller has proven that no native input has been dispatched. A diff here
+  // belongs to an outside edit and must never be attributed to the synthesis.
+  discardUnstarted(runId: string) {
+    if (
+      this.preparingRuns.has(runId) ||
+      this.finishingRuns.has(runId) ||
+      this.failedFinalizations.has(runId)
+    )
+      throw new Error('The recorder has not drained.')
+    if (this.runs.has(runId) && !this.repository.discardEmptyRecording(runId, 'unstarted'))
+      throw new Error('The recording could not be discarded safely.')
+    this.runs.delete(runId)
+    this.activeNativeRuns.delete(runId)
+    this.overlappedRunIds.delete(runId)
+  }
+
   finish(runId: string): Promise<WorkspaceChangeSet | undefined> {
     const existing = this.finishingRuns.get(runId)
     if (existing) return existing.attempt
@@ -533,7 +583,9 @@ export class WorkspaceChanges {
     this.finishingRuns.set(runId, {
       sessionId,
       projectId,
-      ...(canonicalRoot ? { canonicalRoot } : {}),
+      ...(canonicalRoot
+        ? { canonicalRoot, checkoutId: workspaceIdentity(canonicalRoot).checkoutId }
+        : {}),
       attempt,
     })
     return attempt
@@ -557,7 +609,7 @@ export class WorkspaceChanges {
       const sameRoot =
         targetRoot !== undefined &&
         entry.canonicalRoot !== undefined &&
-        pathsOverlap(canonicalizePathSync(entry.canonicalRoot), targetRoot)
+        rootsOverlap(canonicalizePathSync(entry.canonicalRoot), targetRoot)
       if (sameSession || sameRoot) {
         pending.push(entry.attempt.catch(() => undefined))
       }
@@ -799,8 +851,13 @@ export class WorkspaceChanges {
 
   async readFile(
     input: WorkspaceChangeFileReadInput,
-    options?: { readonly remoteRestricted?: boolean | undefined },
+    options?: {
+      readonly remoteRestricted?: boolean | undefined
+      signal?: AbortSignal | undefined
+      deadlineAt?: number
+    },
   ): Promise<WorkspaceChangeFilePreview> {
+    options?.signal?.throwIfAborted()
     const parsed = workspaceChangeFileReadInputSchema.parse(input)
     const { record } = this.requireAccessibleChangeSet(parsed.changeSetId)
     const side = parsed.side
@@ -817,19 +874,23 @@ export class WorkspaceChanges {
     const file = this.repository.file(parsed.changeSetId, parsed.path)
     if (!file || file.hidden)
       fail('VALIDATION', 'The requested file does not belong to this round.')
-    return await this.withVerifiedChangeSetRoot(record, record.root, (verifiedRoot, signal) =>
-      this.readDiffEntryPreview({
-        cwd: verifiedRoot.topLevel,
-        scopeRoot: verifiedRoot.scopeRoot,
-        repoPrefix: verifiedRoot.repoPrefix,
-        changeSetId: record.id,
-        sessionId: record.sessionId,
-        entry: file,
-        side,
-        updatedAt: record.finalizedAt ?? record.createdAt,
-        signal,
-        ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
-      }),
+    return await this.withVerifiedChangeSetRoot(
+      record,
+      record.root,
+      (verifiedRoot, signal) =>
+        this.readDiffEntryPreview({
+          cwd: verifiedRoot.topLevel,
+          scopeRoot: verifiedRoot.scopeRoot,
+          repoPrefix: verifiedRoot.repoPrefix,
+          changeSetId: record.id,
+          sessionId: record.sessionId,
+          entry: file,
+          side,
+          updatedAt: record.finalizedAt ?? record.createdAt,
+          signal,
+          ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
+        }),
+      options,
     )
   }
 
@@ -1451,7 +1512,7 @@ export class WorkspaceChanges {
 
   private cancelPreflightWritesForScope(canonicalDir: string): void {
     for (const op of this.activeWriteOps) {
-      if (op.phase === 'preflight' && pathsOverlap(op.canonicalRoot, canonicalDir)) {
+      if (op.phase === 'preflight' && rootsOverlap(op.canonicalRoot, canonicalDir)) {
         op.controller.abort(
           new WorkspaceChangeError(
             'WORKSPACE_BUSY',
@@ -1471,14 +1532,14 @@ export class WorkspaceChanges {
     for (;;) {
       this.cancelPreflightWritesForScope(canonicalDir)
       const overlappingApplying = [...this.activeWriteOps].filter(
-        (op) => op.phase === 'applying' && pathsOverlap(op.canonicalRoot, canonicalDir),
+        (op) => op.phase === 'applying' && rootsOverlap(op.canonicalRoot, canonicalDir),
       )
       const overlappingFinishing = [...this.finishingRuns.entries()]
         .filter(
           ([otherRunId, task]) =>
             otherRunId !== runId &&
             (task.canonicalRoot !== undefined
-              ? pathsOverlap(task.canonicalRoot, canonicalDir)
+              ? rootsOverlap(task.canonicalRoot, canonicalDir)
               : task.projectId === projectId),
         )
         .map(([, task]) => task.attempt)
@@ -1500,7 +1561,7 @@ export class WorkspaceChanges {
 
   private hasOverlappingActiveNativeRun(canonicalRoot: string): boolean {
     for (const other of this.activeNativeRuns.values()) {
-      if (pathsOverlap(other.canonicalRoot, canonicalRoot)) {
+      if (rootsOverlap(other.canonicalRoot, canonicalRoot)) {
         return true
       }
     }
@@ -1513,7 +1574,7 @@ export class WorkspaceChanges {
   ): boolean {
     for (const op of this.activeWriteOps) {
       if (op === excludeOp) continue
-      if (op.canonicalRoot !== canonicalRoot && pathsOverlap(op.canonicalRoot, canonicalRoot)) {
+      if (op.canonicalRoot !== canonicalRoot && rootsOverlap(op.canonicalRoot, canonicalRoot)) {
         return true
       }
     }
@@ -1679,12 +1740,14 @@ export class WorkspaceChanges {
       sessionId: input.sessionId,
       projectId: input.projectId,
       canonicalRoot,
+      checkoutId: workspaceIdentity(canonicalRoot).checkoutId,
       controller: deadline.controller,
       phase: 'preflight',
       done: doneDeferred.promise,
     }
     this.activeWriteOps.add(writeOp)
     try {
+      this.onMutationChanged?.(writeOp.canonicalRoot)
       const protectedDb = await this.getProtectedLiveDbScope()
       return await this.withCheckoutLock(
         canonicalRoot,
@@ -1809,6 +1872,7 @@ export class WorkspaceChanges {
       deadline.dispose()
       this.activeWriteOps.delete(writeOp)
       doneDeferred.resolve()
+      this.onMutationChanged?.(writeOp.canonicalRoot)
     }
   }
 
@@ -1845,12 +1909,21 @@ export class WorkspaceChanges {
     record: WorkspaceChangeSetRecord,
     directoryPath: string,
     task: (verifiedRoot: VerifiedGitRoot, signal: AbortSignal) => Promise<T>,
+    options?: { signal?: AbortSignal | undefined; deadlineAt?: number },
   ): Promise<T> {
-    const deadline = createDeadlineController(WORKSPACE_OPERATION_TIMEOUT_MS)
+    const remaining =
+      options?.deadlineAt === undefined
+        ? WORKSPACE_OPERATION_TIMEOUT_MS
+        : Math.min(WORKSPACE_OPERATION_TIMEOUT_MS, options.deadlineAt - performance.now())
+    if (remaining <= 0) throw new WorkspaceChangeError('TIMEOUT', 'Preview time limit exceeded.')
+    const deadline = createDeadlineController(remaining, options?.signal)
     try {
       const verifiedRoot = await this.resolveCanonicalGitRoot(directoryPath, deadline.signal)
       this.assertRootIdentityMatches(record.root, record.rootDevice, record.rootInode, verifiedRoot)
-      return await task(verifiedRoot, deadline.signal)
+      deadline.signal.throwIfAborted()
+      const result = await task(verifiedRoot, deadline.signal)
+      deadline.signal.throwIfAborted()
+      return result
     } finally {
       deadline.dispose()
     }
@@ -1928,6 +2001,7 @@ export class WorkspaceChanges {
     let overlapped = false
     for (const [otherRunId, other] of this.activeNativeRuns) {
       if (otherRunId === runId) continue
+      // Admission locks the checkout. Undo attribution only covers the recorded subtree.
       if (!pathsOverlap(other.canonicalRoot, canonicalRoot)) {
         continue
       }

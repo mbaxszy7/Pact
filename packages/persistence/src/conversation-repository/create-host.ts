@@ -193,6 +193,7 @@ export function createConversationRepositoryHost(
     hasCompleteResponse: (...args) => nativeControlQueries.hasCompleteResponse(host, ...args),
     hasCompleteBackgroundReport: (...args) =>
       nativeControlQueries.hasCompleteBackgroundReport(host, ...args),
+    hasCommittedStop: (id) => eventStreamQueries.hasCommittedStop(host, id),
     hasCommittedUserStop: (...args) => eventStreamQueries.hasCommittedUserStop(host, ...args),
     bindingHasUnsettledWork: (...args) =>
       nativeControlQueries.bindingHasUnsettledWork(host, ...args),

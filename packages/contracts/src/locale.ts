@@ -67,6 +67,13 @@ export const errorMessageKeySchema = z
   .max(ERROR_MESSAGE_KEY_MAX_CHARS)
   .regex(/^[a-z0-9]+(?:[._-][a-z0-9]+)*$/u, 'Use a structured lowercase translation key.')
 
+export const nativeContextBusyMessageKey = 'conversation.native.context_busy'
+export const agentCapacityMessageKeys = {
+  execution: 'conversation.capacity.execution',
+  adapter: 'conversation.capacity.adapter',
+  provider: 'conversation.capacity.provider',
+} as const satisfies Record<string, z.infer<typeof errorMessageKeySchema>>
+
 export const errorMessageParamValueSchema = z.union([
   z.string().max(ERROR_MESSAGE_PARAM_VALUE_MAX_CHARS),
   z.number().finite(),

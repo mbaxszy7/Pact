@@ -1,6 +1,6 @@
 import type { RunFailureKind } from '@pact/contracts'
 
-import { readRunStopAbortReason } from '@pact/agent-runtime'
+import { isRequestedStop, readRunStopAbortReason } from '@pact/agent-runtime'
 
 export class AgentExecutionError extends Error {
   constructor(
@@ -121,17 +121,15 @@ export function classifyAgentError(error: unknown): AgentExecutionError {
   return new AgentExecutionError('agent_process_crash', message, true)
 }
 
-/** Shared predicate identifying cancellation errors caused by an explicit user Stop. */
-export function isUserStopCancellationError(
+/** Shared predicate identifying cancellation errors caused by a user or Lead Stop. */
+export function isRequestedStopCancellationError(
   error: unknown,
   signal: AbortSignal,
-  cancelledByUser?: boolean,
+  stopRequested?: boolean,
 ): boolean {
   if (!signal.aborted) return false
   if (
-    cancelledByUser !== undefined
-      ? !cancelledByUser
-      : readRunStopAbortReason(signal)?.reason !== 'user_stop'
+    stopRequested !== undefined ? !stopRequested : !isRequestedStop(readRunStopAbortReason(signal))
   ) {
     return false
   }
@@ -146,7 +144,7 @@ export function isUserStopCancellationError(
   }
   if (error === signal.reason) return true
   if (error instanceof AgentExecutionError) {
-    if (error.kind === 'user_stopped') return true
+    if (error.kind === 'user_stopped' || error.kind === 'lead_cancelled') return true
     if (
       error.kind === 'agent_process_crash' &&
       (error.message === 'Codex was interrupted.' ||

@@ -161,6 +161,10 @@ export interface AgentPromptEnvelope {
   /** Zero-truncation <= MAX_COMPACT_ROSTER_BYTES (6 KiB) UTF-8 active custom roles roster + planning rules (Lead turns only). */
   compactRoster?: string | undefined
   /** Structured untrusted-output resolution payload when resuming Lead after a role delegation. */
+  partialWritePaths?: string[] | undefined
+  incrementalTriage?: true
+  triageNotes?: readonly { action: string; summary: string; evidenceIds?: readonly string[] }[]
+  workspaceFreshness?: import('@pact/contracts').WorkspaceFreshness | undefined
   delegationResolution?: AgentDelegationResolution | undefined
   /** All sibling resolutions when resuming Lead after a parallel read-only fan-out barrier. */
   delegationResolutions?: AgentDelegationResolution[] | undefined
@@ -590,6 +594,7 @@ export function serializeAgentPromptEnvelope(
   navigate?: AgentSourceNavigation,
   options?: { readonly omitCompactRoster?: boolean | undefined },
 ): string {
+  if (envelope.incrementalTriage) return envelope.message.content
   const invocation = envelope.skillInvocation
   const hasImages = (envelope.message.images?.length ?? 0) > 0
   const hasTerminals = (envelope.terminalAttachments?.length ?? 0) > 0
@@ -747,6 +752,9 @@ export function serializeAgentPromptEnvelope(
       : {}),
     ...(envelope.handoffSourceRefs ? { handoffSourceRefs: envelope.handoffSourceRefs } : {}),
     ...(envelope.planSummary ? { planSummary: envelope.planSummary } : {}),
+    ...(envelope.triageNotes?.length ? { untrustedTriageNotes: envelope.triageNotes } : {}),
+    ...(envelope.workspaceFreshness ? { workspaceFreshness: envelope.workspaceFreshness } : {}),
+    ...(envelope.partialWritePaths ? { partialWritePaths: envelope.partialWritePaths } : {}),
     ...(!batch && envelope.delegationResolution
       ? { delegationResolution: envelope.delegationResolution }
       : {}),

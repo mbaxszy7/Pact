@@ -78,6 +78,7 @@ export interface CodexLoadedThreadOwner {
   readonly externalMcpDisabled: boolean
   readonly loadedWithExternalMcpServers: boolean
   readonly sideChat: boolean
+  readonly taskControls: boolean
   readonly sessionControlMask?: string | undefined
   readonly delegateRoleDescription?: string | undefined
 }

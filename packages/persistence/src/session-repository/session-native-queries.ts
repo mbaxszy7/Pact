@@ -2,6 +2,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql, type SQL } f
 
 import {
   NATIVE_RECENT_CANDIDATES,
+  NATIVE_ATTENTION_CANDIDATES,
   SESSION_CATALOG_PAGE_BYTES,
   type CollaborationSession,
   type NativeJumpListSuppressionInput,
@@ -205,7 +206,10 @@ export function nativeAttention(
       .all()
   const ids =
     after?.ordinal === 0
-      ? read(and(isNull(sessions.lastOpenedOrdinal), lt(sessions.id, after.id)), 14)
+      ? read(
+          and(isNull(sessions.lastOpenedOrdinal), lt(sessions.id, after.id)),
+          NATIVE_ATTENTION_CANDIDATES,
+        )
       : read(
           after
             ? and(
@@ -216,12 +220,12 @@ export function nativeAttention(
                 ),
               )
             : undefined,
-          14,
+          NATIVE_ATTENTION_CANDIDATES,
         )
   // Seek opened and never-opened partitions independently. A nullable OR tail
   // otherwise scans every earlier attention entry before reaching this page.
-  if (after && after.ordinal > 0 && ids.length < 14)
-    ids.push(...read(isNull(sessions.lastOpenedOrdinal), 14 - ids.length))
+  if (after && after.ordinal > 0 && ids.length < NATIVE_ATTENTION_CANDIDATES)
+    ids.push(...read(isNull(sessions.lastOpenedOrdinal), NATIVE_ATTENTION_CANDIDATES - ids.length))
   return ids.flatMap((item) => {
     const row = findNativeRow(database, item.id)
     return row ? [{ row, ordinal: item.ordinal ?? 0 }] : []

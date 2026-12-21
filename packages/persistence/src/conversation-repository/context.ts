@@ -321,6 +321,7 @@ export interface ConversationRepositoryHost {
       initialQueueReason?: string
       initialQueueReasonCode?: 'cross_session_permission'
       initialQueueReasonKey?: string
+      writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
       allowBackgroundWait?: boolean
       syncMainOperationId?: string
       targetRoleId?: string
@@ -465,6 +466,7 @@ export interface ConversationRepositoryHost {
   ): AgentRun | undefined
   hasCompleteResponse(runId: string): boolean
   hasCompleteBackgroundReport(runId: string): boolean
+  hasCommittedStop(runId: string): boolean
   hasCommittedUserStop(runId: string): boolean
   bindingHasUnsettledWork(
     sessionId: string,
@@ -543,6 +545,7 @@ export interface ConversationRepositoryHost {
   toRun(
     row: Omit<
       typeof agentRuns.$inferSelect,
+      | 'handoffCursorSequence'
       | 'handoffSourceIds'
       | 'nativeInputIdsJson'
       | 'answerFormat'

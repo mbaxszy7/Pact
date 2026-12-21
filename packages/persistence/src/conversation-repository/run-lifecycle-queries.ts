@@ -88,10 +88,13 @@ import {
   verifiedSupersededDelegationsTx,
 } from './delegation-user-input.js'
 import { CONTEXT_CARRYOVER_MARKER, storedReceivedMetadata, toMessageRoute } from './helpers.js'
+import { IncrementalTriageQueries } from './incremental-triage-queries.js'
 import { resolvePersistentRoleId } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
 import { verifyQueuedStopTargetSettledTx } from './queue-and-steer-queries.js'
+import { advanceIntent } from './result-delivery.js'
 import { resolveDelegationResumeTargetTx } from './role-delegation-queries.js'
+import { hasConflictingActiveRun } from './task-control-queries.js'
 import {
   activeRunStatuses,
   COLLABORATION_INDEX_ITEMS,
@@ -122,15 +125,14 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     throw new RunOperationConflictError('Declared information belongs to a new ordinary Send only.')
   const existing = repo.submittedRunReceipt(input)
   if (existing) return existing
-  const receivedMeta = input.receivedInputId
-    ? storedReceivedMetadata(
-        repo.database
-          .select({ json: collaborationInputs.metadataJson })
-          .from(collaborationInputs)
-          .where(eq(collaborationInputs.id, input.receivedInputId))
-          .get()!.json,
-      )
+  const receipt = input.receivedInputId
+    ? repo.database
+        .select({ json: collaborationInputs.metadataJson })
+        .from(collaborationInputs)
+        .where(eq(collaborationInputs.id, input.receivedInputId))
+        .get()
     : undefined
+  const receivedMeta = receipt ? storedReceivedMetadata(receipt.json) : undefined
   const effectiveOriginSideChat = input.originSideChat
     ? originSideChatSchema.parse(input.originSideChat)
     : receivedMeta?.originSideChat
@@ -381,19 +383,6 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     ) {
       throw new RunOperationConflictError('Comment drafts changed. Refresh and try again.')
     }
-    const activeRun = transaction
-      .select({ id: agentRuns.id })
-      .from(agentRuns)
-      .where(
-        and(
-          eq(agentRuns.sessionId, input.sessionId),
-          inArray(agentRuns.status, [...activeRunStatuses]),
-          ne(agentRuns.controlDisposition, 'abandoned'),
-          isNull(agentRuns.forkSourceRunId),
-        ),
-      )
-      .get()
-    if (activeRun) throw new RunOperationConflictError('This Session already has an active Run.')
     const draftsCondition = and(
       eq(anchoredComments.sessionId, input.sessionId),
       freezeDrafts ? undefined : sql`0`,
@@ -461,6 +450,30 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         ? LEAD_ROLE_ID
         : (resolvePersistentRoleId(transaction, input.sessionId, input.agentId) ??
           `legacy:${input.agentId}`))
+    const ordinaryLead =
+      runRoleId === LEAD_ROLE_ID &&
+      revRowForAgents?.leadAgentId === input.agentId &&
+      !session.parentSessionId &&
+      !commandPrefix.pact &&
+      !input.collaboration &&
+      !input.delegationId &&
+      !input.fanoutBatchId &&
+      !input.sourceMessageId &&
+      !input.replyToDecision &&
+      !input.collaborationActionReceiptId &&
+      !input.resendFreshFromRunId &&
+      !isExternalOrigin &&
+      !independentReview &&
+      input.route?.type !== 'all'
+    if (
+      hasConflictingActiveRun(
+        transaction,
+        input.sessionId,
+        ordinaryLead,
+        input.turnWriteAccess === 'read_only',
+      )
+    )
+      throw new RunOperationConflictError('This Session already has an active Run.')
     const effectiveLeadCapability =
       revRowForAgents?.leadCapability === 'read_only' ||
       liveLeadRevRow?.leadCapability === 'read_only' ||
@@ -628,6 +641,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       !input.resendFreshFromRunId &&
       !input.resendSourceMessageId &&
       !input.replyToDecision
+    if (independent) advanceIntent(transaction, input.sessionId)
     const supersededDelegations = !independent
       ? undefined
       : input.receivedInputId
@@ -664,6 +678,15 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         received.id !== input.receivedInputId ||
         received.state !== 'accepted' ||
         received.queueState !== 'queued' ||
+        (currentReceivedMeta?.writeLeaseWait &&
+          (received.actor !== input.agentId ||
+            currentReceivedMeta.targetRoleId !== runRoleId ||
+            runRoleCapability !== 'write' ||
+            currentReceivedMeta.writeLeaseWait.checkoutId !== input.receivedCheckoutId ||
+            !isDeepStrictEqual(
+              currentReceivedMeta.writeLeaseWait,
+              receivedMeta?.writeLeaseWait,
+            ))) ||
         (input.expectedReceivedQueueRevision !== undefined &&
           received.queueRevision !== input.expectedReceivedQueueRevision) ||
         (input.expectedReceivedBodyInputId !== undefined &&
@@ -883,11 +906,13 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         'Lead role does not match the configured Lead Agent in this settings revision.',
       )
     }
+    const wait = receivedMeta?.writeLeaseWait
     if (usesLiveSettings && runRoleId !== LEAD_ROLE_ID && !runRoleId.startsWith('legacy:')) {
       const liveRoleRow = transaction
         .select({
           agentId: sessionRoles.agentId,
           capability: sessionRoles.capability,
+          revision: sessionRoles.definitionRevision,
         })
         .from(sessionRoles)
         .where(
@@ -901,6 +926,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       if (
         !liveRoleRow ||
         liveRoleRow.agentId !== input.agentId ||
+        (wait && liveRoleRow.revision !== wait.definitionRevision) ||
         liveRoleRow.capability !== runRoleCapability
       ) {
         throw new RunOperationConflictError(
@@ -1428,6 +1454,16 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       freezeDrafts && !isExternalOrigin ? session.commentsRevision + 1 : session.commentsRevision
     const run = findRun(repo, runId)
     if (!run) throw new Error('Agent Run was not created.')
+    if (ordinaryLead && independent && input.includeReadyResults) {
+      const reports = new IncrementalTriageQueries(repo).claimReady(run.id, input.sessionId)
+      if (reports)
+        input.assertReadyResultsFit?.(
+          run,
+          { id: batch.id, revision: batch.revision, memberCount: batch.memberCount },
+          supersededDelegations,
+          reports,
+        )
+    }
     // The mounted footer of the replaced task re-reads its ended state from this related Run.
     const endedRun = replacedTaskRunId ? findRun(repo, replacedTaskRunId) : undefined
     const relatedRuns = [

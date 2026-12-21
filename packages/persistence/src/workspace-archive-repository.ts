@@ -477,6 +477,7 @@ export function archiveScopeHasNativeWork(
           sql`(
       EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id=${sessions.id} AND r.fork_source_run_id IS NULL ${ignored}
         AND ${runPredicate})
+      OR EXISTS (SELECT 1 FROM incremental_triages r WHERE r.session_id=${sessions.id} AND r.phase='analyzing' ${ignored})
       OR EXISTS (SELECT 1 FROM native_rebuild_operations r WHERE r.session_id=${sessions.id} AND ${rebuildWorkPredicate})
       OR EXISTS (SELECT 1 FROM native_agent_contexts n WHERE n.session_id=${sessions.id} AND n.continuation_state IN ('responding','waiting_user') ${ignoredContexts})
       OR EXISTS (SELECT 1 FROM session_fork_operations f JOIN native_fork_intents i ON i.operation_id=f.id

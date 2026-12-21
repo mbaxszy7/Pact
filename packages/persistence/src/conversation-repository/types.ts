@@ -87,6 +87,7 @@ export const publicRunColumns = {
   roleDisplayName: agentRuns.roleDisplayName,
   roleCapability: agentRuns.roleCapability,
   rolePersistence: agentRuns.rolePersistence,
+  runPurpose: agentRuns.runPurpose,
   turnWriteAccess: agentRuns.turnWriteAccess,
   contextMode: agentRuns.contextMode,
   nativeThreadPersisted: agentRuns.nativeThreadPersisted,
@@ -333,6 +334,15 @@ export const BODY_APP_PARTS = 131_072
 export const BODY_INTERNAL_READ_BYTES = 8 * 1024 * 1024
 
 export interface BeginRunInput {
+  includeReadyResults?: boolean | undefined
+  assertReadyResultsFit?: (
+    run: AgentRun,
+    batch: CollaborationInputBatchReference,
+    superseded: import('@pact/contracts').SupersededDelegations | undefined,
+    reports: NonNullable<
+      ReturnType<import('./incremental-triage-queries.js').IncrementalTriageQueries['claimReady']>
+    >,
+  ) => void
   /** Synchronous pre-commit budget check. Throwing rolls back all input and delegation writes. */
   assertSupersededDelegationsFit?: (
     facts: import('@pact/contracts').SupersededDelegations,
@@ -346,6 +356,7 @@ export interface BeginRunInput {
   batchId?: string | undefined
   freezeDrafts?: boolean | undefined
   receivedInputId?: string | undefined
+  receivedCheckoutId?: string | undefined
   expectedReceivedQueueRevision?: number | undefined
   expectedReceivedBodyInputId?: string | undefined
   collaboration?: CollaborationTask | undefined

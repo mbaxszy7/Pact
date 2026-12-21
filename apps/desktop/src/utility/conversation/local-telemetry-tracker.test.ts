@@ -356,7 +356,14 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
       expect(rows.every((row) => row.status === 'cancelled')).toBe(true)
       expect(rows.every((row) => !row.specialistRunId && !row.resumeLeadRunId)).toBe(true)
 
-      // When disabled, a second stop with queued delegations emits ZERO fanoutTelemetry records.
+      expect(conversation.stop({ sessionId }).ok).toBe(true)
+      expect(
+        diagnosticHarness.recorded.filter(
+          (event) => event.fanoutTelemetry?.fanoutBatchId === fanoutBatchId,
+        ),
+      ).toHaveLength(1)
+
+      // When disabled, a stop with queued delegations emits ZERO fanoutTelemetry records.
       configureLocalTelemetryTracker(false)
       diagnosticHarness.recorded.length = 0
       const disabledBatchId = randomUUID()

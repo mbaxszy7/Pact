@@ -1,33 +1,27 @@
-import type {
-  HookCallbackMatcher,
-  HookEvent,
-  query,
-  SDKMessage,
-  SDKUserMessage,
-} from '@anthropic-ai/claude-agent-sdk'
+import type { query, SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
-import type { AgentRunInput, AgentSteerInput, AgentSteerResult } from '@pact/agent-runtime'
-import type { NormalizedAgentEvent, RunEffectiveExecutionSettings } from '@pact/contracts'
+import type { AgentRunInput } from '@pact/agent-runtime'
+import type { NormalizedAgentEvent } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import {
   awaitWithinStopBudget,
+  isRequestedStop,
   readRunStopAbortReason,
   remainingStopBudgetMs,
   RunLifecycleKernel,
   type RunStopAbortReason,
   validateSourceGrant,
 } from '@pact/agent-runtime'
-import { PACT_MCP_SERVER_NAMES } from '@pact/contracts'
 
 import {
   AgentExecutionError,
   ClaudeHandoffUnavailableError,
   classifyAgentError,
-  isUserStopCancellationError,
+  isRequestedStopCancellationError,
   NativeCapacityError,
   NativeInputWithheldError,
   PermissionModeRejectedError,
@@ -35,51 +29,31 @@ import {
 import { ClaudeAnswerAssembler } from '../claude-answer-assembler'
 import { nativeEffectsUncertain, nativeFileChangesSettled } from '../native-file-changes'
 import { NativePermissionWait } from '../native-permission-wait'
-import { nativeSkillCatalog } from '../native-skill-catalog'
-import { NativeWorkingMemory, type NativeMemoryReservation } from '../native-working-memory'
+import { NativeWorkingMemory } from '../native-working-memory'
 import { TurnResourceScope } from '../turn-resource-scope'
 import {
   acquireClaudeLiveSession,
   awaitDrainOrAbort,
   ClaudeLiveSession,
   waitForDrainFrameOrWake,
-  wrapClaudeLiveSessionHooks,
   type ClaudeBackgroundHandoff,
-  type ClaudeLiveSessionOwner,
   type ClaudeSessionReuseSignature,
 } from './live-session'
 import { ClaudeMessageProjector } from './message-projector'
 import {
   assertClaudeWorkflowAuthorization,
-  bindClaudeSteeringReservation,
-  buildClaudeAllowedToolsOption,
-  buildClaudeSystemPromptOption,
-  buildClaudeToolPermissionOptions,
-  claudeTurnInstructions,
-  configureFastMode,
-  confirmAutoMode,
-  confirmNativeExecutionMode,
   drainStderr,
-  elicitationHandler,
   isClaudeHookOnFailureUnsupportedError,
   nextWithCancellation,
-  permissionHandler,
-  promptMessages,
-  readClaudeAppliedSettings,
   resolveClaudeTurnPolicy,
-  runSettingsOptions,
-  settleClaudeSteeringFailure,
-  validateClaudeSteeringAdmission,
-  verifyClaudeSteeringSkills,
   withDeadline,
   type ClaudeTurnPolicy,
 } from './permissions-and-settings'
 import { ClaudePlanCaptureCoordinator } from './plan-capture-coordinator'
-import { createClaudeTurnMcpServer } from './turn-mcp-server'
+import { ClaudeTurnRequest } from './turn-request'
 import {
   CLAUDE_WAKE_LEASE_MS,
   ClaudeNativeWork,
-  FAST_MODE_CHECK_TIMEOUT_MS,
   interruptClaudeQueryWithSteeringSweep,
   isClaudeInterruptedReaderClosed,
   waitForClaudeActorExit,
@@ -87,7 +61,6 @@ import {
   isExactClaudeMissingSessionError,
   issueClaudeBackgroundStopRequests,
   MAX_NATIVE_CLAUDE_QUERIES,
-  MAX_STEERING_INPUTS,
   NATIVE_INTERRUPT_TIMEOUT_MS,
   recordClaudeWakeDiagnostic,
   RUN_STARTUP_TIMEOUT_MS,
@@ -95,7 +68,6 @@ import {
   type ClaudeNativeWorkObservation,
   type ClaudePostTerminalPhase,
   type ClaudeRecordableEvidence,
-  type ClaudeSteeringInput,
 } from './types'
 
 /**
@@ -115,19 +87,18 @@ import {
  */
 export class ClaudeTurnSession {
   readonly kernel: RunLifecycleKernel
+  private readonly request: ClaudeTurnRequest
   private readonly startupDeadline = Date.now() + RUN_STARTUP_TIMEOUT_MS
   private nativeExecutorId: string = randomUUID()
   private readonly resolvedSessionId: string
   private readonly policy: ClaudeTurnPolicy
   private liveSession: ClaudeLiveSession | undefined
   private chromeProcessEnv: NodeJS.ProcessEnv | undefined
-  private sdkHooksCache: Partial<Record<HookEvent, HookCallbackMatcher[]>> | undefined
   private readonly sourceReader: NonNullable<
     NonNullable<AgentRunInput['host']>['workflow']
   >['sourceReader']
   private readonly hasSourceReader: boolean
   private readonly sourceGrant: { runId: string; grant: string; active: boolean } | undefined
-
   private readonly sessionScope = new TurnResourceScope()
   private readonly abortController = new AbortController()
   private readonly observation = new AbortController()
@@ -139,7 +110,6 @@ export class ClaudeTurnSession {
   private readonly permissionWait = new NativePermissionWait()
   private readonly planCapture: ClaudePlanCaptureCoordinator
   private readonly projector: ClaudeMessageProjector
-
   private readonly actorExitWaiters = new Set<() => void>()
   private actorExitCode: number | null = null
   private actorExitSignal: NodeJS.Signals | null = null
@@ -152,11 +122,9 @@ export class ClaudeTurnSession {
   private drainWakeCallback: (() => void) | undefined
   private liveExitUnsubscribe: (() => void) | undefined
   private liveHandoffPendingRead: Promise<IteratorResult<SDKMessage>> | undefined
-
   private session: ReturnType<typeof query> | undefined
   private iterator: AsyncIterator<SDKMessage> | undefined
   private nativeActor: ChildProcess | undefined
-  private sessionStarted = false
   private permissionRefused = false
   private turnStarted = false
   private terminalKnown = false
@@ -164,15 +132,12 @@ export class ClaudeTurnSession {
   private currentRequestMatched = false
   private foregroundReleased = false
   private readonly sessionControlAbort = new AbortController()
-  private nativeNotStarted = false
-  private inputWithheldError: NativeInputWithheldError | undefined
   private observedBackgroundActivity = false
   private pendingRead: Promise<IteratorResult<SDKMessage>> | undefined
   private iteratorDone = false
   private interruptedReaderClosed = false
   private unknownReported = false
   private rootObservationUnknown = false
-  private deliveryAttempted = false
   private interruptRequested = false
   private wakeInterruptRequested = false
   private wakeInterruptConfirmed = false
@@ -191,26 +156,10 @@ export class ClaudeTurnSession {
   private lastNotifiedBackgroundState: string | undefined
   private wakeDiagnosticCount = 0
   private wakeToolOverflow = false
-  private nativeQueueCancellationSupported = false
-  private skillCatalogChangedDuringRun = false
-  private speedDetail: string | undefined
   private projectionFailure: AgentExecutionError | undefined
-
-  private inputReservation: NativeMemoryReservation | undefined
   private removeAbortListener: (() => void) | undefined
-
-  private inputOpen = true
-  private pendingInput: ClaudeSteeringInput | undefined
-  private wakeInput: (() => void) | undefined
-  private readonly steeredInputs = new Map<string, ClaudeSteeringInput>()
   private interruptTask: Promise<void> | undefined
   private releaseExitedTask: Promise<void> | undefined
-
-  private readonly speedInput: PromiseWithResolvers<boolean> | undefined
-  private readonly recoveryInput: PromiseWithResolvers<boolean> | undefined
-  private readonly skillInput: PromiseWithResolvers<boolean> | undefined
-  private confirmPermissionInput: ((confirmed: boolean) => void) | undefined
-  private readonly permissionInput: Promise<boolean> | undefined
 
   constructor(
     private readonly runtime: ClaudeAdapterRuntime,
@@ -250,11 +199,9 @@ export class ClaudeTurnSession {
       throw new NativeInputWithheldError(
         'The original native executor or Session changed. The replacement input was withheld.',
       )
-
     assertClaudeWorkflowAuthorization(input, runtime.id)
     this.resolvedSessionId = input.nativeSessionId ?? randomUUID()
     this.policy = resolveClaudeTurnPolicy(input, this.hasSourceReader)
-
     // Register base teardowns bottom-to-top in LIFO order so controller cleanup always runs last.
     runtime.activeControllers.add(this.abortController)
     this.sessionScope.add('active_controller', () => {
@@ -263,26 +210,10 @@ export class ClaudeTurnSession {
     this.sessionScope.add('source_reader', () => {
       this.sourceReader?.retire()
     })
-
     this.answer = new ClaudeAnswerAssembler(input.runId, this.queryMemory)
     this.sessionScope.add('answer_dispose', () => {
       this.answer.dispose()
     })
-
-    this.speedInput = input.speed === 'fast' ? Promise.withResolvers<boolean>() : undefined
-    this.recoveryInput = input.host?.recovery ? Promise.withResolvers<boolean>() : undefined
-    this.skillInput = input.promptEnvelope.skillInvocation
-      ? Promise.withResolvers<boolean>()
-      : undefined
-    this.permissionInput =
-      this.policy.nativePlanning ||
-      this.policy.effectivePermissionMode === 'auto' ||
-      (this.policy.workflow && this.policy.effectivePermissionMode === 'native')
-        ? new Promise<boolean>((resolve) => {
-            this.confirmPermissionInput = resolve
-          })
-        : undefined
-
     this.kernel = new RunLifecycleKernel({
       agentId: 'claude',
       runId: input.runId,
@@ -291,12 +222,15 @@ export class ClaudeTurnSession {
       callbacks: {
         onExecutorBound: (executorId) => input.host?.lifecycle?.recordExecutor?.(executorId),
         onDispatchPhase: (phase, nativeSessionId, executorId) =>
-          input.host?.lifecycle?.recordDispatch?.(phase, nativeSessionId, executorId),
+          input.host?.lifecycle?.recordDispatch?.(
+            phase,
+            this.request.waitsForBinding ? undefined : nativeSessionId,
+            executorId,
+          ),
         onConfirmedUnsent: (boundary, identity) =>
           input.host?.recovery?.recordConfirmedUnsent(boundary, identity),
       },
     })
-
     this.planCapture = new ClaudePlanCaptureCoordinator({
       runtime,
       input,
@@ -322,8 +256,36 @@ export class ClaudeTurnSession {
     this.sessionScope.add('plan_capture_dispose', () => {
       this.planCapture.dispose()
     })
-
     const readNativeExecutorId = () => this.nativeExecutorId
+    this.request = new ClaudeTurnRequest({
+      runtime,
+      input,
+      signal,
+      backgroundPermissionSignal: this.backgroundPermissionAbort.signal,
+      sessionControlSignal: this.sessionControlAbort.signal,
+      resolvedSessionId: this.resolvedSessionId,
+      policy: this.policy,
+      sessionScope: this.sessionScope,
+      queryMemory: this.queryMemory,
+      kernel: this.kernel,
+      planCapture: this.planCapture,
+      permissionWait: this.permissionWait,
+      hasSourceReader: this.hasSourceReader,
+      sourceReader: this.sourceReader,
+      sourceGrant: this.sourceGrant,
+      startupDeadline: this.startupDeadline,
+      currentQuery: () => this.session,
+      currentLiveSession: () => this.liveSession,
+      currentActor: () => this.nativeActor,
+      currentExecutorId: readNativeExecutorId,
+      isForegroundReleased: () => this.foregroundReleased,
+      isTerminal: () => this.terminalKnown,
+      isTransportReleased: () => this.transportReleased,
+      isTurnStarted: () => this.turnStarted,
+      reportUnknown: () => this.reportUnknown(),
+      onAbort: this.onAbort,
+      isPostTerminalWakeDelegationAllowed: () => this.isPostTerminalWakeDelegationAllowed(),
+    })
     this.projector = new ClaudeMessageProjector({
       runtime,
       input,
@@ -337,9 +299,9 @@ export class ClaudeTurnSession {
       answer: this.answer,
       nativeWork: this.nativeWork,
       planCapture: this.planCapture,
-      steeredInputs: this.steeredInputs,
+      steeredInputs: this.request.steeredInputs,
       ...this.policy,
-      isSessionStarted: () => this.sessionStarted,
+      isSessionStarted: () => this.request.sessionStarted,
       isTurnStarted: () => this.turnStarted,
       markTurnAccepted: () => {
         this.turnStarted = true
@@ -360,9 +322,9 @@ export class ClaudeTurnSession {
       isInterruptRequested: () => this.interruptRequested,
       isWakeInterruptRequested: () => this.wakeInterruptRequested,
       getProjectionFailure: () => this.projectionFailure,
-      getSpeedDetail: () => this.speedDetail,
+      getSpeedDetail: () => this.request.speedDetail,
       backgroundWork: () => this.backgroundWork(),
-      unfinishedSteering: () => this.unfinishedSteering(),
+      unfinishedSteering: () => this.request.unfinishedSteering(),
       recordEnding: (outcome) => this.recordEnding(outcome),
       failProjection: (error, defer) => this.failProjection(error, defer),
       onObservedBackgroundActivity: () => {
@@ -389,23 +351,17 @@ export class ClaudeTurnSession {
       },
       recordEvidence: (fact) => this.recordEvidence(fact),
       onNativeQueueCancellationSupported: (supported) => {
-        this.nativeQueueCancellationSupported = supported
+        this.request.nativeQueueCancellationSupported = supported
         if (this.liveSession) this.liveSession.nativeQueueCancellationSupported = supported
       },
       onSkillCatalogChanged: () => {
-        this.skillCatalogChangedDuringRun = true
+        this.request.skillCatalogChangedDuringRun = true
         this.runtime.skillCatalogChanged?.()
       },
       onSteeredInputConsumed: (entry) => {
-        entry.request.recordConsumption(entry.request.inputId)
-        this.liveSession?.acknowledgeRoster(entry.request.inputId)
-        entry.consumed = true
-        if (this.pendingInput === entry) this.pendingInput = undefined
-        this.wakeInput?.()
-        this.wakeInput = undefined
+        this.request.consumeSteering(entry)
       },
     })
-
     runtime.nativeEvidence.delete(input.runId)
     runtime.admitEvidenceCache()
 
@@ -444,14 +400,12 @@ export class ClaudeTurnSession {
     })
     this.observation.signal.addEventListener('abort', releasePermissionObservation, { once: true })
   }
-
   private recordEvidence(fact: ClaudeRecordableEvidence): void {
     this.runtime.recordEvidence(this.input, this.resolvedSessionId, fact, {
       executorId: this.nativeExecutorId,
       includeTurnId: fact.kind === 'missing' ? false : this.turnStarted,
     })
   }
-
   private detachAbortListener(): void {
     this.signal.removeEventListener('abort', this.onAbort)
     this.removeAbortListener?.()
@@ -461,25 +415,27 @@ export class ClaudeTurnSession {
   private readonly onAbort = (): void => {
     const stopAbort = readRunStopAbortReason(this.signal)
     this.kernel.requestAbort(stopAbort?.reason, stopAbort?.deadlineAt)
-    this.skillInput?.resolve(false)
-    this.speedInput?.resolve(false)
-    this.confirmPermissionInput?.(false)
+    this.request.cancelStartup()
     if (!this.shouldKeepInputOpenPostTerminal()) this.closeInput()
     const activeSession = this.session
-    if (!activeSession || !this.deliveryAttempted || this.interruptRequested || this.terminalKnown)
+    if (
+      !activeSession ||
+      !this.request.deliveryAttempted ||
+      this.interruptRequested ||
+      this.terminalKnown
+    )
       return
     this.interruptRequested = true
-    const interruptTimeoutMs =
-      stopAbort?.reason === 'user_stop'
-        ? Math.max(1, Math.min(remainingStopBudgetMs(stopAbort), 10_000))
-        : NATIVE_INTERRUPT_TIMEOUT_MS
+    const interruptTimeoutMs = isRequestedStop(stopAbort)
+      ? Math.max(1, Math.min(remainingStopBudgetMs(stopAbort), 10_000))
+      : NATIVE_INTERRUPT_TIMEOUT_MS
     // Stop cancels the foreground/permission wait while this independent SDK
     // lifetime remains open to receive the real matching termination receipt.
     this.interruptTask = withDeadline(
       interruptClaudeQueryWithSteeringSweep({
         activeSession,
-        hasUnfinishedSteering: () => this.unfinishedSteering(),
-        steeredInputs: this.steeredInputs.values(),
+        hasUnfinishedSteering: () => this.request.unfinishedSteering(),
+        steeredInputs: this.request.steeredInputs.values(),
         onInterruptConfirmed: () => {
           this.interruptConfirmed = true
         },
@@ -488,7 +444,7 @@ export class ClaudeTurnSession {
       interruptTimeoutMs,
       this.abortController.signal,
     ).catch(() => {
-      if (!this.terminalKnown && stopAbort?.reason !== 'user_stop') {
+      if (!this.terminalKnown && !isRequestedStop(stopAbort)) {
         this.recordEvidence({
           kind: 'no_evidence',
           reason:
@@ -533,7 +489,7 @@ export class ClaudeTurnSession {
       stage,
       phase: this.postTerminalPhase,
       trigger,
-      inputOpen: this.inputOpen,
+      inputOpen: this.request.inputOpen,
       stdinWritableEnded: this.nativeActor?.stdin?.writableEnded,
       activeTaskCount: this.nativeWork.activeTaskCount,
       wakeRound: this.wakeRound,
@@ -568,7 +524,7 @@ export class ClaudeTurnSession {
 
   private shouldAwaitWake(): boolean {
     return (
-      this.inputOpen &&
+      this.request.inputOpen &&
       this.terminalKnown &&
       this.terminalOutcome === 'completed' &&
       !this.backgroundStopRequested &&
@@ -599,7 +555,7 @@ export class ClaudeTurnSession {
       !this.runtime.disposed &&
       !this.iteratorDone &&
       !this.actorExited &&
-      !this.unfinishedSteering() &&
+      !this.request.unfinishedSteering() &&
       !this.permissionWait.waiting,
     )
   }
@@ -747,7 +703,7 @@ export class ClaudeTurnSession {
         this.postTerminalPhase = 'wake_running'
       } else if (
         this.postTerminalPhase === 'awaiting_wake' ||
-        (this.postTerminalPhase === 'draining' && this.inputOpen)
+        (this.postTerminalPhase === 'draining' && this.request.inputOpen)
       ) {
         this.cancelWakeTimers('wake')
         this.postTerminalPhase = 'background_active'
@@ -879,17 +835,13 @@ export class ClaudeTurnSession {
     }
   }
 
-  private unfinishedSteering(): boolean {
-    return [...this.steeredInputs.values()].some((entry) => entry.yielded && !entry.finished)
-  }
-
   private backgroundWork(): 'working' | 'stoppable' | undefined {
     this.syncLiveBackgroundHandoff()
     if (this.actorExited || this.readerSettled || this.transportReleased) return undefined
     if (!this.terminalKnown) {
       if (this.nativeWork.activeTaskCount === 0) return undefined
       return !this.nativeWork.isUnconfirmed &&
-        this.inputOpen &&
+        this.request.inputOpen &&
         this.nativeActor?.stdin?.writable !== false &&
         typeof this.session?.stopTask === 'function'
         ? 'stoppable'
@@ -902,7 +854,7 @@ export class ClaudeTurnSession {
       this.postTerminalPhase === 'wake_running'
     if (!activePhase) return undefined
     return !this.nativeWork.isUnconfirmed &&
-      this.inputOpen &&
+      this.request.inputOpen &&
       this.nativeActor?.stdin?.writable !== false
       ? 'stoppable'
       : 'working'
@@ -1027,31 +979,12 @@ export class ClaudeTurnSession {
     await stopPromise
   }
 
-  private rejectUnyieldedPendingSteering(): void {
-    if (!this.pendingInput || this.pendingInput.yielded) return
-    const entry = this.pendingInput
-    this.pendingInput = undefined
-    this.steeredInputs.delete(entry.request.inputId)
-    try {
-      entry.request.recordDispatch('rejected')
-    } catch {
-      this.reportUnknown()
-    }
-    entry.result.resolve({
-      status: 'rejected',
-      reason: 'The message was not delivered before the target execution ended.',
-    })
-  }
-
   private closeInput(trigger?: NonNullable<DiagnosticEvent['claudeWake']>['trigger']): void {
-    const wasOpen = this.inputOpen
-    this.inputOpen = false
-    if (wasOpen && this.terminalKnown && (this.observedBackgroundActivity || this.wakeRound > 0)) {
-      this.logWakeStage('close_input', trigger)
-    }
-    this.rejectUnyieldedPendingSteering()
-    this.wakeInput?.()
-    this.wakeInput = undefined
+    this.request.closeInput(() => {
+      if (this.terminalKnown && (this.observedBackgroundActivity || this.wakeRound > 0)) {
+        this.logWakeStage('close_input', trigger)
+      }
+    })
     if (this.liveSession && !this.canParkLiveSessionIdle()) {
       this.liveSession.inbox.close()
     }
@@ -1107,10 +1040,7 @@ export class ClaudeTurnSession {
       await this.releaseExitedQuery()
       return
     }
-    this.inputOpen = false
-    this.rejectUnyieldedPendingSteering()
-    this.wakeInput?.()
-    this.wakeInput = undefined
+    this.request.closeInput()
     this.detachAbortListener()
     this.finalizeCommonOwnership(false)
     const parkedRead = this.pendingRead
@@ -1130,186 +1060,11 @@ export class ClaudeTurnSession {
       pendingRead: this.pendingRead,
     }
     this.pendingRead = undefined
-    this.inputOpen = false
-    this.rejectUnyieldedPendingSteering()
-    this.wakeInput?.()
-    this.wakeInput = undefined
+    this.request.closeInput()
     this.detachAbortListener()
     this.finalizeCommonOwnership(false)
     live.owner = undefined
     await this.emitEffectsSettlement(true, 'background_handed_off')
-  }
-
-  private steerCurrent(request: AgentSteerInput, requestSignal: AbortSignal): boolean {
-    return (
-      this.inputOpen &&
-      !this.runtime.disposed &&
-      !this.signal.aborted &&
-      !requestSignal.aborted &&
-      !this.foregroundReleased &&
-      !this.terminalKnown &&
-      !this.transportReleased &&
-      this.turnStarted &&
-      request.runId === this.input.runId &&
-      request.nativeSessionId === this.resolvedSessionId &&
-      request.nativeTurnId === this.input.runId &&
-      request.nativeGeneration === this.input.nativeGeneration &&
-      request.bindingGeneration === (this.input.bindingGeneration ?? 1) &&
-      request.promptEnvelope.sessionId === this.input.sessionId
-    )
-  }
-
-  private async steer(
-    request: AgentSteerInput,
-    requestSignal: AbortSignal,
-  ): Promise<AgentSteerResult> {
-    if (!this.steerCurrent(request, requestSignal) || !this.session)
-      return {
-        status: 'rejected',
-        reason: 'The target execution is no longer available for steering.',
-      }
-    const admissionRejection = validateClaudeSteeringAdmission({
-      nativeQueueCancellationSupported: this.nativeQueueCancellationSupported,
-      session: this.session,
-      hasPendingInput: Boolean(this.pendingInput),
-      steeredInputsCount: this.steeredInputs.size,
-      maxSteeringInputs: MAX_STEERING_INPUTS,
-      alreadyTracked: this.steeredInputs.has(request.inputId),
-      inputId: request.inputId,
-      duty: request.promptEnvelope.collaboration,
-      scope: request.promptEnvelope.collaborationAuthorization,
-      workflowId: this.policy.workflow?.id,
-      runtimeId: this.runtime.id,
-      runId: this.input.runId,
-    })
-    if (admissionRejection) return admissionRejection
-    const controller = new AbortController()
-    const entry: ClaudeSteeringInput = {
-      request,
-      signal: AbortSignal.any([this.signal, requestSignal, controller.signal]),
-      result: Promise.withResolvers<AgentSteerResult>(),
-      started: false,
-      yielded: false,
-      consumed: false,
-      finished: false,
-      cancelled: false,
-    }
-    this.pendingInput = entry
-    this.planCapture.invalidateTerminalPlanIntent()
-    this.steeredInputs.set(request.inputId, entry)
-    this.wakeInput?.()
-    this.wakeInput = undefined
-    try {
-      return await withDeadline(entry.result.promise, 10_000, requestSignal)
-    } catch (error) {
-      if (entry.yielded)
-        throw new AgentExecutionError(
-          'unknown_delivery',
-          'Claude Code may have received this steering message. Do not resend it automatically.',
-          false,
-        )
-      request.recordDispatch('rejected')
-      if (requestSignal.aborted) throw error
-      return {
-        status: 'rejected',
-        reason: 'The steering message was not delivered to Claude Code.',
-      }
-    } finally {
-      controller.abort()
-      if (!entry.yielded) {
-        if (this.pendingInput === entry) this.pendingInput = undefined
-        this.steeredInputs.delete(request.inputId)
-        entry.releaseReservation?.()
-      }
-    }
-  }
-
-  private async *steeringMessages(): AsyncIterable<SDKUserMessage> {
-    while (true) {
-      if (!this.inputOpen) return
-      const entry = this.pendingInput
-      if (!entry || entry.started) {
-        // Exactly one parked producer waiter, woken by admission or close.
-        // oxlint-disable-next-line no-await-in-loop
-        await new Promise<void>((resolve) => {
-          this.wakeInput = resolve
-        })
-        continue
-      }
-      entry.started = true
-      const envelope = entry.request.promptEnvelope
-      try {
-        if (envelope.skillInvocation) {
-          // oxlint-disable-next-line no-await-in-loop -- Read the same initialized Query's bounded command snapshot before this message can escape.
-          await verifyClaudeSteeringSkills({
-            skillCatalogChangedDuringRun: this.skillCatalogChangedDuringRun,
-            session: this.session,
-            cwd: this.input.cwd,
-            executablePath: this.runtime.executablePath,
-            bindings: envelope.skillInvocation.bindings,
-            signal: entry.signal,
-          })
-        }
-        yield* promptMessages(
-          { ...this.input, runId: entry.request.inputId, promptEnvelope: envelope },
-          this.resolvedSessionId,
-          () => {
-            if (!this.steerCurrent(entry.request, entry.signal)) return false
-            entry.request.recordDispatch('possibly_sent')
-            entry.yielded = true
-            return true
-          },
-          undefined,
-          entry.signal,
-          undefined,
-          this.queryMemory,
-          (reservation) => bindClaudeSteeringReservation(this.sessionScope, entry, reservation),
-          {
-            priority: 'next',
-            prefix: claudeTurnInstructions(
-              envelope.collaboration,
-              envelope.collaborationAuthorization,
-              this.hasSourceReader,
-              this.policy.effectiveReadOnly && this.policy.isLeadRoot,
-              this.policy.delegateRoleAllowed,
-            ),
-          },
-          {
-            onRosterSent: () => {
-              if (
-                this.policy.delegateRoleAllowed &&
-                envelope.compactRoster === this.input.promptEnvelope.compactRoster
-              )
-                this.liveSession?.markRosterSent(entry.request.inputId)
-            },
-            omitCompactRoster: () =>
-              !this.policy.delegateRoleAllowed ||
-              (this.liveSession?.rosterAccepted === true &&
-                envelope.compactRoster === this.input.promptEnvelope.compactRoster),
-          },
-        )
-        entry.result.resolve(
-          entry.yielded
-            ? { status: 'submitted' }
-            : {
-                status: 'rejected',
-                reason: 'The target execution ended before this input was sent.',
-              },
-        )
-      } catch {
-        settleClaudeSteeringFailure(entry)
-      }
-      if (!entry.yielded) {
-        try {
-          entry.request.recordDispatch('rejected')
-        } catch {
-          // A retired foreground cannot turn one refused supplemental input
-          // into an exception from the SDK producer and kill its native work.
-          this.reportUnknown()
-        }
-        if (this.pendingInput === entry) this.pendingInput = undefined
-      }
-    }
   }
 
   private releaseExitedQuery(): Promise<void> {
@@ -1339,7 +1094,7 @@ export class ClaudeTurnSession {
           !this.signal.aborted &&
           !this.interruptRequested &&
           !this.projectionFailure &&
-          !this.unfinishedSteering() &&
+          !this.request.unfinishedSteering() &&
           !this.nativeWork.pending &&
           this.projector.outstandingToolCount === 0 &&
           this.planCapture.workflowCalls.size === 0 &&
@@ -1356,7 +1111,7 @@ export class ClaudeTurnSession {
         const workConfirmed = isClaudeWorkConfirmedOnExit({
           terminalKnown: this.terminalKnown,
           permissionRefused: this.permissionRefused,
-          nativeNotStarted: this.nativeNotStarted,
+          nativeNotStarted: this.request.nativeNotStarted,
           terminalPlanProjectionFailed,
           workflowProjectionFailed: this.planCapture.workflowProjectionFailed,
           rootObservationUnknown: this.rootObservationUnknown,
@@ -1369,14 +1124,14 @@ export class ClaudeTurnSession {
           interruptedReaderClosed: this.interruptedReaderClosed,
           actorExitSignal: this.actorExitSignal,
           actorExitCode: this.actorExitCode,
-          unfinishedSteering: this.unfinishedSteering(),
+          unfinishedSteering: this.request.unfinishedSteering(),
           nativeWorkPending: this.nativeWork.pending,
           outstandingToolCount: this.projector.outstandingToolCount,
           permissionWaiting: this.permissionWait.waiting,
         })
-        const settleReason = this.inputWithheldError
+        const settleReason = this.request.inputWithheldError
           ? 'workflow_input_withheld'
-          : this.permissionRefused || this.nativeNotStarted
+          : this.permissionRefused || this.request.nativeNotStarted
             ? 'native_turn_not_started'
             : 'native_observation_released'
         await this.emitEffectsSettlement(workConfirmed, settleReason)
@@ -1449,7 +1204,7 @@ export class ClaudeTurnSession {
       exitedInTime &&
       releasedInTime &&
       !this.rootObservationUnknown &&
-      !this.unfinishedSteering() &&
+      !this.request.unfinishedSteering() &&
       !this.nativeWork.pending &&
       !this.permissionWait.waiting
     if (!settledCleanly) {
@@ -1522,7 +1277,7 @@ export class ClaudeTurnSession {
             await this.settleStopReceipts()
             for (const event of this.projector.flushDeferredOnEof())
               this.input.host?.effects?.recordArchivedEvent?.(event)
-            if (!this.terminalKnown && !this.permissionRefused && !this.nativeNotStarted)
+            if (!this.terminalKnown && !this.permissionRefused && !this.request.nativeNotStarted)
               this.recordEvidence({
                 kind: 'no_evidence',
                 reason: 'The native stream closed without a matching Turn termination receipt.',
@@ -1562,14 +1317,14 @@ export class ClaudeTurnSession {
           actorExitCode: this.actorExitCode,
           rootObservationUnknown: this.rootObservationUnknown,
           wakeToolOverflow: this.wakeToolOverflow,
-          unfinishedSteering: this.unfinishedSteering(),
+          unfinishedSteering: this.request.unfinishedSteering(),
           nativeWorkPending: this.nativeWork.pending,
           outstandingToolCount: this.projector.outstandingToolCount,
           permissionWaiting: this.permissionWait.waiting,
         })
         if (!this.interruptedReaderClosed) {
           nativeEffectsUncertain(this.input, 'Native background completion could not be confirmed.')
-          if (!this.terminalKnown && !this.permissionRefused && !this.nativeNotStarted)
+          if (!this.terminalKnown && !this.permissionRefused && !this.request.nativeNotStarted)
             this.recordEvidence({
               kind: 'no_evidence',
               reason: 'The native stream ended without a matching terminal receipt.',
@@ -1599,97 +1354,6 @@ export class ClaudeTurnSession {
     return drain
   }
 
-  private usesHookOnFailureBlock(): boolean {
-    return (
-      this.runtime.hookOnFailureSupported !== false &&
-      (this.policy.effectiveReadOnly ||
-        this.policy.delegateRoleAllowed ||
-        this.policy.hasDeferredMcpTools)
-    )
-  }
-
-  private async *createRootPromptStream(
-    attemptSignal?: AbortSignal,
-    suppressConfirmedUnsent?: () => boolean,
-  ): AsyncIterable<SDKUserMessage> {
-    let rootYielded = false
-    const streamSignal = attemptSignal ? AbortSignal.any([this.signal, attemptSignal]) : this.signal
-    try {
-      for await (const message of promptMessages(
-        this.input,
-        this.resolvedSessionId,
-        () => {
-          try {
-            if (this.liveSession && !this.liveSession.inbox.isOpen) {
-              return false
-            }
-            if (
-              this.input.host?.recovery?.expected &&
-              this.input.host.recovery.canDispatch?.() !== true
-            )
-              throw new NativeInputWithheldError(
-                'The replacement authority changed before native input delivery.',
-              )
-            this.kernel.recordDispatch(
-              'possibly_sent',
-              this.resolvedSessionId,
-              this.nativeExecutorId,
-            )
-          } catch (error) {
-            if (!(error instanceof NativeInputWithheldError)) throw error
-            this.inputWithheldError = error
-            this.nativeNotStarted = true
-            this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
-            return false
-          }
-          this.liveSession?.markRosterSent()
-          this.deliveryAttempted = true
-          if (this.signal.aborted) this.onAbort()
-          return true
-        },
-        this.permissionInput,
-        streamSignal,
-        this.speedInput || this.recoveryInput
-          ? Promise.all([
-              this.speedInput?.promise ?? true,
-              this.skillInput?.promise ?? true,
-              this.recoveryInput?.promise ?? true,
-            ]).then((gates) => gates.every(Boolean))
-          : this.skillInput?.promise,
-        this.queryMemory,
-        (reservation) => {
-          this.inputReservation = this.sessionScope.trackReservation(
-            'root_input_mem',
-            reservation,
-            () => {
-              this.inputReservation = undefined
-            },
-          )
-        },
-        undefined,
-        {
-          omitCompactRoster: () =>
-            !this.policy.delegateRoleAllowed || (this.liveSession?.canOmitRoster ?? true),
-        },
-      )) {
-        rootYielded = true
-        yield message
-      }
-      if (this.deliveryAttempted) yield* this.steeringMessages()
-    } finally {
-      if (!rootYielded && !suppressConfirmedUnsent?.()) {
-        if (!this.deliveryAttempted) this.nativeNotStarted = true
-        this.kernel.recordConfirmedUnsent(
-          { kind: 'claude_root_not_yielded' },
-          {
-            executorId: this.nativeExecutorId,
-            nativeSessionId: this.resolvedSessionId,
-          },
-        )
-      }
-    }
-  }
-
   private bindLiveExitListener(live: ClaudeLiveSession): void {
     this.liveExitUnsubscribe?.()
     this.liveExitUnsubscribe = live.addExitListener((code, sig) => {
@@ -1706,149 +1370,6 @@ export class ClaudeTurnSession {
     })
   }
 
-  private buildCanUseTool() {
-    return permissionHandler(
-      {
-        cwd: this.input.cwd,
-        permissionMode: this.policy.effectivePermissionMode,
-        readOnly: this.policy.effectiveReadOnly,
-        strictFrozenReadOnly: this.policy.strictFrozenReadOnly,
-        roleReadOnly: this.policy.roleReadOnly,
-        allowAskUserQuestion: this.policy.allowLeadInteractiveQuestions,
-        allowReadOnlySubagents: this.policy.allowReadOnlySubagents,
-        allowDeferredToolSearch: this.policy.hasDeferredMcpTools,
-        allowLeadProgressTools:
-          this.policy.isLeadRoot &&
-          !this.input.delegationId &&
-          !this.input.isSideChat &&
-          !this.policy.effectiveReadOnly,
-        isTurnEnded: () => this.terminalKnown || this.transportReleased,
-        requestPermission: this.input.host?.interactions?.requestPermission,
-        requestUserInput: this.input.host?.interactions?.requestUserInput,
-      },
-      AbortSignal.any([this.signal, this.backgroundPermissionAbort.signal]),
-      this.permissionWait,
-      this.policy.nativePlanning
-        ? (id, toolInput) => this.planCapture.handlePlanSubmissionPermission(id, toolInput)
-        : undefined,
-    )
-  }
-
-  private buildOnElicitation() {
-    return elicitationHandler(
-      {
-        requestUserInput: this.input.host?.interactions?.requestUserInput,
-        allowElicitation:
-          !this.policy.effectiveReadOnly || this.policy.allowLeadInteractiveQuestions,
-      },
-      AbortSignal.any([this.signal, this.backgroundPermissionAbort.signal]),
-      this.permissionWait,
-    )
-  }
-
-  private buildLiveSessionOwner(): ClaudeLiveSessionOwner {
-    const canUseTool = this.buildCanUseTool()
-    const onElicitation = this.buildOnElicitation()
-    return {
-      input: this.input,
-      sessionControlSignal: this.sessionControlAbort.signal,
-      sourceReader: this.sourceReader,
-      sourceGrant: this.sourceGrant,
-      canUseTool,
-      onElicitation,
-      handleHook: async (event, hook, toolUseId, options) => {
-        this.sdkHooksCache ??= this.planCapture.buildSdkHooks()
-        const callback = this.sdkHooksCache[event]?.[0]?.hooks?.[0]
-        return callback ? callback(hook, toolUseId, options) : {}
-      },
-      isRetired: () =>
-        this.runtime.disposed ||
-        this.transportReleased ||
-        this.terminalKnown ||
-        this.foregroundReleased ||
-        this.signal.aborted,
-      isPermissionWaiting: () => this.permissionWait.waiting,
-      isPostTerminalWakeDelegationAllowed: () => this.isPostTerminalWakeDelegationAllowed(),
-      consumeAdmittedSessionControlCall: (toolUseId, toolName, rawInput) =>
-        this.planCapture.consumeAdmittedSessionControlCall(toolUseId, toolName, rawInput),
-      consumeAdmittedWakeDelegationCall: (toolUseId, args) =>
-        this.planCapture.consumeAdmittedWakeDelegationCall(toolUseId, args),
-      isDelegationSlotTaken: (capability) => this.planCapture.isDelegationSlotTaken(capability),
-      stageValidatedDelegation: (...args) => this.planCapture.stageValidatedDelegation(...args),
-      recordRejectedDelegationCall: (toolUseId, args) =>
-        this.planCapture.recordRejectedDelegationCall(toolUseId, args),
-    }
-  }
-
-  private createPeerServer(live?: ClaudeLiveSession) {
-    return createClaudeTurnMcpServer({
-      serverName: this.policy.mcpServerName,
-      input: this.input,
-      ...this.policy,
-      ...(live ? { getInput: () => live.owner?.input ?? this.input } : {}),
-      hasSourceReader: this.hasSourceReader,
-      sourceReader: this.sourceReader,
-      sourceGrant: this.sourceGrant,
-      ...(live
-        ? {
-            getSourceReader: () => live.owner?.sourceReader,
-            getSourceGrant: () => live.owner?.sourceGrant,
-            queueDisposeSignal: live.abortController.signal,
-          }
-        : {}),
-      leadReadOnly: this.policy.effectiveReadOnly && this.policy.isLeadRoot,
-      consumeAdmittedSessionControlCall: (toolUseId, toolName, rawInput) =>
-        live
-          ? live.owner?.consumeAdmittedSessionControlCall(toolUseId, toolName, rawInput)
-          : this.planCapture.consumeAdmittedSessionControlCall(toolUseId, toolName, rawInput),
-      sessionControlSignal: this.sessionControlAbort.signal,
-      ...(live ? { getSessionControlSignal: () => live.owner?.sessionControlSignal } : {}),
-      openPlanPublish: this.planCapture.openPlanPublish,
-      permissionWait: this.permissionWait,
-      ...(live ? { isPermissionWaiting: () => live.owner?.isPermissionWaiting() ?? false } : {}),
-      isRetired: () =>
-        live
-          ? (live.owner?.isRetired() ?? true)
-          : this.runtime.disposed ||
-            this.transportReleased ||
-            this.terminalKnown ||
-            this.foregroundReleased ||
-            this.signal.aborted,
-      isPostTerminalWakeDelegationAllowed: () =>
-        live
-          ? (live.owner?.isPostTerminalWakeDelegationAllowed() ?? false)
-          : this.isPostTerminalWakeDelegationAllowed(),
-      consumeAdmittedWakeDelegationCall: (toolUseId, args) =>
-        live
-          ? live.owner?.consumeAdmittedWakeDelegationCall(toolUseId, args)
-          : this.planCapture.consumeAdmittedWakeDelegationCall(toolUseId, args),
-      canRetainPlan: () =>
-        !this.runtime.disposed &&
-        !this.transportReleased &&
-        !this.terminalKnown &&
-        !this.signal.aborted &&
-        !this.planCapture.retentionBlocked &&
-        !this.planCapture.planPublication.plan &&
-        !this.planCapture.inputResult &&
-        !this.permissionWait.waiting,
-      isDelegationSlotTaken: (capability) =>
-        live
-          ? (live.owner?.isDelegationSlotTaken(capability) ?? true)
-          : this.planCapture.isDelegationSlotTaken(capability),
-      stageValidatedDelegation: (...args) =>
-        live
-          ? (live.owner?.stageValidatedDelegation(...args) ?? { ok: false, reason: 'capacity' })
-          : this.planCapture.stageValidatedDelegation(...args),
-      recordRejectedDelegationCall: (toolUseId, args) => {
-        if (live) live.owner?.recordRejectedDelegationCall(toolUseId, args)
-        else this.planCapture.recordRejectedDelegationCall(toolUseId, args)
-      },
-      recordValidatedInputResult: (outcome, toolUseId) =>
-        this.planCapture.recordValidatedInputResult(outcome, toolUseId),
-      stageOpenPlanChunk: (raw, toolUseId) => this.planCapture.stageOpenPlanChunk(raw, toolUseId),
-    })
-  }
-
   private registerBackgroundRun(): void {
     this.runtime.backgroundRuns.set(this.input.runId, {
       observation: this.observation,
@@ -1857,36 +1378,10 @@ export class ClaudeTurnSession {
       sourceGrant: this.sourceGrant,
       sourceReader: this.sourceReader,
       executorId: this.nativeExecutorId,
-      steer: (req, sig) => this.steer(req, sig),
+      steer: (req, sig) => this.request.steer(req, sig),
       work: () => this.backgroundWork(),
       stopWork: (sig) => this.stopBackgroundWork(sig),
     })
-  }
-
-  private async verifySelectedSkills(activeSession: ReturnType<typeof query>): Promise<void> {
-    if (!this.input.promptEnvelope.skillInvocation) return
-    const selected = this.input.promptEnvelope.skillInvocation.bindings.filter(
-      (entry) => entry.agentId === 'claude',
-    )
-    const commands = await withDeadline(
-      activeSession.supportedCommands(),
-      Math.max(1, Math.min(10_000, this.startupDeadline - Date.now())),
-      this.signal,
-    )
-    const current = nativeSkillCatalog(
-      'claude',
-      this.input.cwd,
-      this.runtime.executablePath,
-      commands.filter((entry) => selected.some((item) => item.name === entry.name)),
-    )
-    if (selected.some((entry) => !current.some((candidate) => candidate.id === entry.id))) {
-      throw new AgentExecutionError(
-        'protocol_error',
-        'The native Skill catalog changed before this task was sent.',
-        false,
-      )
-    }
-    this.skillInput?.resolve(true)
   }
 
   private async *consumeForegroundStream(): AsyncGenerator<NormalizedAgentEvent, void, void> {
@@ -1924,130 +1419,6 @@ export class ClaudeTurnSession {
     }
   }
 
-  private async *finishStartupGatesAndStream(params: {
-    readonly activeSession: ReturnType<typeof query>
-    readonly reused: boolean
-    readonly live?: ClaudeLiveSession | undefined
-    readonly attemptedHookBlock?: boolean | undefined
-  }): AsyncGenerator<NormalizedAgentEvent, void, void> {
-    const { activeSession, reused, live, attemptedHookBlock = false } = params
-    if (this.speedInput) {
-      if (reused) {
-        this.speedDetail = live?.cachedSpeedDetail
-      } else {
-        this.speedDetail = await configureFastMode(
-          activeSession,
-          () => this.nativeActor,
-          this.input,
-          this.signal,
-          this.queryMemory,
-          this.startupDeadline,
-        )
-        if (live) live.cachedSpeedDetail = this.speedDetail
-      }
-      yield {
-        agentId: 'claude',
-        type: 'run.speed.resolved',
-        requested: 'fast',
-        ...(this.speedDetail ? { speed: 'standard' as const, detail: this.speedDetail } : {}),
-      }
-    }
-    await this.verifySelectedSkills(activeSession)
-    if (this.permissionInput) {
-      if (!reused) {
-        const remainingMs = Math.max(1, this.startupDeadline - Date.now())
-        if (this.policy.nativePlanning) {
-          await confirmNativeExecutionMode(activeSession, this.signal, remainingMs, true)
-        } else if (this.policy.effectivePermissionMode === 'auto') {
-          await confirmAutoMode(activeSession, this.signal, remainingMs)
-        } else {
-          await confirmNativeExecutionMode(activeSession, this.signal, remainingMs)
-        }
-      }
-      this.sessionStarted = true
-      yield {
-        agentId: 'claude',
-        type: 'session.started',
-        nativeSessionId: this.resolvedSessionId,
-      }
-      this.confirmPermissionInput?.(true)
-    }
-    if (this.recoveryInput) {
-      if (reused) {
-        if (live?.cachedEffectiveSettings) {
-          this.input.host?.recovery?.recordEffectiveSettings(live.cachedEffectiveSettings, {
-            executorId: this.nativeExecutorId,
-            nativeSessionId: this.resolvedSessionId,
-          })
-        }
-        this.recoveryInput.resolve(true)
-      } else {
-        let settings: RunEffectiveExecutionSettings | undefined
-        const recoveryController = new AbortController()
-        try {
-          settings = await withDeadline(
-            readClaudeAppliedSettings({
-              session: activeSession,
-              actor: this.nativeActor,
-              input: this.input,
-              signal: AbortSignal.any([this.signal, recoveryController.signal]),
-              memory: this.queryMemory,
-            }),
-            Math.max(1, Math.min(FAST_MODE_CHECK_TIMEOUT_MS, this.startupDeadline - Date.now())),
-            this.signal,
-          )
-          if (settings) {
-            if (live) live.cachedEffectiveSettings = settings
-            this.input.host?.recovery?.recordEffectiveSettings(settings, {
-              executorId: this.nativeExecutorId,
-              nativeSessionId: this.resolvedSessionId,
-            })
-          }
-          if (
-            this.input.host?.recovery?.expected &&
-            (!settings ||
-              JSON.stringify(settings) !==
-                JSON.stringify(this.input.host.recovery.expected.settings))
-          ) {
-            this.inputWithheldError = new NativeInputWithheldError(
-              'The native execution settings could not be confirmed unchanged. The replacement input was withheld.',
-            )
-            this.nativeNotStarted = true
-            this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
-            throw this.inputWithheldError
-          }
-          this.recoveryInput.resolve(true)
-        } catch (error) {
-          if (
-            this.input.host?.recovery?.expected ||
-            this.signal.aborted ||
-            (attemptedHookBlock && isClaudeHookOnFailureUnsupportedError(error))
-          ) {
-            throw error
-          }
-          this.recoveryInput.resolve(true)
-        } finally {
-          recoveryController.abort()
-        }
-      }
-    }
-    if (this.speedInput) {
-      if (!this.sessionStarted) {
-        this.sessionStarted = true
-        yield {
-          agentId: 'claude',
-          type: 'session.started',
-          nativeSessionId: this.resolvedSessionId,
-        }
-      }
-      this.signal.throwIfAborted()
-      this.speedInput.resolve(true)
-    }
-    this.kernel.markReadyToDispatch(this.resolvedSessionId)
-    if (reused && live) live.inbox.attachTurn(this.createRootPromptStream())
-    yield* this.consumeForegroundStream()
-  }
-
   private async *runReusedLiveSession(
     live: ClaudeLiveSession,
     targetSignature: ClaudeSessionReuseSignature,
@@ -2070,29 +1441,25 @@ export class ClaudeTurnSession {
     this.actorExited = live.actorExited
     this.actorExitCode = live.actorExitCode
     this.actorExitSignal = live.actorExitSignal
-    this.nativeQueueCancellationSupported = live.nativeQueueCancellationSupported
+    this.request.nativeQueueCancellationSupported = live.nativeQueueCancellationSupported
     this.bindLiveExitListener(live)
     const inheritedRead = this.liveHandoffPendingRead
     this.liveHandoffPendingRead = undefined
-    this.pendingRead = live.attachOwner(this.buildLiveSessionOwner()) ?? inheritedRead
+    this.pendingRead = live.attachOwner(this.request.buildLiveSessionOwner()) ?? inheritedRead
     this.registerBackgroundRun()
     if (modelToUpdate) {
       live.signature = targetSignature
     }
-    yield* this.finishStartupGatesAndStream({ activeSession: activeQuery, reused: true, live })
+    yield* this.request.finishStartup({ activeSession: activeQuery, reused: true, live })
+    yield* this.consumeForegroundStream()
   }
 
-  /**
-   * Executes one SDK Query attempt. Returns `true` strictly when a legacy Claude Code CLI
-   * (e.g. 2.1.272) rejected `onFailure: "block"` during `initialize` before any turn was
-   * delivered, after tearing down the failed attempt and caching capability absence so the
-   * caller can perform a single fallback attempt without `onFailure: "block"`.
-   */
+  // A legacy Hook refusal can retry once only before native dispatch.
   private async *runSessionAttempt(
     attempt: 0 | 1,
     persistentSignature?: ClaudeSessionReuseSignature,
   ): AsyncGenerator<NormalizedAgentEvent, boolean, void> {
-    const attemptedHookBlock = this.usesHookOnFailureBlock()
+    const attemptedHookBlock = this.request.usesHookOnFailureBlock()
     const attemptAbort = new AbortController()
     const forwardAbort = (): void => {
       if (!attemptAbort.signal.aborted) attemptAbort.abort(this.abortController.signal.reason)
@@ -2131,19 +1498,22 @@ export class ClaudeTurnSession {
       this.liveSession = live
       this.runtime.liveSessions.set(live.key, live)
       this.bindLiveExitListener(live)
-      void live.attachOwner(this.buildLiveSessionOwner())
+      void live.attachOwner(this.request.buildLiveSessionOwner())
     }
     if (live) {
       live.inbox.attachTurn(
-        this.createRootPromptStream(attemptAbort.signal, () => retryingHookCompatibility),
+        this.request.createRootPromptStream(attemptAbort.signal, () => retryingHookCompatibility),
       )
     }
-    const peerServer = this.createPeerServer(live)
+    const peerServer = this.request.createPeerServer(live)
     try {
       this.session = this.runtime.dependencies.query({
         prompt: live
           ? live.inbox.messages
-          : this.createRootPromptStream(attemptAbort.signal, () => retryingHookCompatibility),
+          : this.request.createRootPromptStream(
+              attemptAbort.signal,
+              () => retryingHookCompatibility,
+            ),
         options: {
           abortController: live ? live.abortController : attemptAbort,
           cwd: this.input.cwd,
@@ -2173,7 +1543,9 @@ export class ClaudeTurnSession {
                 live.markActorExit(code, sig)
               })
             } else {
+              this.runtime.coldExits.add(actorClose.promise)
               child.once('close', (code, sig) => {
+                this.runtime.coldExits.delete(actorClose.promise)
                 actorClose.resolve()
                 if (this.nativeActor !== child) return
                 this.actorExitCode = code
@@ -2189,62 +1561,7 @@ export class ClaudeTurnSession {
             }
             return child
           },
-          canUseTool: live
-            ? async (toolName, toolInput, options) => {
-                if (!live.owner) {
-                  return {
-                    behavior: 'deny' as const,
-                    message: 'No active Pact turn owns this Claude session.',
-                  }
-                }
-                return live.owner.canUseTool(toolName, toolInput, options)
-              }
-            : this.buildCanUseTool(),
-          ...buildClaudeAllowedToolsOption({
-            ...this.policy,
-            requestSessionTitle: Boolean(this.input.promptEnvelope.requestSessionTitle),
-            subagentDepth: this.input.subagentDepth ?? 0,
-            hasWorkflow: Boolean(this.policy.workflow),
-            hasSourceReader: this.hasSourceReader,
-            peerServer,
-            leadServerName: PACT_MCP_SERVER_NAMES.lead,
-            specialistReviewServerName: PACT_MCP_SERVER_NAMES.specialistReview,
-          }),
-          ...buildClaudeToolPermissionOptions({
-            ...this.policy,
-            inputPermissionMode: this.input.permissionMode,
-          }),
-          onElicitation: live
-            ? async (request, options) => {
-                if (!live.owner) return { action: 'cancel' as const }
-                return live.owner.onElicitation(request, options)
-              }
-            : this.buildOnElicitation(),
-          systemPrompt: buildClaudeSystemPromptOption({
-            workflow: this.policy.workflow,
-            authorization: this.policy.authorization,
-            leadReadOnly: this.policy.effectiveReadOnly && this.policy.isLeadRoot,
-            hasSourceReader: this.hasSourceReader,
-            roleInstructions: this.input.roleInstructions,
-            compactRoster:
-              this.policy.isLeadRoot && this.policy.delegateRoleAllowed
-                ? this.input.promptEnvelope.compactRoster
-                : undefined,
-          }),
-          hooks: live
-            ? wrapClaudeLiveSessionHooks(live, this.usesHookOnFailureBlock())
-            : this.planCapture.buildSdkHooks(),
-          persistSession: this.policy.persistSession,
-          includePartialMessages: true,
-          includeHookEvents: true,
-          settingSources: ['user', 'project', 'local'],
-          ...(this.input.nativeSessionId ? { resume: this.input.nativeSessionId } : {}),
-          ...(!this.input.nativeSessionId ? { sessionId: this.resolvedSessionId } : {}),
-          ...(this.input.model ? { model: this.input.model } : {}),
-          ...runSettingsOptions(this.input),
-          ...(this.policy.showReasoningSummaries
-            ? { thinking: { type: 'adaptive' as const, display: 'summarized' as const } }
-            : {}),
+          ...this.request.queryOptions(live, peerServer),
         },
       })
       const createdSession = this.session
@@ -2260,12 +1577,13 @@ export class ClaudeTurnSession {
         this.iterator = createdSession[Symbol.asyncIterator]()
       }
       this.registerBackgroundRun()
-      yield* this.finishStartupGatesAndStream({
+      yield* this.request.finishStartup({
         activeSession: createdSession,
         reused: false,
         live,
         attemptedHookBlock,
       })
+      yield* this.consumeForegroundStream()
       return false
     } catch (error) {
       if (
@@ -2277,8 +1595,6 @@ export class ClaudeTurnSession {
         !this.runtime.disposed &&
         isClaudeHookOnFailureUnsupportedError(error)
       ) {
-        // Legacy Claude Code CLIs (<= 2.1.272) lack `hook_on_failure_supported`; retry once
-        // without `onFailure: "block"` while keeping the in-process fail-closed PreToolUse guard.
         retryingHookCompatibility = true
         this.runtime.hookOnFailureSupported = false
         const failedSession = this.session
@@ -2297,9 +1613,7 @@ export class ClaudeTurnSession {
         this.actorExited = false
         this.actorExitCode = null
         this.actorExitSignal = null
-        this.deliveryAttempted = false
-        this.inputReservation?.release()
-        this.inputReservation = undefined
+        this.request.resetRejectedAttempt()
         removeActiveSession?.()
         removeForwardAbort()
         this.abortController.signal.removeEventListener('abort', forwardAbort)
@@ -2317,10 +1631,21 @@ export class ClaudeTurnSession {
             this.signal,
           ).catch(() => undefined)
         }
+        if (this.policy.requireBlockingReadOnlyHook) this.refuseUnprotectedTurn()
         return true
       }
       throw error
     }
+  }
+
+  private refuseUnprotectedTurn(): never {
+    this.request.nativeNotStarted = true
+    this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
+    throw new AgentExecutionError(
+      'runtime_incompatible',
+      'Claude cannot enforce this read-only turn.',
+      false,
+    )
   }
 
   async *run(): AsyncIterable<NormalizedAgentEvent> {
@@ -2330,6 +1655,8 @@ export class ClaudeTurnSession {
     })
 
     try {
+      if (this.policy.requireBlockingReadOnlyHook && !this.request.usesHookOnFailureBlock())
+        this.refuseUnprotectedTurn()
       this.planCapture.initializeMetadataBudget()
 
       const selection = await acquireClaudeLiveSession({
@@ -2352,13 +1679,8 @@ export class ClaudeTurnSession {
       if (reuseLive) this.nativeExecutorId = reuseLive.executorId
       this.runtime.latestExecutorId = this.nativeExecutorId
       this.kernel.bindExecutor(this.nativeExecutorId)
-      if (!this.permissionInput && !this.speedInput) {
-        this.sessionStarted = true
-        yield {
-          agentId: 'claude',
-          type: 'session.started',
-          nativeSessionId: this.resolvedSessionId,
-        }
+      if (!this.request.defersStart) {
+        yield this.request.startEvent()
       }
       if (reuseLive && persistentSignature)
         yield* this.runReusedLiveSession(reuseLive, persistentSignature, reuseModelUpdate)
@@ -2366,7 +1688,7 @@ export class ClaudeTurnSession {
         yield* this.runSessionAttempt(1, persistentSignature)
       if (this.terminalKnown) {
         const stopAbort = readRunStopAbortReason(this.signal)
-        if (stopAbort?.reason === 'user_stop' && this.deliveryAttempted)
+        if (isRequestedStop(stopAbort) && this.request.deliveryAttempted)
           await this.awaitUserStopSettlement(stopAbort)
         return
       }
@@ -2378,7 +1700,7 @@ export class ClaudeTurnSession {
         !this.turnStarted,
       )
     } catch (error) {
-      if (this.inputWithheldError) throw this.inputWithheldError
+      if (this.request.inputWithheldError) throw this.request.inputWithheldError
       const handoffUnavailable = error instanceof ClaudeHandoffUnavailableError
       if (
         (handoffUnavailable ||
@@ -2386,26 +1708,26 @@ export class ClaudeTurnSession {
           (error instanceof AgentExecutionError &&
             error.kind === 'user_stopped' &&
             (this.signal.aborted || this.runtime.disposed))) &&
-        !this.deliveryAttempted &&
+        !this.request.deliveryAttempted &&
         !this.session
       ) {
-        this.nativeNotStarted = true
+        this.request.nativeNotStarted = true
         if (!handoffUnavailable || !this.input.expectedBackgroundHandoff)
           this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
         throw error
       }
       const failure = classifyAgentError(error)
-      if (error instanceof PermissionModeRejectedError && !this.deliveryAttempted) {
+      if (error instanceof PermissionModeRejectedError && !this.request.deliveryAttempted) {
         this.permissionRefused = true
         this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
       }
       if (
-        !this.deliveryAttempted &&
+        !this.request.deliveryAttempted &&
         !this.turnStarted &&
         this.input.nativeSessionId &&
         isExactClaudeMissingSessionError(error, this.input.nativeSessionId)
       ) {
-        this.nativeNotStarted = true
+        this.request.nativeNotStarted = true
         this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
         this.recordEvidence({ kind: 'missing', source: 'native_error' })
         throw new AgentExecutionError(
@@ -2415,15 +1737,15 @@ export class ClaudeTurnSession {
         )
       }
       const stopAbort = readRunStopAbortReason(this.signal)
-      const isUserStopCancelError = isUserStopCancellationError(error, this.signal)
+      const isUserStopCancelError = isRequestedStopCancellationError(error, this.signal)
       if (
-        stopAbort?.reason === 'user_stop' &&
+        isRequestedStop(stopAbort) &&
         isUserStopCancelError &&
         !this.permissionRefused &&
         !this.projectionFailure
       ) {
-        if (!this.deliveryAttempted) {
-          this.nativeNotStarted = true
+        if (!this.request.deliveryAttempted) {
+          this.request.nativeNotStarted = true
           this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
           this.closeInput()
           if (this.liveSession && !this.liveSession.isClosed) void this.liveSession.close()
@@ -2442,13 +1764,13 @@ export class ClaudeTurnSession {
         }
         if (await this.awaitUserStopSettlement(stopAbort)) return
       }
-      if (!this.terminalKnown && !this.permissionRefused && !this.nativeNotStarted)
+      if (!this.terminalKnown && !this.permissionRefused && !this.request.nativeNotStarted)
         this.recordEvidence({
           kind: 'no_evidence',
           reason: 'The native stream ended without a matching terminal receipt.',
         })
       if (
-        this.deliveryAttempted &&
+        this.request.deliveryAttempted &&
         !this.terminalKnown &&
         ['transient_transport', 'agent_process_crash', 'protocol_error'].includes(failure.kind)
       ) {
@@ -2460,17 +1782,14 @@ export class ClaudeTurnSession {
       }
       throw failure
     } finally {
-      this.skillInput?.resolve(false)
-      this.speedInput?.resolve(false)
-      this.recoveryInput?.resolve(false)
-      this.confirmPermissionInput?.(false)
+      this.request.cancelStartup(true)
       if (!this.shouldKeepInputOpenPostTerminal()) this.closeInput()
       this.foregroundReleased = true
       this.sessionControlAbort.abort()
       this.planCapture.clearAdmittedSessionControlCalls()
       const emptyRejectedOwner =
-        this.nativeNotStarted &&
-        !this.inputWithheldError &&
+        this.request.nativeNotStarted &&
+        !this.request.inputWithheldError &&
         !this.observedBackgroundActivity &&
         !this.permissionWait.waiting
       const canParkDirectly =

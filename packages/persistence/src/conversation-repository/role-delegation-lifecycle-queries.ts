@@ -8,7 +8,11 @@ import {
   type DelegatedWorkflowSources,
   defaultLeadPermissionMode,
   LEAD_ROLE_ID,
-  MAX_DELEGATED_READ_ONLY_CONCURRENCY,
+  canJoinFanout,
+  isOrdinaryLeadActor,
+  isDelegatedReader,
+  isWorkspaceWriter,
+  fanoutParticipant,
   MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS,
   resolveRoleExecutionPolicy,
   USER_SKIPPED_QUEUED_REASON,
@@ -97,7 +101,12 @@ function checkApprovalTx(
   const baseKind =
     row.capability === 'read_only'
       ? 'read_only_ask'
-      : evaluateApprovalBaseKindTx(transaction, row, isGitRepo)
+      : (evaluateApprovalBaseKindTx(transaction, row, isGitRepo) ??
+        (transaction.get(
+          sql`SELECT 1 FROM workspace_review_evidence WHERE run_id=${row.parentRunId} AND delivery IS NOT NULL AND verified=0`,
+        )
+          ? 'write_git'
+          : undefined))
   return reconcileApprovalTx(transaction, row, baseKind, isGitRepo, gate, now)
 }
 
@@ -154,7 +163,9 @@ function checkDelegationParent(
   if (
     !parentRun ||
     parentRun.status !== 'completed' ||
-    isLeadRunSupersededTx(host, transaction, parentRun)
+    isLeadRunSupersededTx(host, transaction, parentRun, {
+      existingTask: delegation.capability === 'read_only',
+    })
   ) {
     const currentTask = collaboration(host, delegation.sessionId)
     const cleared = supersedeUnstartedDelegationsForParentRun(
@@ -494,7 +505,9 @@ export function skipQueuedReadOnlyDelegation(
       (parentRun.nativeEffectsState === 'pending' &&
         !ordinaryLiveParent(host, row.sessionId, row.parentRunId)) ||
       parentRun.nativeEffectsState === 'unknown' ||
-      isLeadRunSupersededTx(host, transaction, parentRun)
+      isLeadRunSupersededTx(host, transaction, parentRun, {
+        existingTask: row.capability === 'read_only',
+      })
     ) {
       throw new RunOperationConflictError(
         'This queued delegation can only be skipped after its Lead turn has settled.',
@@ -631,6 +644,8 @@ export function beginDelegatedSpecialistRun(
   input: {
     readonly delegationId: string
     readonly runId?: string | undefined
+    readonly liveReaderIds?: readonly string[]
+    readonly liveWriterId?: string | undefined
     readonly expectedBackground?: import('@pact/contracts').ExpectedBackgroundHandoff | undefined
     readonly effectivePermissionMode?: SessionPermissionMode | undefined
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
@@ -670,6 +685,13 @@ export function beginDelegatedSpecialistRun(
     const activeRuns = transaction
       .select({
         id: agentRuns.id,
+        status: agentRuns.status,
+        collaboration: agentRuns.collaborationTaskId,
+        roleCapability: agentRuns.roleCapability,
+        runPurpose: agentRuns.runPurpose,
+        roleId: agentRuns.roleId,
+        rolePersistence: agentRuns.rolePersistence,
+        delegationId: agentRuns.delegationId,
         fanoutBatchId: agentRuns.fanoutBatchId,
         turnWriteAccess: agentRuns.turnWriteAccess,
       })
@@ -685,19 +707,43 @@ export function beginDelegatedSpecialistRun(
       .all()
     const isParallelReadOnlyFanout =
       Boolean(delegation.fanoutBatchId) && isConcurrentReadDelegation(delegation)
-    if (activeRuns.length > 0) {
+    const otherRuns =
+      isConcurrentReadDelegation(delegation) && !parentRun.collaborationStage
+        ? activeRuns.filter(
+            (r) =>
+              r.status === 'recovering' ||
+              (!isOrdinaryLeadActor(r) &&
+                !(
+                  isWorkspaceWriter(r) &&
+                  input.liveWriterId === r.id &&
+                  transaction.get(
+                    sql`SELECT 1 FROM workspace_write_leases WHERE run_id=${r.id} AND session_id=${delegation.sessionId} AND effect_run_id IS NULL`,
+                  )
+                )),
+          )
+        : delegation.capability === 'write' && !parentRun.collaborationStage
+          ? activeRuns.filter((r) => r.status === 'recovering' || !isDelegatedReader(r))
+          : activeRuns
+    if (otherRuns.length > 0) {
       const compatibleFanout =
         isParallelReadOnlyFanout &&
-        activeRuns.length < MAX_DELEGATED_READ_ONLY_CONCURRENCY &&
-        activeRuns.every(
-          (r) => r.fanoutBatchId === delegation.fanoutBatchId && r.turnWriteAccess === 'read_only',
-        )
+        canJoinFanout(otherRuns.map(fanoutParticipant), {
+          fanoutBatchId: delegation.fanoutBatchId,
+          actor: 'specialist',
+        })
       if (!compatibleFanout) {
         throw new RunOperationConflictError('This Session already has an active Run.')
       }
     }
 
-    if (!admitsDelegationBackground(host, delegation, input.expectedBackground)) {
+    if (
+      !admitsDelegationBackground(
+        host,
+        delegation,
+        delegation.capability === 'write',
+        input.expectedBackground,
+      )
+    ) {
       throw new RunOperationConflictError(
         'Wait for Lead background work to settle before starting delegation.',
       )
@@ -863,6 +909,8 @@ export function beginDelegatedSpecialistRun(
           parentRunId: delegation.parentRunId,
           fanoutBatchId: delegation.fanoutBatchId,
           expectedHandoff: input.expectedBackground,
+          liveReaderIds: input.liveReaderIds,
+          liveWriterId: input.liveWriterId,
           approvedDelegationId: delegation.status === 'approved' ? delegation.id : undefined,
         },
       )
@@ -1030,6 +1078,7 @@ export function beginDelegatedSpecialistRun(
         resumeFromRunId: resumeSourceRunId,
         nativeThreadPersisted: policy.persistNativeThread,
         fanoutBatchId: isParallelReadOnlyFanout ? delegation.fanoutBatchId : null,
+        runPurpose: 'delegated_specialist',
         status: 'starting',
         bindingGeneration,
         nativeEffectsState: 'not_dispatched',
@@ -1062,6 +1111,7 @@ export function beginDelegatedSpecialistRun(
       .set({
         approvalPromptJson: null,
         status: 'running',
+        waitingForWriteLease: false,
         specialistRunId: runId,
         rolePersistence,
         contextMode: effectiveContextMode,
@@ -1092,6 +1142,7 @@ export function beginDelegatedSpecialistRun(
       runId,
       eventType: 'delegation.specialist_started',
       payload: JSON.stringify({
+        authorization: input.authorization.mode,
         ...(input.expectedBackground ? { workspaceChangedDuringReview: true } : {}),
         delegationId: delegation.id,
         targetRoleId: activeRole.id,

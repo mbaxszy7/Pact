@@ -32,6 +32,7 @@ import {
 } from '../schema/index.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { ordinaryLiveParent } from './delegation-background.js'
+import { triageProjection } from './incremental-triage-queries.js'
 import {
   delegationSummaryColumns,
   isLeadRunSupersededTx,
@@ -585,7 +586,7 @@ export function activeDelegationSummaries(
           .where(
             and(
               eq(roleDelegations.sessionId, sessionId),
-              sql`${roleDelegations.resumeClaimedAt} IS NOT NULL AND ${roleDelegations.resumeFailedAt} IS NULL AND ((${roleDelegations.status} IN ('completed', 'failed', 'declined') AND ((${roleDelegations.fanoutBatchId} IS NOT NULL AND ${roleDelegations.clarificationJson} IS NOT NULL) OR ${roleDelegations.outcomeKind} IS NOT NULL OR ${roleDelegations.repoModifiedPathsJson} IS NOT NULL)) OR (${roleDelegations.status} = 'cancelled' AND ${roleDelegations.repoModifiedPathsJson} IS NOT NULL))`,
+              sql`${roleDelegations.resumeClaimedAt} IS NOT NULL AND ${roleDelegations.resumeFailedAt} IS NULL AND ((${roleDelegations.status} IN ('completed', 'failed', 'declined') AND ((${roleDelegations.fanoutBatchId} IS NOT NULL AND ${roleDelegations.clarificationJson} IS NOT NULL) OR ${roleDelegations.outcomeKind} IS NOT NULL OR ${roleDelegations.repoModifiedPathsJson} IS NOT NULL)) OR (${roleDelegations.status} = 'cancelled' AND (${roleDelegations.repoModifiedPathsJson} IS NOT NULL OR ${roleDelegations.declineCode} = 'lead_cancelled')))`,
             ),
           )
           .orderBy(desc(roleDelegations.updatedAt), desc(roleDelegations.id))
@@ -627,6 +628,8 @@ export function projectFanoutBatchById(
       goal: roleDelegations.goal,
       outcomeKind: roleDelegations.outcomeKind,
       declineCode: roleDelegations.declineCode,
+      declineReason: roleDelegations.declineReason,
+      waitingForWriteLease: roleDelegations.waitingForWriteLease,
       specialistRunId: roleDelegations.specialistRunId,
       resumeClaimedAt: roleDelegations.resumeClaimedAt,
       resumeLeadRunId: roleDelegations.resumeLeadRunId,
@@ -672,7 +675,7 @@ export function projectFanoutBatchById(
     (parentRun.nativeEffectsState !== 'pending' ||
       ordinaryLiveParent(repo, sessionId, first.parentRunId)) &&
     parentRun.nativeEffectsState !== 'unknown' &&
-    !isLeadRunSupersededTx(repo, repo.database, parentRun)
+    !isLeadRunSupersededTx(repo, repo.database, parentRun, { existingTask: true })
   const restartPaused =
     options?.restartPaused ??
     (() => {
@@ -688,6 +691,7 @@ export function projectFanoutBatchById(
 
   return buildBoundedFanoutBatchProjection({
     batchId: fanoutBatchId,
+    incrementalTriage: triageProjection(repo.database, sessionId, fanoutBatchId, rows),
     parentRunId: first.parentRunId,
     rootUserMessageId: first.rootUserMessageId,
     members: rows.map((row) => {
@@ -729,6 +733,15 @@ export function projectFanoutBatchById(
         status: row.status,
         goal: row.goal,
         canSkip,
+      }
+      if (
+        row.waitingForWriteLease &&
+        (row.status === 'approved' || row.status === 'queued_on_turn')
+      )
+        member.waitingForWriteLease = true
+      if (row.declineCode === 'lead_cancelled') {
+        member.cancelledBy = 'lead'
+        if (row.declineReason) member.cancelReason = row.declineReason
       }
       if (row.specialistRunId) member.specialistRunId = row.specialistRunId
       if (clarificationStatus) member.clarificationStatus = clarificationStatus

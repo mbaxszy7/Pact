@@ -29,10 +29,10 @@ import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
+import { adapterKeyForSlot } from '../conversation-types'
 import {
   AGY_SKILL_DISCOVERY_OPERATION_MS,
   AGY_SKILL_DOCUMENT_OPERATION_MS,
-  MAX_AGENT_OPERATIONS,
 } from '../conversation-types'
 
 export class SkillsCoordinator {
@@ -201,7 +201,9 @@ export class SkillsCoordinator {
         undefined,
         input.refresh,
       )
-      const snapshot = this.core.skillCatalogs.get(`${input.sessionId}:${input.agentId}`)!
+      const snapshot = this.core.skillCatalogs.get(
+        adapterKeyForSlot(input.sessionId, input.agentId),
+      )!
       if (input.generation && input.generation !== snapshot.generation)
         return {
           ok: false,
@@ -255,10 +257,20 @@ export class SkillsCoordinator {
     reserved = false,
     documentRead = false,
   ): Promise<SkillBinding[]> {
-    const key = `${sessionId}:${agentId}`
+    const key = adapterKeyForSlot(sessionId, agentId)
     signal?.throwIfAborted()
     const existing = this.core.skillDiscoveries.get(key)
     if (existing) {
+      if (
+        !reserved &&
+        !existing.independent &&
+        !existing.controller.signal.aborted &&
+        existing.readers.size < 4
+      ) {
+        if (this.core.gate.availableSlots('background', sessionId) < 1)
+          throw new Error('Native Skill discovery is busy. Try again when current work settles.')
+        existing.independent = true
+      }
       if (refresh && existing.usedCache) {
         await this.waitForSkillDiscovery(key, existing, signal, reserved, documentRead)
         return this.skillBindings(sessionId, agentId, signal, true, reserved, documentRead)
@@ -268,7 +280,7 @@ export class SkillsCoordinator {
     }
     if (
       this.core.skillDiscoveries.size >= 2 ||
-      (!reserved && this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS)
+      (!reserved && this.core.gate.availableSlots('background', sessionId) < 1)
     )
       throw new Error('Native Skill discovery is busy. Try again when current work settles.')
     const controller = new AbortController()
@@ -392,9 +404,13 @@ export class SkillsCoordinator {
       .finally(() => {
         clearTimeout(timer)
         this.core.skillDiscoveries.delete(key)
+        if (owner.independent && !this.core.disposed)
+          this.core.collaboration.schedulePendingRoutedContinuations()
+        this.core.trimIdleAdapters()
         this.core.recovery.scheduleDrainPendingSilentChecks()
       })
     const owner = {
+      independent: !reserved,
       sessionId,
       agentId,
       controller,

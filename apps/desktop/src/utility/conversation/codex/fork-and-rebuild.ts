@@ -668,6 +668,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           externalMcpDisabled: input.readOnly === true,
           loadedWithExternalMcpServers: input.readOnly !== true && toolConfig.hasExternalMcpServers,
           sideChat: false,
+          taskControls: false,
           delegateRoleDescription: buildDelegateRoleToolDescription(undefined),
         })
       }
@@ -748,6 +749,7 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           externalMcpDisabled: input.readOnly === true,
           loadedWithExternalMcpServers: input.readOnly !== true && toolConfig.hasExternalMcpServers,
           sideChat: false,
+          taskControls: false,
           delegateRoleDescription: buildDelegateRoleToolDescription(undefined),
         },
       )

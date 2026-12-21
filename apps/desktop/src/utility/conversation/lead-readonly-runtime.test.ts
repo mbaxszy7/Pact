@@ -746,8 +746,9 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
     // Queued message drained as read_only (never escalated)
     expect(harness.runs.every((r) => r.turnWriteAccess === 'read_only')).toBe(true)
 
-    // 2c. While a queued message is waiting (e.g., while specialist runs under Read-only Lead),
-    //     upgrading Lead read_only -> write pauses the queue instead of silently escalating it!
+    // 2c. An idle read-only Lead can answer alongside the writer. A second message
+    // queues behind that reply and must retain its original read-only authority.
+    const progress = Promise.withResolvers<void>()
     let releaseSpec2!: () => void
     const specHold2 = new Promise<void>((r) => {
       releaseSpec2 = r
@@ -763,16 +764,26 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
         editFile: { path: 'bar.ts', content: 'export const bar = 1\n' },
         answer: 'Created bar.ts.',
       },
+      { hold: progress.promise, answer: 'Editing bar.ts.' },
       { answer: 'Resumed after bar.ts.' },
     )
     expect((await f.flow.send(f.makeSendInput('Create bar.ts'))).ok).toBe(true)
     await vi.waitFor(() => expect(harness.runs.some((r) => r.roleSlug === 'coder')).toBe(true), {
       timeout: 5_000,
     })
-    // Enqueue a Lead follow-up while Lead is still read_only
+    expect((await f.flow.send(f.makeSendInput('Status while editing'))).ok).toBe(true)
+    await vi.waitFor(() => expect(harness.runs).toHaveLength(3))
+    expect(harness.runs[2]?.turnWriteAccess).toBe('read_only')
+    expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeNull()
     expect((await f.flow.send(f.makeSendInput('Follow-up queued as read-only'))).ok).toBe(true)
     expect(f.db.conversationRepository.queueState(f.sessionId).input).toBeTruthy()
-    // Upgrade Lead read_only -> write while specialist is running (Lead itself is NOT active)
+    // Upgrade at the committed Lead ending, before the next queue scan.
+    const leadId = harness.runs[2]!.runId
+    const ended = f.waitUntilEvent('check2-lead-ended', () =>
+      f.db.conversationRepository.findRun(leadId)?.status === 'completed' ? true : undefined,
+    )
+    progress.resolve()
+    await ended
     const curBeforeUpgrade = f.db.sessionRepository.find(f.sessionId)!
     f.db.sessionRepository.saveSettings(f.sessionId, {
       lead: { ...curBeforeUpgrade.settings.lead, capability: 'write' },
@@ -867,7 +878,21 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       ).ok,
     ).toBe(true)
 
-    // Under leadPermissionMode='full' in a Git repo, both @coder write delegations auto-approve cleanly.
+    // The first edit changed the checkout covered by plan review. Full access cannot renew that evidence.
+    const pending = () => f.db.conversationRepository.findPendingDelegationForSession(f.sessionId)
+    await vi.waitFor(() => expect(pending()?.status).toBe('awaiting_approval'), { timeout: 5500 })
+    expect(harness.runs.filter((r) => r.roleSlug === 'coder')).toHaveLength(1)
+    const approval = pending()!
+    expect(
+      (
+        await f.flow.respondRoleDelegation({
+          sessionId: f.sessionId,
+          delegationId: approval.id,
+          expectedPromptId: approval.approvalPrompt!.promptId,
+          decision: 'allow_once',
+        })
+      ).ok,
+    ).toBe(true)
     await f.waitForIdle()
 
     // Both specialist delegations completed, and Lead stayed read_only on every turn:

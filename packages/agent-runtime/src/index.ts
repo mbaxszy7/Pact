@@ -1,4 +1,5 @@
 export * from './types.js'
+export * from './orchestration/index.js'
 export * from './prompt-envelope.js'
 export * from './source-capability.js'
 export * from './bounded-work-ledger.js'

@@ -36,6 +36,7 @@ import { collectAgyTargetPaths } from '../native-file-changes'
 import { NativeFrameWriteError } from '../native-frame-writer'
 import { NativePermissionWait } from '../native-permission-wait'
 import { extractAgyUsageUpdate } from '../usage-metrics-normalizer'
+import { validTaskPermission } from './frame-validator'
 import {
   hasValidArtifactMetadata,
   isMarkdownBrainPlanArtifact,
@@ -220,11 +221,13 @@ export class AgyNotificationProjector {
     const wrapperIdentityInvalid = permIdentity.wrapperInvalid
     const effectivePermArgsEvidence = permIdentity.argsEvidence
     const exactToolName = validated.explicitToolName ?? inheritedName ?? ''
+    const authorizedTool = mcpServer.isAuthorizedMcpToolCallName(exactToolName)
     const isAuthorizedPactTool =
       !validated.explicitToolNameInvalid &&
       !toolIdentityConflictWithExisting &&
       !wrapperIdentityInvalid &&
-      Boolean(mcpServer.isAuthorizedMcpToolCallName(exactToolName))
+      Boolean(authorizedTool) &&
+      validTaskPermission(authorizedTool?.tool, effectivePermArgsEvidence, sameExecExistingTool)
     const disputedTokens = validated.tokens.allCanonicalTokens
     const resolvedPt = validated.tokens.resolvedToken
     const hasTerminalOrInvalidPermStatus =

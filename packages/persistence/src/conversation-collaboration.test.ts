@@ -128,6 +128,7 @@ async function fixture(
     runId = first.run.id,
     result: {
       plan?: string
+      proof?: 'pending' | 'missing'
       verdict?: 'accepted' | 'changes_requested' | 'needs_user' | 'incomplete'
       questions?: import('@pact/contracts').CollaborationQuestions
       inputOutcome?: import('@pact/contracts').CollaborationInputOutcome
@@ -152,6 +153,16 @@ async function fixture(
     })
     if (result.plan)
       repo.recordWorkflowPlan(runId, { nativeId: `plan-${runId}`, text: result.plan })
+    if (result.verdict && result.proof !== 'missing') {
+      const pending = result.proof === 'pending'
+      repo.writes.save({
+        runId,
+        checkoutId: 'fixture',
+        formal: true,
+        verified: !pending,
+        completion: pending ? null : '{}',
+      })
+    }
     if (result.verdict)
       repo.recordWorkflowReview(runId, {
         verdict: result.verdict,
@@ -351,6 +362,52 @@ function readDocument(
 }
 
 describe('Durable collaboration receipt and phase ownership', () => {
+  it('defers formal settlement across terminal and effects receipts until verified T1 is recorded', async () => {
+    const f = await fixture()
+    f.finish()
+    const review = advance(f)
+    f.finish(review.id, { verdict: 'accepted', proof: 'pending' })
+    expect(f.repo.reconcileCompletedCollaboration(review.id)).toBeUndefined()
+    expect(f.repo.collaboration(f.sessionId)?.status).toBe('running')
+    f.repo.writes.save({
+      runId: review.id,
+      checkoutId: 'fixture',
+      formal: true,
+      verified: true,
+      completion: '{}',
+    })
+    expect(f.repo.reconcileCompletedCollaboration(review.id)).toBeDefined()
+    expect(f.repo.collaboration(f.sessionId)?.status).toBe('ready')
+    expect(f.repo.reconcileCompletedCollaboration(review.id)).toBeUndefined()
+  })
+  it('cannot approve a formal review without a proof row even on a second reconciliation', async () => {
+    const f = await fixture()
+    f.finish()
+    const review = advance(f)
+    f.finish(review.id, { verdict: 'accepted', proof: 'missing' })
+    f.repo.reconcileCompletedCollaboration(review.id)
+    expect(f.repo.collaboration(f.sessionId)?.status).toBe('failed')
+    expect(f.repo.collaboration(f.sessionId)?.review?.verdict).not.toBe('accepted')
+  })
+  it('rejects declared information before reading a queued body or changing its receipt', async () => {
+    const f = await fixture()
+    const input = f.input()
+    input.userInformation = {
+      version: 'user-information-v1',
+      id: randomUUID(),
+      kind: 'user_supplied_value',
+      question: 'Target?',
+      input: 'text',
+      options: [],
+      state: { status: 'answered', value: 'desktop' },
+    }
+    const before = f.repo.queueState(f.sessionId)
+    expect(() =>
+      f.repo.receiveQueuedInput(input, randomUUID(), 'codex', f.owner, f.first.run.id),
+    ).toThrow(/Reserved information/)
+    expect(f.repo.queueState(f.sessionId)).toEqual(before)
+  })
+
   it('ACKs a body without creating a placeholder User/Run and deduplicates before released temporary input resolution', async () => {
     const f = await fixture()
     f.finish()
@@ -3494,6 +3551,13 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       agentId: reviewRun.agentId,
       turnId: nativeTurnId,
     })
+    f.repo.writes.save({
+      runId: reviewRun.id,
+      checkoutId: 'fixture',
+      formal: true,
+      verified: true,
+      completion: '{}',
+    })
     f.repo.recordWorkflowReview(reviewRun.id, { verdict: 'accepted' })
     f.repo.recordNativeEvidence({
       kind: 'ended',
@@ -3597,6 +3661,13 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
         },
         new AbortController().signal,
       )
+      f.repo.writes.save({
+        runId: reviewRun.id,
+        checkoutId: 'fixture',
+        formal: true,
+        verified: true,
+        completion: '{}',
+      })
       f.repo.recordWorkflowReview(reviewRun.id, { verdict: 'accepted' })
       f.repo.recordNativeEvidence({
         kind: 'ended',
@@ -3675,6 +3746,13 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       turnId: turnObs,
     })
     fObs.repo.observationUnavailable(reviewObs.id, 'Stream disconnected before terminal delivery.')
+    fObs.repo.writes.save({
+      runId: reviewObs.id,
+      checkoutId: 'fixture',
+      formal: true,
+      verified: true,
+      completion: '{}',
+    })
     fObs.repo.recordWorkflowReview(reviewObs.id, { verdict: 'accepted' })
     fObs.repo.recordNativeEvidence({
       kind: 'ended',
@@ -3836,6 +3914,13 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
     })
     const execRev = randomUUID()
     fReview.repo.recordDispatch(reviewRun.id, 'accepted', sidRev, execRev)
+    fReview.repo.writes.save({
+      runId: reviewRun.id,
+      checkoutId: 'fixture',
+      formal: true,
+      verified: true,
+      completion: '{}',
+    })
     fReview.repo.recordWorkflowReview(reviewRun.id, { verdict: 'changes_requested' })
     fReview.repo.applyEvent(fReview.sessionId, reviewRun.id, {
       type: 'text.completed',

@@ -76,6 +76,7 @@ export interface AgentNativeCheckContext {
 }
 
 export interface LiveBackgroundTurn extends ExpectedBackgroundHandoff {
+  readonly taskControls?: boolean
   readonly sessionId: string
   readonly roleId?: string | undefined
   readonly cwd: string
@@ -112,6 +113,7 @@ export interface AgentAdapter {
    * Returns true when a live persistent session can immediately accept a new foreground Turn
    * in the same process while keeping existing background tasks alive untouched.
    */
+  canCoordinateWithLiveBackground?(input: LiveBackgroundTurn): boolean
   canAcceptTurnWithLiveBackground?(input: LiveBackgroundTurn): boolean
   /**
    * Tri-state projection for UI hints while background work runs: distinguishes confirmed
@@ -419,6 +421,21 @@ export interface RunInteractionPort {
   requestUserInput?: NativeUserInputRequester
 }
 
+export interface RunTaskControlPort {
+  readTaskResult(
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<import('@pact/contracts').ReadTaskResultOutput>
+  listActiveTasks(
+    input: unknown,
+    signal?: AbortSignal,
+  ): import('@pact/contracts').ListActiveTasksResult
+  cancelTask(
+    input: unknown,
+    options: { nativeCallId: string; signal?: AbortSignal | undefined },
+  ): import('@pact/contracts').CancelTaskResult
+}
+
 export interface RunSessionControlPort {
   readonly canCreateOrMessage?: boolean | undefined
   readonly canOrganize?: boolean | undefined
@@ -488,12 +505,17 @@ export interface RunExecutionHost {
   readonly workflow?: RunWorkflowSink | undefined
   readonly interactions?: RunInteractionPort | undefined
   readonly recovery?: RunRecoveryPort | undefined
+  readonly taskControl?: RunTaskControlPort | undefined
   readonly sessionControl?: RunSessionControlPort | undefined
 }
 
 export type { ExpectedBackgroundHandoff } from '@pact/contracts'
 
 export interface AgentRunInput {
+  /** A host-imposed write fence must never use legacy non-blocking hook compatibility. */
+  requireBlockingReadOnlyHook?: boolean
+  readonly runPurpose?: import('@pact/contracts').RunPurpose | undefined
+  readonly backgroundOperation?: boolean | undefined
   /** Grouped host ports (lifecycle, effects, workflow, interactions, recovery). */
   host?: RunExecutionHost | undefined
   runId: string
