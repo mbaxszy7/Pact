@@ -1,7 +1,16 @@
 import { app } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, realpathSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, parse, resolve as resolvePath } from 'node:path'
+import {
+  type PlatformPath,
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  resolve as resolvePath,
+  win32,
+} from 'node:path'
 
 import type { ApplicationIdentity } from '../application-identity'
 
@@ -22,8 +31,25 @@ const WINDOWS_LOCAL_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/u
 const repositoryRoot = resolvePath(__dirname, '../../../..')
 const repositoryIdentity = createHash('sha256').update(repositoryRoot).digest('hex')
 
+function isWindowsFormattedPath(targetPath: string): boolean {
+  return (
+    process.platform === 'win32' ||
+    WINDOWS_LOCAL_DRIVE_PATH_RE.test(targetPath) ||
+    targetPath.startsWith('\\\\')
+  )
+}
+
+function pathApiFor(targetPath: string): PlatformPath {
+  return isWindowsFormattedPath(targetPath) ? win32 : posix
+}
+
 function canonicalizeWithExistingAncestor(targetPath: string): string {
-  const normalized = resolvePath(targetPath)
+  const isWindowsPath = isWindowsFormattedPath(targetPath)
+  const pathApi = isWindowsPath ? win32 : posix
+  const normalized = pathApi.resolve(targetPath)
+  if (process.platform !== 'win32' && isWindowsPath) {
+    return normalized
+  }
   const trailing: string[] = []
   let current = normalized
   while (true) {
@@ -32,11 +58,11 @@ function canonicalizeWithExistingAncestor(targetPath: string): string {
         typeof realpathSync.native === 'function'
           ? realpathSync.native(current)
           : realpathSync(current)
-      return trailing.length > 0 ? join(canonical, ...trailing.toReversed()) : canonical
+      return trailing.length > 0 ? pathApi.join(canonical, ...trailing.toReversed()) : canonical
     } catch {
-      const parent = dirname(current)
+      const parent = pathApi.dirname(current)
       if (parent === current) return normalized
-      trailing.push(basename(current))
+      trailing.push(pathApi.basename(current))
       current = parent
     }
   }
@@ -50,18 +76,18 @@ function isValidWindowsLocalAppData(raw: string | undefined): string | undefined
   }
   const segments = trimmed.split(/[\\/]+/u)
   if (segments.includes('..')) return undefined
-  const resolved = resolvePath(trimmed)
+  const resolved = win32.resolve(trimmed)
   if (!WINDOWS_LOCAL_DRIVE_PATH_RE.test(resolved)) return undefined
-  if (parse(resolved).root.toLowerCase() === resolved.toLowerCase()) return undefined
+  if (win32.parse(resolved).root.toLowerCase() === resolved.toLowerCase()) return undefined
   return resolved
 }
 
 function windowsPathsOverlap(left: string, right: string): boolean {
-  const a = resolvePath(left).toLowerCase()
-  const b = resolvePath(right).toLowerCase()
+  const a = pathApiFor(left).resolve(left).replaceAll('/', '\\').toLowerCase()
+  const b = pathApiFor(right).resolve(right).replaceAll('/', '\\').toLowerCase()
   if (a === b) return true
-  const aPrefix = a.endsWith('\\') || a.endsWith('/') ? a : `${a}\\`
-  const bPrefix = b.endsWith('\\') || b.endsWith('/') ? b : `${b}\\`
+  const aPrefix = a.endsWith('\\') ? a : `${a}\\`
+  const bPrefix = b.endsWith('\\') ? b : `${b}\\`
   return b.startsWith(aPrefix) || a.startsWith(bPrefix)
 }
 
@@ -84,9 +110,10 @@ export function resolveWindowsWorktreesRoot(
   options: ResolveWindowsWorktreesRootOptions,
 ): string | undefined {
   if ((options.platform ?? process.platform) !== 'win32') return undefined
-  const resolvedAppData = resolvePath(options.appData)
+  const appDataPathApi = pathApiFor(options.appData)
+  const resolvedAppData = appDataPathApi.resolve(options.appData)
   let localBase: string
-  if (basename(resolvedAppData).toLowerCase() === 'roaming') {
+  if (appDataPathApi.basename(resolvedAppData).toLowerCase() === 'roaming') {
     const validatedLocal = isValidWindowsLocalAppData(options.localAppDataEnv)
     if (!validatedLocal) return undefined
     localBase = validatedLocal
@@ -97,7 +124,7 @@ export function resolveWindowsWorktreesRoot(
   let instanceTag: string
   if (options.isPackaged) {
     if (!options.userData || !options.executableDir) return undefined
-    const userDataKey = resolvePath(options.userData).toLowerCase()
+    const userDataKey = pathApiFor(options.userData).resolve(options.userData).toLowerCase()
     const hash = createHash('sha256').update(userDataKey).digest('hex').slice(0, 8)
     instanceTag = `p-${hash}`
   } else {
@@ -108,7 +135,7 @@ export function resolveWindowsWorktreesRoot(
     instanceTag = `d-${hash}`
   }
 
-  const candidate = join(localBase, 'pact-wt', instanceTag)
+  const candidate = pathApiFor(localBase).join(localBase, 'pact-wt', instanceTag)
   if (options.isPackaged && options.executableDir) {
     const canonicalCandidate = canonicalizeWithExistingAncestor(candidate)
     const canonicalExeDir = canonicalizeWithExistingAncestor(options.executableDir)

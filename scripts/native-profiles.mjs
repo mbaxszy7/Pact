@@ -40,6 +40,8 @@ export const windowsOwnerNativeCases = Object.freeze(
     'survives rapid repeated spawns with full 15s preparation deadlines without clock-skew rejections',
     'seals and retires a zero-root receipt on pre-CreateProcessW executable lookup failure without leaking unconfirmed state',
     'refuses duplicate run against an already-sealed receipt and enforces exclusive write ownership across concurrent runs',
+    'supports ephemeral Job Object containment with zero receipt files and full descendant teardown',
+    'reclaims 0-byte and unlocked PACTRUN1 orphan receipts via native FileLock while preserving live receipts',
   ].map((title) => `Windows product OwnedProcessGroup ${title}`),
 )
 export const agyNativeFiles = Object.freeze(['tests/native/agy-native.test.ts'])

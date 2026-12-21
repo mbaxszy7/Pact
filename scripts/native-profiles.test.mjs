@@ -137,9 +137,26 @@ await test('Antigravity native profile isolates its dedicated CLI inventory from
 await test('Windows owner inventory keeps exact obligations and a separate native platform gate', async () => {
   const windows = nativeProfile('windows-owner')
   assert.equal(windows.files, windowsOwnerNativeFiles)
-  assert.equal(windowsOwnerNativeCases.length, 18)
+  assert.equal(windowsOwnerNativeCases.length, 20)
   assert.equal(windowsOwnerHostCases.length, 5)
-  assert.equal(new Set(windows.cases).size, 23)
+  assert.equal(new Set(windows.cases).size, 25)
+  const source = await readFile(
+    new URL('../tests/native/owned-process-group-win32.test.ts', import.meta.url),
+    'utf8',
+  )
+  const actualCases = []
+  let suite = ''
+  const matcher =
+    /^\s*(?:describe(?:\.\w+\([^)]*\))?\(\s*'([^']+)'|it\(\s*'([^']+)'|it\.each\(\[([^\]]+)\][^)]*\)\(\s*\n?\s*'([^']+)')/gmu
+  for (const match of source.matchAll(matcher)) {
+    if (match[1]) suite = match[1]
+    else if (match[2]) actualCases.push(`${suite} ${match[2]}`)
+    else if (match[3] && match[4]) {
+      for (const value of match[3].matchAll(/'([^']+)'/gu))
+        actualCases.push(`${suite} ${match[4].replace('%s', value[1])}`)
+    }
+  }
+  assert.deepEqual(actualCases, windows.cases)
   for (const arch of ['x64', 'arm64']) {
     assert(nativeProfileSupports(windows, 'win32', arch))
     assert(nativeProfileSetupSupports(windows, 'win32', arch))
