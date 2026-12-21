@@ -61,6 +61,7 @@ export interface ExecutableFingerprint {
   readonly mtimeMs: number
   readonly ctimeMs: number
   readonly ino: number
+  readonly contentSha256?: string | undefined
 }
 
 export type ExecutableDiscoverySource = 'selected' | 'windows_desktop' | 'discovered'

@@ -23,6 +23,11 @@ import type { RuntimePreparationRepository } from '@pact/persistence'
 
 import { OwnedProcessGroup } from '../owned-process-group.js'
 import { isSafeAgyProbeSessionId, isUnsafeWindowsCmdPath, runAgyAcpProbe } from './agy-acp-probe.js'
+import {
+  executableFingerprintsMatch,
+  parsePersistedFingerprint,
+  serializePersistedFingerprint,
+} from './readiness-cache-store.js'
 import { type AgyReadinessSessionHook, RuntimePreparation } from './runtime-preparation.js'
 
 await import('../../../../../tests/native/windows-process-owner-setup.js')
@@ -2291,6 +2296,109 @@ process.stdout.write('{"loggedIn":true}\\n')
       expect(resNew.ok).toBe(true)
       expect(persistedPath).toBe(fastPath)
       expect(savedPaths).toEqual([fastPath])
+    },
+  )
+
+  it.runIf(process.platform === 'win32')(
+    'invalidates Windows ready cache on same-size same-mtime in-place swap and legacy unhashed ctime drift while allowing verified ctime-only drift',
+    async () => {
+      const { env } = await createIsolatedEnv()
+      const dir = await mkdtemp(join(tmpdir(), 'pact-win-fp-'))
+      temporaryDirectories.push(dir)
+      const [codex, agy] = await Promise.all([
+        executable('codex', 0, 0),
+        agyExecutable({ cliVersion: '1.5.15', behavior: 'ready' }),
+      ])
+      const claudeCmd = join(dir, 'claude.cmd')
+      const goodBody = `@echo off\r\nif "%~1"=="--version" (\r\n  echo 2.1.272 ^(Claude Code^)\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n`
+      const badBody = `@echo off\r\nif "%~1"=="--version" (\r\n  echo 2.0.000 ^(Claude Code^)\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n`
+      expect(Buffer.byteLength(badBody)).toBe(Buffer.byteLength(goodBody))
+      await writeFile(claudeCmd, goodBody, 'utf8')
+      const beforeStat = await stat(claudeCmd)
+
+      const persisted: Partial<
+        Record<RuntimeAgentId, import('@pact/persistence').PersistedRuntimeReadinessCacheRow>
+      > = {}
+      const repo: RuntimePreparationRepository = {
+        ...repository({ claude: claudeCmd, codex, agy: agy.path }),
+        hasCompletedFirstUseSetup: () => true,
+        readCachedReadiness: () => ({ ...persisted }),
+        writeCachedReadiness: (row) => {
+          persisted[row.agentId] = row
+        },
+        clearCachedReadiness: (agentId) => {
+          if (agentId) delete persisted[agentId]
+          else {
+            delete persisted.claude
+            delete persisted.codex
+            delete persisted.agy
+          }
+        },
+      }
+      const prep = trackPreparation(new RuntimePreparation(repo, { env }))
+      expect(await prep.inspectProviderReadiness('claude')).toMatchObject({
+        ok: true,
+        value: { agentId: 'claude', state: 'ready', version: '2.1.272 (Claude Code)' },
+      })
+      const savedFp = parsePersistedFingerprint(persisted.claude?.fingerprintJson)?.fingerprint
+      expect(savedFp?.contentSha256).toMatch(/^[a-f0-9]{64}$/u)
+
+      // Pure ctimeMs-only drift with identical verified SHA-256 matches; legacy unhashed fails closed.
+      expect(
+        executableFingerprintsMatch(savedFp!, { ...savedFp!, ctimeMs: savedFp!.ctimeMs + 500 }),
+      ).toBe(true)
+      const legacySerialized = serializePersistedFingerprint(
+        {
+          executablePath: savedFp!.executablePath,
+          size: savedFp!.size,
+          mtimeMs: savedFp!.mtimeMs,
+          ctimeMs: savedFp!.ctimeMs - 500,
+          ino: savedFp!.ino,
+        },
+        'selected',
+      )
+      const legacyFp = parsePersistedFingerprint(legacySerialized)?.fingerprint
+      expect(legacyFp?.contentSha256).toBeUndefined()
+      expect(executableFingerprintsMatch(legacyFp!, savedFp!)).toBe(false)
+
+      // Overwrite in-place with identical byte length and restore exact atime/mtime -> must invalidate!
+      await writeFile(claudeCmd, badBody, 'utf8')
+      await utimes(claudeCmd, beforeStat.atime, beforeStat.mtime)
+      expect(await prep.inspectProviderReadiness('claude')).toMatchObject({
+        ok: true,
+        value: {
+          agentId: 'claude',
+          state: 'unsupported_version',
+          version: '2.0.000 (Claude Code)',
+        },
+      })
+
+      // Restart with stale legacy persisted ready row (no contentSha256, drifted ctimeMs) -> must re-probe!
+      await writeFile(claudeCmd, goodBody, 'utf8')
+      await utimes(claudeCmd, beforeStat.atime, beforeStat.mtime)
+      const afterGoodStat = await stat(claudeCmd)
+      persisted.claude = {
+        agentId: 'claude',
+        state: 'ready',
+        executablePath: claudeCmd,
+        version: '2.9.999',
+        fingerprintJson: serializePersistedFingerprint(
+          {
+            executablePath: claudeCmd,
+            size: afterGoodStat.size,
+            mtimeMs: afterGoodStat.mtimeMs,
+            ctimeMs: afterGoodStat.ctimeMs - 1000,
+            ino: afterGoodStat.ino,
+          },
+          'selected',
+        ),
+        checkedAt: new Date().toISOString(),
+      }
+      const restarted = trackPreparation(new RuntimePreparation(repo, { env }))
+      expect(await restarted.inspectProviderReadiness('claude')).toMatchObject({
+        ok: true,
+        value: { agentId: 'claude', state: 'ready', version: '2.1.272 (Claude Code)' },
+      })
     },
   )
 })

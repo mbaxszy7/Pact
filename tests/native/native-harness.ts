@@ -1038,7 +1038,7 @@ export async function executable(
     : process.platform === 'win32'
       ? agent === 'agy'
         ? ['agy.cmd', 'agy.exe', 'agy']
-        : [`${agent}.cmd`]
+        : [`${agent}.cmd`, `${agent}.exe`]
       : [agent]
   const requested = candidates[0]!
   let path: string | undefined

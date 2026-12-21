@@ -4161,7 +4161,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
         .messages.find((message) => message.id === executeStarted.run.userMessageId)
         ?.workflowHandoff,
     ).toBeUndefined()
-  })
+  }, 20_000)
 
   it('R5-A3 & R5-A4: returned unstarted /plan ends cleanly, replacement /plan or /review keeps taskId null after withdrawing failed feedback, and disabling queue blocks queued workflow feedback until re-enabled', async () => {
     // Part A1 (R7-A1): failed initial /plan returned via returnUnsentRunInput immediately ends
@@ -4312,7 +4312,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
     expect(fReverse.repo.queueState(fReverse.sessionId).input?.state).toBe('paused')
     fReverse.finish(fReverse.first.run.id, { plan: '# Plan rev\nStep 1' })
     expect(() => fReverse.materialize()).toThrow(/no longer eligible/i)
-  })
+  }, 20_000)
 
   it('R7-A1 & R7-A2: withdrawn workflow feedback never re-enters collaborationPromptState/readCollaborationSource, explicit Resume grants one-shot permit with queueEnabled=false, and self-anchored cross-session Resume ignores unrelated dead unknown', async () => {
     // Part 1 (R7-A1): established /plan -> feedback A fails before dispatch -> returnUnsentRunInput
@@ -4563,7 +4563,7 @@ describe('Open-mode plan publish intent, recovery, failure matrix, legacy repair
       }),
     ).not.toThrow()
     expect(fCross.repo.queueState(fCross.sessionId).input?.state).toBe('queued')
-  })
+  }, 20_000)
 
   it('Astra R8-A1-1/2/3: durable stopDependency blocks manual resume while target is unknown, withdrawn input batch is unreadable via readFrozenInputBatch/sourceDocumentAuthorized, and cross-session queued input never mutates active /plan cursor', async () => {
     // 1. R8-A1-1: durable stopDependency survives revokeQueuedDispatchAfterStop and blocks manual resume while target is unknown.

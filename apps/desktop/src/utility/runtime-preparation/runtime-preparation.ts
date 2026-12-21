@@ -49,7 +49,9 @@ import {
   buildPreSpawnCannotVerifySnapshotData,
   derivePathSource,
   enrichAgentReadiness,
+  executableFingerprintsMatch,
   readEnabledAgentsMap,
+  readSmallWindowsExecutableSha256,
   shouldPersistReadinessState,
   toPersistedReadinessCacheRow,
   validateDisableAgentGuardrails,
@@ -813,12 +815,19 @@ export class RuntimePreparation {
     try {
       const info = await this.runTrackedFsOp(() => stat(executablePath), signal, deadlineAt)
       if (!info.isFile()) return undefined
+      const hashed = await this.runTrackedFsOp(
+        () => readSmallWindowsExecutableSha256(executablePath, info, signal, deadlineAt),
+        signal,
+        deadlineAt,
+      )
+      if (hashed.kind === 'changed') return undefined
       return {
         executablePath,
         size: info.size,
         mtimeMs: info.mtimeMs,
-        ctimeMs: info.ctimeMs,
+        ctimeMs: hashed.kind === 'hashed' ? hashed.ctimeMs : info.ctimeMs,
         ino: info.ino,
+        ...(hashed.kind === 'hashed' ? { contentSha256: hashed.sha256 } : {}),
       }
     } catch (error) {
       if (signal?.aborted || error instanceof PreSpawnBudgetExhaustedError) throw error
@@ -830,13 +839,7 @@ export class RuntimePreparation {
     left: ExecutableFingerprint,
     right: ExecutableFingerprint,
   ): boolean {
-    return (
-      left.executablePath === right.executablePath &&
-      left.size === right.size &&
-      left.mtimeMs === right.mtimeMs &&
-      left.ctimeMs === right.ctimeMs &&
-      left.ino === right.ino
-    )
+    return executableFingerprintsMatch(left, right)
   }
 
   private storeReadyCache(

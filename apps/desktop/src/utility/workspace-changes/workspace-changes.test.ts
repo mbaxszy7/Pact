@@ -67,7 +67,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (templateRoot) {
-    await rm(templateRoot, { recursive: true, force: true })
+    await rm(templateRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     templateRoot = undefined
     templateGitRepo = undefined
     templateDbPath = undefined
@@ -79,7 +79,7 @@ afterEach(async () => {
 })
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'gc.autoDetach=false', ...args], {
     cwd,
     encoding: 'utf8',
     env: {
@@ -160,7 +160,7 @@ async function createFixture(options: { gitInit?: boolean; initialCommit?: boole
   }
   cleanups.push(async () => {
     await close()
-    await rm(base, { recursive: true, force: true })
+    await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
 
   let lastRun: { id: string; agentId: 'claude' | 'codex' } | undefined
@@ -525,7 +525,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
         .filter(Boolean)
       expect(gitRefs).toHaveLength(12)
       expect(gitRefs).toContain(`refs/pact/checkpoints/${f.sessionId}/1`)
-    }, 15_000)
+    }, 30_000)
   })
 
   it('blocks symlink-parent escape on restore and ignores malicious repo core.hooksPath', async () => {
@@ -824,7 +824,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       expect(degradedPage.changeSet.undoableFileCount).toBe(0)
       expect(degradedPage.changeSet.undoUnavailableReason).toContain('aged out')
       await expect(f.module.undo(agedRunId)).rejects.toMatchObject({ code: 'CONFLICT' })
-    }, 15_000)
+    }, 30_000)
   })
 
   it('covers Round-2 regressions: rename diff preview, ignored rename guard, empty-subdir & HEAD D/F swaps, pure-chmod binary Undo, UTF-8 pagination, archive guard, hardlinked DB exclusion, and orphan ref self-heal', async () => {

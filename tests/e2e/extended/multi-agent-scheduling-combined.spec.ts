@@ -853,12 +853,12 @@ async function review(page: Page, sessionId: string) {
   }, sessionId)
 }
 test('E2E-5 | staggered triage is invisible in chat, colon-path drift reaches synthesis and vetoes stale review', async () => {
-  test.skip(process.platform === 'win32', 'Windows filenames cannot contain a POSIX colon.')
+  const targetName = process.platform === 'win32' ? 'file-notes.ts' : 'file:notes.ts'
   await journey(async (j, f) => {
     const root = await checkout(f, 'freshness'),
-      file = join(root, 'file:notes.ts')
+      file = join(root, targetName)
     await writeFile(file, 'export const changed = false\n')
-    await git('git', ['add', 'file:notes.ts'], { cwd: root })
+    await git('git', ['add', targetName], { cwd: root })
     const { batch, formal } = await setup(f, (db) => {
       const projectId = randomUUID()
       db.projectCatalogRepository.add({
@@ -878,9 +878,9 @@ test('E2E-5 | staggered triage is invisible in chat, colon-path drift reaches sy
     })
     await j.launch()
     await j.select(batch)
-    expect(await j.readFile(batch, './file:notes.ts')).toMatchObject({
-      relativePath: 'file:notes.ts',
-      anchorPath: 'file:notes.ts',
+    expect(await j.readFile(batch, `./${targetName}`)).toMatchObject({
+      relativePath: targetName,
+      anchorPath: targetName,
     })
     await j.send('[pact-test:fan:early,middle,late,last]')
     await expect(j.page.locator('[data-pact-fanout-card]')).toBeVisible({ timeout })
@@ -939,7 +939,7 @@ test('E2E-5 | staggered triage is invisible in chat, colon-path drift reaches sy
     expect(j.tasks(batch).every((d) => !d.repoModifiedPathsJson)).toBe(true)
     expect(await facts(f, 'synthesis')).toMatchObject([
       {
-        paths: expect.arrayContaining(['file:notes.ts']),
+        paths: expect.arrayContaining([targetName]),
         reports: expect.arrayContaining([
           expect.objectContaining({ duringReview: true, verified: false }),
           expect.objectContaining({ afterReview: true, verified: false }),
@@ -948,7 +948,7 @@ test('E2E-5 | staggered triage is invisible in chat, colon-path drift reaches sy
     ])
     await expect(footer).toHaveCount(0)
     await j.select(formal)
-    await j.send('/review Inspect file:notes.ts')
+    await j.send(`/review Inspect ${targetName}`)
     await expect.poll(async () => (await facts(f, 'review')).length, { timeout }).toBe(1)
     const first = j.runs(formal)[0]!
     await writeFile(file, 'export const changed = 2\n')

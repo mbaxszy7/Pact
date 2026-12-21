@@ -1,6 +1,7 @@
 import { and, eq } from 'drizzle-orm'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { appendFileSync } from 'node:fs'
 import {
   mkdir,
   mkdtemp,
@@ -1365,7 +1366,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     })
     harness.handler = (input) => ({
       onRun: () => {
-        execFileSync('sh', ['-c', 'echo mutated >> README.md'], { cwd: input.cwd })
+        appendFileSync(join(input.cwd, 'README.md'), 'mutated\n', 'utf8')
       },
       answer: 'Inspected repository.',
     })

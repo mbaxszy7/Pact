@@ -2115,15 +2115,16 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       await vi.waitFor(() => expect(harness.runs).toHaveLength(2), { timeout: 5000 })
       expect(await f.flow.send(f.makeSendInput('Write'))).toMatchObject({ ok: true })
       await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 5000 })
+      const extraFile = process.platform === 'win32' ? 'file-notes.ts' : 'file:notes.ts'
       await writeFile(join(f.directory, 'README.md'), 'Changed by Lead\n')
-      await writeFile(join(f.directory, 'file:notes.ts'), 'changed\n')
+      await writeFile(join(f.directory, extraFile), 'changed\n')
       edit.resolve()
       await vi.waitFor(() => expect(repo.writes.owners()).toHaveLength(0), { timeout: 5000 })
       hold.resolve()
       await vi.waitFor(() => expect(harness.runs).toHaveLength(4), { timeout: 8000 })
       const evidence = harness.runs[3]!.promptEnvelope.workspaceFreshness!
       expect(evidence.reports[0]).toMatchObject({ duringReview: true, verified: false })
-      expect(evidence.paths).toContainEqual(expect.objectContaining({ path: 'file:notes.ts' }))
+      expect(evidence.paths).toContainEqual(expect.objectContaining({ path: extraFile }))
       expect(evidence.diff).toContain('Changed by Lead')
       const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
       const controller = new AbortController()
