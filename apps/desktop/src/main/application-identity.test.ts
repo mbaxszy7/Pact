@@ -239,7 +239,7 @@ it('computes short Windows worktreesRoot cleanly with safety guards and leaves n
     repositoryRootPath: 'c:\\git-repos\\pact-public',
     isPackaged: false,
   })
-  expect(devWinRoot).toMatch(/[/\\]pact-wt[/\\]d-[a-f0-9]{8}$/u)
+  expect(devWinRoot).toMatch(/^C:\\Users\\alice\\AppData\\Local\\pact-wt\\d-[a-f0-9]{8}$/u)
   expect(devWinRoot).toBe(devWinRootLower)
 
   // Missing or invalid LOCALAPPDATA under Roaming must return undefined instead of guessing
@@ -279,8 +279,8 @@ it('computes short Windows worktreesRoot cleanly with safety guards and leaves n
     executableDir: 'C:\\Users\\alice\\AppData\\Local\\Programs\\Pact',
     isPackaged: true,
   })
-  expect(prodLocal).toMatch(/[/\\]pact-wt[/\\]p-[a-f0-9]{8}$/u)
-  expect(prodCi).toMatch(/[/\\]pact-wt[/\\]p-[a-f0-9]{8}$/u)
+  expect(prodLocal).toMatch(/^C:\\Users\\alice\\AppData\\Local\\pact-wt\\p-[a-f0-9]{8}$/u)
+  expect(prodCi).toMatch(/^C:\\Users\\alice\\AppData\\Local\\pact-wt\\p-[a-f0-9]{8}$/u)
   expect(prodLocal).not.toBe(prodCi)
   expect(prodLocal).not.toContain(' ')
 
@@ -306,8 +306,10 @@ it('computes short Windows worktreesRoot cleanly with safety guards and leaves n
   ).toBeUndefined()
 
   const realInstallDir = join(native.root, 'install-dir')
+  const otherInstallDir = join(native.root, 'other-install-dir')
   const fakeLocalDir = join(native.root, 'fake-local')
   mkdirSync(realInstallDir, { recursive: true })
+  mkdirSync(otherInstallDir, { recursive: true })
   mkdirSync(fakeLocalDir, { recursive: true })
   symlinkSync(
     realInstallDir,
@@ -317,13 +319,21 @@ it('computes short Windows worktreesRoot cleanly with safety guards and leaves n
   expect(
     resolveWindowsWorktreesRoot({
       platform: 'win32',
-      appData: 'C:\\Users\\alice\\AppData\\Roaming',
-      localAppDataEnv: fakeLocalDir,
+      appData: fakeLocalDir,
       userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
       executableDir: realInstallDir,
       isPackaged: true,
     }),
   ).toBeUndefined()
+  expect(
+    resolveWindowsWorktreesRoot({
+      platform: 'win32',
+      appData: fakeLocalDir,
+      userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
+      executableDir: otherInstallDir,
+      isPackaged: true,
+    }),
+  ).toBeDefined()
 
   // Non-Roaming test appData stays hermetically inside appData
   const sandboxRoot = resolveWindowsWorktreesRoot({
@@ -336,3 +346,36 @@ it('computes short Windows worktreesRoot cleanly with safety guards and leaves n
   expect(sandboxRoot).toBeDefined()
   expect(sandboxRoot!.startsWith(join(native.root, 'app-data'))).toBe(true)
 })
+
+it.skipIf(process.platform !== 'win32')(
+  'blocks Roaming LOCALAPPDATA junction overlap with executableDir on Windows',
+  () => {
+    const realInstallDir = join(native.root, 'install-dir')
+    const otherInstallDir = join(native.root, 'other-install-dir')
+    const fakeLocalDir = join(native.root, 'fake-local')
+    mkdirSync(realInstallDir, { recursive: true })
+    mkdirSync(otherInstallDir, { recursive: true })
+    mkdirSync(fakeLocalDir, { recursive: true })
+    symlinkSync(realInstallDir, join(fakeLocalDir, 'pact-wt'), 'junction')
+    expect(
+      resolveWindowsWorktreesRoot({
+        platform: 'win32',
+        appData: 'C:\\Users\\alice\\AppData\\Roaming',
+        localAppDataEnv: fakeLocalDir,
+        userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
+        executableDir: realInstallDir,
+        isPackaged: true,
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveWindowsWorktreesRoot({
+        platform: 'win32',
+        appData: 'C:\\Users\\alice\\AppData\\Roaming',
+        localAppDataEnv: fakeLocalDir,
+        userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
+        executableDir: otherInstallDir,
+        isPackaged: true,
+      }),
+    ).toBeDefined()
+  },
+)
