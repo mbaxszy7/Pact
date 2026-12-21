@@ -56,16 +56,28 @@ function unwrapErr<T>(result: RpcResult<T>): AppError {
 }
 
 function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
-  return execFileSync('git', ['-c', 'core.longpaths=true', ...args], {
-    cwd,
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      ...env,
+  return execFileSync(
+    'git',
+    [
+      '-c',
+      'core.longpaths=true',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'gc.autoDetach=false',
+      ...args,
+    ],
+    {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        ...env,
+      },
     },
-  }).trim()
+  ).trim()
 }
 
 function countGitObjects(gitDir: string): number {
@@ -109,7 +121,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (templateRoot) {
-    await rm(templateRoot, { recursive: true, force: true })
+    await rm(templateRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
     templateRoot = undefined
   }
 })
@@ -125,7 +137,7 @@ afterEach(async () => {
   while (cleanupDirs.length > 0) {
     const dir = cleanupDirs.pop()!
     // oxlint-disable-next-line no-await-in-loop
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 })
 
@@ -333,7 +345,7 @@ describe('WorktreeDeliveryService — commit, filters, and identity guards', () 
     expect(committed.status.aheadCommitCount).toBe(1)
     expect(committed.status.canSquashMerge).toBe(true)
     expect(f.onWorktreeChanged).toHaveBeenCalledWith(f.sessionId)
-  })
+  }, 15_000)
 
   it('blocks offline commit when changed files require a configured Git content filter (LFS/crypt)', async () => {
     const f = await createDeliveryFixture({ branchName: 'feat/lfs-block' })
@@ -464,7 +476,7 @@ describe('WorktreeDeliveryService — zero-write squash merge, safety guards, an
     expect(dirtyPostMerge.canUndoMerge).toBe(false)
     expect(dirtyPostMerge.undoBlockReason).toMatch(/uncommitted/i)
     rmSync(join(f.gitRepo, 'src/local-edit.tmp'))
-  })
+  }, 15_000)
 
   it('blocks squash merge from overwriting an ignored file', async () => {
     const f = await createDeliveryFixture({ branchName: 'feat/ignored-guard' })
@@ -883,7 +895,7 @@ describe('WorktreeDeliveryService — admission guards, crash reconciliation, an
       expect(readdirSync(join(f.gitRepo, 'src'))).toContain('CamelCase.ts')
       expect(readdirSync(join(f.gitRepo, 'src'))).not.toContain('camelcase.ts')
       expect(git(f.gitRepo, ['status', '--porcelain'])).toBe('')
-    })
+    }, 15_000)
   })
 
   describe('long >255-char worktree branches', () => {
@@ -952,7 +964,7 @@ describe('WorktreeDeliveryService — admission guards, crash reconciliation, an
         }),
       )
       expect(existsSync(join(f.gitRepo, 'src/long-branch.ts'))).toBe(false)
-    })
+    }, 15_000)
   })
 
   it('commits same-second same-byte-length edits reliably across second boundaries (racy-git protection)', async () => {

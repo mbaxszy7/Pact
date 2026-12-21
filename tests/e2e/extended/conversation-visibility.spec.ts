@@ -367,7 +367,7 @@ test('read Retry never resends and hidden detail cancellation permits another ex
     }, IPC_CHANNELS.conversationGet)
     await window.getByRole('button', { name: 'Load more', exact: true }).click()
     await expect(window.getByRole('button', { name: 'Loading…', exact: true })).toBeVisible()
-    await window.getByRole('button', { name: 'Settings', exact: true }).click()
+    await window.getByRole('button', { name: /^Settings(?:\b|$)/u }).click()
     await window.getByRole('button', { name: 'Back to app', exact: true }).click()
     await expect(window.getByRole('button', { name: 'Load more', exact: true })).toBeEnabled()
     await window.getByRole('button', { name: 'Load more', exact: true }).click()

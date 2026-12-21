@@ -25,7 +25,7 @@ import { ConversationRepository } from '@pact/persistence'
 /* oxlint-disable no-await-in-loop -- Ordered byte writes, bounded cleanup pages and physical codec settlement belong to one finite image I/O owner. */
 import { LogicalIpcWorkerTraffic, observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import { bindNativeVision } from './native-image-content'
-import { imageStamp, verifyImageSource } from './verified-image-source'
+import { imageStamp, isWindowsCtimeOnlyDrift, verifyImageSource } from './verified-image-source'
 
 interface VisionJob {
   work: Promise<VisionResult>
@@ -421,7 +421,19 @@ export class ConversationImages {
             ? (await verifyImageSource(source, image, false, combined)).stamp
             : await imageStamp(source)
           combined.throwIfAborted()
-          if (stamp !== result.stamp) throw Error('file_changed')
+          if (stamp !== result.stamp) {
+            if (!isWindowsCtimeOnlyDrift(result.stamp, stamp)) throw Error('file_changed')
+            const verifiedStamp = cached
+              ? stamp
+              : (await verifyImageSource(source, image, false, combined)).stamp
+            combined.throwIfAborted()
+            if (
+              verifiedStamp !== result.stamp &&
+              !isWindowsCtimeOnlyDrift(result.stamp, verifiedStamp)
+            )
+              throw Error('file_changed')
+            return { ...result, stamp: verifiedStamp }
+          }
           return result
         } catch (error) {
           if (deadline.aborted) throw Error('timeout', { cause: error })

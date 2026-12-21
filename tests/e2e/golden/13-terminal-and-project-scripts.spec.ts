@@ -12,6 +12,16 @@ import { createRuntimeFixture, test } from '../runtime-fixture.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
 
+async function readProofText(filePath: string): Promise<string> {
+  const bytes = await readFile(filePath).catch(() => undefined)
+  if (!bytes) return ''
+  // Windows PowerShell 5.1 writes `>` redirection output as UTF-16LE with a BOM.
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return bytes.subarray(2).toString('utf16le')
+  }
+  return bytes.toString('utf8')
+}
+
 test('built-in Terminal opens, executes a real shell command, closes cleanly with zero orphan exit notice, and saves & runs Project Scripts', async () => {
   test.setTimeout(120_000)
   const fixture = await createRuntimeFixture({ mode: 'ui' })
@@ -109,7 +119,7 @@ test('built-in Terminal opens, executes a real shell command, closes cleanly wit
     expect(writeRes.ok).toBe(true)
 
     await expect
-      .poll(async () => readFile(markerFile, 'utf8').catch(() => ''), { timeout: 20_000 })
+      .poll(async () => readProofText(markerFile), { timeout: 20_000 })
       .toContain('PACT_TERM_LIVE_OK')
 
     // 2. Save a Project Script through the real Project commands UI modal and execute it from the toolbar.
@@ -130,7 +140,7 @@ test('built-in Terminal opens, executes a real shell command, closes cleanly wit
     await runPrimaryBtn.click()
 
     await expect
-      .poll(async () => readFile(join(projectDir, 'script-proof.txt'), 'utf8').catch(() => ''), {
+      .poll(async () => readProofText(join(projectDir, 'script-proof.txt')), {
         timeout: 20_000,
       })
       .toContain('PACT_SCRIPT_RUN_OK')

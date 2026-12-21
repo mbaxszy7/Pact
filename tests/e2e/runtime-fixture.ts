@@ -1444,7 +1444,7 @@ const scheduleReply=async(prefix,readSource,callTask)=>{
     note('cancel',{id:target.taskId,count:list.tasks.length,status:result.status})
     return {text:'Cancellation requested for '+arg}
   }
-  if(action==='modify')return {fileChange:{name:'file:notes.ts',content:'export const changed = true\n'},text:'Updated colon file.'}
+  if(action==='modify')return {fileChange:{name:process.platform==='win32'?'file-notes.ts':'file:notes.ts',content:'export const changed = true\n'},text:'Updated colon file.'}
   if(action==='html'){
     const content='<!doctype html><html><body><div id="payload">'+'x'.repeat(65536-7)+'<b>FLUSHED</b></div></body></html>'
     return {fileChange:{name:'preview.html',content},text:'\x60\x60\x60html preview\n'+content+'\n\x60\x60\x60'}

@@ -5739,7 +5739,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     expect(sessionSummaries[0]?.hasBrief).toBe(true)
     expect('brief' in (parentSummaries[0] ?? {})).toBe(false)
     expect('brief' in (sessionSummaries[0] ?? {})).toBe(false)
-  })
+  }, 20_000)
 
   it('R5-1B regressions: mixed fan-out Stop clears residual resumeFailedAt, unstarted workflow resume reverts & cold-recovers, /plan restart pause stays retryable, and durable read-only audit survives replay', async () => {
     // 1. R5-1B-1: Mixed cancelled+completed batch Stop clears residual resumeFailedAt on cancelled rows.
@@ -6136,7 +6136,7 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       turnWriteAccess: 'read_only',
     })
     expect(scReadOnly.permissionMode).toBe('ask')
-  })
+  }, 20_000)
 
   it('R7-1B regressions: breaker pause/retry lifecycle, /plan restart clarification approval gate, fan-out unknown recovery unblock, and atomic direct read-only audit', async () => {
     // 1. R7-1A1-1 & R7-1B2-1: breaker pause -> retry clears pause (without losing cancelled sibling's

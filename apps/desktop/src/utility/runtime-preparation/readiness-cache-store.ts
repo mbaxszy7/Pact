@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto'
+import { constants, type Stats } from 'node:fs'
+import { open } from 'node:fs/promises'
+
 import type {
   AppError,
   ErrorMessageParams,
@@ -24,6 +28,148 @@ import {
 export const ALL_RUNTIME_AGENTS: readonly RuntimeAgentId[] = ['claude', 'codex', 'agy']
 
 const MAX_PERSISTED_JSON_BYTES = 2 * 1024
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/u
+export const WINDOWS_FINGERPRINT_HASH_MAX_BYTES = 256 * 1024
+const FINGERPRINT_HASH_CHUNK_BYTES = 32 * 1024
+
+export type WindowsExecutableHashOutcome =
+  | { readonly kind: 'hashed'; readonly sha256: string; readonly ctimeMs: number }
+  | { readonly kind: 'unhashed' }
+  | { readonly kind: 'changed' }
+
+function isUnreadablePermissionError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) return false
+  return error.code === 'EACCES' || error.code === 'EPERM' || error.code === 'EINVAL'
+}
+
+type WindowsExecutableHashAttempt = WindowsExecutableHashOutcome | { readonly kind: 'retry' }
+
+async function readSmallWindowsExecutableSha256Once(
+  executablePath: string,
+  expected: Pick<Stats, 'dev' | 'ino' | 'size' | 'mtimeMs'>,
+  allowUnhashedFallback: boolean,
+  allowCtimeRetry: boolean,
+  checkBudget: () => void,
+): Promise<WindowsExecutableHashAttempt> {
+  checkBudget()
+  let handle: Awaited<ReturnType<typeof open>> | undefined
+  try {
+    handle = await open(executablePath, constants.O_RDONLY)
+  } catch (error) {
+    // Only an initial unreadable permission error (e.g. AppExecLink reparse point) may fall back
+    // to stat-only matching; once ChangeTime drift was observed, any retry open failure fails closed.
+    if (allowUnhashedFallback && isUnreadablePermissionError(error)) return { kind: 'unhashed' }
+    return { kind: 'changed' }
+  }
+  try {
+    const opened = await handle.stat()
+    if (
+      !opened.isFile() ||
+      opened.dev !== expected.dev ||
+      opened.ino !== expected.ino ||
+      opened.size !== expected.size ||
+      opened.mtimeMs !== expected.mtimeMs
+    ) {
+      return { kind: 'changed' }
+    }
+    const hash = createHash('sha256')
+    const buffer = Buffer.allocUnsafe(FINGERPRINT_HASH_CHUNK_BYTES)
+    let totalRead = 0
+    while (totalRead <= expected.size) {
+      checkBudget()
+      const toRead = Math.min(FINGERPRINT_HASH_CHUNK_BYTES, expected.size - totalRead + 1)
+      // oxlint-disable-next-line no-await-in-loop -- Ordered bounded streaming hash.
+      const { bytesRead } = await handle.read(buffer, 0, toRead, totalRead)
+      if (bytesRead === 0) break
+      totalRead += bytesRead
+      if (totalRead > expected.size) return { kind: 'changed' }
+      hash.update(buffer.subarray(0, bytesRead))
+    }
+    if (totalRead !== expected.size) return { kind: 'changed' }
+    const after = await handle.stat()
+    if (
+      !after.isFile() ||
+      after.dev !== opened.dev ||
+      after.ino !== opened.ino ||
+      after.size !== opened.size ||
+      after.mtimeMs !== opened.mtimeMs
+    ) {
+      return { kind: 'changed' }
+    }
+    if (after.ctimeMs !== opened.ctimeMs) {
+      return allowCtimeRetry ? { kind: 'retry' } : { kind: 'changed' }
+    }
+    return { kind: 'hashed', sha256: hash.digest('hex'), ctimeMs: after.ctimeMs }
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
+/**
+ * Computes a bounded SHA-256 digest for small Windows executables/shims so NTFS ChangeTime-only
+ * metadata drift can be distinguished from same-size, same-mtime in-place swaps.
+ */
+export async function readSmallWindowsExecutableSha256(
+  executablePath: string,
+  expected: Pick<Stats, 'dev' | 'ino' | 'size' | 'mtimeMs'>,
+  signal?: AbortSignal,
+  deadlineAt?: number,
+): Promise<WindowsExecutableHashOutcome> {
+  if (
+    process.platform !== 'win32' ||
+    expected.size <= 0 ||
+    expected.size > WINDOWS_FINGERPRINT_HASH_MAX_BYTES
+  ) {
+    return { kind: 'unhashed' }
+  }
+  const checkBudget = (): void => {
+    signal?.throwIfAborted()
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      throw new PreSpawnBudgetExhaustedError()
+    }
+  }
+  const first = await readSmallWindowsExecutableSha256Once(
+    executablePath,
+    expected,
+    true,
+    true,
+    checkBudget,
+  )
+  if (first.kind !== 'retry') return first
+  const second = await readSmallWindowsExecutableSha256Once(
+    executablePath,
+    expected,
+    false,
+    false,
+    checkBudget,
+  )
+  return second.kind === 'retry' ? { kind: 'changed' } : second
+}
+
+export function executableFingerprintsMatch(
+  left: ExecutableFingerprint,
+  right: ExecutableFingerprint,
+): boolean {
+  if (
+    left.executablePath !== right.executablePath ||
+    left.size !== right.size ||
+    left.mtimeMs !== right.mtimeMs ||
+    left.ino !== right.ino
+  ) {
+    return false
+  }
+  if (left.ctimeMs === right.ctimeMs) {
+    return !left.contentSha256 || !right.contentSha256 || left.contentSha256 === right.contentSha256
+  }
+  // On Windows NTFS, ChangeTime (ctimeMs) can drift asynchronously via OS filter drivers
+  // without modifying file content. Permit ctimeMs-only drift ONLY when both observations
+  // carry a verified matching SHA-256 digest; unhashed/legacy entries fail closed.
+  return (
+    process.platform === 'win32' &&
+    Boolean(left.contentSha256) &&
+    left.contentSha256 === right.contentSha256
+  )
+}
 
 export interface PersistedFingerprintRecord {
   readonly fingerprint: ExecutableFingerprint
@@ -55,6 +201,7 @@ export function serializePersistedFingerprint(
     mtimeMs: fingerprint.mtimeMs,
     ctimeMs: fingerprint.ctimeMs,
     ino: fingerprint.ino,
+    ...(fingerprint.contentSha256 ? { contentSha256: fingerprint.contentSha256 } : {}),
     discoverySource,
   })
   return Buffer.byteLength(encoded, 'utf8') <= MAX_PERSISTED_JSON_BYTES ? encoded : undefined
@@ -72,6 +219,7 @@ export function parsePersistedFingerprint(
     const mtimeMs = Reflect.get(parsed, 'mtimeMs')
     const ctimeMs = Reflect.get(parsed, 'ctimeMs')
     const ino = Reflect.get(parsed, 'ino')
+    const rawSha256 = Reflect.get(parsed, 'contentSha256')
     const rawSource = Reflect.get(parsed, 'discoverySource')
     if (
       typeof executablePath !== 'string' ||
@@ -83,7 +231,9 @@ export function parsePersistedFingerprint(
       typeof ctimeMs !== 'number' ||
       !Number.isFinite(ctimeMs) ||
       typeof ino !== 'number' ||
-      !Number.isFinite(ino)
+      !Number.isFinite(ino) ||
+      (rawSha256 !== undefined &&
+        (typeof rawSha256 !== 'string' || !SHA256_HEX_PATTERN.test(rawSha256)))
     ) {
       return undefined
     }
@@ -98,6 +248,7 @@ export function parsePersistedFingerprint(
         mtimeMs,
         ctimeMs,
         ino,
+        ...(typeof rawSha256 === 'string' ? { contentSha256: rawSha256 } : {}),
       },
       discoverySource,
     }

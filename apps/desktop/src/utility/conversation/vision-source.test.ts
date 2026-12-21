@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { IncomingMessage, ServerResponse } from 'node:http'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -573,7 +573,9 @@ it('rechecks linkage, ask-only scope, storage integrity and revocation on warm r
   // A different logical asset still owns the shared storage object.
   const second = { ...args, imageId: f.ids[1]! }
   decoded(await f.read(second))
+  const beforeOverwrite = await stat(f.path)
   await writeFile(f.path, Buffer.alloc(original.length))
+  await utimes(f.path, beforeOverwrite.atime, beforeOverwrite.mtime)
   await expect(f.read(second)).rejects.toThrow(/file_changed/u)
   await rm(f.path)
   await expect(f.read(second)).rejects.toThrow(/file_changed/u)

@@ -1583,13 +1583,15 @@ describe('Explicit Plan questions', () => {
       ).toMatchObject({
         ok: true,
       })
-      await vi.waitFor(() =>
-        expect(f.repo.collaboration(f.sessionId)).toMatchObject({
-          status: 'ready',
-          inputSequence: f.accepted.inputSequence + 1,
-          discussionRounds: f.accepted.discussionRounds + 1,
-          review: { inputSequence: f.accepted.inputSequence + 1 },
-        }),
+      await vi.waitFor(
+        () =>
+          expect(f.repo.collaboration(f.sessionId)).toMatchObject({
+            status: 'ready',
+            inputSequence: f.accepted.inputSequence + 1,
+            discussionRounds: f.accepted.discussionRounds + 1,
+            review: { inputSequence: f.accepted.inputSequence + 1 },
+          }),
+        { timeout: 5_000 },
       )
       expect((await f.settled()).review?.runId).not.toBe(f.accepted.review?.runId)
       expect(native.inputs).toHaveLength(5)

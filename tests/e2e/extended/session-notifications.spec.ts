@@ -7,9 +7,10 @@ import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
 import { quitPact } from '../native-quit.js'
 import { createRuntimeFixture, test } from '../runtime-fixture.js'
+import { writeWindowsNodeLauncher } from '../windows-cli-launcher.js'
 
 async function writeNotificationCodexCli(directory: string) {
-  const cliPath = join(directory, 'codex-notify-cli.mjs')
+  const scriptPath = join(directory, 'codex-notify-cli.mjs')
   const factsPath = join(directory, 'codex-notify-facts.json')
   const triggerCompletePath = join(directory, 'trigger-complete')
   const triggerFailPath = join(directory, 'trigger-fail')
@@ -17,7 +18,7 @@ async function writeNotificationCodexCli(directory: string) {
 
   await writeFile(factsPath, JSON.stringify({ starts: 0, interrupts: 0 }))
   await writeFile(
-    cliPath,
+    scriptPath,
     `#!${process.execPath}
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
@@ -134,6 +135,26 @@ for await (const line of rl) {
   } else if (req.method === 'thread/items/list') {
     const thread = ensureThread(req.params.threadId)
     send({ id: req.id, result: { data: thread.items, nextCursor: null } })
+  } else if (req.method === 'thread/settings/update') {
+    const params = req.params
+    send({ id: req.id, result: {} })
+    send({
+      method: 'thread/settings/updated',
+      params: {
+        threadId: params.threadId,
+        threadSettings: {
+          ...(params.model ? { model: params.model, effort: params.effort } : {}),
+          approvalPolicy: params.approvalPolicy,
+          approvalsReviewer: params.approvalsReviewer,
+          sandboxPolicy:
+            params.sandboxPolicy ??
+            (params.permissions === ':workspace'
+              ? { type: 'workspaceWrite', writableRoots: [] }
+              : { type: 'dangerFullAccess' }),
+          ...(params.permissions ? { activePermissionProfile: { id: params.permissions } } : {}),
+        },
+      },
+    })
   } else if (req.method === 'turn/interrupt') {
     updateFacts((facts) => {
       facts.interrupts += 1
@@ -248,7 +269,11 @@ for await (const line of rl) {
 `,
     { mode: 0o755 },
   )
-  await chmod(cliPath, 0o755)
+  await chmod(scriptPath, 0o755)
+  const cliPath =
+    process.platform === 'win32'
+      ? await writeWindowsNodeLauncher(directory, 'codex-notify-cli', [scriptPath])
+      : scriptPath
   return {
     cliPath,
     factsPath,

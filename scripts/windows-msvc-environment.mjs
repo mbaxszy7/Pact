@@ -6,7 +6,9 @@ const environmentKeys = ['PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VSCMD_ARG_TGT_ARC
 const setupScript = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+$pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+if (-not $pf86) { $pf86 = [Environment]::GetFolderPath('ProgramFilesX86') }
+$vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { exit 2 }
 $target = $env:PACT_MSVC_TARGET_ARCH
 $component = if ($target -eq 'arm64') { 'ARM64' } else { 'x86.x64' }
