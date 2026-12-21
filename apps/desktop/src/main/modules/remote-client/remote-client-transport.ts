@@ -36,6 +36,7 @@ import {
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
   REMOTE_PROTOCOL_VERSION,
+  remoteRelayVersionMismatch,
   remoteVersionMismatch,
   REMOTE_RPC_TIMEOUT_MS,
   remoteEncryptedAppMessageSchema,
@@ -375,6 +376,7 @@ export interface RemoteClientTransportOptions {
   readonly onRuntimePreparationInvalidated?:
     | ((event: RuntimePreparationInvalidatedEvent) => void)
     | undefined
+  readonly onRelayControlError?: ((error: 'incompatible_version' | null) => void) | undefined
   readonly recordDiagnostic?: ((event: DiagnosticEvent) => void) | undefined
 }
 
@@ -399,6 +401,7 @@ export class RemoteClientTransport {
   private readonly onRuntimePreparationInvalidated:
     | ((event: RuntimePreparationInvalidatedEvent) => void)
     | undefined
+  private readonly onRelayControlError: ((error: 'incompatible_version' | null) => void) | undefined
   private readonly recordDiagnostic: ((event: DiagnosticEvent) => void) | undefined
 
   readonly imageCache = new RemoteImageCache()
@@ -426,6 +429,8 @@ export class RemoteClientTransport {
   private reconnectAttempt = 0
   private haltReconnect = false
   private incompatibleVersion = false
+  private receivedRelayChallenge = false
+  private reportedRelayIncompatible = false
   private pendingCloseState: RemoteHostConnectionState | undefined
   private uploadBucketTokens = CLIENT_UPLOAD_BUCKET_BURST_BYTES
   private uploadBucketLastRefillMs = performance.now()
@@ -446,6 +451,7 @@ export class RemoteClientTransport {
     this.onConversationPatch = options.onConversationPatch
     this.onSessionCatalogPush = options.onSessionCatalogPush
     this.onRuntimePreparationInvalidated = options.onRuntimePreparationInvalidated
+    this.onRelayControlError = options.onRelayControlError
     this.recordDiagnostic = options.recordDiagnostic
     this.connect()
   }
@@ -746,6 +752,8 @@ export class RemoteClientTransport {
     this.ws = undefined
     this.channel = undefined
     this.pendingHandshake = undefined
+    this.receivedRelayChallenge = false
+    this.reportedRelayIncompatible = false
     this.reassembler.clear()
     this.imageCache.clear()
     this.rejectAllPending()
@@ -774,6 +782,8 @@ export class RemoteClientTransport {
     this.socketEpoch += 1
     this.channel = undefined
     this.pendingHandshake = undefined
+    this.receivedRelayChallenge = false
+    this.reportedRelayIncompatible = false
     this.pendingCloseState = undefined
     this.reassembler.clear()
     this.setState(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting')
@@ -818,11 +828,17 @@ export class RemoteClientTransport {
       this.rejectAllPending()
       const closeState = this.pendingCloseState
       this.pendingCloseState = undefined
+      const preChallenge4002 = event.code === 4002 && !this.receivedRelayChallenge
+      this.receivedRelayChallenge = false
       if (event.code === 4002) this.incompatibleVersion = true
       if (event.code === 4029 || event.code === 4003 || this.incompatibleVersion) {
         this.haltReconnect = true
       }
       if (!this.disposed) {
+        if (preChallenge4002 && !this.reportedRelayIncompatible) {
+          this.reportedRelayIncompatible = true
+          this.onRelayControlError?.('incompatible_version')
+        }
         const nextState: RemoteHostConnectionState =
           event.code === 4003
             ? 'disconnected'
@@ -854,7 +870,7 @@ export class RemoteClientTransport {
     }
     const parsed = remoteRelayServerMessageSchema.safeParse(raw)
     if (!parsed.success) {
-      if (remoteVersionMismatch(raw)) return this.rejectHandshakeFrame(true)
+      if (remoteRelayVersionMismatch(raw)) return this.rejectHandshakeFrame('relay')
       this.emitProtocolDropDiagnostic()
       return
     }
@@ -870,6 +886,8 @@ export class RemoteClientTransport {
         this.ws?.close()
         return
       }
+      this.receivedRelayChallenge = true
+      this.onRelayControlError?.(null)
       const clientEphemeral = createEphemeralX25519KeyPair()
       const clientNonce = randomNonce32()
       const clientTimestampMs = Date.now()
@@ -975,12 +993,16 @@ export class RemoteClientTransport {
     this.handleEncryptedAppMessage(appChecked.data)
   }
 
-  private rejectHandshakeFrame(incompatible = false): void {
+  private rejectHandshakeFrame(incompatible: false | 'relay' | 'peer' = false): void {
     this.emitProtocolDropDiagnostic()
     if (incompatible) {
       this.incompatibleVersion = true
       this.haltReconnect = true
       this.pendingHandshake = undefined
+      if (incompatible === 'relay' && !this.reportedRelayIncompatible) {
+        this.reportedRelayIncompatible = true
+        this.onRelayControlError?.('incompatible_version')
+      }
       this.setState('error')
       this.notifyReadyWaiters(false)
       this.ws?.close(4002, 'Incompatible Pact protocol version')
@@ -1004,7 +1026,7 @@ export class RemoteClientTransport {
     }
     const parsed = remoteSessionHandshakeMessageSchema.safeParse(raw)
     if (!parsed.success || parsed.data.kind !== 'session.host_hello') {
-      this.rejectHandshakeFrame(remoteVersionMismatch(raw))
+      this.rejectHandshakeFrame(remoteVersionMismatch(raw) ? 'peer' : false)
       return
     }
     const hostHello = parsed.data

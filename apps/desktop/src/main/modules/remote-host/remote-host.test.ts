@@ -1,5 +1,8 @@
-import { readFile } from 'node:fs/promises'
-import { mkdtemp, rm } from 'node:fs/promises'
+import type { Duplex } from 'node:stream'
+
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,6 +15,7 @@ import {
   imageWriteStateSchema,
   providerUsageSnapshotSchema,
   REMOTE_PROTOCOL_VERSION,
+  REMOTE_RELAY_WIRE_VERSION,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_HOST_MAX_UPLOAD_BYTES,
   REMOTE_MAX_FRAME_BYTES,
@@ -41,12 +45,11 @@ import type { UtilityProcessClient } from '../../utility-process/client'
 
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
 import {
-  hasCompactedPreStartBatchesUnrepresentableInRemoteV1,
   RemoteHostService,
   sanitizeConversationPatchForRemoteWire,
   sanitizeRemoteRpcValueForRemoteWire,
 } from './remote-host-service'
-import { RemotePatchCoalescer, RemoteWireFanoutSyncTracker } from './remote-patch-coalescer'
+import { RemotePatchCoalescer } from './remote-patch-coalescer'
 import { RemoteHostRoomRateLimiter, RemotePeerFrameWriter } from './remote-peer-frame-writer'
 import { createRemoteConnectionQuotaState, RemoteRpcExecutor } from './remote-rpc-executor'
 
@@ -78,6 +81,68 @@ function stubUtilityClient(overrides: Partial<UtilityProcessClient>): UtilityPro
         Promise.resolve({ ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'stub' } })
     },
   }) as unknown as UtilityProcessClient
+}
+
+function writeWsFrame(socket: Duplex, opcode: number, payload: Buffer): void {
+  const header =
+    payload.length < 126
+      ? Buffer.from([0x80 | opcode, payload.length])
+      : Buffer.from([0x80 | opcode, 126, (payload.length >> 8) & 0xff, payload.length & 0xff])
+  socket.write(Buffer.concat([header, payload]))
+}
+
+async function startFakeIncompatibleRelay(
+  mode: 'bad_challenge' | 'pre_challenge_4002',
+): Promise<{ readonly url: string; readonly close: () => Promise<void> }> {
+  const sockets = new Set<Duplex>()
+  const server = createServer()
+  server.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key']
+    if (typeof key !== 'string') {
+      socket.destroy()
+      return
+    }
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    const accept = createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64')
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+    const addr = server.address()
+    const port = typeof addr === 'object' && addr !== null ? addr.port : 0
+    if (mode === 'bad_challenge') {
+      const text = JSON.stringify({
+        type: 'relay.challenge',
+        version: REMOTE_RELAY_WIRE_VERSION + 1,
+        challenge: randomNonce32(),
+        timestampMs: Date.now(),
+        relayOrigin: `ws://127.0.0.1:${String(port)}/v1`,
+        maxFrameBytes: REMOTE_MAX_FRAME_BYTES,
+      })
+      writeWsFrame(socket, 0x1, Buffer.from(text, 'utf8'))
+    } else {
+      const reason = Buffer.from('Incompatible Pact protocol version', 'utf8')
+      const closePayload = Buffer.alloc(2 + reason.length)
+      closePayload.writeUInt16BE(4002, 0)
+      reason.copy(closePayload, 2)
+      writeWsFrame(socket, 0x8, closePayload)
+      socket.end()
+    }
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address()
+  if (typeof addr !== 'object' || addr === null) {
+    throw new Error('Expected TCP listen address')
+  }
+  return {
+    url: `ws://127.0.0.1:${String(addr.port)}/v1`,
+    close: () => {
+      for (const socket of sockets) socket.destroy()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    },
+  }
 }
 
 function makePatch(
@@ -128,19 +193,8 @@ function makePatch(
   }
 }
 
-describe.each(['provider-usage.get.request', 'provider-usage.refresh.request'])(
-  'Remote v1 %s',
-  (method) => {
-    const snapshot = {
-      provider: 'claude',
-      revision: 3,
-      status: 'partial',
-      fiveHour: null,
-      sevenDay: null,
-      checkedAt: '2026-12-15T12:00:00.000Z',
-      cooldownUntil: null,
-      identityConfirmed: true,
-    } satisfies ProviderUsageSnapshot
+describe('sanitizeRemoteRpcValueForRemoteWire native payload parity', () => {
+  it('preserves provider extraUsage, session-settings effectiveDefaultPermissionMode, outcomeKind=done, and fanoutBatch payloads verbatim', () => {
     const extraUsage = {
       enabled: true,
       usedMinor: 5310,
@@ -149,57 +203,33 @@ describe.each(['provider-usage.get.request', 'provider-usage.refresh.request'])(
       currency: 'USD',
       decimalPlaces: 2,
     }
-    const fiveHour = { usedPercent: 25, resetsAt: '2026-12-15T16:00:00.000Z' }
-    const sevenDay = { usedPercent: 45, resetsAt: '2026-12-21T12:00:00.000Z' }
-    const pools = [
-      { id: 'all-models', label: 'All models', fiveHour, sevenDay },
-      { id: 'fable', label: 'Fable', fiveHour: null, sevenDay: { ...sevenDay, usedPercent: 65 } },
-    ]
+    const usageSnapshot = providerUsageSnapshotSchema.parse({
+      provider: 'claude',
+      revision: 3,
+      status: 'partial',
+      fiveHour: null,
+      sevenDay: null,
+      extraUsage,
+      checkedAt: '2026-12-15T12:00:00.000Z',
+      cooldownUntil: null,
+      identityConfirmed: true,
+    } satisfies ProviderUsageSnapshot)
 
-    it.each([
-      { status: 'ready', fiveHour, sevenDay, pools },
-      { status: 'partial', fiveHour: null, sevenDay: null, pools: pools.slice(1) },
-    ] satisfies Partial<ProviderUsageSnapshot>[])(
-      'preserves quota windows for a $status snapshot while stripping spend',
-      (quota) => {
-        const legacy = { ...snapshot, ...quota }
-        const local = providerUsageSnapshotSchema.parse({ ...legacy, extraUsage })
-        const remote = sanitizeRemoteRpcValueForRemoteWire(method, local)
+    expect(
+      sanitizeRemoteRpcValueForRemoteWire('provider-usage.get.request', usageSnapshot),
+    ).toStrictEqual(usageSnapshot)
+    expect(
+      sanitizeRemoteRpcValueForRemoteWire('provider-usage.refresh.request', usageSnapshot),
+    ).toStrictEqual(usageSnapshot)
 
-        expect(remote).toStrictEqual(legacy)
-        expect(local.extraUsage).toStrictEqual(extraUsage)
-      },
-    )
-
-    it.each(['partial', 'stale'] as const)(
-      'projects an Extra Usage-only %s snapshot as no plan limits',
-      (status) => {
-        const local = providerUsageSnapshotSchema.parse({ ...snapshot, status, extraUsage })
-
-        expect(sanitizeRemoteRpcValueForRemoteWire(method, local)).toStrictEqual({
-          ...snapshot,
-          status: 'not_applicable',
-          message: 'No plan limits',
-        })
-        expect(local).toMatchObject({ status, extraUsage })
-      },
-    )
-  },
-)
-
-describe('sanitizeRemoteRpcValueForRemoteWire session-settings.get.request', () => {
-  it('strips effectiveDefaultPermissionMode so older Remote Wire v1 strictObject clients stay compatible', () => {
-    const local = {
+    const sessionSettings = {
       session: { id: 'session-1' },
       modelCatalogs: { claude: { status: 'available' }, codex: { status: 'available' } },
       effectiveDefaultPermissionMode: 'full',
     }
-    const sanitized = sanitizeRemoteRpcValueForRemoteWire('session-settings.get.request', local)
-    expect(sanitized).toStrictEqual({
-      session: { id: 'session-1' },
-      modelCatalogs: { claude: { status: 'available' }, codex: { status: 'available' } },
-    })
-    expect(local.effectiveDefaultPermissionMode).toBe('full')
+    expect(
+      sanitizeRemoteRpcValueForRemoteWire('session-settings.get.request', sessionSettings),
+    ).toStrictEqual(sessionSettings)
   })
 })
 
@@ -649,6 +679,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
       const socket = Reflect.get(service, 'hostWs')
       socket.close(4002, 'Version mismatch')
       await vi.waitFor(() => expect(service.getStatus().relayConnected).toBe(false))
+      expect(service.getStatus().relayErrorCode).toBe('incompatible_version')
       expect(Reflect.get(service, 'haltReconnect')).toBe(true)
       expect(Reflect.get(service, 'reconnectTimer')).toBeUndefined()
     } finally {
@@ -1120,7 +1151,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
     }
   })
 
-  it('omits neutral outcomeKind=done on outbound wire pages and patches while preserving partial/blocked and local immutability', () => {
+  it('preserves outcomeKind=done and fanoutBatch/fanoutBatches verbatim on outbound pages and patches', () => {
     const now = '2026-12-12T10:00:00.000Z'
     const makeSummary = (
       id: string,
@@ -1150,15 +1181,41 @@ describe('B-P2 RemoteHost regression invariants', () => {
     const doneSummary = makeSummary('11111111-1111-4111-8111-000000000001', 'done')
     const partialSummary = makeSummary('11111111-1111-4111-8111-000000000002', 'partial')
     const blockedSummary = makeSummary('11111111-1111-4111-8111-000000000003', 'blocked')
+    const fanoutBatch = {
+      batchId: '22222222-2222-4222-8222-222222222222',
+      parentRunId: UUID_OWNER,
+      rootUserMessageId: UUID_MSG,
+      members: [
+        {
+          delegationId: doneSummary.id,
+          ordinal: 1,
+          roleSlug: 'advisor',
+          agentId: 'codex' as const,
+          status: 'completed' as const,
+          outcomeKind: 'done' as const,
+          goal: 'Check logs',
+          canSkip: false,
+        },
+        {
+          delegationId: partialSummary.id,
+          ordinal: 2,
+          roleSlug: 'advisor',
+          agentId: 'codex' as const,
+          status: 'completed' as const,
+          outcomeKind: 'partial' as const,
+          goal: 'Check logs',
+          canSkip: false,
+        },
+      ],
+    }
 
-    // 1. Outbound push patch sanitization
     const patch: ConversationPatch = {
       version: 'conversation-patch-v1',
       observation: { incarnation: UUID_OWNER, sequence: 1 },
       sessionId: UUID_SESSION,
       session: {
         id: UUID_SESSION,
-        title: 'Wire Compat',
+        title: 'Wire Parity',
         titleSource: 'user',
         status: 'idle',
         activity: { state: 'idle' },
@@ -1171,94 +1228,314 @@ describe('B-P2 RemoteHost regression invariants', () => {
       activityStates: [],
       delegations: [doneSummary, partialSummary],
       terminalPreStartDelegations: [doneSummary, blockedSummary],
+      fanoutBatch,
     }
-    const sanitizedPatch = sanitizeConversationPatchForRemoteWire(patch)
-    expect(sanitizedPatch.delegations?.[0]?.outcomeKind).toBeUndefined()
-    expect('outcomeKind' in (sanitizedPatch.delegations?.[0] ?? {})).toBe(false)
-    expect(sanitizedPatch.delegations?.[1]?.outcomeKind).toBe('partial')
-    expect(sanitizedPatch.terminalPreStartDelegations?.[0]?.outcomeKind).toBeUndefined()
-    expect(sanitizedPatch.terminalPreStartDelegations?.[1]?.outcomeKind).toBe('blocked')
-    // Local source objects are never mutated in place.
-    expect(doneSummary.outcomeKind).toBe('done')
 
-    // 2. Outbound conversation.get.request messages page sanitization (header + page + terminalPreStart)
+    const sanitizedPatch = sanitizeConversationPatchForRemoteWire(patch)
+    expect(sanitizedPatch).toStrictEqual(patch)
+
     const messagesPage = {
       scope: 'messages',
       sessionId: UUID_SESSION,
-      header: { delegations: [doneSummary, blockedSummary] },
+      header: { delegations: [doneSummary, blockedSummary], fanoutBatch },
       pageDelegations: [doneSummary, partialSummary],
       terminalPreStartDelegations: [doneSummary],
-    }
-    const sanitizedPage = sanitizeRemoteRpcValueForRemoteWire(
-      'conversation.get.request',
-      messagesPage,
-    )
-    expect(sanitizedPage).toMatchObject({
-      header: { delegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }] },
-      pageDelegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
-      terminalPreStartDelegations: [{ id: doneSummary.id }],
-    })
-    expect(JSON.stringify(sanitizedPage)).not.toContain('"outcomeKind":"done"')
-
-    // 3. Outbound ConversationPatch-returning RPCs (e.g. conversation.send.request, delegation.respond.request)
-    const sanitizedSend = sanitizeRemoteRpcValueForRemoteWire('conversation.send.request', patch)
-    expect(sanitizedSend).toMatchObject({
-      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
-      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
-    })
-    expect(JSON.stringify(sanitizedSend)).not.toContain('"outcomeKind":"done"')
-
-    const sanitizedRespond = sanitizeRemoteRpcValueForRemoteWire(
-      'delegation.respond.request',
-      patch,
-    )
-    expect(sanitizedRespond).toMatchObject({
-      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
-      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
-    })
-    expect(JSON.stringify(sanitizedRespond)).not.toContain('"outcomeKind":"done"')
-
-    // 4. native-input.opened.request is included in REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST
-    const sanitizedOpened = sanitizeRemoteRpcValueForRemoteWire(
-      'native-input.opened.request',
-      patch,
-    )
-    expect(sanitizedOpened).toMatchObject({
-      delegations: [{ id: doneSummary.id }, { outcomeKind: 'partial' }],
-      terminalPreStartDelegations: [{ id: doneSummary.id }, { outcomeKind: 'blocked' }],
-    })
-    expect(JSON.stringify(sanitizedOpened)).not.toContain('"outcomeKind":"done"')
-
-    // 5. R4: Remote v1 fails closed whenever readPage set preStartDelegationsCompacted=true
-    // (including multi-message pages), strips the flag if sanitized directly, and passes normal pages.
-    const compactedMultiMessagePage = {
-      scope: 'messages',
-      sessionId: UUID_SESSION,
-      messages: [
-        { kind: 'complete', message: { id: crypto.randomUUID(), role: 'user' } },
-        { kind: 'complete', message: { id: crypto.randomUUID(), role: 'assistant' } },
-      ],
-      terminalPreStartDelegations: [],
+      fanoutBatches: [fanoutBatch],
       preStartDelegationsCompacted: true as const,
-      fanoutBatches: [
-        {
-          batchId: crypto.randomUUID(),
-          parentRunId: crypto.randomUUID(),
-          rootUserMessageId: crypto.randomUUID(),
-          members: [],
-        },
-      ],
     }
-    expect(hasCompactedPreStartBatchesUnrepresentableInRemoteV1(compactedMultiMessagePage)).toBe(
-      true,
+    expect(
+      sanitizeRemoteRpcValueForRemoteWire('conversation.get.request', messagesPage),
+    ).toStrictEqual(messagesPage)
+    expect(sanitizeRemoteRpcValueForRemoteWire('conversation.send.request', patch)).toStrictEqual(
+      patch,
     )
-    expect(hasCompactedPreStartBatchesUnrepresentableInRemoteV1(messagesPage)).toBe(false)
-    const strippedCompacted = sanitizeRemoteRpcValueForRemoteWire(
-      'conversation.get.request',
-      compactedMultiMessagePage,
+    expect(sanitizeRemoteRpcValueForRemoteWire('delegation.respond.request', patch)).toStrictEqual(
+      patch,
     )
-    expect(JSON.stringify(strippedCompacted)).not.toContain('"fanoutBatches"')
-    expect(JSON.stringify(strippedCompacted)).not.toContain('"preStartDelegationsCompacted"')
+  })
+
+  it('classifies relay challenge version mismatches as incompatible_version and halts reconnect', async () => {
+    const dir = await makeTempDir()
+    const service = new RemoteHostService({
+      userDataDir: dir,
+      utilityClient: stubUtilityClient({
+        subscribeConversation: () => () => undefined,
+        subscribeSessionCatalogPush: () => () => undefined,
+      }),
+      secretStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (t) => Buffer.from(t, 'utf8'),
+        decryptString: (b) => b.toString('utf8'),
+      },
+    })
+    try {
+      let closedCode: number | undefined
+      Reflect.set(service, 'hostWs', {
+        close: (code?: number) => {
+          closedCode = code
+        },
+      })
+      const handleMsg: unknown = Reflect.get(service, 'handleHostRelayMessage')
+      if (typeof handleMsg !== 'function') throw new Error('expected handleHostRelayMessage')
+      Reflect.apply(handleMsg, service, [
+        JSON.stringify({
+          type: 'relay.challenge',
+          version: REMOTE_RELAY_WIRE_VERSION + 1,
+          challenge: randomNonce32(),
+          timestampMs: Date.now(),
+          relayOrigin: 'wss://relay.example.com/v1',
+          maxFrameBytes: REMOTE_MAX_FRAME_BYTES,
+        }),
+      ])
+      expect(closedCode).toBe(4002)
+      expect(service.getStatus().relayErrorCode).toBe('incompatible_version')
+      expect(Reflect.get(service, 'haltReconnect')).toBe(true)
+    } finally {
+      service.dispose()
+    }
+  })
+
+  it('propagates relay incompatible_version in client-only pairWithHost, isolates peer mismatch, and protects committed config from candidate probes and stale revisions', async () => {
+    const dir = await makeTempDir()
+    const validRelay = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'client-only-token',
+    })
+    const service = new RemoteHostService({
+      userDataDir: dir,
+      utilityClient: stubUtilityClient({
+        subscribeConversation: () => () => undefined,
+        subscribeSessionCatalogPush: () => () => undefined,
+      }),
+      secretStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (t) => Buffer.from(t, 'utf8'),
+        decryptString: (b) => b.toString('utf8'),
+      },
+    })
+
+    const badChallengeRelay = await startFakeIncompatibleRelay('bad_challenge')
+    const close4002Relay = await startFakeIncompatibleRelay('pre_challenge_4002')
+    try {
+      // Save valid relay in client-only mode (hostEnabled stays false).
+      const saved = await service.saveRelaySettings({
+        relayUrl: validRelay.url,
+        relayToken: 'client-only-token',
+      })
+      expect(saved.ok).toBe(true)
+      expect(service.getStatus().hostEnabled).toBe(false)
+      expect(service.getStatus().relayErrorCode).toBeUndefined()
+
+      // Probing an incompatible candidate relay must fail without polluting existing committed status.
+      const badProbe = await service.saveRelaySettings({ relayUrl: badChallengeRelay.url })
+      expect(badProbe.ok).toBe(false)
+      expect(service.getStatus().relayUrl).toBe(validRelay.url)
+      expect(service.getStatus().relayErrorCode).toBeUndefined()
+
+      // Case 1: Saved relay now serves incompatible relay.challenge -> client-only pairWithHost reports incompatible_version.
+      service.store.setRelayConfig(badChallengeRelay.url, undefined)
+      const pair1 = service.pairWithHost('K7M4-381904')
+      expect(pair1.ok).toBe(true)
+      await vi.waitFor(() => {
+        expect(service.getStatus().clientPairing?.phase).toBe('failed')
+      })
+      expect(service.getStatus().clientPairing?.failureCode).toBe('protocol_error')
+      expect(service.getStatus().relayErrorCode).toBe('incompatible_version')
+      expect(service.getStatus().addedHosts).toHaveLength(0)
+
+      // Case 2: Saved relay closes pre-challenge with 4002 -> also reports incompatible_version.
+      service.clearRelaySettings()
+      service.store.setRelayConfig(close4002Relay.url, undefined)
+      const pair2 = service.pairWithHost('K7M4-381904')
+      expect(pair2.ok).toBe(true)
+      await vi.waitFor(() => {
+        expect(service.getStatus().clientPairing?.phase).toBe('failed')
+      })
+      expect(service.getStatus().clientPairing?.failureCode).toBe('protocol_error')
+      expect(service.getStatus().relayErrorCode).toBe('incompatible_version')
+
+      // Stale configRevision from an old transport must NOT overwrite a newly saved relay's clean state
+      // or clear an active incompatible_version error on the newer config.
+      const staleRevision = service.getConfigRevision()
+      const resaved = await service.saveRelaySettings({
+        relayUrl: validRelay.url,
+        relayToken: 'client-only-token',
+      })
+      expect(resaved.ok).toBe(true)
+      expect(service.getStatus().relayErrorCode).toBeUndefined()
+      service.setTransportStatus({
+        hostId: 'a'.repeat(32),
+        connectionState: 'error',
+        relayControlError: 'incompatible_version',
+        configRevision: staleRevision,
+      })
+      expect(service.getStatus().relayErrorCode).toBeUndefined()
+
+      const currentRevision = service.getConfigRevision()
+      service.setTransportStatus({
+        hostId: 'a'.repeat(32),
+        connectionState: 'error',
+        relayControlError: 'incompatible_version',
+        configRevision: currentRevision,
+      })
+      expect(service.getStatus().relayErrorCode).toBe('incompatible_version')
+      service.setTransportStatus({
+        hostId: 'a'.repeat(32),
+        connectionState: 'connecting',
+        relayControlError: null,
+        configRevision: staleRevision,
+      })
+      expect(service.getStatus().relayErrorCode).toBe('incompatible_version')
+    } finally {
+      service.dispose()
+      await Promise.all([validRelay.close(), badChallengeRelay.close(), close4002Relay.close()])
+    }
+  })
+
+  it('preserves configRevision across identical relay re-saves (keeping verify_sas pairing intact) and separates host vs client relay errors', async () => {
+    const relayA = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'same-relay-token',
+    })
+    const relayB = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'other-relay-token',
+    })
+    const hostDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const fakeUtility = stubUtilityClient({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      releaseConversationInputs: async () => ({ ok: true, value: { ready: true } }),
+      releaseProviderUsageOwner: async () => ({ ok: true, value: { ready: true } }),
+    })
+    const memStorage: SecretStorageAdapter = {
+      isEncryptionAvailable: () => true,
+      encryptString: (t) => Buffer.from(t, 'utf8'),
+      decryptString: (b) => b.toString('utf8'),
+    }
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: fakeUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'Host One',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: fakeUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'Client One',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+
+    try {
+      expect(
+        (
+          await hostService.saveRelaySettings({
+            relayUrl: relayA.url,
+            relayToken: 'same-relay-token',
+          })
+        ).ok,
+      ).toBe(true)
+      expect(hostService.setHostEnabled(true).ok).toBe(true)
+      await vi.waitFor(() => expect(hostService.getStatus().relayConnected).toBe(true))
+
+      expect(
+        (
+          await clientService.saveRelaySettings({
+            relayUrl: relayA.url,
+            relayToken: 'same-relay-token',
+          })
+        ).ok,
+      ).toBe(true)
+
+      // 1. Client in verify_sas re-saves the exact same Relay URL + token -> pairing completes cleanly.
+      const start1 = await hostService.startPairing()
+      expect(start1.ok).toBe(true)
+      const code1 = hostService.getStatus().activePairing!.code
+      expect(clientService.pairWithHost(code1).ok).toBe(true)
+      await vi.waitFor(() => {
+        expect(hostService.getStatus().activePairing?.phase).toBe('verify_sas')
+        expect(clientService.getStatus().clientPairing?.phase).toBe('verify_sas')
+      })
+
+      const revisionBeforeResave = clientService.getConfigRevision()
+      const resaveSame = await clientService.saveRelaySettings({
+        relayUrl: relayA.url,
+        relayToken: 'same-relay-token',
+      })
+      expect(resaveSame.ok).toBe(true)
+      expect(clientService.getConfigRevision()).toBe(revisionBeforeResave)
+      expect(clientService.getStatus().clientPairing?.phase).toBe('verify_sas')
+
+      const sas1 = clientService.getStatus().clientPairing!.sasCode!
+      hostService.confirmPairingSas(sas1)
+      await vi.waitFor(() => {
+        expect(clientService.getStatus().clientPairing?.phase).toBe('completed')
+      })
+      expect(clientService.getStatus().addedHosts).toHaveLength(1)
+
+      // 2. Changing to a different Relay URL cancels/invalidates in-flight verify_sas pairing.
+      const start2 = await hostService.startPairing()
+      expect(start2.ok).toBe(true)
+      const code2 = hostService.getStatus().activePairing!.code
+      expect(clientService.pairWithHost(code2).ok).toBe(true)
+      await vi.waitFor(() => {
+        expect(clientService.getStatus().clientPairing?.phase).toBe('verify_sas')
+      })
+      const revBeforeSwitch = clientService.getConfigRevision()
+      expect(
+        (
+          await clientService.saveRelaySettings({
+            relayUrl: relayB.url,
+            relayToken: 'other-relay-token',
+          })
+        ).ok,
+      ).toBe(true)
+      expect(clientService.getConfigRevision()).toBeGreaterThan(revBeforeSwitch)
+      expect(clientService.getStatus().clientPairing).toBeUndefined()
+
+      // 3. Host halted by incompatible_version is NOT cleared by a client transport clearing client error,
+      //    and re-saving identical Relay settings recovers the halted Host.
+      const handleHostMsg: unknown = Reflect.get(hostService, 'handleHostRelayMessage')
+      if (typeof handleHostMsg !== 'function') throw new Error('expected handleHostRelayMessage')
+      Reflect.apply(handleHostMsg, hostService, [
+        JSON.stringify({
+          type: 'relay.challenge',
+          version: REMOTE_RELAY_WIRE_VERSION + 1,
+          challenge: randomNonce32(),
+          timestampMs: Date.now(),
+          relayOrigin: relayA.url,
+          maxFrameBytes: REMOTE_MAX_FRAME_BYTES,
+        }),
+      ])
+      expect(hostService.getStatus().relayErrorCode).toBe('incompatible_version')
+      expect(Reflect.get(hostService, 'haltReconnect')).toBe(true)
+
+      hostService.setTransportStatus({
+        hostId: 'b'.repeat(32),
+        connectionState: 'connecting',
+        relayControlError: null,
+        configRevision: hostService.getConfigRevision(),
+      })
+      expect(hostService.getStatus().relayErrorCode).toBe('incompatible_version')
+
+      const recoverSame = await hostService.saveRelaySettings({
+        relayUrl: relayA.url,
+        relayToken: 'same-relay-token',
+      })
+      expect(recoverSame.ok).toBe(true)
+      await vi.waitFor(() => expect(hostService.getStatus().relayConnected).toBe(true))
+      expect(hostService.getStatus().relayErrorCode).toBeUndefined()
+    } finally {
+      clientService.dispose()
+      hostService.dispose()
+      await Promise.all([relayA.close(), relayB.close()])
+    }
   })
 
   it('keeps REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST in exact parity with utility rpc-dispatcher conversation.patch.response routes', async () => {
@@ -1275,328 +1552,6 @@ describe('B-P2 RemoteHost regression invariants', () => {
     )
     expect(dispatchedPatchMethods.length).toBeGreaterThanOrEqual(18)
     expect(contractPatchMethods).toEqual(dispatchedPatchMethods)
-  })
-
-  it('signals deduplicated resync.messages on Remote Wire v1 when >4-member fanoutBatch omits members on an open peer, and clears once page syncs (Astra R2 #2)', () => {
-    const now = '2026-12-14T10:00:00.000Z'
-    let fakeNowMs = 1_000_000
-    const tracker = new RemoteWireFanoutSyncTracker({ now: () => fakeNowMs })
-
-    // Open remote client initially received an empty latest page (0 batch members yet).
-    tracker.recordMessagesPage(
-      {
-        scope: 'messages',
-        sessionId: UUID_SESSION,
-        header: { delegations: [] },
-        pageDelegations: [],
-        terminalPreStartDelegations: [],
-      },
-      false,
-    )
-
-    const batch16Id = '22222222-2222-4222-8222-222222222222'
-    const makeDel = (
-      idx: number,
-      status: RoleDelegationSummary['status'],
-    ): RoleDelegationSummary => ({
-      id: `11111111-1111-4111-8111-${String(idx).padStart(12, '0')}`,
-      sessionId: UUID_SESSION,
-      rootUserMessageId: UUID_MSG,
-      parentRunId: UUID_OWNER,
-      fanoutBatchId: batch16Id,
-      turnSequenceOrdinal: idx,
-      targetRoleId: BUILTIN_ADVISOR_ROLE_ID,
-      targetRoleSlug: 'advisor',
-      targetRoleDisplayName: 'Chief Advisor',
-      targetRoleRevision: 1,
-      targetAgentId: 'codex',
-      capability: 'read_only',
-      turnWriteAccess: 'read_only',
-      contextMode: 'clean_brief',
-      goal: `Goal #${idx}`,
-      doneCriteria: 'Done',
-      status,
-      createdAt: now,
-      updatedAt: now,
-    })
-
-    const all16 = Array.from({ length: 16 }, (_, i) =>
-      makeDel(i + 1, i === 0 ? 'running' : 'queued_on_turn'),
-    )
-    const batch16 = {
-      batchId: batch16Id,
-      parentRunId: UUID_OWNER,
-      rootUserMessageId: UUID_MSG,
-      members: all16.map((d, idx) => ({
-        delegationId: d.id,
-        ordinal: idx + 1,
-        roleSlug: 'advisor',
-        agentId: 'codex' as const,
-        status: d.status,
-        goal: d.goal,
-        canSkip: idx > 0,
-      })),
-    }
-
-    const basePatch: ConversationPatch = {
-      version: 'conversation-patch-v1',
-      observation: { incarnation: UUID_OWNER, sequence: 10 },
-      sessionId: UUID_SESSION,
-      session: {
-        id: UUID_SESSION,
-        title: 'Wire 16',
-        titleSource: 'user',
-        status: 'idle',
-        activity: { state: 'idle' },
-        hasUnread: false,
-        updatedAt: now,
-      },
-      messages: [],
-      runs: [],
-      activities: [],
-      activityStates: [],
-      delegations: all16.slice(0, 4),
-      fanoutBatch: batch16,
-    }
-
-    // Role-save termination reasons use existing summaries on v1. A peer
-    // missing the other twelve decisions needs one authoritative page reload.
-    const settingsTracker = new RemoteWireFanoutSyncTracker()
-    settingsTracker.recordMessagesPage(
-      { scope: 'messages', sessionId: UUID_SESSION, pageDelegations: all16 },
-      false,
-    )
-    const terminal = all16.map((d) => ({
-      ...d,
-      status: 'cancelled' as const,
-      declineReason: 'user_stopped_role',
-    }))
-    const stoppedWire = sanitizeConversationPatchForRemoteWire(
-      {
-        ...basePatch,
-        delegations: terminal.slice(0, 4),
-        fanoutBatch: {
-          ...batch16,
-          members: batch16.members.map((member) => ({
-            ...member,
-            status: 'cancelled',
-            terminationReason: 'user_stopped_role',
-            canSkip: false,
-          })),
-        },
-      },
-      settingsTracker,
-    )
-    expect(stoppedWire.resync?.messages).toBe(true)
-    expect(stoppedWire.delegations?.[0]?.declineReason).toBe('user_stopped_role')
-    expect(JSON.stringify(stoppedWire)).not.toContain('terminationReason')
-    expect(conversationPatchSchema.safeParse(stoppedWire).success).toBe(true)
-
-    // 1. First push patch triggers resync.messages: true ONCE and strips fanoutBatch.
-    const wire1 = sanitizeConversationPatchForRemoteWire(basePatch, tracker)
-    expect('fanoutBatch' in wire1).toBe(false)
-    expect(wire1.resync?.messages).toBe(true)
-
-    // 2. Subsequent deltas for same uncovered batch within TTL MUST NOT spam resync.messages.
-    fakeNowMs += 500
-    const wire2 = sanitizeConversationPatchForRemoteWire(
-      { ...basePatch, observation: { incarnation: UUID_OWNER, sequence: 11 } },
-      tracker,
-    )
-    expect(wire2.resync?.messages).toBeUndefined()
-
-    // 3. Client completes resync getConversation; tracker records all 16 delivered IDs.
-    tracker.recordMessagesPage(
-      {
-        scope: 'messages',
-        sessionId: UUID_SESSION,
-        header: { delegations: all16.slice(0, 4) },
-        pageDelegations: all16.slice(4),
-      },
-      false,
-    )
-
-    // 4. Steady-state patch after reload no longer needs resync.
-    fakeNowMs += 20_000
-    const wire3 = sanitizeConversationPatchForRemoteWire(
-      { ...basePatch, observation: { incarnation: UUID_OWNER, sequence: 12 } },
-      tracker,
-    )
-    expect(wire3.resync?.messages).toBeUndefined()
-
-    // 5. Masked terminal transition on member #16 (declined outside top 4 & without run/preStart) re-triggers once.
-    const cancelled16 = {
-      ...batch16,
-      members: batch16.members.map((m, idx) =>
-        idx === 15
-          ? Object.assign({}, m, { status: 'declined' as const, skipped: true, canSkip: false })
-          : m,
-      ),
-    }
-    const wire4 = sanitizeRemoteRpcValueForRemoteWire(
-      'conversation.send.request',
-      {
-        ...basePatch,
-        observation: { incarnation: UUID_OWNER, sequence: 13 },
-        fanoutBatch: cancelled16,
-      },
-      { fanoutWireSync: tracker },
-    )
-    expect(conversationPatchSchema.parse(wire4).resync?.messages).toBe(true)
-
-    // 6. Astra R3 #3: Known 5th sibling entering `awaiting_approval` outside top 4 signals resync once,
-    //    and masked completion with `outcomeKind: 'blocked'` signals resync while neutral `'done'` does not.
-    fakeNowMs += 20_000
-    tracker.recordMessagesPage(
-      {
-        scope: 'messages',
-        sessionId: UUID_SESSION,
-        header: { delegations: all16.slice(0, 4) },
-        pageDelegations: all16.slice(4),
-      },
-      false,
-    )
-    const fourApprovals = all16
-      .slice(0, 4)
-      .map((d) => Object.assign({}, d, { status: 'awaiting_approval' as const }))
-    const batchMember5Approval = {
-      ...batch16,
-      members: batch16.members.map((m, idx) =>
-        idx < 5 ? Object.assign({}, m, { status: 'awaiting_approval' as const }) : m,
-      ),
-    }
-    const wireApproval5 = sanitizeConversationPatchForRemoteWire(
-      {
-        ...basePatch,
-        observation: { incarnation: UUID_OWNER, sequence: 14 },
-        delegations: fourApprovals,
-        fanoutBatch: batchMember5Approval,
-      },
-      tracker,
-    )
-    expect(wireApproval5.resync?.messages).toBe(true)
-
-    fakeNowMs += 20_000
-    const batchMember6Blocked = {
-      ...batchMember5Approval,
-      members: batchMember5Approval.members.map((m, idx) =>
-        idx === 5
-          ? Object.assign({}, m, { status: 'completed' as const, outcomeKind: 'blocked' as const })
-          : m,
-      ),
-    }
-    const wireBlocked6 = sanitizeConversationPatchForRemoteWire(
-      {
-        ...basePatch,
-        observation: { incarnation: UUID_OWNER, sequence: 15 },
-        delegations: fourApprovals,
-        fanoutBatch: batchMember6Blocked,
-      },
-      tracker,
-    )
-    expect(wireBlocked6.resync?.messages).toBe(true)
-
-    // Client reloads page acknowledging #5 awaiting_approval and #6 blocked; then neutral `done`
-    // completion on member #7 should NOT trigger an extra resync.
-    tracker.recordMessagesPage(
-      {
-        scope: 'messages',
-        sessionId: UUID_SESSION,
-        header: { delegations: fourApprovals },
-        pageDelegations: all16.slice(4).map((d, relIdx) =>
-          relIdx === 0
-            ? Object.assign({}, d, { status: 'awaiting_approval' as const })
-            : relIdx === 1
-              ? Object.assign({}, d, {
-                  status: 'completed' as const,
-                  outcomeKind: 'blocked' as const,
-                })
-              : d,
-        ),
-      },
-      false,
-    )
-    fakeNowMs += 20_000
-    const batchMember7Done = {
-      ...batchMember6Blocked,
-      members: batchMember6Blocked.members.map((m, idx) =>
-        idx === 6
-          ? Object.assign({}, m, { status: 'completed' as const, outcomeKind: 'done' as const })
-          : m,
-      ),
-    }
-    const wireDone7 = sanitizeConversationPatchForRemoteWire(
-      {
-        ...basePatch,
-        observation: { incarnation: UUID_OWNER, sequence: 16 },
-        delegations: fourApprovals,
-        fanoutBatch: batchMember7Done,
-      },
-      tracker,
-    )
-    expect(wireDone7.resync?.messages).toBeUndefined()
-
-    // 7. Astra R3 #4: Dual delivery of the exact same `(incarnation, sequence)` via push coalescer
-    //    and immediate `delegation.respond.request` RPC reply keeps `resync.messages: true` on BOTH
-    //    copies (both push-first and RPC-first), while sequence + 1 with same state deduplicates.
-    const respondPatchPushFirst: ConversationPatch = {
-      ...basePatch,
-      observation: { incarnation: UUID_OWNER, sequence: 17 },
-      delegations: fourApprovals,
-      fanoutBatch: {
-        ...batchMember7Done,
-        members: batchMember7Done.members.map((m, idx) =>
-          idx === 7
-            ? Object.assign({}, m, { status: 'awaiting_approval' as const, canSkip: false })
-            : m,
-        ),
-      },
-    }
-    const pushCopy = sanitizeConversationPatchForRemoteWire(respondPatchPushFirst, tracker)
-    const rpcCopyAfterPush = conversationPatchSchema.parse(
-      sanitizeRemoteRpcValueForRemoteWire('delegation.respond.request', respondPatchPushFirst, {
-        fanoutWireSync: tracker,
-      }),
-    )
-    expect(pushCopy.resync?.messages).toBe(true)
-    expect(rpcCopyAfterPush.resync?.messages).toBe(true)
-    const nextSeqPush = sanitizeConversationPatchForRemoteWire(
-      {
-        ...respondPatchPushFirst,
-        observation: { incarnation: UUID_OWNER, sequence: 18 },
-      },
-      tracker,
-    )
-    expect(nextSeqPush.resync?.messages).toBeUndefined()
-
-    // Now test RPC-first order on sequence 19 when member #9 enters pending_user.
-    const respondPatchRpcFirst: ConversationPatch = {
-      ...respondPatchPushFirst,
-      observation: { incarnation: UUID_OWNER, sequence: 19 },
-      delegations: fourApprovals,
-      fanoutBatch: {
-        ...respondPatchPushFirst.fanoutBatch!,
-        members: respondPatchPushFirst.fanoutBatch!.members.map((m, idx) =>
-          idx === 8 ? Object.assign({}, m, { clarificationStatus: 'pending_user' as const }) : m,
-        ),
-      },
-    }
-    const rpcCopyFirst = conversationPatchSchema.parse(
-      sanitizeRemoteRpcValueForRemoteWire('delegation.respond.request', respondPatchRpcFirst, {
-        fanoutWireSync: tracker,
-      }),
-    )
-    const pushCopyAfterRpc = sanitizeConversationPatchForRemoteWire(respondPatchRpcFirst, tracker)
-    expect(rpcCopyFirst.resync?.messages).toBe(true)
-    expect(pushCopyAfterRpc.resync?.messages).toBe(true)
-    const nextSeqRpc = sanitizeConversationPatchForRemoteWire(
-      {
-        ...respondPatchRpcFirst,
-        observation: { incarnation: UUID_OWNER, sequence: 20 },
-      },
-      tracker,
-    )
-    expect(nextSeqRpc.resync?.messages).toBeUndefined()
   })
 
   it('accounts append_batch atomically up to 64 MiB, allows 0-byte release at quota ceiling, and reclaims staged image bytes only on confirmed send', async () => {

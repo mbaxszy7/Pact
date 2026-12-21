@@ -8,9 +8,13 @@ import {
   parsePairingCode,
   REMOTE_ALLOWED_RPC_METHODS,
   REMOTE_PROJECT_IMAGE_CHUNK_BYTES,
+  REMOTE_PROTOCOL_VERSION,
+  REMOTE_RELAY_WIRE_VERSION,
   remoteControlStatusSchema,
   remoteProjectImageChunkInputSchema,
   remoteProjectImageChunkResultSchema,
+  remoteRelayVersionMismatch,
+  remoteVersionMismatch,
   validateRemoteProjectPreviewPath,
   validateRemoteRelayUrl,
   validateRemoteWorkspaceRelativePath,
@@ -84,6 +88,44 @@ describe('pairing code formatting & parsing', () => {
     expect(parsePairingCode('1234-123456')).toBeUndefined()
     expect(parsePairingCode('K7M4-12345')).toBeUndefined()
     expect(parsePairingCode('K7M4-12345A')).toBeUndefined()
+  })
+})
+
+describe('remote protocol version separation & error codes', () => {
+  it('separates relay wire version checks from peer E2EE protocol version checks', () => {
+    expect(REMOTE_RELAY_WIRE_VERSION).toBe(2)
+    expect(REMOTE_PROTOCOL_VERSION).toBe(3)
+    expect(
+      remoteRelayVersionMismatch({ type: 'relay.challenge', version: REMOTE_RELAY_WIRE_VERSION }),
+    ).toBe(false)
+    expect(
+      remoteRelayVersionMismatch({ type: 'relay.challenge', version: REMOTE_PROTOCOL_VERSION }),
+    ).toBe(true)
+    expect(remoteRelayVersionMismatch({ type: 'relay.challenge', version: 1 })).toBe(true)
+    expect(remoteRelayVersionMismatch({ type: 'relay.error', version: 1 })).toBe(false)
+    expect(remoteRelayVersionMismatch({ version: 1 })).toBe(false)
+    expect(remoteVersionMismatch({ version: REMOTE_PROTOCOL_VERSION })).toBe(false)
+    expect(remoteVersionMismatch({ version: REMOTE_RELAY_WIRE_VERSION })).toBe(true)
+
+    expect(
+      remoteControlStatusSchema.safeParse({
+        relayConfigured: true,
+        relayUrl: 'wss://relay.example.com/v1',
+        hasRelayToken: true,
+        relayConnected: false,
+        relayErrorCode: 'incompatible_version',
+        hostEnabled: true,
+        hostPlatform: 'win32',
+        authorizedClients: [],
+        addedHosts: [],
+        activeHost: {
+          hostKey: 'local',
+          kind: 'local',
+          hostPlatform: 'win32',
+          connectionState: 'connected',
+        },
+      }).success,
+    ).toBe(true)
   })
 })
 

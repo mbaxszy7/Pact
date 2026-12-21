@@ -620,6 +620,8 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'remote_control.relay.error.host_not_allowed': '当前电脑不在中继服务器允许的主机白名单内。',
   'remote_control.relay.error.unauthorized': '中继访问口令无效，请核对后重试。',
   'remote_control.relay.error.monthly_limit': '中继服务器本月流量配额已达上限。',
+  'remote_control.relay.error.incompatible_version':
+    '中继服务器协议版本不兼容，请更新 Pact 或中继服务器。',
   'remote_control.relay.error.connection_failed': '无法连接中继服务器，请检查网络和中继地址。',
   'remote_control.storage_warning.unavailable':
     '系统凭据加密不可用，远程密钥仅保留在本次会话内存中，不会写入磁盘。',

@@ -16,9 +16,24 @@ import {
 import { remoteTerminalAccessModeSchema } from './terminal.js'
 import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 
+/** Relay control-plane wire version (`relay.challenge` / `relay.host_register`), kept in parity with `@pact/remote-relay`. */
+export const REMOTE_RELAY_WIRE_VERSION = 2 as const
+/** End-to-end peer protocol version (`pair.*`, `session.*`, AEAD framing, and RPC/push contracts). */
 export const REMOTE_PROTOCOL_VERSION = 3 as const
 
-/** Only classify a failed handshake. Version mismatches cannot be retried on the same connection. */
+/** Only classify a failed Relay control-plane handshake (`relay.challenge`). */
+export function remoteRelayVersionMismatch(value: unknown): boolean {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    'type' in value &&
+    value.type === 'relay.challenge' &&
+    'version' in value &&
+    value.version !== REMOTE_RELAY_WIRE_VERSION
+  )
+}
+
+/** Only classify a failed peer handshake (`pair.*` / `session.*`). Version mismatches cannot be retried on the same connection. */
 export function remoteVersionMismatch(value: unknown): boolean {
   return (
     !!value &&
@@ -261,6 +276,7 @@ export const remoteRelayErrorCodeSchema = z.enum([
   'host_not_allowed',
   'unauthorized',
   'monthly_limit',
+  'incompatible_version',
   'connection_failed',
 ])
 export type RemoteRelayErrorCode = z.infer<typeof remoteRelayErrorCodeSchema>
@@ -470,7 +486,7 @@ export type RemoteSessionHandshakeMessage = z.infer<typeof remoteSessionHandshak
 export const remoteRelayClientMessageSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('relay.host_register'),
-    version: z.literal(REMOTE_PROTOCOL_VERSION),
+    version: z.literal(REMOTE_RELAY_WIRE_VERSION),
     hostId: remoteDeviceIdSchema,
     ed25519PublicKey: remoteBase64Url32Schema,
     timestampMs: z.number().int().positive(),
@@ -528,7 +544,7 @@ export type RemoteRelayClientMessage = z.infer<typeof remoteRelayClientMessageSc
 export const remoteRelayServerMessageSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('relay.challenge'),
-    version: z.literal(REMOTE_PROTOCOL_VERSION),
+    version: z.literal(REMOTE_RELAY_WIRE_VERSION),
     challenge: remoteBase64Url32Schema,
     timestampMs: z.number().int().positive(),
     relayOrigin: z.string().min(1).max(512),
@@ -1180,9 +1196,6 @@ export function auditRemoteRpcRequest(
       return { ok: false, code: 'FORBIDDEN', message: checked.reason }
     }
     input.path = checked.normalized
-    if (method === 'project-file.read.request') {
-      input.workspaceOnly = true
-    }
     return { ok: true, payload: wrapInputRecord(basePayload, input) }
   }
 
