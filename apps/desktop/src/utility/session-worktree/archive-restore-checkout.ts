@@ -2,7 +2,12 @@ import { lstat, mkdir, opendir, realpath } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import { isPathInsideRoot, workspaceGitBuffer } from '../workspace-changes/workspace-git'
-import { isEnoent, pathMissing, SessionWorktreeError } from './worktree-path-inspection'
+import {
+  isEnoent,
+  pathMissing,
+  samePathForPlatform,
+  SessionWorktreeError,
+} from './worktree-path-inspection'
 
 /** Prepares exactly the recorded checkout under the caller's shared Git lock. */
 export async function addArchiveRestoreWorktree({
@@ -32,9 +37,10 @@ export async function addArchiveRestoreWorktree({
     })
   }
   const registrations = await readArchiveWorktrees(projectRoot, signal)
-  const stale = registrations.find(({ path }) => path === topLevel)
+  const stale = registrations.find(({ path }) => samePathForPlatform(path, topLevel))
   const checkedOutElsewhere = registrations.some(
-    ({ path, facts }) => path !== topLevel && facts.includes(`branch ${branchRef}`),
+    ({ path, facts }) =>
+      !samePathForPlatform(path, topLevel) && facts.includes(`branch ${branchRef}`),
   )
   if (checkedOutElsewhere) {
     throw new SessionWorktreeError(
@@ -170,8 +176,8 @@ export async function inspectInterruptedArchiveCheckout(
   branch: string,
   signal: AbortSignal,
 ): Promise<'uninitialized' | 'complete'> {
-  const registration = (await readArchiveWorktrees(projectRoot, signal)).find(
-    ({ path }) => path === topLevel,
+  const registration = (await readArchiveWorktrees(projectRoot, signal)).find(({ path }) =>
+    samePathForPlatform(path, topLevel),
   )
   if (
     !registration?.facts.includes('locked pact-session-worktree') ||

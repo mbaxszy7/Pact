@@ -1025,4 +1025,58 @@ describe('Wave 4 performance & lifecycle invariants (Shard 1)', () => {
       await drainCancelReader.dispose()
     }
   })
+
+  it('blocks external preview of unregistered worktree files under an external short worktreesRoot while allowing same-project registered worktrees', async () => {
+    const shortWorktreesRoot = join(tempRoot, 'pact-wt-short')
+    const ownWorktreeDir = join(shortWorktreesRoot, 'proj-a', 'wt-own')
+    const otherProjectWorktreeDir = join(shortWorktreesRoot, 'proj-b', 'wt-other')
+    await fs.mkdir(ownWorktreeDir, { recursive: true })
+    await fs.mkdir(otherProjectWorktreeDir, { recursive: true })
+
+    const ownFile = join(ownWorktreeDir, 'allowed.ts')
+    const otherFile = join(otherProjectWorktreeDir, 'secret-other-project.ts')
+    await fs.writeFile(ownFile, 'export const own = true\n', 'utf8')
+    await fs.writeFile(otherFile, 'export const secret = true\n', 'utf8')
+    insertMessage({
+      sessionId,
+      role: 'assistant',
+      content: `See ${ownFile} and ${otherFile}`,
+      sequence: 1,
+    })
+
+    const canonicalShortRoot = await fs.realpath(shortWorktreesRoot)
+    const canonicalOwnWorktreeDir = await fs.realpath(ownWorktreeDir)
+    const scopedReader = new ProjectFileReader(
+      database.sessionRepository,
+      database.projectCatalogRepository,
+      runDirectoryWorker,
+      () => ({
+        projectId,
+        projectRoot: workspaceDir,
+        effectiveCwd: workspaceDir,
+        worktreeId: null,
+        worktreeBranch: null,
+        isIsolatedWorktree: false,
+      }),
+      {
+        listProjectWorktreePaths: () => [canonicalOwnWorktreeDir],
+        listProjectWorktrees: () => [
+          { id: 'wt-own-id', canonicalPath: canonicalOwnWorktreeDir, branchName: 'feat/own' },
+        ],
+        internalBlockedRoots: [internalPactDir, shortWorktreesRoot, canonicalShortRoot],
+        isSessionCitedExternalPath: (sid, localPath, checkOptions) =>
+          citedIndex.isCitedExternalPath(sid, localPath, checkOptions),
+        clearCitationCache: () => citedIndex.clear(),
+      },
+    )
+    try {
+      const allowed = await scopedReader.read({ sessionId, path: ownFile })
+      expect(allowed.ok).toBe(true)
+
+      const blocked = await scopedReader.read({ sessionId, path: otherFile })
+      expect(blocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    } finally {
+      await scopedReader.dispose()
+    }
+  })
 })
