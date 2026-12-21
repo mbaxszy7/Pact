@@ -190,7 +190,7 @@ SessionIssues gates current background work per binding. Old Runs do not lock re
 
 ## Native Fork, Changes, and Undo
 
-Migration `0141` separates Lead uniqueness and `workspace_write_leases`. Checkout siblings share one writer. Reserve checkout, recorder (5), execution and Adapter in order. `waitingForWriteLease` retains approval without a Run. Recorder settlement frees quota. Unknown exit retains `writerActiveReadOnly` across Rebuild and independent one-time grants. Claude transfers recording with effects.
+Migration `0141` separates Lead and checkout locks. Reserve checkout, recorder (5), execution and Adapter in order. `waitingForWriteLease` keeps approval without a Run. Claude transfers effects and recording together. Hold leases through exit and finalization. Restart clears stale leases, preserving binding and destructive-operation guards.
 
 Migration `0142` journals isolated `incremental_triage` (350 ms delay, 3 s spacing, two per batch, one per Session, two globally, 30 s deadline, no retry, 16 KiB input, 1 KiB JSON). Usage survives without transcript or binding. Neither analysis nor `read_task_result` acknowledges delivery. Task pages use 32 items/48 KiB. Final synthesis claims original revisions atomically.
 

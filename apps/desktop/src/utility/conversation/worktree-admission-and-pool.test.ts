@@ -78,6 +78,19 @@ function fakeAcpChild() {
 }
 
 describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement', () => {
+  it('normalizes drive, case and separators for Windows checkout hashes', () => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+    const root = join(tmpdir(), randomUUID())
+    try {
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true })
+      const target = workspaceIdentity(join(root, 'C:\\Repo\\App'))
+      expect(workspaceIdentity(join(root, 'c:/repo/app')).checkoutId).toBe(target.checkoutId)
+      expect(workspaceIdentity(join(root, 'd:/repo/app')).checkoutId).not.toBe(target.checkoutId)
+    } finally {
+      Object.defineProperty(process, 'platform', original)
+    }
+  })
+
   it('projects canonical occupancy through a symlink and inherited side-chat worktree, including lifecycle changes', async () => {
     const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-lease-scope-')))
     const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
@@ -145,6 +158,7 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
         5,
         () => false,
       )
+    repo.writes.recover(workspaceIdentity, new Set(), undefined, overlaps)
     const mainTicket = acquire(main)
     if (mainTicket.kind !== 'acquired') throw Error('Missing main ticket')
     expect(repo.read(sideId).writerActiveReadOnly).toBe(false)
@@ -155,6 +169,23 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
     repo.writes.abandonPreparation(ticket.token)
     expect(repo.read(sideId).writerActiveReadOnly).toBe(false)
     repo.writes.abandonPreparation(mainTicket.token)
+    // SQLite's ASCII lower() is only a candidate filter on case-sensitive hosts.
+    if (process.platform === 'win32') return
+    const distinct = repo.writes.acquire(
+      {
+        canonicalRoot: checkout.toUpperCase(),
+        checkoutId: 'different',
+        gitCommonDir: null,
+        sessionId: randomUUID(),
+        recording: false,
+      },
+      overlaps,
+      5,
+      () => false,
+    )
+    if (distinct.kind !== 'acquired') throw Error('Missing distinct checkout')
+    expect(repo.read(sessionId).writerActiveReadOnly).toBe(false)
+    repo.writes.abandonPreparation(distinct.token)
   })
 
   it('workspaceRootHasNativeWork isolates disjoint linked worktrees while blocking same-root and overlapping child directories', async () => {

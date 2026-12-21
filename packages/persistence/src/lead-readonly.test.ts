@@ -1785,7 +1785,7 @@ describe('Delegation decision and delivery boundaries', () => {
     }
   })
 
-  it('keeps an unknown predecessor through recorder recovery, allow_once failure and native rebuild', async () => {
+  it('retains binding risk without pinning the checkout through recorder recovery, allow_once failure and Rebuild', async () => {
     const { db, sessionId } = await openMemoryDb({
       leadAgentId: 'claude',
       advisorAgentId: 'codex',
@@ -1846,17 +1846,18 @@ describe('Delegation decision and delivery boundaries', () => {
     const store = repo.writes
     const overlaps = (x: { checkoutId: string }, y: { checkoutId: string }) =>
       x.checkoutId === identity.checkoutId && x.checkoutId === y.checkoutId
-    const reserve = () =>
-      store.acquire({ ...identity, delegationId, parentRunId: parent.id }, overlaps, 5, () => false)
+    const reserve = () => store.acquire(identity, overlaps, 5, () => false)
     const first = store.acquire(identity, overlaps, 5, () => false)
     if (first.kind !== 'acquired') throw Error('No initial lease')
     store.bind(first.token, sessionId, prior.id)
     store.recover(undefined, new Set([prior.id]))
     expect(store.owner(prior.id)?.recording).toBe(true)
     store.recover()
-    expect(store.owner(prior.id)?.recording).toBe(false)
+    expect(store.owner(prior.id)).toBeUndefined()
+    expect(repo.bindingWriteGate(sessionId, role.id).kind).toBe('unconfirmed')
     repo.prepareDelegationApproval(delegationId, true)
     const prompt = repo.getRoleDelegation(delegationId)!.approvalPrompt!
+    expect(prompt.unconfirmedPriorWrite).toBe(true)
     repo.recordDelegationDecision({
       sessionId,
       delegationId,
@@ -1881,19 +1882,26 @@ describe('Delegation decision and delivery boundaries', () => {
     const launched = start('user_approved')
     if (!launched.ok) throw Error(launched.reason)
     store.bind(next.token, sessionId, launched.run.id, true)
-    expect(store.owner(launched.run.id)).toMatchObject({ recording: true, priorRunId: prior.id })
+    expect(store.owner(launched.run.id)).toMatchObject({ recording: true, priorRunId: null })
     repo.failRun(launched.run.id, 'runtime_incompatible', 'Before dispatch', false)
     expect(store.release(launched.run.id)).toBe(true)
+    expect(repo.bindingWriteGate(sessionId, role.id).kind).toBe('unconfirmed')
+    expect(repo.findRun(prior.id)?.nativeEffectsState).toBe('unknown')
     db.drizzle.run(sql`UPDATE agent_runs SET control_disposition='abandoned' WHERE id=${prior.id}`)
     db.drizzle.run(
       sql`UPDATE native_agent_contexts SET binding_generation=2 WHERE session_id=${sessionId} AND role_id=${role.id}`,
     )
     store.retireRecovered(identity, () => false)
     store.recover()
-    expect(store.owner(prior.id)).toMatchObject({ recording: false })
+    expect(store.owner(prior.id)).toBeUndefined()
+    expect(repo.findRun(prior.id)).toMatchObject({
+      nativeEffectsState: 'unknown',
+      controlDisposition: 'abandoned',
+    })
+    expect(repo.bindingWriteGate(sessionId, role.id).kind).toBe('clear')
     expect(
       store.acquire({ ...identity, sessionId: randomUUID() }, overlaps, 5, () => false).kind,
-    ).toBe('occupied')
+    ).toBe('acquired')
   })
 
   it.each(['same', 'changed', 'settled', 'pure', 'new'] as const)(

@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import { sql } from 'drizzle-orm'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm, writeFile, cp } from 'node:fs/promises'
@@ -177,7 +178,7 @@ describe('complete migration compatibility through PactDatabase.open', () => {
     next.close()
   })
 
-  it('upgrades 0140 without losing abandoned or concurrent unknown checkout owners', async () => {
+  it('reconciles a dirty 0140 upgrade and subsequent boots without losing native history', async () => {
     const { directory, filePath } = await fixture()
     historical(filePath, 141)
     const raw = new Database(filePath)
@@ -195,6 +196,14 @@ describe('complete migration compatibility through PactDatabase.open', () => {
       for (let i = 0; i < 5; i++)
         insert.run('old-' + i, 'unknown', i === 0 ? 'abandoned' : 'retained')
       insert.run('settled', 'settled', 'retained')
+      raw.exec(`UPDATE agent_runs SET binding_generation=2 WHERE id IN ('old-1','settled');
+        UPDATE agent_runs SET role_id='writer' WHERE id='old-4';
+        UPDATE agent_runs SET status='completed',dispatch_phase='ended',native_outcome='completed' WHERE id='settled';
+        INSERT INTO sessions(id,project_id,title,status,settings_revision,last_seen_message_sequence,created_at,updated_at,archived_at)
+          VALUES ('a','p','Archived','archived',1,0,'t','t','t');
+        INSERT INTO conversation_messages(id,session_id,role,content,state,sequence,created_at,updated_at)
+          VALUES ('am','a','user','Old','complete',1,'t','t');
+        UPDATE agent_runs SET session_id='a',user_message_id='am' WHERE id='old-2';`)
     } finally {
       raw.close()
     }
@@ -206,25 +215,55 @@ describe('complete migration compatibility through PactDatabase.open', () => {
     try {
       const store = db.conversationRepository.writes
       expect(store.owners()).toHaveLength(5)
-      store.recover((root) => ({ canonicalRoot: root, checkoutId: 'shared', gitCommonDir: null }))
-      expect(store.owners('/sibling', 'shared')).toHaveLength(5)
-      expect(store.owner('old-0')).toMatchObject({ recording: false, checkoutId: 'shared' })
+      db.drizzle.run(
+        sql`UPDATE workspace_write_leases SET canonical_root=${join(directory, 'deleted-worktree')} WHERE run_id='old-2'`,
+      )
+      db.drizzle.run(
+        sql`UPDATE workspace_write_leases SET effect_run_id='unconfirmed' WHERE run_id='old-3'`,
+      )
+      const history = () =>
+        db.drizzle.all(
+          sql`SELECT id,session_id,control_disposition,binding_generation,native_effects_state FROM agent_runs ORDER BY id`,
+        )
+      const before = history()
+      const identity = {
+        canonicalRoot: directory,
+        checkoutId: 'shared',
+        gitCommonDir: null,
+        recording: true,
+        sessionId: 's',
+      }
+      store.recover(() => identity)
+      expect(store.owners()).toHaveLength(0)
+      expect(history()).toEqual(before)
+      expect(db.conversationRepository.bindingWriteGate('s', 'lead').kind).toBe('unconfirmed')
+      expect(db.conversationRepository.bindingWriteGate('s', 'writer')).toMatchObject({
+        kind: 'unconfirmed',
+        blockingRunId: 'old-4',
+      })
+      // Simulate losing an unbound reservation on the already-upgraded database.
       expect(
         store.acquire(
-          {
-            canonicalRoot: '/independent',
-            checkoutId: 'independent',
-            gitCommonDir: null,
-            recording: true,
-            sessionId: 's',
-          },
-          (x, y) => x.checkoutId === y.checkoutId,
+          identity,
+          () => true,
           5,
           () => false,
         ).kind,
       ).toBe('acquired')
     } finally {
       db.close()
+    }
+    const reopened = await PactDatabase.open({ filePath, migrationsFolder: folder })
+    try {
+      const store = reopened.conversationRepository.writes
+      store.recover()
+      store.recover()
+      expect(store.owners()).toHaveLength(0)
+      expect(
+        reopened.drizzle.all(sql`SELECT id FROM agent_runs WHERE native_effects_state='unknown'`),
+      ).toHaveLength(5)
+    } finally {
+      reopened.close()
     }
   })
   it('upgrades populated 0138 results without fabricating acceptance or replaying an uncertain Run', async () => {

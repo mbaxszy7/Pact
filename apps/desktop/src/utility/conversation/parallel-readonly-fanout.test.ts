@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   ConversationSendInput,
+  SessionIssues,
   DiagnosticEvent,
   NormalizedAgentEvent,
   RuntimeAgentId,
@@ -1266,6 +1267,109 @@ describe('Incremental triage', () => {
 })
 
 describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clarification', () => {
+  it.each([
+    ['lead', 1],
+    ['lead', 2],
+    ['user', 1],
+    ['user', 2],
+  ] as const)(
+    'never projects a background warning while %s stops %i reader(s)',
+    async (actor, count) => {
+      const { flow, sessionId, makeSendInput, db, waitForIdle } = await createFanoutFixture()
+      const exit = Promise.withResolvers<void>(),
+        hold = Promise.withResolvers<void>()
+      const repo = db.conversationRepository
+      let started = 0
+      harness.handler = (input) =>
+        input.delegationId
+          ? { hold: hold.promise, onStarted: () => started++, afterAbort: () => exit.promise }
+          : input.promptEnvelope.message.content === 'Review'
+            ? {
+                delegates: ['A', 'B'].slice(0, count).map((goal) => ({
+                  roleSlug: 'advisor',
+                  goal,
+                  doneCriteria: 'Report',
+                })),
+              }
+            : { hold: hold.promise }
+      const projections: SessionIssues[] = []
+      const capture = async () => {
+        const page = await flow.load({ scope: 'messages', sessionId })
+        if (!page.ok || page.value.scope !== 'messages' || !page.value.header.sessionIssues)
+          throw Error('Missing issues')
+        projections.push(page.value.header.sessionIssues)
+      }
+      try {
+        expect((await flow.send(makeSendInput('Review'))).ok).toBe(true)
+        await vi.waitFor(() => expect(started).toBe(count))
+        expect((await flow.send(makeSendInput('Stop checks'))).ok).toBe(true)
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(count + 2))
+        const port = harness.runs.at(-1)!.host!.taskControl!
+        const tasks = port.listActiveTasks({}).tasks
+        expect(tasks).toHaveLength(count)
+        const core: ConversationRuntimeCore = Reflect.get(flow, 'core')
+        const ids = tasks.map((t) => repo.getRoleDelegation(t.taskId)!.specialistRunId!)
+        const unsubscribe = flow.subscribe((patch) => {
+          if (patch.sessionIssues) projections.push(patch.sessionIssues)
+        })
+        try {
+          const cancel = (index: number) => {
+            const result =
+              actor === 'user'
+                ? flow.stop({ sessionId, runId: ids[index]! }).ok
+                : port.cancelTask(
+                    { taskId: tasks[index]!.taskId, reason: 'Enough' },
+                    { nativeCallId: 'cancel-' + index },
+                  ).status
+            expect(result).toBe(actor === 'user' ? true : 'cancelling')
+          }
+          for (const index of tasks.keys()) {
+            cancel(index)
+            // oxlint-disable-next-line no-await-in-loop -- Inspect the intermediate snapshot after each stop.
+            await capture()
+          }
+          expect(projections.length).toBeGreaterThan(count)
+          for (const id of ids)
+            expect(repo.findRun(id)).toMatchObject({
+              status: 'interrupted',
+              nativeEffectsState: 'pending',
+            })
+          // Exercise the observer-only gap before its final settlement callback.
+          const first = core.activeExecutions.getByRunId(ids[0]!)!
+          expect(core.nativeObservations.has(first.run.id)).toBe(true)
+          core.activeExecutions.deleteByRunId(first.run.id)
+          try {
+            await capture()
+          } finally {
+            core.activeExecutions.add(first)
+          }
+          exit.resolve()
+          await vi.waitFor(() =>
+            expect(ids.every((id) => repo.findRun(id)?.nativeEffectsState === 'settled')).toBe(
+              true,
+            ),
+          )
+          await capture()
+          expect(projections.every((p) => p.inputGate === 'open')).toBe(true)
+          expect(
+            projections.flatMap((p) =>
+              p.agents.filter(
+                (issue) =>
+                  issue.phase === 'background_check' || issue.phase === 'background_working',
+              ),
+            ),
+          ).toEqual([])
+        } finally {
+          unsubscribe()
+        }
+      } finally {
+        exit.resolve()
+        hold.resolve()
+      }
+      await waitForIdle()
+    },
+  )
+
   it.each([1, 2, 6])(
     'starts an interactive Lead beside %i delegated readers and cancels only the observed task',
     async (count) => {

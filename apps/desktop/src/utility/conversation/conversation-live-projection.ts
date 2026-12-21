@@ -342,8 +342,16 @@ export class ConversationLiveProjection {
     }
     addRun(this.core.conversations.unsettledColdNativeRun(sessionId))
     const activeSessionExecutions = this.core.activeExecutions.forSession(sessionId)
+    const settlingRunIds = new Set<string>()
     for (const activeExecution of activeSessionExecutions) {
-      addRun(this.core.conversations.findRun(activeExecution.run.id) ?? activeExecution.run)
+      const run = this.core.conversations.findRun(activeExecution.run.id) ?? activeExecution.run
+      addRun(run)
+      // The final answer can commit before the adapter reports effects settlement.
+      if (
+        activeExecution.stopRequested ||
+        (run.status === 'completed' && run.nativeEffectsState === 'pending')
+      )
+        settlingRunIds.add(run.id)
     }
     const runs: Array<AgentRun | undefined> = [...runById.values()]
     const cursors = contexts.map((context) =>
@@ -359,6 +367,19 @@ export class ConversationLiveProjection {
         ? [run.id]
         : []
     })
+    for (const [id, owner] of this.core.nativeObservations) {
+      if (owner.sessionId !== sessionId) continue
+      const run = runById.get(id) ?? cursors.find((cursor) => cursor?.id === id)
+      if (run?.status === 'interrupted' && isStopFailure(run.failureKind)) settlingRunIds.add(id)
+      if (
+        owner.backgroundStopUnconfirmed ||
+        owner.backgroundStop ||
+        (settlingRunIds.has(id) &&
+          run?.executorId &&
+          owner.adapter.backgroundWork?.(id, run.executorId))
+      )
+        settlingRunIds.delete(id)
+    }
     const stoppingExecution = activeSessionExecutions.find(
       (entry) => entry.stopRequested && !isDelegatedReader(entry.run),
     )
@@ -370,6 +391,7 @@ export class ConversationLiveProjection {
           activeRoleIds,
           roleDisplayNames,
           ...(stoppingRunId ? { stoppingRunId } : {}),
+          drainingStopRunIds: settlingRunIds,
           ...(liveBackgroundRunIds.size > 0 ? { liveBackgroundRunIds } : {}),
           ...(priorityRunIds.size > 0 ? { priorityRunIds } : {}),
         })
@@ -382,6 +404,7 @@ export class ConversationLiveProjection {
           rebuildOperations,
           stoppingRunId,
           {
+            drainingStopRunIds: settlingRunIds,
             ...(liveBackgroundRunIds.size > 0 ? { liveBackgroundRunIds } : {}),
             ...(priorityRunIds.size > 0 ? { priorityRunIds } : {}),
           },
@@ -483,6 +506,11 @@ export class ConversationLiveProjection {
       ) {
         continue
       }
+      if (
+        activeOwner.backgroundStopUnconfirmed ||
+        (settlingRunIds.has(activeRun.id) && !activeOwner.backgroundStop)
+      )
+        continue
       const work = activeOwner.adapter.backgroundWork?.(activeRun.id, activeRun.executorId)
       if (!work) continue
       const roleId = activeRun.roleId ?? LEAD_ROLE_ID

@@ -1047,6 +1047,32 @@ it('does not treat an older cursor as current across an intervening uncertain di
   ).toBe(false)
 })
 
+it('suppresses only a draining interruption, without masking real background or recovery facts', async () => {
+  const f = await fixture()
+  const context = f.repo.nativeContext(f.sessionId, 'claude')!
+  const stopped = {
+    ...f.repo.findRun(f.root.id)!,
+    status: 'interrupted' as const,
+    failureKind: 'lead_cancelled' as const,
+  }
+  const present = (run: AgentRun, ctx = context, incomplete: string[] = []) =>
+    projectSessionIssues(f.sessionId, [ctx], [run], [run], incomplete, [], {
+      drainingStopRunIds: new Set([run.id]),
+    })
+  expect(present(stopped)).toMatchObject({ inputGate: 'open', agents: [] })
+  expect(present({ ...stopped, nativeEffectsState: 'unknown' }).agents[0]?.phase).toBe(
+    'background_check',
+  )
+  expect(present(stopped, { ...context, continuationState: 'checking' }).agents[0]?.phase).toBe(
+    'background_checking',
+  )
+  expect(present(stopped, context, [stopped.id]).agents[0]?.resultDisposition).toBe('incomplete')
+  expect(present({ ...stopped, failureKind: 'protocol_error' }).agents).toHaveLength(1)
+  expect(projectSessionIssues(f.sessionId, [context], [stopped], [stopped]).agents[0]?.phase).toBe(
+    'background_check',
+  )
+})
+
 it('retains an unclassified legacy cursor for recovery without granting executor control', async () => {
   const f = await fixture(),
     refused = f.start()

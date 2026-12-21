@@ -115,12 +115,15 @@ export class AgyAcpConnectionPool {
     return false
   }
 
-  whenPhysicallyReleased(): Promise<void> | undefined {
+  whenPhysicallyReleased(executorId?: string): Promise<void> | undefined {
     const closing = new Set([
       ...this.activeClosingConnections,
       ...this.unconfirmedClosingConnections,
     ])
-    const exits = [...closing].filter((connection) => !connection.isPhysicallyReleased)
+    const exits = [...closing].filter(
+      (connection) =>
+        !connection.isPhysicallyReleased && (!executorId || connection.executorId === executorId),
+    )
     return exits.length
       ? Promise.all(exits.map((connection) => connection.whenPhysicallyReleased())).then(
           () => undefined,

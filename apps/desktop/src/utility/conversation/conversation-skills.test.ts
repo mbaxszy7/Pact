@@ -12,6 +12,7 @@ import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
+import { overlaps, workspaceIdentity } from '../session-workspace/workspace-identity'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
 import { nativeSkillCatalog } from './native-skill-catalog.js'
@@ -97,7 +98,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function fixture() {
+async function fixture(staleWriter = false) {
   if (owned.length !== 0) throw new Error('Each admission test owns one fixture')
   const directory = await mkdtemp(join(tmpdir(), 'pact-skill-admission-'))
   const owner: (typeof owned)[number] = { directory }
@@ -157,6 +158,37 @@ async function fixture() {
       ],
     },
   })
+  const siblingId = randomUUID()
+  if (staleWriter) {
+    db.sessionRepository.create(
+      { id: siblingId, projectId, title: 'Claude', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    const repo = db.conversationRepository
+    const prior = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'interrupted edit',
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    repo.recordNativeEffects(prior.id, 'pending')
+    const lease = repo.writes.acquire(
+      { ...workspaceIdentity(directory), sessionId, recording: false },
+      overlaps,
+      5,
+      () => false,
+    )
+    if (lease.kind !== 'acquired') throw Error('Expected a stale lease')
+    repo.writes.bind(lease.token, sessionId, prior.id)
+  }
   const conversation = new Conversation(
     db.conversationRepository,
     db.sessionRepository,
@@ -188,10 +220,42 @@ async function fixture() {
     if (!result.ok) throw new Error(result.error.message)
     return result.value
   }
-  return { db, conversation, directory, sessionId, input, catalog }
+  return { db, conversation, directory, sessionId, siblingId, input, catalog }
 }
 
 describe('Skill admission through Conversation', () => {
+  it('admits both same-checkout Leads including Claude Skill after recovering a stale writer', async () => {
+    const f = await fixture(true)
+    const repo = f.db.conversationRepository
+    const prior = repo.latestAgentRun(f.sessionId, 'codex')!
+    expect(prior.nativeEffectsState).toBe('unknown')
+    expect(repo.writes.owners()).toHaveLength(0)
+    expect((await f.conversation.send({ ...f.input('/x audit'), sessionId: f.siblingId })).ok).toBe(
+      true,
+    )
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
+    await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0))
+    expect(native.inputs[0]).toMatchObject({
+      turnWriteAccess: 'write',
+      strictFrozenReadOnly: false,
+      promptEnvelope: {
+        skillInvocation: { arguments: 'audit', bindings: [{ agentId: 'claude' }] },
+      },
+    })
+    expect(
+      await f.conversation.send({
+        ...f.input('Continue'),
+        expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+      }),
+    ).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
+    expect(native.inputs[1]).toMatchObject({
+      turnWriteAccess: 'write',
+      strictFrozenReadOnly: false,
+    })
+    expect(repo.findRun(prior.id)?.nativeEffectsState).toBe('unknown')
+  })
+
   it('rejects a later stale repeated selection before persisting or dispatching input', async () => {
     const f = await fixture(),
       page = await f.catalog()

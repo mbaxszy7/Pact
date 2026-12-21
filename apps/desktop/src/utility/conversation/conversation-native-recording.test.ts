@@ -665,6 +665,45 @@ it('never auto-dispatches a peer-anchored queue while another current background
   }
 }, 30_000)
 
+it('does not publish a background check between foreground completion and effects settlement', async () => {
+  const f = await fixture('codex', 'directory')
+  try {
+    // Only the first turn in this fixture starts real background work.
+    const first = await f.send()
+    expect(
+      f.patches.some((p) =>
+        p.sessionIssues?.agents.some(
+          (issue) => issue.runId === first && issue.phase === 'background_working',
+        ),
+      ),
+    ).toBe(true)
+    f.endBackground(first)
+    const closing: NonNullable<ConversationPatch['sessionIssues']>[] = []
+    const unsubscribe = f.flow.subscribe((patch) => {
+      if (
+        patch.sessionIssues &&
+        f.flow.diagnostics().activeExecutions === 1 &&
+        patch.runs.some(
+          (run) =>
+            run.id !== first && run.status === 'completed' && run.nativeEffectsState === 'pending',
+        )
+      )
+        closing.push(patch.sessionIssues)
+    })
+    const next = await f.send().finally(unsubscribe)
+    expect(closing.length).toBeGreaterThan(0)
+    for (const issues of closing) {
+      expect(issues.inputGate).toBe('open')
+      expect(issues.agents).not.toContainEqual(
+        expect.objectContaining({ runId: next, phase: 'background_check' }),
+      )
+    }
+    expect(f.db.conversationRepository.findRun(next)?.nativeEffectsState).toBe('settled')
+  } finally {
+    await f.dispose()
+  }
+})
+
 it('preserves honest unknown background state without locking explicit Send after dead owner exits', async () => {
   const f = await fixture('codex', 'directory')
   try {

@@ -723,7 +723,12 @@ export function createRunObservation(
           let committedState: 'settled' | 'unknown' | 'not_dispatched' | undefined
           try {
             core.publish(
-              core.conversations.recordNativeEffects(run.id, stateToCommit, reasonToCommit),
+              core.conversations.recordNativeEffects(
+                run.id,
+                stateToCommit,
+                reasonToCommit,
+                owner.handoffToRunId,
+              ),
             )
             committedState = stateToCommit
           } catch {

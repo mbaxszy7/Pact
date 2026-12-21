@@ -20,6 +20,7 @@ export function presentSessionIssues(
   operations: Array<{ agentId: RuntimeAgentId; operation: NativeRebuildOperation }> = [],
   stoppingRunId?: string,
   extra?: {
+    readonly drainingStopRunIds?: ReadonlySet<string> | undefined
     readonly liveBackgroundRunIds?: ReadonlySet<string> | undefined
     readonly priorityRunIds?: ReadonlySet<string> | undefined
   },
@@ -28,6 +29,7 @@ export function presentSessionIssues(
     isArchivedRejection: isCodexArchivedSessionRejection,
     sanitize: safeNativePermissionText,
     ...(stoppingRunId ? { stoppingRunId } : {}),
+    drainingStopRunIds: extra?.drainingStopRunIds,
     ...(extra?.liveBackgroundRunIds ? { liveBackgroundRunIds: extra.liveBackgroundRunIds } : {}),
     ...(extra?.priorityRunIds ? { priorityRunIds: extra.priorityRunIds } : {}),
   })

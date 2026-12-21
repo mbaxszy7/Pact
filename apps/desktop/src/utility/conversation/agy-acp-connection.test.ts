@@ -935,6 +935,10 @@ describe('AgyAcpConnection multiplexing, backpressure, bounds, and unsent proof'
     expect(pool.hasExecutor(executors[0]!)).toBe(false)
     expect(pool.unconfirmedClosingCount).toBe(1)
 
+    const exit = pool.whenPhysicallyReleased(executors[0])
+    expect(exit).toBeDefined()
+    expect(pool.whenPhysicallyReleased(executors[1])).toBeUndefined()
+
     // Acquiring 17th directory evicts one of the 15 remaining 0-lease idle connections so total stays <= 16!
     failCloseForCwd = undefined
     const lease17 = await pool.acquire({
@@ -949,6 +953,7 @@ describe('AgyAcpConnection multiplexing, backpressure, bounds, and unsent proof'
 
     // Once the hung process physically exits, `unconfirmedClosingCount` drops back to 0!
     childrenByCwd.get(canon0)!.child.kill('SIGKILL')
+    await exit
     await vi.waitFor(() => {
       expect(pool.unconfirmedClosingCount).toBe(0)
     })

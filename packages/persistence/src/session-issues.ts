@@ -152,6 +152,7 @@ export function projectSessionIssues(
     activeRoleIds?: readonly string[] | undefined
     roleDisplayNames?: ReadonlyMap<string, string> | undefined
     stoppingRunId?: string | undefined
+    drainingStopRunIds?: ReadonlySet<string> | undefined
     liveBackgroundRunIds?: ReadonlySet<string> | undefined
     priorityRunIds?: ReadonlySet<string> | undefined
   },
@@ -328,10 +329,23 @@ export function projectSessionIssues(
       !processing && run && ['pending', 'unknown'].includes(run.nativeEffectsState ?? '')
     const hasPendingPermission =
       Boolean(context?.hasPendingPermission) || Boolean(context?.permissionRequests?.length)
-    if (isForegroundStopping && !blocked && !pending && operation?.stage !== 'failed') {
-      if (inputGate === 'open') inputGate = 'send_blocked'
-      stoppingAgentId = agentId
-      continue
+    if (!blocked && !pending && operation?.stage !== 'failed') {
+      if (isForegroundStopping) {
+        if (inputGate === 'open') inputGate = 'send_blocked'
+        stoppingAgentId = agentId
+      }
+      // A committed interruption can precede physical exit. Only the foreground
+      // stop controls input. Keep genuine recovery, permission and output issues.
+      if (
+        run &&
+        (presentation?.drainingStopRunIds?.has(run.id) ?? isForegroundStopping) &&
+        run.nativeEffectsState !== 'unknown' &&
+        !hasPendingPermission &&
+        !incomplete &&
+        !context?.recoveryFailureKind &&
+        (!run.failureKind || isStopFailure(run.failureKind))
+      )
+        continue
     }
     if (
       !isActiveMember &&
