@@ -19,6 +19,7 @@ import {
 import type { NativeInputDraft } from './useConversation'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { NativeInputCard } from './NativeInputCard'
 import { NativePermissionCard } from './NativePermissionCard'
 import { NativeForkStates, type SessionForkOpening } from './SessionFork'
@@ -505,7 +506,12 @@ export function CheckpointRestoreModal({
         </button>
       </div>
 
-      <div className="mt-3 max-h-[62vh] space-y-3.5 overflow-y-auto text-caption">
+      <ScrollArea
+        axis="y"
+        inset="compact"
+        className="mt-3 max-h-[62vh] text-caption"
+        viewportClassName="space-y-3.5"
+      >
         {loading ? (
           <output className="flex items-center gap-2 py-2 text-secondary">
             <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
@@ -643,7 +649,13 @@ export function CheckpointRestoreModal({
                       {impactSummaryText(preview, t)}
                     </span>
                   </div>
-                  <ul className="mt-2 max-h-36 divide-y divide-border overflow-y-auto rounded-xl border border-border bg-surface">
+                  <ScrollArea
+                    as="ul"
+                    axis="y"
+                    inset="compact"
+                    className="mt-2 max-h-36 rounded-xl border border-border bg-surface"
+                    viewportClassName="divide-y divide-border"
+                  >
                     {preview.files.map((file) => {
                       const badge = ACTION_BADGE[file.action]
                       const badgeLabel = t(badge.labelKey)
@@ -668,7 +680,7 @@ export function CheckpointRestoreModal({
                         </li>
                       )
                     })}
-                  </ul>
+                  </ScrollArea>
                   {preview.truncated ? (
                     <p className="mt-1.5 text-[11px] text-tertiary">
                       {t('conversation.checkpoint.showing_first', {
@@ -739,7 +751,7 @@ export function CheckpointRestoreModal({
             ) : null}
           </>
         ) : null}
-      </div>
+      </ScrollArea>
 
       {/* Footer */}
       {partialFailure ? (

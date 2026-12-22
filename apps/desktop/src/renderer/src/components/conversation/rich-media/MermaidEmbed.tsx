@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { readCurrentDocumentTheme } from './rich-media-types'
 import { sanitizeSvgDocument } from './svg-sanitizer'
 
@@ -119,7 +120,7 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
   }
 
   return (
-    <div className="overflow-auto p-3.5" data-pact-mermaid-embed>
+    <ScrollArea inset="compact" className="p-3.5" data-pact-mermaid-embed>
       <img
         src={activeResult.dataUrl}
         alt={activeResult.title ?? title ?? t('message.preview.kind_mermaid')}
@@ -127,6 +128,6 @@ export function MermaidEmbed({ code, title, onShowCode }: MermaidEmbedProps): Re
         draggable={false}
         onError={() => setResult({ key: renderKey, status: 'error' })}
       />
-    </div>
+    </ScrollArea>
   )
 }

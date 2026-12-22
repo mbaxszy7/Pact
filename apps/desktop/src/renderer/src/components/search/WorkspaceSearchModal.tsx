@@ -33,6 +33,7 @@ import { WORKSPACE_SEARCH_QUERY_MAX_CHARS } from '@pact/contracts'
 import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 // oxlint-disable-next-line import/no-unassigned-import -- Scoped modal and highlight styling.
 import './workspace-search.css'
 
@@ -687,12 +688,14 @@ function WorkspaceSearchDialog({
           )}
         </div>
 
-        <div
-          ref={listRef}
+        <ScrollArea
+          axis="y"
+          inset="compact"
+          viewportRef={listRef}
           id={listboxId}
           role="listbox"
           aria-label={t('search.results_aria')}
-          className="min-h-[120px] flex-1 overflow-y-auto py-1.5"
+          className="min-h-[120px] flex-1 py-1.5"
         >
           {error ? (
             <output className="block px-5 py-10 text-center text-body text-secondary">
@@ -795,7 +798,7 @@ function WorkspaceSearchDialog({
               </Fragment>
             ))
           )}
-        </div>
+        </ScrollArea>
 
         <div className="flex items-center gap-3.5 border-t border-border bg-surface px-4 py-2 text-[11.5px] text-tertiary">
           <span className="inline-flex items-center gap-1.5">

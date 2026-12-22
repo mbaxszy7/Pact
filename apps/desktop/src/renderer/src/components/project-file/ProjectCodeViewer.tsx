@@ -474,8 +474,8 @@ export function ProjectCodeViewer({
           "'Google Sans Code Variable', 'Google Sans Code', 'SFMono-Regular', Consolas, monospace",
         ...readActiveCodeFontMetrics(),
         scrollbar: {
-          horizontalScrollbarSize: 9,
-          verticalScrollbarSize: 9,
+          horizontalScrollbarSize: 12,
+          verticalScrollbarSize: 12,
           useShadows: false,
         },
         theme: activeTheme(),
@@ -1052,7 +1052,7 @@ export function ProjectDiffViewer({
           "'Google Sans Code Variable', 'Google Sans Code', 'SFMono-Regular', Consolas, monospace",
         ...readActiveCodeFontMetrics(),
         padding: { top: 12, bottom: 12 },
-        scrollbar: { horizontalScrollbarSize: 9, verticalScrollbarSize: 9, useShadows: false },
+        scrollbar: { horizontalScrollbarSize: 12, verticalScrollbarSize: 12, useShadows: false },
         theme: activeTheme(),
       })
       diffEditor = currentEditor
@@ -1707,6 +1707,10 @@ function definePactThemes(): void {
       'diffEditor.removedTextBackground': '#B4231822',
       'diffEditorOverview.insertedForeground': '#16883F99',
       'diffEditorOverview.removedForeground': '#B4231899',
+      'scrollbar.shadow': '#00000000',
+      'scrollbarSlider.background': '#64748B42',
+      'scrollbarSlider.hoverBackground': '#47556970',
+      'scrollbarSlider.activeBackground': '#33415594',
     },
   })
   monaco.editor.defineTheme('pact-dark', {
@@ -1728,6 +1732,10 @@ function definePactThemes(): void {
       'diffEditor.removedTextBackground': '#FF8A8024',
       'diffEditorOverview.insertedForeground': '#5EE58A99',
       'diffEditorOverview.removedForeground': '#FF8A8099',
+      'scrollbar.shadow': '#00000000',
+      'scrollbarSlider.background': '#94A3B83D',
+      'scrollbarSlider.hoverBackground': '#BACADE66',
+      'scrollbarSlider.activeBackground': '#CBD5E18A',
     },
   })
 }

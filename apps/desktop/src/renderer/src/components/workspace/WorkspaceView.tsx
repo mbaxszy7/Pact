@@ -2326,7 +2326,7 @@ function WorkspaceContentWithTerminals({
         inert={activeTerminalMaximized || undefined}
       >
         <div className="workspace-sheet pact-workspace-chat-sheet flex h-full min-h-0 flex-col overflow-hidden">
-          <div className="min-h-0 flex-1 overflow-auto">
+          <div className="min-h-0 flex-1 overflow-hidden">
             <MemoizedWorkspaceContent
               props={props}
               selectedSession={selectedSession}

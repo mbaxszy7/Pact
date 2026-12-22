@@ -13,6 +13,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { WorkspaceArchivePreview, WorkspaceArchiveReceipt } from '@pact/contracts'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 export const ARCHIVE_RESULT_LIMIT = 50
 const ARCHIVE_RESULT_PAGE_SIZE = 10
@@ -187,7 +188,13 @@ export function ArchiveNotice({
         </p>
       ) : null}
       <div id={listId} hidden={!expanded} className="pact-archive-notice-expanded">
-        <ul className="pact-archive-result-list" aria-label={t('archive.notice.items_aria')}>
+        <ScrollArea
+          as="ul"
+          inset="compact"
+          className="pact-archive-result-list"
+          viewportClassName="pact-archive-result-list-viewport"
+          aria-label={t('archive.notice.items_aria')}
+        >
           {visible.map((result) => {
             const subject =
               result.item.kind === 'session'
@@ -403,7 +410,7 @@ export function ArchiveNotice({
               </li>
             )
           })}
-        </ul>
+        </ScrollArea>
         {pageCount > 1 ? (
           <div className="pact-archive-notice-footer">
             <div className="pact-archive-result-pages text-caption">

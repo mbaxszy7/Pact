@@ -20,6 +20,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { speakerForegroundClass, speakerLineClass } from './conversation-view-helpers'
 
 function summarizeProgressSteps(steps: readonly RunProgressStep[]): {
@@ -272,13 +273,15 @@ export function RunProgressChecklistDock({
       </button>
 
       {expanded ? (
-        <div
+        <ScrollArea
+          axis="y"
+          inset="compact"
           id={listId}
           data-pact-progress-list
-          className="max-h-[min(214px,26vh)] overflow-y-auto border-t border-border px-2.5 py-1.5"
+          className="max-h-[min(214px,26vh)] border-t border-border px-2.5 py-1.5"
         >
           <ProgressStepRows steps={steps} live animated={animated} />
-        </div>
+        </ScrollArea>
       ) : null}
     </section>
   )

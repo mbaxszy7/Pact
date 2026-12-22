@@ -10,7 +10,7 @@
     padding: 0;
     border: 0;
     border-radius: var(--radius-panel, 14px);
-    overflow: auto;
+    overflow: hidden;
     overscroll-behavior: contain;
   }
   :is(
@@ -48,12 +48,14 @@
     background: transparent;
   }
   .pact-archive-content {
+    padding: var(--pact-space-panel) var(--pact-space-section) var(--pact-space-section);
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+  .pact-archive-content-body {
     display: flex;
     flex-direction: column;
     gap: var(--pact-space-group);
-    padding: var(--pact-space-panel) var(--pact-space-section) var(--pact-space-section);
-    min-height: 0;
-    overflow: auto;
   }
   .pact-archive-content p {
     margin: 0;

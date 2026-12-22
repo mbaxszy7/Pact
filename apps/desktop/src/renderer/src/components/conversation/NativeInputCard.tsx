@@ -23,6 +23,7 @@ import {
 import type { NativeInputDraft } from './useConversation'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { useNativeInteractionDetails } from './useNativeInteractionDetails'
 
 const PAGE_FIELDS = 4
@@ -140,7 +141,7 @@ export function NativeInputCard({
       )
     if (field.type === 'multi-select')
       return (
-        <div className="max-h-48 space-y-1 overflow-auto">
+        <ScrollArea inset="compact" className="max-h-48" viewportClassName="space-y-1">
           {field.options?.map((option) => (
             <label
               key={option.value}
@@ -191,13 +192,13 @@ export function NativeInputCard({
               }}
             />
           ) : null}
-        </div>
+        </ScrollArea>
       )
     if (field.type === 'select')
       return (
         <div className="space-y-2">
           {details?.kind === 'questions' && (field.options?.length ?? 0) <= RADIO_CHOICES ? (
-            <div className="max-h-48 space-y-1 overflow-auto">
+            <ScrollArea inset="compact" className="max-h-48" viewportClassName="space-y-1">
               {field.options?.map((option) => (
                 <label
                   key={option.value}
@@ -219,7 +220,7 @@ export function NativeInputCard({
                   </span>
                 </label>
               ))}
-            </div>
+            </ScrollArea>
           ) : (
             <select
               disabled={busy}
@@ -304,7 +305,7 @@ export function NativeInputCard({
       data-pact-native-input={request.id}
       aria-busy={busy || reader.loading}
     >
-      <div className="max-h-[min(40vh,28rem)] overflow-auto">
+      <ScrollArea inset="compact" className="max-h-[min(40vh,28rem)]">
         <header className="flex items-start gap-2.5 px-4 pt-4">
           <RequestIcon
             aria-hidden="true"
@@ -328,9 +329,14 @@ export function NativeInputCard({
                   </p>
                 ) : null}
                 {details.message ? (
-                  <p className="mt-1.5 max-h-32 overflow-auto whitespace-pre-wrap break-words leading-relaxed text-secondary">
+                  <ScrollArea
+                    as="p"
+                    inset="compact"
+                    className="mt-1.5 max-h-32"
+                    viewportClassName="m-0 whitespace-pre-wrap break-words leading-relaxed text-secondary"
+                  >
                     {details.message}
-                  </p>
+                  </ScrollArea>
                 ) : null}
               </>
             ) : (
@@ -358,9 +364,14 @@ export function NativeInputCard({
                 />
                 {t('conversation.native_input.view_url')}
               </summary>
-              <p className="mt-1 max-h-24 overflow-auto break-all font-mono text-code text-primary">
+              <ScrollArea
+                as="p"
+                inset="compact"
+                className="mt-1 max-h-24"
+                viewportClassName="m-0 break-all font-mono text-code text-primary"
+              >
                 {details.url}
-              </p>
+              </ScrollArea>
             </details>
           </div>
         ) : details ? (
@@ -403,7 +414,7 @@ export function NativeInputCard({
             ) : null}
           </p>
         ) : null}
-      </div>
+      </ScrollArea>
       <footer className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-border px-4 py-3">
         {pages > 1 ? (
           <div className="flex items-center gap-1">

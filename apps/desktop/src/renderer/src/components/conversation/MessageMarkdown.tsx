@@ -25,6 +25,7 @@ import {
 import { markdownProjectionRehypePlugin } from '../../../../shared/message-anchor-text'
 import { remarkKeepWindowsPaths } from '../../../../shared/remark-windows-paths'
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { extractComposerFileMentions, normalizeWorkspaceFilePath } from './composer-document'
 import {
   MessageSelectionSurface,
@@ -779,9 +780,9 @@ function createMarkdownComponents(
       )
     },
     table: ({ children }) => (
-      <div className="my-3 overflow-auto rounded-control border border-border">
+      <ScrollArea axis="x" inset="compact" className="my-3 rounded-control border border-border">
         <table className="w-full border-collapse text-left text-caption">{children}</table>
-      </div>
+      </ScrollArea>
     ),
     th: ({ children }) => (
       <th className="border-b border-border bg-code-surface px-3 py-2 font-medium text-primary">

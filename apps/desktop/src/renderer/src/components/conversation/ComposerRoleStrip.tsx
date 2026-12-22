@@ -15,6 +15,7 @@ import {
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { runtimeReadinessUnavailableReason } from '../runtime-preparation/RuntimePreparationView'
+import { ScrollArea } from '../ui/ScrollArea'
 import { hidePopoverSafely, speakerDotClass } from './conversation-view-helpers'
 
 export interface ComposerRoleSummary {
@@ -218,7 +219,12 @@ export function ComposerRoleStrip({
             </button>
           ) : null}
         </div>
-        <div className="flex max-h-60 flex-col gap-0.5 overflow-y-auto p-1.5">
+        <ScrollArea
+          axis="y"
+          inset="compact"
+          className="max-h-60 p-1.5"
+          viewportClassName="flex flex-col gap-0.5"
+        >
           {roles.map((role) => {
             const capabilityLabel =
               role.capability === 'write'
@@ -325,7 +331,7 @@ export function ComposerRoleStrip({
               </div>
             )
           })}
-        </div>
+        </ScrollArea>
         {hasAnyDisabledRole && onOpenSetup ? (
           <div className="flex items-center justify-between gap-2 border-t border-border px-3 py-1.5 text-caption text-secondary">
             <span>{t('agent_clis.roster_disabled_hint')}</span>

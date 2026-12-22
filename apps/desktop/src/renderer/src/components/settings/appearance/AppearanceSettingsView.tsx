@@ -20,6 +20,7 @@ import {
 
 import { APPEARANCE_TEXT_SIZE_METRICS } from '../../../app/useAppearanceSettings'
 import { useI18n } from '../../../i18n/LocaleProvider'
+import { ScrollArea } from '../../ui/ScrollArea'
 
 interface AppearanceSettingsViewProps {
   settings: AppearanceSettings | undefined
@@ -482,9 +483,15 @@ export function AppearanceSettingsView({
                   </code>
                   {t('appearance.text_size.preview_prose_suffix')}
                 </p>
-                <pre className="m-0 overflow-x-auto rounded-control border border-code-border bg-code-block-surface px-3 py-2 font-mono text-code text-code-foreground">
+                <ScrollArea
+                  as="pre"
+                  axis="x"
+                  inset="compact"
+                  className="rounded-control border border-code-border bg-code-block-surface px-3 py-2"
+                  viewportClassName="m-0 font-mono text-code text-code-foreground"
+                >
                   <code>git diff --stat &amp;&amp; pnpm test --run</code>
-                </pre>
+                </ScrollArea>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-group border-t border-border pt-4">

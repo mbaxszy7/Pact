@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { NativeQuitState } from '@pact/contracts'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { NativeSessionState } from './NativeSessionState'
 
 export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): React.JSX.Element {
@@ -97,7 +98,11 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
           </button>
         ) : null}
       </div>
-      <div className="pact-native-quit-content">
+      <ScrollArea
+        inset="compact"
+        className="pact-native-quit-content"
+        viewportClassName="pact-native-quit-content-body"
+      >
         <p id={descriptionId} className="text-body text-secondary">
           {confirming
             ? state.unknown
@@ -150,7 +155,7 @@ export function NativeQuitConfirmation({ state }: { state: NativeQuitState }): R
         {confirming ? (
           <p className="text-caption text-secondary">{t('native_ui.quit.tray_hint')}</p>
         ) : null}
-      </div>
+      </ScrollArea>
       <div className="pact-native-quit-actions">
         {confirming ? (
           <>

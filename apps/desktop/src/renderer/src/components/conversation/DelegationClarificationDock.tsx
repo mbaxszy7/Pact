@@ -7,6 +7,7 @@ import type {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { speakerCrestClasses } from './conversation-view-helpers'
 
 export interface DelegationClarificationDockProps {
@@ -116,10 +117,14 @@ export function DelegationClarificationDock({
   }
 
   return (
-    <section
+    <ScrollArea
+      as="section"
+      axis="y"
+      inset="compact"
       aria-label={t('conversation.clarification.aria')}
       data-pact-clarification-dock={delegation.id}
-      className="flex max-h-[42vh] flex-col gap-3 overflow-y-auto [overflow-wrap:anywhere] rounded-panel border border-border bg-surface-raised p-3.5 text-caption shadow-xs"
+      className="max-h-[42vh] rounded-panel border border-border bg-surface-raised p-3.5 text-caption shadow-xs"
+      viewportClassName="flex flex-col gap-3 [overflow-wrap:anywhere]"
     >
       <div className="space-y-1.5">
         <div className="flex flex-wrap items-center gap-2">
@@ -200,6 +205,6 @@ export function DelegationClarificationDock({
           {t('conversation.clarification.send')}
         </button>
       </form>
-    </section>
+    </ScrollArea>
   )
 }

@@ -10,6 +10,7 @@ import {
 } from 'react-resizable-panels'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 interface WorkspaceLayoutState {
   navigationPanel: 'open' | 'closed'
@@ -167,9 +168,13 @@ function PrimaryPane({
       className="flex h-full min-h-0 flex-col"
       aria-label={t('workspace.shell.workspace_aria')}
     >
-      <div className={managed ? 'min-h-0 flex-1 overflow-hidden' : 'min-h-0 flex-1 overflow-auto'}>
-        {children}
-      </div>
+      {managed ? (
+        <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
+      ) : (
+        <ScrollArea inset="sheet" className="min-h-0 flex-1">
+          {children}
+        </ScrollArea>
+      )}
     </section>
   )
 }
@@ -652,7 +657,7 @@ export function WorkspaceShell({
             style={{ maxWidth: 'none' }}
           >
             <aside
-              className="h-full overflow-auto"
+              className="h-full overflow-hidden"
               aria-hidden={!isNavigationContentVisible}
               aria-label={t('workspace.shell.navigation_aria')}
               inert={!isNavigationContentVisible}
@@ -755,7 +760,7 @@ export function WorkspaceShell({
             style={{ maxWidth: 'none' }}
           >
             <aside
-              className="h-full overflow-auto"
+              className="h-full overflow-hidden"
               aria-hidden={!isNavigationContentVisible}
               aria-label={t('workspace.shell.navigation_aria')}
               inert={!isNavigationContentVisible}

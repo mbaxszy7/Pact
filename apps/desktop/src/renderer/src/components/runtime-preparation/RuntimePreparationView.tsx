@@ -11,6 +11,7 @@ import {
 import { createI18n } from '@pact/i18n'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import {
   AGENT_CLI_META,
   resolveRuntimeStatusPresentation,
@@ -284,7 +285,7 @@ export function RuntimePreparationView({
         </div>
       </header>
       <div className="flex min-h-0 flex-1 p-1.5 pt-0">
-        <div className="workspace-sheet min-h-0 flex-1 overflow-auto">
+        <ScrollArea inset="sheet" className="workspace-sheet min-h-0 flex-1">
           <main className="mx-auto flex min-h-full w-full max-w-[58rem] flex-col px-section py-spacious sm:px-spacious">
             {canReturnToWorkspace ? (
               <button
@@ -407,7 +408,7 @@ export function RuntimePreparationView({
               </div>
             </footer>
           </main>
-        </div>
+        </ScrollArea>
       </div>
     </section>
   )

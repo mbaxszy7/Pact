@@ -36,6 +36,7 @@ import {
   summarizeWorktreeDeliveryAction,
   type WorktreeDeliveryModalMode,
 } from '../project-file/WorktreeDeliveryBar'
+import { ScrollArea } from '../ui/ScrollArea'
 
 function focusMenu(menu: HTMLDivElement | null): void {
   if (!menu || menu.contains(document.activeElement)) return
@@ -485,337 +486,342 @@ export function ProjectContextMenu({
           } else setOpen((current) => (current === 'folder' ? undefined : current))
         }}
       >
-        {worktree && !canSwitchWorkspace ? (
-          <>
-            <div className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-caption font-medium text-primary">
-                  {t('worktree_section.isolated_title')}
-                </span>
-                <span className="rounded-pill border border-border px-1.5 py-0.5 text-[10px] text-secondary">
-                  {t('conversation.project_menu.locked')}
-                </span>
-              </div>
-              <p className="mt-1 truncate font-mono text-[11px] text-secondary">
-                {t('conversation.project_menu.branch_prefix', { branch: branchLabel })}
-              </p>
-              <p className="truncate font-mono text-[11px] text-tertiary">
-                {t('conversation.project_menu.base_prefix', { base: worktree.baseRef })}
-              </p>
-            </div>
-            {worktreeDelivery?.status && worktree.status === 'active'
-              ? (() => {
-                  const summary = summarizeWorktreeDeliveryAction(worktreeDelivery.status, t)
-                  const disabled = summary.popoverAction === null
-                  return (
-                    <>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        disabled={disabled}
-                        data-worktree-popover-delivery={summary.kind}
-                        onClick={() => {
-                          folderMenu.current?.hidePopover()
-                          if (summary.popoverAction === 'archive') {
-                            worktreeDelivery.onArchiveAndClean()
-                          } else if (summary.popoverAction) {
-                            worktreeDelivery.onOpenModal(summary.popoverAction)
-                          }
-                        }}
-                        className="mx-1.5 mb-1.5 flex w-[calc(100%-0.75rem)] cursor-pointer items-center justify-between gap-2 rounded-control bg-accent-soft px-2.5 py-1.5 text-left text-caption font-medium text-focus transition-opacity hover:opacity-90 disabled:cursor-default disabled:bg-surface-muted disabled:text-secondary disabled:opacity-70"
-                      >
-                        <span className="truncate">{summary.popoverLabel}</span>
-                        {summary.popoverBadge ? (
-                          <span className="shrink-0 text-[11px] opacity-85">
-                            {summary.popoverBadge}
-                          </span>
-                        ) : null}
-                      </button>
-                      <div className="mb-1 border-t border-border" />
-                    </>
-                  )
-                })()
-              : null}
-          </>
-        ) : showWorktreeSwitcher ? (
-          <div className="space-y-1.5 px-1.5 pb-1.5">
-            <div className="flex items-center justify-between px-1.5 pt-1 text-[11px] text-tertiary">
-              <span className="font-medium">
-                {t('conversation.project_menu.session_workspace')}
-              </span>
-              <span className="font-mono text-[10px]">
-                {t('conversation.project_menu.editable_until_first')}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              className={`flex w-full items-center justify-between rounded-control px-2.5 py-1.5 text-left transition-colors ${
-                !worktree
-                  ? 'bg-navigation-selected text-primary'
-                  : 'hover:bg-row-hover text-primary'
-              }`}
-              disabled={acting}
-              onClick={() => {
-                if (worktree) void applyWorkspaceSwitch({ mode: 'main' })
-                else close('folder')
-              }}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <Folder
-                  aria-hidden="true"
-                  className={`size-3.5 shrink-0 ${!worktree ? 'text-focus' : 'text-secondary'}`}
-                  strokeWidth={1.75}
-                />
-                <span className="min-w-0">
-                  <span className="block text-caption font-medium">
-                    {t('worktree_section.main_title')}
+        <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
+          {worktree && !canSwitchWorkspace ? (
+            <>
+              <div className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-caption font-medium text-primary">
+                    {t('worktree_section.isolated_title')}
                   </span>
-                  <span className="block truncate font-mono text-[11px] text-secondary">
-                    {projectName ??
-                      (worktree
-                        ? t('terminal.dir_menu.project_root')
-                        : (context?.folderName ?? t('conversation.project_menu.project_fallback')))}
-                    {worktreeOverview?.currentBranch ? ` · ${worktreeOverview.currentBranch}` : ''}
+                  <span className="rounded-pill border border-border px-1.5 py-0.5 text-[10px] text-secondary">
+                    {t('conversation.project_menu.locked')}
                   </span>
-                </span>
-              </span>
-              {!worktree ? (
-                <Check aria-hidden="true" className="size-3.5 shrink-0 text-focus" />
-              ) : null}
-            </button>
-
-            <div className="space-y-2 rounded-control border border-border bg-surface-muted p-2">
-              <div className="flex items-center gap-1.5 text-caption font-medium text-primary">
-                <GitBranch aria-hidden="true" className="size-3.5 text-focus" strokeWidth={1.9} />
-                <span>{t('conversation.project_menu.new_worktree')}</span>
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
-                <select
-                  aria-label={t('conversation.project_menu.base_branch_aria')}
-                  value={newBaseRef}
-                  disabled={loadingWorktrees || branchOptions.length === 0}
-                  onChange={(event) => setNewBaseRef(event.target.value)}
-                  className="h-7 rounded-[6px] border border-border bg-surface-raised px-2 text-[11px] text-primary focus-visible:outline-2 focus-visible:outline-focus"
-                >
-                  {branchOptions.length === 0 ? (
-                    <option value="">{t('conversation.project_menu.base_head')}</option>
-                  ) : (
-                    branchOptions.map((branch) => (
-                      <option key={branch} value={branch}>
-                        {t('conversation.project_menu.base_prefix', { base: branch })}
-                      </option>
-                    ))
-                  )}
-                </select>
-                <input
-                  type="text"
-                  aria-label={t('conversation.project_menu.new_branch_aria')}
-                  value={newBranchName}
-                  onChange={(event) => setNewBranchName(event.target.value)}
-                  placeholder={t('conversation.project_menu.branch_auto_placeholder')}
-                  className="h-7 rounded-[6px] border border-border bg-surface-raised px-2 font-mono text-[11px] text-primary placeholder:text-tertiary focus-visible:outline-2 focus-visible:outline-focus"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  void applyWorkspaceSwitch({
-                    mode: 'new',
-                    ...(newBaseRef.trim() ? { baseRef: newBaseRef.trim() } : {}),
-                    ...(newBranchName.trim() ? { branchName: newBranchName.trim() } : {}),
-                  })
-                }
-                className="h-7 w-full cursor-pointer rounded-[6px] bg-surface-inverse px-2.5 text-[11px] font-medium text-inverse transition-opacity hover:opacity-90"
-              >
-                {t('conversation.project_menu.create_switch')}
-              </button>
-            </div>
-
-            {preservedWorktrees.length > 0 || activeOtherWorktrees.length > 0 ? (
-              <div className="space-y-1 border-t border-border pt-1.5">
-                <p className="px-1.5 text-[10px] font-medium uppercase tracking-wider text-tertiary">
-                  {t('conversation.project_menu.existing_worktrees')}
+                </div>
+                <p className="mt-1 truncate font-mono text-[11px] text-secondary">
+                  {t('conversation.project_menu.branch_prefix', { branch: branchLabel })}
                 </p>
-                {preservedWorktrees.slice(0, 4).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() =>
-                      void applyWorkspaceSwitch({ mode: 'reuse', worktreeId: item.id })
-                    }
-                    className="flex w-full items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left hover:bg-row-hover"
-                  >
-                    <span className="min-w-0">
-                      <span className="block truncate font-mono text-caption font-medium text-primary">
-                        {item.branchName}
-                      </span>
-                      <span className="block text-[11px] text-tertiary">
-                        {t('conversation.project_menu.preserved_reuse')}
-                      </span>
-                    </span>
-                    <span className="shrink-0 text-[11px] font-medium text-focus">
-                      {t('conversation.project_menu.use')}
-                    </span>
-                  </button>
-                ))}
-                {activeOtherWorktrees.slice(0, 4).map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center justify-between gap-2 rounded-control px-2 py-1.5 opacity-80"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate font-mono text-caption text-secondary">
-                        {item.branchName}
-                      </p>
-                      <p className="truncate text-[11px] text-tertiary">
-                        {t('worktree_section.in_use_by', {
-                          title:
-                            item.activeSessionTitle ??
-                            t('worktree_section.active_session_fallback'),
-                        })}
-                      </p>
-                    </div>
-                    {item.activeSessionId && onJumpToSession ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          folderMenu.current?.hidePopover()
-                          onJumpToSession(item.activeSessionId!)
-                        }}
-                        className="inline-flex shrink-0 items-center gap-0.5 rounded-[6px] border border-border px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-surface-muted"
-                      >
-                        <span>{t('conversation.project_menu.jump')}</span>
-                        <ArrowRight aria-hidden="true" className="size-3" />
-                      </button>
-                    ) : null}
-                  </div>
-                ))}
+                <p className="truncate font-mono text-[11px] text-tertiary">
+                  {t('conversation.project_menu.base_prefix', { base: worktree.baseRef })}
+                </p>
               </div>
-            ) : null}
-            <div className="border-t border-border" />
-          </div>
-        ) : (
-          <p className="pact-composer-menu-heading">
-            {context?.folderName ?? t('conversation.project_menu.folder_title')}
-          </p>
-        )}
-        {!isRemoteHost &&
-        installedEditors.supported &&
-        installedEditors.availableIdes.length > 0 ? (
-          <>
-            {[
-              ...(installedEditors.primaryEditor ? [installedEditors.primaryEditor] : []),
-              ...installedEditors.availableIdes.filter(
-                (editor) => editor.id !== installedEditors.primaryEditor?.id,
-              ),
-            ].map((editor) => (
+              {worktreeDelivery?.status && worktree.status === 'active'
+                ? (() => {
+                    const summary = summarizeWorktreeDeliveryAction(worktreeDelivery.status, t)
+                    const disabled = summary.popoverAction === null
+                    return (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={disabled}
+                          data-worktree-popover-delivery={summary.kind}
+                          onClick={() => {
+                            folderMenu.current?.hidePopover()
+                            if (summary.popoverAction === 'archive') {
+                              worktreeDelivery.onArchiveAndClean()
+                            } else if (summary.popoverAction) {
+                              worktreeDelivery.onOpenModal(summary.popoverAction)
+                            }
+                          }}
+                          className="mx-1.5 mb-1.5 flex w-[calc(100%-0.75rem)] cursor-pointer items-center justify-between gap-2 rounded-control bg-accent-soft px-2.5 py-1.5 text-left text-caption font-medium text-focus transition-opacity hover:opacity-90 disabled:cursor-default disabled:bg-surface-muted disabled:text-secondary disabled:opacity-70"
+                        >
+                          <span className="truncate">{summary.popoverLabel}</span>
+                          {summary.popoverBadge ? (
+                            <span className="shrink-0 text-[11px] opacity-85">
+                              {summary.popoverBadge}
+                            </span>
+                          ) : null}
+                        </button>
+                        <div className="mb-1 border-t border-border" />
+                      </>
+                    )
+                  })()
+                : null}
+            </>
+          ) : showWorktreeSwitcher ? (
+            <div className="space-y-1.5 px-1.5 pb-1.5">
+              <div className="flex items-center justify-between px-1.5 pt-1 text-[11px] text-tertiary">
+                <span className="font-medium">
+                  {t('conversation.project_menu.session_workspace')}
+                </span>
+                <span className="font-mono text-[10px]">
+                  {t('conversation.project_menu.editable_until_first')}
+                </span>
+              </div>
+
               <button
-                key={editor.id}
                 type="button"
-                role="menuitem"
-                className={itemClass}
-                disabled={!context || acting || installedEditors.opening}
+                className={`flex w-full items-center justify-between rounded-control px-2.5 py-1.5 text-left transition-colors ${
+                  !worktree
+                    ? 'bg-navigation-selected text-primary'
+                    : 'hover:bg-row-hover text-primary'
+                }`}
+                disabled={acting}
                 onClick={() => {
-                  folderMenu.current?.hidePopover()
-                  void installedEditors.openTarget(
-                    {
-                      editorId: editor.id,
-                      projectId,
-                      ...(sessionId ? { sessionId } : {}),
-                      ...(worktree ? { worktreeId: worktree.id } : {}),
-                      targetKind: 'directory',
-                      persistPreference: true,
-                    },
-                    editor.name,
-                    onNotice,
-                  )
+                  if (worktree) void applyWorkspaceSwitch({ mode: 'main' })
+                  else close('folder')
                 }}
               >
-                <Code2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
-                <span className="truncate font-medium">
-                  {t('editor.open_in', { editor: editor.name })}
+                <span className="flex min-w-0 items-center gap-2">
+                  <Folder
+                    aria-hidden="true"
+                    className={`size-3.5 shrink-0 ${!worktree ? 'text-focus' : 'text-secondary'}`}
+                    strokeWidth={1.75}
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-caption font-medium">
+                      {t('worktree_section.main_title')}
+                    </span>
+                    <span className="block truncate font-mono text-[11px] text-secondary">
+                      {projectName ??
+                        (worktree
+                          ? t('terminal.dir_menu.project_root')
+                          : (context?.folderName ??
+                            t('conversation.project_menu.project_fallback')))}
+                      {worktreeOverview?.currentBranch
+                        ? ` · ${worktreeOverview.currentBranch}`
+                        : ''}
+                    </span>
+                  </span>
                 </span>
+                {!worktree ? (
+                  <Check aria-hidden="true" className="size-3.5 shrink-0 text-focus" />
+                ) : null}
               </button>
-            ))}
-            <div className="my-1 border-t border-border" />
-          </>
-        ) : null}
-        {!isRemoteHost ? (
+
+              <div className="space-y-2 rounded-control border border-border bg-surface-muted p-2">
+                <div className="flex items-center gap-1.5 text-caption font-medium text-primary">
+                  <GitBranch aria-hidden="true" className="size-3.5 text-focus" strokeWidth={1.9} />
+                  <span>{t('conversation.project_menu.new_worktree')}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    aria-label={t('conversation.project_menu.base_branch_aria')}
+                    value={newBaseRef}
+                    disabled={loadingWorktrees || branchOptions.length === 0}
+                    onChange={(event) => setNewBaseRef(event.target.value)}
+                    className="h-7 rounded-[6px] border border-border bg-surface-raised px-2 text-[11px] text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                  >
+                    {branchOptions.length === 0 ? (
+                      <option value="">{t('conversation.project_menu.base_head')}</option>
+                    ) : (
+                      branchOptions.map((branch) => (
+                        <option key={branch} value={branch}>
+                          {t('conversation.project_menu.base_prefix', { base: branch })}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  <input
+                    type="text"
+                    aria-label={t('conversation.project_menu.new_branch_aria')}
+                    value={newBranchName}
+                    onChange={(event) => setNewBranchName(event.target.value)}
+                    placeholder={t('conversation.project_menu.branch_auto_placeholder')}
+                    className="h-7 rounded-[6px] border border-border bg-surface-raised px-2 font-mono text-[11px] text-primary placeholder:text-tertiary focus-visible:outline-2 focus-visible:outline-focus"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void applyWorkspaceSwitch({
+                      mode: 'new',
+                      ...(newBaseRef.trim() ? { baseRef: newBaseRef.trim() } : {}),
+                      ...(newBranchName.trim() ? { branchName: newBranchName.trim() } : {}),
+                    })
+                  }
+                  className="h-7 w-full cursor-pointer rounded-[6px] bg-surface-inverse px-2.5 text-[11px] font-medium text-inverse transition-opacity hover:opacity-90"
+                >
+                  {t('conversation.project_menu.create_switch')}
+                </button>
+              </div>
+
+              {preservedWorktrees.length > 0 || activeOtherWorktrees.length > 0 ? (
+                <div className="space-y-1 border-t border-border pt-1.5">
+                  <p className="px-1.5 text-[10px] font-medium uppercase tracking-wider text-tertiary">
+                    {t('conversation.project_menu.existing_worktrees')}
+                  </p>
+                  {preservedWorktrees.slice(0, 4).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() =>
+                        void applyWorkspaceSwitch({ mode: 'reuse', worktreeId: item.id })
+                      }
+                      className="flex w-full items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left hover:bg-row-hover"
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate font-mono text-caption font-medium text-primary">
+                          {item.branchName}
+                        </span>
+                        <span className="block text-[11px] text-tertiary">
+                          {t('conversation.project_menu.preserved_reuse')}
+                        </span>
+                      </span>
+                      <span className="shrink-0 text-[11px] font-medium text-focus">
+                        {t('conversation.project_menu.use')}
+                      </span>
+                    </button>
+                  ))}
+                  {activeOtherWorktrees.slice(0, 4).map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-2 rounded-control px-2 py-1.5 opacity-80"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate font-mono text-caption text-secondary">
+                          {item.branchName}
+                        </p>
+                        <p className="truncate text-[11px] text-tertiary">
+                          {t('worktree_section.in_use_by', {
+                            title:
+                              item.activeSessionTitle ??
+                              t('worktree_section.active_session_fallback'),
+                          })}
+                        </p>
+                      </div>
+                      {item.activeSessionId && onJumpToSession ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            folderMenu.current?.hidePopover()
+                            onJumpToSession(item.activeSessionId!)
+                          }}
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-[6px] border border-border px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-surface-muted"
+                        >
+                          <span>{t('conversation.project_menu.jump')}</span>
+                          <ArrowRight aria-hidden="true" className="size-3" />
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              <div className="border-t border-border" />
+            </div>
+          ) : (
+            <p className="pact-composer-menu-heading">
+              {context?.folderName ?? t('conversation.project_menu.folder_title')}
+            </p>
+          )}
+          {!isRemoteHost &&
+          installedEditors.supported &&
+          installedEditors.availableIdes.length > 0 ? (
+            <>
+              {[
+                ...(installedEditors.primaryEditor ? [installedEditors.primaryEditor] : []),
+                ...installedEditors.availableIdes.filter(
+                  (editor) => editor.id !== installedEditors.primaryEditor?.id,
+                ),
+              ].map((editor) => (
+                <button
+                  key={editor.id}
+                  type="button"
+                  role="menuitem"
+                  className={itemClass}
+                  disabled={!context || acting || installedEditors.opening}
+                  onClick={() => {
+                    folderMenu.current?.hidePopover()
+                    void installedEditors.openTarget(
+                      {
+                        editorId: editor.id,
+                        projectId,
+                        ...(sessionId ? { sessionId } : {}),
+                        ...(worktree ? { worktreeId: worktree.id } : {}),
+                        targetKind: 'directory',
+                        persistPreference: true,
+                      },
+                      editor.name,
+                      onNotice,
+                    )
+                  }}
+                >
+                  <Code2 aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                  <span className="truncate font-medium">
+                    {t('editor.open_in', { editor: editor.name })}
+                  </span>
+                </button>
+              ))}
+              <div className="my-1 border-t border-border" />
+            </>
+          ) : null}
+          {!isRemoteHost ? (
+            <button
+              type="button"
+              role="menuitem"
+              className={itemClass}
+              disabled={!context || acting}
+              onClick={() => void showFolder()}
+            >
+              <FolderOpen aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              <span className="font-medium">
+                {worktree
+                  ? platform === 'darwin'
+                    ? t('conversation.project_menu.open_worktree_finder')
+                    : platform === 'win32'
+                      ? t('conversation.project_menu.open_worktree_explorer')
+                      : t('conversation.project_menu.open_worktree_folder')
+                  : platform === 'darwin'
+                    ? t('conversation.project_menu.open_finder')
+                    : platform === 'win32'
+                      ? t('conversation.project_menu.open_explorer')
+                      : t('conversation.project_menu.open_folder')}
+              </span>
+              {acting ? (
+                <LoaderCircle aria-hidden="true" className="ml-auto size-3.5 animate-spin" />
+              ) : null}
+            </button>
+          ) : null}
           <button
             type="button"
             role="menuitem"
             className={itemClass}
             disabled={!context || acting}
-            onClick={() => void showFolder()}
+            onClick={() => void copy('folder')}
           >
-            <FolderOpen aria-hidden="true" className="size-4" strokeWidth={1.75} />
+            <Copy aria-hidden="true" className="size-4" strokeWidth={1.75} />
             <span className="font-medium">
               {worktree
-                ? platform === 'darwin'
-                  ? t('conversation.project_menu.open_worktree_finder')
-                  : platform === 'win32'
-                    ? t('conversation.project_menu.open_worktree_explorer')
-                    : t('conversation.project_menu.open_worktree_folder')
-                : platform === 'darwin'
-                  ? t('conversation.project_menu.open_finder')
-                  : platform === 'win32'
-                    ? t('conversation.project_menu.open_explorer')
-                    : t('conversation.project_menu.open_folder')}
+                ? t('conversation.project_menu.copy_worktree_path')
+                : t('conversation.project_menu.copy_path')}
             </span>
-            {acting ? (
-              <LoaderCircle aria-hidden="true" className="ml-auto size-3.5 animate-spin" />
-            ) : null}
           </button>
-        ) : null}
-        <button
-          type="button"
-          role="menuitem"
-          className={itemClass}
-          disabled={!context || acting}
-          onClick={() => void copy('folder')}
-        >
-          <Copy aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          <span className="font-medium">
-            {worktree
-              ? t('conversation.project_menu.copy_worktree_path')
-              : t('conversation.project_menu.copy_path')}
-          </span>
-        </button>
-        {worktree && !canSwitchWorkspace ? (
-          <button
-            type="button"
-            role="menuitem"
-            className={itemClass}
-            disabled={loading || acting}
-            onClick={() => void copy('branch')}
-          >
-            <GitBranch aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            <span className="font-medium">{t('conversation.project_menu.copy_branch')}</span>
-          </button>
-        ) : null}
-        {error ? (
-          <button
-            type="button"
-            role="menuitem"
-            className={itemClass}
-            disabled={loading}
-            onClick={() => void refresh()}
-          >
-            <RefreshCw aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            <span className="font-medium">{t('side_chats.retry')}</span>
-          </button>
-        ) : null}
-        {context || error ? (
-          <div className="pact-composer-menu-detail">
-            {context ? (
-              <p className="line-clamp-2 break-all font-mono" title={context.directoryPath}>
-                {context.directoryPath}
-              </p>
-            ) : null}
-            {error ? <p role="status">{error}</p> : null}
-          </div>
-        ) : null}
+          {worktree && !canSwitchWorkspace ? (
+            <button
+              type="button"
+              role="menuitem"
+              className={itemClass}
+              disabled={loading || acting}
+              onClick={() => void copy('branch')}
+            >
+              <GitBranch aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              <span className="font-medium">{t('conversation.project_menu.copy_branch')}</span>
+            </button>
+          ) : null}
+          {error ? (
+            <button
+              type="button"
+              role="menuitem"
+              className={itemClass}
+              disabled={loading}
+              onClick={() => void refresh()}
+            >
+              <RefreshCw aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              <span className="font-medium">{t('side_chats.retry')}</span>
+            </button>
+          ) : null}
+          {context || error ? (
+            <div className="pact-composer-menu-detail">
+              {context ? (
+                <p className="line-clamp-2 break-all font-mono" title={context.directoryPath}>
+                  {context.directoryPath}
+                </p>
+              ) : null}
+              {error ? <p role="status">{error}</p> : null}
+            </div>
+          ) : null}
+        </ScrollArea>
       </div>
       <div
         id={branchId}
@@ -837,50 +843,52 @@ export function ProjectContextMenu({
           } else setOpen((current) => (current === 'branch' ? undefined : current))
         }}
       >
-        <p className="pact-composer-menu-heading">
-          {git?.state === 'detached'
-            ? t('conversation.project_menu.detached_head')
-            : t('conversation.project_menu.current_branch')}
-        </p>
-        {git?.state === 'branch' ? (
-          <button
-            type="button"
-            role="menuitem"
-            className={itemClass}
-            disabled={loading || acting}
-            onClick={() => void copy('branch')}
-          >
-            <Copy aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            <span className="font-medium">{t('conversation.project_menu.copy_branch')}</span>
-            {loading ? (
-              <LoaderCircle aria-hidden="true" className="ml-auto size-3.5 animate-spin" />
-            ) : null}
-          </button>
-        ) : git?.state === 'detached' ? (
-          <p className="px-3 py-2 leading-relaxed text-secondary">
-            {t('conversation.project_menu.no_branch')}
+        <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
+          <p className="pact-composer-menu-heading">
+            {git?.state === 'detached'
+              ? t('conversation.project_menu.detached_head')
+              : t('conversation.project_menu.current_branch')}
           </p>
-        ) : (
-          <button
-            type="button"
-            role="menuitem"
-            className={itemClass}
-            disabled={loading}
-            onClick={() => void refresh()}
-          >
-            <RefreshCw aria-hidden="true" className="size-4" strokeWidth={1.75} />
-            <span className="font-medium">
-              {loading ? t('conversation.project_menu.refreshing') : t('side_chats.retry')}
-            </span>
-          </button>
-        )}
-        <p className="pact-composer-menu-detail font-mono">
-          {git?.state === 'branch'
-            ? git.name
-            : git?.state === 'detached'
-              ? git.commit
-              : t('conversation.project_menu.branch_unavailable')}
-        </p>
+          {git?.state === 'branch' ? (
+            <button
+              type="button"
+              role="menuitem"
+              className={itemClass}
+              disabled={loading || acting}
+              onClick={() => void copy('branch')}
+            >
+              <Copy aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              <span className="font-medium">{t('conversation.project_menu.copy_branch')}</span>
+              {loading ? (
+                <LoaderCircle aria-hidden="true" className="ml-auto size-3.5 animate-spin" />
+              ) : null}
+            </button>
+          ) : git?.state === 'detached' ? (
+            <p className="px-3 py-2 leading-relaxed text-secondary">
+              {t('conversation.project_menu.no_branch')}
+            </p>
+          ) : (
+            <button
+              type="button"
+              role="menuitem"
+              className={itemClass}
+              disabled={loading}
+              onClick={() => void refresh()}
+            >
+              <RefreshCw aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              <span className="font-medium">
+                {loading ? t('conversation.project_menu.refreshing') : t('side_chats.retry')}
+              </span>
+            </button>
+          )}
+          <p className="pact-composer-menu-detail font-mono">
+            {git?.state === 'branch'
+              ? git.name
+              : git?.state === 'detached'
+                ? git.commit
+                : t('conversation.project_menu.branch_unavailable')}
+          </p>
+        </ScrollArea>
       </div>
     </div>
   )

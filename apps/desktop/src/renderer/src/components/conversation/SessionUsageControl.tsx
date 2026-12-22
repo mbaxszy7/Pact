@@ -10,6 +10,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { hidePopoverSafely, speakerDotClass } from './conversation-view-helpers'
 
 const RING_RADIUS = 6.5
@@ -445,9 +446,14 @@ function SessionUsageControlContent({
           width: 'min(304px, calc(100vw - 32px))',
           maxHeight: 'calc(100dvh - 96px)',
         }}
-        className="pact-composer-popover overflow-y-auto p-3 text-caption"
+        className="pact-composer-popover !overflow-hidden !p-0 text-caption"
       >
-        <div className="flex flex-col gap-2.5">
+        <ScrollArea
+          axis="y"
+          inset="compact"
+          className="max-h-[calc(100dvh-96px)] p-3"
+          viewportClassName="flex flex-col gap-2.5"
+        >
           {leadContext ? (
             <div>
               <div className="flex items-center justify-between gap-2">
@@ -541,7 +547,12 @@ function SessionUsageControlContent({
                 </div>
               ) : null}
 
-              <div className="flex max-h-52 flex-col gap-1.5 overflow-y-auto pr-0.5">
+              <ScrollArea
+                axis="y"
+                inset="compact"
+                className="max-h-52 pr-0.5"
+                viewportClassName="flex flex-col gap-1.5"
+              >
                 {sortedTotals.map((row) => {
                   const reported = hasReportedTokenBreakdown(row)
                   const rowWork = effectiveWorkTokens(row)
@@ -578,10 +589,10 @@ function SessionUsageControlContent({
                     </div>
                   )
                 })}
-              </div>
+              </ScrollArea>
             </div>
           ) : null}
-        </div>
+        </ScrollArea>
       </div>
     </>
   )

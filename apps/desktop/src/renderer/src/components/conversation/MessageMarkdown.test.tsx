@@ -295,8 +295,8 @@ describe('MessageMarkdown code surfaces and typography', () => {
     const pres = Array.from(container.querySelectorAll('pre'))
     expect(pres).toHaveLength(2)
     for (const pre of pres) {
-      expect(pre.className).toContain('bg-code-block-surface')
-      expect(pre.className).toContain('border-code-border')
+      expect(pre.parentElement?.className).toContain('bg-code-block-surface')
+      expect(pre.parentElement?.className).toContain('border-code-border')
       expect(pre.className).toContain('[&>code]:bg-transparent')
       expect(pre.className).toContain('[&>code]:p-0')
       expect(pre.className).toContain('[&>code]:ring-0')

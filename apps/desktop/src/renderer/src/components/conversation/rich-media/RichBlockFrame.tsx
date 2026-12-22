@@ -2,6 +2,7 @@ import { Check, Copy, Maximize2 } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { ChartEmbed } from './ChartEmbed'
 import { HtmlSandboxEmbed } from './HtmlSandboxEmbed'
 import { MermaidEmbed } from './MermaidEmbed'
@@ -159,30 +160,50 @@ export function RichBlockFrame({
       </div>
 
       {effectiveView === 'preview' ? (
-        <div className={fullHeight ? 'min-h-0 flex-1 overflow-auto' : ''}>
-          {codeChildren ? (
-            <div className="sr-only" aria-hidden="true">
-              {codeChildren}
-            </div>
-          ) : null}
-          {kind === 'html' ? (
-            <HtmlSandboxEmbed html={code} title={kindLabel} fullHeight={fullHeight} />
-          ) : kind === 'mermaid' ? (
-            <MermaidEmbed code={code} title={kindLabel} onShowCode={() => setView('code')} />
-          ) : kind === 'chart' ? (
-            <ChartEmbed code={code} onShowCode={() => setView('code')} />
-          ) : (
-            <SanitizedSvgEmbed svg={code} title={kindLabel} onShowCode={() => setView('code')} />
-          )}
-        </div>
+        fullHeight ? (
+          <ScrollArea inset="sheet" className="min-h-0 flex-1">
+            {codeChildren ? (
+              <div className="sr-only" aria-hidden="true">
+                {codeChildren}
+              </div>
+            ) : null}
+            {kind === 'html' ? (
+              <HtmlSandboxEmbed html={code} title={kindLabel} fullHeight={fullHeight} />
+            ) : kind === 'mermaid' ? (
+              <MermaidEmbed code={code} title={kindLabel} onShowCode={() => setView('code')} />
+            ) : kind === 'chart' ? (
+              <ChartEmbed code={code} onShowCode={() => setView('code')} />
+            ) : (
+              <SanitizedSvgEmbed svg={code} title={kindLabel} onShowCode={() => setView('code')} />
+            )}
+          </ScrollArea>
+        ) : (
+          <div>
+            {codeChildren ? (
+              <div className="sr-only" aria-hidden="true">
+                {codeChildren}
+              </div>
+            ) : null}
+            {kind === 'html' ? (
+              <HtmlSandboxEmbed html={code} title={kindLabel} fullHeight={fullHeight} />
+            ) : kind === 'mermaid' ? (
+              <MermaidEmbed code={code} title={kindLabel} onShowCode={() => setView('code')} />
+            ) : kind === 'chart' ? (
+              <ChartEmbed code={code} onShowCode={() => setView('code')} />
+            ) : (
+              <SanitizedSvgEmbed svg={code} title={kindLabel} onShowCode={() => setView('code')} />
+            )}
+          </div>
+        )
       ) : (
-        <pre
-          className={`m-0 overflow-auto bg-code-block-surface p-3 font-mono text-code leading-relaxed text-code-foreground [&>code]:box-decoration-slice [&>code]:rounded-none [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[1em] [&>code]:text-inherit [&>code]:ring-0 ${
-            fullHeight ? 'min-h-0 flex-1' : 'max-h-[28rem]'
-          }`}
+        <ScrollArea
+          as="pre"
+          inset={fullHeight ? 'sheet' : 'compact'}
+          className={`bg-code-block-surface p-3 ${fullHeight ? 'min-h-0 flex-1' : 'max-h-[28rem]'}`}
+          viewportClassName="m-0 font-mono text-code leading-relaxed text-code-foreground [&>code]:box-decoration-slice [&>code]:rounded-none [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[1em] [&>code]:text-inherit [&>code]:ring-0"
         >
           {codeChildren ?? <code>{code}</code>}
-        </pre>
+        </ScrollArea>
       )}
     </div>
   )
@@ -229,7 +250,7 @@ function SanitizedSvgEmbed({
     )
   }
   return (
-    <div className="overflow-auto p-3.5" data-pact-svg-embed>
+    <ScrollArea inset="compact" className="p-3.5" data-pact-svg-embed>
       <img
         src={documentResult.dataUrl}
         alt={documentResult.title ?? title}
@@ -237,6 +258,6 @@ function SanitizedSvgEmbed({
         draggable={false}
         onError={() => setFailedKey(renderKey)}
       />
-    </div>
+    </ScrollArea>
   )
 }

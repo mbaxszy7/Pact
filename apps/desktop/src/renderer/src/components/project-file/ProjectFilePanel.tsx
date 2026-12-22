@@ -49,6 +49,7 @@ import {
   utf8ByteLength,
 } from '../conversation/rich-media/rich-media-types'
 import { sanitizeSvgDocument } from '../conversation/rich-media/svg-sanitizer'
+import { ScrollArea } from '../ui/ScrollArea'
 import { FileMoreMenu } from './FileMoreMenu'
 import { OpenInSplitButton } from './OpenInSplitButton'
 import { NATIVE_PLAIN_LINE_LIMIT, PlainFileViewer } from './PlainFileViewer'
@@ -842,11 +843,13 @@ export function ProjectFilePanel({
             />
           ) : null}
           {showingSvgPreview && state.file ? (
-            <div
+            <ScrollArea
+              inset="sheet"
               data-pact-svg-file-preview
-              className={`relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-6 ${
+              className={`relative min-h-0 flex-1 p-6 ${
                 svgCheckerboard ? 'pact-image-checkerboard' : 'bg-canvas/40'
               }`}
+              viewportClassName="flex items-center justify-center"
             >
               {sanitizedSvg ? (
                 <div className="rounded-xl border border-border bg-surface-raised p-4 shadow-xs">
@@ -859,7 +862,7 @@ export function ProjectFilePanel({
               ) : (
                 <p className="text-caption text-secondary">{t('file.image.svg_invalid')}</p>
               )}
-            </div>
+            </ScrollArea>
           ) : null}
           {activeContent ? (
             <div

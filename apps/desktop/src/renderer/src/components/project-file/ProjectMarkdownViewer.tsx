@@ -9,6 +9,7 @@ import {
   useRichPreviewContext,
   utf8ByteLength,
 } from '../conversation/rich-media/rich-media-types'
+import { ScrollArea } from '../ui/ScrollArea'
 
 export const MARKDOWN_AUTO_PREVIEW_MAX_BYTES = 512 * 1024
 export const MARKDOWN_PREVIEW_MAX_LINES = 4_000
@@ -489,8 +490,10 @@ export function ProjectMarkdownViewer({
 
   return (
     <RichPreviewContext.Provider value={scopedRichContext}>
-      <div
-        className="min-h-0 flex-1 overflow-auto bg-surface px-6 py-5 text-body text-primary"
+      <ScrollArea
+        inset="sheet"
+        className="min-h-0 flex-1 bg-surface px-6 py-5"
+        viewportClassName="text-body text-primary"
         data-pact-markdown-viewer
       >
         <div className="mx-auto max-w-3xl">
@@ -500,7 +503,7 @@ export function ProjectMarkdownViewer({
             resolveRelativePath={resolveRelativePath}
           />
         </div>
-      </div>
+      </ScrollArea>
     </RichPreviewContext.Provider>
   )
 }

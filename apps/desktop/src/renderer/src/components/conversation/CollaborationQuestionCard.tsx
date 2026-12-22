@@ -6,6 +6,7 @@ import { agentDisplayName, type CollaborationDocument, type RuntimeAgentId } fro
 import type { ProjectFileTarget } from './MessageMarkdown'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { CollaborationDocumentView } from './CollaborationDocumentView'
 import {
   sameDecision,
@@ -99,7 +100,7 @@ function DecisionQuestions({
           </div>
         </div>
       ) : null}
-      <div className="max-h-[min(40vh,28rem)] overflow-auto px-group">
+      <ScrollArea inset="compact" className="max-h-[min(40vh,28rem)] px-group">
         {decision.questions.map((question, index) => {
           const answer = answers[question.id] ?? { optionIds: [], text: '' }
           return (
@@ -175,7 +176,7 @@ function DecisionQuestions({
             </fieldset>
           )
         })}
-      </div>
+      </ScrollArea>
       {error ? (
         <p role="alert" className="px-group pb-2 text-danger">
           {error}
@@ -286,10 +287,11 @@ function LegacyQuestionCard({
           {t('conversation.question.read_then_answer')}
         </p>
       ) : (
-        <section
-          className="max-h-[min(32vh,22rem)] overflow-auto px-group pb-3"
+        <ScrollArea
+          as="section"
+          inset="compact"
+          className="max-h-[min(32vh,22rem)] px-group pb-3"
           aria-label={t('conversation.question.request_aria')}
-          // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- The bounded reading region must support keyboard scrolling.
           tabIndex={0}
         >
           {state.source ? (
@@ -321,7 +323,7 @@ function LegacyQuestionCard({
               {t('conversation.question.loading_request')}
             </output>
           )}
-        </section>
+        </ScrollArea>
       )}
       {stale ? (
         <div role="alert" className="px-group pb-3 text-secondary">

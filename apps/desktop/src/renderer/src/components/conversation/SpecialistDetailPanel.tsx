@@ -31,6 +31,7 @@ import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { AgentActivityList } from './AgentActivityList'
 import {
   agentName,
@@ -781,7 +782,12 @@ export function SpecialistDetailPanel({
         </button>
       </header>
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
+      <ScrollArea
+        axis="y"
+        inset="sheet"
+        className="min-h-0 flex-1 px-4 py-3.5"
+        viewportClassName="space-y-4"
+      >
         {delegation?.goal ? (
           <div className="space-y-1.5">
             {hasBrief ? (
@@ -814,16 +820,19 @@ export function SpecialistDetailPanel({
                     )}
                   </button>
                   {briefExpanded ? (
-                    <div
+                    <ScrollArea
+                      axis="y"
+                      inset="compact"
                       data-pact-specialist-brief-body
-                      className="max-h-56 overflow-y-auto border-t border-border/70 bg-code-surface px-3 py-2 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-secondary"
+                      className="max-h-56 border-t border-border/70 bg-code-surface px-3 py-2"
+                      viewportClassName="font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-words text-secondary"
                     >
                       {activeBriefState?.status === 'loading'
                         ? t('conversation.specialist_pane.brief_loading')
                         : activeBriefState?.status === 'ready' && activeBriefState.brief
                           ? activeBriefState.brief
                           : t('conversation.specialist_pane.brief_unavailable')}
-                    </div>
+                    </ScrollArea>
                   ) : null}
                 </>
               ) : null}
@@ -990,7 +999,7 @@ export function SpecialistDetailPanel({
             </p>
           )}
         </div>
-      </div>
+      </ScrollArea>
 
       {!isHydratingRun && canStopSpecialistIndividually(run) && onStopSpecialist ? (
         <footer className="shrink-0 border-t border-border px-4 py-2.5">

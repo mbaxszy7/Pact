@@ -2309,8 +2309,16 @@ export function useConversationTranscriptVirtualizer(
     (event: PointerEvent<HTMLElement>): void => {
       settleInitialTail()
       cancelPrepend()
+      const scrollbar =
+        event.target instanceof Element ? event.target.closest('.os-scrollbar') : null
+      const isOwnScrollbar = scrollbar !== null && scrollbar.parentElement === event.currentTarget
       scrollIntentRef.current =
-        event.target === event.currentTarget || event.pointerType === 'touch' ? 'drag' : undefined
+        event.target === event.currentTarget ||
+        event.target === transcriptRef.current ||
+        isOwnScrollbar ||
+        event.pointerType === 'touch'
+          ? 'drag'
+          : undefined
     },
     [cancelPrepend, settleInitialTail],
   )
@@ -2322,7 +2330,7 @@ export function useConversationTranscriptVirtualizer(
       scrollIntentRef.current = event.deltaY < 0 ? 'older' : 'newer'
       if (scrollIntentRef.current === 'older') {
         stickToBottomRef.current = false
-        requestOlderAtTop(event.currentTarget.scrollTop)
+        requestOlderAtTop(transcriptRef.current?.scrollTop ?? event.currentTarget.scrollTop)
       }
     },
     [cancelPrepend, requestOlderAtTop, settleInitialTail],

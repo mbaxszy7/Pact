@@ -26,6 +26,7 @@ import {
   subscribeSharedProjectImageRead,
   type WorkspaceImageReadOutcome,
 } from '../conversation/rich-media/WorkspaceImageEmbed'
+import { ScrollArea } from '../ui/ScrollArea'
 
 function fileNameOf(path: string): string {
   const parts = path.split(/[\\/]/u).filter(Boolean)
@@ -764,13 +765,17 @@ export function InlineChangesImagePreview({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-auto bg-canvas/40 p-6">
+    <ScrollArea
+      inset="sheet"
+      className="min-h-0 flex-1 bg-canvas/40 p-6"
+      viewportClassName="flex flex-col items-center justify-center gap-3"
+    >
       <img
         src={state.image.src}
         alt={fileNameOf(path)}
         className="block max-h-[68dvh] max-w-full rounded-control object-contain shadow-xs"
       />
       <p className="font-mono text-caption text-tertiary">{metaParts.join(' · ')}</p>
-    </div>
+    </ScrollArea>
   )
 }

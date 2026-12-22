@@ -25,6 +25,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { agentName, speakerCrestClasses, speakerForegroundClass } from './conversation-view-helpers'
 import {
   classifySettledSpecialistState,
@@ -930,10 +931,13 @@ export function ParallelFanoutCard({
 
       {expanded ? (
         <div id={detailsId} className="border-t border-border/65">
-          <ul
-            className={`divide-y divide-border/55 ${
-              entries.length > 6 ? 'max-h-[340px] overflow-y-auto' : ''
-            }`}
+          <ScrollArea
+            as="ul"
+            axis="y"
+            inset="compact"
+            enabled={entries.length > 6}
+            className={entries.length > 6 ? 'max-h-[340px]' : undefined}
+            viewportClassName="divide-y divide-border/55"
           >
             {entries.map((entry, entryIndex) => {
               const entryKey = resolveEntryKey(entry, entryIndex)
@@ -1104,7 +1108,7 @@ export function ParallelFanoutCard({
                 </li>
               )
             })}
-          </ul>
+          </ScrollArea>
 
           <ReadOnlyRepoChangedStrip paths={dirtyPaths} totalCount={dirtyTotalCount} />
 

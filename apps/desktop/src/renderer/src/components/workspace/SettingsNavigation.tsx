@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 export type SettingsPage =
   | 'session-defaults'
@@ -47,7 +48,13 @@ export function SettingsNavigation({
     'group flex min-h-8.5 w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2.5 py-1.5 text-left text-[13px] text-secondary transition-colors hover:bg-row-hover hover:text-primary data-[active=true]:bg-navigation-selected data-[active=true]:font-medium data-[active=true]:text-primary'
 
   return (
-    <div className="flex h-full min-h-0 flex-col p-group" data-pact-surface>
+    <ScrollArea
+      axis="y"
+      inset="compact"
+      className="h-full p-group"
+      viewportClassName="flex min-h-full flex-col"
+      data-pact-surface
+    >
       <button
         className="flex min-h-8.5 w-full cursor-pointer items-center gap-2 rounded-control px-2.5 py-1.5 text-left text-[13px] font-medium text-primary transition-colors hover:bg-row-hover"
         type="button"
@@ -189,6 +196,6 @@ export function SettingsNavigation({
           </button>
         </nav>
       </div>
-    </div>
+    </ScrollArea>
   )
 }

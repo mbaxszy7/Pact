@@ -17,6 +17,7 @@ import type {
 } from '@pact/contracts'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 interface ArchiveConfirmationProps {
   preview: WorkspaceArchivePreview
@@ -134,7 +135,11 @@ export function ArchiveConfirmation({
           <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
         </button>
       </div>
-      <div className="pact-archive-content">
+      <ScrollArea
+        inset="compact"
+        className="pact-archive-content"
+        viewportClassName="pact-archive-content-body"
+      >
         <p className="pact-archive-target text-body font-medium">{previewDisplayTitle}</p>
         {worktree ? (
           <p className="flex items-center gap-1.5 font-mono text-caption text-tertiary">
@@ -398,7 +403,7 @@ export function ArchiveConfirmation({
         {canRemove ? (
           <p className="text-caption text-secondary">{t('archive.confirm.sidebar_remove_hint')}</p>
         ) : null}
-      </div>
+      </ScrollArea>
       <div className="pact-archive-actions">
         <button
           ref={cancelRef}

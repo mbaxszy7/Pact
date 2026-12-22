@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { NativeAttentionCursor, NativeAttentionPage, NativeVersion } from '@pact/contracts'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { NativeSessionState } from './NativeSessionState'
 
 interface AttentionRead {
@@ -133,7 +134,7 @@ export function NativeAttentionView({
           Pact
         </div>
       </header>
-      <div className="pact-native-attention-content">
+      <ScrollArea inset="sheet" className="pact-native-attention-content">
         <button
           ref={backRef}
           type="button"
@@ -262,7 +263,7 @@ export function NativeAttentionView({
             </button>
           </nav>
         ) : null}
-      </div>
+      </ScrollArea>
     </section>
   )
 }

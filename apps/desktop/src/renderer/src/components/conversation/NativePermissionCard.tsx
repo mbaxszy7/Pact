@@ -12,6 +12,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { speakerCrestClasses } from './conversation-view-helpers'
 import { useNativeInteractionDetails } from './useNativeInteractionDetails'
 
@@ -113,9 +114,14 @@ export function NativePermissionCard({
             </p>
           ) : null}
           {!confirmation && details?.detail ? (
-            <pre className="mt-2 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-control border border-border/70 bg-code-surface px-2.5 py-1.5 font-mono text-code text-secondary">
+            <ScrollArea
+              as="pre"
+              inset="compact"
+              className="mt-2 max-h-36 rounded-control border border-border/70 bg-code-surface px-2.5 py-1.5"
+              viewportClassName="m-0 whitespace-pre-wrap break-words font-mono text-code text-secondary"
+            >
               {details.detail}
-            </pre>
+            </ScrollArea>
           ) : null}
         </div>
       </div>
@@ -162,9 +168,14 @@ export function NativePermissionCard({
             {confirmation.confirmation}
           </p>
           {confirmation.scope ? (
-            <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-code text-secondary">
+            <ScrollArea
+              as="pre"
+              inset="compact"
+              className="mt-2 max-h-48"
+              viewportClassName="m-0 whitespace-pre-wrap break-words font-mono text-code text-secondary"
+            >
               {confirmation.scope}
-            </pre>
+            </ScrollArea>
           ) : null}
           <div className="mt-group flex flex-wrap justify-end gap-2">
             <button

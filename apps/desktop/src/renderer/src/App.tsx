@@ -63,6 +63,7 @@ import {
 } from './components/settings/session/DefaultSessionSettingsView'
 import { AboutUpdatesView } from './components/settings/updates/AboutUpdatesView'
 import { useAppUpdates } from './components/settings/updates/useAppUpdates'
+import { ScrollArea } from './components/ui/ScrollArea'
 import { AppToast } from './components/workspace/AppToast'
 import { ArchiveConfirmation } from './components/workspace/ArchiveConfirmation'
 import { ArchiveNotice } from './components/workspace/ArchiveNotice'
@@ -1399,13 +1400,18 @@ function App(): React.JSX.Element {
               <h1 className="text-subtitle font-medium text-primary">
                 {t('agent_clis.startup_load_error_title')}
               </h1>
-              <p className="max-h-48 overflow-auto break-words text-caption leading-relaxed text-secondary">
+              <ScrollArea
+                as="p"
+                inset="compact"
+                className="max-h-48"
+                viewportClassName="m-0 break-words text-caption leading-relaxed text-secondary"
+              >
                 {hostStatusFailed
                   ? (remoteControl.loadError ?? t('agent_clis.local_load_error'))
                   : (localizeAppError(runtime.actionError, tKey, t) ??
                     runtime.preparationError ??
                     t('agent_clis.local_load_error'))}
-              </p>
+              </ScrollArea>
               <div className="flex justify-end">
                 <button
                   type="button"

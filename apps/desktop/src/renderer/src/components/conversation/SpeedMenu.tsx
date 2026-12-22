@@ -11,6 +11,7 @@ import type {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 /** Session preference only; admitted Runs retain their frozen settings revision. */
 export function SpeedMenu({
@@ -201,47 +202,51 @@ export function SpeedMenu({
         }}
         onKeyDown={navigateChoices}
       >
-        <p className="pact-composer-menu-heading">
-          {t('conversation.speed_menu.heading', { role: roleLabel })}
-        </p>
-        {(['native', 'standard', 'fast'] as const).map((speed) => (
-          <button
-            key={speed}
-            type="button"
-            role="menuitemradio"
-            aria-checked={selected === speed}
-            data-speed={speed}
-            disabled={disabled || saving || (nativeOnly && speed !== 'native')}
-            onClick={() => void choose(speed)}
-            className="pact-composer-menu-item disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <span className="min-w-0 flex-1">
-              <span className="block font-medium">{speeds[speed].label}</span>
-              <span className="mt-0.5 block text-secondary">{speeds[speed].description}</span>
-            </span>
-            {selected === speed ? <Check aria-hidden="true" className="size-4 shrink-0" /> : null}
-          </button>
-        ))}
-        <div className="pact-composer-menu-detail" role="status">
-          {saving ? (
-            <>
-              <LoaderCircle aria-hidden="true" className="mr-1 inline size-3 animate-spin" />
-              {t('common.saving')}
-            </>
-          ) : (
-            <>
-              <p>
-                {nativeOnly
-                  ? t('conversation.speed_menu.native_only')
-                  : t('conversation.speed_menu.next_run')}
-              </p>
-              {pending ? (
-                <p className="mt-1">{t('conversation.speed_menu.current_keeps')}</p>
-              ) : null}
-              {fallback ? <p className="mt-1 text-status-warning-foreground">{fallback}</p> : null}
-            </>
-          )}
-        </div>
+        <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
+          <p className="pact-composer-menu-heading">
+            {t('conversation.speed_menu.heading', { role: roleLabel })}
+          </p>
+          {(['native', 'standard', 'fast'] as const).map((speed) => (
+            <button
+              key={speed}
+              type="button"
+              role="menuitemradio"
+              aria-checked={selected === speed}
+              data-speed={speed}
+              disabled={disabled || saving || (nativeOnly && speed !== 'native')}
+              onClick={() => void choose(speed)}
+              className="pact-composer-menu-item disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block font-medium">{speeds[speed].label}</span>
+                <span className="mt-0.5 block text-secondary">{speeds[speed].description}</span>
+              </span>
+              {selected === speed ? <Check aria-hidden="true" className="size-4 shrink-0" /> : null}
+            </button>
+          ))}
+          <div className="pact-composer-menu-detail" role="status">
+            {saving ? (
+              <>
+                <LoaderCircle aria-hidden="true" className="mr-1 inline size-3 animate-spin" />
+                {t('common.saving')}
+              </>
+            ) : (
+              <>
+                <p>
+                  {nativeOnly
+                    ? t('conversation.speed_menu.native_only')
+                    : t('conversation.speed_menu.next_run')}
+                </p>
+                {pending ? (
+                  <p className="mt-1">{t('conversation.speed_menu.current_keeps')}</p>
+                ) : null}
+                {fallback ? (
+                  <p className="mt-1 text-status-warning-foreground">{fallback}</p>
+                ) : null}
+              </>
+            )}
+          </div>
+        </ScrollArea>
       </div>
     </div>
   )

@@ -47,6 +47,7 @@ import type {
 import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { OpenInSplitButton } from './OpenInSplitButton'
 import { projectFileLanguage } from './project-file-language'
 import { readError } from './useWorkspaceChangesData'
@@ -305,8 +306,11 @@ export function WorkspaceChangesScopeBar({
 
   return (
     <div className="flex shrink-0 items-center justify-between gap-1.5 bg-surface-muted/70 px-2.5 pt-2 pb-2">
-      <div
-        className="inline-flex min-w-0 items-center gap-0.5 overflow-x-auto rounded-xl border border-border bg-surface p-0.5 text-[11.5px]"
+      <ScrollArea
+        axis="x"
+        inset="compact"
+        className="min-w-0 max-w-full rounded-xl border border-border bg-surface p-0.5 text-[11.5px]"
+        viewportClassName="inline-flex items-center gap-0.5"
         role="tablist"
         aria-label={t('changes.scope_aria')}
       >
@@ -364,7 +368,7 @@ export function WorkspaceChangesScopeBar({
             ) : null}
           </button>
         ) : null}
-      </div>
+      </ScrollArea>
       <div className="flex shrink-0 items-center gap-1">
         <button
           className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
@@ -1119,7 +1123,12 @@ export function WholeSessionDiffView({
           }`}
         >
           <div className="min-h-0 overflow-hidden">
-            <div className="max-h-56 space-y-0.5 overflow-y-auto rounded-xl border border-border bg-surface-raised p-1 text-caption shadow-sm">
+            <ScrollArea
+              axis="y"
+              inset="compact"
+              className="max-h-56 rounded-xl border border-border bg-surface-raised p-1 text-caption shadow-sm"
+              viewportClassName="space-y-0.5"
+            >
               {files.map((file) => {
                 const itemBadge = FILE_KIND_BADGE[file.kind]
                 const { name, directory } = splitFilePath(file.path)
@@ -1189,7 +1198,7 @@ export function WholeSessionDiffView({
                   {loadingMore ? t('changes.loading_more') : t('changes.load_more_files')}
                 </button>
               ) : null}
-            </div>
+            </ScrollArea>
           </div>
         </div>
 

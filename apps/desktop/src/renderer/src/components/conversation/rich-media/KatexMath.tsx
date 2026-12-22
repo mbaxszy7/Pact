@@ -2,6 +2,8 @@ import { renderToString } from 'katex'
 // oxlint-disable-next-line import/no-unassigned-import -- Offline bundled KaTeX styles & local fonts.
 import 'katex/dist/katex.min.css'
 
+import { ScrollArea } from '../../ui/ScrollArea'
+
 export type MathSegment =
   | { kind: 'text'; value: string; start: number; end: number }
   | { kind: 'math'; displayMode: boolean; expr: string; raw: string; start: number; end: number }
@@ -155,17 +157,8 @@ export function renderTextWithKatex(
     }
 
     const html = renderKatexHtml(segment.expr, segment.displayMode)
-    const WrapperTag = segment.displayMode ? 'span' : 'span'
-    return (
-      <WrapperTag
-        key={`m-${segment.start}`}
-        className={
-          segment.displayMode
-            ? 'my-2 block overflow-x-auto text-center'
-            : 'inline-block align-baseline'
-        }
-        data-pact-katex={segment.displayMode ? 'display' : 'inline'}
-      >
+    const content = (
+      <>
         {projectionStart !== undefined ? (
           <span
             className="sr-only"
@@ -180,7 +173,32 @@ export function renderTextWithKatex(
           // Offline KaTeX with trust: false (no raw HTML or javascript: links allowed).
           dangerouslySetInnerHTML={{ __html: html }}
         />
-      </WrapperTag>
+      </>
+    )
+    if (segment.displayMode) {
+      return (
+        <ScrollArea
+          key={`m-${segment.start}`}
+          hostAs="span"
+          as="span"
+          axis="x"
+          inset="compact"
+          className="my-2 flex w-full"
+          viewportClassName="block text-center"
+          data-pact-katex="display"
+        >
+          {content}
+        </ScrollArea>
+      )
+    }
+    return (
+      <span
+        key={`m-${segment.start}`}
+        className="inline-block align-baseline"
+        data-pact-katex="inline"
+      >
+        {content}
+      </span>
     )
   })
 }
