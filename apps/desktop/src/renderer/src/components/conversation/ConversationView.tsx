@@ -41,6 +41,7 @@ import type {
 
 import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import {
   composerHasContent,
@@ -1581,21 +1582,25 @@ export function ConversationView({
           </div>
         ) : null}
 
-        {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- The focusable Transcript region uses native wheel and keyboard scrolling. */}
-        <section
-          ref={transcriptRef}
+        <ScrollArea
+          as="section"
+          axis="both"
+          inset="sheet"
+          viewportRef={transcriptRef}
           data-pact-transcript
           data-pact-transcript-scroll
           // Keyboard focus lets PageUp/PageDown/Home/End operate the scroll region.
-          // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex
           tabIndex={0}
           aria-label={t('conversation.transcript.aria')}
-          className="min-h-0 flex-1 overflow-auto px-section pt-7 pb-8 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+          className="min-h-0 flex-1 px-section pt-7 pb-8"
+          viewportClassName="focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
           style={{ overflowAnchor: 'none' }}
+          hostProps={{
+            onPointerDownCapture: handleTranscriptPointerDown,
+            onWheelCapture: handleTranscriptWheel,
+          }}
           onFocusCapture={handleTranscriptFocusCapture}
           onBlurCapture={handleTranscriptBlurCapture}
-          onPointerDown={handleTranscriptPointerDown}
-          onWheel={handleTranscriptWheel}
           onKeyDown={handleTranscriptKeyDown}
           onScroll={handleTranscriptScroll}
         >
@@ -1847,7 +1852,7 @@ export function ConversationView({
               </p>
             ) : null}
           </div>
-        </section>
+        </ScrollArea>
 
         <ConversationTurnTimeline session={session} bindings={timelineBindings} />
 

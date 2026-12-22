@@ -2,6 +2,7 @@ import { Check, Copy } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
+import { ScrollArea } from '../../ui/ScrollArea'
 
 interface CodeBlockViewProps {
   rawCode: string
@@ -44,9 +45,14 @@ export function CodeBlockView({
 
   return (
     <div className="group/codeblock relative my-3">
-      <pre className="overflow-auto rounded-control border border-code-border bg-code-block-surface p-3 pr-10 font-mono text-code leading-relaxed text-code-foreground [&>code]:box-decoration-slice [&>code]:rounded-none [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[1em] [&>code]:text-inherit [&>code]:ring-0">
+      <ScrollArea
+        as="pre"
+        inset="compact"
+        className="rounded-control border border-code-border bg-code-block-surface p-3 pr-10"
+        viewportClassName="m-0 font-mono text-code leading-relaxed text-code-foreground [&>code]:box-decoration-slice [&>code]:rounded-none [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0 [&>code]:text-[1em] [&>code]:text-inherit [&>code]:ring-0"
+      >
         {renderedContent}
-      </pre>
+      </ScrollArea>
       <button
         type="button"
         aria-label={copied ? t('message.preview.copied_code') : t('message.preview.copy_code')}

@@ -40,6 +40,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 export const SIDEBAR_ACTION_CLASS =
   'grid size-7 shrink-0 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:opacity-55'
@@ -545,14 +546,16 @@ export function SidebarMenuPortal({
 }): React.JSX.Element {
   const { t } = useI18n()
   return createPortal(
-    <div
+    <ScrollArea
+      inset="compact"
+      hostRef={menuRef}
       id={id}
-      ref={menuRef}
       role="menu"
       tabIndex={-1}
       aria-label={t('nav.actions_aria')}
-      className={`fixed z-50 max-h-60 overflow-auto rounded-panel border border-border bg-menu-surface p-1 shadow-popover ${picker ? 'space-y-1' : ''}`}
-      style={anchoredOverlayStyle(anchor, 242, 240, point)}
+      className="fixed z-50 max-h-60 rounded-panel border border-border bg-menu-surface p-1 shadow-popover"
+      viewportClassName={picker ? 'space-y-1' : undefined}
+      hostProps={{ style: anchoredOverlayStyle(anchor, 242, 240, point) }}
       onKeyDown={(event) => {
         if (event.key === 'Escape' || event.key === 'Tab') {
           if (event.key === 'Escape') event.preventDefault()
@@ -578,7 +581,7 @@ export function SidebarMenuPortal({
       }}
     >
       {children}
-    </div>,
+    </ScrollArea>,
     document.body,
   )
 }
@@ -624,7 +627,7 @@ export function SidebarGroupEditorPortal({
     // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Escape closes the editor from any form control.
     <form
       ref={editorRef}
-      className="fixed z-50 overflow-auto rounded-panel border border-border bg-menu-surface px-3 pt-3 shadow-popover"
+      className="fixed z-50 flex flex-col overflow-hidden rounded-panel border border-border bg-menu-surface shadow-popover"
       style={anchoredOverlayStyle(anchor, 262, 168)}
       aria-label={isEdit ? t('nav.group_editor.edit_aria') : t('nav.group_editor.new_aria')}
       aria-busy={busy}
@@ -640,60 +643,62 @@ export function SidebarGroupEditorPortal({
         }
       }}
     >
-      <input
-        ref={resolvedInputRef}
-        className="h-9 w-full min-w-0 rounded-control border border-border bg-surface px-2.5 text-body text-primary caret-focus placeholder:text-secondary focus-visible:border-focus focus-visible:outline-offset-0"
-        aria-label={t('nav.group_editor.name_aria')}
-        aria-invalid={Boolean(error)}
-        maxLength={SESSION_GROUP_NAME_LIMIT}
-        placeholder={t('nav.group_editor.name_placeholder')}
-        value={name}
-        disabled={busy}
-        onChange={(event) => onNameChange(event.target.value)}
-      />
-      {error ? (
-        <p className="mt-1 text-caption text-danger" role="alert">
-          {error}
-        </p>
-      ) : null}
-      <fieldset
-        className="my-2 grid min-w-0 grid-cols-9"
-        aria-label={t('nav.group_editor.color_aria')}
-      >
-        {SESSION_GROUP_COLORS.map((swatch) => (
+      <ScrollArea inset="compact" className="min-h-0 flex-1 px-3 pt-3">
+        <input
+          ref={resolvedInputRef}
+          className="h-9 w-full min-w-0 rounded-control border border-border bg-surface px-2.5 text-body text-primary caret-focus placeholder:text-secondary focus-visible:border-focus focus-visible:outline-offset-0"
+          aria-label={t('nav.group_editor.name_aria')}
+          aria-invalid={Boolean(error)}
+          maxLength={SESSION_GROUP_NAME_LIMIT}
+          placeholder={t('nav.group_editor.name_placeholder')}
+          value={name}
+          disabled={busy}
+          onChange={(event) => onNameChange(event.target.value)}
+        />
+        {error ? (
+          <p className="mt-1 text-caption text-danger" role="alert">
+            {error}
+          </p>
+        ) : null}
+        <fieldset
+          className="my-2 grid min-w-0 grid-cols-9"
+          aria-label={t('nav.group_editor.color_aria')}
+        >
+          {SESSION_GROUP_COLORS.map((swatch) => (
+            <button
+              key={swatch}
+              type="button"
+              className="pact-group-color-choice hover:bg-surface-muted disabled:opacity-55"
+              data-group-color={swatch}
+              aria-label={t(`nav.color.${swatch}`)}
+              title={t(`nav.color.${swatch}`)}
+              aria-pressed={color === swatch}
+              disabled={busy}
+              onClick={() => onColorChange(swatch)}
+            >
+              <span aria-hidden="true" />
+            </button>
+          ))}
+        </fieldset>
+        <div className="-mx-3 flex items-center justify-end gap-2 border-t border-border px-3 py-2">
           <button
-            key={swatch}
             type="button"
-            className="pact-group-color-choice hover:bg-surface-muted disabled:opacity-55"
-            data-group-color={swatch}
-            aria-label={t(`nav.color.${swatch}`)}
-            title={t(`nav.color.${swatch}`)}
-            aria-pressed={color === swatch}
+            className="rounded-control px-2.5 py-1.5 text-caption text-secondary hover:bg-surface-muted"
             disabled={busy}
-            onClick={() => onColorChange(swatch)}
+            onClick={() => onCancel(true)}
           >
-            <span aria-hidden="true" />
+            {t('common.cancel')}
           </button>
-        ))}
-      </fieldset>
-      <div className="-mx-3 flex items-center justify-end gap-2 border-t border-border px-3 py-2">
-        <button
-          type="button"
-          className="rounded-control px-2.5 py-1.5 text-caption text-secondary hover:bg-surface-muted"
-          disabled={busy}
-          onClick={() => onCancel(true)}
-        >
-          {t('common.cancel')}
-        </button>
-        <button
-          type="submit"
-          className="inline-flex items-center gap-1.5 rounded-control bg-surface-inverse px-2.5 py-1.5 text-caption font-medium text-inverse disabled:opacity-55"
-          disabled={busy}
-        >
-          {busy ? <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" /> : null}
-          {isEdit ? t('nav.group_editor.save_changes') : t('nav.group_editor.create_group')}
-        </button>
-      </div>
+          <button
+            type="submit"
+            className="inline-flex items-center gap-1.5 rounded-control bg-surface-inverse px-2.5 py-1.5 text-caption font-medium text-inverse disabled:opacity-55"
+            disabled={busy}
+          >
+            {busy ? <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" /> : null}
+            {isEdit ? t('nav.group_editor.save_changes') : t('nav.group_editor.create_group')}
+          </button>
+        </div>
+      </ScrollArea>
     </form>,
     document.body,
   )
@@ -730,14 +735,14 @@ export function SidebarDissolveGroupDialog(props: {
         if (!busy) onCancel()
       }}
     >
-      <div className="min-h-0 overflow-y-auto p-section">
+      <ScrollArea axis="y" inset="compact" className="min-h-0 p-section">
         <h2 id={headingId} className="text-subtitle font-medium [overflow-wrap:anywhere]">
           {t('nav.dissolve.title', { name: groupName })}
         </h2>
         <p id={descId} className="mt-2 text-body text-secondary">
           {t('nav.dissolve.desc')}
         </p>
-      </div>
+      </ScrollArea>
       <div className="flex shrink-0 justify-end gap-group border-t border-border px-section py-group">
         <button
           ref={cancelRef}

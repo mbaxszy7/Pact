@@ -75,9 +75,11 @@
     opacity: 1;
   }
 
-  * {
-    scrollbar-color: var(--pact-scrollbar-thumb) transparent;
-    scrollbar-width: thin;
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-color: var(--pact-scrollbar-thumb) transparent;
+      scrollbar-width: thin;
+    }
   }
 
   ::-webkit-scrollbar {
@@ -96,6 +98,10 @@
 
   ::-webkit-scrollbar-thumb:hover {
     background: var(--pact-scrollbar-thumb-hover);
+  }
+
+  ::-webkit-scrollbar-thumb:active {
+    background: var(--pact-scrollbar-thumb-active);
   }
 
   ::-webkit-scrollbar-corner {
@@ -235,7 +241,9 @@
 
   .pact-skill-menu[data-open='true'],
   .pact-mention-menu[data-open='true'] {
-    display: block;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
     opacity: 1;
     transition-duration: 160ms;
   }
@@ -362,8 +370,8 @@
   }
 
   .pact-composer-popover {
-    overflow-y: auto;
-    padding: 0.5rem;
+    overflow: hidden;
+    padding: 0;
     border: 1px solid var(--pact-border);
     border-radius: var(--radius-panel);
     background: var(--pact-menu-surface);
@@ -382,6 +390,8 @@
   }
 
   .pact-composer-popover:popover-open {
+    display: flex;
+    flex-direction: column;
     opacity: 1;
     transform: none;
     transition-duration: 170ms;

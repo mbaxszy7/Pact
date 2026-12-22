@@ -12,6 +12,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { SessionDeletePreview, SessionWorktreeArchiveDisposition } from '@pact/contracts'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 // oxlint-disable-next-line import/no-unassigned-import -- Reuses ArchiveConfirmation dialog layout styles.
 import './archive-confirmation.css'
 
@@ -121,7 +122,11 @@ export function DeleteSessionConfirmation({
         </button>
       </div>
 
-      <div className="pact-archive-content">
+      <ScrollArea
+        inset="compact"
+        className="pact-archive-content"
+        viewportClassName="pact-archive-content-body"
+      >
         <p className="pact-archive-target text-body font-medium">{previewDisplayTitle}</p>
         {worktree ? (
           <p className="flex items-center gap-1.5 font-mono text-caption text-tertiary">
@@ -377,7 +382,7 @@ export function DeleteSessionConfirmation({
             </label>
           </fieldset>
         ) : null}
-      </div>
+      </ScrollArea>
 
       <div className="pact-archive-actions">
         <button

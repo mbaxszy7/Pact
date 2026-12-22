@@ -9,6 +9,7 @@ import {
 } from '../conversation/rich-media/html-sandbox'
 import { HtmlSandboxEmbed } from '../conversation/rich-media/HtmlSandboxEmbed'
 import { isHtmlFilePayloadWithinBudget } from '../conversation/rich-media/rich-media-types'
+import { ScrollArea } from '../ui/ScrollArea'
 
 export type HtmlViewportMode = 'desktop' | 'mobile'
 
@@ -80,12 +81,13 @@ export function ProjectHtmlViewer({
       ) : null}
 
       {/* Keep HtmlSandboxEmbed at a stable tree position so desktop/mobile toggles resize without remounting the iframe. */}
-      <div
+      <ScrollArea
+        enabled={isMobile}
+        inset="sheet"
         data-pact-html-mobile-stage={isMobile ? '' : undefined}
-        className={
-          isMobile
-            ? 'flex min-h-0 flex-1 items-start justify-center overflow-auto bg-canvas p-4'
-            : 'flex min-h-0 flex-1 flex-col overflow-hidden'
+        className={isMobile ? 'min-h-0 flex-1 bg-canvas p-4' : 'flex min-h-0 flex-1'}
+        viewportClassName={
+          isMobile ? 'flex items-start justify-center' : 'flex min-h-0 flex-1 flex-col'
         }
       >
         <div
@@ -116,7 +118,7 @@ export function ProjectHtmlViewer({
             />
           </div>
         </div>
-      </div>
+      </ScrollArea>
     </div>
   )
 }

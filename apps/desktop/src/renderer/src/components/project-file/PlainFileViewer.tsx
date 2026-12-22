@@ -4,6 +4,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ProjectFile } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { useTextareaScrollbars } from '../ui/ScrollArea'
 import { resolveFileLocation, type FileLocation } from './file-location'
 
 const LINE_HEIGHT = 24
@@ -19,6 +20,7 @@ export function PlainFileViewer({
   wrapLines: boolean
 }): React.JSX.Element {
   const { t } = useI18n()
+  const textareaHostRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const gutterRef = useRef<HTMLDivElement>(null)
   const source = useMemo(() => {
@@ -45,6 +47,14 @@ export function PlainFileViewer({
       content: source.content.slice(startOffset, endOffset),
     }
   }, [pageStartLine, source])
+
+  // Initialize OverlayScrollbars before jump-to-line so mount attachment never resets scrollTop or selection.
+  useTextareaScrollbars({
+    hostRef: textareaHostRef,
+    textareaRef,
+    axis: wrapLines ? 'y' : 'both',
+    contentKey: `${page.startLine}:${page.content.length}:${wrapLines ? 1 : 0}`,
+  })
 
   useLayoutEffect(() => {
     const textarea = textareaRef.current
@@ -117,19 +127,27 @@ export function PlainFileViewer({
             </div>
           </div>
         ) : null}
-        <textarea
-          ref={textareaRef}
-          className="min-h-0 min-w-0 flex-1 resize-none overflow-auto border-0 bg-surface p-0 font-mono text-code leading-6 text-primary outline-none focus-visible:outline-2 focus-visible:outline-focus"
-          aria-label={t('file.plain.source_aria', { path: file.relativePath })}
-          readOnly
-          spellCheck={false}
-          wrap={wrapLines ? 'soft' : 'off'}
-          style={{ tabSize: 4 }}
-          value={page.content}
-          onScroll={(event) => {
-            if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop
-          }}
-        />
+        <div
+          ref={textareaHostRef}
+          data-overlayscrollbars-initialize=""
+          data-pact-scroll-inset="sheet"
+          className="min-h-0 min-w-0 flex-1 bg-surface"
+        >
+          <textarea
+            ref={textareaRef}
+            data-pact-scroll-fallback={wrapLines ? 'y' : 'both'}
+            className="size-full resize-none border-0 bg-surface p-0 font-mono text-code leading-6 text-primary outline-none focus-visible:outline-2 focus-visible:outline-focus"
+            aria-label={t('file.plain.source_aria', { path: file.relativePath })}
+            readOnly
+            spellCheck={false}
+            wrap={wrapLines ? 'soft' : 'off'}
+            style={{ tabSize: 4 }}
+            value={page.content}
+            onScroll={(event) => {
+              if (gutterRef.current) gutterRef.current.scrollTop = event.currentTarget.scrollTop
+            }}
+          />
+        </div>
       </div>
       {source.lineStarts.length > NATIVE_PLAIN_LINE_LIMIT ? (
         <nav

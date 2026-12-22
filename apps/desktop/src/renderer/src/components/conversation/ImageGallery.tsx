@@ -5,6 +5,7 @@ import { createPortal } from 'react-dom'
 import type { ConversationImage } from '@pact/contracts/images'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { ImageThumbnail, useImageThumbnail } from './ConversationImages'
 import { loadOriginalImage, type ImageResource } from './image-client'
 
@@ -273,24 +274,31 @@ export function ImageGallery({
         </div>
         {images.length > 1 ? (
           <footer
-            className="flex shrink-0 justify-center gap-2 overflow-x-auto border-t border-border px-4 py-3"
+            className="shrink-0 border-t border-border"
             aria-label={t('conversation.images.filmstrip_aria')}
           >
-            {images.slice(filmStart, filmStart + 9).map((entry, offset) => (
-              <div
-                key={entry.id}
-                data-gallery-image-index={filmStart + offset}
-                className="size-12 shrink-0"
-              >
-                <ImageThumbnail
-                  sessionId={sessionId}
-                  image={entry}
-                  name={entry.name}
-                  selected={filmStart + offset === index}
-                  onOpen={() => navigate(filmStart + offset)}
-                />
-              </div>
-            ))}
+            <ScrollArea
+              axis="x"
+              inset="compact"
+              className="px-4 py-3"
+              viewportClassName="flex justify-center gap-2"
+            >
+              {images.slice(filmStart, filmStart + 9).map((entry, offset) => (
+                <div
+                  key={entry.id}
+                  data-gallery-image-index={filmStart + offset}
+                  className="size-12 shrink-0"
+                >
+                  <ImageThumbnail
+                    sessionId={sessionId}
+                    image={entry}
+                    name={entry.name}
+                    selected={filmStart + offset === index}
+                    onOpen={() => navigate(filmStart + offset)}
+                  />
+                </div>
+              ))}
+            </ScrollArea>
           </footer>
         ) : null}
       </div>

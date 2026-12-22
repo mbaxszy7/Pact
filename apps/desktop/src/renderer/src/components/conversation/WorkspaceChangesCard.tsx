@@ -4,6 +4,7 @@ import { useId, useState } from 'react'
 import type { WorkspaceChangeSet, WorkspaceFileChange } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 export interface WorkspaceChangesList {
   changeSetId: string
@@ -226,7 +227,12 @@ export function WorkspaceChangesCard({
         </div>
       </header>
       {files.length ? (
-        <ul className="mt-1 max-h-64 space-y-0.5 overflow-auto px-0.5 pb-0.5">
+        <ScrollArea
+          as="ul"
+          inset="compact"
+          className="mt-1 max-h-64 px-0.5 pb-0.5"
+          viewportClassName="space-y-0.5"
+        >
           {files.map((file) => {
             const badge = FILE_KIND_BADGE[file.kind]
             const { name, directory } = splitFilePath(file.path)
@@ -333,7 +339,7 @@ export function WorkspaceChangesCard({
               </li>
             )
           })}
-        </ul>
+        </ScrollArea>
       ) : null}
       {list?.error ? (
         <div

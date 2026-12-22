@@ -37,6 +37,7 @@ import {
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { hidePopoverSafely } from '../conversation/conversation-view-helpers'
+import { ScrollArea } from '../ui/ScrollArea'
 
 const ICON_LABEL_KEYS: Record<ProjectScriptIcon, Parameters<I18nRuntime['t']>[0]> = {
   play: 'scripts.icon.play',
@@ -642,8 +643,13 @@ export function ProjectScriptsMenuPopover({
       }
       style={anchorStyle}
     >
-      <div className="flex max-h-[min(22.5rem,calc(100dvh-7.5rem))] flex-col">
-        <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5">
+      <div className="flex max-h-[min(22.5rem,calc(100dvh-7.5rem))] flex-col p-2">
+        <ScrollArea
+          axis="y"
+          inset="compact"
+          className="min-h-0 flex-1 pr-0.5"
+          viewportClassName="flex flex-col gap-0.5"
+        >
           {scripts.map((script) => {
             const isPrimary = script.id === primaryScriptId
             const isRunning = runningScriptId === script.id
@@ -687,7 +693,7 @@ export function ProjectScriptsMenuPopover({
               </button>
             )
           })}
-        </div>
+        </ScrollArea>
         {onOpenManage ? (
           <div className="shrink-0">
             <div className="my-1 h-px bg-border" />
@@ -1135,7 +1141,12 @@ function ProjectScriptsModalBody({
           </button>
         </div>
 
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-3.5">
+        <ScrollArea
+          axis="y"
+          inset="compact"
+          className="min-h-0 flex-1 px-4 py-3.5"
+          viewportClassName="flex flex-col gap-4"
+        >
           {!loading && loadError ? (
             <p className="text-caption text-danger" role="alert">
               {loadError}
@@ -1278,7 +1289,12 @@ function ProjectScriptsModalBody({
                   <p className="text-caption text-tertiary">{t('scripts.pkg.not_found')}</p>
                 ) : (
                   <>
-                    <div className="flex max-h-40 flex-col gap-0.5 overflow-y-auto">
+                    <ScrollArea
+                      axis="y"
+                      inset="compact"
+                      className="max-h-40"
+                      viewportClassName="flex flex-col gap-0.5"
+                    >
                       {pkgScripts.map((item) => {
                         const added = isPkgScriptAdded(item)
                         const checked = !added && selectedPkgNames.has(item.name)
@@ -1322,7 +1338,7 @@ function ProjectScriptsModalBody({
                           </label>
                         )
                       })}
-                    </div>
+                    </ScrollArea>
                     {pkgError ? (
                       <p className="text-caption text-danger" role="alert">
                         {pkgError}
@@ -1470,7 +1486,7 @@ function ProjectScriptsModalBody({
               </div>
             </div>
           </form>
-        </div>
+        </ScrollArea>
       </div>
     </dialog>
   )

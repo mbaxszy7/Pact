@@ -19,6 +19,7 @@ import type { ActiveWorkspaceDiffTarget, WorkspaceViewProps } from './WorkspaceV
 import { WorkspaceHostScope } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ConversationView } from '../conversation/ConversationView'
+import { ScrollArea } from '../ui/ScrollArea'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { RemoteComposerConnectionNotice } from './RemoteWorkspaceBanner'
 import { SessionCreationView } from './SessionCreationView'
@@ -92,48 +93,60 @@ function WorkspaceContent({
   worktreeDelivery?: WorktreeDeliveryController | undefined
   onArchiveAndCleanWorktree: () => void
 }): ReactNode {
-  if (props.settingsPage && props.settingsView && (!selectedSession || creatingProject))
-    return props.settingsView
-  if (props.projectDefaultsView && (!selectedSession || creatingProject))
-    return props.projectDefaultsView
+  if (props.settingsPage && props.settingsView && (!selectedSession || creatingProject)) {
+    return (
+      <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+        {props.settingsView}
+      </ScrollArea>
+    )
+  }
+  if (props.projectDefaultsView && (!selectedSession || creatingProject)) {
+    return (
+      <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+        {props.projectDefaultsView}
+      </ScrollArea>
+    )
+  }
   if (creatingProject) {
     const activeCreationHostKey = props.remoteControl?.isRemoteActive
       ? props.remoteControl.activeHostKey
       : 'local'
     return (
-      <SessionCreationView
-        key={`${activeCreationHostKey}:${creatingProject.id}`}
-        project={creatingProject}
-        targetHostKey={activeCreationHostKey}
-        editorState={props.creationEditorState}
-        runtimePreparation={props.runtimePreparation}
-        loading={props.creationLoading}
-        creating={props.creatingSession}
-        error={props.sessionError}
-        onCancel={props.onCancelSessionCreation}
-        onRetry={() =>
-          props.onStartSession(creatingProject.id, props.creatingGroupId, { forceForm: true })
-        }
-        onCreate={(settings, worktree, options) =>
-          props.onCreateSession(creatingProject.id, settings, worktree, options)
-        }
-        onJumpToSession={(sessionId) => {
-          props.onCancelSessionCreation()
-          props.onSelectSession(sessionId)
-        }}
-        onOpenAppDefaults={() => props.onOpenSettings('session-defaults')}
-        onOpenProjectDefaults={
-          props.onOpenProjectDefaults
-            ? () =>
-                props.onOpenProjectDefaults!(creatingProject.id, {
-                  returnToCreate: true,
-                  targetHostKey: props.remoteControl?.isRemoteActive
-                    ? props.remoteControl.activeHostKey
-                    : 'local',
-                })
-            : undefined
-        }
-      />
+      <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+        <SessionCreationView
+          key={`${activeCreationHostKey}:${creatingProject.id}`}
+          project={creatingProject}
+          targetHostKey={activeCreationHostKey}
+          editorState={props.creationEditorState}
+          runtimePreparation={props.runtimePreparation}
+          loading={props.creationLoading}
+          creating={props.creatingSession}
+          error={props.sessionError}
+          onCancel={props.onCancelSessionCreation}
+          onRetry={() =>
+            props.onStartSession(creatingProject.id, props.creatingGroupId, { forceForm: true })
+          }
+          onCreate={(settings, worktree, options) =>
+            props.onCreateSession(creatingProject.id, settings, worktree, options)
+          }
+          onJumpToSession={(sessionId) => {
+            props.onCancelSessionCreation()
+            props.onSelectSession(sessionId)
+          }}
+          onOpenAppDefaults={() => props.onOpenSettings('session-defaults')}
+          onOpenProjectDefaults={
+            props.onOpenProjectDefaults
+              ? () =>
+                  props.onOpenProjectDefaults!(creatingProject.id, {
+                    returnToCreate: true,
+                    targetHostKey: props.remoteControl?.isRemoteActive
+                      ? props.remoteControl.activeHostKey
+                      : 'local',
+                  })
+              : undefined
+          }
+        />
+      </ScrollArea>
     )
   }
   if (selectedSession) {
@@ -150,7 +163,11 @@ function WorkspaceContent({
     const overlayView = props.settingsPage ? props.settingsView : props.projectDefaultsView
     return (
       <div className="relative h-full min-h-0 overflow-hidden">
-        {overlayView ? <div className="absolute inset-0 overflow-auto">{overlayView}</div> : null}
+        {overlayView ? (
+          <ScrollArea inset="sheet" className="absolute inset-0">
+            {overlayView}
+          </ScrollArea>
+        ) : null}
         <div
           className="h-full"
           style={{ opacity: overlayView ? 0 : 1 }}
@@ -300,34 +317,40 @@ function WorkspaceContent({
   }
   if (props.loading && props.projects.length === 0) {
     return (
-      <main
-        className="flex min-h-full items-center justify-center gap-group text-body text-secondary"
-        aria-busy="true"
-      >
-        <span className="primary-action-spinner" aria-hidden="true" /> <LoadingProjectsLabel />
-      </main>
+      <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+        <main
+          className="flex min-h-full items-center justify-center gap-group text-body text-secondary"
+          aria-busy="true"
+        >
+          <span className="primary-action-spinner" aria-hidden="true" /> <LoadingProjectsLabel />
+        </main>
+      </ScrollArea>
     )
   }
   if (activeProject) {
     return (
-      <ProjectReadyState
-        project={activeProject}
-        error={props.sessionError}
-        onCreate={() => props.onStartSession(activeProject.id)}
-        onRetry={props.onRetrySessions}
-      />
+      <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+        <ProjectReadyState
+          project={activeProject}
+          error={props.sessionError}
+          onCreate={() => props.onStartSession(activeProject.id)}
+          onRetry={props.onRetrySessions}
+        />
+      </ScrollArea>
     )
   }
   return (
-    <ProjectEmptyState
-      updateAvailable={props.updateAvailable ?? false}
-      adding={props.adding}
-      error={props.error}
-      onAddProject={props.onAddProject}
-      onOpenSettings={props.onOpenSettings}
-      onRetry={props.onRetry}
-      settingsButtonRef={props.settingsButtonRef}
-    />
+    <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+      <ProjectEmptyState
+        updateAvailable={props.updateAvailable ?? false}
+        adding={props.adding}
+        error={props.error}
+        onAddProject={props.onAddProject}
+        onOpenSettings={props.onOpenSettings}
+        onRetry={props.onRetry}
+        settingsButtonRef={props.settingsButtonRef}
+      />
+    </ScrollArea>
   )
 }
 

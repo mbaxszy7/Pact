@@ -1,4 +1,3 @@
-/* oxlint-disable jsx-a11y/no-noninteractive-tabindex -- The scrollable read-only diff region must accept keyboard scrolling. */
 import { defaultRangeExtractor, useVirtualizer } from '@tanstack/react-virtual'
 import gitDiffParser, { type Change } from 'gitdiff-parser'
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
@@ -6,6 +5,7 @@ import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import { WORKSPACE_PREVIEW_BYTES } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 type PatchRow = { kind: 'hunk'; content: string } | { kind: 'change'; change: Change }
 
@@ -21,7 +21,7 @@ export function RecordedPatchViewer({
   path: string
 }): React.JSX.Element {
   const { t } = useI18n()
-  const host = useRef<HTMLDivElement>(null)
+  const host = useRef<HTMLElement>(null)
   const { rows, longestLine } = useMemo(() => {
     if (
       contents.reduce((bytes, content) => bytes + new TextEncoder().encode(content).byteLength, 0) >
@@ -91,9 +91,13 @@ export function RecordedPatchViewer({
       : totalHeight
 
   return (
-    <section
-      ref={host}
-      className="h-full min-h-0 overflow-auto bg-surface font-mono text-code leading-[22px] text-primary select-text"
+    <ScrollArea
+      as="section"
+      axis="both"
+      inset="sheet"
+      viewportRef={host}
+      className="h-full min-h-0 bg-surface"
+      viewportClassName="font-mono text-code leading-[22px] text-primary select-text"
       tabIndex={0}
       aria-label={t('diff.recorded.aria', { path })}
       data-pact-recorded-diff
@@ -198,6 +202,6 @@ export function RecordedPatchViewer({
           )
         })}
       </div>
-    </section>
+    </ScrollArea>
   )
 }

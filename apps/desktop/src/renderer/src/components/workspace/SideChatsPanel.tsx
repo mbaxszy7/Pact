@@ -19,6 +19,7 @@ import { getCachedDateTimeFormat, type I18nRuntime } from '@pact/i18n'
 import type { useSideChats } from './useSideChats'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { SideChatStage } from './SideChatStage'
 
 const SIDE_CHAT_ROW_HEIGHT = 84
@@ -326,9 +327,12 @@ function SideChatsListView({
         </header>
       )}
 
-      <div
-        ref={scrollRef}
-        className="relative min-h-0 flex-1 overflow-y-auto px-2 py-2"
+      <ScrollArea
+        axis="y"
+        inset="sheet"
+        viewportRef={scrollRef}
+        className="min-h-0 flex-1 px-2 py-2"
+        viewportClassName="relative"
         onScroll={(event) => {
           const nextTop = event.currentTarget.scrollTop
           scrollTopsRef.current.set(parentSessionId, nextTop)
@@ -480,7 +484,7 @@ function SideChatsListView({
             })}
           </div>
         )}
-      </div>
+      </ScrollArea>
     </div>
   )
 }

@@ -7,6 +7,7 @@ import type { PlanTextSelection } from './CollaborationReview'
 import type { PlanStatusTone } from './conversation-view-helpers'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { CollaborationDocumentView } from './CollaborationDocumentView'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 
@@ -182,11 +183,12 @@ export function CurrentPlanPanel({
           </button>
         </div>
       </header>
-      <div
-        ref={scrollRef}
+      <ScrollArea
+        inset="sheet"
+        viewportRef={scrollRef}
         data-pact-context-scroll
         style={{ overflowAnchor: 'none' }}
-        className="min-h-0 flex-1 overflow-auto px-panel py-panel"
+        className="min-h-0 flex-1 px-panel py-panel"
       >
         {error ? (
           <div role="alert" className="max-w-[70ch] text-caption text-secondary">
@@ -282,11 +284,14 @@ export function CurrentPlanPanel({
             {t('conversation.plan_panel.no_plan')}
           </div>
         )}
-      </div>
+      </ScrollArea>
       {comments ? (
-        <div className="max-h-[45%] shrink-0 overflow-auto border-t border-border bg-surface-raised p-panel">
+        <ScrollArea
+          inset="compact"
+          className="max-h-[45%] shrink-0 border-t border-border bg-surface-raised p-panel"
+        >
           {comments}
-        </div>
+        </ScrollArea>
       ) : null}
     </section>
   )

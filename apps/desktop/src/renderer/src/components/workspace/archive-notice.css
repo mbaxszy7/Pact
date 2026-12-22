@@ -51,12 +51,15 @@
     margin: 0;
     padding: 0 18px;
     list-style: none;
-    overflow: auto;
     overscroll-behavior: contain;
     min-height: 0;
     border-top: 1px solid var(--pact-border);
   }
-  .pact-archive-result-list > li + li {
+  .pact-archive-result-list-viewport {
+    margin: 0;
+    list-style: none;
+  }
+  .pact-archive-result-list-viewport > li + li {
     border-top: 1px solid var(--pact-border);
   }
   .pact-archive-result-row {

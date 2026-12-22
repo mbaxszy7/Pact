@@ -7,6 +7,7 @@ import type { I18nRuntime } from '@pact/i18n'
 import type { ComposerTerminalAttachmentDraft } from './conversation-draft-helpers'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 const textEncoder = new TextEncoder()
 
@@ -281,7 +282,12 @@ export function ComposerTerminalChips({
               </button>
             </span>
           </div>
-          <div className="max-h-40 overflow-y-auto bg-code-block px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-code-foreground">
+          <ScrollArea
+            axis="y"
+            inset="compact"
+            className="max-h-40 bg-code-block px-3 py-2.5"
+            viewportClassName="font-mono text-[11.5px] leading-relaxed text-code-foreground"
+          >
             {previewItem.tailStatus === 'loading' && previewItem.capturedText === undefined ? (
               <span className="inline-flex items-center gap-1.5 text-tertiary">
                 <LoaderCircle aria-hidden="true" className="size-3 animate-spin" />
@@ -299,7 +305,7 @@ export function ComposerTerminalChips({
             ) : (
               <span className="text-tertiary">{t('conversation.terminal.preview_empty')}</span>
             )}
-          </div>
+          </ScrollArea>
         </section>
       ) : null}
 
@@ -479,9 +485,12 @@ export function SentTerminalAttachmentCards({
               </span>
             </button>
             {open ? (
-              <div
+              <ScrollArea
+                axis="y"
+                inset="compact"
                 data-pact-sent-terminal-body={snap.terminalId}
-                className="max-h-44 overflow-y-auto border-t border-border bg-code-block px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-code-foreground"
+                className="max-h-44 border-t border-border bg-code-block px-2.5 py-2"
+                viewportClassName="font-mono text-[11.5px] leading-relaxed text-code-foreground"
               >
                 {snap.excerpt ? (
                   <pre className="m-0 whitespace-pre-wrap break-words font-mono">
@@ -490,7 +499,7 @@ export function SentTerminalAttachmentCards({
                 ) : (
                   <span className="text-tertiary">{t('conversation.terminal.snapshot_empty')}</span>
                 )}
-              </div>
+              </ScrollArea>
             ) : null}
           </div>
         )

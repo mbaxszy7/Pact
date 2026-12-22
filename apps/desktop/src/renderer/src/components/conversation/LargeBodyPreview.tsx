@@ -7,6 +7,7 @@ import type {
 } from './conversation-window'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 export function LargeMessagePreview({ preview }: { preview: string }): React.JSX.Element {
   const { t } = useI18n()
@@ -46,8 +47,12 @@ export function LargeActivityPreview({
           kb: formatters.formatNumber(Math.ceil(source.bodyBytes / 1024)),
         })}
       </p>
-      <pre
-        className={`${complete ? 'max-h-80 overflow-auto' : 'max-h-40 overflow-hidden'} whitespace-pre-wrap break-words rounded-control bg-surface-muted p-2 font-mono text-caption leading-relaxed text-primary`}
+      <ScrollArea
+        as="pre"
+        inset="compact"
+        enabled={complete}
+        className={`${complete ? 'max-h-80' : 'max-h-40'} rounded-control bg-surface-muted p-2`}
+        viewportClassName="m-0 whitespace-pre-wrap break-words font-mono text-caption leading-relaxed text-primary"
         aria-label={
           complete
             ? t('conversation.large_body.full_detail_aria')
@@ -55,7 +60,7 @@ export function LargeActivityPreview({
         }
       >
         {complete ? expanded?.text : source.preview}
-      </pre>
+      </ScrollArea>
       {matching && expanded?.error ? (
         <p className="text-danger" role="alert">
           {expanded.error}

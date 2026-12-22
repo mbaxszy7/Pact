@@ -17,6 +17,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { replaceComposerDocument, type ComposerDocument } from './composer-document'
 
 export interface ComposerQuoteChip {
@@ -732,97 +733,99 @@ export function ComposerReadOnlyThreadPicker({
               }
               closeMenu(false)
             }}
-            className="z-50 overflow-y-auto rounded-xl border border-border-strong bg-surface-raised p-1.5 shadow-popover"
+            className="z-50 overflow-hidden rounded-xl border border-border-strong bg-surface-raised shadow-popover"
           >
-            <button
-              type="button"
-              role="menuitemradio"
-              aria-checked={!isBound}
-              disabled={disabled}
-              data-pact-readonly-thread-option="new"
-              onClick={() => {
-                onSelect(undefined)
-                closeMenu(true)
-              }}
-              className={`flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${
-                !isBound ? 'font-medium text-primary' : 'text-secondary'
-              }`}
-            >
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <span className="truncate text-[12.5px] leading-snug">
-                  {t('conversation.context_mode.new_chat')}
-                </span>
-                <span className="truncate text-[11px] font-normal text-tertiary">
-                  {t('conversation.context_mode.new_chat_desc')}
-                </span>
-              </span>
-              {!isBound ? (
-                <Check
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 text-focus"
-                  strokeWidth={2.2}
-                />
-              ) : null}
-            </button>
-
-            {threads.length > 0 ? <hr className="mx-1.5 my-1 h-px border-0 bg-border" /> : null}
-
-            {threads.map((thread) => {
-              const selected = selectedRunId === thread.runId
-              const threadUnavailable = Boolean(thread.unavailable)
-              const relativeAge = formatCompactRelativeAge(thread.updatedAt, formatters, t)
-              return (
-                <button
-                  key={thread.runId}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  aria-disabled={threadUnavailable ? 'true' : undefined}
-                  disabled={disabled || threadUnavailable}
-                  data-pact-readonly-thread-option={thread.runId}
-                  data-pact-readonly-thread-unavailable={threadUnavailable ? 'true' : undefined}
-                  title={thread.title}
-                  onClick={() => {
-                    if (threadUnavailable) return
-                    onSelect(thread.runId)
-                    closeMenu(true)
-                  }}
-                  className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-focus ${
-                    threadUnavailable
-                      ? 'cursor-not-allowed opacity-55 text-secondary'
-                      : `cursor-pointer hover:bg-row-hover hover:text-primary disabled:cursor-default disabled:opacity-45 ${
-                          selected ? 'font-medium text-primary' : 'text-secondary'
-                        }`
-                  }`}
-                >
-                  <span className="min-w-0 flex-1 truncate text-[12.5px] leading-snug">
-                    {thread.title}
+            <ScrollArea axis="y" inset="compact" className="max-h-[inherit] p-1.5">
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={!isBound}
+                disabled={disabled}
+                data-pact-readonly-thread-option="new"
+                onClick={() => {
+                  onSelect(undefined)
+                  closeMenu(true)
+                }}
+                className={`flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${
+                  !isBound ? 'font-medium text-primary' : 'text-secondary'
+                }`}
+              >
+                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <span className="truncate text-[12.5px] leading-snug">
+                    {t('conversation.context_mode.new_chat')}
                   </span>
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    {threadUnavailable ? (
-                      <span
-                        data-pact-readonly-thread-unavailable-badge
-                        className="rounded-pill border border-status-warning/30 bg-status-warning-muted px-2 py-0.5 text-[11px] font-medium text-status-warning-foreground"
-                      >
-                        {t('conversation.context_mode.thread_unavailable')}
-                      </span>
-                    ) : null}
-                    {relativeAge ? (
-                      <span className="text-[11px] font-normal tabular-nums text-tertiary">
-                        {relativeAge}
-                      </span>
-                    ) : null}
-                    {selected ? (
-                      <Check
-                        aria-hidden="true"
-                        className="size-3.5 shrink-0 text-focus"
-                        strokeWidth={2.2}
-                      />
-                    ) : null}
+                  <span className="truncate text-[11px] font-normal text-tertiary">
+                    {t('conversation.context_mode.new_chat_desc')}
                   </span>
-                </button>
-              )
-            })}
+                </span>
+                {!isBound ? (
+                  <Check
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-focus"
+                    strokeWidth={2.2}
+                  />
+                ) : null}
+              </button>
+
+              {threads.length > 0 ? <hr className="mx-1.5 my-1 h-px border-0 bg-border" /> : null}
+
+              {threads.map((thread) => {
+                const selected = selectedRunId === thread.runId
+                const threadUnavailable = Boolean(thread.unavailable)
+                const relativeAge = formatCompactRelativeAge(thread.updatedAt, formatters, t)
+                return (
+                  <button
+                    key={thread.runId}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    aria-disabled={threadUnavailable ? 'true' : undefined}
+                    disabled={disabled || threadUnavailable}
+                    data-pact-readonly-thread-option={thread.runId}
+                    data-pact-readonly-thread-unavailable={threadUnavailable ? 'true' : undefined}
+                    title={thread.title}
+                    onClick={() => {
+                      if (threadUnavailable) return
+                      onSelect(thread.runId)
+                      closeMenu(true)
+                    }}
+                    className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-focus ${
+                      threadUnavailable
+                        ? 'cursor-not-allowed opacity-55 text-secondary'
+                        : `cursor-pointer hover:bg-row-hover hover:text-primary disabled:cursor-default disabled:opacity-45 ${
+                            selected ? 'font-medium text-primary' : 'text-secondary'
+                          }`
+                    }`}
+                  >
+                    <span className="min-w-0 flex-1 truncate text-[12.5px] leading-snug">
+                      {thread.title}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      {threadUnavailable ? (
+                        <span
+                          data-pact-readonly-thread-unavailable-badge
+                          className="rounded-pill border border-status-warning/30 bg-status-warning-muted px-2 py-0.5 text-[11px] font-medium text-status-warning-foreground"
+                        >
+                          {t('conversation.context_mode.thread_unavailable')}
+                        </span>
+                      ) : null}
+                      {relativeAge ? (
+                        <span className="text-[11px] font-normal tabular-nums text-tertiary">
+                          {relativeAge}
+                        </span>
+                      ) : null}
+                      {selected ? (
+                        <Check
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-focus"
+                          strokeWidth={2.2}
+                        />
+                      ) : null}
+                    </span>
+                  </button>
+                )
+              })}
+            </ScrollArea>
           </div>
         ) : null}
       </div>

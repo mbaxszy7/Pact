@@ -14,6 +14,7 @@ import { createPortal } from 'react-dom'
 import { agentDisplayName, skillSelectionsSchema, type SkillSelection } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { usePactScrollbars } from '../ui/ScrollArea'
 import {
   assertComposerEditCapacity,
   assertComposerEditLengths,
@@ -125,6 +126,9 @@ export function ComposerEditor({
 }): React.JSX.Element {
   const { t } = useI18n()
   const hostRef = useRef<HTMLDivElement>(null)
+  const scrollHostRef = useRef<HTMLDivElement>(null)
+  // Attach OverlayScrollbars before child/parent layout effects so handoff focus/caret is preserved.
+  usePactScrollbars({ hostRef: scrollHostRef, viewportRef: hostRef, axis: 'y' })
   const model = useRef(value)
   const callbacks = useRef({
     onChange,
@@ -1294,22 +1298,31 @@ export function ComposerEditor({
   return (
     <>
       <div
-        ref={hostRef}
-        contentEditable={!disabled}
-        suppressContentEditableWarning
-        data-placeholder={placeholder}
-        className="pact-composer-editor min-h-16 max-h-36 min-w-0 flex-1 overflow-y-auto bg-transparent px-2 py-2 text-composer leading-[1.58] whitespace-pre-wrap break-words text-primary outline-none"
-        aria-label={t('conversation.composer.message_aria')}
-        aria-disabled={disabled}
-        role="combobox"
-        tabIndex={0}
-        aria-autocomplete="list"
-        aria-expanded={expanded}
-        aria-controls={controls}
-        aria-activedescendant={activeDescendant}
-        aria-describedby={describedBy}
-        data-history-revision={historyRevision}
-      />
+        ref={scrollHostRef}
+        data-overlayscrollbars-initialize=""
+        data-pact-scroll-inset="compact"
+        className="min-h-16 max-h-36 min-w-0 flex-1 bg-transparent px-2 py-2"
+      >
+        <div
+          ref={hostRef}
+          contentEditable={!disabled}
+          suppressContentEditableWarning
+          data-placeholder={placeholder}
+          data-overlayscrollbars-contents=""
+          data-pact-scroll-fallback="y"
+          className="pact-composer-editor min-h-16 min-w-0 flex-1 bg-transparent text-composer leading-[1.58] whitespace-pre-wrap break-words text-primary outline-none"
+          aria-label={t('conversation.composer.message_aria')}
+          aria-disabled={disabled}
+          role="combobox"
+          tabIndex={0}
+          aria-autocomplete="list"
+          aria-expanded={expanded}
+          aria-controls={controls}
+          aria-activedescendant={activeDescendant}
+          aria-describedby={describedBy}
+          data-history-revision={historyRevision}
+        />
+      </div>
       {atoms.map((atom) =>
         createPortal(
           'agentId' in atom.token ? (

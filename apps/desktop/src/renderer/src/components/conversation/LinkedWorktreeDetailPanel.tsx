@@ -10,6 +10,7 @@ import type {
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { useWorktreeDelivery, WorktreeDeliveryModal } from '../project-file/WorktreeDeliveryModals'
+import { ScrollArea } from '../ui/ScrollArea'
 import { agentName, speakerCrestClasses } from './conversation-view-helpers'
 
 export interface LinkedWorktreeDetailPanelProps {
@@ -392,7 +393,12 @@ export function LinkedWorktreeDetailPanel({
         </div>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3">
+      <ScrollArea
+        axis="y"
+        inset="sheet"
+        className="min-h-0 flex-1 px-3.5 py-3"
+        viewportClassName="flex flex-col gap-3"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-secondary">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {live?.leadAgentId ? (
@@ -515,7 +521,12 @@ export function LinkedWorktreeDetailPanel({
                 })}
               </div>
               {diffPreviewLines.length > 0 ? (
-                <pre className="max-h-72 overflow-auto p-2.5 font-mono text-[11.5px] leading-relaxed">
+                <ScrollArea
+                  as="pre"
+                  inset="compact"
+                  className="max-h-72 p-2.5"
+                  viewportClassName="m-0 font-mono text-[11.5px] leading-relaxed"
+                >
                   {diffPreviewLines.map((line) => {
                     const cls =
                       line.kind === 'add'
@@ -529,12 +540,12 @@ export function LinkedWorktreeDetailPanel({
                       </div>
                     )
                   })}
-                </pre>
+                </ScrollArea>
               ) : null}
             </div>
           )}
         </div>
-      </div>
+      </ScrollArea>
 
       <footer className="shrink-0 border-t border-border bg-surface px-3.5 py-2.5">
         {isArchived ? (

@@ -11,6 +11,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
+import { ScrollArea } from '../../ui/ScrollArea'
 import { DefaultPermissionCard, settingsHaveWritableRole } from './DefaultPermissionCard'
 import {
   deriveAgentAvailability,
@@ -295,9 +296,9 @@ export function DefaultSessionOnboardingView(
           <span className="text-caption text-tertiary">{t('session_settings.final_setup')}</span>
         </div>
       </header>
-      <div className="min-h-0 flex-1 overflow-auto bg-surface">
+      <ScrollArea inset="sheet" className="min-h-0 flex-1 bg-surface">
         <DefaultSessionSettingsView {...props} firstUse />
-      </div>
+      </ScrollArea>
     </section>
   )
 }

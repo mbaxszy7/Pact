@@ -15,6 +15,7 @@ import type { I18nRuntime } from '@pact/i18n'
 import type { WorktreeDeliveryModalMode } from './WorktreeDeliveryBar'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 const secondaryButtonClass =
   'pact-pressable inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-control px-3 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40'
@@ -358,7 +359,12 @@ export function WorktreeDeliveryModal({
         </button>
       </div>
 
-      <div className="mt-4 max-h-[60vh] space-y-3 overflow-y-auto text-caption">
+      <ScrollArea
+        axis="y"
+        inset="compact"
+        className="mt-4 max-h-[60vh] text-caption"
+        viewportClassName="space-y-3"
+      >
         {loading && !status ? (
           <output className="flex items-center gap-2 py-2 text-secondary">
             <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
@@ -506,13 +512,19 @@ export function WorktreeDeliveryModal({
                 </span>
               </div>
               {status.conflictPaths.length > 0 ? (
-                <ul className="max-h-32 space-y-1 overflow-y-auto rounded-lg bg-black/10 p-2 font-mono text-[11.5px]">
+                <ScrollArea
+                  as="ul"
+                  axis="y"
+                  inset="compact"
+                  className="max-h-32 rounded-lg bg-black/10 p-2 font-mono text-[11.5px]"
+                  viewportClassName="space-y-1"
+                >
                   {status.conflictPaths.map((path) => (
                     <li key={path} className="truncate" title={path}>
                       {path}
                     </li>
                   ))}
-                </ul>
+                </ScrollArea>
               ) : null}
               <p className="leading-relaxed opacity-90">
                 {t('delivery.modal.rebase_hint_prefix')}
@@ -641,7 +653,7 @@ export function WorktreeDeliveryModal({
             {error}
           </p>
         ) : null}
-      </div>
+      </ScrollArea>
 
       <div className="mt-5 flex justify-end gap-2 border-t border-border pt-4">
         <button type="button" className={secondaryButtonClass} disabled={busy} onClick={onClose}>

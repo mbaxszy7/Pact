@@ -4,6 +4,7 @@ import { useEffect, useId, useRef } from 'react'
 import { agentDisplayName, type CollaborationTask, type RuntimeAgentId } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 interface TaskReplacementConfirmationProps {
   task: CollaborationTask
@@ -91,7 +92,11 @@ export function TaskReplacementConfirmation({
           <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
         </button>
       </div>
-      <div className="pact-archive-content">
+      <ScrollArea
+        inset="compact"
+        className="pact-archive-content"
+        viewportClassName="pact-archive-content-body"
+      >
         <p className="pact-archive-target text-body font-medium">
           {t('conversation.replacement.current_task', { kind: task.kind })}
           {task.task ? ` · ${task.task}` : ''}
@@ -118,7 +123,7 @@ export function TaskReplacementConfirmation({
             {error}
           </p>
         ) : null}
-      </div>
+      </ScrollArea>
       <div className="pact-archive-actions">
         <button
           ref={cancelRef}

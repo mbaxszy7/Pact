@@ -22,6 +22,7 @@ import {
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { hidePopoverSafely } from '../conversation/conversation-view-helpers'
+import { ScrollArea } from '../ui/ScrollArea'
 import { ProjectScriptsSplitButton } from './ProjectScriptsControl'
 import {
   attachTerminalViewToSlot,
@@ -860,50 +861,54 @@ export function TerminalPanel({
                     className="pact-project-popover pact-composer-popover !w-64"
                     style={{ positionAnchor: `--${createMenuId}` }}
                   >
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="pact-composer-menu-item"
-                      onClick={() => {
-                        hidePopoverSafely(createMenuRef.current)
-                        onCreateTab()
-                      }}
-                    >
-                      <GitBranch
-                        aria-hidden="true"
-                        className="size-4 shrink-0 text-focus"
-                        strokeWidth={1.75}
-                      />
-                      <span className="min-w-0 text-left">
-                        <span className="block font-medium">{t('terminal.dir_menu.worktree')}</span>
-                        <span className="block truncate font-mono text-[11px] text-secondary">
-                          {t('terminal.dir_menu.worktree_default', {
-                            branch: activeWorktreeBranch,
-                          })}
+                    <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="pact-composer-menu-item"
+                        onClick={() => {
+                          hidePopoverSafely(createMenuRef.current)
+                          onCreateTab()
+                        }}
+                      >
+                        <GitBranch
+                          aria-hidden="true"
+                          className="size-4 shrink-0 text-focus"
+                          strokeWidth={1.75}
+                        />
+                        <span className="min-w-0 text-left">
+                          <span className="block font-medium">
+                            {t('terminal.dir_menu.worktree')}
+                          </span>
+                          <span className="block truncate font-mono text-[11px] text-secondary">
+                            {t('terminal.dir_menu.worktree_default', {
+                              branch: activeWorktreeBranch,
+                            })}
+                          </span>
                         </span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="pact-composer-menu-item"
-                      onClick={() => {
-                        hidePopoverSafely(createMenuRef.current)
-                        onCreateMainTab()
-                      }}
-                    >
-                      <Folder
-                        aria-hidden="true"
-                        className="size-4 shrink-0 text-secondary"
-                        strokeWidth={1.75}
-                      />
-                      <span className="min-w-0 text-left">
-                        <span className="block font-medium">{t('terminal.dir_menu.main')}</span>
-                        <span className="block text-[11px] text-tertiary">
-                          {t('terminal.dir_menu.project_root')}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="pact-composer-menu-item"
+                        onClick={() => {
+                          hidePopoverSafely(createMenuRef.current)
+                          onCreateMainTab()
+                        }}
+                      >
+                        <Folder
+                          aria-hidden="true"
+                          className="size-4 shrink-0 text-secondary"
+                          strokeWidth={1.75}
+                        />
+                        <span className="min-w-0 text-left">
+                          <span className="block font-medium">{t('terminal.dir_menu.main')}</span>
+                          <span className="block text-[11px] text-tertiary">
+                            {t('terminal.dir_menu.project_root')}
+                          </span>
                         </span>
-                      </span>
-                    </button>
+                      </button>
+                    </ScrollArea>
                   </div>
                 </>
               ) : null}

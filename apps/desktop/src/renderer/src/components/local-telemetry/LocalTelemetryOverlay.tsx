@@ -21,6 +21,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { useLocalTelemetry, type LocalTelemetryFlow } from './useLocalTelemetry'
 
 const CATEGORIES: readonly {
@@ -218,7 +219,12 @@ function LocalTelemetryOverlayView({
           </div>
 
           {/* Body */}
-          <div className="flex flex-col gap-4 overflow-y-auto px-5 py-4">
+          <ScrollArea
+            axis="y"
+            inset="compact"
+            className="min-h-0 flex-1 px-5 py-4"
+            viewportClassName="flex flex-col gap-4"
+          >
             {/* Screenshots strip */}
             <div>
               <div className="mb-2 flex items-baseline justify-between gap-2">
@@ -369,7 +375,7 @@ function LocalTelemetryOverlayView({
               <Lock aria-hidden="true" className="mt-0.5 size-3 shrink-0" strokeWidth={1.75} />
               <span>{t('local_telemetry.privacy_summary')}</span>
             </div>
-          </div>
+          </ScrollArea>
 
           {/* Footer actions */}
           <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border bg-surface-muted/45 px-5 py-3">

@@ -46,6 +46,7 @@ import type { SettingsPage } from './SettingsNavigation'
 import type { SessionWorkspaceFlow } from './useSessionWorkspace'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { ProviderUsagePanel } from './ProviderUsagePanel'
 import {
   appendRemoteHostRows,
@@ -1329,10 +1330,13 @@ export function ProjectNavigation({
         />
       )}
       {/* Events delegate to the real navigation buttons. */}
-      {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
-      <nav
-        ref={scrollRef}
-        className="relative mt-group min-h-0 flex-1 overflow-y-auto overflow-x-hidden"
+      <ScrollArea
+        as="nav"
+        axis="y"
+        inset="compact"
+        viewportRef={scrollRef}
+        className="mt-group min-h-0 flex-1"
+        viewportClassName="relative"
         aria-label={t('nav.tree_aria')}
         onScroll={() => {
           const focused = document.activeElement
@@ -1767,7 +1771,7 @@ export function ProjectNavigation({
           })}
           {bottom > 0 && <li aria-hidden="true" style={{ height: bottom }} />}
         </ul>
-      </nav>
+      </ScrollArea>
 
       {menu && renderMenu(menu)}
       {editor && renderEditor(editor)}

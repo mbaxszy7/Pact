@@ -1,0 +1,227 @@
+/*
+ * Pact unified cross-platform overlay scrollbars (.os-theme-pact) plus visual
+ * alignment for Monaco Editor and xterm.js 6 built-in overlay scrollbars.
+ *
+ * Design invariants:
+ * - Zero layout footprint on Windows, macOS, and Linux (no horizontal content shift).
+ * - Always transparent track (zero gray slot/pipe on hover or drag).
+ * - Two-stage feedback:
+ *   1. Scrolling or hovering the 12px edge hit-zone gently fades in a 5px pill.
+ *   2. Directly hovering the pill (aided by an invisible pointer cushion) or
+ *      dragging swells it modestly to 6.5px / 7px with softened tone deepening.
+ */
+@layer base {
+  [data-pact-scroll-fallback='both']:not([data-overlayscrollbars-viewport]) {
+    overflow: auto;
+  }
+
+  [data-pact-scroll-fallback='y']:not([data-overlayscrollbars-viewport]) {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  [data-pact-scroll-fallback='x']:not([data-overlayscrollbars-viewport]) {
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  [data-overlayscrollbars-viewport~='scrollbarHidden']::-webkit-scrollbar,
+  [data-overlayscrollbars-viewport~='scrollbarHidden']::-webkit-scrollbar-corner {
+    display: none !important;
+    width: 0 !important;
+    height: 0 !important;
+  }
+}
+
+@layer components {
+  [data-overlayscrollbars~='host'] {
+    min-width: 0;
+  }
+
+  [data-overlayscrollbars-viewport]:not([data-overlayscrollbars]) {
+    max-height: inherit;
+  }
+
+  .os-scrollbar.os-theme-pact {
+    box-sizing: border-box;
+    z-index: 16;
+    --os-size: 12px;
+    --os-padding-perpendicular: 3px;
+    --os-padding-axis: 6px;
+    --os-track-border-radius: 9999px;
+    --os-track-bg: transparent;
+    --os-track-bg-hover: transparent;
+    --os-track-bg-active: transparent;
+    --os-track-border: none;
+    --os-track-border-hover: none;
+    --os-track-border-active: none;
+    --os-handle-border-radius: 9999px;
+    --os-handle-bg: var(--pact-scrollbar-thumb);
+    --os-handle-bg-hover: var(--pact-scrollbar-thumb-hover);
+    --os-handle-bg-active: var(--pact-scrollbar-thumb-active);
+    --os-handle-border: none;
+    --os-handle-border-hover: none;
+    --os-handle-border-active: none;
+    --os-handle-min-size: 32px;
+    --os-handle-max-size: none;
+    --os-handle-perpendicular-size: 5px;
+    /* Keep track-edge hover at 5px; only direct handle hover/drag swells. */
+    --os-handle-perpendicular-size-hover: 5px;
+    --os-handle-perpendicular-size-active: 7px;
+    --os-handle-interactive-area-offset: 4px;
+    transition: opacity 320ms var(--ease-silk-out);
+  }
+
+  [data-pact-scroll-inset='sheet'] > .os-scrollbar.os-theme-pact {
+    --os-padding-axis: 10px;
+  }
+
+  [data-pact-scroll-inset='compact'] > .os-scrollbar.os-theme-pact {
+    --os-size: 10px;
+    --os-padding-perpendicular: 2px;
+    --os-padding-axis: 4px;
+    --os-handle-min-size: 24px;
+    --os-handle-perpendicular-size: 4.5px;
+    --os-handle-perpendicular-size-hover: 4.5px;
+    --os-handle-perpendicular-size-active: 6.5px;
+  }
+
+  /* Keep the invisible edge track hoverable when overflow exists so pointer users can reveal it. */
+  .os-theme-pact.os-scrollbar-visible.os-scrollbar-auto-hide-hidden:not(.os-scrollbar-unusable) {
+    opacity: 0;
+    visibility: visible;
+    transition: opacity 320ms var(--ease-silk-out);
+  }
+
+  /* Stage 1: Gentle fade-in on scroll or edge hover (no gray track box, no sudden thickness jump). */
+  .os-scrollbar.os-theme-pact.os-scrollbar-visible:not(.os-scrollbar-auto-hide-hidden),
+  .os-scrollbar.os-theme-pact.os-scrollbar-visible:not(.os-scrollbar-unusable):hover,
+  .os-scrollbar.os-theme-pact.os-scrollbar-interaction.os-scrollbar-visible:not(
+      .os-scrollbar-unusable
+    ) {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity 180ms var(--ease-silk-out);
+  }
+
+  .os-scrollbar.os-theme-pact .os-scrollbar-handle {
+    transition:
+      opacity 180ms var(--ease-silk-out),
+      background-color 180ms var(--ease-silk-out),
+      width 180ms var(--ease-silk-out),
+      height 180ms var(--ease-silk-out);
+  }
+
+  /* Stage 2: Modest swell only when directly hovering or actively dragging the handle itself. */
+  .os-scrollbar.os-theme-pact.os-scrollbar-vertical .os-scrollbar-handle:hover {
+    width: 6.5px;
+    background: var(--os-handle-bg-hover);
+  }
+
+  .os-scrollbar.os-theme-pact.os-scrollbar-horizontal .os-scrollbar-handle:hover {
+    height: 6.5px;
+    background: var(--os-handle-bg-hover);
+  }
+
+  [data-pact-scroll-inset='compact']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-vertical
+    .os-scrollbar-handle:hover {
+    width: 6px;
+  }
+
+  [data-pact-scroll-inset='compact']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-horizontal
+    .os-scrollbar-handle:hover {
+    height: 6px;
+  }
+
+  .os-scrollbar.os-theme-pact.os-scrollbar-vertical .os-scrollbar-handle:active,
+  .os-scrollbar.os-theme-pact.os-scrollbar-vertical:active .os-scrollbar-handle {
+    width: var(--os-handle-perpendicular-size-active);
+    background: var(--os-handle-bg-active);
+  }
+
+  .os-scrollbar.os-theme-pact.os-scrollbar-horizontal .os-scrollbar-handle:active,
+  .os-scrollbar.os-theme-pact.os-scrollbar-horizontal:active .os-scrollbar-handle {
+    height: var(--os-handle-perpendicular-size-active);
+    background: var(--os-handle-bg-active);
+  }
+
+  /* Align Monaco Editor's built-in overlay scrollbar sliders to Pact's pill aesthetic. */
+  .monaco-editor .scrollbar {
+    background: transparent !important;
+  }
+
+  .monaco-editor .scrollbar .slider {
+    border-radius: 9999px;
+    transition: background-color 180ms var(--ease-silk-out);
+  }
+
+  .monaco-editor .scrollbar.vertical .slider {
+    left: auto !important;
+    right: 3px !important;
+    width: 5px !important;
+    transition:
+      width 180ms var(--ease-silk-out),
+      background-color 180ms var(--ease-silk-out);
+  }
+
+  .monaco-editor .scrollbar.vertical .slider:hover {
+    width: 6.5px !important;
+  }
+
+  .monaco-editor .scrollbar.vertical .slider.active {
+    width: 7px !important;
+  }
+
+  .monaco-editor .scrollbar.horizontal .slider {
+    top: auto !important;
+    bottom: 3px !important;
+    height: 5px !important;
+    transition:
+      height 180ms var(--ease-silk-out),
+      background-color 180ms var(--ease-silk-out);
+  }
+
+  .monaco-editor .scrollbar.horizontal .slider:hover {
+    height: 6.5px !important;
+  }
+
+  .monaco-editor .scrollbar.horizontal .slider.active {
+    height: 7px !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .os-scrollbar.os-theme-pact,
+  .os-theme-pact.os-scrollbar-visible.os-scrollbar-auto-hide-hidden:not(.os-scrollbar-unusable),
+  .os-scrollbar.os-theme-pact.os-scrollbar-visible:not(.os-scrollbar-auto-hide-hidden),
+  .os-scrollbar.os-theme-pact.os-scrollbar-visible:not(.os-scrollbar-unusable):hover,
+  .os-scrollbar.os-theme-pact.os-scrollbar-interaction.os-scrollbar-visible:not(
+      .os-scrollbar-unusable
+    ),
+  .os-scrollbar.os-theme-pact .os-scrollbar-handle,
+  .monaco-editor .scrollbar .slider {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .os-scrollbar.os-theme-pact.os-scrollbar-visible:not(.os-scrollbar-unusable) {
+    opacity: 1 !important;
+    visibility: visible !important;
+    --os-track-bg: Canvas;
+    --os-track-bg-hover: Canvas;
+    --os-track-bg-active: Canvas;
+    --os-track-border: 1px solid CanvasText;
+    --os-track-border-hover: 1px solid CanvasText;
+    --os-track-border-active: 1px solid Highlight;
+    --os-handle-bg: ButtonText;
+    --os-handle-bg-hover: Highlight;
+    --os-handle-bg-active: Highlight;
+    --os-handle-perpendicular-size: 7px;
+    --os-handle-perpendicular-size-hover: 7px;
+    --os-handle-perpendicular-size-active: 7px;
+    forced-color-adjust: none;
+  }
+}

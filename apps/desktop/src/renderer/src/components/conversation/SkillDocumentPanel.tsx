@@ -4,6 +4,7 @@ import { Component, lazy, Suspense, type ReactNode } from 'react'
 import { agentDisplayName, type SkillDocument, type SkillSelection } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 const CodeViewer = lazy(async () => {
   const module = await import('../project-file/ProjectCodeViewer')
@@ -24,9 +25,14 @@ class SkillViewerBoundary extends Component<
         <output className="shrink-0 border-b border-border p-group text-caption text-secondary">
           {this.props.fallbackMessage}
         </output>
-        <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words p-panel font-mono text-caption text-primary">
+        <ScrollArea
+          as="pre"
+          inset="sheet"
+          className="min-h-0 flex-1 p-panel"
+          viewportClassName="m-0 whitespace-pre-wrap break-words font-mono text-caption text-primary"
+        >
           {this.props.content}
-        </pre>
+        </ScrollArea>
       </div>
     ) : (
       this.props.children

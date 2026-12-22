@@ -16,6 +16,7 @@ import type {
 import { getCachedDateTimeFormat, getCachedNumberFormat, type I18nRuntime } from '@pact/i18n'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { isUsageSnapshotStale, useProviderUsage } from './useProviderUsage'
 
 const PROVIDERS: readonly { id: ProviderUsageProvider; label: string }[] = [
@@ -818,10 +819,13 @@ export function ProviderUsagePanel({
                 setFocusPreview(false)
               }}
             >
-              <div
-                className={`max-h-[var(--usage-popover-max-height)] overflow-y-auto rounded-panel border border-border bg-menu-surface text-primary shadow-popover ${
-                  mode === 'detailed' ? 'space-y-2.5 p-3' : 'space-y-2 p-2.5'
+              <ScrollArea
+                axis="y"
+                inset="compact"
+                className={`max-h-[var(--usage-popover-max-height)] rounded-panel border border-border bg-menu-surface text-primary shadow-popover ${
+                  mode === 'detailed' ? 'p-3' : 'p-2.5'
                 }`}
+                viewportClassName={mode === 'detailed' ? 'space-y-2.5' : 'space-y-2'}
               >
                 <div
                   data-provider-usage-host={hostKey}
@@ -881,7 +885,7 @@ export function ProviderUsagePanel({
                     />
                   </div>
                 ))}
-              </div>
+              </ScrollArea>
             </dialog>,
             document.body,
           )

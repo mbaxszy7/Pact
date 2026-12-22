@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ConversationImage } from '@pact/contracts/images'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { loadImageThumbnail, type DraftImage, type ImageResource } from './image-client'
 
 export function useImageThumbnail(
@@ -231,9 +232,11 @@ export function ConversationImages({
   return (
     <div className={`min-w-0 ${draft ? 'mb-3' : 'mt-3'}`}>
       <div className="relative">
-        <div
-          ref={scroll}
-          className="overflow-x-auto pb-1 pt-1"
+        <ScrollArea
+          axis="x"
+          inset="compact"
+          viewportRef={scroll}
+          className="pb-1 pt-1"
           aria-label={
             draft ? t('conversation.images.attached_aria') : t('conversation.images.message_aria')
           }
@@ -276,7 +279,7 @@ export function ConversationImages({
               </div>
             ))}
           </div>
-        </div>
+        </ScrollArea>
       </div>
       {showFooter ? (
         <div className="mt-0.5 flex items-center justify-between text-caption text-secondary">

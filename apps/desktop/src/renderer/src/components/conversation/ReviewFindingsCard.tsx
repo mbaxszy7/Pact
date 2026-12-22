@@ -16,6 +16,7 @@ import { agentDisplayName } from '@pact/contracts'
 import type { ProjectFileTarget } from './MessageMarkdown'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 
 type FindingsPage = Extract<ConversationPage, { scope: 'collaboration-findings' }>
 
@@ -1045,7 +1046,7 @@ export const ActiveReviewDock = memo(function ActiveReviewDock({
       />
 
       {expanded ? (
-        <div className="max-h-56 overflow-y-auto border-t border-border">
+        <ScrollArea axis="y" inset="compact" className="max-h-56 border-t border-border">
           {page.findings.map((finding) => {
             const sev = severityStyles(finding.severity, t)
             const checked = activeIds.has(finding.id)
@@ -1101,7 +1102,7 @@ export const ActiveReviewDock = memo(function ActiveReviewDock({
               </div>
             )
           })}
-        </div>
+        </ScrollArea>
       ) : null}
     </section>
   )

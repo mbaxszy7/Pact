@@ -17,6 +17,7 @@ import {
 import type { NativeInputDraft } from './useConversation'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { NativeInputCard } from './NativeInputCard'
 import { NativePermissionCard } from './NativePermissionCard'
 
@@ -441,7 +442,12 @@ export function SessionForkDialog({
       <p id="pact-fork-description" className="mt-3 text-body text-secondary">
         {t('conversation.fork.description')}
       </p>
-      <div className="mt-4 max-h-[60vh] space-y-4 overflow-y-auto">
+      <ScrollArea
+        axis="y"
+        inset="compact"
+        className="mt-4 max-h-[60vh]"
+        viewportClassName="space-y-4"
+      >
         {preparing ? (
           <output className="flex items-center gap-2 text-caption text-secondary">
             <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
@@ -500,7 +506,7 @@ export function SessionForkDialog({
             {error}
           </p>
         ) : null}
-      </div>
+      </ScrollArea>
       <div className="mt-5 flex justify-end gap-2 border-t border-border pt-4">
         <button type="button" className={secondary} disabled={blockedClose} onClick={onClose}>
           {operation ? t('common.close') : t('common.cancel')}

@@ -20,6 +20,7 @@ import {
 import type { ConversationViewProjection } from '../../conversation/conversation-window'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
+import { ScrollArea } from '../../ui/ScrollArea'
 import {
   deriveAgentAvailability,
   resolveMergedSessionModelCatalogs,
@@ -354,7 +355,7 @@ export function SessionSettingsPanel({
         </button>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-auto px-panel">
+      <ScrollArea inset="sheet" className="min-h-0 flex-1 px-panel">
         {loading && !editorState ? (
           <div className="space-y-group py-section" aria-busy="true">
             <div className="h-28 animate-pulse rounded-card bg-surface-muted" />
@@ -484,7 +485,7 @@ export function SessionSettingsPanel({
             ) : null}
           </>
         ) : null}
-      </div>
+      </ScrollArea>
 
       {editorState && settings && !isSideChat ? (
         editingRole !== null ? (
@@ -534,9 +535,13 @@ export function SessionSettingsPanel({
                   <span className="block text-caption font-medium text-primary">
                     {t('session_settings.stop_changed_roles')}
                   </span>
-                  <p
+                  <ScrollArea
+                    as="p"
+                    axis="y"
+                    inset="compact"
                     id="session-settings-stop-scope-note"
-                    className={`mt-0.5 max-h-16 overflow-y-auto break-words text-caption leading-snug ${
+                    className="mt-0.5 max-h-16"
+                    viewportClassName={`break-words text-caption leading-snug ${
                       stopOnSave ? 'text-status-warning-foreground' : 'text-secondary'
                     }`}
                   >
@@ -544,7 +549,7 @@ export function SessionSettingsPanel({
                       stopOnSave ? 'session_settings.stop_scope' : 'session_settings.pending_roles',
                       { roles: affected.map((r) => '@' + r.slug).join(', ') },
                     )}
-                  </p>
+                  </ScrollArea>
                 </div>
                 <span
                   aria-hidden="true"

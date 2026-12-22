@@ -35,6 +35,7 @@ import type {
 import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { OpenInSplitButton } from './OpenInSplitButton'
 import { PlainFileViewer } from './PlainFileViewer'
 import { projectFileLanguage } from './project-file-language'
@@ -1526,7 +1527,12 @@ function SavedChangesPanel({
               }`}
             >
               <div className="min-h-0 overflow-hidden">
-                <div className="max-h-56 space-y-0.5 overflow-y-auto rounded-xl border border-border bg-surface-raised p-1 text-caption shadow-sm">
+                <ScrollArea
+                  axis="y"
+                  inset="compact"
+                  className="max-h-56 rounded-xl border border-border bg-surface-raised p-1 text-caption shadow-sm"
+                  viewportClassName="space-y-0.5"
+                >
                   {changedFiles.files.map((file, index) => {
                     const badge = FILE_KIND_BADGE[file.kind]
                     const { name, directory } = splitFilePath(file.path)
@@ -1634,7 +1640,7 @@ function SavedChangesPanel({
                       )}
                     </button>
                   ) : null}
-                </div>
+                </ScrollArea>
               </div>
             </div>
 

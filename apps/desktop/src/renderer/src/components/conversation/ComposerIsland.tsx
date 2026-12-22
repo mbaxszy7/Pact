@@ -7,7 +7,6 @@ import {
   CornerUpLeft,
   ImagePlus,
   LoaderCircle,
-  MessageSquarePlus,
   Square,
   SquareTerminal,
   TriangleAlert,
@@ -31,7 +30,6 @@ import {
   type AgentRun,
   type AnchoredComment,
   type CollaborationSession,
-  type CommentAnchor,
   type LoopBreakerActionInput,
   type LoopBreakerState,
   type NativeInputRespond,
@@ -61,6 +59,7 @@ import type { ComposerEdit, ComposerSkillOption, useSkillComposer } from './useS
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { InputReplacement } from '../ui/InputReplacement'
+import { ScrollArea } from '../ui/ScrollArea'
 import { CollaborationQuestionCard } from './CollaborationQuestionCard'
 import { extractComposerFileMentions, type ComposerDocument } from './composer-document'
 import {
@@ -73,7 +72,6 @@ import { ComposerEditor } from './ComposerEditor'
 import { ComposerRoleStrip } from './ComposerRoleStrip'
 import {
   agentName,
-  commentSourceLabel,
   CONVERSATION_WIDTH,
   resolveComposerIdlePlaceholder,
   resolveSessionRoleLabel,
@@ -104,224 +102,11 @@ import {
 } from './TerminalAttachments'
 import { hasDecisionAnswers } from './useConversation'
 
-export interface CommentEditorState {
-  commentId?: string
-  draftId: string
-  anchor: CommentAnchor
-  quote: string
-  body: string
-}
-
-export function CommentEditorCard({
-  editor,
-  session,
-  textareaRef,
-  recoveryLocked,
-  disabled,
-  saving,
-  onChange,
-  onSave,
-  onClose,
-}: {
-  editor: CommentEditorState
-  session: Pick<CollaborationSession, 'id' | 'parentSessionId'>
-  textareaRef: React.RefObject<HTMLTextAreaElement | null>
-  recoveryLocked: boolean
-  disabled: boolean
-  saving: boolean
-  onChange: (next: CommentEditorState) => void
-  onSave: () => Promise<void>
-  onClose: () => void
-}): React.JSX.Element {
-  const { t } = useI18n()
-  return (
-    <section
-      className="rounded-2xl border border-border bg-surface-raised p-3 shadow-sheet"
-      aria-labelledby="comment-editor-title"
-      data-pact-comment-editor
-    >
-      <header className="flex items-start justify-between gap-group">
-        <div className="flex min-w-0 items-start gap-2.5">
-          <span className="grid size-7 shrink-0 place-items-center rounded-control bg-status-info-muted text-status-info-foreground">
-            <MessageSquarePlus aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          </span>
-          <div className="min-w-0">
-            <h2 id="comment-editor-title" className="text-caption font-medium text-primary">
-              {editor.commentId
-                ? t('conversation.comment_editor.edit_title')
-                : t('conversation.comment_editor.new_title')}
-            </h2>
-            <p
-              className="mt-0.5 line-clamp-2 text-caption leading-relaxed text-secondary"
-              title={editor.quote}
-            >
-              {commentSourceLabel(editor.anchor, session, t)} · “{editor.quote}”
-            </p>
-            {editor.anchor.type === 'unavailable' ? (
-              <p className="mt-1 text-caption text-secondary">{editor.anchor.reason}</p>
-            ) : null}
-          </div>
-        </div>
-        <button
-          className="pact-pressable grid size-7 shrink-0 cursor-pointer place-items-center rounded-control text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-          type="button"
-          aria-label={t('conversation.comment_editor.close_aria')}
-          title={t('common.close')}
-          disabled={recoveryLocked}
-          onClick={onClose}
-        >
-          <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-        </button>
-      </header>
-      <div className="mt-2 flex items-end gap-2 rounded-xl bg-surface-muted p-2 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-focus">
-        <textarea
-          ref={textareaRef}
-          className="field-sizing-content min-h-12 max-h-40 min-w-0 flex-1 resize-none bg-transparent px-1 py-1 text-composer leading-[1.58] text-primary outline-none placeholder:text-tertiary"
-          value={editor.body}
-          placeholder={t('file.comment.placeholder')}
-          aria-label={t('conversation.comment_editor.comment_aria')}
-          disabled={recoveryLocked}
-          onChange={(event) => onChange({ ...editor, body: event.target.value })}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') onClose()
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault()
-              void onSave()
-            }
-          }}
-        />
-        <button
-          className="pact-pressable h-8 shrink-0 cursor-pointer rounded-xl bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-90 disabled:cursor-default disabled:opacity-40"
-          type="button"
-          disabled={!editor.body.trim() || disabled || saving}
-          onClick={() => void onSave()}
-        >
-          {editor.commentId
-            ? saving
-              ? t('common.saving')
-              : t('file.comment.save')
-            : saving
-              ? t('conversation.comment_editor.adding')
-              : t('file.comment.add')}
-        </button>
-      </div>
-      <p className="mt-2.5 px-1 text-caption text-tertiary">
-        {editor.commentId
-          ? t('file.comment.shortcut_hint')
-          : t('conversation.comment_editor.add_shortcut')}
-      </p>
-    </section>
-  )
-}
-
-export function CommentDraftChips({
-  draftComments,
-  session,
-  history,
-  recoveryLocked,
-  disabled,
-  onEditComment,
-  onOpenComment,
-  onRemoveCommentDraft,
-}: {
-  draftComments: readonly AnchoredComment[]
-  session: Pick<CollaborationSession, 'id' | 'parentSessionId'>
-  history: ConversationHistoryControls
-  recoveryLocked: boolean
-  disabled: boolean
-  onEditComment: (comment: AnchoredComment) => void
-  onOpenComment: (comment: AnchoredComment) => void
-  onRemoveCommentDraft: (commentId: string) => Promise<boolean>
-}): React.JSX.Element {
-  const { t } = useI18n()
-  return (
-    <>
-      {draftComments.length > 0 ? (
-        <div
-          className="flex max-h-20 w-full flex-wrap gap-1.5 overflow-y-auto px-2 pt-1"
-          aria-label={t('conversation.comment_editor.drafts_aria')}
-        >
-          {draftComments.map((comment) => {
-            const collapsedQuote = comment.anchor.quote.replace(/\s+/gu, ' ').trim()
-            const draftLabel =
-              comment.body.trim() ||
-              (collapsedQuote
-                ? `“${collapsedQuote}”`
-                : t('conversation.comment_editor.quoted_selection'))
-            return (
-              <span
-                key={comment.id}
-                className={`inline-flex max-w-64 items-center gap-1 rounded-pill bg-status-info-muted px-2.5 py-1 text-caption text-status-info-foreground ${recoveryLocked ? 'opacity-55' : ''}`}
-              >
-                <button
-                  className="cursor-pointer truncate text-left"
-                  type="button"
-                  title={
-                    comment.anchor.type === 'unavailable'
-                      ? `${comment.anchor.reason}${comment.body ? `\n${comment.body}` : ''}`
-                      : comment.body.trim() || comment.anchor.quote
-                  }
-                  disabled={recoveryLocked}
-                  onClick={() => onEditComment(comment)}
-                >
-                  {commentSourceLabel(comment.anchor, session, t)} · {draftLabel}
-                </button>
-                {comment.anchor.type !== 'unavailable' ? (
-                  <button
-                    type="button"
-                    aria-label={t('conversation.comment_editor.return_source_aria')}
-                    title={t('conversation.comment_editor.return_source_title')}
-                    disabled={recoveryLocked}
-                    onClick={() => onOpenComment(comment)}
-                    className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-control hover:bg-status-info/15 focus-visible:outline-2 focus-visible:outline-focus"
-                  >
-                    <CornerUpLeft aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                  </button>
-                ) : null}
-                <button
-                  className="grid size-4 shrink-0 cursor-pointer place-items-center rounded-full hover:bg-status-info/15"
-                  type="button"
-                  aria-label={t('conversation.comment_editor.remove_draft_aria')}
-                  disabled={disabled}
-                  onClick={() => void onRemoveCommentDraft(comment.id)}
-                >
-                  <X aria-hidden="true" className="size-3" />
-                </button>
-              </span>
-            )
-          })}
-        </div>
-      ) : null}
-      {history.draftPage?.hasMore || history.draftPage?.hasEarlier ? (
-        <div
-          aria-label={t('conversation.comment_editor.draft_pages_aria')}
-          className="flex gap-2 px-2 text-caption text-secondary"
-        >
-          {history.draftPage.hasEarlier ? (
-            <button
-              type="button"
-              disabled={history.draftsLoading}
-              onClick={history.firstDraftPage}
-              className="min-h-7 cursor-pointer rounded-control px-1.5 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
-            >
-              {t('conversation.comment_editor.first_drafts')}
-            </button>
-          ) : null}
-          {history.draftPage.hasMore ? (
-            <button
-              type="button"
-              disabled={history.draftsLoading}
-              onClick={history.loadMoreDrafts}
-              className="min-h-7 cursor-pointer rounded-control px-1.5 hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-45"
-            >
-              {t('conversation.comment_editor.more_drafts')}
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-    </>
-  )
-}
+export {
+  CommentDraftChips,
+  CommentEditorCard,
+  type CommentEditorState,
+} from './ComposerCommentDrafts'
 
 export interface ArchiveRestoreAction {
   recreateWorktree: boolean
@@ -1059,7 +844,11 @@ function InteractiveComposerIsland({
                 ? {
                     key: `native:${nativeQuestions.map(({ request }) => `${request.operationId}:${request.id}`).join(':')}`,
                     content: (
-                      <div className="max-h-[min(60vh,36rem)] space-y-2 overflow-auto">
+                      <ScrollArea
+                        inset="compact"
+                        className="max-h-[min(60vh,36rem)]"
+                        viewportClassName="space-y-2"
+                      >
                         {nativeQuestions.map((interaction) => {
                           const { agentId, request } = interaction
                           const requestRun =
@@ -1087,7 +876,7 @@ function InteractiveComposerIsland({
                             />
                           )
                         })}
-                      </div>
+                      </ScrollArea>
                     ),
                   }
                 : decisionTakeover && decisionSource
@@ -1730,50 +1519,15 @@ function InteractiveComposerIsland({
                     aria-busy={skillComposer.loading}
                     inert={!skillMenuOpen}
                     data-open={skillMenuOpen}
-                    className="pact-skill-menu overflow-y-auto rounded-panel border border-border bg-menu-surface p-1.5 shadow-popover"
+                    className="pact-skill-menu rounded-panel border border-border bg-menu-surface shadow-popover"
                   >
-                    {skillComposer.pactOptions.length > 0 ? (
-                      <>
-                        <p className="px-2.5 pt-2 pb-1 text-caption font-medium text-tertiary">
-                          Pact
-                        </p>
-                        {skillComposer.pactOptions.map((entry) => {
-                          const index = skillComposer.options.indexOf(entry)
-                          return (
-                            <button
-                              key={entry.id}
-                              id={`skill-${entry.id}`}
-                              type="button"
-                              role="option"
-                              aria-selected={index === skillComposer.active}
-                              className={`flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${index === skillComposer.active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted'}`}
-                              onMouseEnter={() => skillComposer.setActive(index, false)}
-                              onMouseDown={(event) => event.preventDefault()}
-                              onClick={() => onChooseSkill(entry)}
-                            >
-                              <BookOpen
-                                aria-hidden="true"
-                                className="size-4 shrink-0"
-                                strokeWidth={1.75}
-                              />
-                              <span className="min-w-0 flex-1">
-                                <span className="block font-medium text-primary">{entry.name}</span>
-                                <span className="block text-tertiary">{entry.description}</span>
-                              </span>
-                              <span className="text-tertiary">Pact</span>
-                            </button>
-                          )
-                        })}
-                      </>
-                    ) : null}
-                    {skillComposer.agents.map((agent) => (
-                      <Fragment key={agent}>
-                        <p className="px-2.5 pt-2 pb-1 text-caption font-medium text-tertiary">
-                          {agentName(agent)}
-                        </p>
-                        {skillComposer.visibleOptions
-                          .filter((entry) => entry.agentId === agent)
-                          .map((entry) => {
+                    <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-1.5">
+                      {skillComposer.pactOptions.length > 0 ? (
+                        <>
+                          <p className="px-2.5 pt-2 pb-1 text-caption font-medium text-tertiary">
+                            Pact
+                          </p>
+                          {skillComposer.pactOptions.map((entry) => {
                             const index = skillComposer.options.indexOf(entry)
                             return (
                               <button
@@ -1787,96 +1541,135 @@ function InteractiveComposerIsland({
                                 onMouseDown={(event) => event.preventDefault()}
                                 onClick={() => onChooseSkill(entry)}
                               >
+                                <BookOpen
+                                  aria-hidden="true"
+                                  className="size-4 shrink-0"
+                                  strokeWidth={1.75}
+                                />
                                 <span className="min-w-0 flex-1">
-                                  <span className="block truncate font-medium text-primary">
-                                    /{entry.name}
-                                    {entry.argumentHint ? (
-                                      <span className="ml-2 font-normal text-tertiary">
-                                        {entry.argumentHint}
-                                      </span>
-                                    ) : null}
+                                  <span className="block font-medium text-primary">
+                                    {entry.name}
                                   </span>
-                                  <span
-                                    className="block truncate text-tertiary"
-                                    title={entry.description}
-                                  >
-                                    {entry.description}
-                                  </span>
+                                  <span className="block text-tertiary">{entry.description}</span>
                                 </span>
-                                <span className="shrink-0 text-tertiary">
-                                  {entry.source === 'native'
-                                    ? t('conversation.composer.skill_source_native')
-                                    : entry.source[0]!.toUpperCase() + entry.source.slice(1)}
-                                </span>
+                                <span className="text-tertiary">Pact</span>
                               </button>
                             )
                           })}
-                        {skillComposer.errors[agent] ? (
-                          <p className="px-2.5 py-2 text-caption text-secondary">
-                            {skillComposer.errors[agent]}
+                        </>
+                      ) : null}
+                      {skillComposer.agents.map((agent) => (
+                        <Fragment key={agent}>
+                          <p className="px-2.5 pt-2 pb-1 text-caption font-medium text-tertiary">
+                            {agentName(agent)}
                           </p>
-                        ) : null}
-                        {!skillComposer.loading &&
-                        !skillComposer.errors[agent] &&
-                        !skillComposer.pages[agent]?.skills.length ? (
-                          <p className="px-2.5 py-2 text-caption text-tertiary">
-                            {t('conversation.composer.no_matching_skills')}
-                          </p>
-                        ) : null}
-                        {skillComposer.canPrevious(agent) || skillComposer.canMore(agent) ? (
-                          <div className="flex items-center justify-between gap-2 px-2.5 py-1">
-                            {skillComposer.canPrevious(agent) ? (
-                              <button
-                                type="button"
-                                className="min-h-8 cursor-pointer rounded-control px-2 text-caption text-secondary hover:bg-surface-muted disabled:opacity-50"
-                                aria-label={t('conversation.composer.prev_agent_skills_aria', {
-                                  agent: agentName(agent),
-                                })}
-                                disabled={skillComposer.loading}
-                                onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => {
-                                  composerRef.current?.focus()
-                                  void skillComposer.more(agent, true)
-                                }}
-                              >
-                                {t('conversation.composer.prev_skills')}
-                              </button>
-                            ) : (
-                              <span />
-                            )}
-                            <span role="status" className="text-caption text-tertiary">
-                              {skillComposer.rangeLabel(agent)}
-                            </span>
-                            {skillComposer.canMore(agent) ? (
-                              <button
-                                type="button"
-                                className="min-h-8 cursor-pointer rounded-control px-2 text-caption text-secondary hover:bg-surface-muted disabled:opacity-50"
-                                aria-label={t('conversation.composer.more_agent_skills_aria', {
-                                  agent: agentName(agent),
-                                })}
-                                disabled={skillComposer.loading}
-                                onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => {
-                                  composerRef.current?.focus()
-                                  void skillComposer.more(agent)
-                                }}
-                              >
-                                {t('conversation.composer.more_skills')}
-                              </button>
-                            ) : null}
-                          </div>
-                        ) : null}
-                      </Fragment>
-                    ))}
-                    {skillComposer.loading && skillComposer.options.length === 0 ? (
-                      <p
-                        role="status"
-                        className="flex items-center gap-2 px-2.5 py-2 text-caption text-tertiary"
-                      >
-                        <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
-                        {t('conversation.composer.loading_skills')}
-                      </p>
-                    ) : null}
+                          {skillComposer.visibleOptions
+                            .filter((entry) => entry.agentId === agent)
+                            .map((entry) => {
+                              const index = skillComposer.options.indexOf(entry)
+                              return (
+                                <button
+                                  key={entry.id}
+                                  id={`skill-${entry.id}`}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={index === skillComposer.active}
+                                  className={`flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${index === skillComposer.active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted'}`}
+                                  onMouseEnter={() => skillComposer.setActive(index, false)}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => onChooseSkill(entry)}
+                                >
+                                  <span className="min-w-0 flex-1">
+                                    <span className="block truncate font-medium text-primary">
+                                      /{entry.name}
+                                      {entry.argumentHint ? (
+                                        <span className="ml-2 font-normal text-tertiary">
+                                          {entry.argumentHint}
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                    <span
+                                      className="block truncate text-tertiary"
+                                      title={entry.description}
+                                    >
+                                      {entry.description}
+                                    </span>
+                                  </span>
+                                  <span className="shrink-0 text-tertiary">
+                                    {entry.source === 'native'
+                                      ? t('conversation.composer.skill_source_native')
+                                      : entry.source[0]!.toUpperCase() + entry.source.slice(1)}
+                                  </span>
+                                </button>
+                              )
+                            })}
+                          {skillComposer.errors[agent] ? (
+                            <p className="px-2.5 py-2 text-caption text-secondary">
+                              {skillComposer.errors[agent]}
+                            </p>
+                          ) : null}
+                          {!skillComposer.loading &&
+                          !skillComposer.errors[agent] &&
+                          !skillComposer.pages[agent]?.skills.length ? (
+                            <p className="px-2.5 py-2 text-caption text-tertiary">
+                              {t('conversation.composer.no_matching_skills')}
+                            </p>
+                          ) : null}
+                          {skillComposer.canPrevious(agent) || skillComposer.canMore(agent) ? (
+                            <div className="flex items-center justify-between gap-2 px-2.5 py-1">
+                              {skillComposer.canPrevious(agent) ? (
+                                <button
+                                  type="button"
+                                  className="min-h-8 cursor-pointer rounded-control px-2 text-caption text-secondary hover:bg-surface-muted disabled:opacity-50"
+                                  aria-label={t('conversation.composer.prev_agent_skills_aria', {
+                                    agent: agentName(agent),
+                                  })}
+                                  disabled={skillComposer.loading}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => {
+                                    composerRef.current?.focus()
+                                    void skillComposer.more(agent, true)
+                                  }}
+                                >
+                                  {t('conversation.composer.prev_skills')}
+                                </button>
+                              ) : (
+                                <span />
+                              )}
+                              <span role="status" className="text-caption text-tertiary">
+                                {skillComposer.rangeLabel(agent)}
+                              </span>
+                              {skillComposer.canMore(agent) ? (
+                                <button
+                                  type="button"
+                                  className="min-h-8 cursor-pointer rounded-control px-2 text-caption text-secondary hover:bg-surface-muted disabled:opacity-50"
+                                  aria-label={t('conversation.composer.more_agent_skills_aria', {
+                                    agent: agentName(agent),
+                                  })}
+                                  disabled={skillComposer.loading}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => {
+                                    composerRef.current?.focus()
+                                    void skillComposer.more(agent)
+                                  }}
+                                >
+                                  {t('conversation.composer.more_skills')}
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </Fragment>
+                      ))}
+                      {skillComposer.loading && skillComposer.options.length === 0 ? (
+                        <p
+                          role="status"
+                          className="flex items-center gap-2 px-2.5 py-2 text-caption text-tertiary"
+                        >
+                          <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" />
+                          {t('conversation.composer.loading_skills')}
+                        </p>
+                      ) : null}
+                    </ScrollArea>
                   </div>
 
                   <div
@@ -1891,280 +1684,286 @@ function InteractiveComposerIsland({
                       mentionPopoverOpen.current = event.newState === 'open'
                       if (event.newState === 'closed' && mentionQuery) onDismissMentionMenu()
                     }}
-                    className="pact-mention-menu overflow-y-auto rounded-panel border border-border bg-menu-surface p-1.5 shadow-popover"
+                    className="pact-mention-menu rounded-panel border border-border bg-menu-surface shadow-popover"
                     role="listbox"
                     aria-label={t('conversation.composer.mention_menu_aria')}
                     aria-busy={fileMentionsLoading}
                   >
-                    {filteredMentionOptions.length > 0 ? (
-                      <div>
-                        {filteredTerminalMentions.length > 0 ||
-                        fileMentionHits.length > 0 ||
-                        fileMentionsLoading ? (
-                          <p className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
-                            {t('conversation.mention.roles_group')}
-                          </p>
-                        ) : null}
-                        {filteredMentionOptions.map((option, index) => {
-                          const Icon = option.icon
-                          const active = index === activeMentionIndex
-                          const isRoleOption = option.capability !== undefined
-                          return (
-                            <button
-                              id={`${mentionListId}-${option.token.slice(1)}`}
-                              key={option.token}
-                              type="button"
-                              role="option"
-                              data-mention-index={index}
-                              aria-selected={active}
-                              className={`flex min-h-9 w-full cursor-pointer items-start justify-between gap-2.5 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
-                              onMouseEnter={() => onActiveMentionIndexChange(index)}
-                              onMouseDown={(event) => event.preventDefault()}
-                              onClick={() => onChooseMention(option)}
-                            >
-                              {isRoleOption ? (
-                                <>
-                                  <span className="min-w-0 flex-1">
-                                    <span className="flex flex-wrap items-center gap-1.5">
-                                      <span className="font-mono font-medium text-primary">
-                                        {option.token}
-                                      </span>
-                                      <span className="text-caption text-tertiary">
-                                        {option.label}
-                                      </span>
-                                    </span>
-                                    <span className="mt-0.5 block truncate text-caption text-secondary">
-                                      {option.description}
-                                    </span>
-                                  </span>
-                                  <span
-                                    className={`mt-0.5 shrink-0 rounded-pill px-2 py-0.5 text-[11px] font-medium ${
-                                      option.capability === 'write'
-                                        ? 'bg-status-ready-muted text-status-ready-foreground'
-                                        : 'bg-status-info-muted text-status-info-foreground'
-                                    }`}
-                                  >
-                                    {option.capability === 'write'
-                                      ? t('conversation.composer.capability_edit')
-                                      : t('conversation.expert.read_only')}
-                                  </span>
-                                </>
-                              ) : (
-                                <>
-                                  <span className="flex min-w-0 flex-1 items-center gap-2">
-                                    <Icon
-                                      aria-hidden="true"
-                                      className="size-3.5 shrink-0"
-                                      strokeWidth={1.75}
-                                    />
-                                    <span className="font-medium text-primary">{option.label}</span>
-                                    <span className="truncate text-caption text-tertiary">
-                                      {option.description}
-                                    </span>
-                                  </span>
-                                  <span className="shrink-0 font-mono text-caption text-tertiary">
-                                    {option.token}
-                                  </span>
-                                </>
-                              )}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    ) : null}
-
-                    {filteredTerminalMentions.length > 0 ? (
-                      <div
-                        className={
-                          filteredMentionOptions.length > 0
-                            ? 'mt-1 border-t border-border pt-1'
-                            : undefined
-                        }
-                      >
-                        <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
-                          <span>{t('conversation.mention.terminals_group')}</span>
-                          <span className="tabular-nums">{filteredTerminalMentions.length}</span>
-                        </div>
-                        {filteredTerminalMentions.map((terminal, termIndex) => {
-                          const index = filteredMentionOptions.length + termIndex
-                          const active = index === activeMentionIndex
-                          const displayTitle = resolveTerminalDisplayTitle(terminal, t)
-                          const subtitle = resolveTerminalMentionSubtitle(terminal)
-                          const alreadyAttached = composerTerminals.some(
-                            (item) => item.terminalId === terminal.id,
-                          )
-                          return (
-                            <button
-                              id={`${mentionListId}-terminal-${termIndex}`}
-                              key={terminal.id}
-                              type="button"
-                              role="option"
-                              data-mention-index={index}
-                              data-mention-terminal={terminal.id}
-                              aria-selected={active}
-                              className={`flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
-                              onMouseEnter={() => onActiveMentionIndexChange(index)}
-                              onMouseDown={(event) => event.preventDefault()}
-                              onClick={() => onChooseTerminalMention?.(terminal)}
-                            >
-                              <span className="flex min-w-0 flex-1 items-center gap-2">
-                                <SquareTerminal
-                                  aria-hidden="true"
-                                  className="size-3.5 shrink-0 text-focus"
-                                  strokeWidth={1.85}
-                                />
-                                <span className="shrink-0 font-medium whitespace-nowrap text-primary">
-                                  {displayTitle}
-                                </span>
-                                {subtitle ? (
-                                  <span className="min-w-0 truncate font-mono text-[11px] text-tertiary">
-                                    {subtitle}
-                                  </span>
-                                ) : null}
-                              </span>
-                              <span className="flex shrink-0 items-center gap-1.5">
-                                {terminal.worktreeBranch ? (
-                                  <span className="max-w-28 truncate rounded-[5px] border border-border bg-surface-raised px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-secondary">
-                                    {terminal.worktreeBranch}
-                                  </span>
-                                ) : null}
-                                <TerminalStatusBadge
-                                  state={terminal.state}
-                                  exitCode={terminal.exitCode}
-                                  hasActiveChild={terminal.hasActiveChild}
-                                />
-                                {alreadyAttached ? (
-                                  <span
-                                    className="inline-flex text-focus"
-                                    title={t('conversation.terminal.attached')}
-                                  >
-                                    <Check
-                                      aria-hidden="true"
-                                      className="size-3.5"
-                                      strokeWidth={2.2}
-                                    />
-                                  </span>
-                                ) : null}
-                              </span>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    ) : null}
-
-                    {fileMentionHits.length > 0 || fileMentionsLoading ? (
-                      <div
-                        className={
-                          filteredMentionOptions.length > 0 || filteredTerminalMentions.length > 0
-                            ? 'mt-1 border-t border-border pt-1'
-                            : undefined
-                        }
-                      >
-                        <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
-                          <span>{t('conversation.mention.files_group')}</span>
-                          {fileMentionsLoading ? (
-                            <span className="inline-flex items-center gap-1">
-                              <LoaderCircle aria-hidden="true" className="size-3 animate-spin" />
-                              {t('conversation.mention.searching')}
-                            </span>
+                    <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-1.5">
+                      {filteredMentionOptions.length > 0 ? (
+                        <div>
+                          {filteredTerminalMentions.length > 0 ||
+                          fileMentionHits.length > 0 ||
+                          fileMentionsLoading ? (
+                            <p className="px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
+                              {t('conversation.mention.roles_group')}
+                            </p>
                           ) : null}
-                        </div>
-                        <div className={fileMentionsStale ? 'pointer-events-none opacity-45' : ''}>
-                          {fileMentionHits.map((hit, fileIndex) => {
-                            const index =
-                              filteredMentionOptions.length +
-                              filteredTerminalMentions.length +
-                              fileIndex
+                          {filteredMentionOptions.map((option, index) => {
+                            const Icon = option.icon
                             const active = index === activeMentionIndex
-                            const shortDir = hit.parentDir
-                              ? hit.parentDir.split('/').length > 2
-                                ? `…/${hit.parentDir.split('/').slice(-2).join('/')}/`
-                                : `${hit.parentDir}/`
-                              : ''
-                            const hasHighlight =
-                              hit.matchStart !== undefined &&
-                              hit.matchLength !== undefined &&
-                              hit.matchLength > 0 &&
-                              hit.matchStart >= 0 &&
-                              hit.matchStart + hit.matchLength <= hit.name.length
-                            const statusBadgeClass =
-                              hit.gitStatus === 'A'
-                                ? 'bg-diff-added-muted text-diff-added-foreground'
-                                : hit.gitStatus === 'D'
-                                  ? 'bg-diff-removed-muted text-diff-removed-foreground'
-                                  : 'bg-status-warning-muted text-status-warning-foreground'
-                            const statusLabel =
-                              hit.gitStatus === 'A'
-                                ? t('conversation.mention.status_added')
-                                : hit.gitStatus === 'R'
-                                  ? t('conversation.mention.status_renamed')
-                                  : hit.gitStatus === 'D'
-                                    ? t('conversation.mention.status_deleted')
-                                    : t('conversation.mention.status_modified')
+                            const isRoleOption = option.capability !== undefined
                             return (
                               <button
-                                id={`${mentionListId}-file-${fileIndex}`}
-                                key={hit.path}
+                                id={`${mentionListId}-${option.token.slice(1)}`}
+                                key={option.token}
                                 type="button"
                                 role="option"
                                 data-mention-index={index}
                                 aria-selected={active}
-                                title={hit.path}
-                                className={`flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
+                                className={`flex min-h-9 w-full cursor-pointer items-start justify-between gap-2.5 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
                                 onMouseEnter={() => onActiveMentionIndexChange(index)}
                                 onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => {
-                                  if (!fileMentionsStale) onChooseFileMention?.(hit)
-                                }}
+                                onClick={() => onChooseMention(option)}
                               >
-                                <span className="flex min-w-0 flex-1 items-baseline gap-2">
-                                  <span className="shrink-0 font-mono font-medium text-primary">
-                                    {hasHighlight ? (
-                                      <>
-                                        {hit.name.slice(0, hit.matchStart)}
-                                        <strong className="font-semibold text-focus">
-                                          {hit.name.slice(
-                                            hit.matchStart,
-                                            hit.matchStart! + hit.matchLength!,
-                                          )}
-                                        </strong>
-                                        {hit.name.slice(hit.matchStart! + hit.matchLength!)}
-                                      </>
-                                    ) : (
-                                      hit.name
-                                    )}
-                                  </span>
-                                  {shortDir ? (
-                                    <span className="min-w-0 truncate font-mono text-[11px] text-tertiary">
-                                      {shortDir}
+                                {isRoleOption ? (
+                                  <>
+                                    <span className="min-w-0 flex-1">
+                                      <span className="flex flex-wrap items-center gap-1.5">
+                                        <span className="font-mono font-medium text-primary">
+                                          {option.token}
+                                        </span>
+                                        <span className="text-caption text-tertiary">
+                                          {option.label}
+                                        </span>
+                                      </span>
+                                      <span className="mt-0.5 block truncate text-caption text-secondary">
+                                        {option.description}
+                                      </span>
                                     </span>
-                                  ) : null}
-                                </span>
-                                {hit.gitStatus ? (
-                                  <span
-                                    aria-label={statusLabel}
-                                    title={statusLabel}
-                                    className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${statusBadgeClass}`}
-                                  >
-                                    {hit.gitStatus}
-                                  </span>
-                                ) : null}
+                                    <span
+                                      className={`mt-0.5 shrink-0 rounded-pill px-2 py-0.5 text-[11px] font-medium ${
+                                        option.capability === 'write'
+                                          ? 'bg-status-ready-muted text-status-ready-foreground'
+                                          : 'bg-status-info-muted text-status-info-foreground'
+                                      }`}
+                                    >
+                                      {option.capability === 'write'
+                                        ? t('conversation.composer.capability_edit')
+                                        : t('conversation.expert.read_only')}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className="flex min-w-0 flex-1 items-center gap-2">
+                                      <Icon
+                                        aria-hidden="true"
+                                        className="size-3.5 shrink-0"
+                                        strokeWidth={1.75}
+                                      />
+                                      <span className="font-medium text-primary">
+                                        {option.label}
+                                      </span>
+                                      <span className="truncate text-caption text-tertiary">
+                                        {option.description}
+                                      </span>
+                                    </span>
+                                    <span className="shrink-0 font-mono text-caption text-tertiary">
+                                      {option.token}
+                                    </span>
+                                  </>
+                                )}
                               </button>
                             )
                           })}
                         </div>
-                      </div>
-                    ) : null}
+                      ) : null}
 
-                    {filteredMentionOptions.length === 0 &&
-                    filteredTerminalMentions.length === 0 &&
-                    fileMentionHits.length === 0 &&
-                    !fileMentionsLoading &&
-                    fileMentionsSettled ? (
-                      <p className="px-2.5 py-3 text-center text-caption text-tertiary">
-                        {t('conversation.mention.empty')}
-                      </p>
-                    ) : null}
+                      {filteredTerminalMentions.length > 0 ? (
+                        <div
+                          className={
+                            filteredMentionOptions.length > 0
+                              ? 'mt-1 border-t border-border pt-1'
+                              : undefined
+                          }
+                        >
+                          <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
+                            <span>{t('conversation.mention.terminals_group')}</span>
+                            <span className="tabular-nums">{filteredTerminalMentions.length}</span>
+                          </div>
+                          {filteredTerminalMentions.map((terminal, termIndex) => {
+                            const index = filteredMentionOptions.length + termIndex
+                            const active = index === activeMentionIndex
+                            const displayTitle = resolveTerminalDisplayTitle(terminal, t)
+                            const subtitle = resolveTerminalMentionSubtitle(terminal)
+                            const alreadyAttached = composerTerminals.some(
+                              (item) => item.terminalId === terminal.id,
+                            )
+                            return (
+                              <button
+                                id={`${mentionListId}-terminal-${termIndex}`}
+                                key={terminal.id}
+                                type="button"
+                                role="option"
+                                data-mention-index={index}
+                                data-mention-terminal={terminal.id}
+                                aria-selected={active}
+                                className={`flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
+                                onMouseEnter={() => onActiveMentionIndexChange(index)}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => onChooseTerminalMention?.(terminal)}
+                              >
+                                <span className="flex min-w-0 flex-1 items-center gap-2">
+                                  <SquareTerminal
+                                    aria-hidden="true"
+                                    className="size-3.5 shrink-0 text-focus"
+                                    strokeWidth={1.85}
+                                  />
+                                  <span className="shrink-0 font-medium whitespace-nowrap text-primary">
+                                    {displayTitle}
+                                  </span>
+                                  {subtitle ? (
+                                    <span className="min-w-0 truncate font-mono text-[11px] text-tertiary">
+                                      {subtitle}
+                                    </span>
+                                  ) : null}
+                                </span>
+                                <span className="flex shrink-0 items-center gap-1.5">
+                                  {terminal.worktreeBranch ? (
+                                    <span className="max-w-28 truncate rounded-[5px] border border-border bg-surface-raised px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-secondary">
+                                      {terminal.worktreeBranch}
+                                    </span>
+                                  ) : null}
+                                  <TerminalStatusBadge
+                                    state={terminal.state}
+                                    exitCode={terminal.exitCode}
+                                    hasActiveChild={terminal.hasActiveChild}
+                                  />
+                                  {alreadyAttached ? (
+                                    <span
+                                      className="inline-flex text-focus"
+                                      title={t('conversation.terminal.attached')}
+                                    >
+                                      <Check
+                                        aria-hidden="true"
+                                        className="size-3.5"
+                                        strokeWidth={2.2}
+                                      />
+                                    </span>
+                                  ) : null}
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      ) : null}
+
+                      {fileMentionHits.length > 0 || fileMentionsLoading ? (
+                        <div
+                          className={
+                            filteredMentionOptions.length > 0 || filteredTerminalMentions.length > 0
+                              ? 'mt-1 border-t border-border pt-1'
+                              : undefined
+                          }
+                        >
+                          <div className="flex items-center justify-between gap-2 px-2.5 pt-1 pb-1 text-[11px] font-medium text-tertiary">
+                            <span>{t('conversation.mention.files_group')}</span>
+                            {fileMentionsLoading ? (
+                              <span className="inline-flex items-center gap-1">
+                                <LoaderCircle aria-hidden="true" className="size-3 animate-spin" />
+                                {t('conversation.mention.searching')}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div
+                            className={fileMentionsStale ? 'pointer-events-none opacity-45' : ''}
+                          >
+                            {fileMentionHits.map((hit, fileIndex) => {
+                              const index =
+                                filteredMentionOptions.length +
+                                filteredTerminalMentions.length +
+                                fileIndex
+                              const active = index === activeMentionIndex
+                              const shortDir = hit.parentDir
+                                ? hit.parentDir.split('/').length > 2
+                                  ? `…/${hit.parentDir.split('/').slice(-2).join('/')}/`
+                                  : `${hit.parentDir}/`
+                                : ''
+                              const hasHighlight =
+                                hit.matchStart !== undefined &&
+                                hit.matchLength !== undefined &&
+                                hit.matchLength > 0 &&
+                                hit.matchStart >= 0 &&
+                                hit.matchStart + hit.matchLength <= hit.name.length
+                              const statusBadgeClass =
+                                hit.gitStatus === 'A'
+                                  ? 'bg-diff-added-muted text-diff-added-foreground'
+                                  : hit.gitStatus === 'D'
+                                    ? 'bg-diff-removed-muted text-diff-removed-foreground'
+                                    : 'bg-status-warning-muted text-status-warning-foreground'
+                              const statusLabel =
+                                hit.gitStatus === 'A'
+                                  ? t('conversation.mention.status_added')
+                                  : hit.gitStatus === 'R'
+                                    ? t('conversation.mention.status_renamed')
+                                    : hit.gitStatus === 'D'
+                                      ? t('conversation.mention.status_deleted')
+                                      : t('conversation.mention.status_modified')
+                              return (
+                                <button
+                                  id={`${mentionListId}-file-${fileIndex}`}
+                                  key={hit.path}
+                                  type="button"
+                                  role="option"
+                                  data-mention-index={index}
+                                  aria-selected={active}
+                                  title={hit.path}
+                                  className={`flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted/70 hover:text-primary'}`}
+                                  onMouseEnter={() => onActiveMentionIndexChange(index)}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => {
+                                    if (!fileMentionsStale) onChooseFileMention?.(hit)
+                                  }}
+                                >
+                                  <span className="flex min-w-0 flex-1 items-baseline gap-2">
+                                    <span className="shrink-0 font-mono font-medium text-primary">
+                                      {hasHighlight ? (
+                                        <>
+                                          {hit.name.slice(0, hit.matchStart)}
+                                          <strong className="font-semibold text-focus">
+                                            {hit.name.slice(
+                                              hit.matchStart,
+                                              hit.matchStart! + hit.matchLength!,
+                                            )}
+                                          </strong>
+                                          {hit.name.slice(hit.matchStart! + hit.matchLength!)}
+                                        </>
+                                      ) : (
+                                        hit.name
+                                      )}
+                                    </span>
+                                    {shortDir ? (
+                                      <span className="min-w-0 truncate font-mono text-[11px] text-tertiary">
+                                        {shortDir}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                  {hit.gitStatus ? (
+                                    <span
+                                      aria-label={statusLabel}
+                                      title={statusLabel}
+                                      className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${statusBadgeClass}`}
+                                    >
+                                      {hit.gitStatus}
+                                    </span>
+                                  ) : null}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {filteredMentionOptions.length === 0 &&
+                      filteredTerminalMentions.length === 0 &&
+                      fileMentionHits.length === 0 &&
+                      !fileMentionsLoading &&
+                      fileMentionsSettled ? (
+                        <p className="px-2.5 py-3 text-center text-caption text-tertiary">
+                          {t('conversation.mention.empty')}
+                        </p>
+                      ) : null}
+                    </ScrollArea>
                   </div>
 
                   {onTriggerMention ? (

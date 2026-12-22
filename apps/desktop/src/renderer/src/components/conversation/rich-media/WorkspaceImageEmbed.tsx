@@ -11,6 +11,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
+import { ScrollArea } from '../../ui/ScrollArea'
 import {
   isRichPayloadWithinBudget,
   readCurrentDocumentTheme,
@@ -1228,7 +1229,11 @@ export function LocalImageLightbox({
             <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
           </button>
         </div>
-        <div className="relative min-h-0 flex-1 overflow-auto bg-canvas/60 p-6">
+        <ScrollArea
+          inset="sheet"
+          className="min-h-0 flex-1 bg-canvas/60 p-6"
+          viewportClassName="relative"
+        >
           {failedId === image.id ? (
             <div className="flex items-center justify-center gap-2 p-8 text-body text-secondary">
               <ImageOff aria-hidden="true" className="size-4 text-tertiary" strokeWidth={1.75} />
@@ -1276,7 +1281,7 @@ export function LocalImageLightbox({
               </button>
             </div>
           ) : null}
-        </div>
+        </ScrollArea>
       </div>
     </dialog>
   )

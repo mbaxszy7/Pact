@@ -20,6 +20,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { hidePopoverSafely } from './conversation-view-helpers'
 
 const modeIcons = {
@@ -259,82 +260,84 @@ export function PermissionMenu({
         className="pact-agent-popover pact-composer-popover"
         aria-label={t('conversation.permission.menu_aria', { role: roleLabel })}
       >
-        <p className="pact-composer-menu-heading">
-          {t('conversation.permission.menu_aria', { role: roleLabel })}
-        </p>
-        {!confirming &&
-          (['native', 'ask', 'auto', 'full'] as const).map((mode) => {
-            const option = modes[mode]
-            return (
-              <button
-                key={mode}
-                type="button"
-                aria-pressed={mode === selected}
-                aria-expanded={mode === 'full' ? confirming : undefined}
-                aria-controls={mode === 'full' ? `${id}-confirmation` : undefined}
-                disabled={disabled || saving}
-                onClick={() => void choose(mode)}
-                className={`pact-composer-menu-item ${mode === 'full' ? 'text-status-warning-foreground' : ''}`}
-              >
-                <option.Icon aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
-                <span className="min-w-0 flex-1">
-                  <span className="block font-medium">{option.label}</span>
-                  <span className="mt-0.5 block text-secondary">{option.description}</span>
-                </span>
-                {mode === selected ? (
-                  <Check aria-hidden="true" className="size-4 shrink-0" />
-                ) : null}
-              </button>
-            )
-          })}
-        {confirming ? (
-          <section id={`${id}-confirmation`} className="mt-1 px-3 pt-1 pb-1">
-            <p className="font-medium text-status-warning-foreground">
-              {t('conversation.permission.confirm_full_title', { role: roleLabel })}
-            </p>
-            <p className="mt-1.5 leading-relaxed text-secondary">
-              {t('conversation.permission.confirm_full_desc')}
-            </p>
-            <p className="mt-1.5 leading-relaxed text-secondary">
-              {t('conversation.permission.confirm_full_scope', { role: roleLabel })}
-            </p>
-            <div className="mt-2.5 flex justify-end gap-1.5">
-              <button
-                type="button"
-                ref={focusConfirmationCancel}
-                disabled={saving}
-                onClick={() => setConfirming(false)}
-                className="h-7 cursor-pointer rounded-control px-2.5 text-caption text-secondary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default"
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                aria-label={
-                  saving ? t('common.saving') : t('conversation.permission.enable_full_aria')
-                }
-                onClick={() => void choose('full', true)}
-                className="h-7 cursor-pointer rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
-              >
-                {saving ? t('common.saving') : t('conversation.permission.enable')}
-              </button>
-            </div>
-          </section>
-        ) : (
-          <p className="pact-composer-menu-detail">
-            {saving ? (
-              <>
-                <LoaderCircle aria-hidden="true" className="mr-1 inline size-3 animate-spin" />
-                {t('common.saving')}
-              </>
-            ) : (
-              t('conversation.permission.applies_next', {
-                scope: currentScope || t('conversation.permission.current_unchanged'),
-              })
-            )}
+        <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
+          <p className="pact-composer-menu-heading">
+            {t('conversation.permission.menu_aria', { role: roleLabel })}
           </p>
-        )}
+          {!confirming &&
+            (['native', 'ask', 'auto', 'full'] as const).map((mode) => {
+              const option = modes[mode]
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={mode === selected}
+                  aria-expanded={mode === 'full' ? confirming : undefined}
+                  aria-controls={mode === 'full' ? `${id}-confirmation` : undefined}
+                  disabled={disabled || saving}
+                  onClick={() => void choose(mode)}
+                  className={`pact-composer-menu-item ${mode === 'full' ? 'text-status-warning-foreground' : ''}`}
+                >
+                  <option.Icon aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium">{option.label}</span>
+                    <span className="mt-0.5 block text-secondary">{option.description}</span>
+                  </span>
+                  {mode === selected ? (
+                    <Check aria-hidden="true" className="size-4 shrink-0" />
+                  ) : null}
+                </button>
+              )
+            })}
+          {confirming ? (
+            <section id={`${id}-confirmation`} className="mt-1 px-3 pt-1 pb-1">
+              <p className="font-medium text-status-warning-foreground">
+                {t('conversation.permission.confirm_full_title', { role: roleLabel })}
+              </p>
+              <p className="mt-1.5 leading-relaxed text-secondary">
+                {t('conversation.permission.confirm_full_desc')}
+              </p>
+              <p className="mt-1.5 leading-relaxed text-secondary">
+                {t('conversation.permission.confirm_full_scope', { role: roleLabel })}
+              </p>
+              <div className="mt-2.5 flex justify-end gap-1.5">
+                <button
+                  type="button"
+                  ref={focusConfirmationCancel}
+                  disabled={saving}
+                  onClick={() => setConfirming(false)}
+                  className="h-7 cursor-pointer rounded-control px-2.5 text-caption text-secondary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  aria-label={
+                    saving ? t('common.saving') : t('conversation.permission.enable_full_aria')
+                  }
+                  onClick={() => void choose('full', true)}
+                  className="h-7 cursor-pointer rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
+                >
+                  {saving ? t('common.saving') : t('conversation.permission.enable')}
+                </button>
+              </div>
+            </section>
+          ) : (
+            <p className="pact-composer-menu-detail">
+              {saving ? (
+                <>
+                  <LoaderCircle aria-hidden="true" className="mr-1 inline size-3 animate-spin" />
+                  {t('common.saving')}
+                </>
+              ) : (
+                t('conversation.permission.applies_next', {
+                  scope: currentScope || t('conversation.permission.current_unchanged'),
+                })
+              )}
+            </p>
+          )}
+        </ScrollArea>
       </div>
     </div>
   )

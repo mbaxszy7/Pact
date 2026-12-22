@@ -20,6 +20,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { ScrollArea } from '../ui/ScrollArea'
 import { hidePopoverSafely, resolveSessionRoleLabel } from './conversation-view-helpers'
 
 interface QueueMessageBarProps {
@@ -465,34 +466,36 @@ export function QueueMessageBar({
           if (event.newState === 'open') focusItem()
         }}
       >
-        <button
-          type="button"
-          role="menuitem"
-          className="pact-composer-menu-item disabled:opacity-40"
-          disabled={busy || locked || !onEdit}
-          onClick={() => {
-            close()
-            void onEdit?.()
-          }}
-        >
-          <Pencil aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          <span>{t('conversation.queue.edit_message')}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          className="pact-composer-menu-item disabled:opacity-40"
-          disabled={busy}
-          onClick={() => {
-            close()
-            void onSetEnabled(!queue.enabled)
-          }}
-        >
-          <ListEnd aria-hidden="true" className="size-4" strokeWidth={1.75} />
-          <span>
-            {queue.enabled ? t('conversation.queue.disable') : t('conversation.queue.enable')}
-          </span>
-        </button>
+        <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
+          <button
+            type="button"
+            role="menuitem"
+            className="pact-composer-menu-item disabled:opacity-40"
+            disabled={busy || locked || !onEdit}
+            onClick={() => {
+              close()
+              void onEdit?.()
+            }}
+          >
+            <Pencil aria-hidden="true" className="size-4" strokeWidth={1.75} />
+            <span>{t('conversation.queue.edit_message')}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="pact-composer-menu-item disabled:opacity-40"
+            disabled={busy}
+            onClick={() => {
+              close()
+              void onSetEnabled(!queue.enabled)
+            }}
+          >
+            <ListEnd aria-hidden="true" className="size-4" strokeWidth={1.75} />
+            <span>
+              {queue.enabled ? t('conversation.queue.disable') : t('conversation.queue.enable')}
+            </span>
+          </button>
+        </ScrollArea>
       </div>
     </div>
   )
