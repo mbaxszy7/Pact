@@ -1899,7 +1899,7 @@ export class CodexTurnSession {
                   type: 'text.completed',
                   turnId,
                   outputId: answer.outputId,
-                  text: completed,
+                  ...completed,
                 }
             }
           } else if (Reflect.get(item, 'type') === 'reasoning') {
@@ -2047,14 +2047,15 @@ export class CodexTurnSession {
             const error = Reflect.get(completedTurn, 'error')
             throw classifyCodexRpcError(error, 'Codex Run failed.')
           }
-          const finalText = answer.finalize() ?? (submittedPlan && !answer.text ? '' : undefined)
-          if (finalText !== undefined)
+          const finalSnapshot =
+            answer.finalize() ?? (submittedPlan && !answer.text ? { text: '' } : undefined)
+          if (finalSnapshot !== undefined)
             yield {
               agentId: 'codex',
               type: 'text.completed',
               turnId,
               outputId: answer.outputId,
-              text: finalText,
+              ...finalSnapshot,
             }
           if (status === 'completed') {
             if (pendingDelegationCommits.length > 0) {

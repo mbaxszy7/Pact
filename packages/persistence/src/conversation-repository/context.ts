@@ -55,6 +55,7 @@ import type {
 } from '../schema/index.js'
 import type { WorkspaceArchiveRepository } from '../workspace-archive-repository.js'
 import type { SourceQueries } from './helpers.js'
+import type { readAssistantSection } from './message-window-queries.js'
 import type {
   NativeRecoveryBlockMode,
   NativeRecoveryScope,
@@ -379,6 +380,9 @@ export interface ConversationRepositoryHost {
   workflowInputWasNotSent(run: AgentRun): boolean
   finishCollaboration(runId: string, complete: boolean, notice?: string): void
   internalMessage(messageId: string, sessionId: string): ConversationMessage | undefined
+  readAssistantSection(
+    input: Parameters<typeof readAssistantSection>[1],
+  ): ReturnType<typeof readAssistantSection>
   messageChange(
     messageId: string,
     requestedMode: ConversationMessageChange['mode'],

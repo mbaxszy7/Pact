@@ -1454,8 +1454,10 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       freezeDrafts && !isExternalOrigin ? session.commentsRevision + 1 : session.commentsRevision
     const run = findRun(repo, runId)
     if (!run) throw new Error('Agent Run was not created.')
+    let deliveryBatchId: string | undefined
     if (ordinaryLead && independent && input.includeReadyResults) {
       const reports = new IncrementalTriageQueries(repo).claimReady(run.id, input.sessionId)
+      deliveryBatchId = reports?.[0]?.delegation.fanoutBatchId ?? undefined
       if (reports)
         input.assertReadyResultsFit?.(
           run,
@@ -1484,6 +1486,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             : []),
           repo.messageChange(userMessageId, 'replace', input.content),
         ],
+        fanoutBatchId: deliveryBatchId,
         runs: [run, ...relatedRuns],
         comments: {
           revision: committedCommentsRevision,

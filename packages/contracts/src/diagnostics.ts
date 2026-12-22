@@ -448,6 +448,13 @@ export const delegationOutcomeSchema = z
   )
 export type DelegationOutcome = z.infer<typeof delegationOutcomeSchema>
 
+export const delegationSettlementMetadataSchema = z.strictObject({
+  delegationOutcomeKind: z.enum(['done', 'partial', 'blocked']).optional(),
+  outcomeCode: z.literal('brief_conflict').optional(),
+  hasOutcomeReason: z.boolean(),
+})
+export type DelegationSettlementMetadata = z.infer<typeof delegationSettlementMetadataSchema>
+
 export const diagnosticEventSchema = z.strictObject({
   capacity: z
     .strictObject({
@@ -556,6 +563,34 @@ export const diagnosticEventSchema = z.strictObject({
     ])
     .optional(),
   delegationOutcome: delegationOutcomeSchema.optional(),
+  triageFailure: z
+    .strictObject({
+      batchId: z.uuid(),
+      stage: z.enum([
+        'admission',
+        'prepare',
+        'input',
+        'begin',
+        'adapter',
+        'run',
+        'output',
+        'drain',
+        'finish',
+        'wake',
+      ]),
+      reason: z.enum([
+        'capacity_deferred',
+        'prepare_failed',
+        'timeout',
+        'invalid_output',
+        'oversized_output',
+        'tool_requested',
+        'invalidated',
+        'failed',
+      ]),
+    })
+    .optional(),
+  ...delegationSettlementMetadataSchema.partial().shape,
   delegationReason: z
     .enum([
       'brief_conflict',
@@ -727,12 +762,19 @@ export const diagnosticEventSchema = z.strictObject({
       fanoutBatchId: z.uuid(),
       totalSiblings: boundedCount,
       completedCount: boundedCount,
+      partialCount: boundedCount,
+      blockedCount: boundedCount,
       failedCount: boundedCount,
       declinedCount: boundedCount,
       cancelledCount: boundedCount,
       peakActiveCount: boundedCount.optional(),
       wallMs: boundedCount.optional(),
     })
+    .refine(
+      (v) =>
+        v.partialCount + v.blockedCount <= v.completedCount &&
+        v.completedCount + v.failedCount + v.declinedCount + v.cancelledCount === v.totalSiblings,
+    )
     .optional(),
   mediaPreview: z
     .strictObject({

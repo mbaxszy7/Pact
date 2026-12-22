@@ -490,13 +490,14 @@ export class AgyRunMcpServer {
     }
     if (this.allowedToolNames.has('delegate_role')) {
       contracts.push(
-        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, brief?: string, resumeDelegationId?: uuid, contextRefs?: string[], suggestedPaths?: string[] })`,
+        `${prefix}delegate_role({ roleSlug: string, goal: string, doneCriteria: string, brief?: string, deliveryMode?: "on_result" | "with_batch", resumeDelegationId?: uuid, contextRefs?: string[], suggestedPaths?: string[] })`,
       )
     }
     if (this.allowedToolNames.has('cancel_task'))
       contracts.push(
         `${prefix}list_active_tasks({cursor?})`,
-        `${prefix}read_task_result({taskId})`,
+        `${prefix}list_task_results({cursor?})`,
+        `${prefix}read_task_result({taskId, resultRevision?, section?, offset?})`,
         `${prefix}cancel_task({taskId, executionVersion, reason})`,
       )
     if (this.allowedToolNames.has('list_sessions')) {
@@ -938,7 +939,7 @@ export class AgyRunMcpServer {
       tools.push({
         name: 'delegate_role',
         description: buildDelegateRoleToolDescription(this.config.compactRoster),
-        inputSchema: delegateRoleInputSchema.toJSONSchema(),
+        inputSchema: delegateRoleInputSchema.toJSONSchema({ io: 'input' }),
       })
     }
     if (this.allowedToolNames.has('list_sessions')) {
@@ -1570,19 +1571,7 @@ export class AgyRunMcpServer {
           parsed.error.issues[0]?.message ?? 'Invalid delegate_role arguments.',
         )
       }
-      const precheck = this.config.validateDelegation({
-        roleSlug: parsed.data.roleSlug,
-        goal: parsed.data.goal,
-        doneCriteria: parsed.data.doneCriteria,
-        ...(parsed.data.brief !== undefined ? { brief: parsed.data.brief } : {}),
-        ...(parsed.data.contextRefs !== undefined ? { contextRefs: parsed.data.contextRefs } : {}),
-        ...(parsed.data.suggestedPaths !== undefined
-          ? { suggestedPaths: parsed.data.suggestedPaths }
-          : {}),
-        ...(parsed.data.resumeDelegationId !== undefined
-          ? { resumeDelegationId: parsed.data.resumeDelegationId }
-          : {}),
-      })
+      const precheck = this.config.validateDelegation(parsed.data)
       if (!precheck.ok) {
         this.correlator.consumeRejectedClaim(auth.progressToken)
         return {

@@ -2,9 +2,14 @@ import { and, eq, sql, asc, isNull, inArray } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
+  holdsFanoutBatch,
+  isConcurrentReadDelegation,
   isDelegationResult,
+  delegationOutcomeReason,
   delegationPermissionMode,
+  failedTriageObservation,
   TRIAGE_LIMITS,
+  triageObservationKey,
   triageDecisionSchema,
   isDelegationEntryUnsettled,
   type TriageDecision,
@@ -27,7 +32,13 @@ import {
 import { collaboration } from './collaboration-document-queries.js'
 import { handoffRange } from './context-engine-queries.js'
 import { freezeReportRef } from './delegation-report-queries.js'
-import { claimResultDeliveries } from './result-delivery.js'
+import {
+  claimResultDeliveries,
+  undeliveredCancellations,
+  nextResultWake,
+  latestResultDeliveries,
+  selectDeliveryResults,
+} from './result-delivery.js'
 import { toDelegationRecord } from './role-delegation-queries.js'
 import {
   RunOperationConflictError,
@@ -74,9 +85,19 @@ export function triageProjection(
     ['completed', 'declined', 'failed', 'cancelled'].includes(r.status),
   ).length
   if (!terminal || terminal === states.length) return undefined
-  const arrivedCount = new Set(analyses.flatMap((a) => Object.keys(JSON.parse(a.observedJson))))
-    .size
+  const observed = new Map(Object.entries<number>(JSON.parse(row.observedJson)))
+  const arrivedCount = observed.size
   if (!arrivedCount || arrivedCount > states.length) return undefined
+  if (row.phase === 'waiting') {
+    // A reopened task may settle again without changing the number of arrived members.
+    const matched = db.get<{ count: number }>(sql`
+      SELECT count(*) AS count FROM json_each(${JSON.stringify(Object.fromEntries(observed))}) seen
+      CROSS JOIN role_delegations d ON d.id=seen.key
+      WHERE d.session_id=${sessionId} AND d.fanout_batch_id=${batchId}
+        AND d.status IN ('completed','declined','failed')
+        AND seen.value=(SELECT max(rd.result_revision) FROM result_deliveries rd WHERE rd.task_id=d.id)`)
+    if (matched?.count !== arrivedCount) return undefined
+  }
   const decision = row.decisionJson
     ? triageDecisionSchema.safeParse(JSON.parse(row.decisionJson)).data
     : undefined
@@ -95,10 +116,63 @@ export function claimTriageNotes(
 ) {
   if (batchId)
     tx.run(
-      sql`UPDATE incremental_triages SET lead_run_id=${leadRunId} WHERE session_id=${sessionId} AND batch_id=${batchId} AND lead_run_id IS NULL AND phase IN ('waiting','escalated')`,
+      sql`UPDATE incremental_triages SET lead_run_id=${leadRunId},phase='waiting' WHERE session_id=${sessionId} AND batch_id=${batchId} AND lead_run_id IS NULL AND phase IN ('waiting','escalated')
+       AND NOT EXISTS (
+         SELECT 1 FROM json_each(incremental_triages.observed_json) observed
+         WHERE NOT EXISTS (
+           SELECT 1 FROM result_deliveries r JOIN role_delegations d ON d.id=r.task_id
+           WHERE r.task_id=observed.key AND r.result_revision=observed.value
+             AND r.session_id=${sessionId} AND d.fanout_batch_id=${batchId}
+             AND r.result_revision=(SELECT max(v.result_revision) FROM result_deliveries v WHERE v.task_id=r.task_id)
+             AND (r.lead_delivery_state='accepted' OR (r.lead_delivery_state='claimed' AND r.delivery_run_id=${leadRunId}))
+         )
+       )`,
     )
 }
 export class IncrementalTriageQueries {
+  resultWake(sessionId: string) {
+    return nextResultWake(this.db, sessionId)
+  }
+  earlyResults(sessionId: string, batchId: string) {
+    const rows = members(this.db, sessionId, batchId)
+    if (rows.some(holdsFanoutBatch)) return []
+    const pending = rows.filter(
+      (r) =>
+        r.deliveryMode === 'on_result' &&
+        isDelegationResult(r) &&
+        !unsettled(r) &&
+        !r.resumeClaimedAt &&
+        !r.resumeLeadRunId &&
+        !r.resumeFailedAt,
+    )
+    return latestResultDeliveries(this.db, pending)
+      .filter((d) => d.leadDeliveryState === 'pending' && !d.revokedAt && !d.deliveryRunId)
+      .map(({ taskId, resultRevision }) => ({ taskId, resultRevision }))
+  }
+  hasPendingEscalation(sessionId: string, batchId?: string) {
+    return !!this.db.get(
+      sql`SELECT 1 FROM incremental_triages t JOIN sessions s ON s.id=t.session_id
+        WHERE t.session_id=${sessionId} ${batchId ? sql`AND t.batch_id=${batchId}` : sql``} AND t.phase='escalated' AND t.lead_run_id IS NULL
+          AND s.intent_revision=t.intent_revision AND s.settings_revision=t.settings_revision
+          AND EXISTS(SELECT 1 FROM role_delegations d WHERE d.session_id=t.session_id AND d.fanout_batch_id=t.batch_id
+            AND d.parent_run_id=t.origin_run_id AND d.resume_claimed_at IS NULL AND d.status IN ('queued_on_turn','approved','running') AND d.clarification_json IS NULL)
+          AND NOT EXISTS(SELECT 1 FROM json_each(t.observed_json) o WHERE NOT EXISTS(
+            SELECT 1 FROM result_deliveries r JOIN role_delegations d ON d.id=r.task_id
+            WHERE r.task_id=o.key AND r.result_revision=o.value AND r.session_id=t.session_id AND r.origin_run_id=t.origin_run_id
+              AND d.fanout_batch_id=t.batch_id AND d.resume_claimed_at IS NULL AND d.resume_failed_at IS NULL
+              AND d.delivery_mode='with_batch' AND r.intent_revision=t.intent_revision
+              AND r.result_revision=(SELECT max(v.result_revision) FROM result_deliveries v WHERE v.task_id=r.task_id)
+              AND r.lead_delivery_state='pending' AND r.revoked_at IS NULL AND r.delivery_run_id IS NULL))
+          LIMIT 1`,
+    )
+  }
+  private higherPriority(sessionId: string) {
+    return (
+      this.host.queueState(sessionId).input?.state === 'queued' ||
+      !!nextResultWake(this.db, sessionId)
+    )
+  }
+
   ready(sessionId: string) {
     // Keyset pages avoid holding the whole pending history when the first batch is ineligible.
     let after = ''
@@ -121,11 +195,14 @@ export class IncrementalTriageQueries {
     if (
       !state ||
       state.unsettled ||
-      state.rows.some(
+      state.deliveries.some(
+        (d) => d.leadDeliveryState === 'unknown' || d.leadDeliveryState === 'claimed',
+      ) ||
+      !state.rows.some(
         (r) =>
           isDelegationResult(r) &&
-          (r.resumeClaimedAt ||
-            !state.deliveries.some((d) => d.taskId === r.id && d.leadDeliveryState === 'pending')),
+          !r.resumeClaimedAt &&
+          state.deliveries.some((d) => d.taskId === r.id && d.leadDeliveryState === 'pending'),
       )
     )
       return undefined
@@ -140,22 +217,37 @@ export class IncrementalTriageQueries {
   claimReady(runId: string, sessionId: string) {
     const ready = this.ready(sessionId)
     if (!ready) return undefined
-    claimResultDeliveries(this.db, ready.rows, runId, ready.intentRevision)
+    const { claimMembers, deliveryResults } = selectDeliveryResults(ready.rows, ready.deliveries)
+    claimResultDeliveries(this.db, deliveryResults, runId, ready.intentRevision)
     claimTriageNotes(this.db, sessionId, ready.batchId, runId)
     const now = new Date().toISOString()
-    return ready.rows.map((r) => {
-      if (isDelegationResult(r)) {
-        this.db
-          .update(tasks)
-          .set({ resumeClaimedAt: now, updatedAt: now })
-          .where(and(eq(tasks.id, r.id), isNull(tasks.resumeClaimedAt)))
-          .run()
-      }
-      return {
-        delegation: toDelegationRecord(r),
-        reportRef: freezeReportRef(this.host, this.db, runId, r),
-      }
-    })
+    const cancelledDelegationIds = undeliveredCancellations(this.db, ready.rows)
+    if (cancelledDelegationIds.length)
+      appendAgentEvent(this.db, {
+        sessionId,
+        runId,
+        eventType: 'delegation.cancellations_attached',
+        payload: JSON.stringify({ cancelledDelegationIds }),
+        createdAt: now,
+      })
+    return ready.rows
+      .filter((r) => claimMembers.includes(r) || cancelledDelegationIds.includes(r.id))
+      .map((r) => {
+        if (isDelegationResult(r)) {
+          const claimed = this.db
+            .update(tasks)
+            .set({ resumeClaimedAt: now, updatedAt: now })
+            .where(and(eq(tasks.id, r.id), isNull(tasks.resumeClaimedAt)))
+            .run()
+          if (claimed.changes !== 1)
+            throw new RunOperationConflictError('Delegation ownership changed.')
+        }
+        return {
+          delegation: toDelegationRecord(r),
+          reportRef:
+            r.status === 'cancelled' ? undefined : freezeReportRef(this.host, this.db, runId, r),
+        }
+      })
   }
   invalidateStale(
     sessionId: string,
@@ -192,6 +284,7 @@ export class IncrementalTriageQueries {
     },
   ) {
     return this.db.transaction((tx) => {
+      if (this.higherPriority(sessionId)) return undefined
       const state = this.snapshot(sessionId, batchId)
       if (this.invalidateStale(sessionId, batchId, state)) return undefined
       const row = state?.attempts.find(
@@ -203,7 +296,8 @@ export class IncrementalTriageQueries {
         !state.running ||
         !state.unsettled ||
         row.settingsRevision !== state.settingsRevision ||
-        row.intentRevision !== state.intentRevision
+        row.intentRevision !== state.intentRevision ||
+        !this.validRevisions(state.triageDeliveries, JSON.parse(row.observedJson))
       )
         return undefined
       const cfg = tx
@@ -252,7 +346,12 @@ export class IncrementalTriageQueries {
           rolePersistence: 'persistent',
           bindingGeneration: parent.bindingGeneration ?? 1,
           turnWriteAccess:
-            cfg.leadCapability === 'write' && prepared.writeReserved ? 'write' : 'read_only',
+            parent.turnWriteAccess === 'write' &&
+            parent.roleCapability === 'write' &&
+            cfg.leadCapability === 'write' &&
+            prepared.writeReserved
+              ? 'write'
+              : 'read_only',
           contextMode: 'incremental_handoff',
           nativeEffectsState: 'not_dispatched',
           status: 'starting',
@@ -296,11 +395,8 @@ export class IncrementalTriageQueries {
       rows.some(
         (r) =>
           r.parentRunId !== first.parentRunId ||
-          r.capability !== 'read_only' ||
-          r.turnWriteAccess !== 'read_only' ||
-          r.rolePersistence !== 'ephemeral_cold' ||
-          r.resumeLeadRunId ||
-          r.resumeFailedAt,
+          !isConcurrentReadDelegation(r) ||
+          holdsFanoutBatch(r),
       )
     )
       return undefined
@@ -328,20 +424,9 @@ export class IncrementalTriageQueries {
     )
       return undefined
     // Two indexed batch reads instead of a query per member on every scheduler pass.
-    const deliveries = this.db
-      .select()
-      .from(resultDeliveries)
-      .where(
-        and(
-          eq(resultDeliveries.sessionId, sessionId),
-          inArray(
-            resultDeliveries.taskId,
-            rows.map((r) => r.id),
-          ),
-          sql`${resultDeliveries.resultRevision}=(SELECT max(d.result_revision) FROM result_deliveries d WHERE d.task_id=${resultDeliveries.taskId})`,
-        ),
-      )
-      .all()
+    const deliveries = latestResultDeliveries(this.db, rows).filter(
+      (d) => !rows.some((r) => r.id === d.taskId && r.resumeFailedAt),
+    )
     const ids = rows.flatMap((r) => (r.specialistRunId ? [r.specialistRunId] : []))
     const reviews = this.db
       .select({ runId: workspaceReviewEvidence.runId, verified: workspaceReviewEvidence.verified })
@@ -359,7 +444,8 @@ export class IncrementalTriageQueries {
         summary: r.resultSummary ?? r.declineReason ?? '',
         outcome: r.outcomeKind,
         verified: evidence?.verified ?? null,
-        reason: r.declineCode ?? r.outcomeCode ?? (r.repoModifiedPathsJson ? 'reader_audit' : ''),
+        reason: r.declineCode ?? r.outcomeCode ?? (r.repoModifiedPathsJson ? 'reader_audit' : null),
+        outcomeReason: delegationOutcomeReason(r.status, r.outcomeKind, r.outcomeReason),
         revision: deliveries.find((d) => d.taskId === r.id)?.resultRevision ?? 0,
       }
     })
@@ -373,6 +459,22 @@ export class IncrementalTriageQueries {
       agentId: origin.agentId,
       members: membersData,
       deliveries,
+      triageDeliveries: deliveries.filter(
+        (d) =>
+          d.intentRevision === origin.intent &&
+          d.originRunId === first.parentRunId &&
+          d.leadDeliveryState === 'pending' &&
+          !d.deliveryRunId &&
+          !d.revokedAt &&
+          rows.some(
+            (r) =>
+              r.id === d.taskId &&
+              r.deliveryMode === 'with_batch' &&
+              !r.resumeClaimedAt &&
+              !r.resumeLeadRunId &&
+              isDelegationResult(r),
+          ),
+      ),
       attempts: history(this.db, sessionId, batchId),
       unsettled: rows.some(unsettled),
       running: rows.some(
@@ -384,30 +486,46 @@ export class IncrementalTriageQueries {
   }
   begin(basis: TriageBasis, runId: string, settingsRevision: number, now: number) {
     return this.db.transaction((tx) => {
+      if (this.higherPriority(basis.sessionId) || this.hasPendingEscalation(basis.sessionId))
+        return false
       const state = this.snapshot(basis.sessionId, basis.batchId)
+      if (!state) return false
+      // Older evidence can inform another decision, but cannot trigger it.
+      const cumulative = { ...basis.observed }
+      for (const d of state.triageDeliveries)
+        if (d.triagedRevision === d.resultRevision && !Object.hasOwn(cumulative, d.taskId))
+          cumulative[d.taskId] = d.resultRevision
+      const observedJson = triageObservationKey(cumulative)
+      const fresh = state.triageDeliveries.filter(
+        (d) => d.triagedRevision < d.resultRevision && cumulative[d.taskId] === d.resultRevision,
+      )
       if (
-        !state?.current ||
+        !fresh.length ||
+        (basis.newObserved &&
+          (Object.keys(cumulative).length !== state.triageDeliveries.length ||
+            triageObservationKey(basis.observed) !== observedJson ||
+            Object.keys(basis.newObserved).length !== fresh.length ||
+            fresh.some((d) => basis.newObserved?.[d.taskId] !== d.resultRevision)))
+      )
+        return false
+      if (
+        !state.current ||
         !state.running ||
         !state.unsettled ||
         state.settingsRevision !== settingsRevision ||
         state.intentRevision !== basis.intentRevision ||
         state.originRunId !== basis.originRunId ||
         state.attempts.length >= TRIAGE_LIMITS.batch ||
+        failedTriageObservation(state.attempts, observedJson) ||
         state.attempts.some(
           (a) =>
-            a.phase === 'failed' ||
             a.phase === 'invalidated' ||
             a.phase === 'analyzing' ||
-            (a.phase === 'escalated' && !a.leadRunId) ||
             now - a.startedMs < TRIAGE_LIMITS.spacingMs,
         )
       )
         return false
-      if (
-        !Object.keys(basis.observed).length ||
-        !this.validRevisions(state.deliveries, basis.observed)
-      )
-        return false
+      if (!this.validRevisions(state.triageDeliveries, cumulative)) return false
       const active = tx.all<{ id: string }>(
         sql`SELECT session_id id FROM incremental_triages WHERE phase='analyzing' LIMIT 2`,
       )
@@ -423,7 +541,7 @@ export class IncrementalTriageQueries {
           startedMs: now,
           intentRevision: basis.intentRevision,
           attempt: state.attempts.length + 1,
-          observedJson: JSON.stringify(basis.observed),
+          observedJson,
           phase: 'analyzing',
         })
         .run()
@@ -436,11 +554,7 @@ export class IncrementalTriageQueries {
   ) {
     return Object.entries(observed).every(([id, v]) =>
       deliveries.some(
-        (r) =>
-          r.taskId === id &&
-          r.leadDeliveryState === 'pending' &&
-          r.resultRevision === v &&
-          r.triagedRevision < v,
+        (r) => r.taskId === id && r.leadDeliveryState === 'pending' && r.resultRevision === v,
       ),
     )
   }
@@ -517,6 +631,10 @@ export class IncrementalTriageQueries {
       if (!row || row.phase !== 'analyzing') return undefined
       const state = this.snapshot(row.sessionId, row.batchId)
       const observed: Record<string, number> = JSON.parse(row.observedJson)
+      const newObserved =
+        state?.triageDeliveries.filter(
+          (d) => observed[d.taskId] === d.resultRevision && d.triagedRevision < d.resultRevision,
+        ) ?? []
       let decision =
         Date.now() - row.startedMs >= TRIAGE_LIMITS.deadlineMs
           ? undefined
@@ -528,7 +646,8 @@ export class IncrementalTriageQueries {
         state.originRunId === row.originRunId &&
         state.intentRevision === row.intentRevision &&
         state.settingsRevision === row.settingsRevision &&
-        this.validRevisions(state.deliveries, observed)
+        newObserved.length > 0 &&
+        this.validRevisions(state.triageDeliveries, observed)
       if (valid && state && decision) {
         if (
           decision.action !== 'wait' &&
@@ -543,7 +662,7 @@ export class IncrementalTriageQueries {
             evidenceIds: decision.evidenceIds,
           }
         if (decision)
-          for (const [key, v] of Object.entries(observed)) {
+          for (const { taskId: key, resultRevision: v } of newObserved) {
             const changed =
               tx.run(sql`UPDATE result_deliveries SET triaged_revision=${v} WHERE session_id=${row.sessionId} AND task_id=${key}
          AND result_revision=${v} AND triaged_revision<${v} AND lead_delivery_state='pending'`)
@@ -552,11 +671,19 @@ export class IncrementalTriageQueries {
           }
       }
       if (!valid) decision = undefined
+      // A result wake may have claimed while the analysis was in flight.
+      const coveredByWake =
+        decision?.action === 'escalate_to_lead' &&
+        !!tx.get(sql`SELECT 1 FROM result_deliveries r
+        JOIN role_delegations d ON d.id=r.task_id
+        WHERE r.session_id=${row.sessionId} AND r.origin_run_id=${row.originRunId} AND d.fanout_batch_id=${row.batchId}
+          AND d.delivery_mode='on_result' AND r.lead_delivery_state IN ('claimed','unknown','accepted')
+          AND d.resume_claimed_at>=${new Date(row.startedMs).toISOString()} LIMIT 1`)
       const phase = !valid
         ? 'invalidated'
         : !decision
           ? 'failed'
-          : decision.action === 'escalate_to_lead'
+          : decision.action === 'escalate_to_lead' && !coveredByWake
             ? 'escalated'
             : 'waiting'
       tx.update(attempts)

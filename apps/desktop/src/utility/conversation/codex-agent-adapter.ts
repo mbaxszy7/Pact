@@ -39,6 +39,7 @@ import {
 } from '@pact/contracts'
 
 import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
+import type { AnswerSnapshot } from './agent-answer-assembler'
 import type {
   CodexAppServerConnection,
   CodexConnectionDiagnostics,
@@ -1132,7 +1133,7 @@ export class CodexAgentAdapter implements AgentAdapter {
     nativeSessionId: string,
     nativeTurnId: string,
     outcome: 'completed' | 'failed' | 'interrupted',
-    answer: { outputId: string; text: string },
+    answer: { outputId: string } & AnswerSnapshot,
     workflow?: {
       plan?: { nativeId: string; text: string } | undefined
       reviewResult?: CollaborationReviewObservation | undefined
@@ -1148,6 +1149,9 @@ export class CodexAgentAdapter implements AgentAdapter {
             output: {
               outputId: answer.outputId,
               text: answer.text,
+              ...(answer.finalSegmentOffset !== undefined
+                ? { finalSegmentOffset: answer.finalSegmentOffset }
+                : {}),
               completeness: outcome === 'completed' ? 'complete' : 'partial',
               ...(outcome === 'completed' && workflow?.plan ? { plan: workflow.plan } : {}),
               ...(outcome === 'completed' && workflow?.reviewResult

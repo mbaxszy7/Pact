@@ -28,7 +28,6 @@ import type {
 import {
   buildBoundedFanoutBatchProjection,
   fanoutTerminationReason,
-  fanoutDeclineCode,
   compareConversationDisplayOrder,
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
@@ -57,6 +56,7 @@ import {
   useTranscriptHandoff,
 } from './conversation-view-helpers'
 import { activitySegmentKey, conversationWindowStartOrder } from './conversation-window'
+import { reconcileFanoutMemberDelegation } from './conversation-window-delegations'
 import {
   captureTranscriptSelectionRestore,
   clearMessagePulse,
@@ -404,6 +404,8 @@ export function useConversationTranscriptVirtualizer(
         readonly parentRunId?: string | undefined
         readonly rootUserMessageId?: string | undefined
         readonly entries: readonly ParallelFanoutEntry[]
+        readonly acceptedCount?: number | undefined
+        readonly deliveryUncertain?: boolean | undefined
         readonly incrementalTriage?: IncrementalTriage | undefined
       }
     >()
@@ -668,6 +670,11 @@ export function useConversationTranscriptVirtualizer(
           ...(activeOrBoundRunId ? { specialistRunId: activeOrBoundRunId } : {}),
           ...(clarificationStatus ? { clarificationStatus } : {}),
           ...(outcomeKind ? { outcomeKind } : {}),
+          ...(status === 'completed' &&
+          (outcomeKind === 'partial' || outcomeKind === 'blocked') &&
+          delegation.outcomeReason
+            ? { outcomeReason: delegation.outcomeReason }
+            : {}),
           ...(skipped ? { skipped: true } : {}),
           ...(delegation.cancelledBy ? { cancelledBy: delegation.cancelledBy } : {}),
           ...(delegation.cancelReason ? { cancelReason: delegation.cancelReason } : {}),
@@ -732,48 +739,7 @@ export function useConversationTranscriptVirtualizer(
         if (validRun) groupedRunToBatch.set(validRun.id, batch.batchId)
         const canonicalMsg = validRun ? lastAssistantMessageByRunId.get(validRun.id) : undefined
         const effectiveDelegation = rawDelegation
-          ? (() => {
-              const {
-                specialistRunId: _dropRun,
-                clarification: _dropClar,
-                outcomeKind: _dropOutcome,
-                declineCode: _dropDeclineCode,
-                declineReason: _dropDecline,
-                ...rest
-              } = rawDelegation
-              const nextRunId = validRun?.id ?? member.specialistRunId
-              const nextClar = (() => {
-                if (!rawDelegation.clarification) return undefined
-                if (member.clarificationStatus === 'answered') {
-                  return rawDelegation.clarification.status === 'answered'
-                    ? rawDelegation.clarification
-                    : { ...rawDelegation.clarification, status: 'answered' as const }
-                }
-                if (rawDelegation.clarification.status === member.clarificationStatus) {
-                  return rawDelegation.clarification
-                }
-                if (
-                  rawDelegation.clarification.status === 'answered' &&
-                  member.status === 'running'
-                ) {
-                  return rawDelegation.clarification
-                }
-                return undefined
-              })()
-              const nextOutcome = member.outcomeKind ?? rawDelegation.outcomeKind
-              const nextDeclineCode = fanoutDeclineCode(member, rawDelegation)
-              const nextDeclineReason =
-                member.status === rawDelegation.status ? rawDelegation.declineReason : undefined
-              return {
-                ...rest,
-                status: member.status,
-                ...(nextRunId ? { specialistRunId: nextRunId } : {}),
-                ...(nextClar ? { clarification: nextClar } : {}),
-                ...(nextOutcome ? { outcomeKind: nextOutcome } : {}),
-                ...(nextDeclineCode ? { declineCode: nextDeclineCode } : {}),
-                ...(nextDeclineReason ? { declineReason: nextDeclineReason } : {}),
-              }
-            })()
+          ? reconcileFanoutMemberDelegation(member, rawDelegation, validRun?.id)
           : undefined
         return {
           key: member.delegationId,
@@ -794,6 +760,8 @@ export function useConversationTranscriptVirtualizer(
         parentRunId: batch.parentRunId,
         rootUserMessageId: batch.rootUserMessageId,
         entries,
+        ...(batch.acceptedCount !== undefined ? { acceptedCount: batch.acceptedCount } : {}),
+        ...(batch.deliveryUncertain ? { deliveryUncertain: true } : {}),
         ...(batch.incrementalTriage ? { incrementalTriage: batch.incrementalTriage } : {}),
       })
     }
@@ -1116,6 +1084,8 @@ export function useConversationTranscriptVirtualizer(
         fanout: {
           batchId: group.batchId,
           entries: group.entries,
+          ...(group.acceptedCount !== undefined ? { acceptedCount: group.acceptedCount } : {}),
+          ...(group.deliveryUncertain ? { deliveryUncertain: true } : {}),
           ...(group.incrementalTriage ? { incrementalTriage: group.incrementalTriage } : {}),
         },
       }

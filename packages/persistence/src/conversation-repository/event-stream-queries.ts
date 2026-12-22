@@ -65,6 +65,7 @@ import {
   clearStaleDelegationResumeFailuresTx,
   validBodyText,
 } from './helpers.js'
+import { deliveryBatchId } from './result-delivery.js'
 import {
   hasCommittedStop,
   hasCommittedUserStop,
@@ -574,6 +575,7 @@ export function recordNativeOutput(
         turnId: run.nativeTurnId!,
         outputId: output.outputId,
         text: output.text,
+        finalSegmentOffset: output.finalSegmentOffset,
       },
     ],
     true,
@@ -615,6 +617,7 @@ export async function recordNativeOutputComplete(
       type: 'text.completed',
       turnId: run.nativeTurnId!,
       outputId: output.outputId,
+      finalSegmentOffset: output.finalSegmentOffset,
     },
     source,
     signal,
@@ -694,6 +697,7 @@ export function commitEvents(
             agentId: agentRuns.agentId,
             status: agentRuns.status,
             nativeTurnId: agentRuns.nativeTurnId,
+            runPurpose: agentRuns.runPurpose,
             fanoutBatchId: agentRuns.fanoutBatchId,
             turnWriteAccess: agentRuns.turnWriteAccess,
           })
@@ -702,8 +706,8 @@ export function commitEvents(
           .get()
         const ownsSession =
           archive ||
-          latest?.id === runId ||
-          ownsParallelRun(transaction, sessionId, runId) ||
+          (latest?.id === runId && current?.runPurpose !== 'delegation_synthesis') ||
+          ownsParallelRun(transaction, sessionId, runId, latest?.id) ||
           Boolean(
             current?.fanoutBatchId &&
             current.turnWriteAccess === 'read_only' &&
@@ -725,6 +729,11 @@ export function commitEvents(
         )
           throw new RunOperationConflictError('This result belongs to an earlier native Turn.')
       }
+      const fanoutBatchId = events.some(
+        (e) => e.type === 'turn.started' || e.type === 'turn.completed',
+      )
+        ? deliveryBatchId(transaction, runId)
+        : undefined
       const changes = events.map((event) =>
         applyEventWithinTransaction(
           repo,
@@ -814,6 +823,7 @@ export function commitEvents(
         supersededHandoffRuns.length === 0 &&
         messages.every((change) => change.mode === 'append')
       return repo.createPatch(sessionId, {
+        fanoutBatchId,
         messages,
         removedMessageIds,
         activities,
@@ -1267,6 +1277,18 @@ function applyEventWithinTransaction(
         .run()
     // Re-read the cut inside this transaction, after any asynchronous answer seal.
     const cut = latestOutputCut(transaction, runId)
+    // Steer prefixes are UTF-8 bytes. Only an uncut, authoritative snapshot
+    // shares the assembler's UTF-16 coordinates (sealed events carry empty text).
+    const offset = event.type === 'text.completed' ? event.finalSegmentOffset : undefined
+    const finalSegmentOffset =
+      !cut &&
+      bodyState !== 'incomplete' &&
+      offset !== undefined &&
+      Number.isSafeInteger(offset) &&
+      offset >= 0 &&
+      offset < (sealedBody?.chars ?? event.text.length)
+        ? offset
+        : null
     let cutPrefixMismatch = false
     let cutSkipBytesForSealed = 0
     if (cut && event.type === 'text.delta' && !event.text)
@@ -1466,6 +1488,13 @@ function applyEventWithinTransaction(
         : undefined
     if (identicalHiddenSnapshot && previous) {
       // Deduplicate repeated hidden-only recovery of identical text and state without mutating the visible row.
+      if (finalSegmentOffset !== null && previous.finalSegmentOffset !== finalSegmentOffset) {
+        transaction
+          .update(conversationMessages)
+          .set({ finalSegmentOffset })
+          .where(eq(conversationMessages.id, previous.id))
+          .run()
+      }
       messageChange = { id: previous.id, mode: 'metadata' }
     } else if (existing) {
       preserveMessagesBeforeCutoffMutation(transaction, [existing.id])
@@ -1473,6 +1502,11 @@ function applyEventWithinTransaction(
         .update(conversationMessages)
         .set({
           content: nextContent,
+          finalSegmentOffset:
+            finalSegmentOffset ??
+            (previousContentMatches && !cut && bodyState !== 'incomplete'
+              ? existing.finalSegmentOffset
+              : null),
           contentRevision: existing.contentRevision + 1,
           state: bodyState ?? 'streaming',
           updatedAt: now,
@@ -1604,6 +1638,7 @@ function applyEventWithinTransaction(
           delegationId: run.delegationId ?? null,
           fanoutBatchId: run.fanoutBatchId ?? null,
           content: nextContent,
+          finalSegmentOffset,
           state: bodyState ?? 'streaming',
           sequence: messageSequence,
           createdAt: now,
@@ -1675,6 +1710,7 @@ function applyEventWithinTransaction(
           agentId: event.agentId,
           turnId: event.turnId,
           outputId: event.outputId,
+          ...(finalSegmentOffset !== null ? { finalSegmentOffset } : {}),
           source: { ...sealedBody, messageId: messageChange.id, revision: version.revision },
         }),
       })
@@ -2029,8 +2065,8 @@ export function failRun(
     .limit(1)
     .get()
   const ownsFailureSettlement =
-    latest?.id === runId ||
-    ownsParallelRun(repo.database, run.sessionId, runId) ||
+    (latest?.id === runId && run.runPurpose !== 'delegation_synthesis') ||
+    ownsParallelRun(repo.database, run.sessionId, runId, latest?.id) ||
     Boolean(
       run.fanoutBatchId &&
       run.turnWriteAccess === 'read_only' &&
@@ -2055,6 +2091,7 @@ export function failRun(
     isUserStop && run.failureKind && run.failureKind !== 'user_stopped'
       ? (run.failureMessage ?? failureMessage)
       : failureMessage
+  const fanoutBatchId = deliveryBatchId(repo.database, runId)
   const cleanStop =
     interrupted &&
     (effectiveFailureKind === 'user_stopped' || effectiveFailureKind === 'lead_cancelled')
@@ -2169,6 +2206,7 @@ export function failRun(
   const messages = [repo.messageChange(run.userMessageId, 'metadata')]
   if (assistantMessage?.visible) messages.push(repo.messageChange(assistantMessage.id, 'metadata'))
   return repo.createPatch(run.sessionId, {
+    fanoutBatchId,
     runs: [updated, ...supersededHandoffRuns],
     messages,
     activityStates: [{ runId, status: nextActivityStatus }],

@@ -259,11 +259,17 @@ export class FreshnessEvidenceCoordinator {
     signal.throwIfAborted()
     this.narrow(run, cwd, prompt)
   }
-  private narrow(run: AgentRun, cwd: string, prompt: AgentPromptEnvelope) {
-    if (run.turnWriteAccess === 'write') {
-      this.store.narrowSynthesis(run.id)
-      run.turnWriteAccess = 'read_only'
+  private narrowWriteAccess(run: AgentRun) {
+    if (run.turnWriteAccess !== 'write') return
+    this.store.narrowSynthesis(run.id)
+    run.turnWriteAccess = 'read_only'
+    if (this.store.owner(run.id)) {
+      this.core.workspaceChanges?.discardUnstarted?.(run.id)
+      this.core.writes.releaseUnstarted(run)
     }
+  }
+  private narrow(run: AgentRun, cwd: string, prompt: AgentPromptEnvelope) {
+    this.narrowWriteAccess(run)
     // A completed edit legitimately invalidates its own pre-edit review.
     // Preserve the result, but never authorize another automatic edit from it.
     const evidence = prompt.workspaceFreshness
@@ -280,10 +286,6 @@ export class FreshnessEvidenceCoordinator {
       verified: false,
       delivery: JSON.stringify(prompt.workspaceFreshness ?? {}),
     })
-    if (this.store.owner(run.id)) {
-      this.core.workspaceChanges?.discardUnstarted?.(run.id)
-      this.core.writes.releaseUnstarted(run)
-    }
   }
   private attachPartial(run: AgentRun, cwd: string, prompt: AgentPromptEnvelope) {
     if (run.turnWriteAccess !== 'write' || (!run.delegationId && run.roleId !== 'lead')) return
@@ -322,8 +324,7 @@ export class FreshnessEvidenceCoordinator {
       delivery: JSON.stringify(data),
     })
     if (!verified && run.turnWriteAccess === 'write' && run.runPurpose === 'delegation_synthesis') {
-      this.store.narrowSynthesis(run.id)
-      run.turnWriteAccess = 'read_only'
+      this.narrowWriteAccess(run)
     }
     this.attachPartial(run, cwd, prompt)
     prompt.workspaceFreshness = data

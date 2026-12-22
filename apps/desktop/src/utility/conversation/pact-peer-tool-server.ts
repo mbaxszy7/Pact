@@ -1375,7 +1375,7 @@ export class PactPeerToolServer {
                   name: 'delegate_role',
                   agyEnabled: allowDelegateListing,
                   description: buildDelegateRoleToolDescription(turn?.compactRoster),
-                  inputSchema: delegateRoleInputSchema.toJSONSchema(),
+                  inputSchema: delegateRoleInputSchema.toJSONSchema({ io: 'input' }),
                   annotations: {
                     readOnlyHint: true,
                     destructiveHint: false,

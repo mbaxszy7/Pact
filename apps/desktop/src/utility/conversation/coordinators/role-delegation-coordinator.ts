@@ -1,7 +1,7 @@
 import type {
   AgentRun,
   ConversationPatch,
-  DelegationOutcome,
+  DeliveryRevision,
   RevokeDelegationPolicyInput,
   RoleDelegationRespondInput,
   RpcResult,
@@ -10,24 +10,19 @@ import type {
 
 import { isDelegatedReader } from '@pact/contracts'
 import {
-  classifySpecialistOutcome,
+  isConcurrentReadDelegation,
   isDelegationResult,
   isDelegationEntryUnsettled,
   LEAD_ROLE_ID,
   resolveActiveRoles,
   resolveRoleById,
-  projectAssistantDisplayText,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
-import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { MAX_AGENT_OPERATIONS, type AdmissionClass } from '../conversation-types'
-import {
-  emitLocalTelemetryFanoutSettled,
-  observeLocalTelemetrySettledFanoutBatches,
-} from '../local-telemetry-tracker'
+import { observeLocalTelemetrySettledFanoutBatches } from '../local-telemetry-tracker'
 import {
   DelegationBreakerPauseTracker,
   DelegationPrepSlotPool,
@@ -37,11 +32,16 @@ import {
   isConfirmedUnstartedTerminalRun,
   isDelegationBatchBreakerPaused,
   prepareSessionForDelegationSlot,
-  reconcileReadOnlyRepoAuditOutcome,
   type PrepSlotHandle,
   type PrepSlotOptions,
 } from './delegation-prep-slots'
 import { reconcilePendingDelegationSessions } from './delegation-reconciler'
+import {
+  recordDelegationDiagnostic,
+  resolveAndRecordReadOnlyRepoAudit,
+  settleDelegatedSpecialistRun,
+  summarizeSpecialistRun,
+} from './delegation-settlement'
 import { setBoundedMapEntry } from './read-only-dirty-check'
 import { RoleDelegationExecution, terminalSpecialistOutcome } from './role-delegation-execution'
 
@@ -49,7 +49,6 @@ const DELEGATION_PREP_TIMEOUT_MS = 15_000
 const LEAD_RESUME_AUTO_RETRY_DELAY_MS = 2_000
 // A decision checks Git metadata only. No runtime, adapter or Run is prepared.
 const MAX_APPROVAL_CHECKS = 2
-const SUMMARY_PREVIEW_CHARS = 240
 const DELEGATION_USER_STOP_REASON = Symbol('delegation_user_stop')
 const DELEGATION_BREAKER_PAUSE_REASON = Symbol('delegation_breaker_pause')
 const DELEGATION_PREP_TIMEOUT_REASON = Symbol('delegation_prep_timeout')
@@ -146,7 +145,8 @@ export class RoleDelegationCoordinator {
       prepareSessionWithinSlot: (...args) => this.prepareSessionWithinSlot(...args),
       publish: (patch) => this.core.publish(patch),
       readClarificationTail: (run) => this.readClarificationTail(run),
-      recordDelegationDiagnostic: (input) => this.recordDelegationDiagnostic(input),
+      settleDelegatedSpecialistRun: (input) => settleDelegatedSpecialistRun(this.core, input),
+      recordDelegationDiagnostic: (input) => recordDelegationDiagnostic(this.core, input),
       recordResumeFailureAndPause: (
         delegation,
         reason,
@@ -502,7 +502,11 @@ export class RoleDelegationCoordinator {
             : candidate.targetAgentId
         return this.tryAcquirePrepSlot(sessionId, this.delegationPrepTimeoutMs(session, agentId), {
           identity: `delegation:${candidate.id}:${stage === 'clarify' ? 'clarification' : stage}`,
-          lead: stage === 'clarify',
+          lead: stage === 'clarify' || stage === 'resume',
+          synthesisFanoutBatchId:
+            stage === 'resume' && isConcurrentReadDelegation(candidate)
+              ? candidate.fanoutBatchId
+              : undefined,
           delegationId: candidate.id,
           fanoutBatchId: stage === 'resume' ? null : candidate.fanoutBatchId,
           turnWriteAccess: stage === 'clarify' ? 'read_only' : candidate.turnWriteAccess,
@@ -543,7 +547,7 @@ export class RoleDelegationCoordinator {
   }
 
   recordBriefConflictRejection(run: AgentRun): void {
-    this.recordDelegationDiagnostic({
+    recordDelegationDiagnostic(this.core, {
       sessionId: run.sessionId,
       runId: run.id,
       agentId: run.agentId,
@@ -551,61 +555,6 @@ export class RoleDelegationCoordinator {
       stage: 'admit',
       reason: 'duplicate_brief_conflict',
     })
-  }
-
-  private recordDelegationDiagnostic(input: {
-    readonly delegationOutcome?: DelegationOutcome
-    readonly phase: 'started' | 'failed' | 'blocked'
-    readonly level?: 'info' | 'warn' | undefined
-    readonly sessionId: string
-    readonly runId?: string | null | undefined
-    readonly delegationId?: string
-    readonly agentId?: RuntimeAgentId | undefined
-    readonly stage:
-      | 'admit'
-      | 'evaluate'
-      | 'dispatch'
-      | 'skip'
-      | 'settlement'
-      | 'resume'
-      | 'retry_resume'
-    readonly reason?:
-      | 'brief_conflict'
-      | 'duplicate_brief_conflict'
-      | 'prep_timeout'
-      | 'role_cli_unavailable'
-      | 'role_definition_changed'
-      | 'background_work_active'
-      | 'background_work_unconfirmed'
-      | 'native_recovery_required'
-      | 'dispatch_failed'
-      | 'handoff_failed'
-      | 'settings_changed'
-      | 'loop_breaker_paused'
-      | 'resume_failed'
-      | 'capacity_deferred'
-      | 'approval_required'
-      | 'user_skipped_queued'
-      | undefined
-  }): void {
-    if (this.core.disposed) return
-    try {
-      recordDiagnostic({
-        operation: 'delegation',
-        phase: input.phase,
-        level: input.level ?? (input.phase === 'started' ? 'info' : 'warn'),
-        scope: 'run',
-        sessionId: input.sessionId,
-        ...(input.runId ? { runId: input.runId } : {}),
-        ...(input.delegationId ? { operationId: input.delegationId } : {}),
-        ...(input.delegationOutcome ? { delegationOutcome: input.delegationOutcome } : {}),
-        ...(input.agentId ? { agentId: input.agentId } : {}),
-        delegationStage: input.stage,
-        ...(input.reason ? { delegationReason: input.reason } : {}),
-      })
-    } catch {
-      // Diagnostics are best-effort and must never interfere with delegation state transitions.
-    }
   }
 
   private breakerPauseSignature(sessionId: string): string | undefined {
@@ -646,7 +595,10 @@ export class RoleDelegationCoordinator {
       | 'loop_breaker_paused'
       | 'resume_failed',
     agentIdOverride?: RuntimeAgentId,
-    options?: { readonly captureBreakerSignature?: boolean | undefined },
+    options?: {
+      readonly captureBreakerSignature?: boolean | undefined
+      deliveryResults?: readonly DeliveryRevision[] | undefined
+    },
   ): void {
     if (
       diagnosticReason === 'loop_breaker_paused' &&
@@ -655,7 +607,7 @@ export class RoleDelegationCoordinator {
     ) {
       this.captureBreakerPauseSnapshot(delegation)
     }
-    this.recordDelegationDiagnostic({
+    recordDelegationDiagnostic(this.core, {
       phase: 'failed',
       level: 'warn',
       sessionId: delegation.sessionId,
@@ -666,8 +618,12 @@ export class RoleDelegationCoordinator {
       reason: diagnosticReason,
     })
     const failedPatch = this.core.conversations.pausePlanOnDelegationResumeFailure({
+      deliveryResults: options?.deliveryResults,
       delegationId: delegation.id,
-      reason,
+      reason:
+        diagnosticReason === 'prep_timeout' || diagnosticReason === 'settings_changed'
+          ? 'dispatch_not_started'
+          : reason,
     })
     if (failedPatch && !this.core.disposed) {
       this.core.publish(failedPatch)
@@ -702,7 +658,7 @@ export class RoleDelegationCoordinator {
     return Boolean(state && state.status === 'paused_for_user' && state.autoPauseEnabled)
   }
 
-  private isDelegationBreakerPaused(delegation: {
+  isDelegationBreakerPaused(delegation: {
     readonly id: string
     readonly sessionId: string
     readonly fanoutBatchId?: string | null | undefined
@@ -741,7 +697,7 @@ export class RoleDelegationCoordinator {
           sibling.status === 'approved' ||
           parkedClarification)
       ) {
-        const cancelled = this.core.conversations.settleDelegatedSpecialistRun({
+        const cancelled = settleDelegatedSpecialistRun(this.core, {
           delegationId: sibling.id,
           status: 'cancelled',
           declineCode: 'loop_breaker_paused',
@@ -776,7 +732,7 @@ export class RoleDelegationCoordinator {
     readonly swallowPublishError?: boolean
     readonly publishFallbackPatch?: boolean
   }): Promise<ConversationPatch | undefined> {
-    this.recordDelegationDiagnostic({
+    recordDelegationDiagnostic(this.core, {
       phase: input.phase ?? 'failed',
       level: 'warn',
       sessionId: input.delegation.sessionId,
@@ -853,7 +809,7 @@ export class RoleDelegationCoordinator {
     this.captureBreakerPauseSnapshot(delegation)
     this.abortSessionPreparation(delegation.sessionId, DELEGATION_BREAKER_PAUSE_REASON)
     this.core.abortActiveExecutionsForAutoPause(delegation.sessionId)
-    this.recordDelegationDiagnostic({
+    recordDelegationDiagnostic(this.core, {
       phase: 'blocked',
       level: 'warn',
       sessionId: delegation.sessionId,
@@ -1091,34 +1047,9 @@ export class RoleDelegationCoordinator {
     return true
   }
 
-  private resolveAndRecordReadOnlyRepoAudit(
-    run: Pick<AgentRun, 'id' | 'sessionId'>,
-    delegationId: string,
-  ) {
-    const memAudit = this.core.executor.consumeReadOnlyGitAudit(run.id)
-    const currentRunPersisted = this.core.conversations.readPersistedRunAuditEvidence(run.id)
-    const currentRunAudit = reconcileReadOnlyRepoAuditOutcome(memAudit, currentRunPersisted)
-    if (currentRunAudit?.status === 'unavailable') {
-      const auditPatch = this.core.conversations.recordReadOnlyGitAuditUnavailable({
-        sessionId: run.sessionId,
-        runId: run.id,
-        reason: currentRunAudit.reason,
-        stage: currentRunAudit.stage,
-        delegationId,
-      })
-      if (auditPatch && !this.core.disposed) this.core.publish(auditPatch)
-    }
-    const cumulativePersisted = this.core.conversations.readPersistedRunAuditEvidence(
-      run.id,
-      delegationId,
-    )
-    const repoAudit = reconcileReadOnlyRepoAuditOutcome(memAudit, cumulativePersisted)
-    return {
-      repoAudit,
-    }
-  }
-
   emitLocalTelemetryForSettledBatches(sessionId: string, fanoutBatchIds: readonly string[]): void {
+    if (this.core.conversations.archives.blocksSession(sessionId))
+      this.core.triage.clearResultAlarm(sessionId)
     observeLocalTelemetrySettledFanoutBatches({
       sessionId,
       fanoutBatchIds,
@@ -1126,7 +1057,15 @@ export class RoleDelegationCoordinator {
       listActiveExecutions: () => this.core.activeExecutions.forSession(sessionId),
       hasActivePreparation: (id) => this.hasActivePreparationForBatch(sessionId, id),
       hasBatchDraining: (id) => this.hasOwnFanoutBatchDraining(sessionId, id),
-      listSiblings: (id) => this.core.conversations.listDelegationsForFanoutBatch(sessionId, id),
+      // Read the complete batch independently of the results selected for Lead delivery.
+      listSiblings: (id) =>
+        this.core.conversations
+          .listDelegationsForFanoutBatch(sessionId, id)
+          .map(({ status, outcomeKind, clarification }) => ({
+            status,
+            outcomeKind,
+            clarification: clarification ? { status: clarification.status } : undefined,
+          })),
       isUnsettled: isDelegationEntryUnsettled,
     })
   }
@@ -1183,20 +1122,7 @@ export class RoleDelegationCoordinator {
     readonly autoPaused: boolean
     readonly patch: ConversationPatch | undefined
   } {
-    const settled = this.core.conversations.settleDelegatedSpecialistRun(input)
-    if (settled.updated && settled.delegation && settled.delegationOutcome) {
-      const row = settled.delegation
-      this.recordDelegationDiagnostic({
-        sessionId: row.sessionId,
-        delegationId: row.id,
-        runId: row.specialistRunId,
-        agentId: row.targetAgentId,
-        phase: 'blocked',
-        stage: 'settlement',
-        reason: 'brief_conflict',
-        delegationOutcome: settled.delegationOutcome,
-      })
-    }
+    const settled = settleDelegatedSpecialistRun(this.core, input)
     if (settled.patch) {
       if (options?.swallowPublishError) {
         this.core.publish(settled.patch)
@@ -1236,7 +1162,7 @@ export class RoleDelegationCoordinator {
     if (this.core.disposed) return
     const boundedReason = reason.trim().slice(0, 160) || 'Workspace changes could not be recorded.'
     if (run.delegationId) {
-      const { repoAudit } = this.resolveAndRecordReadOnlyRepoAudit(run, run.delegationId)
+      const { repoAudit } = resolveAndRecordReadOnlyRepoAudit(this.core, run, run.delegationId)
       const effectiveModified = repoAudit?.status === 'modified' ? repoAudit.diff : undefined
       const terminal = terminalSpecialistOutcome(this.core, run)
       const unreadable = run.status === 'completed' && !terminal && run.roleId !== LEAD_ROLE_ID
@@ -1248,7 +1174,8 @@ export class RoleDelegationCoordinator {
               status: 'completed',
               outcomeKind: 'blocked',
               outcomeCode: terminal.outcomeCode,
-              resultSummary: this.summarizeSpecialistRun(run, terminal.classified),
+              outcomeReason: terminal.outcomeReason,
+              resultSummary: summarizeSpecialistRun(this.core, run, terminal.classified),
             }
           : unreadable
             ? {
@@ -1293,7 +1220,7 @@ export class RoleDelegationCoordinator {
         .listDelegationsForParentRun(run.id)
         .filter((entry) => entry.status === 'queued_on_turn')
       for (const queued of queuedList) {
-        const settled = this.core.conversations.settleDelegatedSpecialistRun({
+        const settled = settleDelegatedSpecialistRun(this.core, {
           delegationId: queued.id,
           status: 'cancelled',
           declineCode: 'workspace_record_failed',
@@ -1421,6 +1348,11 @@ export class RoleDelegationCoordinator {
       }
     }
     if (input.decision === 'retry_resume') {
+      const target = this.core.conversations.getRoleDelegation(input.delegationId)
+      const synthesisFanoutBatchId =
+        target?.sessionId === input.sessionId && isConcurrentReadDelegation(target)
+          ? target.fanoutBatchId
+          : undefined
       const preflight = evaluateRetryResumePreflight({
         core: this.core,
         sessionId: input.sessionId,
@@ -1433,7 +1365,12 @@ export class RoleDelegationCoordinator {
         isUnstartedTerminal: (r) => this.isRunConfirmedUnstartedTerminal(r),
       })
       if (preflight === 'idempotent_hit') {
-        return { ok: true, value: this.core.conversations.metadataPatch(input.sessionId) }
+        return {
+          ok: true,
+          value: this.core.conversations.metadataPatch(input.sessionId, {
+            fanoutBatchId: target?.fanoutBatchId ?? undefined,
+          }),
+        }
       }
       if (preflight === 'breaker_conflict') {
         return this.core.sendFailure(
@@ -1469,13 +1406,15 @@ export class RoleDelegationCoordinator {
         )
       }
       if (
-        this.core.activeExecutions.hasAnyExecution(input.sessionId) ||
+        this.core.gate.deferAutoResume(input.sessionId, synthesisFanoutBatchId) ||
         this.isAdvancingOrPreparing(input.sessionId) ||
         this.core.preparingContinuations.has(input.sessionId)
       ) {
         return this.core.nativeBusy()
       }
       const slot = this.tryAcquirePrepSlot(input.sessionId, DELEGATION_PREP_TIMEOUT_MS, {
+        lead: true,
+        synthesisFanoutBatchId,
         identity: `delegation:${input.delegationId}:retry_resume`,
         admissionClass: 'foreground',
       })
@@ -1514,6 +1453,8 @@ export class RoleDelegationCoordinator {
           }
         }
         const outcome = this.core.conversations.retryDelegationResume({
+          activeReaderIds: this.core.gate.synthesisPeers(input.sessionId, synthesisFanoutBatchId)
+            ?.activeReaderIds,
           recoverTail: (run) => {
             const terminal = terminalSpecialistOutcome(this.core, run)
             if (!terminal)
@@ -1524,14 +1465,27 @@ export class RoleDelegationCoordinator {
               needsLead: terminal.needsLead,
               outcomeKind: terminal.outcomeKind,
               outcomeCode: terminal.outcomeCode,
+              outcomeReason: terminal.outcomeReason,
               resultSummary:
                 terminal.needsLead?.question ??
-                this.summarizeSpecialistRun(run, terminal.classified),
+                summarizeSpecialistRun(this.core, run, terminal.classified),
             }
           },
           sessionId: input.sessionId,
           delegationId: input.delegationId,
         })
+        for (const recovered of outcome.recoveredSettlements ?? []) {
+          recordDelegationDiagnostic(this.core, {
+            sessionId: input.sessionId,
+            delegationId: recovered.delegationId,
+            runId: recovered.runId,
+            agentId: recovered.agentId,
+            phase:
+              recovered.settlement.delegationOutcomeKind === 'blocked' ? 'blocked' : 'completed',
+            stage: 'settlement',
+            settlement: recovered.settlement,
+          })
+        }
         const parked = outcome.action === 'clarification_parked'
         if ((outcome.action === 'retried' || parked) && outcome.wasBreakerPause) {
           const pauseKey = this.retryResumeKey(input.sessionId, outcome.delegation)
@@ -1548,7 +1502,7 @@ export class RoleDelegationCoordinator {
         if (parked && outcome.delegation.clarification?.status === 'pending_user')
           return { ok: true, value: outcome.patch }
         if (parked || outcome.action === 'retried' || outcome.action === 'already_pending') {
-          this.recordDelegationDiagnostic({
+          recordDelegationDiagnostic(this.core, {
             phase: 'started',
             level: 'info',
             sessionId: input.sessionId,
@@ -1557,8 +1511,8 @@ export class RoleDelegationCoordinator {
             agentId: outcome.delegation.targetAgentId,
             stage: 'retry_resume',
           })
-          const retryKey = this.retryResumeKey(input.sessionId, outcome.delegation)
-          this.activeRetryResumes.add(retryKey)
+          const retryIds = outcome.deliveryResults?.map((r) => r.taskId) ?? [outcome.delegation.id]
+          for (const id of retryIds) this.activeRetryResumes.add(id)
           transferredSlot = true
           this.enqueueSessionAdvance(
             input.sessionId,
@@ -1567,9 +1521,16 @@ export class RoleDelegationCoordinator {
               try {
                 if (parked)
                   return await this.runSilentLeadClarification(outcome.delegation.id, slot)
-                return await this.resumeLeadAfterDelegation(outcome.delegation.id, 0, 0, slot, true)
+                return await this.resumeLeadAfterDelegation(
+                  outcome.delegation.id,
+                  0,
+                  0,
+                  slot,
+                  true,
+                  outcome.deliveryResults,
+                )
               } finally {
-                this.activeRetryResumes.delete(retryKey)
+                for (const id of retryIds) this.activeRetryResumes.delete(id)
                 slot.release()
               }
             },
@@ -1609,7 +1570,7 @@ export class RoleDelegationCoordinator {
         )
         this.core.publish(outcome.patch)
         if (outcome.action === 'skipped') {
-          this.recordDelegationDiagnostic({
+          recordDelegationDiagnostic(this.core, {
             phase: 'started',
             level: 'info',
             sessionId: input.sessionId,
@@ -1864,7 +1825,7 @@ export class RoleDelegationCoordinator {
 
       // Case B: Specialist run settled (slot already released!).
       const resolvedAudit = !ownRunBackgroundPending
-        ? this.resolveAndRecordReadOnlyRepoAudit(freshRun, delegation.id)
+        ? resolveAndRecordReadOnlyRepoAudit(this.core, freshRun, delegation.id)
         : undefined
       const repoAudit = resolvedAudit?.repoAudit
       const repoDiff = repoAudit?.status === 'modified' ? repoAudit.diff : undefined
@@ -1897,7 +1858,7 @@ export class RoleDelegationCoordinator {
           this.core.conversations.hasCommittedUserStop(freshRun.id) ||
           freshRun.failureKind === 'user_stopped'
         if (userStopped) {
-          const settled = this.core.conversations.settleDelegatedSpecialistRun({
+          const settled = settleDelegatedSpecialistRun(this.core, {
             delegationId: delegation.id,
             status: 'cancelled',
             declineCode: 'user_stopped',
@@ -2010,12 +1971,13 @@ export class RoleDelegationCoordinator {
           }
           const resultSummary = needsLead
             ? needsLead.question
-            : this.summarizeSpecialistRun(freshRun, classified)
+            : summarizeSpecialistRun(this.core, freshRun, classified)
           this.settleDelegationAndObserveBreaker({
             delegationId: delegation.id,
             status: 'completed',
             outcomeKind: terminal.outcomeKind,
             outcomeCode: terminal.outcomeCode,
+            outcomeReason: terminal.outcomeReason,
             expectedSpecialistRunId: freshRun.id,
             ...repoEvidenceFields,
             resultSummary,
@@ -2099,7 +2061,7 @@ export class RoleDelegationCoordinator {
     if (this.dynamicFanoutSlotBudget(freshRun.sessionId) === 0) {
       const first = queuedBatch[0]
       if (first) {
-        this.recordDelegationDiagnostic({
+        recordDelegationDiagnostic(this.core, {
           phase: 'blocked',
           level: 'info',
           sessionId: first.sessionId,
@@ -2132,7 +2094,7 @@ export class RoleDelegationCoordinator {
         .listDelegationsForParentRun(parentRun.id)
         .filter((entry) => entry.status === 'queued_on_turn')
       for (const queued of queuedList) {
-        const settled = this.core.conversations.settleDelegatedSpecialistRun({
+        const settled = settleDelegatedSpecialistRun(this.core, {
           delegationId: queued.id,
           status: 'cancelled',
           declineCode: userStopped ? 'user_stopped' : 'lead_turn_not_completed',
@@ -2171,8 +2133,14 @@ export class RoleDelegationCoordinator {
       ((parentRun.collaboration || queuedBatch[0]?.capability !== 'write') &&
         this.core.gate.hasBlockingBackgroundWork(sessionId, { ignoreFanoutBatchId: batchId }))
     if (parentBackgroundBlocked) {
+      if (
+        parentRun.nativeEffectsState !== 'unknown' &&
+        batchId &&
+        this.core.gate.hasBatchSynthesisOwner(sessionId, batchId)
+      )
+        return 'wait'
       for (const item of queuedBatch) {
-        const settled = this.core.conversations.settleDelegatedSpecialistRun({
+        const settled = settleDelegatedSpecialistRun(this.core, {
           delegationId: item.id,
           status: 'cancelled',
           declineCode:
@@ -2191,13 +2159,14 @@ export class RoleDelegationCoordinator {
     sessionId: string,
     fanoutBatchId: string,
     inheritedSlot?: PrepSlotHandle,
+    deliveryResults?: readonly DeliveryRevision[],
   ): Promise<boolean> {
     if (this.core.disposed || this.core.gate.nativeQuitSealed()) return false
     if (this.core.conversations.archives.blocksSession(sessionId)) {
       this.emitLocalTelemetryForSettledBatches(sessionId, [fanoutBatchId])
       return false
     }
-    this.core.triage.observe(sessionId, fanoutBatchId)
+    const earlyAnchor = this.core.triage.observe(sessionId, fanoutBatchId)
     let siblings = this.core.conversations.listDelegationsForFanoutBatch(sessionId, fanoutBatchId)
     if (siblings.length === 0) return false
 
@@ -2216,6 +2185,10 @@ export class RoleDelegationCoordinator {
       this.cancelUnstartedFanoutSiblingsForBreaker(sessionId, fanoutBatchId)
       siblings = this.core.conversations.listDelegationsForFanoutBatch(sessionId, fanoutBatchId)
     }
+    if (earlyAnchor && !breakerPaused && !deliveryResults) {
+      const pending = this.core.conversations.triage.earlyResults(sessionId, fanoutBatchId)
+      if (pending.some((r) => r.taskId === earlyAnchor)) deliveryResults = pending
+    }
     let pendingToStart = breakerPaused
       ? []
       : siblings.filter(
@@ -2226,7 +2199,7 @@ export class RoleDelegationCoordinator {
             !this.activePreparations.has(entry.id) &&
             !this.dispatchingDelegationIds.has(entry.id),
         )
-    if (pendingToStart.length > 0) {
+    if (!deliveryResults && pendingToStart.length > 0) {
       const firstQueued = pendingToStart.find((entry) => entry.status === 'queued_on_turn')
       if (firstQueued) {
         const verdict = this.verifyParentTurnForFanoutDispatch(sessionId, firstQueued.parentRunId)
@@ -2267,24 +2240,26 @@ export class RoleDelegationCoordinator {
         .forSession(sessionId)
         .some((entry) => (entry.run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID)
     ) {
-      return await this.runSilentLeadClarification(pendingLeadSibling.id)
+      // A clarification may have arrived since admission. Transfer the existing slot.
+      return await this.runSilentLeadClarification(pendingLeadSibling.id, inheritedSlot)
     }
 
-    // Wait for siblings, their physical owners and any interactive send.
-    if (this.core.gate.deferAutoResume(sessionId)) return false
+    // Settlement accounting also applies when a user turn defers delivery or nobody can resume.
+    const settled = !siblings.some(isDelegationEntryUnsettled)
+    if (!settled && !deliveryResults) return false
+    if (settled) this.emitLocalTelemetryForSettledBatches(sessionId, [fanoutBatchId])
+    if (this.core.gate.deferAutoResume(sessionId, fanoutBatchId)) return false
     if (this.hasActivePreparationForBatch(sessionId, fanoutBatchId)) return false
-    if (
-      siblings.some(isDelegationEntryUnsettled) ||
-      this.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId)
-    )
-      return false
-    emitLocalTelemetryFanoutSettled(sessionId, fanoutBatchId, siblings)
-
+    if (!deliveryResults && this.hasOwnFanoutBatchDraining(sessionId, fanoutBatchId)) return false
     const resumeTarget = siblings.find(
-      (entry) => entry.resumeClaimedAt === null && isDelegationResult(entry),
+      (entry) =>
+        entry.resumeClaimedAt === null &&
+        isDelegationResult(entry) &&
+        (!deliveryResults || deliveryResults.some((r) => r.taskId === entry.id)),
     )
     if (!resumeTarget) return false
     if (findHeldFanoutBatchSibling(siblings)) {
+      if (!settled) return false
       this.core.conversations.beginDelegationResumeLeadRun({
         delegationId: resumeTarget.id,
         yieldOnly: true,
@@ -2307,8 +2282,15 @@ export class RoleDelegationCoordinator {
       )
       return true
     }
-    this.fanoutContextCutoffs.delete(`${sessionId}:${fanoutBatchId}`)
-    return await this.resumeLeadAfterDelegation(resumeTarget.id, 0, 0, inheritedSlot)
+    if (settled) this.fanoutContextCutoffs.delete(`${sessionId}:${fanoutBatchId}`)
+    return await this.resumeLeadAfterDelegation(
+      resumeTarget.id,
+      0,
+      0,
+      inheritedSlot,
+      false,
+      deliveryResults,
+    )
   }
 
   private readClarificationTail(run: AgentRun): string | undefined {
@@ -2362,7 +2344,7 @@ export class RoleDelegationCoordinator {
       activeRole.agentId !== delegation.targetAgentId ||
       activeRole.capability !== delegation.capability
     ) {
-      this.recordDelegationDiagnostic({
+      recordDelegationDiagnostic(this.core, {
         phase: 'failed',
         level: 'warn',
         sessionId: delegation.sessionId,
@@ -2372,7 +2354,7 @@ export class RoleDelegationCoordinator {
         stage: 'evaluate',
         reason: 'role_definition_changed',
       })
-      const failed = this.core.conversations.settleDelegatedSpecialistRun({
+      const failed = settleDelegatedSpecialistRun(this.core, {
         delegationId: delegation.id,
         status: 'failed',
         declineCode: 'role_definition_changed',
@@ -2402,6 +2384,7 @@ export class RoleDelegationCoordinator {
     prepRetryCount = 0,
     inheritedSlot?: PrepSlotHandle,
     manualRetry = false,
+    deliveryResults?: readonly DeliveryRevision[],
   ): Promise<boolean> {
     return this.execution.resumeLeadAfterDelegation(
       delegationId,
@@ -2409,39 +2392,7 @@ export class RoleDelegationCoordinator {
       prepRetryCount,
       inheritedSlot,
       manualRetry,
-    )
-  }
-
-  private summarizeSpecialistRun(
-    run: AgentRun,
-    outcome: ReturnType<typeof classifySpecialistOutcome>,
-  ): string {
-    const parts: string[] = []
-    if (run.workspaceChanges && run.workspaceChanges.fileCount > 0) {
-      parts.push(
-        `${run.workspaceChanges.fileCount} file${run.workspaceChanges.fileCount === 1 ? '' : 's'} edited (+${run.workspaceChanges.additions}/-${run.workspaceChanges.deletions})`,
-      )
-    }
-    if (outcome.outcomeKind !== 'done' && outcome.reason) parts.push(outcome.reason)
-    if (run.responseMessageId) {
-      try {
-        const rawSnippet = this.core.conversations.messagePreview(
-          run.responseMessageId,
-          run.sessionId,
-          2048,
-        )
-        const visible = projectAssistantDisplayText(rawSnippet ?? '', {
-          phase: 'preview',
-          audience: 'delegated',
-        })
-        const snippet = Array.from(visible.trim()).slice(0, SUMMARY_PREVIEW_CHARS).join('')
-        if (snippet && !parts.includes(snippet)) parts.push(snippet)
-      } catch {
-        // Bounded preview fallback: never let summary projection block delegation settlement.
-      }
-    }
-    return (
-      parts.join(' — ') || (outcome.outcomeKind === 'done' ? 'Completed.' : outcome.outcomeKind)
+      deliveryResults,
     )
   }
 }

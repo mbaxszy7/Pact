@@ -2,7 +2,7 @@ import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 
 import { createHash } from 'node:crypto'
 
-import { AgentAnswerAssembler } from './agent-answer-assembler'
+import { AgentAnswerAssembler, type AnswerSnapshot } from './agent-answer-assembler'
 import { AgentExecutionError } from './agent-execution-error'
 import { NativeWorkingMemory, type NativeMemoryAllocator } from './native-working-memory'
 
@@ -13,7 +13,7 @@ const MAX_ID_BYTES = 512
 type StreamEvent = Extract<SDKMessage, { type: 'stream_event' }>['event']
 export interface ClaudeTextUpdate {
   delta?: string | undefined
-  completed?: string | undefined
+  completed?: AnswerSnapshot | undefined
 }
 interface CurrentMessage {
   id: string
@@ -47,6 +47,10 @@ export class ClaudeAnswerAssembler {
 
   get text(): string {
     return this.answer.text
+  }
+
+  get snapshot(): AnswerSnapshot {
+    return this.answer.snapshot
   }
 
   hasNativeMessage(id: string): boolean {
@@ -154,7 +158,7 @@ export class ClaudeAnswerAssembler {
   }
 
   /** Successful streaming must reach message_stop; interruption retains every received delta. */
-  finish(allowPartial: boolean): string | undefined {
+  finish(allowPartial: boolean): AnswerSnapshot | undefined {
     this.requireOpen()
     const current = this.current
     if (!current) return undefined
@@ -167,7 +171,7 @@ export class ClaudeAnswerAssembler {
     return this.seal()
   }
 
-  private seal(): string | undefined {
+  private seal(): AnswerSnapshot | undefined {
     const current = this.current!
     const text = current.parts.join('')
     const completed = this.answer.complete(current.id, text)
@@ -177,12 +181,12 @@ export class ClaudeAnswerAssembler {
   }
 
   /** Result-only fallback remains an authoritative whole item, separate from SDK text frames. */
-  complete(id: string, text: string): string | undefined {
+  complete(id: string, text: string): AnswerSnapshot | undefined {
     this.finish(false)
     return this.answer.complete(id, text)
   }
 
-  finalize(): string | undefined {
+  finalize(): AnswerSnapshot | undefined {
     return this.finish(false) ?? this.answer.finalize()
   }
 
@@ -211,7 +215,7 @@ export class ClaudeAnswerAssembler {
     this.dispose()
   }
 
-  private begin(id: string, mode: CurrentMessage['mode']): string | undefined {
+  private begin(id: string, mode: CurrentMessage['mode']): AnswerSnapshot | undefined {
     this.observeNativeMessage(id)
     if (this.current?.mode === 'stream') this.invalid()
     const completed = this.finish(false)

@@ -157,6 +157,7 @@ export function createConversationRepositoryHost(
       collaborationQueries.workflowInputWasNotSent(host, ...args),
     finishCollaboration: (...args) => collaborationQueries.finishCollaboration(host, ...args),
     internalMessage: (...args) => messageWindowQueries.internalMessage(host, ...args),
+    readAssistantSection: (input) => messageWindowQueries.readAssistantSection(host, input),
     messageChange: (...args) => messageWindowQueries.messageChange(host, ...args),
     activityChange: (...args) => messageWindowQueries.activityChange(host, ...args),
     createPatch: (...args) => messageWindowQueries.createPatch(host, ...args),

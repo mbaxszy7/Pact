@@ -189,7 +189,7 @@ export function wrapClaudeLiveSessionHooks(
                   turn.turnWriteAccess === 'read_only' &&
                   (!enableBlockOnFailure ||
                     hook.agent_id ||
-                    !/^(?:Read|Grep|Glob|mcp__pact_lead__(?:delegate_role|list_active_tasks|read_task_result|cancel_task|read_collaboration_source))$/u.test(
+                    !/^(?:Read|Grep|Glob|mcp__pact_lead__(?:delegate_role|list_active_tasks|list_task_results|read_task_result|cancel_task|read_collaboration_source))$/u.test(
                       hook.tool_name,
                     )))
               ) {

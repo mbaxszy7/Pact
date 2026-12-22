@@ -13,14 +13,11 @@ import {
 import { useEffect, useId, useState } from 'react'
 
 import {
-  decodeDelegationResumeFailure,
-  fanoutTerminationReason,
   projectAssistantDisplayText,
   USER_SKIPPED_QUEUED_REASON,
   type AgentRun,
   type ConversationMessage,
   type DelegationOutcomeKind,
-  type DelegationResumeFailureCode,
   type FanoutMemberProjection,
   type IncrementalTriage,
   type RoleDelegationSummary,
@@ -28,12 +25,16 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { agentName, speakerCrestClasses, speakerForegroundClass } from './conversation-view-helpers'
 import {
-  agentName,
-  formatLeadCancelLabel,
-  speakerCrestClasses,
-  speakerForegroundClass,
-} from './conversation-view-helpers'
+  classifySettledSpecialistState,
+  resolveDelegationResumeFailureReason,
+  resolveFanoutFooter,
+  resolveSpecialistOutcomePresentation,
+  selectFanoutRetryTarget,
+  type RetryableDelegationTarget,
+  type SpecialistSemanticTone,
+} from './delegation-outcome-presentation'
 import { formatCompactDuration } from './SessionUsageControl'
 
 export interface ParallelFanoutEntry {
@@ -51,6 +52,8 @@ function resolveEntryKey(entry: ParallelFanoutEntry, fallbackIndex = 0): string 
 export interface ParallelFanoutCardProps {
   readonly batchId: string
   readonly entries: readonly ParallelFanoutEntry[]
+  readonly acceptedCount?: number | undefined
+  readonly deliveryUncertain?: boolean | undefined
   readonly incrementalTriage?: IncrementalTriage | undefined
   readonly selectedRunId?: string | undefined
   readonly pendingApprovalRunIds?: ReadonlySet<string> | undefined
@@ -133,7 +136,7 @@ export function DelegationResumeRecoveryBar({
   inline = false,
   onRetryResume,
 }: {
-  readonly delegation: RoleDelegationSummary
+  readonly delegation: RetryableDelegationTarget
   readonly disabled?: boolean | undefined
   readonly inline?: boolean | undefined
   readonly onRetryResume: (delegationId: string) => Promise<boolean> | void
@@ -141,36 +144,7 @@ export function DelegationResumeRecoveryBar({
   const { t } = useI18n()
   const [retrying, setRetrying] = useState(false)
   if (!delegation.resumeFailedAt || delegation.resumeLeadRunId) return null
-  const decoded = decodeDelegationResumeFailure(delegation.resumeFailureReason)
-  const effectiveCode: DelegationResumeFailureCode | undefined =
-    delegation.resumeFailureCode ?? decoded.code
-  const isLoopPaused =
-    effectiveCode === 'loop_breaker_paused' || delegation.declineCode === 'loop_breaker_paused'
-  const localizedCodeReason =
-    effectiveCode === 'loop_breaker_paused'
-      ? t('conversation.delegation.resume_reason_loop_breaker')
-      : effectiveCode === 'restart_interrupted'
-        ? t('conversation.delegation.resume_reason_restart')
-        : effectiveCode === 'upgrade_backfill'
-          ? t('conversation.delegation.resume_reason_upgrade')
-          : effectiveCode === 'workspace_record_failed'
-            ? t('conversation.delegation.resume_reason_workspace_record')
-            : effectiveCode === 'dispatch_not_started'
-              ? t('conversation.delegation.resume_reason_dispatch_not_started')
-              : effectiveCode === 'native_recovery_required'
-                ? t('conversation.delegation.resume_reason_native_recovery')
-                : effectiveCode === 'background_work_active'
-                  ? t('conversation.delegation.resume_reason_background_work')
-                  : effectiveCode === 'background_work_unconfirmed'
-                    ? t('conversation.delegation.resume_reason_background_unconfirmed')
-                    : undefined
-  const diagnosticDetail = decoded.detail
-  const reason =
-    localizedCodeReason && diagnosticDetail
-      ? `${localizedCodeReason} (${diagnosticDetail})`
-      : (localizedCodeReason ??
-        diagnosticDetail ??
-        t('conversation.delegation.resume_failed_default'))
+  const { isLoopPaused, reason } = resolveDelegationResumeFailureReason(delegation, t)
   const triggerRetry = (): void => {
     if (disabled || retrying) return
     setRetrying(true)
@@ -310,40 +284,61 @@ function resolveRoleLabel(entry: ParallelFanoutEntry): string {
 function resolveEntryGoal(entry: ParallelFanoutEntry, t: ReturnType<typeof useI18n>['t']): string {
   const goal = entry.delegation?.goal?.trim() || entry.member?.goal?.trim()
   if (goal) return goal.length > 110 ? `${goal.slice(0, 109)}…` : goal
-  return resolveEntryDetailLine(entry, undefined, t)
+  return resolveEntryDetail(entry, undefined, t).text
 }
 
-function resolveEntryDetailLine(
+function detailToneClass(tone: SpecialistSemanticTone | undefined): string {
+  if (tone === 'warning') return 'text-status-warning-foreground'
+  if (tone === 'danger') return 'text-status-danger-foreground'
+  return 'text-secondary'
+}
+
+function resolveEntryDetail(
   entry: ParallelFanoutEntry,
   liveStep: string | undefined,
   t: ReturnType<typeof useI18n>['t'],
-): string {
+): {
+  readonly text: string
+  readonly fullText?: string | undefined
+  readonly tone?: SpecialistSemanticTone | undefined
+} {
   if (resolveClarificationStatus(entry) === 'pending_user') {
     const q = entry.delegation?.clarification?.question.trim()
-    if (!q) return t('conversation.fanout.status.needs_decision')
-    return q.length > 110 ? `${q.slice(0, 109)}…` : q
+    if (!q) return { text: t('conversation.fanout.status.needs_decision') }
+    return { text: q.length > 110 ? `${q.slice(0, 109)}…` : q, fullText: q }
   }
-  if (resolveClarificationStatus(entry) === 'pending_lead')
-    return t('conversation.fanout.silent_qa_pending')
+  if (resolveClarificationStatus(entry) === 'pending_lead') {
+    return { text: t('conversation.fanout.silent_qa_pending') }
+  }
   if (isEntrySkipped(entry)) {
-    return t('conversation.fanout.default_skipped_summary')
+    return { text: t('conversation.fanout.default_skipped_summary'), tone: 'neutral' }
   }
   if (isEntryWaitingToEdit(entry)) {
-    return t('conversation.fanout.waiting_to_edit_detail')
+    return { text: t('conversation.fanout.waiting_to_edit_detail') }
   }
   if (isEntryQueued(entry)) {
-    return t('conversation.fanout.default_queued_summary')
+    return { text: t('conversation.fanout.default_queued_summary') }
   }
   if (isEntryAwaitingApproval(entry)) {
-    return t('conversation.fanout.status.needs_approval')
+    return { text: t('conversation.fanout.status.needs_approval') }
   }
   if (isEntryRunning(entry)) {
     const step = liveStep?.trim() || entry.run?.steerSummary?.workLogSummary?.latestTitle?.trim()
-    if (step) return step.length > 110 ? `${step.slice(0, 109)}…` : step
-    return t('conversation.fanout.default_running_summary')
+    if (step) return { text: step.length > 110 ? `${step.slice(0, 109)}…` : step, fullText: step }
+    return { text: t('conversation.fanout.default_running_summary') }
   }
-  const settledOutcome = classifySettledEntry(entry)
-  if (settledOutcome === 'done' || settledOutcome === 'partial' || settledOutcome === 'blocked') {
+  const settledOutcome = classifySettledSpecialistState(entry)
+  if (settledOutcome === 'done') {
+    const conclusionPreview = entry.member?.conclusionPreview?.trim()
+    if (conclusionPreview) {
+      return {
+        text:
+          conclusionPreview.length > 110
+            ? `${conclusionPreview.slice(0, 109)}…`
+            : conclusionPreview,
+        fullText: conclusionPreview,
+      }
+    }
     const rawContent = entry.message?.content
     const content = rawContent
       ? projectAssistantDisplayText(rawContent, {
@@ -361,54 +356,24 @@ function resolveEntryDetailLine(
         .map((line) => line.replace(/^[#>*`\-\s]+/u, '').trim())
         .find((line) => line.length > 0)
       if (firstLine) {
-        return firstLine.length > 110 ? `${firstLine.slice(0, 109)}…` : firstLine
+        return {
+          text: firstLine.length > 110 ? `${firstLine.slice(0, 109)}…` : firstLine,
+          fullText: firstLine,
+        }
       }
     }
-    if (settledOutcome === 'partial') return t('conversation.fanout.status.partial')
-    if (settledOutcome === 'blocked') return t('conversation.fanout.status.blocked')
-    return t('conversation.fanout.default_done_summary')
+    return { text: t('conversation.fanout.default_done_summary') }
   }
-  switch (terminationReason(entry)) {
-    case 'user_stopped_role':
-      return t('conversation.fanout.role_stopped')
-    case 'user_stopped_specialist':
-      return t('conversation.fanout.default_stopped_summary')
-    case 'user_stopped_session':
-      return t('conversation.fanout.session_stopped')
-    case 'role_definition_changed':
-      return t('conversation.fanout.role_changed')
-    case 'role_retired':
-      return t('conversation.fanout.role_retired')
-    case 'turn_superseded':
-      return t('conversation.fanout.turn_superseded')
-    case 'authorization_revoked':
-      return t('conversation.fanout.authorization_revoked')
-    case 'user_declined':
-      return t('conversation.fanout.declined')
-    case 'triage_redundant':
-      return t('conversation.fanout.triage_redundant')
-    case 'lead_cancelled':
-      return formatLeadCancelLabel(entry.delegation?.cancelReason ?? entry.member?.cancelReason, t)
+  const presentation = resolveSpecialistOutcomePresentation(entry, t)
+  const reason = presentation.reasonText ?? t('conversation.fanout.default_failed_summary')
+  const fullText = presentation.diagnosticDetail
+    ? `${reason} — ${presentation.diagnosticDetail}`
+    : reason
+  return {
+    text: reason.length > 110 ? `${reason.slice(0, 109)}…` : reason,
+    fullText,
+    tone: presentation.tone,
   }
-  if (settledOutcome === 'stopped') return t('conversation.fanout.status.stopped')
-  if (settledOutcome === 'cancelled') return t('conversation.fanout.cancelled')
-  if (settledOutcome === 'declined') return t('conversation.fanout.status.declined')
-  if (
-    entry.run?.failureKind === 'context_resume_failed' &&
-    (entry.run.resumeFromDelegationId ||
-      entry.delegation?.resumeFromDelegationId ||
-      entry.run.resumeFromRunId)
-  ) {
-    return t('conversation.delegation.resume_thread_unavailable')
-  }
-  const rawDeclineReason = entry.delegation?.declineReason?.trim()
-  const displayDeclineReason =
-    rawDeclineReason && !/^[a-z0-9_:-]+$/u.test(rawDeclineReason) ? rawDeclineReason : undefined
-  return (
-    displayDeclineReason ||
-    entry.run?.failureMessage?.trim() ||
-    t('conversation.fanout.default_failed_summary')
-  )
 }
 
 function resolveDurationLabel(entry: ParallelFanoutEntry, nowMs: number): string {
@@ -422,62 +387,6 @@ function resolveDurationLabel(entry: ParallelFanoutEntry, nowMs: number): string
   const endMs = isEntryRunning(entry) ? nowMs : Date.parse(entry.run.updatedAt)
   const delta = Math.max(0, (Number.isFinite(endMs) ? endMs : nowMs) - createdMs)
   return formatCompactDuration(delta) ?? ''
-}
-
-function terminationReason(entry: ParallelFanoutEntry) {
-  const reason =
-    fanoutTerminationReason(entry.delegation?.declineCode) ?? entry.member?.terminationReason
-  if (!reason && (entry.delegation?.cancelledBy === 'lead' || entry.member?.cancelledBy === 'lead'))
-    return 'lead_cancelled'
-  if (!reason && entry.run?.status === 'interrupted' && entry.run.failureKind === 'lead_cancelled')
-    return 'lead_cancelled'
-  if (!reason && entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped')
-    return 'user_stopped'
-  return reason
-}
-
-type SettledEntryOutcome =
-  | 'done'
-  | 'partial'
-  | 'blocked'
-  | 'stopped'
-  | 'skipped'
-  | 'failed'
-  | 'cancelled'
-  | 'declined'
-
-function classifySettledEntry(entry: ParallelFanoutEntry): SettledEntryOutcome {
-  if (isEntrySkipped(entry)) return 'skipped'
-  const memberStatus = authoritativeMemberStatus(entry)
-  if (memberStatus !== undefined) {
-    if (memberStatus === 'completed') {
-      const outcome = entry.delegation?.outcomeKind ?? entry.member?.outcomeKind
-      if (outcome === 'blocked') return 'blocked'
-      if (outcome === 'partial') return 'partial'
-      return 'done'
-    }
-    if (memberStatus === 'declined') return 'declined'
-    if (memberStatus === 'cancelled') {
-      const reason = terminationReason(entry)
-      return reason === 'user_stopped' ||
-        reason === 'user_stopped_session' ||
-        reason === 'user_stopped_role' ||
-        reason === 'user_stopped_specialist'
-        ? 'stopped'
-        : 'cancelled'
-    }
-    return 'failed'
-  }
-  if (entry.run?.status === 'completed') {
-    const outcome = entry.delegation?.outcomeKind ?? entry.member?.outcomeKind
-    if (outcome === 'blocked') return 'blocked'
-    if (outcome === 'partial') return 'partial'
-    return 'done'
-  }
-  if (entry.run?.status === 'interrupted' && entry.run.failureKind === 'user_stopped') {
-    return 'stopped'
-  }
-  return 'failed'
 }
 
 function resolveEntryAgentId(entry: ParallelFanoutEntry): RuntimeAgentId {
@@ -557,7 +466,7 @@ function statusBadgeMeta(
       leadIndicator: 'queued',
     }
   }
-  switch (classifySettledEntry(entry)) {
+  switch (classifySettledSpecialistState(entry)) {
     case 'skipped':
       return {
         label: t('conversation.fanout.status.skipped'),
@@ -669,6 +578,8 @@ function renderEntryLeadIndicator(
 export function ParallelFanoutCard({
   batchId,
   entries,
+  acceptedCount,
+  deliveryUncertain,
   incrementalTriage,
   selectedRunId,
   pendingApprovalRunIds,
@@ -700,7 +611,7 @@ export function ParallelFanoutCard({
     declined: 0,
   }
   for (const entry of entries) {
-    if (!isEntryActive(entry)) counts[classifySettledEntry(entry)] += 1
+    if (!isEntryActive(entry)) counts[classifySettledSpecialistState(entry)] += 1
     else if (isEntryQueued(entry)) counts.queued += 1
     else if (
       isEntryAwaitingApproval(entry) ||
@@ -711,8 +622,12 @@ export function ParallelFanoutCard({
       counts.waiting += 1
     else counts.running += 1
   }
-  const allSettled = counts.running + counts.queued + counts.waiting === 0
+  const activeCount = counts.running + counts.queued + counts.waiting
+  const settledCount = totalCount - activeCount
+  const nonDoneSettledCount = settledCount - counts.done
+  const allSettled = activeCount === 0
   const hasAttentionOutcome = allSettled && counts.failed + counts.blocked + counts.partial > 0
+  const hasAnyNonNormalSettled = nonDoneSettledCount > 0
   const settledOutcome = !allSettled
     ? 'running'
     : totalCount > 0 && counts.failed === totalCount
@@ -764,9 +679,7 @@ export function ParallelFanoutCard({
       isEntryAwaitingApproval(entry) ||
       resolveClarificationStatus(entry) === 'pending_user',
   )
-  const retryableDelegation = entries.find(
-    (entry) => entry.delegation?.resumeFailedAt && !entry.delegation.resumeLeadRunId,
-  )?.delegation
+  const retryableDelegation = selectFanoutRetryTarget(entries)
   const dirtyPathsSet = new Set<string>()
   let dirtyTotalCount = 0
   for (const entry of entries) {
@@ -860,7 +773,27 @@ export function ParallelFanoutCard({
     entries.every((e) => `${resolveEntryAgentId(e)}:${resolveRoleLabel(e)}` === firstRoleKey)
   const sharedRoleAgent = firstEntry ? resolveEntryAgentId(firstEntry) : 'codex'
   const sharedRoleLabel = firstEntry ? resolveRoleLabel(firstEntry) : '@advisor'
-  const attentionSegmentCount = counts.failed + counts.blocked + counts.partial
+  const warningSegmentCount = counts.waiting + counts.partial + counts.blocked
+  const neutralSegmentCount = counts.stopped + counts.skipped + counts.cancelled + counts.declined
+  const counterPillClass =
+    counts.failed > 0
+      ? 'border border-status-danger/30 bg-status-danger-muted/65 text-status-danger-foreground'
+      : counts.partial + counts.blocked > 0
+        ? 'border border-status-warning/35 bg-status-warning-muted/65 text-status-warning-foreground'
+        : hasAnyNonNormalSettled
+          ? 'border border-border-strong bg-surface-muted text-secondary'
+          : 'bg-surface-muted text-secondary'
+  const footer = resolveFanoutFooter(
+    {
+      totalCount,
+      settledCount,
+      nonDoneSettledCount,
+      acceptedCount,
+      deliveryUncertain,
+      incrementalTriage,
+    },
+    t,
+  )
 
   return (
     <section
@@ -908,8 +841,11 @@ export function ParallelFanoutCard({
             {t('conversation.fanout.heading')}
           </span>
           {totalCount > 0 ? (
-            <span className="shrink-0 rounded-md bg-surface-muted px-1.5 py-0.5 font-mono text-caption font-normal text-secondary tabular-nums">
-              {counts.done}/{totalCount}
+            <span
+              data-pact-fanout-counter
+              className={`shrink-0 rounded-md px-1.5 py-0.5 font-mono text-caption font-normal tabular-nums ${counterPillClass}`}
+            >
+              {settledCount}/{totalCount}
             </span>
           ) : null}
           {isSingleRoleBatch ? (
@@ -949,29 +885,44 @@ export function ParallelFanoutCard({
       </div>
 
       {totalCount > 0 && (!allSettled || expanded) ? (
-        <div aria-hidden="true" className="flex h-[2px] w-full bg-surface-muted">
+        <div
+          aria-hidden="true"
+          data-pact-fanout-progress
+          className="flex h-[2px] w-full bg-surface-muted"
+        >
           {counts.done > 0 ? (
             <div
+              data-pact-fanout-segment="done"
               className="bg-status-ready transition-[width] duration-200"
               style={{ width: `${(counts.done / totalCount) * 100}%` }}
             />
           ) : null}
           {counts.running > 0 ? (
             <div
+              data-pact-fanout-segment="running"
               className="bg-focus transition-[width] duration-200"
               style={{ width: `${(counts.running / totalCount) * 100}%` }}
             />
           ) : null}
-          {counts.waiting > 0 ? (
+          {warningSegmentCount > 0 ? (
             <div
+              data-pact-fanout-segment="warning"
               className="bg-status-warning transition-[width] duration-200"
-              style={{ width: `${(counts.waiting / totalCount) * 100}%` }}
+              style={{ width: `${(warningSegmentCount / totalCount) * 100}%` }}
             />
           ) : null}
-          {attentionSegmentCount > 0 ? (
+          {counts.failed > 0 ? (
             <div
-              className="bg-status-danger/70 transition-[width] duration-200"
-              style={{ width: `${(attentionSegmentCount / totalCount) * 100}%` }}
+              data-pact-fanout-segment="failed"
+              className="bg-status-danger/80 transition-[width] duration-200"
+              style={{ width: `${(counts.failed / totalCount) * 100}%` }}
+            />
+          ) : null}
+          {neutralSegmentCount > 0 ? (
+            <div
+              data-pact-fanout-segment="neutral"
+              className="bg-tertiary/45 transition-[width] duration-200"
+              style={{ width: `${(neutralSegmentCount / totalCount) * 100}%` }}
             />
           ) : null}
         </div>
@@ -987,6 +938,14 @@ export function ParallelFanoutCard({
             {entries.map((entry, entryIndex) => {
               const entryKey = resolveEntryKey(entry, entryIndex)
               const run = entry.run
+              const inspectRunId =
+                run?.id ??
+                (entry.member?.specialistRunId &&
+                !isEntryRunning(entry) &&
+                !isEntryQueued(entry) &&
+                !isEntryAwaitingApproval(entry)
+                  ? entry.member.specialistRunId
+                  : undefined)
               const stoppable = isEntryStoppable(entry)
               const waitingWriteDelegationId =
                 !run && isEntryWaitingToEdit(entry)
@@ -1002,16 +961,16 @@ export function ParallelFanoutCard({
               const hasPendingApproval = Boolean(run && pendingApprovalRunIds?.has(run.id))
               const badge = statusBadgeMeta(entry, hasPendingApproval, t)
               const goalLine = resolveEntryGoal(entry, t)
-              const detailLine = resolveEntryDetailLine(
+              const detail = resolveEntryDetail(
                 entry,
                 run ? liveStepByRunId?.get(run.id) : undefined,
                 t,
               )
               const showSecondLine = Boolean(
-                detailLine && detailLine !== goalLine && detailLine !== badge.label,
+                detail.text && detail.text !== goalLine && detail.text !== badge.label,
               )
               const duration = resolveDurationLabel(entry, nowMs)
-              const selected = Boolean(run && selectedRunId === run.id)
+              const selected = Boolean(inspectRunId && selectedRunId === inspectRunId)
               const stoppingThis = Boolean(run && stoppingRunIds.has(run.id))
               const skippingThis = Boolean(
                 (waitingWriteDelegationId && skippingDelegationIds.has(waitingWriteDelegationId)) ||
@@ -1044,8 +1003,11 @@ export function ParallelFanoutCard({
                       {goalLine}
                     </span>
                     {showSecondLine ? (
-                      <span className="mt-0.5 block truncate text-caption text-secondary">
-                        {detailLine}
+                      <span
+                        title={detail.fullText ?? detail.text}
+                        className={`mt-0.5 block truncate text-caption ${detailToneClass(detail.tone)}`}
+                      >
+                        {detail.text}
                       </span>
                     ) : null}
                   </span>
@@ -1059,7 +1021,7 @@ export function ParallelFanoutCard({
               return (
                 <li
                   key={entryKey}
-                  data-pact-fanout-row={run?.id ?? entryKey}
+                  data-pact-fanout-row={inspectRunId ?? entryKey}
                   data-pact-fanout-role={slug}
                   className={`flex items-center gap-3 px-3.5 py-2.5 transition-colors ${
                     selected
@@ -1068,15 +1030,15 @@ export function ParallelFanoutCard({
                         ? 'bg-accent-soft/20'
                         : skipped
                           ? 'opacity-75'
-                          : run
+                          : inspectRunId
                             ? 'hover:bg-row-hover'
                             : ''
                   }`}
                 >
-                  {run ? (
+                  {inspectRunId ? (
                     <button
                       type="button"
-                      onClick={() => onSelectSpecialist?.(run.id)}
+                      onClick={() => onSelectSpecialist?.(inspectRunId)}
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-focus"
                     >
                       {rowContent}
@@ -1202,11 +1164,11 @@ export function ParallelFanoutCard({
         </div>
       ) : null}
 
-      {incrementalTriage ? (
+      {footer ? (
         <div
-          data-pact-fanout-incremental={incrementalTriage.phase}
+          data-pact-fanout-incremental={footer.kind}
           className={`flex items-center gap-2 border-t border-border/65 px-3.5 py-2 text-caption ${
-            incrementalTriage.phase === 'escalated'
+            footer.tone === 'info' && footer.kind !== 'analyzing'
               ? 'bg-status-info-muted/45 text-status-info-foreground'
               : 'bg-surface-muted/35 text-secondary'
           }`}
@@ -1214,40 +1176,15 @@ export function ParallelFanoutCard({
           <span
             aria-hidden="true"
             className={`size-1.5 shrink-0 rounded-full ${
-              incrementalTriage.phase === 'analyzing'
+              footer.pulse
                 ? 'animate-pulse bg-status-info-foreground'
-                : incrementalTriage.phase === 'escalated'
+                : footer.tone === 'info'
                   ? 'bg-status-info-foreground'
                   : 'bg-tertiary'
             }`}
           />
-          <span className="min-w-0 truncate">
-            {incrementalTriage.phase === 'analyzing'
-              ? t('conversation.fanout.incremental.analyzing', {
-                  arrived: incrementalTriage.arrivedCount,
-                  total: incrementalTriage.totalCount,
-                })
-              : incrementalTriage.phase === 'escalated'
-                ? incrementalTriage.summary?.trim()
-                  ? t('conversation.fanout.incremental.escalated_summary', {
-                      arrived: incrementalTriage.arrivedCount,
-                      total: incrementalTriage.totalCount,
-                      summary: incrementalTriage.summary.trim(),
-                    })
-                  : t('conversation.fanout.incremental.escalated', {
-                      arrived: incrementalTriage.arrivedCount,
-                      total: incrementalTriage.totalCount,
-                    })
-                : incrementalTriage.summary?.trim()
-                  ? t('conversation.fanout.incremental.waiting_summary', {
-                      arrived: incrementalTriage.arrivedCount,
-                      total: incrementalTriage.totalCount,
-                      summary: incrementalTriage.summary.trim(),
-                    })
-                  : t('conversation.fanout.incremental.waiting', {
-                      arrived: incrementalTriage.arrivedCount,
-                      total: incrementalTriage.totalCount,
-                    })}
+          <span title={footer.text} className="min-w-0 truncate">
+            {footer.text}
           </span>
         </div>
       ) : null}

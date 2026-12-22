@@ -75,6 +75,11 @@ import {
 } from './conversation-view-helpers'
 import { activitySegmentKey } from './conversation-window'
 import { ConversationImages } from './ConversationImages'
+import {
+  matchDelegationSettlementForRun,
+  resolveSpecialistOutcomePresentation,
+  type SpecialistOutcomePresentation,
+} from './delegation-outcome-presentation'
 import { LargeMessagePreview } from './LargeBodyPreview'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
 import {
@@ -100,6 +105,8 @@ export interface ConversationTranscriptRow {
     | {
         readonly batchId: string
         readonly entries: readonly ParallelFanoutEntry[]
+        readonly acceptedCount?: number | undefined
+        readonly deliveryUncertain?: boolean | undefined
         readonly incrementalTriage?: IncrementalTriage | undefined
       }
     | undefined
@@ -536,6 +543,8 @@ export function EditorialMessageItem({
       <ParallelFanoutCard
         batchId={row.fanout.batchId}
         entries={row.fanout.entries}
+        acceptedCount={row.fanout.acceptedCount}
+        deliveryUncertain={row.fanout.deliveryUncertain}
         incrementalTriage={row.fanout.incrementalTriage}
         selectedRunId={selectedSpecialistRunId}
         pendingApprovalRunIds={pendingApprovalRunIds}
@@ -768,10 +777,21 @@ export function EditorialMessageItem({
         },
         t,
       )
-      const leadCancelledLabel = formatLeadCancelledLabel(placeholderRun, matchingDelegation, t)
-      const metaText = leadCancelledLabel
-        ? [leadCancelledLabel, meta.text].filter(Boolean).join(' · ')
-        : meta.text
+      const settlementDelegation = matchDelegationSettlementForRun(
+        placeholderRun.id,
+        matchingDelegation,
+      )
+      const leadCancelledLabel = formatLeadCancelledLabel(placeholderRun, settlementDelegation, t)
+      const placeholderOutcome = !runActive
+        ? resolveSpecialistOutcomePresentation(
+            { run: placeholderRun, delegation: settlementDelegation },
+            t,
+          )
+        : undefined
+      const metaText =
+        !placeholderOutcome?.isAbnormalTerminal && leadCancelledLabel
+          ? [leadCancelledLabel, meta.text].filter(Boolean).join(' · ')
+          : meta.text
       return (
         <article
           className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
@@ -790,15 +810,18 @@ export function EditorialMessageItem({
             summary={summary}
             meta={metaText}
             metaAccent={meta.accent}
+            outcome={placeholderOutcome}
             active={runActive}
             selected={selectedSpecialistRunId === placeholderRun.id}
             onSelect={onSelectSpecialistRun}
             onStop={canStopSpecialistIndividually(placeholderRun) ? onStopSpecialistRun : undefined}
             stopDisabled={disabled || recoveryLocked}
           />
-          {matchingDelegation && !matchingDelegation.fanoutBatchId && onRetryResumeDelegation ? (
+          {settlementDelegation &&
+          !settlementDelegation.fanoutBatchId &&
+          onRetryResumeDelegation ? (
             <DelegationResumeRecoveryBar
-              delegation={matchingDelegation}
+              delegation={settlementDelegation}
               disabled={disabled || recoveryLocked}
               inline
               onRetryResume={onRetryResumeDelegation}
@@ -1224,12 +1247,16 @@ export function EditorialMessageItem({
       messageRun?.status,
       t,
     )
+    const settlementDelegation = matchDelegationSettlementForRun(
+      messageRun?.id ?? message.runId,
+      matchingDelegation,
+    )
     const outcomeLabel =
       !runActive &&
       messageRun?.status === 'completed' &&
-      matchingDelegation?.outcomeKind &&
-      matchingDelegation.outcomeKind !== 'done'
-        ? outcomeBadgeMeta(matchingDelegation.outcomeKind, t).label
+      settlementDelegation?.outcomeKind &&
+      settlementDelegation.outcomeKind !== 'done'
+        ? outcomeBadgeMeta(settlementDelegation.outcomeKind, t).label
         : undefined
     const baseMeta = formatExpertRowMeta(
       {
@@ -1246,8 +1273,17 @@ export function EditorialMessageItem({
       },
       t,
     )
-    const leadCancelledLabel = formatLeadCancelledLabel(messageRun, matchingDelegation, t)
-    const metaPrefix = leadCancelledLabel ?? outcomeLabel
+    const leadCancelledLabel = formatLeadCancelledLabel(messageRun, settlementDelegation, t)
+    const bodyOutcome =
+      !runActive && (messageRun || settlementDelegation)
+        ? resolveSpecialistOutcomePresentation(
+            { run: messageRun, delegation: settlementDelegation },
+            t,
+          )
+        : undefined
+    const metaPrefix = bodyOutcome?.isAbnormalTerminal
+      ? undefined
+      : (leadCancelledLabel ?? outcomeLabel)
     const meta = metaPrefix
       ? [metaPrefix, baseMeta.text].filter(Boolean).join(' · ')
       : baseMeta.text
@@ -1275,6 +1311,7 @@ export function EditorialMessageItem({
           summary={summary}
           meta={meta}
           metaAccent={baseMeta.accent}
+          outcome={bodyOutcome}
           active={runActive}
           selected={Boolean(targetRunId && selectedSpecialistRunId === targetRunId)}
           onSelect={targetRunId ? onSelectSpecialistRun : undefined}
@@ -1286,9 +1323,9 @@ export function EditorialMessageItem({
           stopDisabled={disabled || recoveryLocked}
         />
         {messageRun ? renderRecordingWarning(messageRun, t) : null}
-        {matchingDelegation && !matchingDelegation.fanoutBatchId && onRetryResumeDelegation ? (
+        {settlementDelegation && !settlementDelegation.fanoutBatchId && onRetryResumeDelegation ? (
           <DelegationResumeRecoveryBar
-            delegation={matchingDelegation}
+            delegation={settlementDelegation}
             disabled={disabled || recoveryLocked}
             inline
             onRetryResume={onRetryResumeDelegation}
@@ -2316,6 +2353,7 @@ function DelegatedExpertRow({
   summary,
   meta,
   metaAccent,
+  outcome,
   active,
   selected,
   onSelect,
@@ -2329,6 +2367,7 @@ function DelegatedExpertRow({
   summary: string
   meta: string
   metaAccent?: string | undefined
+  outcome?: SpecialistOutcomePresentation | undefined
   active: boolean
   selected: boolean
   onSelect?: ((runId: string) => void) | undefined
@@ -2337,13 +2376,36 @@ function DelegatedExpertRow({
 }): React.JSX.Element {
   const { t } = useI18n()
   const selectable = Boolean(runId && onSelect)
+  const abnormal = Boolean(!active && outcome?.isAbnormalTerminal)
+  const badgeToneClass =
+    outcome?.tone === 'warning'
+      ? 'bg-status-warning-muted text-status-warning-foreground'
+      : outcome?.tone === 'danger'
+        ? 'bg-status-danger-muted text-status-danger-foreground'
+        : 'bg-surface-muted text-secondary'
+  const reasonToneClass =
+    outcome?.tone === 'warning'
+      ? 'text-status-warning-foreground'
+      : outcome?.tone === 'danger'
+        ? 'text-status-danger-foreground'
+        : 'text-secondary'
+  const fullReason = outcome?.reasonText
+    ? outcome.diagnosticDetail
+      ? `${outcome.reasonText} — ${outcome.diagnosticDetail}`
+      : outcome.reasonText
+    : undefined
   return (
     <div
       data-pact-specialist-row={runId}
+      data-pact-specialist-row-state={outcome?.state}
       className={`group/expert flex items-center gap-2 rounded-xl border px-3 py-2 transition-colors ${
         selected
           ? 'border-accent/45 bg-accent/[0.06] ring-1 ring-inset ring-accent/25'
-          : 'border-border bg-surface-raised hover:border-border-strong hover:bg-row-hover'
+          : abnormal && outcome?.tone === 'danger'
+            ? 'border-status-danger/30 bg-surface-raised hover:border-status-danger/45 hover:bg-row-hover'
+            : abnormal && outcome?.tone === 'warning'
+              ? 'border-status-warning/35 bg-surface-raised hover:border-status-warning/50 hover:bg-row-hover'
+              : 'border-border bg-surface-raised hover:border-border-strong hover:bg-row-hover'
       }`}
     >
       <button
@@ -2353,35 +2415,53 @@ function DelegatedExpertRow({
         onClick={() => {
           if (runId && onSelect) onSelect(runId)
         }}
-        className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3 text-left focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default"
+        className="flex min-w-0 flex-1 cursor-pointer flex-col gap-1 text-left focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default"
       >
-        <span className="flex min-w-0 items-center gap-2 text-caption">
-          <SpeakerCrest agentId={agentId} label={crestLabel} compact />
-          <span className="truncate text-secondary">{summary}</span>
+        <span className="flex w-full min-w-0 items-center justify-between gap-3">
+          <span className="flex min-w-0 items-center gap-2 text-caption">
+            <SpeakerCrest agentId={agentId} label={crestLabel} compact />
+            <span className="truncate text-secondary">{summary}</span>
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1.5 text-caption tabular-nums text-tertiary">
+            {active ? (
+              <LoaderCircle
+                aria-hidden="true"
+                className="size-3 animate-spin motion-reduce:animate-none"
+                strokeWidth={2}
+              />
+            ) : abnormal && outcome ? (
+              <span
+                data-pact-expert-row-badge={outcome.state}
+                className={`inline-flex items-center rounded-control px-1.5 py-0.5 text-[11px] font-medium leading-none ${badgeToneClass}`}
+              >
+                {outcome.badgeLabel}
+              </span>
+            ) : null}
+            {metaAccent || meta ? (
+              <span>
+                {metaAccent ? <span className="font-medium text-focus">{metaAccent}</span> : null}
+                {metaAccent && meta ? ' · ' : null}
+                {meta}
+              </span>
+            ) : null}
+            {selectable ? (
+              <ChevronRight
+                aria-hidden="true"
+                className="size-3.5 shrink-0 text-tertiary transition-transform duration-150 group-hover/expert:translate-x-0.5"
+                strokeWidth={1.9}
+              />
+            ) : null}
+          </span>
         </span>
-        <span className="inline-flex shrink-0 items-center gap-1.5 text-caption tabular-nums text-tertiary">
-          {active ? (
-            <LoaderCircle
-              aria-hidden="true"
-              className="size-3 animate-spin motion-reduce:animate-none"
-              strokeWidth={2}
-            />
-          ) : null}
-          {metaAccent || meta ? (
-            <span>
-              {metaAccent ? <span className="font-medium text-focus">{metaAccent}</span> : null}
-              {metaAccent && meta ? ' · ' : null}
-              {meta}
-            </span>
-          ) : null}
-          {selectable ? (
-            <ChevronRight
-              aria-hidden="true"
-              className="size-3.5 shrink-0 text-tertiary transition-transform duration-150 group-hover/expert:translate-x-0.5"
-              strokeWidth={1.9}
-            />
-          ) : null}
-        </span>
+        {abnormal && outcome?.reasonText ? (
+          <span
+            data-pact-expert-row-reason
+            title={fullReason}
+            className={`block w-full truncate text-caption ${reasonToneClass}`}
+          >
+            {outcome.reasonText}
+          </span>
+        ) : null}
       </button>
       {active && runId && onStop ? (
         <button

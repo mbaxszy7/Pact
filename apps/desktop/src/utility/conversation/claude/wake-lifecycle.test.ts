@@ -2092,6 +2092,7 @@ describe('Claude persistent live session & slim wake lease', () => {
               ...input.host,
               taskControl: {
                 listActiveTasks: () => ({ ok: true, tasks: [], hasMore: false }),
+                listTaskResults: () => ({ ok: true, results: [], hasMore: false }),
                 readTaskResult: async () => ({ ok: false, code: 'not_ready' }),
                 cancelTask: () => {
                   throw Error('Unexpected task call')
@@ -3080,6 +3081,611 @@ describe('Claude persistent live session & slim wake lease', () => {
       harness.closeStream()
       harness.child.emit('close', 0, null)
       await flow.dispose()
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('normalizes skip_transcript and ambient across task_started, background_tasks_changed, task_updated, and foreground promotion (M1 S1-4)', () => {
+    const work = new ClaudeNativeWork()
+
+    // 1. Foreground & background task_started with skip_transcript: true -> zero activeTaskCount, zero wake candidate.
+    const fgSkip = work.observe({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'housekeeping-fg',
+      is_backgrounded: false,
+      skip_transcript: true,
+    } as unknown as SDKMessage)
+    expect(fgSkip.nonAmbientTaskStarted).toBe(false)
+    expect(work.activeTaskCount).toBe(0)
+
+    const bgSkip = work.observe({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'housekeeping-bg',
+      skip_transcript: true,
+    } as unknown as SDKMessage)
+    expect(bgSkip.nonAmbientTaskStarted).toBe(false)
+    expect(bgSkip.reportableBackgroundObserved).toBe(false)
+    expect(work.activeTaskCount).toBe(0)
+
+    // 2. Real foreground task promoted via is_backgrounded: true counts as active non-ambient background work.
+    work.observe({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'real-promoted',
+      is_backgrounded: false,
+    } as unknown as SDKMessage)
+    expect(work.activeTaskCount).toBe(0)
+    const promoted = work.observe({
+      type: 'system',
+      subtype: 'task_updated',
+      task_id: 'real-promoted',
+      run_id: 'run-current',
+      patch: { status: 'running', is_backgrounded: true, run_id: 'run-current' },
+    } as unknown as SDKMessage)
+    expect(promoted.nonAmbientTaskStarted).toBe(true)
+    expect(promoted.reportableBackgroundObserved).toBe(true)
+    expect(work.activeTaskCount).toBe(1)
+
+    // 3. Stale ambient task_updated for a different runId must NOT hide the active task.
+    work.observe({
+      type: 'system',
+      subtype: 'task_updated',
+      task_id: 'real-promoted',
+      run_id: 'run-old',
+      patch: { status: 'running', skip_transcript: true },
+    } as unknown as SDKMessage)
+    expect(work.activeTaskCount).toBe(1)
+
+    // Matching ambient task_updated reclassifies to ambient -> tasksBecameEmpty=true, zero wake candidate.
+    const reclassified = work.observe({
+      type: 'system',
+      subtype: 'task_updated',
+      task_id: 'real-promoted',
+      run_id: 'run-current',
+      patch: { status: 'running', skip_transcript: true },
+    } as unknown as SDKMessage)
+    expect(reclassified.tasksBecameEmpty).toBe(true)
+    expect(work.activeTaskCount).toBe(0)
+    expect(work.hasWakeCandidate).toBe(false)
+
+    // 4. background_tasks_changed treats skip_transcript tasks as ambient while tracking real tasks.
+    const level = work.observe({
+      type: 'system',
+      subtype: 'background_tasks_changed',
+      tasks: [
+        { task_id: 'ambient-1', skip_transcript: true },
+        { task_id: 'real-bg-2', run_id: 'run-current' },
+      ],
+    } as unknown as SDKMessage)
+    expect(level.nonAmbientTaskStarted).toBe(true)
+    expect(work.activeTaskCount).toBe(1)
+  })
+
+  it('emits zero background_working or background_check flashes across 5 cold Claude specialists with subagents, awaiting_wake, and delayed exit drain while keeping 30s wake lease and real wake promotion (M1 01, 03, N05, N06)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pact-m1-cold-deflicker-'))
+    const realDir = realpathSync(dir)
+    const migrationsFolder = resolvePath(
+      import.meta.dirname,
+      '../../../../../../packages/persistence/drizzle',
+    )
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
+    vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
+      ok: true,
+      value: {
+        firstUse: false,
+        agents: [
+          {
+            agentId: 'claude',
+            executablePath: '/fake/claude',
+            state: 'ready',
+            checkedAt: new Date().toISOString(),
+          },
+        ],
+      },
+    })
+
+    const harness = createControlledLiveHarness()
+    const createdAdapters: ClaudeAgentAdapter[] = []
+    let currentAdapter: ClaudeAgentAdapter | undefined
+    const flow = new Conversation(
+      db.conversationRepository,
+      db.sessionRepository,
+      db.projectCatalogRepository,
+      preparation,
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+    )
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const baseTime = '2026-12-21T11:00:00.000Z'
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'M1 Cold Repo',
+      directoryPath: realDir,
+      kind: 'directory',
+      createdAt: baseTime,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'M1 Cold Specialists', createdAt: baseTime },
+      {
+        lead: { agentId: 'claude', model: 'claude-sonnet-5-5', effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+    const coreObj = Reflect.get(flow, 'core') as ConversationRuntimeCore & {
+      adapters: Map<string, unknown>
+    }
+    vi.spyOn(coreObj, 'adapterFor').mockImplementation(
+      async (sid, aid, exe, _sig, cwd, onAcquired, slotSuffix, reservation) => {
+        const adapter = new ClaudeAgentAdapter('/fake/claude', {
+          query: harness.query,
+          spawn: harness.spawn as never,
+          getSessionInfo: vi.fn() as never,
+        })
+        createdAdapters.push(adapter)
+        currentAdapter = adapter
+        const key = slotSuffix ? `${sid}:${aid}:${slotSuffix}` : `${sid}:${aid}`
+        coreObj.adapters.set(key, {
+          sessionId: sid,
+          agentId: aid,
+          executablePath: exe ?? '/fake/claude',
+          cwd: cwd ?? realDir,
+          adapter,
+        })
+        onAcquired?.(adapter)
+        reservation?.release()
+        return adapter
+      },
+    )
+
+    const observedSpuriousPhases: string[] = []
+    let allowVisibleWakePromotion = false
+    const unsubscribe = flow.subscribe((patch) => {
+      if (patch.sessionId !== sessionId) return
+      for (const issue of patch.sessionIssues?.agents ?? []) {
+        if (
+          !allowVisibleWakePromotion &&
+          (issue.phase === 'background_working' || issue.phase === 'background_check')
+        ) {
+          observedSpuriousPhases.push(`${issue.runId}:${issue.phase}`)
+        }
+      }
+    })
+
+    try {
+      const runColdSpecialist = async (index: number, triggerRealWake: boolean) => {
+        const drafts = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+        if (drafts.scope !== 'drafts') throw new Error('Expected drafts page')
+        const sendRes = await flow.send({
+          sessionId,
+          clientMessageId: randomUUID(),
+          content: `@advisor inspect cold target ${index}`,
+          expectedCommentsRevision: drafts.commentsRevision,
+          commentIds: [],
+          freezeDrafts: false,
+        })
+        expect(sendRes.ok).toBe(true)
+        await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(index + 1))
+        const nativeSessionId = harness.receivedPrompts[index]!.session_id
+        const run = db.conversationRepository
+          .read(sessionId)
+          .runs.find((r) => r.roleId === 'builtin:advisor' && r.status === 'running')!
+
+        harness.push({
+          type: 'system',
+          subtype: 'init',
+          session_id: nativeSessionId,
+        } as unknown as SDKMessage)
+        // Mid-run internal subagent started & completed -> creates wake candidate!
+        harness.push({
+          type: 'system',
+          subtype: 'task_started',
+          task_id: `sub-${index}`,
+          session_id: nativeSessionId,
+          user_message_uuid: run.id,
+        } as unknown as SDKMessage)
+        // During foreground run, cold specialist must NOT project global background_working or sidebar indicator.
+        expect(coreObj.liveProjection.liveBackgroundAgentForSession(sessionId)).toBeUndefined()
+        const midIssues = coreObj.liveProjection.sessionIssues(
+          sessionId,
+          db.conversationRepository.nativeContexts(sessionId),
+        )
+        expect(midIssues.agents).toEqual([])
+
+        harness.push({
+          type: 'assistant',
+          uuid: randomUUID(),
+          session_id: nativeSessionId,
+          user_message_uuid: run.id,
+          parent_tool_use_id: null,
+          message: {
+            id: `msg-cold-${index}`,
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: `Advisor check ${index} done.` }],
+          },
+        } as unknown as SDKMessage)
+        harness.push({
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: `sub-${index}`,
+          status: 'completed',
+          session_id: nativeSessionId,
+          user_message_uuid: run.id,
+        } as unknown as SDKMessage)
+        harness.push({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: nativeSessionId,
+          user_message_uuid: run.id,
+          result: `Advisor check ${index} done.`,
+        } as SDKMessage)
+
+        // Foreground execution exits into 30s awaiting_wake while nativeEffectsState stays 'pending'.
+        await vi.waitFor(() => {
+          expect(flow.diagnostics().activeExecutions).toBe(0)
+          expect(db.conversationRepository.findRun(run.id)?.nativeEffectsState).toBe('pending')
+        })
+        const refreshedRun = db.conversationRepository.findRun(run.id)!
+        // Physical 30s wake lease stays alive ('stoppable'), while UI projection hides idle awaiting_wake!
+        expect(currentAdapter!.backgroundWork(run.id, refreshedRun.executorId!)).toBe('stoppable')
+        expect(
+          currentAdapter!.projectedBackgroundWork(run.id, refreshedRun.executorId!),
+        ).toBeUndefined()
+        expect(coreObj.liveProjection.liveBackgroundAgentForSession(sessionId)).toBeUndefined()
+        expect(
+          coreObj.liveProjection.sessionIssues(
+            sessionId,
+            db.conversationRepository.nativeContexts(sessionId),
+          ).agents,
+        ).toEqual([])
+
+        if (triggerRealWake) {
+          allowVisibleWakePromotion = true
+          harness.push({
+            type: 'system',
+            subtype: 'task_started',
+            task_id: 'wake-real-task',
+            session_id: nativeSessionId,
+            user_message_uuid: run.id,
+          } as unknown as SDKMessage)
+          await vi.waitFor(() => {
+            if (
+              currentAdapter!.projectedBackgroundWork(run.id, refreshedRun.executorId!) !==
+                'stoppable' ||
+              coreObj.liveProjection.liveBackgroundAgentForSession(sessionId) !== 'claude'
+            ) {
+              throw new Error('Waiting for wake visibility promotion')
+            }
+          })
+          const wakePhases = coreObj.liveProjection
+            .sessionIssues(sessionId, db.conversationRepository.nativeContexts(sessionId))
+            .agents.map((a) => `${a.runId}:${a.phase}`)
+          harness.push({
+            type: 'system',
+            subtype: 'task_notification',
+            task_id: 'wake-real-task',
+            status: 'completed',
+            session_id: nativeSessionId,
+            user_message_uuid: run.id,
+          } as unknown as SDKMessage)
+          harness.push({
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            session_id: nativeSessionId,
+            result: 'Wake completed.',
+          } as SDKMessage)
+          await vi.waitFor(() => {
+            if (
+              currentAdapter!.projectedBackgroundWork(run.id, refreshedRun.executorId!) !==
+              undefined
+            ) {
+              throw new Error('Waiting for wake drain')
+            }
+          })
+          allowVisibleWakePromotion = false
+          harness.closeStream()
+          const duringDrainBg = coreObj.liveProjection.liveBackgroundAgentForSession(sessionId)
+          harness.child.exitCode = 0
+          harness.child.emit('close', 0, null)
+          await vi.waitFor(() => {
+            if (db.conversationRepository.findRun(run.id)?.nativeEffectsState !== 'settled') {
+              throw new Error('Waiting for settled')
+            }
+          })
+          return { runId: run.id, wakePhases, duringDrainBg }
+        }
+
+        // Delay OS child exit after closing stream -> zero background_check flash during final drain!
+        harness.closeStream()
+        const duringDrainBg = coreObj.liveProjection.liveBackgroundAgentForSession(sessionId)
+        harness.child.exitCode = 0
+        harness.child.emit('close', 0, null)
+        await vi.waitFor(() => {
+          if (db.conversationRepository.findRun(run.id)?.nativeEffectsState !== 'settled') {
+            throw new Error('Waiting for settled')
+          }
+        })
+        return { runId: run.id, wakePhases: [] as string[], duringDrainBg }
+      }
+
+      const r0 = await runColdSpecialist(0, false)
+      const r1 = await runColdSpecialist(1, false)
+      const r2 = await runColdSpecialist(2, false)
+      const r3 = await runColdSpecialist(3, false)
+      const r4 = await runColdSpecialist(4, true)
+      expect([r0, r1, r2, r3, r4].map((r) => r.duringDrainBg)).toEqual([
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ])
+      expect(r4.wakePhases).toContain(`${r4.runId}:background_working`)
+      expect(observedSpuriousPhases).toEqual([])
+    } finally {
+      unsubscribe()
+      harness.closeStream()
+      if (harness.child.exitCode === null) {
+        harness.child.exitCode = 0
+        harness.child.emit('close', 0, null)
+      }
+      await flow.dispose()
+      await Promise.all(createdAdapters.map((adapter) => adapter.dispose()))
+      db.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves real post-terminal background strip + Stop for detached cold tasks and persistent Lead foreground/cross-turn work (M1 02, R4)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'pact-m1-real-bg-keep-'))
+    const realDir = realpathSync(dir)
+    const migrationsFolder = resolvePath(
+      import.meta.dirname,
+      '../../../../../../packages/persistence/drizzle',
+    )
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
+    vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
+      ok: true,
+      value: {
+        firstUse: false,
+        agents: [
+          {
+            agentId: 'claude',
+            executablePath: '/fake/claude',
+            state: 'ready',
+            checkedAt: new Date().toISOString(),
+          },
+        ],
+      },
+    })
+    const harness = createControlledLiveHarness()
+    const createdAdapters: ClaudeAgentAdapter[] = []
+    const flow = new Conversation(
+      db.conversationRepository,
+      db.sessionRepository,
+      db.projectCatalogRepository,
+      preparation,
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+    )
+    const projectId = randomUUID()
+    const sessionId = randomUUID()
+    const baseTime = '2026-12-21T11:30:00.000Z'
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'M1 Real BG Repo',
+      directoryPath: realDir,
+      kind: 'directory',
+      createdAt: baseTime,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'M1 Real BG Session', createdAt: baseTime },
+      {
+        lead: { agentId: 'claude', model: 'claude-sonnet-5-5', effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+    const coreObj = Reflect.get(flow, 'core') as ConversationRuntimeCore & {
+      adapters: Map<string, unknown>
+    }
+    vi.spyOn(coreObj, 'adapterFor').mockImplementation(
+      async (sid, aid, exe, _sig, cwd, onAcquired, slotSuffix, reservation) => {
+        const key = slotSuffix ? `${sid}:${aid}:${slotSuffix}` : `${sid}:${aid}`
+        const existing = coreObj.adapters.get(key) as { adapter: ClaudeAgentAdapter } | undefined
+        const adapter =
+          existing?.adapter ??
+          (() => {
+            const next = new ClaudeAgentAdapter('/fake/claude', {
+              query: harness.query,
+              spawn: harness.spawn as never,
+              getSessionInfo: vi.fn() as never,
+            })
+            createdAdapters.push(next)
+            return next
+          })()
+        coreObj.adapters.set(key, {
+          sessionId: sid,
+          agentId: aid,
+          executablePath: exe ?? '/fake/claude',
+          cwd: cwd ?? realDir,
+          adapter,
+        })
+        onAcquired?.(adapter)
+        reservation?.release()
+        return adapter
+      },
+    )
+
+    try {
+      // 1. Cold @advisor leaves a REAL detached background task running after foreground result -> MUST show strip & allow Stop!
+      const drafts1 = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+      if (drafts1.scope !== 'drafts') throw new Error('Expected drafts page')
+      expect(
+        (
+          await flow.send({
+            sessionId,
+            clientMessageId: randomUUID(),
+            content: '@advisor run detached scan',
+            expectedCommentsRevision: drafts1.commentsRevision,
+            commentIds: [],
+            freezeDrafts: false,
+          })
+        ).ok,
+      ).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+      const coldNativeId = harness.receivedPrompts[0]!.session_id
+      const coldRun = db.conversationRepository.read(sessionId).runs[0]!
+
+      harness.push({
+        type: 'system',
+        subtype: 'init',
+        session_id: coldNativeId,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'detached-cold-bg',
+        session_id: coldNativeId,
+        user_message_uuid: coldRun.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'assistant',
+        uuid: randomUUID(),
+        session_id: coldNativeId,
+        user_message_uuid: coldRun.id,
+        parent_tool_use_id: null,
+        message: {
+          id: 'msg-detached-cold',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'Foreground finished, bg task still running.' }],
+        },
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: coldNativeId,
+        user_message_uuid: coldRun.id,
+        result: 'Foreground finished, bg task still running.',
+      } as SDKMessage)
+
+      await vi.waitFor(() => {
+        expect(flow.diagnostics().activeExecutions).toBe(0)
+        expect(db.conversationRepository.findRun(coldRun.id)?.nativeEffectsState).toBe('pending')
+      })
+      expect(coreObj.liveProjection.liveBackgroundAgentForSession(sessionId)).toBe('claude')
+      const coldDetachedIssues = coreObj.liveProjection.sessionIssues(
+        sessionId,
+        db.conversationRepository.nativeContexts(sessionId),
+      )
+      expect(coldDetachedIssues.agents).toContainEqual(
+        expect.objectContaining({
+          runId: coldRun.id,
+          phase: 'background_working',
+          backgroundStop: expect.objectContaining({ runId: coldRun.id }),
+        }),
+      )
+
+      // Stop detached cold background work via public stopBackgroundRun API.
+      const stopTarget = coldDetachedIssues.agents[0]!.backgroundStop!
+      harness.stopTask.mockImplementationOnce(async (taskId: string) => {
+        harness.push({
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: taskId,
+          status: 'stopped',
+          session_id: coldNativeId,
+          user_message_uuid: coldRun.id,
+        } as unknown as SDKMessage)
+      })
+      const stopResult = flow.stop({
+        sessionId,
+        background: stopTarget,
+      })
+      expect(stopResult.ok).toBe(true)
+      await vi.waitFor(() => expect(harness.stopTask).toHaveBeenCalledWith('detached-cold-bg'))
+      harness.closeStream()
+      harness.child.exitCode = 0
+      harness.child.emit('close', 0, null)
+      await vi.waitFor(() => {
+        expect(db.conversationRepository.findRun(coldRun.id)?.nativeEffectsState).toBe('settled')
+      })
+
+      // 2. Persistent Lead starting background work during foreground streaming MUST still project background_working!
+      const drafts2 = db.conversationRepository.readPage({ scope: 'drafts', sessionId })
+      if (drafts2.scope !== 'drafts') throw new Error('Expected drafts page')
+      expect(
+        (
+          await flow.send({
+            sessionId,
+            clientMessageId: randomUUID(),
+            content: 'Lead foreground turn with background task',
+            expectedCommentsRevision: drafts2.commentsRevision,
+            commentIds: [],
+            freezeDrafts: false,
+          })
+        ).ok,
+      ).toBe(true)
+      await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(2))
+      const leadNativeId = harness.receivedPrompts[1]!.session_id
+      const leadRun = db.conversationRepository
+        .read(sessionId)
+        .runs.find((r) => r.roleId === LEAD_ROLE_ID && r.status === 'running')!
+      harness.push({
+        type: 'system',
+        subtype: 'init',
+        session_id: leadNativeId,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'lead-fg-bg',
+        session_id: leadNativeId,
+        user_message_uuid: leadRun.id,
+      } as unknown as SDKMessage)
+      await vi.waitFor(() => {
+        const leadFgIssues = coreObj.liveProjection.sessionIssues(
+          sessionId,
+          db.conversationRepository.nativeContexts(sessionId),
+        )
+        expect(leadFgIssues.agents).toContainEqual(
+          expect.objectContaining({
+            runId: leadRun.id,
+            phase: 'background_working',
+            backgroundStop: expect.objectContaining({ runId: leadRun.id }),
+          }),
+        )
+      })
+      harness.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'lead-fg-bg',
+        status: 'stopped',
+        session_id: leadNativeId,
+        user_message_uuid: leadRun.id,
+      } as unknown as SDKMessage)
+      harness.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: leadNativeId,
+        user_message_uuid: leadRun.id,
+        result: 'Lead finished.',
+      } as SDKMessage)
+      await vi.waitFor(() => expect(flow.diagnostics().activeExecutions).toBe(0))
+    } finally {
+      harness.closeStream()
+      harness.child.exitCode = 0
+      harness.child.emit('close', 0, null)
+      await flow.dispose()
+      await Promise.all(createdAdapters.map((adapter) => adapter.dispose()))
       db.close()
       await rm(dir, { recursive: true, force: true })
     }

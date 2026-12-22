@@ -5807,4 +5807,317 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(bgArticle.textContent).toContain('Lead')
     expect(bgArticle.closest('li')?.className).toBe('pb-8')
   })
+
+  it('renders single DelegatedExpertRow Option A: 1-line quiet Done vs 2-line abnormal body row and pre-first-char crash placeholder (M6)', () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = '2026-06-01T12:00:00.000Z'
+    const userMsgId = crypto.randomUUID()
+    const leadRunId = crypto.randomUUID()
+    const leadMsgId = crypto.randomUUID()
+    const doneDelId = crypto.randomUUID()
+    const doneRunId = crypto.randomUUID()
+    const doneMsgId = crypto.randomUUID()
+    const partialDelId = crypto.randomUUID()
+    const partialRunId = crypto.randomUUID()
+    const partialMsgId = crypto.randomUUID()
+    const crashDelId = crypto.randomUUID()
+    const crashRunId = crypto.randomUUID()
+
+    base.snapshot!.messages = [
+      {
+        id: userMsgId,
+        sessionId,
+        role: 'user',
+        content: 'Run individual specialist checks',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMsgId,
+        sessionId,
+        runId: leadRunId,
+        replyToMessageId: userMsgId,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        role: 'assistant',
+        content: 'Delegating individual checks.',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: doneMsgId,
+        sessionId,
+        runId: doneRunId,
+        replyToMessageId: userMsgId,
+        agentId: 'claude',
+        roleId: 'role-advisor',
+        roleSlug: 'advisor',
+        roleDisplayName: 'Chief Advisor',
+        delegationId: doneDelId,
+        role: 'assistant',
+        content: 'All checks passed cleanly.',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 3,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: partialMsgId,
+        sessionId,
+        runId: partialRunId,
+        replyToMessageId: userMsgId,
+        agentId: 'claude',
+        roleId: 'role-triage',
+        roleSlug: 'triage',
+        roleDisplayName: 'Triage',
+        delegationId: partialDelId,
+        role: 'assistant',
+        content: 'Checked API handlers only.',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 4,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: leadRunId,
+        sessionId,
+        userMessageId: userMsgId,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: 'claude-opus-5-5',
+        effort: 'high',
+        contextMode: 'incremental_handoff',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: doneRunId,
+        sessionId,
+        userMessageId: userMsgId,
+        agentId: 'claude',
+        roleId: 'role-advisor',
+        roleSlug: 'advisor',
+        roleDisplayName: 'Chief Advisor',
+        roleCapability: 'read_only',
+        delegationId: doneDelId,
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        contextMode: 'clean_brief',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: partialRunId,
+        sessionId,
+        userMessageId: userMsgId,
+        agentId: 'claude',
+        roleId: 'role-triage',
+        roleSlug: 'triage',
+        roleDisplayName: 'Triage',
+        roleCapability: 'read_only',
+        delegationId: partialDelId,
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        contextMode: 'clean_brief',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: crashRunId,
+        sessionId,
+        userMessageId: userMsgId,
+        agentId: 'codex',
+        roleId: 'role-perf',
+        roleSlug: 'perf',
+        roleDisplayName: 'Perf',
+        roleCapability: 'read_only',
+        delegationId: crashDelId,
+        status: 'failed',
+        failureKind: 'agent_process_crash',
+        failureMessage: 'SIGKILL before first token',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        contextMode: 'clean_brief',
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.delegations = [
+      {
+        id: doneDelId,
+        sessionId,
+        rootUserMessageId: userMsgId,
+        parentRunId: leadRunId,
+        turnSequenceOrdinal: 1,
+        targetRoleId: 'role-advisor',
+        targetRoleSlug: 'advisor',
+        targetRoleDisplayName: 'Chief Advisor',
+        targetRoleRevision: 1,
+        targetAgentId: 'claude',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        goal: 'Verify lockfile',
+        doneCriteria: 'Confirm clean',
+        status: 'completed',
+        specialistRunId: doneRunId,
+        outcomeKind: 'done',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: partialDelId,
+        sessionId,
+        rootUserMessageId: userMsgId,
+        parentRunId: leadRunId,
+        turnSequenceOrdinal: 2,
+        targetRoleId: 'role-triage',
+        targetRoleSlug: 'triage',
+        targetRoleDisplayName: 'Triage',
+        targetRoleRevision: 1,
+        targetAgentId: 'claude',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        goal: 'Audit handlers and migrations',
+        doneCriteria: 'Cover both',
+        status: 'completed',
+        specialistRunId: partialRunId,
+        outcomeKind: 'partial',
+        outcomeReason: 'Skipped migrations due to budget',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: crashDelId,
+        sessionId,
+        rootUserMessageId: userMsgId,
+        parentRunId: leadRunId,
+        turnSequenceOrdinal: 3,
+        targetRoleId: 'role-perf',
+        targetRoleSlug: 'perf',
+        targetRoleDisplayName: 'Perf',
+        targetRoleRevision: 1,
+        targetAgentId: 'codex',
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        goal: 'Profile memory',
+        doneCriteria: 'Return delta',
+        status: 'failed',
+        specialistRunId: crashRunId,
+        declineCode: 'agent_process_crash',
+        declineReason: 'SIGKILL before first token',
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    const view = render(<ConversationView {...base} />)
+    // 1. Done row stays 1-line quiet (no 2nd-line reason)
+    const doneRow = view.container.querySelector(`[data-pact-specialist-row="${doneRunId}"]`)!
+    expect(doneRow).not.toBeNull()
+    expect(doneRow.querySelector('[data-pact-expert-row-reason]')).toBeNull()
+
+    // 2. Partial body row expands 2nd-line reason + badge
+    const partialRow = view.container.querySelector(`[data-pact-specialist-row="${partialRunId}"]`)!
+    expect(partialRow).not.toBeNull()
+    expect(partialRow.querySelector('[data-pact-expert-row-badge="partial"]')).not.toBeNull()
+    expect(partialRow.querySelector('[data-pact-expert-row-reason]')?.textContent).toContain(
+      'Skipped migrations due to budget',
+    )
+
+    // 3. Pre-first-char crash placeholder row stays visible with 2nd-line danger reason + badge
+    const crashRow = view.container.querySelector(`[data-pact-specialist-row="${crashRunId}"]`)!
+    expect(crashRow).not.toBeNull()
+    expect(crashRow.querySelector('[data-pact-expert-row-badge="failed"]')).not.toBeNull()
+    expect(crashRow.querySelector('[data-pact-expert-row-reason]')?.textContent).toContain(
+      'Agent process exited unexpectedly',
+    )
+
+    // 4. B2: Pre-first-char Lead-cancelled placeholder shows "Cancelled by Lead" ONLY in 2nd-line reason (not duplicated in line 1 meta).
+    const leadCancelDelId = crypto.randomUUID()
+    const leadCancelRunId = crypto.randomUUID()
+    base.snapshot!.runs.push({
+      id: leadCancelRunId,
+      sessionId,
+      userMessageId: userMsgId,
+      agentId: 'codex',
+      roleId: 'role-docs',
+      roleSlug: 'docs',
+      roleDisplayName: 'Docs',
+      roleCapability: 'read_only',
+      delegationId: leadCancelDelId,
+      status: 'interrupted',
+      failureKind: 'lead_cancelled',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      contextMode: 'clean_brief',
+      createdAt,
+      updatedAt: createdAt,
+    })
+    base.snapshot!.delegations.push({
+      id: leadCancelDelId,
+      sessionId,
+      rootUserMessageId: userMsgId,
+      parentRunId: leadRunId,
+      turnSequenceOrdinal: 4,
+      targetRoleId: 'role-docs',
+      targetRoleSlug: 'docs',
+      targetRoleDisplayName: 'Docs',
+      targetRoleRevision: 1,
+      targetAgentId: 'codex',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      goal: 'Check docs',
+      doneCriteria: 'Done',
+      status: 'cancelled',
+      specialistRunId: leadCancelRunId,
+      declineCode: 'lead_cancelled',
+      cancelledBy: 'lead',
+      cancelReason: 'Superseded by pivot',
+      createdAt,
+      updatedAt: createdAt,
+    })
+    view.rerender(
+      <ConversationView
+        {...base}
+        snapshot={{
+          ...base.snapshot!,
+          runs: [...base.snapshot!.runs],
+          delegations: [...base.snapshot!.delegations],
+        }}
+      />,
+    )
+    const cancelRow = view.container.querySelector(
+      `[data-pact-specialist-row="${leadCancelRunId}"]`,
+    )!
+    expect(cancelRow).not.toBeNull()
+    expect(cancelRow.querySelector('[data-pact-expert-row-badge="cancelled"]')).not.toBeNull()
+    expect(cancelRow.querySelector('[data-pact-expert-row-reason]')?.textContent).toContain(
+      'Cancelled by Lead · Superseded by pivot',
+    )
+    expect(cancelRow.textContent?.match(/Cancelled by Lead/gu)).toHaveLength(1)
+  })
 })

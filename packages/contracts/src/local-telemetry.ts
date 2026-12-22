@@ -1,10 +1,15 @@
 import { z } from 'zod'
 
 import { runFailureKindSchema } from './conversation-contracts.js'
+import {
+  delegationSettlementMetadataSchema,
+  type DelegationSettlementMetadata,
+} from './diagnostics.js'
 import { loopBreakerReasonSchema, loopBreakerStatusSchema } from './observability.js'
 import {
   contextModeSchema,
   delegationResumeFailureCodeSchema,
+  normalizeDelegationOutcomeKind,
   roleDelegationApprovalBaseKindSchema,
   roleDelegationDeclineCodeSchema,
 } from './roles.js'
@@ -353,6 +358,21 @@ export const localTelemetryRunMetadataSchema = z.strictObject({
 })
 export type LocalTelemetryRunMetadata = z.infer<typeof localTelemetryRunMetadataSchema>
 
+/** Only the reason's presence crosses the telemetry boundary. */
+export function delegationSettlementMetadata(
+  status: string,
+  kind: string | null | undefined,
+  code: string | null | undefined,
+  hasReason: boolean,
+): DelegationSettlementMetadata {
+  const outcome = status === 'completed' ? normalizeDelegationOutcomeKind(kind) : undefined
+  return {
+    ...(outcome ? { delegationOutcomeKind: outcome } : {}),
+    ...(outcome === 'blocked' && code === 'brief_conflict' ? { outcomeCode: code } : {}),
+    hasOutcomeReason: (outcome === 'partial' || outcome === 'blocked') && hasReason,
+  }
+}
+
 export const localTelemetryDelegationMetadataSchema = z.strictObject({
   id: z.string().uuid(),
   parentRunId: z.string().uuid(),
@@ -374,6 +394,7 @@ export const localTelemetryDelegationMetadataSchema = z.strictObject({
     'cancelled',
   ]),
   outcomeKind: z.enum(['done', 'partial', 'blocked']).nullable(),
+  ...delegationSettlementMetadataSchema.shape,
   approvalBaseKind: roleDelegationApprovalBaseKindSchema.nullable(),
   unconfirmedPriorWrite: z.boolean(),
   noGitUndo: z.boolean(),

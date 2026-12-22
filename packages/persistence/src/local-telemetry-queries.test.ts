@@ -218,6 +218,82 @@ describe('readLocalTelemetrySessionState', () => {
       expect(serialized).not.toContain('private_build_name')
       expect(serialized).not.toContain('Private Title')
 
+      // M3b (30 / R3): sentinel outcome_reason redaction — SQL projects boolean hasOutcomeReason only, zero raw text or length leaks.
+      const reasonSentinel = 'SECRET_REASON_SENTINEL_991'
+      db.drizzle
+        .insert(roleDelegations)
+        .values([
+          {
+            contextMode: 'clean_brief' as const,
+            id: randomUUID(),
+            sessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-sentinel-partial',
+            turnSequenceOrdinal: 4,
+            targetRoleId: 'role-4',
+            targetRoleSlug: 'sentinel-partial',
+            targetRoleDisplayName: 'Sentinel Partial',
+            targetRoleRevision: 1,
+            targetAgentId: 'claude',
+            capability: 'read_only',
+            turnWriteAccess: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            goal: 'Check partial redaction',
+            doneCriteria: 'Done',
+            status: 'completed',
+            outcomeKind: 'partial',
+            outcomeReason: `Failure detail: ${reasonSentinel}`,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {
+            contextMode: 'clean_brief' as const,
+            id: randomUUID(),
+            sessionId,
+            rootUserMessageId: randomUUID(),
+            parentRunId: firstRunId,
+            nativeCallId: 'call-sentinel-blocked',
+            turnSequenceOrdinal: 5,
+            targetRoleId: 'role-5',
+            targetRoleSlug: 'sentinel-blocked',
+            targetRoleDisplayName: 'Sentinel Blocked',
+            targetRoleRevision: 1,
+            targetAgentId: 'codex',
+            capability: 'write',
+            turnWriteAccess: 'write',
+            rolePersistence: 'persistent',
+            goal: 'Check blocked redaction',
+            doneCriteria: 'Done',
+            status: 'completed',
+            outcomeKind: 'blocked',
+            outcomeCode: 'brief_conflict',
+            outcomeReason: `Conflict detail: ${reasonSentinel}`,
+            createdAt: now,
+            updatedAt: now,
+          },
+        ])
+        .run()
+      const sentinelSnapshot = readLocalTelemetrySessionState(db.drizzle, sessionId)
+      const partialMeta = sentinelSnapshot.recentDelegations.find(
+        (d) => d.targetRoleSlug === 'sentinel-partial',
+      )
+      const blockedMeta = sentinelSnapshot.recentDelegations.find(
+        (d) => d.targetRoleSlug === 'sentinel-blocked',
+      )
+      expect(partialMeta).toMatchObject({
+        delegationOutcomeKind: 'partial',
+        hasOutcomeReason: true,
+      })
+      expect(blockedMeta).toMatchObject({
+        delegationOutcomeKind: 'blocked',
+        outcomeCode: 'brief_conflict',
+        hasOutcomeReason: true,
+      })
+      const sentinelSerialized = JSON.stringify(sentinelSnapshot)
+      expect(sentinelSerialized).not.toContain(reasonSentinel)
+      expect(sentinelSerialized).not.toContain('outcomeReasonChars')
+
       // Verify SQLite query plans hit indexes with zero full-table scans or temp B-trees.
       const activePlan = db.drizzle.all<{ detail: string }>(sql`
         EXPLAIN QUERY PLAN

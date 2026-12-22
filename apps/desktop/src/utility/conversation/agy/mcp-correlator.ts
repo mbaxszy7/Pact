@@ -43,6 +43,7 @@ import {
 const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
   'read_collaboration_source',
   'list_active_tasks',
+  'list_task_results',
   'read_task_result',
   'list_sessions',
   'read_session',

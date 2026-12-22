@@ -1216,3 +1216,82 @@ test('E2E-6 | occupied cold retry, restart without replay, native fork while tri
     }
   })
 })
+
+test('E2E-7 | Trajectory A on_result early delivery, Partial outcomeReason UI, SpecialistDetailPanel reason strip, and zero cold-drain composer warning (M1-M6)', async () => {
+  await journey(async (j, f) => {
+    const root = await checkout(f, 'traj-a-m6')
+    const session = await setup(f, (db) =>
+      seed(db, root, 'Trajectory A Session', {
+        readers: ['gate', 'partial-b', 'slow-c'],
+      }),
+    )
+    await j.launch()
+    await j.select(session)
+
+    await j.send('[pact-test:fan-gate:gate,partial-b,slow-c]')
+    await Promise.all([waitJob(f, 'gate'), waitJob(f, 'partial-b'), waitJob(f, 'slow-c')])
+    const card = j.page.locator('[data-pact-fanout-card]').first()
+    await expect(card).toBeVisible({ timeout })
+    await expect(card.locator('[data-pact-fanout-counter]')).toHaveText('0/3', { timeout })
+
+    // Release ONLY the on_result gating role (`gate`) while partial-b and slow-c stay running.
+    await release(f, 'gate')
+
+    // L1 wakes deterministically with ZERO triage analyses, Priority-2 Early Delivered footer shows 1/3, and composer stays quiet (M1).
+    await expect.poll(async () => (await facts(f, 'synthesis')).length, { timeout }).toBe(1)
+    expect(await facts(f, 'analysis')).toHaveLength(0)
+    await expect(card.locator('[data-pact-fanout-counter]')).toHaveText('1/3', { timeout })
+    await expect(card.locator('[data-pact-fanout-incremental="early_delivered"]')).toContainText(
+      'Sent 1/3 results to Lead. 2 still running.',
+      { timeout },
+    )
+    await expect(j.page.locator('[data-pact-session-warning]')).toHaveCount(0)
+
+    // Release partial-b (explicit <pact_outcome status="partial" reason="..." />) while slow-c stays running.
+    await release(f, 'partial-b')
+    await expect(card.locator('[data-pact-fanout-counter]')).toHaveText('2/3', { timeout })
+    await expect(card.locator('[data-pact-fanout-segment="warning"]')).toBeVisible({ timeout })
+    await expect(card).toContainText('Checked half before budget limit', { timeout })
+
+    // Clicking partial-b opens SpecialistDetailPanel with Partial badge + compact semantic reason strip.
+    await card.locator('[data-pact-fanout-role="partial-b"] button').first().click()
+    await expect(j.page.locator('[data-pact-specialist-outcome="partial"]')).toBeVisible({
+      timeout,
+    })
+    await expect(j.page.locator('[data-pact-specialist-reason-strip="partial"]')).toContainText(
+      'Checked half before budget limit',
+      { timeout },
+    )
+
+    // Release slow-c -> L2 wakes and delivers ONLY [partial-b, slow-c] (at-most-once!), footer hides, 3/3 settled!
+    await release(f, 'slow-c')
+    await expect.poll(async () => (await facts(f, 'synthesis')).length, { timeout }).toBe(2)
+    const syntheses = await facts(f, 'synthesis')
+    expect(syntheses[0]).toMatchObject({ roles: [['gate', 'completed']] })
+    expect(syntheses[1]).toMatchObject({
+      roles: [
+        ['partial-b', 'completed'],
+        ['slow-c', 'completed'],
+      ],
+    })
+    await expect(card).toHaveAttribute('data-pact-fanout-state', 'settled', { timeout })
+    await expect(card.locator('[data-pact-fanout-counter]')).toHaveText('3/3', { timeout })
+    await expect(card.locator('[data-pact-fanout-incremental]')).toHaveCount(0, { timeout })
+    await expect(j.page.locator('[data-pact-session-warning]')).toHaveCount(0)
+
+    // Verify all 3 result deliveries accepted in SQLite and delivery_mode persisted cleanly.
+    const delegations = j.tasks(session)
+    expect(delegations.find((d) => d.targetRoleSlug === 'gate')?.deliveryMode).toBe('on_result')
+    expect(delegations.find((d) => d.targetRoleSlug === 'partial-b')?.outcomeReason).toBe(
+      'Checked half before budget limit',
+    )
+    const deliveries = j.db.drizzle
+      .select()
+      .from(resultDeliveries)
+      .limit(16)
+      .all()
+      .filter((d) => d.sessionId === session.id)
+    expect(deliveries).toHaveLength(3)
+    expect(deliveries.every((d) => d.leadDeliveryState === 'accepted')).toBe(true)
+  })
+})

@@ -171,6 +171,8 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
       fanoutBatchId: batchId,
       totalSiblings: 4,
       completedCount: 2,
+      partialCount: 0,
+      blockedCount: 0,
       failedCount: 1,
       declinedCount: 0,
       cancelledCount: 1,
@@ -183,10 +185,59 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
       fanoutBatchId: untrackedBatchId,
       totalSiblings: 2,
       completedCount: 0,
+      partialCount: 0,
+      blockedCount: 0,
       failedCount: 0,
       declinedCount: 0,
       cancelledCount: 2,
     })
+
+    // M3b (17, 20, 28): early subset settlement must NOT mark settledFanoutIds before all siblings finish;
+    // final full-batch settlement emits exactly once with partialCount + blockedCount <= completedCount.
+    const stagedSessionId = randomUUID()
+    const stagedBatchId = randomUUID()
+    const stagedEvents: DiagnosticEvent[] = []
+    emitLocalTelemetryFanoutSettled(
+      stagedSessionId,
+      stagedBatchId,
+      [{ status: 'completed', outcomeKind: 'done' }, { status: 'running' }, { status: 'running' }],
+      (event) => stagedEvents.push(event),
+      10_000,
+    )
+    expect(stagedEvents).toHaveLength(0)
+
+    emitLocalTelemetryFanoutSettled(
+      stagedSessionId,
+      stagedBatchId,
+      [
+        { status: 'completed', outcomeKind: 'done' },
+        { status: 'completed', outcomeKind: 'partial' },
+        { status: 'completed', outcomeKind: 'blocked' },
+        { status: 'cancelled' },
+      ],
+      (event) => stagedEvents.push(event),
+      20_000,
+    )
+    expect(stagedEvents).toHaveLength(1)
+    expect(diagnosticEventSchema.parse(stagedEvents[0]).fanoutTelemetry).toEqual({
+      fanoutBatchId: stagedBatchId,
+      totalSiblings: 4,
+      completedCount: 3,
+      partialCount: 1,
+      blockedCount: 1,
+      failedCount: 0,
+      declinedCount: 0,
+      cancelledCount: 1,
+    })
+    // Subsequent duplicate call for the same settled batch is ignored.
+    emitLocalTelemetryFanoutSettled(
+      stagedSessionId,
+      stagedBatchId,
+      [{ status: 'completed', outcomeKind: 'done' }],
+      (event) => stagedEvents.push(event),
+      25_000,
+    )
+    expect(stagedEvents).toHaveLength(1)
 
     // Direct multi-@role fanout records firstTokenMs from reasoning/tool deltas, includes committed pre-exec sibling failures,
     // and never fabricates failed runTelemetry when the DB run is absent.
@@ -346,6 +397,8 @@ describe('local-telemetry-tracker (config-gated emission)', () => {
         fanoutBatchId,
         totalSiblings: 2,
         completedCount: 0,
+        partialCount: 0,
+        blockedCount: 0,
         failedCount: 0,
         declinedCount: 0,
         cancelledCount: 2,

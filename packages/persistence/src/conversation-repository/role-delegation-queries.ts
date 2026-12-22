@@ -13,6 +13,7 @@ import {
   USER_SKIPPED_QUEUED_REASON,
   delegateRoleInputSchema,
   delegationOutcomeCodeSchema,
+  delegationOutcomeReason,
   roleDelegationDeclineCodeSchema,
   normalizeDelegationOutcomeKind,
   resolveLeadDelegationPolicy,
@@ -39,9 +40,6 @@ import type { ConversationRepositoryHost } from './context.js'
 import { ordinaryReviewThread } from '../live-predicates.js'
 import {
   agentRuns,
-  conversationInputBatches,
-  conversationMessages,
-  conversationRunSourceRefs,
   nativeAgentContexts,
   roleDelegations,
   sessionRoles,
@@ -60,7 +58,6 @@ import {
   supersededWriteRejection,
   cancelSupersededWriteTx,
 } from './delegation-user-input.js'
-import { quotedSource } from './handoff-source-queries.js'
 import {
   writerConflictRejection,
   parseJsonStringArray,
@@ -69,6 +66,8 @@ import {
   parseWriteApprovalGrants,
 } from './role-delegation-audit-queries.js'
 import { RunOperationConflictError, type EnqueueRoleDelegationInput } from './types.js'
+
+export { ensureRootUserBatchGrantTx } from './delegation-root-grant.js'
 
 export {
   mergeDelegationRepoModifiedPathsTx,
@@ -167,6 +166,7 @@ export function repointOrClearAwaitingDelegationOnPlanTx(
 }
 
 export interface StoredRoleDelegationRecord extends RoleDelegationSummary {
+  readonly deliveryMode: (typeof roleDelegations.$inferSelect)['deliveryMode']
   readonly nativeCallId: string
   readonly rolePersistence: 'persistent' | 'ephemeral_cold'
   readonly contextMode: ContextMode
@@ -234,6 +234,7 @@ export const delegationSummaryColumns = {
   rootUserMessageId: roleDelegations.rootUserMessageId,
   parentRunId: roleDelegations.parentRunId,
   intentRevision: roleDelegations.intentRevision,
+  deliveryMode: roleDelegations.deliveryMode,
   turnSequenceOrdinal: roleDelegations.turnSequenceOrdinal,
   nativeCallId: roleDelegations.nativeCallId,
   specialistRunId: roleDelegations.specialistRunId,
@@ -259,6 +260,7 @@ export const delegationSummaryColumns = {
   suggestedPathsJson: roleDelegations.suggestedPathsJson,
   outcomeKind: roleDelegations.outcomeKind,
   outcomeCode: roleDelegations.outcomeCode,
+  outcomeReason: roleDelegations.outcomeReason,
   repoModifiedPathsJson: roleDelegations.repoModifiedPathsJson,
   resumeClaimedAt: roleDelegations.resumeClaimedAt,
   resumeFailureReason: roleDelegations.resumeFailureReason,
@@ -326,17 +328,25 @@ export function toDelegationRecord(
     .slice(0, 32)
     .map((entry) => entry.slice(0, MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS))
   const normalizedOutcomeKind = normalizeDelegationOutcomeKind(row.outcomeKind) ?? null
+  // The summary may have shed text for its wire budget. Keep the bounded fact on the stored record.
+  const outcomeReason = delegationOutcomeReason(
+    row.status,
+    normalizedOutcomeKind,
+    row.outcomeReason,
+  )
   return {
     ...toDelegationSummary(row),
     goal: row.goal,
     doneCriteria: row.doneCriteria,
     brief: row.brief ?? null,
     outcomeKind: normalizedOutcomeKind,
+    ...(outcomeReason ? { outcomeReason } : {}),
     repoModifiedPaths: displayModifiedPaths,
     repoModifiedCount: evidence.count,
     ...(row.declineReason !== null ? { declineReason: row.declineReason } : {}),
     ...(clarification ? { clarification } : {}),
     nativeCallId: row.nativeCallId,
+    deliveryMode: row.deliveryMode,
     rolePersistence: row.rolePersistence,
     contextMode: row.contextMode,
     resumeFromDelegationId: row.resumeFromDelegationId ?? null,
@@ -353,127 +363,6 @@ export function toDelegationRecord(
 }
 
 type DbHandle = ConversationRepositoryHost['database']
-
-function parseStoredDocumentList(raw: string | null | undefined): unknown[] {
-  if (!raw) return []
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : []
-  } catch {
-    return []
-  }
-}
-
-function mergeStoredDocumentEntries(
-  existing: readonly unknown[],
-  incoming: readonly unknown[],
-): string {
-  const seenIds = new Set<string>()
-  const merged: unknown[] = []
-  for (const entry of [...existing, ...incoming]) {
-    if (!entry || typeof entry !== 'object') continue
-    const source: unknown = Reflect.get(entry, 'source')
-    const id = source && typeof source === 'object' ? Reflect.get(source, 'id') : undefined
-    if (typeof id === 'string') {
-      if (seenIds.has(id)) continue
-      seenIds.add(id)
-    }
-    merged.push(entry)
-  }
-  return JSON.stringify(merged)
-}
-
-/**
- * Ensures delegated specialist and resumed Lead runs hold a complete frozen batch grant
- * (including `user_information` and sealed message documents) for their shared `rootUserMessageId`
- * whenever that user message created an input batch, even if the persistent role synced past it.
- */
-export function ensureRootUserBatchGrantTx(
-  host: ConversationRepositoryHost,
-  transaction: DbHandle,
-  runId: string,
-  sessionId: string,
-  rootUserMessageId: string,
-): void {
-  const rootBatch = host.inputBatchForMessage(sessionId, rootUserMessageId)
-  if (!rootBatch) return
-  const existing = transaction
-    .select({
-      batchId: conversationRunSourceRefs.batchId,
-      documentsJson: conversationRunSourceRefs.documentsJson,
-      sourceRevision: conversationRunSourceRefs.sourceRevision,
-    })
-    .from(conversationRunSourceRefs)
-    .where(
-      and(
-        eq(conversationRunSourceRefs.runId, runId),
-        eq(conversationRunSourceRefs.sourceMessageId, rootUserMessageId),
-      ),
-    )
-    .get()
-  const rootMessage = transaction
-    .select({
-      contentRevision: conversationMessages.contentRevision,
-      runId: conversationMessages.runId,
-    })
-    .from(conversationMessages)
-    .where(
-      and(
-        eq(conversationMessages.id, rootUserMessageId),
-        eq(conversationMessages.sessionId, sessionId),
-      ),
-    )
-    .get()
-  if (!rootMessage) return
-
-  let quotedDocs: unknown[] = []
-  let sourceRevision = existing?.sourceRevision ?? rootMessage.contentRevision
-  let batchId = rootBatch.id
-  if (rootMessage.runId) {
-    const quoted = quotedSource(host, sessionId, rootUserMessageId)
-    quotedDocs = parseStoredDocumentList(quoted.documentsJson)
-    sourceRevision = quoted.sourceRevision
-    batchId = quoted.batchId ?? rootBatch.id
-  } else {
-    const batchRow = transaction
-      .select({
-        bodyDocumentJson: conversationInputBatches.bodyDocumentJson,
-        userInformationDocumentJson: conversationInputBatches.userInformationDocumentJson,
-      })
-      .from(conversationInputBatches)
-      .where(eq(conversationInputBatches.id, rootBatch.id))
-      .get()
-    if (batchRow?.bodyDocumentJson) {
-      quotedDocs.push({ key: 'message', source: JSON.parse(batchRow.bodyDocumentJson) })
-    }
-    if (batchRow?.userInformationDocumentJson) {
-      quotedDocs.push({
-        key: 'user_information',
-        source: JSON.parse(batchRow.userInformationDocumentJson),
-      })
-    }
-  }
-
-  const mergedDocumentsJson = mergeStoredDocumentEntries(
-    parseStoredDocumentList(existing?.documentsJson),
-    quotedDocs,
-  )
-  if (existing?.batchId === batchId && existing.documentsJson === mergedDocumentsJson) return
-  transaction
-    .insert(conversationRunSourceRefs)
-    .values({
-      runId,
-      sourceMessageId: rootUserMessageId,
-      sourceRevision,
-      batchId,
-      documentsJson: mergedDocumentsJson,
-    })
-    .onConflictDoUpdate({
-      target: [conversationRunSourceRefs.runId, conversationRunSourceRefs.sourceMessageId],
-      set: { batchId, documentsJson: mergedDocumentsJson },
-    })
-    .run()
-}
 
 function countRootDelegationUsageTx(
   db: DbHandle,
@@ -1461,6 +1350,7 @@ function validateRoleDelegationCandidateTx(
     readonly goal: string
     readonly doneCriteria: string
     readonly brief?: string | undefined
+    readonly deliveryMode: (typeof roleDelegations.$inferSelect)['deliveryMode']
     readonly resumeDelegationId?: string | undefined
   },
   forbidWriteRoles: boolean,
@@ -1468,6 +1358,7 @@ function validateRoleDelegationCandidateTx(
     readonly id: string
     readonly sessionId: string
     readonly userMessageId: string
+    readonly ordinaryLead: boolean
     readonly status: string
     readonly turnWriteAccess: string | null
   },
@@ -1642,6 +1533,17 @@ function validateRoleDelegationCandidateTx(
   // turn-level write/mix conflict checks so semantically invalid arguments consistently report
   // `invalid_arguments` regardless of whether a prior call is still staged or already enqueued.
   const parentAuth = host.collaborationTurnAuthorization(input.parentRunId)
+  if (
+    parsedData.deliveryMode === 'on_result' &&
+    (activeRole.capability !== 'read_only' || !parentRun.ordinaryLead || wfTurn || parentAuth)
+  ) {
+    return {
+      ok: false,
+      code: 'invalid_arguments',
+      message: 'Early delivery requires a read-only role on an ordinary main-session Lead turn.',
+      nextStep: 'Omit deliveryMode or use "with_batch".',
+    }
+  }
   const isStrictFrozen = Boolean(
     (wfTurn && !['implement', 'repair', 'collaborate'].includes(wfTurn.stage)) ||
     parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
@@ -1826,6 +1728,10 @@ function resolveRoleDelegationCallerContextTx(
       delegationId: agentRuns.delegationId,
       turnWriteAccess: agentRuns.turnWriteAccess,
       collaborationStage: agentRuns.collaborationStage,
+      ordinaryLead:
+        sql<boolean>`run_purpose='ordinary' AND role_persistence='persistent' AND collaboration_task_id IS NULL AND collaboration_stage IS NULL AND fork_source_run_id IS NULL AND fanout_batch_id IS NULL`.mapWith(
+          Boolean,
+        ),
     })
     .from(agentRuns)
     .where(eq(agentRuns.id, input.parentRunId))
@@ -2126,6 +2032,7 @@ export function enqueueRoleDelegation(
         existingSameCall.resumeFromDelegationId ?? existingSameCall.resumeFromRunId ?? null
       const samePayload =
         existingSameCall.targetRoleSlug === parsed.data.roleSlug &&
+        existingSameCall.deliveryMode === parsed.data.deliveryMode &&
         existingSameCall.goal === parsed.data.goal &&
         existingSameCall.doneCriteria === parsed.data.doneCriteria &&
         (existingSameCall.brief ?? null) === (parsed.data.brief ?? null) &&
@@ -2228,6 +2135,7 @@ export function enqueueRoleDelegation(
         rootUserMessageId,
         parentRunId: input.parentRunId,
         fanoutBatchId,
+        deliveryMode: parsed.data.deliveryMode,
         nativeCallId,
         turnSequenceOrdinal: nextOrdinal,
         targetRoleId: activeRole.id,

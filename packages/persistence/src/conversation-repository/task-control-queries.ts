@@ -5,7 +5,14 @@ import {
   cancelTaskInputSchema,
   cancelTaskResultSchema,
   listActiveTasksResultSchema,
+  listTaskResultsResultSchema,
+  MAX_ROLE_DISPLAY_NAME_CHARS,
+  normalizeDelegationOutcomeKind,
+  taskResultStatusSchema,
   TASK_CONTROL_LIMIT,
+  TASK_LIST_MAX_BYTES,
+  type ListTaskResultsResult,
+  type ReadTaskResultInput,
   type TaskCursor,
   type CancelTaskInput,
   type CancelTaskResult,
@@ -15,7 +22,14 @@ import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
 import { roleDelegations } from '../schema/index.js'
-import { RunOperationConflictError } from './types.js'
+import { truncateUtf16Safe } from './helpers.js'
+import {
+  readAssistantSection,
+  readAssistantSectionAsync,
+  type AnswerCheckpoints,
+} from './message-queries.js'
+import { noNewerPersistentLead, synthesisBatchSql } from './native-control-queries.js'
+import { RunOperationConflictError, TaskResultRangeError } from './types.js'
 
 type DB = ConversationRepositoryHost['database']
 const live = sql`status IN ('starting','running','recovering') AND control_disposition<>'abandoned' AND fork_source_run_id IS NULL`
@@ -41,13 +55,34 @@ export function hasActivePeer(db: DB, sessionId: string, id: string) {
   )
 }
 
-// A later Run on the other actor does not revoke this Run's output ownership.
-export function ownsParallelRun(db: DB, sessionId: string, id: string) {
+// Clarification can clear specialist_run_id before redispatch. A reader must
+// own its current link to write, but synthesis only needs the reader's provenance.
+export function ownsParallelRun(db: DB, sessionId: string, id: string, latestId?: string) {
+  if (id === latestId)
+    return !!db.get(sql`SELECT 1 FROM agent_runs WHERE id=${id} AND session_id=${sessionId}
+      AND run_purpose='delegation_synthesis' AND ${noNewerPersistentLead}`)
+  const latest =
+    latestId ??
+    sql`(SELECT id FROM agent_runs WHERE session_id=${sessionId}
+    AND run_purpose<>'incremental_triage' ORDER BY created_at DESC,rowid DESC LIMIT 1)`
   return !!db.get(sql`SELECT 1 FROM agent_runs WHERE id=${id} AND session_id=${sessionId} AND ${live}
-    AND (${reader} OR (role_id<>'lead' AND turn_write_access='write' AND role_capability='write' AND collaboration_task_id IS NULL AND run_purpose IN ('ordinary','delegated_specialist')) OR (role_id='lead' AND role_persistence='persistent' AND run_purpose='ordinary'
-      AND delegation_id IS NULL AND collaboration_task_id IS NULL AND NOT EXISTS (
-        SELECT 1 FROM agent_runs later WHERE later.session_id=agent_runs.session_id
-        AND later.role_id='lead' AND later.role_persistence='persistent' AND later.rowid>agent_runs.rowid)))`)
+    AND (${reader} OR (role_id<>'lead' AND turn_write_access='write' AND role_capability='write' AND collaboration_task_id IS NULL AND run_purpose IN ('ordinary','delegated_specialist')) OR
+      (role_id='lead' AND role_persistence='persistent' AND delegation_id IS NULL
+       AND collaboration_task_id IS NULL AND ${noNewerPersistentLead} AND (
+         run_purpose='ordinary' OR (run_purpose='delegation_synthesis' AND ${synthesisBatchSql} = (
+             SELECT w.fanout_batch_id FROM agent_runs w
+             JOIN role_delegations d ON d.id=w.delegation_id AND d.session_id=w.session_id
+               AND d.fanout_batch_id=w.fanout_batch_id AND d.target_role_id=w.role_id
+             JOIN role_delegations anchor ON anchor.resume_lead_run_id=agent_runs.id
+               AND anchor.session_id=d.session_id AND anchor.parent_run_id=d.parent_run_id AND anchor.fanout_batch_id=d.fanout_batch_id
+             WHERE w.id=${latest} AND w.session_id=agent_runs.session_id
+               AND w.run_purpose='delegated_specialist' AND w.role_id<>'lead'
+               AND w.role_persistence='ephemeral_cold' AND w.role_capability='read_only'
+               AND w.turn_write_access='read_only' AND w.fork_source_run_id IS NULL
+               AND w.collaboration_task_id IS NULL AND w.control_disposition='retained'
+             LIMIT 1
+         ))
+       )) )`)
 }
 
 const managed = sql`d.session_id=caller.session_id AND p.session_id=d.session_id
@@ -58,6 +93,11 @@ const managed = sql`d.session_id=caller.session_id AND p.session_id=d.session_id
   AND p.id<>caller.id AND p.status='completed'
   AND NOT EXISTS(SELECT 1 FROM workflow_turns w WHERE w.run_id=p.id)`
 const active = sql`d.status IN ('queued_on_turn','approved','awaiting_approval','running')`
+const latestResult = sql`rd.task_id=d.id AND rd.session_id=d.session_id AND rd.origin_run_id=d.parent_run_id
+  AND rd.result_revision=(SELECT max(v.result_revision) FROM result_deliveries v WHERE v.task_id=d.id)`
+const reportSequence = sql`(SELECT max(msg.sequence) FROM conversation_messages msg INDEXED BY conversation_messages_run_role_idx
+  WHERE msg.run_id=d.specialist_run_id AND msg.session_id=d.session_id AND msg.role='assistant'
+    AND msg.is_visible=1 AND msg.state='complete')`
 type TaskRow = {
   createdAt: string
   taskId: string
@@ -89,6 +129,7 @@ function version(row: TaskRow) {
 }
 
 export class TaskControlQueries {
+  private readonly checkpoints: AnswerCheckpoints = new Map()
   constructor(private readonly host: ConversationRepositoryHost) {}
   private checkCaller(db: DB, caller: string, sessionId: string) {
     if (
@@ -130,43 +171,174 @@ export class TaskControlQueries {
           AND (d.capability<>'read_only' OR d.turn_write_access<>'read_only' OR d.role_persistence<>'ephemeral_cold'))
       ) LIMIT 1`)
   }
-  result(caller: string, sessionId: string, id: string) {
-    this.checkCaller(this.host.database, caller, sessionId)
+  listResults(caller: string, sessionId: string, cursor?: TaskCursor): ListTaskResultsResult {
     const db = this.host.database
-    const row = db.get<{
+    this.checkCaller(db, caller, sessionId)
+    // Let SQLite merge four ordered (session, status, created_at) index ranges.
+    const branches = taskResultStatusSchema.options.map(
+      (status) => sql`
+      SELECT d.id taskId, d.created_at createdAt, d.updated_at updatedAt, d.status,
+        d.target_role_slug roleSlug, d.target_role_display_name roleName, d.goal,
+        d.outcome_kind outcomeKind,
+        CASE WHEN d.outcome_kind='blocked' AND d.capability='write' AND d.turn_write_access='write'
+          THEN d.outcome_code END outcomeCode, d.fanout_batch_id fanoutBatchId,
+        rd.result_revision resultRevision, rd.lead_delivery_state deliveryState,
+        ${reportSequence} IS NOT NULL hasReport
+      FROM agent_runs caller CROSS JOIN role_delegations d INDEXED BY role_delegations_session_status_created_idx
+      CROSS JOIN agent_runs p ON p.id=d.parent_run_id
+      CROSS JOIN result_deliveries rd ON ${latestResult}
+      WHERE caller.id=${caller} AND ${managed} AND d.status=${status}
+      ${cursor ? sql`AND (d.created_at,d.id)<(${cursor.createdAt},${cursor.id})` : sql``}`,
+    )
+    type Result = ListTaskResultsResult['results'][number]
+    const rows = db.all<
+      Omit<Result, 'hasReport' | 'outcomeKind' | 'outcomeCode' | 'fanoutBatchId'> & {
+        hasReport: number
+        outcomeKind: string | null
+        outcomeCode: string | null
+        fanoutBatchId: string | null
+      }
+    >(sql`${sql.join(branches, sql` UNION ALL `)}
+      ORDER BY createdAt DESC, taskId DESC LIMIT ${TASK_CONTROL_LIMIT + 1}`)
+    const results: Result[] = []
+    let bytes = 0
+    for (const row of rows.slice(0, TASK_CONTROL_LIMIT)) {
+      const item = {
+        ...row,
+        roleName: truncateUtf16Safe(row.roleName, MAX_ROLE_DISPLAY_NAME_CHARS) || row.roleSlug,
+        goal: truncateUtf16Safe(row.goal, 180),
+        hasReport: Boolean(row.hasReport),
+        outcomeKind:
+          row.status === 'completed' ? normalizeDelegationOutcomeKind(row.outcomeKind) : undefined,
+        outcomeCode:
+          row.status === 'completed' && row.outcomeCode === 'brief_conflict'
+            ? ('brief_conflict' as const)
+            : undefined,
+        fanoutBatchId: row.fanoutBatchId ?? undefined,
+      }
+      const hasMore = results.length + 1 < rows.length
+      const nextCursor = hasMore ? { createdAt: item.createdAt, id: item.taskId } : undefined
+      const envelope = { ok: true, results: [], hasMore, nextCursor }
+      bytes += Buffer.byteLength(JSON.stringify(item)) + Number(results.length > 0)
+      if (bytes + Buffer.byteLength(JSON.stringify(envelope)) > TASK_LIST_MAX_BYTES) break
+      results.push(item)
+    }
+    const last = results.at(-1)
+    const hasMore = results.length < rows.length
+    return listTaskResultsResultSchema.parse({
+      ok: true,
+      results,
+      hasMore,
+      nextCursor: hasMore && last ? { createdAt: last.createdAt, id: last.taskId } : undefined,
+    })
+  }
+  resultHead(caller: string, sessionId: string, id: string) {
+    const db = this.host.database
+    this.checkCaller(db, caller, sessionId)
+    return db.get<{
       taskId: string
       targetRoleSlug: string
       status: string
       resultRevision: number | null
+      runId: string | null
       messageId: string | null
-      excerpt: string
+      contentRevision: number | null
       fallback: string
     }>(sql`SELECT d.id taskId,d.target_role_slug targetRoleSlug,d.status,rd.result_revision resultRevision,
-      m.id messageId,substr(coalesce(m.content,''),1,4097) excerpt,substr(coalesce(d.result_summary,d.decline_reason,''),1,4097) fallback
+      d.specialist_run_id runId, m.id messageId, m.content_revision contentRevision,
+      coalesce(d.result_summary,d.decline_reason,'') fallback
       FROM agent_runs caller JOIN role_delegations d ON d.session_id=caller.session_id JOIN agent_runs p ON p.id=d.parent_run_id
-      LEFT JOIN result_deliveries rd ON rd.task_id=d.id AND rd.session_id=d.session_id
-        AND d.status IN ('completed','failed','cancelled','declined')
-      LEFT JOIN conversation_messages m ON rd.result_revision IS NOT NULL AND m.id=(SELECT id FROM conversation_messages
-        WHERE run_id=d.specialist_run_id AND session_id=d.session_id AND role='assistant' AND is_visible=1 ORDER BY sequence DESC LIMIT 1)
-      WHERE caller.id=${caller} AND d.id=${id} AND ${managed} ORDER BY rd.result_revision DESC LIMIT 1`)
-    if (!row) return undefined
-    const { messageId, fallback, ...result } = row
-    if (!row.resultRevision)
-      return { ...result, status: 'not_ready', excerpt: '', truncated: false }
-    // Offsets use UTF-16 units. Restrict the parts range before concatenating.
-    const body =
-      messageId && !row.excerpt
-        ? db.get<{ text: string; chars: number }>(sql`
-      SELECT b.chars, (SELECT substr(group_concat(substr(part.text,1,4097),'' ORDER BY part.offset),1,4097)
-        FROM conversation_body_parts part WHERE part.input_id=b.id AND part.offset<4097) text
-      FROM conversation_body_inputs b WHERE b.session_id=${sessionId} AND b.committed_message_id=${messageId} AND b.sealed=1 AND b.purpose='answer' LIMIT 1`)
-        : undefined
-    const excerpt = row.excerpt || body?.text || fallback
+      LEFT JOIN result_deliveries rd ON ${latestResult} AND d.status IN ('completed','failed','cancelled','declined')
+      LEFT JOIN conversation_messages m ON rd.result_revision IS NOT NULL
+        AND m.session_id=d.session_id AND m.sequence=${reportSequence}
+      WHERE caller.id=${caller} AND d.id=${id} AND ${managed}`)
+  }
+  private resultSource(
+    caller: string,
+    sessionId: string,
+    id: string,
+    input: Omit<ReadTaskResultInput, 'taskId'> = {},
+  ) {
+    const row = this.resultHead(caller, sessionId, id)
+    const { section = 'full', offset = 0, resultRevision } = input
+    if (
+      !row?.resultRevision ||
+      (resultRevision !== undefined && resultRevision !== row.resultRevision) ||
+      (offset > 0 && resultRevision === undefined)
+    )
+      return undefined
+    if (!Number.isSafeInteger(offset) || offset < 0)
+      throw new TaskResultRangeError('Invalid task result offset.')
+    const { messageId, runId } = row
     return {
-      ...result,
-      excerpt,
-      truncated: excerpt.length > 4096 || (body?.chars ?? 0) > excerpt.length,
+      row,
+      offset,
+      request: messageId && runId ? { sessionId, runId, messageId, section, offset } : undefined,
     }
+  }
+  private resultPage(
+    { row, offset }: NonNullable<ReturnType<TaskControlQueries['resultSource']>>,
+    page: ReturnType<typeof readAssistantSection>,
+  ) {
+    const { fallback } = row
+    if (!page && (offset > fallback.length || /[\uDC00-\uDFFF]/u.test(fallback.charAt(offset))))
+      throw new TaskResultRangeError('Invalid task result offset.')
+    const excerpt = page?.text ?? truncateUtf16Safe(fallback.slice(offset), 4096)
+    return {
+      ...row,
+      excerpt,
+      truncated: page ? page.nextOffset !== null : offset + excerpt.length < fallback.length,
+    }
+  }
+  result(
+    caller: string,
+    sessionId: string,
+    id: string,
+    input: Omit<ReadTaskResultInput, 'taskId'> = {},
+  ) {
+    const source = this.resultSource(caller, sessionId, id, input)
+    if (!source) return undefined
+    return this.resultPage(
+      source,
+      source.request ? readAssistantSection(this.host, source.request) : undefined,
+    )
+  }
+  async resultAsync(
+    caller: string,
+    sessionId: string,
+    id: string,
+    input: Omit<ReadTaskResultInput, 'taskId'> = {},
+    signal?: AbortSignal,
+    assertActive?: () => void,
+  ) {
+    signal?.throwIfAborted()
+    assertActive?.()
+    const source = this.resultSource(caller, sessionId, id, input)
+    if (!source) return undefined
+    if (!source.request) return this.resultPage(source, undefined)
+    const page = await readAssistantSectionAsync(
+      this.host,
+      source.request,
+      this.checkpoints,
+      signal,
+      () => {
+        assertActive?.()
+        this.checkCaller(this.host.database, caller, sessionId)
+      },
+    )
+    signal?.throwIfAborted()
+    assertActive?.()
+    const latest = this.resultHead(caller, sessionId, id)
+    if (
+      !latest ||
+      latest.resultRevision !== source.row.resultRevision ||
+      latest.messageId !== source.row.messageId ||
+      latest.runId !== source.row.runId ||
+      latest.contentRevision !== source.row.contentRevision ||
+      latest.status !== source.row.status
+    )
+      return undefined
+    return this.resultPage(source, page)
   }
   list(caller: string, sessionId: string, cursor?: TaskCursor) {
     const db = this.host.database

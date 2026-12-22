@@ -35,6 +35,7 @@ import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core.js'
 import { Conversation } from './conversation.js'
 import { FreshnessEvidenceCoordinator } from './coordinators/freshness-evidence-coordinator'
+import { IncrementalTriageCoordinator } from './coordinators/incremental-triage-coordinator.js'
 import * as dirtyCheck from './coordinators/read-only-dirty-check.js'
 import { RoleDelegationCoordinator } from './coordinators/role-delegation-coordinator.js'
 import { RoleDelegationExecution } from './coordinators/role-delegation-execution.js'
@@ -45,6 +46,7 @@ interface DelegationCall {
   readonly goal: string
   readonly doneCriteria: string
   readonly nativeCallId?: string
+  readonly deliveryMode?: 'on_result' | 'with_batch'
 }
 
 interface TurnDirective {
@@ -220,6 +222,7 @@ async function* runMockAgent(
                   roleSlug: call.roleSlug,
                   goal: call.goal,
                   doneCriteria: call.doneCriteria,
+                  ...(call.deliveryMode ? { deliveryMode: call.deliveryMode } : {}),
                 }),
               ).then((res) => ({ ok: res.ok }))
             : Promise.resolve({ ok: false }),
@@ -572,8 +575,7 @@ describe('Incremental triage', () => {
       })
       expect(await port.readTaskResult({ taskId })).toEqual({
         ok: false,
-        code: 'not_ready',
-        status: 'not_ready',
+        code: 'stale_result',
       })
       expect(f.repo.tasks.hasParkedQuestion(f.sessionId)).toBe(true)
       for (const status of ['awaiting_approval', 'approved', 'running']) {
@@ -594,12 +596,17 @@ describe('Incremental triage', () => {
       f.end()
     }
   }, 10000)
-  it('concatenates bounded response segments and returns a surrogate-safe full report excerpt', async () => {
+  it('overwrites cumulative text.completed snapshots (including strict JSON fence) and returns a surrogate-safe full report excerpt', async () => {
     const f = await start(2)
     try {
       harness.onTriage = (input) => {
         f.analyses.push(input)
-        return { segments: ['{"action":"wait",', '"summary":"Two segments"}'] }
+        return {
+          segments: [
+            '{"action":"wait","summary":"Draft snapshot"}',
+            '```json\n{"action":"wait","summary":"Final fenced snapshot"}\n```',
+          ],
+        }
       }
       f.holds[0]!.resolve()
       await vi.waitFor(() => expect(f.current()?.attempts[0]?.phase).toBe('waiting'), {
@@ -607,22 +614,125 @@ describe('Incremental triage', () => {
       })
       const taskId = f.workers[0]!.delegationId!
       const prefix = 'A'.repeat(4090) + '👍'
-      const report = prefix + '🚀'.repeat(60)
+      const report = `${prefix}${'🚀'.repeat(60)}\n\nFinal conclusion: verified ✅`
+      const conclusionOffset = `${prefix}${'🚀'.repeat(60)}\n\n`.length
       f.db.drizzle.run(
-        sql`UPDATE conversation_messages SET content=${report} WHERE run_id=${f.workers[0]!.runId} AND role='assistant'`,
+        sql`UPDATE conversation_messages SET content=${report}, final_segment_offset=${conclusionOffset} WHERE run_id=${f.workers[0]!.runId} AND role='assistant'`,
       )
       expect((await f.flow.send(f.makeSendInput('Read it'))).ok).toBe(true)
       await vi.waitFor(() => expect(f.leads.length).toBe(1))
-      const result = await f.leads[0]!.host!.taskControl!.readTaskResult({ taskId })
-      if (!result.ok) throw Error(result.code)
-      expect(result.excerpt).toBe(prefix)
-      expect(result.truncated).toBe(true)
-      expect(Buffer.byteLength(JSON.stringify(result.excerpt))).toBe(4096)
+      const taskControl = f.leads[0]!.host!.taskControl!
+
+      // list_task_results discovers the settled task without polluting cancel_task or consuming delivery.
+      const listed = taskControl.listTaskResults({})
+      expect(listed.ok).toBe(true)
+      expect(listed.results.some((item) => item.taskId === taskId)).toBe(true)
+      const revision = listed.results.find((item) => item.taskId === taskId)!.resultRevision
+
+      // offset > 0 without resultRevision is rejected as invalid_input.
+      expect(await taskControl.readTaskResult({ taskId, offset: 10 })).toEqual({
+        ok: false,
+        code: 'invalid_input',
+      })
+      // Stale resultRevision is rejected cleanly as stale_result.
+      expect(
+        await taskControl.readTaskResult({ taskId, resultRevision: revision + 1, offset: 0 }),
+      ).toEqual({
+        ok: false,
+        code: 'stale_result',
+      })
+
+      // Page 1 + Page 2 of full report reconstruct exact UTF-16 text with surrogate safety.
+      const page1 = await taskControl.readTaskResult({ taskId, resultRevision: revision })
+      if (!page1.ok) throw Error(page1.code)
+      expect(page1.section).toBe('full')
+      expect(page1.offset).toBe(0)
+      expect(page1.excerpt).toBe(`${prefix}🚀🚀`)
+      expect(page1.truncated).toBe(true)
+      expect(page1.nextOffset).toBe(page1.excerpt.length)
+      expect(Buffer.byteLength(JSON.stringify(page1), 'utf8')).toBeLessThanOrEqual(17_408)
+
+      const page2 = await taskControl.readTaskResult({
+        taskId,
+        resultRevision: revision,
+        section: 'full',
+        offset: page1.nextOffset!,
+      })
+      if (!page2.ok) throw Error(page2.code)
+      expect(`${page1.excerpt}${page2.excerpt}`).toBe(report)
+      expect(page2.nextOffset).toBeNull()
+      expect(page2.truncated).toBe(false)
+
+      // section: 'conclusion' returns the final conclusion segment directly.
+      const conclusion = await taskControl.readTaskResult({
+        taskId,
+        resultRevision: revision,
+        section: 'conclusion',
+      })
+      if (!conclusion.ok) throw Error(conclusion.code)
+      expect(conclusion.excerpt).toBe('Final conclusion: verified ✅')
+      expect(conclusion.nextOffset).toBeNull()
+
+      // Full 12 KiB freshness + escaped quotes/emoji still obeys total 17,408 B JSON budget.
+      const core: unknown = Reflect.get(f.flow, 'core')
+      if (!(core instanceof ConversationRuntimeCore)) throw Error('Expected runtime')
+      const escapedReport = '"😀\\'.repeat(1200)
+      f.db.drizzle.run(
+        sql`UPDATE conversation_messages SET content=${escapedReport} WHERE run_id=${f.workers[0]!.runId} AND role='assistant'`,
+      )
+      const realInspect = core.freshness.inspect.bind(core.freshness)
+      const bigFreshness = vi
+        .spyOn(core.freshness, 'inspect')
+        .mockImplementationOnce(async (...args) => {
+          const base = await realInspect(...args)
+          return {
+            ...base,
+            data: {
+              ...base.data,
+              paths: Array.from({ length: 16 }, (_, idx) => ({
+                path: `packages/deep/module-${idx}/${'segment-'.repeat(20)}file.ts`,
+                source: 'writer' as const,
+              })),
+              diff: 'x'.repeat(8000),
+            },
+          }
+        })
+      const budgeted = await taskControl.readTaskResult({ taskId, resultRevision: revision })
+      bigFreshness.mockRestore()
+      if (!budgeted.ok) throw Error(budgeted.code)
+      expect(Buffer.byteLength(JSON.stringify(budgeted), 'utf8')).toBeLessThanOrEqual(17_408)
+      expect(budgeted.truncated).toBe(true)
+      expect(budgeted.nextOffset).toBe(budgeted.excerpt.length)
+      expect(budgeted.excerpt.length).toBeGreaterThan(0)
+
+      // Zero write side effects to delivery state across all read/list calls.
       expect(f.repo.getResultDelivery(taskId)?.leadDeliveryState).toBe('pending')
       f.end()
       await f.waitForIdle()
     } finally {
       f.end()
+    }
+  })
+
+  it('does not self-excite an infinite rescan loop when prepareSession persistently fails during incremental triage (M4 16)', async () => {
+    const f = await start(2)
+    const core: unknown = Reflect.get(f.flow, 'core')
+    if (!(core instanceof ConversationRuntimeCore)) throw Error('Expected runtime')
+    const prepareSpy = vi.spyOn(core, 'prepareSession').mockResolvedValue({
+      ok: false,
+      error: { code: 'INTERNAL', message: 'Offline for triage prepare test' },
+    })
+    try {
+      f.holds[0]!.resolve()
+      await vi.waitFor(() => expect(prepareSpy).toHaveBeenCalledTimes(1), { timeout: 3000 })
+      // Wait past any immediate continuation tick; persistent failure must stay bounded (no spin loop).
+      await new Promise((done) => setTimeout(done, 600))
+      expect(prepareSpy.mock.calls.length).toBeLessThanOrEqual(2)
+      expect(f.analyses).toHaveLength(0)
+    } finally {
+      prepareSpy.mockRestore()
+      f.end()
+      await f.waitForIdle()
     }
   })
   async function holdDrain() {
@@ -1262,6 +1372,324 @@ describe('Incremental triage', () => {
       expect(f.leads.length).toBe(2)
     } finally {
       f.end()
+    }
+  })
+
+  it('enforces physical strictFrozenReadOnly on intentChanged synthesis resume even for a read-only Lead while keeping fanoutBatchId null (M5a 25, N13)', async () => {
+    const f = await start(2)
+    try {
+      // Switch Lead to read-only capability and send a new user turn while specialists are running so intentRevision advances.
+      const session = f.db.sessionRepository.find(f.sessionId)!
+      f.db.sessionRepository.saveSettings(
+        f.sessionId,
+        {
+          ...session.settings,
+          lead: { ...session.settings.lead, capability: 'read_only' },
+        },
+        session.settingsRevision,
+      )
+      expect((await f.flow.send(f.makeSendInput('New user intent mid-batch'))).ok).toBe(true)
+      await vi.waitFor(() => expect(f.leads.length).toBe(1), { timeout: 3000 })
+      // Release both running specialists so synthesis wakes with intentChanged under read_only Lead.
+      f.end()
+      await f.waitForIdle()
+      const synthLead = f.leads.find((run) => run.runPurpose === 'delegation_synthesis')
+      expect(synthLead).toBeDefined()
+      expect(synthLead?.strictFrozenReadOnly).toBe(true)
+      expect(synthLead?.requireBlockingReadOnlyHook).toBe(true)
+      expect(synthLead?.turnWriteAccess).toBe('read_only')
+      expect(f.repo.findRun(synthLead!.runId)?.fanoutBatchId).toBeUndefined()
+      expect(f.repo.delegationResumeFacts(synthLead!.runId)?.strictFrozenResume).toBe(true)
+    } finally {
+      f.end()
+    }
+  })
+
+  it('executes Trajectory A (1x on_result + 4x with_batch): wakes L1 deterministically in 350ms with zero triage while 4 siblings keep running, then L2 delivers only the remaining 4 (M5c 17, 18, 20)', async () => {
+    const f = await createFanoutFixture()
+    const repo = f.db.conversationRepository
+    const holdsByDelegation = new Map<string, PromiseWithResolvers<void>>()
+    const workers: AgentRunInput[] = []
+    const analyses: AgentRunInput[] = []
+    const leads: AgentRunInput[] = []
+    let issued = false
+
+    harness.onTriage = (input) => {
+      analyses.push(input)
+      return { answer: '{"action":"wait","summary":"Unexpected triage"}' }
+    }
+    harness.handler = (input) => {
+      if (input.roleId !== LEAD_ROLE_ID) {
+        const idx = workers.push(input) - 1
+        const hold = Promise.withResolvers<void>()
+        holdsByDelegation.set(input.delegationId!, hold)
+        return {
+          hold: hold.promise,
+          answer: `Specialist report #${idx}.\n<pact_outcome status="done" />`,
+        }
+      }
+      if (!issued) {
+        issued = true
+        return {
+          delegates: Array.from({ length: 5 }, (_, i) => ({
+            roleSlug: 'advisor',
+            goal: i === 0 ? 'Gating check (on_result)' : `Background triage #${i}`,
+            doneCriteria: 'Report',
+            ...(i === 0 ? { deliveryMode: 'on_result' as const } : {}),
+          })),
+        }
+      }
+      leads.push(input)
+      return { answer: `Synthesized wave #${leads.length}.` }
+    }
+
+    try {
+      expect((await f.flow.send(f.makeSendInput('Run 1x on_result + 4x with_batch'))).ok).toBe(true)
+      await vi.waitFor(() => expect(workers).toHaveLength(5), { timeout: 5000 })
+      const onResultWorker = workers.find(
+        (w) => repo.getRoleDelegation(w.delegationId!)?.deliveryMode === 'on_result',
+      )!
+      const withBatchWorkers = workers.filter((w) => w.delegationId !== onResultWorker.delegationId)
+      expect(onResultWorker).toBeDefined()
+      expect(withBatchWorkers).toHaveLength(4)
+      const batchId = repo.getRoleDelegation(onResultWorker.delegationId!)!.fanoutBatchId!
+      expect(batchId).toBeTruthy()
+
+      // Resolve ONLY the deliveryMode: 'on_result' worker.
+      holdsByDelegation.get(onResultWorker.delegationId!)!.resolve()
+      // L1 wakes deterministically after the 350ms coalesce window with ZERO LLM triage calls.
+      await vi.waitFor(() => expect(leads).toHaveLength(1), { timeout: 2500 })
+      expect(analyses).toHaveLength(0)
+      const l1 = leads[0]!
+      expect(l1.runPurpose).toBe('delegation_synthesis')
+      expect(l1.promptEnvelope.delegationResolution?.delegationId).toBe(onResultWorker.delegationId)
+      expect(l1.promptEnvelope.delegationResolutions).toBeUndefined()
+      expect(l1.promptEnvelope.delegationBatchProgress).toMatchObject({
+        totalCount: 5,
+        alreadyDeliveredCount: 0,
+      })
+      expect(l1.promptEnvelope.delegationBatchProgress?.stillRunning).toHaveLength(4)
+
+      // All 4 with_batch siblings stay running uninterrupted while L1 finishes and acceptedCount updates to 1.
+      await vi.waitFor(() => expect(repo.findRun(l1.runId)?.status).toBe('completed'), {
+        timeout: 2500,
+      })
+      expect(
+        repo.metadataPatch(f.sessionId, { fanoutBatchId: batchId }).fanoutBatch?.acceptedCount,
+      ).toBe(1)
+      for (const worker of withBatchWorkers) {
+        expect(repo.getRoleDelegation(worker.delegationId!)?.status).toBe('running')
+      }
+
+      // Resolve the remaining 4 with_batch workers -> L2 wakes and delivers ONLY the remaining 4 (at-most-once!).
+      for (const worker of withBatchWorkers) holdsByDelegation.get(worker.delegationId!)!.resolve()
+      await vi.waitFor(() => expect(leads).toHaveLength(2), { timeout: 2500 })
+      await f.waitForIdle()
+      const l2 = leads[1]!
+      expect(l2.promptEnvelope.delegationResolutions).toHaveLength(4)
+      expect(
+        l2.promptEnvelope.delegationResolutions?.some(
+          (r) => r.delegationId === onResultWorker.delegationId,
+        ),
+      ).toBe(false)
+      expect(l2.promptEnvelope.delegationBatchProgress).toMatchObject({
+        totalCount: 5,
+        alreadyDeliveredCount: 1,
+      })
+      expect(
+        repo.metadataPatch(f.sessionId, { fanoutBatchId: batchId }).fanoutBatch?.acceptedCount,
+      ).toBe(5)
+    } finally {
+      for (const hold of holdsByDelegation.values()) hold.resolve()
+      await f.waitForIdle()
+    }
+  })
+
+  it('anchors RESULT_COALESCE_MS (350ms) to earliest on_result settlement (0/349/350/351ms, non-sliding, clears on all_remaining) (M5c)', () => {
+    vi.useFakeTimers()
+    try {
+      const t0 = Date.parse('2026-06-01T12:00:00.000Z')
+      vi.setSystemTime(t0)
+      let scheduled = 0
+      let wake:
+        | { kind: 'on_result'; batchId: string; taskId: string; settledAt: string }
+        | { kind: 'all_remaining'; batchId: string }
+        | undefined = {
+        kind: 'on_result',
+        batchId: 'batch-1',
+        taskId: 'task-a',
+        settledAt: new Date(t0).toISOString(),
+      }
+      const fakeCore = {
+        disposed: false,
+        gate: { nativeQuitSealed: () => false },
+        conversations: {
+          archives: { blocksSession: () => false },
+          queueState: () => ({ input: null }),
+          hasPendingInteractiveUserRun: () => false,
+          hasPendingLeadClarification: () => false,
+          triage: {
+            resultWake: () => wake,
+            snapshot: () => undefined,
+            invalidateStale: () => false,
+            stop: () => {},
+          },
+        },
+        delegations: { isDelegationBreakerPaused: () => false },
+        collaboration: {
+          schedulePendingRoutedContinuations: () => {
+            scheduled += 1
+          },
+        },
+      }
+      const coordinator = new IncrementalTriageCoordinator(
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal runtime double for anchored coalesce timer unit test.
+        fakeCore as unknown as ConstructorParameters<typeof IncrementalTriageCoordinator>[0],
+      )
+
+      // 0ms: schedules 350ms timer, does not wake immediately.
+      expect(coordinator.observe('sess-1', 'batch-1')).toBeUndefined()
+      expect(scheduled).toBe(0)
+
+      // 200ms: another on_result settles later, but earliest settledAt stays anchored -> timer does NOT slide!
+      vi.advanceTimersByTime(200)
+      expect(coordinator.observe('sess-1', 'batch-1')).toBeUndefined()
+      expect(scheduled).toBe(0)
+
+      // 349ms: still 1ms short of anchored 350ms window.
+      vi.advanceTimersByTime(149)
+      expect(coordinator.observe('sess-1', 'batch-1')).toBeUndefined()
+      expect(scheduled).toBe(0)
+
+      // 350ms: anchored timer fires once and observe returns taskId immediately.
+      vi.advanceTimersByTime(1)
+      expect(scheduled).toBe(1)
+      expect(coordinator.observe('sess-1', 'batch-1')).toBe('task-a')
+
+      // 351ms: still eligible immediately with zero extra timers.
+      vi.advanceTimersByTime(1)
+      expect(coordinator.observe('sess-1', 'batch-1')).toBe('task-a')
+
+      // New on_result at t0+1000ms upgraded to all_remaining mid-window immediately clears the pending timer.
+      vi.setSystemTime(t0 + 1000)
+      wake = {
+        kind: 'on_result',
+        batchId: 'batch-1',
+        taskId: 'task-b',
+        settledAt: new Date(t0 + 1000).toISOString(),
+      }
+      expect(coordinator.observe('sess-1', 'batch-1')).toBeUndefined()
+      wake = { kind: 'all_remaining', batchId: 'batch-1' }
+      expect(coordinator.observe('sess-1', 'batch-1')).toBeUndefined()
+      vi.advanceTimersByTime(500)
+      expect(scheduled).toBe(1)
+      coordinator.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps concurrent on_result pending while L1 is active and ensures single Lead wake priority over triage escalation (M5c 17, 18)', async () => {
+    const f = await createFanoutFixture()
+    const repo = f.db.conversationRepository
+    const holdsByDelegation = new Map<string, PromiseWithResolvers<void>>()
+    const l1Hold = Promise.withResolvers<void>()
+    const workers: AgentRunInput[] = []
+    const leads: AgentRunInput[] = []
+    let issued = false
+
+    harness.onTriage = () => ({
+      answer: '{"action":"escalate_to_lead","summary":"Urgent finding","affectedIds":[]}',
+    })
+    harness.handler = (input) => {
+      if (input.roleId !== LEAD_ROLE_ID) {
+        const idx = workers.push(input) - 1
+        const hold = Promise.withResolvers<void>()
+        holdsByDelegation.set(input.delegationId!, hold)
+        return {
+          hold: hold.promise,
+          answer: `Specialist finding #${idx}.\n<pact_outcome status="done" />`,
+        }
+      }
+      if (!issued) {
+        issued = true
+        return {
+          delegates: [
+            {
+              roleSlug: 'advisor',
+              goal: 'Fast check A (on_result)',
+              doneCriteria: 'Report',
+              deliveryMode: 'on_result' as const,
+            },
+            {
+              roleSlug: 'advisor',
+              goal: 'Fast check B (on_result)',
+              doneCriteria: 'Report',
+              deliveryMode: 'on_result' as const,
+            },
+            {
+              roleSlug: 'advisor',
+              goal: 'Background check C (with_batch)',
+              doneCriteria: 'Report',
+            },
+          ],
+        }
+      }
+      const wave = leads.push(input)
+      return {
+        ...(wave === 1 ? { hold: l1Hold.promise } : {}),
+        answer: `Lead synthesis wave #${wave}.`,
+      }
+    }
+
+    try {
+      expect((await f.flow.send(f.makeSendInput('Run 2x on_result + 1x with_batch'))).ok).toBe(true)
+      await vi.waitFor(() => expect(workers).toHaveLength(3), { timeout: 5000 })
+      const onResults = workers.filter(
+        (w) => repo.getRoleDelegation(w.delegationId!)?.deliveryMode === 'on_result',
+      )
+      const withBatch = workers.find(
+        (w) => repo.getRoleDelegation(w.delegationId!)?.deliveryMode === 'with_batch',
+      )!
+      expect(onResults).toHaveLength(2)
+      expect(withBatch).toBeDefined()
+      const batchId = repo.getRoleDelegation(onResults[0]!.delegationId!)!.fanoutBatchId!
+
+      // Resolve first on_result -> L1 starts and holds active.
+      holdsByDelegation.get(onResults[0]!.delegationId!)!.resolve()
+      await vi.waitFor(() => expect(leads).toHaveLength(1), { timeout: 2500 })
+
+      // While L1 is actively running, second on_result finishes -> MUST stay pending (zero concurrent 2nd Lead wake).
+      holdsByDelegation.get(onResults[1]!.delegationId!)!.resolve()
+      await vi.waitFor(
+        () => expect(repo.getRoleDelegation(onResults[1]!.delegationId!)?.status).toBe('completed'),
+        { timeout: 2500 },
+      )
+      expect(repo.getResultDelivery(onResults[1]!.delegationId!)?.leadDeliveryState).toBe('pending')
+      expect(leads).toHaveLength(1)
+
+      // Release L1 -> continuation cleanly wakes L2 once delivering ONLY second on_result while with_batch still runs.
+      l1Hold.resolve()
+      await vi.waitFor(() => expect(leads).toHaveLength(2), { timeout: 2500 })
+      expect(leads[1]!.promptEnvelope.delegationResolution?.delegationId).toBe(
+        onResults[1]!.delegationId,
+      )
+      expect(repo.getRoleDelegation(withBatch.delegationId!)?.status).toBe('running')
+
+      // Resolve final with_batch -> L3 delivers ONLY the remaining with_batch member.
+      holdsByDelegation.get(withBatch.delegationId!)!.resolve()
+      await vi.waitFor(() => expect(leads).toHaveLength(3), { timeout: 2500 })
+      await f.waitForIdle()
+      expect(leads[2]!.promptEnvelope.delegationResolution?.delegationId).toBe(
+        withBatch.delegationId,
+      )
+      expect(
+        repo.metadataPatch(f.sessionId, { fanoutBatchId: batchId }).fanoutBatch?.acceptedCount,
+      ).toBe(3)
+    } finally {
+      l1Hold.resolve()
+      for (const hold of holdsByDelegation.values()) hold.resolve()
+      await f.waitForIdle()
     }
   })
 })

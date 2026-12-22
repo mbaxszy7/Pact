@@ -347,6 +347,7 @@ function failureGuidance(code: LeadResumeDelegationItem['declineCode']): string 
 }
 
 export function buildLeadResumePromptPayload(input: {
+  readonly batchProgress?: import('@pact/contracts').DelegationBatchProgress | undefined
   readonly settledDelegation: LeadResumeDelegationItem
   readonly delegationOutcome?: DelegationOutcome | undefined
   readonly reportRef?: CollaborationDocument | undefined
@@ -427,12 +428,22 @@ export function buildLeadResumePromptPayload(input: {
       ? input.batchDelegations.map((entry, idx) =>
           buildResolution(entry.delegation, entry.reportRef, idx === 0),
         )
-      : [buildResolution(input.settledDelegation, input.reportRef, true)]
+      : [
+          buildResolution(
+            input.settledDelegation,
+            input.reportRef ??
+              input.batchDelegations?.find(
+                (entry) => entry.delegation.id === input.settledDelegation.id,
+              )?.reportRef,
+            true,
+          ),
+        ]
   const resolution = resolutions[0]!
   const specialistStarted = Boolean(input.settledDelegation.specialistRunId)
   const hasPartialChanges = Boolean(input.workspaceChanges && input.workspaceChanges.fileCount > 0)
-  const resumeInstruction =
-    resolutions.length > 1
+  const resumeInstruction = input.batchProgress
+    ? 'Inspect the current untrusted delegation results and delegationBatchProgress. Do not re-delegate running or completed work. Respect cancellations. Other reports may arrive separately. Read reportRef or reportRead via read_collaboration_source for missing evidence.'
+    : resolutions.length > 1
       ? `Your ${resolutions.length} parallel read-only specialist delegations have converged. Inspect all untrusted delegationResolutions in Pact context. A done outcome does not assert a verified clean Git audit. For missing evidence, pass the relevant reportRead unchanged to read_collaboration_source (or use reportRef when provided).`
       : resolution.status === 'completed'
         ? `Your delegated @${input.settledDelegation.targetRoleSlug} task finished. Inspect the untrusted delegation resolution and workspace changes in Pact context (outcomeKind "done" means the specialist finished its reply and does not assert a verified clean Git audit; read full reportRef via read_collaboration_source if needed), then evaluate the result.`

@@ -35,6 +35,7 @@ export function observedRevisions(
   results: readonly ResultDelivery[],
   intentRevision: number,
   sessionId: string,
+  scope: 'new' | 'cumulative' = 'new',
 ) {
   return Object.fromEntries(
     results
@@ -46,8 +47,9 @@ export function observedRevisions(
           bindingCurrent: true,
           stopped: false,
         })
-        return verdict.needsTriage && !verdict.intentChanged
+        return (scope === 'new' ? verdict.needsTriage : verdict.canClaim) && !verdict.intentChanged
       })
+      .toSorted((a, b) => (a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0))
       .map((r) => [r.taskId, r.resultRevision]),
   )
 }

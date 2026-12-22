@@ -53,11 +53,11 @@ test('macOS native attention and cancel-exit preserve preview, Fork and composer
           model: null,
           effort: null,
         }).run
-        db.conversationRepository.recordDispatch(run.id, 'possibly_sent')
+        db.conversationRepository.recordDispatch(run.id, 'rejected')
         db.conversationRepository.failRun(
           run.id,
-          'unknown_delivery',
-          'Native delivery was not confirmed.',
+          'authentication_required',
+          'Sign in again to continue.',
           true,
         )
       }

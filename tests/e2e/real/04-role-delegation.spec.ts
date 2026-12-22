@@ -290,6 +290,23 @@ for (const leadAgent of ['claude', 'codex'] as const) {
         expect(advisorRun.roleId).toBe('builtin:advisor')
         expect(advisorRun.nativeSessionId).toBeTruthy()
         expect(advisorResumeMessage?.content).toContain(factToken)
+        // M1 + M5c + M6 real CLI regression checks: zero spurious background warnings on cold drain,
+        // deliveryMode persisted as 'with_batch', and Done single DelegatedExpertRow stays quiet 1-line with SpecialistDetailPanel outcome badge.
+        await expect(ctx.page.locator('[data-pact-session-warning]')).toHaveCount(0)
+        const advisorRowDb = readDelegationRows(ctx).find(
+          (row) => row.specialistRunId === advisorDelegation.specialistRunId,
+        )
+        expect(advisorRowDb?.deliveryMode).toBe('with_batch')
+        const advisorExpertRow = ctx.page.locator(
+          `[data-pact-specialist-row="${advisorDelegation.specialistRunId}"]`,
+        )
+        await expect(advisorExpertRow).toBeVisible({ timeout: 15_000 })
+        await expect(advisorExpertRow.locator('[data-pact-expert-row-reason]')).toHaveCount(0)
+        await advisorExpertRow.locator('button').first().click()
+        await expect(ctx.page.locator('[data-pact-specialist-outcome]')).toBeVisible({
+          timeout: 15_000,
+        })
+        await ctx.page.getByRole('button', { name: 'Close specialist details' }).click()
 
         // Step B: Writable delegation via delegate_role -> real Git Proposal Bar (`write_git`) -> Allow once -> @worker edits file -> resumes Lead.
         await sendRealMessage(

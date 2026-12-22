@@ -217,11 +217,21 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     return toolSignal ?? activeControlSignal
   }
 
-  const isLeadRoot =
+  const leadRoot = (turn: AgentRunInput) =>
     serverName === PACT_MCP_SERVER_NAMES.lead &&
-    (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
-    (input.subagentDepth ?? 0) === 0 &&
-    !input.delegationId
+    (turn.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+    (turn.subagentDepth ?? 0) === 0 &&
+    !turn.delegationId
+  // A warm server can outlive the turn that registered these tools.
+  const taskControlFor = (turn: AgentRunInput) =>
+    leadRoot(turn) &&
+    !turn.isSideChat &&
+    (!turn.runPurpose || turn.runPurpose === 'ordinary') &&
+    !turn.promptEnvelope.collaboration &&
+    !turn.promptEnvelope.collaborationAuthorization
+      ? turn.host?.taskControl
+      : undefined
+  const isLeadRoot = leadRoot(input)
   const isMainLeadRoot = isLeadRoot && !input.isSideChat
   const isDirectSpecialist =
     serverName === PACT_MCP_SERVER_NAMES.specialistDirect &&
@@ -298,12 +308,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         ? LEAD_DELEGATION_MCP_INSTRUCTION
         : 'Complete the current user request directly.'),
     tools: [
-      ...(isMainLeadRoot &&
-      (!input.runPurpose || input.runPurpose === 'ordinary') &&
-      !workflow &&
-      !authorization &&
-      input.host?.taskControl &&
-      consumeAdmittedSessionControlCall
+      ...(!workflow && !authorization && taskControlFor(input) && consumeAdmittedSessionControlCall
         ? taskToolCatalog.map(({ name, description, annotations }) =>
             tool(
               name,
@@ -316,9 +321,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                     ? consumeAdmittedSessionControlCall(callId, name, raw)
                     : undefined
                 return invokeTaskTool(
-                  currentInput().runPurpose === 'delegation_synthesis'
-                    ? undefined
-                    : currentInput().host?.taskControl,
+                  taskControlFor(currentInput()),
                   name,
                   raw,
                   admitted ? `claude:${admitted}` : undefined,
@@ -578,21 +581,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                     }
                     const enqueued = await wakeEnqueue({
                       nativeCallId: `claude:wake:${admittedId.slice(0, 190)}`,
-                      roleSlug: parsedWake.data.roleSlug,
-                      goal: parsedWake.data.goal,
-                      doneCriteria: parsedWake.data.doneCriteria,
-                      ...(parsedWake.data.brief !== undefined
-                        ? { brief: parsedWake.data.brief }
-                        : {}),
-                      ...(parsedWake.data.contextRefs !== undefined
-                        ? { contextRefs: parsedWake.data.contextRefs }
-                        : {}),
-                      ...(parsedWake.data.suggestedPaths !== undefined
-                        ? { suggestedPaths: parsedWake.data.suggestedPaths }
-                        : {}),
-                      ...(parsedWake.data.resumeDelegationId !== undefined
-                        ? { resumeDelegationId: parsedWake.data.resumeDelegationId }
-                        : {}),
+                      ...parsedWake.data,
                     })
                     if (!enqueued.ok) {
                       return delegationToolResult({ ...enqueued }, true)
@@ -656,21 +645,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 }
                 // R6-F2: Validate read-only during MCP execution and stage; only commit to SQLite
                 // once Claude emits the matching non-error root `tool_result` frame.
-                const precheck = activeWorkflow.validateDelegation({
-                  roleSlug: parsed.data.roleSlug,
-                  goal: parsed.data.goal,
-                  doneCriteria: parsed.data.doneCriteria,
-                  ...(parsed.data.brief !== undefined ? { brief: parsed.data.brief } : {}),
-                  ...(parsed.data.contextRefs !== undefined
-                    ? { contextRefs: parsed.data.contextRefs }
-                    : {}),
-                  ...(parsed.data.suggestedPaths !== undefined
-                    ? { suggestedPaths: parsed.data.suggestedPaths }
-                    : {}),
-                  ...(parsed.data.resumeDelegationId !== undefined
-                    ? { resumeDelegationId: parsed.data.resumeDelegationId }
-                    : {}),
-                })
+                const precheck = activeWorkflow.validateDelegation(parsed.data)
                 const toolUseId = extractClaudeToolUseId(extra)
                 if (!precheck.ok) {
                   recordRejectedDelegationCall?.(toolUseId, parsed.data)

@@ -225,7 +225,11 @@ export class WorkspaceWriteLeaseQueries {
       !this.db
         .run(sql`UPDATE workspace_write_leases SET run_id=${runId} WHERE token=${token} AND session_id=${sessionId}
    AND run_id IS NULL AND (${recording === undefined ? null : Number(recording)} IS NULL OR recording=${Number(recording)})
-   AND EXISTS(SELECT 1 FROM agent_runs WHERE id=${runId} AND session_id=${sessionId} AND turn_write_access='write')`)
+   AND EXISTS(SELECT 1 FROM agent_runs WHERE id=${runId} AND session_id=${sessionId} AND turn_write_access='write'
+     AND (run_purpose<>'delegation_synthesis' OR (
+       role_id='lead' AND role_persistence='persistent' AND role_capability='write'
+       AND control_disposition='retained' AND status='starting' AND dispatch_phase='not_sent'
+       AND native_turn_id IS NULL AND native_outcome IS NULL AND native_effects_state='not_dispatched')))`)
         .changes
     )
       throw new RunOperationConflictError('The workspace reservation is no longer valid.')

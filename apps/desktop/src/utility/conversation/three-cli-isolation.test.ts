@@ -156,6 +156,7 @@ function getFirstTextContent(response: Record<string, unknown>): string {
 
 const taskControlsOnly = {
   listActiveTasks: () => ({ ok: true as const, tasks: [], hasMore: false }),
+  listTaskResults: () => ({ ok: true as const, results: [], hasMore: false }),
   readTaskResult: async () => ({ ok: false as const, code: 'not_ready' as const }),
   cancelTask: () => {
     throw Error('Unexpected cancellation')
@@ -6003,13 +6004,14 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     const calls: string[] = []
     const taskControl = {
       listActiveTasks: () => ({ ok: true as const, tasks: [], hasMore: false }),
+      listTaskResults: () => ({ ok: true as const, results: [], hasMore: false }),
       readTaskResult: async () => ({ ok: false as const, code: 'not_ready' as const }),
       cancelTask: (_input: unknown, options: { nativeCallId: string }) => {
         calls.push(options.nativeCallId)
         return { ok: true as const, taskId, status: 'cancelling' as const }
       },
     }
-    const names = ['list_active_tasks', 'read_task_result', 'cancel_task']
+    const names = ['list_active_tasks', 'list_task_results', 'read_task_result', 'cancel_task']
     const server = new PactPeerToolServer()
     server.setCodexNativeTurnRootSupported(true)
     const url = await server.start(PACT_MCP_SERVER_NAMES.lead, { sideChat: false })
@@ -6061,6 +6063,8 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         readResultIsError(await call(url, 'cancel_task', args, { ...meta, toolCallId: undefined })),
       ).toBe(true)
       expect(readResultIsError(await call(url, 'list_active_tasks', {}, meta))).toBe(false)
+      expect(readResultIsError(await call(url, 'list_task_results', {}, meta))).toBe(false)
+      expect(calls).toHaveLength(0)
       expect(readResultIsError(await call(url, 'read_task_result', { taskId }, meta))).toBe(false)
       expect(readResultIsError(await call(url, 'read_task_result', args, meta))).toBe(true)
       expect(readResultIsError(await call(url, 'cancel_task', args, meta))).toBe(false)

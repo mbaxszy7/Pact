@@ -2,6 +2,7 @@ import { and, desc, eq, sql } from 'drizzle-orm'
 
 import {
   decodeDelegationResumeFailure,
+  delegationSettlementMetadata,
   LEAD_ROLE_ID,
   LOCAL_TELEMETRY_MAX_NATIVE_BINDINGS,
   LOCAL_TELEMETRY_MAX_RECENT_DELEGATIONS,
@@ -438,6 +439,10 @@ export function readLocalTelemetrySessionState(
         contextMode: roleDelegations.contextMode,
         status: roleDelegations.status,
         outcomeKind: roleDelegations.outcomeKind,
+        outcomeCode: sql<string | null>`CASE WHEN ${roleDelegations.outcomeCode}='brief_conflict'
+          AND ${roleDelegations.capability}='write' AND ${roleDelegations.turnWriteAccess}='write'
+          THEN 'brief_conflict' END`,
+        hasOutcomeReason: sql<number>`${roleDelegations.outcomeReason} IS NOT NULL`,
         approvalPromptJson: roleDelegations.approvalPromptJson,
         specialistRunId: roleDelegations.specialistRunId,
         resumeLeadRunId: roleDelegations.resumeLeadRunId,
@@ -539,6 +544,12 @@ export function readLocalTelemetrySessionState(
     })),
     recentDelegations: delegationRows.map((row) => {
       const prompt = publicApprovalPrompt(row.approvalPromptJson)
+      const settlement = delegationSettlementMetadata(
+        row.status,
+        row.outcomeKind,
+        row.outcomeCode,
+        Boolean(row.hasOutcomeReason),
+      )
       return {
         id: row.id,
         parentRunId: row.parentRunId,
@@ -551,6 +562,9 @@ export function readLocalTelemetrySessionState(
         contextMode: row.contextMode,
         status: row.status,
         outcomeKind: row.outcomeKind,
+        delegationOutcomeKind: settlement.delegationOutcomeKind,
+        outcomeCode: settlement.outcomeCode,
+        hasOutcomeReason: settlement.hasOutcomeReason,
         approvalBaseKind: prompt?.baseKind ?? null,
         unconfirmedPriorWrite: Boolean(prompt?.unconfirmedPriorWrite),
         noGitUndo: Boolean(prompt?.noGitUndo),

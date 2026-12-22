@@ -21,6 +21,8 @@ export function isIncrementalTriage(actor: { runPurpose?: RunPurpose | undefined
   return actor.runPurpose === 'incremental_triage'
 }
 
+export type DeliveryRevision = Pick<ResultDelivery, 'taskId' | 'resultRevision'>
+
 export interface ResultDelivery {
   readonly sessionId: string
   readonly taskId: string
@@ -50,6 +52,15 @@ export function isDelegationEntryUnsettled(entry: {
 }
 
 export interface ExecutionActor {
+  readonly sessionId?: string | undefined
+  /** Internal admission evidence only. A synthesis is never a fan-out member. */
+  readonly synthesisFanoutBatchId?: string | null | undefined
+  readonly isSideChat?: boolean | undefined
+  readonly stopRequested?: boolean | undefined
+  readonly status?: string | undefined
+  readonly nativeEffectsState?: string | null | undefined
+  readonly controlDisposition?: string | undefined
+  readonly forkSourceRunId?: string | null | undefined
   readonly roleId?: string | null | undefined
   readonly rolePersistence?: string | null | undefined
   readonly roleCapability?: string | null | undefined
@@ -80,6 +91,34 @@ export function isDelegatedReader(actor: ExecutionActor): boolean {
     !actor.collaboration &&
     (!actor.runPurpose || actor.runPurpose === 'delegated_specialist'),
   )
+}
+
+/** Only live ordinary main-session actors in the exact delivery batch may overlap. */
+export function synthesisParticipant(actor: ExecutionActor, sessionId: string, batchId: string) {
+  if (
+    !batchId ||
+    !sessionId ||
+    actor.sessionId !== sessionId ||
+    actor.stopRequested ||
+    actor.isSideChat ||
+    actor.collaboration ||
+    actor.forkSourceRunId ||
+    actor.controlDisposition === 'abandoned' ||
+    actor.nativeEffectsState === 'unknown' ||
+    (actor.status !== undefined && actor.status !== 'starting' && actor.status !== 'running')
+  )
+    return undefined
+  if (isDelegatedReader(actor) && actor.fanoutBatchId === batchId) return 'reader'
+  if (
+    actor.runPurpose === 'delegation_synthesis' &&
+    actor.roleId === 'lead' &&
+    actor.rolePersistence === 'persistent' &&
+    !actor.delegationId &&
+    !actor.fanoutBatchId &&
+    actor.synthesisFanoutBatchId === batchId
+  )
+    return 'synthesis'
+  return undefined
 }
 
 export interface WorkspaceIdentity {
@@ -118,7 +157,32 @@ export interface WorkspaceFreshness {
   readonly diff: string
 }
 
-export const TRIAGE_LIMITS = { batch: 2, global: 2, spacingMs: 3000, deadlineMs: 30000 } as const
+// Independent of model spacing and the per-batch analysis budget.
+export const RESULT_COALESCE_MS = 350
+export const TRIAGE_LIMITS = {
+  coalesceMs: 350,
+  batch: 2,
+  global: 2,
+  timers: 64,
+  spacingMs: 3000,
+  deadlineMs: 30000,
+  inputBytes: 16_384,
+  outputBytes: 1024,
+} as const
+
+/** Flat taskId -> revision maps have the same identity regardless of SQLite row order. */
+export function triageObservationKey(observed: Record<string, number>): string {
+  return JSON.stringify(observed, Object.keys(observed).toSorted())
+}
+
+export function failedTriageObservation(
+  attempts: readonly { phase: string; observedJson: string }[],
+  key: string,
+): boolean {
+  return attempts.some(
+    (a) => a.phase === 'failed' && triageObservationKey(JSON.parse(a.observedJson)) === key,
+  )
+}
 const observation = z
   .string()
   .trim()
@@ -137,7 +201,7 @@ export const triageDecisionSchema = z
     }),
     z.strictObject({ action: z.literal('escalate_to_lead'), summary: observation, evidenceIds }),
   ])
-  .refine((d) => new TextEncoder().encode(JSON.stringify(d)).length <= 1024)
+  .refine((d) => new TextEncoder().encode(JSON.stringify(d)).length <= TRIAGE_LIMITS.outputBytes)
 export type TriageDecision = z.infer<typeof triageDecisionSchema>
 export interface TriageMember {
   id: string
@@ -150,6 +214,7 @@ export interface TriageMember {
   outcome: string | null
   verified: boolean | null
   reason: string | null
+  outcomeReason?: string | undefined
 }
 export interface TriageBasis {
   sessionId: string
@@ -158,7 +223,9 @@ export interface TriageBasis {
   intentRevision: number
   goal: string
   members: TriageMember[]
+  /** Frozen cumulative evidence and the subset that triggered this attempt. */
   observed: Record<string, number>
+  newObserved?: Record<string, number>
 }
 
 export function workspaceEffect(actor: ExecutionActor, inheritedWrite = false): WorkspaceEffect {

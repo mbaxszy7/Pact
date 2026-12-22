@@ -284,6 +284,9 @@ export const AGY_SKILL_DOCUMENT_OPERATION_MS = 38_000
 export const BACKGROUND_STOP_TIMEOUT_MS = 5_000
 
 export interface ActiveExecution {
+  readonly synthesisFanoutBatchId?: string | undefined
+  readonly strictFrozenResume?: boolean | undefined
+  readonly isSideChat?: boolean | undefined
   background?: boolean | undefined
   adapter?: AgentAdapter | undefined
   run: AgentRun
@@ -1685,16 +1688,9 @@ export function enqueueDelegationAndSettle(params: {
   return Promise.resolve()
     .then(() =>
       enqueue({
+        ...args,
         nativeCallId,
-        roleSlug: args.roleSlug,
-        goal: args.goal,
-        doneCriteria: args.doneCriteria,
-        ...(args.brief !== undefined ? { brief: args.brief } : {}),
-        ...(args.contextRefs !== undefined ? { contextRefs: args.contextRefs } : {}),
-        ...(args.suggestedPaths !== undefined ? { suggestedPaths: args.suggestedPaths } : {}),
-        ...(args.resumeDelegationId !== undefined
-          ? { resumeDelegationId: args.resumeDelegationId }
-          : {}),
+        deliveryMode: args.deliveryMode ?? 'with_batch',
       }),
     )
     .then((result) => {

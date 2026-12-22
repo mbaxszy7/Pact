@@ -1,3 +1,4 @@
+import type { AgentAdapter } from '@pact/agent-runtime'
 import type {
   AgentRun,
   ConversationPage,
@@ -27,6 +28,22 @@ import {
 } from './conversation-admission-gate'
 import { safeNativePermissionText } from './native-permission-wait'
 import { presentSessionIssues } from './session-issues'
+
+function projectedBackgroundWork(adapter: AgentAdapter, run: AgentRun) {
+  if (!run.executorId) return undefined
+  return typeof adapter.projectedBackgroundWork === 'function'
+    ? adapter.projectedBackgroundWork(run.id, run.executorId)
+    : adapter.backgroundWork?.(run.id, run.executorId)
+}
+
+function isPendingNonBackgroundDrain(run: AgentRun, stopRequested = false): boolean {
+  if (run.nativeEffectsState === 'unknown') return false
+  if (run.status === 'interrupted' && isStopFailure(run.failureKind)) return true
+  // A pre-executor cursor cannot prove that background work has drained.
+  if (run.status === 'completed' || run.status === 'failed')
+    return Boolean(run.executorId) && (stopRequested || run.nativeEffectsState === 'pending')
+  return stopRequested
+}
 
 /** Runtime-only message, catalog and issue projections share the same live observations. */
 export class ConversationLiveProjection {
@@ -196,7 +213,7 @@ export class ConversationLiveProjection {
       ) {
         continue
       }
-      const work = owner.adapter.backgroundWork?.(run.id, run.executorId)
+      const work = projectedBackgroundWork(owner.adapter, run)
       if (work === 'working' || work === 'stoppable') {
         return run.agentId
       }
@@ -346,12 +363,26 @@ export class ConversationLiveProjection {
     for (const activeExecution of activeSessionExecutions) {
       const run = this.core.conversations.findRun(activeExecution.run.id) ?? activeExecution.run
       addRun(run)
-      // The final answer can commit before the adapter reports effects settlement.
-      if (
-        activeExecution.stopRequested ||
-        (run.status === 'completed' && run.nativeEffectsState === 'pending')
-      )
+      if (isPendingNonBackgroundDrain(run, activeExecution.stopRequested))
         settlingRunIds.add(run.id)
+    }
+    // Effects can settle after foreground removal, including during a synchronous work-change patch.
+    for (const [id, owner] of this.core.nativeObservations) {
+      if (owner.sessionId !== sessionId) continue
+      const run = runById.get(id) ?? this.core.conversations.findRun(id)
+      if (!run || run.sessionId !== sessionId) continue
+      addRun(run)
+      const foregroundDrain = Boolean(run.executorId) && settlingRunIds.has(id)
+      if (
+        (!foregroundDrain && !isPendingNonBackgroundDrain(run)) ||
+        owner.backgroundStopUnconfirmed ||
+        owner.backgroundStop ||
+        projectedBackgroundWork(owner.adapter, run)
+      ) {
+        settlingRunIds.delete(id)
+      } else {
+        settlingRunIds.add(id)
+      }
     }
     const runs: Array<AgentRun | undefined> = [...runById.values()]
     const cursors = contexts.map((context) =>
@@ -367,19 +398,6 @@ export class ConversationLiveProjection {
         ? [run.id]
         : []
     })
-    for (const [id, owner] of this.core.nativeObservations) {
-      if (owner.sessionId !== sessionId) continue
-      const run = runById.get(id) ?? cursors.find((cursor) => cursor?.id === id)
-      if (run?.status === 'interrupted' && isStopFailure(run.failureKind)) settlingRunIds.add(id)
-      if (
-        owner.backgroundStopUnconfirmed ||
-        owner.backgroundStop ||
-        (settlingRunIds.has(id) &&
-          run?.executorId &&
-          owner.adapter.backgroundWork?.(id, run.executorId))
-      )
-        settlingRunIds.delete(id)
-    }
     const stoppingExecution = activeSessionExecutions.find(
       (entry) => entry.stopRequested && !isDelegatedReader(entry.run),
     )
@@ -415,7 +433,7 @@ export class ConversationLiveProjection {
       const currentBackground = run && this.core.gate.isCurrentBackground(run)
       const owner = currentBackground ? this.core.gate.ownedBackground(run) : undefined
       if (issue.phase === 'background_check' && owner && run?.executorId && run.nativeSessionId) {
-        const work = owner.adapter.backgroundWork?.(run.id, run.executorId)
+        const work = projectedBackgroundWork(owner.adapter, run)
         if (owner.backgroundStop) {
           issue.phase = 'background_stopping'
           issue.backgroundStartedAt = run.createdAt
@@ -508,11 +526,14 @@ export class ConversationLiveProjection {
       }
       if (
         activeOwner.backgroundStopUnconfirmed ||
-        (settlingRunIds.has(activeRun.id) && !activeOwner.backgroundStop)
+        (!activeOwner.backgroundStop &&
+          (Boolean(activeRun.delegationId) ||
+            activeRun.rolePersistence === 'ephemeral_cold' ||
+            settlingRunIds.has(activeRun.id)))
       )
         continue
-      const work = activeOwner.adapter.backgroundWork?.(activeRun.id, activeRun.executorId)
-      if (!work) continue
+      const work = projectedBackgroundWork(activeOwner.adapter, activeRun)
+      if (!work && !activeOwner.backgroundStop) continue
       const roleId = activeRun.roleId ?? LEAD_ROLE_ID
       const roleDisplayName = roleId !== LEAD_ROLE_ID ? roleDisplayNames?.get(roleId) : undefined
       const activeQueuedHint =

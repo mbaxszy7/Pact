@@ -16,6 +16,7 @@ import {
   type ConversationMessageChange,
   type ConversationMessageRoute,
   type ConversationPatch,
+  type DelegationDeliveryMode,
   type FrozenSkillInvocation,
   type HandoffCrossSessionOrigin,
   type NativeBackgroundReport,
@@ -32,6 +33,7 @@ import {
   type UserInformationDeclaration,
 } from '@pact/contracts'
 
+import { RunOperationConflictError } from '../conversation-errors.js'
 import { steerSummarySql } from '../conversation-output-snapshots.js'
 import { ordinaryReviewThread } from '../live-predicates.js'
 import {
@@ -40,7 +42,8 @@ import {
   type conversationInputBatchMembers,
 } from '../schema/index.js'
 
-export { RunOperationConflictError } from '../conversation-errors.js'
+export { RunOperationConflictError }
+export class TaskResultRangeError extends RunOperationConflictError {}
 
 /** Read only root result identity, with bounded stack/key/scalar memory. */
 
@@ -515,6 +518,7 @@ export interface EnqueueRoleDelegationInput {
   readonly brief?: string | undefined
   readonly contextRefs?: readonly string[] | undefined
   readonly suggestedPaths?: readonly string[] | undefined
+  readonly deliveryMode?: DelegationDeliveryMode | undefined
   readonly resumeDelegationId?: string | undefined
   readonly forbidWriteRoles?: boolean | undefined
   readonly allowCompletedWake?: boolean | undefined

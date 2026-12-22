@@ -188,6 +188,11 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     return owner?.executorId === executorId ? owner.work?.() : undefined
   }
 
+  projectedBackgroundWork(runId: string, executorId: string): 'working' | 'stoppable' | undefined {
+    const owner = this.runtime.backgroundRuns.get(runId)
+    return owner?.executorId === executorId ? owner.projectedWork?.() : undefined
+  }
+
   async stopBackgroundWork(runId: string, executorId: string, signal: AbortSignal): Promise<void> {
     const owner = this.runtime.backgroundRuns.get(runId)
     if (owner?.executorId !== executorId || owner.work?.() !== 'stoppable' || !owner.stopWork)

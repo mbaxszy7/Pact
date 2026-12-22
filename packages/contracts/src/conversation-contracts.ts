@@ -32,6 +32,11 @@ import {
   settledReviewFindingSchema,
 } from './collaboration.js'
 import {
+  agentActivitySchema,
+  workLogSegmentSummarySchema,
+  conversationPageActivitySchema,
+} from './conversation-activities.js'
+import {
   PROJECT_IMAGE_PREVIEW_BYTES,
   PROJECT_IMAGE_STREAM_BYTES,
 } from './directory-file-operations.js'
@@ -113,6 +118,14 @@ import {
   workspaceRestoreMessageMetaSchema,
   WORKSPACE_PREVIEW_BYTES,
 } from './workspace-changes.js'
+
+export {
+  agentActivitySchema,
+  workLogSegmentSummarySchema,
+  type AgentActivity,
+  type WorkLogSegmentSummary,
+  type ConversationPageActivity,
+} from './conversation-activities.js'
 
 export const moveSessionGroupInputSchema = z
   .strictObject({
@@ -543,25 +556,6 @@ export function compareConversationMessages(
   )
 }
 
-export const agentActivitySchema = z.strictObject({
-  id: z.string().uuid(),
-  sessionId: z.string().uuid(),
-  runId: z.string().uuid(),
-  agentId: runtimeAgentIdSchema,
-  nativeId: z.string().min(1),
-  kind: z.enum(['reasoning', 'tool']),
-  toolName: z.string().min(1).max(120).optional(),
-  title: z.string().min(1),
-  detail: z.string().optional(),
-  detailRevision: z.number().int().nonnegative(),
-  status: z.enum(['running', 'completed', 'failed', 'interrupted']),
-  segmentOrdinal: z.number().int().nonnegative().max(63).optional(),
-  sequence: z.number().int().nonnegative(),
-  createdAt: z.string().datetime(),
-  updatedAt: z.string().datetime(),
-})
-export type AgentActivity = z.infer<typeof agentActivitySchema>
-
 export const runFailureKindSchema = z.enum([
   'transient_transport',
   'agent_process_crash',
@@ -627,6 +621,7 @@ const nativeRecoveredOutputSchema = z
   .strictObject({
     outputId: z.string().min(1).max(1024),
     text: z.string(),
+    finalSegmentOffset: z.number().int().nonnegative().optional(),
     completeness: z.enum(['complete', 'partial']),
     plan: z.strictObject({ nativeId: z.string().min(1).max(1024), text: z.string() }).optional(),
     planUnavailable: z.literal(true).optional(),
@@ -729,18 +724,6 @@ export const pendingNativeInteractionSchema = z.strictObject({
   request: nativePermissionRequestSchema,
 })
 export type PendingNativeInteraction = z.infer<typeof pendingNativeInteractionSchema>
-
-export const workLogSegmentSummarySchema = z.strictObject({
-  segmentOrdinal: z.number().int().nonnegative().max(63),
-  toolSteps: z.number().int().nonnegative(),
-  failedSteps: z.number().int().nonnegative(),
-  interruptedSteps: z.number().int().nonnegative(),
-  hasThinking: z.boolean(),
-  startedAt: z.string().datetime(),
-  endedAt: z.string().datetime().optional(),
-  latestTitle: z.string().min(1).max(200).optional(),
-})
-export type WorkLogSegmentSummary = z.infer<typeof workLogSegmentSummarySchema>
 
 export const agentRunSchema = z.strictObject({
   runPurpose: z.enum(runPurposes).optional(),
@@ -1290,18 +1273,6 @@ const conversationPageMessageSchema = z.discriminatedUnion('kind', [
 ])
 export type ConversationPageMessage = z.infer<typeof conversationPageMessageSchema>
 
-const conversationPageActivitySchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('complete'), activity: agentActivitySchema }),
-  z.strictObject({
-    kind: z.literal('oversized'),
-    activity: agentActivitySchema.omit({ detail: true }),
-    detailBytes: z.number().int().positive(),
-    preview: z.string(),
-    previewChars: z.number().int().nonnegative(),
-  }),
-])
-export type ConversationPageActivity = z.infer<typeof conversationPageActivitySchema>
-
 const conversationPageHeaderSchema = z.strictObject({
   writerActiveReadOnly: z.boolean().optional(),
   queue: conversationQueueStateSchema.optional(),
@@ -1525,6 +1496,9 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
     observation: conversationObservationSchema,
     runId: z.string().uuid(),
     segmentOrdinal: z.number().int().nonnegative().max(63).optional(),
+    run: agentRunSchema.optional(),
+    responseMessage: conversationPageMessageSchema.optional(),
+    delegation: roleDelegationSummarySchema.optional(),
     activities: z.array(conversationPageActivitySchema).max(CONVERSATION_WORK_LOG_ITEMS),
     truncated: z.boolean(),
   }),

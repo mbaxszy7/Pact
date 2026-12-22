@@ -29,6 +29,7 @@ import {
   delegationPermissionMode,
   isConcurrentReadDelegation,
   isDelegatedReader,
+  synthesisParticipant,
   isWorkspaceWriter,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
@@ -40,6 +41,7 @@ import type { ConversationRuntimeCore } from './conversation-runtime-core'
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { canonicalizePathSync } from '../session-workspace/session-workspace-root'
 import { workspaceIdentity, overlaps, rootsOverlap } from '../session-workspace/workspace-identity'
+import { admissionActor } from './active-execution-registry'
 import { countOperations, independentDiscoveries } from './adapter-capacity'
 import { resolveClaudeInChromeLaunch } from './claude/chrome-default'
 import {
@@ -1427,7 +1429,65 @@ export class ConversationAdmissionGate {
     const lease = this.core.conversations.writes.owner(run.id)
     return lease?.sessionId === sessionId && !lease.effectRunId ? run.id : undefined
   }
-  deferAutoResume(sessionId: string) {
+  synthesisPeers(sessionId: string, batchId?: string | null) {
+    if (!batchId) return undefined
+    const session = this.core.sessions.find(sessionId)
+    const task = this.core.conversations.collaboration(sessionId)
+    if (!session || session.parentSessionId || (task && task.status !== 'complete'))
+      return undefined
+    const activeReaderIds: string[] = []
+    let liveSynthesisId: string | undefined
+    for (const entry of this.core.activeExecutions.forSession(sessionId)) {
+      const kind = synthesisParticipant(admissionActor(entry), sessionId, batchId)
+      const run = this.core.conversations.findRun(entry.run.id)
+      if (
+        !kind ||
+        !run ||
+        this.core.conversations.hasCommittedStop(run.id) ||
+        synthesisParticipant(admissionActor({ ...entry, run }), sessionId, batchId) !== kind
+      )
+        return undefined
+      const owner = this.core.nativeObservations.get(run.id)
+      if (
+        owner?.backgroundStop ||
+        owner?.backgroundStopUnconfirmed ||
+        owner?.observationController.signal.aborted ||
+        (run.nativeEffectsState === 'pending' && (!owner || owner.adapter !== entry.adapter))
+      )
+        return undefined
+      if (kind === 'reader') activeReaderIds.push(run.id)
+      else {
+        if (liveSynthesisId) return undefined
+        liveSynthesisId = run.id
+      }
+    }
+    return { activeReaderIds, liveSynthesisId }
+  }
+  // A synthesis is never a card member. Check its journaled batch while its
+  // execution, checkout finalizer or native observer is still holding the session.
+  hasBatchSynthesisOwner(sessionId: string, batchId: string) {
+    const active = this.core.activeExecutions.getActiveLead(sessionId)
+    if (active?.synthesisFanoutBatchId === batchId) return true
+    const matches = (id: string) => {
+      const run = this.core.conversations.findRun(id)
+      return (
+        run?.sessionId === sessionId &&
+        run.runPurpose === 'delegation_synthesis' &&
+        run.controlDisposition !== 'abandoned' &&
+        this.core.conversations.delegationResumeFacts(id).synthesisFanoutBatchId === batchId
+      )
+    }
+    if (
+      this.optionalExecutor
+        ?.finalizingAuditSnapshots()
+        .some((entry) => entry.sessionId === sessionId && matches(entry.runId))
+    )
+      return true
+    for (const [id, owner] of this.core.nativeObservations)
+      if (owner.sessionId === sessionId && matches(id)) return true
+    return false
+  }
+  deferAutoResume(sessionId: string, synthesisFanoutBatchId?: string | null) {
     return (
       this.core.triage.userSending(sessionId) ||
       [...this.core.preparingSends.values()].some(
@@ -1437,7 +1497,9 @@ export class ConversationAdmissionGate {
           options.allowDelegatedReaders &&
           !options.collaboration,
       ) ||
-      this.core.activeExecutions.hasAnyExecution(sessionId) ||
+      (this.core.activeExecutions.hasAnyExecution(sessionId) &&
+        (Boolean(this.core.activeExecutions.getActiveLead(sessionId)) ||
+          !this.synthesisPeers(sessionId, synthesisFanoutBatchId)?.activeReaderIds.length)) ||
       this.liveReaderIds(sessionId).length > 0
     )
   }
@@ -1448,9 +1510,21 @@ export class ConversationAdmissionGate {
     const { sessionId, parentRunId } = row
     const ignoreFanoutBatchId = phase === 'read' ? row.fanoutBatchId : undefined
     const parent = this.core.conversations.findRun(parentRunId)
+    const batchId =
+      isConcurrentReadDelegation(row) && !parent?.collaboration ? row.fanoutBatchId : undefined
+    const activeLead = this.core.activeExecutions.getActiveLead(sessionId)
+    const synthesis = phase === 'read' && activeLead?.run.runPurpose === 'delegation_synthesis'
+    const admittedSynthesis = synthesis
+      ? this.synthesisPeers(sessionId, batchId)?.liveSynthesisId
+      : undefined
+    if (synthesis && !admittedSynthesis)
+      return { kind: 'deferred', reason: 'background_work_active' }
     const writer =
-      phase === 'read' && isConcurrentReadDelegation(row) ? this.liveWriterId(sessionId) : undefined
-    if (phase !== 'read' && this.deferAutoResume(sessionId))
+      admittedSynthesis ??
+      (phase === 'read' && isConcurrentReadDelegation(row)
+        ? this.liveWriterId(sessionId)
+        : undefined)
+    if (phase !== 'read' && this.deferAutoResume(sessionId, batchId))
       return { kind: 'deferred', reason: 'background_work_active' }
     if (
       row.capability === 'write' &&
@@ -1488,9 +1562,11 @@ export class ConversationAdmissionGate {
       ) {
         return { kind: 'deferred', reason: 'background_work_active' }
       }
-      return this.backgroundBlockedExcept(sessionId, { ignoreFanoutBatchId, liveReaderIds }, writer)
-        ? { kind: 'blocked', reason: 'background_work_active' }
-        : { kind: 'clear' }
+      if (!this.backgroundBlockedExcept(sessionId, { ignoreFanoutBatchId, liveReaderIds }, writer))
+        return { kind: 'clear' }
+      if (phase === 'read' && batchId && this.hasBatchSynthesisOwner(sessionId, batchId))
+        return { kind: 'deferred', reason: 'background_work_active' }
+      return { kind: 'blocked', reason: 'background_work_active' }
     }
     const wait = { kind: 'deferred', reason: 'background_work_active' } as const
     if (

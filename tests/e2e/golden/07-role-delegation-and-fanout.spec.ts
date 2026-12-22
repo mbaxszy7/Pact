@@ -130,12 +130,17 @@ test('parallel read-only fan-out renders ParallelFanoutCard, supports queued Ski
     await expect(fanoutCard).toHaveAttribute('data-pact-fanout-state', 'settled', {
       timeout: 60_000,
     })
+    // Option A settled counter pill counts every settled member (including skipped rows), and cold drain flashes zero composer warnings (M1 + M6).
+    await expect(fanoutCard.locator('[data-pact-fanout-counter]')).toHaveText('8/8', {
+      timeout: 15_000,
+    })
+    await expect(page.locator('[data-pact-session-warning]')).toHaveCount(0)
     await expect(page.locator('article[data-pact-speaker="codex"]').last()).toContainText(
       'Lead synthesized fanout (8):',
       { timeout: 45_000 },
     )
 
-    // Clicking a specialist row opens SpecialistDetailPanel on the right (expand card first if auto-collapsed).
+    // Clicking a specialist row opens SpecialistDetailPanel on the right with full-status outcome badge (expand card first if auto-collapsed).
     const expandBtn = fanoutCard.getByRole('button', { name: 'Details', exact: true })
     if (await expandBtn.isVisible().catch(() => false)) {
       await expandBtn.click()
@@ -143,6 +148,7 @@ test('parallel read-only fan-out renders ParallelFanoutCard, supports queued Ski
     const firstRowButton = fanoutCard.locator('[data-pact-fanout-row] button').first()
     await firstRowButton.click()
     await expect(page.locator('[data-pact-specialist-panel]')).toBeVisible()
+    await expect(page.locator('[data-pact-specialist-outcome]')).toBeVisible()
 
     // Switching to another session and back must keep SpecialistDetailPanel closed (no ghost reopen).
     await page.getByRole('button', { name: 'Secondary Session', exact: true }).click()

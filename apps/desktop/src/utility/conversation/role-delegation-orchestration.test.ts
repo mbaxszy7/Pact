@@ -78,6 +78,7 @@ interface TurnDirective {
   readonly recordInputProcessed?: boolean
   readonly inputResultBeforeDelegate?: boolean
   readonly answer?: string
+  readonly finalSegmentOffset?: number
   readonly streamBeforeHold?: string
   readonly hold?: Promise<void>
   readonly confirmStop?: Promise<void>
@@ -301,6 +302,9 @@ async function* runMockAgent(
     turnId: input.runId,
     outputId: input.runId,
     text: answer,
+    ...(directive?.finalSegmentOffset !== undefined
+      ? { finalSegmentOffset: directive.finalSegmentOffset }
+      : {}),
   }
   if (directive?.archiveReview) {
     input.host?.lifecycle?.recordNativeEvidence?.({
@@ -6027,5 +6031,43 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         sessionReadOnly: false,
       }),
     ).toBe(true)
+  })
+
+  it('summarizes multi-segment specialist runs from finalSegmentOffset conclusion instead of opening preamble and preserves partial reason priority (M2a 06)', async () => {
+    const f = await createDelegationFixture({ leadAgent: 'codex', advisorAgent: 'claude' })
+    const longPreamble = `Let me inspect the repository first. ${'Scanning unrelated log lines and intermediate tool notes. '.repeat(12)}`
+    const finalVerdict =
+      'Final verdict: Root cause is stale UTF-16 offset handling in message-window-queries.ts.'
+    const specialistAnswer = `${longPreamble}\n\n${finalVerdict}\n\n<pact_outcome status="partial" reason="Staging metrics unavailable" />`
+    const finalOffset = `${longPreamble}\n\n`.length
+
+    harness.queue.push(
+      {
+        delegate: {
+          roleSlug: 'advisor',
+          goal: 'Audit root cause across parser and persistence',
+          doneCriteria: 'Return root cause verdict',
+        },
+        answer: 'Delegating audit to @advisor.',
+      },
+      {
+        answer: specialistAnswer,
+        finalSegmentOffset: finalOffset,
+      },
+      {
+        answer: 'Lead received specialist verdict.',
+      },
+    )
+
+    const sendRes = await f.flow.send(f.makeSendInput('Audit the offset bug'))
+    expect(sendRes.ok).toBe(true)
+    await f.waitForIdle()
+
+    expect(harness.runs).toHaveLength(3)
+    const resolution = harness.runs[2]!.promptEnvelope.delegationResolution!
+    expect(resolution.outcomeKind).toBe('partial')
+    expect(resolution.summary).toContain('Staging metrics unavailable')
+    expect(resolution.summary).toContain(finalVerdict)
+    expect(resolution.summary).not.toContain('Let me inspect the repository first')
   })
 })

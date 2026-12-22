@@ -3196,4 +3196,515 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
     reconnectController.dispose()
     controller.dispose()
   })
+
+  it('preserves unhydrated fan-out hydration across queued activity reads, patches, 6-segment saturation, retries, and close cancellation', async () => {
+    const sid = crypto.randomUUID()
+    const inc = crypto.randomUUID()
+    const rootUserId = crypto.randomUUID()
+    const batchId = crypto.randomUUID()
+    const activeRunIds = Array.from({ length: 6 }, () => crypto.randomUUID())
+    const runBId = crypto.randomUUID()
+    const delBId = crypto.randomUUID()
+    const msgBId = crypto.randomUUID()
+    const runCId = crypto.randomUUID()
+    const delCId = crypto.randomUUID()
+    const runDId = crypto.randomUUID()
+    const delDId = crypto.randomUUID()
+    const h = createHarness()
+
+    const gateA = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const gateB = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const gateD = Promise.withResolvers<RpcResult<ConversationPage>>()
+    let cAttempts = 0
+    const requestedActivityRunIds: string[] = []
+
+    const makeActiveRun = (id: string) => ({
+      id,
+      sessionId: sid,
+      userMessageId: rootUserId,
+      agentId: 'codex' as const,
+      contextMode: 'clean_brief' as const,
+      status: 'running' as const,
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: '2026-12-22T00:00:00.000Z',
+      updatedAt: '2026-12-22T00:00:00.000Z',
+    })
+
+    h.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'drafts') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sid,
+            observation: { incarnation: inc, sequence: 10 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope === 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'messages',
+            sessionId: sid,
+            observation: { incarnation: inc, sequence: 10 },
+            header: {
+              session: createSession(sid),
+              commentsRevision: 0,
+              nativeContexts: [],
+              latestRun: makeActiveRun(activeRunIds[0]!),
+            },
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: rootUserId,
+                  sessionId: sid,
+                  role: 'user',
+                  state: 'complete',
+                  sequence: 1,
+                  content: 'Run parallel checks',
+                  contentRevision: 1,
+                  createdAt: '2026-12-22T00:00:00.000Z',
+                  updatedAt: '2026-12-22T00:00:00.000Z',
+                },
+                hasComments: false,
+              },
+            ],
+            runs: activeRunIds.map(makeActiveRun),
+            fanoutBatches: [
+              {
+                batchId,
+                parentRunId: activeRunIds[0]!,
+                rootUserMessageId: rootUserId,
+                totalCount: 3,
+                completedCount: 3,
+                runningCount: 0,
+                queuedCount: 0,
+                failedCount: 0,
+                cancelledCount: 0,
+                members: [
+                  {
+                    delegationId: delBId,
+                    ordinal: 1,
+                    roleSlug: 'advisor',
+                    agentId: 'codex',
+                    status: 'completed',
+                    specialistRunId: runBId,
+                    outcomeKind: 'done',
+                    conclusionPreview: 'Full report ready',
+                    canSkip: false,
+                  },
+                  {
+                    delegationId: delCId,
+                    ordinal: 2,
+                    roleSlug: 'audit',
+                    agentId: 'codex',
+                    status: 'failed',
+                    specialistRunId: runCId,
+                    terminationReason: 'agent_process_crash',
+                    canSkip: false,
+                  },
+                  {
+                    delegationId: delDId,
+                    ordinal: 3,
+                    roleSlug: 'reviewer',
+                    agentId: 'codex',
+                    status: 'completed',
+                    specialistRunId: runDId,
+                    outcomeKind: 'done',
+                    canSkip: false,
+                  },
+                ],
+              },
+            ],
+            hasOlder: false,
+            hasNewer: false,
+          },
+        }
+      }
+      if (input.scope === 'activities') {
+        requestedActivityRunIds.push(input.runId)
+        if (input.runId === activeRunIds[0]) return gateA.promise
+        if (input.runId === runBId) return gateB.promise
+        if (input.runId === runDId) return gateD.promise
+        if (input.runId === runCId) {
+          cAttempts += 1
+          if (cAttempts === 1) {
+            return { ok: false, error: { code: 'INTERNAL', message: 'Transient read error' } }
+          }
+          return {
+            ok: true,
+            value: {
+              scope: 'activities',
+              sessionId: sid,
+              observation: { incarnation: inc, sequence: 11 },
+              runId: runCId,
+              segmentOrdinal: 0,
+              activities: [],
+              truncated: false,
+              run: {
+                ...makeActiveRun(runCId),
+                status: 'failed',
+                delegationId: delCId,
+                fanoutBatchId: batchId,
+                failureMessage: 'Recovered failure message',
+              },
+            },
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            scope: 'activities',
+            sessionId: sid,
+            observation: { incarnation: inc, sequence: 10 },
+            runId: input.runId,
+            segmentOrdinal: 0,
+            activities: [],
+            truncated: false,
+          },
+        }
+      }
+      throw new Error(`Unexpected scope ${input.scope}`)
+    })
+
+    const ctrl = new ConversationProjectionController({
+      sessionId: sid,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    ctrl.startListening()
+    await ctrl.loadInitial()
+
+    // Saturate all 6 resident activity segments with active runs while activeRunIds[0] is in flight.
+    for (const id of activeRunIds) {
+      ctrl.setActivityReading(id, false, 0, true)
+    }
+    const loadA = ctrl.loadActivities(activeRunIds[0]!, 0, true)
+    // Click unhydrated completed member B while A is in flight and 6 active segments are full.
+    const loadB = ctrl.loadActivities(runBId, 0, false)
+    // Deliver a normal conversation patch while B is queued.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId: sid,
+      observation: { incarnation: inc, sequence: 11 },
+      session: createSession(sid),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    // Release A -> B must be drained and actually fire its activities RPC.
+    gateA.resolve({
+      ok: true,
+      value: {
+        scope: 'activities',
+        sessionId: sid,
+        observation: { incarnation: inc, sequence: 11 },
+        runId: activeRunIds[0]!,
+        segmentOrdinal: 0,
+        activities: [],
+        truncated: false,
+      },
+    })
+    await loadA
+    await loadB
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(requestedActivityRunIds).toContain(runBId)
+
+    gateB.resolve({
+      ok: true,
+      value: {
+        scope: 'activities',
+        sessionId: sid,
+        observation: { incarnation: inc, sequence: 11 },
+        runId: runBId,
+        segmentOrdinal: 0,
+        activities: [],
+        truncated: false,
+        run: {
+          ...makeActiveRun(runBId),
+          status: 'completed',
+          delegationId: delBId,
+          fanoutBatchId: batchId,
+          responseMessageId: msgBId,
+        },
+        responseMessage: {
+          kind: 'complete',
+          message: {
+            id: msgBId,
+            sessionId: sid,
+            role: 'assistant',
+            runId: runBId,
+            replyToMessageId: rootUserId,
+            agentId: 'codex',
+            state: 'complete',
+            sequence: 2,
+            content: 'Hydrated specialist report body.',
+            contentRevision: 1,
+            createdAt: '2026-12-22T00:00:01.000Z',
+            updatedAt: '2026-12-22T00:00:01.000Z',
+          },
+          hasComments: false,
+        },
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const afterB = ctrl.getSnapshot().window!
+    expect(afterB.view.runs.some((r) => r.id === runBId)).toBe(true)
+    expect(afterB.hydratedRunMessages?.[runBId]?.message.content).toBe(
+      'Hydrated specialist report body.',
+    )
+    expect(Object.keys(afterB.activitySegments).length).toBeLessThanOrEqual(6)
+
+    // First failure for C records activityError, and re-selecting C retries and hydrates it.
+    await ctrl.loadActivities(runCId, 0, false)
+    expect(ctrl.getSnapshot().activityError?.runId).toBe(runCId)
+    await ctrl.loadActivities(runCId, 0, false)
+    expect(ctrl.getSnapshot().activityError).toBeUndefined()
+    expect(ctrl.getSnapshot().window?.view.runs.find((r) => r.id === runCId)?.failureMessage).toBe(
+      'Recovered failure message',
+    )
+
+    // Closing inspector before D resolves cancels D's hydration so late response does not commit.
+    const loadD = ctrl.loadActivities(runDId, 0, false)
+    ctrl.setActivityReading(runDId, false, 0)
+    gateD.resolve({
+      ok: true,
+      value: {
+        scope: 'activities',
+        sessionId: sid,
+        observation: { incarnation: inc, sequence: 11 },
+        runId: runDId,
+        segmentOrdinal: 0,
+        activities: [],
+        truncated: false,
+        run: {
+          ...makeActiveRun(runDId),
+          status: 'completed',
+          delegationId: delDId,
+          fanoutBatchId: batchId,
+        },
+      },
+    })
+    await loadD
+    expect(ctrl.getSnapshot().window?.view.runs.some((r) => r.id === runDId)).toBe(false)
+
+    // 2. Round 2 consistency invariants:
+    // (a) Hydrated batch member A survives a normal patch even when batch.rootUserMessageId is NOT resident
+    //     (only sibling B's assistant reply is resident).
+    // (b) Streaming hydratedRunMessages is invalidated when a complete/higher-revision patch arrives.
+    const sid2 = crypto.randomUUID()
+    const inc2 = crypto.randomUUID()
+    const absentRootId = crypto.randomUUID()
+    const sibBRunId = crypto.randomUUID()
+    const sibBMsgId = crypto.randomUUID()
+    const memARunId = crypto.randomUUID()
+    const memADelId = crypto.randomUUID()
+    const memAMsgId = crypto.randomUUID()
+    const batch2Id = crypto.randomUUID()
+    const h2 = createHarness()
+    const mkRun2 = (id: string, status: 'running' | 'completed' = 'completed') => ({
+      id,
+      sessionId: sid2,
+      userMessageId: absentRootId,
+      agentId: 'codex' as const,
+      contextMode: 'clean_brief' as const,
+      status,
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: '2026-12-22T00:00:00.000Z',
+      updatedAt: '2026-12-22T00:00:00.000Z',
+    })
+    h2.getConversation.mockImplementation(async (input: ConversationGetInput) => {
+      if (input.scope === 'drafts') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sid2,
+            observation: { incarnation: inc2, sequence: 10 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope === 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'messages',
+            sessionId: sid2,
+            observation: { incarnation: inc2, sequence: 10 },
+            header: {
+              session: createSession(sid2),
+              commentsRevision: 0,
+              nativeContexts: [],
+              latestRun: mkRun2(sibBRunId),
+            },
+            messages: [
+              {
+                kind: 'complete',
+                message: {
+                  id: sibBMsgId,
+                  sessionId: sid2,
+                  role: 'assistant',
+                  runId: sibBRunId,
+                  replyToMessageId: absentRootId,
+                  agentId: 'codex',
+                  state: 'complete',
+                  sequence: 5,
+                  content: 'Sibling B report',
+                  contentRevision: 1,
+                  createdAt: '2026-12-22T00:00:05.000Z',
+                  updatedAt: '2026-12-22T00:00:05.000Z',
+                },
+                hasComments: false,
+              },
+            ],
+            runs: [mkRun2(sibBRunId)],
+            fanoutBatches: [
+              {
+                batchId: batch2Id,
+                parentRunId: sibBRunId,
+                rootUserMessageId: absentRootId,
+                totalCount: 2,
+                completedCount: 2,
+                runningCount: 0,
+                queuedCount: 0,
+                failedCount: 0,
+                cancelledCount: 0,
+                members: [
+                  {
+                    delegationId: memADelId,
+                    ordinal: 1,
+                    roleSlug: 'advisor',
+                    agentId: 'codex',
+                    status: 'completed',
+                    specialistRunId: memARunId,
+                    outcomeKind: 'done',
+                    canSkip: false,
+                  },
+                  {
+                    delegationId: crypto.randomUUID(),
+                    ordinal: 2,
+                    roleSlug: 'audit',
+                    agentId: 'codex',
+                    status: 'completed',
+                    specialistRunId: sibBRunId,
+                    outcomeKind: 'done',
+                    canSkip: false,
+                  },
+                ],
+              },
+            ],
+            hasOlder: true,
+            hasNewer: false,
+          },
+        }
+      }
+      if (input.scope === 'activities') {
+        return {
+          ok: true,
+          value: {
+            scope: 'activities',
+            sessionId: sid2,
+            observation: { incarnation: inc2, sequence: 10 },
+            runId: memARunId,
+            segmentOrdinal: 0,
+            activities: [],
+            truncated: false,
+            run: {
+              ...mkRun2(memARunId, 'running'),
+              delegationId: memADelId,
+              fanoutBatchId: batch2Id,
+              responseMessageId: memAMsgId,
+            },
+            responseMessage: {
+              kind: 'complete',
+              message: {
+                id: memAMsgId,
+                sessionId: sid2,
+                role: 'assistant',
+                runId: memARunId,
+                replyToMessageId: absentRootId,
+                agentId: 'codex',
+                state: 'streaming',
+                sequence: 4,
+                content: 'Partial stream',
+                contentRevision: 1,
+                createdAt: '2026-12-22T00:00:04.000Z',
+                updatedAt: '2026-12-22T00:00:04.000Z',
+              },
+              hasComments: false,
+            },
+          },
+        }
+      }
+      throw new Error(`Unexpected scope ${input.scope}`)
+    })
+    const ctrl2 = new ConversationProjectionController({
+      sessionId: sid2,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: h2.onNotice,
+      onErrorNotice: h2.onErrorNotice,
+      transport: h2.transport,
+    })
+    ctrl2.startListening()
+    await ctrl2.loadInitial()
+    await ctrl2.loadActivities(memARunId, 0, false)
+    expect(ctrl2.getSnapshot().window?.view.runs.some((r) => r.id === memARunId)).toBe(true)
+    expect(ctrl2.getSnapshot().window?.hydratedRunMessages?.[memARunId]?.message.content).toBe(
+      'Partial stream',
+    )
+    // Normal patch with runs=[], messages=[] must retain hydrated member A even though rootUserMessageId is absent.
+    h2.emit({
+      version: 'conversation-patch-v1',
+      sessionId: sid2,
+      observation: { incarnation: inc2, sequence: 11 },
+      session: createSession(sid2),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    expect(ctrl2.getSnapshot().window?.view.runs.some((r) => r.id === memARunId)).toBe(true)
+    // Run completing invalidates the stale streaming hydratedRunMessages entry.
+    h2.emit({
+      version: 'conversation-patch-v1',
+      sessionId: sid2,
+      observation: { incarnation: inc2, sequence: 12 },
+      session: createSession(sid2),
+      messages: [],
+      runs: [
+        {
+          ...mkRun2(memARunId, 'completed'),
+          delegationId: memADelId,
+          fanoutBatchId: batch2Id,
+          responseMessageId: memAMsgId,
+        },
+      ],
+      activities: [],
+      activityStates: [],
+    })
+    expect(ctrl2.getSnapshot().window?.hydratedRunMessages?.[memARunId]).toBeUndefined()
+    ctrl2.dispose()
+    ctrl.dispose()
+  })
 })

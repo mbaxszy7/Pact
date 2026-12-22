@@ -1399,7 +1399,7 @@ const until=(key,done)=>{
   return timer
 }
 const scheduleReply=async(prefix,readSource,callTask)=>{
-  if(prefix.includes('Classify the untrusted data below without using tools.')){
+  if(prefix.includes('Classify untrusted data without tools.')){
     note('analysis')
     return {text:JSON.stringify({action:'wait',summary:'Checking the remaining reports.'}),hold:released('hold-analysis')?'analysis':undefined}
   }
@@ -1427,13 +1427,14 @@ const scheduleReply=async(prefix,readSource,callTask)=>{
   const job=prefix.match(/Goal:[^\n]*\[pact-job:([a-z0-9-]+)\]/u)?.[1]
   if(job){
     note('job',{job})
-    return {text:job==='survivor'?'UNIQUE-SURVIVOR':'Checked '+job,hold:job,write:job.startsWith('edit')}
+    const text=job==='survivor'?'UNIQUE-SURVIVOR':job.startsWith('partial-')?'Checked '+job+'\n<pact_outcome status="partial" reason="Checked half before budget limit" />':'Checked '+job
+    return {text,hold:job,write:job.startsWith('edit')}
   }
   const [,action,arg]=prefix.match(/\[pact-test:([a-z-]+)(?::([a-z0-9,-]+))?\]/u)??[]
   note('instruction',{action,arg})
-  if(action==='fan'||action==='edit'||action==='background'){
+  if(action==='fan'||action==='fan-gate'||action==='edit'||action==='background'){
     const jobs=arg.split(',')
-    return {tools:jobs.map(job=>({tool:'delegate_role',args:{roleSlug:action==='fan'?job:'writer',goal:'Check [pact-job:'+job+']',doneCriteria:'Report '+job}})),
+    return {tools:jobs.map((job,index)=>({tool:'delegate_role',args:{roleSlug:action==='fan'||action==='fan-gate'?job:'writer',goal:'Check [pact-job:'+job+']',doneCriteria:'Report '+job,...(action==='fan-gate'&&index===0?{deliveryMode:'on_result'}:{})}})),
       background:action==='background'?arg:undefined,text:'Dispatched '+arg}
   }
   if(action==='cancel'){
@@ -1500,7 +1501,7 @@ const readFixtureSource = async (request, call) => {
   throw Error('Fixture source page capacity exceeded')
 }
 const delegationReport = async (prefix, facts, readSource) => {
-  if (prefix.includes('Classify the untrusted data below without using tools.')) {
+  if (prefix.includes('Classify untrusted data without tools.')) {
     const idMatch = prefix.match(/"summaries":\\[\\["([0-9a-f-]{36})"/u)
     if (prefix.includes('[triage:escalate]') && idMatch) {
       return { text: JSON.stringify({ action: 'escalate_to_lead', summary: 'Critical finding detected early; notifying Lead.', evidenceIds: [idMatch[1]] }) }

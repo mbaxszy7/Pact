@@ -7,7 +7,7 @@ import type {
 } from '@pact/contracts'
 
 import {
-  fanoutDelegationDeclineFields,
+  fanoutDelegationSettlementFields,
   LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
 } from '@pact/contracts'
@@ -64,12 +64,7 @@ export function mergeFanoutBatches(
   const incomingIds = new Set((incomingBatches ?? []).map((batch) => batch.batchId))
   const byId = new Map<string, FanoutBatchProjection>()
   for (const batch of current ?? []) {
-    if (
-      activeBatch !== undefined &&
-      activeBatch?.batchId !== batch.batchId &&
-      isLiveFanoutBatch(batch) &&
-      !incomingIds.has(batch.batchId)
-    ) {
+    if (activeBatch === null && isLiveFanoutBatch(batch) && !incomingIds.has(batch.batchId)) {
       continue
     }
     byId.set(batch.batchId, batch)
@@ -152,6 +147,43 @@ export function collectLiveRetainedRunIds(
   return retained
 }
 
+/**
+ * Retains non-abandoned, non-triage terminal (`failed`/`interrupted`) delegated worker runs
+ * belonging to resident turns (for pre-first-char crash placeholders) plus `specialistRunId`
+ * entries of retained fan-out batches (so failed zero-message rows remain clickable to inspect).
+ */
+export function collectRetainedDelegatedWorkerRunIds(
+  runs: readonly ConversationSnapshot['runs'][number][],
+  residentUserOrMessageIds: ReadonlySet<string>,
+  fanoutBatches?: readonly FanoutBatchProjection[],
+): Set<string> {
+  const retained = new Set<string>()
+  for (const run of runs) {
+    if (
+      run.runPurpose === 'incremental_triage' ||
+      run.controlDisposition === 'abandoned' ||
+      !run.delegationId ||
+      ((run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && run.rolePersistence !== 'ephemeral_cold')
+    ) {
+      continue
+    }
+    if (
+      (run.status === 'failed' || run.status === 'interrupted') &&
+      residentUserOrMessageIds.has(run.userMessageId)
+    ) {
+      retained.add(run.id)
+    }
+  }
+  for (const batch of fanoutBatches ?? []) {
+    if (residentUserOrMessageIds.has(batch.rootUserMessageId)) {
+      for (const member of batch.members) {
+        if (member.specialistRunId) retained.add(member.specialistRunId)
+      }
+    }
+  }
+  return retained
+}
+
 export function isSettledHistoricalDelegation(item: RoleDelegationSummary): boolean {
   return (
     item.specialistRunId != null &&
@@ -196,7 +228,17 @@ function promoteDelegationToActiveRun(
   item: RoleDelegationSummary,
   runId: string,
 ): RoleDelegationSummary {
-  return { ...stripPendingDelegationPrompts(item), status: 'running', specialistRunId: runId }
+  const {
+    outcomeKind: _ok,
+    outcomeCode: _oc,
+    outcomeReason: _or,
+    declineCode: _dc,
+    declineReason: _dr,
+    cancelledBy: _cb,
+    cancelReason: _cr,
+    ...clean
+  } = stripPendingDelegationPrompts(item)
+  return { ...clean, status: 'running', specialistRunId: runId }
 }
 
 function reconcileResidentDelegationItem(
@@ -236,19 +278,39 @@ function reconcileResidentDelegationItem(
       clarification: _c,
       approvalPrompt: _p,
       outcomeKind: _o,
+      outcomeCode: _oc,
+      outcomeReason: _or,
       declineCode: _dc,
       declineReason: _dr,
+      cancelledBy: _cb,
+      cancelReason: _cr,
       ...rest
     } = current
-    const nextOutcome = member.outcomeKind ?? current.outcomeKind
+    const { conclusionPreview: _cp, ...settlementFields } = fanoutDelegationSettlementFields(
+      member,
+      current,
+    )
+    const sameCancelledRun =
+      member.status === 'cancelled' &&
+      current.status === 'cancelled' &&
+      (member.specialistRunId ?? null) === (current.specialistRunId ?? null)
+    const nextCancelledBy =
+      member.status === 'cancelled'
+        ? (member.cancelledBy ?? (sameCancelledRun ? current.cancelledBy : undefined))
+        : undefined
+    const nextCancelReason =
+      member.status === 'cancelled'
+        ? (member.cancelReason ?? (sameCancelledRun ? current.cancelReason : undefined))
+        : undefined
     current = {
       ...rest,
       status: member.status,
       ...(keepPrompt && current.approvalPrompt ? { approvalPrompt: current.approvalPrompt } : {}),
       ...(member.specialistRunId ? { specialistRunId: member.specialistRunId } : {}),
       ...(nextClar ? { clarification: nextClar } : {}),
-      ...(nextOutcome ? { outcomeKind: nextOutcome } : {}),
-      ...fanoutDelegationDeclineFields(member, current),
+      ...(nextCancelledBy ? { cancelledBy: nextCancelledBy } : {}),
+      ...(nextCancelReason ? { cancelReason: nextCancelReason } : {}),
+      ...settlementFields,
     }
     const latestRun = options.latestRunByDelegation.get(current.id)
     return latestRun &&
@@ -502,4 +564,64 @@ export function mergeTerminalPreStartDelegations(
     )
   if (filtered.length === 0) return undefined
   return filtered.slice(-MAX_TERMINAL_PRE_START_DELEGATIONS)
+}
+
+export function reconcileFanoutMemberDelegation(
+  member: FanoutMemberProjection,
+  rawDelegation: RoleDelegationSummary,
+  validRunId: string | undefined,
+): RoleDelegationSummary {
+  const {
+    specialistRunId: _dropRun,
+    clarification: _dropClar,
+    outcomeKind: _dropOutcome,
+    outcomeCode: _dropOutcomeCode,
+    outcomeReason: _dropOutcomeReason,
+    declineCode: _dropDeclineCode,
+    declineReason: _dropDecline,
+    cancelledBy: _dropCancelledBy,
+    cancelReason: _dropCancelReason,
+    ...rest
+  } = rawDelegation
+  const nextRunId = validRunId ?? member.specialistRunId
+  const nextClar = (() => {
+    if (!rawDelegation.clarification) return undefined
+    if (member.clarificationStatus === 'answered') {
+      return rawDelegation.clarification.status === 'answered'
+        ? rawDelegation.clarification
+        : { ...rawDelegation.clarification, status: 'answered' as const }
+    }
+    if (rawDelegation.clarification.status === member.clarificationStatus) {
+      return rawDelegation.clarification
+    }
+    if (rawDelegation.clarification.status === 'answered' && member.status === 'running') {
+      return rawDelegation.clarification
+    }
+    return undefined
+  })()
+  const { conclusionPreview: _dropPreview, ...settlementFields } = fanoutDelegationSettlementFields(
+    member,
+    rawDelegation,
+  )
+  const sameCancelledRun =
+    member.status === 'cancelled' &&
+    rawDelegation.status === 'cancelled' &&
+    (member.specialistRunId ?? null) === (rawDelegation.specialistRunId ?? null)
+  const nextCancelledBy =
+    member.status === 'cancelled'
+      ? (member.cancelledBy ?? (sameCancelledRun ? rawDelegation.cancelledBy : undefined))
+      : undefined
+  const nextCancelReason =
+    member.status === 'cancelled'
+      ? (member.cancelReason ?? (sameCancelledRun ? rawDelegation.cancelReason : undefined))
+      : undefined
+  return {
+    ...rest,
+    status: member.status,
+    ...(nextRunId ? { specialistRunId: nextRunId } : {}),
+    ...(nextClar ? { clarification: nextClar } : {}),
+    ...(nextCancelledBy ? { cancelledBy: nextCancelledBy } : {}),
+    ...(nextCancelReason ? { cancelReason: nextCancelReason } : {}),
+    ...settlementFields,
+  }
 }

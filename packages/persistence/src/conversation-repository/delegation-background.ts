@@ -9,6 +9,7 @@ import {
   type ExpectedBackgroundHandoff,
   isConcurrentReadDelegation,
   LEAD_ROLE_ID,
+  MAX_DELEGATED_READ_ONLY_CONCURRENCY,
   type RoleDelegationDeclineCode,
 } from '@pact/contracts'
 
@@ -18,7 +19,61 @@ import { appendAgentEvent } from '../agent-event-journal.js'
 import { roleDelegations } from '../schema/index.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
-import { liveLeadBackground } from './native-control-queries.js'
+import {
+  liveLeadBackground,
+  noNewerPersistentLead,
+  synthesisBatchSql,
+} from './native-control-queries.js'
+
+/** Utility proves live ownership. SQLite independently checks every participant at claim time. */
+export function synthesisPeerSql(scope: {
+  parentRunId?: string | undefined
+  fanoutBatchId?: string | null | undefined
+  activeReaderIds?: readonly string[] | undefined
+  liveSynthesisId?: string | undefined
+}) {
+  const { parentRunId, fanoutBatchId, activeReaderIds = [], liveSynthesisId } = scope
+  if (
+    !parentRunId ||
+    !fanoutBatchId ||
+    activeReaderIds.length > MAX_DELEGATED_READ_ONLY_CONCURRENCY
+  )
+    return sql`0`
+  const lead = liveSynthesisId
+    ? sql`agent_runs.id=${liveSynthesisId}
+    AND ${noNewerPersistentLead} AND ${synthesisBatchSql}=${fanoutBatchId}
+    AND (turn_write_access='read_only' OR EXISTS (
+      SELECT 1 FROM workspace_write_leases l WHERE l.run_id=agent_runs.id
+        AND l.session_id=agent_runs.session_id AND l.effect_run_id IS NULL))
+    AND EXISTS(SELECT 1 FROM role_delegations linked WHERE linked.resume_lead_run_id=agent_runs.id
+      AND linked.parent_run_id=${parentRunId} AND linked.fanout_batch_id=${fanoutBatchId})`
+    : sql`0`
+  const reader = activeReaderIds.length
+    ? sql`agent_runs.id IN (${sql.join(
+        activeReaderIds.map((id) => sql`${id}`),
+        sql`,`,
+      )})
+    AND run_purpose='delegated_specialist' AND role_id<>'lead' AND role_persistence='ephemeral_cold'
+    AND role_capability='read_only' AND turn_write_access='read_only' AND fanout_batch_id=${fanoutBatchId}
+    AND EXISTS (SELECT 1 FROM role_delegations d JOIN agent_runs p ON p.id=d.parent_run_id
+      WHERE d.id=agent_runs.delegation_id AND d.session_id=agent_runs.session_id
+        AND d.parent_run_id=${parentRunId} AND d.fanout_batch_id=${fanoutBatchId}
+        AND d.status='running' AND d.specialist_run_id=agent_runs.id
+        AND d.capability='read_only' AND d.turn_write_access='read_only' AND d.role_persistence='ephemeral_cold'
+        AND coalesce(json_extract(d.clarification_json,'$.status'),'') NOT IN ('pending_user','pending_lead')
+        AND p.session_id=d.session_id AND p.status='completed' AND p.control_disposition='retained'
+        AND p.role_id='lead' AND p.role_persistence='persistent' AND p.delegation_id IS NULL
+        AND p.collaboration_task_id IS NULL AND p.collaboration_stage IS NULL AND p.fork_source_run_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM workflow_turns w WHERE w.run_id=p.id))`
+    : sql`0`
+  return sql`coalesce((status IN ('starting','running') AND native_effects_state<>'unknown'
+    AND control_disposition='retained' AND fork_source_run_id IS NULL
+    AND collaboration_task_id IS NULL AND collaboration_stage IS NULL
+    AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=agent_runs.session_id AND s.parent_session_id IS NULL)
+    AND NOT EXISTS(SELECT 1 FROM agent_event_journal j WHERE j.run_id=agent_runs.id
+      AND j.event_type IN ('run.interrupted','delegation.lead_stop_committed'))
+    AND ((${lead}) OR (${reader}))),0)`
+}
 
 type Member = Parameters<typeof isConcurrentReadDelegation>[0] & {
   readonly sessionId: string

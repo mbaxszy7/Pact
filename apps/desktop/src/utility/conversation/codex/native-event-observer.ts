@@ -233,16 +233,16 @@ export class CodexTurnNativeObserver {
       return
     this.archivedTurnCompletedEmitted = true
     const { submittedPlan, reviewResult } = this.host.getWorkflowArtifacts()
-    const text =
+    const snapshot =
       answer.finalize() ??
-      (status === 'completed' && submittedPlan && !answer.text ? '' : undefined)
-    if (text !== undefined)
+      (status === 'completed' && submittedPlan && !answer.text ? { text: '' } : undefined)
+    if (snapshot !== undefined)
       input.host?.effects?.recordArchivedEvent?.({
         agentId: 'codex',
         type: 'text.completed',
         turnId: background.primaryTurnId!,
         outputId: answer.outputId,
-        text,
+        ...snapshot,
       })
     if (status === 'completed') {
       if (submittedPlan)
@@ -1001,7 +1001,7 @@ export class CodexTurnNativeObserver {
                 background.primaryThreadId!,
                 background.primaryTurnId!,
                 status,
-                answer,
+                { outputId: answer.outputId, ...answer.snapshot },
                 status === 'completed'
                   ? { plan: submittedPlan, reviewResult, inputResult }
                   : undefined,
@@ -1089,7 +1089,7 @@ export class CodexTurnNativeObserver {
                 type: 'text.completed',
                 turnId: background.primaryTurnId!,
                 outputId: answer.outputId,
-                text: completed,
+                ...completed,
               })
           }
         }

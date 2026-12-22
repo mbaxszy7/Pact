@@ -11,7 +11,7 @@ import type {
 } from '@pact/contracts'
 
 import { sanitizeNativeTerminalFailure } from '@pact/agent-runtime'
-import { readTaskResultInputSchema, cancelTaskInputSchema } from '@pact/contracts'
+import { isTaskTool, taskInputSchemas } from '@pact/contracts'
 
 import type { AgyIngress } from '../agy-acp-connection'
 
@@ -270,6 +270,8 @@ export function parseRootProgressToken(raw: unknown): StructuredProgressToken | 
 const PACT_SEMANTIC_ARG_KEYS = new Set([
   'cursor',
   'taskId',
+  'section',
+  'resultRevision',
   'executionVersion',
   'verdict',
   'questions',
@@ -302,6 +304,7 @@ const PACT_SEMANTIC_ARG_KEYS = new Set([
   'goal',
   'doneCriteria',
   'brief',
+  'deliveryMode',
   'resumeDelegationId',
   'contextRefs',
   'suggestedPaths',
@@ -392,8 +395,18 @@ function updateCanonicalJsonHash(
   return true
 }
 
+const defaultDeliveryDigest = createHash('sha256')
+  .update(JSON.stringify('with_batch'))
+  .digest('hex')
 function computeFullDigestFromKeyDigests(keyDigests: ReadonlyMap<string, string>): string {
-  const sorted = [...keyDigests.entries()].toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  // Leave partial frame keys intact for conflict checks during merging. Only the
+  // complete call identity treats the default as equivalent to omission.
+  const defaultMode =
+    keyDigests.get('deliveryMode') === defaultDeliveryDigest &&
+    ['roleSlug', 'goal', 'doneCriteria'].every((key) => keyDigests.has(key))
+  const sorted = [...keyDigests.entries()]
+    .filter(([key]) => !defaultMode || key !== 'deliveryMode')
+    .toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   const hasher = createHash('sha256')
   hasher.update('{')
   for (let i = 0; i < sorted.length; i += 1) {
@@ -1712,23 +1725,14 @@ export function validTaskPermission(
     argsConflicted?: boolean | undefined
   },
 ): boolean {
-  if (tool !== 'cancel_task' && tool !== 'read_task_result') return true
+  if (!tool || !isTaskTool(tool)) return true
   if (previous?.argsConflicted || evidence.kind === 'invalid_or_conflict') return false
   const prior = previous?.mergedArgs
   const args = evidence.kind === 'present' ? evidence.args : undefined
-  if (!prior && !args) return false
-  if (
-    prior &&
-    args &&
-    Object.keys(args).some(
-      (k) => k !== 'toolSummary' && Object.hasOwn(prior, k) && prior[k] !== args[k],
-    )
-  )
-    return false
-  const { toolSummary: _summary, ...input } = { ...prior, ...args }
-  return (tool === 'cancel_task' ? cancelTaskInputSchema : readTaskResultInputSchema).safeParse(
-    input,
-  ).success
+  const merged = mergePlainArgsRecords(prior, args ?? {})
+  if (merged.kind === 'conflict') return false
+  const { toolSummary: _summary, ...input } = merged.args
+  return taskInputSchemas[tool].safeParse(input).success
 }
 
 export type AcpMcpCallLifecycle = 'open' | 'completed' | 'failed' | 'revoked'
@@ -1834,6 +1838,7 @@ export function estimateStagedOutcomePayloadBytes(kind: StagedMcpOutcomeKind): n
         estimateJsStringBytes(kind.args.goal) +
         estimateJsStringBytes(kind.args.doneCriteria) +
         estimateJsStringBytes(kind.args.brief) +
+        estimateJsStringBytes(kind.args.deliveryMode) +
         estimateJsStringBytes(kind.args.resumeDelegationId) +
         estimateJsStringBytes(kind.resumeNativeSessionId) +
         estimateJsStringListBytes(kind.args.contextRefs) +

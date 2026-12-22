@@ -10,11 +10,14 @@ import {
   MAX_PAGE_FANOUT_BATCHES,
   MAX_READ_ONLY_DELEGATIONS_PER_TURN,
   normalizeDelegationOutcomeKind,
+  holdsFanoutBatch,
+  decodeDelegationResumeFailure,
   USER_SKIPPED_QUEUED_REASON,
   writeApprovalGrantSchema,
   type ConversationPage,
   type ConversationSnapshot,
   type FanoutBatchProjection,
+  type FanoutMemberProjection,
   type RoleDelegationSummary,
   type WorkLogSegmentSummary,
   type WriteApprovalGrant,
@@ -38,6 +41,7 @@ import {
   isLeadRunSupersededTx,
   toDelegationSummary,
 } from './role-delegation-queries.js'
+import { RunOperationConflictError } from './types.js'
 
 const ACTIVE_RUN_STATUSES = new Set(['starting', 'running', 'recovering'])
 
@@ -565,6 +569,7 @@ export function activeDelegationSummaries(
   for (const row of [...unsettledById.values()].toSorted(
     (left, right) =>
       delegationSummaryPriority(left) - delegationSummaryPriority(right) ||
+      Number(holdsFanoutBatch(right)) - Number(holdsFanoutBatch(left)) ||
       right.createdAt.localeCompare(left.createdAt) ||
       right.id.localeCompare(left.id),
   )) {
@@ -627,12 +632,24 @@ export function projectFanoutBatchById(
       status: roleDelegations.status,
       goal: roleDelegations.goal,
       outcomeKind: roleDelegations.outcomeKind,
+      outcomeReason: roleDelegations.outcomeReason,
+      deliveryState: sql<string | null>`(SELECT r.lead_delivery_state FROM result_deliveries r
+        WHERE r.task_id="role_delegations"."id" AND r.session_id="role_delegations"."session_id"
+          AND r.origin_run_id="role_delegations"."parent_run_id"
+        ORDER BY r.result_revision DESC LIMIT 1)`,
+      responseMessageId: sql<string | null>`CASE WHEN "role_delegations"."status"='completed'
+        AND "role_delegations"."outcome_kind" IN ('done','verified') THEN
+        (SELECT m.id FROM conversation_messages m INDEXED BY conversation_messages_run_role_idx
+         WHERE m.run_id="role_delegations"."specialist_run_id" AND m.session_id="role_delegations"."session_id"
+           AND m.role='assistant' AND m.is_visible=1 ORDER BY m.sequence DESC LIMIT 1) END`,
       declineCode: roleDelegations.declineCode,
       declineReason: roleDelegations.declineReason,
       waitingForWriteLease: roleDelegations.waitingForWriteLease,
       specialistRunId: roleDelegations.specialistRunId,
       resumeClaimedAt: roleDelegations.resumeClaimedAt,
       resumeLeadRunId: roleDelegations.resumeLeadRunId,
+      resumeFailedAt: roleDelegations.resumeFailedAt,
+      resumeFailureReason: roleDelegations.resumeFailureReason,
       clarificationStatus: sql<
         string | null
       >`CASE WHEN ${roleDelegations.clarificationJson} IS NOT NULL THEN json_extract(${roleDelegations.clarificationJson}, '$.status') ELSE NULL END`,
@@ -689,8 +706,11 @@ export function projectFanoutBatchById(
       )
     })()
 
+  const held = rows.some(holdsFanoutBatch)
   return buildBoundedFanoutBatchProjection({
     batchId: fanoutBatchId,
+    acceptedCount: rows.filter((row) => row.deliveryState === 'accepted').length,
+    deliveryUncertain: rows.some((row) => row.deliveryState === 'unknown'),
     incrementalTriage: triageProjection(repo.database, sessionId, fanoutBatchId, rows),
     parentRunId: first.parentRunId,
     rootUserMessageId: first.rootUserMessageId,
@@ -718,13 +738,7 @@ export function projectFanoutBatchById(
         row.resumeClaimedAt === null &&
         row.resumeLeadRunId === null &&
         !row.hasHistoricalNonLeadRun
-      const member: Parameters<typeof buildBoundedFanoutBatchProjection>[0]['members'][number] & {
-        specialistRunId?: string
-        clarificationStatus?: 'pending_lead' | 'pending_user' | 'answered'
-        outcomeKind?: 'done' | 'partial' | 'blocked'
-        skipped?: boolean
-        terminationReason?: NonNullable<ReturnType<typeof fanoutTerminationReason>>
-      } = {
+      const member: FanoutMemberProjection = {
         delegationId: row.id,
         ordinal: row.turnSequenceOrdinal,
         roleSlug: row.targetRoleSlug,
@@ -733,6 +747,13 @@ export function projectFanoutBatchById(
         status: row.status,
         goal: row.goal,
         canSkip,
+        resumeFailedAt: row.resumeLeadRunId ? null : row.resumeFailedAt,
+      }
+      if (member.resumeFailedAt) {
+        const { code, detail } = decodeDelegationResumeFailure(row.resumeFailureReason)
+        if (code) member.resumeFailureCode = code
+        if (detail) member.resumeFailureReason = detail
+        if (held && !holdsFanoutBatch(row)) member.retryBlockedByBatch = true
       }
       if (
         row.waitingForWriteLease &&
@@ -745,7 +766,26 @@ export function projectFanoutBatchById(
       }
       if (row.specialistRunId) member.specialistRunId = row.specialistRunId
       if (clarificationStatus) member.clarificationStatus = clarificationStatus
-      if (outcomeKind) member.outcomeKind = outcomeKind
+      if (row.status === 'completed' && outcomeKind) {
+        member.outcomeKind = outcomeKind
+        if (outcomeKind !== 'done') {
+          if (row.outcomeReason) member.outcomeReason = row.outcomeReason
+        } else if (row.responseMessageId && row.specialistRunId) {
+          try {
+            const preview = repo.readAssistantSection({
+              sessionId,
+              runId: row.specialistRunId,
+              messageId: row.responseMessageId,
+              section: 'conclusion',
+              maxChars: 320,
+            })?.text
+            if (preview) member.conclusionPreview = preview
+          } catch (error) {
+            // An unavailable sealed range must not hide the rest of the batch.
+            if (!(error instanceof RunOperationConflictError)) throw error
+          }
+        }
+      }
       if (skipped) member.skipped = true
       const reason = isTerminalStatus && fanoutTerminationReason(row.declineCode)
       if (reason) member.terminationReason = reason

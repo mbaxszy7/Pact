@@ -52,7 +52,7 @@ import type { CodexConnectionCapabilities } from './connection-capabilities'
 import type { CodexWriterReleaseTracker } from './writer-release-tracker'
 
 import { AgentActivityDetail } from '../agent-activity-detail'
-import { AgentAnswerAssembler } from '../agent-answer-assembler'
+import { AgentAnswerAssembler, type AnswerSnapshot } from '../agent-answer-assembler'
 import {
   AgentExecutionError,
   classifyAgentError,
@@ -187,7 +187,7 @@ export interface CodexAdapterRuntime {
     nativeSessionId: string,
     nativeTurnId: string,
     outcome: 'completed' | 'failed' | 'interrupted',
-    answer: { outputId: string; text: string },
+    answer: { outputId: string } & AnswerSnapshot,
     workflow?: {
       plan?: { nativeId: string; text: string } | undefined
       reviewResult?: CollaborationReviewObservation | undefined
@@ -1347,10 +1347,11 @@ export function historicalOutput(
       else if (text.trim()) plan = { nativeId: id, text }
     }
   }
-  return answer.text || plan
+  const snapshot = answer.snapshot
+  return snapshot.text || plan
     ? {
         outputId: answer.outputId,
-        text: answer.text,
+        ...snapshot,
         completeness: full ? 'complete' : 'partial',
         ...(plan ? { plan } : {}),
       }

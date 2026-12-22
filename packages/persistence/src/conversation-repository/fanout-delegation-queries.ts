@@ -256,6 +256,7 @@ function parkQuestionTx(
     .set({
       approvalPromptJson: null,
       status: input.status === 'pending_user' ? 'awaiting_approval' : 'running',
+      outcomeReason: null,
       ...(row.status === 'completed'
         ? {
             resumeClaimedAt: null,
