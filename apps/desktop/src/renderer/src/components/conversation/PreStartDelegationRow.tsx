@@ -1,10 +1,11 @@
 import { ChevronRight } from 'lucide-react'
 import { useId, useState } from 'react'
 
-import { classifyCollaborationNotice, type RoleDelegationSummary } from '@pact/contracts'
+import type { RoleDelegationSummary } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { formatLeadCancelLabel, speakerCrestClasses } from './conversation-view-helpers'
+import { speakerCrestClasses } from './conversation-view-helpers'
+import { resolvePreStartDelegationReason } from './delegation-outcome-presentation'
 
 export interface PreStartDelegationRowProps {
   readonly delegation: RoleDelegationSummary
@@ -21,7 +22,7 @@ export function PreStartDelegationRow({
   disabled = false,
   onCancelWaitingWrite,
 }: PreStartDelegationRowProps): React.JSX.Element {
-  const { t, tKey } = useI18n()
+  const { t } = useI18n()
   const [expanded, setExpanded] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const detailsId = useId()
@@ -52,29 +53,7 @@ export function PreStartDelegationRow({
     ? 'border-danger/30 bg-status-danger-muted/35'
     : 'border-border bg-surface-muted/70'
 
-  const fallbackReason = isWaitingToEdit
-    ? t('conversation.fanout.waiting_to_edit_detail')
-    : isFailed
-      ? t('conversation.delegation.pre_start.no_reason_failed')
-      : isDeclined
-        ? t('conversation.delegation.pre_start.no_reason_declined')
-        : t('conversation.delegation.pre_start.no_reason_cancelled')
-
-  const isLeadCancelled =
-    delegation.cancelledBy === 'lead' || delegation.declineCode === 'lead_cancelled'
-  const rawDeclineReason = delegation.declineReason?.trim()
-  const classifiedDeclineReason = classifyCollaborationNotice(
-    delegation.declineCode ?? rawDeclineReason,
-  )
-  const reasonText = isWaitingToEdit
-    ? fallbackReason
-    : delegation.declineCode === 'triage_redundant'
-      ? t('conversation.fanout.triage_redundant')
-      : isLeadCancelled
-        ? formatLeadCancelLabel(delegation.cancelReason, t)
-        : classifiedDeclineReason
-          ? tKey(classifiedDeclineReason.messageKey, classifiedDeclineReason.messageParams)
-          : rawDeclineReason || fallbackReason
+  const { reasonText, diagnosticDetail } = resolvePreStartDelegationReason(delegation, t)
 
   const handleCancelWaiting = (): void => {
     if (!onCancelWaitingWrite || disabled || cancelling) return
@@ -161,7 +140,12 @@ export function PreStartDelegationRow({
                 <dd
                   className={`min-w-0 flex-1 break-words ${isFailed ? 'text-status-danger-foreground' : 'text-secondary'}`}
                 >
-                  {reasonText}
+                  <span>{reasonText}</span>
+                  {diagnosticDetail ? (
+                    <span className="mt-1 block font-mono text-[11px] text-tertiary">
+                      {t('conversation.specialist_pane.diagnostic_detail')}: {diagnosticDetail}
+                    </span>
+                  ) : null}
                 </dd>
               </div>
             </dl>

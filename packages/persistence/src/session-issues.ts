@@ -289,6 +289,8 @@ export function projectSessionIssues(
     const pending =
       operation && ['preparing', 'creating', 'seeding', 'unconfirmed'].includes(operation.stage)
     const state = context?.continuationState
+    const draining = run && presentation?.drainingStopRunIds?.has(run.id)
+    const pendingDrain = draining && run?.nativeEffectsState === 'pending'
     const uncertainWork =
       state === 'responding' ||
       state === 'waiting_user' ||
@@ -297,7 +299,7 @@ export function projectSessionIssues(
           item &&
           ((!['not_sent', 'rejected', 'ended'].includes(item.dispatchPhase ?? '') &&
             !item.nativeOutcome) ||
-            item.nativeEffectsState === 'pending' ||
+            (item.nativeEffectsState === 'pending' && !(pendingDrain && item.id === run.id)) ||
             item.nativeEffectsState === 'unknown'),
       )
     const backgroundRecovery =
@@ -334,16 +336,15 @@ export function projectSessionIssues(
         if (inputGate === 'open') inputGate = 'send_blocked'
         stoppingAgentId = agentId
       }
-      // A committed interruption can precede physical exit. Only the foreground
-      // stop controls input. Keep genuine recovery, permission and output issues.
+      // A terminal result can precede physical exit. Keep failure and incomplete-output notices.
       if (
         run &&
-        (presentation?.drainingStopRunIds?.has(run.id) ?? isForegroundStopping) &&
+        (draining ?? isForegroundStopping) &&
         run.nativeEffectsState !== 'unknown' &&
         !hasPendingPermission &&
         !incomplete &&
         !context?.recoveryFailureKind &&
-        (!run.failureKind || isStopFailure(run.failureKind))
+        ((!run.failureKind && run.status !== 'failed') || isStopFailure(run.failureKind))
       )
         continue
     }
@@ -529,6 +530,7 @@ export function projectSessionIssues(
       reason = ''
     } else if (
       unsettledEffects &&
+      !pendingDrain &&
       !lostForeground &&
       (run?.nativeEffectsState === 'pending' ||
         !failed ||

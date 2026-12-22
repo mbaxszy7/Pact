@@ -1,0 +1,1 @@
+ALTER TABLE `role_delegations` ADD `delivery_mode` text DEFAULT 'with_batch' NOT NULL;

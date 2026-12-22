@@ -871,7 +871,7 @@ export class ClaudeMessageProjector {
               type: 'text.completed',
               turnId: this.host.input.runId,
               outputId: this.host.answer.outputId,
-              text: update.completed,
+              ...update.completed,
             }
           if (update.delta)
             yield {
@@ -903,7 +903,7 @@ export class ClaudeMessageProjector {
         type: 'text.completed',
         turnId: this.host.input.runId,
         outputId: this.host.answer.outputId,
-        text: update.completed,
+        ...update.completed,
       }
     if (update.delta) {
       this.nativeResultAssistantText = true
@@ -1533,7 +1533,7 @@ export class ClaudeMessageProjector {
             type: 'text.completed',
             turnId: this.host.input.runId,
             outputId: this.host.answer.outputId,
-            text: completed,
+            ...completed,
           }
       } catch (error) {
         try {
@@ -1576,17 +1576,17 @@ export class ClaudeMessageProjector {
           !message.is_error &&
           message.result
         ) {
-          const text = this.host.answer.complete(
+          const snapshot = this.host.answer.complete(
             `${this.host.input.runId}:result:${this.nativeResultNumber}`,
             message.result,
           )
-          if (text !== undefined)
+          if (snapshot !== undefined)
             yield {
               agentId: 'claude',
               type: 'text.completed',
               turnId: this.host.input.runId,
               outputId: this.host.answer.outputId,
-              text,
+              ...snapshot,
             }
           this.nativeResultAssistantText = true
         }
@@ -1625,16 +1625,17 @@ export class ClaudeMessageProjector {
       }
     }
     if (message.subtype !== 'success' || message.is_error) {
+      const snapshot = this.host.answer.snapshot
       this.recordEvidence({
         kind: 'ended',
         source: 'live_terminal',
         outcome,
-        ...(this.host.answer.text ||
+        ...(snapshot.text ||
         (outcome === 'completed' && (planCapture.planPublication.plan || planCapture.reviewResult))
           ? {
               output: {
                 outputId: this.host.answer.outputId,
-                text: this.host.answer.text,
+                ...snapshot,
                 completeness: 'partial' as const,
               },
             }
@@ -1654,40 +1655,41 @@ export class ClaudeMessageProjector {
     }
     planCapture.nativePlan?.finish()
     if (planCapture.nativePlan?.unavailable) planCapture.captureUnavailable()
-    let finalText: string | undefined
+    let finalSnapshot: ClaudeAnswerAssembler['snapshot'] | undefined
     try {
       if (!this.nativeResultAssistantText && message.result) {
-        const resultText = this.host.answer.complete(
+        const resultSnapshot = this.host.answer.complete(
           `${this.host.input.runId}:result:${this.nativeResultNumber}`,
           message.result,
         )
-        if (resultText !== undefined)
+        if (resultSnapshot !== undefined)
           yield {
             agentId: 'claude',
             type: 'text.completed',
             turnId: this.host.input.runId,
             outputId: this.host.answer.outputId,
-            text: resultText,
+            ...resultSnapshot,
           }
       }
-      finalText =
+      finalSnapshot =
         this.host.answer.finalize() ??
-        (planCapture.planPublication.plan && !this.host.answer.text ? '' : undefined)
+        (planCapture.planPublication.plan && !this.host.answer.text ? { text: '' } : undefined)
     } catch (error) {
       this.host.failProjection(error)
       return
     }
+    const snapshot = finalSnapshot ?? this.host.answer.snapshot
     this.recordEvidence({
       kind: 'ended',
       source: 'live_terminal',
       outcome,
       ...(planCapture.planPublication.unavailable ? { planUnavailable: true as const } : {}),
-      ...(this.host.answer.text ||
+      ...(snapshot.text ||
       (outcome === 'completed' && (planCapture.planPublication.plan || planCapture.reviewResult))
         ? {
             output: {
               outputId: this.host.answer.outputId,
-              text: this.host.answer.text,
+              ...snapshot,
               completeness: outcome === 'completed' ? ('complete' as const) : ('partial' as const),
               ...(outcome === 'completed' && planCapture.planPublication.plan
                 ? { plan: planCapture.planPublication.plan }
@@ -1705,13 +1707,13 @@ export class ClaudeMessageProjector {
           }
         : {}),
     })
-    if (finalText !== undefined)
+    if (finalSnapshot !== undefined)
       yield {
         agentId: 'claude',
         type: 'text.completed',
         turnId: this.host.input.runId,
         outputId: this.host.answer.outputId,
-        text: finalText,
+        ...finalSnapshot,
       }
     if (outcome === 'completed') {
       if (planCapture.planPublication.plan)

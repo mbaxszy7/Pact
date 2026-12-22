@@ -4,10 +4,12 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  CircleMinus,
   RotateCcw,
   Sparkles,
   Square,
   X,
+  XCircle,
 } from 'lucide-react'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 
@@ -17,6 +19,7 @@ import {
   type AgentActivity,
   type AgentRun,
   type ConversationMessage,
+  type FanoutMemberProjection,
   type RoleDelegationSummary,
   type RuntimeAgentId,
   type WorkspaceChangeSet,
@@ -36,11 +39,15 @@ import {
   hasVisibleChanges,
   speakerCrestClasses,
 } from './conversation-view-helpers'
-import { activitySegmentKey } from './conversation-window'
+import { activitySegmentKey, getValidHydratedRunMessage } from './conversation-window'
+import {
+  matchDelegationSettlementForRun,
+  resolveSpecialistOutcomePresentation,
+} from './delegation-outcome-presentation'
 import { LargeMessagePreview } from './LargeBodyPreview'
 import { focusProjectionRange } from './message-selection'
 import { MessageMarkdown, type ProjectFileTarget } from './MessageMarkdown'
-import { outcomeBadgeMeta, ReadOnlyRepoChangedStrip } from './ParallelFanoutCard'
+import { ReadOnlyRepoChangedStrip } from './ParallelFanoutCard'
 import { formatCompactDuration, formatCompactTokens } from './SessionUsageControl'
 
 export interface SpecialistInteractionHandlers {
@@ -154,12 +161,16 @@ export interface SpecialistDetailPanelProps {
   readonly navigation?: ConversationMessageNavigation | undefined
   readonly onNavigationApplied?: ((navigation: ConversationMessageNavigation) => void) | undefined
   readonly delegation?: RoleDelegationSummary | undefined
+  readonly member?: FanoutMemberProjection | undefined
   readonly previousReviewRunId?: string | undefined
   readonly onSelectSpecialistRun?: ((runId: string) => void) | undefined
   readonly activities: readonly AgentActivity[]
   readonly activitiesLoading?: boolean | undefined
   readonly activityError?: string | undefined
   readonly activitiesTruncated?: boolean | undefined
+  readonly isHydratingRun?: boolean | undefined
+  readonly reportHydrationPending?: boolean | undefined
+  readonly onRetryReport?: (() => void) | undefined
   readonly oversizedActivities?: ConversationWindow['activityMeta'] | undefined
   readonly expandedActivityBody?: ConversationHistoryControls['expandedActivityBody'] | undefined
   readonly onLoadMoreActivityBody?: ConversationHistoryControls['loadMoreActivityBody'] | undefined
@@ -182,9 +193,113 @@ export interface SpecialistDetailPanelProps {
 
 const ACTIVE_RUN_STATUSES = new Set<AgentRun['status']>(['starting', 'running', 'recovering'])
 
+function synthesizeHydratingRun(
+  sessionId: string,
+  conversation: ConversationViewProjection,
+  targetRunId: string,
+): AgentRun | undefined {
+  for (const batch of conversation.fanoutBatches ?? []) {
+    const member = batch.members.find(
+      (candidate) =>
+        candidate.specialistRunId === targetRunId &&
+        candidate.status !== 'running' &&
+        candidate.status !== 'queued_on_turn' &&
+        candidate.status !== 'approved' &&
+        candidate.status !== 'awaiting_approval',
+    )
+    if (!member) continue
+    const timestamp = conversation.session.updatedAt
+    return {
+      id: targetRunId,
+      sessionId,
+      userMessageId: batch.rootUserMessageId,
+      agentId: member.agentId,
+      roleId: member.roleId,
+      roleSlug: member.roleSlug,
+      delegationId: member.delegationId,
+      fanoutBatchId: batch.batchId,
+      runPurpose: 'delegated_specialist',
+      contextMode: 'clean_brief',
+      status:
+        member.status === 'completed'
+          ? 'completed'
+          : member.status === 'cancelled'
+            ? 'interrupted'
+            : 'failed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+  }
+  return undefined
+}
+
+export function useInspectedSpecialistState(
+  selectedSessionId: string | undefined,
+  inspectedSpecialist:
+    | {
+        readonly sessionId: string
+        readonly runId: string
+        readonly messageId?: string | undefined
+      }
+    | undefined,
+  conversation: ConversationViewProjection | undefined,
+  conversationHistory: ConversationHistoryControls,
+): {
+  readonly run: AgentRun | undefined
+  readonly isHydratingRun: boolean
+  readonly message: ConversationMessage | undefined
+  readonly segmentOrdinal: number
+  readonly incarnation: string | undefined
+} {
+  const targetRunId =
+    selectedSessionId && inspectedSpecialist?.sessionId === selectedSessionId
+      ? inspectedSpecialist.runId
+      : undefined
+  const residentRun = targetRunId
+    ? conversation?.runs.find((candidate) => candidate.id === targetRunId)
+    : undefined
+  const run =
+    residentRun ??
+    (targetRunId && selectedSessionId && conversation
+      ? synthesizeHydratingRun(selectedSessionId, conversation, targetRunId)
+      : undefined)
+  const isHydratingRun = Boolean(run && !residentRun)
+  const incarnation = conversation?.observation.incarnation
+  const validHydratedMessage = getValidHydratedRunMessage(
+    conversationHistory.window,
+    residentRun,
+  )?.message
+  const message = residentRun
+    ? ((inspectedSpecialist?.messageId
+        ? conversation?.messages.find(
+            (candidate) =>
+              candidate.id === inspectedSpecialist.messageId && candidate.runId === residentRun.id,
+          )
+        : undefined) ??
+      conversation?.messages.findLast(
+        (candidate) => candidate.role === 'assistant' && candidate.runId === residentRun.id,
+      ) ??
+      validHydratedMessage)
+    : undefined
+  const segmentOrdinal = message?.segmentOrdinal ?? run?.steerSummary?.activeSegmentOrdinal ?? 0
+  return {
+    run,
+    isHydratingRun,
+    message,
+    segmentOrdinal,
+    incarnation: run ? incarnation : undefined,
+  }
+}
+
 export function SpecialistInspectorPane({
   canLoadActivities,
   run,
+  isHydratingRun = false,
+  selectionEpoch = 0,
   message,
   segmentOrdinal,
   incarnation,
@@ -209,6 +324,8 @@ export function SpecialistInspectorPane({
 }: {
   readonly canLoadActivities: boolean
   readonly run: AgentRun
+  readonly isHydratingRun?: boolean | undefined
+  readonly selectionEpoch?: number | undefined
   readonly message?: ConversationMessage | undefined
   readonly segmentOrdinal: number
   readonly incarnation: string | undefined
@@ -233,25 +350,50 @@ export function SpecialistInspectorPane({
   readonly selectedResumeRunId?: string | undefined
   readonly onFollowUpSpecialistRun?: ((run: AgentRun) => void) | undefined
 }): React.JSX.Element {
-  const acquireActivities = useEffectEvent((targetRunId: string, targetSegment: number) => {
-    void conversationHistory.loadActivities(targetRunId, targetSegment, false)
-    return () => {
-      conversationHistory.setActivityReading?.(targetRunId, false, targetSegment)
-    }
-  })
+  const needsHydration = isHydratingRun || Boolean(run.responseMessageId && !message)
+  const acquireActivities = useEffectEvent(
+    (targetRunId: string, targetSegment: number, _epoch: number, _needsHydration: boolean) => {
+      void conversationHistory.loadActivities(targetRunId, targetSegment, false)
+      return () => {
+        conversationHistory.setActivityReading?.(targetRunId, false, targetSegment)
+      }
+    },
+  )
   useEffect(() => {
     if (!canLoadActivities || !incarnation) return undefined
-    return acquireActivities(run.id, segmentOrdinal)
-  }, [canLoadActivities, run.id, segmentOrdinal, incarnation])
+    return acquireActivities(run.id, segmentOrdinal, selectionEpoch, needsHydration)
+  }, [canLoadActivities, run.id, segmentOrdinal, incarnation, selectionEpoch, needsHydration])
 
   const segKey = activitySegmentKey(run.id, segmentOrdinal)
-  const messageMeta = message ? conversationHistory.window?.messageMeta[message.id] : undefined
+  const hydratedEntry = conversationHistory.window?.hydratedRunMessages?.[run.id]
+  const messageMeta = message
+    ? (conversationHistory.window?.messageMeta[message.id] ??
+      (hydratedEntry?.message.id === message.id && hydratedEntry.oversized
+        ? { hasComments: false, oversized: hydratedEntry.oversized }
+        : undefined))
+    : undefined
   const segmentMeta = conversationHistory.window?.activitySegments[segKey]
+  const reportHydrationPending = isHydratingRun || Boolean(run.responseMessageId && !message)
+  const reportFetchSettledWithoutMessage = Boolean(
+    !isHydratingRun &&
+    run.responseMessageId &&
+    !message &&
+    segmentMeta &&
+    conversationHistory.loadingActivityKey !== segKey &&
+    conversationHistory.activityError?.key !== segKey,
+  )
   const delegation = conversation?.delegations?.find(
     (candidate) =>
       candidate.specialistRunId === run.id ||
       (run.delegationId !== undefined && candidate.id === run.delegationId),
   )
+  const member = conversation?.fanoutBatches
+    ?.flatMap((batch) => batch.members)
+    .find(
+      (candidate) =>
+        candidate.specialistRunId === run.id ||
+        (run.delegationId !== undefined && candidate.delegationId === run.delegationId),
+    )
   const priorDelegationId = run.resumeFromDelegationId ?? delegation?.resumeFromDelegationId
   const priorRunId =
     run.resumeFromRunId ??
@@ -271,6 +413,7 @@ export function SpecialistInspectorPane({
     !delegation ||
     (delegation.status === 'completed' && delegation.specialistRunId === run.id)
   const followUpEligible = Boolean(
+    !isHydratingRun &&
     run.resumable &&
     delegationAllowsResume &&
     run.roleId &&
@@ -281,6 +424,16 @@ export function SpecialistInspectorPane({
   return (
     <SpecialistDetailPanel
       run={run}
+      isHydratingRun={isHydratingRun}
+      reportHydrationPending={reportHydrationPending}
+      onRetryReport={
+        reportFetchSettledWithoutMessage && run.responseMessageId
+          ? () =>
+              void conversationHistory.ensureMessage(run.responseMessageId!, {
+                historicalSource: false,
+              })
+          : () => void conversationHistory.loadActivities(run.id, segmentOrdinal)
+      }
       message={message}
       messageMeta={messageMeta}
       segmentOrdinal={segmentOrdinal}
@@ -288,6 +441,7 @@ export function SpecialistInspectorPane({
       navigation={navigation}
       onNavigationApplied={onNavigationApplied}
       delegation={delegation}
+      member={member}
       previousReviewRunId={previousReviewRunId}
       onSelectSpecialistRun={onSelectSpecialistRun}
       selectedResumeRunId={selectedResumeRunId}
@@ -334,12 +488,16 @@ export function SpecialistDetailPanel({
   navigation,
   onNavigationApplied,
   delegation,
+  member,
   previousReviewRunId,
   onSelectSpecialistRun,
   activities,
   activitiesLoading = false,
   activityError,
   activitiesTruncated = false,
+  isHydratingRun = false,
+  reportHydrationPending = false,
+  onRetryReport,
   oversizedActivities,
   expandedActivityBody,
   onLoadMoreActivityBody,
@@ -484,8 +642,28 @@ export function SpecialistDetailPanel({
     content,
     onNavigationApplied,
   ])
-  const completedOutcome =
-    !active && run.status === 'completed' ? outcomeBadgeMeta(delegation?.outcomeKind, t) : undefined
+  const settlementDelegation = matchDelegationSettlementForRun(run.id, delegation)
+  const settlementMember = matchDelegationSettlementForRun(run.id, member)
+  const presentation = resolveSpecialistOutcomePresentation(
+    { run, delegation: settlementDelegation, member: settlementMember },
+    t,
+  )
+  const headerBadgeClass =
+    presentation.tone === 'info'
+      ? 'bg-status-info-muted text-status-info-foreground'
+      : presentation.tone === 'ready'
+        ? 'bg-status-ready-muted text-status-ready-foreground'
+        : presentation.tone === 'warning'
+          ? 'bg-status-warning-muted text-status-warning-foreground'
+          : presentation.tone === 'danger'
+            ? 'bg-status-danger-muted text-status-danger-foreground'
+            : 'bg-surface-muted text-secondary'
+  const reasonStripClass =
+    presentation.tone === 'warning'
+      ? 'border-status-warning/35 bg-status-warning-muted/60 text-status-warning-foreground'
+      : presentation.tone === 'danger'
+        ? 'border-status-danger/35 bg-status-danger-muted/65 text-status-danger-foreground'
+        : 'border-border bg-surface-muted/70 text-secondary'
   const activeBriefState = briefState?.delegationId === delegationId ? briefState : undefined
   const workTokens = run.usage
     ? (run.usage.inputTokens ?? 0) +
@@ -533,19 +711,26 @@ export function SpecialistDetailPanel({
                 {run.roleDisplayName}
               </span>
             ) : null}
-            {completedOutcome ? (
-              <span
-                data-pact-specialist-outcome={delegation?.outcomeKind ?? 'done'}
-                className={`inline-flex items-center gap-1 rounded-pill px-2 py-0.5 text-[11px] font-medium ${completedOutcome.className}`}
-              >
-                {completedOutcome.icon === 'check' ? (
-                  <Check aria-hidden="true" className="size-3 shrink-0" strokeWidth={2.2} />
-                ) : (
-                  <AlertTriangle aria-hidden="true" className="size-3 shrink-0" strokeWidth={2} />
-                )}
-                <span>{completedOutcome.label}</span>
-              </span>
-            ) : null}
+            <span
+              data-pact-specialist-outcome={presentation.state}
+              className={`inline-flex items-center gap-1 rounded-pill px-2 py-0.5 text-[11px] font-medium ${headerBadgeClass}`}
+            >
+              {presentation.state === 'running' ? (
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 shrink-0 animate-pulse rounded-full bg-current"
+                />
+              ) : presentation.tone === 'ready' ? (
+                <Check aria-hidden="true" className="size-3 shrink-0" strokeWidth={2.2} />
+              ) : presentation.tone === 'warning' ? (
+                <AlertTriangle aria-hidden="true" className="size-3 shrink-0" strokeWidth={2} />
+              ) : presentation.tone === 'danger' ? (
+                <XCircle aria-hidden="true" className="size-3 shrink-0" strokeWidth={2} />
+              ) : (
+                <CircleMinus aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+              )}
+              <span>{presentation.badgeLabel}</span>
+            </span>
           </div>
           {isResumedReview || showNoPriorChatBadge || metadataParts.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-tertiary">
@@ -646,6 +831,41 @@ export function SpecialistDetailPanel({
           </div>
         ) : null}
 
+        {presentation.isAbnormalTerminal && presentation.reasonText ? (
+          <div
+            data-pact-specialist-reason-strip={presentation.state}
+            className={`flex items-start gap-2 rounded-control border px-3 py-2 text-caption ${reasonStripClass}`}
+          >
+            {presentation.tone === 'warning' ? (
+              <AlertTriangle
+                aria-hidden="true"
+                className="mt-0.5 size-3.5 shrink-0"
+                strokeWidth={2}
+              />
+            ) : presentation.tone === 'danger' ? (
+              <XCircle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" strokeWidth={2} />
+            ) : (
+              <CircleMinus
+                aria-hidden="true"
+                className="mt-0.5 size-3.5 shrink-0"
+                strokeWidth={1.85}
+              />
+            )}
+            <div className="min-w-0 flex-1 space-y-0.5">
+              {presentation.stripTitle ? (
+                <div className="font-medium">{presentation.stripTitle}</div>
+              ) : null}
+              <p className="break-words leading-snug text-primary">{presentation.reasonText}</p>
+              {presentation.diagnosticDetail ? (
+                <p className="break-words pt-0.5 font-mono text-[11px] leading-snug text-tertiary">
+                  {t('conversation.specialist_pane.diagnostic_detail')}:{' '}
+                  {presentation.diagnosticDetail}
+                </p>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
         {hasVisibleChanges(run) && run.workspaceChanges && renderWorkspaceChanges ? (
           <div data-pact-specialist-changes={run.id}>
             {renderWorkspaceChanges(run.workspaceChanges)}
@@ -728,15 +948,51 @@ export function SpecialistDetailPanel({
               independentCheckRoleSlug={independentCheckRoleSlug}
               onIndependentCheck={message?.state === 'streaming' ? undefined : onIndependentCheck}
             />
+          ) : reportHydrationPending ? (
+            activityError ? (
+              <div className="space-y-1.5" role="alert">
+                <p className="text-caption text-status-warning-foreground">{activityError}</p>
+                {onRetryReport ? (
+                  <button
+                    type="button"
+                    onClick={onRetryReport}
+                    className="pact-pressable inline-flex min-h-7 cursor-pointer items-center rounded-control border border-border px-2.5 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
+                  >
+                    {t('common.retry')}
+                  </button>
+                ) : null}
+              </div>
+            ) : !activitiesLoading && !isHydratingRun && onRetryReport ? (
+              <div className="space-y-1.5">
+                <p className="text-caption text-tertiary">
+                  {t('conversation.specialist_pane.loading_findings')}
+                </p>
+                <button
+                  type="button"
+                  onClick={onRetryReport}
+                  className="pact-pressable inline-flex min-h-7 cursor-pointer items-center rounded-control border border-border px-2.5 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
+                >
+                  {t('common.retry')}
+                </button>
+              </div>
+            ) : (
+              <p data-pact-specialist-loading-findings className="text-caption text-tertiary">
+                {t('conversation.specialist_pane.loading_findings')}
+              </p>
+            )
           ) : (
-            <p className="text-caption text-tertiary">
-              {t('conversation.specialist_pane.no_findings')}
+            <p data-pact-specialist-empty-findings className="text-caption text-tertiary">
+              {active
+                ? t('conversation.specialist_pane.no_findings_running')
+                : presentation.isAbnormalTerminal
+                  ? t('conversation.specialist_pane.no_findings_ended')
+                  : t('conversation.specialist_pane.no_findings')}
             </p>
           )}
         </div>
       </div>
 
-      {canStopSpecialistIndividually(run) && onStopSpecialist ? (
+      {!isHydratingRun && canStopSpecialistIndividually(run) && onStopSpecialist ? (
         <footer className="shrink-0 border-t border-border px-4 py-2.5">
           <button
             type="button"

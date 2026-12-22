@@ -389,6 +389,7 @@ export function createRunObservation(
           if (!sessionHasActiveRuns) core.sessionControlTools.onChildRunSettled(settledRun)
           if (
             !sessionHasActiveRuns ||
+            settledRun.runPurpose === 'delegation_synthesis' ||
             Boolean(settledRun.delegationId || settledRun.fanoutBatchId)
           ) {
             core.delegations.onRunSettled(settledRun)
@@ -406,15 +407,21 @@ export function createRunObservation(
         cleanupDeferredRun()
         const sessionHasActiveRuns = core.activeExecutions.hasAnyExecution(run.sessionId)
         const settledRun = core.conversations.findRun(run.id)
+        if (!settledRun) return undefined
+        const synthesis = settledRun.runPurpose === 'delegation_synthesis'
         if (
-          settledRun &&
-          (!sessionHasActiveRuns || Boolean(settledRun.delegationId || settledRun.fanoutBatchId))
+          !sessionHasActiveRuns ||
+          synthesis ||
+          settledRun.delegationId ||
+          settledRun.fanoutBatchId
         ) {
           core.delegations.settleAfterWorkspaceRecordFailure(
             settledRun,
             error instanceof Error ? error.message : 'Workspace changes could not be recorded.',
           )
         }
+        // Workspace failure settles children, not the results this Lead was meant to consume.
+        if (synthesis) core.delegations.onRunSettled(settledRun)
         return undefined
       },
     )

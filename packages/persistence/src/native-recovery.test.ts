@@ -2464,4 +2464,206 @@ describe('clean user stop persistence and issue projection', () => {
       f.db.close()
     }
   })
+
+  it('suppresses spurious background_check during live cold-run pending drain while preserving failure/incomplete notices and unknown/orphan background_check (M1 R4 / 04)', async () => {
+    const f = await fixture()
+    try {
+      const insertCold = (
+        idx: number,
+        opts: {
+          status: 'completed' | 'failed' | 'interrupted'
+          nativeOutcome: 'completed' | 'failed' | 'interrupted' | null
+          nativeEffectsState: 'pending' | 'unknown'
+          failureKind?: string | null
+          failureMessage?: string | null
+        },
+      ) => {
+        const ts = new Date(Date.parse('2026-12-21T10:00:00.000Z') + idx * 1000).toISOString()
+        const userMessageId = randomUUID()
+        const runId = randomUUID()
+        f.db.drizzle.run(sql`
+          INSERT INTO conversation_messages (
+            id, session_id, sequence, role, state, content, is_visible, created_at, updated_at
+          ) VALUES (
+            ${userMessageId}, ${f.sessionId}, ${idx * 2 + 1}, 'user', 'complete',
+            ${`Cold M1 ${idx}`}, 1, ${ts}, ${ts}
+          )
+        `)
+        f.db.drizzle.run(sql`
+          INSERT INTO agent_runs (
+            id, session_id, user_message_id, agent_id, role_id, role_display_name,
+            role_persistence, turn_write_access, context_mode, status, attempt_count,
+            settings_revision, dispatch_phase, native_session_id, native_outcome,
+            native_effects_state, failure_kind, failure_message, control_disposition,
+            created_at, updated_at
+          ) VALUES (
+            ${runId}, ${f.sessionId}, ${userMessageId}, 'claude', 'builtin:triage', 'Triage',
+            'ephemeral_cold', 'read_only', 'clean_brief', ${opts.status}, 1,
+            1, 'ended', ${`cold-m1-${idx}`}, ${opts.nativeOutcome},
+            ${opts.nativeEffectsState}, ${opts.failureKind ?? null}, ${opts.failureMessage ?? null}, 'retained',
+            ${ts}, ${ts}
+          )
+        `)
+        return f.repo.findRun(runId)!
+      }
+
+      // 1. Clean completed cold run draining -> zero issues while draining; background_check if orphaned.
+      const cleanPending = insertCold(1, {
+        status: 'completed',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'pending',
+      })
+      expect(
+        projectSessionIssues(f.sessionId, [], [cleanPending], [], [], [], {
+          drainingStopRunIds: new Set([cleanPending.id]),
+        }).agents,
+      ).toEqual([])
+      expect(
+        projectSessionIssues(f.sessionId, [], [cleanPending], [], [], []).agents,
+      ).toContainEqual(
+        expect.objectContaining({ runId: cleanPending.id, phase: 'background_check' }),
+      )
+
+      // 2. Failed cold run draining -> skips background_check and directly projects failure notice.
+      const failedPending = insertCold(2, {
+        status: 'failed',
+        nativeOutcome: 'failed',
+        nativeEffectsState: 'pending',
+        failureKind: 'transient_transport',
+        failureMessage: 'Upstream transport closed unexpectedly.',
+      })
+      const failedDrainingIssues = projectSessionIssues(
+        f.sessionId,
+        [],
+        [failedPending],
+        [],
+        [],
+        [],
+        { drainingStopRunIds: new Set([failedPending.id]) },
+      )
+      expect(failedDrainingIssues.agents).toHaveLength(1)
+      expect(failedDrainingIssues.agents[0]).toMatchObject({
+        runId: failedPending.id,
+        phase: 'notice',
+      })
+
+      // 3. Incomplete cold run draining -> skips background_check and projects incomplete notice.
+      const incompletePending = insertCold(3, {
+        status: 'completed',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'pending',
+      })
+      const incompleteDrainingIssues = projectSessionIssues(
+        f.sessionId,
+        [],
+        [incompletePending],
+        [],
+        [incompletePending.id],
+        [],
+        { drainingStopRunIds: new Set([incompletePending.id]) },
+      )
+      expect(incompleteDrainingIssues.agents).toHaveLength(1)
+      expect(incompleteDrainingIssues.agents[0]).toMatchObject({
+        runId: incompletePending.id,
+        phase: 'notice',
+        resultDisposition: 'incomplete',
+      })
+
+      // 4. Cold completed + nativeEffectsState='unknown' (silent-check eligible) -> NEVER masked by drainingStopRunIds; surfaces background_check.
+      const completedUnknown = insertCold(4, {
+        status: 'completed',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'unknown',
+      })
+      const completedUnknownIssues = projectSessionIssues(
+        f.sessionId,
+        [],
+        [completedUnknown],
+        [],
+        [],
+        [],
+        { drainingStopRunIds: new Set([completedUnknown.id]) },
+      )
+      expect(completedUnknownIssues.agents).toContainEqual(
+        expect.objectContaining({
+          runId: completedUnknown.id,
+          phase: 'background_check',
+        }),
+      )
+
+      // 5. Cold failed + nativeOutcome='failed' + unknown -> NEVER masked by drainingStopRunIds, and NEVER trapped in non-dismissible background_check; shows interrupted_unconfirmed notice.
+      const crashedUnknown = insertCold(5, {
+        status: 'failed',
+        nativeOutcome: 'failed',
+        nativeEffectsState: 'unknown',
+        failureKind: 'agent_process_crash',
+        failureMessage: 'Process exited with SIGKILL.',
+      })
+      const crashedUnknownIssues = projectSessionIssues(
+        f.sessionId,
+        [],
+        [crashedUnknown],
+        [],
+        [],
+        [],
+        { drainingStopRunIds: new Set([crashedUnknown.id]) },
+      )
+      expect(crashedUnknownIssues.agents).toHaveLength(1)
+      expect(crashedUnknownIssues.agents[0]).toMatchObject({
+        runId: crashedUnknown.id,
+        phase: 'notice',
+        titleKey: 'conversation.notice.interrupted_unconfirmed',
+      })
+
+      // 6. Cold interrupted/user_stopped + unknown -> notice (not permanent background_check), never hidden by drainingStopRunIds.
+      const stoppedUnknown = insertCold(6, {
+        status: 'interrupted',
+        nativeOutcome: 'interrupted',
+        nativeEffectsState: 'unknown',
+        failureKind: 'user_stopped',
+        failureMessage: 'Stopped by user.',
+      })
+      const stoppedUnknownIssues = projectSessionIssues(
+        f.sessionId,
+        [],
+        [stoppedUnknown],
+        [],
+        [],
+        [],
+        { drainingStopRunIds: new Set([stoppedUnknown.id]) },
+      )
+      expect(stoppedUnknownIssues.agents).toHaveLength(1)
+      expect(stoppedUnknownIssues.agents[0]).toMatchObject({
+        runId: stoppedUnknown.id,
+        phase: 'notice',
+        titleKey: 'conversation.notice.interrupted_unconfirmed',
+      })
+
+      // 7. Cold failed + permission_blocked + unknown -> preserves specific permission_blocked notice (not shadowed by background_check).
+      const permBlockedUnknown = insertCold(7, {
+        status: 'failed',
+        nativeOutcome: 'failed',
+        nativeEffectsState: 'unknown',
+        failureKind: 'permission_blocked',
+        failureMessage: 'Permission denied.',
+      })
+      const permBlockedIssues = projectSessionIssues(
+        f.sessionId,
+        [],
+        [permBlockedUnknown],
+        [],
+        [],
+        [],
+        { drainingStopRunIds: new Set([permBlockedUnknown.id]) },
+      )
+      expect(permBlockedIssues.agents).toHaveLength(1)
+      expect(permBlockedIssues.agents[0]).toMatchObject({
+        runId: permBlockedUnknown.id,
+        phase: 'notice',
+        titleKey: 'conversation.notice.permission_blocked',
+      })
+    } finally {
+      f.db.close()
+    }
+  })
 })

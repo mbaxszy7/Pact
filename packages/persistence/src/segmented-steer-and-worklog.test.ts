@@ -501,4 +501,217 @@ describe('Modules 1–3 persistence regressions (Segmented Steer, Work Log summa
       f.close()
     }
   })
+
+  it('persists final_segment_offset across inline and sealed answers, clears it on Steer cuts, and reads UTF-16 CJK/emoji conclusions identically (M2a 07-09, N07-N08)', async () => {
+    const f = await createQueueFixture()
+    try {
+      const preamble = '先列出文件😀与日志🚀\n\n中间过程：正在核查 8 个构建…'
+      const verdict = 'Verdict: 全部 6 项检查通过🎉，无合并缺陷。'
+      const rawAnswer = `${preamble}\n\n${verdict}\n<pact_outcome status="done"/>`
+      const expectedOffset = `${preamble}\n\n`.length
+
+      // 1. Inline answer with CJK + emoji + trailing protocol tag.
+      const rInline = f.root()
+      f.repo.applyEvent(f.sessionId, rInline.id, {
+        type: 'text.completed',
+        agentId: 'codex',
+        turnId: rInline.nativeTurnId,
+        outputId: 'answer',
+        text: rawAnswer,
+        finalSegmentOffset: expectedOffset,
+      })
+      const inlineMsg = f
+        .page()
+        .messages.find((m) => m.message.runId === rInline.id && m.message.role === 'assistant')!
+      // Public ConversationMessage must NOT expose internal finalSegmentOffset.
+      expect('finalSegmentOffset' in inlineMsg.message).toBe(false)
+      // Before turn.completed settles m.state = 'complete', readAssistantSection returns undefined.
+      expect(
+        f.repo.readAssistantSection({
+          sessionId: f.sessionId,
+          runId: rInline.id,
+          messageId: inlineMsg.message.id,
+          section: 'conclusion',
+          maxChars: 2048,
+        }),
+      ).toBeUndefined()
+      // Identical-content replay without offset before turn.completed preserves existing valid final_segment_offset (N08 / A6).
+      f.repo.applyEvent(f.sessionId, rInline.id, {
+        type: 'text.completed',
+        agentId: 'codex',
+        turnId: rInline.nativeTurnId,
+        outputId: 'answer',
+        text: rawAnswer,
+      })
+      const preservedOffset = f.db.drizzle
+        .select({ offset: conversationMessages.finalSegmentOffset })
+        .from(conversationMessages)
+        .where(eq(conversationMessages.id, inlineMsg.message.id))
+        .get()
+      expect(preservedOffset?.offset).toBe(expectedOffset)
+      f.repo.applyEvent(f.sessionId, rInline.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: rInline.nativeTurnId,
+        outcome: 'completed',
+      })
+      const inlineSection = f.repo.readAssistantSection({
+        sessionId: f.sessionId,
+        runId: rInline.id,
+        messageId: inlineMsg.message.id,
+        section: 'conclusion',
+        maxChars: 2048,
+      })
+      expect(inlineSection?.text).toBe(verdict)
+      expect(inlineSection?.nextOffset).toBeNull()
+
+      // 2. Sealed oversized answer with identical UTF-16 coordinates (split across body parts).
+      const rSealed = f.root()
+      const largePrefix = `${preamble}${'x'.repeat(280_000)}\n\n`
+      const sealedAnswer = `${largePrefix}${verdict}\n<pact_outcome status="done"/>`
+      const sealedOffset = largePrefix.length
+      await f.repo.completeAnswer(
+        rSealed.id,
+        {
+          agentId: 'codex',
+          type: 'text.completed',
+          turnId: rSealed.nativeTurnId,
+          outputId: 'answer',
+          finalSegmentOffset: sealedOffset,
+        },
+        async function* () {
+          for (let i = 0; i < sealedAnswer.length; i += 32_768) {
+            yield sealedAnswer.slice(i, i + 32_768)
+          }
+        },
+        new AbortController().signal,
+      )
+      const sealedRow = f.db.drizzle
+        .select({ id: conversationMessages.id, offset: conversationMessages.finalSegmentOffset })
+        .from(conversationMessages)
+        .where(eq(conversationMessages.runId, rSealed.id))
+        .all()
+        .find((row) => row.offset === sealedOffset)!
+      expect(sealedRow).toBeDefined()
+      f.repo.applyEvent(f.sessionId, rSealed.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: rSealed.nativeTurnId,
+        outcome: 'completed',
+      })
+      const sealedSection = f.repo.readAssistantSection({
+        sessionId: f.sessionId,
+        runId: rSealed.id,
+        messageId: sealedRow.id,
+        section: 'conclusion',
+        maxChars: 2048,
+      })
+      expect(sealedSection?.text).toBe(verdict)
+      expect(sealedSection?.nextOffset).toBeNull()
+
+      // UTF-16 paging parity between inline and sealed (safe around surrogate pair 😀).
+      const inlinePage1 = f.repo.readAssistantSection({
+        sessionId: f.sessionId,
+        runId: rInline.id,
+        messageId: inlineMsg.message.id,
+        section: 'conclusion',
+        offset: 0,
+        maxChars: 18,
+      })!
+      const sealedPage1 = f.repo.readAssistantSection({
+        sessionId: f.sessionId,
+        runId: rSealed.id,
+        messageId: sealedRow.id,
+        section: 'conclusion',
+        offset: 0,
+        maxChars: 18,
+      })!
+      expect(sealedPage1.text).toBe(inlinePage1.text)
+      expect(sealedPage1.nextOffset).toBe(inlinePage1.nextOffset)
+      expect(inlinePage1.nextOffset).not.toBeNull()
+      const inlinePage2 = f.repo.readAssistantSection({
+        sessionId: f.sessionId,
+        runId: rInline.id,
+        messageId: inlineMsg.message.id,
+        section: 'conclusion',
+        offset: inlinePage1.nextOffset!,
+        maxChars: 64,
+      })!
+      expect(`${inlinePage1.text}${inlinePage2.text}`).toBe(verdict)
+
+      // 3. Steer cut with multibyte UTF-8 prefix -> conservatively sets final_segment_offset to NULL (never subtracts UTF-8 bytes from UTF-16).
+      const rSteer = f.root()
+      f.repo.applyEvent(f.sessionId, rSteer.id, {
+        type: 'text.delta',
+        agentId: 'codex',
+        turnId: rSteer.nativeTurnId,
+        outputId: 'answer',
+        text: '中文前缀😀\n\n',
+      })
+      f.consume(rSteer, 'Steer now')
+      f.repo.applyEvent(f.sessionId, rSteer.id, {
+        type: 'text.completed',
+        agentId: 'codex',
+        turnId: rSteer.nativeTurnId,
+        outputId: 'answer',
+        text: '中文前缀😀\n\nSteered suffix answer.',
+        finalSegmentOffset: '中文前缀😀\n\n'.length,
+      })
+      f.repo.applyEvent(f.sessionId, rSteer.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: rSteer.nativeTurnId,
+        outcome: 'completed',
+      })
+      const steeredMsg = f
+        .page()
+        .messages.findLast((m) => m.message.runId === rSteer.id && m.message.role === 'assistant')!
+      const storedSteer = f.db.drizzle
+        .select({ offset: conversationMessages.finalSegmentOffset })
+        .from(conversationMessages)
+        .where(eq(conversationMessages.id, steeredMsg.message.id))
+        .get()
+      expect(storedSteer?.offset).toBeNull()
+      // Bounded fallback still reads valid text when final_segment_offset is NULL.
+      expect(
+        f.repo.readAssistantSection({
+          sessionId: f.sessionId,
+          runId: rSteer.id,
+          messageId: steeredMsg.message.id,
+          section: 'conclusion',
+          maxChars: 256,
+        })?.text,
+      ).toContain('Steered suffix answer.')
+
+      // 4. Pure protocol-tag answer yields clean empty string.
+      const rTag = f.root()
+      f.repo.applyEvent(f.sessionId, rTag.id, {
+        type: 'text.completed',
+        agentId: 'codex',
+        turnId: rTag.nativeTurnId,
+        outputId: 'answer',
+        text: '<pact_outcome status="partial" reason="trace missing"/>',
+      })
+      f.repo.applyEvent(f.sessionId, rTag.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: rTag.nativeTurnId,
+        outcome: 'completed',
+      })
+      const tagMsg = f
+        .page()
+        .messages.find((m) => m.message.runId === rTag.id && m.message.role === 'assistant')!
+      expect(
+        f.repo.readAssistantSection({
+          sessionId: f.sessionId,
+          runId: rTag.id,
+          messageId: tagMsg.message.id,
+          section: 'conclusion',
+          maxChars: 256,
+        })?.text,
+      ).toBe('')
+    } finally {
+      f.close()
+    }
+  })
 })

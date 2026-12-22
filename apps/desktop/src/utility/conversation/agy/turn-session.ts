@@ -782,6 +782,7 @@ export class AgyTurnSession {
       const mcpDescriptor = mcpServer.hasTools ? await mcpServer.start() : undefined
 
       const { systemAppend, systemPromptMeta, includedRoster } = buildAgyTurnSystemAppend({
+        runPurpose: input.runPurpose,
         workflow,
         authorization,
         readOnlyStage: strictFrozenReadOnly,
@@ -2321,6 +2322,7 @@ export class AgyTurnSession {
 
         const incompleteVisiblePrefix = unresolvedPreBindOutput || foregroundDeltaDropped
         const finalSnapshot = answer.finalize()
+        const snapshot = finalSnapshot ?? answer.snapshot
 
         // Preserve verified native `stopReason` (`end_turn` -> `completed`) even if Stop (`signal.aborted`)
         // arrived late while draining foreground output!
@@ -2344,11 +2346,11 @@ export class AgyTurnSession {
           kind: 'ended',
           source: 'live_terminal',
           outcome,
-          ...(answer.text || (outcome === 'completed' && !incompleteVisiblePrefix && settledPlan)
+          ...(snapshot.text || (outcome === 'completed' && !incompleteVisiblePrefix && settledPlan)
             ? {
                 output: {
                   outputId: answer.outputId,
-                  text: answer.text,
+                  ...snapshot,
                   completeness: outputCompleteness,
                   ...(outcome === 'completed' && !incompleteVisiblePrefix && settledPlan
                     ? { plan: settledPlan }
@@ -2394,7 +2396,7 @@ export class AgyTurnSession {
             type: 'text.completed',
             turnId: input.runId,
             outputId: answer.outputId,
-            text: finalSnapshot,
+            ...finalSnapshot,
           }
         }
 

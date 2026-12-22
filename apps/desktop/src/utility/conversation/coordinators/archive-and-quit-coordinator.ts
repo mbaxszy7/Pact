@@ -1980,6 +1980,7 @@ export class ArchiveAndQuitCoordinator {
     }
     this.core.titleEnrichments.clear()
     for (const execution of executions) execution.abortController.abort()
+    this.core.executor.abortReadOnlyBaselineFlights()
     for (const admission of preparing) admission.controller.abort()
     for (const continuation of preparingContinuations) continuation.controller.abort()
     this.core.sendAndSteer.cancelDirectFanout()

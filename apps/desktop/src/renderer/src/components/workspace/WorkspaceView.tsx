@@ -81,6 +81,7 @@ import {
 import {
   formatSpecialistRoleLabel,
   SpecialistInspectorPane,
+  useInspectedSpecialistState,
   type SpecialistSelectionOptions,
 } from '../conversation/SpecialistDetailPanel'
 import { useConversationWorkspaceChanges } from '../conversation/useConversationWorkspaceChanges'
@@ -600,30 +601,19 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     selectedSession && !selectedSession.parentSessionId && props.sideChatsPanel,
   )
   const planAvailable = Boolean(selectedSession && planPane?.sessionId === selectedSession.id)
-  const activeSpecialistRun =
-    selectedSession && inspectedSpecialist?.sessionId === selectedSession.id
-      ? props.conversation?.runs.find((run) => run.id === inspectedSpecialist.runId)
-      : undefined
+  const {
+    run: activeSpecialistRun,
+    isHydratingRun: activeSpecialistHydrating,
+    message: activeSpecialistMessage,
+    segmentOrdinal: activeSpecialistSegmentOrdinal,
+    incarnation: activeSpecialistIncarnation,
+  } = useInspectedSpecialistState(
+    selectedSession?.id,
+    inspectedSpecialist,
+    props.conversation,
+    props.conversationHistory,
+  )
   const activeSpecialistRunId = activeSpecialistRun?.id
-  const activeSpecialistMessage = activeSpecialistRun
-    ? ((inspectedSpecialist?.messageId
-        ? props.conversation?.messages.find(
-            (candidate) =>
-              candidate.id === inspectedSpecialist.messageId &&
-              candidate.runId === activeSpecialistRun.id,
-          )
-        : undefined) ??
-      props.conversation?.messages.findLast(
-        (candidate) => candidate.role === 'assistant' && candidate.runId === activeSpecialistRun.id,
-      ))
-    : undefined
-  const activeSpecialistSegmentOrdinal =
-    activeSpecialistMessage?.segmentOrdinal ??
-    activeSpecialistRun?.steerSummary?.activeSegmentOrdinal ??
-    0
-  const activeSpecialistIncarnation = activeSpecialistRun
-    ? props.conversation?.observation.incarnation
-    : undefined
   const activeLinkedAction =
     selectedSession && inspectedLinkedAction?.sessionId === selectedSession.id
       ? props.conversation?.sessionControlActions?.find(
@@ -1666,6 +1656,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         key={specialistRun.id}
         canLoadActivities={activeSpecialistCanLoad}
         run={specialistRun}
+        isHydratingRun={activeSpecialistHydrating}
+        selectionEpoch={specialistClickEpoch}
         message={activeSpecialistMessage}
         segmentOrdinal={activeSpecialistSegmentOrdinal}
         incarnation={activeSpecialistIncarnation}

@@ -35,6 +35,7 @@ import {
 import {
   ACTIVE_RUN_STATUSES,
   collectLiveRetainedRunIds,
+  collectRetainedDelegatedWorkerRunIds,
   isLiveDelegation,
   isSettledHistoricalDelegation,
   mergeFanoutBatches,
@@ -103,6 +104,12 @@ export interface ResidentActivitySegment {
   readonly lastUsedAt: number
 }
 
+export interface HydratedRunMessageEntry {
+  readonly message: ConversationMessage
+  readonly oversized?: Extract<ConversationPageMessage, { kind: 'oversized' }> | undefined
+  readonly lastUsedAt: number
+}
+
 export interface ConversationWindow {
   view: ConversationViewProjection
   /** Same-incarnation gap floor; an older page cannot certify an unknown body. */
@@ -117,6 +124,7 @@ export interface ConversationWindow {
       introducedAt?: number | undefined
     }
   >
+  hydratedRunMessages?: Record<string, HydratedRunMessageEntry> | undefined
   activityMeta: Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
   activityBodyResync: Record<string, true>
   activitySegments: Record<string, ResidentActivitySegment>
@@ -150,6 +158,52 @@ export interface ConversationPatchMerge {
 
 type MessagePage = Extract<ConversationPage, { scope: 'messages' }>
 type ActivityPage = Extract<ConversationPage, { scope: 'activities' }>
+
+export function collectRetainedActivityRunIds(
+  runs: readonly ConversationSnapshot['runs'][number][],
+  fanoutBatches: readonly FanoutBatchProjection[] | undefined,
+  extraRunIds?: Iterable<string>,
+): Set<string> {
+  const ids = new Set<string>()
+  for (const run of runs) ids.add(run.id)
+  for (const batch of fanoutBatches ?? []) {
+    for (const member of batch.members) {
+      if (member.specialistRunId) ids.add(member.specialistRunId)
+    }
+  }
+  if (extraRunIds) {
+    for (const id of extraRunIds) ids.add(id)
+  }
+  return ids
+}
+
+export function getValidHydratedRunMessage(
+  window: ConversationWindow | undefined,
+  run: ConversationSnapshot['runs'][number] | undefined,
+): HydratedRunMessageEntry | undefined {
+  if (!window || !run) return undefined
+  const entry = window.hydratedRunMessages?.[run.id]
+  if (!entry || entry.message.runId !== run.id) return undefined
+  if (run.responseMessageId && entry.message.id !== run.responseMessageId) return undefined
+  if (isRunResponseComplete(run) && entry.message.state !== 'complete') return undefined
+  return entry
+}
+
+export function pruneHydratedRunMessages(
+  hydrated: Record<string, HydratedRunMessageEntry> | undefined,
+  retainedRunIds: ReadonlySet<string>,
+): Record<string, HydratedRunMessageEntry> | undefined {
+  if (!hydrated) return undefined
+  const entries = Object.entries(hydrated).filter(([runId]) => retainedRunIds.has(runId))
+  if (entries.length === 0) return undefined
+  const kept =
+    entries.length > MAX_RESIDENT_ACTIVITY_SEGMENTS
+      ? entries
+          .toSorted(([, a], [, b]) => b.lastUsedAt - a.lastUsedAt)
+          .slice(0, MAX_RESIDENT_ACTIVITY_SEGMENTS)
+      : entries
+  return Object.fromEntries(kept)
+}
 
 const textEncoder = new TextEncoder()
 
@@ -193,9 +247,17 @@ export function pruneResidentActivityState(input: {
   if (validSegments.length > MAX_RESIDENT_ACTIVITY_SEGMENTS) {
     const protectedSet = new Set<string>(input.protectedSegmentKeys)
     if (input.protectedSegmentKey) protectedSet.add(input.protectedSegmentKey)
+    for (const seg of validSegments) {
+      if (seg.manual) protectedSet.add(seg.key)
+    }
     const protectedSegs = validSegments
       .filter((seg) => protectedSet.has(seg.key))
-      .toSorted((a, b) => b.lastUsedAt - a.lastUsedAt)
+      .toSorted((a, b) => {
+        if (a.key === input.protectedSegmentKey) return -1
+        if (b.key === input.protectedSegmentKey) return 1
+        if (Boolean(a.manual) !== Boolean(b.manual)) return a.manual ? -1 : 1
+        return b.lastUsedAt - a.lastUsedAt
+      })
       .slice(0, MAX_RESIDENT_ACTIVITY_SEGMENTS)
     const keptKeySet = new Set(protectedSegs.map((seg) => seg.key))
     const remainingSlots = MAX_RESIDENT_ACTIVITY_SEGMENTS - protectedSegs.length
@@ -420,8 +482,21 @@ function boundRunArtifacts(
       ...groups.map((group) => group.latestRunId),
       ...(opened?.runIds ?? []),
       ...(window.latestRun ? [window.latestRun.id] : []),
-      ...collectLiveRetainedRunIds(allRuns, window.view.delegations),
+      ...collectLiveRetainedRunIds(allRuns, window.view.delegations, window.view.fanoutBatches),
+      ...collectRetainedDelegatedWorkerRunIds(allRuns, users, window.view.fanoutBatches),
     ])
+    for (const batch of window.view.fanoutBatches ?? []) {
+      if (
+        users.has(batch.rootUserMessageId) ||
+        batch.members.some(
+          (member) => member.specialistRunId && retainedIds.has(member.specialistRunId),
+        )
+      ) {
+        for (const member of batch.members) {
+          if (member.specialistRunId) retainedIds.add(member.specialistRunId)
+        }
+      }
+    }
     runs = allRuns.filter((run) => retainedIds.has(run.id))
     const artifacts = runs.filter(artifactRun)
     if (
@@ -460,19 +535,30 @@ function boundRunArtifacts(
         window.view.delegations.filter((item) => !isSettledHistoricalDelegation(item)),
         [window.view.delegations],
         finalRetainedRunIds,
+        {
+          allRuns: runs,
+          fanoutBatches: window.view.fanoutBatches,
+          terminalPreStartDelegations: window.view.terminalPreStartDelegations,
+        },
       )
     : undefined
   const activeProtectedKeys = collectActiveProtectedSegmentKeys(runs, window.latestRun)
+  const activityRetainedRunIds = collectRetainedActivityRunIds(runs, window.view.fanoutBatches)
   const prunedActivities = pruneResidentActivityState({
     activities: window.view.activities,
     activityMeta: window.activityMeta,
     activityBodyResync: window.activityBodyResync,
     activitySegments: window.activitySegments,
-    retainedRunIds: finalRetainedRunIds,
+    retainedRunIds: activityRetainedRunIds,
     protectedSegmentKeys: activeProtectedKeys,
   })
+  const nextHydratedRunMessages = pruneHydratedRunMessages(
+    window.hydratedRunMessages,
+    activityRetainedRunIds,
+  )
   return {
     ...window,
+    hydratedRunMessages: nextHydratedRunMessages,
     view: {
       ...window.view,
       messages,
@@ -888,11 +974,38 @@ export function mergeMessagePage(
     ...runs.values(),
     ...(keepCurrentValues || !replacing ? current.view.runs : []),
   ]
-  for (const id of collectLiveRetainedRunIds(liveCandidateRuns, effectiveLiveDelegations)) {
+  const delegatedCandidateRuns =
+    sameIncarnation && replacing && !keepCurrentValues
+      ? [...liveCandidateRuns, ...current.view.runs]
+      : liveCandidateRuns
+  const preliminaryPageFanoutBatches = mergeFanoutBatches(
+    sameIncarnation ? current.view.fanoutBatches : undefined,
+    page.fanoutBatches,
+    keepCurrentValues ? undefined : page.header.fanoutBatch,
+    undefined,
+    undefined,
+    keepCurrentValues,
+  )
+  for (const id of collectLiveRetainedRunIds(
+    liveCandidateRuns,
+    effectiveLiveDelegations,
+    preliminaryPageFanoutBatches,
+  )) {
+    runIds.add(id)
+  }
+  for (const id of collectRetainedDelegatedWorkerRunIds(
+    delegatedCandidateRuns,
+    retainedUsers,
+    preliminaryPageFanoutBatches,
+  )) {
     runIds.add(id)
   }
   if (keepCurrentValues && replacing) {
     for (const run of current.view.runs) if (runIds.has(run.id)) runs.set(run.id, run)
+  } else if (sameIncarnation && replacing) {
+    for (const run of current.view.runs)
+      if (runIds.has(run.id) && !runs.has(run.id) && !ACTIVE_RUN_STATUSES.has(run.status))
+        runs.set(run.id, run)
   }
   if (artifactHistory) {
     const ids = new Set(artifactHistory.runIds)
@@ -1043,10 +1156,25 @@ export function mergeMessagePage(
         sourceMessageId && retainedIds.has(sourceMessageId) ? sourceMessageId : undefined,
       latestRun,
       activitySegments: sameIncarnation
-        ? Object.fromEntries(
-            Object.entries(current.activitySegments).filter(([, seg]) => runIds.has(seg.runId)),
-          )
+        ? (() => {
+            const keptActivityIds = collectRetainedActivityRunIds(
+              [...runs.values()],
+              nextPageFanoutBatches,
+              runIds,
+            )
+            return Object.fromEntries(
+              Object.entries(current.activitySegments).filter(([, seg]) =>
+                keptActivityIds.has(seg.runId),
+              ),
+            )
+          })()
         : {},
+      hydratedRunMessages: sameIncarnation
+        ? pruneHydratedRunMessages(
+            current.hydratedRunMessages,
+            collectRetainedActivityRunIds([...runs.values()], nextPageFanoutBatches, runIds),
+          )
+        : undefined,
       activitySegmentClock: sameIncarnation ? current.activitySegmentClock : 0,
       latestCompleteAssistantSequence: keepCurrentValues
         ? current.latestCompleteAssistantSequence
@@ -1064,7 +1192,41 @@ export function mergeActivityPage(
 ): ConversationWindow | undefined {
   if (current.view.sessionId !== page.sessionId) return undefined
   if (current.view.observation.incarnation !== page.observation.incarnation) return undefined
-  if (!current.view.runs.some((run) => run.id === page.runId)) return undefined
+  const existingRunIndex = current.view.runs.findIndex((run) => run.id === page.runId)
+  const hasResidentRun = existingRunIndex >= 0
+  const residentUsers = new Set(
+    current.view.messages.map((message) => message.replyToMessageId ?? message.id),
+  )
+  const hydratedRun =
+    page.run && page.run.id === page.runId && !hasResidentRun
+      ? residentUsers.has(page.run.userMessageId) ||
+        current.view.fanoutBatches?.some((batch) =>
+          batch.members.some((member) => member.specialistRunId === page.run!.id),
+        )
+        ? page.run
+        : undefined
+      : undefined
+  if (!hasResidentRun && !hydratedRun) return undefined
+  const nextRuns = hydratedRun
+    ? [...current.view.runs, hydratedRun]
+    : hasResidentRun &&
+        page.run &&
+        page.run.id === page.runId &&
+        page.run.failureMessage &&
+        !current.view.runs[existingRunIndex]!.failureMessage
+      ? current.view.runs.map((run, index) =>
+          index === existingRunIndex ? { ...run, failureMessage: page.run!.failureMessage } : run,
+        )
+      : current.view.runs
+  const retainedRunIds = new Set(nextRuns.map((run) => run.id))
+  const activityRetainedRunIds = collectRetainedActivityRunIds(nextRuns, current.view.fanoutBatches)
+  const nextDelegations =
+    page.delegation && (hydratedRun || hasResidentRun)
+      ? mergeResidentDelegations(current.view.delegations, [[page.delegation]], retainedRunIds, {
+          allRuns: nextRuns,
+          fanoutBatches: current.view.fanoutBatches,
+        })
+      : current.view.delegations
   const targetOrdinal = page.segmentOrdinal
   const keepMetadata = current.view.observation.sequence > page.observation.sequence
   const existingActivities = new Map(
@@ -1172,21 +1334,60 @@ export function mergeActivityPage(
     }
   }
 
-  const activeProtectedKeys = collectActiveProtectedSegmentKeys(
-    current.view.runs,
-    current.latestRun,
-  )
+  const activeProtectedKeys = collectActiveProtectedSegmentKeys(nextRuns, current.latestRun)
+  const targetSegmentKey =
+    targetOrdinal !== undefined ? activitySegmentKey(page.runId, targetOrdinal) : undefined
   const pruned = pruneResidentActivityState({
     activities: combined,
     activityMeta,
     activityBodyResync,
     activitySegments: nextSegments,
-    retainedRunIds: new Set(current.view.runs.map((run) => run.id)),
+    retainedRunIds: activityRetainedRunIds,
+    protectedSegmentKey:
+      targetSegmentKey && nextSegments[targetSegmentKey]?.manual ? targetSegmentKey : undefined,
     protectedSegmentKeys: activeProtectedKeys,
   })
+  let nextHydratedRunMessages = current.hydratedRunMessages
+  const targetRun = nextRuns.find((run) => run.id === page.runId)
+  if (
+    !keepMetadata &&
+    page.responseMessage &&
+    page.responseMessage.message.role === 'assistant' &&
+    page.responseMessage.message.runId === page.runId &&
+    (!targetRun?.responseMessageId ||
+      targetRun.responseMessageId === page.responseMessage.message.id)
+  ) {
+    const existingHydrated = nextHydratedRunMessages?.[page.runId]
+    const incomingMsg = pageMessage(page.responseMessage)
+    const allowWrite =
+      !existingHydrated ||
+      existingHydrated.message.id !== incomingMsg.id ||
+      incomingMsg.contentRevision >= existingHydrated.message.contentRevision
+    if (allowWrite) {
+      clock += 1
+      nextHydratedRunMessages = {
+        ...nextHydratedRunMessages,
+        [page.runId]: {
+          message: incomingMsg,
+          oversized: page.responseMessage.kind === 'oversized' ? page.responseMessage : undefined,
+          lastUsedAt: clock,
+        },
+      }
+    }
+  }
+  nextHydratedRunMessages = pruneHydratedRunMessages(
+    nextHydratedRunMessages,
+    activityRetainedRunIds,
+  )
   return {
     ...current,
-    view: { ...current.view, activities: pruned.activities },
+    view: {
+      ...current.view,
+      runs: nextRuns,
+      ...(nextDelegations ? { delegations: nextDelegations } : {}),
+      activities: pruned.activities,
+    },
+    hydratedRunMessages: nextHydratedRunMessages,
     activityMeta: pruned.activityMeta,
     activityBodyResync: pruned.activityBodyResync,
     activitySegments: pruned.activitySegments,
@@ -1820,6 +2021,14 @@ export function mergeConversationPatch(
   for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
   for (const id of current.artifactHistory?.runIds ?? []) retainedRunIds.add(id)
   if (latestRun) retainedRunIds.add(latestRun.id)
+  const residentRootIds = new Set<string>(retainedMessageIds)
+  for (const message of retainedMessages) {
+    if (message.replyToMessageId) residentRootIds.add(message.replyToMessageId)
+  }
+  for (const id of retainedRunIds) {
+    const run = runs.get(id)
+    if (run) residentRootIds.add(run.userMessageId)
+  }
   const nextFanoutBatches = mergeFanoutBatches(
     current.view.fanoutBatches,
     undefined,
@@ -1832,12 +2041,69 @@ export function mergeConversationPatch(
   )) {
     retainedRunIds.add(id)
   }
+  for (const id of collectRetainedDelegatedWorkerRunIds(
+    [...runs.values()],
+    residentRootIds,
+    nextFanoutBatches,
+  )) {
+    retainedRunIds.add(id)
+  }
+  const finalFanoutBatches = mergeFanoutBatches(
+    current.view.fanoutBatches,
+    undefined,
+    patch.fanoutBatch,
+    retainedRunIds,
+    residentRootIds,
+  )
+  for (const batch of finalFanoutBatches ?? []) {
+    for (const member of batch.members) {
+      if (member.specialistRunId && runs.has(member.specialistRunId)) {
+        retainedRunIds.add(member.specialistRunId)
+      }
+    }
+  }
+  const retainedRuns = [...runs.values()].filter((run) => retainedRunIds.has(run.id))
+  const activityRetainedRunIds = collectRetainedActivityRunIds(
+    retainedRuns,
+    finalFanoutBatches,
+    retainedRunIds,
+  )
+  let nextHydratedRunMessages = current.hydratedRunMessages
+  if (nextHydratedRunMessages) {
+    const removedSet = new Set(patch.removedMessageIds ?? [])
+    const patchedById = new Map(patch.messages.map((change) => [change.message.id, change]))
+    const patchedRunById = new Map(patch.runs.map((run) => [run.id, run]))
+    const keptHydrated: Record<string, HydratedRunMessageEntry> = {}
+    for (const [runId, entry] of Object.entries(nextHydratedRunMessages)) {
+      if (!activityRetainedRunIds.has(runId)) continue
+      if (removedSet.has(entry.message.id)) continue
+      const msgChange = patchedById.get(entry.message.id)
+      if (
+        msgChange &&
+        (msgChange.mode === 'invalidate' ||
+          msgChange.message.contentRevision > entry.message.contentRevision ||
+          msgChange.message.state !== entry.message.state)
+      ) {
+        continue
+      }
+      const patchedRun = patchedRunById.get(runId) ?? runs.get(runId)
+      if (
+        patchedRun &&
+        ((patchedRun.responseMessageId && patchedRun.responseMessageId !== entry.message.id) ||
+          (isRunResponseComplete(patchedRun) && entry.message.state !== 'complete'))
+      ) {
+        continue
+      }
+      keptHydrated[runId] = entry
+    }
+    nextHydratedRunMessages = pruneHydratedRunMessages(keptHydrated, activityRetainedRunIds)
+  }
   const prunedActivities = pruneResidentActivityState({
     activities: retainedActivitiesPool,
     activityMeta,
     activityBodyResync,
     activitySegments,
-    retainedRunIds,
+    retainedRunIds: activityRetainedRunIds,
     protectedSegmentKeys: activeProtectedKeys,
   })
   // Derive activity resync targets from the finalized resident segments (including any newly
@@ -1855,14 +2121,6 @@ export function mergeConversationPatch(
       })
     }
   }
-  const retainedRuns = [...runs.values()].filter((run) => retainedRunIds.has(run.id))
-  const finalFanoutBatches = mergeFanoutBatches(
-    current.view.fanoutBatches,
-    undefined,
-    patch.fanoutBatch,
-    retainedRunIds,
-    retainedMessageIds,
-  )
   const finalTerminalPreStart = mergeTerminalPreStartDelegations(
     current.view.terminalPreStartDelegations,
     patch.terminalPreStartDelegations,
@@ -1923,6 +2181,7 @@ export function mergeConversationPatch(
         patch.collaborationNotification?.revision ?? current.view.collaborationRevision,
     },
     messageMeta,
+    hydratedRunMessages: nextHydratedRunMessages,
     activityMeta: prunedActivities.activityMeta,
     activityBodyResync: prunedActivities.activityBodyResync,
     activitySegments: prunedActivities.activitySegments,

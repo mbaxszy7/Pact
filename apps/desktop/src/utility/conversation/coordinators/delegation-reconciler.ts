@@ -2,6 +2,7 @@ import { orderReadySessions } from '@pact/agent-runtime'
 import { isDelegatedReader } from '@pact/contracts'
 import {
   LEAD_ROLE_ID,
+  isConcurrentReadDelegation,
   isDelegationResult,
   isDelegationEntryUnsettled,
   type AgentRun,
@@ -208,6 +209,8 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
     { runId?: string | null | undefined; delegationId?: string | null | undefined } | null
   >()
   const observed = new Set<string>()
+  const earlyAnchors = new Set<string>()
+  const pendingLeadIds = new Set<string>()
   const checkedParents = new Set<string>()
   const bookkeepingSessions = new Set<string>()
   const launchableBySession = new Map<string, ExecutableDelegationCandidate[]>()
@@ -241,11 +244,13 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
     if (
       candidate.fanoutBatchId &&
       candidate.resumeClaimedAt === null &&
+      isConcurrentReadDelegation(candidate) &&
       isDelegationResult(candidate) &&
       !observed.has(candidate.fanoutBatchId)
     ) {
       observed.add(candidate.fanoutBatchId)
-      core.triage?.observe(candidate.sessionId, candidate.fanoutBatchId)
+      const anchor = core.triage?.observe(candidate.sessionId, candidate.fanoutBatchId)
+      if (anchor) earlyAnchors.add(anchor)
     }
     const clarificationStatus = parseCandidateClarificationStatus(candidate.clarificationJson)
     if (
@@ -438,6 +443,7 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
       continue
     }
 
+    if (clarificationStatus === 'pending_lead') pendingLeadIds.add(candidate.id)
     const list = launchableBySession.get(candidate.sessionId)
     if (list) list.push(candidate)
     else launchableBySession.set(candidate.sessionId, [candidate])
@@ -460,6 +466,10 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
     return
   }
 
+  // Reserve a clarification slot before a due result can take the exclusive Lead slot.
+  if (pendingLeadIds.size)
+    for (const candidates of launchableBySession.values())
+      candidates.sort((a, b) => Number(pendingLeadIds.has(b.id)) - Number(pendingLeadIds.has(a.id)))
   // Pass 2: Fair round-robin refill across eligible sessions (1 launch per session per pass).
   const sessionOrder = orderReadySessions(
     [...launchableBySession.keys()],
@@ -634,7 +644,10 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
         if (isDelegationResult(candidate) && candidate.resumeClaimedAt === null) {
           const resumeBg = core.gate.delegationBackgroundAdmission(candidate, 'resume_prep')
           if (
-            core.gate.deferAutoResume(sessionId) ||
+            core.gate.deferAutoResume(
+              sessionId,
+              isConcurrentReadDelegation(candidate) ? candidate.fanoutBatchId : undefined,
+            ) ||
             host.isAdvancingOrPreparing(sessionId) ||
             resumeBg.kind === 'blocked' ||
             resumeBg.kind === 'deferred'
@@ -645,7 +658,10 @@ export function reconcilePendingDelegationSessions(host: DelegationReconcilerHos
             if (host.hasActivePreparationForBatch(sessionId, candidate.fanoutBatchId)) {
               continue
             }
-            if (!isBatchSettled(sessionId, candidate.fanoutBatchId)) {
+            if (
+              !earlyAnchors.has(candidate.id) &&
+              !isBatchSettled(sessionId, candidate.fanoutBatchId)
+            ) {
               continue
             }
           }

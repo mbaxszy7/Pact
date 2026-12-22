@@ -509,9 +509,8 @@ export class ClaudeTurnSession {
 
   private notifyBackgroundWorkIfChanged(): void {
     const next = this.backgroundWork()
-    const key = next
-      ? `${next}:${next === 'stoppable' && Boolean(this.liveSession?.backgroundHandoffHandler)}`
-      : undefined
+    const canHandoff = next === 'stoppable' && Boolean(this.liveSession?.backgroundHandoffHandler)
+    const key = next ? `${next}:${this.projectedBackgroundWork()}:${canHandoff}` : undefined
     if (key === this.lastNotifiedBackgroundState) return
     this.lastNotifiedBackgroundState = key
     try {
@@ -837,6 +836,15 @@ export class ClaudeTurnSession {
 
   private backgroundWork(): 'working' | 'stoppable' | undefined {
     this.syncLiveBackgroundHandoff()
+    return this.readBackgroundWork(true)
+  }
+
+  private projectedBackgroundWork(): 'working' | 'stoppable' | undefined {
+    // Only a persistent session presents the idle wait for the first wake frame.
+    return this.readBackgroundWork(Boolean(this.liveSession))
+  }
+
+  private readBackgroundWork(includeWakeLease: boolean): 'working' | 'stoppable' | undefined {
     if (this.actorExited || this.readerSettled || this.transportReleased) return undefined
     if (!this.terminalKnown) {
       if (this.nativeWork.activeTaskCount === 0) return undefined
@@ -850,7 +858,7 @@ export class ClaudeTurnSession {
     const activePhase =
       this.nativeWork.active ||
       this.wakeState !== 'idle' ||
-      this.postTerminalPhase === 'awaiting_wake' ||
+      (includeWakeLease && this.postTerminalPhase === 'awaiting_wake') ||
       this.postTerminalPhase === 'wake_running'
     if (!activePhase) return undefined
     return !this.nativeWork.isUnconfirmed &&
@@ -1380,6 +1388,7 @@ export class ClaudeTurnSession {
       executorId: this.nativeExecutorId,
       steer: (req, sig) => this.request.steer(req, sig),
       work: () => this.backgroundWork(),
+      projectedWork: () => this.projectedBackgroundWork(),
       stopWork: (sig) => this.stopBackgroundWork(sig),
     })
   }

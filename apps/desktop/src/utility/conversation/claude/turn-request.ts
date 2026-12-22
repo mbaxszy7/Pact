@@ -776,6 +776,7 @@ export class ClaudeTurnRequest {
     live: ClaudeLiveSession | undefined,
     peerServer: ReturnType<typeof createClaudeTurnMcpServer>,
   ) {
+    const { runPurpose } = this.owner.input
     return {
       canUseTool: live
         ? async (toolName, toolInput, options) => {
@@ -788,20 +789,24 @@ export class ClaudeTurnRequest {
             return live.owner.canUseTool(toolName, toolInput, options)
           }
         : this.buildCanUseTool(),
-      ...buildClaudeAllowedToolsOption({
-        ...this.owner.policy,
-        requestSessionTitle: Boolean(this.owner.input.promptEnvelope.requestSessionTitle),
-        subagentDepth: this.owner.input.subagentDepth ?? 0,
-        hasWorkflow: Boolean(this.owner.policy.workflow),
-        hasSourceReader: this.owner.hasSourceReader,
-        peerServer,
-        leadServerName: PACT_MCP_SERVER_NAMES.lead,
-        specialistReviewServerName: PACT_MCP_SERVER_NAMES.specialistReview,
-      }),
-      ...buildClaudeToolPermissionOptions({
-        ...this.owner.policy,
-        inputPermissionMode: this.owner.input.permissionMode,
-      }),
+      ...(runPurpose === 'incremental_triage'
+        ? { tools: [], strictMcpConfig: true, permissionMode: 'default' as const }
+        : {
+            ...buildClaudeAllowedToolsOption({
+              ...this.owner.policy,
+              requestSessionTitle: Boolean(this.owner.input.promptEnvelope.requestSessionTitle),
+              subagentDepth: this.owner.input.subagentDepth ?? 0,
+              hasWorkflow: Boolean(this.owner.policy.workflow),
+              hasSourceReader: this.owner.hasSourceReader,
+              peerServer,
+              leadServerName: PACT_MCP_SERVER_NAMES.lead,
+              specialistReviewServerName: PACT_MCP_SERVER_NAMES.specialistReview,
+            }),
+            ...buildClaudeToolPermissionOptions({
+              ...this.owner.policy,
+              inputPermissionMode: this.owner.input.permissionMode,
+            }),
+          }),
       onElicitation: live
         ? async (request, options) => {
             if (!live.owner) return { action: 'cancel' as const }
@@ -809,6 +814,7 @@ export class ClaudeTurnRequest {
           }
         : this.buildOnElicitation(),
       systemPrompt: buildClaudeSystemPromptOption({
+        runPurpose,
         workflow: this.owner.policy.workflow,
         authorization: this.owner.policy.authorization,
         leadReadOnly: this.owner.policy.effectiveReadOnly && this.owner.policy.isLeadRoot,

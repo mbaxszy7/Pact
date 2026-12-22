@@ -133,6 +133,7 @@ export function digestDelegateRoleInput(args: DelegateRoleInput): string {
         brief: args.brief ?? null,
         contextRefs: args.contextRefs ?? [],
         suggestedPaths: args.suggestedPaths ?? [],
+        deliveryMode: args.deliveryMode ?? 'with_batch',
         resumeDelegationId: args.resumeDelegationId ?? null,
       }),
     )
@@ -1847,7 +1848,7 @@ export class ClaudePlanCaptureCoordinator {
                   }
                 }
                 const sessionControlMatch =
-                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|read_task_result|cancel_task|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|list_task_results|read_task_result|cancel_task|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
                     hook.tool_name,
                   )
                 if (sessionControlMatch) {

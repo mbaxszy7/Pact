@@ -7,6 +7,18 @@ import {
   sessionPermissionModeSchema,
   type SessionPermissionMode,
 } from './execution-settings.js'
+import {
+  LEAD_ROLE_ID,
+  BUILTIN_ADVISOR_ROLE_ID,
+  roleCapabilitySchema,
+  turnWriteAccessSchema,
+  contextModeSchema,
+  type ContextMode,
+  type RoleCapability,
+  type TurnWriteAccess,
+} from './role-execution-policy.js'
+
+export * from './role-execution-policy.js'
 
 const utf8Encoder = new TextEncoder()
 const utf8ByteLength = (value: string): number => utf8Encoder.encode(value).byteLength
@@ -14,8 +26,6 @@ const utf8ByteLength = (value: string): number => utf8Encoder.encode(value).byte
 const roleAgentSchema = z.enum(AGENTS)
 type RoleAgentId = z.infer<typeof roleAgentSchema>
 
-export const LEAD_ROLE_ID = 'lead' as const
-export const BUILTIN_ADVISOR_ROLE_ID = 'builtin:advisor' as const
 export const BUILTIN_ADVISOR_SLUG = 'advisor' as const
 export const BUILTIN_ADVISOR_DEFAULT_NAME = 'Chief Advisor' as const
 export const BUILTIN_ADVISOR_DEFAULT_SPECIALTY =
@@ -127,7 +137,9 @@ export function buildDelegateRoleToolDescription(compactRoster?: string): string
       ? 'with file-editing roles disabled during planning.'
       : 'or 1 exclusive write role per turn.',
     'Give each call one narrow, self-contained scope. Specify requirements, constraints and acceptance tests in goal, doneCriteria and brief (16 KiB max). Cite suggestedPaths.',
-    'Writers retain their thread and get your brief and workspace updates. They read chat on demand. Read-only calls start fresh. Pass resumeDelegationId only to continue a completed read-only delegationId or direct resume_id. Workflow calls receive frozen evidence. End the turn after submitting. Pact resumes you after the batch settles.',
+    'Writers retain their thread and get your brief and workspace updates. They read chat on demand. Read-only calls start fresh. Pass resumeDelegationId only to continue a completed read-only delegationId or direct resume_id. Workflow calls receive frozen evidence. End the turn after submitting.',
+    'On ordinary main-session read-only calls, set deliveryMode: "on_result" for decisions that gate other work. Leave independent peers at "with_batch" (default). Pact can resume you early while peers continue, then deliver remaining results together. Single tasks resume immediately.',
+    'On ordinary Lead turns, use list_task_results to find finished tasks, then read_task_result with taskId and resultRevision.',
   ].join(' ')
   if (!compactRoster) return base
   const roleBadges: string[] = []
@@ -259,127 +271,6 @@ export function isReservedRoleSlug(slug: string): boolean {
   return RESERVED_ROLE_SLUG_SET.has(slug)
 }
 
-export const roleCapabilitySchema = z.enum(['read_only', 'write'])
-export type RoleCapability = z.infer<typeof roleCapabilitySchema>
-
-export const rolePersistenceSchema = z.enum(['persistent', 'ephemeral_cold'])
-export type RolePersistence = z.infer<typeof rolePersistenceSchema>
-
-export const roleThreadModeSchema = z.enum(['role_session', 'fresh_thread', 'resume_delegation'])
-export type RoleThreadMode = z.infer<typeof roleThreadModeSchema>
-
-export const contextModeSchema = z.enum(['clean_brief', 'incremental_handoff', 'brief_on_demand'])
-export type ContextMode = z.infer<typeof contextModeSchema>
-
-export type RoleInvocation =
-  | { readonly kind: 'lead' }
-  | {
-      readonly kind: 'direct'
-      readonly independentReview?: true | undefined
-      readonly resumeFromRunId?: string | undefined
-    }
-  | { readonly kind: 'delegated'; readonly resumeDelegationId?: string | undefined }
-  | { readonly kind: 'lead_clarification' }
-
-export interface RoleExecutionPolicyInput {
-  readonly roleId: string
-  readonly capability: RoleCapability
-  readonly turnWriteAccess: TurnWriteAccess
-  readonly invocation: RoleInvocation
-  readonly collaborationStage?: RolePersistenceContext['collaborationStage'] | null | undefined
-  readonly planReviewReply?: boolean | undefined
-  readonly strictFrozenReadOnly?: boolean | undefined
-  readonly isSideChat?: boolean | undefined
-}
-
-export type RoleExecutionPolicyResult =
-  | {
-      readonly ok: true
-      readonly threadMode: RoleThreadMode
-      readonly rolePersistence: RolePersistence
-      readonly contextMode: ContextMode
-      /** Whether the native CLI thread should persist on disk (non-ephemeral) for follow-up resume. */
-      readonly persistNativeThread: boolean
-      readonly syncWorkspace: boolean
-      readonly historyAccess: 'none' | 'search' | 'session_history' | 'workflow'
-    }
-  | {
-      readonly ok: false
-      readonly code: 'invalid_arguments'
-      readonly message: string
-      readonly nextStep: string
-    }
-
-const invalidRoleInvocation = (message: string) => ({
-  ok: false as const,
-  code: 'invalid_arguments' as const,
-  message,
-  nextStep: 'Start a fresh independent read-only review instead.',
-})
-
-export function resolveRoleExecutionPolicy(
-  input: RoleExecutionPolicyInput,
-): RoleExecutionPolicyResult {
-  const { invocation, capability, turnWriteAccess, roleId, collaborationStage } = input
-  const lead = invocation.kind === 'lead'
-  if ((lead || invocation.kind === 'lead_clarification') !== (roleId === LEAD_ROLE_ID))
-    return invalidRoleInvocation('The invocation does not match the assigned role.')
-  if (invocation.kind === 'lead_clarification')
-    return {
-      ok: true,
-      threadMode: 'fresh_thread',
-      rolePersistence: 'ephemeral_cold',
-      contextMode: 'incremental_handoff',
-      persistNativeThread: false,
-      syncWorkspace: false,
-      historyAccess: 'none',
-    }
-  const delegated = invocation.kind === 'delegated'
-  const independent = invocation.kind === 'direct' && invocation.independentReview
-  const resume = delegated
-    ? invocation.resumeDelegationId
-    : invocation.kind === 'direct'
-      ? invocation.resumeFromRunId
-      : undefined
-  const reader = capability === 'read_only' && turnWriteAccess === 'read_only' && !lead
-  const ordinary = !input.isSideChat && !input.strictFrozenReadOnly && !collaborationStage
-  if ((resume || independent) && (!reader || !ordinary || (resume && independent)))
-    return invalidRoleInvocation(
-      'Resuming a review thread or requesting an independent review requires an ordinary main-session read-only role. The two options are mutually exclusive.',
-    )
-  const rolePersistence = deriveRolePersistence(roleId, capability, turnWriteAccess, {
-    delegated,
-    collaborationStage: collaborationStage ?? undefined,
-    planReviewReply: input.planReviewReply,
-  })
-  const persistent = rolePersistence === 'persistent'
-  const threadMode = resume ? 'resume_delegation' : persistent ? 'role_session' : 'fresh_thread'
-  const contextMode = delegated
-    ? persistent
-      ? 'brief_on_demand'
-      : 'clean_brief'
-    : independent || resume
-      ? 'clean_brief'
-      : 'incremental_handoff'
-  const historyAccess =
-    delegated && collaborationStage
-      ? 'workflow'
-      : !ordinary || contextMode === 'clean_brief'
-        ? 'none'
-        : reader || delegated
-          ? 'session_history'
-          : 'search'
-  return {
-    ok: true,
-    threadMode,
-    rolePersistence,
-    contextMode,
-    persistNativeThread: persistent || (reader && ordinary),
-    syncWorkspace: persistent || !!resume || contextMode === 'incremental_handoff',
-    historyAccess,
-  }
-}
-
 export type DelegationStageRejectionReason =
   | 'write_conflict'
   | 'duplicate_resume'
@@ -427,9 +318,6 @@ export function formatStagedDelegationRejection(
       'End this Lead turn so Pact can execute the queued read-only specialists in parallel.',
   }
 }
-
-export const turnWriteAccessSchema = z.enum(['read_only', 'write'])
-export type TurnWriteAccess = z.infer<typeof turnWriteAccessSchema>
 
 export const roleIdSchema = z
   .string()
@@ -951,6 +839,35 @@ const MAX_SPECIALIST_OUTCOME_TAG_CHARS = 512
 const MAX_SPECIALIST_OUTCOME_REASON_CHARS = 160
 const TRAILING_OUTCOME_TAG_START = '<pact_outcome'
 
+function boundedOutcomeText(value: string): string {
+  const clean = value
+    .replaceAll(/[\t-\r\u0085]/gu, ' ')
+    .replaceAll(/[\p{Cc}\p{Cf}\p{Cs}\u034f]/gu, '')
+    .replaceAll(/\s+/gu, ' ')
+    .trim()
+  return sliceCodePoints(clean, MAX_SPECIALIST_OUTCOME_REASON_CHARS).trimEnd()
+}
+
+export function delegationOutcomeReason(
+  status: RoleDelegationStatus,
+  kind: DelegationOutcomeKind | null | undefined,
+  reason: string | null | undefined,
+): string | undefined {
+  if (status !== 'completed' || (kind !== 'partial' && kind !== 'blocked') || !reason)
+    return undefined
+  return boundedOutcomeText(reason) || undefined
+}
+
+const outcomeTextSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) =>
+      value.length <= MAX_SPECIALIST_OUTCOME_REASON_CHARS * 2 &&
+      value === boundedOutcomeText(value) &&
+      utf8ByteLength(JSON.stringify(value)) <= MAX_SPECIALIST_OUTCOME_REASON_CHARS * 4 + 2,
+  )
+
 function parseTrailingOutcomeTagSlice(text: string): {
   readonly stripped: string
   readonly tag?: SpecialistOutcomeTag | undefined
@@ -982,26 +899,22 @@ function parseTrailingOutcomeTagSlice(text: string): {
       parsedStatus = value.trim().toLowerCase()
     } else if (name === 'reason') {
       if (parsedReason !== undefined) return { stripped: text }
-      parsedReason = value.trim()
+      parsedReason = value
     } else {
       return { stripped: text }
     }
   }
   const normalizedStatus = normalizeDelegationOutcomeKind(parsedStatus)
   if (!normalizedStatus) return { stripped: text }
-  const reason = parsedReason
-    ? parsedReason.replaceAll(/\s+/gu, ' ').slice(0, MAX_SPECIALIST_OUTCOME_REASON_CHARS)
-    : undefined
+  // Only the exact, unmodified protocol attribute can carry a machine code.
+  const conflict = normalizedStatus === 'blocked' && parsedReason === 'brief_conflict'
+  const reason = !conflict && parsedReason ? boundedOutcomeText(parsedReason) : undefined
   const stripped = trimmed.slice(0, start).trimEnd()
   return {
     stripped,
     tag: {
       status: normalizedStatus,
-      ...(normalizedStatus === 'blocked' && parsedReason === 'brief_conflict'
-        ? { outcomeCode: 'brief_conflict' as const }
-        : reason
-          ? { reason }
-          : {}),
+      ...(conflict ? { outcomeCode: 'brief_conflict' as const } : reason ? { reason } : {}),
     },
   }
 }
@@ -1045,6 +958,7 @@ export interface AssistantDisplayProjection {
 }
 
 interface AssistantDisplayOptions {
+  readonly hasPrefix?: boolean
   readonly phase?: AssistantDisplayPhase
   readonly audience?: AssistantDisplayAudience
 }
@@ -1083,7 +997,7 @@ function isPartialControl(
 /** Only project a contiguous protocol suffix. Never use this tolerant view for settlement. */
 export function projectAssistantDisplay(
   text: string,
-  { phase = 'complete', audience = 'direct' }: AssistantDisplayOptions = {},
+  { phase = 'complete', audience = 'direct', hasPrefix = false }: AssistantDisplayOptions = {},
 ): AssistantDisplayProjection {
   const tailStart = Math.max(0, text.length - 8192)
   let tail = text.slice(tailStart).trimEnd()
@@ -1111,7 +1025,8 @@ export function projectAssistantDisplay(
       possibleFence &&
       (candidate.endsWith(possibleFence[1]!) ||
         possibleFence[0].trim() !== possibleFence[1] ||
-        (tailStart === 0 &&
+        (!hasPrefix &&
+          tailStart === 0 &&
           !/(?:^|\n)[ \t]*(?:```|~~~)/u.test(
             before.slice(0, before.length - fenceTail.length + possibleFence.index),
           )))
@@ -1384,6 +1299,10 @@ export function decodeDelegationResumeFailure(raw: string | null | undefined): {
   if (Object.hasOwn(LEGACY_RESUME_FAILURE_TEXT_TO_CODE, trimmed)) {
     return { code: LEGACY_RESUME_FAILURE_TEXT_TO_CODE[trimmed] }
   }
+  if (trimmed.startsWith('dispatch_not_started:')) {
+    const detail = trimmed.slice('dispatch_not_started:'.length).trim()
+    return { code: 'dispatch_not_started', ...(detail ? { detail } : {}) }
+  }
   if (trimmed.startsWith(WORKSPACE_RECORD_FAILURE_PREFIX)) {
     const detail = trimmed.slice(WORKSPACE_RECORD_FAILURE_PREFIX.length).trim()
     return {
@@ -1392,6 +1311,23 @@ export function decodeDelegationResumeFailure(raw: string | null | undefined): {
     }
   }
   return { detail: trimmed }
+}
+
+// Only durable safety, restart and breaker pauses extend to other deliveries.
+export function holdsFanoutBatch(row: {
+  resumeFailureReason?: string | null | undefined
+  resumeFailureCode?: DelegationResumeFailureCode | null | undefined
+  resumeFailedAt?: string | null | undefined
+  resumeLeadRunId?: string | null | undefined
+}) {
+  if (!row.resumeFailedAt || row.resumeLeadRunId) return false
+  if (
+    row.resumeFailureReason ===
+    'The saved specialist answer could not be read. Retry Lead resumption.'
+  )
+    return true
+  const code = row.resumeFailureCode ?? decodeDelegationResumeFailure(row.resumeFailureReason).code
+  return !!code && code !== 'dispatch_not_started'
 }
 
 export const MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS = 160
@@ -1419,6 +1355,7 @@ export const roleDelegationSummarySchema = z
     status: roleDelegationStatusSchema,
     outcomeKind: wireDelegationOutcomeKindSchema.nullable().optional(),
     outcomeCode: delegationOutcomeCodeSchema.optional(),
+    outcomeReason: outcomeTextSchema.optional(),
     approvalPrompt: roleDelegationApprovalPromptSchema.optional(),
     goal: z.string().min(1).max(240),
     doneCriteria: z.string().min(1).max(240),
@@ -1456,6 +1393,12 @@ export const roleDelegationSummarySchema = z
     'A brief conflict requires a completed blocked writer.',
   )
   .refine(
+    (value) =>
+      !value.outcomeReason ||
+      (value.status === 'completed' &&
+        (value.outcomeKind === 'partial' || value.outcomeKind === 'blocked')),
+  )
+  .refine(
     (value) => utf8ByteLength(JSON.stringify(value)) <= MAX_DELEGATION_SUMMARY_BYTES,
     `Role delegation summary must not exceed ${MAX_DELEGATION_SUMMARY_BYTES} UTF-8 bytes.`,
   )
@@ -1464,44 +1407,56 @@ export type RoleDelegationSummary = z.infer<typeof roleDelegationSummarySchema>
 export const MAX_FANOUT_MEMBER_GOAL_CHARS = 120
 const MAX_FANOUT_MEMBER_GOAL_JSON_BYTES = 160
 
-// Keep free-form diagnostics off compact projections.
-const fanoutTerminationReasonSchema = z.enum([
-  'role_definition_changed',
-  'role_retired',
-  'turn_superseded',
-  'user_declined',
-  'user_stopped',
-  'user_stopped_session',
-  'user_stopped_specialist',
-  'triage_redundant',
-  'lead_cancelled',
-  'user_stopped_role',
-  'authorization_revoked',
-])
 export function fanoutTerminationReason(reason: string | null | undefined) {
   if (!reason) return undefined
-  return fanoutTerminationReasonSchema.options.find((code) => code === reason)
+  return roleDelegationDeclineCodeSchema.options.find((code) => code === reason)
 }
 
-export const fanoutMemberProjectionSchema = z.strictObject({
-  roleId: roleIdSchema.optional(),
-  delegationId: z.string().uuid(),
-  ordinal: z.number().int().positive(),
-  roleSlug: roleSlugSchema,
-  agentId: roleAgentSchema,
-  status: roleDelegationStatusSchema,
-  goal: z.string().min(1).max(MAX_FANOUT_MEMBER_GOAL_CHARS).optional(),
-  specialistRunId: z.string().uuid().optional(),
-  clarificationStatus: z.enum(['pending_lead', 'pending_user', 'answered']).optional(),
-  outcomeKind: wireDelegationOutcomeKindSchema.optional(),
-  canSkip: z.boolean(),
-  skipped: z.boolean().optional(),
-  terminationReason: fanoutTerminationReasonSchema.optional(),
-  waitingForWriteLease: z.boolean().optional(),
-  cancelledBy: z.literal('lead').optional(),
-  cancelReason: z.string().max(120).optional(),
-})
+export const fanoutMemberProjectionSchema = z
+  .strictObject({
+    roleId: roleIdSchema.optional(),
+    delegationId: z.string().uuid(),
+    ordinal: z.number().int().positive(),
+    roleSlug: roleSlugSchema,
+    agentId: roleAgentSchema,
+    status: roleDelegationStatusSchema,
+    goal: z.string().min(1).max(MAX_FANOUT_MEMBER_GOAL_CHARS).optional(),
+    specialistRunId: z.string().uuid().optional(),
+    clarificationStatus: z.enum(['pending_lead', 'pending_user', 'answered']).optional(),
+    outcomeKind: wireDelegationOutcomeKindSchema.optional(),
+    outcomeReason: outcomeTextSchema.optional(),
+    conclusionPreview: outcomeTextSchema.optional(),
+    // Null explicitly clears a resident failure after Retry, even without a summary patch.
+    resumeFailedAt: z.string().datetime().nullable().optional(),
+    resumeFailureCode: delegationResumeFailureCodeSchema.optional(),
+    resumeFailureReason: z.string().max(MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS).optional(),
+    retryBlockedByBatch: z.boolean().optional(),
+    canSkip: z.boolean(),
+    skipped: z.boolean().optional(),
+    terminationReason: roleDelegationDeclineCodeSchema.optional(),
+    waitingForWriteLease: z.boolean().optional(),
+    cancelledBy: z.literal('lead').optional(),
+    cancelReason: z.string().max(120).optional(),
+  })
+  .refine(
+    (member) =>
+      (!member.conclusionPreview ||
+        (member.status === 'completed' && member.outcomeKind === 'done')) &&
+      (!member.outcomeReason ||
+        (member.status === 'completed' &&
+          (member.outcomeKind === 'partial' || member.outcomeKind === 'blocked'))),
+  )
 export type FanoutMemberProjection = z.infer<typeof fanoutMemberProjectionSchema>
+
+function sameFanoutSettlement(member: FanoutMemberProjection, previous: RoleDelegationSummary) {
+  return (
+    member.delegationId === previous.id &&
+    member.status === previous.status &&
+    (isDelegationResult(member) || member.status === 'cancelled') &&
+    (member.specialistRunId ?? null) === (previous.specialistRunId ?? null) &&
+    (!member.outcomeKind || member.outcomeKind === previous.outcomeKind)
+  )
+}
 
 export function fanoutDeclineCode(
   member: FanoutMemberProjection,
@@ -1510,7 +1465,7 @@ export function fanoutDeclineCode(
   if (member.skipped) return USER_SKIPPED_QUEUED_REASON
   return (
     member.terminationReason ??
-    (member.status === previous.status ? previous.declineCode : undefined)
+    (sameFanoutSettlement(member, previous) ? previous.declineCode : undefined)
   )
 }
 
@@ -1519,10 +1474,57 @@ export function fanoutDelegationDeclineFields(
   previous: RoleDelegationSummary,
 ): { readonly declineCode?: RoleDelegationDeclineCode; readonly declineReason?: string } {
   const declineCode = fanoutDeclineCode(member, previous)
-  const declineReason = member.status === previous.status ? previous.declineReason : undefined
+  const declineReason =
+    sameFanoutSettlement(member, previous) && declineCode === previous.declineCode
+      ? previous.declineReason
+      : undefined
   return {
     ...(declineCode ? { declineCode } : {}),
     ...(declineReason ? { declineReason } : {}),
+  }
+}
+
+/** Replace all prior settlement fields with this projection when reconciling a resident row. */
+export function fanoutDelegationSettlementFields(
+  member: FanoutMemberProjection,
+  previous: RoleDelegationSummary & Pick<FanoutMemberProjection, 'conclusionPreview'>,
+): Pick<
+  RoleDelegationSummary,
+  | 'outcomeKind'
+  | 'outcomeCode'
+  | 'outcomeReason'
+  | 'declineCode'
+  | 'declineReason'
+  | 'resumeFailedAt'
+  | 'resumeFailureReason'
+  | 'resumeFailureCode'
+  | 'resumeLeadRunId'
+> &
+  Pick<FanoutMemberProjection, 'conclusionPreview'> {
+  const failed = member.resumeFailedAt && !member.retryBlockedByBatch && isDelegationResult(member)
+  const recovery =
+    member.resumeFailedAt === undefined
+      ? {}
+      : {
+          resumeFailedAt: failed ? member.resumeFailedAt : null,
+          resumeFailureCode: failed ? (member.resumeFailureCode ?? null) : null,
+          resumeFailureReason: failed ? (member.resumeFailureReason ?? null) : null,
+          ...(failed ? { resumeLeadRunId: null } : {}),
+        }
+  if (!isDelegationResult(member) && member.status !== 'cancelled') return recovery
+  const fields = { ...fanoutDelegationDeclineFields(member, previous), ...recovery }
+  if (member.status !== 'completed') return fields
+  const prior = sameFanoutSettlement(member, previous) ? previous : undefined
+  const outcomeKind = member.outcomeKind ?? prior?.outcomeKind
+  if (!outcomeKind) return fields
+  const preview = member.conclusionPreview ?? prior?.conclusionPreview
+  const reason = member.outcomeReason ?? prior?.outcomeReason
+  return {
+    ...fields,
+    outcomeKind,
+    ...(outcomeKind === 'blocked' && prior?.outcomeCode ? { outcomeCode: prior.outcomeCode } : {}),
+    ...(outcomeKind === 'done' && preview ? { conclusionPreview: preview } : {}),
+    ...(outcomeKind !== 'done' && reason ? { outcomeReason: reason } : {}),
   }
 }
 
@@ -1535,11 +1537,23 @@ export const incrementalTriageSchema = z
   })
   .refine((v) => v.arrivedCount <= v.totalCount)
 export type IncrementalTriage = z.infer<typeof incrementalTriageSchema>
+// Host facts only. Each array is a subset of the same bounded fan-out.
+export interface DelegationBatchProgress {
+  readonly totalCount: number
+  readonly deliveredNow: readonly string[]
+  readonly alreadyDeliveredCount: number
+  readonly stillRunning: readonly { taskId: string; roleSlug: string }[]
+  readonly pendingCount: number
+  readonly cancelledCount: number
+}
+
 export const fanoutBatchProjectionSchema = z
   .strictObject({
     batchId: z.string().uuid(),
     parentRunId: z.string().uuid(),
     rootUserMessageId: z.string().uuid(),
+    acceptedCount: z.number().int().min(0).max(MAX_READ_ONLY_DELEGATIONS_PER_TURN).optional(),
+    deliveryUncertain: z.boolean().optional(),
     incrementalTriage: incrementalTriageSchema.optional(),
     members: z.array(fanoutMemberProjectionSchema).min(1).max(MAX_READ_ONLY_DELEGATIONS_PER_TURN),
   })
@@ -1556,6 +1570,12 @@ export const fanoutBatchProjectionSchema = z
       }
       seen.add(member.delegationId)
     }
+    if (value.acceptedCount !== undefined && value.acceptedCount > value.members.length)
+      ctx.addIssue({
+        code: 'custom',
+        path: ['acceptedCount'],
+        message: 'Accepted deliveries cannot exceed batch size.',
+      })
     if (utf8ByteLength(JSON.stringify(value)) > MAX_FANOUT_BATCH_PROJECTION_BYTES) {
       ctx.addIssue({
         code: 'custom',
@@ -1566,6 +1586,8 @@ export const fanoutBatchProjectionSchema = z
 export type FanoutBatchProjection = z.infer<typeof fanoutBatchProjectionSchema>
 
 export function buildBoundedFanoutBatchProjection(input: {
+  readonly acceptedCount?: number | undefined
+  readonly deliveryUncertain?: boolean | undefined
   readonly incrementalTriage?: IncrementalTriage | undefined
   readonly batchId: string
   readonly parentRunId: string
@@ -1582,7 +1604,7 @@ export function buildBoundedFanoutBatchProjection(input: {
       const trimmedGoal = member.goal?.trim()
       const boundedGoal = trimmedGoal
         ? truncateStringToJsonBytes(
-            sliceCodePoints(trimmedGoal, MAX_FANOUT_MEMBER_GOAL_CHARS),
+            sliceUtf16(trimmedGoal, MAX_FANOUT_MEMBER_GOAL_CHARS),
             MAX_FANOUT_MEMBER_GOAL_JSON_BYTES,
             '…',
           )
@@ -1595,12 +1617,36 @@ export function buildBoundedFanoutBatchProjection(input: {
         status: member.status,
         canSkip: member.canSkip,
       }
+      if (member.resumeFailedAt !== undefined) item.resumeFailedAt = member.resumeFailedAt
+      if (member.resumeFailedAt) {
+        if (member.resumeFailureCode) item.resumeFailureCode = member.resumeFailureCode
+        if (member.resumeFailureReason)
+          item.resumeFailureReason = sliceUtf16(
+            member.resumeFailureReason,
+            MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS,
+          )
+        if (member.retryBlockedByBatch) item.retryBlockedByBatch = true
+      }
       if (member.waitingForWriteLease) item.waitingForWriteLease = true
       if (member.roleId) item.roleId = member.roleId
       if (boundedGoal) item.goal = boundedGoal
       if (member.specialistRunId) item.specialistRunId = member.specialistRunId
       if (member.clarificationStatus) item.clarificationStatus = member.clarificationStatus
       if (member.outcomeKind) item.outcomeKind = member.outcomeKind
+      const reason = delegationOutcomeReason(
+        member.status,
+        member.outcomeKind,
+        member.outcomeReason,
+      )
+      if (reason) item.outcomeReason = reason
+      if (
+        member.status === 'completed' &&
+        member.outcomeKind === 'done' &&
+        member.conclusionPreview
+      ) {
+        const preview = boundedOutcomeText(member.conclusionPreview)
+        if (preview) item.conclusionPreview = preview
+      }
       if (member.skipped) item.skipped = true
       if (member.terminationReason) item.terminationReason = member.terminationReason
       if (member.cancelledBy === 'lead') {
@@ -1615,22 +1661,40 @@ export function buildBoundedFanoutBatchProjection(input: {
     parentRunId: input.parentRunId,
     rootUserMessageId: input.rootUserMessageId,
     members: boundedMembers,
+    ...(input.acceptedCount !== undefined ? { acceptedCount: input.acceptedCount } : {}),
+    ...(input.deliveryUncertain !== undefined
+      ? { deliveryUncertain: input.deliveryUncertain }
+      : {}),
     ...(input.incrementalTriage ? { incrementalTriage: input.incrementalTriage } : {}),
   }
-  if (utf8ByteLength(JSON.stringify(candidate)) <= MAX_FANOUT_BATCH_PROJECTION_BYTES) {
-    return fanoutBatchProjectionSchema.parse(candidate)
+  const excess = () => utf8ByteLength(JSON.stringify(candidate)) - MAX_FANOUT_BATCH_PROJECTION_BYTES
+  if (excess() > 0) {
+    for (const member of boundedMembers) {
+      delete member.conclusionPreview
+      delete member.outcomeReason
+      delete member.resumeFailureReason
+    }
+    if (excess() > 0) {
+      for (const member of boundedMembers) delete member.cancelReason
+    }
+    const over = excess()
+    if (over > 0) {
+      // Share the remaining JSON bytes equally. Reserve a code point and ellipsis for each goal.
+      const goals = boundedMembers.flatMap((member) => (member.goal ? [member.goal] : []))
+      const bytes = goals.reduce((sum, goal) => sum + utf8ByteLength(JSON.stringify(goal)), 0)
+      const cap = Math.max(9, Math.floor((bytes - over) / Math.max(1, goals.length)))
+      for (const member of boundedMembers) {
+        if (member.goal) member.goal = truncateStringToJsonBytes(member.goal, cap, '…')
+      }
+      if (excess() > 0) delete candidate.incrementalTriage
+      if (excess() > 0)
+        for (const member of boundedMembers)
+          if (member.retryBlockedByBatch) delete member.resumeFailureCode
+      if (excess() > 0) for (const member of boundedMembers) delete member.resumeFailureCode
+      if (excess() > 0) for (const member of boundedMembers) delete member.roleId
+    }
   }
-  // Deterministic fallback: drop optional goals if 16 full CJK entries ever approach 8 KiB.
-  const stripped: FanoutBatchProjection = {
-    ...candidate,
-    members: boundedMembers.map(({ goal: _goal, ...rest }) => rest),
-  }
-  if (utf8ByteLength(JSON.stringify(stripped)) > MAX_FANOUT_BATCH_PROJECTION_BYTES) {
-    for (const member of stripped.members) delete member.cancelReason
-  }
-  if (utf8ByteLength(JSON.stringify(stripped)) > MAX_FANOUT_BATCH_PROJECTION_BYTES)
-    delete stripped.incrementalTriage
-  return fanoutBatchProjectionSchema.parse(stripped)
+  return fanoutBatchProjectionSchema.parse(candidate)
 }
 
 export function defaultBuiltInAdvisorRole(
@@ -1722,65 +1786,6 @@ export function resolveConfiguredAgents(settings: {
   return [...unique]
 }
 
-export interface RolePersistenceContext {
-  readonly collaborationStage?:
-    | 'plan'
-    | 'plan_review'
-    | 'implement'
-    | 'code_review'
-    | 'collaborate'
-    | 'respond'
-    | 'repair'
-    | 'reply'
-    | undefined
-  readonly planReviewReply?: boolean | undefined
-  readonly delegated?: boolean | undefined
-}
-
-export function isPlanReviewReplyTurn(params: {
-  readonly targetRoleId: string
-  readonly collaboration:
-    | {
-        readonly kind: string
-        readonly stage: string
-        readonly reviewerRoleId?: string | null | undefined
-        readonly codeRunId?: string | null | undefined
-        readonly review?: { readonly stage?: string | null | undefined } | null | undefined
-      }
-    | null
-    | undefined
-  readonly replyDecisionStage?: string | null | undefined
-}): boolean {
-  const { collaboration, targetRoleId, replyDecisionStage } = params
-  return Boolean(
-    collaboration &&
-    collaboration.kind === 'plan' &&
-    collaboration.stage === 'reply' &&
-    targetRoleId === (collaboration.reviewerRoleId ?? BUILTIN_ADVISOR_ROLE_ID) &&
-    replyDecisionStage !== 'code_review' &&
-    (replyDecisionStage === 'plan_review' ||
-      collaboration.review?.stage === 'plan_review' ||
-      !collaboration.codeRunId),
-  )
-}
-
-export function deriveRolePersistence(
-  roleId: string,
-  capability: RoleCapability,
-  turnWriteAccess: TurnWriteAccess,
-  context?: RolePersistenceContext,
-): RolePersistence {
-  if (roleId === LEAD_ROLE_ID) return 'persistent'
-  if (capability === 'write' && turnWriteAccess === 'write') return 'persistent'
-  if (
-    !context?.delegated &&
-    (context?.collaborationStage === 'plan_review' || context?.planReviewReply === true)
-  ) {
-    return 'persistent'
-  }
-  return 'ephemeral_cold'
-}
-
 export const PACT_MCP_SERVER_NAMES = {
   lead: 'pact_lead',
   specialistReview: 'pact_specialist_review',
@@ -1844,6 +1849,11 @@ function sliceCodePoints(value: string, maxChars: number): string {
   return Array.from(value).slice(0, maxChars).join('')
 }
 
+// Existing .max() fields count UTF-16 units, including in mixed ASCII/emoji text.
+function sliceUtf16(value: string, maxChars: number): string {
+  return value.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/u, '')
+}
+
 function truncateStringToJsonBytes(value: string, maxJsonBytes: number, fallback: string): string {
   if (utf8ByteLength(JSON.stringify(value)) <= maxJsonBytes) return value
   if (maxJsonBytes <= 4) {
@@ -1884,6 +1894,7 @@ export function buildBoundedDelegationSummary(
     | 'resumeFailureReason'
     | 'resumeFailedAt'
     | 'outcomeKind'
+    | 'outcomeReason'
     | 'repoModifiedPaths'
     | 'repoModifiedCount'
     | 'contextMode'
@@ -1897,6 +1908,7 @@ export function buildBoundedDelegationSummary(
     readonly contextMode?: ContextMode | null | undefined
     readonly resumeFromDelegationId?: string | null | undefined
     readonly outcomeKind?: DelegationOutcomeKind | 'verified' | null | undefined
+    readonly outcomeReason?: string | null | undefined
     readonly approvalPrompt?: RoleDelegationApprovalPrompt | undefined
     readonly specialistRunId?: string | null | undefined
     readonly resumeLeadRunId?: string | null | undefined
@@ -1910,18 +1922,18 @@ export function buildBoundedDelegationSummary(
     readonly clarification?: DelegationClarification | null | undefined
   },
 ): RoleDelegationSummary {
-  const baseGoal = sliceCodePoints(input.goal.trim() || 'Delegated task', MAX_DELEGATION_GOAL_CHARS)
-  const baseDone = sliceCodePoints(
+  const baseGoal = sliceUtf16(input.goal.trim() || 'Delegated task', MAX_DELEGATION_GOAL_CHARS)
+  const baseDone = sliceUtf16(
     input.doneCriteria.trim() || 'Return concise verified summary.',
     MAX_DELEGATION_DONE_CRITERIA_CHARS,
   )
   const baseDecline = input.declineReason
-    ? sliceCodePoints(input.declineReason, MAX_DELEGATION_DECLINE_REASON_CHARS)
+    ? sliceUtf16(input.declineReason, MAX_DELEGATION_DECLINE_REASON_CHARS)
     : undefined
   const decodedResumeFailure = decodeDelegationResumeFailure(input.resumeFailureReason)
   const baseResumeFailureCode = input.resumeFailureCode ?? decodedResumeFailure.code
   const baseResumeFailure = decodedResumeFailure.detail
-    ? sliceCodePoints(decodedResumeFailure.detail, MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS) ||
+    ? sliceUtf16(decodedResumeFailure.detail, MAX_DELEGATION_RESUME_FAILURE_REASON_CHARS) ||
       undefined
     : undefined
   const normalizedModifiedPaths: string[] = []
@@ -1930,7 +1942,7 @@ export function buildBoundedDelegationSummary(
     for (const rawPath of input.repoModifiedPaths) {
       if (normalizedModifiedPaths.length >= MAX_DELEGATION_REPO_MODIFIED_PATHS) break
       if (rawPath.length === 0) continue
-      const bounded = sliceCodePoints(rawPath, MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS)
+      const bounded = sliceUtf16(rawPath, MAX_DELEGATION_REPO_MODIFIED_PATH_CHARS)
       const nextBytes =
         pathsBytes +
         (normalizedModifiedPaths.length > 0 ? 1 : 0) +
@@ -1956,7 +1968,7 @@ export function buildBoundedDelegationSummary(
         ...(input.clarification.options?.length
           ? {
               options: input.clarification.options.slice(0, 4).map((opt) => {
-                const label = sliceCodePoints(opt.label.trim() || 'Option', 120)
+                const label = sliceUtf16(opt.label.trim() || 'Option', 120)
                 return opt.recommended ? { label, recommended: true } : { label }
               }),
             }
@@ -1969,6 +1981,11 @@ export function buildBoundedDelegationSummary(
     : undefined
 
   const normalizedOutcomeKind = normalizeDelegationOutcomeKind(input.outcomeKind)
+  const outcomeReason = delegationOutcomeReason(
+    input.status,
+    normalizedOutcomeKind,
+    input.outcomeReason,
+  )
   const summary: RoleDelegationSummary = {
     id: input.id,
     sessionId: input.sessionId,
@@ -1978,10 +1995,7 @@ export function buildBoundedDelegationSummary(
     turnSequenceOrdinal: input.turnSequenceOrdinal,
     targetRoleId: input.targetRoleId,
     targetRoleSlug: input.targetRoleSlug,
-    targetRoleDisplayName: sliceCodePoints(
-      input.targetRoleDisplayName,
-      MAX_ROLE_DISPLAY_NAME_CHARS,
-    ),
+    targetRoleDisplayName: sliceUtf16(input.targetRoleDisplayName, MAX_ROLE_DISPLAY_NAME_CHARS),
     targetRoleRevision: input.targetRoleRevision,
     targetAgentId: input.targetAgentId,
     capability: input.capability,
@@ -1992,6 +2006,7 @@ export function buildBoundedDelegationSummary(
       : {}),
     status: input.status,
     ...(normalizedOutcomeKind ? { outcomeKind: normalizedOutcomeKind } : {}),
+    ...(outcomeReason ? { outcomeReason } : {}),
     ...(normalizedOutcomeKind === 'blocked' &&
     input.status === 'completed' &&
     input.capability === 'write' &&
@@ -2013,7 +2028,7 @@ export function buildBoundedDelegationSummary(
     ...(input.declineCode === 'lead_cancelled'
       ? {
           cancelledBy: 'lead' as const,
-          ...(baseDecline ? { cancelReason: baseDecline.slice(0, 120) } : {}),
+          ...(baseDecline ? { cancelReason: sliceUtf16(baseDecline, 120) } : {}),
         }
       : baseDecline
         ? { declineReason: baseDecline }
@@ -2031,6 +2046,14 @@ export function buildBoundedDelegationSummary(
   let excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
   if (excess <= 0) return summary
 
+  if (summary.outcomeReason) {
+    const available = utf8ByteLength(JSON.stringify(summary.outcomeReason)) - excess
+    if (available >= 9)
+      summary.outcomeReason = truncateStringToJsonBytes(summary.outcomeReason, available, '…')
+    else delete summary.outcomeReason
+    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    if (excess <= 0) return summary
+  }
   if (summary.cancelReason) {
     delete summary.cancelReason
     excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
@@ -2162,7 +2185,11 @@ export function buildBoundedDelegationSummary(
   return summary
 }
 
+export const delegationDeliveryModeSchema = z.enum(['on_result', 'with_batch'])
+export type DelegationDeliveryMode = z.infer<typeof delegationDeliveryModeSchema>
+
 export const delegateRoleInputShape = {
+  deliveryMode: delegationDeliveryModeSchema.default('with_batch'),
   roleSlug: roleSlugSchema,
   goal: z
     .string()
@@ -2227,7 +2254,7 @@ export const delegateRoleInputShape = {
 } as const
 
 export const delegateRoleInputSchema = z.strictObject(delegateRoleInputShape)
-export type DelegateRoleInput = z.infer<typeof delegateRoleInputSchema>
+export type DelegateRoleInput = z.input<typeof delegateRoleInputSchema>
 
 export const delegateRoleErrorCodeSchema = z.enum([
   'invalid_arguments',

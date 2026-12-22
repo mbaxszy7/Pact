@@ -1,6 +1,7 @@
 import type { AgentRun, RuntimeAgentId, RoleDelegationDeclineCode } from '@pact/contracts'
 
 import {
+  holdsFanoutBatch,
   decodeDelegationResumeFailure,
   isConfirmedUnstartedRunFields,
   isDelegationResult,
@@ -9,6 +10,7 @@ import {
   isOrdinaryLeadActor,
   isDelegatedReader,
   isWorkspaceWriter,
+  synthesisParticipant,
   type ExecutionActor,
   type FanoutParticipant,
   MAX_DELEGATED_READ_ONLY_CONCURRENCY,
@@ -16,6 +18,7 @@ import {
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
+import { admissionActor } from '../active-execution-registry'
 import { type AdmissionClass } from '../conversation-types'
 
 interface PrepSlotEntry {
@@ -37,6 +40,7 @@ export interface PrepSlotHandle {
 }
 
 export interface PrepSlotOptions {
+  readonly synthesisFanoutBatchId?: string | null | undefined
   readonly identity?: string | undefined
   readonly delegationId?: string | undefined
   readonly fanoutBatchId?: string | null | undefined
@@ -50,6 +54,10 @@ export interface PrepSlotAdmissionHost {
   readonly availableSlots: (admissionClass: AdmissionClass, sessionId: string) => number
   readonly activeExecutionsForSession: (sessionId: string) => ReadonlyArray<{
     readonly run: ExecutionActor
+    readonly synthesisFanoutBatchId?: string | undefined
+    readonly stopRequested?: boolean | undefined
+    readonly isSideChat?: boolean | undefined
+    readonly abortController?: AbortController
   }>
   readonly onSlotReleased?: () => void
 }
@@ -144,12 +152,22 @@ export class DelegationPrepSlotPool {
     includePreparing: boolean,
     reader = false,
     writer = false,
+    batchId?: string | null,
   ): FanoutParticipant[] {
-    const participants = this.host
-      .activeExecutionsForSession(sessionId)
+    const active = this.host.activeExecutionsForSession(sessionId)
+    const besideSynthesis =
+      reader && batchId && active.some(({ run }) => run.runPurpose === 'delegation_synthesis')
+    if (
+      besideSynthesis &&
+      active.some((entry) => !synthesisParticipant(admissionActor(entry), sessionId, batchId))
+    )
+      return [{ actor: 'exclusive' }]
+    const participants = active
       .filter(({ run }) =>
         reader
-          ? !isOrdinaryLeadActor(run) && !isWorkspaceWriter(run)
+          ? !isOrdinaryLeadActor(run) &&
+            !isWorkspaceWriter(run) &&
+            !(besideSynthesis && run.runPurpose === 'delegation_synthesis')
           : !writer || !isDelegatedReader(run),
       )
       .map(({ run }) => fanoutParticipant(run))
@@ -165,6 +183,19 @@ export class DelegationPrepSlotPool {
       availableOverride ?? Infinity,
       this.host.availableSlots(options?.admissionClass ?? 'background', sessionId),
     )
+    const synthesisBatch = options?.synthesisFanoutBatchId
+    if (options?.lead && synthesisBatch) {
+      const active = this.host.activeExecutionsForSession(sessionId)
+      return (
+        available > 0 &&
+        !this.hasSession(sessionId) &&
+        active.length <= MAX_DELEGATED_READ_ONLY_CONCURRENCY &&
+        active.every(
+          (entry) =>
+            synthesisParticipant(admissionActor(entry), sessionId, synthesisBatch) === 'reader',
+        )
+      )
+    }
     return (
       available > 0 &&
       canJoinFanout(
@@ -173,6 +204,7 @@ export class DelegationPrepSlotPool {
           true,
           !options?.lead && options?.turnWriteAccess === 'read_only',
           !options?.lead && options?.turnWriteAccess === 'write',
+          options?.fanoutBatchId,
         ),
         preparingParticipant(options),
       )
@@ -267,6 +299,7 @@ export class DelegationPrepSlotPool {
         false,
         turnWriteAccess === 'read_only',
         turnWriteAccess === 'write',
+        fanoutBatchId,
       ),
       preparingParticipant({ fanoutBatchId, turnWriteAccess }),
     )
@@ -335,10 +368,11 @@ export function hasOwnFanoutBatchDrainingInCore(
   core: ConversationRuntimeCore,
   sessionId: string,
   fanoutBatchId: string,
+  activeReaderIds: readonly string[] = [],
 ): boolean {
   const siblings = core.conversations.listDelegationsForFanoutBatch(sessionId, fanoutBatchId)
   for (const sibling of siblings) {
-    if (!sibling.specialistRunId) continue
+    if (!sibling.specialistRunId || activeReaderIds.includes(sibling.specialistRunId)) continue
     if (core.executor.isFinalizingWorkspaceChanges(sibling.specialistRunId)) return true
     const specialistRun = core.conversations.findRun(sibling.specialistRunId)
     if (!specialistRun || specialistRun.nativeEffectsState === 'unknown') continue
@@ -353,7 +387,7 @@ export function hasOwnFanoutBatchDrainingInCore(
     }
   }
   for (const [obsRunId, owner] of core.nativeObservations.entries()) {
-    if (owner.sessionId !== sessionId) continue
+    if (owner.sessionId !== sessionId || activeReaderIds.includes(obsRunId)) continue
     const obsRun = core.conversations.findRun(obsRunId)
     if (
       !obsRun ||
@@ -456,15 +490,11 @@ export function evaluateRetryResumePreflight(input: {
         existingDelegation.fanoutBatchId,
       )
     : [existingDelegation]
-  const hasLiveOrDispatchedResumeLead = siblings.some((sibling) => {
-    if (typeof sibling.resumeLeadRunId !== 'string' || sibling.resumeLeadRunId.length === 0) {
-      return false
-    }
-    const linkedRun = input.core.conversations.findRun(sibling.resumeLeadRunId)
-    return !input.isUnstartedTerminal(linkedRun)
-  })
+  const linked = existingDelegation.resumeLeadRunId
+  const hasLiveOrDispatchedResumeLead =
+    linked && !input.isUnstartedTerminal(input.core.conversations.findRun(linked))
   const pauseKey = input.retryResumeKey(input.sessionId, existingDelegation)
-  if (input.activeRetryResumes.has(pauseKey) || hasLiveOrDispatchedResumeLead) {
+  if (input.activeRetryResumes.has(input.delegationId) || hasLiveOrDispatchedResumeLead) {
     return 'idempotent_hit'
   }
   if (input.isBreakerAutoPaused(input.sessionId)) {
@@ -530,13 +560,7 @@ export function findHeldFanoutBatchSibling<
     readonly resumeLeadRunId?: string | null | undefined
   },
 >(siblings: readonly T[]): T | undefined {
-  return siblings.find(
-    (entry) =>
-      isDelegationResult(entry) &&
-      entry.resumeFailedAt !== null &&
-      entry.resumeFailedAt !== undefined &&
-      (entry.resumeLeadRunId === null || entry.resumeLeadRunId === undefined),
-  )
+  return siblings.find((entry) => isDelegationResult(entry) && holdsFanoutBatch(entry))
 }
 
 export type ReconciledReadOnlyAudit =

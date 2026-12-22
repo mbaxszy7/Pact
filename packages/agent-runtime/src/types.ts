@@ -107,6 +107,8 @@ export interface AgentAdapter {
   isBackgroundWakeRunning?(runId: string, executorId: string): boolean
   /** Observable work retained by this exact executor after its root reply ends. */
   backgroundWork?(runId: string, executorId: string): 'working' | 'stoppable' | undefined
+  /** Presentation only. An executor may retain a wake lease without visible work. */
+  projectedBackgroundWork?(runId: string, executorId: string): 'working' | 'stoppable' | undefined
   /** Send native cancellation to that owner. The observation still proves settlement. */
   stopBackgroundWork?(runId: string, executorId: string, signal: AbortSignal): Promise<void>
   /**
@@ -366,6 +368,7 @@ export interface RunEffectsSink {
 }
 
 export interface AgentDelegationEnqueueInput {
+  readonly deliveryMode?: import('@pact/contracts').DelegationDeliveryMode | undefined
   readonly nativeCallId: string
   readonly roleSlug: string
   readonly goal: string
@@ -422,6 +425,10 @@ export interface RunInteractionPort {
 }
 
 export interface RunTaskControlPort {
+  listTaskResults(
+    input: unknown,
+    signal?: AbortSignal,
+  ): import('@pact/contracts').ListTaskResultsResult
   readTaskResult(
     input: unknown,
     signal?: AbortSignal,

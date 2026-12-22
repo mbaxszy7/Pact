@@ -7,6 +7,7 @@ import type {
   ConversationMessage,
   ConversationPage,
   ConversationPatch,
+  FanoutBatchProjection,
   RoleDelegationSummary,
 } from '@pact/contracts'
 
@@ -1891,5 +1892,334 @@ describe('turn timeline historical merge guards', () => {
     const exited = mergeMessagePage(current, normalPage, 'around')
     expect(exited.sourceMessageId).toBeUndefined()
     expect(exited.view.messages.map((item) => item.id)).toEqual([user.id, replacementReply.id])
+  })
+
+  it('clears stale outcomeReason/outcomeKind/outcomeCode on completed->running reopen (Stage 3 F2), preserves acceptedCount against stale pages, and keeps concurrent live batches on targeted patches (M6)', () => {
+    const user = message(1, 'Run fanout')
+    const parentRunId = crypto.randomUUID()
+    const batchAId = crypto.randomUUID()
+    const batchBId = crypto.randomUUID()
+    const delA1 = crypto.randomUUID()
+    const delA2 = crypto.randomUUID()
+    const delB1 = crypto.randomUUID()
+    const runOldId = crypto.randomUUID()
+    const runNewId = crypto.randomUUID()
+
+    const partialDelegation: RoleDelegationSummary = {
+      id: delA1,
+      sessionId,
+      rootUserMessageId: user.id,
+      parentRunId,
+      fanoutBatchId: batchAId,
+      turnSequenceOrdinal: 1,
+      targetRoleId: 'role-triage',
+      targetRoleSlug: 'triage',
+      targetRoleDisplayName: 'Triage',
+      targetRoleRevision: 1,
+      targetAgentId: 'claude',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      goal: 'Audit module A',
+      doneCriteria: 'Report findings',
+      status: 'completed',
+      specialistRunId: runOldId,
+      outcomeKind: 'blocked',
+      outcomeCode: 'brief_conflict',
+      outcomeReason: 'Old stale blocked reason',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const batchAInitial: FanoutBatchProjection = {
+      batchId: batchAId,
+      parentRunId,
+      rootUserMessageId: user.id,
+      acceptedCount: 1,
+      members: [
+        {
+          delegationId: delA1,
+          ordinal: 1,
+          roleSlug: 'triage',
+          agentId: 'claude',
+          status: 'completed',
+          specialistRunId: runOldId,
+          outcomeKind: 'blocked',
+          outcomeReason: 'Old stale blocked reason',
+          canSkip: false,
+        },
+        {
+          delegationId: delA2,
+          ordinal: 2,
+          roleSlug: 'advisor',
+          agentId: 'claude',
+          status: 'running',
+          canSkip: false,
+        },
+      ],
+    }
+
+    const p0 = page([user], { observationSequence: 10 })
+    p0.runs = [
+      {
+        id: runOldId,
+        sessionId,
+        userMessageId: user.id,
+        agentId: 'claude',
+        roleId: 'role-triage',
+        roleSlug: 'triage',
+        delegationId: delA1,
+        fanoutBatchId: batchAId,
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        contextMode: 'clean_brief',
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+    ]
+    p0.header.delegations = [partialDelegation]
+    p0.header.fanoutBatch = batchAInitial
+    p0.fanoutBatches = [batchAInitial]
+    let w = windowFromPage(p0)
+    expect(w.view.delegations?.find((d) => d.id === delA1)?.outcomeReason).toBe(
+      'Old stale blocked reason',
+    )
+
+    // Stage 3 F2 hard gate: completed -> running reopen MUST leave zero stale outcomeKind, outcomeCode, or outcomeReason!
+    const reopenedBatchA: FanoutBatchProjection = {
+      ...batchAInitial,
+      acceptedCount: 1,
+      members: [
+        {
+          delegationId: delA1,
+          ordinal: 1,
+          roleSlug: 'triage',
+          agentId: 'claude',
+          status: 'running',
+          specialistRunId: runNewId,
+          canSkip: false,
+        },
+        batchAInitial.members[1]!,
+      ],
+    }
+    w = mergeConversationPatch(w, {
+      ...patch(11),
+      fanoutBatch: reopenedBatchA,
+    }).window
+    const reopened = w.view.delegations?.find((d) => d.id === delA1)
+    expect(reopened?.status).toBe('running')
+    expect(reopened?.specialistRunId).toBe(runNewId)
+    expect(reopened?.outcomeKind).toBeUndefined()
+    expect(reopened?.outcomeCode).toBeUndefined()
+    expect(reopened?.outcomeReason).toBeUndefined()
+
+    // Concurrent live batch B arriving as targeted patch.fanoutBatch MUST NOT evict still-live batch A!
+    const batchB: FanoutBatchProjection = {
+      batchId: batchBId,
+      parentRunId: crypto.randomUUID(),
+      rootUserMessageId: user.id,
+      acceptedCount: 0,
+      members: [
+        {
+          delegationId: delB1,
+          ordinal: 1,
+          roleSlug: 'security',
+          agentId: 'codex',
+          status: 'running',
+          canSkip: false,
+        },
+      ],
+    }
+    w = mergeConversationPatch(w, {
+      ...patch(12),
+      fanoutBatch: batchB,
+    }).window
+    expect(w.view.fanoutBatches?.some((b) => b.batchId === batchAId)).toBe(true)
+    expect(w.view.fanoutBatches?.some((b) => b.batchId === batchBId)).toBe(true)
+
+    // Late older page with acceptedCount: 0 MUST NOT regress newer acceptedCount: 1 on batchA!
+    const staleOlderPage = page([user], { observationSequence: 9 })
+    staleOlderPage.fanoutBatches = [{ ...batchAInitial, acceptedCount: 0 }]
+    const afterOlder = mergeMessagePage(w, staleOlderPage, 'older')
+    expect(afterOlder.view.fanoutBatches?.find((b) => b.batchId === batchAId)?.acceptedCount).toBe(
+      1,
+    )
+
+    // Explicit fanoutBatch: null still clears stale live batches.
+    const cleared = mergeConversationPatch(w, { ...patch(13), fanoutBatch: null }).window
+    expect(cleared.view.fanoutBatches).toBeUndefined()
+
+    // B3: pre-first-char failed solo worker run + settled fan-out failed member specialistRunId survive mergeConversationPatch after Lead resumes.
+    const soloFailRunId = crypto.randomUUID()
+    const soloFailDelId = crypto.randomUUID()
+    const leadResumeId = crypto.randomUUID()
+    const soloFailRun: AgentRun = {
+      id: soloFailRunId,
+      sessionId,
+      userMessageId: user.id,
+      agentId: 'codex',
+      roleId: 'role-perf',
+      roleSlug: 'perf',
+      delegationId: soloFailDelId,
+      status: 'failed',
+      failureKind: 'agent_process_crash',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      contextMode: 'clean_brief',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const leadResumeRun: AgentRun = {
+      id: leadResumeId,
+      sessionId,
+      userMessageId: user.id,
+      agentId: 'claude',
+      status: 'completed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      contextMode: 'incremental_handoff',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const settledFailedBatch: FanoutBatchProjection = {
+      batchId: batchAId,
+      parentRunId,
+      rootUserMessageId: user.id,
+      acceptedCount: 1,
+      members: [
+        {
+          delegationId: delA1,
+          ordinal: 1,
+          roleSlug: 'triage',
+          agentId: 'claude',
+          status: 'failed',
+          specialistRunId: runOldId,
+          terminationReason: 'quota_or_rate_limit',
+          canSkip: false,
+        },
+      ],
+    }
+    const afterLeadResume = mergeConversationPatch(w, {
+      ...patch(14),
+      runs: [soloFailRun, leadResumeRun],
+      fanoutBatch: settledFailedBatch,
+    }).window
+    expect(afterLeadResume.view.runs.some((r) => r.id === soloFailRunId)).toBe(true)
+    expect(afterLeadResume.view.runs.some((r) => r.id === runOldId)).toBe(true)
+
+    // Same-incarnation replacement page keeps resident zero-output terminal specialist run even when page.runs omits it,
+    // and never resurrects a stale running snapshot whose member is now settled.
+    const staleRunningId = crypto.randomUUID()
+    const withStaleRunning = mergeConversationPatch(afterLeadResume, {
+      ...patch(14.5),
+      runs: [
+        {
+          ...soloFailRun,
+          id: staleRunningId,
+          status: 'running',
+        },
+      ],
+    }).window
+    const sameIncPage = page([user], { observationSequence: 15 })
+    sameIncPage.header.latestRun = leadResumeRun
+    sameIncPage.runs = [leadResumeRun]
+    sameIncPage.fanoutBatches = [
+      {
+        ...settledFailedBatch,
+        members: [
+          ...settledFailedBatch.members,
+          {
+            delegationId: crypto.randomUUID(),
+            ordinal: 2,
+            roleSlug: 'stale',
+            agentId: 'codex',
+            status: 'completed',
+            specialistRunId: staleRunningId,
+            canSkip: false,
+          },
+        ],
+      },
+    ]
+    const sameIncarnationPage = mergeMessagePage(withStaleRunning, sameIncPage, 'around')
+    expect(sameIncarnationPage.view.runs.some((r) => r.id === soloFailRunId)).toBe(true)
+    expect(sameIncarnationPage.view.runs.some((r) => r.id === runOldId)).toBe(true)
+    expect(sameIncarnationPage.view.runs.some((r) => r.id === staleRunningId)).toBe(false)
+
+    // Cross-incarnation replacement page must NOT carry over old run objects from the prior incarnation.
+    const nextIncPage = page([user], { observationSequence: 1, pageIncarnation: 'inc-2' })
+    nextIncPage.header.latestRun = leadResumeRun
+    nextIncPage.runs = [leadResumeRun]
+    nextIncPage.fanoutBatches = [settledFailedBatch]
+    const nextIncarnationPage = mergeMessagePage(afterLeadResume, nextIncPage, 'around')
+    expect(nextIncarnationPage.view.runs.some((r) => r.id === soloFailRunId)).toBe(false)
+    expect(nextIncarnationPage.view.runs.some((r) => r.id === runOldId)).toBe(false)
+
+    // mergeActivityPage hydrates an omitted zero-output specialist run & delegation for a resident fan-out batch,
+    // while rejecting a non-resident run outside resident messages/batches.
+    const omittedRunId = crypto.randomUUID()
+    const omittedDelId = crypto.randomUUID()
+    const basePageWithOmitted = page([user], { observationSequence: 16 })
+    basePageWithOmitted.runs = [leadResumeRun]
+    basePageWithOmitted.fanoutBatches = [
+      {
+        ...settledFailedBatch,
+        members: [
+          {
+            delegationId: omittedDelId,
+            ordinal: 1,
+            roleSlug: 'audit',
+            agentId: 'codex',
+            status: 'failed',
+            specialistRunId: omittedRunId,
+            terminationReason: 'agent_process_crash',
+            canSkip: false,
+          },
+        ],
+      },
+    ]
+    const omittedWindow = windowFromPage(basePageWithOmitted)
+    expect(omittedWindow.view.runs.some((r) => r.id === omittedRunId)).toBe(false)
+    const hydrated = mergeActivityPage(omittedWindow, {
+      scope: 'activities',
+      sessionId,
+      observation: omittedWindow.view.observation,
+      runId: omittedRunId,
+      segmentOrdinal: 0,
+      activities: [],
+      truncated: false,
+      run: {
+        ...soloFailRun,
+        id: omittedRunId,
+        delegationId: omittedDelId,
+        fanoutBatchId: batchAId,
+        failureMessage: 'Process exited early',
+      },
+    })
+    expect(hydrated?.view.runs.find((r) => r.id === omittedRunId)?.failureMessage).toBe(
+      'Process exited early',
+    )
+    const nonResidentRunId = crypto.randomUUID()
+    expect(
+      mergeActivityPage(omittedWindow, {
+        scope: 'activities',
+        sessionId,
+        observation: omittedWindow.view.observation,
+        runId: nonResidentRunId,
+        segmentOrdinal: 0,
+        activities: [],
+        truncated: false,
+        run: {
+          ...soloFailRun,
+          id: nonResidentRunId,
+          userMessageId: crypto.randomUUID(),
+          delegationId: crypto.randomUUID(),
+        },
+      }),
+    ).toBeUndefined()
   })
 })

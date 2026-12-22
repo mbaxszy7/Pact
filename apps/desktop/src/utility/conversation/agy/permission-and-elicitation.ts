@@ -480,6 +480,7 @@ export function agyElicitationRequest(params: Record<string, unknown>): NativeUs
 }
 
 export function buildAgyTurnSystemAppend(params: {
+  readonly runPurpose?: AgentRunInput['runPurpose']
   readonly workflow: CollaborationTask | undefined
   readonly authorization: CollaborationTurnAuthorization | undefined
   readonly readOnlyStage: boolean
@@ -494,6 +495,8 @@ export function buildAgyTurnSystemAppend(params: {
   readonly includedRoster: string | undefined
   readonly systemPromptMeta: Record<string, unknown>
 } {
+  if (params.runPurpose === 'incremental_triage')
+    return { systemAppend: '', systemPromptMeta: {}, includedRoster: undefined }
   const {
     workflow,
     authorization,

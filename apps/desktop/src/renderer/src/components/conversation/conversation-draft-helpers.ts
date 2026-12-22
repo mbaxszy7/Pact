@@ -32,6 +32,9 @@ import { unwrapRpcResult } from '../../rpc-result'
 import {
   activitySegmentKey,
   collectActiveProtectedSegmentKeys,
+  collectRetainedActivityRunIds,
+  getValidHydratedRunMessage,
+  isRunResponseComplete,
   MAX_RESIDENT_ACTIVITY_SEGMENTS,
   nativeInputRequests,
   pruneResidentActivityState,
@@ -631,12 +634,17 @@ export function applyActivityReadingWindowUpdate(params: {
       lastUsedAt: clock,
     }
   }
+  const retainedRunIds = collectRetainedActivityRunIds(
+    current.view.runs,
+    current.view.fanoutBatches,
+  )
   const pruned = pruneResidentActivityState({
     activities: current.view.activities,
     activityMeta: current.activityMeta,
     activityBodyResync: current.activityBodyResync,
     activitySegments: nextSegments,
-    retainedRunIds: new Set(current.view.runs.map((run) => run.id)),
+    retainedRunIds,
+    protectedSegmentKey: reading ? key : undefined,
     protectedSegmentKeys: activeKeys,
   })
   return {
@@ -650,6 +658,214 @@ export function applyActivityReadingWindowUpdate(params: {
       activitySegments: pruned.activitySegments,
       activitySegmentClock: clock,
     },
+  }
+}
+
+export function needsRunOrReportHydration(window: ConversationWindow, runId: string): boolean {
+  const run = window.view.runs.find((candidate) => candidate.id === runId)
+  if (!run)
+    return collectRetainedActivityRunIds(window.view.runs, window.view.fanoutBatches).has(runId)
+  if (!run.responseMessageId) return false
+  return (
+    !window.view.messages.some((message) => message.id === run.responseMessageId) &&
+    !getValidHydratedRunMessage(window, run)
+  )
+}
+
+export function prunePendingHydrationSet(
+  pending: Set<string>,
+  retainedRunIds: ReadonlySet<string>,
+): void {
+  for (const id of pending) {
+    if (!retainedRunIds.has(id)) pending.delete(id)
+  }
+}
+
+export function reconcilePendingActivityLoads(params: {
+  readonly next: ConversationWindow
+  readonly pendingHydrationRunIds: Set<string>
+  readonly pendingActivityLoads: ReadonlyArray<{
+    readonly key: string
+    readonly runId: string
+    readonly segmentOrdinal: number
+    readonly automatic: boolean
+  }>
+  readonly activityInFlight: string | undefined
+  readonly activityError:
+    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | undefined
+}): {
+  readonly invalidateInFlight: boolean
+  readonly nextPendingLoads: Array<{
+    readonly key: string
+    readonly runId: string
+    readonly segmentOrdinal: number
+    readonly automatic: boolean
+  }>
+  readonly clearError: boolean
+} {
+  const retained = collectRetainedActivityRunIds(
+    params.next.view.runs,
+    params.next.view.fanoutBatches,
+  )
+  prunePendingHydrationSet(params.pendingHydrationRunIds, retained)
+  const owned = (key: string, runId: string) =>
+    (Boolean(params.next.activitySegments[key]) || params.pendingHydrationRunIds.has(runId)) &&
+    retained.has(runId)
+  const inFlightRunId = params.activityInFlight?.split(':')[0] ?? ''
+  const invalidateInFlight = Boolean(
+    params.activityInFlight && !owned(params.activityInFlight, inFlightRunId),
+  )
+  const nextPendingLoads = params.pendingActivityLoads.filter((entry) =>
+    owned(entry.key, entry.runId),
+  )
+  const clearError = Boolean(
+    params.activityError && !owned(params.activityError.key, params.activityError.runId),
+  )
+  return { invalidateInFlight, nextPendingLoads, clearError }
+}
+
+export function updatePendingHydrationOnReadingChange(
+  pending: Set<string>,
+  window: ConversationWindow,
+  runId: string,
+  reading: boolean,
+  automatic: boolean,
+): boolean {
+  if (!reading && !automatic) {
+    pending.delete(runId)
+    return true
+  }
+  if (reading && !automatic && needsRunOrReportHydration(window, runId)) {
+    if (pending.size >= 8 && !pending.has(runId)) {
+      const oldest = pending.values().next().value
+      if (oldest) pending.delete(oldest)
+    }
+    pending.add(runId)
+  }
+  return false
+}
+
+export function takeNextPendingActivityLoad(
+  queue: Array<{
+    readonly key: string
+    readonly runId: string
+    readonly segmentOrdinal: number
+    readonly automatic: boolean
+  }>,
+  window: ConversationWindow,
+  pendingHydrationRunIds: Set<string>,
+):
+  | { readonly runId: string; readonly segmentOrdinal: number; readonly automatic: boolean }
+  | undefined {
+  const retained = collectRetainedActivityRunIds(window.view.runs, window.view.fanoutBatches)
+  prunePendingHydrationSet(pendingHydrationRunIds, retained)
+  while (queue.length > 0) {
+    const next = queue.shift()!
+    const resident = window.activitySegments[next.key]
+    const hydrating = pendingHydrationRunIds.has(next.runId)
+    if ((!resident && !hydrating) || !retained.has(next.runId)) continue
+    return {
+      runId: next.runId,
+      segmentOrdinal: next.segmentOrdinal,
+      automatic: hydrating ? false : !resident?.manual,
+    }
+  }
+  return undefined
+}
+
+export function clearCompletedManualActivitySegments(
+  previousWindow: ConversationWindow | undefined,
+  next: ConversationWindow,
+): { readonly window: ConversationWindow; readonly clearedAny: boolean } {
+  if (!previousWindow || previousWindow.view.sessionId !== next.view.sessionId) {
+    return { window: next, clearedAny: false }
+  }
+  let updatedSegments: Record<string, ResidentActivitySegment> | undefined
+  for (const [key, seg] of Object.entries(next.activitySegments)) {
+    if (!seg.manual) continue
+    const previousRun = previousWindow.view.runs.find((run) => run.id === seg.runId)
+    const nextRun = next.view.runs.find((run) => run.id === seg.runId)
+    if (previousRun && !isRunResponseComplete(previousRun) && isRunResponseComplete(nextRun)) {
+      // Completion ends live reading intent once; a later explicit expansion stays pinned.
+      updatedSegments ??= { ...next.activitySegments }
+      updatedSegments[key] = { ...seg, manual: undefined }
+    }
+  }
+  return updatedSegments
+    ? { window: { ...next, activitySegments: updatedSegments }, clearedAny: true }
+    : { window: next, clearedAny: false }
+}
+
+export function resolveReadablePatchAssistantSequence(
+  resident: ConversationWindow | undefined,
+  patch: ConversationPatch,
+): number | undefined {
+  return resident
+    ? patch.messages.findLast((change) => {
+        if (change.message.role !== 'assistant' || change.message.state !== 'complete') return false
+        const visibleMessage = resident.view.messages.find((m) => m.id === change.message.id)
+        return Boolean(
+          visibleMessage &&
+          visibleMessage.role === 'assistant' &&
+          visibleMessage.state === 'complete' &&
+          !resident.messageMeta[visibleMessage.id]?.bodyResync,
+        )
+      })?.message.sequence
+    : patch.messages.findLast(
+        (change) => change.message.role === 'assistant' && change.message.state === 'complete',
+      )?.message.sequence
+}
+
+export function enqueuePendingActivityLoad(
+  queue: Array<{
+    readonly key: string
+    readonly runId: string
+    readonly segmentOrdinal: number
+    readonly automatic: boolean
+  }>,
+  window: ConversationWindow | undefined,
+  entry: {
+    readonly key: string
+    readonly runId: string
+    readonly segmentOrdinal: number
+    readonly automatic: boolean
+  },
+): void {
+  if (queue.some((item) => item.key === entry.key)) return
+  if (queue.length >= 8) {
+    const evictIndex = queue.findIndex(
+      (item) => !window?.activitySegments[item.key] && item.automatic,
+    )
+    const fallbackAuto = queue.findIndex((item) => item.automatic)
+    queue.splice(evictIndex >= 0 ? evictIndex : fallbackAuto >= 0 ? fallbackAuto : 0, 1)
+  }
+  if (!entry.automatic) {
+    const firstAuto = queue.findIndex((item) => item.automatic)
+    if (firstAuto >= 0) {
+      queue.splice(firstAuto, 0, entry)
+      return
+    }
+  }
+  queue.push(entry)
+}
+
+export function pruneExpiredNativeInputDrafts(
+  drafts: Record<string, NativeInputDraft>,
+  now: number,
+): {
+  readonly changed: boolean
+  readonly next: Record<string, NativeInputDraft>
+  readonly nextExpiryMs?: number
+} {
+  const retained = Object.entries(drafts).filter(([, draft]) => draft.expiresAt > now)
+  const next =
+    retained.length !== Object.keys(drafts).length ? Object.fromEntries(retained) : drafts
+  const expiry = Math.min(...Object.values(next).map((draft) => draft.expiresAt))
+  return {
+    changed: next !== drafts,
+    next,
+    ...(Number.isFinite(expiry) ? { nextExpiryMs: Math.max(0, expiry - now) } : {}),
   }
 }
 

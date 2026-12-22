@@ -242,6 +242,21 @@ export class RunOutputArchiver {
     return false
   }
 
+  private sealAnswer(
+    snapshot: Extract<NormalizedAgentEvent, { type: 'text.completed' }>,
+    signal: AbortSignal,
+    archive: boolean,
+  ) {
+    // Keep the segment offset paired with the same immutable text across asynchronous sealing.
+    const { text, ...metadata } = snapshot
+    return this.host.completeAnswer(
+      metadata,
+      (bodySignal) => RunOutputArchiver.answerParts(text, bodySignal),
+      signal,
+      archive,
+    )
+  }
+
   static async *answerParts(text: string, signal: AbortSignal): AsyncIterable<string> {
     for (let offset = 0; offset < text.length;) {
       signal.throwIfAborted()
@@ -382,13 +397,7 @@ export class RunOutputArchiver {
       if (large && fact.type === 'text.completed') {
         this.flush()
         if (this.outputFailureValue) return
-        const { text, ...metadata } = fact
-        const patch = await this.host.completeAnswer(
-          metadata,
-          (bodySignal) => RunOutputArchiver.answerParts(text, bodySignal),
-          this.archiveController.signal,
-          true,
-        )
+        const patch = await this.sealAnswer(fact, this.archiveController.signal, true)
         this.emitPublished(patch, false)
         return
       }
@@ -672,17 +681,11 @@ export class RunOutputArchiver {
       fact.type === 'text.completed' &&
       Buffer.byteLength(fact.text, 'utf8') > CONVERSATION_MARKDOWN_BYTES
     ) {
-      const { text, ...metadata } = fact
       const combinedSignal = foregroundSignal
         ? AbortSignal.any([foregroundSignal, this.archiveController.signal])
         : this.archiveController.signal
       try {
-        const patch = await this.host.completeAnswer(
-          metadata,
-          (bodySignal) => RunOutputArchiver.answerParts(text, bodySignal),
-          combinedSignal,
-          false,
-        )
+        const patch = await this.sealAnswer(fact, combinedSignal, false)
         this.emitPublished(patch, false)
       } catch (error: unknown) {
         if (this.isExactForegroundStopAbort(error, foregroundSignal)) {

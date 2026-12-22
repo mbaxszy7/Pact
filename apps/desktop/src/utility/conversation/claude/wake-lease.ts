@@ -26,6 +26,10 @@ export interface ClaudeNativeWorkObservation {
   readonly reportableBackgroundObserved: boolean
 }
 
+function isAmbientTask(value: object): boolean {
+  return Reflect.get(value, 'ambient') === true || Reflect.get(value, 'skip_transcript') === true
+}
+
 export function readBoundedRunId(value: unknown): {
   readonly value?: string | undefined
   readonly invalid: boolean
@@ -226,7 +230,7 @@ export class ClaudeNativeWork {
           this.unconfirmed = true
           return empty
         }
-        if (task.ambient === true) {
+        if (isAmbientTask(task)) {
           if (nextTasks.has(task.task_id)) {
             this.unconfirmed = true
             return empty
@@ -295,9 +299,7 @@ export class ClaudeNativeWork {
           this.ambientTasks.delete(taskId)
         }
       }
-      const isSuppressed =
-        message.ambient === true || message.skip_transcript === true || message.status === 'stopped'
-      if (isSuppressed) {
+      if (isAmbientTask(message) || message.status === 'stopped') {
         wakeNotification = 'suppressed'
         if (
           taskId &&
@@ -317,7 +319,8 @@ export class ClaudeNativeWork {
         this.unconfirmed = true
         return empty
       }
-      if (Reflect.get(message, 'is_backgrounded') === false && message.ambient !== true) {
+      const ambient = isAmbientTask(message)
+      if (Reflect.get(message, 'is_backgrounded') === false && !ambient) {
         if (!this.tasks.has(message.task_id) && !this.ambientTasks.has(message.task_id)) {
           if (!this.canAdmit(this.foregroundTasks.has(message.task_id), message.task_id)) {
             this.unconfirmed = true
@@ -328,7 +331,7 @@ export class ClaudeNativeWork {
         return empty
       }
       this.foregroundTasks.delete(message.task_id)
-      if (message.ambient === true) {
+      if (ambient) {
         if (!this.hasBackgroundLevel) {
           if (
             this.tasks.has(message.task_id) ||
@@ -370,7 +373,15 @@ export class ClaudeNativeWork {
         this.unconfirmed = true
         return empty
       }
-      if (this.foregroundTasks.has(message.task_id)) {
+      if (isAmbientTask(message) || isAmbientTask(message.patch)) {
+        // A late update for a previous run must not hide a resumed task.
+        const currentRun = this.tasks.get(message.task_id)?.runId
+        if (currentRun && patchRun.value && currentRun !== patchRun.value) return empty
+        const tracked =
+          this.foregroundTasks.delete(message.task_id) || this.tasks.delete(message.task_id)
+        if (isTerminal && !this.hasBackgroundLevel) this.ambientTasks.delete(message.task_id)
+        else if (tracked) this.ambientTasks.add(message.task_id)
+      } else if (this.foregroundTasks.has(message.task_id)) {
         if (isTerminal || promoted) this.foregroundTasks.delete(message.task_id)
         if (promoted) {
           reportableBackgroundObserved = true

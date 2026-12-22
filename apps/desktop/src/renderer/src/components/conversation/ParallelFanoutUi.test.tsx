@@ -685,7 +685,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     )
 
     expect(container.textContent).toContain('Parallel checks')
-    expect(container.textContent).toContain('2/12')
+    expect(container.textContent).toContain('3/12')
     expect(container.textContent).toContain('· 6 running · 3 queued · 2 done · 1 skipped')
     expect(container.textContent).toContain('6 running · 3 queued')
     expect(container.querySelectorAll('[data-pact-fanout-stop]')).toHaveLength(6)
@@ -716,7 +716,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     const failedCard = failedView.container.querySelector('[data-pact-fanout-card="batch-fail"]')!
     expect(failedCard.getAttribute('data-pact-fanout-outcome')).toBe('all_failed')
     expect(failedCard.textContent).toContain('Parallel checks')
-    expect(failedCard.textContent).toContain('0/2')
+    expect(failedCard.textContent).toContain('2/2')
     expect(failedCard.textContent).toContain('@aide')
     expect(failedCard.textContent).toContain('· 2 failed')
     expect(failedCard.querySelector('[title="@aide"]')).not.toBeNull()
@@ -736,7 +736,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     )
     const mixedCard = mixedView.container.querySelector('[data-pact-fanout-card="batch-mixed"]')!
     expect(mixedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_attention')
-    expect(mixedCard.textContent).toContain('1/2')
+    expect(mixedCard.textContent).toContain('2/2')
     expect(mixedCard.textContent).toContain('@aide')
     expect(mixedCard.textContent).toContain('· 1 done · 1 failed')
     expect(mixedCard.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
@@ -775,7 +775,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       '[data-pact-fanout-card="batch-stopped"]',
     )!
     expect(stoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_stopped')
-    expect(stoppedCard.textContent).toContain('0/2')
+    expect(stoppedCard.textContent).toContain('2/2')
     expect(stoppedCard.textContent).toContain('@aide')
     expect(stoppedCard.textContent).toContain('· 2 incomplete')
     expect(stoppedCard.querySelector('[title="1 stopped · 1 skipped"]')).not.toBeNull()
@@ -844,7 +844,7 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       '[data-pact-fanout-card="batch-mixed-stopped"]',
     )!
     expect(mixedStoppedCard.getAttribute('data-pact-fanout-outcome')).toBe('mixed_stopped')
-    expect(mixedStoppedCard.textContent).toContain('1/2')
+    expect(mixedStoppedCard.textContent).toContain('2/2')
     expect(mixedStoppedCard.textContent).toContain('· 1 done · 1 cancelled')
     cleanup()
 
@@ -1529,6 +1529,15 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
           terminationReason: 'triage_redundant',
         },
       },
+      {
+        run: makeRun({ id: 'run-done-m5', roleSlug: 'advisor', status: 'completed' }),
+      },
+      {
+        run: makeRun({ id: 'run-active-m5-1', roleSlug: 'perf', status: 'running' }),
+      },
+      {
+        run: makeRun({ id: 'run-active-m5-2', roleSlug: 'security', status: 'running' }),
+      },
     ]
 
     const enWaiting = render(
@@ -1546,7 +1555,6 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       </LocaleProvider>,
     )
     expect(enWaiting.getByText('Reviewed 2/4 — Cache metrics look healthy')).toBeTruthy()
-    fireEvent.click(enWaiting.getByRole('button', { name: 'Details' }))
     expect(enWaiting.getByText('Cancelled as redundant')).toBeTruthy()
     cleanup()
 
@@ -1597,5 +1605,273 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
       </LocaleProvider>,
     )
     expect(await zhAnalyzing.findByText('正在增量分析已返回的 1/3 份结果…')).toBeTruthy()
+  })
+
+  it('renders M6 Option A settled counter, 5-color progress bar, conclusionPreview, early-delivered footer, SpecialistDetailPanel reason strip, and pre-first-char crash placeholder retention', () => {
+    const partialDel = makeDelegation({
+      id: 'del-m6-partial',
+      targetRoleSlug: 'triage',
+      targetRoleDisplayName: 'Triage',
+      goal: 'Audit 16 modules',
+      status: 'completed',
+      outcomeKind: 'partial',
+      outcomeReason: 'Checked 12/16 modules before budget limit',
+    })
+    const failedDel = makeDelegation({
+      id: 'del-m6-failed',
+      targetRoleSlug: 'security',
+      targetRoleDisplayName: 'Security',
+      goal: 'Inspect sandbox',
+      status: 'failed',
+      declineCode: 'quota_or_rate_limit',
+      declineReason: 'HTTP 429 rate_limit_exceeded',
+    })
+    const entries: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-m6-done', roleSlug: 'advisor', status: 'completed' }),
+        message: {
+          id: 'msg-m6-done',
+          sessionId: 'sess-1',
+          runId: 'run-m6-done',
+          role: 'assistant',
+          content: "I'll start by reading files...\n\nFinal verdict.",
+          contentRevision: 1,
+          state: 'complete',
+          sequence: 1,
+          createdAt: '2026-06-01T12:00:00.000Z',
+          updatedAt: '2026-06-01T12:00:01.000Z',
+        },
+        member: {
+          delegationId: 'del-m6-done',
+          ordinal: 1,
+          roleSlug: 'advisor',
+          agentId: 'claude',
+          status: 'completed',
+          goal: 'Review auth flow',
+          specialistRunId: 'run-m6-done',
+          outcomeKind: 'done',
+          conclusionPreview: 'Verdict: auth flow is safe to ship.',
+          canSkip: false,
+        },
+      },
+      {
+        run: makeRun({ id: 'run-m6-partial', roleSlug: 'triage', status: 'completed' }),
+        delegation: partialDel,
+        member: {
+          delegationId: partialDel.id,
+          ordinal: 2,
+          roleSlug: 'triage',
+          agentId: 'claude',
+          status: 'completed',
+          goal: partialDel.goal,
+          specialistRunId: 'run-m6-partial',
+          outcomeKind: 'partial',
+          outcomeReason: partialDel.outcomeReason,
+          canSkip: false,
+        },
+      },
+      {
+        run: makeRun({
+          id: 'run-m6-failed',
+          roleSlug: 'security',
+          status: 'failed',
+          failureKind: 'quota_or_rate_limit',
+          failureMessage: 'HTTP 429 rate_limit_exceeded',
+        }),
+        delegation: failedDel,
+      },
+      {
+        run: makeRun({
+          id: 'run-m6-stopped',
+          roleSlug: 'docs',
+          status: 'interrupted',
+          failureKind: 'user_stopped',
+        }),
+        delegation: makeDelegation({
+          id: 'del-m6-stopped',
+          status: 'cancelled',
+          declineCode: 'user_stopped_specialist',
+        }),
+      },
+      {
+        run: makeRun({ id: 'run-m6-running', roleSlug: 'perf', status: 'running' }),
+      },
+    ]
+
+    const cardView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-m6" entries={entries} acceptedCount={1} />
+      </LocaleProvider>,
+    )
+    expect(cardView.container.querySelector('[data-pact-fanout-counter]')?.textContent).toBe('4/5')
+    expect(cardView.container.querySelector('[data-pact-fanout-segment="done"]')).not.toBeNull()
+    expect(cardView.container.querySelector('[data-pact-fanout-segment="running"]')).not.toBeNull()
+    expect(cardView.container.querySelector('[data-pact-fanout-segment="warning"]')).not.toBeNull()
+    expect(cardView.container.querySelector('[data-pact-fanout-segment="failed"]')).not.toBeNull()
+    expect(cardView.container.querySelector('[data-pact-fanout-segment="neutral"]')).not.toBeNull()
+    expect(cardView.getByText('Verdict: auth flow is safe to ship.')).toBeTruthy()
+    expect(cardView.getByText('Checked 12/16 modules before budget limit')).toBeTruthy()
+    expect(cardView.getByText('Agent usage limit or rate limit reached.')).toBeTruthy()
+    expect(cardView.getByText('Sent 1/5 results to Lead. 1 still running.')).toBeTruthy()
+    cleanup()
+
+    // SpecialistDetailPanel: failed empty-body run shows full-status badge, compact reason strip + diagnostic detail, and accurate empty-findings copy.
+    const failedRun = makeRun({
+      id: 'run-m6-failed-panel',
+      roleSlug: 'security',
+      status: 'failed',
+      failureKind: 'quota_or_rate_limit',
+      failureMessage: 'HTTP 429 rate_limit_exceeded',
+      delegationId: failedDel.id,
+    })
+    const panelView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={failedRun}
+          delegation={failedDel}
+          activities={[]}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      panelView.container.querySelector('[data-pact-specialist-outcome="failed"]'),
+    ).not.toBeNull()
+    const strip = panelView.container.querySelector('[data-pact-specialist-reason-strip="failed"]')
+    expect(strip?.textContent).toContain('Agent usage limit or rate limit reached.')
+    expect(strip?.textContent).toContain('HTTP 429 rate_limit_exceeded')
+    expect(
+      panelView.container.querySelector('[data-pact-specialist-empty-findings]')?.textContent,
+    ).toContain('ended before producing findings')
+    cleanup()
+
+    // Pre-first-char crash placeholder retention: failed/interrupted delegated worker stays visible while incremental_triage stays hidden.
+    expect(needsStandaloneSpecialistPlaceholderRow(failedRun, failedDel)).toBe(true)
+    expect(
+      needsStandaloneSpecialistPlaceholderRow(
+        makeRun({
+          id: 'run-m6-stopped-single',
+          roleSlug: 'perf',
+          status: 'interrupted',
+          failureKind: 'user_stopped',
+          delegationId: 'del-m6-single-stop',
+        }),
+        undefined,
+      ),
+    ).toBe(true)
+
+    // B1 parity: direct multi-@role lead_cancelled + execution_stopped classify identically in ParallelFanoutCard & SpecialistDetailPanel.
+    const directCancelledRun = makeRun({
+      id: 'run-b1-lead-cancel',
+      roleSlug: 'docs',
+      status: 'interrupted',
+      failureKind: 'lead_cancelled',
+    })
+    const execStoppedDel = makeDelegation({
+      id: 'del-b1-exec-stop',
+      status: 'cancelled',
+      declineCode: 'execution_stopped',
+    })
+    const parityView = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-b1-parity"
+          entries={[{ run: directCancelledRun }, { delegation: execStoppedDel }]}
+        />
+      </LocaleProvider>,
+    )
+    fireEvent.click(parityView.getByRole('button', { name: 'Details' }))
+    expect(parityView.container.querySelector('[data-pact-fanout-segment="failed"]')).toBeNull()
+    expect(
+      parityView.container.querySelector('[data-pact-fanout-segment="neutral"]'),
+    ).not.toBeNull()
+    expect(parityView.getByText('Cancelled')).toBeTruthy()
+    expect(parityView.getByText('Stopped')).toBeTruthy()
+    cleanup()
+
+    // A2 fallback: SpecialistDetailPanel resolves partial/cancelReason from FanoutMemberProjection when delegation summary is absent.
+    const memberFallbackView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={makeRun({ id: 'run-a2-panel', roleSlug: 'triage', status: 'completed' })}
+          member={{
+            delegationId: 'del-a2-member',
+            ordinal: 1,
+            roleSlug: 'triage',
+            agentId: 'claude',
+            status: 'completed',
+            specialistRunId: 'run-a2-panel',
+            outcomeKind: 'partial',
+            outcomeReason: 'Member-only partial reason',
+            canSkip: false,
+          }}
+          activities={[]}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      memberFallbackView.container.querySelector('[data-pact-specialist-outcome="partial"]'),
+    ).not.toBeNull()
+    expect(
+      memberFallbackView.container.querySelector('[data-pact-specialist-reason-strip="partial"]')
+        ?.textContent,
+    ).toContain('Member-only partial reason')
+    cleanup()
+
+    // S3-CR1-F2: Hydrating/pending report shows loading or retry state, never false zero-output copy.
+    const loadingFindingsView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={makeRun({
+            id: 'run-hydrating-report',
+            roleSlug: 'advisor',
+            status: 'completed',
+            responseMessageId: 'msg-pending-report',
+          })}
+          reportHydrationPending
+          activitiesLoading
+          activities={[]}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      loadingFindingsView.container.querySelector('[data-pact-specialist-loading-findings]'),
+    ).not.toBeNull()
+    expect(
+      loadingFindingsView.container.querySelector('[data-pact-specialist-empty-findings]'),
+    ).toBeNull()
+    cleanup()
+
+    const onRetryReport = vi.fn<() => void>()
+    const errorFindingsView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={makeRun({
+            id: 'run-error-report',
+            roleSlug: 'advisor',
+            status: 'completed',
+            responseMessageId: 'msg-error-report',
+          })}
+          reportHydrationPending
+          activityError="Transient read error"
+          onRetryReport={onRetryReport}
+          activities={[]}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      errorFindingsView.container.querySelector('[data-pact-specialist-empty-findings]'),
+    ).toBeNull()
+    const retryButtons = errorFindingsView.getAllByRole('button', { name: 'Try again' })
+    fireEvent.click(retryButtons[retryButtons.length - 1]!)
+    expect(onRetryReport).toHaveBeenCalledTimes(1)
+    cleanup()
   })
 })

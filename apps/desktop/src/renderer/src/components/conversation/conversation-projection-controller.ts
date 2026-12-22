@@ -22,22 +22,30 @@ import {
   applyPatchRemovedMessageSequences,
   canReuseActiveLatestRead,
   canStashWarmWindowEntry,
+  clearCompletedManualActivitySegments,
   clearReachedFloor,
   collectActiveActivityTargets,
+  enqueuePendingActivityLoad,
   evaluateConversationPageRecovery,
   hasExplicitAroundNavigation,
   INITIAL_SYNC_TIMEOUT_MS,
   isBeforeObservationFloor,
   liveNativeDraft,
   pageCoversSkippedSequence,
+  pruneExpiredNativeInputDrafts,
+  prunePendingHydrationSet,
   pruneRemovedMessageSequences,
   queuePendingPageNavigation,
   readActivityBody,
   readDraftComments,
   readRunArtifactsPage,
   readSentComments,
+  reconcilePendingActivityLoads,
   resolveLatestCompleteAssistantSequence,
+  resolveReadablePatchAssistantSequence,
   retainLiveNativeInputDrafts,
+  takeNextPendingActivityLoad,
+  updatePendingHydrationOnReadingChange,
   type ActiveInitialReadOwner,
   type ActivePageRead,
   type ConversationProjectionCallbacks,
@@ -55,9 +63,9 @@ import {
 import {
   activitySegmentKey,
   closeRunArtifacts as closeWindowRunArtifacts,
+  collectRetainedActivityRunIds,
   conversationWindowStartOrder,
   DEFAULT_MAX_WARM_WINDOW_BYTES,
-  isRunResponseComplete,
   mergeActivityPage,
   mergeConversationPatch,
   mergeMessagePage,
@@ -70,7 +78,6 @@ import {
   type ActivityBodySource,
   type ConversationWindow,
   type ExpandedActivityBody,
-  type ResidentActivitySegment,
 } from './conversation-window'
 
 export type {
@@ -191,6 +198,7 @@ export class ConversationProjectionController {
     readonly segmentOrdinal: number
     readonly automatic: boolean
   }> = []
+  private readonly pendingHydrationRunIds = new Set<string>()
   private activityRequestId = 0
   private artifactRequest: AbortController | undefined
   private initialPatches: InitialPatchBuffer | undefined
@@ -288,15 +296,12 @@ export class ConversationProjectionController {
   getSessionId(): string | undefined {
     return this.sessionId
   }
-
   getWindow(): ConversationWindow | undefined {
     return this.window
   }
-
   isProjectionActive(): boolean {
     return this.projectionActive
   }
-
   isVisible(): boolean {
     return this.visible
   }
@@ -450,6 +455,7 @@ export class ConversationProjectionController {
     this.pendingAroundMessage = undefined
     // Keep physical `activityInFlight` transport slot owned until the in-flight RPC settles in `finally`.
     this.pendingActivityLoads = []
+    this.pendingHydrationRunIds.clear()
     this.activityRequestId += 1
     this.emit()
   }
@@ -477,6 +483,7 @@ export class ConversationProjectionController {
     this.gapRecoveryBudget = undefined
     // Keep physical `activityInFlight` transport slot owned until the in-flight RPC settles in `finally`.
     this.pendingActivityLoads = []
+    this.pendingHydrationRunIds.clear()
     this.pendingAroundMessage = undefined
     this.loadingPage = false
     this.readPending = true
@@ -923,23 +930,10 @@ export class ConversationProjectionController {
     }
     if (applied) {
       const resident = this.window?.view.sessionId === patch.sessionId ? this.window : undefined
-      const readableSequence = resident
-        ? patch.messages.findLast((change) => {
-            if (change.message.role !== 'assistant' || change.message.state !== 'complete') {
-              return false
-            }
-            const visibleMessage = resident.view.messages.find((m) => m.id === change.message.id)
-            return Boolean(
-              visibleMessage &&
-              visibleMessage.role === 'assistant' &&
-              visibleMessage.state === 'complete' &&
-              !resident.messageMeta[visibleMessage.id]?.bodyResync,
-            )
-          })?.message.sequence
-        : patch.messages.findLast(
-            (change) => change.message.role === 'assistant' && change.message.state === 'complete',
-          )?.message.sequence
-      void this.markSelectedRead(patch.sessionId, readableSequence)
+      void this.markSelectedRead(
+        patch.sessionId,
+        resolveReadablePatchAssistantSequence(resident, patch),
+      )
     }
   }
 
@@ -1036,6 +1030,10 @@ export class ConversationProjectionController {
         this.warmWindowVerified = true
       }
       this.windowCachedAt = this.now()
+      prunePendingHydrationSet(
+        this.pendingHydrationRunIds,
+        collectRetainedActivityRunIds(merged.window.view.runs, merged.window.view.fanoutBatches),
+      )
       this.commitWindow(merged.window)
     }
     if (merged.resyncMessages) {
@@ -1053,6 +1051,7 @@ export class ConversationProjectionController {
       }
       this.activityRequestId += 1
       this.pendingActivityLoads = []
+      this.pendingHydrationRunIds.clear()
       this.loadingActivityKey = undefined
       this.bodyRequestGeneration += 1
       this.expandedActivityBody = undefined
@@ -1182,9 +1181,27 @@ export class ConversationProjectionController {
     const current = this.window
     if (!current || ((reading || automatic) && !this.visible)) return
     const key = activitySegmentKey(runId, segmentOrdinal)
-    if (!reading && !automatic && !current.activitySegments[key]) return
-    if (!reading && !automatic) {
+    if (
+      !reading &&
+      !automatic &&
+      !current.activitySegments[key] &&
+      !this.pendingHydrationRunIds.has(runId)
+    )
+      return
+    if (
+      updatePendingHydrationOnReadingChange(
+        this.pendingHydrationRunIds,
+        current,
+        runId,
+        reading,
+        automatic,
+      )
+    ) {
       this.pendingActivityLoads = this.pendingActivityLoads.filter((entry) => entry.key !== key)
+      if (this.activityInFlight === key) {
+        this.activityRequestId += 1
+        this.loadingActivityKey = undefined
+      }
     }
     const { nextWindow, clearError } = applyActivityReadingWindowUpdate({
       current,
@@ -1212,14 +1229,12 @@ export class ConversationProjectionController {
 
   private drainPendingActivityLoads(): void {
     if (this.activityInFlight || !this.visible || !this.window) return
-    while (this.pendingActivityLoads.length > 0) {
-      const next = this.pendingActivityLoads.shift()!
-      const resident = this.window.activitySegments[next.key]
-      if (!resident) continue
-      if (!this.window.view.runs.some((run) => run.id === next.runId)) continue
-      void this.loadActivities(next.runId, next.segmentOrdinal, !resident.manual)
-      return
-    }
+    const next = takeNextPendingActivityLoad(
+      this.pendingActivityLoads,
+      this.window,
+      this.pendingHydrationRunIds,
+    )
+    if (next) void this.loadActivities(next.runId, next.segmentOrdinal, next.automatic)
   }
 
   async loadActivities(runId: string, segmentOrdinal = 0, automatic = false): Promise<void> {
@@ -1229,15 +1244,12 @@ export class ConversationProjectionController {
     const key = activitySegmentKey(runId, segmentOrdinal)
     this.setActivityReading(runId, !automatic, segmentOrdinal, automatic)
     if (this.activityInFlight) {
-      if (!this.pendingActivityLoads.some((item) => item.key === key)) {
-        if (this.pendingActivityLoads.length >= 8) {
-          const evictIndex = this.pendingActivityLoads.findIndex(
-            (item) => !this.window?.activitySegments[item.key],
-          )
-          this.pendingActivityLoads.splice(evictIndex >= 0 ? evictIndex : 0, 1)
-        }
-        this.pendingActivityLoads.push({ key, runId, segmentOrdinal, automatic })
-      }
+      enqueuePendingActivityLoad(this.pendingActivityLoads, this.window, {
+        key,
+        runId,
+        segmentOrdinal,
+        automatic,
+      })
       return
     }
     const generation = this.requestGeneration
@@ -1262,14 +1274,25 @@ export class ConversationProjectionController {
       if (generation !== this.requestGeneration || requestId !== this.activityRequestId) return
       const resident = this.window
       if (!resident || resident.view.sessionId !== targetSessionId) return
-      if (!resident.activitySegments[key]) return
+      const retained = collectRetainedActivityRunIds(
+        resident.view.runs,
+        resident.view.fanoutBatches,
+      )
+      const owned =
+        Boolean(resident.activitySegments[key]) || this.pendingHydrationRunIds.has(runId)
+      if (!owned || !retained.has(runId)) {
+        this.pendingHydrationRunIds.delete(runId)
+        return
+      }
       const merged = mergeActivityPage(resident, page)
       if (!merged) {
-        if (resident.activitySegments[key] && resident.view.runs.some((run) => run.id === runId)) {
+        this.pendingHydrationRunIds.delete(runId)
+        if (owned && retained.has(runId)) {
           throw new Error('The Work log changed. Open it again.')
         }
         return
       }
+      this.pendingHydrationRunIds.delete(runId)
       this.commitWindow(merged)
       const segmentHasResync = merged.view.activities.some(
         (activity) =>
@@ -1281,10 +1304,17 @@ export class ConversationProjectionController {
         throw new Error('Work log changed. Try again.')
       }
     } catch (error) {
+      const stillOwned =
+        Boolean(this.window?.activitySegments[key]) || this.pendingHydrationRunIds.has(runId)
+      this.pendingHydrationRunIds.delete(runId)
       if (
         generation === this.requestGeneration &&
         requestId === this.activityRequestId &&
-        this.window?.activitySegments[key]
+        this.window &&
+        stillOwned &&
+        collectRetainedActivityRunIds(this.window.view.runs, this.window.view.fanoutBatches).has(
+          runId,
+        )
       ) {
         this.activityError = {
           key,
@@ -1618,23 +1648,20 @@ export class ConversationProjectionController {
           this.resetForIncarnationChange()
         } else {
           this.pruneRemovedFromPage(page)
-          const nextRunIds = new Set(next.view.runs.map((run) => run.id))
           const nextActivityIds = new Set(next.view.activities.map((activity) => activity.id))
-          if (this.activityInFlight && !next.activitySegments[this.activityInFlight]) {
-            // Invalidate commit eligibility while keeping single-in-flight IPC ownership until finally.
+          const reconciled = reconcilePendingActivityLoads({
+            next,
+            pendingHydrationRunIds: this.pendingHydrationRunIds,
+            pendingActivityLoads: this.pendingActivityLoads,
+            activityInFlight: this.activityInFlight,
+            activityError: this.activityError,
+          })
+          if (reconciled.invalidateInFlight) {
             this.activityRequestId += 1
             this.loadingActivityKey = undefined
           }
-          this.pendingActivityLoads = this.pendingActivityLoads.filter(
-            (entry) => Boolean(next.activitySegments[entry.key]) && nextRunIds.has(entry.runId),
-          )
-          if (
-            this.activityError &&
-            (!next.activitySegments[this.activityError.key] ||
-              !nextRunIds.has(this.activityError.runId))
-          ) {
-            this.activityError = undefined
-          }
+          this.pendingActivityLoads = reconciled.nextPendingLoads
+          if (reconciled.clearError) this.activityError = undefined
           if (
             this.expandedActivityBody &&
             !nextActivityIds.has(this.expandedActivityBody.activityId)
@@ -1956,6 +1983,7 @@ export class ConversationProjectionController {
     this.pendingAroundMessage = undefined
     this.activityInFlight = undefined
     this.pendingActivityLoads = []
+    this.pendingHydrationRunIds.clear()
     this.activityError = undefined
     this.commentReadOwner.desired = undefined
     this.commentReadOwner.pending = false
@@ -1999,10 +2027,7 @@ export class ConversationProjectionController {
   private clearInitialPatches(): void {
     const active = this.initialPatches
     if (!active) return
-    if (active.expiryTimer !== undefined) {
-      this.clearTimeoutFn(active.expiryTimer)
-      active.expiryTimer = undefined
-    }
+    if (active.expiryTimer !== undefined) this.clearTimeoutFn(active.expiryTimer)
     this.initialPatches = undefined
   }
 
@@ -2010,19 +2035,14 @@ export class ConversationProjectionController {
     const active = this.activeInitialRead
     if (!active) return
     this.activeInitialRead = undefined
-    if (active.timer !== undefined) {
-      this.clearTimeoutFn(active.timer)
-      active.timer = undefined
-    }
+    if (active.timer !== undefined) this.clearTimeoutFn(active.timer)
     active.cancel()
   }
-
   private takePendingNavigation(): PendingPageNavigation | undefined {
     const next = this.pendingAroundMessage
     this.pendingAroundMessage = undefined
     return next
   }
-
   private pruneRemovedFromPage(page: Extract<ConversationPage, { scope: 'messages' }>): void {
     const next = pruneRemovedMessageSequences(this.removedMessageSequences, page)
     if (next !== this.removedMessageSequences) {
@@ -2039,6 +2059,7 @@ export class ConversationProjectionController {
     this.removedMessagesVersion += 1
     this.activityRequestId += 1
     this.pendingActivityLoads = []
+    this.pendingHydrationRunIds.clear()
     this.loadingActivityKey = undefined
     this.activityError = undefined
     this.bodyRequestGeneration += 1
@@ -2093,21 +2114,10 @@ export class ConversationProjectionController {
   }
 
   private commitWindow(next: ConversationWindow | undefined): void {
-    const previousWindow = this.window
-    if (next && previousWindow?.view.sessionId === next.view.sessionId) {
-      let updatedSegments: Record<string, ResidentActivitySegment> | undefined
-      for (const [key, seg] of Object.entries(next.activitySegments)) {
-        if (!seg.manual) continue
-        const previousRun = previousWindow.view.runs.find((run) => run.id === seg.runId)
-        const nextRun = next.view.runs.find((run) => run.id === seg.runId)
-        if (previousRun && !isRunResponseComplete(previousRun) && isRunResponseComplete(nextRun)) {
-          // Completion ends live reading intent once; a later explicit expansion stays pinned.
-          updatedSegments ??= { ...next.activitySegments }
-          updatedSegments[key] = { ...seg, manual: undefined }
-        }
-      }
-      if (updatedSegments) {
-        next = { ...next, activitySegments: updatedSegments }
+    if (next) {
+      const cleaned = clearCompletedManualActivitySegments(this.window, next)
+      next = cleaned.window
+      if (cleaned.clearedAny) {
         this.bodyRequestGeneration += 1
         this.expandedActivityBody = undefined
       }
@@ -2373,18 +2383,16 @@ export class ConversationProjectionController {
   }
 
   private cancelActiveDraftFetch(): void {
-    if (this.activeDraftFetch) {
-      this.activeDraftFetch.cancelled = true
-      this.activeDraftFetch = undefined
-    }
+    if (!this.activeDraftFetch) return
+    this.activeDraftFetch.cancelled = true
+    this.activeDraftFetch = undefined
   }
 
   private cancelActiveCommentBatch(): void {
-    if (this.activeCommentBatch) {
-      this.activeCommentBatch.cancelled = true
-      this.activeCommentBatch = undefined
-      this.commentReadOwner.pending = false
-    }
+    if (!this.activeCommentBatch) return
+    this.activeCommentBatch.cancelled = true
+    this.activeCommentBatch = undefined
+    this.commentReadOwner.pending = false
   }
 
   private clearNativeInputDraftsInternal(): void {
@@ -2400,26 +2408,17 @@ export class ConversationProjectionController {
       this.clearTimeoutFn(this.nativeDraftExpiryTimer)
       this.nativeDraftExpiryTimer = undefined
     }
-    const expiry = Math.min(
-      ...Object.values(this.nativeInputDrafts).map((draft) => draft.expiresAt),
-    )
-    if (!Number.isFinite(expiry)) return
-    this.nativeDraftExpiryTimer = this.setTimeoutFn(
-      () => {
-        this.nativeDraftExpiryTimer = undefined
-        if (this.disposed) return
-        const now = this.now()
-        const retained = Object.entries(this.nativeInputDrafts).filter(
-          ([, draft]) => draft.expiresAt > now,
-        )
-        if (retained.length !== Object.keys(this.nativeInputDrafts).length) {
-          this.nativeInputDrafts = Object.fromEntries(retained)
-          this.rescheduleNativeDraftExpiry()
-          this.emit()
-        }
-      },
-      Math.max(0, expiry - this.now()),
-    )
+    const { nextExpiryMs } = pruneExpiredNativeInputDrafts(this.nativeInputDrafts, this.now())
+    if (nextExpiryMs === undefined) return
+    this.nativeDraftExpiryTimer = this.setTimeoutFn(() => {
+      this.nativeDraftExpiryTimer = undefined
+      if (this.disposed) return
+      const res = pruneExpiredNativeInputDrafts(this.nativeInputDrafts, this.now())
+      if (!res.changed) return
+      this.nativeInputDrafts = res.next
+      this.rescheduleNativeDraftExpiry()
+      this.emit()
+    }, nextExpiryMs)
   }
 
   private buildSnapshot(): ConversationProjectionSnapshot {

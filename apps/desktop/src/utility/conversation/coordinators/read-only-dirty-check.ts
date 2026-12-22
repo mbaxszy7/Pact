@@ -84,6 +84,7 @@ export interface ReadOnlyGitSubmoduleEntry {
   readonly unavailableExitCode?: number | undefined
 }
 
+/** Immutable after capture, including nested submodules. Read-only fan-out peers may share a baseline by reference. */
 export interface ReadOnlyGitSnapshot {
   readonly rootDevice: string
   readonly rootInode: string
@@ -156,7 +157,11 @@ function setAttrSourceSupportCache(key: string, entry: AttrSourceCacheEntry): vo
   attrSourceSupportCache.set(key, entry)
 }
 
-function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal, onAbortValue: T): Promise<T> {
+export function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onAbortValue: T,
+): Promise<T> {
   if (signal.aborted) return Promise.resolve(onAbortValue)
   return new Promise<T>((resolve) => {
     const onAbort = (): void => resolve(onAbortValue)
@@ -1094,7 +1099,7 @@ function createIsolatedDirLease(dir: string, expectedStat: BigIntStats) {
   }
 }
 
-function emitUnavailable(reason: string, exitCode?: number): ReadOnlyGitSnapshotResult {
+export function emitUnavailable(reason: string, exitCode?: number): ReadOnlyGitSnapshotResult {
   return {
     status: 'unavailable',
     reason,
@@ -1109,6 +1114,7 @@ export async function captureReadOnlyGitSnapshot(
     readonly depth?: number | undefined
     readonly deadlineAt?: number | undefined
     readonly sharedBudget?: SamplingBudget | undefined
+    readonly beforeWorktreeScan?: (() => void) | undefined
   },
 ): Promise<ReadOnlyGitSnapshotResult> {
   const depth = options?.depth ?? 0
@@ -1373,6 +1379,7 @@ export async function captureReadOnlyGitSnapshot(
     let statusRes: Awaited<ReturnType<typeof workspaceGitBuffer>> | undefined
     let diffIndexRes: Awaited<ReturnType<typeof workspaceGitBuffer>> | undefined
     try {
+      options?.beforeWorktreeScan?.()
       const settled = await Promise.allSettled([
         runScanStep(
           [...isolatedPrefixArgs, 'ls-files', '-v', '-s', '-z', '--full-name', '--', '.'],
@@ -2274,6 +2281,9 @@ export async function prepareReadOnlyGitAuditBaseline(options: {
   readonly cwd: string
   readonly canonicalAuditCwd: string
   readonly signal: AbortSignal
+  readonly captureSnapshot?:
+    | ((cwd: string, signal: AbortSignal) => Promise<ReadOnlyGitSnapshotResult>)
+    | undefined
 }): Promise<void> {
   const { snapshots, activeWriteCheckouts, run, cwd, canonicalAuditCwd, signal } = options
   const delegationId = run.delegationId ?? undefined
@@ -2322,10 +2332,16 @@ export async function prepareReadOnlyGitAuditBaseline(options: {
     if (unavailablePatch) options.publishIfOpen(unavailablePatch)
     return
   }
-  const baseline = await captureReadOnlyGitBaseline(run, cwd, signal)
-  if (!options.isOwnedAndOpen()) {
+  const { captureSnapshot } = options
+  const baseline = captureSnapshot
+    ? await captureSnapshot(cwd, signal).catch(() => emitUnavailable('snapshot_failed'))
+    : await captureReadOnlyGitBaseline(run, cwd, signal)
+  if (!options.isOwnedAndOpen() || (captureSnapshot && signal.aborted)) {
     snapshots.delete(run.id)
     return
+  }
+  if (captureSnapshot && baseline.status === 'unavailable') {
+    recordReadOnlyAuditDiagnostic(run, 'baseline', baseline.reason, baseline.exitCode)
   }
   auditEntry.baseline = baseline
   options.conversations.recordReadOnlyGitAuditRequired({

@@ -2,7 +2,9 @@ import { and, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
+  delegationOutcomeReason,
   delegationPermissionMode,
+  delegationSettlementMetadata,
   isConcurrentReadDelegation,
   type SessionRole,
   type DelegatedWorkflowSources,
@@ -645,6 +647,8 @@ export function beginDelegatedSpecialistRun(
     readonly delegationId: string
     readonly runId?: string | undefined
     readonly liveReaderIds?: readonly string[]
+    readonly activeReaderIds?: readonly string[] | undefined
+    readonly liveSynthesisId?: string | undefined
     readonly liveWriterId?: string | undefined
     readonly expectedBackground?: import('@pact/contracts').ExpectedBackgroundHandoff | undefined
     readonly effectivePermissionMode?: SessionPermissionMode | undefined
@@ -707,12 +711,24 @@ export function beginDelegatedSpecialistRun(
       .all()
     const isParallelReadOnlyFanout =
       Boolean(delegation.fanoutBatchId) && isConcurrentReadDelegation(delegation)
+    const synthesis = activeRuns.find((r) => r.runPurpose === 'delegation_synthesis')
+    if (
+      synthesis &&
+      (!isParallelReadOnlyFanout ||
+        parentRun.collaborationStage ||
+        synthesis.id !== input.liveSynthesisId ||
+        input.expectedBackground ||
+        activeRuns.some((r) => r.id !== synthesis.id && !isDelegatedReader(r)))
+    ) {
+      throw new RunOperationConflictError('The active Lead cannot share this delegation batch.')
+    }
     const otherRuns =
       isConcurrentReadDelegation(delegation) && !parentRun.collaborationStage
         ? activeRuns.filter(
             (r) =>
               r.status === 'recovering' ||
-              (!isOrdinaryLeadActor(r) &&
+              (r.id !== synthesis?.id &&
+                !isOrdinaryLeadActor(r) &&
                 !(
                   isWorkspaceWriter(r) &&
                   input.liveWriterId === r.id &&
@@ -910,6 +926,8 @@ export function beginDelegatedSpecialistRun(
           fanoutBatchId: delegation.fanoutBatchId,
           expectedHandoff: input.expectedBackground,
           liveReaderIds: input.liveReaderIds,
+          liveSynthesisId: synthesis?.id,
+          activeReaderIds: input.activeReaderIds,
           liveWriterId: input.liveWriterId,
           approvedDelegationId: delegation.status === 'approved' ? delegation.id : undefined,
         },
@@ -1208,6 +1226,7 @@ export function settleDelegatedSpecialistRun(
     readonly status: 'completed' | 'failed' | 'cancelled'
     readonly outcomeKind?: DelegationOutcomeKind | undefined
     readonly outcomeCode?: DelegationOutcomeCode | undefined
+    readonly outcomeReason?: string | undefined
     readonly repoModifiedPaths?: readonly string[] | undefined
     readonly repoModifiedPathHashes?: readonly string[] | undefined
     readonly repoModifiedTotalCount?: number | undefined
@@ -1345,6 +1364,8 @@ export function settleDelegatedSpecialistRun(
           ? { clarificationJson: null }
           : {}),
         ...(input.outcomeKind !== undefined ? { outcomeKind: input.outcomeKind } : {}),
+        outcomeReason:
+          delegationOutcomeReason(input.status, input.outcomeKind, input.outcomeReason) ?? null,
         outcomeCode:
           existingRow.capability === 'write' &&
           input.expectedSpecialistRunId &&
@@ -1504,6 +1525,12 @@ export function settleDelegatedSpecialistRun(
       runId: row.specialistRunId ?? row.parentRunId,
       eventType: `delegation.${input.status}`,
       payload: JSON.stringify({
+        ...delegationSettlementMetadata(
+          row.status,
+          row.outcomeKind,
+          row.outcomeCode,
+          row.outcomeReason !== null,
+        ),
         delegationOutcome,
         delegationId: row.id,
         targetRoleSlug: row.targetRoleSlug,

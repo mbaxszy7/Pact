@@ -9,6 +9,7 @@ import type { AgentRun, RuntimeAgentId, SessionSettings } from '@pact/contracts'
 
 import {
   isCollaborationOpenMode,
+  isDelegatedReader,
   LEAD_ROLE_ID,
   deriveRolePersistence,
   resolveLeadDelegationPolicy,
@@ -61,6 +62,9 @@ import {
 } from './direct-readonly-occupied-retry'
 import {
   awaitOverlappingReadOnlyAuditEntries,
+  awaitWithAbort,
+  captureReadOnlyGitSnapshot,
+  emitUnavailable,
   finalizeReadOnlyGitSnapshotEntry,
   markOverlappingReadOnlyAudits,
   prepareReadOnlyGitAuditBaseline,
@@ -68,10 +72,22 @@ import {
   setBoundedMapEntry,
   type ReadOnlyGitAuditEntry,
   type ReadOnlyGitAuditOutcome,
+  type ReadOnlyGitSnapshotResult,
 } from './read-only-dirty-check'
 import { effectiveRoleInstructions as buildRoleInstructions } from './role-delegation-prompt'
 import { createRunObservation, settleOrphanedPendingEffects } from './run-observation'
 import { preStartIsReadOnly } from './workspace-write-lease-coordinator'
+
+const MAX_READ_ONLY_BASELINE_FLIGHTS = 16
+
+interface ReadOnlyBaselineFlight {
+  readonly key: string
+  readonly canonicalCwd: string
+  readonly abortController: AbortController
+  readonly promise: Promise<ReadOnlyGitSnapshotResult>
+  sealed: boolean
+  waiters: number
+}
 
 /**
  * Owns foreground Run admission, dispatch, retry and workspace finalization.
@@ -84,6 +100,7 @@ export class RunExecutor {
   >()
   private readonly activeWriteCheckouts = new Map<string, string>()
   private readonly readOnlyGitSnapshots = new Map<string, ReadOnlyGitAuditEntry>()
+  private readonly readOnlyBaselineFlights = new Set<ReadOnlyBaselineFlight>()
   private readonly inFlightReadOnlyBaselines = new Set<string>()
   private readonly settledReadOnlyGitAudits = new Map<string, ReadOnlyGitAuditOutcome>()
   private readonly failedWorkspaceFinalizations = new Map<
@@ -95,7 +112,86 @@ export class RunExecutor {
 
   markWorkspaceMutation(root: string) {
     markOverlappingReadOnlyAudits(this.readOnlyGitSnapshots.values(), root)
+    this.sealOverlappingBaselineFlights(root)
   }
+
+  private sealOverlappingBaselineFlights(root: string): void {
+    for (const flight of this.readOnlyBaselineFlights) {
+      if (!flight.sealed && rootsOverlap(flight.canonicalCwd, root)) flight.sealed = true
+    }
+  }
+
+  abortReadOnlyBaselineFlights(): void {
+    for (const flight of this.readOnlyBaselineFlights) {
+      flight.sealed = true
+      flight.abortController.abort()
+    }
+  }
+
+  private async captureFanoutBaseline(
+    run: AgentRun,
+    cwd: string,
+    canonicalAuditCwd: string,
+    signal: AbortSignal,
+  ): Promise<ReadOnlyGitSnapshotResult> {
+    if (this.core.disposed || signal.aborted) return emitUnavailable('snapshot_aborted')
+    const entry = this.readOnlyGitSnapshots.get(run.id)
+    if (!entry || entry.concurrentWriteOverlapped || this.core.writes.occupied(run.sessionId)) {
+      this.sealOverlappingBaselineFlights(canonicalAuditCwd)
+      return captureReadOnlyGitSnapshot(cwd, signal)
+    }
+
+    const key = `${run.sessionId}\0${run.fanoutBatchId}\0${cwd}`
+    const flights = this.readOnlyBaselineFlights
+    let flight = [...flights].find(
+      (f) => f.key === key && !f.sealed && f.canonicalCwd === canonicalAuditCwd,
+    )
+    if (!flight) {
+      if (flights.size >= MAX_READ_ONLY_BASELINE_FLIGHTS)
+        return captureReadOnlyGitSnapshot(cwd, signal)
+      const controller = new AbortController()
+      const beforeWorktreeScan = () => {
+        created.sealed = true
+      }
+      const created: ReadOnlyBaselineFlight = {
+        key,
+        canonicalCwd: canonicalAuditCwd,
+        abortController: controller,
+        sealed: false,
+        waiters: 0,
+        // Register the owner before capture can seal it. Sealed scans retain capacity until settled.
+        promise: Promise.resolve()
+          .then(() => captureReadOnlyGitSnapshot(cwd, controller.signal, { beforeWorktreeScan }))
+          .catch(() => emitUnavailable('snapshot_failed'))
+          .finally(() => {
+            created.sealed = true
+            flights.delete(created)
+          }),
+      }
+      flights.add(created)
+      flight = created
+    }
+
+    flight.waiters += 1
+    let released = false
+    const releaseWaiter = () => {
+      if (released) return
+      released = true
+      flight.waiters = Math.max(0, flight.waiters - 1)
+      if (flight.waiters === 0) {
+        flight.sealed = true
+        flight.abortController.abort()
+      }
+    }
+    signal.addEventListener('abort', releaseWaiter, { once: true })
+    try {
+      return await awaitWithAbort(flight.promise, signal, emitUnavailable('snapshot_aborted'))
+    } finally {
+      signal.removeEventListener('abort', releaseWaiter)
+      releaseWaiter()
+    }
+  }
+
   consumeReadOnlyGitAudit(runId: string): ReadOnlyGitAuditOutcome | undefined {
     const audit = this.settledReadOnlyGitAudits.get(runId)
     if (audit) this.settledReadOnlyGitAudits.delete(runId)
@@ -288,10 +384,27 @@ export class RunExecutor {
     initialAdapter?: AgentAdapter,
     background = Boolean(run.delegationId),
   ): Promise<void> {
-    if (this.core.activeExecutions.hasConflictForRun(run)) {
+    const resume =
+      run.runPurpose === 'delegation_synthesis'
+        ? this.core.conversations.delegationResumeFacts(run.id)
+        : undefined
+    if (resume?.strictFrozenResume && run.turnWriteAccess !== 'read_only')
+      throw new RunOperationConflictError('A frozen Lead resume cannot acquire write access.')
+    const scope = {
+      ...resume,
+      isSideChat: Boolean(this.core.sessions.find(run.sessionId)?.parentSessionId),
+    }
+    if (
+      this.core.activeExecutions.hasConflictForRun(run, scope, (id) =>
+        this.core.conversations.hasCommittedStop(id)
+          ? undefined
+          : this.core.conversations.findRun(id),
+      )
+    ) {
       throw new RunOperationConflictError('This Session already has an active operation.')
     }
     const execution: ActiveExecution = {
+      ...scope,
       ...(initialAdapter ? { adapter: initialAdapter } : {}),
       run,
       protectedAgentId: run.agentId,
@@ -1070,6 +1183,7 @@ export class RunExecutor {
         promptEnvelope.collaborationAuthorization,
       )
       const effectiveTurnWriteAccess =
+        execution.strictFrozenResume ||
         run.turnWriteAccess === 'read_only' ||
         effectiveRoleCapability === 'read_only' ||
         isDirectFrozenWorkflow
@@ -1093,6 +1207,7 @@ export class RunExecutor {
         effectiveRoleCapability === 'write' &&
         effectiveTurnWriteAccess === 'read_only'
       const strictFrozenReadOnly =
+        execution.strictFrozenResume ||
         downgradedLead ||
         (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
         isDirectFrozenWorkflow ||
@@ -1171,7 +1286,8 @@ export class RunExecutor {
           promptEnvelope.collaborationAuthorization,
         ),
       })
-      const forbidWriteRolesForLead = leadDelegationPolicy === 'read_only_only'
+      const forbidWriteRolesForLead =
+        execution.strictFrozenResume === true || leadDelegationPolicy === 'read_only_only'
       const { attachDroppedSuggestedPaths, toDelegationPayload } = createRunDelegationPortHelpers({
         core: this.core,
         run,
@@ -1340,7 +1456,10 @@ export class RunExecutor {
       const runInput: AgentRunInput = {
         runPurpose: run.runPurpose,
         requireBlockingReadOnlyHook:
-          downgradedLead && !isSideChat && !isDirectFrozenWorkflow && !run.delegationId,
+          (downgradedLead || execution.strictFrozenResume === true) &&
+          !isSideChat &&
+          !isDirectFrozenWorkflow &&
+          !run.delegationId,
         backgroundOperation: execution.background,
         host,
         runId: run.id,
@@ -1370,6 +1489,8 @@ export class RunExecutor {
       }
 
       const runProject = runSession ? this.core.projects.find(runSession.projectId) : undefined
+      const stage = promptEnvelope.collaborationAuthorization?.stage
+      const formal = stage === 'code_review' || stage === 'plan_review'
       if (
         effectiveTurnWriteAccess === 'read_only' &&
         !isSideChat &&
@@ -1378,12 +1499,21 @@ export class RunExecutor {
       ) {
         this.inFlightReadOnlyBaselines.add(run.id)
         try {
+          const canonicalAuditCwd = canonicalizePathSync(cwd)
+          const isOwnedAndOpen = () => this.ownsExecution(execution, run.id)
+          const shareBaseline =
+            run.fanoutBatchId &&
+            run.runPurpose === 'delegated_specialist' &&
+            isDelegatedReader(run) &&
+            !formal &&
+            canonicalAuditCwd === cwd &&
+            isOwnedAndOpen()
           await prepareReadOnlyGitAuditBaseline({
             snapshots: this.readOnlyGitSnapshots,
             activeWriteCheckouts: this.activeWriteCheckouts,
             conversations: this.core.conversations,
             publishIfOpen: (patch) => this.core.publish(patch),
-            isOwnedAndOpen: () => this.ownsExecution(execution, run.id) && !this.core.disposed,
+            isOwnedAndOpen,
             isProtectedSnapshotKey: (id) =>
               this.core.activeExecutions.getByRunId(id) !== undefined ||
               this.core.nativeObservations.has(id) ||
@@ -1392,7 +1522,10 @@ export class RunExecutor {
               this.finalizingWorkspaceChanges.has(id),
             run,
             cwd,
-            canonicalAuditCwd: canonicalizePathSync(cwd),
+            canonicalAuditCwd,
+            captureSnapshot: shareBaseline
+              ? () => this.captureFanoutBaseline(run, cwd, canonicalAuditCwd, signal)
+              : undefined,
             signal,
           })
         } finally {
@@ -1420,8 +1553,6 @@ export class RunExecutor {
           )
         }
       }
-      const stage = promptEnvelope.collaborationAuthorization?.stage
-      const formal = stage === 'code_review' || stage === 'plan_review'
       const auditEntry = this.readOnlyGitSnapshots.get(run.id)
       if (effectiveTurnWriteAccess === 'read_only')
         await this.core.freshness.begin(run, cwd, auditEntry, formal, signal)

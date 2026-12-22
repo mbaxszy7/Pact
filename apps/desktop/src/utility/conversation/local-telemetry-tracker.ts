@@ -1,4 +1,9 @@
-import { LEAD_ROLE_ID, type AgentRun, type DiagnosticEvent } from '@pact/contracts'
+import {
+  LEAD_ROLE_ID,
+  type AgentRun,
+  type DelegationOutcomeKind,
+  type DiagnosticEvent,
+} from '@pact/contracts'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 
@@ -15,6 +20,12 @@ interface TrackedRunTiming {
 interface TrackedFanoutTiming {
   readonly startedAt: number
   peakActiveCount: number
+}
+
+interface FanoutMember {
+  readonly status: string
+  readonly outcomeKind?: DelegationOutcomeKind | null | undefined
+  readonly clarification?: { readonly status: string } | undefined
 }
 
 interface TrackedDirectFanoutBatch {
@@ -173,13 +184,14 @@ export function observeLocalTelemetrySettledFanoutBatches(input: {
   }[]
   readonly hasActivePreparation: (batchId: string) => boolean
   readonly hasBatchDraining: (batchId: string) => boolean
-  readonly listSiblings: (batchId: string) => readonly { readonly status: string }[]
-  readonly isUnsettled: (sibling: { readonly status: string }) => boolean
+  readonly listSiblings: (batchId: string) => readonly FanoutMember[]
+  readonly isUnsettled: (sibling: FanoutMember) => boolean
 }): void {
   if (!enabled || input.inactive || input.fanoutBatchIds.length === 0) return
   try {
     const activeExecutions = input.listActiveExecutions()
     for (const fanoutBatchId of new Set(input.fanoutBatchIds)) {
+      if (settledFanoutIds.has(fanoutBatchId)) continue
       if (activeExecutions.some((entry) => entry.run.fanoutBatchId === fanoutBatchId)) continue
       if (input.hasActivePreparation(fanoutBatchId)) continue
       if (input.hasBatchDraining(fanoutBatchId)) continue
@@ -335,27 +347,32 @@ export function noteLocalTelemetryFanoutActivity(
 export function emitLocalTelemetryFanoutSettled(
   sessionId: string,
   fanoutBatchId: string,
-  siblings: readonly { readonly status: string }[],
+  siblings: readonly FanoutMember[],
   emit: (event: DiagnosticEvent) => void = recordDiagnostic,
   now?: number,
 ): void {
-  if (!enabled || settledFanoutIds.has(fanoutBatchId)) return
-  recordSettledFanoutId(fanoutBatchId)
-
-  const tracked = fanoutTimings.get(fanoutBatchId)
-  fanoutTimings.delete(fanoutBatchId)
+  if (!enabled || !siblings.length || settledFanoutIds.has(fanoutBatchId)) return
 
   let completedCount = 0
+  let partialCount = 0
+  let blockedCount = 0
   let failedCount = 0
   let declinedCount = 0
   let cancelledCount = 0
   for (const sibling of siblings) {
-    if (sibling.status === 'completed') completedCount += 1
-    else if (sibling.status === 'failed') failedCount += 1
+    if (sibling.status === 'completed') {
+      completedCount += 1
+      if (sibling.outcomeKind === 'partial') partialCount += 1
+      else if (sibling.outcomeKind === 'blocked') blockedCount += 1
+    } else if (sibling.status === 'failed') failedCount += 1
     else if (sibling.status === 'declined') declinedCount += 1
     else if (sibling.status === 'cancelled') cancelledCount += 1
+    else return
   }
 
+  recordSettledFanoutId(fanoutBatchId)
+  const tracked = fanoutTimings.get(fanoutBatchId)
+  fanoutTimings.delete(fanoutBatchId)
   const wallMs = tracked ? Math.max(0, (now ?? Date.now()) - tracked.startedAt) : undefined
   const peakActiveCount = tracked ? tracked.peakActiveCount : undefined
 
@@ -370,6 +387,8 @@ export function emitLocalTelemetryFanoutSettled(
       fanoutBatchId,
       totalSiblings: siblings.length,
       completedCount,
+      partialCount,
+      blockedCount,
       failedCount,
       declinedCount,
       cancelledCount,

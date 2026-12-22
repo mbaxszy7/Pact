@@ -3,7 +3,6 @@ import {
   asc,
   desc,
   eq,
-  getTableColumns,
   gt,
   inArray,
   isNotNull,
@@ -28,7 +27,6 @@ import {
   collaborationStageLabel,
   collaborationViewSchema,
   collaborationWorkflowInputBasis,
-  CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_PAGE_ITEMS,
   CONVERSATION_PATCH_BYTES,
   CONVERSATION_PATCH_TEXT_BYTES,
@@ -45,7 +43,6 @@ import {
   type CollaborationDocument,
   type ConversationActivityChange,
   type ConversationGetInput,
-  type ConversationMessage,
   type ConversationMessageChange,
   type ConversationObservation,
   type ConversationPage,
@@ -55,7 +52,6 @@ import {
   type NativeAgentContext,
   type RoleDelegationSummary,
   type SessionWorktreeSummary,
-  type WorkflowHandoffMessageMeta,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -78,8 +74,6 @@ import {
   collaborationInputs,
   collaborationMarkdownPages,
   collaborationTasks,
-  conversationBodyInputs,
-  conversationBodyParts,
   conversationInputBatches,
   conversationMessages,
   nativeAgentContexts,
@@ -96,7 +90,6 @@ import {
   deriveSessionActivity,
   hasUnreadSessionMessage,
   projectSessionTitle,
-  type ProjectedSessionTitle,
 } from '../session-projection.js'
 import { readResumableReadOnlyThreadsPage } from './delegation-report-queries.js'
 import { latestActiveOrEligibleRun, readPendingQuestion } from './fanout-delegation-queries.js'
@@ -119,15 +112,13 @@ import {
   toTerminalAttachments,
   toWorkspaceRestore,
 } from './helpers.js'
+import { pageMessageQuery, toMessage } from './message-queries.js'
 import { projectNativeContext, projectPageMessage, toRun } from './message-window-projections.js'
 import { readDelegationBrief } from './role-delegation-queries.js'
 import { readConversationTimelinePage } from './timeline-queries.js'
-
-export { projectNativeContext, toRun }
 import {
   activeRunStatuses,
   BODY_CHUNK_CHARS,
-  BODY_INTERNAL_READ_BYTES,
   BODY_PREVIEW_CHARS,
   INLINE_CONTENT_BYTES,
   MAX_OBSERVED_SESSIONS,
@@ -142,6 +133,7 @@ import {
 } from './types.js'
 import {
   activeDelegationSummaries,
+  projectFanoutBatchById,
   activeFanoutBatchProjection,
   attachFittedActiveBatchPageDelegations,
   projectFanoutBatchesForIds,
@@ -153,6 +145,16 @@ import {
   recentTerminalPreStartDelegations,
   workLogSegmentKey,
 } from './work-log-and-delegation-queries.js'
+import { zeroOutputSpecialists, representedSpecialists } from './zero-output-specialists.js'
+
+export {
+  message,
+  internalMessage,
+  messageMetadata,
+  readAssistantSection,
+  messagePreview,
+} from './message-queries.js'
+export { projectNativeContext, toRun }
 
 function resolveProjectedSessionWorktree(
   database: ConversationRepositoryHost['database'],
@@ -910,53 +912,12 @@ export function readPage(
         SELECT * FROM timeline WHERE ${pageCondition}
         ORDER BY sequence ${goingNewer ? sql`ASC` : sql`DESC`}, rank ${goingNewer ? sql`ASC` : sql`DESC`},
           id ${goingNewer ? sql`ASC` : sql`DESC`} LIMIT ${CONVERSATION_PAGE_ITEMS + 1}`)
-    const messageQuery = () =>
-      repo.database
-        .select({
-          id: conversationMessages.id,
-          sessionId: conversationMessages.sessionId,
-          runId: conversationMessages.runId,
-          isVisible: conversationMessages.isVisible,
-          replyToMessageId: conversationMessages.replyToMessageId,
-          role: conversationMessages.role,
-          agentId: conversationMessages.agentId,
-          roleId: conversationMessages.roleId,
-          roleSlug: conversationMessages.roleSlug,
-          roleDisplayName: conversationMessages.roleDisplayName,
-          roleCapability: conversationMessages.roleCapability,
-          rolePersistence: conversationMessages.rolePersistence,
-          contextMode: conversationMessages.contextMode,
-          delegationId: conversationMessages.delegationId,
-          fanoutBatchId: conversationMessages.fanoutBatchId,
-          routeKind: conversationMessages.routeKind,
-          routeAgentsJson: conversationMessages.routeAgentsJson,
-          routePendingAgentId: conversationMessages.routePendingAgentId,
-          sourceMessageId: conversationMessages.sourceMessageId,
-          originSideChatJson: conversationMessages.originSideChatJson,
-          originCrossSessionJson: conversationMessages.originCrossSessionJson,
-          workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
-          terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
-          skillsJson: sql<
-            string | null
-          >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
-          state: conversationMessages.state,
-          sequence: conversationMessages.sequence,
-          createdAt: conversationMessages.createdAt,
-          updatedAt: conversationMessages.updatedAt,
-          contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
-          contentRevision: conversationMessages.contentRevision,
-          // The outer column must remain qualified: a raw interpolated column here
-          // renders unqualified and SQLite resolves it against the inner table.
-          hasComments: sql<number>`EXISTS (SELECT 1 FROM anchored_comments c WHERE c.sent_with_message_id = "conversation_messages"."id" LIMIT 1)`,
-          content: sql<string>`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${INLINE_CONTENT_BYTES} THEN ${conversationMessages.content} ELSE substr(${conversationMessages.content}, 1, ${BODY_PREVIEW_CHARS}) END`,
-        })
-        .from(conversationMessages)
     const messageIds = timelineItems
       .filter((item) => item.kind === 'message')
       .map((item) => item.id)
     const candidateMap = new Map(
       (messageIds.length
-        ? messageQuery().where(inArray(conversationMessages.id, messageIds)).all()
+        ? pageMessageQuery(repo).where(inArray(conversationMessages.id, messageIds)).all()
         : []
       ).map((row) => [row.id, row]),
     )
@@ -966,7 +927,9 @@ export function readPage(
     if (oldHistoricalSource) {
       // Read an old source by primary key separately so hidden retries cannot
       // turn around-navigation into a scan of every superseded response.
-      const source = messageQuery().where(eq(conversationMessages.id, oldHistoricalSource.id)).get()
+      const source = pageMessageQuery(repo)
+        .where(eq(conversationMessages.id, oldHistoricalSource.id))
+        .get()
       if (source) {
         candidates.unshift(source)
         candidateMap.set(source.id, source)
@@ -1176,14 +1139,40 @@ export function readPage(
       0,
       MAX_READ_ONLY_DELEGATIONS_PER_TURN + 2,
     )
-    const workLogSummaries = readWorkLogSummariesBatch(repo.database, input.sessionId, [
-      ...new Set([...candidateRunIds, ...liveSupplementRuns.map((run) => run.id)]),
-    ])
     const {
       delegations: candidatePreStartDelegations,
       parentRunsWithVisibleAssistant,
       multiMemberBatchIds: multiMemberPreStartBatchIds,
     } = readPreStartDelegationContext(repo.database, input.sessionId, candidateRunIds, pageUserIds)
+    const candidateAssistantRunIds = new Set(
+      candidates
+        .filter((candidate) => candidate.role === 'assistant' && candidate.runId !== null)
+        .map((candidate) => candidate.runId!),
+    )
+    const batchIds = [
+      ...new Set(
+        [...candidateRuns.values(), ...candidates, ...candidatePreStartDelegations].flatMap((r) =>
+          r.fanoutBatchId ? [r.fanoutBatchId] : [],
+        ),
+      ),
+    ]
+    const {
+      runs: zeroRuns,
+      byId: zeroById,
+      byParent: zeroByParent,
+      byRoot: zeroByRoot,
+    } = zeroOutputSpecialists(
+      repo,
+      input.sessionId,
+      candidateAssistantRunIds,
+      pageUserIds,
+      batchIds,
+    )
+    const workLogSummaries = readWorkLogSummariesBatch(repo.database, input.sessionId, [
+      ...candidateRunIds,
+      ...liveSupplementRuns.map((r) => r.id),
+      ...zeroById.keys(),
+    ])
     const headerDelegationIds = new Set((header.delegations ?? []).map((entry) => entry.id))
     const candidatePageDelegationIds: string[] = []
     for (const runRow of candidateRuns.values()) {
@@ -1208,7 +1197,7 @@ export function readPage(
         candidatePageDelegationIds.push(candidate.delegationId)
       }
     }
-    for (const runRow of liveSupplementRuns) {
+    for (const runRow of [...liveSupplementRuns, ...zeroRuns]) {
       if (runRow.delegationId && !headerDelegationIds.has(runRow.delegationId)) {
         candidatePageDelegationIds.push(runRow.delegationId)
       }
@@ -1217,11 +1206,6 @@ export function readPage(
       repo.database,
       input.sessionId,
       candidatePageDelegationIds,
-    )
-    const candidateAssistantRunIds = new Set(
-      candidates
-        .filter((candidate) => candidate.role === 'assistant' && candidate.runId !== null)
-        .map((candidate) => candidate.runId!),
     )
     const liveSideChatTitles = liveOriginSideChatTitles(repo, candidates)
     const liveCrossSessionSources = liveOriginCrossSessionSources(repo.database, candidates)
@@ -1405,9 +1389,14 @@ export function readPage(
           newlyAdmittedBatchIds.push(batchId)
         }
       }
+      const children = row.runId ? (zeroByParent.get(row.runId) ?? []) : []
+      const fallback = row.role === 'assistant' ? [] : (zeroByRoot.get(row.id) ?? [])
+      const rootSpecialists =
+        row.role === 'assistant' ? children : [...fallback, ...children.filter((r) => !r.fallback)]
       for (const batchId of [
         ...page.runs.slice(previousRuns.length).map((r) => r.fanoutBatchId),
         ...newlyMatchedPageDelegations.map((d) => d.fanoutBatchId),
+        ...rootSpecialists.map((r) => r.batchId),
       ]) {
         if (
           !batchId ||
@@ -1419,7 +1408,13 @@ export function readPage(
         }
         const projected = getProjectedBatch(batchId)
         if (projected) {
-          page.fanoutBatches = [...(page.fanoutBatches ?? []), projected]
+          const prior = page.fanoutBatches
+          page.fanoutBatches = [...(prior ?? []), projected]
+          if (!admitted.length && !fitsPage(page)) {
+            if (prior) page.fanoutBatches = prior
+            else delete page.fanoutBatches
+            continue
+          }
           newlyAdmittedBatchIds.push(batchId)
         }
       }
@@ -1441,6 +1436,44 @@ export function readPage(
           if (compacted.length > 0) page.terminalPreStartDelegations = compacted
           else delete page.terminalPreStartDelegations
         }
+      }
+      const represented = representedSpecialists(page)
+      const batchSpecialists = (page.fanoutBatches ?? [])
+        .slice(previousFanoutBatches?.length ?? 0)
+        .flatMap((b) =>
+          b.members.flatMap((m) => (m.specialistRunId ? [zeroById.get(m.specialistRunId)] : [])),
+        )
+      // On an indivisible first item, reserve space for Runs without a batch card.
+      const ordered = admitted.length
+        ? rootSpecialists
+        : [
+            ...rootSpecialists.filter((r) => !represented.has(r.id)),
+            ...rootSpecialists.filter((r) => represented.has(r.id)),
+          ]
+      for (const specialist of [...ordered, ...batchSpecialists]) {
+        if (!specialist || runIds.has(specialist.id)) continue
+        if (!admitted.length && page.runs.length >= CONVERSATION_PAGE_ITEMS) break
+        const prior = page.pageDelegations
+        const delegation =
+          specialist.delegationId &&
+          !admittedPageDelegationIds.has(specialist.delegationId) &&
+          !newlyMatchedPageDelegations.some((d) => d.id === specialist.delegationId)
+            ? candidatePageDelegationsById.get(specialist.delegationId)
+            : undefined
+        page.runs.push(toRun(repo, specialist, workLogSummaries))
+        if (delegation) page.pageDelegations = [...(prior ?? []), delegation]
+        const full =
+          page.runs.length > CONVERSATION_PAGE_ITEMS ||
+          (page.pageDelegations?.length ?? 0) > CONVERSATION_PAGE_ITEMS
+        if (!admitted.length && (full || !fitsPage(page))) {
+          page.runs.pop()
+          if (prior) page.pageDelegations = prior
+          else delete page.pageDelegations
+          continue
+        }
+        runIds.add(specialist.id)
+        if (delegation) newlyMatchedPageDelegations.push(delegation)
+        if (full) break
       }
       if (
         (preStartBatchOverflow && admitted.length > 0) ||
@@ -1515,7 +1548,12 @@ export function readPage(
       run.fanoutBatchId ? [run.fanoutBatchId] : [],
     )
     for (const liveRow of liveSupplementRuns) {
-      if (runIds.has(liveRow.id) || page.runs.length >= CONVERSATION_PAGE_ITEMS) continue
+      if (
+        runIds.has(liveRow.id) ||
+        zeroById.has(liveRow.id) ||
+        page.runs.length >= CONVERSATION_PAGE_ITEMS
+      )
+        continue
       const summary = toRun(repo, liveRow, workLogSummaries)
       delete summary.failureMessage
       const previousPageDelegations = page.pageDelegations ? [...page.pageDelegations] : undefined
@@ -1706,6 +1744,55 @@ export function readPage(
     activities: [],
     truncated: false,
   }
+  const runRow = repo.database
+    .select(publicRunColumns)
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.id, input.runId),
+        eq(agentRuns.sessionId, input.sessionId),
+        ne(agentRuns.runPurpose, 'incremental_triage'),
+        ne(agentRuns.controlDisposition, 'abandoned'),
+      ),
+    )
+    .get()
+  if (runRow) {
+    const summaries = readWorkLogSummariesBatch(repo.database, input.sessionId, [input.runId])
+    page.run = toRun(repo, runRow, summaries)
+    if (!fitsPage(page)) delete page.run.failureMessage
+    if (!fitsPage(page)) delete page.run
+    if (page.run && runRow.delegationId) {
+      const delegation = readDelegationSummariesByIds(repo.database, input.sessionId, [
+        runRow.delegationId,
+      ]).get(runRow.delegationId)
+      if (delegation) page.delegation = delegation
+      if (!fitsPage(page)) delete page.delegation
+    }
+    if (page.run?.responseMessageId) {
+      const response = pageMessageQuery(repo)
+        .where(
+          and(
+            eq(conversationMessages.id, page.run.responseMessageId),
+            eq(conversationMessages.sessionId, input.sessionId),
+            eq(conversationMessages.runId, input.runId),
+            eq(conversationMessages.role, 'assistant'),
+            eq(conversationMessages.isVisible, true),
+          ),
+        )
+        .get()
+      if (response) {
+        const { content, ...message } = toMessage(repo, response)
+        page.responseMessage = projectPageMessage(
+          message,
+          content,
+          response.contentBytes,
+          Boolean(response.hasComments),
+          summaries.get(workLogSegmentKey(input.runId, message.segmentOrdinal ?? 0)),
+        )
+        if (!fitsPage(page)) delete page.responseMessage
+      }
+    }
+  }
   for (const row of rows.slice(0, CONVERSATION_WORK_LOG_ITEMS)) {
     const activity = toActivity({ ...row, detail: row.detail })
     const activityWithoutDetail = { ...activity }
@@ -1721,6 +1808,12 @@ export function readPage(
           }
         : { kind: 'complete', activity },
     )
+    if (page.activities.length === 1 && page.run && !fitsPage(page)) {
+      delete page.responseMessage
+      if (!fitsPage(page)) delete page.run.failureMessage
+      if (!fitsPage(page)) delete page.delegation
+      if (!fitsPage(page)) delete page.run
+    }
     if (!fitsPage(page)) {
       page.activities.pop()
       if (page.activities.length === 0) throw new OversizedConversationEntityError()
@@ -1730,134 +1823,6 @@ export function readPage(
   page.activities.reverse()
   page.truncated = rows.length > page.activities.length
   return page
-}
-
-function messageInSession(messageId: string, sessionId: string) {
-  return and(eq(conversationMessages.id, messageId), eq(conversationMessages.sessionId, sessionId))
-}
-
-export function message(
-  repo: ConversationRepositoryHost,
-  messageId: string,
-  sessionId: string,
-): ConversationMessage | undefined {
-  const row = repo.database
-    .select({
-      id: conversationMessages.id,
-      sessionId: conversationMessages.sessionId,
-      runId: conversationMessages.runId,
-      replyToMessageId: conversationMessages.replyToMessageId,
-      role: conversationMessages.role,
-      agentId: conversationMessages.agentId,
-      roleId: conversationMessages.roleId,
-      roleSlug: conversationMessages.roleSlug,
-      roleDisplayName: conversationMessages.roleDisplayName,
-      roleCapability: conversationMessages.roleCapability,
-      rolePersistence: conversationMessages.rolePersistence,
-      contextMode: conversationMessages.contextMode,
-      delegationId: conversationMessages.delegationId,
-      fanoutBatchId: conversationMessages.fanoutBatchId,
-      routeKind: conversationMessages.routeKind,
-      routeAgentsJson: conversationMessages.routeAgentsJson,
-      routePendingAgentId: conversationMessages.routePendingAgentId,
-      sourceMessageId: conversationMessages.sourceMessageId,
-      originSideChatJson: conversationMessages.originSideChatJson,
-      originCrossSessionJson: conversationMessages.originCrossSessionJson,
-      workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
-      terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
-      skillsJson: sql<
-        string | null
-      >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
-      state: conversationMessages.state,
-      sequence: conversationMessages.sequence,
-      createdAt: conversationMessages.createdAt,
-      updatedAt: conversationMessages.updatedAt,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
-      contentRevision: conversationMessages.contentRevision,
-      content: sql<
-        string | null
-      >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${CONVERSATION_MARKDOWN_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
-    })
-    .from(conversationMessages)
-    .where(messageInSession(messageId, sessionId))
-    .get()
-  if (!row) return undefined
-  if (row.content === null) throw new OversizedConversationEntityError()
-  return toMessage(repo, { ...row, content: row.content })
-}
-
-/** Internal consumers may hydrate one complete body within the existing 8 MiB work budget. */
-export function internalMessage(
-  repo: ConversationRepositoryHost,
-  messageId: string,
-  sessionId: string,
-): ConversationMessage | undefined {
-  const row = repo.database
-    .select({
-      ...getTableColumns(conversationMessages),
-      content: sql<
-        string | null
-      >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${BODY_INTERNAL_READ_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
-    })
-    .from(conversationMessages)
-    .where(messageInSession(messageId, sessionId))
-    .get()
-  if (!row) return undefined
-  if (row.content === null)
-    throw new RunOperationConflictError(
-      'This body exceeds the 8 MiB internal working capacity. Its original content was preserved.',
-    )
-  return toMessage(repo, { ...row, content: row.content })
-}
-
-export function messageMetadata(
-  repo: ConversationRepositoryHost,
-  messageId: string,
-  sessionId: string,
-): { contentRevision: number; contentBytes: number; sequence: number } | undefined {
-  return repo.database
-    .select({
-      sequence: conversationMessages.sequence,
-      contentRevision: conversationMessages.contentRevision,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
-    })
-    .from(conversationMessages)
-    .where(messageInSession(messageId, sessionId))
-    .get()
-}
-
-/** Reads a bounded leading text preview directly in SQLite without hydrating >8 MiB bodies. */
-export function messagePreview(
-  repo: ConversationRepositoryHost,
-  messageId: string,
-  sessionId: string,
-  maxChars = 240,
-): string | undefined {
-  const limit = Math.max(1, Math.min(2048, Math.trunc(maxChars)))
-  const row = repo.database
-    .select({
-      preview: sql<string>`substr(${conversationMessages.content}, 1, ${limit})`,
-    })
-    .from(conversationMessages)
-    .where(messageInSession(messageId, sessionId))
-    .get()
-  if (row?.preview && row.preview.trim().length > 0) return row.preview
-  const part = repo.database
-    .select({
-      preview: sql<string>`substr(${conversationBodyParts.text}, 1, ${limit})`,
-    })
-    .from(conversationBodyInputs)
-    .innerJoin(conversationBodyParts, eq(conversationBodyParts.inputId, conversationBodyInputs.id))
-    .where(
-      and(
-        eq(conversationBodyInputs.sessionId, sessionId),
-        eq(conversationBodyInputs.committedMessageId, messageId),
-      ),
-    )
-    .orderBy(asc(conversationBodyParts.offset))
-    .limit(1)
-    .get()
-  return part?.preview ?? row?.preview
 }
 
 function sessionProjection(
@@ -2088,11 +2053,12 @@ export function createPatch(
     ? []
     : (input.terminalPreStartDelegations ??
       recentTerminalPreStartDelegations(repo.database, sessionId))
-  const fallbackBatchId =
-    input.fanoutBatchId ?? input.runs?.find((run) => run.fanoutBatchId)?.fanoutBatchId
+  const fallbackBatchId = input.runs?.find((run) => run.fanoutBatchId)?.fanoutBatchId
   const fanoutBatch = deltaOnly
     ? undefined
-    : activeFanoutBatchProjection(repo, sessionId, fallbackBatchId)
+    : input.fanoutBatchId
+      ? (projectFanoutBatchById(repo, sessionId, input.fanoutBatchId) ?? null)
+      : activeFanoutBatchProjection(repo, sessionId, fallbackBatchId)
   const patch: ConversationPatch = {
     version: 'conversation-patch-v1',
     ...(deltaOnly ? {} : { queue: repo.queueState(sessionId) }),
@@ -2425,73 +2391,4 @@ export function contextPatch(
   sessionId: string,
 ): ConversationPatch {
   return createPatch(repo, sessionId)
-}
-
-function toMessage(
-  repo: ConversationRepositoryHost,
-  row: Omit<
-    typeof conversationMessages.$inferSelect,
-    | 'isVisible'
-    | 'skillInvocationJson'
-    | 'originSideChatJson'
-    | 'originCrossSessionJson'
-    | 'workspaceRestoreJson'
-    | 'terminalAttachmentsJson'
-  > & {
-    isVisible?: boolean
-    skillInvocationJson?: string | null
-    originSideChatJson?: string | null
-    originCrossSessionJson?: string | null
-    workspaceRestoreJson?: string | null
-    terminalAttachmentsJson?: string | null
-    skillsJson?: string | null
-  },
-  liveSideChatTitles?: ReadonlyMap<string, ProjectedSessionTitle>,
-  liveProtectiveIds?: ReadonlySet<string>,
-  liveHandoffs?: ReadonlyMap<string, WorkflowHandoffMessageMeta>,
-): ConversationMessage {
-  const resolvedTitles = liveSideChatTitles ?? liveOriginSideChatTitles(repo, [row])
-  const resolvedCrossSessionSources = liveOriginCrossSessionSources(repo.database, [row])
-  const resolvedProtectiveIds = liveProtectiveIds ?? liveProtectiveCheckpointIds(repo, [row])
-  const resolvedHandoffs = liveHandoffs ?? liveWorkflowHandoffs(repo, [row])
-  const segMeta = row.role === 'assistant' ? segmentMetadata(repo.database, row.id) : undefined
-  return {
-    id: row.id,
-    sessionId: row.sessionId,
-    role: row.role,
-    content: row.content,
-    ...(segMeta ? segMeta : {}),
-    ...repo.messageImageMetadata(row.id),
-    contentRevision: row.contentRevision,
-    state: row.state,
-    sequence: row.sequence,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    ...(row.runId ? { runId: row.runId } : {}),
-    ...(row.replyToMessageId ? { replyToMessageId: row.replyToMessageId } : {}),
-    ...(row.agentId ? { agentId: row.agentId } : {}),
-    ...(row.roleId ? { roleId: row.roleId } : {}),
-    ...(row.roleSlug ? { roleSlug: row.roleSlug } : {}),
-    ...(row.roleDisplayName ? { roleDisplayName: row.roleDisplayName } : {}),
-    ...(row.roleCapability ? { roleCapability: row.roleCapability } : {}),
-    ...(row.rolePersistence ? { rolePersistence: row.rolePersistence } : {}),
-    ...(row.contextMode ? { contextMode: row.contextMode } : {}),
-    ...(row.delegationId ? { delegationId: row.delegationId } : {}),
-    ...(row.fanoutBatchId ? { fanoutBatchId: row.fanoutBatchId } : {}),
-    ...(row.sourceMessageId ? { sourceMessageId: row.sourceMessageId } : {}),
-    ...(row.isVisible === false && isConversationBackgroundReport(row)
-      ? { historicalBackgroundReport: true as const }
-      : {}),
-    ...(row.routePendingAgentId ? { pendingAgentId: row.routePendingAgentId } : {}),
-    ...toMessageRoute(row),
-    ...toMessageSkills(row),
-    ...toOriginSideChat(row, resolvedTitles),
-    ...toOriginCrossSession(row, resolvedCrossSessionSources),
-    ...toWorkspaceRestore(row, resolvedProtectiveIds),
-    ...(systemKindForMessage(row.role, row.content)
-      ? { systemKind: systemKindForMessage(row.role, row.content)! }
-      : {}),
-    ...toTerminalAttachments(row),
-    ...(resolvedHandoffs.get(row.id) ? { workflowHandoff: resolvedHandoffs.get(row.id)! } : {}),
-  }
 }

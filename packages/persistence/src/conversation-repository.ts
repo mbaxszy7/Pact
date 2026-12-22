@@ -43,7 +43,6 @@ import type {
   OriginSideChat,
   RebuildInputRecovery,
   RoleDelegationSummary,
-  RolePersistence,
   RunFailureKind,
   RuntimeAgentId,
   SessionControlActionKind,
@@ -90,7 +89,7 @@ import type {
 
 import * as forkFacts from './conversation-fork.js'
 import * as collaborationQueries from './conversation-repository/collaboration-queries.js'
-import * as contextEngineQueries from './conversation-repository/context-engine-queries.js'
+import { ConversationContextReader } from './conversation-repository/conversation-context-reader.js'
 import { createConversationRepositoryHost } from './conversation-repository/create-host.js'
 import * as crossSessionInboxQueries from './conversation-repository/cross-session-inbox-queries.js'
 import {
@@ -114,10 +113,6 @@ import * as roleDelegationLifecycleQueries from './conversation-repository/role-
 import * as roleDelegationQueries from './conversation-repository/role-delegation-queries.js'
 import * as roleDelegationResumeQueries from './conversation-repository/role-delegation-resume-queries.js'
 import * as runLifecycleQueries from './conversation-repository/run-lifecycle-queries.js'
-import {
-  readSessionHistory,
-  type SessionHistoryScope,
-} from './conversation-repository/session-history-queries.js'
 import { TaskControlQueries } from './conversation-repository/task-control-queries.js'
 import * as usageQueries from './conversation-repository/usage-queries.js'
 import * as workflowPlanQueries from './conversation-repository/workflow-plan-queries.js'
@@ -166,15 +161,15 @@ export {
   type StreamDeltaEvent,
 } from './conversation-repository/types.js'
 
-export class ConversationRepository {
+export class ConversationRepository extends ConversationContextReader {
   readonly triage: IncrementalTriageQueries
   readonly writes: WorkspaceWriteLeaseQueries
   readonly tasks: TaskControlQueries
   readonly archives: WorkspaceArchiveRepository
-  private readonly host: ConversationRepositoryHost
   constructor(database: PactDrizzleDatabase) {
-    this.archives = new WorkspaceArchiveRepository(database)
-    this.host = createConversationRepositoryHost(database, this.archives)
+    const archives = new WorkspaceArchiveRepository(database)
+    super(createConversationRepositoryHost(database, archives))
+    this.archives = archives
     this.tasks = new TaskControlQueries(this.host)
     this.writes = new WorkspaceWriteLeaseQueries(this.host)
     this.triage = new IncrementalTriageQueries(this.host)
@@ -647,155 +642,6 @@ export class ConversationRepository {
     const snapshot = messageWindowQueries.read(this.host, sessionId)
     snapshot.writerActiveReadOnly = this.writes.occupiedSession(sessionId)
     return snapshot
-  }
-
-  handoffRange(
-    sessionId: string,
-    targetAgentId: RuntimeAgentId,
-    targetRoleId?: string,
-    targetRolePersistence: RolePersistence = 'persistent',
-  ): { afterSequence: number; throughSequence: number } {
-    return handoffSourceQueries.handoffRange(
-      this.host,
-      sessionId,
-      targetAgentId,
-      targetRoleId,
-      targetRolePersistence,
-    )
-  }
-
-  readHandoffPage(
-    sessionId: string,
-    targetAgentId: RuntimeAgentId,
-    afterSequence: number,
-    throughSequence: number,
-    targetRoleId?: string,
-    targetRolePersistence: RolePersistence = 'persistent',
-  ): { messages: HandoffBundle[]; nextSequence?: number } {
-    return handoffSourceQueries.readHandoffPage(
-      this.host,
-      sessionId,
-      targetAgentId,
-      afterSequence,
-      throughSequence,
-      targetRoleId,
-      targetRolePersistence,
-    )
-  }
-
-  readHandoffSources(
-    sessionId: string,
-    targetAgentId: RuntimeAgentId,
-    afterSequence: number,
-    throughSequence: number,
-    signal: AbortSignal,
-    excludeMessageId?: string,
-    workflow = false,
-    targetRoleId?: string,
-    targetRolePersistence: RolePersistence = 'persistent',
-    resumeParentRunId?: string,
-    onTailSelected?: (omittedEarlierCount: number) => void,
-  ): AsyncIterable<HandoffBundle> {
-    signal.throwIfAborted()
-    const tail =
-      targetRolePersistence === 'ephemeral_cold' && !workflow
-        ? this.selectBoundedEphemeralColdHandoffRows(
-            sessionId,
-            afterSequence,
-            throughSequence,
-            excludeMessageId,
-          )
-        : undefined
-    if (tail) onTailSelected?.(tail.omittedEarlierCount)
-    return handoffSourceQueries.readHandoffSources(
-      this.host,
-      sessionId,
-      targetAgentId,
-      afterSequence,
-      throughSequence,
-      signal,
-      excludeMessageId,
-      tail?.rows,
-      targetRoleId,
-      targetRolePersistence,
-      resumeParentRunId,
-    )
-  }
-
-  readInitialUserRequestAnchor(
-    sessionId: string,
-    options?: {
-      readonly excludeMessageId?: string | undefined
-      readonly maxSequence?: number | undefined
-      readonly maxBytes?: number | undefined
-    },
-  ): contextEngineQueries.InitialUserRequestAnchor | undefined {
-    return contextEngineQueries.readInitialUserRequestAnchor(this.host, sessionId, options)
-  }
-
-  latestActivitySequence(sessionId: string): number {
-    return contextEngineQueries.latestActivitySequence(this.host, sessionId)
-  }
-
-  readRecentActivityErrorSummary(
-    sessionId: string,
-    options?: {
-      readonly maxBytes?: number | undefined
-      readonly throughSequence?: number | undefined
-    },
-  ): contextEngineQueries.RecentActivitySummaryItem[] {
-    return contextEngineQueries.readRecentActivityErrorSummary(this.host, sessionId, options)
-  }
-
-  readLatestRoleContextUsage(
-    sessionId: string,
-    roleId?: string,
-  ): contextEngineQueries.RoleContextUsageMetrics | undefined {
-    return contextEngineQueries.readLatestRoleContextUsage(this.host, sessionId, roleId)
-  }
-
-  readSessionHistory(
-    scope: SessionHistoryScope,
-    request: import('@pact/contracts').CollaborationSourceAnyRead,
-    ids?: string[],
-  ) {
-    return readSessionHistory(this.host, scope, request, ids)
-  }
-
-  searchSessionMessages(
-    sessionId: string,
-    query: string,
-    options?: {
-      readonly maxSequence?: number | undefined
-      readonly afterSequence?: number | undefined
-      readonly limit?: number | undefined
-      readonly maxBytes?: number | undefined
-    },
-  ): contextEngineQueries.SessionSearchMessagesResult {
-    return contextEngineQueries.searchSessionMessages(this.host, sessionId, query, options)
-  }
-
-  selectBoundedEphemeralColdHandoffRows(
-    sessionId: string,
-    afterSequence: number,
-    throughSequence: number,
-    excludeMessageId?: string,
-  ): contextEngineQueries.EphemeralColdHandoffSelection {
-    return contextEngineQueries.selectBoundedEphemeralColdHandoffRows(
-      this.host,
-      sessionId,
-      afterSequence,
-      throughSequence,
-      excludeMessageId,
-    )
-  }
-
-  async readCollaborationSource(
-    sessionId: string,
-    messageId: string,
-    signal: AbortSignal,
-  ): Promise<HandoffBundle> {
-    return handoffSourceQueries.readCollaborationSource(this.host, sessionId, messageId, signal)
   }
 
   inputBatchForMessage(
@@ -1358,6 +1204,10 @@ export class ConversationRepository {
     return messageWindowQueries.messagePreview(this.host, messageId, sessionId, maxChars)
   }
 
+  readAssistantSection(input: Parameters<typeof messageWindowQueries.readAssistantSection>[1]) {
+    return messageWindowQueries.readAssistantSection(this.host, input)
+  }
+
   messageTail(messageId: string, sessionId: string, maxChars = 8_192): string | undefined {
     return fanoutDelegationQueries.messageTail(this.host, messageId, sessionId, maxChars)
   }
@@ -1461,6 +1311,10 @@ export class ConversationRepository {
 
   ownsNativeControl(runId: string): boolean {
     return nativeControlQueries.ownsNativeControl(this.host, runId)
+  }
+
+  delegationResumeFacts(runId: string) {
+    return nativeControlQueries.delegationResumeFacts(this.host, runId)
   }
 
   isCurrentBackgroundCursor(runId: string): boolean {

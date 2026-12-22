@@ -1054,17 +1054,14 @@ export function needsStandaloneSpecialistPlaceholderRow(
   delegation: import('@pact/contracts').RoleDelegationSummary | undefined,
 ): boolean {
   if (run.runPurpose === 'incremental_triage') return false
-  const isActiveWorker =
-    run.controlDisposition !== 'abandoned' &&
-    ['starting', 'running', 'recovering'].includes(run.status) &&
-    isDelegatedWorkerRun(run)
-  if (isActiveWorker) return true
-  return (
-    Boolean(run.delegationId) &&
-    run.status === 'interrupted' &&
-    (run.failureKind === 'lead_cancelled' ||
-      delegation?.cancelledBy === 'lead' ||
-      delegation?.declineCode === 'lead_cancelled')
+  if (run.controlDisposition === 'abandoned' || !isDelegatedWorkerRun(run)) return false
+  if (['starting', 'running', 'recovering'].includes(run.status)) return true
+  if (run.status === 'failed' || run.status === 'interrupted') return true
+  return Boolean(
+    delegation &&
+    (delegation.status === 'failed' ||
+      delegation.status === 'cancelled' ||
+      delegation.status === 'declined'),
   )
 }
 

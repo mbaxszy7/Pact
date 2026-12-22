@@ -8,6 +8,7 @@ import {
   buildLeadCompactRosterPrompt,
   classifySpecialistOutcome,
   isConfirmedUnstartedRunFields,
+  isConcurrentReadDelegation,
   parseSpecialistNeedsLeadTag,
   isDelegationResult,
   parseLeadClarificationTag,
@@ -32,6 +33,7 @@ import {
 } from '../conversation-types'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
 import {
+  hasOwnFanoutBatchDrainingInCore,
   type DelegationBreakerPauseTracker,
   type prepareSessionForDelegationSlot,
   type DelegationPreparationFailure,
@@ -68,6 +70,7 @@ export function terminalSpecialistOutcome(core: ConversationRuntimeCore, run: Ag
     classified,
     outcomeKind: needsLead ? ('blocked' as const) : classified.outcomeKind,
     outcomeCode: run.roleCapability === 'write' ? classified.outcomeCode : undefined,
+    outcomeReason: needsLead?.question ?? classified.reason,
   }
 }
 
@@ -81,6 +84,7 @@ const unverifiedWorkspace: DelegationPreparationFailure = {
 
 export interface RoleDelegationExecutionHost {
   readonly core: ConversationRuntimeCore
+  readonly settleDelegatedSpecialistRun: ConversationRuntimeCore['conversations']['settleDelegatedSpecialistRun']
   readonly breakerPauses: DelegationBreakerPauseTracker
   readonly dispatchingDelegationIds: Set<string>
   readonly prepTimeoutReason: symbol
@@ -168,7 +172,10 @@ export interface RoleDelegationExecutionHost {
       | 'loop_breaker_paused'
       | 'resume_failed',
     agentIdOverride?: RuntimeAgentId,
-    options?: { readonly captureBreakerSignature?: boolean | undefined },
+    options?: {
+      readonly captureBreakerSignature?: boolean | undefined
+      deliveryResults?: readonly import('@pact/contracts').DeliveryRevision[] | undefined
+    },
   ): void
   retryResumeKey(
     sessionId: string,
@@ -310,7 +317,7 @@ export class RoleDelegationExecution {
       )
       if (siblingPatch) this.host.publish(siblingPatch)
     }
-    const settled = this.host.core.conversations.settleDelegatedSpecialistRun({
+    const settled = this.host.settleDelegatedSpecialistRun({
       delegationId: delegation.id,
       status: 'cancelled',
       declineCode,
@@ -332,11 +339,12 @@ export class RoleDelegationExecution {
   ): boolean {
     if (!delegation.specialistRunId || delegation.clarification?.status !== 'pending_lead')
       return false
-    const settled = this.host.core.conversations.settleDelegatedSpecialistRun({
+    const settled = this.host.settleDelegatedSpecialistRun({
       delegationId: delegation.id,
       expectedSpecialistRunId: delegation.specialistRunId,
       status: 'completed',
       outcomeKind: 'blocked',
+      outcomeReason: delegation.clarification.question,
       unansweredLead: true,
       resultSummary: delegation.clarification.question,
     })
@@ -1011,10 +1019,18 @@ export class RoleDelegationExecution {
               : undefined
           const liveReaderIds =
             latest.capability === 'write' ? this.host.core.gate.liveReaderIds(latest.sessionId) : []
+          const peers =
+            latest.fanoutBatchId &&
+            isConcurrentReadDelegation(latest) &&
+            this.host.core.activeExecutions.getActiveLead(latest.sessionId)?.run.runPurpose ===
+              'delegation_synthesis'
+              ? this.host.core.gate.synthesisPeers(latest.sessionId, latest.fanoutBatchId)
+              : undefined
           const recoveryBlocked = this.host.core.conversations.nativeRecoveryBlocksInput(
             latest.sessionId,
             latest.turnWriteAccess === 'read_only' ? 'delegated_read_only' : 'delegated_write',
             {
+              ...peers,
               liveReaderIds,
               liveWriterId,
               approvedDelegationId: latest.status === 'approved' ? latest.id : undefined,
@@ -1200,6 +1216,7 @@ export class RoleDelegationExecution {
             started = this.host.core.conversations.beginDelegatedSpecialistRun({
               delegationId: latest.id,
               runId: preallocatedRunId,
+              ...peers,
               liveReaderIds,
               liveWriterId,
               authorization: effectiveAuthorization,
@@ -1358,6 +1375,21 @@ export class RoleDelegationExecution {
     manualRetry: boolean,
     expectedHandoff?: import('@pact/agent-runtime').ExpectedBackgroundHandoff,
   ): 'clear' | 'pending' | 'unknown' | 'native_recovery_required' {
+    const activeReaderIds =
+      !resumingPlanDraft && !expectedHandoff && isConcurrentReadDelegation(delegation)
+        ? (this.host.core.gate.synthesisPeers(delegation.sessionId, delegation.fanoutBatchId)
+            ?.activeReaderIds ?? [])
+        : []
+    if (
+      delegation.fanoutBatchId &&
+      hasOwnFanoutBatchDrainingInCore(
+        this.host.core,
+        delegation.sessionId,
+        delegation.fanoutBatchId,
+        activeReaderIds,
+      )
+    )
+      return 'pending'
     const members = delegation.fanoutBatchId
       ? this.host.core.conversations.listDelegationsForFanoutBatch(
           delegation.sessionId,
@@ -1368,7 +1400,8 @@ export class RoleDelegationExecution {
       .map((member) => member.specialistRunId)
       .filter((id): id is string => Boolean(id))
     for (const runId of currentRunIds) {
-      if (this.host.core.nativeObservations.has(runId)) return 'pending'
+      if (!activeReaderIds.includes(runId) && this.host.core.nativeObservations.has(runId))
+        return 'pending'
     }
     const unsettledRuns = this.host.core.conversations.listUnsettledRunsForDelegationBatch(
       delegation.sessionId,
@@ -1380,6 +1413,8 @@ export class RoleDelegationExecution {
     )
     let hasUnknown = false
     for (const unsettled of unsettledRuns) {
+      if (unsettled.nativeEffectsState === 'pending' && activeReaderIds.includes(unsettled.id))
+        continue
       if (
         unsettled.nativeEffectsState === 'pending' ||
         this.host.core.nativeObservations.has(unsettled.id)
@@ -1390,7 +1425,7 @@ export class RoleDelegationExecution {
         hasUnknown = true
       }
     }
-    if (hasUnknown && (!manualRetry || expectedHandoff)) return 'unknown'
+    if (hasUnknown && (!manualRetry || expectedHandoff || activeReaderIds.length)) return 'unknown'
     const session = this.host.core.sessions.find(delegation.sessionId)
     const parentRun = this.host.core.conversations.findRun(delegation.parentRunId)
     const currentTask = this.host.core.conversations.collaboration(delegation.sessionId)
@@ -1404,7 +1439,7 @@ export class RoleDelegationExecution {
         currentTask.status !== 'complete' &&
         !currentTask.openMode),
     )
-    if (!manualRetry || expectedHandoff) {
+    if (!manualRetry || expectedHandoff || activeReaderIds.length) {
       if (
         !resumedLeadIsReadOnly &&
         this.host.core.gate.hasUnknownBackgroundForAutomaticWrite(
@@ -1416,7 +1451,7 @@ export class RoleDelegationExecution {
         return expectedHandoff ? 'pending' : 'unknown'
       }
     }
-    const isManualRecovery = manualRetry && !expectedHandoff
+    const isManualRecovery = manualRetry && !expectedHandoff && !activeReaderIds.length
     if (
       this.host.core.conversations.nativeRecoveryBlocksInput(
         delegation.sessionId,
@@ -1428,6 +1463,7 @@ export class RoleDelegationExecution {
               fanoutBatchId: delegation.fanoutBatchId,
               expectedHandoff,
               readOnlyLead: resumedLeadIsReadOnly,
+              activeReaderIds,
             },
       )
     )
@@ -1471,7 +1507,7 @@ export class RoleDelegationExecution {
         continue
       }
       this.host.cancelSiblingPreparation(delegation.sessionId, sibling.id)
-      const settled = this.host.core.conversations.settleDelegatedSpecialistRun({
+      const settled = this.host.settleDelegatedSpecialistRun({
         delegationId: sibling.id,
         status: 'failed',
         declineCode: 'windows_codex_sandbox_blocked',
@@ -1487,6 +1523,7 @@ export class RoleDelegationExecution {
     prepRetryCount = 0,
     inheritedSlot?: PrepSlotHandle,
     manualRetry = false,
+    deliveryResults?: readonly import('@pact/contracts').DeliveryRevision[],
   ): Promise<boolean> {
     if (this.host.core.disposed || this.host.core.gate.nativeQuitSealed()) return false
     const delegation = this.host.core.conversations.getRoleDelegation(delegationId)
@@ -1508,13 +1545,9 @@ export class RoleDelegationExecution {
       )
       return true
     }
-    if (
-      delegation.fanoutBatchId &&
-      this.host.hasOwnFanoutBatchDraining(delegation.sessionId, delegation.fanoutBatchId)
-    ) {
-      // Wait for same-batch siblings still finishing clean process close; deferred release() replays settlement.
-      return false
-    }
+    const synthesisFanoutBatchId = isConcurrentReadDelegation(delegation)
+      ? delegation.fanoutBatchId
+      : undefined
     const currentTask = this.host.core.conversations.collaboration(delegation.sessionId)
     const batchIds = delegation.fanoutBatchId
       ? this.host.core.conversations
@@ -1549,7 +1582,7 @@ export class RoleDelegationExecution {
     }
     // Check live ownership first. Refresh the Chrome cache in the reserved preparation
     // slot before evaluating the full reuse signature at the synchronous claim boundary.
-    if (this.host.core.gate.deferAutoResume(delegation.sessionId)) {
+    if (this.host.core.gate.deferAutoResume(delegation.sessionId, synthesisFanoutBatchId)) {
       restoreManualRetryIfDeferred()
       return false
     }
@@ -1618,6 +1651,7 @@ export class RoleDelegationExecution {
       {
         identity: `delegation:${delegation.id}:resume`,
         lead: true,
+        synthesisFanoutBatchId,
         admissionClass: manualRetry ? 'foreground' : 'background',
         inheritedSlot,
       },
@@ -1626,8 +1660,8 @@ export class RoleDelegationExecution {
           delegation.sessionId,
           leadAgentId,
           prepSignal,
-          'Lead resume preparation timed out.',
-          'Lead session preparation failed.',
+          'dispatch_not_started',
+          'dispatch_not_started',
         )
         if (prepStep.kind === 'cancelled') return { kind: 'done' as const }
         if (prepStep.kind === 'prep_error') return prepStep
@@ -1703,10 +1737,10 @@ export class RoleDelegationExecution {
                 : ('handoff_failed' as const),
             detail:
               prepSignal.reason === this.host.prepTimeoutReason
-                ? 'Lead handoff preparation timed out.'
+                ? 'dispatch_not_started'
                 : error instanceof Error
                   ? error.message
-                  : 'Lead handoff preparation failed.',
+                  : 'dispatch_not_started',
           }
         }
 
@@ -1730,10 +1764,10 @@ export class RoleDelegationExecution {
                   : ('handoff_failed' as const),
               detail:
                 prepSignal.reason === this.host.prepTimeoutReason
-                  ? 'Plan basis preparation timed out.'
+                  ? 'dispatch_not_started'
                   : error instanceof Error
                     ? error.message
-                    : 'Plan basis preparation failed.',
+                    : 'dispatch_not_started',
             }
           }
         }
@@ -1743,7 +1777,7 @@ export class RoleDelegationExecution {
           return {
             kind: 'prep_error' as const,
             code: 'prep_timeout' as const,
-            detail: 'Lead resume preparation timed out.',
+            detail: 'dispatch_not_started',
           }
         }
 
@@ -1758,12 +1792,6 @@ export class RoleDelegationExecution {
             kind: 'cli_switched' as const,
             nextLeadAgentId: latestSession.settings.lead.agentId,
           }
-        }
-        if (
-          delegation.fanoutBatchId &&
-          this.host.hasOwnFanoutBatchDraining(delegation.sessionId, delegation.fanoutBatchId)
-        ) {
-          return { kind: 'done' as const }
         }
         const admission = this.host.core.gate.delegationBackgroundAdmission(delegation, 'resume')
         if (admission.kind === 'deferred') return { kind: 'deferred' as const }
@@ -1808,7 +1836,12 @@ export class RoleDelegationExecution {
           return { kind: 'done' as const }
         }
 
-        if (this.host.core.gate.deferAutoResume(delegation.sessionId))
+        if (
+          this.host.core.gate.deferAutoResume(delegation.sessionId, synthesisFanoutBatchId) ||
+          (!manualRetry &&
+            deliveryResults &&
+            this.host.core.conversations.queueState(delegation.sessionId).input?.state === 'queued')
+        )
           return { kind: 'deferred' as const }
         const leadAdapterKey = runAdapterKey(delegation.sessionId, leadAgentId, null, '')
         const leadAdapterReservation = this.host.core.tryReserveAdapterSlot(leadAdapterKey, {
@@ -1822,19 +1855,59 @@ export class RoleDelegationExecution {
         let resumed: ReturnType<
           ConversationRuntimeCore['conversations']['beginDelegationResumeLeadRun']
         >
+        const writes = this.host.core.writes
+        let ticket: ReturnType<typeof writes.reserveSend>
+        let boundRun: AgentRun | undefined
         try {
+          prepSignal.throwIfAborted()
+          if (
+            !expectedHandoff &&
+            !resumingPlanDraft &&
+            latestSession?.settings.lead.capability !== 'read_only'
+          ) {
+            const claim = writes.reserve(delegation.sessionId)
+            if (claim.kind === 'acquired') ticket = claim.ticket
+          }
+          // Preparation can outlive a competing claim. Never revert another Lead's link.
+          const current = this.host.core.conversations.getRoleDelegation(delegation.id)
+          if (!current || current.resumeClaimedAt || current.resumeLeadRunId) {
+            leadAdapterReservation.release()
+            return { kind: 'done' as const }
+          }
           resumed = this.host.core.conversations.beginDelegationResumeLeadRun({
+            activeReaderIds: this.host.core.gate.synthesisPeers(
+              delegation.sessionId,
+              synthesisFanoutBatchId,
+            )?.activeReaderIds,
+            deliveryResults,
             expectedResultRevision: resultRevision,
             delegationId: delegation.id,
             handoffSourceRefs: handoff.sourceRefs,
             expectedHandoff,
-            writerActiveReadOnly: this.host.core.writes.occupied(delegation.sessionId),
-            trigger: manualRetry && !expectedHandoff ? 'manual_retry' : 'automatic',
+            writerActiveReadOnly: !ticket,
+            bindWriteLease: (run) => {
+              prepSignal.throwIfAborted()
+              if (
+                !ticket ||
+                writes.location(run.sessionId)?.cwd !== prepared.value.projectDirectory
+              )
+                throw new RunOperationConflictError(
+                  'The synthesis checkout changed during preparation.',
+                )
+              ticket.verifyCheckout()
+              ticket.bind(run)
+              boundRun = run
+            },
+            trigger:
+              manualRetry && !expectedHandoff
+                ? 'manual_retry'
+                : !manualRetry && deliveryResults
+                  ? 'on_result'
+                  : 'automatic',
           })
         } catch (error) {
           leadAdapterReservation.release()
-          const reason =
-            error instanceof Error ? error.message : 'Lead resume could not be started.'
+          const reason = error instanceof Error ? error.message : 'dispatch_not_started'
           const refreshed = this.host.core.conversations.getRoleDelegation(delegation.id)
           if (refreshed?.resumeLeadRunId) {
             if (
@@ -1871,8 +1944,13 @@ export class RoleDelegationExecution {
           if (expectedHandoff && error instanceof RunOperationConflictError) {
             return { kind: 'deferred' as const }
           }
-          this.host.recordResumeFailureAndPause(delegation, reason, 'resume_failed')
+          this.host.recordResumeFailureAndPause(delegation, reason, 'resume_failed', undefined, {
+            deliveryResults,
+          })
           return { kind: 'done' as const }
+        } finally {
+          ticket?.release('rollback')
+          if (!resumed && boundRun) writes.releaseUnstarted(boundRun)
         }
         if (!resumed) {
           leadAdapterReservation.release()
@@ -1893,9 +1971,8 @@ export class RoleDelegationExecution {
         const settledDelegation = resumed.delegation
         let handedOffToExecutor = false
         try {
-          const microLedger = this.host.core.conversations.buildDelegationMicroLedger(
-            batchDelegations?.[0]?.delegation ?? settledDelegation,
-          )
+          const microLedger =
+            this.host.core.conversations.buildDelegationMicroLedger(settledDelegation)
           const frozenSettings =
             this.host.core.sessions.findSettingsRevision(run.sessionId, run.settingsRevision) ??
             prepared.value.session.settings
@@ -1931,6 +2008,7 @@ export class RoleDelegationExecution {
                 : undefined,
           })
           const { resolutions, resolution, resumeInstruction } = buildLeadResumePromptPayload({
+            batchProgress: resumed.batchProgress,
             settledDelegation: withResumeStatus(settledDelegation),
             delegationOutcome: resumed.delegationOutcome,
             reportRef,
@@ -1956,6 +2034,7 @@ export class RoleDelegationExecution {
             suppressSkillInvocation: true,
           })
           leadPrompt.targetAgentId = run.agentId
+          leadPrompt.delegationBatchProgress = resumed.batchProgress
           leadPrompt.triageNotes = this.host.core.conversations.triage.notes(run.id)
           if (compactRoster) leadPrompt.compactRoster = compactRoster
           leadPrompt.delegationResolution = resolution
@@ -1970,6 +2049,7 @@ export class RoleDelegationExecution {
           }
 
           this.host.publish(patch)
+          prepSignal.throwIfAborted()
           releaseSlot()
           void this.host.core.executor.execute(
             run,
@@ -1984,7 +2064,7 @@ export class RoleDelegationExecution {
           handedOffToExecutor = true
         } catch (error) {
           if (!handedOffToExecutor) leadAdapterReservation.release()
-          const message = error instanceof Error ? error.message : 'Lead resume failed to launch.'
+          const message = error instanceof Error ? error.message : 'dispatch_not_started'
           if (
             !handedOffToExecutor &&
             this.host.tryRevertUnstartedResumeLeadRun({
@@ -2011,6 +2091,8 @@ export class RoleDelegationExecution {
           } catch {
             // Best-effort durable failure settlement when revert is ineligible.
           }
+        } finally {
+          if (!handedOffToExecutor && boundRun) writes.releaseUnstarted(boundRun)
         }
         return { kind: 'done' as const }
       },
@@ -2038,13 +2120,21 @@ export class RoleDelegationExecution {
           : undefined
     if (switchedLeadAgentId) {
       if (attempt < 3) {
-        return await this.resumeLeadAfterDelegation(delegationId, attempt + 1, prepRetryCount)
+        return await this.resumeLeadAfterDelegation(
+          delegationId,
+          attempt + 1,
+          prepRetryCount,
+          undefined,
+          manualRetry,
+          deliveryResults,
+        )
       }
       this.host.recordResumeFailureAndPause(
         delegation,
-        'Lead settings changed repeatedly while resuming after delegation.',
+        'dispatch_not_started',
         'settings_changed',
         switchedLeadAgentId,
+        { deliveryResults },
       )
       return true
     }
@@ -2104,14 +2194,18 @@ export class RoleDelegationExecution {
           prepRetryCount + 1,
           undefined,
           manualRetry,
+          deliveryResults,
         )
       }
     }
     this.host.recordResumeFailureAndPause(
       delegation,
-      resumeOutcome.detail ?? 'Lead session preparation failed.',
+      resumeOutcome.code === 'role_cli_unavailable' && resumeOutcome.detail
+        ? `dispatch_not_started: ${resumeOutcome.detail}`
+        : 'dispatch_not_started',
       diagnosticReason,
       leadAgentId,
+      { deliveryResults },
     )
     return true
   }

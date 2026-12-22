@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3'
 import { eq, sql } from 'drizzle-orm'
 import { readMigrationFiles } from 'drizzle-orm/migrator'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildLeadCompactRosterPrompt,
   collaborationAvailableActions,
+  conversationPatchSchema,
   BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
   DEFAULT_COLLABORATION_LIMITS,
@@ -19,6 +20,7 @@ import {
   hasActiveWritableRole,
   LEAD_ROLE_ID,
   resolveLeadDelegationPolicy,
+  TASK_LIST_MAX_BYTES,
   type SessionRoleInput,
 } from '@pact/contracts'
 
@@ -907,16 +909,414 @@ describe('Delegation decision and delivery boundaries', () => {
     db.drizzle.run(sql`UPDATE conversation_messages SET content='' WHERE id=${message}`)
     const body = randomUUID()
     const second = '👍'.repeat(4200)
+    const fullSealed = text + second
+    const bodyHash = createHash('sha256').update(fullSealed).digest('hex')
     db.drizzle
-      .run(sql`INSERT INTO conversation_body_inputs(id,session_id,client_message_id,owner_key,purpose,sealed,committed_message_id,chars,parts,bytes,created_at,updated_at)
-    VALUES(${body},${sessionId},${randomUUID()},'fixture','answer',1,${message},${text.length + second.length},2,${Buffer.byteLength(text + second)},${now},${now})`)
+      .run(sql`INSERT INTO conversation_body_inputs(id,session_id,client_message_id,owner_key,purpose,sealed,source_run_id,committed_message_id,hash,chars,parts,bytes,created_at,updated_at)
+    VALUES(${body},${sessionId},${randomUUID()},'fixture','answer',1,${worker},${message},${bodyHash},${fullSealed.length},2,${Buffer.byteLength(fullSealed)},${now},${now})`)
     db.drizzle.run(
-      sql`INSERT INTO conversation_body_parts(input_id,offset,text,end_bytes) VALUES(${body},${text.length},${second},${Buffer.byteLength(text + second)}),(${body},0,${text},${Buffer.byteLength(text)})`,
+      sql`INSERT INTO conversation_body_parts(input_id,offset,text,end_bytes) VALUES(${body},${text.length},${second},${Buffer.byteLength(fullSealed)}),(${body},0,${text},${Buffer.byteLength(text)})`,
     )
     const result = repo.tasks.result(caller, sessionId, id)!
-    expect(result.excerpt).toBe(text + '👍'.repeat(4097 - text.length))
+    const emojiPairsInFirstPage = Math.floor((4096 - text.length) / 2)
+    expect(result.excerpt).toBe(text + '👍'.repeat(emojiPairsInFirstPage))
     expect(result.truncated).toBe(true)
+    const page2 = repo.tasks.result(caller, sessionId, id, {
+      section: 'full',
+      offset: result.excerpt.length,
+      resultRevision: result.resultRevision!,
+    })!
+    expect(page2.excerpt.startsWith('👍')).toBe(true)
     expect(repo.getResultDelivery(id)?.leadDeliveryState).toBe('pending')
+  })
+
+  it('paginates 65 finished tasks with tie timestamps and multi-revisions without duplicates/skips and uses indexed EXPLAIN QUERY PLAN (M2b 11, N09)', async () => {
+    const { db, repo, sessionId } = await triageFixture(1)
+    const caller = acceptTaskCaller(db, sessionId)
+    const parentRun = db.drizzle.get<{ id: string; userMessageId: string }>(
+      sql`SELECT id, user_message_id userMessageId FROM agent_runs WHERE session_id=${sessionId} AND status='completed' AND role_id=${LEAD_ROLE_ID} LIMIT 1`,
+    )
+    const statuses = ['completed', 'failed', 'declined', 'cancelled'] as const
+    const insertedIds: string[] = []
+    for (let i = 0; i < 65; i++) {
+      const id = randomUUID()
+      insertedIds.push(id)
+      const status = statuses[i % statuses.length]!
+      // Force tie timestamps across groups of 5 rows to stress (created_at DESC, id DESC) keyset stability.
+      const ts = `2026-12-20T10:${String(Math.floor(i / 5)).padStart(2, '0')}:00.000Z`
+      db.drizzle.run(sql`
+        INSERT INTO role_delegations(
+          id, session_id, parent_run_id, root_user_message_id, turn_sequence_ordinal,
+          target_role_id, target_role_slug, target_role_display_name, target_role_revision, target_agent_id,
+          capability, role_persistence, turn_write_access, context_mode, goal, done_criteria,
+          status, outcome_kind, native_call_id, created_at, updated_at
+        ) VALUES(
+          ${id}, ${sessionId}, ${parentRun.id}, ${parentRun.userMessageId}, ${100 + i},
+          ${BUILTIN_ADVISOR_ROLE_ID}, 'advisor', 'Advisor', 1, 'claude',
+          'read_only', 'ephemeral_cold', 'read_only', 'clean_brief',
+          ${`Task #${i} ${'中文描述😀'.repeat(10)}`}, 'Done',
+          ${status}, ${status === 'completed' ? 'done' : null}, ${`call-${i}`}, ${ts}, ${ts}
+        )`)
+      // Insert multiple historical revisions (1..3) so listResults must return ONLY revision 3 per taskId.
+      for (let rev = 1; rev <= 3; rev++) {
+        db.drizzle.run(sql`
+          INSERT OR REPLACE INTO result_deliveries(
+            session_id, task_id, origin_run_id, intent_revision, result_revision,
+            lead_delivery_state, delivery_run_id, delivery_intent_revision
+          ) VALUES(
+            ${sessionId}, ${id}, ${parentRun.id}, 0, ${rev},
+            ${rev === 3 ? 'pending' : 'accepted'}, ${rev === 3 ? null : parentRun.id},
+            ${rev === 3 ? null : 0}
+          )`)
+      }
+    }
+
+    const seen = new Map<string, number>()
+    let cursor: { createdAt: string; id: string } | undefined
+    let pages = 0
+    for (;;) {
+      const page = repo.tasks.listResults(caller, sessionId, cursor)
+      pages++
+      expect(pages).toBeLessThanOrEqual(5)
+      expect(page.results.length).toBeLessThanOrEqual(32)
+      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(
+        TASK_LIST_MAX_BYTES,
+      )
+      for (const item of page.results) {
+        expect(seen.has(item.taskId)).toBe(false)
+        seen.set(item.taskId, item.resultRevision)
+      }
+      expect(page.hasMore).toBe(Boolean(page.nextCursor))
+      if (!page.hasMore) break
+      cursor = page.nextCursor
+    }
+    for (const id of insertedIds) {
+      expect(seen.get(id)).toBe(3)
+    }
+
+    // Verify EXPLAIN QUERY PLAN for the full 4-branch UNION ALL listResults query (with managed + reportSequence).
+    const planBranches = statuses.map(
+      (status) => sql`
+        SELECT d.id taskId, d.created_at createdAt,
+          (SELECT max(msg.sequence) FROM conversation_messages msg INDEXED BY conversation_messages_run_role_idx
+            WHERE msg.run_id=d.specialist_run_id AND msg.session_id=d.session_id AND msg.role='assistant'
+              AND msg.is_visible=1 AND msg.state='complete') IS NOT NULL hasReport
+        FROM agent_runs caller
+        CROSS JOIN role_delegations d INDEXED BY role_delegations_session_status_created_idx
+        CROSS JOIN agent_runs p ON p.id=d.parent_run_id
+        CROSS JOIN result_deliveries rd
+          ON rd.task_id=d.id AND rd.session_id=d.session_id AND rd.origin_run_id=d.parent_run_id
+          AND rd.result_revision=(SELECT max(v.result_revision) FROM result_deliveries v WHERE v.task_id=d.id)
+        WHERE caller.id=${caller} AND d.session_id=caller.session_id AND p.session_id=d.session_id
+          AND p.id<>caller.id AND p.status='completed'
+          AND NOT EXISTS(SELECT 1 FROM workflow_turns w WHERE w.run_id=p.id)
+          AND d.status=${status}`,
+    )
+    const planRows = db.drizzle.all<{ detail: string }>(sql`
+      EXPLAIN QUERY PLAN
+      ${sql.join(planBranches, sql` UNION ALL `)}
+      ORDER BY createdAt DESC, taskId DESC
+      LIMIT 33`)
+    const planText = planRows.map((r) => r.detail).join('\n')
+    expect(planText).toContain('role_delegations_session_status_created_idx')
+    expect(planText).toContain('conversation_messages_run_role_idx')
+    expect(planText).not.toContain('SCAN role_delegations')
+    expect(planText).not.toContain('SCAN result_deliveries')
+    expect(planText).not.toContain('SCAN conversation_messages')
+  })
+
+  it('maintains outcome_reason lifecycle, 0144 trigger accepted/unknown guard, and FanoutBatchProjection preview/reason parity (M3a 10, N01-N02)', async () => {
+    const { db, repo, sessionId, ids } = await triageFixture(2)
+    const firstId = ids[0]!
+    const secondId = ids[1]!
+    const firstDel = repo.getRoleDelegation(firstId)!
+    const secondDel = repo.getRoleDelegation(secondId)!
+    expect(firstDel.fanoutBatchId).toBeTruthy()
+
+    // 1. Settle second member as completed + partial with outcomeReason -> projected in summary & FanoutBatchProjection.
+    repo.settleDelegatedSpecialistRun({
+      delegationId: secondId,
+      expectedSpecialistRunId: secondDel.specialistRunId ?? undefined,
+      status: 'completed',
+      outcomeKind: 'partial',
+      outcomeReason: 'Rate limit hit on staging endpoint',
+      resultSummary: 'Partial audit complete',
+    })
+    const partialRec = repo.getRoleDelegation(secondId)!
+    expect(partialRec.outcomeKind).toBe('partial')
+    expect(partialRec.outcomeReason).toBe('Rate limit hit on staging endpoint')
+
+    // Done sibling carries conclusionPreview from readAssistantSection, partial carries outcomeReason, and patch validates under P2P v3 schema.
+    const patch = repo.metadataPatch(sessionId, { fanoutBatchId: firstDel.fanoutBatchId! })
+    expect(conversationPatchSchema.parse(patch)).toBeTruthy()
+    const m1 = patch.fanoutBatch?.members.find((m) => m.delegationId === firstId)
+    const m2 = patch.fanoutBatch?.members.find((m) => m.delegationId === secondId)
+    expect(m1?.outcomeKind).toBe('done')
+    expect(m1?.conclusionPreview).toBeTruthy()
+    expect(m1?.outcomeReason).toBeUndefined()
+    expect(m2?.outcomeKind).toBe('partial')
+    expect(m2?.outcomeReason).toBe('Rate limit hit on staging endpoint')
+    expect(m2?.conclusionPreview).toBeUndefined()
+
+    // 2. 0144 trigger: updating outcome_reason while pending advances result_revision cleanly.
+    const beforeRev = repo.getResultDelivery(secondId)!.resultRevision
+    expect(repo.getResultDelivery(secondId)?.leadDeliveryState).toBe('pending')
+    db.drizzle.run(
+      sql`UPDATE role_delegations SET outcome_reason='Refined pending reason' WHERE id=${secondId}`,
+    )
+    const afterPending = repo.getResultDelivery(secondId)!
+    expect(afterPending.resultRevision).toBe(beforeRev + 1)
+    expect(afterPending.leadDeliveryState).toBe('pending')
+
+    // 3. 0144 trigger guard: updating outcome_reason when accepted or unknown MUST NOT reset delivery back to pending.
+    for (const lockedState of ['accepted', 'unknown'] as const) {
+      const targetId = lockedState === 'accepted' ? firstId : secondId
+      const current = repo.getResultDelivery(targetId)!
+      const ownerRunId = repo.getRoleDelegation(targetId)!.parentRunId
+      db.drizzle.run(sql`
+        UPDATE result_deliveries
+        SET lead_delivery_state=${lockedState}, delivery_run_id=${ownerRunId}, delivery_intent_revision=0
+        WHERE task_id=${targetId} AND result_revision=${current.resultRevision}`)
+      db.drizzle.run(
+        sql`UPDATE role_delegations SET outcome_reason=${`Post-${lockedState} note`} WHERE id=${targetId}`,
+      )
+      const afterLocked = repo.getResultDelivery(targetId)!
+      expect(afterLocked.resultRevision).toBe(current.resultRevision)
+      expect(afterLocked.leadDeliveryState).toBe(lockedState)
+    }
+
+    // 4. Reopening via parkQuestionTx (recordDelegationClarification) clears outcome_reason to NULL; re-settling as done leaves outcome_reason NULL.
+    db.drizzle.run(
+      sql`UPDATE role_delegations SET status='running', outcome_kind='partial', outcome_reason='Stale before park' WHERE id=${secondId}`,
+    )
+    repo.recordDelegationClarification({
+      delegationId: secondId,
+      expectedSpecialistRunId: secondDel.specialistRunId!,
+      question: 'Which region?',
+      status: 'pending_user',
+    })
+    const reopenedRow = db.drizzle
+      .select({ reason: roleDelegations.outcomeReason })
+      .from(roleDelegations)
+      .where(eq(roleDelegations.id, secondId))
+      .get()
+    expect(reopenedRow?.reason).toBeNull()
+    repo.settleDelegatedSpecialistRun({
+      delegationId: secondId,
+      expectedSpecialistRunId: secondDel.specialistRunId ?? undefined,
+      status: 'completed',
+      outcomeKind: 'done',
+      outcomeReason: 'Should be stripped for done',
+      resultSummary: 'Now done',
+    })
+    expect(repo.getRoleDelegation(secondId)?.outcomeReason).toBeUndefined()
+  })
+
+  it('supports 3-set partial-batch claim, out-of-order report history (N14), scoped triage notes (N16), subset Retry, empty-tail cancellation, and targeted acceptedCount refresh (M5b 17-24, 28-29, N03, N04)', async () => {
+    const { db, repo, sessionId, ids, batch, settle, begin } = await triageFixture(3)
+    const id1 = ids[0]!
+    const id2 = ids[1]!
+    const id3 = ids[2]!
+
+    // Settle ordinal 3 FIRST while ordinals 1 & 2 are still running (out-of-order arrival).
+    settle(2)
+    const del3Delivery = repo.getResultDelivery(id3)!
+    expect(del3Delivery.leadDeliveryState).toBe('pending')
+
+    // Record a waiting triage note covering ordinal 1+2 (not ordinal 3) to verify N16 scoped claim.
+    // Note: triageFixture(3) already settled id1 (index 0) and left id2 (index 1) + id3 (index 2) running.
+    // Verify initial states and explicitly run early partial claim on ONLY id3 (ordinal 3).
+    const triageAttempt = begin(0)
+    if (triageAttempt) {
+      repo.triage.finish(triageAttempt, { action: 'wait', summary: 'Checked #1 only' }, {}, true)
+    }
+
+    // Claim L1 for ONLY id3 (ordinal 3) via deliveryResults while id2 is still running.
+    const l1 = repo.beginDelegationResumeLeadRun({
+      delegationId: id3,
+      deliveryResults: [{ taskId: id3, resultRevision: del3Delivery.resultRevision }],
+      activeReaderIds: [repo.getRoleDelegation(id2)!.specialistRunId!],
+    })
+    expect(l1).toBeDefined()
+    expect(l1?.run.fanoutBatchId).toBeUndefined()
+    expect(l1?.synthesisFanoutBatchId).toBe(batch)
+    expect(l1?.batchProgress?.totalCount).toBe(3)
+    expect(l1?.batchProgress?.deliveredNow).toEqual([id3])
+    expect(l1?.batchProgress?.stillRunning).toHaveLength(1)
+    // Before native accepted, acceptedCount must stay 0 (never fake with resumeClaimedAt!).
+    expect(repo.metadataPatch(sessionId, { fanoutBatchId: batch }).fanoutBatch?.acceptedCount).toBe(
+      0,
+    )
+
+    // Accept L1 dispatch -> acceptedCount immediately becomes 1 and completes L1.
+    const l1Exec = randomUUID()
+    const l1Native = randomUUID()
+    repo.recordExecutor(l1!.run.id, l1Exec)
+    const acceptPatch = repo.recordDispatch(l1!.run.id, 'accepted', l1Native, l1Exec)
+    expect(acceptPatch.fanoutBatch?.batchId).toBe(batch)
+    expect(acceptPatch.fanoutBatch?.acceptedCount).toBe(1)
+    repo.applyEvent(sessionId, l1!.run.id, {
+      type: 'turn.completed',
+      agentId: 'claude',
+      turnId: l1!.run.id,
+      outcome: 'completed',
+    })
+    repo.settleKnownNativeEnding(l1!.run.id)
+    repo.recordNativeEffects(l1!.run.id, 'settled')
+
+    // Now settle id2 (ordinal 2). Claim L2 for remaining settled members (id1 + id2, NOT already-accepted id3!).
+    settle(1)
+    const l2 = repo.beginDelegationResumeLeadRun({ delegationId: id1 })
+    expect(l2).toBeDefined()
+    expect(l2?.batchProgress?.alreadyDeliveredCount).toBe(1)
+    expect(l2?.batchProgress?.deliveredNow).toEqual([id1, id2])
+
+    // N14: L2 (ordinals 1 & 2) MUST be able to read ordinal 3's earlier accepted report via BOTH previousReports and readSourceRows pagination!
+    const id3SpecRunId = repo.getRoleDelegation(id3)!.specialistRunId!
+    const id3Msg = db.drizzle
+      .select({ id: conversationMessages.id })
+      .from(conversationMessages)
+      .where(
+        sql`${conversationMessages.runId}=${id3SpecRunId} AND ${conversationMessages.role}='assistant'`,
+      )
+      .get()!
+    expect(
+      repo.readRunSources(l2!.run.id, 0).items.some((item) => item.messageId === id3Msg.id),
+    ).toBe(true)
+
+    // Subset failure on L2 + exact Retry (keeping { sessionId, delegationId } unchanged) + N04 deliveryBatchId capture before clear:
+    const reverted = repo.revertUnstartedDelegationResumeLeadRun({
+      sessionId,
+      delegationId: id1,
+      runId: l2!.run.id,
+      reason: 'Transient L2 start error',
+    })
+    expect(reverted.reverted).toBe(true)
+    expect(reverted.patch?.fanoutBatch?.batchId).toBe(batch)
+    repo.pausePlanOnDelegationResumeFailure({
+      delegationId: id1,
+      reason: 'Transient L2 start error',
+    })
+    const retried = repo.retryDelegationResume({ sessionId, delegationId: id1 })
+    expect(retried.action).toBe('retried')
+    expect(repo.getResultDelivery(id3)?.leadDeliveryState).toBe('accepted')
+    expect(repo.getResultDelivery(id1)?.leadDeliveryState).toBe('pending')
+
+    // Empty-tail cancellation guard (20): in a 2-member batch where member 0 is already accepted and member 1 is cancelled, no empty Lead starts.
+    const emptyTail = await triageFixture(2)
+    const t0Delivery = emptyTail.repo.getResultDelivery(emptyTail.ids[0]!)!
+    const t0Lead = emptyTail.repo.beginDelegationResumeLeadRun({
+      delegationId: emptyTail.ids[0]!,
+      deliveryResults: [{ taskId: emptyTail.ids[0]!, resultRevision: t0Delivery.resultRevision }],
+      activeReaderIds: [emptyTail.repo.getRoleDelegation(emptyTail.ids[1]!)!.specialistRunId!],
+    })!
+    const t0Exec = randomUUID()
+    emptyTail.repo.recordExecutor(t0Lead.run.id, t0Exec)
+    emptyTail.repo.recordDispatch(t0Lead.run.id, 'accepted', randomUUID(), t0Exec)
+    emptyTail.repo.settleDelegatedSpecialistRun({
+      delegationId: emptyTail.ids[1]!,
+      status: 'cancelled',
+      declineCode: 'user_stopped',
+    })
+    expect(
+      emptyTail.repo.beginDelegationResumeLeadRun({ delegationId: emptyTail.ids[1]! }),
+    ).toBeUndefined()
+  })
+
+  it('normalizes omitted deliveryMode to with_batch for nativeCallId idempotency, rejects deliveryMode mutation conflict, and rejects on_result for write roles (M5c)', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+      extraRoles: [
+        {
+          id: randomUUID(),
+          slug: 'builder',
+          displayName: 'Builder',
+          isBuiltin: false,
+          specialty: 'Code implementation',
+          agentId: 'codex',
+          capability: 'write',
+          instructions: 'Edit files safely.',
+          model: null,
+          effort: null,
+          position: 1,
+        },
+      ],
+    })
+    const lead = beginLeadRun(db, sessionId, 'Delegate with deliveryMode')
+    const callId = 'call-delivery-mode-idempotency'
+    const first = db.conversationRepository.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: lead.id,
+      rootUserMessageId: lead.userMessageId,
+      nativeCallId: callId,
+      roleSlug: 'advisor',
+      goal: 'Check schema',
+      doneCriteria: 'Return findings',
+    })
+    expect(first.ok).toBe(true)
+    if (!first.ok) throw Error(first.code)
+
+    // Explicit 'with_batch' under the same nativeCallId is idempotency-equivalent to omitted deliveryMode.
+    const sameDefault = db.conversationRepository.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: lead.id,
+      rootUserMessageId: lead.userMessageId,
+      nativeCallId: callId,
+      roleSlug: 'advisor',
+      goal: 'Check schema',
+      doneCriteria: 'Return findings',
+      deliveryMode: 'with_batch',
+    })
+    expect(sameDefault.ok).toBe(true)
+    if (!sameDefault.ok) throw Error(sameDefault.code)
+    expect(sameDefault.delegationId).toBe(first.delegationId)
+
+    // Mutating deliveryMode to 'on_result' under the same nativeCallId MUST reject.
+    const mutated = db.conversationRepository.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: lead.id,
+      rootUserMessageId: lead.userMessageId,
+      nativeCallId: callId,
+      roleSlug: 'advisor',
+      goal: 'Check schema',
+      doneCriteria: 'Return findings',
+      deliveryMode: 'on_result',
+    })
+    expect(mutated.ok).toBe(false)
+
+    // Valid 'on_result' on ordinary read-only delegation succeeds and persists delivery_mode = 'on_result'.
+    const onResult = db.conversationRepository.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: lead.id,
+      rootUserMessageId: lead.userMessageId,
+      nativeCallId: 'call-on-result-ok',
+      roleSlug: 'advisor',
+      goal: 'Gate check',
+      doneCriteria: 'Return gate verdict',
+      deliveryMode: 'on_result',
+    })
+    expect(onResult.ok).toBe(true)
+    if (!onResult.ok) throw Error(onResult.code)
+    const storedMode = db.drizzle
+      .select({ mode: roleDelegations.deliveryMode })
+      .from(roleDelegations)
+      .where(eq(roleDelegations.id, onResult.delegationId))
+      .get()
+    expect(storedMode?.mode).toBe('on_result')
+
+    // 'on_result' on a write role MUST be rejected.
+    const writeOnResult = db.conversationRepository.enqueueRoleDelegation({
+      sessionId,
+      parentRunId: lead.id,
+      rootUserMessageId: lead.userMessageId,
+      nativeCallId: 'call-write-on-result-bad',
+      roleSlug: 'builder',
+      goal: 'Edit code',
+      doneCriteria: 'Pass tests',
+      deliveryMode: 'on_result',
+    })
+    expect(writeOnResult.ok).toBe(false)
   })
 
   it('keeps unresolved analytical work in durable archive and quit checks', async () => {
@@ -1168,12 +1568,79 @@ describe('Delegation decision and delivery boundaries', () => {
       )?.phase,
     ).toBe('failed')
     expect(snapshot().deliveries[0]?.triagedRevision).toBe(0)
-    const other = await triageFixture()
+    const other = await triageFixture(3)
     const bad = other.begin(0)!
     expect(other.repo.triage.finish(bad, undefined, {}, true)?.phase).toBe('failed')
+    // M4 (14): same (taskId, resultRevision) set after failed attempt MUST NOT retry.
+    expect(other.begin(0, Date.now() + 5000)).toBeNull()
+    // M4 (15): settling a new member changes the observed set -> allowed to use remaining attempt budget.
     other.settle(1)
-    expect(other.begin(1, Date.now() + 5000)).toBeNull()
+    const retryAfterNewMember = other.begin(1, Date.now() + 5000)
+    expect(retryAfterNewMember).toBeTruthy()
+    expect(
+      other.repo.triage.finish(
+        retryAfterNewMember!,
+        { action: 'wait', summary: 'First two checked' },
+        {},
+        true,
+      )?.phase,
+    ).toBe('waiting')
     expect(other.snapshot().deliveries.every((d) => d.leadDeliveryState === 'pending')).toBe(true)
+
+    // M4 (N12): triageProjection skips failed attempts (so only attempt 1's observed member counts)
+    // and hides stale waiting summary when that observed member gets a newer result_revision at the same arrivedCount.
+    const batchBefore = other.repo.metadataPatch(other.sessionId, {
+      fanoutBatchId: other.batch,
+    }).fanoutBatch
+    expect(batchBefore?.incrementalTriage).toMatchObject({
+      phase: 'waiting',
+      arrivedCount: 1,
+      summary: 'First two checked',
+    })
+    other.db.drizzle.run(
+      sql`UPDATE role_delegations SET result_summary='Revised summary after reopen' WHERE id=${other.ids[1]!}`,
+    )
+    const batchAfterBump = other.repo.metadataPatch(other.sessionId, {
+      fanoutBatchId: other.batch,
+    }).fanoutBatch
+    expect(batchAfterBump?.incrementalTriage).toBeUndefined()
+
+    // Cumulative observed + incremental newObserved triage check (after first success, second attempt observes A+B while advancing only B).
+    const t = await triageFixture(3)
+    const [t0, t1] = t.ids
+    if (!t0 || !t1) throw new Error('expected triage ids')
+    const nowMs = Date.now()
+    const firstId = randomUUID()
+    const snap1 = t.snapshot()
+    const obs1 = { [t0]: 1 }
+    expect(
+      t.repo.triage.begin({ ...snap1, observed: obs1, newObserved: obs1 }, firstId, 1, nowMs),
+    ).toBe(true)
+    expect(
+      t.repo.triage.finish(firstId, { action: 'wait', summary: 'First ok' }, {}, true)?.phase,
+    ).toBe('waiting')
+    expect(t.repo.getResultDelivery(t0)?.triagedRevision).toBe(1)
+    t.settle(1)
+    const secondId = randomUUID()
+    const snap2 = t.snapshot()
+    const cumulativeObs2 = { [t0]: 1, [t1]: 1 }
+    const newObs2 = { [t1]: 1 }
+    expect(
+      t.repo.triage.begin(
+        { ...snap2, observed: cumulativeObs2, newObserved: newObs2 },
+        secondId,
+        1,
+        nowMs + 5000,
+      ),
+    ).toBe(true)
+    expect(
+      t.repo.triage.finish(secondId, { action: 'wait', summary: 'Both checked' }, {}, true)?.phase,
+    ).toBe('waiting')
+    expect(t.repo.getResultDelivery(t0)?.triagedRevision).toBe(1)
+    expect(t.repo.getResultDelivery(t1)?.triagedRevision).toBe(1)
+    expect(
+      t.repo.metadataPatch(t.sessionId, { fanoutBatchId: t.batch }).fanoutBatch?.incrementalTriage,
+    ).toMatchObject({ phase: 'waiting', arrivedCount: 2, summary: 'Both checked' })
   })
 
   it('keeps an interrupted analysis out of the transcript and never retries it on restart', async () => {
@@ -7384,4 +7851,310 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
       expect(olderPageDelIds.has(queuedId)).toBe(false)
     }
   }, 20_000)
+
+  it('closes Astra R2 S1-R2-F1/F2 & S2-Adv: 25-run zero-output cursor rollback + activities hydration, large unsealed non-BMP async pagination + invalid_input, and cumulative newObserved triage', async () => {
+    // 1. Multi-root 25-run saturation with pre-first-char failed specialists rolls back cursor cleanly
+    //    and hydrates omitted zero-output runs via both older pagination and scope: 'activities'.
+    const env = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const makeBatchTurn = (label: string, okCount: number, zeroOutputFailCount: number) => {
+      const lead = beginLeadRun(env.db, env.sessionId, label, {
+        expectedCommentsRevision: env.db.conversationRepository.read(env.sessionId)
+          .commentsRevision,
+      })
+      const total = okCount + zeroOutputFailCount
+      const delIds: string[] = []
+      for (let i = 0; i < total; i += 1) {
+        const enq = env.db.conversationRepository.enqueueRoleDelegation({
+          sessionId: env.sessionId,
+          rootUserMessageId: lead.userMessageId,
+          parentRunId: lead.id,
+          nativeCallId: `${label}-${i}`,
+          roleSlug: 'advisor',
+          goal: `${label} item ${i}`,
+          doneCriteria: 'Done',
+        })
+        if (!enq.ok) throw new Error(enq.code)
+        delIds.push(enq.delegationId)
+      }
+      completeRun(env.db, env.sessionId, lead.id, 'claude', `${label} dispatched`)
+      const zeroFailRunIds: string[] = []
+      for (let i = 0; i < total; i += 1) {
+        const started = env.db.conversationRepository.beginDelegatedSpecialistRun({
+          delegationId: delIds[i]!,
+          authorization: { mode: 'auto', isGitRepo: false },
+        })
+        if (!started.ok) throw new Error('expected specialist start')
+        if (i < okCount) {
+          completeRun(env.db, env.sessionId, started.run.id, 'codex', `${label} report ${i}`)
+          env.db.conversationRepository.settleDelegatedSpecialistRun({
+            delegationId: delIds[i]!,
+            status: 'completed',
+            resultSummary: `ok ${i}`,
+          })
+        } else {
+          env.db.conversationRepository.failRun(
+            started.run.id,
+            'agent_process_crash',
+            'Crashed before first token',
+            false,
+          )
+          env.db.conversationRepository.settleDelegatedSpecialistRun({
+            delegationId: delIds[i]!,
+            status: 'failed',
+            declineReason: 'agent_process_crash',
+          })
+          zeroFailRunIds.push(started.run.id)
+        }
+      }
+      const resume = env.db.conversationRepository.beginDelegationResumeLeadRun({
+        delegationId: delIds[0]!,
+      })
+      if (!resume) throw new Error('expected synthesis resume')
+      completeRun(env.db, env.sessionId, resume.run.id, 'claude', `${label} synthesized`)
+      return { lead, delIds, zeroFailRunIds }
+    }
+    const turn1 = makeBatchTurn('B1', 9, 3)
+    const turn2 = makeBatchTurn('B2', 9, 3)
+    const collectedRunIds = new Set<string>()
+    let page = env.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: env.sessionId,
+    })
+    if (page.scope !== 'messages') throw new Error('expected messages page')
+    for (let hop = 0; hop < 4; hop += 1) {
+      expect(page.runs.length).toBeLessThanOrEqual(25)
+      for (const r of page.runs) collectedRunIds.add(r.id)
+      if (!page.hasOlder) break
+      const oldest = page.messages[0]?.message
+      if (!oldest) break
+      const next = env.db.conversationRepository.readPage({
+        scope: 'messages',
+        sessionId: env.sessionId,
+        beforeSequence: oldest.sequence,
+      })
+      if (next.scope !== 'messages') throw new Error('expected older messages page')
+      page = next
+    }
+    for (const failRunId of [...turn1.zeroFailRunIds, ...turn2.zeroFailRunIds]) {
+      expect(collectedRunIds.has(failRunId)).toBe(true)
+    }
+    const actPage = env.db.conversationRepository.readPage({
+      scope: 'activities',
+      sessionId: env.sessionId,
+      runId: turn1.zeroFailRunIds[0]!,
+    })
+    if (actPage.scope !== 'activities') throw new Error('expected activities page')
+    expect(actPage.run?.id).toBe(turn1.zeroFailRunIds[0]!)
+    expect(actPage.delegation?.specialistRunId).toBe(turn1.zeroFailRunIds[0]!)
+
+    // 2. Large (>128 KiB) unsealed non-BMP emoji report pagination via tasks.resultAsync + AbortSignal + range error.
+    const bigBody = `🚀${'a'.repeat(140_000)}🎯END`
+    const bigLead = beginLeadRun(env.db, env.sessionId, 'Big unsealed report', {
+      expectedCommentsRevision: env.db.conversationRepository.read(env.sessionId).commentsRevision,
+    })
+    const bigEnq = env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: env.sessionId,
+      rootUserMessageId: bigLead.userMessageId,
+      parentRunId: bigLead.id,
+      nativeCallId: 'big-unsealed-1',
+      roleSlug: 'advisor',
+      goal: 'Produce huge report',
+      doneCriteria: 'Done',
+    })
+    if (!bigEnq.ok) throw new Error(bigEnq.code)
+    completeRun(env.db, env.sessionId, bigLead.id, 'claude', 'Dispatched big report')
+    const bigSpec = env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: bigEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!bigSpec.ok) throw new Error('expected big specialist start')
+    completeRun(env.db, env.sessionId, bigSpec.run.id, 'codex', bigBody)
+    env.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: bigEnq.delegationId,
+      status: 'completed',
+      resultSummary: 'short summary',
+    })
+    const readerLead = beginLeadRun(env.db, env.sessionId, 'Read huge report', {
+      expectedCommentsRevision: env.db.conversationRepository.read(env.sessionId).commentsRevision,
+    })
+    env.db.drizzle.run(
+      sql`UPDATE agent_runs SET status='running', dispatch_phase='accepted' WHERE id=${readerLead.id}`,
+    )
+    let reconstructed = ''
+    let cursorOffset = 0
+    let rev: number | undefined
+    for (let pages = 0; pages < 45; pages += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- Sequential forward pagination verifies LRU checkpoint continuity.
+      const res = await env.db.conversationRepository.tasks.resultAsync(
+        readerLead.id,
+        env.sessionId,
+        bigEnq.delegationId,
+        { section: 'full', offset: cursorOffset, ...(rev ? { resultRevision: rev } : {}) },
+      )
+      expect(res).toBeDefined()
+      rev ??= res!.resultRevision!
+      reconstructed += res!.excerpt
+      if (!res!.truncated) break
+      cursorOffset += res!.excerpt.length
+    }
+    expect(reconstructed).toBe(bigBody)
+    // Out-of-range and surrogate-splitting offsets throw TaskResultRangeError.
+    await expect(
+      env.db.conversationRepository.tasks.resultAsync(
+        readerLead.id,
+        env.sessionId,
+        bigEnq.delegationId,
+        { section: 'full', offset: 1, resultRevision: rev },
+      ),
+    ).rejects.toThrow(/splits a Unicode character/u)
+    const aborted = new AbortController()
+    aborted.abort()
+    await expect(
+      env.db.conversationRepository.tasks.resultAsync(
+        readerLead.id,
+        env.sessionId,
+        bigEnq.delegationId,
+        { section: 'full', offset: 0, resultRevision: rev },
+        aborted.signal,
+      ),
+    ).rejects.toThrow(/abort/iu)
+
+    // Mid-pagination content_revision drift invalidates stale resultRevision, and losing Lead ownership rejects.
+    const bigSpecRun = env.db.conversationRepository
+      .read(env.sessionId)
+      .runs.find((r) => r.id === bigSpec.run.id)
+    expect(bigSpecRun?.responseMessageId).toBeTruthy()
+    const bigActPage = env.db.conversationRepository.readPage({
+      scope: 'activities',
+      sessionId: env.sessionId,
+      runId: bigSpec.run.id,
+    })
+    if (bigActPage.scope !== 'activities') throw new Error('expected activities page')
+    expect(bigActPage.responseMessage?.message.id).toBe(bigSpecRun!.responseMessageId)
+    expect(bigActPage.responseMessage?.message.runId).toBe(bigSpec.run.id)
+
+    env.db.drizzle.run(
+      sql`UPDATE conversation_messages SET content_revision = content_revision + 1 WHERE id=${bigSpecRun!.responseMessageId!}`,
+    )
+    const afterRevBump = await env.db.conversationRepository.tasks.resultAsync(
+      readerLead.id,
+      env.sessionId,
+      bigEnq.delegationId,
+      { section: 'full', offset: 0, resultRevision: rev },
+    )
+    expect(afterRevBump?.resultRevision).toBe(rev)
+    // Revoke caller Lead active ownership -> tasks.resultAsync fails closed.
+    env.db.drizzle.run(sql`UPDATE agent_runs SET status='interrupted' WHERE id=${readerLead.id}`)
+    await expect(
+      env.db.conversationRepository.tasks.resultAsync(
+        readerLead.id,
+        env.sessionId,
+        bigEnq.delegationId,
+        { section: 'full', offset: 0 },
+      ),
+    ).rejects.toThrow(/active main Lead turn/u)
+
+    // 3. Shard 1 S1-CR1-F1: Same root message creates 1 standalone zero-output failed delegation,
+    //    then two 13-member zero-output terminal fan-out batches -> earliest standalone failed run
+    //    MUST remain discoverable across cold message pagination.
+    const s1Env = await openMemoryDb({ leadAgentId: 'claude', advisorAgentId: 'codex' })
+    const s1Lead1 = beginLeadRun(s1Env.db, s1Env.sessionId, 'Single root multi-wave zero-output', {
+      expectedCommentsRevision: 0,
+    })
+    const soloEnq = s1Env.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: s1Env.sessionId,
+      rootUserMessageId: s1Lead1.userMessageId,
+      parentRunId: s1Lead1.id,
+      nativeCallId: 'solo-zero-fail',
+      roleSlug: 'advisor',
+      goal: 'Standalone zero-output check',
+      doneCriteria: 'Done',
+    })
+    if (!soloEnq.ok) throw new Error(soloEnq.code)
+    completeRun(s1Env.db, s1Env.sessionId, s1Lead1.id, 'claude', 'Wave 1 dispatched')
+    const soloSpec = s1Env.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: soloEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!soloSpec.ok) throw new Error('expected solo specialist start')
+    s1Env.db.conversationRepository.failRun(
+      soloSpec.run.id,
+      'agent_process_crash',
+      'Solo crashed before first char',
+      false,
+    )
+    s1Env.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: soloEnq.delegationId,
+      status: 'failed',
+      declineReason: 'agent_process_crash',
+    })
+    let prevDelId = soloEnq.delegationId
+    for (const wave of ['W2', 'W3'] as const) {
+      const waveLead = s1Env.db.conversationRepository.beginDelegationResumeLeadRun({
+        delegationId: prevDelId,
+      })
+      if (!waveLead) throw new Error(`expected resume lead for ${wave}`)
+      const waveDelIds: string[] = []
+      for (let i = 0; i < 13; i += 1) {
+        const enq = s1Env.db.conversationRepository.enqueueRoleDelegation({
+          sessionId: s1Env.sessionId,
+          rootUserMessageId: s1Lead1.userMessageId,
+          parentRunId: waveLead.run.id,
+          nativeCallId: `${wave}-${i}`,
+          roleSlug: 'advisor',
+          goal: `${wave} zero-output ${i}`,
+          doneCriteria: 'Done',
+        })
+        if (!enq.ok) throw new Error(enq.code)
+        waveDelIds.push(enq.delegationId)
+      }
+      completeRun(s1Env.db, s1Env.sessionId, waveLead.run.id, 'claude', `${wave} dispatched`)
+      for (const delId of waveDelIds) {
+        const started = s1Env.db.conversationRepository.beginDelegatedSpecialistRun({
+          delegationId: delId,
+          authorization: { mode: 'auto', isGitRepo: false },
+        })
+        if (!started.ok) throw new Error('expected wave specialist start')
+        s1Env.db.conversationRepository.failRun(
+          started.run.id,
+          'agent_process_crash',
+          'Batch member crashed before first char',
+          false,
+        )
+        s1Env.db.conversationRepository.settleDelegatedSpecialistRun({
+          delegationId: delId,
+          status: 'failed',
+          declineReason: 'agent_process_crash',
+        })
+      }
+      prevDelId = waveDelIds[0]!
+    }
+    const finalSynth = s1Env.db.conversationRepository.beginDelegationResumeLeadRun({
+      delegationId: prevDelId,
+    })
+    if (!finalSynth) throw new Error('expected final synthesis')
+    completeRun(s1Env.db, s1Env.sessionId, finalSynth.run.id, 'claude', 'All waves finished')
+
+    const s1FoundRunIds = new Set<string>()
+    let s1Page = s1Env.db.conversationRepository.readPage({
+      scope: 'messages',
+      sessionId: s1Env.sessionId,
+    })
+    if (s1Page.scope !== 'messages') throw new Error('expected messages page')
+    for (let hop = 0; hop < 8; hop += 1) {
+      expect(s1Page.runs.length).toBeLessThanOrEqual(25)
+      for (const r of s1Page.runs) s1FoundRunIds.add(r.id)
+      if (!s1Page.hasOlder) break
+      const oldest = s1Page.messages[0]?.message
+      if (!oldest) break
+      const next = s1Env.db.conversationRepository.readPage({
+        scope: 'messages',
+        sessionId: s1Env.sessionId,
+        beforeSequence: oldest.sequence,
+      })
+      if (next.scope !== 'messages') throw new Error('expected older messages page')
+      s1Page = next
+    }
+    expect(s1FoundRunIds.has(soloSpec.run.id)).toBe(true)
+  }, 30_000)
 })

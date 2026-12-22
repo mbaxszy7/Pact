@@ -46,6 +46,7 @@ export const conversationMessages = sqliteTable(
     workspaceRestoreJson: text('workspace_restore_json'),
     terminalAttachmentsJson: text('terminal_attachments_json'),
     content: text('content').notNull(),
+    finalSegmentOffset: integer('final_segment_offset'),
     contentRevision: integer('content_revision').notNull().default(0),
     state: text('state', { enum: ['complete', 'streaming', 'incomplete'] }).notNull(),
     sequence: integer('sequence').notNull(),
@@ -750,6 +751,9 @@ export const roleDelegations = sqliteTable(
   'role_delegations',
   {
     intentRevision: integer('intent_revision').notNull().default(0),
+    deliveryMode: text('delivery_mode', { enum: ['on_result', 'with_batch'] })
+      .notNull()
+      .default('with_batch'),
     waitingForWriteLease: integer('waiting_for_write_lease', { mode: 'boolean' })
       .notNull()
       .default(false),
@@ -796,6 +800,7 @@ export const roleDelegations = sqliteTable(
     }).notNull(),
     outcomeKind: text('outcome_kind', { enum: ['done', 'partial', 'blocked'] }),
     outcomeCode: text('outcome_code'),
+    outcomeReason: text('outcome_reason'),
     repoModifiedPathsJson: text('repo_modified_paths_json'),
     approvalPromptJson: text('approval_prompt_json'),
     specialistRunId: text('specialist_run_id').references(() => agentRuns.id, {

@@ -862,7 +862,7 @@ export function excludeDeliveredReports(
 }
 
 // Each report stays on its original delivery Run. A later resume can use the
-// earlier grants on the same root, up to (but excluding) its own first ordinal.
+// earlier accepted grants on the same root, regardless of delegation order.
 // No grants flow to ordinary turns, delegated runs, forked runs or other bindings.
 function previousReports(runId: string, specialistId?: string, firstOrdinal = 1) {
   return sql`SELECT ref.source_message_id AS sourceMessageId,ref.source_revision AS sourceRevision,
@@ -880,12 +880,15 @@ function previousReports(runId: string, specialistId?: string, firstOrdinal = 1)
  WHERE current.id=${runId} AND current.role_id='lead' AND current.delegation_id IS NULL AND current.fork_source_run_id IS NULL
    AND previous.role_id='lead' AND previous.user_message_id=current.user_message_id
    AND previous.agent_id=current.agent_id AND previous.binding_generation=current.binding_generation
-   AND previous.status='completed' AND previous.native_outcome='completed' AND previous.native_turn_id IS NOT NULL
+   AND receipt.session_id=d.session_id AND previous.role_persistence='persistent'
+   AND previous.delegation_id IS NULL AND previous.run_purpose='delegation_synthesis'
+   AND receipt.result_revision=(SELECT max(v.result_revision) FROM result_deliveries v WHERE v.task_id=d.id)
    AND previous.control_disposition<>'abandoned' AND previous.fork_source_run_id IS NULL
    AND previous.rowid<current.rowid AND d.status='completed' AND m.is_visible=1 AND m.state='complete' AND m.role='assistant'
    AND m.id=(SELECT last.id FROM conversation_messages last WHERE last.run_id=specialist.id AND last.role='assistant' AND last.is_visible=1 ORDER BY last.sequence DESC LIMIT 1)
    AND d.turn_sequence_ordinal >= ${firstOrdinal}
-   AND d.turn_sequence_ordinal < (SELECT min(anchor.turn_sequence_ordinal) FROM role_delegations anchor INDEXED BY role_delegations_resume_ordinal_idx
+   AND current.run_purpose='delegation_synthesis' AND current.role_persistence='persistent'
+   AND EXISTS(SELECT 1 FROM role_delegations anchor INDEXED BY role_delegations_resume_ordinal_idx
       WHERE anchor.session_id=current.session_id AND anchor.root_user_message_id=current.user_message_id AND anchor.resume_lead_run_id=current.id)
    AND NOT EXISTS(SELECT 1 FROM conversation_run_source_refs direct WHERE direct.run_id=current.id AND direct.source_message_id=m.id)
    ${specialistId ? sql`AND d.specialist_run_id=${specialistId}` : sql``}`
@@ -934,8 +937,10 @@ export function readSourceRows(
   const rows = direct.map((row, i) => Object.assign(row, { cursor: offset + i }))
   if (!includeHistory || rows.length === limit) return { rows, nextWindow: null }
   const cutoff = repo.database.get<{ ordinal: number | null }>(sql`
-    SELECT min(turn_sequence_ordinal) AS ordinal FROM role_delegations INDEXED BY role_delegations_resume_ordinal_idx
-    WHERE resume_lead_run_id=${runId}`).ordinal
+    SELECT (SELECT max(d.turn_sequence_ordinal)+1 FROM role_delegations d INDEXED BY role_delegations_session_root_ordinal_idx
+      WHERE d.session_id=c.session_id AND d.root_user_message_id=c.user_message_id) AS ordinal
+    FROM agent_runs c WHERE c.id=${runId} AND c.run_purpose='delegation_synthesis'
+      AND EXISTS(SELECT 1 FROM role_delegations WHERE resume_lead_run_id=c.id)`)?.ordinal
   if (!cutoff) return { rows, nextWindow: null }
   const base =
     direct.length || !offset

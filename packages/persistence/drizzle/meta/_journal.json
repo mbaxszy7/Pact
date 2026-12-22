@@ -1002,6 +1002,27 @@
       "when": 1797791766554,
       "tag": "0142_incremental_triage",
       "breakpoints": true
+    },
+    {
+      "idx": 143,
+      "version": "6",
+      "when": 1797857978398,
+      "tag": "0143_final_segment_offset",
+      "breakpoints": true
+    },
+    {
+      "idx": 144,
+      "version": "6",
+      "when": 1797862261757,
+      "tag": "0144_outcome_reason",
+      "breakpoints": true
+    },
+    {
+      "idx": 145,
+      "version": "6",
+      "when": 1797870340411,
+      "tag": "0145_delivery_mode",
+      "breakpoints": true
     }
   ]
 }

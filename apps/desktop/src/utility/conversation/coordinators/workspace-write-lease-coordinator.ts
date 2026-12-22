@@ -300,6 +300,8 @@ export class WorkspaceWriteLeaseCoordinator {
   async start(run: AgentRun, cwd: string, signal: AbortSignal) {
     const identity = workspaceIdentity(cwd)
     if (!this.store.owner(run.id)) {
+      if (run.runPurpose === 'delegation_synthesis')
+        throw new RunOperationConflictError('The synthesis write reservation is no longer held.')
       const ticket = this.reserveSend(run.sessionId, 'write', false)!
       try {
         ticket.bind(run)

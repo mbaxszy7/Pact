@@ -392,3 +392,71 @@ it('source failure metadata rejects private fields and unsafe cursor/identity in
     expect(sourceReadCallIdentity('thread', 'turn', value)).toBeUndefined()
   expect(sourceReadCallIdentity('a', 'bc', 'd')).not.toBe(sourceReadCallIdentity('ab', 'c', 'd'))
 })
+
+it('enforces redacted settlement metadata and fanoutTelemetry partial+blocked <= completed invariants (M3b 30)', () => {
+  expect(
+    diagnosticEventSchema.safeParse({
+      operation: 'delegation',
+      phase: 'completed',
+      delegationOutcomeKind: 'partial',
+      hasOutcomeReason: true,
+    }).success,
+  ).toBe(true)
+  // Raw reason text or length fields must be strictly rejected.
+  for (const forbidden of [
+    { outcomeReason: 'SECRET_REASON_SENTINEL_991' },
+    { outcomeReasonChars: 24 },
+  ]) {
+    expect(
+      diagnosticEventSchema.safeParse({
+        operation: 'delegation',
+        phase: 'completed',
+        delegationOutcomeKind: 'partial',
+        hasOutcomeReason: true,
+        ...forbidden,
+      }).success,
+    ).toBe(false)
+  }
+  // fanoutTelemetry rejects partialCount + blockedCount > completedCount.
+  expect(
+    diagnosticEventSchema.safeParse({
+      operation: 'delegation',
+      phase: 'completed',
+      fanoutTelemetry: {
+        fanoutBatchId: randomUUID(),
+        totalSiblings: 2,
+        completedCount: 1,
+        partialCount: 1,
+        blockedCount: 1,
+        failedCount: 1,
+        declinedCount: 0,
+        cancelledCount: 0,
+      },
+    }).success,
+  ).toBe(false)
+
+  // M4: triageFailure diagnostics accept controlled enums and reject raw text fields.
+  expect(
+    diagnosticEventSchema.safeParse({
+      operation: 'delegation',
+      phase: 'failed',
+      triageFailure: {
+        batchId: randomUUID(),
+        stage: 'output',
+        reason: 'invalid_output',
+      },
+    }).success,
+  ).toBe(true)
+  expect(
+    diagnosticEventSchema.safeParse({
+      operation: 'delegation',
+      phase: 'failed',
+      triageFailure: {
+        batchId: randomUUID(),
+        stage: 'output',
+        reason: 'invalid_output',
+        rawOutput: 'secret model prose',
+      },
+    }).success,
+  ).toBe(false)
+})

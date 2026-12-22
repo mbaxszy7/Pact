@@ -288,6 +288,7 @@ export const enConversationCatalog = {
   'conversation.specialist_pane.findings_heading': 'Findings',
   'conversation.specialist_pane.no_steps': 'Waiting for first tool call…',
   'conversation.specialist_pane.loading_steps': 'Loading execution trace…',
+  'conversation.specialist_pane.loading_findings': 'Loading findings…',
   'conversation.specialist_pane.no_steps_completed': 'No tool calls recorded.',
   'conversation.specialist_pane.no_findings':
     'Output will appear here once the specialist responds.',
@@ -1631,6 +1632,94 @@ export const enConversationCatalog = {
   'conversation.timeline.reply_interrupted': 'Response interrupted',
   'conversation.timeline.reply_completed_no_text': 'Completed',
   'conversation.timeline.target_unavailable': 'This turn is no longer available.',
+
+  // Unified multi-agent outcome presentation, 6-priority footer & 53-code catalog (M6)
+  'conversation.fanout.footer.early_delivered':
+    'Sent {delivered}/{total} results to Lead. {remaining} still running.',
+  'conversation.fanout.footer.aggregate_done_only':
+    'Some tasks have finished ({settled}/{total}). {remaining} still running.',
+  'conversation.fanout.footer.aggregate_attention':
+    '{settled}/{total} finished ({attention} need attention); {remaining} still running.',
+  'conversation.specialist_pane.strip_title.partial': 'Partial result',
+  'conversation.specialist_pane.strip_title.blocked': 'Blocked',
+  'conversation.specialist_pane.strip_title.failed': 'Check failed',
+  'conversation.specialist_pane.strip_title.stopped': 'Run stopped',
+  'conversation.specialist_pane.strip_title.cancelled': 'Task cancelled',
+  'conversation.specialist_pane.strip_title.declined': 'Request declined',
+  'conversation.specialist_pane.strip_title.skipped': 'Skipped',
+  'conversation.specialist_pane.diagnostic_detail': 'Diagnostic detail',
+  'conversation.specialist_pane.no_findings_running':
+    'Checking in progress — findings will appear here when finished…',
+  'conversation.specialist_pane.no_findings_ended':
+    'This run ended before producing findings. Check the reason above or the activity log.',
+  'conversation.delegation.outcome_code.brief_conflict':
+    'Delegation brief conflicted with repository facts.',
+  'conversation.delegation.outcome_fallback.partial':
+    'Finished with incomplete coverage — open details to inspect.',
+  'conversation.delegation.outcome_fallback.blocked':
+    'Blocked before completing — open details to inspect.',
+  'conversation.delegation.decline.role_cli_unavailable':
+    'The configured CLI for this role is unavailable.',
+  'conversation.delegation.decline.prep_timeout': 'Preparing the specialist session timed out.',
+  'conversation.delegation.decline.handoff_failed':
+    'Could not hand off context to the specialist session.',
+  'conversation.delegation.decline.dispatch_failed':
+    'Failed to dispatch the request to the specialist.',
+  'conversation.delegation.decline.user_stopped': 'Stopped by the user.',
+  'conversation.delegation.decline.native_binding_rebuilt':
+    'Cancelled because the native thread binding was rebuilt.',
+  'conversation.delegation.decline.parent_background_stopped':
+    'Stopped because the parent background task was stopped.',
+  'conversation.delegation.decline.superseded_by_user_input':
+    'Cancelled because you sent a new message.',
+  'conversation.delegation.decline.superseded_by_plan_submission':
+    'Cancelled because the plan was submitted.',
+  'conversation.delegation.decline.superseded_by_plan_capture_failure':
+    'Cancelled because capturing the plan failed.',
+  'conversation.delegation.decline.lead_turn_not_completed':
+    'Cancelled because the Lead turn ended before delegating.',
+  'conversation.delegation.decline.application_restarted':
+    'Interrupted because the application restarted.',
+  'conversation.delegation.decline.pact_restarted': 'Interrupted because Pact restarted.',
+  'conversation.delegation.decline.write_role_forbidden_in_plan':
+    'Writable roles cannot run during planning.',
+  'conversation.delegation.decline.git_required_for_write':
+    'A Git repository is required for writable role edits.',
+  'conversation.delegation.decline.worktree_unavailable':
+    'The session workspace is unavailable for this role.',
+  'conversation.delegation.decline.concurrent_write_conflict':
+    'Blocked because another write task already holds the workspace.',
+  'conversation.delegation.decline.workspace_archived':
+    'Cancelled because the session was archived.',
+  'conversation.delegation.decline.workspace_changes_record_failed':
+    'Workspace changes could not be recorded safely.',
+  'conversation.delegation.decline.background_effects_uncertain':
+    'Previous background work effects could not be confirmed.',
+  'conversation.delegation.decline.specialist_tail_unavailable':
+    'Specialist output could not be retrieved after completion.',
+  'conversation.delegation.decline.specialist_execution_failed':
+    'Specialist execution failed before completing.',
+  'conversation.delegation.decline.windows_codex_sandbox_blocked':
+    'Codex sandbox is unavailable on this Windows environment.',
+  'conversation.delegation.decline.execution_stopped': 'Execution was stopped before completion.',
+  'conversation.delegation.decline.automatic_delivery_prep_failed':
+    'Failed to prepare automatic delivery back to Lead.',
+  'conversation.delegation.decline.transient_transport': 'Connection to the Agent was interrupted.',
+  'conversation.delegation.decline.agent_process_crash': 'The Agent process exited unexpectedly.',
+  'conversation.delegation.decline.authentication_required':
+    'Agent sign-in expired or authentication is required.',
+  'conversation.delegation.decline.quota_or_rate_limit': 'Agent usage limit or rate limit reached.',
+  'conversation.delegation.decline.runtime_incompatible':
+    'The installed Agent CLI version is incompatible.',
+  'conversation.delegation.decline.native_session_occupied':
+    'The native Agent session is currently busy in another window.',
+  'conversation.delegation.decline.protocol_error': 'The Agent returned a protocol error.',
+  'conversation.delegation.decline.response_too_large':
+    'The Agent response exceeded the display size limit.',
+  'conversation.delegation.decline.permission_blocked': 'The Agent request was blocked by policy.',
+  'conversation.delegation.decline.unknown_delivery':
+    'Delivery could not be confirmed after interruption.',
+  'conversation.delegation.decline.context_limit': 'The Agent reached its context window limit.',
 } as const
 
 export type ConversationCatalog = typeof enConversationCatalog

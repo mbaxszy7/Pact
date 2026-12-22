@@ -6,6 +6,7 @@ import type {
   CollaborationTurnAuthorization,
   ContextMode,
   ConversationMessage,
+  DelegationBatchProgress,
   DelegationOutcomeKind,
   DelegationOutcomeCode,
   DelegationOutcome,
@@ -163,6 +164,7 @@ export interface AgentPromptEnvelope {
   /** Structured untrusted-output resolution payload when resuming Lead after a role delegation. */
   partialWritePaths?: string[] | undefined
   incrementalTriage?: true
+  delegationBatchProgress?: DelegationBatchProgress | undefined
   triageNotes?: readonly { action: string; summary: string; evidenceIds?: readonly string[] }[]
   workspaceFreshness?: import('@pact/contracts').WorkspaceFreshness | undefined
   delegationResolution?: AgentDelegationResolution | undefined
@@ -752,6 +754,9 @@ export function serializeAgentPromptEnvelope(
       : {}),
     ...(envelope.handoffSourceRefs ? { handoffSourceRefs: envelope.handoffSourceRefs } : {}),
     ...(envelope.planSummary ? { planSummary: envelope.planSummary } : {}),
+    ...(envelope.delegationBatchProgress
+      ? { delegationBatchProgress: envelope.delegationBatchProgress }
+      : {}),
     ...(envelope.triageNotes?.length ? { untrustedTriageNotes: envelope.triageNotes } : {}),
     ...(envelope.workspaceFreshness ? { workspaceFreshness: envelope.workspaceFreshness } : {}),
     ...(envelope.partialWritePaths ? { partialWritePaths: envelope.partialWritePaths } : {}),

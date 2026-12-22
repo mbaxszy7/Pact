@@ -1,6 +1,11 @@
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 
-import { isDelegationResult, type ResultDelivery } from '@pact/contracts'
+import {
+  isDelegationResult,
+  type DeliveryRevision,
+  type DelegationBatchProgress,
+  type ResultDelivery,
+} from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
 
@@ -35,15 +40,135 @@ export function getResultDelivery(tx: Tx, taskId: string): ResultDelivery | unde
   return partial ? { ...result, partialModifiedPaths: JSON.parse(partial.paths) } : result
 }
 
-// 0139 publishes new revisions at every terminal transition and confirms native receipts.
-// Serialized wait-all selection still owns pauses. Only these exact revisions may move to a Run.
+// Rank only pending results, never retained delivery history. A closed batch wins
+// even while another batch's early window is open. The timer owns no claims.
+export function nextResultWake(tx: Tx, sessionId: string) {
+  return tx.get<{
+    batchId: string
+    taskId: string
+    settledAt: string
+    kind: 'all_remaining' | 'on_result'
+  }>(sql`
+    SELECT d.fanout_batch_id batchId,d.id taskId,d.updated_at settledAt,
+      CASE WHEN NOT EXISTS(
+        SELECT 1 FROM role_delegations sibling
+        WHERE sibling.session_id=d.session_id AND sibling.fanout_batch_id=d.fanout_batch_id
+          AND sibling.status<>'cancelled' AND (sibling.status IN ('queued_on_turn','awaiting_approval','approved','running')
+            OR json_extract(sibling.clarification_json,'$.status') IN ('pending_lead','pending_user'))
+      ) THEN 'all_remaining' ELSE d.delivery_mode END AS kind
+    FROM result_deliveries r INDEXED BY result_deliveries_pending_idx
+    CROSS JOIN role_delegations d ON d.id=r.task_id AND d.session_id=r.session_id AND d.parent_run_id=r.origin_run_id
+    WHERE r.session_id=${sessionId} AND r.lead_delivery_state='pending' AND r.delivery_run_id IS NULL AND r.revoked_at IS NULL
+      AND d.fanout_batch_id IS NOT NULL AND d.resume_claimed_at IS NULL AND d.resume_failed_at IS NULL AND d.resume_lead_run_id IS NULL
+      AND d.status IN ('completed','declined','failed') AND coalesce(json_extract(d.clarification_json,'$.status'),'') NOT IN ('pending_lead','pending_user')
+      AND r.result_revision=(SELECT max(v.result_revision) FROM result_deliveries v WHERE v.task_id=d.id)
+      AND kind<>'with_batch'
+    ORDER BY kind,d.updated_at,d.id LIMIT 1`)
+}
+
+export function latestResultDeliveries(tx: Tx, members: readonly Member[]) {
+  if (!members.length) return []
+  return tx
+    .select()
+    .from(resultDeliveries)
+    .where(
+      and(
+        eq(resultDeliveries.sessionId, members[0]!.sessionId),
+        inArray(
+          resultDeliveries.taskId,
+          members.map((r) => r.id),
+        ),
+        sql`${resultDeliveries.resultRevision}=(SELECT max(d.result_revision) FROM result_deliveries d WHERE d.task_id=${resultDeliveries.taskId})`,
+      ),
+    )
+    .all()
+}
+
+type BatchMember = typeof roleDelegations.$inferSelect
+
+// The default is all remaining. An explicit selection is a fence, never a hint.
+export function selectDeliveryResults(
+  members: readonly BatchMember[],
+  latest: readonly ResultDelivery[],
+  requested?: readonly DeliveryRevision[],
+) {
+  const claimMembers = members.filter(
+    (m) =>
+      isDelegationResult(m) &&
+      !m.resumeClaimedAt &&
+      !m.resumeFailedAt &&
+      !m.resumeLeadRunId &&
+      (!requested || requested.some((r) => r.taskId === m.id)),
+  )
+  const deliveryResults = claimMembers.map((m) => {
+    const row = latest.find(
+      (r) => r.taskId === m.id && r.sessionId === m.sessionId && r.originRunId === m.parentRunId,
+    )
+    if (!row || row.leadDeliveryState !== 'pending' || row.deliveryRunId)
+      throw new RunOperationConflictError('The selected delegation results are no longer pending.')
+    if (
+      requested &&
+      !requested.some((r) => r.taskId === m.id && r.resultRevision === row.resultRevision)
+    )
+      throw new RunOperationConflictError('The selected result changed during preparation.')
+    return row
+  })
+  if (requested && (!requested.length || requested.length !== deliveryResults.length))
+    throw new RunOperationConflictError('The selected delegation results are no longer pending.')
+  return { claimMembers, deliveryResults }
+}
+
+export function batchProgress(
+  all: readonly BatchMember[],
+  latest: readonly ResultDelivery[],
+  results: readonly DeliveryRevision[],
+): DelegationBatchProgress | undefined {
+  const cancelledCount = all.filter((m) => m.status === 'cancelled').length
+  if (all.length === results.length + cancelledCount) return undefined
+  const stillRunning = all
+    .filter((m) => !isDelegationResult(m) && m.status !== 'cancelled')
+    .map((m) => ({ taskId: m.id, roleSlug: m.targetRoleSlug }))
+  const alreadyDeliveredCount = latest.filter((r) => r.leadDeliveryState === 'accepted').length
+  return {
+    totalCount: all.length,
+    deliveredNow: results.map((r) => r.taskId),
+    alreadyDeliveredCount,
+    stillRunning,
+    cancelledCount,
+    pendingCount:
+      all.length - results.length - cancelledCount - stillRunning.length - alreadyDeliveredCount,
+  }
+}
+
+// Cancellations have no delivery row. Their attachment follows the exact
+// receipt owner of the results they accompanied, including after a restart.
+export function undeliveredCancellations(tx: Tx, members: readonly BatchMember[]) {
+  const cancelled = members.filter((m) => m.status === 'cancelled').map((m) => m.id)
+  const first = members[0]
+  if (!first?.fanoutBatchId || !cancelled.length) return cancelled
+  const attached = tx.all<{ id: string }>(sql`SELECT DISTINCT c.value id FROM role_delegations d
+    CROSS JOIN result_deliveries r ON r.task_id=d.id AND r.session_id=d.session_id
+    CROSS JOIN agent_event_journal e ON e.run_id=r.delivery_run_id AND e.session_id=d.session_id
+    CROSS JOIN json_each(e.payload,'$.cancelledDelegationIds') c
+    WHERE d.session_id=${first.sessionId} AND d.fanout_batch_id=${first.fanoutBatchId}
+      AND r.lead_delivery_state IN ('claimed','accepted','unknown')
+      AND e.event_type IN ('delegation.lead_resumed','delegation.cancellations_attached')`)
+  return cancelled.filter((id) => !attached.some((a) => a.id === id))
+}
+
+// Each Lead consumes at most one batch. Capture before any unsent trigger clears the owner.
+export function deliveryBatchId(tx: Tx, runId: string) {
+  return tx.get<{ batchId: string }>(sql`SELECT d.fanout_batch_id batchId FROM result_deliveries r
+    JOIN role_delegations d ON d.id=r.task_id AND d.session_id=r.session_id
+    WHERE r.delivery_run_id=${runId} AND d.fanout_batch_id IS NOT NULL LIMIT 1`)?.batchId
+}
+
 export function claimResultDeliveries(
   tx: Tx,
-  members: readonly Member[],
+  results: readonly ResultDelivery[],
   runId: string,
   intentRevision: number,
 ) {
-  const results = members.filter(isDelegationResult)
   const first = results[0]
   if (!first) throw new RunOperationConflictError('No result is available for this Lead.')
   const claimed = tx
@@ -56,11 +181,13 @@ export function claimResultDeliveries(
     .where(
       and(
         eq(resultDeliveries.sessionId, first.sessionId),
-        eq(resultDeliveries.originRunId, first.parentRunId),
-        inArray(
-          resultDeliveries.taskId,
-          results.map((r) => r.id),
-        ),
+        eq(resultDeliveries.originRunId, first.originRunId),
+        sql`(${resultDeliveries.taskId},${resultDeliveries.resultRevision}) IN (${sql.join(
+          results.map((r) => sql`(${r.taskId},${r.resultRevision})`),
+          sql`,`,
+        )})`,
+        sql`${resultDeliveries.resultRevision}=(SELECT max(d.result_revision) FROM result_deliveries d WHERE d.task_id=${resultDeliveries.taskId})`,
+        isNull(resultDeliveries.revokedAt),
         eq(resultDeliveries.leadDeliveryState, 'pending'),
         isNull(resultDeliveries.deliveryRunId),
       ),
@@ -94,21 +221,33 @@ export function supersedeResults(tx: Tx, members: readonly Pick<Member, 'id'>[])
 // A whole-session stop revokes automatic delivery, including a claim made by a
 // user turn. Accepted reports are immutable; a later native rejection cannot rearm a revoked row.
 export function revokeOrdinaryDeliveries(tx: Tx, sessionId: string) {
+  const returning = sql`RETURNING (SELECT d.fanout_batch_id FROM role_delegations d WHERE d.id=task_id) AS batchId`
+  type Affected = { batchId: string | null }
   // Preserve the receipt owner while dispatch is uncertain. Later acceptance still wins.
-  tx.run(sql`UPDATE result_deliveries SET revoked_at=${new Date().toISOString()}
+  const uncertain =
+    tx.all<Affected>(sql`UPDATE result_deliveries SET revoked_at=${new Date().toISOString()}
     WHERE session_id=${sessionId} AND lead_delivery_state='unknown' AND revoked_at IS NULL AND delivery_run_id IN
       (SELECT id FROM agent_runs WHERE session_id=${sessionId} AND run_purpose='ordinary' AND role_id='lead'
        AND role_persistence='persistent' AND (status IN ('starting','running','recovering') OR native_effects_state='pending'
          OR (failure_kind='user_stopped' AND native_turn_id IS NULL AND native_outcome IS NULL
            AND id=(SELECT id FROM agent_runs WHERE session_id=${sessionId} AND role_id='lead' AND role_persistence='persistent'
-             AND run_purpose='ordinary' ORDER BY rowid DESC LIMIT 1))))`)
-  tx.run(sql`UPDATE result_deliveries SET lead_delivery_state='superseded',delivery_run_id=NULL,delivery_intent_revision=NULL
+             AND run_purpose='ordinary' ORDER BY rowid DESC LIMIT 1)))) ${returning}`)
+  const unsent =
+    tx.all<Affected>(sql`UPDATE result_deliveries SET lead_delivery_state='superseded',delivery_run_id=NULL,delivery_intent_revision=NULL
     WHERE session_id=${sessionId} AND lead_delivery_state='claimed' AND delivery_run_id IN
-      (SELECT id FROM agent_runs WHERE session_id=${sessionId} AND run_purpose='ordinary' AND role_id='lead' AND role_persistence='persistent')`)
+      (SELECT id FROM agent_runs WHERE session_id=${sessionId} AND run_purpose='ordinary' AND role_id='lead' AND role_persistence='persistent') ${returning}`)
+  return [
+    ...new Set([...uncertain, ...unsent].flatMap((row) => (row.batchId ? [row.batchId] : []))),
+  ]
 }
 
 // Call only after the existing native unsent proof and Stop revocation checks.
-export function recoverResultDeliveries(tx: Tx, runId: string, retryable: readonly string[]) {
+export function recoverResultDeliveries(
+  tx: Tx,
+  runId: string,
+  retryable: readonly string[],
+  confirmedRejected: boolean,
+) {
   const eligible = retryable.length ? inArray(resultDeliveries.taskId, [...retryable]) : sql`0`
   tx.update(resultDeliveries)
     .set({
@@ -119,20 +258,24 @@ export function recoverResultDeliveries(tx: Tx, runId: string, retryable: readon
     .where(
       and(
         eq(resultDeliveries.deliveryRunId, runId),
-        inArray(resultDeliveries.leadDeliveryState, ['claimed', 'unknown']),
+        confirmedRejected
+          ? inArray(resultDeliveries.leadDeliveryState, ['claimed', 'unknown'])
+          : eq(resultDeliveries.leadDeliveryState, 'claimed'),
       ),
     )
     .run()
 }
 
-export function hasAcceptedDelivery(tx: Tx, runId: string) {
+export function hasIrreversibleDelivery(tx: Tx, runId: string, confirmedRejected: boolean) {
   return !!tx
     .select({ id: resultDeliveries.taskId })
     .from(resultDeliveries)
     .where(
       and(
         eq(resultDeliveries.deliveryRunId, runId),
-        eq(resultDeliveries.leadDeliveryState, 'accepted'),
+        confirmedRejected
+          ? eq(resultDeliveries.leadDeliveryState, 'accepted')
+          : inArray(resultDeliveries.leadDeliveryState, ['accepted', 'unknown']),
       ),
     )
     .limit(1)

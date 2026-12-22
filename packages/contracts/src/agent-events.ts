@@ -269,6 +269,8 @@ export const normalizedAgentEventSchema = z.discriminatedUnion('type', [
     // Authoritative snapshot of the whole logical answer. Adapters merge
     // provider-native assistant items before crossing this seam.
     text: z.string(),
+    // UTF-16 start of the last visible native item in this exact snapshot.
+    finalSegmentOffset: z.number().int().nonnegative().optional(),
   }),
   z.strictObject({
     ...turnEvent,

@@ -102,6 +102,7 @@ export interface ClaudeBackgroundRunOwner {
   sourceReader?: AgentCollaborationSourceReader | undefined
   steer?: (input: AgentSteerInput, signal: AbortSignal) => Promise<AgentSteerResult>
   work?: () => 'working' | 'stoppable' | undefined
+  projectedWork?: () => 'working' | 'stoppable' | undefined
   stopWork?: (signal: AbortSignal) => Promise<void>
 }
 

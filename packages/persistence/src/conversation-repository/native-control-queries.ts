@@ -45,6 +45,7 @@ import {
 import { syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { preserveMessagesBeforeCutoffMutation } from '../side-chat-persistence.js'
 import { clearStaleDelegationResumeFailuresTx } from './helpers.js'
+import { deliveryBatchId } from './result-delivery.js'
 import { publicRunColumns, RunOperationConflictError } from './types.js'
 
 /**
@@ -202,6 +203,7 @@ export function recordNativeEffects(
   const run = repo.findRun(runId)
   if (!run) throw new RunOperationConflictError('The native observation owner is unavailable.')
   const updatedAt = new Date().toISOString()
+  const fanoutBatchId = deliveryBatchId(repo.database, runId)
   nativeMetadataTransaction(repo, run.sessionId, (transaction) => {
     transaction
       .update(agentRuns)
@@ -239,7 +241,40 @@ export function recordNativeEffects(
       createdAt: updatedAt,
     })
   })
-  return repo.createPatch(run.sessionId, { runs: [repo.findRun(runId)!] })
+  return repo.createPatch(run.sessionId, { fanoutBatchId, runs: [repo.findRun(runId)!] })
+}
+
+// These predicates refer to the outer agent_runs row. A later reader does not take Lead ownership.
+export const noNewerPersistentLead = sql`NOT EXISTS (
+  SELECT 1 FROM agent_runs later WHERE later.session_id=agent_runs.session_id
+    AND later.role_id='lead' AND later.role_persistence='persistent' AND later.rowid>agent_runs.rowid)`
+
+export const synthesisBatchSql = sql`(SELECT d.fanout_batch_id FROM agent_event_journal j
+  JOIN role_delegations d ON d.id=json_extract(j.payload,'$.delegationId')
+  JOIN sessions s ON s.id=d.session_id
+  WHERE j.run_id=agent_runs.id AND j.session_id=agent_runs.session_id
+    AND j.event_type='delegation.lead_resumed' AND d.session_id=agent_runs.session_id
+    AND d.resume_lead_run_id=agent_runs.id AND d.root_user_message_id=agent_runs.user_message_id
+    AND d.fanout_batch_id=json_extract(j.payload,'$.synthesisFanoutBatchId')
+    AND d.parent_run_id=json_extract(j.payload,'$.originRunId') AND s.parent_session_id IS NULL
+    AND agent_runs.run_purpose='delegation_synthesis' AND agent_runs.role_id='lead'
+    AND agent_runs.role_persistence='persistent' AND agent_runs.delegation_id IS NULL
+    AND agent_runs.fanout_batch_id IS NULL AND agent_runs.collaboration_task_id IS NULL
+    AND agent_runs.collaboration_stage IS NULL AND agent_runs.fork_source_run_id IS NULL
+    LIMIT 1)`
+
+export function delegationResumeFacts(repo: ConversationRepositoryHost, runId: string) {
+  const row = repo.database.get<{ frozen: number; batchId: string | null }>(sql`
+    SELECT (json_extract(j.payload,'$.strictFrozenResume') IS 1 OR json_extract(j.payload,'$.intentChanged') IS 1) frozen,
+      ${synthesisBatchSql} batchId
+    FROM agent_runs JOIN agent_event_journal j ON j.run_id=agent_runs.id AND j.session_id=agent_runs.session_id
+    WHERE agent_runs.id=${runId} AND agent_runs.run_purpose='delegation_synthesis'
+      AND j.event_type='delegation.lead_resumed' LIMIT 1`)
+  if (!row) throw new RunOperationConflictError('The Lead resume authorization is unavailable.')
+  return {
+    strictFrozenResume: Boolean(row.frozen),
+    synthesisFanoutBatchId: row.batchId ?? undefined,
+  }
 }
 
 export function ownsNativeControl(repo: ConversationRepositoryHost, runId: string): boolean {
@@ -252,6 +287,11 @@ export function ownsNativeControl(repo: ConversationRepositoryHost, runId: strin
   )
     return false
   if (run.rolePersistence === 'ephemeral_cold') return true
+  if (
+    run.runPurpose === 'delegation_synthesis' &&
+    !repo.database.get(sql`SELECT 1 FROM agent_runs WHERE id=${runId} AND ${noNewerPersistentLead}`)
+  )
+    return false
   const roleId = run.roleId ?? LEAD_ROLE_ID
   const rawContext = repo.sourceQueries.nativeContext().get({ sessionId: run.sessionId, roleId })
   if (rawContext && rawContext.agentId !== run.agentId) return false
@@ -290,7 +330,8 @@ export function ownsBackgroundControl(repo: ConversationRepositoryHost, runId: s
 
 export function mayProjectNativeBody(repo: ConversationRepositoryHost, run: AgentRun): boolean {
   if (repo.hasCommittedStop(run.id)) return false
-  if (run.rolePersistence === 'ephemeral_cold') return ownsNativeControl(repo, run.id)
+  if (run.rolePersistence === 'ephemeral_cold' || run.runPurpose === 'delegation_synthesis')
+    return ownsNativeControl(repo, run.id)
   const roleId = run.roleId ?? LEAD_ROLE_ID
   const context = nativeContext(repo, run.sessionId, run.agentId, roleId)
   return (
@@ -437,7 +478,9 @@ export function recordDispatch(
 ): ConversationPatch {
   const run = repo.findRun(runId)
   if (!run) throw new RunOperationConflictError('Dispatch owner is unavailable.')
-  if (run.dispatchPhase === 'ended') return repo.runPatch(runId)
+  const fanoutBatchId = deliveryBatchId(repo.database, runId)
+  if (run.dispatchPhase === 'ended')
+    return repo.createPatch(run.sessionId, { runs: [run], fanoutBatchId })
   nativeMetadataTransaction(repo, run.sessionId, () => {
     repo.database
       .update(agentRuns)
@@ -458,7 +501,7 @@ export function recordDispatch(
     }
     nativeFact(repo, runId, 'native.dispatch_observed', { phase, nativeSessionId, executorId })
   })
-  return repo.runPatch(runId)
+  return repo.createPatch(run.sessionId, { runs: [repo.findRun(runId)!], fanoutBatchId })
 }
 
 export function recordNativeEvidence(
@@ -581,6 +624,7 @@ export function recordNativeEvidence(
   )
     throw new RunOperationConflictError('Native evidence identity does not match its Run.')
   let retired: string | undefined
+  const fanoutBatchId = run ? deliveryBatchId(repo.database, run.id) : undefined
   nativeMetadataTransaction(repo, id.sessionId, () => {
     const currentContext = isColdRun
       ? undefined
@@ -703,6 +747,7 @@ export function recordNativeEvidence(
       .run()
   })
   return repo.createPatch(id.sessionId, {
+    fanoutBatchId,
     ...(run ? { runs: [repo.findRun(run.id)!] } : {}),
     messages: retired ? [repo.messageChange(retired, 'metadata')] : [],
   })
@@ -716,6 +761,7 @@ export function observationUnavailable(
   const run = repo.findRun(runId)
   if (!run) throw new RunOperationConflictError('The observed Run is unavailable.')
   let retired: string | undefined
+  const fanoutBatchId = deliveryBatchId(repo.database, runId)
   let affectedVisibleIds: string[] = []
   nativeMetadataTransaction(repo, run.sessionId, () => {
     if (ownsNativeControl(repo, runId))
@@ -790,6 +836,7 @@ export function observationUnavailable(
     ...new Set([...(retired ? [retired] : []), ...affectedVisibleIds]),
   ].slice(0, 4)
   return repo.createPatch(run.sessionId, {
+    fanoutBatchId,
     runs: [repo.findRun(runId)!],
     messages: changedMessageIds.map((messageId) => repo.messageChange(messageId, 'metadata')),
   })
@@ -834,6 +881,7 @@ export function recordOutputFailure(
           .get()
     // Only short-circuit when confirmed complete output already exists (idempotent guard for late errors).
     if (hasCompletedRunOutput(repo.database, runId)) return repo.runPatch(runId)
+    const fanoutBatchId = deliveryBatchId(repo.database, runId)
     repo.database
       .update(agentRuns)
       .set({ failureKind: failure.kind, failureMessage: failure.message.slice(0, 240) })
@@ -847,7 +895,7 @@ export function recordOutputFailure(
       if (latestCut || !mayProjectNativeBody(repo, run)) {
         // Never synthesize a fake empty bubble when post-steer output failed before any text
         // arrived or after projection authority ended; pact.output_unavailable drives recovery.
-        return repo.runPatch(runId)
+        return repo.createPatch(run.sessionId, { fanoutBatchId, runs: [repo.findRun(runId)!] })
       }
       return repo.commitEvents(
         run.sessionId,
@@ -875,6 +923,7 @@ export function recordOutputFailure(
       syncMessageSearchDocTx(repo.database, current.id)
     }
     return repo.createPatch(run.sessionId, {
+      fanoutBatchId,
       runs: [repo.findRun(runId)!],
       messages:
         current && mayProjectNativeBody(repo, run)

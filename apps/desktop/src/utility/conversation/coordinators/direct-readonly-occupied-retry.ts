@@ -52,6 +52,7 @@ export function createRunDelegationPortHelpers(params: {
     req: Omit<import('@pact/agent-runtime').AgentDelegationEnqueueInput, 'nativeCallId'>,
   ) => ({
     ...req,
+    deliveryMode: req.deliveryMode ?? 'with_batch',
     sessionId: run.sessionId,
     parentRunId: run.id,
     rootUserMessageId: run.userMessageId,
@@ -173,6 +174,8 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
     classifyAgentError(streamError).kind === 'native_session_occupied'
   if (
     !isOccupied ||
+    run.runPurpose === 'delegation_synthesis' ||
+    execution.strictFrozenResume ||
     !ctx.isEphemeralCold ||
     ctx.isSideChat ||
     !ctx.resumingReview ||

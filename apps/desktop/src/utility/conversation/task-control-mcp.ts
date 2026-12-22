@@ -7,6 +7,8 @@ import {
   readTaskResultInputSchema,
   readTaskResultOutputSchema,
   listActiveTasksInputSchema,
+  listTaskResultsInputSchema,
+  listTaskResultsResultSchema,
   cancelTaskInputSchema,
   type TaskToolName,
 } from '@pact/contracts'
@@ -33,14 +35,31 @@ export async function invokeTaskTool(
 ) {
   try {
     if (!port || !callId || signal?.aborted) throw Error('Inactive task control')
-    const result =
-      name === 'list_active_tasks'
-        ? port.listActiveTasks(listActiveTasksInputSchema.parse(args), signal)
-        : name === 'read_task_result'
-          ? readTaskResultOutputSchema.parse(
-              await port.readTaskResult(readTaskResultInputSchema.parse(args), signal),
-            )
-          : port.cancelTask(cancelTaskInputSchema.parse(args), { nativeCallId: callId, signal })
+    let result
+    switch (name) {
+      case 'list_active_tasks':
+        result = port.listActiveTasks(listActiveTasksInputSchema.parse(args), signal)
+        break
+      case 'list_task_results':
+        result = listTaskResultsResultSchema.parse(
+          port.listTaskResults(listTaskResultsInputSchema.parse(args), signal),
+        )
+        break
+      case 'read_task_result':
+        result = readTaskResultOutputSchema.parse(
+          await port.readTaskResult(readTaskResultInputSchema.parse(args), signal),
+        )
+        break
+      case 'cancel_task':
+        result = port.cancelTask(cancelTaskInputSchema.parse(args), {
+          nativeCallId: callId,
+          signal,
+        })
+        break
+      default:
+        name satisfies never
+        throw Error('Unknown task control tool')
+    }
     if (signal?.aborted) throw Error('Task control revoked')
     return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], isError: false }
   } catch {

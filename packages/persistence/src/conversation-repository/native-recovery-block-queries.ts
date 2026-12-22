@@ -8,7 +8,7 @@ import { forkBlocksInput } from '../conversation-fork.js'
 import { isPersistentTurnNotSupersededSql } from '../native-presence-metadata.js'
 import { agentRuns } from '../schema/index.js'
 import { confirmedWriteRisk } from './delegation-approval-prompt.js'
-import { provenBackgroundReader } from './delegation-background.js'
+import { provenBackgroundReader, synthesisPeerSql } from './delegation-background.js'
 import { liveLeadBackground } from './native-control-queries.js'
 
 export type NativeRecoveryBlockMode =
@@ -20,6 +20,8 @@ export type NativeRecoveryBlockMode =
   | 'delegation_lead_resume'
 
 export interface NativeRecoveryScope {
+  readonly activeReaderIds?: readonly string[] | undefined
+  readonly liveSynthesisId?: string | undefined
   readonly liveWriterId?: string | undefined
   readonly liveReaderIds?: readonly string[] | undefined
   readonly ignoreFanoutBatchId?: string | null | undefined
@@ -145,12 +147,19 @@ export function recoveryBlockingRunQuery(
       break
     }
   }
+  if (
+    (mode === 'delegation_lead_resume' && scope.activeReaderIds?.length) ||
+    (mode === 'delegated_read_only' && scope.liveSynthesisId)
+  ) {
+    blocker = sql`((${blocker}) OR ${live} OR (fanout_batch_id=${scope.fanoutBatchId ?? null}
+      AND native_effects_state='unknown')) AND NOT (${synthesisPeerSql(scope)} AND NOT (${retired}))`
+  }
   return sql`
     SELECT id FROM ${agentRuns} INDEXED BY agent_runs_native_quit_unsettled_idx
     WHERE ${unsettledNativeRunSql(sessionId)}
       AND (control_disposition <> 'abandoned' OR native_effects_state = 'pending')
       ${
-        mode === 'delegated_read_only' && scope.liveWriterId
+        mode === 'delegated_read_only' && !scope.liveSynthesisId && scope.liveWriterId
           ? sql`AND NOT (
         id=${scope.liveWriterId} AND role_id<>'lead' AND role_capability='write' AND turn_write_access='write'
         AND status IN ('starting','running') AND native_effects_state<>'unknown' AND control_disposition='retained'

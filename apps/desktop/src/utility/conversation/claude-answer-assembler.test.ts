@@ -33,22 +33,34 @@ describe('Claude native text frames', () => {
     answer.frame('api-1', 'frame-2', ' Second.')
     answer.stream(stop(1))
     answer.frame('api-1', 'tool-frame', undefined, 0)
-    expect(answer.stream(end).completed).toBe('First. Second.')
+    expect(answer.stream(end).completed).toEqual({
+      text: 'First. Second.',
+      finalSegmentOffset: 0,
+    })
     answer.stream(start('api-2'))
     answer.stream(block(0))
     expect(answer.stream(delta(0, 'Final.')).delta).toBe('\n\nFinal.')
     answer.frame('api-2', 'frame-3', 'Final.')
     answer.stream(stop(0))
-    expect(answer.stream(end).completed).toBe('First. Second.\n\nFinal.')
+    expect(answer.stream(end).completed).toEqual({
+      text: 'First. Second.\n\nFinal.',
+      finalSegmentOffset: 'First. Second.\n\n'.length,
+    })
   })
 
   it('preserves the same complete bytes without partial events and at tool/result boundaries', () => {
     using answer = new ClaudeAnswerAssembler('run')
     expect(answer.frame('api-1', 'frame-1', 'First.').delta).toBe('First.')
     expect(answer.frame('api-1', 'frame-2', ' Second.').delta).toBe(' Second.')
-    expect(answer.frame('tool-api', 'tool-frame', undefined, 0).completed).toBe('First. Second.')
+    expect(answer.frame('tool-api', 'tool-frame', undefined, 0).completed).toEqual({
+      text: 'First. Second.',
+      finalSegmentOffset: 0,
+    })
     answer.frame('api-2', 'frame-3', 'Final.')
-    expect(answer.finish(false)).toBe('First. Second.\n\nFinal.')
+    expect(answer.finish(false)).toEqual({
+      text: 'First. Second.\n\nFinal.',
+      finalSegmentOffset: 'First. Second.\n\n'.length,
+    })
     expect(sha(answer.text)).toBe(sha('First. Second.\n\nFinal.'))
   })
 
@@ -74,7 +86,10 @@ describe('Claude native text frames', () => {
     answer.stream(block(1))
     answer.stream(delta(1, ' Partial second.'))
     answer.finish(true)
-    expect(answer.finalize()).toBe('First. Partial second.')
+    expect(answer.finalize()).toEqual({
+      text: 'First. Partial second.',
+      finalSegmentOffset: 0,
+    })
   })
 
   it('requires a successful streaming API boundary and completed block identities', () => {
@@ -102,17 +117,17 @@ describe('Claude native text frames', () => {
     using parts = new ClaudeAnswerAssembler('parts')
     parts.frame('api', 'high', '\ud83d')
     parts.frame('api', 'low', '\ude00')
-    expect(parts.finalize()).toBe('😀')
+    expect(parts.finalize()).toEqual({ text: '😀', finalSegmentOffset: 0 })
     expect(() => parts.frame('api', 'high', '�')).toThrow('identity or ordering')
   })
 
   it('leaves whole-item replacement semantics intact for result-only output and Codex', () => {
     using answer = new ClaudeAnswerAssembler('run')
     answer.complete('result', 'Old')
-    expect(answer.complete('result', 'New')).toBe('New')
+    expect(answer.complete('result', 'New')).toEqual({ text: 'New', finalSegmentOffset: 0 })
     using codex = new AgentAnswerAssembler('codex')
     codex.complete('same-item', 'Old')
-    expect(codex.complete('same-item', 'New')).toBe('New')
+    expect(codex.complete('same-item', 'New')).toEqual({ text: 'New', finalSegmentOffset: 0 })
   })
 
   it('charges and releases shared Native working capacity on success and resource refusal', () => {
@@ -157,5 +172,17 @@ describe('Claude native text frames', () => {
     expect(nativeWorkingMemoryDiagnostics().chargedBytes).toBe(before)
     expect(answer.hasNativeMessage('root-api')).toBe(false)
     expect(() => answer.observeNativeMessage('after-disposal')).toThrow('identity or ordering')
+  })
+
+  it('tracks UTF-16 finalSegmentOffset across CJK, emoji, and protocol-only trailing items', () => {
+    using answer = new ClaudeAnswerAssembler('run-offset')
+    answer.frame('api-1', 'f-1', '检查进度 😀')
+    answer.frame('tool-1', 't-1', undefined, 0)
+    answer.frame('api-2', 'f-2', '最终结论 ✅')
+    answer.frame('api-3', 'f-3', '<pact_outcome status="done" />')
+    expect(answer.finish(false)).toEqual({
+      text: '检查进度 😀\n\n最终结论 ✅\n\n<pact_outcome status="done" />',
+      finalSegmentOffset: '检查进度 😀\n\n'.length,
+    })
   })
 })

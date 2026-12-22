@@ -4,10 +4,13 @@ import {
   readTaskResultOutputSchema,
   cancelTaskInputSchema,
   listActiveTasksInputSchema,
+  listTaskResultsInputSchema,
   LEAD_ROLE_ID,
+  TASK_RESULT_MAX_BYTES,
   type AgentRun,
   type ConversationPatch,
 } from '@pact/contracts'
+import { TaskResultRangeError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from './conversation-runtime-core'
 import type { ActiveExecution } from './conversation-types'
@@ -41,12 +44,22 @@ export function buildTaskControl(
       throw Error('The Lead turn has ended.')
   }
   return {
+    listTaskResults(raw, signal) {
+      check(signal)
+      const { cursor } = listTaskResultsInputSchema.parse(raw)
+      return core.conversations.tasks.listResults(run.id, run.sessionId, cursor)
+    },
     async readTaskResult(raw, signal) {
       check(signal)
-      const { taskId } = readTaskResultInputSchema.parse(raw)
-      const read = () => core.conversations.tasks.result(run.id, run.sessionId, taskId)
-      const row = read()
+      const parsed = readTaskResultInputSchema.safeParse(raw)
+      if (!parsed.success) return { ok: false, code: 'invalid_input' }
+      const { taskId, section = 'full', offset = 0, resultRevision } = parsed.data
+      if (offset > 0 && resultRevision === undefined) return { ok: false, code: 'invalid_input' }
+      const tasks = core.conversations.tasks
+      const row = tasks.resultHead(run.id, run.sessionId, taskId)
       if (!row) return { ok: false, code: 'not_found_or_forbidden' }
+      if (resultRevision !== undefined && resultRevision !== row.resultRevision)
+        return { ok: false, code: 'stale_result' }
       if (!row.resultRevision) return { ok: false, code: 'not_ready', status: 'not_ready' }
       const cwd = core.writes.location(run.sessionId)?.cwd
       if (!cwd) throw Error('Workspace unavailable')
@@ -57,23 +70,70 @@ export function buildTaskControl(
         signal,
       )
       check(signal)
-      const latest = read()
-      if (latest?.status !== row.status || latest.resultRevision !== row.resultRevision)
-        return { ok: false, code: 'not_ready', status: 'not_ready' }
-      let excerpt = '',
-        bytes = 2
-      for (const char of row.excerpt) {
-        bytes += Buffer.byteLength(JSON.stringify(char)) - 2
-        if (bytes > 4096) break
-        excerpt += char
+      let latest
+      try {
+        latest = await tasks.resultAsync(
+          run.id,
+          run.sessionId,
+          taskId,
+          {
+            section,
+            offset,
+            resultRevision: row.resultRevision,
+          },
+          signal,
+          () => check(signal),
+        )
+      } catch (error) {
+        if (error instanceof TaskResultRangeError) return { ok: false, code: 'invalid_input' }
+        throw error
       }
-      return readTaskResultOutputSchema.parse({
-        ...row,
+      check(signal)
+      if (
+        !latest ||
+        latest.resultRevision !== row.resultRevision ||
+        latest.status !== row.status ||
+        latest.runId !== row.runId ||
+        latest.messageId !== row.messageId ||
+        latest.contentRevision !== row.contentRevision
+      )
+        return { ok: false, code: 'stale_result' }
+      const page = {
         ok: true,
-        excerpt,
-        truncated: row.truncated || excerpt.length !== row.excerpt.length,
+        taskId,
+        targetRoleSlug: latest.targetRoleSlug,
+        status: latest.status,
+        resultRevision: row.resultRevision,
+        section,
+        offset,
+        excerpt: latest.excerpt,
+        nextOffset: latest.truncated ? offset + latest.excerpt.length : null,
+        truncated: latest.truncated,
         freshness: data,
-      })
+      }
+      if (Buffer.byteLength(JSON.stringify(page)) > TASK_RESULT_MAX_BYTES) {
+        // Reserve the exact envelope including freshness, then charge JSON escapes and cursor digits.
+        let bytes =
+          Buffer.byteLength(
+            JSON.stringify({ ...page, excerpt: '', truncated: true, nextOffset: 0 }),
+          ) - 1
+        let units = 0
+        for (const char of page.excerpt) {
+          const next = units + char.length
+          bytes += Buffer.byteLength(JSON.stringify(char)) - 2
+          if (
+            bytes + String(offset + next).length > TASK_RESULT_MAX_BYTES ||
+            (!latest.truncated && next === page.excerpt.length)
+          )
+            break
+          units = next
+        }
+        if (!units) return { ok: false, code: 'invalid_input' }
+        page.excerpt = page.excerpt.slice(0, units)
+        page.truncated = true
+        page.nextOffset = offset + units
+      }
+      return readTaskResultOutputSchema.parse(page)
     },
     listActiveTasks(raw, signal) {
       check(signal)

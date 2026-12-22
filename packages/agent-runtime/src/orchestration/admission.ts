@@ -1,5 +1,6 @@
 import {
   canJoinFanout,
+  synthesisParticipant,
   type ExecutionActor,
   isOrdinaryLeadActor,
   isIncrementalTriage,
@@ -9,6 +10,7 @@ import {
   fanoutParticipant,
   LEAD_ROLE_ID,
   MAX_AGENT_OPERATIONS,
+  MAX_DELEGATED_READ_ONLY_CONCURRENCY,
   MAX_BACKGROUND_READ_ONLY_OPERATIONS,
 } from '@pact/contracts'
 
@@ -16,6 +18,21 @@ export type OperationClass = 'foreground' | 'background'
 type Actor = ExecutionActor
 export function decideAdmission(active: readonly Actor[], next: Actor): 'start' | 'busy' {
   if (!active.length) return 'start'
+  const synthesis =
+    next.runPurpose === 'delegation_synthesis'
+      ? next
+      : active.find((actor) => actor.runPurpose === 'delegation_synthesis')
+  if (synthesis) {
+    const { sessionId, synthesisFanoutBatchId: batchId } = synthesis
+    if (!sessionId || !batchId || active.length > MAX_DELEGATED_READ_ONLY_CONCURRENCY) return 'busy'
+    let leads = 0
+    for (const actor of [...active, next]) {
+      const kind = synthesisParticipant(actor, sessionId, batchId)
+      if (!kind) return 'busy'
+      if (kind === 'synthesis') leads++
+    }
+    return leads === 1 ? 'start' : 'busy'
+  }
   if (
     isCoordinatingLead(next) &&
     active.filter(isWorkspaceWriter).length === 1 &&
