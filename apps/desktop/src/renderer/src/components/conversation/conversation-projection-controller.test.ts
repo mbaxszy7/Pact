@@ -3707,4 +3707,323 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
     ctrl2.dispose()
     ctrl.dispose()
   })
+
+  it('supports loadNewer forward pagination, skippedNewerPatch retry, CONFLICT bottom-anchor, Remote VALIDATION silent fallback, and directional reversal queue', async () => {
+    const h = createHarness()
+    const markSessionRead = vi.fn<NonNullable<ConversationReadTransport['markSessionRead']>>()
+    h.transport.markSessionRead = markSessionRead
+    const sid = crypto.randomUUID()
+    const inc1 = 'inc-1'
+    const inc2 = 'inc-2'
+    const mkMsg = (seq: number, role: 'user' | 'assistant' = 'user') => ({
+      kind: 'complete' as const,
+      message: {
+        id: `00000000-0000-4000-8000-${String(seq).padStart(12, '0')}`,
+        sessionId: sid,
+        role,
+        ...(role === 'assistant' ? { agentId: 'codex' as const } : {}),
+        state: 'complete' as const,
+        sequence: seq,
+        content: `Msg ${seq}`,
+        contentRevision: 1,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+      hasComments: false,
+    })
+
+    // 1. Initial mid-history window [200..209], hasOlder=true, hasNewer=true.
+    let newerCalls = 0
+    let seenAfterDisplay: unknown
+    h.getConversation.mockImplementation(async (input) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sid,
+            observation: { incarnation: inc1, sequence: 10 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (!input.beforeDisplay && !input.afterDisplay && !input.aroundMessageId) {
+        return {
+          ok: true,
+          value: createMessagePage(sid, inc1, 10, {
+            messages: Array.from({ length: 10 }, (_, i) => mkMsg(200 + i)),
+            hasOlder: true,
+            hasNewer: true,
+          }),
+        }
+      }
+      if (input.afterDisplay) {
+        newerCalls += 1
+        seenAfterDisplay = input.afterDisplay
+        // First newer call returns stale obs=10 while skippedNewerPatch is at obs=11 -> must retry!
+        if (newerCalls === 1) {
+          return {
+            ok: true,
+            value: createMessagePage(sid, inc1, 10, {
+              messages: [mkMsg(210, 'assistant'), mkMsg(211, 'assistant')],
+              hasOlder: true,
+              hasNewer: false,
+            }),
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            ...createMessagePage(sid, inc1, 11, {
+              messages: [mkMsg(210, 'assistant'), mkMsg(211, 'assistant')],
+              hasOlder: true,
+              hasNewer: false,
+            }),
+            header: {
+              session: createSession(sid),
+              commentsRevision: 0,
+              latestCompleteAssistantSequence: 211,
+            },
+          },
+        }
+      }
+      throw new Error(`Unexpected input: ${JSON.stringify(input)}`)
+    })
+    markSessionRead.mockResolvedValue({
+      ok: true,
+      value: {
+        kind: 'change',
+        revision: 1,
+        session: {
+          ...createSession(sid),
+          projectId: crypto.randomUUID(),
+          createdAt: timestamp,
+          settings: {
+            lead: {
+              agentId: 'codex',
+              model: null,
+              effort: null,
+            },
+            roles: [],
+          },
+          settingsRevision: 1,
+        },
+      },
+    })
+
+    const ctrl = new ConversationProjectionController({
+      sessionId: sid,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: true,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    ctrl.startListening()
+    await ctrl.loadInitial()
+    expect(ctrl.getSnapshot().window?.hasNewer).toBe(true)
+
+    // Emit consecutive live patch obs=11 for seq=211 while hasNewer=true -> sets skippedNewerPatch floor at obs=11.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId: sid,
+      observation: { incarnation: inc1, sequence: 11 },
+      session: createSession(sid),
+      messages: [
+        {
+          mode: 'replace',
+          text: 'Msg 211',
+          message: mkMsg(211, 'assistant').message,
+          hasComments: false,
+        },
+      ],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+
+    // loadNewer() should pass afterDisplay for seq=209, retry stale obs=10, apply obs=11, reconnect tail, and markSessionRead(211).
+    await ctrl.loadNewer()
+    expect(seenAfterDisplay).toEqual({
+      sequence: 209,
+      rank: 1,
+      id: mkMsg(209).message.id,
+    })
+    expect(newerCalls).toBe(2)
+    expect(ctrl.getSnapshot().window?.hasNewer).toBe(false)
+    expect(ctrl.getSnapshot().window?.view.messages.at(-1)?.sequence).toBe(211)
+    expect(markSessionRead).toHaveBeenCalledWith({ sessionId: sid, throughSequence: 211 })
+
+    // 2. CONFLICT during loadNewer with concurrent inc2 patch (!recovered) must keep Attempt 2
+    // as `around` at the saved bottom anchor (never reverting to `afterDisplay`) and clear gapRecoveryPending.
+    const olderDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const conflictAroundIds: string[] = []
+    let newerAfterConflictCalls = 0
+    h.getConversation.mockImplementation(async (input) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sid,
+            observation: { incarnation: inc2, sequence: 2 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.beforeDisplay) {
+        return olderDeferred.promise
+      }
+      if (input.afterDisplay) {
+        newerAfterConflictCalls += 1
+        return {
+          ok: false,
+          error: { code: 'CONFLICT', message: 'Incarnation changed' },
+        }
+      }
+      if (input.aroundMessageId) {
+        conflictAroundIds.push(input.aroundMessageId)
+        if (conflictAroundIds.length === 1) {
+          // Concurrent inc2 patch arrives while Attempt 1's around RPC is in flight -> triggers !recovered.
+          h.emit({
+            version: 'conversation-patch-v1',
+            sessionId: sid,
+            observation: { incarnation: inc2, sequence: 1 },
+            session: createSession(sid),
+            messages: [],
+            runs: [],
+            activities: [],
+            activityStates: [],
+          })
+          return {
+            ok: true,
+            value: createMessagePage(sid, inc2, 1, {
+              messages: [mkMsg(204, 'user'), mkMsg(205, 'assistant')],
+              hasOlder: true,
+              hasNewer: true,
+            }),
+          }
+        }
+        return {
+          ok: true,
+          value: createMessagePage(sid, inc2, 2, {
+            messages: [mkMsg(204, 'user'), mkMsg(205, 'assistant')],
+            hasOlder: true,
+            hasNewer: true,
+          }),
+        }
+      }
+      throw new Error(`Unexpected input: ${JSON.stringify(input)}`)
+    })
+
+    // Reversal cancel-back: older in flight -> loadNewer queues reversal -> loadOlder cancels reversal;
+    // then re-queue loadNewer so reversal drains automatically after older finishes!
+    const olderPromise = ctrl.loadOlder()
+    void ctrl.loadNewer()
+    void ctrl.loadOlder()
+    void ctrl.loadNewer()
+    olderDeferred.resolve({
+      ok: true,
+      value: createMessagePage(sid, inc1, 12, {
+        messages: Array.from({ length: 95 }, (_, i) => mkMsg(105 + i)),
+        hasOlder: true,
+        hasNewer: true,
+      }),
+    })
+    await olderPromise
+    await vi.waitFor(() => {
+      expect(conflictAroundIds).toHaveLength(2)
+    })
+    expect(newerAfterConflictCalls).toBe(1)
+    expect(conflictAroundIds).toEqual([mkMsg(204).message.id, mkMsg(204).message.id])
+    expect(ctrl.getSnapshot().window?.view.observation.incarnation).toBe(inc2)
+    expect(ctrl.getSnapshot().gapRecoveryPending).toBe(false)
+
+    // 3. Remote Wire v1 VALIDATION fallback: latches per sessionId:incarnation, sets NO pageError, skips repeat calls.
+    let validationCalls = 0
+    h.getConversation.mockImplementation(async (input) => {
+      if (input.scope === 'messages' && input.afterDisplay) {
+        validationCalls += 1
+        return {
+          ok: false,
+          error: { code: 'VALIDATION', message: 'Unknown key afterDisplay' },
+        }
+      }
+      throw new Error(`Unexpected input: ${JSON.stringify(input)}`)
+    })
+    await ctrl.loadNewer()
+    expect(validationCalls).toBe(1)
+    expect(ctrl.getSnapshot().pageError).toBeUndefined()
+    // Subsequent loadNewer in the same sessionId:incarnation is a clean no-op without extra RPCs.
+    await ctrl.loadNewer()
+    expect(validationCalls).toBe(1)
+    expect(ctrl.getSnapshot().pageError).toBeUndefined()
+
+    // 4. F2 regression: recoverFromGap(missingId) hitting CONFLICT -> missing target fallbackToLatest ->
+    // concurrent inc3 patch (!recovered) must retry latest (no aroundMessageId) on Attempt 2.
+    const inc3 = 'inc-3'
+    const missingId = crypto.randomUUID()
+    const latestAfterFallbackCalls: Array<string | undefined> = []
+    h.getConversation.mockImplementation(async (input) => {
+      if (input.scope !== 'messages') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sid,
+            observation: { incarnation: inc3, sequence: 2 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.incarnation === inc2 && input.aroundMessageId === missingId) {
+        return { ok: false, error: { code: 'CONFLICT', message: 'Incarnation changed' } }
+      }
+      if (!input.incarnation && input.aroundMessageId === missingId) {
+        return { ok: false, error: { code: 'CONFLICT', message: 'Anchor missing in inc3' } }
+      }
+      latestAfterFallbackCalls.push(input.aroundMessageId)
+      if (latestAfterFallbackCalls.length === 1) {
+        h.emit({
+          version: 'conversation-patch-v1',
+          sessionId: sid,
+          observation: { incarnation: inc3, sequence: 1 },
+          session: createSession(sid),
+          messages: [],
+          runs: [],
+          activities: [],
+          activityStates: [],
+        })
+        return {
+          ok: true,
+          value: createMessagePage(sid, inc3, 1, {
+            messages: [mkMsg(210, 'assistant')],
+            hasOlder: true,
+            hasNewer: false,
+          }),
+        }
+      }
+      return {
+        ok: true,
+        value: createMessagePage(sid, inc3, 2, {
+          messages: [mkMsg(210, 'assistant')],
+          hasOlder: true,
+          hasNewer: false,
+        }),
+      }
+    })
+    await ctrl.recoverFromGap(missingId)
+    expect(latestAfterFallbackCalls).toEqual([undefined, undefined])
+    expect(ctrl.getSnapshot().pageError).toBeUndefined()
+    expect(ctrl.getSnapshot().gapRecoveryPending).toBe(false)
+
+    ctrl.dispose()
+  })
 })

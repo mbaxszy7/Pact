@@ -1115,32 +1115,50 @@ export function findStandaloneSpecialistInsertIndex(
   rows: readonly import('./EditorialMessageItem').ConversationTranscriptRow[],
   run: AgentRun,
   runsById: ReadonlyMap<string, AgentRun>,
+  parentRunId?: string,
 ): number {
   const userIndex = rows.findIndex((row) => row.message?.id === run.userMessageId)
-  if (userIndex < 0) return rows.length
-  let index = userIndex + 1
-  while (index < rows.length) {
-    const next = rows[index]!
-    if (next.message?.role === 'user' && next.message.id !== run.userMessageId) break
-    const nextRun =
-      next.run ??
-      next.postSteerTailRun ??
-      (next.message?.runId ? runsById.get(next.message.runId) : undefined)
-    const sameTurn =
-      next.message?.replyToMessageId === run.userMessageId ||
-      nextRun?.userMessageId === run.userMessageId ||
-      next.preStartDelegation?.rootUserMessageId === run.userMessageId ||
-      Boolean(
-        next.fanout?.entries.some(
-          (entry) =>
-            entry.run?.userMessageId === run.userMessageId ||
-            entry.delegation?.rootUserMessageId === run.userMessageId,
-        ),
-      )
-    if (!sameTurn) break
-    index += 1
+  if (userIndex >= 0) {
+    let index = userIndex + 1
+    while (index < rows.length) {
+      const next = rows[index]!
+      if (next.message?.role === 'user' && next.message.id !== run.userMessageId) break
+      const nextRun =
+        next.run ??
+        next.postSteerTailRun ??
+        (next.message?.runId ? runsById.get(next.message.runId) : undefined)
+      const sameTurn =
+        next.message?.replyToMessageId === run.userMessageId ||
+        nextRun?.userMessageId === run.userMessageId ||
+        next.preStartDelegation?.rootUserMessageId === run.userMessageId ||
+        Boolean(
+          next.fanout?.entries.some(
+            (entry) =>
+              entry.run?.userMessageId === run.userMessageId ||
+              entry.delegation?.rootUserMessageId === run.userMessageId,
+          ),
+        )
+      if (!sameTurn) break
+      index += 1
+    }
+    return index
   }
-  return index
+  if (parentRunId) {
+    const parentMsgIndex = rows.findLastIndex(
+      (row) => row.message?.role === 'assistant' && row.message.runId === parentRunId,
+    )
+    const parentTailIndex =
+      parentMsgIndex < 0 ? rows.findIndex((row) => row.postSteerTailRun?.id === parentRunId) : -1
+    const parentIndex = parentMsgIndex >= 0 ? parentMsgIndex : parentTailIndex
+    if (parentIndex >= 0) {
+      let index = parentIndex + 1
+      while (index < rows.length && rows[index]?.key === `changes:${parentRunId}`) {
+        index += 1
+      }
+      return index
+    }
+  }
+  return -1
 }
 
 export function rowBelongsToTurnBeforeDelegation(

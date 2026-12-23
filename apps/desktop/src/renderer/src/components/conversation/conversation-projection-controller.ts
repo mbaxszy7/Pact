@@ -20,6 +20,7 @@ import {
   advanceSkippedNewerFloor,
   applyActivityReadingWindowUpdate,
   applyPatchRemovedMessageSequences,
+  buildHistoryPageRequest,
   canReuseActiveLatestRead,
   canStashWarmWindowEntry,
   clearCompletedManualActivitySegments,
@@ -41,6 +42,8 @@ import {
   readRunArtifactsPage,
   readSentComments,
   reconcilePendingActivityLoads,
+  resolveGapRecoveryBudget,
+  resolveHistoryConflictAnchorId,
   resolveLatestCompleteAssistantSequence,
   resolveReadablePatchAssistantSequence,
   retainLiveNativeInputDrafts,
@@ -53,6 +56,7 @@ import {
   type ConversationProjectionSnapshot,
   type ConversationReadTransport,
   type GapRecoveryBudget,
+  type HistoryPageDirection,
   type InitialPatchBuffer,
   type NativeInputDraft,
   type ObservationFloor,
@@ -64,6 +68,7 @@ import {
   activitySegmentKey,
   closeRunArtifacts as closeWindowRunArtifacts,
   collectRetainedActivityRunIds,
+  conversationWindowEndOrder,
   conversationWindowStartOrder,
   DEFAULT_MAX_WARM_WINDOW_BYTES,
   mergeActivityPage,
@@ -137,6 +142,7 @@ export class ConversationProjectionController {
   private removedMessageSequences: ReadonlyMap<string, number> = EMPTY_REMOVED_MESSAGES
   private removedMessagesVersion = 0
   private activePageRead: ActivePageRead | undefined
+  private afterDisplayUnsupportedScopeKey: string | undefined
   private callbacks: ConversationProjectionCallbacks
 
   private window: ConversationWindow | undefined
@@ -430,6 +436,7 @@ export class ConversationProjectionController {
     this.removedMessageSequences = EMPTY_REMOVED_MESSAGES
     this.removedMessagesVersion = 0
     this.activePageRead = undefined
+    this.afterDisplayUnsupportedScopeKey = undefined
     this.clearNativeInputDraftsInternal()
     this.loadingPage = false
     this.loadingActivityKey = undefined
@@ -477,6 +484,7 @@ export class ConversationProjectionController {
     this.bodyRequestGeneration += 1
     if (this.expandedActivityBody?.loading) this.expandedActivityBody = undefined
     this.activePageRead = undefined
+    this.afterDisplayUnsupportedScopeKey = undefined
     this.pageInFlight = false
     this.gapRecoveryActive = false
     this.gapRecoveryExhausted = false
@@ -1416,7 +1424,7 @@ export class ConversationProjectionController {
   }
 
   async loadHistory(
-    direction: 'older' | 'around' | 'latest',
+    direction: HistoryPageDirection,
     messageId?: string,
     historicalSource = false,
     internalContinuation = false,
@@ -1436,79 +1444,91 @@ export class ConversationProjectionController {
       )
       return
     }
-    const boundary = conversationWindowStartOrder(current)
-    if (direction === 'older' && boundary === undefined) return
+    const isDirectional = direction === 'older' || direction === 'newer'
+    const afterDisplayScopeKey = `${targetSessionId}:${current.view.observation.incarnation}`
+    if (
+      direction === 'newer' &&
+      (!current.hasNewer || this.afterDisplayUnsupportedScopeKey === afterDisplayScopeKey)
+    ) {
+      return
+    }
+    const startBoundary = conversationWindowStartOrder(current)
+    const endBoundary = conversationWindowEndOrder(current)
+    if (direction === 'older' && startBoundary === undefined) return
+    if (direction === 'newer' && endBoundary === undefined) return
     const generation = this.requestGeneration
     const startedNavigationGeneration = this.navigationGeneration
-    const isGapRecoveryRun = direction !== 'older' && this.gapRecoveryPending
+    const isGapRecoveryRun = !isDirectional && this.gapRecoveryPending
     const intentKey = `${targetSessionId}:${direction}:${messageId ?? ''}:${historicalSource ? '1' : '0'}`
-    if (direction !== 'older' && !internalContinuation) {
-      this.gapRecoveryExhausted = false
-    }
-    let budget: GapRecoveryBudget
-    if (
-      isGapRecoveryRun &&
-      internalContinuation &&
-      this.gapRecoveryBudget?.intentKey === intentKey
-    ) {
-      budget = this.gapRecoveryBudget
-    } else {
-      budget = {
-        intentKey,
-        attemptsUsed: 0,
-        deadlineAt: this.now() + 30_000,
-      }
-      if (isGapRecoveryRun) {
-        this.gapRecoveryBudget = budget
-      } else {
-        this.gapRecoveryBudget = undefined
-      }
-    }
+    if (!isDirectional && !internalContinuation) this.gapRecoveryExhausted = false
+    const { budget, nextStored } = resolveGapRecoveryBudget(
+      this.gapRecoveryBudget,
+      isGapRecoveryRun,
+      internalContinuation,
+      intentKey,
+      this.now(),
+    )
+    this.gapRecoveryBudget = nextStored
     if (isGapRecoveryRun) this.gapRecoveryActive = true
     this.pendingAroundMessage = undefined
-    const navGen = startedNavigationGeneration
-    this.activePageRead = { direction, navigationGeneration: navGen, explicit, messageId }
+    this.activePageRead = {
+      direction,
+      navigationGeneration: startedNavigationGeneration,
+      explicit,
+      messageId,
+    }
     this.pageInFlight = true
     this.loadingPage = true
     this.pageError = undefined
     this.emit()
+    const isStale = (): boolean =>
+      generation !== this.requestGeneration ||
+      startedNavigationGeneration !== this.navigationGeneration ||
+      !this.visible
     try {
       let fallbackToLatest = false
+      let conflictAroundAnchor:
+        | { readonly active: true; readonly anchorId?: string | undefined }
+        | undefined
       let missingExactTargetError: Error | undefined
       // A page may race another invalidation. Share one bounded
       // 3-attempt / 30s budget across internal re-dispatches for the same gap & intent.
       while (budget.attemptsUsed < 3) {
-        if (this.now() >= budget.deadlineAt) {
+        if (this.now() >= budget.deadlineAt)
           throw new Error('Conversation recovery timed out. Try again.')
-        }
         budget.attemptsUsed += 1
         const resyncGeneration = this.resyncGeneration
-        let effectiveDirection: 'older' | 'around' = direction === 'older' ? 'older' : 'around'
-        // oxlint-disable-next-line eslint/no-await-in-loop -- Each page is checked against concurrent invalidations before another attempt.
-        let result = await this.transport.getConversation({
-          scope: 'messages',
+        const activeWindow = this.window ?? current
+        const built = buildHistoryPageRequest({
           sessionId: targetSessionId,
-          incarnation: current.view.observation.incarnation,
-          ...(direction === 'older' ? { beforeDisplay: boundary } : {}),
-          ...(direction === 'around' && messageId && !fallbackToLatest
-            ? { aroundMessageId: messageId, includeHistoricalSource: historicalSource }
-            : {}),
+          direction,
+          activeWindow,
+          messageId,
+          historicalSource,
+          fallbackToLatest,
+          startBoundary: conversationWindowStartOrder(activeWindow) ?? startBoundary,
+          endBoundary: conversationWindowEndOrder(activeWindow) ?? endBoundary,
+          conflictAroundAnchor,
         })
-        if (
-          generation !== this.requestGeneration ||
-          startedNavigationGeneration !== this.navigationGeneration ||
-          !this.visible
-        )
+        let effectiveDirection = built.effectiveDirection
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Each page is checked against concurrent invalidations before another attempt.
+        let result = await this.transport.getConversation(built.request)
+        if (isStale()) return
+        if (effectiveDirection === 'newer' && !result.ok && result.error.code === 'VALIDATION') {
+          this.afterDisplayUnsupportedScopeKey = `${targetSessionId}:${built.attemptIncarnation}`
           return
+        }
         if (!result.ok && result.error.code === 'CONFLICT') {
           effectiveDirection = 'around'
-          const anchorId =
-            direction === 'latest' || fallbackToLatest
-              ? undefined
-              : (messageId ?? current.view.messages[0]?.id)
-          if (this.now() >= budget.deadlineAt) {
+          const anchorId = resolveHistoryConflictAnchorId(
+            direction,
+            fallbackToLatest,
+            messageId,
+            this.window ?? current,
+          )
+          conflictAroundAnchor = { active: true, anchorId }
+          if (this.now() >= budget.deadlineAt)
             throw new Error('Conversation recovery timed out. Try again.')
-          }
           // oxlint-disable-next-line eslint/no-await-in-loop -- A changed repository incarnation requires one unfenced page at the same anchor.
           result = await this.transport.getConversation({
             scope: 'messages',
@@ -1518,12 +1538,7 @@ export class ConversationProjectionController {
               : {}),
           })
         }
-        if (
-          generation !== this.requestGeneration ||
-          startedNavigationGeneration !== this.navigationGeneration ||
-          !this.visible
-        )
-          return
+        if (isStale()) return
         if (
           !result.ok &&
           direction === 'around' &&
@@ -1560,7 +1575,7 @@ export class ConversationProjectionController {
         }
         const page = unwrapRpcResult(result)
         if (page.scope !== 'messages') throw new Error('Unexpected Message page.')
-        if (direction !== 'older' && this.pendingAroundMessage) return
+        if (!isDirectional && this.pendingAroundMessage) return
         if (
           generation !== this.requestGeneration ||
           startedNavigationGeneration !== this.navigationGeneration
@@ -1587,7 +1602,7 @@ export class ConversationProjectionController {
           return
         }
         if (
-          effectiveDirection === 'around' &&
+          (effectiveDirection === 'around' || effectiveDirection === 'newer') &&
           pageCoversSkippedSequence(page, this.skippedNewerPatch) &&
           resident.view.observation.incarnation === page.observation.incarnation &&
           isBeforeObservationFloor(this.skippedNewerPatch, page.observation)
@@ -1672,7 +1687,10 @@ export class ConversationProjectionController {
         }
         this.commitWindow(next)
         this.callbacks.onCatalogSessionPatch?.(next.view.session)
-        if (effectiveDirection === 'around' && recovered) {
+        if (
+          (effectiveDirection === 'around' && recovered) ||
+          (effectiveDirection === 'newer' && !next.hasNewer && !this.gapRecoveryPending)
+        ) {
           void this.markSelectedRead(
             page.sessionId,
             this.latestObservedCompleteAssistantSequence(
@@ -1728,7 +1746,7 @@ export class ConversationProjectionController {
         const nextNav = this.takePendingNavigation()
         if (nextNav) {
           void this.loadHistory(
-            nextNav.messageId ? 'around' : 'latest',
+            nextNav.direction,
             nextNav.messageId,
             nextNav.historicalSource,
             true,
@@ -1742,6 +1760,10 @@ export class ConversationProjectionController {
 
   loadOlder(): Promise<void> {
     return this.loadHistory('older')
+  }
+
+  loadNewer(): Promise<void> {
+    return this.loadHistory('newer')
   }
 
   loadLatest(): Promise<void> {
@@ -1758,7 +1780,7 @@ export class ConversationProjectionController {
     }
     this.navigationGeneration += 1
     if (this.pageInFlight) {
-      this.pendingAroundMessage = { historicalSource: false, explicit: true }
+      this.pendingAroundMessage = { direction: 'latest', historicalSource: false, explicit: true }
       return Promise.resolve()
     }
     this.pendingAroundMessage = undefined
@@ -1974,6 +1996,7 @@ export class ConversationProjectionController {
     this.lastAppliedInitialPage = undefined
     this.lastActivityRestoreKey = undefined
     this.activePageRead = undefined
+    this.afterDisplayUnsupportedScopeKey = undefined
     this.pageInFlight = false
     this.gapRecoveryActive = false
     this.gapRecoveryExhausted = false
@@ -2052,6 +2075,7 @@ export class ConversationProjectionController {
   }
 
   private resetForIncarnationChange(): void {
+    this.afterDisplayUnsupportedScopeKey = undefined
     this.skippedNewerPatch = undefined
     this.latestResyncObservation = undefined
     this.resyncHasIncarnationMismatch = false

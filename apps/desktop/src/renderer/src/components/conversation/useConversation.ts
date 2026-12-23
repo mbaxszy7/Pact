@@ -449,6 +449,7 @@ export function useConversation(
     [projection],
   )
   const loadOlder = useCallback((): Promise<void> => projection.loadOlder(), [projection])
+  const loadNewer = useCallback((): Promise<void> => projection.loadNewer(), [projection])
   const loadLatest = useCallback((): Promise<void> => projection.loadLatest(), [projection])
   const recoverLatest = useCallback((): Promise<void> => projection.recoverLatest(), [projection])
   const closeRunArtifacts = useCallback((): void => projection.closeRunArtifacts(), [projection])
@@ -608,6 +609,7 @@ export function useConversation(
           : undefined,
       activityError: visibleWindow ? projectionSnapshot.activityError : undefined,
       loadOlder,
+      loadNewer,
       loadLatest,
       recoverLatest,
       recoverFromGap,

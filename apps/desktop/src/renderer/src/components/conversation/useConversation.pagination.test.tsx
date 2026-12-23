@@ -1613,6 +1613,7 @@ it('preserves referential stability for projection-backed history callbacks acro
     setActivityReading: f.result.current.history.setActivityReading,
     loadActivities: f.result.current.history.loadActivities,
     loadOlder: f.result.current.history.loadOlder,
+    loadNewer: f.result.current.history.loadNewer,
     loadLatest: f.result.current.history.loadLatest,
     recoverLatest: f.result.current.history.recoverLatest,
     loadMoreDrafts: f.result.current.history.loadMoreDrafts,
@@ -1631,6 +1632,7 @@ it('preserves referential stability for projection-backed history callbacks acro
   expect(f.result.current.history.setActivityReading).toBe(before.setActivityReading)
   expect(f.result.current.history.loadActivities).toBe(before.loadActivities)
   expect(f.result.current.history.loadOlder).toBe(before.loadOlder)
+  expect(f.result.current.history.loadNewer).toBe(before.loadNewer)
   expect(f.result.current.history.loadLatest).toBe(before.loadLatest)
   expect(f.result.current.history.recoverLatest).toBe(before.recoverLatest)
   expect(f.result.current.history.loadMoreDrafts).toBe(before.loadMoreDrafts)

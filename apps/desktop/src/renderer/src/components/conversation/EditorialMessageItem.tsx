@@ -275,7 +275,7 @@ function assistantDisplayPhase(state: ConversationViewProjection['messages'][num
       : ('complete' as const)
 }
 
-export function EditorialMessageItem({
+export const EditorialMessageItem = memo(function EditorialMessageItem({
   archived,
   row,
   rows,
@@ -1624,7 +1624,7 @@ export function EditorialMessageItem({
       ) : null}
     </article>
   )
-}
+})
 
 function ChangeMetadata({ target }: { target: AgentRun }): React.JSX.Element {
   const { locale, t } = useI18n()
@@ -1937,6 +1937,10 @@ function RunWorkLog({
   const loading = history.loadingActivityKey === key
   const archivedProgressSteps =
     !active && progressSteps && progressSteps.length > 0 ? progressSteps : undefined
+  const handleLoadMoreBody: typeof history.loadMoreActivityBody = (source) => {
+    onRead()
+    history.loadMoreActivityBody(source)
+  }
 
   if (active) {
     return (
@@ -1951,7 +1955,7 @@ function RunWorkLog({
         totalSteps={summary?.toolSteps}
         oversizedActivities={history.oversizedActivities}
         expandedBody={history.expandedActivityBody}
-        onLoadMoreBody={history.loadMoreActivityBody}
+        onLoadMoreBody={handleLoadMoreBody}
         onToggleExpanded={(next) => {
           if (next) {
             onRead()
@@ -2018,7 +2022,7 @@ function RunWorkLog({
         }
         oversizedActivities={history.oversizedActivities}
         expandedBody={history.expandedActivityBody}
-        onLoadMoreBody={history.loadMoreActivityBody}
+        onLoadMoreBody={handleLoadMoreBody}
         progressSteps={archivedProgressSteps}
       />
     </div>
