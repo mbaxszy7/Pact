@@ -6120,4 +6120,192 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     )
     expect(cancelRow.textContent?.match(/Cancelled by Lead/gu)).toHaveLength(1)
   })
+
+  it('renders active DelegatedExpertRow long liveStep on a truncated mono 2nd line inside overflow-hidden containers and collapses on Done (R08)', () => {
+    const base = fixture()
+    const sessionId = base.session.id
+    const createdAt = '2026-06-01T12:00:00.000Z'
+    const userMsgId = crypto.randomUUID()
+    const leadRunId = crypto.randomUUID()
+    const leadMsgId = crypto.randomUUID()
+    const coderDelId = crypto.randomUUID()
+    const coderRunId = crypto.randomUUID()
+    const longCommand =
+      "$ErrorActionPreference = 'Stop'\n$wt = 'C:\\git-repos\\Pact-public-wt-shortcuts'\ngit -C $wt diff 00ecc867..5a2e300 -- apps/desktop/package.json pnpm-lock.yaml\nWrite-Output \"--- OVERLAPPING FILES ---\""
+
+    base.onSelectSpecialistRun = vi.fn<(runId: string) => void>()
+    base.onStopSpecialistRun = vi.fn<(runId: string) => Promise<boolean>>(async () => true)
+    base.snapshot!.messages = [
+      {
+        id: userMsgId,
+        sessionId,
+        role: 'user',
+        content: 'Run coder task',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: leadMsgId,
+        sessionId,
+        runId: leadRunId,
+        replyToMessageId: userMsgId,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        role: 'assistant',
+        content: 'Delegated to @coder.',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.runs = [
+      {
+        id: leadRunId,
+        sessionId,
+        userMessageId: userMsgId,
+        agentId: 'codex',
+        roleId: LEAD_ROLE_ID,
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        contextMode: 'incremental_handoff',
+        createdAt,
+        updatedAt: createdAt,
+      },
+      {
+        id: coderRunId,
+        sessionId,
+        userMessageId: userMsgId,
+        agentId: 'agy',
+        roleId: 'role-coder',
+        roleSlug: 'coder',
+        roleDisplayName: 'Coder',
+        roleCapability: 'write',
+        delegationId: coderDelId,
+        status: 'running',
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: 'gemini-4-neon',
+        effort: 'high',
+        contextMode: 'incremental_handoff',
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.delegations = [
+      {
+        id: coderDelId,
+        sessionId,
+        rootUserMessageId: userMsgId,
+        parentRunId: leadRunId,
+        turnSequenceOrdinal: 1,
+        targetRoleId: 'role-coder',
+        targetRoleSlug: 'coder',
+        targetRoleDisplayName: 'Coder',
+        targetRoleRevision: 1,
+        targetAgentId: 'agy',
+        capability: 'write',
+        turnWriteAccess: 'write',
+        goal: 'Sync feat/app-shortcuts branch and run full verification report',
+        doneCriteria: 'Done',
+        status: 'running',
+        specialistRunId: coderRunId,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    base.snapshot!.activities = [
+      {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId: coderRunId,
+        agentId: 'agy',
+        nativeId: 'coder-act-1',
+        kind: 'tool',
+        title: longCommand,
+        detail: '',
+        detailRevision: 1,
+        status: 'running',
+        sequence: 1,
+        segmentOrdinal: 0,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+
+    const view = render(<ConversationView {...base} />)
+    const row = view.container.querySelector(`[data-pact-specialist-row="${coderRunId}"]`)!
+    expect(row).not.toBeNull()
+    expect(row.className).toContain('overflow-hidden')
+    expect(row.className).toContain('min-w-0')
+
+    const buttons = row.querySelectorAll('button')
+    expect(buttons).toHaveLength(2)
+    expect(buttons[0]?.className).toContain('overflow-hidden')
+    expect(buttons[1]?.getAttribute('aria-label')).toContain('coder')
+
+    const liveStep = row.querySelector('[data-pact-expert-row-live-step]')
+    expect(liveStep).not.toBeNull()
+    expect(liveStep?.className).toContain('truncate')
+    expect(liveStep?.className).toContain('font-mono')
+    expect(liveStep?.textContent).toBe(longCommand.replace(/\s+/gu, ' ').trim())
+    expect(liveStep?.getAttribute('title')).toBe(longCommand.replace(/\s+/gu, ' ').trim())
+    // Line 1 keeps @coder crest and goal cleanly separated from the live command on Line 2.
+    const firstLine = buttons[0]?.firstElementChild
+    expect(firstLine?.textContent).toContain('@coder')
+    expect(firstLine?.textContent).toContain('Sync feat/app-shortcuts branch')
+    expect(firstLine?.textContent).not.toContain('OVERLAPPING FILES')
+
+    // Once completed, the 2nd-line live step collapses back into a quiet 1-line Done row.
+    const completedRuns = base.snapshot!.runs.slice()
+    completedRuns[1] = { ...completedRuns[1]!, status: 'completed' }
+    const completedDelegations = base.snapshot!.delegations.slice()
+    completedDelegations[0] = {
+      ...completedDelegations[0]!,
+      status: 'completed',
+      outcomeKind: 'done',
+    }
+    const completedMessages = [
+      ...base.snapshot!.messages,
+      {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId: coderRunId,
+        replyToMessageId: userMsgId,
+        agentId: 'agy' as const,
+        roleId: 'role-coder',
+        roleSlug: 'coder',
+        roleDisplayName: 'Coder',
+        delegationId: coderDelId,
+        role: 'assistant' as const,
+        content: 'Synced feat/app-shortcuts and verified all checks.',
+        contentRevision: 1,
+        state: 'complete' as const,
+        sequence: 3,
+        createdAt,
+        updatedAt: createdAt,
+      },
+    ]
+    view.rerender(
+      <ConversationView
+        {...base}
+        snapshot={{
+          ...base.snapshot!,
+          messages: completedMessages,
+          runs: completedRuns,
+          delegations: completedDelegations,
+        }}
+      />,
+    )
+    const settledRow = view.container.querySelector(`[data-pact-specialist-row="${coderRunId}"]`)!
+    expect(settledRow.querySelector('[data-pact-expert-row-live-step]')).toBeNull()
+    expect(settledRow.querySelector('[data-pact-expert-row-reason]')).toBeNull()
+  })
 })

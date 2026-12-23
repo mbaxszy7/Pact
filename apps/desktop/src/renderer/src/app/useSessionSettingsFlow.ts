@@ -747,7 +747,14 @@ export function useSessionSettingsFlow({
     SessionSettingsEditorState | undefined
   >()
   const [sessionSettingsLoading, setSessionSettingsLoading] = useState(false)
-  const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false)
+  const [sessionSettingsOpen, setSessionSettingsOpenState] = useState(false)
+  const setSessionSettingsOpen: React.Dispatch<React.SetStateAction<boolean>> = (next) => {
+    setSessionSettingsOpenState((previous) => {
+      const resolved = typeof next === 'function' ? next(previous) : next
+      if (!resolved) sessionWorkspace.clearSettingsError?.()
+      return resolved
+    })
+  }
   const [sessionSettingsNavigationToken, setSessionSettingsNavigationToken] = useState(0)
   const activeSettingsTargetRef = useRef<
     { hostKey: string; sessionId: string; selectionEpoch: number } | undefined
@@ -757,6 +764,7 @@ export function useSessionSettingsFlow({
   >(undefined)
 
   const clearCreationState = (): void => {
+    sessionWorkspace.clearError?.()
     setCreatingProjectId(undefined)
     setCreatingGroupId(undefined)
     setCreatingTargetHostKey('local')
@@ -765,6 +773,7 @@ export function useSessionSettingsFlow({
   }
 
   const clearSessionSettingsState = (): void => {
+    sessionWorkspace.clearSettingsError?.()
     setSessionSettingsEditorState(undefined)
     setSessionSettingsOpen(false)
   }
@@ -999,11 +1008,17 @@ export function useSessionSettingsFlow({
         quickCreatingRef.current = false
         setQuickCreating(undefined)
       }
+      let openedForPending = false
       try {
         const openingId = crypto.randomUUID()
         const outcome = await sessionWorkspace.createWithProjectDefaults(projectId, groupId, {
           targetHostKey,
           isCurrent,
+          onPendingWrite: () => {
+            if (!isCurrent()) return
+            openedForPending = true
+            openCreationForm(projectId, groupId, targetHostKey, undefined, false)
+          },
         })
         if (outcome.ok) {
           finalizeCreatedSession(
@@ -1016,12 +1031,20 @@ export function useSessionSettingsFlow({
           )
           return
         }
-        if (
-          outcome.reason === 'busy' ||
-          outcome.reason === 'uncertain' ||
-          outcome.reason === 'host_switched' ||
-          !isCurrent()
-        ) {
+        if (outcome.reason === 'host_switched') {
+          if (openedForPending && selectionEpoch === userSelectionEpochRef.current) {
+            clearCreationState()
+          }
+          return
+        }
+        if (outcome.reason === 'uncertain') {
+          if (isCurrent()) {
+            releaseQuickCreating()
+            openCreationForm(projectId, groupId, targetHostKey, undefined, false)
+          }
+          return
+        }
+        if (outcome.reason === 'busy' || !isCurrent()) {
           return
         }
         if (outcome.reason === 'legacy_remote_protocol') {
@@ -1066,6 +1089,7 @@ export function useSessionSettingsFlow({
 
   const cancelSessionCreation = (): void => {
     beginUserSelection()
+    sessionWorkspace.clearError?.()
     setCreatingProjectId(undefined)
     setCreatingGroupId(undefined)
     setCreatingTargetHostKey('local')

@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 
 import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
+import { agentRuns } from '../../../packages/persistence/src/schema/index.js'
 import { quitPact } from '../native-quit.js'
 import { createRuntimeFixture, test, type RuntimeFixture } from '../runtime-fixture.js'
 
@@ -206,6 +207,216 @@ test('global workspace search locates sessions and historical messages across pr
     await expect(
       window.getByText('Confirmed unique-token-94721 replay window guard is enforced.'),
     ).toBeVisible()
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('enforces >5 active session Load more threshold across create/archive and isolates Session settings errors from the sidebar footer', async () => {
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  let app: ElectronApplication | undefined
+  try {
+    const projectDir = await fixture.createProjectDirectory('pact-public', true)
+    const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+    const projectId = randomUUID()
+    const retiringSessionId = randomUUID()
+    const coderRoleId = randomUUID()
+    const baseMs = Date.parse('2026-12-20T01:00:00.000Z')
+    try {
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Pact-public',
+        directoryPath: projectDir,
+        kind: 'git',
+        createdAt: new Date(baseMs).toISOString(),
+      })
+      const baseSettings = {
+        lead: { agentId: 'codex' as const, model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      }
+      const retiringSettings = {
+        lead: { agentId: 'codex' as const, model: null, effort: null },
+        roles: [
+          defaultBuiltInAdvisorRole('claude'),
+          {
+            id: coderRoleId,
+            slug: 'coder',
+            isBuiltin: false,
+            displayName: 'Coder',
+            specialty: 'Implements code changes',
+            capability: 'read_only' as const,
+            agentId: 'claude' as const,
+            model: null,
+            effort: null,
+            speed: 'native' as const,
+            instructions: '',
+            writeScope: [],
+            position: 1,
+          },
+        ],
+      }
+
+      // Seed 3 active sessions + 2 archived sessions (active count = 3 <= 5).
+      db.sessionRepository.create(
+        {
+          id: randomUUID(),
+          projectId,
+          title: 'Archive Flash Fix',
+          createdAt: new Date(baseMs + 1000).toISOString(),
+        },
+        baseSettings,
+      )
+      db.sessionRepository.create(
+        {
+          id: randomUUID(),
+          projectId,
+          title: 'Lead Read-Only During Active Role',
+          createdAt: new Date(baseMs + 2000).toISOString(),
+        },
+        baseSettings,
+      )
+      db.sessionRepository.create(
+        {
+          id: retiringSessionId,
+          projectId,
+          title: 'Retiring Role Session',
+          createdAt: new Date(baseMs + 3000).toISOString(),
+        },
+        retiringSettings,
+      )
+      for (let i = 1; i <= 2; i++) {
+        const archived = db.sessionRepository.create(
+          {
+            id: randomUUID(),
+            projectId,
+            title: `Archived Session ${i}`,
+            createdAt: new Date(baseMs + (10 + i) * 1000).toISOString(),
+          },
+          baseSettings,
+        )
+        db.sessionRepository.archive(archived.session.id)
+      }
+
+      // Leave an unsettled @coder delegation run so removing @coder in Session settings triggers the real retiring-role error.
+      const parentRun = db.conversationRepository.beginRun({
+        sessionId: retiringSessionId,
+        clientMessageId: randomUUID(),
+        content: 'Delegate to coder',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'codex',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      })
+      const enqueued = db.conversationRepository.enqueueRoleDelegation({
+        sessionId: retiringSessionId,
+        parentRunId: parentRun.run.id,
+        rootUserMessageId: parentRun.run.userMessageId,
+        roleSlug: 'coder',
+        nativeCallId: 'coder-call-1',
+        goal: 'Run coder task',
+        doneCriteria: 'Done',
+      })
+      if (!enqueued.ok) throw new Error(`Failed to enqueue coder delegation: ${enqueued.code}`)
+      db.conversationRepository.applyEvent(retiringSessionId, parentRun.run.id, {
+        type: 'turn.completed',
+        agentId: 'codex',
+        turnId: 'lead-turn-1',
+        outcome: 'completed',
+      })
+      db.conversationRepository.recordNativeEffects(parentRun.run.id, 'settled')
+      const spec = db.conversationRepository.beginDelegatedSpecialistRun({
+        delegationId: enqueued.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!spec.ok) throw new Error(`Failed to start coder run: ${spec.reason}`)
+      db.drizzle
+        .update(agentRuns)
+        .set({
+          status: 'interrupted',
+          nativeEffectsState: 'unknown',
+          dispatchPhase: 'possibly_sent',
+          nativeOutcome: null,
+        })
+        .run()
+    } finally {
+      db.close()
+    }
+
+    app = await fixture.launch()
+    let window = await app.firstWindow()
+    let nav = window.getByRole('navigation', { name: 'Projects and Sessions' })
+    let loadMoreBtn = nav.getByRole('button', { name: 'Load more Sessions in Pact-public' })
+
+    // 3 active sessions (+ 2 archived): zero Load more.
+    await expect(
+      nav.getByRole('button', { name: 'Retiring Role Session', exact: true }),
+    ).toBeVisible()
+    await expect(nav.getByRole('button', { name: 'Archive Flash Fix', exact: true })).toBeVisible()
+    await expect(loadMoreBtn).toHaveCount(0)
+
+    const createSessionInProject = async (): Promise<void> => {
+      await nav.getByRole('button', { name: 'Collapse Project Pact-public', exact: true }).hover()
+      await nav.getByRole('button', { name: 'New Session in Pact-public' }).click()
+      await window.getByRole('button', { name: 'Create Session' }).click()
+      await expect(window.getByRole('heading', { name: 'New session' })).toBeVisible()
+    }
+
+    // 4th and 5th active sessions (triggering locateSessionNavigation on the newest session):
+    // must keep all 4 then all 5 sessions visible with ZERO Load more Sessions!
+    await createSessionInProject()
+    await expect(nav.locator('li[data-session-menu]')).toHaveCount(4)
+    await expect(loadMoreBtn).toHaveCount(0)
+
+    await createSessionInProject()
+    await expect(nav.locator('li[data-session-menu]')).toHaveCount(5)
+    await expect(loadMoreBtn).toHaveCount(0)
+
+    // 6th active session created in-place stays visible (zero jarring collapse);
+    // after a cold restart (> 5 active sessions in DB), page 1 shows 5 + Load more Sessions!
+    await createSessionInProject()
+    await expect(nav.locator('li[data-session-menu]')).toHaveCount(6)
+    await expect(loadMoreBtn).toHaveCount(0)
+
+    await quitPact(app)
+    app = await fixture.launch()
+    window = await app.firstWindow()
+    nav = window.getByRole('navigation', { name: 'Projects and Sessions' })
+    loadMoreBtn = nav.getByRole('button', { name: 'Load more Sessions in Pact-public' })
+    await expect(nav.locator('li[data-session-menu]')).toHaveCount(5)
+    await expect(loadMoreBtn).toBeVisible()
+
+    // Archive 1 session back to 5 active sessions: Load more Sessions disappears cleanly!
+    const newestSession = nav.locator('li[data-session-menu]').first()
+    await newestSession.hover()
+    await newestSession.getByRole('button', { name: /^Archive Session /u }).click()
+    await expect(loadMoreBtn).toHaveCount(0, { timeout: 15_000 })
+    await expect(nav.locator('li[data-session-menu]')).toHaveCount(5)
+
+    // Trigger real Session settings retiring-role error: right drawer shows error, left sidebar footer has ZERO alerts!
+    await nav.getByRole('button', { name: 'Retiring Role Session', exact: true }).click()
+    await expect(window.getByRole('heading', { name: 'Retiring Role Session' })).toBeVisible()
+    await window.getByRole('button', { name: 'Session settings', exact: true }).click()
+    await expect(window.getByRole('heading', { name: 'Session settings' })).toBeVisible()
+
+    await window.getByRole('button', { name: 'Remove @coder', exact: true }).click()
+    await window.getByRole('button', { name: 'Save changes', exact: true }).click()
+
+    await expect(
+      window.getByText(/retiring role.*background effects.*settle before replacing it/iu),
+    ).toBeVisible({ timeout: 15_000 })
+    // Left sidebar must remain completely clean (zero alerts, zero "Retry loading Sessions").
+    await expect(nav.locator('..').getByRole('alert')).toHaveCount(0)
+    await expect(window.getByRole('button', { name: 'Retry loading Sessions' })).toHaveCount(0)
+
+    // Closing Session settings clears settingsError cleanly.
+    await window.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+    await window.getByRole('button', { name: 'Session settings', exact: true }).click()
+    await expect(
+      window.getByText(/retiring role.*background effects.*settle before replacing it/iu),
+    ).toHaveCount(0)
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

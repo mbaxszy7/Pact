@@ -26,6 +26,7 @@ import type {
 
 import {
   SESSION_CATALOG_PAGE_BYTES,
+  SESSION_CATALOG_PAGE_ITEMS,
   SESSION_GROUP_PAGE_BYTES,
   SESSION_GROUP_PAGE_ITEMS,
 } from '@pact/contracts'
@@ -349,7 +350,7 @@ export function locateSessionNavigation(
       input.projectId,
       scope,
       'older',
-      4,
+      SESSION_CATALOG_PAGE_ITEMS + 1,
       anchor,
       true,
     )
@@ -358,10 +359,26 @@ export function locateSessionNavigation(
       input.projectId,
       scope,
       'newer',
-      3,
+      SESSION_CATALOG_PAGE_ITEMS + 1,
       anchor,
     )
-    const window = [...newerRows.slice(0, 2).toReversed(), ...olderRows.slice(0, 3)]
+    const idealNewer = Math.floor((SESSION_CATALOG_PAGE_ITEMS - 1) / 2)
+    const idealOlder = SESSION_CATALOG_PAGE_ITEMS - idealNewer
+    let takeNewer = Math.min(newerRows.length, idealNewer)
+    let takeOlder = Math.min(olderRows.length, idealOlder)
+    if (takeNewer + takeOlder < SESSION_CATALOG_PAGE_ITEMS) {
+      takeOlder += Math.min(
+        olderRows.length - takeOlder,
+        SESSION_CATALOG_PAGE_ITEMS - (takeNewer + takeOlder),
+      )
+    }
+    if (takeNewer + takeOlder < SESSION_CATALOG_PAGE_ITEMS) {
+      takeNewer += Math.min(
+        newerRows.length - takeNewer,
+        SESSION_CATALOG_PAGE_ITEMS - (takeNewer + takeOlder),
+      )
+    }
+    const window = [...newerRows.slice(0, takeNewer).toReversed(), ...olderRows.slice(0, takeOlder)]
     const groupPage =
       !isPinned && membership.groupId
         ? readSessionGroups(host.database, {
@@ -388,7 +405,7 @@ export function locateSessionNavigation(
       groups: groupPage?.groups ?? [],
       hasGroups,
       hasPinned,
-      ...(lastSession && olderRows.length > 3
+      ...(lastSession && olderRows.length > takeOlder
         ? {
             nextCursor: navigationCursor(
               input.projectId,
@@ -399,7 +416,7 @@ export function locateSessionNavigation(
             ),
           }
         : {}),
-      ...(firstSession && newerRows.length > 2
+      ...(firstSession && newerRows.length > takeNewer
         ? {
             previousCursor: navigationCursor(
               input.projectId,

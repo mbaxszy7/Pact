@@ -392,7 +392,6 @@ it('renders Add project and preserves keyboard focus across ProjectNavigation vi
       onArchiveProject={base.onArchiveProject}
       onRenameProject={base.onRenameProject}
       onOpenSettings={base.onOpenSettings}
-      onRetrySessions={base.onRetrySessions}
       onStartSession={base.onStartSession}
       onSelectSession={base.onSelectSession}
       onArchiveSession={base.onArchiveSession}
@@ -1735,4 +1734,34 @@ it('renders Undo-only WorkspaceChangesCard in SpecialistDetailPanel, navigates t
   } finally {
     Reflect.set(window, 'pact', previousPact)
   }
+})
+
+it('routes SessionCreationView Retry to onRetrySessions when checkingWrite is true (Finding 1b)', () => {
+  const base = fixture()
+  const onStartSession = vi.fn<Props['onStartSession']>()
+  const onRetrySessions = vi.fn<Props['onRetrySessions']>()
+  const client = new QueryClient()
+  function CheckingWriteFixture() {
+    const workspace = useSessionWorkspace(false, base.projects, base.onRetry)
+    return (
+      <WorkspaceView
+        {...base}
+        creatingProjectId={base.projects[0]!.id}
+        selectedSessionId={undefined}
+        sessionError="The save result is pending. Check the saved state before another change."
+        sessionWorkspace={{ ...workspace, checkingWrite: true }}
+        onStartSession={onStartSession}
+        onRetrySessions={onRetrySessions}
+      />
+    )
+  }
+  render(<CheckingWriteFixture />, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  })
+
+  fireEvent.click(screen.getByRole('button', { name: /^Try again$/iu }))
+  expect(onRetrySessions).toHaveBeenCalledTimes(1)
+  expect(onStartSession).not.toHaveBeenCalled()
 })

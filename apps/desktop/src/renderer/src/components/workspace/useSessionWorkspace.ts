@@ -110,6 +110,14 @@ function navigationReader() {
         else run()
       })
     },
+    waitForIdle(): Promise<void> {
+      return active
+        ? active.result.then(
+            () => undefined,
+            () => undefined,
+          )
+        : Promise.resolve()
+    },
     cancel(): void {
       next?.cancel()
       next = undefined
@@ -157,6 +165,7 @@ export interface PrepareCreationOptions {
 export interface QuickCreateSessionOptions {
   readonly targetHostKey?: string | undefined
   readonly isCurrent?: (() => boolean) | undefined
+  readonly onPendingWrite?: (() => void) | undefined
 }
 
 export type SessionQuickCreateFailureReason =
@@ -197,6 +206,9 @@ export interface SessionWorkspaceFlow {
   restoringSessionId: string | undefined
   pinningSessionId: string | undefined
   error: string | undefined
+  settingsError?: string | undefined
+  clearError?: (() => void) | undefined
+  clearSettingsError?: (() => void) | undefined
   isWriteBusy?: (() => boolean) | undefined
   retry(): void
   setVisibleWindows(keys: ReadonlySet<string>): void
@@ -323,6 +335,7 @@ export function useSessionWorkspace(
   onSessionDeleted?: (event: Extract<SessionCatalogPushEvent, { kind: 'session-deleted' }>) => void,
   remoteRouting?: SessionWorkspaceRemoteRouting,
   onAgentSettingSaved?: (hostKey: string, session: CollaborationSession) => void,
+  onNotice?: (message: string) => void,
 ): SessionWorkspaceFlow {
   const { t, tKey } = useI18n()
   const queryClient = useQueryClient()
@@ -334,6 +347,14 @@ export function useSessionWorkspace(
   useLayoutEffect(() => {
     onAgentSettingSavedRef.current = onAgentSettingSaved
   }, [onAgentSettingSaved])
+  const onNoticeRef = useRef(onNotice)
+  useLayoutEffect(() => {
+    onNoticeRef.current = onNotice
+  }, [onNotice])
+  const notifyError = (error: AppError | Error | string | undefined, fallback: string): void => {
+    const message = localizeAppError(error ?? fallback, tKey, t) ?? fallback
+    onNoticeRef.current?.(message)
+  }
   const remoteRoutingRef = useRef(remoteRouting)
   useLayoutEffect(() => {
     remoteRoutingRef.current = remoteRouting
@@ -367,6 +388,18 @@ export function useSessionWorkspace(
   const [restoringSessionId, setRestoringSessionId] = useState<string | undefined>()
   const [pinningSessionId, setPinningSessionId] = useState<string | undefined>()
   const [actionError, setActionError] = useState<AppError | Error | string | undefined>()
+  const [rawSettingsError, setRawSettingsError] = useState<AppError | Error | string | undefined>()
+  const settingsErrorEpochRef = useRef(0)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      activeReadbackCancelRef.current?.()
+    }
+  }, [])
+  const pendingRefreshProjectsRef = useRef<Set<string>>(new Set())
+  const drainingRefreshRef = useRef(false)
   const [writingOrganization, setWritingOrganization] = useState(false)
   const [checkingWrite, setCheckingWrite] = useState(false)
   const [reader] = useState(navigationReader)
@@ -678,6 +711,40 @@ export function useSessionWorkspace(
     input: LocateSessionNavigationInput,
     current = () => true,
   ): Promise<boolean> => {
+    const initialCache = getCache()
+    const cachedSession = initialCache?.sessions.find(
+      (item) =>
+        item.id === input.sessionId &&
+        item.projectId === input.projectId &&
+        item.status !== 'archived' &&
+        !item.sidebarHidden,
+    )
+    if (cachedSession && initialCache?.navigation) {
+      const cachedProject = initialCache.navigation.projects[input.projectId]
+      const cachedIsPinned = Boolean(cachedSession.pinnedAt)
+      const cachedScope = cachedIsPinned
+        ? PINNED
+        : cachedSession.groupId
+          ? ({ kind: 'group', groupId: cachedSession.groupId } as const)
+          : UNGROUPED
+      const cachedWindow = cachedProject?.windows[scopeKey(cachedScope)]
+      const groupReady =
+        cachedIsPinned ||
+        !cachedSession.groupId ||
+        Boolean(
+          cachedProject?.groups &&
+          cachedProject.groups.revision >= cachedProject.revision &&
+          cachedProject.groups.groups.some((group) => group.id === cachedSession.groupId),
+        )
+      if (
+        cachedWindow &&
+        !cachedWindow.refresh &&
+        groupReady &&
+        cachedWindow.ids.includes(input.sessionId)
+      ) {
+        return current()
+      }
+    }
     const deadline = performance.now() + LOAD_MORE_DEADLINE_MS
     for (let attempt = 0; attempt <= 2; attempt++) {
       // oxlint-disable-next-line eslint/no-await-in-loop
@@ -768,6 +835,11 @@ export function useSessionWorkspace(
   const waitForReadback = <T>(
     readback: () => Promise<T | undefined>,
     originHostKey?: string,
+    options?: {
+      readonly onPendingError?: ((message: string) => void) | undefined
+      readonly onPending?: (() => void) | undefined
+      readonly bounded?: { readonly maxAttempts: number; readonly retryDelayMs: number } | undefined
+    },
   ): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       const startedHostKey = originHostKey ?? currentHostKey()
@@ -777,7 +849,16 @@ export function useSessionWorkspace(
       let settled = false
       let checking = false
       let recoverRuntime = false
+      let attempts = 0
+      let retryTimer: number | undefined
+      const clearRetryTimer = (): void => {
+        if (retryTimer !== undefined) {
+          window.clearTimeout(retryTimer)
+          retryTimer = undefined
+        }
+      }
       const clearOwnerRefs = (): void => {
+        clearRetryTimer()
         if (activeReadbackIdRef.current !== readbackId) return
         activeReadbackIdRef.current = undefined
         activeReadbackHostKeyRef.current = undefined
@@ -786,6 +867,7 @@ export function useSessionWorkspace(
       }
       const isOwner = (): boolean =>
         !settled &&
+        mountedRef.current &&
         activeReadbackIdRef.current === readbackId &&
         (!enforceHostOwnership || currentHostKey() === startedHostKey)
       const cancelForHostSwitch = (): void => {
@@ -794,18 +876,32 @@ export function useSessionWorkspace(
         if (activeReadbackIdRef.current === readbackId) {
           clearOwnerRefs()
           setCheckingWrite(false)
-          setActionError(undefined)
+          if (!options?.onPendingError) setActionError(undefined)
+        } else {
+          clearRetryTimer()
         }
         reject(new SwitchedHostReadbackError(t('remote_control.error.switched_host')))
       }
+      const reportPendingError = (message: string): void => {
+        if (options?.onPendingError) options.onPendingError(message)
+        else setActionError(message)
+      }
+      const settleBoundedFailure = (error: unknown, fallbackMessage: string): void => {
+        settled = true
+        clearOwnerRefs()
+        setCheckingWrite(false)
+        reject(error instanceof Error ? error : new Error(fallbackMessage))
+      }
       const check = (): void => {
         if (settled || checking) return
+        clearRetryTimer()
         // A write's readback MUST NEVER query a different host or trigger local recovery for a remote write.
         if (!isOwner()) {
           cancelForHostSwitch()
           return
         }
         checking = true
+        attempts += 1
         const inspect = async (): Promise<T | undefined> => {
           if (recoverRuntime && !startedRemote) {
             unwrapRpcResult(await window.pact.recoverSessionOrganization())
@@ -824,15 +920,24 @@ export function useSessionWorkspace(
                 return undefined
               }
               if (value === undefined) {
+                const pendingMessage =
+                  'The save result is pending. Check the saved state before another change.'
+                if (options?.bounded) {
+                  if (attempts < options.bounded.maxAttempts) {
+                    retryTimer = window.setTimeout(check, options.bounded.retryDelayMs)
+                  } else {
+                    settleBoundedFailure(undefined, pendingMessage)
+                  }
+                  return undefined
+                }
                 setCheckingWrite(true)
-                setActionError(
-                  'The save result is pending. Check the saved state before another change.',
-                )
+                reportPendingError(pendingMessage)
+                options?.onPending?.()
               } else {
                 settled = true
                 clearOwnerRefs()
                 setCheckingWrite(false)
-                setActionError(undefined)
+                if (!options?.onPendingError) setActionError(undefined)
                 resolve(value)
               }
               return undefined
@@ -842,16 +947,24 @@ export function useSessionWorkspace(
                 cancelForHostSwitch()
                 return
               }
-              setCheckingWrite(true)
               recoverRuntime =
                 !startedRemote &&
                 failure instanceof RpcError &&
                 failure.code === 'RUNTIME_UNAVAILABLE'
-              setActionError(
-                recoverRuntime
-                  ? 'Pact’s local runtime stopped. Check saved state to recover it and inspect the write.'
-                  : 'The save could not be confirmed. Check the saved state before another change.',
-              )
+              const message = recoverRuntime
+                ? 'Pact’s local runtime stopped. Check saved state to recover it and inspect the write.'
+                : 'The save could not be confirmed. Check the saved state before another change.'
+              if (options?.bounded) {
+                if (attempts < options.bounded.maxAttempts) {
+                  retryTimer = window.setTimeout(check, options.bounded.retryDelayMs)
+                } else {
+                  settleBoundedFailure(failure, message)
+                }
+                return
+              }
+              setCheckingWrite(true)
+              reportPendingError(message)
+              options?.onPending?.()
             },
           )
           .finally(() => {
@@ -932,16 +1045,20 @@ export function useSessionWorkspace(
       const priorUnconfirmed = pendingUnconfirmedCreatesRef.current.get(unconfirmedKey)
       if (priorUnconfirmed) {
         failureReason = 'uncertain'
-        const verified = await waitForReadback(async () => {
-          const value = unwrapRpcResult(
-            await window.pact.getSessionCreationState({
-              projectId,
-              sessionId: priorUnconfirmed.sessionId,
-              ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
-            }),
-          )
-          return value.state === 'pending' ? undefined : value
-        }, originHostKey)
+        const verified = await waitForReadback(
+          async () => {
+            const value = unwrapRpcResult(
+              await window.pact.getSessionCreationState({
+                projectId,
+                sessionId: priorUnconfirmed.sessionId,
+                ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
+              }),
+            )
+            return value.state === 'pending' ? undefined : value
+          },
+          originHostKey,
+          mode.kind === 'quick' ? { onPending: mode.options?.onPendingWrite } : undefined,
+        )
         pendingUnconfirmedCreatesRef.current.delete(unconfirmedKey)
         if (verified.state === 'present') {
           if (
@@ -1070,16 +1187,20 @@ export function useSessionWorkspace(
           throw new RpcError(result.error)
         }
         failureReason = result.error.code === 'UNCERTAIN' ? 'uncertain' : 'conflict'
-        const state = await waitForReadback(async () => {
-          const value = unwrapRpcResult(
-            await window.pact.getSessionCreationState({
-              projectId,
-              sessionId,
-              ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
-            }),
-          )
-          return value.state === 'pending' ? undefined : value
-        }, originHostKey)
+        const state = await waitForReadback(
+          async () => {
+            const value = unwrapRpcResult(
+              await window.pact.getSessionCreationState({
+                projectId,
+                sessionId,
+                ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
+              }),
+            )
+            return value.state === 'pending' ? undefined : value
+          },
+          originHostKey,
+          mode.kind === 'quick' ? { onPending: mode.options?.onPendingWrite } : undefined,
+        )
         pendingUnconfirmedCreatesRef.current.delete(unconfirmedKey)
         if (state.state !== 'present') {
           if (groupId && result.error.code === 'CONFLICT' && originHostKey === currentHostKey()) {
@@ -1136,6 +1257,7 @@ export function useSessionWorkspace(
     } finally {
       writePending.current = false
       setCreating(false)
+      refreshAllMarkedProjects()
     }
   }
 
@@ -1171,7 +1293,6 @@ export function useSessionWorkspace(
     if (writePending.current) return undefined
     writePending.current = true
     setWritingOrganization(true)
-    setActionError(undefined)
     try {
       let revision = getCache()?.navigation?.projects[projectId]?.revision
       if (revision === undefined) {
@@ -1183,7 +1304,16 @@ export function useSessionWorkspace(
       let change: SessionGroupMutation
       if (result.ok) change = result.value
       else if (result.error.code === 'UNCERTAIN') {
-        const settled = await waitForReadback(() => reconcile(revision))
+        let settled: SessionGroupMutation | null
+        try {
+          settled = await waitForReadback(() => reconcile(revision), undefined, {
+            onPendingError: (message) => notifyError(message, message),
+            bounded: { maxAttempts: 3, retryDelayMs: 150 },
+          })
+        } catch (readbackError) {
+          await loadGroups({ projectId }).catch(() => false)
+          throw readbackError
+        }
         if (!settled) {
           await loadGroups({ projectId })
           throw new RpcError(result.error)
@@ -1205,13 +1335,15 @@ export function useSessionWorkspace(
       }
       return change
     } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : 'The organization change could not be saved.',
+      notifyError(
+        error instanceof Error ? error : undefined,
+        'The organization change could not be saved.',
       )
       return undefined
     } finally {
       writePending.current = false
       setWritingOrganization(false)
+      refreshAllMarkedProjects()
     }
   }
 
@@ -1356,7 +1488,8 @@ export function useSessionWorkspace(
     sessionId: string,
   ): Promise<SessionSettingsEditorState | undefined> => {
     const originHostKey = currentHostKey()
-    setActionError(undefined)
+    const errorEpoch = ++settingsErrorEpochRef.current
+    setRawSettingsError(undefined)
     try {
       const editor = unwrapRpcResult(await window.pact.getSessionSettings(sessionId))
       if (originHostKey !== currentHostKey()) return undefined
@@ -1370,10 +1503,10 @@ export function useSessionWorkspace(
       )
       return merged
     } catch (error) {
-      if (originHostKey !== currentHostKey()) return undefined
-      setActionError(
-        error instanceof Error ? error.message : 'Session settings could not be loaded.',
-      )
+      if (originHostKey !== currentHostKey() || errorEpoch !== settingsErrorEpochRef.current) {
+        return undefined
+      }
+      setRawSettingsError(error instanceof Error ? error : 'Session settings could not be loaded.')
       return undefined
     }
   }
@@ -1431,6 +1564,7 @@ export function useSessionWorkspace(
     } finally {
       writePending.current = false
       setPinningSessionId(undefined)
+      refreshAllMarkedProjects()
     }
   }
 
@@ -1438,16 +1572,81 @@ export function useSessionWorkspace(
     if (renamingSessionId) return false
     const originHostKey = currentHostKey()
     setRenamingSessionId(sessionId)
-    setActionError(undefined)
     try {
       const change = unwrapRpcResult(await window.pact.renameSession({ sessionId, title }))
       applyCatalogChange(change, originHostKey)
       return true
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Session could not be renamed.')
+      notifyError(error instanceof Error ? error : undefined, 'Session could not be renamed.')
       return false
     } finally {
       setRenamingSessionId(undefined)
+    }
+  }
+
+  const drainMarkedWindows = async (): Promise<void> => {
+    if (drainingRefreshRef.current) return
+    drainingRefreshRef.current = true
+    try {
+      const attemptsByWindow = new Map<string, number>()
+      while (mountedRef.current && pendingRefreshProjectsRef.current.size > 0) {
+        const [projectId] = pendingRefreshProjectsRef.current
+        if (!projectId) break
+        pendingRefreshProjectsRef.current.delete(projectId)
+        if (!activeProjects.current.has(projectId)) continue
+        while (mountedRef.current && activeProjects.current.has(projectId)) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Serialized single-slot reader drain must await each marked window in order.
+          await reader.waitForIdle()
+          if (!mountedRef.current || !activeProjects.current.has(projectId)) break
+          if (writePending.current) break
+          const navProject = getCache()?.navigation?.projects[projectId]
+          if (!navProject) break
+          const nextEntry = Object.entries(navProject.windows).find(
+            ([key, win]) =>
+              win.refresh &&
+              (attemptsByWindow.get(`${projectId}\0${key}\0${win.refreshRevision ?? 0}`) ?? 0) < 3,
+          )
+          if (!nextEntry) break
+          const [key, win] = nextEntry
+          const attemptKey = `${projectId}\0${key}\0${win.refreshRevision ?? 0}`
+          attemptsByWindow.set(attemptKey, (attemptsByWindow.get(attemptKey) ?? 0) + 1)
+          const scope =
+            key === 'pinned'
+              ? PINNED
+              : key === 'ungrouped'
+                ? UNGROUPED
+                : ({ kind: 'group', groupId: key } as const)
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Serialized single-slot reader drain must await each marked window in order.
+          await loadPage({ projectId, scope }, true).catch(() => false)
+        }
+      }
+    } finally {
+      drainingRefreshRef.current = false
+      if (mountedRef.current && pendingRefreshProjectsRef.current.size > 0) {
+        void drainMarkedWindows()
+      }
+    }
+  }
+
+  const refreshMarkedWindows = (projectId: string): void => {
+    if (!activeProjects.current.has(projectId)) return
+    const navProject = getCache()?.navigation?.projects[projectId]
+    if (!navProject || !Object.values(navProject.windows).some((win) => win.refresh)) return
+    pendingRefreshProjectsRef.current.add(projectId)
+    void drainMarkedWindows()
+  }
+
+  const refreshAllMarkedProjects = (): void => {
+    const navProjects = getCache()?.navigation?.projects
+    if (!navProjects) return
+    for (const projectId of activeProjects.current) {
+      const navProject = navProjects[projectId]
+      if (navProject && Object.values(navProject.windows).some((win) => win.refresh)) {
+        pendingRefreshProjectsRef.current.add(projectId)
+      }
+    }
+    if (pendingRefreshProjectsRef.current.size > 0) {
+      void drainMarkedWindows()
     }
   }
 
@@ -1467,7 +1666,6 @@ export function useSessionWorkspace(
           ? window.pact.archiveSession(sessionId, operationId, worktreeDisposition)
           : window.pact.archiveSession(sessionId, operationId)
     setArchivingSessionId(sessionId)
-    setActionError(undefined)
     try {
       let result = await callArchive()
       if (!result.ok && result.error.code === 'UNCERTAIN' && operationId) {
@@ -1488,12 +1686,15 @@ export function useSessionWorkspace(
       }
       const change = unwrapRpcResult(result)
       applyCatalogChange(change, originHostKey)
+      if (!remoteHostKey) {
+        refreshMarkedWindows(change.session.projectId)
+      }
       if (!remoteHostKey || currentHostKey() === remoteHostKey) {
         queryClient.removeQueries({ queryKey: sessionWorkspaceQueryKeys.settings(sessionId) })
       }
       return true
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Session could not be archived.')
+      notifyError(error instanceof Error ? error : undefined, 'Session could not be archived.')
       return false
     } finally {
       setArchivingSessionId(undefined)
@@ -1506,16 +1707,16 @@ export function useSessionWorkspace(
   ): Promise<SessionWorktreeMutationResult | undefined> => {
     if (typeof window.pact?.bindSessionWorktree !== 'function') return undefined
     const originHostKey = currentHostKey()
-    setActionError(undefined)
     try {
       const result = unwrapRpcResult(await window.pact.bindSessionWorktree(input))
       applyCatalogChange(result.change, originHostKey)
       return result
     } catch (error) {
+      const fallback = 'Couldn’t update the Session workspace.'
       const message =
-        error instanceof Error ? error.message : 'Couldn’t update the Session workspace.'
-      setActionError(message)
-      onError?.(message)
+        localizeAppError(error instanceof Error ? error : fallback, tKey, t) ?? fallback
+      if (onError) onError(message)
+      else onNoticeRef.current?.(message)
       return undefined
     }
   }
@@ -1526,16 +1727,16 @@ export function useSessionWorkspace(
   ): Promise<SessionWorktreeMutationResult | undefined> => {
     if (typeof window.pact?.recreateSessionWorktree !== 'function') return undefined
     const originHostKey = currentHostKey()
-    setActionError(undefined)
     try {
       const result = unwrapRpcResult(await window.pact.recreateSessionWorktree({ sessionId }))
       applyCatalogChange(result.change, originHostKey)
       return result
     } catch (error) {
+      const fallback = 'Couldn’t recreate the missing worktree.'
       const message =
-        error instanceof Error ? error.message : 'Couldn’t recreate the missing worktree.'
-      setActionError(message)
-      onError?.(message)
+        localizeAppError(error instanceof Error ? error : fallback, tKey, t) ?? fallback
+      if (onError) onError(message)
+      else onNoticeRef.current?.(message)
       return undefined
     }
   }
@@ -1550,7 +1751,6 @@ export function useSessionWorkspace(
     const originHostKey = targetHostKey ?? currentHostKey()
     const remoteHostKey = originHostKey.startsWith('remote:') ? originHostKey : undefined
     setRestoringSessionId(sessionId)
-    setActionError(undefined)
     try {
       const res = await (searchCheckout
         ? window.pact.restoreSession(sessionId, 'local', searchCheckout)
@@ -1558,7 +1758,9 @@ export function useSessionWorkspace(
           ? window.pact.restoreSession(sessionId, remoteHostKey)
           : window.pact.restoreSession(sessionId))
       if (!res.ok) {
-        if (onErrorCode?.(res.error.code, res.error) !== true) setActionError(res.error)
+        if (onErrorCode?.(res.error.code, res.error) !== true) {
+          notifyError(res.error, 'Session could not be restored.')
+        }
         return undefined
       }
       const change = res.value
@@ -1566,7 +1768,7 @@ export function useSessionWorkspace(
         applyCatalogChange(change, originHostKey, { allowInsert: true })
       return change.session
     } catch (error) {
-      setActionError(error instanceof Error ? error : undefined)
+      notifyError(error instanceof Error ? error : undefined, 'Session could not be restored.')
       return undefined
     } finally {
       setRestoringSessionId(undefined)
@@ -1630,6 +1832,7 @@ export function useSessionWorkspace(
     } finally {
       writePending.current = false
       setWritingOrganization(false)
+      refreshAllMarkedProjects()
     }
   }
 
@@ -1641,9 +1844,10 @@ export function useSessionWorkspace(
   ): Promise<SessionSettingsEditorState | undefined> => {
     if (settingsMutationPending.current) return undefined
     const originHostKey = currentHostKey()
+    const errorEpoch = ++settingsErrorEpochRef.current
     settingsMutationPending.current = true
     setSavingSettings(true)
-    setActionError(undefined)
+    setRawSettingsError(undefined)
     try {
       const cachedEditor = queryClient.getQueryData<SessionSettingsEditorState>(
         sessionWorkspaceQueryKeys.settings(sessionId),
@@ -1736,7 +1940,9 @@ export function useSessionWorkspace(
       applyCatalogChange(saved.catalogChange, originHostKey)
       return sameHost ? merged : undefined
     } catch (error) {
-      setActionError(error instanceof Error ? error : 'Session settings could not be saved.')
+      if (originHostKey === currentHostKey() && errorEpoch === settingsErrorEpochRef.current) {
+        setRawSettingsError(error instanceof Error ? error : 'Session settings could not be saved.')
+      }
       return undefined
     } finally {
       settingsMutationPending.current = false
@@ -1751,7 +1957,6 @@ export function useSessionWorkspace(
     const originHostKey = currentHostKey()
     settingsMutationPending.current = true
     setSavingSettings(true)
-    setActionError(undefined)
     try {
       const saved = unwrapRpcResult(
         await ('model' in input
@@ -1774,7 +1979,7 @@ export function useSessionWorkspace(
       }
       return true
     } catch (error) {
-      setActionError(error instanceof Error ? error : 'Agent settings could not be saved.')
+      notifyError(error instanceof Error ? error : undefined, 'Agent settings could not be saved.')
       // A lost reply may follow a committed setting. Read this exact Session back ONLY if still on originHostKey.
       if (currentHostKey() === originHostKey) {
         try {
@@ -1847,16 +2052,7 @@ export function useSessionWorkspace(
         ) {
           void loadGroups({ projectId }, true).catch(() => undefined)
         }
-        for (const [key, win] of Object.entries(navProject.windows)) {
-          if (!win.refresh) continue
-          const scope =
-            key === 'pinned'
-              ? PINNED
-              : key === 'ungrouped'
-                ? UNGROUPED
-                : ({ kind: 'group', groupId: key } as const)
-          void loadPage({ projectId, scope }, true).catch(() => undefined)
-        }
+        refreshMarkedWindows(projectId)
         return
       }
       if (event.kind === 'group-mutation') {
@@ -1885,16 +2081,7 @@ export function useSessionWorkspace(
         ) {
           void loadGroups({ projectId: event.projectId }, true).catch(() => undefined)
         }
-        for (const [key, win] of Object.entries(navProject.windows)) {
-          if (!win.refresh) continue
-          const scope =
-            key === 'pinned'
-              ? PINNED
-              : key === 'ungrouped'
-                ? UNGROUPED
-                : ({ kind: 'group', groupId: key } as const)
-          void loadPage({ projectId: event.projectId, scope }, true).catch(() => undefined)
-        }
+        refreshMarkedWindows(event.projectId)
         return
       }
       if (event.kind === 'session-deleted') {
@@ -1912,16 +2099,7 @@ export function useSessionWorkspace(
         ) {
           void loadGroups({ projectId: event.projectId }, true).catch(() => undefined)
         }
-        for (const [key, win] of Object.entries(navProject.windows)) {
-          if (!win.refresh) continue
-          const scope =
-            key === 'pinned'
-              ? PINNED
-              : key === 'ungrouped'
-                ? UNGROUPED
-                : ({ kind: 'group', groupId: key } as const)
-          void loadPage({ projectId: event.projectId, scope }, true).catch(() => undefined)
-        }
+        refreshMarkedWindows(event.projectId)
       }
     }
   })
@@ -1948,6 +2126,12 @@ export function useSessionWorkspace(
     restoringSessionId,
     pinningSessionId,
     error: localizeAppError(actionError ?? catalogQuery.error ?? undefined, tKey, t),
+    settingsError: localizeAppError(rawSettingsError, tKey, t),
+    clearError: () => setActionError(undefined),
+    clearSettingsError: () => {
+      settingsErrorEpochRef.current += 1
+      setRawSettingsError(undefined)
+    },
     isWriteBusy: () => writePending.current,
     retry: () => {
       if (checkWrite.current) checkWrite.current()

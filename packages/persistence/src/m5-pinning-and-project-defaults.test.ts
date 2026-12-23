@@ -780,4 +780,195 @@ describe('M5-1 persistence: 5B session pinning & 5C project session defaults', (
     )
     expect(catRow?.revision).toBe(beforeChange.revision)
   })
+
+  it('locateSessionNavigation fills up to 5 visible sessions without false cursors when <= 5 active and clamps boundaries when > 5 (R04/R05)', async () => {
+    db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const project = seedProject(db, 'Locate Window Project')
+
+    // Seed 4 active ungrouped sessions + archived, deleted, side chat, hidden, and pinned sessions.
+    const activeIds: string[] = []
+    for (let i = 1; i <= 4; i++) {
+      const created = seedSession(db, project.id, {
+        title: `Active ${i}`,
+        createdAt: `2026-12-09T0${i}:00:00.000Z`,
+      }).session
+      activeIds.push(created.id)
+    }
+    const archived1 = seedSession(db, project.id, {
+      title: 'Archived 1',
+      createdAt: '2026-12-09T09:00:00.000Z',
+    }).session
+    const archived2 = seedSession(db, project.id, {
+      title: 'Archived 2',
+      createdAt: '2026-12-09T10:00:00.000Z',
+    }).session
+    db.sessionRepository.archive(archived1.id)
+    db.sessionRepository.archive(archived2.id)
+
+    const deletedSession = seedSession(db, project.id, {
+      title: 'Deleted 1',
+      createdAt: '2026-12-09T11:00:00.000Z',
+    }).session
+    const deleteOpId = randomUUID()
+    db.conversationRepository.archives.prepare(
+      {
+        operationId: deleteOpId,
+        scope: { kind: 'session', sessionId: deletedSession.id },
+        title: deletedSession.title,
+        projectId: project.id,
+        tasks: [],
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      },
+      'owner-locate-test',
+    )
+    db.conversationRepository.archives.claim(
+      deleteOpId,
+      'owner-locate-test',
+      [],
+      [],
+      () => undefined,
+    )
+    db.sessionRepository.deletePermanently({
+      sessionId: deletedSession.id,
+      operationId: deleteOpId,
+      removeWorktree: false,
+    })
+
+    const hiddenSession = seedSession(db, project.id, {
+      title: 'Hidden 1',
+      createdAt: '2026-12-09T12:00:00.000Z',
+    }).session
+    db.sessionRepository.setSidebarHidden({ sessionId: hiddenSession.id, hidden: true })
+
+    const pinnedSession = seedSession(db, project.id, {
+      title: 'Pinned 1',
+      createdAt: '2026-12-09T13:00:00.000Z',
+    }).session
+    db.sessionRepository.setPinned({ sessionId: pinnedSession.id, pinned: true })
+
+    // Create a side chat attached to Active 1 — must never count toward sidebar window.
+    db.conversationRepository.createSideChat({
+      origin: 'btw',
+      operationId: randomUUID(),
+      parentSessionId: activeIds[0]!,
+    })
+
+    // With 4 active ungrouped sessions, locating ANY of them (newest, middle, oldest) returns all 4 with zero cursors.
+    const expected4 = activeIds.toReversed()
+    for (const targetId of expected4) {
+      const located = db.sessionRepository.locateSessionNavigation({
+        projectId: project.id,
+        sessionId: targetId,
+      })
+      expect(located.sessions.map((s) => s.id)).toEqual(expected4)
+      expect(located.nextCursor).toBeUndefined()
+      expect(located.previousCursor).toBeUndefined()
+    }
+
+    // Add a 5th active session — still <= 5, so locating newest/middle/oldest returns all 5 with zero cursors.
+    const active5 = seedSession(db, project.id, {
+      title: 'Active 5',
+      createdAt: '2026-12-09T05:00:00.000Z',
+    }).session
+    activeIds.push(active5.id)
+    const expected5 = activeIds.toReversed()
+    for (const targetId of [expected5[0]!, expected5[2]!, expected5[4]!]) {
+      const located = db.sessionRepository.locateSessionNavigation({
+        projectId: project.id,
+        sessionId: targetId,
+      })
+      expect(located.sessions.map((s) => s.id)).toEqual(expected5)
+      expect(located.nextCursor).toBeUndefined()
+      expect(located.previousCursor).toBeUndefined()
+    }
+
+    // Verify the same <= 5 guarantee inside a Session Group (4 active + 1 archived + 1 pinned).
+    const groupId = randomUUID()
+    const g1 = seedSession(db, project.id, {
+      title: 'Group 1',
+      createdAt: '2026-12-10T01:00:00.000Z',
+    }).session
+    let groupRev = db.sessionRepository.createSessionGroup({
+      projectId: project.id,
+      groupId,
+      name: 'Feature',
+      color: 'blue',
+      expectedRevision: db.sessionRepository.readSessionGroups({ projectId: project.id }).revision,
+      sessionId: g1.id,
+    }).revision
+    const groupMemberIds = [g1.id]
+    for (let i = 2; i <= 5; i++) {
+      const member = seedSession(db, project.id, {
+        title: `Group ${i}`,
+        createdAt: `2026-12-10T0${i}:00:00.000Z`,
+      }).session
+      groupRev = db.sessionRepository.setSessionGroup({
+        projectId: project.id,
+        sessionId: member.id,
+        groupId,
+        placement: { kind: 'after', sessionId: groupMemberIds.at(-1)! },
+        expectedRevision: groupRev,
+      }).revision
+      groupMemberIds.push(member.id)
+    }
+    db.sessionRepository.archive(groupMemberIds[4]!)
+    const visibleGroupIds = groupMemberIds.slice(0, 4)
+    for (const targetId of [visibleGroupIds[0]!, visibleGroupIds[3]!]) {
+      const located = db.sessionRepository.locateSessionNavigation({
+        projectId: project.id,
+        sessionId: targetId,
+      })
+      expect(located.sessions.map((s) => s.id)).toEqual(visibleGroupIds)
+      expect(located.nextCursor).toBeUndefined()
+      expect(located.previousCursor).toBeUndefined()
+    }
+
+    // Now grow ungrouped active sessions to 8 (> 5) and verify boundary clamping & lossless pagination.
+    for (let i = 6; i <= 8; i++) {
+      const created = seedSession(db, project.id, {
+        title: `Active ${i}`,
+        createdAt: `2026-12-09T0${i}:00:00.000Z`,
+      }).session
+      activeIds.push(created.id)
+    }
+    const expected8 = activeIds.toReversed() // [Active 8, Active 7, ..., Active 1]
+
+    // Top 3 positions (0, 1, 2): full 5-item top window, no previousCursor, exact nextCursor to remaining 3.
+    for (const idx of [0, 1, 2]) {
+      const located = db.sessionRepository.locateSessionNavigation({
+        projectId: project.id,
+        sessionId: expected8[idx]!,
+      })
+      expect(located.sessions.map((s) => s.id)).toEqual(expected8.slice(0, 5))
+      expect(located.previousCursor).toBeUndefined()
+      expect(located.nextCursor).toBeDefined()
+      const nextPage = db.sessionRepository.readSessionPage({
+        projectId: project.id,
+        scope: { kind: 'ungrouped' },
+        cursor: located.nextCursor,
+      })
+      expect(nextPage.sessions.map((s) => s.id)).toEqual(expected8.slice(5))
+      expect(nextPage.nextCursor).toBeUndefined()
+    }
+
+    // Middle position (index 4): 2 newer + target + 2 older = 5 items with both cursors.
+    const locatedMiddle = db.sessionRepository.locateSessionNavigation({
+      projectId: project.id,
+      sessionId: expected8[4]!,
+    })
+    expect(locatedMiddle.sessions.map((s) => s.id)).toEqual(expected8.slice(2, 7))
+    expect(locatedMiddle.previousCursor).toBeDefined()
+    expect(locatedMiddle.nextCursor).toBeDefined()
+
+    // Tail positions (index 6, 7): full 5-item bottom window, previousCursor defined, no nextCursor.
+    for (const idx of [6, 7]) {
+      const located = db.sessionRepository.locateSessionNavigation({
+        projectId: project.id,
+        sessionId: expected8[idx]!,
+      })
+      expect(located.sessions.map((s) => s.id)).toEqual(expected8.slice(3, 8))
+      expect(located.previousCursor).toBeDefined()
+      expect(located.nextCursor).toBeUndefined()
+    }
+  })
 })

@@ -28,6 +28,19 @@ type SessionWindow = Omit<SessionPage, 'sessions'> & {
   ids: string[]
   touched: number
   refresh?: boolean
+  refreshRevision?: number | undefined
+}
+
+function markWindowRefresh(win: SessionWindow, minRevision?: number): SessionWindow {
+  const nextRefreshRevision =
+    minRevision !== undefined
+      ? Math.max(win.refreshRevision ?? 0, minRevision)
+      : win.refreshRevision
+  return {
+    ...win,
+    refresh: true,
+    ...(nextRefreshRevision !== undefined ? { refreshRevision: nextRefreshRevision } : {}),
+  }
 }
 type GroupWindow = SessionGroupPage & { touched: number }
 type NavigationProject = {
@@ -207,6 +220,12 @@ export function installNavigationPages(
       entities.set(session.id, merged)
     }
     const merge = previous && direction && previous.revision === page.revision
+    const pendingRefreshRevision =
+      previous?.refresh &&
+      previous.refreshRevision !== undefined &&
+      page.revision < previous.refreshRevision
+        ? previous.refreshRevision
+        : undefined
     const { sessions: _sessions, ...metadata } = page
     const window: SessionWindow = {
       ...metadata,
@@ -219,6 +238,9 @@ export function installNavigationPages(
         : ids,
       ...(merge && direction === 'older' ? { previousCursor: previous.previousCursor } : {}),
       ...(merge && direction === 'newer' ? { nextCursor: previous.nextCursor } : {}),
+      ...(pendingRefreshRevision !== undefined
+        ? { refresh: true, refreshRevision: pendingRefreshRevision }
+        : {}),
       touched: performance.now(),
     }
     const hasPinned =
@@ -373,8 +395,15 @@ export function applyGroupReceipt(
   }
 }
 
+function compareCodePointDesc(left: string, right: string): number {
+  if (left === right) return 0
+  return left > right ? -1 : 1
+}
+
 function byCreation(left: CollaborationSession, right: CollaborationSession): number {
-  return right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id)
+  return (
+    compareCodePointDesc(left.createdAt, right.createdAt) || compareCodePointDesc(left.id, right.id)
+  )
 }
 
 function sessionFromCatalogSnapshot(
@@ -568,14 +597,12 @@ export function acceptSessionCatalogChange(
         const sourceWindow = nextWindows[key]
         if (sourceWindow && sourceWindow.ids.includes(session.id)) {
           const remainingIds = sourceWindow.ids.filter((id) => id !== session.id)
-          nextWindows[key] = {
-            ...sourceWindow,
-            ids: remainingIds,
-            ...(sourceWindow.revision < change.revision &&
+          const updatedWindow: SessionWindow = { ...sourceWindow, ids: remainingIds }
+          nextWindows[key] =
+            sourceWindow.revision < change.revision &&
             (sourceWindow.nextCursor || sourceWindow.previousCursor)
-              ? { refresh: true }
-              : {}),
-          }
+              ? markWindowRefresh(updatedWindow, change.revision)
+              : updatedWindow
           windowsChanged = true
           if (
             key === 'pinned' &&
@@ -585,16 +612,25 @@ export function acceptSessionCatalogChange(
           ) {
             nextHasPinned = false
           }
+        } else if (
+          sourceWindow &&
+          !sourceWindow.previousCursor &&
+          sourceWindow.ids.length <= SESSION_CATALOG_PAGE_ITEMS &&
+          sourceWindow.revision < change.revision &&
+          sourceWindow.nextCursor
+        ) {
+          nextWindows[key] = markWindowRefresh(sourceWindow, change.revision)
+          windowsChanged = true
         }
       } else if (existing && key !== nextKey) {
         const sourceWindow = nextWindows[key]
         if (sourceWindow && sourceWindow.ids.includes(session.id)) {
           const remainingIds = sourceWindow.ids.filter((id) => id !== session.id)
-          nextWindows[key] = {
-            ...sourceWindow,
-            ids: remainingIds,
-            ...(sourceWindow.nextCursor || sourceWindow.previousCursor ? { refresh: true } : {}),
-          }
+          const updatedWindow: SessionWindow = { ...sourceWindow, ids: remainingIds }
+          nextWindows[key] =
+            sourceWindow.nextCursor || sourceWindow.previousCursor
+              ? markWindowRefresh(updatedWindow, change.revision)
+              : updatedWindow
           windowsChanged = true
           if (
             key === 'pinned' &&
@@ -612,15 +648,15 @@ export function acceptSessionCatalogChange(
             const mergedIds = targetWindow.ids.includes(session.id)
               ? targetWindow.ids
               : [session.id, ...targetWindow.ids]
-            nextWindows.pinned = {
-              ...targetWindow,
-              ids: mergedIds,
-              ...(targetWindow.nextCursor || targetWindow.previousCursor ? { refresh: true } : {}),
-            }
+            const updatedTarget: SessionWindow = { ...targetWindow, ids: mergedIds }
+            nextWindows.pinned =
+              targetWindow.nextCursor || targetWindow.previousCursor
+                ? markWindowRefresh(updatedTarget, change.revision)
+                : updatedTarget
             windowsChanged = true
           }
         } else if (targetWindow) {
-          nextWindows[nextKey] = { ...targetWindow, refresh: true }
+          nextWindows[nextKey] = markWindowRefresh(targetWindow, change.revision)
           windowsChanged = true
         }
       } else if (!existing) {
@@ -628,18 +664,36 @@ export function acceptSessionCatalogChange(
         const targetWindow = nextWindows[nextKey]
         if (targetWindow) {
           if (!targetWindow.previousCursor) {
-            const mergedIds = targetWindow.ids.includes(session.id)
-              ? targetWindow.ids
-              : [session.id, ...targetWindow.ids]
-            nextWindows[nextKey] = {
-              ...targetWindow,
-              ids: mergedIds,
-              revision: Math.max(targetWindow.revision, change.revision),
+            const byId = new Map(sessions.map((item) => [item.id, item]))
+            const lastId = targetWindow.ids.at(-1)
+            const lastSession = lastId ? byId.get(lastId) : undefined
+            const belongsAfterPage =
+              nextKey === 'ungrouped' &&
+              Boolean(targetWindow.nextCursor) &&
+              Boolean(lastSession && byCreation(lastSession, session) < 0)
+            if (!belongsAfterPage) {
+              const mergedIds = targetWindow.ids.includes(session.id)
+                ? targetWindow.ids
+                : [session.id, ...targetWindow.ids]
+              const orderedIds =
+                nextKey === 'ungrouped'
+                  ? mergedIds.toSorted((leftId, rightId) => {
+                      const left = byId.get(leftId)
+                      const right = byId.get(rightId)
+                      return left && right ? byCreation(left, right) : 0
+                    })
+                  : mergedIds
+              nextWindows[nextKey] = {
+                ...targetWindow,
+                ids: orderedIds,
+                revision: Math.max(targetWindow.revision, change.revision),
+              }
+              windowsChanged = true
             }
           } else {
-            nextWindows[nextKey] = { ...targetWindow, refresh: true }
+            nextWindows[nextKey] = markWindowRefresh(targetWindow, change.revision)
+            windowsChanged = true
           }
-          windowsChanged = true
         }
       }
 
@@ -787,16 +841,16 @@ export function removeDeletedSession(
       const nextWindows = { ...project.windows }
       let windowsChanged = false
       let nextHasPinned = project.hasPinned
+      let matchedWindow = false
       for (const [key, win] of Object.entries(nextWindows)) {
         if (!win.ids.includes(event.sessionId)) continue
+        matchedWindow = true
         const remainingIds = win.ids.filter((id) => id !== event.sessionId)
-        nextWindows[key] = {
-          ...win,
-          ids: remainingIds,
-          ...(win.revision < event.revision && (win.nextCursor || win.previousCursor)
-            ? { refresh: true }
-            : {}),
-        }
+        const updatedWindow: SessionWindow = { ...win, ids: remainingIds }
+        nextWindows[key] =
+          win.revision < event.revision && (win.nextCursor || win.previousCursor)
+            ? markWindowRefresh(updatedWindow, event.revision)
+            : updatedWindow
         windowsChanged = true
         if (
           key === 'pinned' &&
@@ -805,6 +859,23 @@ export function removeDeletedSession(
           !win.previousCursor
         ) {
           nextHasPinned = false
+        }
+      }
+      if (!matchedWindow) {
+        const deletedKey = event.dissolvedGroupId ?? (event.groupId ? event.groupId : 'ungrouped')
+        const candidateKeys = project.hasPinned ? [deletedKey, 'pinned'] : [deletedKey]
+        for (const key of candidateKeys) {
+          const win = nextWindows[key]
+          if (
+            win &&
+            !win.previousCursor &&
+            win.ids.length <= SESSION_CATALOG_PAGE_ITEMS &&
+            win.revision < event.revision &&
+            win.nextCursor
+          ) {
+            nextWindows[key] = markWindowRefresh(win, event.revision)
+            windowsChanged = true
+          }
         }
       }
       const nextRevision =

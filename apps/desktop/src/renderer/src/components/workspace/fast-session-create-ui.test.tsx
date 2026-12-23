@@ -1004,7 +1004,6 @@ describe('Module 1 Frontend: Quick-Create, Remote Compat, Error Preservation & U
             onArchiveProject={noopMock()}
             onRenameProject={renameProject}
             onOpenSettings={noopMock()}
-            onRetrySessions={noopMock()}
             onStartSession={noopMock()}
             onSelectSession={noopMock()}
             onArchiveSession={noopMock()}
@@ -1038,7 +1037,6 @@ describe('Module 1 Frontend: Quick-Create, Remote Compat, Error Preservation & U
             onArchiveProject={noopMock()}
             onRenameProject={renameProject}
             onOpenSettings={noopMock()}
-            onRetrySessions={noopMock()}
             onStartSession={noopMock()}
             onSelectSession={noopMock()}
             onArchiveSession={noopMock()}
@@ -1073,7 +1071,6 @@ describe('Module 1 Frontend: Quick-Create, Remote Compat, Error Preservation & U
             onArchiveProject={noopMock()}
             onRenameProject={renameProject}
             onOpenSettings={noopMock()}
-            onRetrySessions={noopMock()}
             onStartSession={noopMock()}
             onSelectSession={noopMock()}
             onArchiveSession={noopMock()}
@@ -1683,7 +1680,6 @@ describe('Module 1 Frontend: Quick-Create, Remote Compat, Error Preservation & U
               ) => Promise<{ ok: true; value: { projectId: string; name: string } }>
             >(async (id, name) => ({ ok: true as const, value: { projectId: id, name } }))}
             onOpenSettings={noopMock()}
-            onRetrySessions={noopMock()}
             onStartSession={noopMock()}
             onSelectSession={noopMock()}
             onArchiveSession={noopMock()}
