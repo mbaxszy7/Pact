@@ -65,6 +65,12 @@ export function localizeAppError(
     ) {
       return t('agent_clis.err.remote_disconnected')
     }
+    if (normalized === 'project custom session defaults are no longer active.') {
+      return t('session_create.error.project_defaults_inactive')
+    }
+    if (normalized === 'project session defaults could not be validated.') {
+      return t('session_create.error.project_defaults_validation_failed')
+    }
     if (code === 'TIMEOUT') {
       return t('agent_clis.err.timeout')
     }

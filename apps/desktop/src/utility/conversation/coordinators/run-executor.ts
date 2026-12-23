@@ -14,7 +14,7 @@ import {
   deriveRolePersistence,
   resolveLeadDelegationPolicy,
 } from '@pact/contracts'
-import { diagnosticEventSchema } from '@pact/contracts/diagnostics'
+import { diagnosticEventSchema, type DiagnosticEvent } from '@pact/contracts/diagnostics'
 import { RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
@@ -79,6 +79,23 @@ import { createRunObservation, settleOrphanedPendingEffects } from './run-observ
 import { preStartIsReadOnly, type InheritedWrite } from './workspace-write-lease-coordinator'
 
 const MAX_READ_ONLY_BASELINE_FLIGHTS = 16
+
+interface RunDispatchTiming {
+  readonly startedAt: number
+  readonly stages: NonNullable<DiagnosticEvent['sendTiming']>
+  emitted: boolean
+}
+
+function elapsedMs(startedAt: number): number {
+  return Math.max(0, Math.round(performance.now() - startedAt))
+}
+
+function takeRunTiming(timing: RunDispatchTiming) {
+  const durationMs = elapsedMs(timing.startedAt)
+  if (timing.emitted) return { durationMs }
+  timing.emitted = true
+  return { durationMs, sendTiming: timing.stages }
+}
 
 interface ReadOnlyBaselineFlight {
   readonly key: string
@@ -355,10 +372,12 @@ export class RunExecutor {
     expectedBackgroundHandoff?: ExpectedBackgroundHandoff,
     inheritedWrite?: InheritedWrite,
   ): Promise<void> {
+    const timing: RunDispatchTiming = { startedAt: performance.now(), stages: {}, emitted: false }
     return this.trackExecution(
       run,
       async (execution) => {
         try {
+          this.core.liveProjection.setRunPreparing(run.sessionId, run.id, true, 'dispatch')
           await this.executeAttempts(
             execution,
             run,
@@ -366,11 +385,13 @@ export class RunExecutor {
             cwd,
             settings,
             executablePaths,
+            timing,
             adapterReservation,
             expectedBackgroundHandoff,
             inheritedWrite,
           )
         } finally {
+          this.core.liveProjection.clearRunPreparing(run.sessionId, run.id)
           if (expectedBackgroundHandoff) {
             const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
             if (
@@ -383,6 +404,17 @@ export class RunExecutor {
           }
           if (!this.core.nativeObservations.has(run.id)) this.activeWriteCheckouts.delete(run.id)
           adapterReservation?.release()
+          if (!timing.emitted) {
+            recordDiagnostic({
+              operation: 'send',
+              scope: 'run',
+              phase: this.ownsExecution(execution, run.id) ? 'failed' : 'interrupted',
+              sessionId: run.sessionId,
+              runId: run.id,
+              agentId: run.agentId,
+              ...takeRunTiming(timing),
+            })
+          }
         }
       },
       initialAdapter,
@@ -917,11 +949,12 @@ export class RunExecutor {
     cwd: string,
     settings: SessionSettings,
     executablePaths: Record<RuntimeAgentId, string>,
+    timing: RunDispatchTiming,
     adapterReservation?: AdapterSlotReservation,
     expectedBackgroundHandoff?: ExpectedBackgroundHandoff,
     inheritedWrite?: InheritedWrite,
   ): Promise<void> {
-    const diagnosticStartedAt = Date.now()
+    const { stages } = timing
     if (expectedBackgroundHandoff) {
       const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
       if (previous) previous.handoffToRunId = run.id
@@ -951,7 +984,12 @@ export class RunExecutor {
       context = isEphemeralCold
         ? undefined
         : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
-      await this.core.freshness.prepare(run, cwd, promptEnvelope, signal)
+      const freshnessStart = performance.now()
+      try {
+        await this.core.freshness.prepare(run, cwd, promptEnvelope, signal)
+      } finally {
+        stages.freshnessMs = elapsedMs(freshnessStart)
+      }
       signal.throwIfAborted()
       const preStartReadOnly = preStartIsReadOnly(this.core, run, settings)
       const canonicalWriteCwd = preStartReadOnly ? undefined : canonicalizePathSync(cwd)
@@ -960,19 +998,31 @@ export class RunExecutor {
         this.activeWriteCheckouts.set(run.id, canonicalWriteCwd)
         this.markWorkspaceMutation(canonicalWriteCwd)
       }
-      if (!preStartReadOnly && !inheritedWrite) await this.core.writes.start(run, cwd, signal)
-      adapter = await this.core.adapterFor(
-        run.sessionId,
-        run.agentId,
-        executablePaths[run.agentId],
-        signal,
-        cwd,
-        (acquired) => {
-          execution.adapter = acquired
-        },
-        runAdapterSlotSuffix(run),
-        adapterReservation,
-      )
+      if (!preStartReadOnly && !inheritedWrite) {
+        const writesStart = performance.now()
+        try {
+          await this.core.writes.start(run, cwd, signal)
+        } finally {
+          stages.writesStartMs = elapsedMs(writesStart)
+        }
+      }
+      const adapterStart = performance.now()
+      try {
+        adapter = await this.core.adapterFor(
+          run.sessionId,
+          run.agentId,
+          executablePaths[run.agentId],
+          signal,
+          cwd,
+          (acquired) => {
+            execution.adapter = acquired
+          },
+          runAdapterSlotSuffix(run),
+          adapterReservation,
+        )
+      } finally {
+        stages.adapterMs = elapsedMs(adapterStart)
+      }
       if (canonicalWriteCwd) {
         await this.awaitOverlappingReadOnlyAudits(canonicalWriteCwd, signal)
       }
@@ -1561,6 +1611,7 @@ export class RunExecutor {
         !this.readOnlyGitSnapshots.has(run.id)
       ) {
         this.inFlightReadOnlyBaselines.add(run.id)
+        const baselineStart = performance.now()
         try {
           const canonicalAuditCwd = canonicalizePathSync(cwd)
           const isOwnedAndOpen = () => this.ownsExecution(execution, run.id)
@@ -1592,6 +1643,7 @@ export class RunExecutor {
             signal,
           })
         } finally {
+          stages.readOnlyBaselineMs = elapsedMs(baselineStart)
           this.inFlightReadOnlyBaselines.delete(run.id)
         }
       }
@@ -1630,14 +1682,25 @@ export class RunExecutor {
 
       let notifiedParentTurnStarted = false
       const consumeAdapterStream = async (attemptInput: AgentRunInput): Promise<void> => {
+        let awaitingProgress = true
         for await (const event of adapter.run(attemptInput, signal)) {
           if (this.core.disposed) return
+          const nonEmptyDelta =
+            (event.type === 'text.delta' || event.type === 'reasoning.summary.delta') &&
+            event.text.length > 0
+          if (event.type === 'turn.started') stages.turnStartedMs ??= elapsedMs(timing.startedAt)
+          if (nonEmptyDelta) stages.firstDeltaMs ??= elapsedMs(timing.startedAt)
           if (
-            event.type === 'turn.started' ||
-            event.type === 'text.delta' ||
-            event.type === 'tool.started'
+            awaitingProgress &&
+            (event.type === 'turn.started' ||
+              nonEmptyDelta ||
+              ((event.type === 'text.completed' || event.type === 'reasoning.summary.completed') &&
+                event.text.length > 0) ||
+              event.type === 'tool.started' ||
+              event.type === 'interaction.requested')
           ) {
-            this.core.liveProjection.setRunPreparing(run.sessionId, run.id, false)
+            awaitingProgress = false
+            this.core.liveProjection.setRunPreparing(run.sessionId, run.id, false, 'dispatch')
           }
           if (
             event.type === 'session.started' &&
@@ -1690,6 +1753,7 @@ export class RunExecutor {
           ownsFrozenSourceRoot: () => this.ownsFrozenSourceRoot(run),
         })
         if (!retryInput) throw streamError
+        this.core.liveProjection.setRunPreparing(run.sessionId, run.id, true, 'dispatch')
         resumingReview = false
         execution.promptEnvelope = retryInput.promptEnvelope
         await consumeAdapterStream(retryInput)
@@ -1709,7 +1773,7 @@ export class RunExecutor {
         sessionId: run.sessionId,
         runId: run.id,
         agentId: run.agentId,
-        durationMs: Date.now() - diagnosticStartedAt,
+        ...takeRunTiming(timing),
       })
       if (
         execution.stopRequested &&
@@ -1819,7 +1883,7 @@ export class RunExecutor {
           diagnosticEventSchema.shape.runtimeErrorType.safeParse(
             error instanceof Error ? error.name : 'other',
           ).data ?? 'other',
-        durationMs: Date.now() - diagnosticStartedAt,
+        ...takeRunTiming(timing),
       })
       if (
         !dispatch.enteredNativeAdapter &&
@@ -2039,7 +2103,6 @@ export class RunExecutor {
         )
       }
     } finally {
-      this.core.liveProjection.setRunPreparing(run.sessionId, run.id, false)
       archiver.flushForeground()
       owner.foregroundExited = true
       observation.release()

@@ -90,6 +90,7 @@ import {
   createDeadlineController,
   directoryIdentity,
   emptySessionDiffPage,
+  findPrunableSessionCheckpoints,
   matchesArchiveScope,
   pruneSessionCheckpoints,
   raceWithAbort,
@@ -132,6 +133,7 @@ interface ActiveRunRecording {
   preTreeOid: string
   preSkippedPaths: string[]
   preSkippedPathStats?: Record<string, string> | undefined
+  deferredOrphanPrune: boolean
   effectsUncertain: boolean
   overlappedConcurrentSession: boolean
 }
@@ -498,6 +500,7 @@ export class WorkspaceChanges {
             ))
 
           let preCheckpoint: SessionCheckpointRecord
+          let deferredOrphanPrune = false
           if (!canReuseLatest) {
             preCheckpoint = await this.createCheckpointLocked(verifiedRoot, {
               sessionId: run.sessionId,
@@ -508,7 +511,22 @@ export class WorkspaceChanges {
               message: `Pact task baseline before run ${run.id}`,
               signal,
             })
-            await this.pruneSessionCheckpointsLocked(verifiedRoot, run.sessionId, signal)
+            const prunable = findPrunableSessionCheckpoints(
+              this.repository,
+              verifiedRoot,
+              run.sessionId,
+            )
+            if (prunable.length === 0) {
+              deferredOrphanPrune = true
+            } else {
+              await this.pruneSessionCheckpointsLocked(
+                verifiedRoot,
+                run.sessionId,
+                signal,
+                undefined,
+                prunable,
+              )
+            }
           } else {
             preCheckpoint = latest
           }
@@ -526,6 +544,7 @@ export class WorkspaceChanges {
               preCheckpoint.id,
               snapshot,
               overlapped,
+              deferredOrphanPrune,
             ),
           )
           return undefined
@@ -625,6 +644,7 @@ export class WorkspaceChanges {
     preCheckpointId: string | null,
     snapshot: SnapshotMetadata & { skippedPathStats?: Record<string, string> },
     overlapped: boolean,
+    deferredOrphanPrune = false,
   ): ActiveRunRecording {
     const baseline = {
       projectId,
@@ -645,6 +665,7 @@ export class WorkspaceChanges {
       run,
       preSkippedPaths: snapshot.skippedPaths,
       preSkippedPathStats: snapshot.skippedPathStats,
+      deferredOrphanPrune,
       effectsUncertain: overlapped,
       overlappedConcurrentSession: overlapped,
     }
@@ -823,6 +844,7 @@ export class WorkspaceChanges {
             checkpointId,
             boundary.postSnapshot,
             active.overlappedConcurrentSession,
+            active.deferredOrphanPrune && !boundary.staged,
           )
           successor.effectsUncertain = true
           this.repository.observeUncertainEffects(next.id)
@@ -856,6 +878,8 @@ export class WorkspaceChanges {
       const result = await this.withLockedGitRoot(
         active.root,
         async ({ verifiedRoot, protectedDb, signal }) => {
+          let discarded = false
+          let settled: WorkspaceChangeSet | undefined
           try {
             if (
               verifiedRoot.scopeRoot !== active.root ||
@@ -871,14 +895,30 @@ export class WorkspaceChanges {
             }
             const end = await this.prepareRecordingEnd(active, verifiedRoot, protectedDb, signal)
             const checkpoint = end.staged && (await this.saveCheckpoint(end.staged))
-            const settled = end.settle(checkpoint?.id ?? active.preCheckpointId)
+            settled = end.settle(checkpoint?.id ?? active.preCheckpointId)
+            discarded = settled === undefined
             persisted = true
             if (end.staged) {
-              await this.pruneSessionCheckpointsLocked(verifiedRoot, active.run.sessionId, signal)
-              return this.repository.summary(runId)
+              await this.pruneSessionCheckpointsLocked(
+                verifiedRoot,
+                active.run.sessionId,
+                signal,
+              ).catch(() => undefined)
+              return discarded ? undefined : (this.repository.summary(runId) ?? settled)
+            }
+            if (active.deferredOrphanPrune) {
+              // Only orphan refs remain to be checked. Never replay a baseline deletion list.
+              await this.pruneSessionCheckpointsLocked(
+                verifiedRoot,
+                active.run.sessionId,
+                signal,
+                undefined,
+                [],
+              ).catch(() => undefined)
             }
             return settled
           } catch (error) {
+            if (persisted) return discarded ? undefined : settled
             const recovered = this.repository.recoverInterruptedRecording(
               runId,
               error instanceof GitRoundBudgetError ? error.message : undefined,
@@ -2393,6 +2433,7 @@ export class WorkspaceChanges {
     sessionId: string,
     signal: AbortSignal,
     extraProtectedIds?: ReadonlySet<string>,
+    prunable?: readonly SessionCheckpointRecord[],
   ): Promise<void> {
     await pruneSessionCheckpoints({
       repository: this.repository,
@@ -2401,6 +2442,7 @@ export class WorkspaceChanges {
       sessionId,
       signal,
       ...(extraProtectedIds ? { extraProtectedIds } : {}),
+      ...(prunable !== undefined ? { prunable } : {}),
       ...(this.onChangeSetsUpdated ? { onChangeSetsUpdated: this.onChangeSetsUpdated } : {}),
     })
   }

@@ -403,6 +403,7 @@ export function applyRemoteHostCatalogEvent(
 export interface RemoteControlFlow {
   readonly status: RemoteControlStatus | undefined
   readonly activeHostKey: string
+  readonly getActiveHostKey: () => string
   readonly hostResolved: boolean
   readonly activeHost: RemoteActiveHostContext | undefined
   readonly isRemoteActive: boolean
@@ -459,6 +460,7 @@ export interface RemoteControlFlow {
     projectId: string,
     mutation: SessionGroupMutation,
   ) => void
+  readonly revealRemoteGroup: (hostId: string, projectId: string, groupId: string) => void
   readonly loadRemoteSessionPage: (
     hostId: string,
     input: {
@@ -544,6 +546,12 @@ export function useRemoteControl(options?: {
   }, [])
 
   const activeHostKey = status?.activeHost.hostKey ?? 'local'
+  const activeHostKeyRef = useRef<string>(activeHostKey)
+  const applyStatus = useCallback((next: RemoteControlStatus): void => {
+    activeHostKeyRef.current = next.activeHost.hostKey
+    setStatus(next)
+  }, [])
+  const getActiveHostKey = useCallback((): string => activeHostKeyRef.current, [])
 
   const reloadRemoteGroupScope = useCallback(
     async (hostId: string, projectId: string, groupId: string): Promise<void> => {
@@ -630,7 +638,7 @@ export function useRemoteControl(options?: {
         const res = await window.pact.getRemoteControlStatus()
         if (!active) return
         if (res.ok) {
-          setStatus(res.value)
+          applyStatus(res.value)
           setLoadError(undefined)
           setHostResolved(true)
         } else {
@@ -650,7 +658,7 @@ export function useRemoteControl(options?: {
     void load()
     const unsubscribe = window.pact.onRemoteControlChanged?.((next) => {
       if (!active) return
-      setStatus(next)
+      applyStatus(next)
       setHostResolved(true)
       setLoadError(undefined)
       if (!next.relayConfigured) {
@@ -701,6 +709,7 @@ export function useRemoteControl(options?: {
       unsubscribeHostCatalog?.()
     }
   }, [
+    applyStatus,
     cancelActiveLoad,
     clearDeletedRemoteSession,
     markHostLoadDirty,
@@ -716,7 +725,7 @@ export function useRemoteControl(options?: {
       try {
         const res = await window.pact.getRemoteControlStatus()
         if (res.ok) {
-          setStatus(res.value)
+          applyStatus(res.value)
           setHostResolved(true)
         } else setLoadError(res.error.message)
       } catch (error) {
@@ -727,7 +736,7 @@ export function useRemoteControl(options?: {
         setLoading(false)
       }
     })()
-  }, [])
+  }, [applyStatus])
 
   const runAction = useCallback(
     async (fn: (() => Promise<RpcResult<RemoteControlStatus>>) | undefined): Promise<boolean> => {
@@ -737,7 +746,7 @@ export function useRemoteControl(options?: {
       try {
         const res = await fn()
         if (res.ok) {
-          setStatus(res.value)
+          applyStatus(res.value)
           return true
         }
         setActionError(res.error.message)
@@ -749,7 +758,7 @@ export function useRemoteControl(options?: {
         setBusy(false)
       }
     },
-    [],
+    [applyStatus],
   )
 
   const refreshRemoteHostCatalog = useCallback(async function runCatalogRefresh(
@@ -1057,6 +1066,23 @@ export function useRemoteControl(options?: {
     [markHostLoadDirty],
   )
 
+  const revealRemoteGroup = useCallback(
+    (hostId: string, projectId: string, groupId: string): void => {
+      setRemoteCatalog((current) => {
+        if (!current || current.hostId !== hostId || !current.groups) return current
+        const target = current.groups.find((g) => g.id === groupId && g.projectId === projectId)
+        if (!target || !target.collapsed) return current
+        return {
+          ...current,
+          groups: current.groups.map((g) =>
+            g.id === groupId && g.projectId === projectId ? { ...g, collapsed: false } : g,
+          ),
+        }
+      })
+    },
+    [],
+  )
+
   const loadRemoteSessionPage = useCallback(
     async (
       hostId: string,
@@ -1233,6 +1259,7 @@ export function useRemoteControl(options?: {
   return {
     status,
     activeHostKey,
+    getActiveHostKey,
     hostResolved,
     activeHost: status?.activeHost,
     isRemoteActive: status?.activeHost.kind === 'remote',
@@ -1358,6 +1385,7 @@ export function useRemoteControl(options?: {
     renameRemoteProject,
     setRemoteProjectCustomDefaults,
     applyRemoteGroupMutation,
+    revealRemoteGroup,
     loadRemoteSessionPage,
     loadRemoteGroupPage,
   }

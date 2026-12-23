@@ -21,6 +21,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'workspace.ready.title': '在 {project} 中新建会话',
   'workspace.ready.subtitle': '为 Claude Code、Codex、Antigravity 与你创建共享工作区。',
   'workspace.ready.new_session': '新建会话',
+  'workspace.ready.creating_session': '创建中…',
   'workspace.loading_projects': '正在加载项目',
 
   // Conversation, panel, and root error boundaries
@@ -146,6 +147,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'nav.group.expand_current_aria': '展开 {name}，包含当前会话',
   'nav.group.collapse_current_aria': '折叠 {name}，包含当前会话',
   'nav.group.current_badge': '当前',
+  'nav.group.creating_session_aria': '正在「{name}」中新建会话',
   'nav.session.worktree_aria': '{title} · Worktree {branch}',
   'nav.session.worktree_title': '{title} · Worktree：{branch}',
   'nav.session.archive_aria': '归档会话 {title}',
@@ -225,6 +227,14 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'session_create.back_to_project': '返回项目',
   'session_create.title': '新建会话',
   'session_create.subtitle': '使用默认配置，或为项目 {project} 中的此会话单独自定义设置。',
+  'session_create.target_group': '目标分组：{name}',
+  'session_create.loading_models': '正在准备可用模型…',
+  'session_create.error.project_defaults_inactive': '该项目的自定义默认会话配置已失效。',
+  'session_create.error.project_defaults_validation_failed': '无法验证项目默认会话配置。',
+  'session_create.error.previous_create_recovered':
+    '已恢复之前未确认的新建会话并添加到侧边栏。请先查看，或再次尝试新建。',
+  'session_create.error.unconfirmed_capacity_reached':
+    '待确认的新建会话数量已达上限。请先在已有项目中确认保存状态，再新建其他会话。',
   'session_create.starting_settings': '初始设置',
   'session_create.use_defaults_title': '使用应用默认设置',
   'session_create.use_defaults_desc': '直接沿用你保存的默认配置',

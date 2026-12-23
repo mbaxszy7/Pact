@@ -83,7 +83,7 @@ describe('RunOutputArchiver progress step streaming', () => {
 
     const archiver = new RunOutputArchiver(host)
 
-    // Buffer a text delta without flushing it yet
+    // First non-empty foreground delta commits via leading-edge; a follow-up cooldown delta stays buffered.
     await archiver.admitEvent(
       {
         agentId: 'codex',
@@ -94,9 +94,21 @@ describe('RunOutputArchiver progress step streaming', () => {
       },
       'foreground',
     )
-    expect(streamBatches).toHaveLength(0)
+    await archiver.admitEvent(
+      {
+        agentId: 'codex',
+        type: 'text.delta',
+        turnId: 'turn-1',
+        outputId: 'out-1',
+        text: 'world',
+      },
+      'foreground',
+    )
+    expect(streamBatches).toHaveLength(1)
+    expect(archiver.foregroundBuffer.diagnostics().pendingItems).toBe(1)
+    published.length = 0
 
-    // Admit run.steps.updated -> must NOT flush buffered text and must publish progress=true
+    // Admit run.steps.updated -> must NOT flush pending cooldown text and must publish progress=true
     await archiver.admitEvent(
       {
         agentId: 'codex',
@@ -106,7 +118,8 @@ describe('RunOutputArchiver progress step streaming', () => {
       },
       'foreground',
     )
-    expect(streamBatches).toHaveLength(0)
+    expect(streamBatches).toHaveLength(1)
+    expect(archiver.foregroundBuffer.diagnostics().pendingItems).toBe(1)
     expect(appliedEvents).toEqual([{ type: 'run.steps.updated', archive: false }])
     expect(published).toEqual([{ label: 'fg:run.steps.updated', progress: true }])
 

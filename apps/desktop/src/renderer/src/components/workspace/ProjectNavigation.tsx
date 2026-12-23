@@ -43,7 +43,7 @@ import { sessionGroupNameSchema } from '@pact/contracts'
 
 import type { RemoteControlFlow } from '../../app/useRemoteControl'
 import type { SettingsPage } from './SettingsNavigation'
-import type { SessionWorkspaceFlow } from './useSessionWorkspace'
+import type { QuickCreatingTarget, SessionWorkspaceFlow } from './useSessionWorkspace'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
@@ -95,7 +95,7 @@ interface ProjectNavigationProps {
   adding: boolean
   archivingProjectId?: string | undefined
   renamingProjectId?: string | undefined
-  quickCreatingProjectId?: string | undefined
+  quickCreating?: QuickCreatingTarget | undefined
   archivingSessionId?: string | undefined
   selectedSessionId?: string | undefined
   updateAvailable?: boolean
@@ -215,7 +215,7 @@ export function ProjectNavigation({
   adding,
   archivingProjectId,
   renamingProjectId,
-  quickCreatingProjectId,
+  quickCreating,
   archivingSessionId,
   selectedSessionId,
   platform,
@@ -490,7 +490,8 @@ export function ProjectNavigation({
   const remoteCatalog = remoteControl?.remoteCatalog
   const remoteSidebar = useRemoteSidebarController({
     remoteControl,
-    quickCreatingProjectId,
+    quickCreating,
+    creating: workspace.creating,
     archivingProjectId,
     archivingSessionId,
     onToggleCollapseKey: (collapseKey) => {
@@ -1101,7 +1102,7 @@ export function ProjectNavigation({
     let content: React.ReactNode
     if (target.kind === 'project') {
       const projectActionsPending = Boolean(
-        renamingProjectId || archivingProjectId || quickCreatingProjectId,
+        renamingProjectId || archivingProjectId || quickCreating || workspace.creating,
       )
       content = (
         <SidebarProjectMenuItems
@@ -1110,7 +1111,7 @@ export function ProjectNavigation({
           actionsPending={projectActionsPending}
           archiving={archivingProjectId === target.project.id}
           showCustomNewSession={Boolean(target.project.hasCustomSessionDefaults)}
-          disableNewSessionCustom={Boolean(quickCreatingProjectId)}
+          disableNewSessionCustom={Boolean(quickCreating || workspace.creating)}
           onNewSessionCustom={() => {
             closeMenu(false)
             onStartSession(target.project.id, undefined, { forceForm: true })
@@ -1150,7 +1151,7 @@ export function ProjectNavigation({
       const page = navigation?.projects[group.projectId]?.groups
       content = (
         <SidebarGroupMenuItems
-          busy={busy}
+          busy={busy || Boolean(quickCreating || workspace.creating)}
           canMoveUp={group.position > 0}
           canMoveDown={Boolean(page?.nextCursor || page?.groups.at(-1)?.id !== group.id)}
           onEdit={() => {
@@ -1415,7 +1416,8 @@ export function ProjectNavigation({
                   attributes={attributes}
                   remoteControl={remoteControl}
                   selectedSessionId={selectedSessionId}
-                  quickCreatingProjectId={quickCreatingProjectId}
+                  quickCreating={quickCreating}
+                  creating={workspace.creating}
                   archivingProjectId={archivingProjectId}
                   archivingSessionId={archivingSessionId}
                   peerDrag={peerDrag}
@@ -1454,9 +1456,17 @@ export function ProjectNavigation({
                     editing={editingProjectId === project.id}
                     menuOpen={menu?.key === row.key}
                     saving={renamingProjectId === project.id}
-                    creatingSession={quickCreatingProjectId === project.id}
+                    creatingSession={Boolean(
+                      quickCreating &&
+                      quickCreating.hostKey === 'local' &&
+                      quickCreating.projectId === project.id &&
+                      !quickCreating.groupId,
+                    )}
                     actionsPending={Boolean(
-                      renamingProjectId || archivingProjectId || quickCreatingProjectId,
+                      renamingProjectId ||
+                      archivingProjectId ||
+                      quickCreating ||
+                      workspace.creating,
                     )}
                     onToggle={() => {
                       if (collapsed) expandProject(project.id)
@@ -1483,6 +1493,12 @@ export function ProjectNavigation({
             }
             if (row.kind === 'group') {
               const { group, collapsed } = row
+              const creatingInGroup = Boolean(
+                quickCreating &&
+                quickCreating.hostKey === 'local' &&
+                quickCreating.projectId === group.projectId &&
+                quickCreating.groupId === group.id,
+              )
               const current =
                 collapsed &&
                 sessions.some(
@@ -1495,6 +1511,8 @@ export function ProjectNavigation({
                   className="pact-nav-group-heading group/group relative ml-group h-11 pt-2"
                   data-group-menu={group.id}
                   data-menu-open={menu?.key === row.key || undefined}
+                  data-creating={creatingInGroup || undefined}
+                  aria-busy={creatingInGroup || undefined}
                   data-drop-project={group.projectId}
                   data-drop-group={group.id}
                   data-drop-collapsed={collapsed}
@@ -1511,14 +1529,17 @@ export function ProjectNavigation({
                     type="button"
                     data-nav-primary
                     aria-expanded={!collapsed}
+                    aria-busy={creatingInGroup || undefined}
                     aria-label={
-                      collapsed
-                        ? current
-                          ? t('nav.group.expand_current_aria', { name: group.name })
-                          : t('nav.group.expand_aria', { name: group.name })
-                        : current
-                          ? t('nav.group.collapse_current_aria', { name: group.name })
-                          : t('nav.group.collapse_aria', { name: group.name })
+                      creatingInGroup
+                        ? t('nav.group.creating_session_aria', { name: group.name })
+                        : collapsed
+                          ? current
+                            ? t('nav.group.expand_current_aria', { name: group.name })
+                            : t('nav.group.expand_aria', { name: group.name })
+                          : current
+                            ? t('nav.group.collapse_current_aria', { name: group.name })
+                            : t('nav.group.collapse_aria', { name: group.name })
                     }
                     className="flex h-8 w-full min-w-0 touch-pan-y select-none items-center gap-1.5 rounded-xl px-2 text-left text-caption font-medium transition-colors duration-150 pr-8"
                     onContextMenu={(event) =>
@@ -1542,12 +1563,33 @@ export function ProjectNavigation({
                     <span className="min-w-0 truncate" title={group.name}>
                       {group.name}
                     </span>
-                    {current && (
+                    {creatingInGroup ? (
+                      <span
+                        className="ml-auto flex shrink-0 items-center gap-1.5"
+                        data-testid="group-creating-indicator"
+                      >
+                        {current ? (
+                          <span className="text-[10px] opacity-80">
+                            {t('nav.group.current_badge')}
+                          </span>
+                        ) : null}
+                        <LoaderCircle
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 animate-spin text-focus"
+                          strokeWidth={2}
+                        />
+                      </span>
+                    ) : current ? (
                       <span className="ml-auto shrink-0 text-[10px] opacity-80">
                         {t('nav.group.current_badge')}
                       </span>
-                    )}
+                    ) : null}
                   </button>
+                  {creatingInGroup ? (
+                    <output className="sr-only">
+                      {t('nav.group.creating_session_aria', { name: group.name })}
+                    </output>
+                  ) : null}
                   <div className="pointer-events-none absolute right-0.5 top-2.5 opacity-0 transition-opacity duration-150 ease-out group-hover/group:pointer-events-auto group-hover/group:opacity-100 group-focus-within/group:pointer-events-auto group-focus-within/group:opacity-100 group-data-[menu-open=true]/group:pointer-events-auto group-data-[menu-open=true]/group:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
                     {menuButton(
                       row.key,
@@ -1941,6 +1983,7 @@ function ProjectNavigationHeader({
     <div
       className="pact-nav-project-header group/project-header relative flex h-9 items-center gap-1 rounded-xl pl-0.5 pr-1 transition-colors duration-150 hover:bg-row-hover data-[menu-open=true]:bg-row-hover"
       data-menu-open={menuOpen || undefined}
+      data-creating={creatingSession || undefined}
     >
       <button
         ref={rowButtonRef}
@@ -1965,13 +2008,15 @@ function ProjectNavigationHeader({
         </span>
         <span className="pact-nav-fade-title min-w-0 flex-1 truncate pr-1">{project.name}</span>
       </button>
-      <div className="pointer-events-none absolute right-1 top-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 ease-out group-hover/project-header:pointer-events-auto group-hover/project-header:opacity-100 group-focus-within/project-header:pointer-events-auto group-focus-within/project-header:opacity-100 group-data-[menu-open=true]/project-header:pointer-events-auto group-data-[menu-open=true]/project-header:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+      <div className="pointer-events-none absolute right-1 top-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 ease-out group-hover/project-header:pointer-events-auto group-hover/project-header:opacity-100 group-focus-within/project-header:pointer-events-auto group-focus-within/project-header:opacity-100 group-data-[menu-open=true]/project-header:pointer-events-auto group-data-[menu-open=true]/project-header:opacity-100 group-data-[creating=true]/project-header:pointer-events-auto group-data-[creating=true]/project-header:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
         <button
           className="grid size-7 place-items-center rounded-lg text-tertiary transition-colors duration-150 hover:bg-row-hover hover:text-primary disabled:cursor-wait disabled:opacity-55"
           type="button"
           aria-label={t('nav.project.new_session_aria', { name: project.name })}
           title={t('nav.project.new_session_title')}
           disabled={actionsPending}
+          data-busy={creatingSession || undefined}
+          aria-busy={creatingSession || undefined}
           onClick={onStartSession}
         >
           {creatingSession ? (

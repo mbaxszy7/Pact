@@ -467,7 +467,7 @@ export class SessionWorkspace {
 
   async create(input: SessionCreateInput): Promise<RpcResult<SessionCatalogChange>> {
     const project = this.projects.find(input.projectId)
-    if (!project) {
+    if (!project || project.archivedAt) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
     }
     if (this.pendingCreation !== undefined) {
@@ -487,6 +487,55 @@ export class SessionWorkspace {
           },
         }
       }
+      if ('useProjectDefaults' in input) {
+        const snapshot = await this.defaultSettings.validateProjectDefaultsForQuickCreate(
+          input.projectId,
+        )
+        if (!snapshot.ok) return snapshot
+        const { settings } = snapshot.value
+
+        // Keep the final checks and the repository transaction in one synchronous turn.
+        const currentProject = this.projects.find(input.projectId)
+        if (!currentProject || currentProject.archivedAt) {
+          return { ok: false, error: { code: 'VALIDATION', message: 'Project no longer exists.' } }
+        }
+        const current = this.defaultSettings.readCustomProjectDefaultsSnapshot(
+          input.projectId,
+          snapshot.value,
+        )
+        if (!current.ok) return current
+        if (
+          settings.permissionMode === 'full' &&
+          this.defaultSettings.effectiveDefaultPermissionMode(input.projectId) !== 'full'
+        ) {
+          return {
+            ok: false,
+            error: { code: 'VALIDATION', message: 'Full access requires explicit confirmation.' },
+          }
+        }
+        const disabled = this.defaultSettings.findDisabledAgentForSettings(settings)
+        if (disabled) {
+          return { ok: false, error: buildAgentDisabledError(disabled, 'VALIDATION') }
+        }
+        const created = this.decorateChange(
+          this.sessions.create(
+            {
+              id: input.sessionId,
+              projectId: input.projectId,
+              title: 'New session',
+              createdAt: new Date().toISOString(),
+            },
+            settings,
+            input.groupId ?? null,
+            input.expectedGroupRevision,
+            undefined,
+            { confirmedFullAccess: false },
+          ),
+        )
+        this.publishCatalogPush({ kind: 'session-change', change: created, created: true })
+        return { ok: true, value: created }
+      }
+
       const effectiveDefaultPermission =
         typeof this.defaultSettings.effectiveDefaultPermissionMode === 'function'
           ? this.defaultSettings.effectiveDefaultPermissionMode(input.projectId)
@@ -504,6 +553,7 @@ export class SessionWorkspace {
       const validation = await this.defaultSettings.validateSettings(
         input.settings,
         project.directoryPath,
+        { allowCache: !input.saveAsProjectDefaults },
       )
       if (!validation.ok) return validation
       const createdAt = new Date().toISOString()
@@ -839,7 +889,7 @@ export class SessionWorkspace {
     const validation = await this.defaultSettings.validateSettings(
       input.settings,
       context.value.projectDirectory,
-      { existingRoles: context.value.session.settings.roles },
+      { allowCache: false, existingRoles: context.value.session.settings.roles },
     )
     if (!validation.ok) return validation
     const resolvedCatalogs = validation.value.modelCatalogs

@@ -404,6 +404,9 @@ describe('M5-2: ProjectNavigation F1/F2 guards', () => {
       setGroup,
       prepareCreation: vi.fn<SessionWorkspaceFlow['prepareCreation']>(async () => undefined),
       create: vi.fn<SessionWorkspaceFlow['create']>(async () => undefined),
+      createWithProjectDefaults: vi.fn<SessionWorkspaceFlow['createWithProjectDefaults']>(
+        async () => ({ ok: false, reason: 'error' }),
+      ),
       setPinned: vi.fn<SessionWorkspaceFlow['setPinned']>(async () => undefined),
       rename: vi.fn<SessionWorkspaceFlow['rename']>(async () => true),
       archive: vi.fn<SessionWorkspaceFlow['archive']>(async () => true),
@@ -740,6 +743,9 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
       modelCatalogs,
     }))
     const create = vi.fn<SessionWorkspaceFlow['create']>(async () => createdSession)
+    const createWithProjectDefaults = vi.fn<SessionWorkspaceFlow['createWithProjectDefaults']>(
+      async () => ({ ok: true, session: createdSession }),
+    )
     const retainSelected = vi.fn<SessionWorkspaceFlow['retainSelected']>()
     const workspaceStub: SessionWorkspaceFlow = {
       catalog: undefined,
@@ -772,6 +778,7 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
       setGroup: vi.fn<SessionWorkspaceFlow['setGroup']>(async () => undefined),
       prepareCreation,
       create,
+      createWithProjectDefaults,
       setPinned: vi.fn<SessionWorkspaceFlow['setPinned']>(async () => undefined),
       rename: vi.fn<SessionWorkspaceFlow['rename']>(async () => true),
       archive: vi.fn<SessionWorkspaceFlow['archive']>(async () => true),
@@ -821,35 +828,44 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
       { wrapper },
     )
 
-    // 1. Direct one-click create skips SessionCreationView and passes groupId through
+    // 1. Direct one-click create skips SessionCreationView & prepareCreation and passes groupId through
     await act(async () => {
       await result.current.startSessionCreation(projectId, groupId)
     })
     expect(result.current.creatingProjectId).toBeUndefined()
-    expect(create).toHaveBeenCalledWith(
+    expect(prepareCreation).not.toHaveBeenCalled()
+    expect(createWithProjectDefaults).toHaveBeenCalledWith(
       projectId,
-      projectOverrideSettings,
       groupId,
-      undefined,
-      undefined,
-      undefined,
+      expect.objectContaining({ targetHostKey: 'local' }),
     )
     expect(setSelectedSessionId).toHaveBeenCalledWith(createdSession.id)
 
     // 2. If direct create fails (e.g. CLI unavailable), falls back cleanly to SessionCreationView form
-    create.mockResolvedValueOnce(undefined)
+    createWithProjectDefaults.mockResolvedValueOnce({
+      ok: false,
+      reason: 'error',
+      error: new Error('Lead CLI unavailable'),
+    })
     await act(async () => {
       await result.current.startSessionCreation(projectId, groupId)
     })
     expect(result.current.creatingProjectId).toBe(projectId)
     expect(result.current.creatingGroupId).toBe(groupId)
+    expect(prepareCreation).toHaveBeenCalledWith(
+      projectId,
+      undefined,
+      expect.objectContaining({ preserveActionError: true }),
+    )
     expect(result.current.creationEditorState?.defaultsSource).toBe('project')
 
     // 3. forceForm: true opens SessionCreationView without auto-creating
+    createWithProjectDefaults.mockClear()
     create.mockClear()
     await act(async () => {
       await result.current.startSessionCreation(projectId, undefined, { forceForm: true })
     })
+    expect(createWithProjectDefaults).not.toHaveBeenCalled()
     expect(create).not.toHaveBeenCalled()
     expect(result.current.creatingProjectId).toBe(projectId)
   })
@@ -916,6 +932,9 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
       setGroup: vi.fn<SessionWorkspaceFlow['setGroup']>(async () => undefined),
       prepareCreation: vi.fn<SessionWorkspaceFlow['prepareCreation']>(async () => undefined),
       create: vi.fn<SessionWorkspaceFlow['create']>(async () => undefined),
+      createWithProjectDefaults: vi.fn<SessionWorkspaceFlow['createWithProjectDefaults']>(
+        async () => ({ ok: false, reason: 'error' }),
+      ),
       setPinned,
       rename: vi.fn<SessionWorkspaceFlow['rename']>(async () => true),
       archive: vi.fn<SessionWorkspaceFlow['archive']>(async () => true),

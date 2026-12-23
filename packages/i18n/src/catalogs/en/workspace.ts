@@ -23,6 +23,7 @@ export const enWorkspaceCatalog = {
   'workspace.ready.subtitle':
     'Create a shared workspace for Claude Code, Codex, Antigravity, and you.',
   'workspace.ready.new_session': 'New Session',
+  'workspace.ready.creating_session': 'Creating…',
   'workspace.loading_projects': 'Loading projects',
 
   // Conversation, panel, and root error boundaries
@@ -153,6 +154,7 @@ export const enWorkspaceCatalog = {
   'nav.group.expand_current_aria': 'Expand {name}, current Session',
   'nav.group.collapse_current_aria': 'Collapse {name}, current Session',
   'nav.group.current_badge': 'Current',
+  'nav.group.creating_session_aria': 'Creating Session in {name}',
   'nav.session.worktree_aria': '{title} · Worktree {branch}',
   'nav.session.worktree_title': '{title} · Worktree: {branch}',
   'nav.session.archive_aria': 'Archive Session {title}',
@@ -236,6 +238,16 @@ export const enWorkspaceCatalog = {
   'session_create.title': 'Create a Session',
   'session_create.subtitle':
     'Start with your defaults or customize settings for this Session in {project}.',
+  'session_create.target_group': 'Group: {name}',
+  'session_create.loading_models': 'Preparing available models…',
+  'session_create.error.project_defaults_inactive':
+    'Project custom session defaults are no longer active.',
+  'session_create.error.project_defaults_validation_failed':
+    'Project session defaults could not be validated.',
+  'session_create.error.previous_create_recovered':
+    'A previous unconfirmed Session was recovered and added to the sidebar. Review it or try creating again.',
+  'session_create.error.unconfirmed_capacity_reached':
+    'Too many unconfirmed Session creations are pending verification. Check an existing project before creating another Session.',
   'session_create.starting_settings': 'Starting settings',
   'session_create.use_defaults_title': 'Use App defaults',
   'session_create.use_defaults_desc': 'Start with your saved defaults',

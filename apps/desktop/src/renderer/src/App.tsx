@@ -197,6 +197,7 @@ function App(): React.JSX.Element {
     {
       isRemoteActive: remoteControl.isRemoteActive,
       activeHostKey: remoteControl.activeHostKey,
+      getActiveHostKey: remoteControl.getActiveHostKey,
       onRemoteSessionChange: remoteControl.upsertRemoteSession,
       onRemoteCatalogChange: remoteControl.applyRemoteSessionCatalogChange,
       onRemoteSessionDeleted: remoteControl.removeRemoteSession,
@@ -239,9 +240,13 @@ function App(): React.JSX.Element {
     onNotice: notifications.showToast,
     remoteContext: {
       activeHostKey: remoteControl.activeHostKey,
+      getActiveHostKey: remoteControl.getActiveHostKey,
       isRemoteActive: remoteControl.isRemoteActive,
       remoteProjects: remoteControl.remoteCatalog?.projects ?? [],
       onRemoteSessionCreated: remoteControl.upsertRemoteSession,
+      onRemoteGroupReveal: remoteControl.revealRemoteGroup,
+      onRemoteProjectDefaultsReset: (hostId, projectId) =>
+        remoteControl.setRemoteProjectCustomDefaults(hostId, projectId, false),
     },
   })
 
@@ -716,7 +721,11 @@ function App(): React.JSX.Element {
         ? remoteControl.remoteCatalog.projects.find((item) => item.id === projectId)
         : undefined
     const isQuickCreate = Boolean(!options?.forceForm && targetProject?.hasCustomSessionDefaults)
-    const admission = sessionSettings.acquireRemoteCreationAdmission(projectId, isQuickCreate)
+    const targetHostKey = `remote:${hostId}`
+    const admission = sessionSettings.acquireRemoteCreationAdmission(
+      { projectId, groupId, hostKey: targetHostKey },
+      isQuickCreate,
+    )
     if (!admission) return
     void (async () => {
       try {
@@ -724,8 +733,10 @@ function App(): React.JSX.Element {
         if (!activated || admission.epoch !== presence.userSelectionEpochRef.current) return
         await sessionSettings.startSessionCreation(projectId, groupId, {
           ...options,
-          targetHostKey: `remote:${hostId}`,
+          targetHostKey,
           preAcquiredEpoch: admission.epoch,
+          preAcquiredQuickLock: isQuickCreate,
+          releaseAdmission: admission.release,
           ...(targetProject ? { targetProject } : {}),
         })
       } finally {
@@ -735,6 +746,7 @@ function App(): React.JSX.Element {
   }
 
   const switchToLocalHost = (): void => {
+    presence.beginUserSelection()
     setReturningFromRemote(true)
     void remoteControl.activateHost(null)
     setSelectedSessionId(undefined)
@@ -1745,7 +1757,7 @@ function App(): React.JSX.Element {
           selectedSessionId={selectedSessionId}
           selectedProjectId={selectedProjectId}
           creatingProjectId={sessionSettings.creatingProjectId}
-          quickCreatingProjectId={sessionSettings.quickCreatingProjectId}
+          quickCreating={sessionSettings.quickCreating}
           creatingGroupId={sessionSettings.creatingGroupId}
           creationEditorState={sessionSettings.creationEditorState}
           creationLoading={sessionSettings.creationLoading}
@@ -1917,7 +1929,7 @@ function App(): React.JSX.Element {
                 !options?.forceForm && localProject?.hasCustomSessionDefaults,
               )
               const admission = sessionSettings.acquireRemoteCreationAdmission(
-                projectId,
+                { projectId, groupId, hostKey: 'local' },
                 isQuickCreate,
               )
               if (!admission) return
@@ -1932,6 +1944,8 @@ function App(): React.JSX.Element {
                     ...options,
                     targetHostKey: 'local',
                     preAcquiredEpoch: admission.epoch,
+                    preAcquiredQuickLock: isQuickCreate,
+                    releaseAdmission: admission.release,
                     ...(localProject ? { targetProject: localProject } : {}),
                   })
                 } finally {

@@ -1,4 +1,4 @@
-import { ArrowLeft, SlidersHorizontal, Sparkles } from 'lucide-react'
+import { ArrowLeft, LoaderCircle, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { useEffect, useState } from 'react'
 
 import {
@@ -15,6 +15,7 @@ import {
   type RuntimeAgentId,
   type RuntimePreparation,
   type SessionCreateWorktreeInput,
+  type SessionGroupColor,
 } from '@pact/contracts'
 
 import type { SessionCreateOptions } from './useSessionWorkspace'
@@ -48,6 +49,7 @@ const unavailableCatalog = (agentId: RuntimeAgentId): AgentModelCatalog => ({
 
 interface SessionCreationViewProps {
   project: Project
+  targetGroup?: { readonly name: string; readonly color: SessionGroupColor } | undefined
   editorState?: DefaultSessionSettingsEditorState | undefined
   runtimePreparation?: RuntimePreparation | undefined
   loading: boolean
@@ -68,6 +70,7 @@ interface SessionCreationViewProps {
 
 export function SessionCreationView({
   project,
+  targetGroup,
   editorState,
   runtimePreparation,
   loading,
@@ -216,10 +219,31 @@ export function SessionCreationView({
             <p className="mt-group max-w-[66ch] text-body leading-relaxed text-secondary">
               {t('session_create.subtitle', { project: project.name })}
             </p>
+            {targetGroup ? (
+              <div
+                className="mt-3 inline-flex items-center gap-2 rounded-full border border-border bg-surface-raised px-2.5 py-1 text-caption font-medium text-secondary"
+                data-group-color={targetGroup.color}
+                data-testid="session-create-target-group"
+              >
+                <span
+                  aria-hidden="true"
+                  className="pact-nav-group-dot size-2 shrink-0 rounded-full"
+                />
+                <span>{t('session_create.target_group', { name: targetGroup.name })}</span>
+              </div>
+            ) : null}
           </header>
 
           {loading && !editorState ? (
             <div className="space-y-group py-section" aria-busy="true">
+              <p className="inline-flex items-center gap-2 text-caption text-secondary">
+                <LoaderCircle
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 animate-spin text-tertiary"
+                  strokeWidth={2}
+                />
+                <span>{t('session_create.loading_models')}</span>
+              </p>
               <div className="h-24 animate-pulse rounded-card bg-surface-muted" />
               <div className="h-40 animate-pulse rounded-card bg-surface-muted" />
             </div>

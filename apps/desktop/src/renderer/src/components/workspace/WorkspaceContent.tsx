@@ -111,11 +111,23 @@ function WorkspaceContent({
     const activeCreationHostKey = props.remoteControl?.isRemoteActive
       ? props.remoteControl.activeHostKey
       : 'local'
+    const creatingGroup = props.creatingGroupId
+      ? activeCreationHostKey.startsWith('remote:')
+        ? props.remoteControl?.remoteCatalog?.groups?.find(
+            (group) => group.projectId === creatingProject.id && group.id === props.creatingGroupId,
+          )
+        : props.sessionWorkspace.catalog?.navigation?.projects[
+            creatingProject.id
+          ]?.groups?.groups.find((group) => group.id === props.creatingGroupId)
+      : undefined
     return (
       <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
         <SessionCreationView
           key={`${activeCreationHostKey}:${creatingProject.id}`}
           project={creatingProject}
+          targetGroup={
+            creatingGroup ? { name: creatingGroup.name, color: creatingGroup.color } : undefined
+          }
           targetHostKey={activeCreationHostKey}
           editorState={props.creationEditorState}
           runtimePreparation={props.runtimePreparation}
@@ -328,10 +340,20 @@ function WorkspaceContent({
     )
   }
   if (activeProject) {
+    const activeHostKey = props.remoteControl?.isRemoteActive
+      ? props.remoteControl.activeHostKey
+      : 'local'
+    const creatingReadySession = Boolean(
+      props.quickCreating &&
+      props.quickCreating.hostKey === activeHostKey &&
+      props.quickCreating.projectId === activeProject.id &&
+      !props.quickCreating.groupId,
+    )
     return (
       <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
         <ProjectReadyState
           project={activeProject}
+          creating={creatingReadySession}
           error={props.sessionError}
           onCreate={() => props.onStartSession(activeProject.id)}
           onRetry={props.onRetrySessions}

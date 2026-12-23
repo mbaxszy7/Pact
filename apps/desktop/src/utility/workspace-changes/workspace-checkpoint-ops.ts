@@ -120,6 +120,19 @@ export async function stageSessionCheckpointRef(params: {
   )
 }
 
+export function findPrunableSessionCheckpoints(
+  repository: WorkspaceChangesRepository,
+  verifiedRoot: VerifiedGitRoot,
+  sessionId: string,
+  extraProtectedIds?: ReadonlySet<string>,
+): SessionCheckpointRecord[] {
+  return repository.findPrunableCheckpoints(sessionId, SESSION_CHECKPOINT_RETENTION, {
+    rootDevice: verifiedRoot.rootDevice,
+    rootInode: verifiedRoot.rootInode,
+    ...(extraProtectedIds?.size ? { extraProtectedIds } : {}),
+  })
+}
+
 export async function pruneSessionCheckpoints(params: {
   readonly repository: WorkspaceChangesRepository
   readonly lockPool: GitLockPool
@@ -127,14 +140,13 @@ export async function pruneSessionCheckpoints(params: {
   readonly sessionId: string
   readonly signal: AbortSignal
   readonly extraProtectedIds?: ReadonlySet<string>
+  readonly prunable?: readonly SessionCheckpointRecord[]
   readonly onChangeSetsUpdated?: (summaries: WorkspaceChangeSet[]) => void
 }): Promise<void> {
   const { repository, lockPool, verifiedRoot, sessionId, signal, extraProtectedIds } = params
-  const prunable = repository.findPrunableCheckpoints(sessionId, SESSION_CHECKPOINT_RETENTION, {
-    rootDevice: verifiedRoot.rootDevice,
-    rootInode: verifiedRoot.rootInode,
-    ...(extraProtectedIds?.size ? { extraProtectedIds } : {}),
-  })
+  const prunable =
+    params.prunable ??
+    findPrunableSessionCheckpoints(repository, verifiedRoot, sessionId, extraProtectedIds)
   if (signal.aborted) return
   const gitRefs = await listCheckpointRefsForSession(verifiedRoot.topLevel, sessionId, signal, {
     priority: 'background',

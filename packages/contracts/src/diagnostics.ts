@@ -456,6 +456,16 @@ export const delegationSettlementMetadataSchema = z.strictObject({
 export type DelegationSettlementMetadata = z.infer<typeof delegationSettlementMetadataSchema>
 
 export const diagnosticEventSchema = z.strictObject({
+  sendTiming: z
+    .strictObject({
+      freshnessMs: boundedCount.optional(),
+      writesStartMs: boundedCount.optional(),
+      adapterMs: boundedCount.optional(),
+      readOnlyBaselineMs: boundedCount.optional(),
+      turnStartedMs: boundedCount.optional(),
+      firstDeltaMs: boundedCount.optional(),
+    })
+    .optional(),
   capacity: z
     .strictObject({
       resource: z.enum(['execution', 'adapter', 'provider']),

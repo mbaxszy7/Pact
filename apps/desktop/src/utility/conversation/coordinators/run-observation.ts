@@ -505,9 +505,9 @@ export function createRunObservation(
           }
         }
       },
-      onPreparationWait: (active) => {
-        if (stillOwned() && !core.disposed)
-          core.liveProjection.setRunPreparing(run.sessionId, run.id, active)
+      onPreparationWait: (waiting) => {
+        if (stillOwned() && !core.disposed && (!waiting || !owner.foregroundExited))
+          core.liveProjection.setRunPreparing(run.sessionId, run.id, waiting, 'occupied_wait')
       },
       commitOccupiedForkRebind: createCommitOccupiedForkRebind(
         core,
