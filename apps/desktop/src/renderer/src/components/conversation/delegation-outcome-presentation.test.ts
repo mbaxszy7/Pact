@@ -433,4 +433,32 @@ describe('delegation-outcome-presentation (M6 exhaustive bilingual catalog & 6-p
     expect(target?.id).toBe(holdId)
     expect(en('conversation.delegation.resume_reason_workspace_record')).toBeTruthy()
   })
+
+  it('decouples pre-start DECLINE_CODE_KEYS from Lead auto-resume copy while preserving RESUME_FAILURE_CODE_KEYS (04b02c02 R05)', () => {
+    const decoupledCodes = [
+      'workspace_record_failed',
+      'background_work_active',
+      'background_work_unconfirmed',
+      'native_recovery_required',
+      'loop_breaker_paused',
+    ] as const
+    const en = createI18n('en').t
+    const zh = createI18n('zh-Hans').t
+
+    for (const code of decoupledCodes) {
+      expect(DECLINE_CODE_KEYS[code]).not.toContain('resume_reason_')
+      expect(RESUME_FAILURE_CODE_KEYS[code]).toContain('resume_reason_')
+
+      const enDecline = localizeDeclineCode(code, en)
+      const zhDecline = localizeDeclineCode(code, zh)
+      expect(enDecline).not.toMatch(/Lead resumption|resuming Lead|Retry once it finishes/i)
+      expect(zhDecline).not.toMatch(/主 Agent 自动续跑|重试继续主 Agent|完成后可重试继续/)
+
+      // Resume banner copy remains intact and distinct from pre-start decline copy.
+      const enResume = localizeResumeFailureCode(code, en)
+      const zhResume = localizeResumeFailureCode(code, zh)
+      expect(enResume).not.toBe(enDecline)
+      expect(zhResume).not.toBe(zhDecline)
+    }
+  })
 })

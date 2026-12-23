@@ -1705,6 +1705,12 @@ export const enConversationCatalog = {
     'Workspace changes could not be recorded safely.',
   'conversation.delegation.decline.background_effects_uncertain':
     'Previous background work effects could not be confirmed.',
+  'conversation.delegation.decline.background_work_active':
+    'Blocked from starting because active background work is still running.',
+  'conversation.delegation.decline.native_recovery_required':
+    'Blocked from starting until pending native recovery is resolved.',
+  'conversation.delegation.decline.loop_breaker_paused':
+    'Blocked from starting because repeated failures paused automatic delegation.',
   'conversation.delegation.decline.specialist_tail_unavailable':
     'Specialist output could not be retrieved after completion.',
   'conversation.delegation.decline.specialist_execution_failed':

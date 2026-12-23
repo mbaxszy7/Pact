@@ -506,3 +506,168 @@ test('writable role edits enforce Git session approval, 6/6 limit, non-Git Undo 
     await fixture.dispose()
   }
 })
+
+async function ensurePreStartRowExpanded(row: ReturnType<Page['locator']>): Promise<void> {
+  const toggle = row.getByRole('button')
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+    await toggle.click()
+  }
+}
+
+test('pre-start cancelled delegations render decoupled decline copy in both en and zh-Hans without Lead-resume wording', async () => {
+  test.setTimeout(120_000)
+  const fixture = await createRuntimeFixture({ mode: 'deterministic' })
+  const gitDir = await fixture.createProjectDirectory('decline-copy-check', true)
+  await initGitCommit(gitDir)
+
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  const advisorRole = defaultBuiltInAdvisorRole('claude')
+  const seededIds: Record<
+    'background_work_active' | 'native_recovery_required' | 'loop_breaker_paused',
+    string
+  > = {
+    background_work_active: '',
+    native_recovery_required: '',
+    loop_breaker_paused: '',
+  }
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Decline Copy Project',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Cancelled Decline Copy', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [advisorRole],
+      },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+    const session = db.sessionRepository.find(sessionId)!
+    const sessionAdvisorRole = session.settings.roles.find((role) => role.slug === 'advisor')!
+    for (const declineCode of [
+      'background_work_active',
+      'native_recovery_required',
+      'loop_breaker_paused',
+    ] as const) {
+      const started = db.conversationRepository.beginRun({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: `Check ${declineCode}`,
+        expectedCommentsRevision: db.conversationRepository.read(sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: session.settingsRevision,
+        model: null,
+        effort: null,
+        route: { type: 'primary', agentId: 'claude' },
+      })
+      const enq = db.conversationRepository.enqueueRoleDelegation({
+        sessionId,
+        parentRunId: started.run.id,
+        rootUserMessageId: started.run.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: `Verify ${declineCode} copy`,
+        doneCriteria: 'Copy verified',
+        expectedRole: sessionAdvisorRole,
+      })
+      if (!enq.ok) throw new Error(`Expected enqueue ok, got ${enq.code}`)
+      const turnId = `turn-${started.run.id.slice(0, 8)}`
+      db.conversationRepository.applyEvent(sessionId, started.run.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId,
+      })
+      db.conversationRepository.applyEvent(sessionId, started.run.id, {
+        type: 'text.completed',
+        agentId: 'claude',
+        turnId,
+        outputId: `${started.run.id}:answer`,
+        text: `Delegated for ${declineCode}.`,
+      })
+      db.conversationRepository.applyEvent(sessionId, started.run.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId,
+        outcome: 'completed',
+      })
+      db.conversationRepository.recordNativeEffects(started.run.id, 'settled')
+      db.conversationRepository.settleDelegatedSpecialistRun({
+        delegationId: enq.delegationId,
+        status: 'cancelled',
+        declineCode,
+      })
+      seededIds[declineCode] = enq.delegationId
+    }
+  } finally {
+    db.close()
+  }
+
+  let app: ElectronApplication | undefined
+  try {
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const page = await app.firstWindow()
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+    await page.getByRole('button', { name: 'Cancelled Decline Copy', exact: true }).click()
+
+    const bgRow = page.locator(
+      `[data-pact-pre-start-delegation="${seededIds.background_work_active}"]`,
+    )
+    const recRow = page.locator(
+      `[data-pact-pre-start-delegation="${seededIds.native_recovery_required}"]`,
+    )
+    const loopRow = page.locator(
+      `[data-pact-pre-start-delegation="${seededIds.loop_breaker_paused}"]`,
+    )
+    await ensurePreStartRowExpanded(bgRow)
+    await ensurePreStartRowExpanded(recRow)
+    await ensurePreStartRowExpanded(loopRow)
+
+    await expect(bgRow).toContainText(
+      'Blocked from starting because active background work is still running.',
+    )
+    await expect(bgRow).not.toContainText('Lead resumption')
+    await expect(recRow).toContainText(
+      'Blocked from starting until pending native recovery is resolved.',
+    )
+    await expect(loopRow).toContainText(
+      'Blocked from starting because repeated failures paused automatic delegation.',
+    )
+    await page.screenshot({ path: test.info().outputPath('decline-copy-en.png') })
+
+    // Switch live to zh-Hans and inspect localized pre-start decline copy in Electron.
+    await page.getByRole('button', { name: /^(?:Open settings|Settings\b)/u }).click()
+    await page.getByRole('button', { name: 'Appearance', exact: true }).click()
+    await page.getByRole('combobox', { name: 'Language' }).selectOption('zh-Hans')
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hans')
+    await page.getByRole('button', { name: '返回应用' }).click()
+
+    await ensurePreStartRowExpanded(bgRow)
+    await ensurePreStartRowExpanded(recRow)
+    await ensurePreStartRowExpanded(loopRow)
+    await expect(bgRow).toContainText('因仍有后台任务运行受阻，未能启动。')
+    await expect(bgRow).not.toContainText('主 Agent 自动续跑')
+    await expect(recRow).toContainText('因需先处理待定的原生会话恢复，未能启动。')
+    await expect(loopRow).toContainText('因连续失败触发自动委派暂停，未能启动。')
+    await page.screenshot({ path: test.info().outputPath('decline-copy-zh-Hans.png') })
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})

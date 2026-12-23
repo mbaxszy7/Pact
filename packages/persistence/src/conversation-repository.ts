@@ -1873,12 +1873,14 @@ export class ConversationRepository extends ConversationContextReader {
     sessionId: string,
     agentId?: RuntimeAgentId,
     excludePendingFanoutBatchId?: string | null,
+    excludeRunIds?: readonly string[],
   ): AgentRun | undefined {
     return nativeControlQueries.unsettledColdNativeRun(
       this.host,
       sessionId,
       agentId,
       excludePendingFanoutBatchId,
+      excludeRunIds,
     )
   }
 

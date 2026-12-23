@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import type { AgentRunInput } from '@pact/agent-runtime'
+import type { AgentAdapter, AgentRunInput } from '@pact/agent-runtime'
 import type {
   ConversationSendInput,
   SessionIssues,
@@ -40,6 +40,7 @@ import {
 } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from './conversation-runtime-core.js'
+import type { NativeObservation } from './conversation-types.js'
 import type {
   ReadOnlyGitSnapshot,
   ReadOnlyGitSubmoduleEntry,
@@ -62,6 +63,7 @@ import {
 import { workspaceIdentity, overlaps } from './coordinators/workspace-write-lease-coordinator'
 import { CrossAgentContextBroker } from './cross-agent-context-broker.js'
 import { PactPeerToolServer } from './pact-peer-tool-server.js'
+import { RunOutputArchiver, type RunOutputArchiverHost } from './run-output-archiver.js'
 
 interface TurnDirective {
   readonly delegate?: {
@@ -7217,5 +7219,454 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       ),
     ).toEqual({ state: 'pending', deliveryRunId: null })
     expect(repo.getRoleDelegation(delId)?.resumeClaimedAt).toBeNull()
+  }, 25_000)
+
+  it('04b02c02 (R01-R04): defers queued read-only delegations during post-terminal exit drain, resumes after settlement, and fails closed on real/unconfirmed/shadowed blockers', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      gitRepo: true,
+    })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const repo = f.db.conversationRepository
+    const session = f.db.sessionRepository.find(f.sessionId)!
+    const advisorRole = session.settings.roles.find((r) => r.slug === 'advisor')!
+    const now = new Date().toISOString()
+
+    const beginAndCompleteLeadWithDelegation = (
+      label: string,
+      goal: string,
+      doneCriteria: string,
+    ) => {
+      const started = repo.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: label,
+        expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: session.settingsRevision,
+        model: null,
+        effort: null,
+        route: { type: 'primary', agentId: 'claude' },
+      })
+      const enq = repo.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: started.run.id,
+        rootUserMessageId: started.run.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal,
+        doneCriteria,
+        expectedRole: advisorRole,
+      })
+      if (!enq.ok) throw new Error(`Expected enqueue ok, got ${enq.code}`)
+      const turnId = `turn-${started.run.id.slice(0, 8)}`
+      repo.applyEvent(f.sessionId, started.run.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId,
+      })
+      repo.applyEvent(f.sessionId, started.run.id, {
+        type: 'text.completed',
+        agentId: 'claude',
+        turnId,
+        outputId: `${started.run.id}:answer`,
+        text: 'Delegating batch',
+      })
+      repo.applyEvent(f.sessionId, started.run.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId,
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(started.run.id, 'settled')
+      return { parent: started.run, delegationId: enq.delegationId }
+    }
+
+    const makeMockObservation = (params: {
+      runId: string
+      executorId: string
+      work?: 'working' | 'stoppable' | undefined
+      draining?: boolean | undefined
+      omitDrainingPredicate?: boolean
+      agentId?: 'claude' | 'agy'
+    }): NativeObservation => {
+      const agentId = params.agentId ?? 'claude'
+      const adapter: AgentAdapter = {
+        id: agentId,
+        executorId: params.executorId,
+        hasLiveBackgroundWork: (rid?: string, eid?: string) =>
+          (!rid || rid === params.runId) && (!eid || eid === params.executorId),
+        backgroundWork: () => params.work,
+        ...(params.omitDrainingPredicate
+          ? {}
+          : {
+              isPostTerminalDraining: (rid: string, eid: string) =>
+                rid === params.runId && eid === params.executorId && params.draining === true,
+            }),
+        probe: async () => ({ id: agentId, available: true }),
+        run: async function* () {
+          yield* [] as NormalizedAgentEvent[]
+        },
+        dispose: async () => undefined,
+      }
+      const noopPatch = () => repo.metadataPatch(f.sessionId)
+      const archiverHost: RunOutputArchiverHost = {
+        run: { id: params.runId, sessionId: f.sessionId, agentId, bindingGeneration: 1 },
+        peerAssistanceAllowed: true,
+        isOwned: () => true,
+        isDisposed: () => false,
+        ownsCurrentControl: () => true,
+        ownsAdmittedForegroundBatch: () => false,
+        isRunEnded: () => true,
+        applyStreamBatch: noopPatch,
+        applyEvent: noopPatch,
+        completeAnswer: async () => noopPatch(),
+        recordNativeEvidence: noopPatch,
+        recordOutputFailure: noopPatch,
+        settleKnownNativeEnding: noopPatch,
+        recordWorkflowPlan: () => undefined,
+        recordWorkflowReview: () => undefined,
+        publish: () => undefined,
+        observeNormalizedDelta: () => undefined,
+        markInjectedCutoffs: () => undefined,
+        reconcileCompletedCollaboration: () => undefined,
+        observeUncertainEffects: () => undefined,
+      }
+      return {
+        generation: randomUUID(),
+        sessionId: f.sessionId,
+        adapter,
+        archiver: new RunOutputArchiver(archiverHost),
+        observationController: new AbortController(),
+        foregroundExited: true,
+        released: Promise.resolve(),
+        markReleased: () => undefined,
+      }
+    }
+
+    // Seed Batch B parent with 2 read-only delegations so rowB gets a real non-null fanoutBatchId.
+    const startedB = repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Batch B parent',
+      expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: session.settingsRevision,
+      model: null,
+      effort: null,
+      route: { type: 'primary', agentId: 'claude' },
+    })
+    const enqB1 = repo.enqueueRoleDelegation({
+      sessionId: f.sessionId,
+      parentRunId: startedB.run.id,
+      rootUserMessageId: startedB.run.userMessageId,
+      nativeCallId: randomUUID(),
+      roleSlug: 'advisor',
+      goal: 'Read-only Batch B check 1',
+      doneCriteria: 'Report clean',
+      expectedRole: advisorRole,
+    })
+    const enqB2 = repo.enqueueRoleDelegation({
+      sessionId: f.sessionId,
+      parentRunId: startedB.run.id,
+      rootUserMessageId: startedB.run.userMessageId,
+      nativeCallId: randomUUID(),
+      roleSlug: 'advisor',
+      goal: 'Read-only Batch B check 2',
+      doneCriteria: 'Report clean',
+      expectedRole: advisorRole,
+    })
+    if (!enqB1.ok || !enqB2.ok) throw new Error('Expected Batch B sibling enqueues ok')
+    const turnBId = `turn-${startedB.run.id.slice(0, 8)}`
+    repo.applyEvent(f.sessionId, startedB.run.id, {
+      type: 'turn.started',
+      agentId: 'claude',
+      turnId: turnBId,
+    })
+    repo.applyEvent(f.sessionId, startedB.run.id, {
+      type: 'text.completed',
+      agentId: 'claude',
+      turnId: turnBId,
+      outputId: `${startedB.run.id}:answer`,
+      text: 'Delegating batch B',
+    })
+    repo.applyEvent(f.sessionId, startedB.run.id, {
+      type: 'turn.completed',
+      agentId: 'claude',
+      turnId: turnBId,
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(startedB.run.id, 'settled')
+    const parentB = startedB.run
+    const delBId = enqB1.delegationId
+    const batchAId = randomUUID()
+    const rowB = repo.getRoleDelegation(delBId)!
+    expect(rowB.fanoutBatchId).toBeTruthy()
+
+    // R01 + R04: Batch A cold Claude specialist finished foreground & is draining process exit (proven_read_only, nativeEffectsState=pending).
+    const coldAId = randomUUID()
+    const coldAExec = randomUUID()
+    f.db.drizzle.run(sql`
+      INSERT INTO agent_runs (
+        id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+        run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+        fanout_batch_id, executor_id, status, dispatch_phase, native_outcome, native_effects_state,
+        control_disposition, attempt_count, settings_revision, binding_generation, created_at, updated_at
+      ) VALUES (
+        ${coldAId}, ${f.sessionId}, ${parentB.userMessageId}, 'claude', ${advisorRole.id}, 'advisor', 'Advisor',
+        'delegated_specialist', 'read_only', 'ephemeral_cold', 'clean_brief', 'read_only',
+        ${batchAId}, ${coldAExec}, 'completed', 'ended', 'completed', 'pending',
+        'retained', 1, ${session.settingsRevision}, 1, '2026-12-23T04:08:00.000Z', '2026-12-23T04:08:00.000Z'
+      )
+    `)
+    const obsA = makeMockObservation({
+      runId: coldAId,
+      executorId: coldAExec,
+      work: undefined,
+      draining: true,
+    })
+    core.nativeObservations.set(coldAId, obsA)
+
+    // Cross-batch read_only MUST return deferred (NEVER blocked and NEVER clear).
+    expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+      kind: 'deferred',
+      reason: 'background_work_active',
+    })
+    core.delegations.reconcilePendingSessions()
+    await new Promise((done) => setTimeout(done, 40))
+    expect(repo.getRoleDelegation(delBId)?.status).toBe('queued_on_turn')
+
+    // F2 guard: While coldA is still in activeExecutions (ending foreground archiver.drain window),
+    // cross-batch read_only MUST still defer (when draining) or block (when stoppable) — NEVER clear!
+    const coldARun = repo.findRun(coldAId)!
+    core.activeExecutions.add({
+      run: coldARun,
+      deliveryPossible: true,
+      abortController: new AbortController(),
+    })
+    try {
+      expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+        kind: 'deferred',
+        reason: 'background_work_active',
+      })
+      core.nativeObservations.set(
+        coldAId,
+        makeMockObservation({
+          runId: coldAId,
+          executorId: coldAExec,
+          work: 'stoppable',
+          draining: false,
+        }),
+      )
+      expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+        kind: 'blocked',
+        reason: 'background_work_active',
+      })
+      core.nativeObservations.set(coldAId, obsA)
+    } finally {
+      core.activeExecutions.deleteByRunId(coldAId)
+    }
+
+    // R03d + F1 guard: olderOrphanPending (T1) -> deadUnknownCold (T2) -> drainingColdA (T3) sandwich
+    // MUST prioritize pending over dead unknown in SQLite LIMIT 1 and stay blocked both during and after drain!
+    const olderOrphanColdId = randomUUID()
+    const deadUnknownColdId = randomUUID()
+    f.db.drizzle.run(sql`
+      INSERT INTO agent_runs (
+        id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+        run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+        fanout_batch_id, status, dispatch_phase, native_outcome, native_effects_state,
+        control_disposition, attempt_count, settings_revision, binding_generation, created_at, updated_at
+      ) VALUES
+        (${olderOrphanColdId}, ${f.sessionId}, ${parentB.userMessageId}, 'claude', ${advisorRole.id}, 'advisor', 'Advisor',
+         'delegated_specialist', 'read_only', 'ephemeral_cold', 'clean_brief', 'read_only',
+         NULL, 'completed', 'ended', 'completed', 'pending',
+         'retained', 1, ${session.settingsRevision}, 1, '2026-12-23T04:07:00.000Z', '2026-12-23T04:07:00.000Z'),
+        (${deadUnknownColdId}, ${f.sessionId}, ${parentB.userMessageId}, 'claude', ${advisorRole.id}, 'advisor', 'Advisor',
+         'delegated_specialist', 'read_only', 'ephemeral_cold', 'clean_brief', 'read_only',
+         NULL, 'completed', 'ended', 'completed', 'unknown',
+         'retained', 1, ${session.settingsRevision}, 1, '2026-12-23T04:07:30.000Z', '2026-12-23T04:07:30.000Z')
+    `)
+    expect(
+      repo.unsettledColdNativeRun(f.sessionId, undefined, rowB.fanoutBatchId, [coldAId])?.id,
+    ).toBe(olderOrphanColdId)
+    expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+      kind: 'blocked',
+      reason: 'background_work_active',
+    })
+    // Even if draining coldA settles while olderOrphanPending + deadUnknownCold remain, MUST stay blocked (never clear)!
+    core.nativeObservations.delete(coldAId)
+    repo.recordNativeEffects(coldAId, 'settled', 'native_observation_released')
+    expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+      kind: 'blocked',
+      reason: 'background_work_active',
+    })
+    // F1 part 2: Same-batch live unknown cold run shadowed by external deadUnknownCold MUST still block via listLiveBackgroundOwners.
+    f.db.drizzle.run(sql`DELETE FROM agent_runs WHERE id=${olderOrphanColdId}`)
+    const sameBatchLiveUnknownId = randomUUID()
+    const sameBatchUnknownExec = randomUUID()
+    f.db.drizzle.run(sql`
+      INSERT INTO agent_runs (
+        id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+        run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+        fanout_batch_id, executor_id, status, dispatch_phase, native_outcome, native_effects_state,
+        control_disposition, attempt_count, settings_revision, binding_generation, created_at, updated_at
+      ) VALUES (
+        ${sameBatchLiveUnknownId}, ${f.sessionId}, ${parentB.userMessageId}, 'claude', ${advisorRole.id}, 'advisor', 'Advisor',
+        'delegated_specialist', 'read_only', 'ephemeral_cold', 'clean_brief', 'read_only',
+        ${rowB.fanoutBatchId}, ${sameBatchUnknownExec}, 'completed', 'ended', 'completed', 'unknown',
+        'retained', 1, ${session.settingsRevision}, 1, '2026-12-23T04:07:10.000Z', '2026-12-23T04:07:10.000Z'
+      )
+    `)
+    core.nativeObservations.set(
+      sameBatchLiveUnknownId,
+      makeMockObservation({
+        runId: sameBatchLiveUnknownId,
+        executorId: sameBatchUnknownExec,
+        work: undefined,
+        draining: false,
+      }),
+    )
+    expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+      kind: 'blocked',
+      reason: 'background_work_active',
+    })
+    core.nativeObservations.delete(sameBatchLiveUnknownId)
+    f.db.drizzle.run(
+      sql`DELETE FROM agent_runs WHERE id IN (${sameBatchLiveUnknownId}, ${deadUnknownColdId})`,
+    )
+    // Restore coldA as pending+draining for subsequent assertions.
+    repo.recordNativeEffects(coldAId, 'pending')
+    core.nativeObservations.set(coldAId, obsA)
+    expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+      kind: 'deferred',
+      reason: 'background_work_active',
+    })
+
+    // R03a: Real stoppable background work on Batch A MUST strictly block (not defer, not clear).
+    core.nativeObservations.set(
+      coldAId,
+      makeMockObservation({
+        runId: coldAId,
+        executorId: coldAExec,
+        work: 'stoppable',
+        draining: false,
+      }),
+    )
+    expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+      kind: 'blocked',
+      reason: 'background_work_active',
+    })
+
+    // R03b: AGY backgroundUnconfirmed (work=undefined, no isPostTerminalDraining predicate) MUST strictly block.
+    core.nativeObservations.set(
+      coldAId,
+      makeMockObservation({
+        runId: coldAId,
+        executorId: coldAExec,
+        work: undefined,
+        omitDrainingPredicate: true,
+        agentId: 'agy',
+      }),
+    )
+    expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({
+      kind: 'blocked',
+      reason: 'background_work_active',
+    })
+
+    // R01 recovery: Batch A finishes draining -> settled + observation deleted -> Batch B is now clear and launches!
+    core.nativeObservations.delete(coldAId)
+    repo.recordNativeEffects(coldAId, 'settled', 'native_observation_released')
+    expect(core.gate.delegationBackgroundAdmission(rowB, 'read')).toEqual({ kind: 'clear' })
+    core.collaboration.schedulePendingRoutedContinuations()
+    await vi.waitFor(
+      () => {
+        const updated = repo.getRoleDelegation(delBId)
+        expect(updated?.status).not.toBe('queued_on_turn')
+        expect(updated?.status).not.toBe('cancelled')
+      },
+      { timeout: 10_000 },
+    )
+
+    // R02: Persistent Claude binding.lastRunId in post-terminal exit drain MUST return deferred (exemptRunIds in hasBlockedContext).
+    const persistentDrainExec = randomUUID()
+    const persistentDrainRunId = randomUUID()
+    const nativeSessionId = randomUUID()
+    const { parent: parentC, delegationId: delCId } = beginAndCompleteLeadWithDelegation(
+      'Batch C parent',
+      'Deferred behind persistent draining run',
+      'Deferred',
+    )
+    const rowC = repo.getRoleDelegation(delCId)!
+
+    f.db.drizzle.run(sql`
+      INSERT INTO agent_runs (
+        id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+        run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+        executor_id, native_session_id, status, dispatch_phase, native_outcome, native_effects_state,
+        control_disposition, attempt_count, settings_revision, binding_generation, created_at, updated_at
+      ) VALUES (
+        ${persistentDrainRunId}, ${f.sessionId}, ${parentC.userMessageId}, 'claude', 'lead', 'lead', 'Lead',
+        'ordinary', 'write', 'persistent', 'incremental_handoff', 'write',
+        ${persistentDrainExec}, ${nativeSessionId}, 'completed', 'ended', 'completed', 'pending',
+        'retained', 1, ${session.settingsRevision}, 1, ${now}, ${now}
+      )
+    `)
+    f.db.drizzle.run(sql`
+      INSERT OR REPLACE INTO native_agent_contexts (
+        session_id, role_id, agent_id, native_session_id, binding_generation, last_run_id,
+        continuation_state, state, updated_at
+      ) VALUES (
+        ${f.sessionId}, 'lead', 'claude', ${nativeSessionId}, 1, ${persistentDrainRunId},
+        'ready', 'active', ${now}
+      )
+    `)
+    core.nativeObservations.set(
+      persistentDrainRunId,
+      makeMockObservation({
+        runId: persistentDrainRunId,
+        executorId: persistentDrainExec,
+        work: undefined,
+        draining: true,
+      }),
+    )
+    try {
+      expect(core.gate.delegationBackgroundAdmission(rowC, 'read')).toEqual({
+        kind: 'deferred',
+        reason: 'background_work_active',
+      })
+      // Flipping draining -> false (e.g. awaiting_wake / unconfirmed) immediately fails closed to blocked.
+      core.nativeObservations.set(
+        persistentDrainRunId,
+        makeMockObservation({
+          runId: persistentDrainRunId,
+          executorId: persistentDrainExec,
+          work: undefined,
+          draining: false,
+        }),
+      )
+      expect(core.gate.delegationBackgroundAdmission(rowC, 'read')).toEqual({
+        kind: 'blocked',
+        reason: 'background_work_active',
+      })
+    } finally {
+      core.nativeObservations.delete(persistentDrainRunId)
+      repo.recordNativeEffects(persistentDrainRunId, 'settled', 'native_observation_released')
+    }
   }, 25_000)
 })

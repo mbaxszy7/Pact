@@ -1524,6 +1524,10 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.delegation.decline.workspace_archived': '因会话已归档，该任务已取消。',
   'conversation.delegation.decline.workspace_changes_record_failed': '工作区文件改动未能安全记录。',
   'conversation.delegation.decline.background_effects_uncertain': '先前的后台任务影响未能确认。',
+  'conversation.delegation.decline.background_work_active': '因仍有后台任务运行受阻，未能启动。',
+  'conversation.delegation.decline.native_recovery_required':
+    '因需先处理待定的原生会话恢复，未能启动。',
+  'conversation.delegation.decline.loop_breaker_paused': '因连续失败触发自动委派暂停，未能启动。',
   'conversation.delegation.decline.specialist_tail_unavailable': '专家结束后未能读取最终结论。',
   'conversation.delegation.decline.specialist_execution_failed': '专家执行失败，未能完成核查。',
   'conversation.delegation.decline.windows_codex_sandbox_blocked':

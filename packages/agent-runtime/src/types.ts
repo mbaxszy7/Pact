@@ -106,6 +106,12 @@ export interface AgentAdapter {
   /** Resolves once any unconfirmed closing native processes owned by this adapter exit. */
   whenPhysicallyReleased?(): Promise<void> | undefined
   isBackgroundWakeRunning?(runId: string, executorId: string): boolean
+  /**
+   * True only while this exact live executor has already observed its foreground terminal
+   * outcome, has no active/unconfirmed background work, wake, or pending permission wait,
+   * and is only draining process exit / cleanup before releasing ownership.
+   */
+  isPostTerminalDraining?(runId: string, executorId: string): boolean
   backgroundWriteCapable?(runId: string, executorId: string): boolean | undefined
   /** Observable work retained by this exact executor after its root reply ends. */
   backgroundWork?(runId: string, executorId: string): 'working' | 'stoppable' | undefined

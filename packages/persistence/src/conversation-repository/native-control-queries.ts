@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, ne, notInArray, or, sql } from 'drizzle-orm'
 import { createHash } from 'node:crypto'
 
 import {
@@ -1427,6 +1427,7 @@ export function unsettledColdNativeRun(
   sessionId: string,
   agentId?: RuntimeAgentId,
   excludePendingFanoutBatchId?: string | null,
+  excludeRunIds?: readonly string[],
 ): AgentRun | undefined {
   const row = repo.database
     .select(publicRunColumns)
@@ -1440,6 +1441,7 @@ export function unsettledColdNativeRun(
         isNull(agentRuns.forkSourceRunId),
         inArray(agentRuns.status, ['completed', 'failed', 'interrupted', 'recovering']),
         inArray(agentRuns.nativeEffectsState, ['pending', 'unknown']),
+        ...(excludeRunIds?.length ? [notInArray(agentRuns.id, [...excludeRunIds])] : []),
         ...(excludePendingFanoutBatchId
           ? [
               or(
@@ -1451,7 +1453,11 @@ export function unsettledColdNativeRun(
           : []),
       ),
     )
-    .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
+    .orderBy(
+      sql`CASE WHEN ${agentRuns.nativeEffectsState} = 'pending' THEN 0 ELSE 1 END`,
+      desc(agentRuns.createdAt),
+      desc(sql`${agentRuns}.rowid`),
+    )
     .limit(1)
     .get()
   return row ? repo.toRun(row) : undefined

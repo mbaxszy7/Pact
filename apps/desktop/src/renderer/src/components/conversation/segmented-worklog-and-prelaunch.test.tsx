@@ -318,7 +318,12 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     )
     const buttons = screen.getAllByRole('button')
     fireEvent.click(buttons[buttons.length - 1]!)
-    expect(screen.getByText(/paused automatic Lead resumption/i)).toBeTruthy()
+    expect(
+      screen.getByText(
+        /Blocked from starting because repeated failures paused automatic delegation/i,
+      ),
+    ).toBeTruthy()
+    expect(screen.queryByText(/Lead resumption/i)).toBeNull()
     unmountCodeOnly()
 
     const messages: ConversationMessage[] = [

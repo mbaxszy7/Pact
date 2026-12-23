@@ -212,6 +212,11 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     return owner?.executorId !== executorId || owner.isWakeRunning()
   }
 
+  isPostTerminalDraining(runId: string, executorId: string): boolean {
+    const owner = this.runtime.backgroundRuns.get(runId)
+    return owner?.executorId === executorId && owner.isPostTerminalDraining()
+  }
+
   hasExecutor(executorId: string, runId?: string): boolean {
     if (runId) return this.runtime.backgroundRuns.get(runId)?.executorId === executorId
     return [...this.runtime.backgroundRuns.values()].some(
