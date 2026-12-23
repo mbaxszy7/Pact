@@ -948,6 +948,25 @@ export class AgyTurnInteractionRouter {
     const isExecutionStillOwned = (): boolean => this.isExecutionOwned(interactionMeta)
 
     if (method === 'session/request_permission') {
+      const delegatedWfStage = this.host.input.promptEnvelope.delegatedWorkflowSources?.stage
+      const hasFrozenDelegatedWf = Boolean(
+        delegatedWfStage && !['implement', 'repair', 'collaborate'].includes(delegatedWfStage),
+      )
+      const hasWorkflowStage = Boolean(
+        this.host.input.promptEnvelope.collaboration ||
+        this.host.input.promptEnvelope.collaborationAuthorization,
+      )
+      const allowStrictReadOnlyLocalReads =
+        this.host.readOnlyStage &&
+        !this.host.roleReadOnly &&
+        !this.host.planModeStage &&
+        !this.host.askOnlyStage &&
+        !hasWorkflowStage &&
+        !hasFrozenDelegatedWf &&
+        !this.host.input.isSideChat &&
+        this.host.input.permissionMode === 'full' &&
+        this.host.input.runPurpose !== 'incremental_triage' &&
+        this.host.input.runPurpose !== 'delegation_clarification'
       this.host.runtime.projector
         .handlePermissionRequest({
           connection,
@@ -970,6 +989,7 @@ export class AgyTurnInteractionRouter {
           onBrainPlanWriteApproved: this.host.onBrainPlanWriteApproved,
           readOnlyStage: this.host.readOnlyStage,
           roleReadOnly: this.host.roleReadOnly,
+          allowStrictReadOnlyLocalReads,
           planModeStage: this.host.planModeStage,
           permissionMode: this.host.permissionMode,
           permissionWait,

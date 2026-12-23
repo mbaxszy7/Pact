@@ -1557,6 +1557,8 @@ export const enConversationCatalog = {
   'conversation.issue.session_checking.title': 'Checking {agent} session',
   'conversation.issue.task_stopped.title': '{agent} task stopped',
   'conversation.issue.task_stopped.reason': 'This task was stopped. You can continue below.',
+  'conversation.notice.empty_completed_reply':
+    'The previous turn finished without a visible reply. Session context is kept — send a message to continue.',
   'conversation.notice.interrupted_network':
     'Connection interrupted before a complete reply arrived. Session context is kept — send a message to continue.',
   'conversation.notice.interrupted_unconfirmed':

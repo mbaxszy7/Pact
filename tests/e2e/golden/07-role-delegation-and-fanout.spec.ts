@@ -11,6 +11,11 @@ import {
   defaultBuiltInAdvisorRole,
 } from '../../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
+import {
+  agentRuns,
+  conversationMessages,
+  nativeAgentContexts,
+} from '../../../packages/persistence/src/schema/index.js'
 import { quitPact } from '../native-quit.js'
 import { ReadonlyFixtureDatabase } from '../readonly-fixture-database.js'
 import { createRuntimeFixture, test } from '../runtime-fixture.js'
@@ -666,6 +671,194 @@ test('pre-start cancelled delegations render decoupled decline copy in both en a
     await expect(recRow).toContainText('因需先处理待定的原生会话恢复，未能启动。')
     await expect(loopRow).toContainText('因连续失败触发自动委派暂停，未能启动。')
     await page.screenshot({ path: test.info().outputPath('decline-copy-zh-Hans.png') })
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('2537c664 notice E2E: empty completed reply renders localized neutral notice in en/zh-Hans without interrupted_network, and zero-prose delegating Lead renders zero false notice', async () => {
+  test.setTimeout(120_000)
+  const fixture = await createRuntimeFixture({ mode: 'deterministic' })
+  const dir = await fixture.createProjectDirectory('empty-reply-e2e', false)
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const emptySessionId = randomUUID()
+  const delegatingSessionId = randomUUID()
+  const createdAt = '2026-12-23T08:26:51.000Z'
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Notice Regression Project',
+      directoryPath: dir,
+      kind: 'directory',
+      createdAt,
+    })
+    const advisorRole = defaultBuiltInAdvisorRole('claude')
+    db.sessionRepository.create(
+      { id: emptySessionId, projectId, title: 'Empty Completed Reply Session', createdAt },
+      { lead: { agentId: 'claude', model: null, effort: null }, roles: [advisorRole] },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+    db.sessionRepository.create(
+      { id: delegatingSessionId, projectId, title: 'Zero Prose Delegating Session', createdAt },
+      { lead: { agentId: 'claude', model: null, effort: null }, roles: [advisorRole] },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+    const emptyUserMsg = randomUUID()
+    const emptyRunId = randomUUID()
+    db.drizzle
+      .insert(agentRuns)
+      .values({
+        id: emptyRunId,
+        sessionId: emptySessionId,
+        userMessageId: emptyUserMsg,
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        contextMode: 'incremental_handoff',
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        nativeSessionId: 'native-empty-1',
+        nativeTurnId: 'turn-empty-1',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        dispatchPhase: 'ended',
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run()
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: emptyUserMsg,
+        sessionId: emptySessionId,
+        runId: emptyRunId,
+        role: 'user',
+        content: 'Trigger empty completed turn',
+        state: 'complete',
+        sequence: 0,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      .run()
+    db.drizzle
+      .insert(nativeAgentContexts)
+      .values({
+        sessionId: emptySessionId,
+        agentId: 'claude',
+        roleId: 'lead',
+        nativeSessionId: 'native-empty-1',
+        bindingGeneration: 1,
+        state: 'active',
+        continuationState: 'ready',
+        lastRunId: emptyRunId,
+        updatedAt: createdAt,
+      })
+      .run()
+
+    const delSession = db.sessionRepository.find(delegatingSessionId)!
+    const delAdvisor = delSession.settings.roles.find((r) => r.slug === 'advisor')!
+    const startedDel = db.conversationRepository.beginRun({
+      sessionId: delegatingSessionId,
+      clientMessageId: randomUUID(),
+      content: 'Delegate silently',
+      expectedCommentsRevision:
+        db.conversationRepository.read(delegatingSessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'claude',
+      roleId: 'lead',
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: delSession.settingsRevision,
+      model: null,
+      effort: null,
+      route: { type: 'primary', agentId: 'claude' },
+    })
+    const delEnq = db.conversationRepository.enqueueRoleDelegation({
+      sessionId: delegatingSessionId,
+      parentRunId: startedDel.run.id,
+      rootUserMessageId: startedDel.run.userMessageId,
+      nativeCallId: 'call-del-1',
+      roleSlug: 'advisor',
+      goal: 'Check diff',
+      doneCriteria: 'Done',
+      expectedRole: delAdvisor,
+    })
+    if (!delEnq.ok) throw new Error(`Expected enqueue ok, got ${delEnq.code}`)
+    db.conversationRepository.applyEvent(delegatingSessionId, startedDel.run.id, {
+      type: 'turn.started',
+      agentId: 'claude',
+      turnId: 'turn-del-1',
+    })
+    db.conversationRepository.applyEvent(delegatingSessionId, startedDel.run.id, {
+      type: 'turn.completed',
+      agentId: 'claude',
+      turnId: 'turn-del-1',
+      outcome: 'completed',
+    })
+    db.conversationRepository.recordNativeEffects(startedDel.run.id, 'settled')
+    db.drizzle
+      .insert(nativeAgentContexts)
+      .values({
+        sessionId: delegatingSessionId,
+        agentId: 'claude',
+        roleId: 'lead',
+        nativeSessionId: 'native-del-1',
+        bindingGeneration: 1,
+        state: 'active',
+        continuationState: 'ready',
+        lastRunId: startedDel.run.id,
+        updatedAt: createdAt,
+      })
+      .onConflictDoNothing()
+      .run()
+  } finally {
+    db.close()
+  }
+
+  let app: ElectronApplication | undefined
+  try {
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Empty Completed Reply Session', exact: true }).click()
+    await expect(
+      page.getByText(
+        'The previous turn finished without a visible reply. Session context is kept — send a message to continue.',
+      ),
+    ).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByText('Connection interrupted')).toHaveCount(0)
+
+    // Zero-prose delegating Lead session MUST show zero false warning notice!
+    await page.getByRole('button', { name: 'Zero Prose Delegating Session', exact: true }).click()
+    await expect(page.getByText('Delegate silently')).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByText('The previous turn finished without a visible reply')).toHaveCount(
+      0,
+    )
+    await expect(page.getByText('Connection interrupted')).toHaveCount(0)
+
+    // Switch live to zh-Hans and verify localized empty_completed_reply notice
+    await page.getByRole('button', { name: /^(?:Open settings|Settings\b)/u }).click()
+    await page.getByRole('button', { name: 'Appearance', exact: true }).click()
+    await page.getByRole('combobox', { name: 'Language' }).selectOption('zh-Hans')
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hans')
+    await page.getByRole('button', { name: '返回应用' }).click()
+    await page.getByRole('button', { name: 'Empty Completed Reply Session', exact: true }).click()
+    await expect(
+      page.getByText('上一轮执行已结束但未输出可见回复。会话上下文已保留，发送消息即可继续。'),
+    ).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByText('连接中断')).toHaveCount(0)
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

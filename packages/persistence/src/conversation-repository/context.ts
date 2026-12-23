@@ -470,6 +470,7 @@ export interface ConversationRepositoryHost {
   ): AgentRun | undefined
   hasCompleteResponse(runId: string): boolean
   hasCompleteBackgroundReport(runId: string): boolean
+  hasCompleteOutputForSessionIssue(runId: string): boolean
   hasCommittedStop(runId: string): boolean
   hasCommittedUserStop(runId: string): boolean
   bindingHasUnsettledWork(

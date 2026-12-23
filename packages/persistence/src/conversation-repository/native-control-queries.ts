@@ -24,6 +24,7 @@ import { appendAgentEvent } from '../agent-event-journal.js'
 import {
   hasCompletedBackgroundReport,
   hasCompletedRunOutput,
+  hasCompleteOutputForSessionIssue as hasCompleteOutputForSessionIssueQuery,
 } from '../conversation-output-snapshots.js'
 import {
   isPersistentTurnNotSupersededSql,
@@ -268,8 +269,13 @@ export const synthesisBatchSql = sql`(SELECT d.fanout_batch_id FROM agent_event_
     LIMIT 1)`
 
 export function delegationResumeFacts(repo: ConversationRepositoryHost, runId: string) {
-  const row = repo.database.get<{ frozen: number; batchId: string | null }>(sql`
+  const row = repo.database.get<{ frozen: number; wfFrozen: number; batchId: string | null }>(sql`
     SELECT (json_extract(j.payload,'$.strictFrozenResume') IS 1 OR json_extract(j.payload,'$.intentChanged') IS 1) frozen,
+      CASE
+        WHEN json_type(j.payload,'$.workflowOrSideChatFrozenResume') IS NULL
+          THEN (json_extract(j.payload,'$.strictFrozenResume') IS 1 OR json_extract(j.payload,'$.intentChanged') IS 1)
+        ELSE (json_extract(j.payload,'$.workflowOrSideChatFrozenResume') IS 1)
+      END wfFrozen,
       ${synthesisBatchSql} batchId
     FROM agent_runs JOIN agent_event_journal j ON j.run_id=agent_runs.id AND j.session_id=agent_runs.session_id
     WHERE agent_runs.id=${runId} AND agent_runs.run_purpose='delegation_synthesis'
@@ -277,6 +283,7 @@ export function delegationResumeFacts(repo: ConversationRepositoryHost, runId: s
   if (!row) throw new RunOperationConflictError('The Lead resume authorization is unavailable.')
   return {
     strictFrozenResume: Boolean(row.frozen),
+    workflowOrSideChatFrozenResume: Boolean(row.wfFrozen),
     synthesisFanoutBatchId: row.batchId ?? undefined,
   }
 }
@@ -1049,6 +1056,13 @@ export function hasCompleteBackgroundReport(
   runId: string,
 ): boolean {
   return hasCompletedBackgroundReport(repo.database, runId)
+}
+
+export function hasCompleteOutputForSessionIssue(
+  repo: ConversationRepositoryHost,
+  runId: string,
+): boolean {
+  return hasCompleteOutputForSessionIssueQuery(repo.database, runId)
 }
 
 export function bindingHasUnsettledWork(

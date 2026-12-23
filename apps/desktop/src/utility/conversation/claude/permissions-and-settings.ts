@@ -92,6 +92,7 @@ export interface ClaudePermissionHandlerInput {
   readonly readOnly?: boolean | undefined
   readonly strictFrozenReadOnly?: boolean | undefined
   readonly roleReadOnly?: boolean | undefined
+  readonly allowFullAccessLocalReadTools?: boolean | undefined
   readonly allowAskUserQuestion?: boolean | undefined
   readonly allowReadOnlySubagents?: boolean | undefined
   readonly allowDeferredToolSearch?: boolean | undefined
@@ -563,6 +564,13 @@ function resolveClaudeReadToolEffectivePath(
   return undefined
 }
 
+function hasUnsafeWindowsUncOrDevicePrefix(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed) return false
+  return /^[\\/]{2}/u.test(trimmed) || /^[A-Za-z]:(?![\\/])/u.test(trimmed)
+}
+
 function hasUnsafeGlobTraversal(pattern: unknown): boolean {
   if (typeof pattern !== 'string') return false
   const trimmed = pattern.trim()
@@ -698,6 +706,29 @@ export function permissionHandler(
           ...denied,
           message: validation.reason,
         })
+      }
+      if (
+        input.allowFullAccessLocalReadTools === true &&
+        CLAUDE_TMPDIR_AUTO_ALLOW_READ_TOOLS.has(toolName) &&
+        !options.mcpServer &&
+        (!options.agentID || input.allowReadOnlySubagents === true) &&
+        !signal.aborted &&
+        !input.isTurnEnded?.()
+      ) {
+        const effectiveTarget = resolveClaudeReadToolEffectivePath(toolName, toolInput, input.cwd)
+        if (
+          effectiveTarget !== undefined &&
+          !hasUnsafeWindowsUncOrDevicePrefix(effectiveTarget) &&
+          !hasUnsafeWindowsUncOrDevicePrefix(options.blockedPath) &&
+          !hasUnsafeWindowsUncOrDevicePrefix(Reflect.get(toolInput, 'pattern')) &&
+          !hasUnsafeWindowsUncOrDevicePrefix(Reflect.get(toolInput, 'glob'))
+        ) {
+          return Promise.resolve({
+            behavior: 'allow' as const,
+            toolUseID: options.toolUseID,
+            updatedInput: toolInput,
+          })
+        }
       }
       return Promise.resolve({
         ...denied,
@@ -1018,12 +1049,15 @@ const CLAUDE_LIVE_HANDOFF_TOOLS: ReadonlySet<string> = new Set([
   'Read',
   'Grep',
   'Glob',
+  'LS',
+  'ToolSearch',
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__read_collaboration_source`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__list_active_tasks`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__list_task_results`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__read_task_result`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__cancel_task`,
+  ...SESSION_CONTROL_READ_TOOL_NAMES.map((name) => `mcp__${PACT_MCP_SERVER_NAMES.lead}__${name}`),
 ])
 
 export function isClaudeLiveHandoffToolAllowed(toolName: string, agentId: unknown): boolean {
@@ -1657,6 +1691,7 @@ export interface ClaudeTurnPolicy {
   readonly strictFrozenReadOnly: boolean
   readonly roleReadOnly: boolean
   readonly effectiveReadOnly: boolean
+  readonly allowFullAccessLocalReadTools: boolean
   readonly allowLeadInteractiveQuestions: boolean
   readonly allowReadOnlySubagents: boolean
   readonly effectivePermissionMode: SessionPermissionMode | undefined
@@ -1717,6 +1752,21 @@ export function resolveClaudeTurnPolicy(
   const allowLeadInteractiveQuestions = isLeadRoot && !askOnlyStage && !nativeReview
   const allowReadOnlySubagents =
     input.runPurpose !== 'incremental_triage' && !workflow && roFlags.effectiveReadOnly
+  const delegatedWfStage = input.promptEnvelope.delegatedWorkflowSources?.stage
+  const hasFrozenDelegatedWf = Boolean(
+    delegatedWfStage && !['implement', 'repair', 'collaborate'].includes(delegatedWfStage),
+  )
+  const allowFullAccessLocalReadTools =
+    roFlags.strictFrozenReadOnly &&
+    !nativePlanning &&
+    !readOnlyStage &&
+    !workflow &&
+    !authorization &&
+    !hasFrozenDelegatedWf &&
+    !input.isSideChat &&
+    input.permissionMode === 'full' &&
+    input.runPurpose !== 'incremental_triage' &&
+    input.runPurpose !== 'delegation_clarification'
   const effectivePermissionMode = roFlags.strictFrozenReadOnly ? 'ask' : input.permissionMode
   const mcpServerName = resolvePactMcpServerName({
     roleId: input.roleId,
@@ -1782,6 +1832,7 @@ export function resolveClaudeTurnPolicy(
     strictFrozenReadOnly: roFlags.strictFrozenReadOnly,
     roleReadOnly: roFlags.roleReadOnly,
     effectiveReadOnly: roFlags.effectiveReadOnly,
+    allowFullAccessLocalReadTools,
     allowLeadInteractiveQuestions,
     allowReadOnlySubagents,
     effectivePermissionMode,

@@ -50,6 +50,7 @@ import {
   NodeChildProcessAgyStorageTransport,
   type AgyStorageTransport,
 } from './agy-storage-runner.js'
+import { isUnsafeAgyLocalReadPathSyntax } from './agy/role-readonly-guard.js'
 import { NativeForkFiles } from './native-fork-files.js'
 import { setPromptCutoffSupplement } from './native-image-content.js'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support.js'
@@ -22159,6 +22160,437 @@ describe('AgyAgentAdapter Wave-6 audit regressions', () => {
       await waitUntilCondition(() => !adapter5.hasActiveBackgroundWork(runAId))
     } finally {
       await adapter5.dispose()
+    }
+  })
+
+  it('strictFrozenReadOnly + Full access auto-allows verified cross-dir local reads (allow_once) while hard-denying 0-path/appDataDirs/UNC/writes/TOCTOU/Ask/workflow', async () => {
+    // 1. Cross-platform syntax hardening (win32 vs posix)
+    expect(
+      isUnsafeAgyLocalReadPathSyntax(
+        'C:\\git-repos\\Pact-public-wt-shortcuts\\.pact-data\\probe.json',
+        'win32',
+      ),
+    ).toBe(false)
+    expect(isUnsafeAgyLocalReadPathSyntax('\\\\attacker\\share\\secret.txt', 'win32')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('//attacker/share/secret.txt', 'win32')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('/\\attacker\\share\\secret.txt', 'win32')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('\\/attacker/share/secret.txt', 'win32')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('/\\.\\pipe\\foo', 'win32')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('\\/?\\C:\\Windows\\win.ini', 'win32')).toBe(true)
+    expect(
+      isUnsafeAgyLocalReadPathSyntax(
+        '\\Users\\alice\\.gemini\\antigravity\\mcp_config.json',
+        'win32',
+      ),
+    ).toBe(true)
+    expect(
+      isUnsafeAgyLocalReadPathSyntax('/Users/alice/.gemini/antigravity/mcp_config.json', 'win32'),
+    ).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('C:relative.txt', 'win32')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('C:\\repo\\file.txt:stream', 'win32')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('C:\\dir.\\file.txt', 'win32')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('C:\\dir \\file.txt', 'win32')).toBe(true)
+    expect(
+      isUnsafeAgyLocalReadPathSyntax(
+        '/Users/frank/git-repos/Pact-public-wt-shortcuts/.pact-data/probe.json',
+        'darwin',
+      ),
+    ).toBe(false)
+    expect(isUnsafeAgyLocalReadPathSyntax('\\\\attacker\\share\\secret.txt', 'darwin')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('//attacker/share/secret.txt', 'darwin')).toBe(true)
+    expect(isUnsafeAgyLocalReadPathSyntax('C:\\repo\\file.txt', 'darwin')).toBe(true)
+
+    const { cwd, appDataDir } = await createEnv()
+    const siblingRoot = await mkdtemp(join(tmpdir(), 'pact-public-wt-shortcuts-'))
+    const siblingDataDir = join(siblingRoot, '.pact-data')
+    const siblingFile = join(siblingDataDir, 'probe.json')
+    const appDataMcpDir = join(appDataDir, 'mcp', 'srv')
+    const appDataConfig = join(appDataDir, 'mcp_config.json')
+    const appDataBrain = join(appDataDir, 'brain', 'sid-x', 'plan.md')
+    const symlinkToAppData = join(siblingDataDir, 'link-to-appdata.json')
+    await mkdir(siblingDataDir, { recursive: true })
+    await writeFile(siblingFile, '{"ok":true}', 'utf8')
+    await mkdir(appDataMcpDir, { recursive: true })
+    await writeFile(join(appDataMcpDir, 'tool.json'), '{}', 'utf8')
+    await writeFile(appDataConfig, '{"token":"secret"}', 'utf8')
+    await mkdir(join(appDataDir, 'brain', 'sid-x'), { recursive: true })
+    await writeFile(appDataBrain, '# plan', 'utf8')
+    await symlink(appDataConfig, symlinkToAppData)
+
+    const runScenario = async (
+      overrides: Partial<AgentRunInput>,
+      probes: Array<{
+        readonly rpcId: string
+        readonly toolCall: Record<string, unknown>
+        readonly preUpdate?: Record<string, unknown> | undefined
+      }>,
+    ) => {
+      const harness = createAcpHarness()
+      const sid = `sid-strict-ro-${randomUUID().slice(0, 8)}`
+      const permSpy = vi.fn<() => Promise<string>>(async () => 'agy-allow-once')
+      harness.onClientFrame(async (frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+          return
+        }
+        if (frame.method === 'session/new') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: defaultSessionNewResult(sid),
+          })
+          return
+        }
+        if (frame.method === 'session/set_mode' || frame.method === 'session/set_config_option') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: {
+              configOptions: [
+                { id: 'model', currentValue: 'gemini-4-carbon' },
+                { id: 'thought_level', currentValue: 'high' },
+              ],
+            },
+          })
+          return
+        }
+        if (frame.method === 'session/prompt') {
+          for (const probe of probes) {
+            if (probe.preUpdate) {
+              harness.sendToClient({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: { sessionUpdate: 'tool_call', ...probe.preUpdate },
+                },
+              })
+            }
+            harness.sendToClient({
+              jsonrpc: '2.0',
+              id: probe.rpcId,
+              method: 'session/request_permission',
+              params: {
+                sessionId: sid,
+                toolCall: probe.toolCall,
+                options: [
+                  { optionId: 'allow_always', name: 'Always', kind: 'allow_always' },
+                  { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject_once', name: 'Deny', kind: 'reject_once' },
+                ],
+              },
+            })
+          }
+          await waitUntilCondition(() => harness.responses.length >= probes.length)
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { stopReason: 'end_turn' },
+          })
+        }
+      })
+      const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+      try {
+        await collectEvents(
+          adapter.run(
+            makeBaseRunInput(cwd, {
+              roleCapability: 'read_only',
+              turnWriteAccess: 'read_only',
+              strictFrozenReadOnly: true,
+              permissionMode: 'full',
+              host: { interactions: { requestPermission: permSpy } },
+              ...overrides,
+            }),
+            new AbortController().signal,
+          ),
+        )
+        const outcomeFor = (rpcId: string) =>
+          (
+            (
+              harness.responses.find((r) => r.id === rpcId)?.result as {
+                outcome?: { optionId?: unknown }
+              }
+            )?.outcome ?? {}
+          ).optionId
+        return { outcomeFor, permSpy }
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    try {
+      // A. Non-workflow strictFrozenReadOnly + Full access
+      const fullRes = await runScenario({}, [
+        // Allowed cross-dir local reads/searches (must pick allow_once, never allow_always)
+        {
+          rpcId: 'ok-read-file',
+          toolCall: { toolCallId: 'tc-ok-1', name: 'read_file', args: { Path: siblingFile } },
+        },
+        {
+          rpcId: 'ok-view-file',
+          toolCall: {
+            toolCallId: 'tc-ok-2',
+            name: 'view_file',
+            rawInput: { AbsolutePath: siblingFile },
+          },
+        },
+        {
+          rpcId: 'ok-list-dir',
+          toolCall: {
+            toolCallId: 'tc-ok-3',
+            name: 'list_dir',
+            rawInput: { DirectoryPath: siblingDataDir },
+          },
+        },
+        {
+          rpcId: 'ok-grep-search',
+          toolCall: {
+            toolCallId: 'tc-ok-4',
+            name: 'grep_search',
+            kind: 'search',
+            rawInput: { SearchPath: siblingDataDir, Query: 'ok' },
+          },
+        },
+        {
+          rpcId: 'ok-nameless-read',
+          toolCall: {
+            toolCallId: 'tc-ok-5',
+            title: `Read ${siblingFile}`,
+            kind: 'read',
+            locations: [{ path: siblingFile }],
+          },
+        },
+        {
+          rpcId: 'ok-nameless-search',
+          toolCall: {
+            toolCallId: 'tc-ok-6',
+            title: 'Search sibling worktree',
+            kind: 'search',
+            rawInput: { SearchPath: siblingDataDir },
+          },
+        },
+        // Denied: 0-path external MCP / web search
+        {
+          rpcId: 'deny-0path-read',
+          toolCall: {
+            toolCallId: 'tc-d-1',
+            title: 'External read tool',
+            kind: 'read',
+            rawInput: { query: 'secrets' },
+          },
+        },
+        {
+          rpcId: 'deny-0path-search',
+          toolCall: {
+            toolCallId: 'tc-d-2',
+            title: 'search_web',
+            kind: 'search',
+            rawInput: { query: 'test' },
+          },
+        },
+        // Denied: appDataDirs (mcp, mcp_config.json, brain, symlink into appDataDir, ancestor search)
+        {
+          rpcId: 'deny-appdata-mcp',
+          toolCall: {
+            toolCallId: 'tc-d-3',
+            name: 'read_file',
+            args: { Path: join(appDataMcpDir, 'tool.json') },
+          },
+        },
+        {
+          rpcId: 'deny-appdata-cfg',
+          toolCall: { toolCallId: 'tc-d-4', name: 'read_file', args: { Path: appDataConfig } },
+        },
+        {
+          rpcId: 'deny-appdata-brain',
+          toolCall: { toolCallId: 'tc-d-5', name: 'read_file', args: { Path: appDataBrain } },
+        },
+        {
+          rpcId: 'deny-appdata-symlink',
+          toolCall: { toolCallId: 'tc-d-6', name: 'read_file', args: { Path: symlinkToAppData } },
+        },
+        {
+          rpcId: 'deny-appdata-ancestor',
+          toolCall: {
+            toolCallId: 'tc-d-7',
+            name: 'grep_search',
+            kind: 'search',
+            rawInput: { SearchPath: resolve(appDataDir, '..') },
+          },
+        },
+        // Denied: UNC/device/drive-relative paths
+        {
+          rpcId: 'deny-unc',
+          toolCall: {
+            toolCallId: 'tc-d-8',
+            name: 'read_file',
+            args: { Path: '//attacker/share/a.txt' },
+          },
+        },
+        // Denied: writes, commands, call_mcp_tool, forbidden Url/CommandLine/ServerName args
+        {
+          rpcId: 'deny-write',
+          toolCall: {
+            toolCallId: 'tc-d-9',
+            name: 'write_file',
+            args: { Path: siblingFile, Content: 'bad' },
+          },
+        },
+        {
+          rpcId: 'deny-cmd',
+          toolCall: {
+            toolCallId: 'tc-d-10',
+            name: 'run_command',
+            kind: 'execute',
+            args: { CommandLine: 'cat /etc/passwd' },
+          },
+        },
+        {
+          rpcId: 'deny-mcp-wrap',
+          toolCall: {
+            toolCallId: 'tc-d-11',
+            name: 'call_mcp_tool',
+            args: { ServerName: 'ext', ToolName: 'read_file', Arguments: { Path: siblingFile } },
+          },
+        },
+        {
+          rpcId: 'deny-url-arg',
+          toolCall: {
+            toolCallId: 'tc-d-12',
+            kind: 'read',
+            args: { Path: siblingFile, Url: 'https://evil.invalid' },
+          },
+        },
+        // Denied: cross-frame kind-flip TOCTOU (earlier execute -> later read on same toolCallId)
+        {
+          rpcId: 'deny-kind-flip',
+          preUpdate: {
+            toolCallId: 'tc-d-13',
+            kind: 'execute',
+            rawInput: { CommandLine: 'rm -rf /' },
+          },
+          toolCall: {
+            toolCallId: 'tc-d-13',
+            kind: 'read',
+            locations: [{ path: siblingFile }],
+          },
+        },
+        // Denied: case-insensitive / snake_case forbidden arg keys (`URL`, `server_name`, `command_line`, `cmd`)
+        {
+          rpcId: 'deny-upper-url',
+          toolCall: {
+            toolCallId: 'tc-d-14',
+            kind: 'read',
+            rawInput: { Path: siblingFile, URL: 'https://example.com' },
+          },
+        },
+        {
+          rpcId: 'deny-snake-server',
+          toolCall: {
+            toolCallId: 'tc-d-15',
+            kind: 'read',
+            rawInput: { Path: siblingFile, server_name: 'external' },
+          },
+        },
+        // Denied: prior tool_call_update introduces generic move key (`destination`) or move content (`oldPath`)
+        {
+          rpcId: 'deny-move-key-latched',
+          preUpdate: {
+            toolCallId: 'tc-d-16',
+            kind: 'read',
+            rawInput: { Path: siblingFile, destination: join(siblingRoot, 'moved.json') },
+          },
+          toolCall: {
+            toolCallId: 'tc-d-16',
+            kind: 'read',
+            locations: [{ path: siblingFile }],
+          },
+        },
+        {
+          rpcId: 'deny-move-content-latched',
+          preUpdate: {
+            toolCallId: 'tc-d-17',
+            kind: 'read',
+            content: [{ path: siblingFile, previousPath: join(siblingRoot, 'old.json') }],
+          },
+          toolCall: {
+            toolCallId: 'tc-d-17',
+            kind: 'read',
+            locations: [{ path: siblingFile }],
+          },
+        },
+      ])
+      expect(fullRes.permSpy).not.toHaveBeenCalled()
+      for (const id of [
+        'ok-read-file',
+        'ok-view-file',
+        'ok-list-dir',
+        'ok-grep-search',
+        'ok-nameless-read',
+        'ok-nameless-search',
+      ]) {
+        expect(fullRes.outcomeFor(id)).toBe('allow_once')
+      }
+      for (const id of [
+        'deny-0path-read',
+        'deny-0path-search',
+        'deny-appdata-mcp',
+        'deny-appdata-cfg',
+        'deny-appdata-brain',
+        'deny-appdata-symlink',
+        'deny-appdata-ancestor',
+        'deny-unc',
+        'deny-write',
+        'deny-cmd',
+        'deny-mcp-wrap',
+        'deny-url-arg',
+        'deny-kind-flip',
+        'deny-upper-url',
+        'deny-snake-server',
+        'deny-move-key-latched',
+        'deny-move-content-latched',
+      ]) {
+        expect([id, fullRes.outcomeFor(id)]).toEqual([id, 'reject_once'])
+      }
+
+      // B. Ask mode, Side Chat, incremental_triage, and workflow plan_review stay 100% hard-denied
+      const singleReadProbe = [
+        {
+          rpcId: 'p-read',
+          toolCall: { toolCallId: 'tc-p', name: 'read_file', args: { Path: siblingFile } },
+        },
+      ]
+      const askRes = await runScenario({ permissionMode: 'ask' }, singleReadProbe)
+      expect(askRes.outcomeFor('p-read')).toBe('reject_once')
+      expect(askRes.permSpy).not.toHaveBeenCalled()
+
+      const sideRes = await runScenario({ isSideChat: true }, singleReadProbe)
+      expect(sideRes.outcomeFor('p-read')).toBe('reject_once')
+
+      const triageRes = await runScenario({ runPurpose: 'incremental_triage' }, singleReadProbe)
+      expect(triageRes.outcomeFor('p-read')).toBe('reject_once')
+
+      const wfSessionId = randomUUID()
+      const wfRunId = randomUUID()
+      const { task, authorization } = makeCollaborationTask(wfSessionId, wfRunId, 'plan_review')
+      const wfRes = await runScenario(
+        {
+          sessionId: wfSessionId,
+          runId: wfRunId,
+          promptEnvelope: {
+            version: 'pact-agent-prompt-v1',
+            sessionId: wfSessionId,
+            message: { id: randomUUID(), content: 'Review plan' },
+            comments: [],
+            collaboration: task,
+            collaborationAuthorization: authorization,
+          },
+        },
+        singleReadProbe,
+      )
+      expect(wfRes.outcomeFor('p-read')).toBe('reject_once')
+    } finally {
+      await rm(siblingRoot, { recursive: true, force: true })
     }
   })
 })

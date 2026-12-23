@@ -610,6 +610,26 @@ export function projectSessionIssues(
       title = `${name} couldn’t start before sending. Your message wasn’t sent — try again.`
       titleKey = 'conversation.notice.start_failed'
       titleParams = { agent: name }
+    } else if (
+      !blocked &&
+      !lostForeground &&
+      !failed &&
+      !uncertainWork &&
+      !unsettledEffects &&
+      operation?.stage !== 'failed' &&
+      contextHealthy &&
+      !currentFailure &&
+      incomplete &&
+      run?.status === 'completed' &&
+      run.nativeOutcome === 'completed'
+    ) {
+      phase = 'notice'
+      noticeTone = 'neutral'
+      action = 'none'
+      title =
+        'The previous turn finished without a visible reply. Session context is kept — send a message to continue.'
+      titleKey = 'conversation.notice.empty_completed_reply'
+      reason = ''
     } else if (failed || incomplete || blocked || lostForeground) {
       phase = 'notice'
       noticeTone = 'neutral'

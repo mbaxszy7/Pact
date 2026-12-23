@@ -1405,6 +1405,8 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.issue.session_checking.title': '正在检查 {agent} 会话',
   'conversation.issue.task_stopped.title': '{agent} 任务已停止',
   'conversation.issue.task_stopped.reason': '当前任务已停止，你可以直接继续输入。',
+  'conversation.notice.empty_completed_reply':
+    '上一轮执行已结束但未输出可见回复。会话上下文已保留，发送消息即可继续。',
   'conversation.notice.interrupted_network':
     '连接中断，未能收到完整回复。原会话上下文已保留，可直接继续发送。',
   'conversation.notice.interrupted_unconfirmed':

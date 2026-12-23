@@ -479,6 +479,7 @@ export class ClaudeTurnRequest {
         readOnly: this.owner.policy.effectiveReadOnly,
         strictFrozenReadOnly: this.owner.policy.strictFrozenReadOnly,
         roleReadOnly: this.owner.policy.roleReadOnly,
+        allowFullAccessLocalReadTools: this.owner.policy.allowFullAccessLocalReadTools,
         allowAskUserQuestion: this.owner.policy.allowLeadInteractiveQuestions,
         allowReadOnlySubagents: this.owner.policy.allowReadOnlySubagents,
         allowDeferredToolSearch: this.owner.policy.hasDeferredMcpTools,

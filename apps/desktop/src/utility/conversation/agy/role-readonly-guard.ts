@@ -32,7 +32,16 @@ const AGY_FILE_WRITE_TOOL_NAMES = new Set([
 
 const AGY_FILE_EDIT_KINDS = new Set(['edit', 'write', 'delete', 'move'])
 
-type AgyObservedToolKind = 'edit' | 'write' | 'delete' | 'move' | 'read' | 'execute' | 'other'
+type AgyObservedToolKind =
+  | 'edit'
+  | 'write'
+  | 'delete'
+  | 'move'
+  | 'read'
+  | 'search'
+  | 'fetch'
+  | 'execute'
+  | 'other'
 
 function classifyAgyToolKind(rawKind: string | undefined): AgyObservedToolKind | undefined {
   const normalized = rawKind?.trim().toLowerCase()
@@ -43,6 +52,8 @@ function classifyAgyToolKind(rawKind: string | undefined): AgyObservedToolKind |
     normalized === 'delete' ||
     normalized === 'move' ||
     normalized === 'read' ||
+    normalized === 'search' ||
+    normalized === 'fetch' ||
     normalized === 'execute'
   ) {
     return normalized
@@ -75,7 +86,115 @@ const AGY_GENERIC_MOVE_DEST_KEYS = ['Destination', 'destination', 'To', 'to'] as
 
 const AGY_GENERIC_TARGET_KEYS = ['TargetPath', 'targetPath', 'TargetFile', 'target_file'] as const
 
-const AGY_GENERIC_PATH_KEYS = ['Path', 'path', 'file_path', 'filePath', 'File', 'file'] as const
+const AGY_GENERIC_PATH_KEYS = [
+  'Path',
+  'path',
+  'file_path',
+  'filePath',
+  'File',
+  'file',
+  'AbsolutePath',
+  'absolute_path',
+  'DirectoryPath',
+  'directory_path',
+  'SearchPath',
+  'search_path',
+  'SearchDirectory',
+  'search_directory',
+  'FolderPath',
+  'folder_path',
+] as const
+
+const AGY_PATH_ARRAY_KEYS = ['Paths', 'paths', 'SearchPaths', 'search_paths'] as const
+
+const AGY_STRICT_LOCAL_READ_TOOL_NAMES = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'list_dir',
+  'list_directory',
+  'find_by_name',
+  'grep_search',
+  'search_files',
+  'glob',
+  'grep',
+  'ls',
+  'read',
+])
+
+const AGY_SINGLE_FILE_READ_TOOL_NAMES = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'read',
+])
+
+const AGY_FORBIDDEN_LOCAL_READ_ARG_KEYS = new Set([
+  'servername',
+  'server_name',
+  'toolname',
+  'tool_name',
+  'commandline',
+  'command_line',
+  'command',
+  'cmd',
+  'url',
+  'uri',
+  'domain',
+])
+
+const AGY_FORBIDDEN_MCP_TITLE_RE = /^(?:mcp(?:_|__|\b)|call_mcp_tool\b)/iu
+const AGY_FORBIDDEN_MCP_NAME_RE = /^mcp(?:_|\b)/iu
+
+function hasControlCharOrOversizedPath(value: string): boolean {
+  if (value.length === 0 || value.length > 4096 || value.trim().length === 0) return true
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+export function isUnsafeAgyLocalReadPathSyntax(
+  rawTarget: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (hasControlCharOrOversizedPath(rawTarget)) return true
+  if (/^[\\/]{2}/u.test(rawTarget)) return true
+  if (/^[A-Za-z]:(?![\\/])/u.test(rawTarget)) return true
+  if (platform === 'win32' && /^[\\/]/u.test(rawTarget)) return true
+  if (platform !== 'win32' && (/^[A-Za-z]:/u.test(rawTarget) || rawTarget.includes('\\'))) {
+    return true
+  }
+  const isWindowsStyle = platform === 'win32' || /^[A-Za-z]:[\\/]/u.test(rawTarget)
+  if (isWindowsStyle) {
+    const colonIdx = rawTarget.indexOf(':')
+    if (colonIdx >= 0 && (colonIdx !== 1 || rawTarget.indexOf(':', 2) >= 0)) return true
+    for (const seg of rawTarget.split(/[/\\]/u)) {
+      if (!seg || seg === '.' || seg === '..') continue
+      if (seg.endsWith('.') || seg.endsWith(' ')) return true
+    }
+  }
+  return false
+}
+
+function hasForbiddenAgyLocalReadArgOrTitle(
+  item: Record<string, unknown>,
+  argSources: readonly Record<string, unknown>[],
+): boolean {
+  const title = asString(item.title)?.trim()
+  if (title && AGY_FORBIDDEN_MCP_TITLE_RE.test(title)) return true
+  for (const argsObj of argSources) {
+    for (const [key, value] of Object.entries(argsObj)) {
+      if (value !== undefined && AGY_FORBIDDEN_LOCAL_READ_ARG_KEYS.has(key.toLowerCase())) {
+        return true
+      }
+    }
+  }
+  return false
+}
 
 const AGY_MAX_OBSERVED_TARGET_PATHS = 64
 const AGY_MAX_OBSERVED_MOVE_ENDPOINTS = 32
@@ -111,7 +230,7 @@ function extractAgyPathEvidenceFromArgs(argsObj: Record<string, unknown>): {
       if (moveKind === 'unambiguous') hasUnambiguousMoveKey = true
       else if (moveKind === 'generic') hasGenericMoveKey = true
       const val = asString(raw)
-      if (!val || !val.trim()) {
+      if (!val || hasControlCharOrOversizedPath(val)) {
         complete = false
         continue
       }
@@ -126,6 +245,25 @@ function extractAgyPathEvidenceFromArgs(argsObj: Record<string, unknown>): {
   inspectKeys(AGY_GENERIC_MOVE_DEST_KEYS, moveDestPaths, 'generic')
   inspectKeys(AGY_GENERIC_TARGET_KEYS, genericTargetPaths, 'none')
   inspectKeys(AGY_GENERIC_PATH_KEYS, genericPaths, 'none')
+
+  for (const key of AGY_PATH_ARRAY_KEYS) {
+    if (!Object.hasOwn(argsObj, key)) continue
+    const raw = argsObj[key]
+    if (raw === undefined) continue
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > AGY_MAX_OBSERVED_TARGET_PATHS) {
+      complete = false
+      continue
+    }
+    for (const entry of raw) {
+      const val = asString(entry)
+      if (!val || hasControlCharOrOversizedPath(val)) {
+        complete = false
+        continue
+      }
+      paths.push(val)
+      genericPaths.push(val)
+    }
+  }
 
   // Common move/rename payload shapes:
   // - `{ path: '/tmp/a', destination: '/tmp/b' }`: generic path acts as source
@@ -315,6 +453,13 @@ export function accumulateAgyToolSecurityFacts(
       : validated.argsEvidence
   const classifiedKind = classifyAgyToolKind(asString(item.kind))
   if (classifiedKind !== undefined) {
+    if (classifiedKind !== 'read' && classifiedKind !== 'search') {
+      state.observedNonLocalReadKind = true
+    }
+    if (state.observedKind !== undefined && state.observedKind !== classifiedKind) {
+      state.toolIdentityConflicted = true
+      state.denyPendingPermissions = true
+    }
     state.observedKind = classifiedKind
   }
   const hasDiff = hasAgyDiffContent(item)
@@ -331,6 +476,9 @@ export function accumulateAgyToolSecurityFacts(
     ...(effectiveArgsEvidence.kind === 'present' ? [effectiveArgsEvidence.args] : []),
     ...(state.mergedArgs ? [state.mergedArgs] : []),
   ]
+  if (hasForbiddenAgyLocalReadArgOrTitle(item, argSources)) {
+    state.observedForbiddenLocalReadArg = true
+  }
   const incomingPaths = [...collected.paths]
   const incomingSources: string[] = []
   const incomingDests: string[] = []
@@ -348,6 +496,9 @@ export function accumulateAgyToolSecurityFacts(
     incomingDests.push(...extracted.moveDestPaths)
     incomingGenericPaths.push(...extracted.genericPaths)
     incomingGenericTargets.push(...extracted.genericTargetPaths)
+  }
+  if (collected.hasMoveTarget || hasUnambiguousMoveKey || hasGenericMoveKey) {
+    state.observedForbiddenLocalReadArg = true
   }
   const classification = classifyAgyFileOperation({
     verifiedName: explicitLower,
@@ -529,6 +680,8 @@ export function tryAccumulateAgyToolSecurityFacts(
   state.argsConflicted = candidate.argsConflicted
   state.denyPendingPermissions = candidate.denyPendingPermissions
   state.observedKind = candidate.observedKind
+  state.observedNonLocalReadKind = candidate.observedNonLocalReadKind
+  state.observedForbiddenLocalReadArg = candidate.observedForbiddenLocalReadArg
   state.observedFileEdit = candidate.observedFileEdit
   state.observedMoveOrRename = candidate.observedMoveOrRename
   state.observedTargetPaths = candidate.observedTargetPaths
@@ -693,4 +846,209 @@ export function isAgyRoleReadOnlyDisallowedWorkspaceWrite(
     if (isTargetPathInsideCwdOrUnsafe(target, cwd, affectsSubtree)) return true
   }
   return false
+}
+
+function normalizePathForAppDataContainment(
+  candidate: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return platform === 'win32' || platform === 'darwin' ? candidate.toLowerCase() : candidate
+}
+
+export function isTargetInsideAnyAgyAppDataDir(
+  rawTarget: string,
+  cwd: string,
+  appDataDirs: readonly string[],
+  bidirectional = false,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (appDataDirs.length === 0 || isUnsafeAgyLocalReadPathSyntax(rawTarget, platform)) return true
+  let canonicalCwd: string
+  try {
+    canonicalCwd = realpathSync(cwd)
+  } catch {
+    canonicalCwd = resolvePath(cwd)
+  }
+  const abs = resolvePath(canonicalCwd, rawTarget)
+  const parentDir = dirname(abs)
+  const canonicalParent =
+    parentDir === abs ? abs : canonicalizeTargetPathFailClosed(parentDir, canonicalCwd)
+  if (!canonicalParent) return true
+  const lexicalEntry = parentDir === abs ? canonicalParent : join(canonicalParent, basename(abs))
+  const canonicalTarget = canonicalizeTargetPathFailClosed(rawTarget, canonicalCwd)
+  if (!canonicalTarget) return true
+
+  const targetCandidates = [abs, lexicalEntry, canonicalTarget].map((p) =>
+    normalizePathForAppDataContainment(p, platform),
+  )
+  for (const rawAppDir of appDataDirs) {
+    if (!rawAppDir || hasControlCharOrOversizedPath(rawAppDir)) return true
+    const lexicalAppDir = resolvePath(rawAppDir)
+    const canonicalAppDir = canonicalizeTargetPathFailClosed(rawAppDir, canonicalCwd)
+    const appDirRoots = [lexicalAppDir, ...(canonicalAppDir ? [canonicalAppDir] : [])].map((p) =>
+      normalizePathForAppDataContainment(p, platform),
+    )
+    for (const root of appDirRoots) {
+      for (const candidate of targetCandidates) {
+        if (isRelativeInsideRoot(root, candidate)) return true
+        if (bidirectional && isRelativeInsideRoot(candidate, root)) return true
+      }
+    }
+  }
+  return false
+}
+
+function isAllowedStrictLocalReadToolIdentity(
+  verifiedName: string,
+  verifiedKind: AgyObservedToolKind | undefined,
+): boolean {
+  if (verifiedName.length > 0) {
+    if (
+      verifiedName === 'call_mcp_tool' ||
+      verifiedName.includes('/') ||
+      AGY_FORBIDDEN_MCP_NAME_RE.test(verifiedName) ||
+      !AGY_STRICT_LOCAL_READ_TOOL_NAMES.has(verifiedName)
+    ) {
+      return false
+    }
+    return verifiedKind === undefined || verifiedKind === 'read' || verifiedKind === 'search'
+  }
+  return verifiedKind === 'read' || verifiedKind === 'search'
+}
+
+export function isAgyToolStateDisallowedStrictLocalRead(
+  state: AgyToolState,
+  cwd: string,
+  appDataDirs: readonly string[],
+): boolean {
+  if (
+    state.denyPendingPermissions ||
+    state.toolIdentityConflicted ||
+    state.argsConflicted ||
+    state.invalidStatus ||
+    state.invalidProgressToken ||
+    state.completedEmitted ||
+    state.observedFileEdit ||
+    state.observedMoveOrRename ||
+    state.observedNonLocalReadKind ||
+    state.observedForbiddenLocalReadArg ||
+    state.observedTargetEvidenceIncomplete
+  ) {
+    return true
+  }
+  const verifiedName = (state.explicitToolName ?? '').trim().toLowerCase()
+  const verifiedKind = state.observedKind
+  if (!isAllowedStrictLocalReadToolIdentity(verifiedName, verifiedKind)) return true
+  const candidatePaths = new Set<string>(state.observedTargetPaths ?? [])
+  if (candidatePaths.size === 0) return true
+  const bidirectional = !AGY_SINGLE_FILE_READ_TOOL_NAMES.has(verifiedName)
+  for (const target of candidatePaths) {
+    if (isTargetInsideAnyAgyAppDataDir(target, cwd, appDataDirs, bidirectional)) return true
+  }
+  return false
+}
+
+export function accumulateExistingAgyPermissionToolState(
+  existingTracked: AgyToolState,
+  rawToolCall: unknown,
+  validated: ValidatedAgyFrame,
+  resizeToolStateBytes?: (state: AgyToolState, nextBytes: number) => void,
+): boolean {
+  if (validated.explicitToolNameInvalid) {
+    existingTracked.toolIdentityConflicted = true
+    existingTracked.denyPendingPermissions = true
+  }
+  return isPlainObject(rawToolCall)
+    ? tryAccumulateAgyToolSecurityFacts(
+        existingTracked,
+        rawToolCall,
+        validated,
+        resizeToolStateBytes,
+      )
+    : true
+}
+
+export function isAgyStrictReadOnlyAllowedLocalRead(
+  exactToolName: string,
+  toolCall: unknown,
+  validated: ValidatedAgyFrame,
+  argsEvidence: ValidatedAgyFrame['argsEvidence'],
+  cwd: string,
+  appDataDirs: readonly string[],
+  existingTool?: AgyToolState,
+): boolean {
+  if (
+    !isPlainObject(toolCall) ||
+    validated.explicitToolNameInvalid ||
+    validated.mcpWrapper !== undefined ||
+    argsEvidence.kind === 'invalid_or_conflict' ||
+    existingTool?.denyPendingPermissions ||
+    existingTool?.toolIdentityConflicted ||
+    existingTool?.argsConflicted ||
+    existingTool?.invalidStatus ||
+    existingTool?.invalidProgressToken ||
+    existingTool?.completedEmitted ||
+    existingTool?.observedFileEdit ||
+    existingTool?.observedMoveOrRename ||
+    existingTool?.observedNonLocalReadKind ||
+    existingTool?.observedForbiddenLocalReadArg ||
+    existingTool?.observedTargetEvidenceIncomplete
+  ) {
+    return false
+  }
+  const verifiedName = (exactToolName || existingTool?.explicitToolName || '').trim().toLowerCase()
+  const incomingKind = classifyAgyToolKind(asString(toolCall.kind))
+  if (
+    incomingKind !== undefined &&
+    existingTool?.observedKind !== undefined &&
+    incomingKind !== existingTool.observedKind
+  ) {
+    return false
+  }
+  const verifiedKind = incomingKind ?? existingTool?.observedKind
+  if (!isAllowedStrictLocalReadToolIdentity(verifiedName, verifiedKind)) return false
+  const hasDiff =
+    hasAgyDiffContent(toolCall) ||
+    (existingTool ? hasAgyDiffContent({ content: existingTool.content }) : false)
+  if (hasDiff) return false
+  const argSources = [
+    toolCall,
+    ...(argsEvidence.kind === 'present' ? [argsEvidence.args] : []),
+    ...(existingTool?.mergedArgs ? [existingTool.mergedArgs] : []),
+  ]
+  if (hasForbiddenAgyLocalReadArgOrTitle(toolCall, argSources)) return false
+  const collected = collectAgyTargetPaths(toolCall)
+  const historicalCollected =
+    existingTool && (existingTool.locations || existingTool.content)
+      ? collectAgyTargetPaths({
+          ...(existingTool.locations ? { locations: existingTool.locations } : {}),
+          ...(existingTool.content ? { content: existingTool.content } : {}),
+        })
+      : { paths: [] as string[], complete: true, hasMoveTarget: false }
+  if (
+    !collected.complete ||
+    collected.hasMoveTarget ||
+    !historicalCollected.complete ||
+    historicalCollected.hasMoveTarget
+  ) {
+    return false
+  }
+  const candidatePaths = new Set<string>([
+    ...collected.paths,
+    ...historicalCollected.paths,
+    ...(existingTool?.observedTargetPaths ?? []),
+  ])
+  for (const argsObj of argSources) {
+    const extracted = extractAgyPathEvidenceFromArgs(argsObj)
+    if (!extracted.complete || extracted.hasUnambiguousMoveKey || extracted.hasGenericMoveKey) {
+      return false
+    }
+    for (const val of extracted.paths) candidatePaths.add(val)
+  }
+  if (candidatePaths.size === 0) return false
+  const bidirectional = !AGY_SINGLE_FILE_READ_TOOL_NAMES.has(verifiedName)
+  for (const target of candidatePaths) {
+    if (isTargetInsideAnyAgyAppDataDir(target, cwd, appDataDirs, bidirectional)) return false
+  }
+  return true
 }

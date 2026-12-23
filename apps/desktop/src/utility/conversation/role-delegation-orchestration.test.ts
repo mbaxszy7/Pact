@@ -7669,4 +7669,136 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       repo.recordNativeEffects(persistentDrainRunId, 'settled', 'native_observation_released')
     }
   }, 25_000)
+
+  it('2537c664 regression: read-only Lead intentChanged synthesis keeps strictFrozenReadOnly + Full access while restoring session_history for read_session, keeps descendants frozen, and fails closed on legacy journal rows', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      extraRoles: [makeWriteFrontendRole()],
+      gitRepo: true,
+    })
+    const repo = f.db.conversationRepository
+    const initialSession = f.db.sessionRepository.find(f.sessionId)!
+    f.db.sessionRepository.saveSettings(
+      f.sessionId,
+      {
+        ...initialSession.settings,
+        lead: { ...initialSession.settings.lead, capability: 'read_only' },
+      },
+      initialSession.settingsRevision,
+    )
+    const afterCap = f.db.sessionRepository.find(f.sessionId)!
+    f.db.sessionRepository.savePermission({
+      sessionId: f.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: afterCap.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const writerStarted = Promise.withResolvers<void>()
+    const writerHold = Promise.withResolvers<void>()
+    let synthInput: AgentRunInput | undefined
+    let synthReadSessionPromise: Promise<unknown> | undefined
+    let synthWriteDelegationResult: unknown
+    let descendantInput: AgentRunInput | undefined
+    let synthSeen = false
+
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID && (!input.runPurpose || input.runPurpose === 'ordinary')) {
+        if (input.promptEnvelope.message.content.includes('Start writer')) {
+          return {
+            delegate: { roleSlug: 'frontend', goal: 'Build feature', doneCriteria: 'Done' },
+            answer: 'Dispatched @frontend.',
+          }
+        }
+        return { answer: '@frontend is still running.' }
+      }
+      if (input.roleSlug === 'frontend') {
+        return {
+          hold: writerHold.promise,
+          onRun: () => writerStarted.resolve(),
+          answer: 'Implemented feature.\n<pact_outcome status="done" />',
+        }
+      }
+      if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+        if (!synthSeen) {
+          synthSeen = true
+          synthInput = input
+          return {
+            onRun: () => {
+              synthReadSessionPromise = Promise.resolve(
+                input.host?.sessionControl?.readSession({
+                  sessionId: f.sessionId,
+                }),
+              )
+              synthWriteDelegationResult = input.host?.workflow?.enqueueDelegation?.({
+                nativeCallId: 'synth-write-blocked',
+                roleSlug: 'frontend',
+                goal: 'Blocked write follow-up',
+                doneCriteria: 'Blocked',
+              })
+            },
+            delegate: {
+              nativeCallId: 'synth-ro-descendant',
+              roleSlug: 'advisor',
+              goal: 'Verify diff',
+              doneCriteria: 'Verified',
+            },
+            answer: 'Synthesized @frontend and dispatched @advisor.',
+          }
+        }
+        return { answer: 'Final summary ready.' }
+      }
+      if (input.roleSlug === 'advisor') {
+        descendantInput = input
+        return { answer: 'Looks good.\n<pact_outcome status="done" />' }
+      }
+      return { answer: 'ok' }
+    }
+
+    expect((await f.flow.send(f.makeSendInput('Start writer'))).ok).toBe(true)
+    await writerStarted.promise
+    // Mid-run progress inquiry increments intentRevision while @frontend runs.
+    expect((await f.flow.send(f.makeSendInput('How is @frontend doing?'))).ok).toBe(true)
+    await vi.waitFor(() =>
+      expect(
+        harness.runs.some((r) =>
+          r.promptEnvelope.message.content.includes('How is @frontend doing?'),
+        ),
+      ).toBe(true),
+    )
+    writerHold.resolve()
+    await vi.waitFor(() => expect(descendantInput).toBeDefined(), { timeout: 10_000 })
+    await f.waitForIdle()
+
+    expect(synthInput).toBeDefined()
+    expect(synthInput?.strictFrozenReadOnly).toBe(true)
+    expect(synthInput?.turnWriteAccess).toBe('read_only')
+    expect(synthInput?.permissionMode).toBe('full')
+    expect(synthInput?.host?.interactions?.requestPermission).toBeUndefined()
+    expect(synthInput?.promptEnvelope.hasSessionHistory).toBe(true)
+    expect(await synthReadSessionPromise).toMatchObject({ ok: true })
+    expect(synthWriteDelegationResult).toMatchObject({ ok: false })
+
+    // Descendant read-only specialist remains strictly isolated (no current-session history grant).
+    expect(descendantInput?.strictFrozenReadOnly).toBe(true)
+    expect(descendantInput?.promptEnvelope.hasSessionHistory).toBe(false)
+
+    // Persisted facts distinguish strictFrozenResume=true from workflowOrSideChatFrozenResume=false.
+    expect(repo.delegationResumeFacts(synthInput!.runId)).toMatchObject({
+      strictFrozenResume: true,
+      workflowOrSideChatFrozenResume: false,
+    })
+
+    // Legacy journal row lacking $.workflowOrSideChatFrozenResume fails closed to true.
+    f.db.drizzle.run(sql`
+      UPDATE agent_event_journal
+      SET payload = json_remove(payload, '$.workflowOrSideChatFrozenResume')
+      WHERE run_id = ${synthInput!.runId} AND event_type = 'delegation.lead_resumed'
+    `)
+    expect(repo.delegationResumeFacts(synthInput!.runId)).toMatchObject({
+      strictFrozenResume: true,
+      workflowOrSideChatFrozenResume: true,
+    })
+  }, 25_000)
 })

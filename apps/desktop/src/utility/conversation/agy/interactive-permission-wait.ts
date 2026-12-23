@@ -9,6 +9,7 @@ import { NativeFrameWriteError } from '../native-frame-writer'
 import { NativePermissionWait } from '../native-permission-wait'
 import {
   computeFullAgyToolStateBytes,
+  isAgyToolStateDisallowedStrictLocalRead,
   isAgyToolStateDisallowedWorkspaceWrite,
   releaseCompletedToolEvidenceIfIdle,
   tryAccumulateAgyToolSecurityFacts,
@@ -258,6 +259,7 @@ async function dispatchGuardedAgyPermissionReply(params: {
   readonly cwd: string
   readonly roleReadOnly: boolean
   readonly checkRoleReadOnlyGuard: boolean
+  readonly strictLocalReadAppDataDirs?: readonly string[] | undefined
   readonly mappedResponse: object
   readonly denyPermission: () => Promise<void>
   readonly trackedToolState: AgyToolState | undefined
@@ -275,6 +277,7 @@ async function dispatchGuardedAgyPermissionReply(params: {
     cwd,
     roleReadOnly,
     checkRoleReadOnlyGuard,
+    strictLocalReadAppDataDirs,
     mappedResponse,
     denyPermission,
     trackedToolState,
@@ -284,6 +287,7 @@ async function dispatchGuardedAgyPermissionReply(params: {
     arePermissionFramesCurrent,
     waitForPermissionFramesCurrent,
   } = params
+  const strictLocalReadGuard = strictLocalReadAppDataDirs !== undefined
 
   const isRoleReadOnlyEvidenceBlockedNow = (allowPendingIdentity: boolean): boolean => {
     if (!checkRoleReadOnlyGuard) return false
@@ -297,6 +301,11 @@ async function dispatchGuardedAgyPermissionReply(params: {
     ) {
       return true
     }
+    if (strictLocalReadGuard) {
+      return trackedToolState
+        ? isAgyToolStateDisallowedStrictLocalRead(trackedToolState, cwd, strictLocalReadAppDataDirs)
+        : true
+    }
     if (!roleReadOnly) return false
     if (trackedToolState) {
       return isAgyToolStateDisallowedWorkspaceWrite(trackedToolState, cwd, { allowPendingIdentity })
@@ -306,7 +315,7 @@ async function dispatchGuardedAgyPermissionReply(params: {
   const isFramesLaggingNow = (): boolean =>
     Boolean(
       checkRoleReadOnlyGuard &&
-      roleReadOnly &&
+      (roleReadOnly || strictLocalReadGuard) &&
       arePermissionFramesCurrent &&
       !arePermissionFramesCurrent(),
     )
@@ -474,6 +483,7 @@ export async function runAgyRoleReadOnlyFullAutoAllow(
     readonly validTcId: string
     readonly trackedToolState: AgyToolState
     readonly allowOnceOptionId: string
+    readonly strictLocalReadAppDataDirs?: readonly string[] | undefined
   },
 ): Promise<void> {
   await runWithinPermissionScope(wait, async (combinedSignal, denyPermission) => {
@@ -483,6 +493,9 @@ export async function runAgyRoleReadOnlyFullAutoAllow(
       cwd: wait.cwd,
       roleReadOnly: wait.roleReadOnly,
       checkRoleReadOnlyGuard: true,
+      ...(wait.strictLocalReadAppDataDirs !== undefined
+        ? { strictLocalReadAppDataDirs: wait.strictLocalReadAppDataDirs }
+        : {}),
       mappedResponse: { outcome: { outcome: 'selected', optionId: wait.allowOnceOptionId } },
       denyPermission,
       trackedToolState: wait.trackedToolState,
