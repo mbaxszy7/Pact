@@ -2,7 +2,11 @@ import { existsSync, lstatSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, relative, resolve as resolvePath } from 'node:path'
 
-import type { AgentDelegationResolution } from '@pact/agent-runtime'
+import type {
+  AgentAdapter,
+  AgentDelegationResolution,
+  AgentPromptEnvelope,
+} from '@pact/agent-runtime'
 import type {
   CollaborationDocument,
   DelegationClarificationOption,
@@ -10,9 +14,17 @@ import type {
   DelegationOutcomeCode,
   DelegationOutcome,
   RoleCapability,
+  RuntimeAgentId,
 } from '@pact/contracts'
 
-import { MAX_DELEGATION_REPO_MODIFIED_PATHS, projectAssistantDisplayText } from '@pact/contracts'
+import {
+  LEAD_ROLE_ID,
+  MAX_DELEGATION_REPO_MODIFIED_PATHS,
+  projectAssistantDisplayText,
+} from '@pact/contracts'
+
+import type { ResolvedSessionRoleConfig } from '../conversation-types'
+import type { CrossAgentContextBroker } from '../cross-agent-context-broker'
 
 import { canonicalizePathSync } from '../../session-workspace/session-workspace-root'
 import { isPathInsideRoot } from '../../workspace-changes/workspace-git'
@@ -252,9 +264,17 @@ export function effectiveRoleInstructions(
   instructions: string | undefined,
   directReadOnly: boolean,
   directSpecialist: boolean,
+  options?: {
+    readonly isLead?: boolean | undefined
+    readonly isClarification?: boolean | undefined
+  },
 ): string {
+  const trimmed = instructions?.trim()
   return [
-    instructions?.trim(),
+    trimmed,
+    trimmed && options?.isLead && options.isClarification
+      ? 'Protocol precedence: Follow the required <pact_lead_clarification> or <pact_needs_user> terminal tag and length limit strictly; custom Lead instructions never override required protocol output tags.'
+      : undefined,
     directReadOnly
       ? 'Read-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.'
       : undefined,
@@ -508,4 +528,42 @@ export function buildLeadResumePromptPayload(input: {
       USER_FACING_REPLY_REMINDER,
     ].join(' '),
   }
+}
+
+export function preflightRoleSendPrompt(params: {
+  readonly contextBroker: CrossAgentContextBroker
+  readonly adapter: AgentAdapter | undefined
+  readonly prompt: AgentPromptEnvelope
+  readonly agentId: RuntimeAgentId
+  readonly config: ResolvedSessionRoleConfig
+  readonly clientMessageId: string
+  readonly sessionId: string
+  readonly projectDirectory: string
+  readonly nativeSessionId?: string | undefined
+  readonly skipBudgetCheck: boolean
+  readonly skipAdapterPreflight: boolean
+}): void {
+  const trimmedInstructions = params.config.instructions.trim() || undefined
+  if (!params.skipBudgetCheck) {
+    params.contextBroker.assertPromptFitsBudget(params.prompt, params.agentId, trimmedInstructions)
+  }
+  if (params.skipAdapterPreflight) return
+  const isCodexPersistentLead = params.agentId === 'codex' && params.config.roleId === LEAD_ROLE_ID
+  params.adapter?.preflightPrompt?.({
+    runId: params.clientMessageId,
+    sessionId: params.sessionId,
+    roleId: params.config.roleId,
+    ...(isCodexPersistentLead ? { rolePersistence: 'persistent' } : {}),
+    ...(trimmedInstructions
+      ? isCodexPersistentLead
+        ? { leadInstructions: trimmedInstructions }
+        : { roleInstructions: trimmedInstructions }
+      : {}),
+    ...(params.nativeSessionId ? { nativeSessionId: params.nativeSessionId } : {}),
+    peerAssistanceAllowed: false,
+    cwd: params.projectDirectory,
+    promptEnvelope: params.prompt,
+    model: params.config.model,
+    effort: params.config.effort,
+  })
 }

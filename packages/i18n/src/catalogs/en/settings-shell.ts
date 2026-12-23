@@ -140,6 +140,29 @@ export const enSettingsShellCatalog = {
   'session_settings.can_edit_hint': 'Can edit repository files.',
   'session_settings.lead_readonly_hint':
     'Lead won’t edit files directly. Add a role with file edit access to let Lead delegate code changes.',
+  'session_settings.lead_instructions_label': 'Instructions (Markdown)',
+  'session_settings.lead_instructions_placeholder':
+    'Optional Markdown instructions (headings, lists, code)…',
+  'session_settings.lead_instructions_write_tab': 'Write',
+  'session_settings.lead_instructions_preview_tab': 'Preview',
+  'session_settings.lead_instructions_preview_large_fallback':
+    'Instructions exceed the preview limit; showing plain source.',
+  'session_settings.lead_instructions_hint_session':
+    'Appended after native rules and Pact safety constraints. Applies next turn.',
+  'session_settings.lead_instructions_hint_defaults':
+    'Appended after native rules and Pact safety constraints. Copied into new sessions.',
+  'session_settings.lead_instructions_hint_readonly':
+    'Inherited from the main session (read-only).',
+  'session_settings.lead_instructions_expand_aria': 'Edit instructions in full panel',
+  'session_settings.lead_instructions_panel_title': 'Lead instructions',
+  'session_settings.lead_instructions_panel_subtitle':
+    'Appended after native rules and Pact safety constraints.',
+  'session_settings.lead_instructions_back_aria': 'Back to session settings',
+  'session_settings.lead_instructions_clear': 'Clear',
+  'session_settings.lead_instructions_done': 'Done',
+  'session_settings.lead_instructions_over_limit':
+    'Instructions must not exceed 16 KiB (UTF-8). Shorten before saving.',
+  'session_settings.lead_instructions_meter': '{used} / 16 KiB',
   'session_settings.default_permission': 'Default permission',
   'session_settings.default_permission_scope': 'Applies to writable roles',
   'session_settings.default_permission_all_readonly': 'All roles are read-only',

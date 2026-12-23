@@ -22,6 +22,8 @@ import {
 } from '../settings/session/DefaultPermissionCard'
 import {
   deriveAgentAvailability,
+  isLeadInstructionsWithinBudget,
+  normalizeSessionSettingsForSave,
   resolveMergedDefaultModelCatalogs,
   SessionSettingsFields,
   sessionSettingsEqual,
@@ -143,6 +145,8 @@ export function ProjectDefaultsView({
         settings &&
         (!savedCustomSettings || !sessionSettingsEqual(settings, savedCustomSettings)))),
   )
+  const leadInstructionsValid =
+    mode !== 'custom' || !settings || isLeadInstructionsWithinBudget(settings)
 
   const cliDefaultLabel = t('session_settings.cli_default')
   const appLeadSummary =
@@ -433,6 +437,7 @@ export function ProjectDefaultsView({
                 pairCatalogLoading ||
                 editingRole !== null ||
                 !hasChanges ||
+                !leadInstructionsValid ||
                 needsFullAccessConfirmation
               }
               data-busy={busy}
@@ -443,16 +448,17 @@ export function ProjectDefaultsView({
                   if (savedMode === 'custom') onReset()
                   return
                 }
-                if (needsFullAccessConfirmation) return
+                if (needsFullAccessConfirmation || !leadInstructionsValid) return
                 const effectivePermission = hasWritableRole ? settings.permissionMode : undefined
+                const normalized = normalizeSessionSettingsForSave(settings)
                 const payload: DefaultSessionSettings =
                   effectivePermission !== undefined
                     ? {
-                        lead: settings.lead,
-                        roles: settings.roles,
+                        lead: normalized.lead,
+                        roles: normalized.roles,
                         permissionMode: effectivePermission,
                       }
-                    : { lead: settings.lead, roles: settings.roles }
+                    : { lead: normalized.lead, roles: normalized.roles }
                 if (effectivePermission === 'full') {
                   if (!isFullAccessConfirmed) return
                   onSave(payload, { confirmedFullAccess: true })

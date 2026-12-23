@@ -1230,7 +1230,7 @@ export function resolveSessionRoleConfig(
       speed: settings.lead.speed ?? 'native',
       permissionMode:
         settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
-      instructions: '',
+      instructions: settings.lead.instructions ?? '',
     }
   }
   const activeRoles = resolveActiveRoles(settings.roles)

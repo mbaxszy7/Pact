@@ -36,6 +36,7 @@ import { type NativeForkFileResult } from '../native-fork-files'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { nativeSkillCatalog } from '../native-skill-catalog'
 import { resolveCodexModelDefaults } from './connection-and-settings'
+import { formatCodexStickyLeadDeveloperInstructions } from './lead-instructions'
 import {
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TITLE_TIMEOUT_MS,
@@ -579,6 +580,13 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           },
           ...toolConfig.nativePolicy,
           model: forkConfiguration.model,
+          ...(input.leadInstructions !== undefined
+            ? {
+                developerInstructions: formatCodexStickyLeadDeveloperInstructions(
+                  input.leadInstructions,
+                ),
+              }
+            : {}),
         },
         {
           timeoutMs: 10_000,

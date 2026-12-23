@@ -216,6 +216,7 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
       effort: 'high',
       speed: 'native',
       capability: 'write',
+      instructions: '',
     })
     expect(defaults?.settings.roles).toHaveLength(1)
     expect(defaults?.settings.roles[0]).toMatchObject({
@@ -238,6 +239,7 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
       speed: 'native',
       permissionMode: 'full',
       capability: 'write',
+      instructions: '',
     })
     expect(session.settings.roles).toHaveLength(1)
     expect(session.settings.roles[0]).toMatchObject({

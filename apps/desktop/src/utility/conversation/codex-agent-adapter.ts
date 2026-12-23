@@ -53,6 +53,10 @@ import {
   type CodexConnectionCapabilities,
 } from './codex/connection-capabilities'
 import { CodexLifecycleCoordinator } from './codex/fork-and-rebuild'
+import {
+  formatCodexInjectedLeadDeveloperUpdate,
+  formatCodexStickyLeadDeveloperInstructions,
+} from './codex/lead-instructions'
 import { unsubscribeAndConfirmCodexThreadUnload } from './codex/thread-open'
 import {
   codexRequiresColdCatalog,
@@ -244,6 +248,7 @@ export class CodexAgentAdapter implements AgentAdapter {
       readonly effort?: string | null | undefined
       readonly permissionMode?: import('@pact/contracts').SessionPermissionMode | undefined
       readonly readOnly?: boolean | undefined
+      readonly leadInstructions?: string | undefined
       readonly canDispatch?: (() => boolean) | undefined
     },
     signal: AbortSignal,
@@ -297,6 +302,13 @@ export class CodexAgentAdapter implements AgentAdapter {
       },
       ...toolConfig.nativePolicy,
       ...(input.model ? { model: input.model } : {}),
+      ...(input.leadInstructions !== undefined
+        ? {
+            developerInstructions: formatCodexStickyLeadDeveloperInstructions(
+              input.leadInstructions,
+            ),
+          }
+        : {}),
     }
     if (input.canDispatch && !input.canDispatch()) {
       throw new AgentExecutionError(
@@ -483,7 +495,12 @@ export class CodexAgentAdapter implements AgentAdapter {
       delegationId: input.delegationId,
     })
     const canDelegate = canDelegateOnCodexTurn(this.runtime.capabilities, input)
-    const roleInstructions = input.roleInstructions?.trim()
+    const isTriage = input.runPurpose === 'incremental_triage'
+    const roleInstructions = isTriage ? undefined : input.roleInstructions?.trim()
+    const leadInstructionsFallback =
+      !isTriage && input.leadInstructions?.trim()
+        ? formatCodexInjectedLeadDeveloperUpdate(input.leadInstructions)
+        : undefined
     const request = {
       id: Number.MAX_SAFE_INTEGER,
       method: 'turn/start',
@@ -515,6 +532,7 @@ export class CodexAgentAdapter implements AgentAdapter {
                 },
               ]
             : []),
+          ...(leadInstructionsFallback ? [{ type: 'text', text: leadInstructionsFallback }] : []),
           ...(roleInstructions
             ? [{ type: 'text', text: `Role instructions:\n${roleInstructions}` }]
             : []),

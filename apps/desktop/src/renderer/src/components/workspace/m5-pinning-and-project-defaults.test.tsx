@@ -65,7 +65,14 @@ const sessionSettings: CollaborationSession['settings'] = {
 }
 
 const appDefaultsSettings: DefaultSessionSettings = {
-  lead: { agentId: 'claude', model: null, effort: null, speed: 'native', capability: 'write' },
+  lead: {
+    agentId: 'claude',
+    model: null,
+    effort: null,
+    speed: 'native',
+    capability: 'write',
+    instructions: '',
+  },
   roles: [defaultBuiltInAdvisorRole('codex')],
   permissionMode: 'ask',
 }

@@ -371,6 +371,7 @@ export const leadAgentSettingsSchema = z
     effort: z.string().min(1).nullable(),
     speed: agentSpeedSchema.optional(),
     capability: roleCapabilitySchema.optional(),
+    instructions: roleInstructionsSchema.optional(),
   })
   .refine((selection) => selection.model !== null || selection.effort === null, {
     message: 'A concrete effort requires a concrete model.',
@@ -386,6 +387,7 @@ export const sessionLeadAgentSettingsSchema = z
     speed: agentSpeedSchema.optional(),
     permissionMode: sessionPermissionModeSchema.optional(),
     capability: roleCapabilitySchema.optional(),
+    instructions: roleInstructionsSchema.optional(),
   })
   .refine((selection) => selection.model !== null || selection.effort === null, {
     message: 'A concrete effort requires a concrete model.',

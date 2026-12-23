@@ -1665,6 +1665,9 @@ export function useSessionWorkspace(
               model: settings.lead.model,
               effort: settings.lead.effort,
               capability: settings.lead.capability ?? 'write',
+              ...(settings.lead.instructions !== undefined
+                ? { instructions: settings.lead.instructions.trim() }
+                : {}),
             },
             roles: settings.roles
               .filter((role) => !('retiredAt' in role && role.retiredAt))

@@ -319,7 +319,13 @@ describe('Pact database migrations', () => {
       activity: { state: 'idle' },
       hasUnread: false,
       settings: {
-        lead: { ...settings.lead, speed: 'native', capability: 'write', permissionMode: 'native' },
+        lead: {
+          ...settings.lead,
+          speed: 'native',
+          capability: 'write',
+          instructions: '',
+          permissionMode: 'native',
+        },
         roles: settings.roles.map((role) => ({ ...role, definitionRevision: 1, retiredAt: null })),
       },
       settingsRevision: 1,

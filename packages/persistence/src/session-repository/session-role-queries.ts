@@ -1,9 +1,10 @@
-import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm'
-import { randomUUID } from 'node:crypto'
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import { createHash, randomUUID } from 'node:crypto'
 
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
+  LEAD_ROLE_ID,
   roleWriteScopeSchema,
   sessionRoleSchema,
   writeApprovalGrantSchema,
@@ -17,11 +18,13 @@ import type { PactDrizzleDatabase } from '../drizzle-database.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
 import {
+  agentRuns,
   collaborationTasks,
   delegationRoleSnapshots,
   nativeAgentContexts,
   roleDelegations,
   sessionRoles,
+  sessionSettingsRevisions,
 } from '../schema/index.js'
 import { refreshRoleMessageSearchDocsTx } from '../search-index-mutations.js'
 
@@ -171,9 +174,177 @@ export function buildResetRoleNativeContextValues(
     forkThroughSequence: null,
     occupiedFromGeneration: null,
     deliveredCutoffIdsJson: null,
+    deliveredInstructionsSha256: null,
     workspaceSyncJournalSeq: -1,
     updatedAt,
   }
+}
+
+export function sha256InstructionsHex(value: string): string {
+  return createHash('sha256').update(value.trim(), 'utf8').digest('hex')
+}
+
+export function readDeliveredInstructionsSha256(
+  db: RoleReadDb,
+  sessionId: string,
+  roleId: string,
+  expected?: {
+    readonly bindingGeneration?: number | undefined
+    readonly nativeSessionId?: string | undefined
+  },
+): string | null {
+  const row = db
+    .select({
+      bindingGeneration: nativeAgentContexts.bindingGeneration,
+      nativeSessionId: nativeAgentContexts.nativeSessionId,
+      deliveredInstructionsSha256: nativeAgentContexts.deliveredInstructionsSha256,
+    })
+    .from(nativeAgentContexts)
+    .where(
+      and(eq(nativeAgentContexts.sessionId, sessionId), eq(nativeAgentContexts.roleId, roleId)),
+    )
+    .get()
+  if (!row) return null
+  if (
+    expected?.bindingGeneration !== undefined &&
+    row.bindingGeneration !== expected.bindingGeneration
+  ) {
+    return null
+  }
+  if (expected?.nativeSessionId !== undefined && row.nativeSessionId !== expected.nativeSessionId) {
+    return null
+  }
+  return row.deliveredInstructionsSha256 ?? null
+}
+
+export function recordDeliveredInstructionsSha256(
+  db: Pick<PactDrizzleDatabase, 'update'>,
+  input: {
+    readonly sessionId: string
+    readonly roleId: string
+    readonly bindingGeneration: number
+    readonly nativeSessionId: string
+    readonly sha256: string
+  },
+): boolean {
+  const result = db
+    .update(nativeAgentContexts)
+    .set({
+      deliveredInstructionsSha256: input.sha256,
+      updatedAt: new Date().toISOString(),
+    })
+    .where(
+      and(
+        eq(nativeAgentContexts.sessionId, input.sessionId),
+        eq(nativeAgentContexts.roleId, input.roleId),
+        eq(nativeAgentContexts.bindingGeneration, input.bindingGeneration),
+        eq(nativeAgentContexts.nativeSessionId, input.nativeSessionId),
+      ),
+    )
+    .run()
+  return result.changes > 0
+}
+
+/**
+ * Resolves the Lead instructions SHA-256 actually present in a forked Codex thread's cutpoint
+ * rollout (from the latest forked Lead run's `settingsRevision`), preventing false-positive skips
+ * when a Session is forked from an earlier turn before Lead instructions changed.
+ */
+export function resolveForkDeliveredInstructionsSha256(
+  db: RoleReadDb,
+  input: {
+    readonly sessionId: string
+    readonly targetRoleId: string
+    readonly agentId: RuntimeAgentId
+    readonly nativeSessionId: string
+  },
+): string | null {
+  if (input.agentId !== 'codex' || input.targetRoleId !== LEAD_ROLE_ID) return null
+  const cutRun = db
+    .select({ settingsRevision: agentRuns.settingsRevision })
+    .from(agentRuns)
+    .where(
+      and(
+        eq(agentRuns.sessionId, input.sessionId),
+        eq(agentRuns.agentId, 'codex'),
+        eq(agentRuns.nativeSessionId, input.nativeSessionId),
+        isNotNull(agentRuns.nativeTurnId),
+        eq(agentRuns.rolePersistence, 'persistent'),
+        ne(agentRuns.runPurpose, 'incremental_triage'),
+        or(isNull(agentRuns.roleId), eq(agentRuns.roleId, LEAD_ROLE_ID)),
+      ),
+    )
+    .orderBy(desc(agentRuns.createdAt), desc(agentRuns.settingsRevision))
+    .limit(1)
+    .get()
+  if (!cutRun) return null
+  const revRow = db
+    .select({ leadInstructions: sessionSettingsRevisions.leadInstructions })
+    .from(sessionSettingsRevisions)
+    .where(
+      and(
+        eq(sessionSettingsRevisions.sessionId, input.sessionId),
+        eq(sessionSettingsRevisions.revision, cutRun.settingsRevision),
+      ),
+    )
+    .get()
+  if (!revRow) return null
+  return sha256InstructionsHex(revRow.leadInstructions)
+}
+
+export function upsertForkNativeContextTx(
+  db: PactDrizzleDatabase | DrizzleTransaction,
+  input: {
+    readonly sessionId: string
+    readonly roleId: string
+    readonly agentId: RuntimeAgentId
+    readonly nativeSessionId: string
+    readonly executorId: string | null
+    readonly forkThroughSequence: number
+  },
+): void {
+  const deliveredInstructionsSha256 = resolveForkDeliveredInstructionsSha256(db, {
+    sessionId: input.sessionId,
+    targetRoleId: input.roleId,
+    agentId: input.agentId,
+    nativeSessionId: input.nativeSessionId,
+  })
+  const updatedAt = new Date().toISOString()
+  db.insert(nativeAgentContexts)
+    .values({
+      sessionId: input.sessionId,
+      roleId: input.roleId,
+      agentId: input.agentId,
+      nativeSessionId: input.nativeSessionId,
+      bindingGeneration: 1,
+      executorId: input.executorId,
+      state: 'active',
+      continuationState: 'ready',
+      recoveryAction: 'none',
+      forkThroughSequence: input.forkThroughSequence,
+      deliveredInstructionsSha256,
+      updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: [nativeAgentContexts.sessionId, nativeAgentContexts.roleId],
+      set: {
+        agentId: input.agentId,
+        nativeSessionId: input.nativeSessionId,
+        executorId: input.executorId,
+        state: 'active',
+        continuationState: 'ready',
+        recoveryReason: null,
+        recoveryFailureKind: null,
+        recoveryFailureMessage: null,
+        recoveryAction: 'none',
+        lastRunId: null,
+        permissionRequestsJson: null,
+        updatedAt,
+        forkThroughSequence: input.forkThroughSequence,
+        deliveredInstructionsSha256,
+      },
+    })
+    .run()
 }
 
 export function resetRoleNativeContextForCliSwitch(

@@ -40,6 +40,7 @@ export const projectSessionDefaults = sqliteTable(
     leadCapability: text('lead_capability', { enum: ['read_only', 'write'] })
       .notNull()
       .default('write'),
+    leadInstructions: text('lead_instructions').notNull().default(''),
     permissionMode: text('permission_mode', { enum: ['native', 'ask', 'auto', 'full'] }),
     updatedAt: text('updated_at').notNull(),
   },
@@ -55,6 +56,10 @@ export const projectSessionDefaults = sqliteTable(
     check(
       'project_session_defaults_lead_capability_check',
       sql.raw("lead_capability IN ('read_only', 'write')"),
+    ),
+    check(
+      'project_session_defaults_lead_instructions_len_check',
+      sql.raw('octet_length(lead_instructions) <= 16384'),
     ),
     check(
       'project_session_defaults_permission_mode_check',
@@ -396,6 +401,7 @@ export const sessionSettingsRevisions = sqliteTable(
     leadCapability: text('lead_capability', { enum: ['read_only', 'write'] })
       .notNull()
       .default('write'),
+    leadInstructions: text('lead_instructions').notNull().default(''),
     runningMessagePolicy: text('running_message_policy', {
       enum: ['immediate_safe_point', 'next_round'],
     })
@@ -420,6 +426,10 @@ export const sessionSettingsRevisions = sqliteTable(
     check(
       'session_settings_revisions_lead_capability_check',
       sql.raw("lead_capability IN ('read_only', 'write')"),
+    ),
+    check(
+      'session_settings_revisions_lead_instructions_len_check',
+      sql.raw('octet_length(lead_instructions) <= 16384'),
     ),
   ],
 )

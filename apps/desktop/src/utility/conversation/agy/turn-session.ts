@@ -781,7 +781,7 @@ export class AgyTurnSession {
 
       const mcpDescriptor = mcpServer.hasTools ? await mcpServer.start() : undefined
 
-      const { systemAppend, systemPromptMeta, includedRoster } = buildAgyTurnSystemAppend({
+      const turnSystem = buildAgyTurnSystemAppend({
         runPurpose: input.runPurpose,
         workflow,
         authorization,
@@ -789,6 +789,7 @@ export class AgyTurnSession {
         roleReadOnly,
         planModeStage,
         leadReadOnly: effectiveReadOnly && isLeadRoot,
+        isLeadRoot,
         mcpServer,
         roleInstructions: input.roleInstructions,
         compactRoster: input.promptEnvelope.compactRoster,
@@ -934,7 +935,7 @@ export class AgyTurnSession {
               sessionId: input.nativeSessionId,
               cwd: lease.canonicalCwd,
               mcpServers: mcpDescriptor ? [mcpDescriptor] : [],
-              ...systemPromptMeta,
+              ...turnSystem.systemPromptMeta,
             },
             {
               timeoutMs: AGY_SESSION_LIFECYCLE_RPC_TIMEOUT_MS,
@@ -990,7 +991,7 @@ export class AgyTurnSession {
           {
             cwd: lease.canonicalCwd,
             mcpServers: mcpDescriptor ? [mcpDescriptor] : [],
-            ...systemPromptMeta,
+            ...turnSystem.systemPromptMeta,
           },
           { timeoutMs: AGY_SESSION_LIFECYCLE_RPC_TIMEOUT_MS, signal: runSignal },
         )
@@ -1211,8 +1212,9 @@ export class AgyTurnSession {
         runId: input.runId,
         runSignal,
         workflow,
-        systemAppend,
-        includedRoster,
+        systemAppend: turnSystem.systemAppend,
+        turnHostAppend: turnSystem.turnHostAppend,
+        includedRoster: turnSystem.includedRoster,
         mcpServer,
         sourceReader: input.host?.workflow?.sourceReader,
         reservePromptMemory: (bytes) => {
@@ -1462,7 +1464,7 @@ export class AgyTurnSession {
       const promptParams: Record<string, unknown> = {
         sessionId: resolvedSessionId,
         prompt: promptBlocks,
-        ...systemPromptMeta,
+        ...turnSystem.systemPromptMeta,
       }
 
       await stopPrePromptDrain(true)

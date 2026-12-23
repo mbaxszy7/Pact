@@ -238,6 +238,8 @@ export interface AgentNativeForkInput {
   effort: string | null
   permissionMode: SessionPermissionMode
   readOnly?: boolean | undefined
+  /** Pure trimmed user Lead instructions to persist onto forked native threads (e.g. Codex `thread/fork`). */
+  leadInstructions?: string | undefined
   source: AgentNativeForkBoundary
   lastDispatchedPhase?: 'fork' | 'initialize'
   nativeSessionId?: string
@@ -360,6 +362,14 @@ export interface RunLifecycleSink {
   currentPromptEnvelope?: (() => AgentPromptEnvelope) | undefined
   observeNativeTitle?: NativeTitleObserver
   observeNativeDelta?: ((observation: NativeLoopDeltaObservation) => void) | undefined
+  /** Read the confirmed Lead instructions SHA-256 recorded for this native thread binding. */
+  readDeliveredInstructionsSha256?:
+    | ((nativeSessionId: string, bindingGeneration?: number) => string | null)
+    | undefined
+  /** Record the confirmed Lead instructions SHA-256 for this native thread binding (CAS by generation & thread ID). */
+  recordDeliveredInstructionsSha256?:
+    | ((nativeSessionId: string, sha256: string, bindingGeneration?: number) => void)
+    | undefined
 }
 
 export interface RunEffectsSink {
@@ -570,6 +580,8 @@ export interface AgentRunInput {
   delegationId?: string | undefined
   /** Bounded Markdown role instructions injected only when this role executes (<= 16 KiB UTF-8). */
   roleInstructions?: string | undefined
+  /** Pure trimmed user Lead instructions for sticky developer-layer channels (Codex persistent Lead only, excluding ephemeral read-only turn suffixes). */
+  leadInstructions?: string | undefined
   permissionMode?: SessionPermissionMode | undefined
   nativeSessionId?: string
   nativeGeneration?: string

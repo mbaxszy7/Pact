@@ -1,9 +1,10 @@
-import { X } from 'lucide-react'
+import { ChevronLeft, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 
 import {
   agentDisplayName,
   LEAD_ROLE_ID,
+  MAX_ROLE_INSTRUCTIONS_BYTES,
   resolveActiveRoles,
   resolveConfiguredAgents,
   type CollaborationSession,
@@ -23,11 +24,20 @@ import type { ConversationViewProjection } from '../../conversation/conversation
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { ScrollArea } from '../../ui/ScrollArea'
 import {
+  LeadInstructionsWritePreviewToggle,
+  type LeadInstructionsViewMode,
+} from './LeadInstructionsMarkdownField'
+import {
   deriveAgentAvailability,
+  formatLeadInstructionsKiB,
+  isLeadInstructionsWithinBudget,
+  LEAD_INSTRUCTIONS_WARN_BYTES,
+  normalizeSessionSettingsForSave,
   resolveMergedSessionModelCatalogs,
   SessionSettingsFields,
   sessionSettingsEqual,
   useActivePairCatalogs,
+  utf8LeadInstructionsBytes,
   type EditingRoleTarget,
   type SessionPairNotice,
 } from './SessionSettingsFields'
@@ -308,6 +318,9 @@ export function SessionSettingsPanel({
   )
   const [stopScope, setStopScope] = useState<string>()
   const [editingRole, setEditingRole] = useState<EditingRoleTarget>(null)
+  const [editingLeadInstructions, setEditingLeadInstructions] = useState(false)
+  const [leadInstructionsMode, setLeadInstructionsMode] =
+    useState<LeadInstructionsViewMode>('write')
   const [probeAgent, setProbeAgent] = useState<RuntimeAgentId | undefined>()
   const [revokingPolicyKey, setRevokingPolicyKey] = useState<string | null>(null)
   const [recheckedSwitchBlock, setRecheckedSwitchBlock] = useState<
@@ -352,6 +365,8 @@ export function SessionSettingsPanel({
         },
       })
       setEditingRole(null)
+      setEditingLeadInstructions(false)
+      setLeadInstructionsMode('write')
       setStopScope(undefined)
       setProbeAgent(undefined)
     } else {
@@ -395,6 +410,9 @@ export function SessionSettingsPanel({
           ...leadDraftsByAgent,
           [next.lead.agentId]: reconciledNextLead,
         })
+        const preserveUnsavedLeadInstructions =
+          (settings.lead.instructions ?? '') !== (prev.lead.instructions ?? '') &&
+          (prev.lead.instructions ?? '') === (next.lead.instructions ?? '')
         const nextLeadState =
           samePersistedLeadAgent && activeAgent !== prev.lead.agentId
             ? settings.lead
@@ -402,6 +420,9 @@ export function SessionSettingsPanel({
                 ...next.lead,
                 model: reconciledNextLead.model,
                 effort: reconciledNextLead.effort,
+                ...(preserveUnsavedLeadInstructions
+                  ? { instructions: settings.lead.instructions }
+                  : {}),
               }
         setSettings({
           ...next,
@@ -768,14 +789,28 @@ export function SessionSettingsPanel({
       ? resolveActiveRoles(settings.roles).find((role) => role.id === editingRole.roleId)
       : undefined
   const roleEditorFormId = editorState ? `session-role-editor-${editorState.session.id}` : undefined
-  const headerTitle =
-    editingRole === null
+  const leadInstructionsText = settings?.lead.instructions ?? ''
+  const leadInstructionsHasContent = leadInstructionsText.trim().length > 0
+  const effectiveLeadInstructionsMode: LeadInstructionsViewMode = leadInstructionsHasContent
+    ? leadInstructionsMode
+    : 'write'
+  const leadInstructionsBytes = utf8LeadInstructionsBytes(leadInstructionsText)
+  const leadInstructionsWithinBudget = settings ? isLeadInstructionsWithinBudget(settings) : true
+  const leadInstructionsOverLimit = leadInstructionsBytes > MAX_ROLE_INSTRUCTIONS_BYTES
+  const leadInstructionsNearLimit =
+    !leadInstructionsOverLimit && leadInstructionsBytes >= LEAD_INSTRUCTIONS_WARN_BYTES
+  const headerTitle = editingLeadInstructions
+    ? t('session_settings.lead_instructions_panel_title')
+    : editingRole === null
       ? t('session_settings.panel_title')
       : editingRole.kind === 'edit' && editingRoleRecord
         ? t('session_settings.panel_edit_role', { slug: editingRoleRecord.slug })
         : t('session_settings.panel_add_role')
-  const headerSubtitle =
-    editingRole === null
+  const headerSubtitle = editingLeadInstructions
+    ? isSideChat
+      ? t('session_settings.lead_instructions_hint_readonly')
+      : t('session_settings.lead_instructions_panel_subtitle')
+    : editingRole === null
       ? t('session_settings.panel_subtitle')
       : t('session_settings.panel_role_subtitle')
 
@@ -785,23 +820,49 @@ export function SessionSettingsPanel({
       aria-labelledby="session-settings-title"
     >
       <header className="flex shrink-0 items-start justify-between gap-group border-b border-border px-panel py-3.5">
-        <div className="min-w-0">
-          <h2 id="session-settings-title" className="text-[15px] font-medium tracking-[-0.01em]">
-            {headerTitle}
-          </h2>
-          <p className="mt-0.5 text-caption leading-snug text-secondary">{headerSubtitle}</p>
+        <div className="flex min-w-0 items-start gap-2">
+          {editingLeadInstructions ? (
+            <button
+              className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-control text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+              type="button"
+              aria-label={t('session_settings.lead_instructions_back_aria')}
+              onClick={() => setEditingLeadInstructions(false)}
+            >
+              <ChevronLeft aria-hidden="true" className="size-4" strokeWidth={1.8} />
+            </button>
+          ) : null}
+          <div className="min-w-0">
+            <h2 id="session-settings-title" className="text-[15px] font-medium tracking-[-0.01em]">
+              {headerTitle}
+            </h2>
+            <p className="mt-0.5 text-caption leading-snug text-secondary">{headerSubtitle}</p>
+          </div>
         </div>
-        <button
-          className="grid size-8 shrink-0 place-items-center rounded-control border border-border bg-surface-raised text-primary hover:bg-surface-muted"
-          type="button"
-          aria-label={t('session_settings.panel_close_aria')}
-          onClick={onClose}
-        >
-          <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          {editingLeadInstructions && !isSideChat && settings ? (
+            <LeadInstructionsWritePreviewToggle
+              mode={effectiveLeadInstructionsMode}
+              canPreview={leadInstructionsHasContent}
+              disabled={saving}
+              onChange={setLeadInstructionsMode}
+            />
+          ) : null}
+          <button
+            className="grid size-8 shrink-0 place-items-center rounded-control border border-border bg-surface-raised text-primary hover:bg-surface-muted"
+            type="button"
+            aria-label={t('session_settings.panel_close_aria')}
+            onClick={onClose}
+          >
+            <X aria-hidden="true" className="size-4" strokeWidth={1.75} />
+          </button>
+        </div>
       </header>
 
-      <ScrollArea inset="sheet" className="min-h-0 flex-1 px-panel">
+      <ScrollArea
+        inset="sheet"
+        className="min-h-0 flex-1 px-panel"
+        viewportClassName={editingLeadInstructions ? 'flex h-full flex-col' : undefined}
+      >
         {loading && !editorState ? (
           <div className="space-y-group py-section" aria-busy="true">
             <div className="h-28 animate-pulse rounded-card bg-surface-muted" />
@@ -835,19 +896,30 @@ export function SessionSettingsPanel({
               agentAvailability={agentAvailability}
               pairNotice={pairNotice}
               disabled={saving || isSideChat}
+              lockedReadOnly={isSideChat}
               leadCliDisabled={activeLeadSwitchBlockReason !== null && !switchingLeadCli}
               refreshing={loading || pairCatalogLoading}
               showRefresh={!isSideChat}
               compact
               editingRole={editingRole}
+              editingLeadInstructions={editingLeadInstructions}
+              leadInstructionsMode={effectiveLeadInstructionsMode}
               roleEditorFormId={roleEditorFormId}
-              onEditingRoleChange={setEditingRole}
+              onEditingRoleChange={(target) => {
+                if (target !== null) setEditingLeadInstructions(false)
+                setEditingRole(target)
+              }}
+              onEditingLeadInstructionsChange={(open) => {
+                if (open) setEditingRole(null)
+                setEditingLeadInstructions(open)
+              }}
+              onLeadInstructionsModeChange={setLeadInstructionsMode}
               onProbeAgent={setProbeAgent}
               onSelectLeadAgent={handleSelectLeadAgent}
               onChange={handleSettingsChange}
               onRefresh={refreshCatalogs}
             />
-            {editingRole === null && hasActiveSessionApprovals ? (
+            {editingRole === null && !editingLeadInstructions && hasActiveSessionApprovals ? (
               <section
                 aria-label={t('session_settings.approvals_heading')}
                 data-session-approvals-section
@@ -935,7 +1007,49 @@ export function SessionSettingsPanel({
         ) : null}
       </ScrollArea>
 
-      {editorState && settings && !isSideChat ? (
+      {editorState && settings && editingLeadInstructions ? (
+        <footer className="flex shrink-0 items-center justify-between gap-group border-t border-border bg-surface-raised px-panel py-3">
+          <div className="flex items-center gap-3">
+            {!isSideChat && leadInstructionsText.length > 0 ? (
+              <button
+                className="text-caption font-medium text-secondary hover:text-primary hover:underline disabled:opacity-45"
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  setLeadInstructionsMode('write')
+                  handleSettingsChange({
+                    ...settings,
+                    lead: { ...settings.lead, instructions: '' },
+                  })
+                }}
+              >
+                {t('session_settings.lead_instructions_clear')}
+              </button>
+            ) : null}
+            <span
+              data-pact-lead-instructions-subview-meter
+              className={`font-mono text-caption tabular-nums ${
+                leadInstructionsOverLimit
+                  ? 'font-semibold text-danger'
+                  : leadInstructionsNearLimit
+                    ? 'font-medium text-status-warning-foreground'
+                    : 'text-tertiary'
+              }`}
+            >
+              {t('session_settings.lead_instructions_meter', {
+                used: formatLeadInstructionsKiB(leadInstructionsBytes),
+              })}
+            </span>
+          </div>
+          <button
+            className="primary-action-button"
+            type="button"
+            onClick={() => setEditingLeadInstructions(false)}
+          >
+            {t('session_settings.lead_instructions_done')}
+          </button>
+        </footer>
+      ) : editorState && settings && !isSideChat ? (
         editingRole !== null ? (
           <footer className="flex shrink-0 items-center justify-between gap-group border-t border-border bg-surface-raised px-panel py-3">
             <button
@@ -1023,11 +1137,23 @@ export function SessionSettingsPanel({
                 className="primary-action-button"
                 type="button"
                 disabled={
-                  saving || loading || pairCatalogLoading || !hasChanges || leadSwitchBlocked
+                  saving ||
+                  loading ||
+                  pairCatalogLoading ||
+                  !hasChanges ||
+                  leadSwitchBlocked ||
+                  !leadInstructionsWithinBudget
                 }
                 data-busy={saving}
                 aria-busy={saving}
-                onClick={() => (stopOnSave ? onSave(settings, affectedIds) : onSave(settings))}
+                onClick={() => {
+                  const normalized = normalizeSessionSettingsForSave(settings)
+                  if (stopOnSave) {
+                    onSave(normalized, affectedIds)
+                  } else {
+                    onSave(normalized)
+                  }
+                }}
               >
                 {saving ? <span className="primary-action-spinner" aria-hidden="true" /> : null}
                 {saving

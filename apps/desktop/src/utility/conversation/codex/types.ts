@@ -70,6 +70,10 @@ import {
 import { cutoffSourceNavigator } from '../frozen-source-reader'
 import { codexPromptInput } from '../native-image-content'
 import { freezeNativeJsonFrame } from '../native-json-encoder'
+import {
+  formatCodexStickyLeadDeveloperInstructions,
+  isPersistentCodexLead,
+} from './lead-instructions'
 
 export interface CodexLoadedThreadOwner {
   readonly sessionId: string
@@ -1610,6 +1614,9 @@ export function buildCodexStartupRequest(
   toolConfig: { config: object; nativePolicy: object },
   readOnly = false,
 ): { method: 'thread/resume' | 'thread/start'; params: Record<string, unknown> } {
+  const developerInstructions = isPersistentCodexLead(input)
+    ? formatCodexStickyLeadDeveloperInstructions(input.leadInstructions)
+    : undefined
   // Capture the native defaults before applying model overrides on turn/start.
   if (input.nativeSessionId) {
     return {
@@ -1619,6 +1626,7 @@ export function buildCodexStartupRequest(
         excludeTurns: true,
         cwd: input.cwd,
         config: toolConfig.config,
+        ...(developerInstructions !== undefined ? { developerInstructions } : {}),
         ...(readOnly ? toolConfig.nativePolicy : {}),
       },
     }
@@ -1631,6 +1639,7 @@ export function buildCodexStartupRequest(
       ephemeral,
       allowProviderModelFallback: false,
       config: toolConfig.config,
+      ...(developerInstructions !== undefined ? { developerInstructions } : {}),
       ...(readOnly || (input.permissionMode && input.permissionMode !== 'native')
         ? toolConfig.nativePolicy
         : {}),
@@ -1800,6 +1809,7 @@ export function buildCodexTurnStartParams(params: {
   modeEffort: string | null | undefined
   serviceTier: 'fast' | 'priority' | 'default' | undefined
   omitCompactRoster?: boolean | undefined
+  leadInstructionFallbackText?: string | undefined
 }): Record<string, unknown> {
   const {
     threadId,
@@ -1815,10 +1825,13 @@ export function buildCodexTurnStartParams(params: {
     modeEffort,
     serviceTier,
     omitCompactRoster = false,
+    leadInstructionFallbackText,
   } = params
   const leadReadOnly =
     readOnly && (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && (input.subagentDepth ?? 0) === 0
-  const roleInstructions = input.roleInstructions?.trim()
+  const isTriage = input.runPurpose === 'incremental_triage'
+  const roleInstructions = isTriage ? undefined : input.roleInstructions?.trim()
+  const fallbackLeadText = isTriage ? undefined : leadInstructionFallbackText?.trim()
   return {
     threadId,
     clientUserMessageId: input.runId,
@@ -1835,6 +1848,14 @@ export function buildCodexTurnStartParams(params: {
                     })
                   : frozenSourceInstructions,
               ),
+            },
+          ]
+        : []),
+      ...(fallbackLeadText
+        ? [
+            {
+              type: 'text',
+              text: fallbackLeadText,
             },
           ]
         : []),

@@ -71,6 +71,7 @@ function toDefaultSessionSettingsState(
     | 'leadEffort'
     | 'leadSpeed'
     | 'leadCapability'
+    | 'leadInstructions'
     | 'permissionMode'
     | 'updatedAt'
   >,
@@ -84,6 +85,7 @@ function toDefaultSessionSettingsState(
         effort: row.leadEffort,
         speed: row.leadSpeed,
         capability: row.leadCapability,
+        instructions: row.leadInstructions,
       },
       roles,
       ...(row.permissionMode ? { permissionMode: row.permissionMode } : {}),
@@ -190,7 +192,13 @@ export function saveProjectOverrideTx(
   }
   assertProjectAvailable(transaction, projectId)
   const updatedAt = options?.now ?? new Date().toISOString()
+  const existing = transaction
+    .select({ leadInstructions: projectSessionDefaults.leadInstructions })
+    .from(projectSessionDefaults)
+    .where(eq(projectSessionDefaults.projectId, projectId))
+    .get()
   const leadCapability = settings.lead.capability ?? 'write'
+  const leadInstructions = (settings.lead.instructions ?? existing?.leadInstructions ?? '').trim()
   const permissionMode = settings.permissionMode ?? null
 
   const saved = transaction
@@ -202,6 +210,7 @@ export function saveProjectOverrideTx(
       leadEffort: settings.lead.effort,
       leadSpeed: settings.lead.speed ?? 'native',
       leadCapability,
+      leadInstructions,
       permissionMode,
       updatedAt,
     })
@@ -213,6 +222,7 @@ export function saveProjectOverrideTx(
         leadEffort: settings.lead.effort,
         leadSpeed: settings.lead.speed ?? 'native',
         leadCapability,
+        leadInstructions,
         permissionMode,
         updatedAt,
       },
@@ -360,12 +370,18 @@ export class DefaultSessionSettingsRepository {
       const existing = transaction
         .select({
           leadCapability: defaultSessionSettings.leadCapability,
+          leadInstructions: defaultSessionSettings.leadInstructions,
           permissionMode: defaultSessionSettings.permissionMode,
         })
         .from(defaultSessionSettings)
         .where(eq(defaultSessionSettings.id, DEFAULT_SESSION_SETTINGS_ID))
         .get()
       const leadCapability = settings.lead.capability ?? existing?.leadCapability ?? 'write'
+      const leadInstructions = (
+        settings.lead.instructions ??
+        existing?.leadInstructions ??
+        ''
+      ).trim()
       const permissionMode = settings.permissionMode ?? existing?.permissionMode ?? null
       const values: DefaultSessionSettingsValues = {
         id: DEFAULT_SESSION_SETTINGS_ID,
@@ -374,6 +390,7 @@ export class DefaultSessionSettingsRepository {
         leadEffort: settings.lead.effort,
         leadSpeed: settings.lead.speed ?? 'native',
         leadCapability,
+        leadInstructions,
         permissionMode,
         runningMessagePolicy: 'next_round',
         updatedAt,
@@ -390,6 +407,7 @@ export class DefaultSessionSettingsRepository {
             leadEffort: values.leadEffort,
             leadSpeed: values.leadSpeed,
             leadCapability: values.leadCapability,
+            leadInstructions: values.leadInstructions,
             permissionMode: values.permissionMode,
             runningMessagePolicy: values.runningMessagePolicy,
             updatedAt: values.updatedAt,

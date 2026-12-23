@@ -84,6 +84,7 @@ import {
   noteLocalTelemetryDirectFanoutPreExecFailure,
 } from '../local-telemetry-tracker'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
+import { preflightRoleSendPrompt } from './role-delegation-prompt'
 import { resolveTerminalAttachments } from './terminal-attachment-resolver'
 type QueueAdmission = Extract<SendAdmission, { kind: 'queue' }>
 type SendPreparationResult =
@@ -1902,31 +1903,28 @@ export class SendAndSteerCoordinator {
         prompt.skillInvocation = skillInvocation
         prompt.targetAgentId = agentId
       }
-      const validatePrompt = (config: ResolvedSessionRoleConfig) => {
-        if (!directFanoutBatchId) this.core.contextBroker.assertPromptFitsBudget(prompt, agentId)
-        if (!collaboration)
-          adapter?.preflightPrompt?.({
-            runId: input.clientMessageId,
-            sessionId: input.sessionId,
-            ...(nativeContext?.state !== 'missing' && nativeContext?.nativeSessionId
-              ? { nativeSessionId: nativeContext.nativeSessionId }
-              : {}),
-            peerAssistanceAllowed: false,
-            cwd: context.value.projectDirectory,
-            promptEnvelope: prompt,
-            model: config.model,
-            effort: config.effort,
-          })
-      }
+      const validatePrompt = (config: ResolvedSessionRoleConfig) =>
+        preflightRoleSendPrompt({
+          contextBroker: this.core.contextBroker,
+          adapter,
+          prompt,
+          agentId,
+          config,
+          clientMessageId: input.clientMessageId,
+          sessionId: input.sessionId,
+          projectDirectory: context.value.projectDirectory,
+          nativeSessionId:
+            nativeContext?.state !== 'missing' ? nativeContext?.nativeSessionId : undefined,
+          skipBudgetCheck: Boolean(directFanoutBatchId),
+          skipAdapterPreflight: Boolean(collaboration),
+        })
       validatePrompt(roleConfig)
       if (this.core.disposed) return this.core.shuttingDown()
       if (controller.signal.aborted) return timedOut
-      if (options.originSideChat) {
-        const gateFailure = this.core.sideChats.checkSideChatSyncGateFailure(
-          options.originSideChat.sideChatId,
-          input.sessionId,
-        )
-        if (gateFailure) return gateFailure
+      const sideChatId = options.originSideChat?.sideChatId
+      if (sideChatId) {
+        const gate = this.core.sideChats.checkSideChatSyncGateFailure(sideChatId, input.sessionId)
+        if (gate) return gate
       }
       let effectiveSettingsRevision = context.value.session.settingsRevision
       let effectiveSessionSettings = context.value.session.settings
@@ -2168,6 +2166,7 @@ export class SendAndSteerCoordinator {
           this.core.contextBroker.assertPromptFitsBudget(
             { ...prompt, supersededDelegations, inputBatchRef },
             agentId,
+            effectiveRoleConfig.instructions.trim() || undefined,
           ),
         receivedInputId: options.receivedInputId,
         receivedCheckoutId: options.receivedInputId ? ticket?.verifyCheckout() : undefined,

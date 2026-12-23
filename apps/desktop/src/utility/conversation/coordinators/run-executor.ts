@@ -1300,11 +1300,29 @@ export class RunExecutor {
           },
         )
       }
-      const effectiveRoleInstructions = buildRoleInstructions(
-        resolvedRoleConfig.instructions,
-        effectiveTurnWriteAccess === 'read_only' && !strictFrozenReadOnly && !run.delegationId,
-        !run.delegationId && effectiveRoleId !== LEAD_ROLE_ID,
-      )
+      const isTriageRun = run.runPurpose === 'incremental_triage'
+      const isPersistentCodexLead =
+        !isTriageRun &&
+        run.agentId === 'codex' &&
+        effectiveRoleId === LEAD_ROLE_ID &&
+        effectiveRolePersistence === 'persistent'
+      const codexLeadInstructions = isPersistentCodexLead
+        ? (resolvedRoleConfig.instructions ?? '').trim()
+        : undefined
+      const effectiveRoleInstructions = isTriageRun
+        ? ''
+        : buildRoleInstructions(
+            isPersistentCodexLead ? undefined : resolvedRoleConfig.instructions,
+            effectiveTurnWriteAccess === 'read_only' && !strictFrozenReadOnly && !run.delegationId,
+            !run.delegationId && effectiveRoleId !== LEAD_ROLE_ID,
+            {
+              isLead: effectiveRoleId === LEAD_ROLE_ID,
+              isClarification: run.runPurpose === 'delegation_clarification',
+            },
+          )
+      const budgetRoleInstructions = [codexLeadInstructions, effectiveRoleInstructions]
+        .filter(Boolean)
+        .join('\n\n')
       const resumeResolution = context?.nativeSessionId
         ? undefined
         : this.core.conversations.resolveDelegationResumeForRun(run)
@@ -1321,7 +1339,7 @@ export class RunExecutor {
         context?.nativeSessionId ??
         (resumeResolution?.kind === 'resume' ? resumeResolution.nativeSessionId : undefined)
       execution.promptEnvelope = promptEnvelope
-      broker.checkFanoutBudget(promptEnvelope, run.agentId, effectiveRoleInstructions)
+      broker.checkFanoutBudget(promptEnvelope, run.agentId, budgetRoleInstructions)
       adapter.preflightPrompt?.({
         runId: run.id,
         sessionId: run.sessionId,
@@ -1336,6 +1354,7 @@ export class RunExecutor {
         subagentDepth: effectiveSubagentDepth,
         ...(run.delegationId ? { delegationId: run.delegationId } : {}),
         ...(effectiveRoleInstructions ? { roleInstructions: effectiveRoleInstructions } : {}),
+        ...(codexLeadInstructions !== undefined ? { leadInstructions: codexLeadInstructions } : {}),
         cwd,
         promptEnvelope,
         ...(effectiveNativeSessionId ? { nativeSessionId: effectiveNativeSessionId } : {}),
@@ -1386,6 +1405,26 @@ export class RunExecutor {
       )
 
       const ports = observation.ports(effectiveRoleId)
+      if (ports.lifecycle && isPersistentCodexLead) {
+        ports.lifecycle.readDeliveredInstructionsSha256 = (nativeSessionId, bindingGen) =>
+          this.core.conversations.getDeliveredInstructionsSha256(run.sessionId, effectiveRoleId, {
+            bindingGeneration: bindingGen ?? run.bindingGeneration ?? 1,
+            nativeSessionId,
+          })
+        ports.lifecycle.recordDeliveredInstructionsSha256 = (
+          nativeSessionId,
+          sha256,
+          bindingGen,
+        ) => {
+          this.core.conversations.recordDeliveredInstructionsSha256({
+            sessionId: run.sessionId,
+            roleId: effectiveRoleId,
+            bindingGeneration: bindingGen ?? run.bindingGeneration ?? 1,
+            nativeSessionId,
+            sha256,
+          })
+        }
+      }
       if (inheritedWrite) {
         if (!ports.lifecycle || !expectedBackgroundHandoff || effectiveTurnWriteAccess !== 'write')
           throw new ClaudeHandoffUnavailableError('Lead write access changed during preparation.')
@@ -1594,6 +1633,7 @@ export class RunExecutor {
         subagentDepth: effectiveSubagentDepth,
         ...(run.delegationId ? { delegationId: run.delegationId } : {}),
         ...(effectiveRoleInstructions ? { roleInstructions: effectiveRoleInstructions } : {}),
+        ...(codexLeadInstructions !== undefined ? { leadInstructions: codexLeadInstructions } : {}),
         permissionMode: run.permissionMode,
         ...(effectiveNativeSessionId ? { nativeSessionId: effectiveNativeSessionId } : {}),
         nativeGeneration: generation,

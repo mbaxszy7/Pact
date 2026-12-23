@@ -16,6 +16,8 @@ import { DefaultPermissionCard, settingsHaveWritableRole } from './DefaultPermis
 import {
   deriveAgentAvailability,
   initialSessionSettings,
+  isLeadInstructionsWithinBudget,
+  normalizeSessionSettingsForSave,
   preferredReadyLeadAndAdvisor,
   resolveMergedDefaultModelCatalogs,
   SessionSettingsFields,
@@ -136,6 +138,7 @@ export function DefaultSessionSettingsView({
     !firstUse || !agentAvailability || (agentAvailability[settings.lead.agentId]?.available ?? true)
   const hasChanges =
     !editorState?.current || !sessionSettingsEqual(settings, editorState.current.settings)
+  const leadInstructionsValid = isLeadInstructionsWithinBudget(settings)
 
   return (
     <div className="mx-auto min-h-full w-full max-w-[48rem] px-section py-spacious sm:px-spacious">
@@ -246,12 +249,13 @@ export function DefaultSessionSettingsView({
                   editingRole !== null ||
                   !hasChanges ||
                   !leadReady ||
+                  !leadInstructionsValid ||
                   needsFullAccessConfirmation
                 }
                 data-busy={saving}
                 aria-busy={saving}
                 onClick={() => {
-                  if (needsFullAccessConfirmation) return
+                  if (needsFullAccessConfirmation || !leadInstructionsValid) return
                   const preserveExistingPermission =
                     !hasWritableRole ||
                     (settings.permissionMode === savedPermissionMode &&
@@ -259,9 +263,10 @@ export function DefaultSessionSettingsView({
                   const permissionChangedToFull =
                     !preserveExistingPermission && settings.permissionMode === 'full'
                   if (permissionChangedToFull && !isFullAccessConfirmed) return
+                  const normalized = normalizeSessionSettingsForSave(settings)
                   const payload: DefaultSessionSettings = preserveExistingPermission
-                    ? { lead: settings.lead, roles: settings.roles }
-                    : settings
+                    ? { lead: normalized.lead, roles: normalized.roles }
+                    : normalized
                   if (permissionChangedToFull) {
                     onSave(payload, { confirmedFullAccess: true })
                   } else {

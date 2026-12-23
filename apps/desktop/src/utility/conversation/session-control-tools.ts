@@ -1290,6 +1290,7 @@ export class SessionControlToolBroker {
                     ...(sourceSession.settings.lead.capability
                       ? { capability: sourceSession.settings.lead.capability }
                       : {}),
+                    instructions: sourceSession.settings.lead.instructions ?? '',
                   },
                   roles: sourceSession.settings.roles
                     .filter((r) => !r.retiredAt)

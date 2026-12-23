@@ -81,7 +81,10 @@ import {
   workspaceFileChanges,
 } from './schema/index.js'
 import { markBackfillPendingForForkTx } from './search-index-mutations.js'
-import { cloneActiveSessionRolesTx } from './session-repository/session-role-queries.js'
+import {
+  cloneActiveSessionRolesTx,
+  upsertForkNativeContextTx,
+} from './session-repository/session-role-queries.js'
 import { assertSessionAvailable } from './workspace-archive-repository.js'
 
 const MAX_ENTITIES = 10_000
@@ -2305,40 +2308,14 @@ export function completeForkSide(
         sideCount === 1 || !leadAgentRow || leadAgentRow.leadAgentId === agentId
           ? LEAD_ROLE_ID
           : `legacy:${agentId}`
-      database
-        .insert(nativeAgentContexts)
-        .values({
-          sessionId,
-          roleId: targetRoleId,
-          agentId,
-          nativeSessionId,
-          bindingGeneration: 1,
-          executorId: intent.executorId,
-          state: 'active',
-          continuationState: 'ready',
-          recoveryAction: 'none',
-          forkThroughSequence: intent.source.deliveryCursor,
-          updatedAt: new Date().toISOString(),
-        })
-        .onConflictDoUpdate({
-          target: [nativeAgentContexts.sessionId, nativeAgentContexts.roleId],
-          set: {
-            agentId,
-            nativeSessionId,
-            executorId: intent.executorId,
-            state: 'active',
-            continuationState: 'ready',
-            recoveryReason: null,
-            recoveryFailureKind: null,
-            recoveryFailureMessage: null,
-            recoveryAction: 'none',
-            lastRunId: null,
-            permissionRequestsJson: null,
-            updatedAt: new Date().toISOString(),
-            forkThroughSequence: intent.source.deliveryCursor,
-          },
-        })
-        .run()
+      upsertForkNativeContextTx(database, {
+        sessionId,
+        roleId: targetRoleId,
+        agentId,
+        nativeSessionId,
+        executorId: intent.executorId,
+        forkThroughSequence: intent.source.deliveryCursor,
+      })
     }
     return updateForkIntent(database, sessionId, operationId, agentId, {
       state: 'ready',

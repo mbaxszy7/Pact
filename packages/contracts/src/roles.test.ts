@@ -10,11 +10,14 @@ import {
   buildBoundedFanoutBatchProjection,
   fanoutBatchProjectionSchema,
   fanoutDelegationSettlementFields,
+  leadAgentSettingsSchema,
   MAX_DELEGATION_SUMMARY_BYTES,
   MAX_FANOUT_BATCH_PROJECTION_BYTES,
+  MAX_ROLE_INSTRUCTIONS_BYTES,
   parseSpecialistOutcomeTag,
   roleDelegationDeclineCodeSchema,
   roleDelegationSummarySchema,
+  sessionLeadAgentSettingsSchema,
 } from './roles.js'
 
 const utf8Bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength
@@ -353,5 +356,86 @@ describe('M3a role delegation outcome_reason, bounded projections & settlement m
         collaborationStage: 'implement',
       }),
     ).toMatchObject({ ok: true, historyAccess: 'workflow' })
+  })
+})
+
+describe('Lead instructions contract validation (R19, R20)', () => {
+  it('accepts omitted, empty, and <= 16 KiB UTF-8 Markdown instructions on lead settings schemas', () => {
+    const omitted = leadAgentSettingsSchema.parse({
+      agentId: 'codex',
+      model: null,
+      effort: null,
+    })
+    expect(omitted.instructions).toBeUndefined()
+
+    const empty = sessionLeadAgentSettingsSchema.parse({
+      agentId: 'claude',
+      model: null,
+      effort: null,
+      instructions: '',
+    })
+    expect(empty.instructions).toBe('')
+
+    // Exact 16 KiB boundary in multi-byte CJK (5461 * 3 + 1 = 16384 UTF-8 bytes)
+    const exactBoundary = `${'汉'.repeat(5461)}a`
+    expect(new TextEncoder().encode(exactBoundary).byteLength).toBe(MAX_ROLE_INSTRUCTIONS_BYTES)
+    expect(
+      leadAgentSettingsSchema.parse({
+        agentId: 'agy',
+        model: null,
+        effort: null,
+        instructions: exactBoundary,
+      }).instructions,
+    ).toBe(exactBoundary)
+    expect(
+      sessionLeadAgentSettingsSchema.parse({
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        instructions: exactBoundary,
+      }).instructions,
+    ).toBe(exactBoundary)
+  })
+
+  it('rejects > 16 KiB UTF-8 instructions and unknown extra properties under z.strictObject', () => {
+    // 5462 CJK chars = 16,386 UTF-8 bytes (> 16,384 even though UTF-16 length is only 5,462)
+    const overUtf8Boundary = '汉'.repeat(5462)
+    expect(new TextEncoder().encode(overUtf8Boundary).byteLength).toBe(16_386)
+    expect(
+      leadAgentSettingsSchema.safeParse({
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        instructions: overUtf8Boundary,
+      }).success,
+    ).toBe(false)
+    expect(
+      sessionLeadAgentSettingsSchema.safeParse({
+        agentId: 'claude',
+        model: null,
+        effort: null,
+        instructions: overUtf8Boundary,
+      }).success,
+    ).toBe(false)
+
+    // z.strictObject must still reject unknown keys.
+    expect(
+      leadAgentSettingsSchema.safeParse({
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        instructions: 'ok',
+        unexpectedField: true,
+      }).success,
+    ).toBe(false)
+    expect(
+      sessionLeadAgentSettingsSchema.safeParse({
+        agentId: 'codex',
+        model: null,
+        effort: null,
+        instructions: 'ok',
+        unexpectedField: true,
+      }).success,
+    ).toBe(false)
   })
 })

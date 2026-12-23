@@ -28,6 +28,8 @@ import {
 } from '../settings/session/DefaultPermissionCard'
 import {
   deriveAgentAvailability,
+  isLeadInstructionsWithinBudget,
+  normalizeSessionSettingsForSave,
   preferredReadyLeadAndAdvisor,
   resolveMergedDefaultModelCatalogs,
   SessionSettingsFields,
@@ -188,6 +190,8 @@ export function SessionCreationView({
     ),
   )
   const settingsAvailable = leadCliReady && leadModelAvailable
+  const leadInstructionsValid =
+    !effectiveSettings || isLeadInstructionsWithinBudget(effectiveSettings)
   const isProjectDefaults = editorState?.defaultsSource === 'project'
   const baselinePermissionMode = editorState?.current?.settings.permissionMode
   const customHasWritableRole = effectiveSettings
@@ -429,6 +433,7 @@ export function SessionCreationView({
               disabled={
                 !effectiveSettings ||
                 !settingsAvailable ||
+                !leadInstructionsValid ||
                 !worktreeSelectionValid ||
                 editingRole !== null ||
                 loading ||
@@ -442,15 +447,17 @@ export function SessionCreationView({
                 if (
                   !effectiveSettings ||
                   !settingsAvailable ||
+                  !leadInstructionsValid ||
                   !worktreeSelectionValid ||
                   needsFullAccessConfirmation
                 ) {
                   return
                 }
+                const normalized = normalizeSessionSettingsForSave(effectiveSettings)
                 const payload: DefaultSessionSettings =
                   scope === 'custom' && !customHasWritableRole
-                    ? { lead: effectiveSettings.lead, roles: effectiveSettings.roles }
-                    : effectiveSettings
+                    ? { lead: normalized.lead, roles: normalized.roles }
+                    : normalized
                 const createOptions: SessionCreateOptions = {
                   ...(scope === 'custom' && saveAsProjectDefaults
                     ? { saveAsProjectDefaults: true }

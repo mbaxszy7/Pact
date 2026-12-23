@@ -1,4 +1,4 @@
-import { Plus, X } from 'lucide-react'
+import { Maximize2, Plus, X } from 'lucide-react'
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 
 import type { I18nRuntime } from '@pact/i18n'
@@ -9,6 +9,7 @@ import {
   defaultBuiltInAdvisorRole,
   hasActiveWritableRole,
   isRuntimeAgentEnabled,
+  MAX_ROLE_INSTRUCTIONS_BYTES,
   MAX_ROLES_PER_SCOPE,
   type AgentModelCatalog,
   type DefaultRole,
@@ -23,6 +24,12 @@ import {
 
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { runtimeReadinessUnavailableReason } from '../../runtime-preparation/RuntimePreparationView'
+import {
+  LeadInstructionsMarkdownPreview,
+  LeadInstructionsTextarea,
+  LeadInstructionsWritePreviewToggle,
+  type LeadInstructionsViewMode,
+} from './LeadInstructionsMarkdownField'
 import { RoleEditorForm } from './RoleEditorForm'
 import { SettingsSelect, visibleModelOptions } from './SettingsSelect'
 
@@ -418,6 +425,34 @@ export function useActivePairCatalogs({
 
 export type EditingRoleTarget = { kind: 'add' } | { kind: 'edit'; roleId: string } | null
 
+const leadInstructionsEncoder = new TextEncoder()
+export const LEAD_INSTRUCTIONS_SHOW_METER_BYTES = 12 * 1024
+export const LEAD_INSTRUCTIONS_WARN_BYTES = 14 * 1024
+
+export function utf8LeadInstructionsBytes(raw: string | undefined): number {
+  return leadInstructionsEncoder.encode(raw ?? '').byteLength
+}
+
+export function formatLeadInstructionsKiB(bytes: number): string {
+  return (bytes / 1024).toFixed(1)
+}
+
+export function isLeadInstructionsWithinBudget(
+  settings: Pick<DefaultSessionSettings, 'lead'>,
+): boolean {
+  return utf8LeadInstructionsBytes(settings.lead.instructions) <= MAX_ROLE_INSTRUCTIONS_BYTES
+}
+
+export function normalizeSessionSettingsForSave<T extends DefaultSessionSettings>(settings: T): T {
+  return {
+    ...settings,
+    lead: {
+      ...settings.lead,
+      instructions: (settings.lead.instructions ?? '').trim(),
+    },
+  }
+}
+
 interface SessionSettingsFieldsProps<T extends DefaultSessionSettings = DefaultSessionSettings> {
   idPrefix: string
   scope?: 'app' | 'session' | undefined
@@ -426,14 +461,19 @@ interface SessionSettingsFieldsProps<T extends DefaultSessionSettings = DefaultS
   agentAvailability?: AgentPairAvailability | undefined
   pairNotice?: SessionPairNotice | undefined
   disabled: boolean
+  lockedReadOnly?: boolean | undefined
   leadCliDisabled?: boolean | undefined
   leadDraftResetKey?: number | undefined
   refreshing?: boolean
   showRefresh?: boolean
   compact?: boolean
   editingRole?: EditingRoleTarget | undefined
+  editingLeadInstructions?: boolean | undefined
+  leadInstructionsMode?: LeadInstructionsViewMode | undefined
   roleEditorFormId?: string | undefined
   onEditingRoleChange?: (target: EditingRoleTarget) => void
+  onEditingLeadInstructionsChange?: ((open: boolean) => void) | undefined
+  onLeadInstructionsModeChange?: ((mode: LeadInstructionsViewMode) => void) | undefined
   onProbeAgent?: (agentId: RuntimeAgentId | undefined) => void
   onSelectLeadAgent?: ((nextLead: RuntimeAgentId) => void) | undefined
   onChange: (settings: T) => void
@@ -531,6 +571,7 @@ export function sessionSettingsEqual(
     left.lead.model === right.lead.model &&
     left.lead.effort === right.lead.effort &&
     (left.lead.capability ?? 'write') === (right.lead.capability ?? 'write') &&
+    (left.lead.instructions ?? '').trim() === (right.lead.instructions ?? '').trim() &&
     (left.permissionMode ?? null) === (right.permissionMode ?? null) &&
     rolesEqual(left.roles, right.roles)
   )
@@ -550,14 +591,19 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   agentAvailability,
   pairNotice,
   disabled,
+  lockedReadOnly = false,
   leadCliDisabled = false,
   leadDraftResetKey,
   refreshing = false,
   showRefresh = false,
   compact = false,
   editingRole: controlledEditingRole,
+  editingLeadInstructions = false,
+  leadInstructionsMode: controlledLeadInstructionsMode,
   roleEditorFormId,
   onEditingRoleChange,
+  onEditingLeadInstructionsChange,
+  onLeadInstructionsModeChange,
   onProbeAgent,
   onSelectLeadAgent,
   onChange,
@@ -572,8 +618,21 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
     effort ? formatEffortLabel(effort) : t('common.default')
   const effectiveScope = scope ?? (compact ? 'session' : 'app')
   const [internalEditingRole, setInternalEditingRole] = useState<EditingRoleTarget>(null)
+  const [internalLeadInstructionsMode, setInternalLeadInstructionsMode] =
+    useState<LeadInstructionsViewMode>('write')
   const editingTarget =
     controlledEditingRole !== undefined ? controlledEditingRole : internalEditingRole
+  const activeLeadInstructionsMode =
+    controlledLeadInstructionsMode !== undefined
+      ? controlledLeadInstructionsMode
+      : internalLeadInstructionsMode
+  const setLeadInstructionsMode = (nextMode: LeadInstructionsViewMode): void => {
+    if (onLeadInstructionsModeChange) {
+      onLeadInstructionsModeChange(nextMode)
+    } else {
+      setInternalLeadInstructionsMode(nextMode)
+    }
+  }
 
   const setEditingTarget = (next: EditingRoleTarget): void => {
     if (onEditingRoleChange) {
@@ -678,6 +737,70 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
       ...settings,
       roles: reindexRoles(activeRoles.filter((role) => role.id !== roleId)),
     })
+  }
+
+  const leadInstructions = settings.lead.instructions ?? ''
+  const leadInstructionsBytes = utf8LeadInstructionsBytes(leadInstructions)
+  const leadInstructionsOverLimit = leadInstructionsBytes > MAX_ROLE_INSTRUCTIONS_BYTES
+  const leadInstructionsNearLimit =
+    !leadInstructionsOverLimit && leadInstructionsBytes >= LEAD_INSTRUCTIONS_WARN_BYTES
+  const showLeadInstructionsMeter =
+    leadInstructionsBytes >= LEAD_INSTRUCTIONS_SHOW_METER_BYTES || leadInstructionsOverLimit
+  const hasLeadInstructions = leadInstructions.trim().length > 0
+  const effectiveLeadInstructionsMode: LeadInstructionsViewMode = hasLeadInstructions
+    ? activeLeadInstructionsMode
+    : 'write'
+
+  const updateLeadInstructions = (nextInstructions: string): void => {
+    onChange({
+      ...settings,
+      lead: {
+        ...settings.lead,
+        instructions: nextInstructions,
+      },
+    })
+  }
+
+  if (compact && editingLeadInstructions) {
+    return (
+      <div className="flex h-full min-h-[320px] flex-1 flex-col gap-2.5 py-panel">
+        {lockedReadOnly ? (
+          <LeadInstructionsMarkdownPreview
+            testAttr="readonly"
+            content={leadInstructions}
+            contentBytes={leadInstructionsBytes}
+            readOnlyTone
+            className="min-h-0 flex-1"
+          />
+        ) : effectiveLeadInstructionsMode === 'preview' ? (
+          <LeadInstructionsMarkdownPreview
+            testAttr="preview"
+            content={leadInstructions}
+            contentBytes={leadInstructionsBytes}
+            className="min-h-0 flex-1"
+          />
+        ) : (
+          <LeadInstructionsTextarea
+            id={`${idPrefix}-lead-instructions-subview`}
+            ariaLabel={t('session_settings.lead_instructions_panel_title')}
+            value={leadInstructions}
+            placeholder={t('session_settings.lead_instructions_placeholder')}
+            disabled={disabled}
+            overLimit={leadInstructionsOverLimit}
+            subview
+            onChange={updateLeadInstructions}
+          />
+        )}
+        {leadInstructionsOverLimit ? (
+          <p
+            role="alert"
+            className="shrink-0 rounded-control bg-danger-muted px-2.5 py-1.5 text-caption text-danger"
+          >
+            {t('session_settings.lead_instructions_over_limit')}
+          </p>
+        ) : null}
+      </div>
+    )
   }
 
   // In compact Session Settings Inspector mode, opening the inline role editor swaps the body cleanly
@@ -962,6 +1085,107 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
             </p>
           ) : null}
         </fieldset>
+
+        {lockedReadOnly && !hasLeadInstructions ? null : (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {lockedReadOnly || effectiveLeadInstructionsMode === 'preview' ? (
+                <span className="text-caption font-medium text-secondary">
+                  {t('session_settings.lead_instructions_label')}
+                </span>
+              ) : (
+                <label
+                  htmlFor={`${idPrefix}-lead-instructions`}
+                  className="text-caption font-medium text-secondary"
+                >
+                  {t('session_settings.lead_instructions_label')}
+                </label>
+              )}
+              <div className="flex items-center gap-1.5">
+                {showLeadInstructionsMeter ? (
+                  <span
+                    data-pact-lead-instructions-meter
+                    className={`font-mono text-caption tabular-nums ${
+                      leadInstructionsOverLimit
+                        ? 'font-semibold text-danger'
+                        : leadInstructionsNearLimit
+                          ? 'font-medium text-status-warning-foreground'
+                          : 'text-tertiary'
+                    }`}
+                  >
+                    {t('session_settings.lead_instructions_meter', {
+                      used: formatLeadInstructionsKiB(leadInstructionsBytes),
+                    })}
+                  </span>
+                ) : null}
+                {!lockedReadOnly ? (
+                  <LeadInstructionsWritePreviewToggle
+                    mode={effectiveLeadInstructionsMode}
+                    canPreview={hasLeadInstructions}
+                    disabled={disabled}
+                    onChange={setLeadInstructionsMode}
+                  />
+                ) : null}
+                {compact &&
+                onEditingLeadInstructionsChange &&
+                (!lockedReadOnly || hasLeadInstructions) ? (
+                  <button
+                    type="button"
+                    data-pact-lead-instructions-expand
+                    className="grid size-6 place-items-center rounded-control text-tertiary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
+                    title={t('session_settings.lead_instructions_expand_aria')}
+                    aria-label={t('session_settings.lead_instructions_expand_aria')}
+                    disabled={!lockedReadOnly && disabled}
+                    onClick={() => onEditingLeadInstructionsChange(true)}
+                  >
+                    <Maximize2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            {lockedReadOnly ? (
+              <LeadInstructionsMarkdownPreview
+                testAttr="readonly"
+                content={leadInstructions}
+                contentBytes={leadInstructionsBytes}
+                readOnlyTone
+                className="max-h-[156px]"
+              />
+            ) : effectiveLeadInstructionsMode === 'preview' ? (
+              <LeadInstructionsMarkdownPreview
+                testAttr="preview"
+                content={leadInstructions}
+                contentBytes={leadInstructionsBytes}
+                className={compact ? 'min-h-[86px] max-h-[220px]' : 'min-h-[106px] max-h-[260px]'}
+              />
+            ) : (
+              <LeadInstructionsTextarea
+                id={`${idPrefix}-lead-instructions`}
+                rows={compact ? 4 : 5}
+                value={leadInstructions}
+                placeholder={t('session_settings.lead_instructions_placeholder')}
+                disabled={disabled}
+                overLimit={leadInstructionsOverLimit}
+                onChange={updateLeadInstructions}
+              />
+            )}
+            <p className="text-caption leading-snug text-tertiary">
+              {lockedReadOnly
+                ? t('session_settings.lead_instructions_hint_readonly')
+                : effectiveScope === 'session'
+                  ? t('session_settings.lead_instructions_hint_session')
+                  : t('session_settings.lead_instructions_hint_defaults')}
+            </p>
+            {leadInstructionsOverLimit ? (
+              <p
+                role="alert"
+                className="rounded-control bg-danger-muted px-2.5 py-1.5 text-caption text-danger"
+              >
+                {t('session_settings.lead_instructions_over_limit')}
+              </p>
+            ) : null}
+          </div>
+        )}
 
         {!leadLoading &&
         leadCatalog.status === 'unavailable' &&
