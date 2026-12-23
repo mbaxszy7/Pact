@@ -58,7 +58,7 @@ import { reconcileApprovalTx, storedApprovalPrompt } from './delegation-approval
 import { admitsDelegationBackground, ordinaryLiveParent } from './delegation-background.js'
 import { cancelSupersededWriteTx } from './delegation-user-input.js'
 import { cancelSupersededClarificationTx } from './fanout-delegation-queries.js'
-import { bindingWriteGate } from './native-control-queries.js'
+import { bindingWriteGate, delegationResumeFacts } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
 import {
   briefConflictOutcome,
@@ -151,6 +151,7 @@ function checkDelegationParent(
       controlDisposition: agentRuns.controlDisposition,
       roleId: agentRuns.roleId,
       delegationId: agentRuns.delegationId,
+      runPurpose: agentRuns.runPurpose,
       collaborationStage: agentRuns.collaborationStage,
       turnWriteAccess: agentRuns.turnWriteAccess,
       permissionMode: agentRuns.permissionMode,
@@ -969,12 +970,16 @@ export function beginDelegatedSpecialistRun(
       throw new RunOperationConflictError(
         'Workflow delegation requires the exact frozen source scope.',
       )
-    const isStrictFrozen =
+    const workflowOrSideChatStrictFrozen =
       session.parentSessionId !== null ||
       parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
       Boolean(parentAuth && !['implement', 'repair', 'collaborate'].includes(parentAuth.stage)) ||
       Boolean(parentWfTurn && !['implement', 'repair', 'collaborate'].includes(parentWfTurn.stage))
-    const computedPermissionMode: SessionPermissionMode = isStrictFrozen
+    const parentStrictFrozenResume =
+      parentRun.runPurpose === 'delegation_synthesis' &&
+      delegationResumeFacts(host, delegation.parentRunId).strictFrozenResume
+    const isStrictFrozen = workflowOrSideChatStrictFrozen || parentStrictFrozenResume
+    const computedPermissionMode: SessionPermissionMode = workflowOrSideChatStrictFrozen
       ? 'ask'
       : delegationPermissionMode(
           revRow.leadPermissionMode ?? defaultLeadPermissionMode(activeRole.agentId),

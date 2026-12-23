@@ -3,7 +3,7 @@ import type { query, SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
-import type { AgentRunInput } from '@pact/agent-runtime'
+import type { AgentRunInput, RunLifecycleSink } from '@pact/agent-runtime'
 import type { NormalizedAgentEvent } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
@@ -116,9 +116,18 @@ export class ClaudeTurnSession {
   private interruptConfirmed = false
   private drainTask: Promise<void> | undefined
   private parkIdleRequested = false
-  private handoffRequested = false
-  private handoffCallerSignal: AbortSignal | undefined
+  private handoffRequest:
+    | {
+        controller: AbortController
+        signal: AbortSignal
+        canCommit?: (() => boolean) | undefined
+        commit?: () => void
+        committed: boolean
+      }
+    | undefined
   private handoffResult: ClaudeBackgroundHandoff | undefined
+  private inheritedBackground = false
+  private promptFailure: PromiseWithResolvers<never> | undefined
   private drainWakeCallback: (() => void) | undefined
   private liveExitUnsubscribe: (() => void) | undefined
   private liveHandoffPendingRead: Promise<IteratorResult<SDKMessage>> | undefined
@@ -142,6 +151,7 @@ export class ClaudeTurnSession {
   private wakeInterruptRequested = false
   private wakeInterruptConfirmed = false
   private backgroundStopRequested = false
+  private foregroundStopCount = 0
   private actorObserved = false
   private actorExited = false
   private readerSettled = false
@@ -312,7 +322,7 @@ export class ClaudeTurnSession {
           source: 'live_runtime',
         })
       },
-      isTerminalKnown: () => this.terminalKnown,
+      isTerminalKnown: () => this.terminalKnown || this.drainingUnsentHandoff,
       getTerminalOutcome: () => this.terminalOutcome,
       isCurrentRequestMatched: () => this.currentRequestMatched,
       setCurrentRequestMatched: (matched) => {
@@ -321,6 +331,7 @@ export class ClaudeTurnSession {
       isForegroundReleased: () => this.foregroundReleased,
       isInterruptRequested: () => this.interruptRequested,
       isWakeInterruptRequested: () => this.wakeInterruptRequested,
+      isBackgroundStopPending: () => this.backgroundStopRequested || this.foregroundStopCount > 0,
       getProjectionFailure: () => this.projectionFailure,
       getSpeedDetail: () => this.request.speedDetail,
       backgroundWork: () => this.backgroundWork(),
@@ -356,6 +367,7 @@ export class ClaudeTurnSession {
       },
       onSkillCatalogChanged: () => {
         this.request.skillCatalogChangedDuringRun = true
+        if (this.liveSession) this.liveSession.skillCatalogVersion += 1
         this.runtime.skillCatalogChanged?.()
       },
       onSteeredInputConsumed: (entry) => {
@@ -416,6 +428,7 @@ export class ClaudeTurnSession {
     const stopAbort = readRunStopAbortReason(this.signal)
     this.kernel.requestAbort(stopAbort?.reason, stopAbort?.deadlineAt)
     this.request.cancelStartup()
+    if (this.input.expectedBackgroundHandoff && !this.request.deliveryAttempted) return
     if (!this.shouldKeepInputOpenPostTerminal()) this.closeInput()
     const activeSession = this.session
     if (
@@ -510,7 +523,9 @@ export class ClaudeTurnSession {
   private notifyBackgroundWorkIfChanged(): void {
     const next = this.backgroundWork()
     const canHandoff = next === 'stoppable' && Boolean(this.liveSession?.backgroundHandoffHandler)
-    const key = next ? `${next}:${this.projectedBackgroundWork()}:${canHandoff}` : undefined
+    const key = next
+      ? `${next}:${this.projectedBackgroundWork()}:${canHandoff}:${this.nativeWork.backgroundStartedAt}`
+      : undefined
     if (key === this.lastNotifiedBackgroundState) return
     this.lastNotifiedBackgroundState = key
     try {
@@ -582,28 +597,67 @@ export class ClaudeTurnSession {
   private syncLiveBackgroundHandoff(): void {
     const live = this.liveSession
     if (!live || live.isClosed || this.transportReleased) return
-    live.backgroundHandoffHandler = this.canHandOffBackground()
-      ? (callerSignal?: AbortSignal) => this.handOffBackgroundToNextTurn(callerSignal)
-      : undefined
+    if (!this.canHandOffBackground()) {
+      live.backgroundHandoffHandler = undefined
+      if (!this.handoffRequest?.committed) this.handoffRequest?.controller.abort()
+      return
+    }
+    live.backgroundHandoffHandler = (signal, prepare, canCommit) =>
+      this.handOffBackgroundToNextTurn(signal, prepare, canCommit)
   }
 
-  private canCommitHandoff(): boolean {
-    if (this.handoffRequested && this.handoffCallerSignal?.aborted) {
-      this.handoffRequested = false
-      this.handoffCallerSignal = undefined
+  // Only the reader commits. A lost race or failed CAS leaves it on the same pending read.
+  private tryCommitHandoff(): boolean {
+    const request = this.handoffRequest
+    if (!request?.commit || request.signal.aborted) return false
+    if (this.canHandOffBackground() && request.canCommit?.() !== false) {
+      try {
+        request.commit()
+        request.committed = true
+        return true
+      } catch {
+        // No checkout changes escaped the transaction.
+      }
     }
-    return this.handoffRequested && this.canHandOffBackground()
+    request.controller.abort()
+    return false
   }
 
   private async handOffBackgroundToNextTurn(
     callerSignal?: AbortSignal,
+    prepare?: RunLifecycleSink['prepareBackgroundHandoff'],
+    canCommit?: () => boolean,
   ): Promise<ClaudeBackgroundHandoff | undefined> {
-    if (callerSignal?.aborted || !this.canHandOffBackground() || !this.drainTask) return undefined
-    this.handoffCallerSignal = callerSignal
-    this.handoffRequested = true
-    this.wakeDrainLoop()
-    await awaitDrainOrAbort(this.drainTask, callerSignal)
-    return this.handoffResult
+    if (
+      this.handoffRequest ||
+      callerSignal?.aborted ||
+      !this.canHandOffBackground() ||
+      !this.drainTask
+    )
+      return undefined
+    const controller = new AbortController()
+    const signal = AbortSignal.any([
+      controller.signal,
+      callerSignal ?? this.signal,
+      this.observation.signal,
+    ])
+    this.handoffRequest = { controller, signal, canCommit, committed: false }
+    const request = this.handoffRequest
+    let prepared
+    try {
+      // Keep the old drain running throughout Git I/O so wake/Stop frames can veto transfer.
+      prepared = await prepare?.(signal)
+      if (signal.aborted || !this.canHandOffBackground() || canCommit?.() === false)
+        return undefined
+      request.commit = prepared?.commit ?? (() => {})
+      this.wakeDrainLoop()
+      await awaitDrainOrAbort(this.drainTask, signal)
+      if (request.committed) await this.drainTask
+      return this.handoffResult
+    } finally {
+      this.handoffRequest = undefined
+      if (!request.committed) await prepared?.discard?.()
+    }
   }
 
   private wakeDrainLoop(): void {
@@ -612,7 +666,14 @@ export class ClaudeTurnSession {
     wake?.()
   }
 
+  private get drainingUnsentHandoff(): boolean {
+    return (
+      this.inheritedBackground && this.request.nativeNotStarted && !this.request.deliveryAttempted
+    )
+  }
+
   private shouldKeepInputOpenPostTerminal(): boolean {
+    if (this.drainingUnsentHandoff) return this.nativeWork.pending
     if (this.liveSession && !this.liveSession.isClosed && this.canParkLiveSessionIdle()) return true
     return (
       this.terminalKnown &&
@@ -678,7 +739,13 @@ export class ClaudeTurnSession {
     message: SDKMessage,
   ): void {
     this.liveSession?.observeCompaction(message)
-    if (!this.terminalKnown || this.transportReleased) return
+    if (this.transportReleased) return
+    if (this.drainingUnsentHandoff && !this.nativeWork.pending) this.closeInput()
+    if (!this.terminalKnown) {
+      if (this.foregroundStopCount === 0) this.nativeWork.clearBatchStartedAtIfIdle()
+      this.notifyBackgroundWorkIfChanged()
+      return
+    }
     if (observation.tasksBecameEmpty && message.type === 'system') {
       const level = message.subtype === 'background_tasks_changed'
       this.logWakeStage(
@@ -848,8 +915,11 @@ export class ClaudeTurnSession {
     if (this.actorExited || this.readerSettled || this.transportReleased) return undefined
     if (!this.terminalKnown) {
       if (this.nativeWork.activeTaskCount === 0) return undefined
+      const stopChannelOpen = this.drainingUnsentHandoff
+        ? Boolean(this.liveSession && !this.liveSession.isClosed)
+        : this.request.inputOpen
       return !this.nativeWork.isUnconfirmed &&
-        this.request.inputOpen &&
+        stopChannelOpen &&
         this.nativeActor?.stdin?.writable !== false &&
         typeof this.session?.stopTask === 'function'
         ? 'stoppable'
@@ -882,16 +952,31 @@ export class ClaudeTurnSession {
         throw new Error('The original Claude background work is no longer available to stop.')
       }
       stopSignal.throwIfAborted()
-      const outcomes = await Promise.allSettled(
-        tasks.map((task) =>
-          withDeadline(queryOwner.stopTask(task.taskId), NATIVE_INTERRUPT_TIMEOUT_MS, stopSignal),
-        ),
-      )
-      const firstRejected = outcomes.find((entry) => entry.status === 'rejected')
-      if (firstRejected?.status === 'rejected') {
-        throw firstRejected.reason
+      if (this.drainingUnsentHandoff) {
+        this.backgroundStopRequested = true
+        this.notifyBackgroundWorkIfChanged()
       }
-      this.notifyBackgroundWorkIfChanged()
+      this.foregroundStopCount++
+      try {
+        const stopPromises: Array<Promise<unknown>> = tasks.map((task) =>
+          withDeadline(queryOwner.stopTask(task.taskId), NATIVE_INTERRUPT_TIMEOUT_MS, stopSignal),
+        )
+        if (this.drainingUnsentHandoff && this.nativeWork.hooksRunning) {
+          stopPromises.push(
+            withDeadline(queryOwner.interrupt(), NATIVE_INTERRUPT_TIMEOUT_MS, stopSignal),
+          )
+        }
+        const outcomes = await Promise.allSettled(stopPromises)
+        const firstRejected = outcomes.find((entry) => entry.status === 'rejected')
+        if (firstRejected?.status === 'rejected') throw firstRejected.reason
+      } finally {
+        this.foregroundStopCount--
+        if (!this.terminalKnown && this.foregroundStopCount === 0) {
+          this.nativeWork.clearBatchStartedAtIfIdle()
+          if (this.drainingUnsentHandoff && !this.nativeWork.pending) this.closeInput('stop')
+        }
+        this.notifyBackgroundWorkIfChanged()
+      }
       return
     }
     if (this.backgroundStopTask) {
@@ -1054,6 +1139,7 @@ export class ClaudeTurnSession {
     const parkedRead = this.pendingRead
     this.pendingRead = undefined
     live.parkIdle(parkedRead)
+    this.nativeWork.resetForNextTurn()
     // Yield two microtasks so finite in-memory generators observe EOF and close cleanly before returning.
     await Promise.resolve()
     await Promise.resolve()
@@ -1139,9 +1225,11 @@ export class ClaudeTurnSession {
         })
         const settleReason = this.request.inputWithheldError
           ? 'workflow_input_withheld'
-          : this.permissionRefused || this.request.nativeNotStarted
-            ? 'native_turn_not_started'
-            : 'native_observation_released'
+          : this.drainingUnsentHandoff
+            ? 'inherited_background_released'
+            : this.permissionRefused || this.request.nativeNotStarted
+              ? 'native_turn_not_started'
+              : 'native_observation_released'
         await this.emitEffectsSettlement(workConfirmed, settleReason)
       }
     })()
@@ -1236,7 +1324,7 @@ export class ClaudeTurnSession {
       try {
         while (true) {
           this.notifyBackgroundWorkIfChanged()
-          if (this.canCommitHandoff()) break
+          if (this.tryCommitHandoff()) break
           if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
           if (this.terminalKnown && !rootOutputTransferred) {
             // oxlint-disable-next-line no-await-in-loop -- One-time barrier precedes the first post-terminal SDK read.
@@ -1244,7 +1332,7 @@ export class ClaudeTurnSession {
             this.answer.discardProjection()
             rootOutputTransferred = true
             this.notifyBackgroundWorkIfChanged()
-            if (this.canCommitHandoff()) break
+            if (this.tryCommitHandoff()) break
             if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
           }
           readingNative = true
@@ -1256,7 +1344,7 @@ export class ClaudeTurnSession {
             const race = await waitForDrainFrameOrWake({
               next,
               shouldBreak: () =>
-                this.canCommitHandoff() ||
+                this.tryCommitHandoff() ||
                 (this.parkIdleRequested && this.canParkLiveSessionIdle()),
               isLiveOpen: () => Boolean(this.liveSession && !this.liveSession.isClosed),
               setWakeCallback: (cb) => {
@@ -1302,7 +1390,7 @@ export class ClaudeTurnSession {
             await this.projector.backgroundReport(result.value)
           }
           this.notifyBackgroundWorkIfChanged()
-          if (this.canCommitHandoff()) break
+          if (this.tryCommitHandoff()) break
           if (this.parkIdleRequested && this.canParkLiveSessionIdle()) break
         }
       } catch {
@@ -1330,7 +1418,18 @@ export class ClaudeTurnSession {
           outstandingToolCount: this.projector.outstandingToolCount,
           permissionWaiting: this.permissionWait.waiting,
         })
-        if (!this.interruptedReaderClosed) {
+        const confirmedZeroInputRejection =
+          (this.permissionRefused || this.request.nativeNotStarted) &&
+          !this.request.deliveryAttempted &&
+          !this.turnStarted &&
+          !this.observedBackgroundActivity &&
+          !this.nativeWork.pending &&
+          this.projector.outstandingToolCount === 0 &&
+          !this.permissionWait.waiting
+        if (confirmedZeroInputRejection) {
+          this.iteratorDone = true
+          effectsKnown = true
+        } else if (!this.interruptedReaderClosed) {
           nativeEffectsUncertain(this.input, 'Native background completion could not be confirmed.')
           if (!this.terminalKnown && !this.permissionRefused && !this.request.nativeNotStarted)
             this.recordEvidence({
@@ -1341,7 +1440,7 @@ export class ClaudeTurnSession {
         }
       } finally {
         this.drainWakeCallback = undefined
-        if (this.canCommitHandoff() && !this.iteratorDone) {
+        if (this.handoffRequest?.committed) {
           await this.settlePersistentTurnForHandoff()
         } else if (this.parkIdleRequested && this.canParkLiveSessionIdle() && !this.iteratorDone) {
           await this.settlePersistentTurnToIdle()
@@ -1389,6 +1488,7 @@ export class ClaudeTurnSession {
       steer: (req, sig) => this.request.steer(req, sig),
       work: () => this.backgroundWork(),
       projectedWork: () => this.projectedBackgroundWork(),
+      backgroundStartedAt: () => this.nativeWork.backgroundStartedAt,
       stopWork: (sig) => this.stopBackgroundWork(sig),
     })
   }
@@ -1399,8 +1499,13 @@ export class ClaudeTurnSession {
     while (true) {
       const readPromise = this.pendingRead ?? iterator.next()
       this.pendingRead = readPromise
+      const readWait = nextWithCancellation(this.signal, readPromise)
+      if (this.promptFailure) void readWait.catch(() => undefined)
+      const nextPromise = this.promptFailure
+        ? Promise.race([readWait, this.promptFailure.promise])
+        : readWait
       // oxlint-disable-next-line no-await-in-loop
-      const next = await nextWithCancellation(this.signal, readPromise)
+      const next = await nextPromise
       this.pendingRead = undefined
       if (next.done) {
         // oxlint-disable-next-line no-await-in-loop -- Native EOF must include the one bounded Stop receipt before settling queued inputs.
@@ -1456,10 +1561,21 @@ export class ClaudeTurnSession {
     this.liveHandoffPendingRead = undefined
     this.pendingRead = live.attachOwner(this.request.buildLiveSessionOwner()) ?? inheritedRead
     this.registerBackgroundRun()
+    this.kernel.bindExecutor(this.nativeExecutorId)
     if (modelToUpdate) {
       live.signature = targetSignature
     }
-    yield* this.request.finishStartup({ activeSession: activeQuery, reused: true, live })
+    const promptFailure = Promise.withResolvers<never>()
+    void promptFailure.promise.catch(() => undefined)
+    this.promptFailure = promptFailure
+    if (!this.request.defersStart) yield this.request.startEvent()
+    yield* this.request.finishStartup({
+      activeSession: activeQuery,
+      reused: true,
+      live,
+      onPromptError: (error) => promptFailure.reject(error),
+    })
+    if (this.nativeWork.activeTaskCount > 0) this.notifyBackgroundWorkIfChanged()
     yield* this.consumeForegroundStream()
   }
 
@@ -1510,8 +1626,12 @@ export class ClaudeTurnSession {
       void live.attachOwner(this.request.buildLiveSessionOwner())
     }
     if (live) {
+      const promptFailure = Promise.withResolvers<never>()
+      void promptFailure.promise.catch(() => undefined)
+      this.promptFailure = promptFailure
       live.inbox.attachTurn(
         this.request.createRootPromptStream(attemptAbort.signal, () => retryingHookCompatibility),
+        (error) => promptFailure.reject(error),
       )
     }
     const peerServer = this.request.createPeerServer(live)
@@ -1676,19 +1796,23 @@ export class ClaudeTurnSession {
         startupDeadline: this.startupDeadline,
         signal: this.signal,
         isDisposed: () => this.runtime.disposed,
+        verifyHandoff: (query, catalogVersion) =>
+          this.request.verifySelectedSkills(query, catalogVersion),
       })
       this.chromeProcessEnv = selection.chromeProcessEnv
       const { reuseLive, reuseModelUpdate, persistentSignature, handoff } = selection
       if (!reuseLive && (this.signal.aborted || this.runtime.disposed))
         throw new AgentExecutionError('user_stopped', 'Claude turn was cancelled.', false)
       if (handoff) {
+        this.inheritedBackground = true
         this.nativeWork.importHandoffState(handoff.workState)
+        this.observedBackgroundActivity = true
         this.liveHandoffPendingRead = handoff.pendingRead
       }
       if (reuseLive) this.nativeExecutorId = reuseLive.executorId
       this.runtime.latestExecutorId = this.nativeExecutorId
-      this.kernel.bindExecutor(this.nativeExecutorId)
-      if (!this.request.defersStart) {
+      if (!reuseLive) this.kernel.bindExecutor(this.nativeExecutorId)
+      if (!reuseLive && !this.request.defersStart) {
         yield this.request.startEvent()
       }
       if (reuseLive && persistentSignature)
@@ -1709,6 +1833,14 @@ export class ClaudeTurnSession {
         !this.turnStarted,
       )
     } catch (error) {
+      if (this.inheritedBackground && !this.request.deliveryAttempted) {
+        // Cancelling an unread root cannot cancel the previously accepted native tasks.
+        this.request.nativeNotStarted = true
+        this.request.closeInput()
+        this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
+        if (isRequestedStop(readRunStopAbortReason(this.signal))) return
+        throw error
+      }
       if (this.request.inputWithheldError) throw this.request.inputWithheldError
       const handoffUnavailable = error instanceof ClaudeHandoffUnavailableError
       if (
@@ -1729,6 +1861,12 @@ export class ClaudeTurnSession {
       if (error instanceof PermissionModeRejectedError && !this.request.deliveryAttempted) {
         this.permissionRefused = true
         this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
+        if (this.policy.effectivePermissionMode === 'full') {
+          this.request.nativeNotStarted = true
+          this.request.cancelStartup(true)
+          if (this.liveSession) void this.liveSession.close()
+          else this.session?.close()
+        }
       }
       if (
         !this.request.deliveryAttempted &&
@@ -1791,6 +1929,23 @@ export class ClaudeTurnSession {
       }
       throw failure
     } finally {
+      if (
+        this.inheritedBackground &&
+        !this.request.deliveryAttempted &&
+        !this.request.nativeNotStarted
+      ) {
+        this.request.nativeNotStarted = true
+        this.request.closeInput()
+        try {
+          this.kernel.recordDispatch('rejected', this.resolvedSessionId, this.nativeExecutorId)
+        } catch {
+          // Preserve inherited background draining even if kernel already transitioned.
+        }
+      }
+      if (this.liveHandoffPendingRead) {
+        this.pendingRead ??= this.liveHandoffPendingRead
+        this.liveHandoffPendingRead = undefined
+      }
       this.request.cancelStartup(true)
       if (!this.shouldKeepInputOpenPostTerminal()) this.closeInput()
       this.foregroundReleased = true
@@ -1800,7 +1955,8 @@ export class ClaudeTurnSession {
         this.request.nativeNotStarted &&
         !this.request.inputWithheldError &&
         !this.observedBackgroundActivity &&
-        !this.permissionWait.waiting
+        !this.permissionWait.waiting &&
+        !(this.actorObserved && !this.actorExited)
       const canParkDirectly =
         this.canParkLiveSessionIdle() &&
         !this.nativeWork.active &&

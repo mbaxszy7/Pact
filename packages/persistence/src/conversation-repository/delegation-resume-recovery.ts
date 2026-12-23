@@ -66,6 +66,33 @@ type DbTransaction = Parameters<
   Parameters<ConversationRepositoryHost['database']['transaction']>[0]
 >[0]
 
+function isConfirmedUnstartedForResumeRevertFields(
+  run: {
+    readonly status: string
+    readonly failureKind: string | null
+    readonly dispatchPhase: string | null
+    readonly nativeTurnId: string | null
+    readonly nativeOutcome: string | null
+    readonly nativeEffectsState: string | null
+    readonly nativeEffectsReason: string | null
+  },
+  requireTerminal: boolean,
+): boolean {
+  if (isConfirmedUnstartedRunFields(run, requireTerminal)) {
+    return true
+  }
+  return (
+    (!requireTerminal || run.status === 'failed' || run.status === 'interrupted') &&
+    run.failureKind !== 'user_stopped' &&
+    run.failureKind !== 'unknown_delivery' &&
+    run.nativeTurnId === null &&
+    run.nativeOutcome === null &&
+    (run.dispatchPhase === 'not_sent' || run.dispatchPhase === 'rejected') &&
+    run.nativeEffectsState === 'settled' &&
+    run.nativeEffectsReason === 'inherited_background_released'
+  )
+}
+
 export function isRunConfirmedUnstartedForResumeRevert(
   host: ConversationRepositoryHost,
   run: {
@@ -80,7 +107,7 @@ export function isRunConfirmedUnstartedForResumeRevert(
   },
   requireTerminal: boolean,
 ): boolean {
-  if (!isConfirmedUnstartedRunFields(run, requireTerminal)) {
+  if (!isConfirmedUnstartedForResumeRevertFields(run, requireTerminal)) {
     return false
   }
   return !host.hasCommittedUserStop(run.id)
@@ -425,6 +452,7 @@ export function recoverUnstartedDelegationResumeLeadRuns(host: ConversationRepos
             inArray(agentRuns.dispatchPhase, ['not_sent', 'rejected']),
             inArray(agentRuns.nativeEffectsReason, [
               ...CONFIRMED_UNSTARTED_SETTLED_EFFECTS_REASONS,
+              'inherited_background_released',
             ]),
           ),
         ),

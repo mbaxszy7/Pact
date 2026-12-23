@@ -85,6 +85,7 @@ import {
   resolvePersistentRoleId,
   verifyRebuildReceipt,
 } from './native-control-queries.js'
+import { restoreUnsentOrdinaryClaimReadyDeliveriesTx } from './result-delivery.js'
 import { supersedeUnstartedDelegationsForParentRun } from './role-delegation-queries.js'
 import {
   activeRunStatuses,
@@ -1977,28 +1978,39 @@ export function returnUnsentRunInput(
 ): ConversationPatch | undefined {
   const now = new Date().toISOString()
   let returnedMessageId: string | undefined
+  let restoredClaims = false
   nativeMetadataTransaction(repo, sessionId, (transaction) => {
     const run = repo.findRun(runId)
     if (!run || run.sessionId !== sessionId) return
     const frozenJson = freezeReturnedInput(repo, run)
     const frozenRecord = parseReturnedInput(repo, frozenJson)
-    if (!frozenRecord) return
-    returnedMessageId = persistReturnedInputReceiptTx(repo, transaction, {
-      sessionId,
-      roleId: run.roleId ?? LEAD_ROLE_ID,
-      agentId: run.agentId,
-      oldGeneration: run.bindingGeneration ?? 1,
-      oldNativeSessionId: run.nativeSessionId ?? null,
-      run,
-      frozenRecord,
-      now,
-    })
-    transaction.update(sessions).set({ updatedAt: now }).where(eq(sessions.id, sessionId)).run()
+    if (frozenRecord) {
+      returnedMessageId = persistReturnedInputReceiptTx(repo, transaction, {
+        sessionId,
+        roleId: run.roleId ?? LEAD_ROLE_ID,
+        agentId: run.agentId,
+        oldGeneration: run.bindingGeneration ?? 1,
+        oldNativeSessionId: run.nativeSessionId ?? null,
+        run,
+        frozenRecord,
+        now,
+      })
+    }
+    if (
+      returnedInputWasNotSubmitted(repo, run) &&
+      restoreUnsentOrdinaryClaimReadyDeliveriesTx(repo, transaction, run, now)
+    ) {
+      restoredClaims = true
+    }
+    if (returnedMessageId || restoredClaims) {
+      transaction.update(sessions).set({ updatedAt: now }).where(eq(sessions.id, sessionId)).run()
+    }
   })
-  if (!returnedMessageId) return undefined
-  return repo.createPatch(sessionId, {
-    removedMessageIds: [returnedMessageId],
-  })
+  if (!returnedMessageId && !restoredClaims) return undefined
+  return repo.createPatch(
+    sessionId,
+    returnedMessageId ? { removedMessageIds: [returnedMessageId] } : undefined,
+  )
 }
 
 function hideAndWithdrawReturnedInputTx(

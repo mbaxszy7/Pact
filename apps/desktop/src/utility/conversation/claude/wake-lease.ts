@@ -12,6 +12,7 @@ export interface ClaudeTaskEntry {
 }
 
 export interface ClaudeNativeWorkHandoffState {
+  readonly backgroundStartedAt?: string | undefined
   readonly tasks: readonly ClaudeTaskEntry[]
   readonly ambientTasks: readonly string[]
   readonly suppressedTaskIds: readonly string[]
@@ -58,8 +59,16 @@ export class ClaudeNativeWork {
   private unconfirmed = false
   private wakePendingCount = 0
   private wakeLeaseDeadlineMs: number | undefined
+  private batchStartedAt: string | undefined
 
-  constructor(private readonly now: () => number = () => performance.now()) {}
+  constructor(
+    private readonly now: () => number = () => performance.now(),
+    private readonly wallNow: () => string = () => new Date().toISOString(),
+  ) {}
+
+  get backgroundStartedAt(): string | undefined {
+    return this.batchStartedAt
+  }
 
   get active(): boolean {
     return this.hooks.size > 0 || this.tasks.size > 0
@@ -103,6 +112,7 @@ export class ClaudeNativeWork {
 
   exportHandoffState(): ClaudeNativeWorkHandoffState {
     return {
+      backgroundStartedAt: this.batchStartedAt,
       tasks: [...this.tasks.values()],
       ambientTasks: [...this.ambientTasks],
       suppressedTaskIds: [...this.suppressedTaskIds],
@@ -112,6 +122,7 @@ export class ClaudeNativeWork {
   }
 
   importHandoffState(state: ClaudeNativeWorkHandoffState): void {
+    this.batchStartedAt = state.backgroundStartedAt
     this.hasBackgroundLevel = state.hasBackgroundLevel
     for (const entry of state.tasks) {
       this.tasks.set(entry.taskId, entry)
@@ -140,6 +151,8 @@ export class ClaudeNativeWork {
   }
 
   armWakeLease(durationMs = CLAUDE_WAKE_LEASE_MS): number {
+    // A notification can be the first evidence of a task whose start was never observed.
+    if (this.hasWakeCandidate) this.batchStartedAt ??= this.wallNow()
     const deadline = this.now() + durationMs
     this.wakeLeaseDeadlineMs = deadline
     return deadline
@@ -150,6 +163,11 @@ export class ClaudeNativeWork {
     this.wakeLeaseDeadlineMs = undefined
   }
 
+  clearBatchStartedAtIfIdle(): void {
+    if (!this.tasks.size && !this.hasWakeCandidate && !this.wakeLeaseActive && !this.unconfirmed)
+      this.batchStartedAt = undefined
+  }
+
   consumeWake(): void {
     this.wakePendingCount = Math.max(0, this.wakePendingCount - 1)
     if (this.wakePendingCount === 0) {
@@ -158,6 +176,7 @@ export class ClaudeNativeWork {
   }
 
   resetForNextTurn(): void {
+    this.batchStartedAt = undefined
     this.hooks.clear()
     this.tasks.clear()
     this.ambientTasks.clear()
@@ -191,7 +210,7 @@ export class ClaudeNativeWork {
     return nextCount <= MAX_TRACKED_WORK_ITEMS && nextBytes <= MAX_TRACKED_WORK_BYTES
   }
 
-  observe(message: SDKMessage): ClaudeNativeWorkObservation {
+  observe(message: SDKMessage, stopPending = false): ClaudeNativeWorkObservation {
     const empty: ClaudeNativeWorkObservation = {
       tasksBecameEmpty: false,
       wakeNotification: undefined,
@@ -201,6 +220,7 @@ export class ClaudeNativeWork {
     if (message.type !== 'system') return empty
 
     const hadNonAmbientTasks = this.tasks.size > 0
+    let reclassifiedAsAmbient = false
     let nonAmbientTaskStarted = false
     let reportableBackgroundObserved = false
     let wakeNotification: 'eligible' | 'suppressed' | undefined
@@ -267,11 +287,9 @@ export class ClaudeNativeWork {
       }
       for (const id of nextAmbient) this.foregroundTasks.delete(id)
       for (const previousId of this.tasks.keys()) {
-        if (!nextTasks.has(previousId) && !nextAmbient.has(previousId)) {
-          if (!this.suppressedTaskIds.delete(previousId)) {
-            this.addWakeCandidate()
-          }
-        }
+        if (nextAmbient.has(previousId)) reclassifiedAsAmbient = true
+        else if (!nextTasks.has(previousId) && !this.suppressedTaskIds.delete(previousId))
+          this.addWakeCandidate()
       }
       this.tasks.clear()
       this.ambientTasks.clear()
@@ -377,8 +395,8 @@ export class ClaudeNativeWork {
         // A late update for a previous run must not hide a resumed task.
         const currentRun = this.tasks.get(message.task_id)?.runId
         if (currentRun && patchRun.value && currentRun !== patchRun.value) return empty
-        const tracked =
-          this.foregroundTasks.delete(message.task_id) || this.tasks.delete(message.task_id)
+        reclassifiedAsAmbient = this.tasks.delete(message.task_id)
+        const tracked = this.foregroundTasks.delete(message.task_id) || reclassifiedAsAmbient
         if (isTerminal && !this.hasBackgroundLevel) this.ambientTasks.delete(message.task_id)
         else if (tracked) this.ambientTasks.add(message.task_id)
       } else if (this.foregroundTasks.has(message.task_id)) {
@@ -408,6 +426,9 @@ export class ClaudeNativeWork {
       }
     }
 
+    // An empty task set may still be awaiting a wake or a Stop receipt.
+    if (nonAmbientTaskStarted) this.batchStartedAt ??= this.wallNow()
+    if (reclassifiedAsAmbient && !stopPending) this.clearBatchStartedAtIfIdle()
     return {
       tasksBecameEmpty: hadNonAmbientTasks && this.tasks.size === 0,
       wakeNotification,

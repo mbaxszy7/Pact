@@ -80,6 +80,7 @@ export interface ClaudeMessageProjectorHost {
   readonly isForegroundReleased: () => boolean
   readonly isInterruptRequested: () => boolean
   readonly isWakeInterruptRequested: () => boolean
+  readonly isBackgroundStopPending?: () => boolean
   readonly getProjectionFailure: () => AgentExecutionError | undefined
   readonly getSpeedDetail: () => string | undefined
   readonly backgroundWork: () => 'working' | 'stoppable' | undefined
@@ -524,7 +525,10 @@ export class ClaudeMessageProjector {
     if (this.host.isTerminalKnown()) {
       this.observePostTerminalRequestAttribution(message)
     }
-    const workObservation = this.host.nativeWork.observe(message)
+    const workObservation = this.host.nativeWork.observe(
+      message,
+      this.host.isBackgroundStopPending?.(),
+    )
     if (
       providerSessionId === this.host.resolvedSessionId &&
       workObservation.reportableBackgroundObserved
@@ -539,7 +543,8 @@ export class ClaudeMessageProjector {
         'Native hooks or background work may modify files beyond the available operation evidence.',
       )
     }
-    this.host.onNativeWorkObserved(workObservation, message)
+    if (message.type === 'system' || this.host.isTerminalKnown())
+      this.host.onNativeWorkObserved(workObservation, message)
     if (this.host.isTerminalKnown()) {
       if (
         this.observedReportableTask &&
@@ -805,6 +810,7 @@ export class ClaudeMessageProjector {
         // Claude folds in-turn task_notifications into the next model round; once a new root
         // assistant message starts, any prior wake candidate has been consumed by this turn.
         this.host.nativeWork.clearWakeCandidate()
+        this.host.onNativeWorkObserved(workObservation, message)
       }
       try {
         this.host.answer.observeNativeMessage(nativeMessageId)

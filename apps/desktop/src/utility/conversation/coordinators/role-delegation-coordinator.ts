@@ -3,6 +3,7 @@ import type {
   ConversationPatch,
   DeliveryRevision,
   RevokeDelegationPolicyInput,
+  RoleDelegationDeclineCode,
   RoleDelegationRespondInput,
   RpcResult,
   RuntimeAgentId,
@@ -1806,10 +1807,14 @@ export class RoleDelegationCoordinator {
       const delegation = this.core.conversations.getRoleDelegation(freshRun.delegationId)
       if (!delegation) return false
       const admission = this.core.gate.delegationBackgroundAdmission(delegation, 'resume_prep')
+      const backgroundFailure =
+        freshRun.nativeEffectsState === 'unknown'
+          ? 'background_work_unconfirmed'
+          : admission.kind === 'blocked'
+            ? admission.reason
+            : undefined
       const otherOrUncertainBackgroundBlocked =
-        freshRun.nativeEffectsState === 'unknown' ||
-        admission.kind === 'blocked' ||
-        admission.kind === 'deferred'
+        Boolean(backgroundFailure) || admission.kind === 'deferred'
 
       // Case A: Silent read-only Lead clarification micro-turn settled.
       if ((freshRun.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) {
@@ -2013,12 +2018,8 @@ export class RoleDelegationCoordinator {
       if (ownRunBackgroundPending || this.core.gate.deferAutoResume(freshRun.sessionId))
         return false
       if (admission.kind === 'deferred') return false
-      if (otherOrUncertainBackgroundBlocked) {
-        const reason =
-          freshRun.nativeEffectsState === 'unknown'
-            ? 'background_work_unconfirmed'
-            : 'background_work_active'
-        this.recordResumeFailureAndPause(afterBookkeeping, reason, reason)
+      if (backgroundFailure) {
+        this.recordResumeFailureAndPause(afterBookkeeping, backgroundFailure, backgroundFailure)
         return true
       }
       return await this.resumeLeadAfterDelegation(afterBookkeeping.id)
@@ -2086,21 +2087,28 @@ export class RoleDelegationCoordinator {
     if (!parentRun) return 'superseded'
     if (['starting', 'running', 'recovering'].includes(parentRun.status)) return 'wait'
     if (this.core.executor.isFinalizingWorkspaceChanges(parentRun.id)) return 'wait'
+    const queuedForParent = () =>
+      this.core.conversations
+        .listDelegationsForParentRun(parentRun.id)
+        .filter((entry) => entry.status === 'queued_on_turn')
+    const cancelQueued = (
+      items: readonly { id: string }[],
+      declineCode: RoleDelegationDeclineCode,
+    ) => {
+      for (const queued of items) {
+        const settled = settleDelegatedSpecialistRun(this.core, {
+          delegationId: queued.id,
+          status: 'cancelled',
+          declineCode,
+        })
+        if (settled.patch) this.core.publish(settled.patch)
+      }
+    }
     const userStopped =
       this.core.conversations.hasCommittedUserStop(parentRun.id) ||
       parentRun.failureKind === 'user_stopped'
     if (parentRun.status !== 'completed' || userStopped) {
-      const queuedList = this.core.conversations
-        .listDelegationsForParentRun(parentRun.id)
-        .filter((entry) => entry.status === 'queued_on_turn')
-      for (const queued of queuedList) {
-        const settled = settleDelegatedSpecialistRun(this.core, {
-          delegationId: queued.id,
-          status: 'cancelled',
-          declineCode: userStopped ? 'user_stopped' : 'lead_turn_not_completed',
-        })
-        if (settled.patch) this.core.publish(settled.patch)
-      }
+      cancelQueued(queuedForParent(), userStopped ? 'user_stopped' : 'lead_turn_not_completed')
       return 'superseded'
     }
     if (this.core.writes.deferBackgroundWriter(parentRun)) return 'wait'
@@ -2109,6 +2117,39 @@ export class RoleDelegationCoordinator {
       this.core.conversations.workflowPlanCaptureFailed(parentRun.id) ||
       this.core.conversations.workflowPlanHasUnansweredInput(parentRun.id) ||
       Boolean(this.core.conversations.workflowInputResult(parentRun.id))
+    // Reconciliation otherwise collapses unknown effects into a generic turn_superseded.
+    if (
+      !planOrDecisionSettled &&
+      parentRun.nativeEffectsState === 'unknown' &&
+      parentRun.controlDisposition !== 'abandoned'
+    ) {
+      const queued = queuedForParent()
+      if (queued.length) {
+        cancelQueued(queued, 'background_effects_uncertain')
+        return 'superseded'
+      }
+    }
+    if (
+      !planOrDecisionSettled &&
+      parentRun.agentId === 'claude' &&
+      parentRun.nativeEffectsState === 'pending' &&
+      (Boolean(this.core.activeExecutions.getActiveLead(sessionId)) ||
+        this.core.gate.hasPreparingMainInstruction(sessionId))
+    ) {
+      const queued = queuedForParent()
+      if (
+        queued.some((entry) => {
+          const full = this.core.conversations.getRoleDelegation(entry.id)
+          return Boolean(
+            full &&
+            isConcurrentReadDelegation(full) &&
+            !full.nativeCallId?.startsWith('claude:wake:'),
+          )
+        })
+      ) {
+        return 'wait'
+      }
+    }
     const reconciled = this.core.conversations.reconcileLeadTurnDelegations(parentRun.id, {
       planSubmitted: planOrDecisionSettled,
     })
@@ -2123,36 +2164,19 @@ export class RoleDelegationCoordinator {
     const queuedBatch =
       reconciled.queuedDelegations ??
       (reconciled.queuedDelegation ? [reconciled.queuedDelegation] : [])
-    const batchId = queuedBatch[0]?.fanoutBatchId ?? parentRun.fanoutBatchId
-    if (parentRun.nativeEffectsState === 'pending') {
-      const first = queuedBatch[0]
-      return first && !this.core.gate.delegationBackgroundBlocked(first) ? 'ready' : 'wait'
-    }
-    const parentBackgroundBlocked =
-      parentRun.nativeEffectsState === 'unknown' ||
-      ((parentRun.collaboration || queuedBatch[0]?.capability !== 'write') &&
-        this.core.gate.hasBlockingBackgroundWork(sessionId, { ignoreFanoutBatchId: batchId }))
-    if (parentBackgroundBlocked) {
-      if (
-        parentRun.nativeEffectsState !== 'unknown' &&
-        batchId &&
-        this.core.gate.hasBatchSynthesisOwner(sessionId, batchId)
-      )
-        return 'wait'
-      for (const item of queuedBatch) {
-        const settled = settleDelegatedSpecialistRun(this.core, {
-          delegationId: item.id,
-          status: 'cancelled',
-          declineCode:
-            parentRun.nativeEffectsState === 'unknown'
-              ? 'background_effects_uncertain'
-              : 'background_work_active',
-        })
-        if (settled.patch) this.core.publish(settled.patch)
-      }
-      return 'superseded'
-    }
-    return 'ready'
+    const first = queuedBatch[0]
+    if (!first) return 'ready'
+    const admission = this.core.gate.delegationBackgroundAdmission(first, 'read')
+    if (admission.kind === 'clear' || admission.kind === 'concurrent_read') return 'ready'
+    if (admission.kind !== 'blocked') return 'wait'
+
+    cancelQueued(
+      queuedBatch,
+      admission.reason === 'background_work_unconfirmed'
+        ? 'background_effects_uncertain'
+        : 'background_work_active',
+    )
+    return 'superseded'
   }
 
   private async advanceFanoutBatchAfterSettlement(

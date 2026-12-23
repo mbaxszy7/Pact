@@ -879,8 +879,7 @@ export function beginDelegationResumeLeadRun(
       return undefined
     }
 
-    const strictFrozenResume = Boolean(
-      intentChanged ||
+    const workflowOrSideChatFrozenResume = Boolean(
       session.parentSessionId !== null ||
       resumingPlanDraft ||
       (nextTask && !['implement', 'repair', 'collaborate'].includes(nextTask.stage)) ||
@@ -890,6 +889,7 @@ export function beginDelegationResumeLeadRun(
         !currentTask.openMode &&
         !['implement', 'repair', 'collaborate'].includes(currentTask.stage)),
     )
+    const strictFrozenResume = intentChanged || workflowOrSideChatFrozenResume
     const synthesisFanoutBatchId =
       !session.parentSessionId &&
       !parentWfTurn &&
@@ -943,7 +943,7 @@ export function beginDelegationResumeLeadRun(
         nativeEffectsState: 'not_dispatched',
         attemptCount: 1,
         settingsRevision: session.settingsRevision,
-        permissionMode: strictFrozenResume
+        permissionMode: workflowOrSideChatFrozenResume
           ? 'ask'
           : delegationPermissionMode(revRow.leadPermissionMode ?? 'ask', parentRun?.permissionMode),
         model: revRow.leadModel,

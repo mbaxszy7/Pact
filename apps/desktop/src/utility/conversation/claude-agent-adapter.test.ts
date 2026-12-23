@@ -2843,7 +2843,9 @@ describe('Claude Agent lifecycle', () => {
   it.each(['native', 'ask', 'full', 'auto'] as const)(
     'preserves native abilities in selected permission mode: %s',
     async (permissionMode) => {
-      const initializationResult = vi.fn(async () => ({}))
+      const initializationResult = vi.fn(async () => ({
+        current_permission_mode: permissionMode === 'full' ? 'bypassPermissions' : 'default',
+      }))
       const setPermissionMode = vi.fn(async (_mode: string) => undefined)
       const query = vi.fn(
         fakeQuery(
@@ -2884,8 +2886,16 @@ describe('Claude Agent lifecycle', () => {
         expect(options.settingSources).toEqual(['user', 'project', 'local'])
         expect(options.allowedTools).toBeUndefined()
         expect(options.disallowedTools).toBeUndefined()
-        expect(initializationResult).toHaveBeenCalledTimes(permissionMode === 'auto' ? 1 : 0)
-        expect(setPermissionMode.mock.calls).toEqual(permissionMode === 'auto' ? [['auto']] : [])
+        expect(initializationResult).toHaveBeenCalledTimes(
+          permissionMode === 'auto' || permissionMode === 'full' ? 1 : 0,
+        )
+        expect(setPermissionMode.mock.calls).toEqual(
+          permissionMode === 'auto'
+            ? [['auto']]
+            : permissionMode === 'full'
+              ? [['bypassPermissions']]
+              : [],
+        )
       } finally {
         await adapter.dispose()
       }
@@ -7021,6 +7031,134 @@ describe('Claude structured review findings settlement', () => {
     } finally {
       holdDrain.resolve()
       await adapter.dispose()
+    }
+  })
+
+  it('Astra R1 (A1, A2): enforces bypassPermissions ACK on non-frozen roleReadOnly Full access, settles rejected Full-access iterator errors cleanly, and preserves missing-session classification', async () => {
+    // 1. A1: Non-frozen roleReadOnly + permissionMode='full' calls setPermissionMode('bypassPermissions') even when initializationResult omits current_permission_mode.
+    const setPermissionMode = vi.fn(async () => undefined)
+    const initializationResult = vi.fn(async () => ({}))
+    const q1 = vi.fn(
+      fakeQuery(
+        [
+          {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            session_id: 'claude-session-1',
+            user_message_uuid: runInput().runId,
+            result: 'Read-only full access ok',
+          } as SDKMessage,
+        ],
+        { initializationResult, setPermissionMode },
+      ),
+    )
+    const adapter1 = new ClaudeAgentAdapter('/fake/claude', {
+      query: q1 as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      for await (const event of adapter1.run(
+        {
+          ...runInput(),
+          permissionMode: 'full',
+          roleCapability: 'read_only',
+          turnWriteAccess: 'read_only',
+          strictFrozenReadOnly: false,
+        },
+        new AbortController().signal,
+      ))
+        void event
+      expect(initializationResult).toHaveBeenCalledTimes(1)
+      expect(setPermissionMode).toHaveBeenCalledWith('bypassPermissions')
+    } finally {
+      await adapter1.dispose()
+    }
+
+    // 2. A2: Full-access setPermissionMode rejection whose SDK iterator also rejects settles as 'settled'/'native_turn_not_started' (never 'unknown').
+    const reportedEffects: Array<{ state: string; reason?: string }> = []
+    const q2 = vi.fn(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) => {
+      const iter = prompt[Symbol.asyncIterator]()
+      void iter.next().catch(() => undefined)
+      const stream = {
+        initializationResult: vi.fn(async () => ({})),
+        setPermissionMode: vi.fn(async () => {
+          throw new Error('bypassPermissions disabled by policy')
+        }),
+        close: vi.fn(),
+        return: vi.fn(async () => ({ done: true, value: undefined })),
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => Promise.reject(new Error('Query closed after init failure')),
+            return: async () => ({ done: true as const, value: undefined }),
+          }
+        },
+      }
+      return stream as never
+    })
+    const adapter2 = new ClaudeAgentAdapter('/fake/claude', {
+      query: q2 as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      await expect(async () => {
+        for await (const event of adapter2.run(
+          {
+            ...runInput(),
+            permissionMode: 'full',
+            host: {
+              effects: {
+                reportNativeEffects: (report) => {
+                  reportedEffects.push({
+                    state: report.state,
+                    ...(report.reason ? { reason: report.reason } : {}),
+                  })
+                },
+              },
+            },
+          },
+          new AbortController().signal,
+        ))
+          void event
+      }).rejects.toThrow(/Full access/iu)
+      await vi.waitFor(() =>
+        expect(reportedEffects).toContainEqual({
+          state: 'settled',
+          reason: 'native_turn_not_started',
+        }),
+      )
+      expect(reportedEffects.some((entry) => entry.state === 'unknown')).toBe(false)
+    } finally {
+      await adapter2.dispose()
+    }
+
+    // 3. A2: Exact missing-session error during Full-access confirmNativeExecutionMode maps to context_resume_failed.
+    const missingId = 'missing-full-access-session'
+    const q3 = vi.fn(
+      fakeQuery([], {
+        initializationResult: vi.fn(async () => {
+          throw new Error(`No conversation found with session ID: ${missingId}`)
+        }),
+      }),
+    )
+    const adapter3 = new ClaudeAgentAdapter('/fake/claude', {
+      query: q3 as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    try {
+      let caught: unknown
+      try {
+        for await (const event of adapter3.run(
+          { ...runInput(), permissionMode: 'full', nativeSessionId: missingId },
+          new AbortController().signal,
+        ))
+          void event
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toMatchObject({ kind: 'context_resume_failed' })
+    } finally {
+      await adapter3.dispose()
     }
   })
 })

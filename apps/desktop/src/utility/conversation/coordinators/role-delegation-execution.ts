@@ -910,9 +910,15 @@ export class RoleDelegationExecution {
           const parentAuth = this.host.core.conversations.collaborationTurnAuthorization(
             delegation.parentRunId,
           )
+          const parentRunForFreeze = this.host.core.conversations.findRun(delegation.parentRunId)
+          const parentStrictFrozenResume =
+            parentRunForFreeze?.runPurpose === 'delegation_synthesis' &&
+            this.host.core.conversations.delegationResumeFacts(delegation.parentRunId)
+              .strictFrozenResume
           const isSideChatSession = Boolean(prepared.value.session.parentSessionId)
           const isStrictFrozen =
             isSideChatSession ||
+            parentStrictFrozenResume ||
             parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
             Boolean(
               parentAuth && !['implement', 'repair', 'collaborate'].includes(parentAuth.stage),
@@ -995,6 +1001,7 @@ export class RoleDelegationExecution {
           }
           if (deferWrite()) return { kind: 'deferred' as const }
           const admission = this.host.core.gate.delegationBackgroundAdmission(latest)
+          if (admission.kind === 'deferred') return { kind: 'deferred' as const }
           if (latest.turnWriteAccess === 'write') {
             const gate = this.host.core.conversations.bindingWriteGate(
               latest.sessionId,
@@ -1040,13 +1047,14 @@ export class RoleDelegationExecution {
                 admission.kind === 'concurrent_read' ? admission.background : undefined,
             },
           )
-          if (admission.kind === 'deferred') return { kind: 'deferred' as const }
-          if (recoveryBlocked || admission.kind === 'blocked') {
-            const blockReason = recoveryBlocked
-              ? ('native_recovery_required' as const)
-              : ('background_work_active' as const)
-            return { kind: 'blocked' as const, delegation: latest, blockReason }
-          }
+          if (recoveryBlocked)
+            return {
+              kind: 'blocked',
+              delegation: latest,
+              blockReason: 'native_recovery_required',
+            } as const
+          if (admission.kind === 'blocked')
+            return { kind: 'blocked', delegation: latest, blockReason: admission.reason } as const
           const specialistAdmissionClass: AdmissionClass = 'background'
           if (
             this.host.core.gate.operationCount() > MAX_AGENT_OPERATIONS ||
@@ -1235,7 +1243,10 @@ export class RoleDelegationExecution {
               }
             }
             const currentParent = this.host.core.conversations.findRun(latest.parentRunId)
-            if (currentParent?.nativeEffectsState === 'pending') {
+            if (
+              currentParent?.nativeEffectsState === 'pending' ||
+              this.host.core.gate.delegationBackgroundAdmission(current, 'read').kind === 'deferred'
+            ) {
               return { kind: 'deferred' as const }
             }
             const reason =
@@ -1797,11 +1808,7 @@ export class RoleDelegationExecution {
         if (admission.kind === 'deferred') return { kind: 'deferred' as const }
         const expectedHandoff = admission.kind === 'handoff' ? admission.target : undefined
         if (admission.kind === 'blocked') {
-          this.host.recordResumeFailureAndPause(
-            delegation,
-            'background_work_active',
-            'background_work_active',
-          )
+          this.host.recordResumeFailureAndPause(delegation, admission.reason, admission.reason)
           return { kind: 'done' as const }
         }
         const commitEffectsState = this.evaluateBatchResumeEffectsState(

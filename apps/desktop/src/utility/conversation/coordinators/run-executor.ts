@@ -76,7 +76,7 @@ import {
 } from './read-only-dirty-check'
 import { effectiveRoleInstructions as buildRoleInstructions } from './role-delegation-prompt'
 import { createRunObservation, settleOrphanedPendingEffects } from './run-observation'
-import { preStartIsReadOnly } from './workspace-write-lease-coordinator'
+import { preStartIsReadOnly, type InheritedWrite } from './workspace-write-lease-coordinator'
 
 const MAX_READ_ONLY_BASELINE_FLIGHTS = 16
 
@@ -353,6 +353,7 @@ export class RunExecutor {
     adapterReservation?: AdapterSlotReservation,
     initialAdapter?: AgentAdapter,
     expectedBackgroundHandoff?: ExpectedBackgroundHandoff,
+    inheritedWrite?: InheritedWrite,
   ): Promise<void> {
     return this.trackExecution(
       run,
@@ -367,8 +368,19 @@ export class RunExecutor {
             executablePaths,
             adapterReservation,
             expectedBackgroundHandoff,
+            inheritedWrite,
           )
         } finally {
+          if (expectedBackgroundHandoff) {
+            const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
+            if (
+              previous?.handoffToRunId === run.id &&
+              this.core.conversations.findRun(expectedBackgroundHandoff.runId)
+                ?.nativeEffectsReason !== 'background_handed_off'
+            ) {
+              delete previous.handoffToRunId
+            }
+          }
           if (!this.core.nativeObservations.has(run.id)) this.activeWriteCheckouts.delete(run.id)
           adapterReservation?.release()
         }
@@ -907,8 +919,13 @@ export class RunExecutor {
     executablePaths: Record<RuntimeAgentId, string>,
     adapterReservation?: AdapterSlotReservation,
     expectedBackgroundHandoff?: ExpectedBackgroundHandoff,
+    inheritedWrite?: InheritedWrite,
   ): Promise<void> {
     const diagnosticStartedAt = Date.now()
+    if (expectedBackgroundHandoff) {
+      const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
+      if (previous) previous.handoffToRunId = run.id
+    }
     // Keep this Run's reserved adapter pinned across asynchronous preflight.
     execution.deliveryPossible = false
     if (promptEnvelope.delegationResolution) execution.promptEnvelope = promptEnvelope
@@ -943,7 +960,7 @@ export class RunExecutor {
         this.activeWriteCheckouts.set(run.id, canonicalWriteCwd)
         this.markWorkspaceMutation(canonicalWriteCwd)
       }
-      if (!preStartReadOnly) await this.core.writes.start(run, cwd, signal)
+      if (!preStartReadOnly && !inheritedWrite) await this.core.writes.start(run, cwd, signal)
       adapter = await this.core.adapterFor(
         run.sessionId,
         run.agentId,
@@ -1048,7 +1065,7 @@ export class RunExecutor {
     const { owner, stillOwned, currentControl, hasRunBackground, dispatch } = observation
     const { archiver, generation } = owner
     let resumingReview = false
-    const interactionOwner = () => ({
+    const interactionOwner = (strictFrozenReadOnly?: boolean) => ({
       id: run.id,
       sessionId: run.sessionId,
       agentId: run.agentId,
@@ -1056,6 +1073,7 @@ export class RunExecutor {
       rolePersistence: run.rolePersistence,
       bindingGeneration: run.bindingGeneration ?? 1,
       executorId: this.core.conversations.findRun(run.id)?.executorId,
+      ...(strictFrozenReadOnly ? { strictFrozenReadOnly: true } : {}),
       valid: () => stillOwned() && (currentControl() || Boolean(hasRunBackground())),
     })
 
@@ -1206,8 +1224,19 @@ export class RunExecutor {
         effectiveRoleId === LEAD_ROLE_ID &&
         effectiveRoleCapability === 'write' &&
         effectiveTurnWriteAccess === 'read_only'
+      const delegatedParentRun =
+        run.delegationId && effectiveRoleId !== LEAD_ROLE_ID
+          ? (() => {
+              const del = this.core.conversations.getRoleDelegation(run.delegationId)
+              return del ? this.core.conversations.findRun(del.parentRunId) : undefined
+            })()
+          : undefined
+      const delegatedParentStrictFrozen =
+        delegatedParentRun?.runPurpose === 'delegation_synthesis' &&
+        this.core.conversations.delegationResumeFacts(delegatedParentRun.id).strictFrozenResume
       const strictFrozenReadOnly =
         execution.strictFrozenResume ||
+        delegatedParentStrictFrozen ||
         downgradedLead ||
         (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
         isDirectFrozenWorkflow ||
@@ -1301,8 +1330,30 @@ export class RunExecutor {
         promptEnvelope.collaborationAuthorization,
       )
 
+      const ports = observation.ports(effectiveRoleId)
+      if (inheritedWrite) {
+        if (!ports.lifecycle || !expectedBackgroundHandoff || effectiveTurnWriteAccess !== 'write')
+          throw new ClaudeHandoffUnavailableError('Lead write access changed during preparation.')
+        ports.lifecycle.prepareBackgroundHandoff = (handoffSignal) =>
+          this.core.writes.prepareHandoff(
+            run,
+            expectedBackgroundHandoff,
+            inheritedWrite,
+            handoffSignal,
+          )
+      } else if (
+        ports.lifecycle &&
+        expectedBackgroundHandoff &&
+        !isSideChat &&
+        effectiveRoleId === LEAD_ROLE_ID &&
+        run.rolePersistence === 'persistent' &&
+        run.agentId === 'claude'
+      ) {
+        ports.lifecycle.prepareBackgroundHandoff = (handoffSignal) =>
+          this.core.writes.prepareReadOnlyHandoff(run, expectedBackgroundHandoff, handoffSignal)
+      }
       const host: RunExecutionHost = {
-        ...observation.ports(effectiveRoleId),
+        ...ports,
         workflow: delegatedWorkflow
           ? { sourceReader: owner.sourceReader }
           : {
@@ -1425,10 +1476,22 @@ export class RunExecutor {
                     },
             },
         interactions: {
-          requestPermission: (request, ioSignal) =>
-            this.core.interactions.requestNativePermission(interactionOwner(), request, ioSignal),
+          ...(run.permissionMode === 'full' || strictFrozenReadOnly
+            ? {}
+            : {
+                requestPermission: (request, ioSignal) =>
+                  this.core.interactions.requestNativePermission(
+                    interactionOwner(strictFrozenReadOnly),
+                    request,
+                    ioSignal,
+                  ),
+              }),
           requestUserInput: (request, ioSignal) =>
-            this.core.interactions.requestNativeUserInput(interactionOwner(), request, ioSignal),
+            this.core.interactions.requestNativeUserInput(
+              interactionOwner(strictFrozenReadOnly),
+              request,
+              ioSignal,
+            ),
         },
         taskControl: buildTaskControl(this.core, run, () => stillOwned() && !signal.aborted),
         sessionControl: buildRunSessionControlPort({
@@ -1558,7 +1621,7 @@ export class RunExecutor {
         await this.core.freshness.begin(run, cwd, auditEntry, formal, signal)
       signal.throwIfAborted()
       this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
-      if (expectedBackgroundHandoff) {
+      if (expectedBackgroundHandoff && !inheritedWrite) {
         const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
         if (previous?.adapter === adapter) previous.handoffToRunId = run.id
       }
@@ -1576,6 +1639,12 @@ export class RunExecutor {
           ) {
             this.core.liveProjection.setRunPreparing(run.sessionId, run.id, false)
           }
+          if (
+            event.type === 'session.started' &&
+            inheritedWrite &&
+            inheritedWrite.recorderId !== expectedBackgroundHandoff?.runId
+          )
+            this.core.publish(this.core.conversations.runPatch(inheritedWrite.recorderId))
           await archiver.admitEvent(event, 'foreground', signal)
           if (
             !notifiedParentTurnStarted &&
@@ -1830,7 +1899,16 @@ export class RunExecutor {
         const currentContext = isEphemeralCold
           ? undefined
           : this.core.conversations.nativeContext(run.sessionId, run.agentId, run.roleId)
+        const inheritedBackground = Boolean(
+          (inheritedWrite &&
+            this.core.conversations.writes.owner(run.id)?.token === inheritedWrite.token) ||
+          (expectedBackgroundHandoff &&
+            (saved.nativeEffectsReason === 'background_inherited' ||
+              this.core.conversations.writes.effectOwner(run.id)?.effectRunId === run.id ||
+              hasRunBackground())),
+        )
         const preDispatchProvenUnsent =
+          !inheritedBackground &&
           (!dispatch.runDeliveryPossible || saved.dispatchPhase === 'rejected') &&
           !saved.nativeTurnId &&
           !saved.nativeOutcome &&
@@ -1901,13 +1979,23 @@ export class RunExecutor {
         }
         const handoffUnavailable =
           error instanceof ClaudeHandoffUnavailableError && provenUnsent && !hasRunBackground()
+        const withheldInput =
+          (inheritedBackground ||
+            (error instanceof PermissionModeRejectedError && run.permissionMode === 'full')) &&
+          !dispatch.runDeliveryPossible &&
+          !saved.nativeTurnId &&
+          !saved.nativeOutcome &&
+          !ownPendingInteraction
         if (
           handoffUnavailable &&
           expectedBackgroundHandoff &&
-          promptEnvelope.delegationResolution
+          run.runPurpose === 'delegation_synthesis'
         ) {
           this.core.delegations.deferUnsentHandoff(saved, failure.message)
-        } else if (handoffUnavailable && !promptEnvelope.delegationResolution) {
+        } else if (
+          (handoffUnavailable || withheldInput) &&
+          run.runPurpose !== 'delegation_synthesis'
+        ) {
           const returnedPatch = this.core.conversations.returnUnsentRunInput(run.sessionId, run.id)
           if (returnedPatch) this.core.publish(returnedPatch)
         }
@@ -1937,7 +2025,8 @@ export class RunExecutor {
           {
             provenUnsent,
             unchangedReadyBinding,
-            confirmedUnsentBinding: confirmedUnsentBinding && !promptEnvelope.delegationResolution,
+            confirmedUnsentBinding:
+              confirmedUnsentBinding && run.runPurpose !== 'delegation_synthesis',
           },
         )
       } else {

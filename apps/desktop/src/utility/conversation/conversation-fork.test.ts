@@ -456,3 +456,76 @@ it('bounds even synchronously rejected preparation requests and releases their e
   expect(f.flow.diagnostics().forkPreparations).toBe(0)
   expect(native.preparing).toHaveLength(0)
 })
+
+it('M4 (R127): omits requestPermission on read-only Fork init under Full access while preserving Standard ask pool and Ask-session prompts', async () => {
+  // (1) Full access read-only Lead: Fork init keeps permissionMode='ask' + readOnly=true for Standard pool, but omits requestPermission!
+  const fullF = await fixture()
+  const current = fullF.db.sessionRepository.find(fullF.sourceId)!
+  fullF.db.sessionRepository.saveSettings(fullF.sourceId, {
+    lead: { ...current.settings.lead, capability: 'read_only' },
+    roles: current.settings.roles.filter((r) => !r.retiredAt),
+  })
+  fullF.db.sessionRepository.savePermission({
+    sessionId: fullF.sourceId,
+    agentId: 'codex',
+    mode: 'full',
+    expectedRevision: fullF.db.sessionRepository.find(fullF.sourceId)!.settingsRevision,
+    confirmedFullAccess: true,
+  })
+  const fullPrepared = await fullF.prepare()
+  const fullCreate = await fullF.flow.forkSession({
+    action: 'create',
+    sourceSessionId: fullF.sourceId,
+    messageId: fullF.messageIds[3]!,
+    operationId: randomUUID(),
+    sourceRevision: fullPrepared.sourceRevision,
+    messageRevision: fullPrepared.messageRevision,
+    settingsRevision: fullPrepared.settingsRevision,
+    confirmedFullAccessAgents: ['codex'],
+  })
+  if (!fullCreate.ok || fullCreate.value.kind !== 'created') {
+    throw new Error(JSON.stringify(fullCreate))
+  }
+  const fullChildSessionId = fullCreate.value.operation.sessionId
+  await vi.waitFor(
+    () =>
+      expect(
+        fullF.db.conversationRepository
+          .forkOperation(fullChildSessionId)!
+          .sides.every((side) => side.state === 'ready'),
+      ).toBe(true),
+    { timeout: 5000 },
+  )
+  expect(native.forking).toHaveLength(1)
+  expect(native.forking[0]).toMatchObject({ permissionMode: 'ask', readOnly: true })
+  expect(native.forking[0]?.requestPermission).toBeUndefined()
+
+  // (2) Ask read-only Lead: Fork init keeps permissionMode='ask', readOnly=true, and requestPermission defined.
+  native.forking = []
+  const askF = await fixture()
+  const askCurrent = askF.db.sessionRepository.find(askF.sourceId)!
+  askF.db.sessionRepository.saveSettings(askF.sourceId, {
+    lead: { ...askCurrent.settings.lead, capability: 'read_only' },
+    roles: askCurrent.settings.roles.filter((r) => !r.retiredAt),
+  })
+  askF.db.sessionRepository.savePermission({
+    sessionId: askF.sourceId,
+    agentId: 'codex',
+    mode: 'ask',
+    expectedRevision: askF.db.sessionRepository.find(askF.sourceId)!.settingsRevision,
+    confirmedFullAccess: false,
+  })
+  const askCreated = await askF.create()
+  await vi.waitFor(
+    () =>
+      expect(
+        askF.db.conversationRepository
+          .forkOperation(askCreated.operation.sessionId)!
+          .sides.every((side) => side.state === 'ready'),
+      ).toBe(true),
+    { timeout: 5000 },
+  )
+  expect(native.forking).toHaveLength(1)
+  expect(native.forking[0]).toMatchObject({ permissionMode: 'ask', readOnly: true })
+  expect(native.forking[0]?.requestPermission).toBeDefined()
+})

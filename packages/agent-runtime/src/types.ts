@@ -76,6 +76,7 @@ export interface AgentNativeCheckContext {
 }
 
 export interface LiveBackgroundTurn extends ExpectedBackgroundHandoff {
+  readonly requireBlockingReadOnlyHook?: boolean
   readonly taskControls?: boolean
   readonly sessionId: string
   readonly roleId?: string | undefined
@@ -105,10 +106,13 @@ export interface AgentAdapter {
   /** Resolves once any unconfirmed closing native processes owned by this adapter exit. */
   whenPhysicallyReleased?(): Promise<void> | undefined
   isBackgroundWakeRunning?(runId: string, executorId: string): boolean
+  backgroundWriteCapable?(runId: string, executorId: string): boolean | undefined
   /** Observable work retained by this exact executor after its root reply ends. */
   backgroundWork?(runId: string, executorId: string): 'working' | 'stoppable' | undefined
   /** Presentation only. An executor may retain a wake lease without visible work. */
   projectedBackgroundWork?(runId: string, executorId: string): 'working' | 'stoppable' | undefined
+  /** Wall-clock start of the background batch held by this exact run and executor. */
+  backgroundWorkStartedAt?(runId: string, executorId: string): string | undefined
   /** Send native cancellation to that owner. The observation still proves settlement. */
   stopBackgroundWork?(runId: string, executorId: string, signal: AbortSignal): Promise<void>
   /**
@@ -315,6 +319,11 @@ export interface RunRecoveryPort {
 }
 
 export interface RunLifecycleSink {
+  /** The old reader keeps control through preparation. Commit synchronously at its transfer point. */
+  prepareBackgroundHandoff?: (signal: AbortSignal) => Promise<{
+    readonly commit: () => void
+    discard?(): Promise<void>
+  }>
   recordExecutor?: ((executorId: string) => void) | undefined
   /** Signals transient pre-launch internal wait state (e.g. lock wait) for calm generic UI feedback. */
   onPreparationWait?: ((active: boolean) => void) | undefined

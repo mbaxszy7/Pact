@@ -36,6 +36,11 @@ function projectedBackgroundWork(adapter: AgentAdapter, run: AgentRun) {
     : adapter.backgroundWork?.(run.id, run.executorId)
 }
 
+function resolveBackgroundStartedAt(adapter: AgentAdapter, run: AgentRun): string {
+  if (run.agentId !== 'claude' || !run.executorId) return run.createdAt
+  return adapter.backgroundWorkStartedAt?.(run.id, run.executorId) ?? run.createdAt
+}
+
 function isPendingNonBackgroundDrain(run: AgentRun, stopRequested = false): boolean {
   if (run.nativeEffectsState === 'unknown') return false
   if (run.status === 'interrupted' && isStopFailure(run.failureKind)) return true
@@ -436,14 +441,14 @@ export class ConversationLiveProjection {
         const work = projectedBackgroundWork(owner.adapter, run)
         if (owner.backgroundStop) {
           issue.phase = 'background_stopping'
-          issue.backgroundStartedAt = run.createdAt
+          issue.backgroundStartedAt = resolveBackgroundStartedAt(owner.adapter, run)
           issue.title = 'Stopping…'
           issue.titleKey = 'conversation.issue.background_stopping.title'
           issue.reason = ''
           delete issue.reasonKey
           issue.action = 'none'
         } else if (owner.backgroundStopUnconfirmed) {
-          issue.backgroundStartedAt = run.createdAt
+          issue.backgroundStartedAt = resolveBackgroundStartedAt(owner.adapter, run)
           issue.title = 'Stop not confirmed'
           issue.titleKey = 'conversation.issue.background_stop_unconfirmed.title'
           issue.reason = work
@@ -455,7 +460,7 @@ export class ConversationLiveProjection {
           issue.action = 'none'
         } else if (run.nativeEffectsState === 'pending' && work) {
           issue.phase = 'background_working'
-          issue.backgroundStartedAt = run.createdAt
+          issue.backgroundStartedAt = resolveBackgroundStartedAt(owner.adapter, run)
           issue.title =
             issue.resultDisposition === 'incomplete'
               ? 'Response incomplete. Background work continues.'
@@ -509,10 +514,25 @@ export class ConversationLiveProjection {
         issue.action = 'none'
       }
     }
+    const overlayCandidates: Array<{
+      readonly run: AgentRun
+      readonly owner: (typeof liveBackgroundOwners)[number]['owner']
+    }> = []
     for (const activeEntry of activeSessionExecutions) {
       const activeRun = this.core.conversations.findRun(activeEntry.run.id)
       const activeOwner = activeRun ? this.core.nativeObservations.get(activeRun.id) : undefined
-      if (!activeRun || !activeOwner || !activeRun.executorId || !activeRun.nativeSessionId) {
+      if (activeRun && activeOwner) overlayCandidates.push({ run: activeRun, owner: activeOwner })
+    }
+    for (const entry of liveBackgroundOwners) {
+      if (
+        this.core.gate.isPreparingHandoff(entry.run) &&
+        !overlayCandidates.some((candidate) => candidate.run.id === entry.run.id)
+      ) {
+        overlayCandidates.push({ run: entry.run, owner: entry.owner })
+      }
+    }
+    for (const { run: activeRun, owner: activeOwner } of overlayCandidates) {
+      if (!activeRun.executorId || !activeRun.nativeSessionId) {
         continue
       }
       if (
@@ -558,7 +578,7 @@ export class ConversationLiveProjection {
         nativeSessionId: activeRun.nativeSessionId,
         runId: activeRun.id,
         phase: activeOwner.backgroundStop ? 'background_stopping' : 'background_working',
-        backgroundStartedAt: activeRun.createdAt,
+        backgroundStartedAt: resolveBackgroundStartedAt(activeOwner.adapter, activeRun),
         title: activeOwner.backgroundStop ? 'Stopping…' : 'Working in background…',
         titleKey: activeOwner.backgroundStop
           ? 'conversation.issue.background_stopping.title'

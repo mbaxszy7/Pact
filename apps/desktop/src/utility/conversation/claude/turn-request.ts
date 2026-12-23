@@ -44,6 +44,7 @@ import {
   readClaudeAppliedSettings,
   runSettingsOptions,
   settleClaudeSteeringFailure,
+  usesNativeBypassPermissions,
   validateClaudeSteeringAdmission,
   verifyClaudeSteeringSkills,
   withDeadline,
@@ -53,6 +54,7 @@ import { createClaudeTurnMcpServer } from './turn-mcp-server'
 import {
   FAST_MODE_CHECK_TIMEOUT_MS,
   MAX_STEERING_INPUTS,
+  PERMISSION_MODE_TIMEOUT_MS,
   type ClaudeAdapterRuntime,
   type ClaudeSteeringInput,
 } from './types'
@@ -113,6 +115,9 @@ export class ClaudeTurnRequest {
   private confirmPermissionInput: ((confirmed: boolean) => void) | undefined
   private readonly permissionInput: Promise<boolean> | undefined
   private readonly bindingInput?: PromiseWithResolvers<boolean>
+  private verifiedSkills:
+    | { readonly session: ReturnType<typeof query>; readonly version: number }
+    | undefined
 
   constructor(private readonly owner: ClaudeRequestOwner) {
     const { input, policy } = owner
@@ -125,6 +130,7 @@ export class ClaudeTurnRequest {
       : undefined
     this.permissionInput =
       policy.nativePlanning ||
+      usesNativeBypassPermissions(policy) ||
       policy.effectivePermissionMode === 'auto' ||
       (policy.workflow && policy.effectivePermissionMode === 'native')
         ? new Promise<boolean>((resolve) => {
@@ -151,6 +157,7 @@ export class ClaudeTurnRequest {
 
   resetRejectedAttempt() {
     this.deliveryAttempted = false
+    this.verifiedSkills = undefined
     this.inputReservation?.release()
     this.inputReservation = undefined
   }
@@ -610,7 +617,20 @@ export class ClaudeTurnRequest {
     })
   }
 
-  private async verifySelectedSkills(activeSession: ReturnType<typeof query>): Promise<void> {
+  private hasValidVerifiedSkills(
+    activeSession: ReturnType<typeof query>,
+    live?: ClaudeLiveSession,
+  ): boolean {
+    return (
+      this.verifiedSkills?.session === activeSession &&
+      this.verifiedSkills.version === (live?.skillCatalogVersion ?? 0)
+    )
+  }
+
+  async verifySelectedSkills(
+    activeSession: ReturnType<typeof query>,
+    catalogVersion?: number,
+  ): Promise<void> {
     if (!this.owner.input.promptEnvelope.skillInvocation) return
     const selected = this.owner.input.promptEnvelope.skillInvocation.bindings.filter(
       (entry) => entry.agentId === 'claude',
@@ -633,7 +653,10 @@ export class ClaudeTurnRequest {
         false,
       )
     }
-    this.skillInput?.resolve(true)
+    this.verifiedSkills = {
+      session: activeSession,
+      version: catalogVersion ?? this.owner.currentLiveSession()?.skillCatalogVersion ?? 0,
+    }
   }
 
   startEvent(): NormalizedAgentEvent {
@@ -649,8 +672,9 @@ export class ClaudeTurnRequest {
     readonly reused: boolean
     readonly live?: ClaudeLiveSession | undefined
     readonly attemptedHookBlock?: boolean | undefined
+    readonly onPromptError?: ((error: unknown) => void) | undefined
   }): AsyncGenerator<NormalizedAgentEvent, void, void> {
-    const { activeSession, reused, live, attemptedHookBlock = false } = params
+    const { activeSession, reused, live, attemptedHookBlock = false, onPromptError } = params
     if (this.bindingInput) {
       await withDeadline(
         activeSession.initializationResult(),
@@ -682,16 +706,47 @@ export class ClaudeTurnRequest {
         ...(this.speedDetail ? { speed: 'standard' as const, detail: this.speedDetail } : {}),
       }
     }
-    await this.verifySelectedSkills(activeSession)
+    if (this.skillInput) {
+      if (!this.hasValidVerifiedSkills(activeSession, live)) {
+        await this.verifySelectedSkills(activeSession, live?.skillCatalogVersion ?? 0)
+      }
+      this.skillInput.resolve(true)
+    }
+    let confirmedFull = false
     if (this.permissionInput) {
       if (!reused) {
-        const remainingMs = Math.max(1, this.owner.startupDeadline - Date.now())
+        const modeTimeoutMs = Math.max(
+          1,
+          Math.min(PERMISSION_MODE_TIMEOUT_MS, this.owner.startupDeadline - Date.now()),
+        )
         if (this.owner.policy.nativePlanning) {
-          await confirmNativeExecutionMode(activeSession, this.owner.signal, remainingMs, true)
+          await confirmNativeExecutionMode(
+            activeSession,
+            this.owner.signal,
+            modeTimeoutMs,
+            'plan',
+            this.owner.input.nativeSessionId,
+          )
+        } else if (usesNativeBypassPermissions(this.owner.policy)) {
+          await confirmNativeExecutionMode(
+            activeSession,
+            this.owner.signal,
+            modeTimeoutMs,
+            'bypassPermissions',
+            this.owner.input.nativeSessionId,
+          )
+          this.owner.signal.throwIfAborted()
+          confirmedFull = true
         } else if (this.owner.policy.effectivePermissionMode === 'auto') {
-          await confirmAutoMode(activeSession, this.owner.signal, remainingMs)
+          await confirmAutoMode(activeSession, this.owner.signal, modeTimeoutMs)
         } else {
-          await confirmNativeExecutionMode(activeSession, this.owner.signal, remainingMs)
+          await confirmNativeExecutionMode(
+            activeSession,
+            this.owner.signal,
+            modeTimeoutMs,
+            'native',
+            this.owner.input.nativeSessionId,
+          )
         }
       }
       if (!this.sessionStarted) yield this.startEvent()
@@ -712,6 +767,7 @@ export class ClaudeTurnRequest {
         try {
           settings = await withDeadline(
             readClaudeAppliedSettings({
+              confirmedFull,
               session: activeSession,
               actor: this.owner.currentActor(),
               input: this.owner.input,
@@ -769,7 +825,7 @@ export class ClaudeTurnRequest {
       this.speedInput.resolve(true)
     }
     this.owner.kernel.markReadyToDispatch(this.owner.resolvedSessionId)
-    if (reused && live) live.inbox.attachTurn(this.createRootPromptStream())
+    if (reused && live) live.inbox.attachTurn(this.createRootPromptStream(), onPromptError)
   }
 
   queryOptions(

@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 
 import {
   isDelegationResult,
+  type AgentRun,
   type DeliveryRevision,
   type DelegationBatchProgress,
   type ResultDelivery,
@@ -280,4 +281,128 @@ export function hasIrreversibleDelivery(tx: Tx, runId: string, confirmedRejected
     )
     .limit(1)
     .get()
+}
+
+export function restoreUnsentOrdinaryClaimReadyDeliveriesTx(
+  repo: ConversationRepositoryHost,
+  transaction: Tx,
+  run: AgentRun,
+  now: string,
+): boolean {
+  if (
+    run.runPurpose === 'delegation_synthesis' ||
+    (run.status !== 'failed' && run.status !== 'interrupted') ||
+    (run.dispatchPhase !== 'not_sent' && run.dispatchPhase !== 'rejected') ||
+    run.nativeTurnId ||
+    run.nativeOutcome ||
+    run.failureKind === 'unknown_delivery' ||
+    repo.hasCommittedUserStop(run.id) ||
+    hasIrreversibleDelivery(transaction, run.id, true)
+  ) {
+    return false
+  }
+  const claimed = transaction.all<{ taskId: string; revokedAt: string | null }>(
+    sql`SELECT rd.task_id taskId, rd.revoked_at revokedAt FROM result_deliveries rd
+        WHERE rd.session_id=${run.sessionId} AND rd.delivery_run_id=${run.id}
+          AND rd.lead_delivery_state IN ('claimed', 'unknown')
+          AND rd.result_revision=(
+            SELECT max(v.result_revision) FROM result_deliveries v WHERE v.task_id=rd.task_id
+          )`,
+  )
+  if (claimed.length === 0) return false
+  const taskIds = claimed.map((row) => row.taskId)
+  const matchingRows = transaction
+    .select({
+      id: roleDelegations.id,
+      status: roleDelegations.status,
+      declineCode: roleDelegations.declineCode,
+      resumeLeadRunId: roleDelegations.resumeLeadRunId,
+      resumeFailedAt: roleDelegations.resumeFailedAt,
+    })
+    .from(roleDelegations)
+    .where(
+      and(
+        eq(roleDelegations.sessionId, run.sessionId),
+        inArray(roleDelegations.id, taskIds),
+        isNull(roleDelegations.resumeLeadRunId),
+        isNull(roleDelegations.resumeFailedAt),
+        sql`NOT EXISTS (
+          SELECT 1 FROM agent_event_journal ev
+          WHERE ev.session_id = ${roleDelegations.sessionId}
+            AND ev.event_type = 'delegation.resume_revoked_by_stop'
+            AND json_extract(ev.payload, '$.delegationId') = ${roleDelegations.id}
+        )`,
+      ),
+    )
+    .all()
+  const retryableIds = matchingRows
+    .filter(
+      (row) =>
+        isDelegationResult(row) &&
+        claimed.some((entry) => entry.taskId === row.id && entry.revokedAt === null),
+    )
+    .map((row) => row.id)
+  recoverResultDeliveries(transaction, run.id, retryableIds, true)
+  if (retryableIds.length > 0) {
+    transaction
+      .update(roleDelegations)
+      .set({ resumeClaimedAt: null, updatedAt: now })
+      .where(
+        and(
+          eq(roleDelegations.sessionId, run.sessionId),
+          inArray(roleDelegations.id, retryableIds),
+          isNull(roleDelegations.resumeLeadRunId),
+        ),
+      )
+      .run()
+  }
+  transaction.run(
+    sql`UPDATE incremental_triages SET lead_run_id=NULL, phase='waiting'
+        WHERE session_id=${run.sessionId} AND lead_run_id=${run.id}`,
+  )
+  return true
+}
+
+export function recoverUnsentOrdinaryClaimReadyDeliveries(repo: ConversationRepositoryHost): void {
+  const candidates = repo.database.all<{ sessionId: string; runId: string }>(sql`
+    SELECT DISTINCT r.session_id sessionId, r.id runId
+    FROM result_deliveries rd
+    INNER JOIN agent_runs r ON r.id = rd.delivery_run_id AND r.session_id = rd.session_id
+    INNER JOIN sessions s ON s.id = r.session_id
+    WHERE rd.lead_delivery_state IN ('claimed', 'unknown')
+      AND s.status <> 'archived'
+      AND s.archived_at IS NULL
+      AND r.run_purpose <> 'delegation_synthesis'
+      AND r.status IN ('failed', 'interrupted')
+      AND r.dispatch_phase IN ('not_sent', 'rejected')
+      AND r.native_turn_id IS NULL
+      AND r.native_outcome IS NULL
+      AND coalesce(r.failure_kind, '') NOT IN ('user_stopped', 'unknown_delivery')
+      AND (
+        r.native_effects_state IS NULL
+        OR r.native_effects_state = 'not_dispatched'
+        OR (
+          r.native_effects_state = 'settled'
+          AND r.native_effects_reason IN (
+            'native_turn_not_started',
+            'workflow_input_withheld',
+            'inherited_background_released'
+          )
+        )
+      )
+  `)
+  const now = new Date().toISOString()
+  for (const candidate of candidates) {
+    repo.nativeMetadataTransaction(candidate.sessionId, (transaction) => {
+      const run = repo.findRun(candidate.runId)
+      if (!run || run.sessionId !== candidate.sessionId) return
+      if (restoreUnsentOrdinaryClaimReadyDeliveriesTx(repo, transaction, run, now)) {
+        transaction
+          .update(sessions)
+          .set({ updatedAt: now })
+          .where(eq(sessions.id, candidate.sessionId))
+          .run()
+      }
+    })
+  }
 }
