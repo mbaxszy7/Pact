@@ -205,7 +205,7 @@ function startCodexAppServer(
 export async function runCodexInfoProbe<T>(request: CodexInfoProbeRequest<T>): Promise<T> {
   let child: ChildProcessWithoutNullStreams | undefined
   const probe = request.ownProbe(request.signal, () => {
-    child?.stdin.end()
+    if (child && !child.stdin.destroyed) child.stdin.end()
   })
   let lineReader: ReturnType<typeof createInterface> | undefined
   try {
@@ -217,6 +217,8 @@ export async function runCodexInfoProbe<T>(request: CodexInfoProbeRequest<T>): P
         request.env,
       )
       child = runningChild
+      let onStdinFailure: ((error: Error) => void) | undefined
+      runningChild.stdin.on('error', (error: Error) => onStdinFailure?.(error))
       runningChild.stderr.resume()
       const lines = createInterface({ input: runningChild.stdout })
       lineReader = lines
@@ -283,6 +285,7 @@ export async function runCodexInfoProbe<T>(request: CodexInfoProbeRequest<T>): P
           const onExit = (code: number | null): void =>
             fail(new Error(`Codex App Server exited (${code}).`))
 
+          onStdinFailure = onError
           runningChild.stdout.on('data', onData)
           runningChild.once('error', onError)
           runningChild.once('exit', onExit)

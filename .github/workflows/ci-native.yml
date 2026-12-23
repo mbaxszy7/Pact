@@ -346,7 +346,7 @@ jobs:
     needs:
       [changes, pr_quality, pr_golden, pr_win_native, full_uncredentialed_mac, checks, checks_real]
     if: always()
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require exact event-scoped acceptance
@@ -414,7 +414,7 @@ jobs:
     if: >-
       !cancelled() && needs.checks.result == 'success' && needs.ci_complete.result == 'success'
       && github.event_name == 'push' && github.ref == 'refs/heads/dev'
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       PACT_CI_CHANNEL: dev

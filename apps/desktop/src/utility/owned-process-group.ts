@@ -285,6 +285,9 @@ export class OwnedProcessGroup {
       this.syncPosixLateRelease()
     })
     child.once('error', this.ignoreChildError)
+    // Keep attached for the lifetime of child.stdin so late EPIPE/ECONNRESET on write or end
+    // never crashes the process when the child exits before stdin.destroyed updates.
+    child.stdin.on('error', this.ignoreChildError)
     this.root = !child.pid
       ? Promise.resolve({
           pid: child.pid ?? 0,

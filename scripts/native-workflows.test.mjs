@@ -353,6 +353,7 @@ void test('each native responsibility is a separate job with exact package-to-sm
 
 void test('complete gate enforces exact profile acceptance and ci_complete enforces exact event-scoped acceptance', () => {
   const complete = distribution.jobs.complete
+  assert.equal(complete['runs-on'], 'ubuntu-24.04')
   assert.equal(complete.if, 'always()')
   assert.equal(complete.needs.length, 14)
   assert.deepEqual(
@@ -391,6 +392,7 @@ void test('complete gate enforces exact profile acceptance and ci_complete enfor
     delete missing[name]
     assert.notEqual(execute(missing, 'full_with_real'), 0)
   }
+  assert.equal(ci.jobs.ci_complete['runs-on'], 'ubuntu-24.04')
   assert.equal(ci.jobs.ci_complete.if, 'always()')
   const ciCompleteScript = ci.jobs.ci_complete.steps[0].run
   const runCiComplete = (needs, env) =>
@@ -522,6 +524,7 @@ void test('model secrets and version App credentials are confined to their sole 
 void test('delivery and publication consume exact accepted IDs in separate non-executing jobs', () => {
   const delivery = ci.jobs.deliver_dev
   const publish = release.jobs.publish
+  assert.equal(delivery['runs-on'], 'ubuntu-24.04')
   assert.deepEqual(delivery.needs, ['checks', 'ci_complete'])
   assert.match(delivery.if, /!cancelled\(\)/u)
   assert.match(delivery.if, /needs\.checks\.result == 'success'/u)

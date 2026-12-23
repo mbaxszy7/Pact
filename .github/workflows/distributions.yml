@@ -883,7 +883,7 @@ jobs:
         real_win_arm64,
       ]
     if: always()
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require every independent platform and shared obligation for the selected acceptance profile
