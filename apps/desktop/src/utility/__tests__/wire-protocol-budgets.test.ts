@@ -1167,6 +1167,9 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         saveSpeed: () => {
           throw new Error('Simulated SQLite sync throw')
         },
+        saveLeadModel: async () => {
+          throw new Error('Simulated async lead model throw')
+        },
         saveSettingsAndReconcile: async () => {
           throw new Error('Simulated async settings throw')
         },
@@ -1200,6 +1203,21 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
         type: 'session-speed.save.request',
         requestId: speedReqId,
         input: { sessionId: randomUUID(), agentId: 'codex', speed: 'fast', expectedRevision: 1 },
+      },
+      ctx,
+    )
+
+    const leadModelReqId = randomUUID()
+    dispatchUtilityRpcRequest(
+      {
+        type: 'session-lead-model.save.request',
+        requestId: leadModelReqId,
+        input: {
+          sessionId: randomUUID(),
+          model: 'gpt-6.3-astra',
+          effort: 'high',
+          expectedRevision: 1,
+        },
       },
       ctx,
     )
@@ -1248,9 +1266,10 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
 
     await Promise.all(pending)
 
-    expect(responses).toHaveLength(4)
+    expect(responses).toHaveLength(5)
     const byId = new Map(responses.map((response) => [response.requestId, response]))
     expect(byId.get(speedReqId)?.type).toBe('session-catalog.response')
+    expect(byId.get(leadModelReqId)?.type).toBe('session-catalog.response')
     expect(byId.get(addReqId)?.type).toBe('project-catalog.response')
     expect(byId.get(settingsReqId)?.type).toBe('session-settings.save.response')
     expect(byId.get(permReqId)?.type).toBe('session-catalog.response')
@@ -1262,6 +1281,7 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
     expect(errorTypes.toSorted()).toEqual(
       [
         'project-catalog.response',
+        'session-catalog.response',
         'session-catalog.response',
         'session-catalog.response',
         'session-settings.save.response',

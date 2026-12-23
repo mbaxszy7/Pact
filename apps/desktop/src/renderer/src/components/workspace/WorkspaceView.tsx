@@ -23,6 +23,7 @@ import type {
   ProjectScript,
   RuntimePreparation,
   SessionSettingsEditorState,
+  SessionLeadModelSaveInput,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SessionCatalogChange,
@@ -146,6 +147,7 @@ export interface WorkspaceViewProps {
   platform?: string | undefined
   onSaveSessionPermission: (input: SessionPermissionSaveInput) => Promise<boolean>
   onSaveSessionSpeed: (input: SessionSpeedSaveInput) => Promise<boolean>
+  onSaveSessionLeadModel?: ((input: SessionLeadModelSaveInput) => Promise<boolean>) | undefined
   projects: Project[]
   sessions: CollaborationSession[]
   sessionWorkspace: SessionWorkspaceFlow
@@ -1631,7 +1633,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const settingsPanelNode =
     selectedSession && !props.settingsPage && props.sessionSettingsOpen ? (
       <SessionSettingsPanel
-        key={`${selectedSession.id}-${props.sessionSettingsEditorState?.session.settingsRevision ?? 'loading'}`}
+        key={selectedSession.id}
         editorState={props.sessionSettingsEditorState}
         runtimePreparation={props.runtimePreparation}
         conversation={

@@ -198,6 +198,14 @@ export interface CodexAdapterRuntime {
   readonly lifecycle: CodexLifecycleCoordinatorPort
 }
 
+export interface CodexToolConfig {
+  config: object
+  nativePolicy: object
+  settingsPolicy?: object | undefined
+  hasExternalMcpServers: boolean
+  nativeDefaults: { model: string | null; effort: string | null } | undefined
+}
+
 export interface CodexConnectionManagerPort {
   rememberThread(threadId: string, configuration?: CodexRunConfiguration): void
   rememberThreadOwner(threadId: string, owner: CodexLoadedThreadOwner): void
@@ -253,12 +261,7 @@ export interface CodexConnectionManagerPort {
       readonly strictFrozenReadOnly?: boolean | undefined
       readonly roleReadOnly?: boolean | undefined
     },
-  ): Promise<{
-    config: object
-    nativePolicy: object
-    settingsPolicy?: object | undefined
-    hasExternalMcpServers: boolean
-  }>
+  ): Promise<CodexToolConfig>
   injectedProcess(cwd: string): Promise<{
     child: ChildProcessWithoutNullStreams
     close: ((deadlineAt?: number) => Promise<void>) | undefined
@@ -451,6 +454,8 @@ export function isWindowsCodexSandboxPolicyError(item: object): boolean {
 }
 
 export interface CodexRunConfiguration {
+  readonly defaultModel?: string
+  readonly defaultEffort?: string | null | undefined
   model: string
   effort: string | null
   sessionId?: string | undefined
@@ -1005,11 +1010,12 @@ export function cacheApprovalItem(
 
 export function resolveCodexThreadConfiguration(
   input: Pick<AgentRunInput, 'model' | 'effort'>,
-  response: { model: string; reasoningEffort?: string | undefined },
+  response: { model: string; reasoningEffort?: string | null | undefined },
 ): CodexRunConfiguration {
+  const model = input.model ?? response.model
   return {
-    model: response.model,
-    effort: input.effort ?? response.reasoningEffort ?? null,
+    model,
+    effort: input.effort ?? (model === response.model ? (response.reasoningEffort ?? null) : null),
   }
 }
 
@@ -1017,7 +1023,10 @@ export function resolveLoadedCodexConfiguration(
   input: Pick<AgentRunInput, 'model' | 'effort'>,
   cached: CodexRunConfiguration,
 ): CodexRunConfiguration {
-  return { model: input.model ?? cached.model, effort: input.effort ?? cached.effort }
+  return resolveCodexThreadConfiguration(input, {
+    model: cached.defaultModel ?? cached.model,
+    reasoningEffort: cached.defaultModel ? cached.defaultEffort : undefined,
+  })
 }
 
 export function acceptsCodexReroute(
@@ -1601,6 +1610,7 @@ export function buildCodexStartupRequest(
   toolConfig: { config: object; nativePolicy: object },
   readOnly = false,
 ): { method: 'thread/resume' | 'thread/start'; params: Record<string, unknown> } {
+  // Capture the native defaults before applying model overrides on turn/start.
   if (input.nativeSessionId) {
     return {
       method: 'thread/resume',
@@ -1610,7 +1620,6 @@ export function buildCodexStartupRequest(
         cwd: input.cwd,
         config: toolConfig.config,
         ...(readOnly ? toolConfig.nativePolicy : {}),
-        ...(input.model ? { model: input.model } : {}),
       },
     }
   }
@@ -1625,7 +1634,6 @@ export function buildCodexStartupRequest(
       ...(readOnly || (input.permissionMode && input.permissionMode !== 'native')
         ? toolConfig.nativePolicy
         : {}),
-      ...(input.model ? { model: input.model } : {}),
     },
   }
 }
@@ -1846,8 +1854,8 @@ export function buildCodexTurnStartParams(params: {
       ),
     ],
     ...(workflow || readOnly ? phasePolicy : {}),
-    ...(input.model ? { model: input.model } : {}),
-    ...(input.effort ? { effort: input.effort } : {}),
+    model: modeModel,
+    effort: input.effort ?? modeEffort ?? null,
     collaborationMode: {
       mode: collaborationPlanMode(workflow, authorization) ? 'plan' : 'default',
       settings: {

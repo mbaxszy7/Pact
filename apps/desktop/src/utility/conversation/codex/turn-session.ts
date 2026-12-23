@@ -89,6 +89,7 @@ import {
 import { NativeWorkingMemory } from '../native-working-memory'
 import { TurnResourceScope } from '../turn-resource-scope'
 import { extractCodexTokenUsage } from '../usage-metrics-normalizer'
+import { resolveCodexModelDefaults } from './connection-and-settings'
 import { CodexTurnNativeObserver } from './native-event-observer'
 import { openCodexThread, unsubscribeAndConfirmCodexThreadUnload } from './thread-open'
 import {
@@ -116,6 +117,7 @@ import {
   toolFailed,
   type CodexAdapterRuntime,
   type CodexLoadedThreadOwner,
+  type CodexToolConfig,
   type NativeBackground,
 } from './types'
 
@@ -676,14 +678,7 @@ export class CodexTurnSession {
       let delegateRoleDescription = computeDelegateRoleDescription(
         this.runtime.capabilities?.roleDelegation === 'supported',
       )
-      let toolConfig:
-        | {
-            config: object
-            nativePolicy: object
-            settingsPolicy?: object | undefined
-            hasExternalMcpServers: boolean
-          }
-        | undefined
+      let toolConfig: CodexToolConfig | undefined
       // Loaded Threads ignore resume config: each capability tier owns a stable physical endpoint,
       // and switching external MCP isolation or session-control capabilities on an already-loaded
       // Thread requires a clean cold reconnect BEFORE binding the final executor.
@@ -1304,35 +1299,73 @@ export class CodexTurnSession {
           throw error
         }
         const priorConfig = this.runtime.loadedThreadConfigurations.get(resolvedThreadId)
-        this.runtime.connections.rememberThread(
-          resolvedThreadId,
-          priorConfig
-            ? {
-                ...priorConfig,
-                sessionId: input.sessionId,
-                roleId,
-                mcpServerName,
+        // A resume can echo a sticky override. Only a fresh thread/start, an existing
+        // baseline, or this connection's native config/catalog can establish defaults.
+        const startupModel =
+          typeof resolvedModel === 'string' && resolvedModel ? resolvedModel : undefined
+        const startupEffort =
+          typeof resolvedEffort === 'string' || resolvedEffort === null ? resolvedEffort : undefined
+        let defaultModel = priorConfig?.defaultModel
+        let defaultEffort = priorConfig?.defaultEffort
+        if (!defaultModel && !expectedThreadId) {
+          defaultModel = startupModel
+          defaultEffort = startupEffort
+        }
+        let model = input.model ?? defaultModel
+        let effort = input.effort ?? (model === defaultModel ? defaultEffort : undefined)
+        if ((!model && expectedThreadId) || (input.model && effort === undefined)) {
+          const native = toolConfig.nativeDefaults
+          try {
+            const selected = await resolveCodexModelDefaults(
+              connection,
+              defaultModel ? undefined : native,
+              input.model,
+              signal,
+            )
+            model = selected.model
+            effort = input.effort ?? selected.effort
+            if (!input.model) {
+              defaultModel = selected.model
+              defaultEffort = selected.effort
+            }
+          } catch (error) {
+            signal.throwIfAborted()
+            if (!input.model) {
+              if (expectedThreadId) {
+                if (error instanceof AgentExecutionError) throw error
+                throw new AgentExecutionError(
+                  'runtime_incompatible',
+                  'Codex could not verify the default model for this resumed thread. Nothing was submitted.',
+                  false,
+                )
               }
-            : undefined,
-        )
-        recoveryConfiguration = buildCodexRecoveryConfiguration(
-          input,
-          resolvedModel,
-          resolvedEffort,
-          appliedPolicy,
-        )
-        if (typeof resolvedModel === 'string' && resolvedModel) {
+              model = startupModel
+              effort = input.effort ?? startupEffort
+            }
+            // Unknown explicit-model effort stays unknown for recovery and null on the wire.
+          }
+        }
+        if (model) {
           const configuration = resolveCodexThreadConfiguration(input, {
-            model: resolvedModel,
-            ...(typeof resolvedEffort === 'string' ? { reasoningEffort: resolvedEffort } : {}),
+            model,
+            reasoningEffort: effort,
           })
           this.runtime.connections.rememberThread(resolvedThreadId, {
             ...configuration,
+            ...(defaultModel ? { defaultModel, defaultEffort } : {}),
             sessionId: input.sessionId,
             roleId,
             mcpServerName,
           })
+          recoveryConfiguration = buildCodexRecoveryConfiguration(
+            input,
+            configuration.model,
+            effort,
+            appliedPolicy,
+          )
           yield* resolvedModelEvent(configuration)
+        } else {
+          this.runtime.connections.rememberThread(resolvedThreadId)
         }
         yield { agentId: 'codex', type: 'session.started', nativeSessionId: threadId }
         observeThreadTitle(thread, input.host?.lifecycle?.observeNativeTitle)
@@ -1371,7 +1404,7 @@ export class CodexTurnSession {
       const speed = await this.runtime.connections.resolveTurnSpeed(
         connection,
         input.speed ?? 'native',
-        input.model ?? this.runtime.loadedThreadConfigurations.get(threadId)?.model,
+        modeModel,
         signal,
         acceptanceDeadline,
       )
@@ -1803,8 +1836,9 @@ export class CodexTurnSession {
           ) {
             const current = this.runtime.loadedThreadConfigurations.get(eventThreadId)
             const configuration = {
+              ...current,
               model: toModel,
-              effort: input.effort ?? current?.effort ?? null,
+              effort: input.effort ?? (current?.model === toModel ? current.effort : null),
               sessionId: current?.sessionId ?? input.sessionId,
               roleId: current?.roleId ?? roleId,
               mcpServerName: current?.mcpServerName ?? mcpServerName,

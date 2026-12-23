@@ -23,12 +23,13 @@ import {
   SessionCreateInput,
   SessionMarkReadInput,
   SessionRenameInput,
-  SessionSettingsEditorState,
+  ResolvedSessionSettingsEditorState,
   SessionSettingsSaveResult,
   SessionSettingsInput,
   SessionSettingsSaveInput,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
+  SessionLeadModelSaveInput,
   NativeSessionOpenInput,
   NativeJumpListSuppressionInput,
   NativeSessionRow,
@@ -821,7 +822,9 @@ export class SessionWorkspace {
     }
   }
 
-  async loadSettings(input: SessionSettingsInput): Promise<RpcResult<SessionSettingsEditorState>> {
+  async loadSettings(
+    input: SessionSettingsInput,
+  ): Promise<RpcResult<ResolvedSessionSettingsEditorState>> {
     const context = this.findContext(input.sessionId)
     if (!context.ok) return context
 
@@ -834,6 +837,7 @@ export class SessionWorkspace {
         ok: true,
         value: {
           session: this.decorateSession(context.value.session),
+          leadSwitchBlockReason: this.sessions.getLeadSwitchBlockReason(input.sessionId),
           modelCatalogs: {
             claude: { agentId: 'claude', status: 'unavailable', models: [], checkedAt },
             codex: { agentId: 'codex', status: 'unavailable', models: [], checkedAt },
@@ -856,14 +860,32 @@ export class SessionWorkspace {
             requestedAgents,
           )
     if (!prepared.ok) return prepared
+    const latest = this.findContext(input.sessionId)
+    if (!latest.ok) return latest
+    const { session, projectDirectory } = latest.value
+    if (
+      session.status === 'archived' ||
+      session.archivedAt ||
+      session.projectId !== context.value.session.projectId ||
+      projectDirectory !== context.value.projectDirectory
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'The Session workspace changed. Reload settings and try again.',
+        },
+      }
+    }
     const effectiveDefaultPermissionMode =
       typeof this.defaultSettings.effectiveDefaultPermissionMode === 'function'
-        ? this.defaultSettings.effectiveDefaultPermissionMode(context.value.session.projectId)
+        ? this.defaultSettings.effectiveDefaultPermissionMode(session.projectId)
         : undefined
     return {
       ok: true,
       value: {
-        session: this.decorateSession(context.value.session),
+        session: this.decorateSession(session),
+        leadSwitchBlockReason: this.sessions.getLeadSwitchBlockReason(input.sessionId),
         modelCatalogs: prepared.value.modelCatalogs,
         ...(effectiveDefaultPermissionMode ? { effectiveDefaultPermissionMode } : {}),
       },
@@ -1017,6 +1039,62 @@ export class SessionWorkspace {
         },
       }
     }
+  }
+
+  async saveLeadModel(
+    input: SessionLeadModelSaveInput,
+    reconcile?: (sessionId: string) => Promise<void>,
+  ): Promise<RpcResult<SessionCatalogChange>> {
+    const context = this.findContext(input.sessionId)
+    if (!context.ok) return context
+    const { session, projectDirectory } = context.value
+    if (session.parentSessionId || session.status === 'archived')
+      return { ok: false, error: { code: 'CONFLICT', message: 'Session settings are read-only.' } }
+    if (input.expectedRevision !== undefined && input.expectedRevision !== session.settingsRevision)
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'Session settings changed. Reload settings and try again.',
+        },
+      }
+    const { lead } = session.settings
+    let change: SessionCatalogChange
+    try {
+      if (lead.model === input.model && lead.effort === input.effort)
+        return { ok: true, value: this.decorateChange(this.sessions.change(session.id)) }
+      // Validate just the Lead in this workspace, independently of specialist readiness.
+      const selection = { lead: { ...lead, model: input.model, effort: input.effort }, roles: [] }
+      const validation = await this.defaultSettings.validateSettings(selection, projectDirectory)
+      if (!validation.ok) return validation
+      const disabled = this.defaultSettings.findDisabledAgentForSettings?.(selection)
+      if (disabled) return { ok: false, error: buildAgentDisabledError(disabled, 'VALIDATION') }
+      // The Lead CLI may have changed during catalog discovery, even for an unconditional save.
+      change = this.decorateChange(
+        this.sessions.saveLeadModel({ ...input, expectedRevision: session.settingsRevision }),
+      )
+    } catch (error) {
+      return SessionWorkspace.catalogMutationFailure(
+        error,
+        'Lead model settings could not be saved.',
+      )
+    }
+    if (change.session.settingsRevision !== session.settingsRevision) {
+      this.publishCatalogPush({ kind: 'session-change', change })
+      this.nativeMetadataChanged()
+      try {
+        await reconcile?.(session.id)
+      } catch {
+        return {
+          ok: false,
+          error: {
+            code: 'UNCERTAIN',
+            message: 'The Lead model was saved, but the Session could not be refreshed.',
+          },
+        }
+      }
+    }
+    return { ok: true, value: change }
   }
 
   saveSpeed(input: SessionSpeedSaveInput): RpcResult<SessionCatalogChange> {

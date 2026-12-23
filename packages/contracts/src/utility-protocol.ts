@@ -52,6 +52,7 @@ import {
   sessionSettingsSaveInputSchema,
   sessionPermissionSaveInputSchema,
   sessionSpeedSaveInputSchema,
+  sessionLeadModelSaveInputSchema,
   sessionForkInputSchema,
   sessionForkResultSchema,
   conversationQueueActionInputSchema,
@@ -90,6 +91,7 @@ import {
   type SessionSettingsSaveInput,
   type SessionPermissionSaveInput,
   type SessionSpeedSaveInput,
+  type SessionLeadModelSaveInput,
   type SessionForkInput,
   type SessionForkResult,
   sessionCheckpointRestoreAndForkInputSchema,
@@ -870,6 +872,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('session-speed.save.request'),
     requestId: z.string().uuid(),
     input: sessionSpeedSaveInputSchema,
+  }),
+  z.object({
+    type: z.literal('session-lead-model.save.request'),
+    requestId: z.string().uuid(),
+    input: sessionLeadModelSaveInputSchema,
   }),
   z.object({
     type: z.literal('skills.cancel.request'),
@@ -1942,6 +1949,7 @@ export interface DesktopBridge {
   forkSession(input: SessionForkInput): Promise<RpcResult<SessionForkResult>>
   saveSessionPermission(input: SessionPermissionSaveInput): Promise<RpcResult<SessionCatalogChange>>
   saveSessionSpeed(input: SessionSpeedSaveInput): Promise<RpcResult<SessionCatalogChange>>
+  saveSessionLeadModel(input: SessionLeadModelSaveInput): Promise<RpcResult<SessionCatalogChange>>
   readNativeInput(input: NativeInputRead): Promise<RpcResult<NativeInteractionDetails>>
   respondNativeInput(input: NativeInputRespond): Promise<RpcResult<ConversationPatch>>
   openNativeInputURL(input: NativeInputRead): Promise<RpcResult<{ opened: true }>>

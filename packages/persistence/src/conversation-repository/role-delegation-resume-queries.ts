@@ -29,6 +29,7 @@ import {
   type CollaborationTurnAuthorization,
   type ConversationPatch,
   type RoleDelegationSummary,
+  type RuntimeAgentId,
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
@@ -40,6 +41,7 @@ import {
   collaborationActionReceipts,
   collaborationInputs,
   conversationInputBatches,
+  conversationMessages,
   roleDelegations,
   sessions,
   sessionSettingsRevisions,
@@ -48,7 +50,12 @@ import {
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { collaboration } from './collaboration-document-queries.js'
 import { saveCollaboration } from './collaboration-stage-queries.js'
-import { handoffRange } from './context-engine-queries.js'
+import {
+  EPHEMERAL_TAIL_SCAN_LIMIT,
+  handoffEligibility,
+  handoffRowFields,
+  handoffRange,
+} from './context-engine-queries.js'
 import {
   handoffKey,
   admitsDelegationBackground,
@@ -95,6 +102,7 @@ import {
   activeRunStatuses,
   HANDOFF_SOURCE_IDS_BYTES,
   HandoffTooLargeError,
+  publicRunColumns,
   RunOperationConflictError,
 } from './types.js'
 
@@ -210,11 +218,92 @@ function hasSupersededParent(
   )
 }
 
+// The resume reuses the original user message. Only a contiguous set of actual
+// deliveries can carry its cursor past that root, never the current session tip.
+function resumeHandoffCursor(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  agentId: RuntimeAgentId,
+  rootUserMessageId: string,
+  refs: readonly HandoffSourceRef[],
+  throughSequence: number | undefined,
+  resolutions: readonly (typeof roleDelegations.$inferSelect)[],
+): number {
+  const db = host.database
+  const root = db.get<{ sequence: number }>(sql`
+    SELECT sequence FROM conversation_messages WHERE id = ${rootUserMessageId}
+      AND session_id = ${sessionId} AND role = 'user' AND state = 'complete' AND is_visible = 1
+  `)
+  if (!root) throw new RunOperationConflictError('The original delegation input is unavailable.')
+  // Acceptance already covers the root. Earlier folded history cannot invalidate the post-root proof.
+  const base = Math.max(
+    handoffRange(host, sessionId, agentId, LEAD_ROLE_ID).afterSequence,
+    root.sequence,
+  )
+  if (!refs.length) return base
+  const ids = refs.map((ref) => ref.id)
+  const delivered = db.get<{ sequence: number | null }>(sql`
+    SELECT max(m.sequence) AS sequence FROM json_each(${JSON.stringify(ids)}) ref
+    CROSS JOIN conversation_messages m ON m.id = ref.value
+    WHERE m.session_id = ${sessionId} AND m.is_visible = 1
+  `)?.sequence
+  if (
+    delivered == null ||
+    delivered <= base ||
+    (throughSequence !== undefined && delivered > throughSequence)
+  )
+    return base
+
+  // A concurrent specialist may still own its report via result_deliveries.
+  // An omission from the prompt is not evidence that the Lead received it.
+  const eligible = handoffEligibility(host, sessionId, {
+    agentId,
+    roleId: LEAD_ROLE_ID,
+    verifyCoverage: true,
+  })
+  const reportRuns = resolutions.flatMap((row) =>
+    row.specialistRunId ? [row.specialistRunId] : [],
+  )
+  const rows = db
+    .select({
+      id: handoffRowFields.id,
+      sequence: handoffRowFields.sequence,
+      // Match freezeReportRef: only the final, complete response of a claimed specialist.
+      reportId: sql<string | null>`CASE WHEN ${conversationMessages.state} = 'complete'
+        AND ${inArray(agentRuns.id, reportRuns)} THEN ${publicRunColumns.responseMessageId} END`,
+      required: sql<number>`CASE WHEN ${eligible} OR
+      (${agentRuns.delegationId} IS NOT NULL AND ${conversationMessages.state} <> 'complete')
+      THEN 1 ELSE 0 END`,
+    })
+    .from(
+      sql`${conversationMessages} INDEXED BY conversation_messages_session_visible_sequence_idx`,
+    )
+    .leftJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
+    .where(
+      and(
+        eq(conversationMessages.sessionId, sessionId),
+        eq(conversationMessages.isVisible, true),
+        sql`${conversationMessages.sequence} > ${base} AND ${conversationMessages.sequence} <= ${delivered}`,
+      ),
+    )
+    .orderBy(asc(conversationMessages.sequence))
+    .limit(2 * EPHEMERAL_TAIL_SCAN_LIMIT)
+    .all()
+  const covered = new Set(ids)
+  let cursor = base
+  for (const row of rows) {
+    if (row.id === row.reportId || covered.has(row.id)) cursor = row.sequence
+    else if (row.required) break
+  }
+  return cursor
+}
+
 export function beginDelegationResumeLeadRun(
   host: ConversationRepositoryHost,
   input: {
     readonly delegationId: string
     readonly handoffSourceRefs?: ReadonlyArray<HandoffSourceRef> | undefined
+    readonly handoffThroughSequence?: number | undefined
     readonly yieldOnly?: boolean | undefined
     readonly writerActiveReadOnly?: boolean
     readonly activeReaderIds?: readonly string[] | undefined
@@ -927,12 +1016,15 @@ export function beginDelegationResumeLeadRun(
         roleSlug: LEAD_ROLE_ID,
         roleDisplayName: 'Lead',
         runPurpose: 'delegation_synthesis',
-        handoffCursorSequence: handoffRange(
+        handoffCursorSequence: resumeHandoffCursor(
           host,
           delegation.sessionId,
           revRow.leadAgentId,
-          LEAD_ROLE_ID,
-        ).afterSequence,
+          delegation.rootUserMessageId,
+          input.handoffSourceRefs ?? [],
+          input.handoffThroughSequence,
+          claimedRows,
+        ),
         roleCapability: resumedRoleCapability,
         rolePersistence: 'persistent',
         contextMode: 'incremental_handoff',

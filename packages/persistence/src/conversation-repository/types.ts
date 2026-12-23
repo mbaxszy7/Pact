@@ -187,7 +187,7 @@ export interface HandoffBundle {
   sequence: number
   contentRevision: number
   digest: string
-  contextVersion?: 'native_workflow_v1'
+  contextVersion?: 'native_workflow_v1' | 'bounded_preview_v1'
   speaker: 'user' | 'cross_session_peer' | RuntimeAgentId
   originCrossSession?: HandoffCrossSessionOrigin
   resumableRoleSlug?: string
@@ -203,7 +203,7 @@ export interface HandoffSourceRef {
   id: string
   revision: number
   digest: string
-  contextVersion?: 'native_workflow_v1'
+  contextVersion?: 'native_workflow_v1' | 'bounded_preview_v1'
 }
 
 export interface InputBatchReference {

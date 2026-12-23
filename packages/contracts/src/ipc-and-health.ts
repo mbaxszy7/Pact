@@ -97,6 +97,7 @@ export const IPC_CHANNELS = {
   sessionSettingsSave: 'pact:session-settings:save',
   sessionPermissionSave: 'pact:session-permission:save',
   sessionSpeedSave: 'pact:session-speed:save',
+  sessionLeadModelSave: 'pact:session-lead-model:save',
   collaborationAction: 'pact:collaboration:action',
   delegationRespond: 'pact:delegation:respond',
   delegationPolicyRevoke: 'pact:delegation:policy:revoke',

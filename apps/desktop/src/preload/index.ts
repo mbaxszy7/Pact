@@ -741,6 +741,7 @@ const bridge: DesktopBridge = {
   saveSessionSettings: (input) => invoke(IPC_CHANNELS.sessionSettingsSave, input),
   saveSessionPermission: (input) => invoke(IPC_CHANNELS.sessionPermissionSave, input),
   saveSessionSpeed: (input) => invoke(IPC_CHANNELS.sessionSpeedSave, input),
+  saveSessionLeadModel: (input) => invoke(IPC_CHANNELS.sessionLeadModelSave, input),
   cancelSkillCatalog: (sessionId) => invoke(IPC_CHANNELS.skillCatalogCancel, sessionId),
   readSkillCatalog: (input) => invoke(IPC_CHANNELS.skillCatalogRead, input),
   readSkillDocument: (input) => invoke(IPC_CHANNELS.skillDocumentRead, input),

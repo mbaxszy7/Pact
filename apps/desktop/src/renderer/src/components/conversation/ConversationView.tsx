@@ -7,6 +7,7 @@ import type {
   RuntimeAgentId,
   SessionCatalogChange,
   SessionCreateWorktreeInput,
+  SessionLeadModelSaveInput,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SideChatSyncMainReceipt,
@@ -149,6 +150,7 @@ export interface ConversationViewProps {
   sessionSettingsSaving?: boolean | undefined
   onSaveSessionPermission?: ((input: SessionPermissionSaveInput) => Promise<boolean>) | undefined
   onSaveSessionSpeed?: ((input: SessionSpeedSaveInput) => Promise<boolean>) | undefined
+  onSaveSessionLeadModel?: ((input: SessionLeadModelSaveInput) => Promise<boolean>) | undefined
   onOpenSessionSettings?: (() => void) | undefined
   visible: boolean
   session: CollaborationSession
@@ -286,6 +288,7 @@ export function ConversationView({
   sessionSettingsSaving,
   onSaveSessionPermission,
   onSaveSessionSpeed,
+  onSaveSessionLeadModel,
   visible,
   onOpenSessionSettings,
   session,
@@ -1979,6 +1982,7 @@ export function ConversationView({
           onDismissMainSync={() => setLastMainSync(undefined)}
           onSaveSessionPermission={onSaveSessionPermission}
           onSaveSessionSpeed={onSaveSessionSpeed}
+          onSaveSessionLeadModel={onSaveSessionLeadModel}
           onOpenSessionSettings={onOpenSessionSettings}
           onInputHeightDelta={handleInputHeightDelta}
           remoteConnectionNotice={remoteConnectionNotice}

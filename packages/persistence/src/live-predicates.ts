@@ -54,6 +54,36 @@ export function historyAllowed(m: SQLWrapper = conversationMessages): SQL {
       WHERE b.run_id = ${historyRunId(m)} AND b.body_state = 'withdrawn'))`
 }
 
+export function acceptedHistoryRun(run: SQLWrapper): SQL {
+  return sql`${run}.native_turn_id IS NOT NULL
+    AND (${run}.failure_kind IS NULL OR ${run}.failure_kind NOT IN ('context_limit', 'unknown_delivery'))`
+}
+
+export function acceptedHistoryUser(message: SQLWrapper, uncovered?: SQL): SQL {
+  // Keep both lookups keyed. Combining the two with OR can scan every Run in the Session.
+  const accepted = sql`accepted.session_id = ${message}.session_id
+    AND ${acceptedHistoryRun(sql`accepted`)}
+    ${uncovered ? sql`AND (${uncovered})` : sql``}`
+  return sql`EXISTS (
+    SELECT 1 FROM agent_runs AS accepted INDEXED BY agent_runs_user_created_idx
+    WHERE accepted.user_message_id = ${message}.id AND ${accepted}
+    UNION ALL
+    SELECT 1 FROM agent_runs AS accepted WHERE accepted.id = ${message}.run_id AND ${accepted}
+  )`
+}
+
+// Retried and steered inputs can be accepted by a Run other than their original owner.
+export function acceptedHistoryMessage(m: SQLWrapper = conversationMessages): SQL {
+  return sql`(${m}.state = 'complete' AND (
+    (${m}.role = 'user' AND ${acceptedHistoryUser(m)})
+    OR (${m}.role = 'assistant' AND (
+      (${m}.run_id IS NULL AND ${m}.source_message_id IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM agent_runs accepted WHERE accepted.id = ${m}.run_id
+        AND accepted.session_id = ${m}.session_id AND ${acceptedHistoryRun(sql`accepted`)})
+    ))
+  ))`
+}
+
 export function liveProjects(): SQL {
   return isNull(projects.archivedAt)
 }

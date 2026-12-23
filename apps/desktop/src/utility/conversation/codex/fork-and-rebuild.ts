@@ -35,6 +35,7 @@ import { codexProcessEnvironment } from '../codex-process-environment'
 import { type NativeForkFileResult } from '../native-fork-files'
 import { safeNativePermissionText } from '../native-permission-wait'
 import { nativeSkillCatalog } from '../native-skill-catalog'
+import { resolveCodexModelDefaults } from './connection-and-settings'
 import {
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TITLE_TIMEOUT_MS,
@@ -267,79 +268,6 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
     return this.createOrInitializeFork(input, signal, true)
   }
 
-  private async resolveForkConfiguration(
-    connection: CodexAppServerConnection,
-    input: AgentNativeForkInput,
-    signal: AbortSignal,
-  ): Promise<CodexRunConfiguration> {
-    if (input.model && input.effort) return { model: input.model, effort: input.effort }
-    const read = await connection.request(
-      'config/read',
-      { cwd: input.cwd, includeLayers: false },
-      { timeoutMs: 10_000, signal },
-    )
-    const config = Reflect.get(Reflect.get(read, 'result') ?? {}, 'config')
-    if (Reflect.get(read, 'error') || !config || typeof config !== 'object')
-      throw new Error('Native defaults could not be read for this Fork.')
-    let model = input.model ?? Reflect.get(config, 'model')
-    let effort = input.effort ?? Reflect.get(config, 'model_reasoning_effort')
-    if (typeof model === 'string' && model && typeof effort === 'string' && effort)
-      return { model, effort }
-    // One uncached, bounded catalog scan resolves actual native defaults. Null
-    // settings-update/resume fields mean "unchanged", not "use defaults".
-    let cursor: string | undefined,
-      items = 0,
-      bytes = 0
-    const controller = new AbortController(),
-      observed = AbortSignal.any([signal, controller.signal])
-    const deadline = setTimeout(() => controller.abort(), 10_000)
-    try {
-      do {
-        // oxlint-disable-next-line no-await-in-loop -- Native catalog cursor pages are ordered.
-        const page = await connection.request(
-          'model/list',
-          { limit: 25, includeHidden: true, ...(cursor ? { cursor } : {}) },
-          { timeoutMs: 10_000, signal: observed },
-        )
-        const result = Reflect.get(page, 'result'),
-          data = result && Reflect.get(result, 'data'),
-          next = result && Reflect.get(result, 'nextCursor')
-        if (
-          Reflect.get(page, 'error') ||
-          !Array.isArray(data) ||
-          data.length > 25 ||
-          (next != null && (typeof next !== 'string' || next.length > 8192 || next === cursor))
-        )
-          throw new Error('Invalid native defaults catalog page.')
-        for (const entry of data) {
-          bytes += Buffer.byteLength(JSON.stringify(entry))
-          if (++items > 200 || bytes > 256 * 1024 || !entry || typeof entry !== 'object')
-            throw new Error('Native defaults catalog exceeded its bounded read.')
-          const name = Reflect.get(entry, 'model'),
-            id = Reflect.get(entry, 'id')
-          if (
-            !model &&
-            Reflect.get(entry, 'isDefault') === true &&
-            typeof name === 'string' &&
-            name
-          )
-            model = name
-          if (model && (name === model || id === model) && !effort)
-            effort = Reflect.get(entry, 'defaultReasoningEffort')
-        }
-        if (typeof model === 'string' && model && typeof effort === 'string' && effort)
-          return { model, effort }
-        cursor = next ?? undefined
-      } while (cursor)
-      throw new Error(
-        'The effective native model/effort defaults could not be resolved; no prior explicit values were reused.',
-      )
-    } finally {
-      clearTimeout(deadline)
-      controller.abort()
-    }
-  }
-
   private async applyForkModelSettings(
     connection: CodexAppServerConnection,
     threadId: string,
@@ -443,6 +371,31 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
       settling = false,
       foregroundFinished = false
     try {
+      const connection = await this.runtime.connections.ensureConnection(input.cwd, signal)
+      await this.runtime.connections.initializeConnection(connection, signal)
+      const effectiveForkPermission = input.readOnly ? 'ask' : input.permissionMode
+      const toolConfig = await this.runtime.connections.pactToolConfig(
+        connection,
+        await this.runtime.peerToolServer.start(PACT_MCP_SERVER_NAMES.lead),
+        input.cwd,
+        signal,
+        effectiveForkPermission,
+        { serverName: PACT_MCP_SERVER_NAMES.lead, readOnly: input.readOnly === true },
+      )
+      const selected =
+        input.model && input.effort
+          ? { model: input.model, effort: input.effort }
+          : await resolveCodexModelDefaults(
+              connection,
+              toolConfig.nativeDefaults,
+              input.model,
+              signal,
+            )
+      if (selected.effort === undefined)
+        throw new Error(
+          'The effective native model/effort defaults could not be resolved for this Fork.',
+        )
+      const forkConfiguration = { model: selected.model, effort: selected.effort }
       if (resume && input.witness && input.nativeSessionId) {
         const {
           initializedAt: _initializedAt,
@@ -460,18 +413,6 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
         await input.onCandidate(input.nativeSessionId, freshWitness)
         input = { ...input, witness: freshWitness }
       }
-      const connection = await this.runtime.connections.ensureConnection(input.cwd, signal)
-      await this.runtime.connections.initializeConnection(connection, signal)
-      const effectiveForkPermission = input.readOnly ? 'ask' : input.permissionMode
-      const toolConfig = await this.runtime.connections.pactToolConfig(
-        connection,
-        await this.runtime.peerToolServer.start(PACT_MCP_SERVER_NAMES.lead),
-        input.cwd,
-        signal,
-        effectiveForkPermission,
-        { serverName: PACT_MCP_SERVER_NAMES.lead, readOnly: input.readOnly === true },
-      )
-      const forkConfiguration = await this.resolveForkConfiguration(connection, input, signal)
       const sourcePrefix = !resume
         ? await this.withNativeInspectionConnection(
             connection,
@@ -632,7 +573,9 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           excludeTurns: true,
           config: {
             ...forkConfig,
-            model_reasoning_effort: forkConfiguration.effort,
+            ...(forkConfiguration.effort
+              ? { model_reasoning_effort: forkConfiguration.effort }
+              : {}),
           },
           ...toolConfig.nativePolicy,
           model: forkConfiguration.model,
@@ -753,9 +696,12 @@ export class CodexLifecycleCoordinator implements CodexLifecycleCoordinatorPort 
           delegateRoleDescription: buildDelegateRoleToolDescription(undefined),
         },
       )
+      // Explicit fork settings are not evidence of the CLI defaults.
       this.runtime.connections.rememberThread(threadId!, {
-        model: forkConfiguration.model,
-        effort: forkConfiguration.effort,
+        ...(input.model === null
+          ? { defaultModel: forkConfiguration.model, defaultEffort: forkConfiguration.effort }
+          : {}),
+        ...forkConfiguration,
       })
       return { nativeSessionId: threadId!, witness }
     } finally {

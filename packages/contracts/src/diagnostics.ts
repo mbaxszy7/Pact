@@ -85,6 +85,7 @@ export const diagnosticRequestTypeSchema = z.enum([
   'session-settings.save.request',
   'session-permission.save.request',
   'session-speed.save.request',
+  'session-lead-model.save.request',
   'conversation.get.request',
   'skills.read.request',
   'skill-document.read.request',

@@ -727,6 +727,7 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'session-settings.save.request',
   'session-permission.save.request',
   'session-speed.save.request',
+  'session-lead-model.save.request',
   'session.fork.request',
   // Conversation streaming, messaging, collaboration, delegations & native approvals
   'conversation.interests.request',

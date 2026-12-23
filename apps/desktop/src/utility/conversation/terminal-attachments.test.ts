@@ -1046,6 +1046,32 @@ describe('terminal attachment contracts, prompt envelope, persistence, and send 
     })
     repo.recordNativeEffects(largeTurn.run.id, 'settled')
 
+    // Add a subsequent ordinary user turn so total inline bytes exceed 32 KiB even after the 8 KiB Assistant soft cap.
+    const fillerTurn = repo.beginRun({
+      sessionId: fixture.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Follow-up context '.repeat(650),
+      commentIds: [],
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: 1,
+      expectedCommentsRevision: 2,
+    })
+    repo.applyEvent(fixture.sessionId, fillerTurn.run.id, {
+      agentId: 'claude',
+      type: 'turn.started',
+      turnId: 'turn-wf-3',
+    })
+    repo.applyEvent(fixture.sessionId, fillerTurn.run.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'turn-wf-3',
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(fillerTurn.run.id, 'settled')
+
     const broker = new CrossAgentContextBroker({
       conversations: repo,
       images: undefined,
@@ -1056,7 +1082,7 @@ describe('terminal attachment contracts, prompt envelope, persistence, and send 
       targetAgentId: 'codex',
       signal: new AbortController().signal,
     })
-    // The 3x7.5 KiB turn + 12 KiB reply exceeds 32 KiB L1 budget so the terminal-attachment user turn folds to spine.
+    // The 3x7.5 KiB turn + 8 KiB soft-capped reply + ~11.7 KiB user turn exceeds 32 KiB L1 budget so largeTurn folds to spine.
     expect(handoff.spine.some((entry) => entry.messageId === largeTurnMsgId)).toBe(true)
 
     const targetRun = repo.beginRun({
@@ -1071,7 +1097,7 @@ describe('terminal attachment contracts, prompt envelope, persistence, and send 
       model: null,
       effort: null,
       settingsRevision: 1,
-      expectedCommentsRevision: 2,
+      expectedCommentsRevision: 3,
       handoffSourceRefs: handoff.sourceRefs,
     })
     const reader = new FrozenSourceReader(
@@ -1163,7 +1189,7 @@ describe('terminal attachment contracts, prompt envelope, persistence, and send 
         model: null,
         effort: null,
         settingsRevision: 1,
-        expectedCommentsRevision: 3 + i,
+        expectedCommentsRevision: repo.read(fixture.sessionId).commentsRevision,
         terminalAttachmentSnapshots: threeLargeSnapshots,
       })
       repo.applyEvent(fixture.sessionId, turn.run.id, {

@@ -426,6 +426,8 @@ interface SessionSettingsFieldsProps<T extends DefaultSessionSettings = DefaultS
   agentAvailability?: AgentPairAvailability | undefined
   pairNotice?: SessionPairNotice | undefined
   disabled: boolean
+  leadCliDisabled?: boolean | undefined
+  leadDraftResetKey?: number | undefined
   refreshing?: boolean
   showRefresh?: boolean
   compact?: boolean
@@ -433,6 +435,7 @@ interface SessionSettingsFieldsProps<T extends DefaultSessionSettings = DefaultS
   roleEditorFormId?: string | undefined
   onEditingRoleChange?: (target: EditingRoleTarget) => void
   onProbeAgent?: (agentId: RuntimeAgentId | undefined) => void
+  onSelectLeadAgent?: ((nextLead: RuntimeAgentId) => void) | undefined
   onChange: (settings: T) => void
   onRefresh?: () => void
 }
@@ -547,6 +550,8 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   agentAvailability,
   pairNotice,
   disabled,
+  leadCliDisabled = false,
+  leadDraftResetKey,
   refreshing = false,
   showRefresh = false,
   compact = false,
@@ -554,6 +559,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   roleEditorFormId,
   onEditingRoleChange,
   onProbeAgent,
+  onSelectLeadAgent,
   onChange,
   onRefresh,
 }: SessionSettingsFieldsProps<T>): React.JSX.Element {
@@ -610,15 +616,33 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
     )
   }
 
+  const draftScopeId = `${idPrefix}:${leadDraftResetKey ?? 0}`
+  const leadDraftByAgentRef = useRef<{
+    scopeId: string
+    drafts: Partial<Record<RuntimeAgentId, { model: string | null; effort: string | null }>>
+  }>({ scopeId: draftScopeId, drafts: {} })
+
   const selectLeadAgent = (nextLead: RuntimeAgentId): void => {
     if (nextLead === settings.lead.agentId) return
+    if (onSelectLeadAgent) {
+      onSelectLeadAgent(nextLead)
+      return
+    }
+    if (leadDraftByAgentRef.current.scopeId !== draftScopeId) {
+      leadDraftByAgentRef.current = { scopeId: draftScopeId, drafts: {} }
+    }
+    leadDraftByAgentRef.current.drafts[settings.lead.agentId] = {
+      model: settings.lead.model,
+      effort: settings.lead.effort,
+    }
+    const restored = leadDraftByAgentRef.current.drafts[nextLead]
     onChange({
       ...settings,
       lead: {
         ...settings.lead,
         agentId: nextLead,
-        model: null,
-        effort: null,
+        model: restored?.model ?? null,
+        effort: restored?.effort ?? null,
         speed: 'native',
       },
     })
@@ -659,10 +683,18 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   // In compact Session Settings Inspector mode, opening the inline role editor swaps the body cleanly
   // while the outer SessionSettingsPanel updates its header ("Edit @slug") and sticky footer ("Save role").
   if (compact && editingTarget !== null) {
+    const editingRoleRevision =
+      editingExistingRole &&
+      'definitionRevision' in editingExistingRole &&
+      typeof editingExistingRole.definitionRevision === 'number'
+        ? editingExistingRole.definitionRevision
+        : 0
     return (
       <div className="py-panel">
         <RoleEditorForm
-          key={editingTarget.kind === 'edit' ? editingTarget.roleId : 'add'}
+          key={
+            editingTarget.kind === 'edit' ? `${editingTarget.roleId}:${editingRoleRevision}` : 'add'
+          }
           idPrefix={idPrefix}
           scope="session"
           formId={roleEditorFormId}
@@ -734,14 +766,14 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
           </div>
         </div>
 
-        <div className={compact ? 'flex flex-col gap-2.5' : 'grid gap-3 sm:grid-cols-3'}>
+        <div className={compact ? 'flex flex-col gap-2' : 'grid gap-2.5 sm:grid-cols-3'}>
           <label className="block min-w-0 text-caption font-medium text-secondary">
             {t('session_settings.agent_cli')}
             <SettingsSelect
               id={`${idPrefix}-lead-cli`}
               aria-label={t('session_settings.lead_cli_aria')}
               value={settings.lead.agentId}
-              disabled={disabled}
+              disabled={disabled || leadCliDisabled}
               onChange={(event) => {
                 const chosen = AGENTS.find((agentId) => agentId === event.target.value)
                 if (chosen) selectLeadAgent(chosen)
@@ -767,7 +799,11 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
             </SettingsSelect>
           </label>
 
-          <div className={compact ? 'grid grid-cols-2 gap-2.5' : 'contents'}>
+          <div
+            className={
+              compact ? 'grid grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-2' : 'contents'
+            }
+          >
             <label className="block min-w-0 text-caption font-medium text-secondary">
               {t('session_settings.model')}
               <SettingsSelect
@@ -868,7 +904,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
           <legend className="text-caption font-medium text-secondary">
             {t('session_settings.access_level')}
           </legend>
-          <div className="inline-flex self-start rounded-control border border-border-strong bg-surface-muted p-0.5">
+          <div className="inline-flex self-start rounded-control border border-border bg-surface-muted p-0.5">
             <button
               type="button"
               className={`rounded-md px-3 py-1 text-caption font-medium transition-colors ${
@@ -977,7 +1013,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
           {editingTarget === null ? (
             <button
               type="button"
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-control border border-border-strong bg-surface-raised px-2.5 text-caption font-medium text-primary hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-45"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] border border-border bg-surface-raised px-2.5 text-caption font-medium text-primary transition-colors hover:border-border-strong hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-45"
               disabled={disabled || activeRoles.length >= MAX_ROLES_PER_SCOPE}
               onClick={() => setEditingTarget({ kind: 'add' })}
             >

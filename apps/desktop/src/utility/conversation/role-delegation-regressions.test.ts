@@ -44,12 +44,14 @@ import {
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
+import { ConversationRuntimeCore } from './conversation-runtime-core.js'
 import { Conversation } from './conversation.js'
 import {
   captureReadOnlyGitSnapshot,
   diffReadOnlyGitSnapshots,
 } from './coordinators/read-only-dirty-check.js'
 import { categorizeSuggestedPaths } from './coordinators/role-delegation-prompt.js'
+import { CrossAgentContextBroker } from './cross-agent-context-broker.js'
 
 const findReadOnlySnapshotEntry = (
   snap: Extract<
@@ -2609,5 +2611,612 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     } finally {
       await rm(repo, { recursive: true, force: true })
     }
+  })
+
+  it('H2: recomputes queued Lead compactRoster from liveSession settings when roles change during async queued preparation', async () => {
+    const reviewerRole = makeCustomRole({
+      slug: 'reviewer',
+      displayName: 'Reviewer',
+      specialty: 'Initial read-only reviewer',
+      capability: 'read_only',
+      agentId: 'claude',
+      position: 1,
+    })
+    const f = await createFixture({
+      leadAgent: 'codex',
+      advisorAgent: 'claude',
+      extraRoles: [reviewerRole],
+    })
+
+    let releaseFirstTurn!: () => void
+    const firstTurnHold = new Promise<void>((resolveHold) => {
+      releaseFirstTurn = resolveHold
+    })
+    harness.queue.push({ hold: firstTurnHold, answer: 'first turn complete' })
+
+    const firstSend = await f.flow.send(f.makeSendInput('Start long turn'))
+    expect(firstSend.ok).toBe(true)
+
+    // Queue a second Lead message while the first turn is still running.
+    const queuedInput = f.makeSendInput('Use updated roster after settings change')
+    const queuedSend = await f.flow.send(queuedInput)
+    expect(queuedSend.ok).toBe(true)
+    expect(f.db.conversationRepository.receivedCollaborationInput(f.sessionId)?.id).toBeDefined()
+
+    // Intercept async handoff collection during the queued replay so settings mutate mid-preparation
+    // (after initial activeRoles & compactRoster were constructed from the pre-change revision).
+    const origReadHandoffSources = f.db.conversationRepository.readHandoffSources.bind(
+      f.db.conversationRepository,
+    )
+    let mutatedMidPrep = false
+    vi.spyOn(f.db.conversationRepository, 'readHandoffSources').mockImplementation((...args) => {
+      if (!mutatedMidPrep && harness.runs.length >= 1) {
+        mutatedMidPrep = true
+        const current = f.db.sessionRepository.find(f.sessionId)!
+        const updatedRoles: SessionRoleInput[] = []
+        for (const role of current.settings.roles) {
+          if (role.retiredAt) continue
+          const writeScope = role.slug === 'reviewer' ? ['apps/**'] : role.writeScope
+          updatedRoles.push({
+            id: role.id,
+            slug: role.slug,
+            isBuiltin: role.isBuiltin,
+            displayName: role.displayName,
+            specialty:
+              role.slug === 'reviewer' ? 'Upgraded write implementer specialty' : role.specialty,
+            capability: role.slug === 'reviewer' ? ('write' as const) : role.capability,
+            ...(writeScope ? { writeScope } : {}),
+            agentId: role.agentId,
+            model: role.model,
+            effort: role.effort,
+            speed: role.speed ?? 'native',
+            instructions: role.instructions,
+            position: role.position,
+          })
+        }
+        f.db.sessionRepository.saveSettings(f.sessionId, {
+          lead: current.settings.lead,
+          roles: updatedRoles,
+        })
+      }
+      return origReadHandoffSources(...args)
+    })
+
+    harness.queue.push({ answer: 'second turn complete' })
+    releaseFirstTurn()
+
+    await vi.waitFor(
+      () => {
+        expect(harness.runs.length).toBe(2)
+      },
+      { timeout: 10_000 },
+    )
+    await f.waitForIdle()
+
+    expect(mutatedMidPrep).toBe(true)
+    const queuedRunInput = harness.runs[1]!
+    expect(queuedRunInput.promptEnvelope.compactRoster).toBeDefined()
+    expect(queuedRunInput.promptEnvelope.compactRoster).toContain(
+      'Upgraded write implementer specialty',
+    )
+    expect(queuedRunInput.promptEnvelope.compactRoster).toContain('write')
+    expect(queuedRunInput.promptEnvelope.compactRoster).not.toContain('Initial read-only reviewer')
+  })
+
+  it('H2: converges queued compactRoster across a second save during reconcileSessionSettingsChanged', async () => {
+    const reviewerRole = makeCustomRole({
+      slug: 'reviewer',
+      displayName: 'Reviewer',
+      specialty: 'Initial specialty',
+      capability: 'read_only',
+      agentId: 'claude',
+      position: 1,
+    })
+    const f = await createFixture({
+      leadAgent: 'codex',
+      advisorAgent: 'claude',
+      extraRoles: [reviewerRole],
+    })
+
+    let releaseFirstTurn!: () => void
+    const firstTurnHold = new Promise<void>((resolveHold) => {
+      releaseFirstTurn = resolveHold
+    })
+    harness.queue.push({ hold: firstTurnHold, answer: 'first turn complete' })
+
+    expect((await f.flow.send(f.makeSendInput('Start first turn'))).ok).toBe(true)
+    expect((await f.flow.send(f.makeSendInput('Queued turn during double save'))).ok).toBe(true)
+
+    const origReadHandoffSources = f.db.conversationRepository.readHandoffSources.bind(
+      f.db.conversationRepository,
+    )
+    let firstMutated = false
+    let secondMutated = false
+
+    const updateReviewerSpecialty = (specialty: string) => {
+      const current = f.db.sessionRepository.find(f.sessionId)!
+      const nextRoles: SessionRoleInput[] = []
+      for (const role of current.settings.roles) {
+        if (role.retiredAt) continue
+        nextRoles.push({
+          id: role.id,
+          slug: role.slug,
+          isBuiltin: role.isBuiltin,
+          displayName: role.displayName,
+          specialty: role.slug === 'reviewer' ? specialty : role.specialty,
+          capability: role.capability,
+          ...(role.writeScope ? { writeScope: role.writeScope } : {}),
+          agentId: role.agentId,
+          model: role.model,
+          effort: role.effort,
+          speed: role.speed ?? 'native',
+          instructions: role.instructions,
+          position: role.position,
+        })
+      }
+      f.db.sessionRepository.saveSettings(f.sessionId, {
+        lead: current.settings.lead,
+        roles: nextRoles,
+      })
+    }
+
+    vi.spyOn(f.db.conversationRepository, 'readHandoffSources').mockImplementation((...args) => {
+      if (!firstMutated && harness.runs.length >= 1) {
+        firstMutated = true
+        updateReviewerSpecialty('Intermediate Rev2 specialty')
+      }
+      return origReadHandoffSources(...args)
+    })
+
+    const reconcileSpy = vi
+      .spyOn(ConversationRuntimeCore.prototype, 'reconcileSessionSettingsChanged')
+      .mockImplementation(async () => {
+        await Promise.resolve()
+        if (firstMutated && !secondMutated) {
+          secondMutated = true
+          updateReviewerSpecialty('Final Rev3 converged specialty')
+        }
+      })
+
+    try {
+      harness.queue.push({ answer: 'second turn complete' })
+      releaseFirstTurn()
+
+      await vi.waitFor(
+        () => {
+          expect(harness.runs.length).toBe(2)
+        },
+        { timeout: 10_000 },
+      )
+      await f.waitForIdle()
+
+      expect(firstMutated).toBe(true)
+      expect(secondMutated).toBe(true)
+      const secondRunInput = harness.runs[1]!
+      expect(secondRunInput.promptEnvelope.compactRoster).toContain(
+        'Final Rev3 converged specialty',
+      )
+      expect(secondRunInput.promptEnvelope.compactRoster).not.toContain(
+        'Intermediate Rev2 specialty',
+      )
+    } finally {
+      reconcileSpy.mockRestore()
+    }
+  })
+
+  it('P1-8KiB: soft-caps ordinary historical Assistant replies at 8 KiB UTF-8 safe so earlier user constraints stay inline', async () => {
+    const f = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const repo = f.db.conversationRepository
+
+    // Seed 3 earlier 2 KiB user constraints + 1 massive 26 KiB emoji-heavy Assistant reply on Claude.
+    const constraintTexts = [
+      'CONSTRAINT-ONE: ' + 'alpha '.repeat(330),
+      'CONSTRAINT-TWO: ' + 'beta '.repeat(330),
+      'CONSTRAINT-THREE: ' + 'gamma '.repeat(330),
+    ]
+    const constraintMsgIds: string[] = []
+    let giantAssistantMsgId = ''
+    for (let i = 0; i < constraintTexts.length; i += 1) {
+      const started = repo.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: constraintTexts[i]!,
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        commentIds: [],
+        expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+      })
+      constraintMsgIds.push(started.run.userMessageId)
+      repo.applyEvent(f.sessionId, started.run.id, {
+        type: 'session.started',
+        agentId: 'claude',
+        nativeSessionId: 'claude-8k-test',
+      })
+      repo.applyEvent(f.sessionId, started.run.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId: `t-${i}`,
+      })
+      const replyText =
+        i === 2
+          ? `START-HEAD-${'😀'.repeat(1200)}-MIDDLE-${'M'.repeat(18_000)}-${'🚀'.repeat(1200)}-TAIL-END`
+          : `Short ack ${i}`
+      repo.applyEvent(f.sessionId, started.run.id, {
+        type: 'text.completed',
+        agentId: 'claude',
+        turnId: `t-${i}`,
+        outputId: `out-${i}`,
+        text: replyText,
+      })
+      repo.applyEvent(f.sessionId, started.run.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: `t-${i}`,
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(started.run.id, 'settled')
+      if (i === 2) {
+        const latest = repo.read(f.sessionId).messages.at(-1)!
+        giantAssistantMsgId = latest.id
+      }
+    }
+
+    // Switch Lead CLI from claude -> codex so native context resets and all 3 turns enter incremental handoff.
+    const beforeCapSwitch = f.db.sessionRepository.find(f.sessionId)!
+    const capSwitchRoles: SessionRoleInput[] = []
+    for (const r of beforeCapSwitch.settings.roles) {
+      if (r.retiredAt) continue
+      capSwitchRoles.push({
+        id: r.id,
+        slug: r.slug,
+        isBuiltin: r.isBuiltin,
+        displayName: r.displayName,
+        specialty: r.specialty,
+        capability: r.capability,
+        ...(r.writeScope ? { writeScope: r.writeScope } : {}),
+        agentId: r.agentId,
+        model: r.model,
+        effort: r.effort,
+        speed: r.speed ?? 'native',
+        instructions: r.instructions,
+        position: r.position,
+      })
+    }
+    f.db.sessionRepository.saveSettings(f.sessionId, {
+      lead: { ...beforeCapSwitch.settings.lead, agentId: 'codex', model: null, effort: null },
+      roles: capSwitchRoles,
+    })
+
+    const broker = new CrossAgentContextBroker({ conversations: repo })
+    const handoff = await broker.collectHandoff({
+      sessionId: f.sessionId,
+      targetAgentId: 'codex',
+      targetRoleId: LEAD_ROLE_ID,
+      targetRolePersistence: 'persistent',
+      signal: new AbortController().signal,
+    })
+
+    // All 3 earlier user constraints MUST remain inline instead of being evicted to spine!
+    const inlineIds = new Set(handoff.inlineBundles.map((b) => b.messageId))
+    for (const msgId of constraintMsgIds) {
+      expect(inlineIds.has(msgId)).toBe(true)
+    }
+
+    const cappedAssistant = handoff.inlineBundles.find((b) => b.messageId === giantAssistantMsgId)!
+    expect(cappedAssistant).toBeDefined()
+    expect(Buffer.byteLength(cappedAssistant.content, 'utf8')).toBeLessThanOrEqual(8 * 1024)
+    expect(cappedAssistant.content).toContain('START-HEAD-')
+    expect(cappedAssistant.content).toContain('-TAIL-END')
+    expect(cappedAssistant.content).toContain(giantAssistantMsgId)
+    expect(cappedAssistant.digest).toMatch(/^[a-f0-9]{64}$/u)
+  })
+
+  it('M2: cross-CLI write delegation decline -> Codex Lead resume advances handoffCursorSequence so next turn does not duplicate prior Claude Lead reply', async () => {
+    const coderRole = makeCustomRole({
+      slug: 'coder',
+      displayName: 'Coder',
+      capability: 'write',
+      writeScope: ['README.md'],
+      agentId: 'codex',
+      position: 1,
+    })
+    const f = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      leadPermissionMode: 'ask',
+      extraRoles: [coderRole],
+      initGitOnDisk: true,
+    })
+
+    // Turn 1: Claude Lead proposes a write delegation to @coder (waits for user approval).
+    harness.queue.push({
+      delegate: {
+        roleSlug: 'coder',
+        goal: 'Update README.md',
+        doneCriteria: 'README updated',
+      },
+      answer: 'UNIQUE-CLAUDE-LEAD-TURN1-REPLY',
+    })
+    expect((await f.flow.send(f.makeSendInput('Ask coder to update README'))).ok).toBe(true)
+
+    await vi.waitFor(
+      () => {
+        const pending = f.db.drizzle
+          .select()
+          .from(roleDelegations)
+          .where(eq(roleDelegations.sessionId, f.sessionId))
+          .all()
+        expect(pending.some((d) => d.status === 'awaiting_approval')).toBe(true)
+      },
+      { timeout: 5_000 },
+    )
+    await f.waitForIdle()
+
+    const awaiting = f.db.drizzle
+      .select()
+      .from(roleDelegations)
+      .where(eq(roleDelegations.sessionId, f.sessionId))
+      .get()!
+
+    // Switch Lead CLI from claude -> codex while delegation is awaiting approval.
+    const beforeSwitch = f.db.sessionRepository.find(f.sessionId)!
+    const switchRoles: SessionRoleInput[] = []
+    for (const r of beforeSwitch.settings.roles) {
+      if (r.retiredAt) continue
+      switchRoles.push({
+        id: r.id,
+        slug: r.slug,
+        isBuiltin: r.isBuiltin,
+        displayName: r.displayName,
+        specialty: r.specialty,
+        capability: r.capability,
+        ...(r.writeScope ? { writeScope: r.writeScope } : {}),
+        agentId: r.agentId,
+        model: r.model,
+        effort: r.effort,
+        speed: r.speed ?? 'native',
+        instructions: r.instructions,
+        position: r.position,
+      })
+    }
+    f.db.sessionRepository.saveSettings(f.sessionId, {
+      lead: { ...beforeSwitch.settings.lead, agentId: 'codex', model: null, effort: null },
+      roles: switchRoles,
+    })
+
+    // Decline the write delegation -> Codex Lead resumes and receives Claude's Turn 1 reply once.
+    harness.queue.push({ answer: 'Codex resumed after decline' })
+    const pendingDelegation = f.db.conversationRepository.getRoleDelegation(awaiting.id)!
+    const declineRes = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: awaiting.id,
+      expectedPromptId: pendingDelegation.approvalPrompt!.promptId,
+      decision: 'decline',
+    })
+    expect(declineRes.ok).toBe(true)
+
+    await vi.waitFor(
+      () => {
+        expect(harness.runs.length).toBe(2)
+      },
+      { timeout: 5_000 },
+    )
+    await f.waitForIdle()
+
+    const resumedEnvelopeText = JSON.stringify(harness.runs[1]!.promptEnvelope)
+    expect(resumedEnvelopeText).toContain('UNIQUE-CLAUDE-LEAD-TURN1-REPLY')
+
+    // Turn 3: Send a new ordinary message to Codex Lead -> MUST NOT re-handoff UNIQUE-CLAUDE-LEAD-TURN1-REPLY!
+    harness.queue.push({ answer: 'Codex next turn ok' })
+    expect((await f.flow.send(f.makeSendInput('Next ordinary question for Codex'))).ok).toBe(true)
+
+    await vi.waitFor(
+      () => {
+        expect(harness.runs.length).toBe(3)
+      },
+      { timeout: 5_000 },
+    )
+    await f.waitForIdle()
+
+    const thirdEnvelopeText = JSON.stringify(harness.runs[2]!.promptEnvelope)
+    expect(thirdEnvelopeText).not.toContain('UNIQUE-CLAUDE-LEAD-TURN1-REPLY')
+  })
+
+  it('Astra XHigh #5: cross-CLI write delegation decline after >24 pre-root turns still advances handoffCursorSequence from rootSequence so next turn does not duplicate prior Claude Lead reply', async () => {
+    const coderRole = makeCustomRole({
+      slug: 'coder',
+      displayName: 'Coder',
+      capability: 'write',
+      writeScope: ['README.md'],
+      agentId: 'codex',
+      position: 1,
+    })
+    const f = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      leadPermissionMode: 'ask',
+      extraRoles: [coderRole],
+      initGitOnDisk: true,
+    })
+
+    // Seed 25 accepted pre-root double-message turns (50 messages > 48 bounded handoff tail).
+    for (let i = 0; i < 25; i += 1) {
+      const currentSession = f.db.sessionRepository.find(f.sessionId)!
+      const draftsPage = f.db.conversationRepository.readPage({
+        scope: 'drafts',
+        sessionId: f.sessionId,
+      })
+      if (draftsPage.scope !== 'drafts') throw new Error('expected drafts page')
+      const started = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        agentId: 'claude',
+        settingsRevision: currentSession.settingsRevision,
+        expectedCommentsRevision: draftsPage.commentsRevision,
+        commentIds: [],
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        model: null,
+        effort: null,
+        content: `Pre-root question #${i}`,
+        clientMessageId: randomUUID(),
+        route: { type: 'primary' },
+      })
+      f.db.conversationRepository.recordDispatch(started.run.id, 'accepted', 'claude-pre-root-1')
+      f.db.conversationRepository.applyEvent(f.sessionId, started.run.id, {
+        agentId: 'claude',
+        type: 'turn.started',
+        turnId: `pre-root-turn-${i}`,
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, started.run.id, {
+        agentId: 'claude',
+        type: 'text.completed',
+        turnId: `pre-root-turn-${i}`,
+        outputId: `pre-root-out-${i}`,
+        text: `Pre-root answer #${i}`,
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, started.run.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: `pre-root-turn-${i}`,
+        outcome: 'completed',
+      })
+    }
+
+    // Turn 26: Claude Lead proposes a write delegation to @coder (waits for user approval).
+    harness.queue.push({
+      delegate: {
+        roleSlug: 'coder',
+        goal: 'Update README.md after 25 turns',
+        doneCriteria: 'README updated',
+      },
+      answer: 'UNIQUE-CLAUDE-POST25-REPLY',
+    })
+    expect((await f.flow.send(f.makeSendInput('Ask coder after 25 turns'))).ok).toBe(true)
+
+    await vi.waitFor(
+      () => {
+        const pending = f.db.drizzle
+          .select()
+          .from(roleDelegations)
+          .where(eq(roleDelegations.sessionId, f.sessionId))
+          .all()
+        expect(pending.some((d) => d.status === 'awaiting_approval')).toBe(true)
+      },
+      { timeout: 5_000 },
+    )
+    await f.waitForIdle()
+
+    const awaiting = f.db.drizzle
+      .select()
+      .from(roleDelegations)
+      .where(eq(roleDelegations.sessionId, f.sessionId))
+      .get()!
+
+    // Switch Lead CLI from claude -> codex while delegation is awaiting approval.
+    const beforeSwitch = f.db.sessionRepository.find(f.sessionId)!
+    const switchRoles: SessionRoleInput[] = []
+    for (const r of beforeSwitch.settings.roles) {
+      if (r.retiredAt) continue
+      switchRoles.push({
+        id: r.id,
+        slug: r.slug,
+        isBuiltin: r.isBuiltin,
+        displayName: r.displayName,
+        specialty: r.specialty,
+        capability: r.capability,
+        ...(r.writeScope ? { writeScope: r.writeScope } : {}),
+        agentId: r.agentId,
+        model: r.model,
+        effort: r.effort,
+        speed: r.speed ?? 'native',
+        instructions: r.instructions,
+        position: r.position,
+      })
+    }
+    f.db.sessionRepository.saveSettings(f.sessionId, {
+      lead: { ...beforeSwitch.settings.lead, agentId: 'codex', model: null, effort: null },
+      roles: switchRoles,
+    })
+
+    // Decline the write delegation -> Codex Lead resumes and receives Claude's reply once,
+    // advancing handoffCursorSequence past the root reply even though turns 0..1 were omitted.
+    harness.queue.push({ answer: 'Codex resumed after 25 pre-root turns' })
+    const pendingDelegation = f.db.conversationRepository.getRoleDelegation(awaiting.id)!
+    const declineRes = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: awaiting.id,
+      expectedPromptId: pendingDelegation.approvalPrompt!.promptId,
+      decision: 'decline',
+    })
+    expect(declineRes.ok).toBe(true)
+
+    await vi.waitFor(() => expect(harness.runs.length).toBe(2), { timeout: 5_000 })
+    await f.waitForIdle()
+    expect(JSON.stringify(harness.runs[1]!.promptEnvelope)).toContain('UNIQUE-CLAUDE-POST25-REPLY')
+
+    // Next ordinary turn on Codex Lead MUST NOT re-handoff UNIQUE-CLAUDE-POST25-REPLY!
+    harness.queue.push({ answer: 'Codex follow-up ok' })
+    expect((await f.flow.send(f.makeSendInput('Next ordinary turn after 25-turn resume'))).ok).toBe(
+      true,
+    )
+    await vi.waitFor(() => expect(harness.runs.length).toBe(3), { timeout: 5_000 })
+    await f.waitForIdle()
+    expect(JSON.stringify(harness.runs[2]!.promptEnvelope)).not.toContain(
+      'UNIQUE-CLAUDE-POST25-REPLY',
+    )
+  })
+
+  it('Opus-F2: lease-downgraded ordinary Lead turn keeps session_history and allowSessionSearch while running read_only', async () => {
+    const writerRole = makeCustomRole({
+      slug: 'writer',
+      displayName: 'Writer',
+      capability: 'write',
+      writeScope: ['README.md'],
+      agentId: 'codex',
+      position: 1,
+    })
+    const f = await createFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      extraRoles: [writerRole],
+    })
+
+    // Hold a direct @writer run so the write lease is occupied.
+    let releaseWriter!: () => void
+    const writerHold = new Promise<void>((done) => {
+      releaseWriter = done
+    })
+    harness.queue.push({ hold: writerHold, answer: 'Writer finished.' })
+    harness.queue.push({ answer: 'Lead read-only answered.' })
+
+    expect((await f.flow.send(f.makeSendInput('@writer Hold the write lease'))).ok).toBe(true)
+    await vi.waitFor(() => expect(harness.runs.length).toBe(1), { timeout: 5_000 })
+
+    // Send an ordinary Lead turn while @writer holds the lease -> Lead downgrades to read_only
+    // but MUST still receive session_history + allowSessionSearch!
+    expect(
+      (await f.flow.send(f.makeSendInput('Ordinary Lead check while writer holds lease'))).ok,
+    ).toBe(true)
+    await vi.waitFor(() => expect(harness.runs.length).toBe(2), { timeout: 5_000 })
+
+    const leadRun = harness.runs[1]!
+    expect(leadRun.roleId).toBe(LEAD_ROLE_ID)
+    expect(leadRun.turnWriteAccess).toBe('read_only')
+    expect(leadRun.promptEnvelope.hasSessionHistory).toBe(true)
+    expect(leadRun.promptEnvelope.allowSessionSearch).toBe(true)
+
+    releaseWriter()
+    await f.waitForIdle()
   })
 })

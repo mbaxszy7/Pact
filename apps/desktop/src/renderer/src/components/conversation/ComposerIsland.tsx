@@ -36,6 +36,7 @@ import {
   type NativePermissionDecision,
   type RuntimeAgentId,
   type SessionCreateWorktreeInput,
+  type SessionLeadModelSaveInput,
   type SessionPermissionSaveInput,
   type SessionSpeedSaveInput,
   type SessionUsageSnapshot,
@@ -251,6 +252,7 @@ export interface ComposerIslandProps {
   onDismissMainSync: () => void
   onSaveSessionPermission?: ((input: SessionPermissionSaveInput) => Promise<boolean>) | undefined
   onSaveSessionSpeed?: ((input: SessionSpeedSaveInput) => Promise<boolean>) | undefined
+  onSaveSessionLeadModel?: ((input: SessionLeadModelSaveInput) => Promise<boolean>) | undefined
   onOpenSessionSettings?: (() => void) | undefined
   onInputHeightDelta?: ((delta: number) => void) | undefined
   workspaceRecoveryRequired?: boolean | undefined
@@ -488,6 +490,7 @@ function InteractiveComposerIsland({
   onDismissMainSync,
   onSaveSessionPermission,
   onSaveSessionSpeed,
+  onSaveSessionLeadModel,
   onOpenSessionSettings,
   onInputHeightDelta,
   workspaceRecoveryRequired = false,
@@ -2038,10 +2041,13 @@ function InteractiveComposerIsland({
                     <ComposerRoleStrip
                       sessionId={session.id}
                       settings={session.settings}
+                      settingsRevision={session.settingsRevision}
+                      activeRunInProgress={responseInProgress}
                       runtimePreparation={runtimePreparation}
                       disabled={sessionSettingsSaving || recoveryLocked}
                       insertDisabled={composerDisabled || inputTakeover}
                       visible={visible && !nativePresentationSuspended && !inputTakeover}
+                      onSaveLeadModel={onSaveSessionLeadModel}
                       onOpenSessionSettings={onOpenSessionSettings}
                       onOpenSetup={onOpenSetup}
                       onInsertRoleMention={handleInsertRoleMention}

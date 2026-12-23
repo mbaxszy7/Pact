@@ -20,6 +20,7 @@ import {
 } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 import {
+  agentRuns,
   conversationMessages,
   conversationCutoffs,
   collaborationTasks,
@@ -159,6 +160,11 @@ describe('FrozenSourceReader', () => {
       settingsRevision: 1,
       model: null,
       effort: null,
+    })
+    f.repo.applyEvent(f.sessionId, next.run.id, {
+      agentId: 'codex',
+      type: 'turn.started',
+      turnId: 'second-turn',
     })
     const batch = f.repo.inputBatchForRun(next.run.id)!
     const history = new FrozenSourceReader(
@@ -1386,6 +1392,7 @@ describe('session_history', () => {
     const messages = Array.from({ length: 1000 }, (_, index) => ({
       id: randomUUID(),
       sessionId,
+      runId: null as string | null,
       sequence: index + 1,
       createdAt,
       updatedAt: createdAt,
@@ -1400,10 +1407,46 @@ describe('session_history', () => {
             index +
             '\n<pact_outcome status="done"/>',
     }))
+    const runs = Array.from({ length: 500 }, (_, turn) => {
+      const userMsg = messages[turn * 2]!
+      const assistantMsg = messages[turn * 2 + 1]!
+      const runId = randomUUID()
+      userMsg.runId = runId
+      assistantMsg.runId = runId
+      return {
+        id: runId,
+        sessionId,
+        userMessageId: userMsg.id,
+        agentId: 'codex' as const,
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'write' as const,
+        rolePersistence: 'persistent' as const,
+        contextMode: 'incremental_handoff' as const,
+        turnWriteAccess: 'write' as const,
+        status: 'completed' as const,
+        attemptCount: 1,
+        nativeSessionId: 'native-500-turns',
+        nativeTurnId: `turn-${turn}`,
+        bindingGeneration: 1,
+        settingsRevision: 1,
+        permissionMode: 'ask' as const,
+        handoffSourceIds: '[]',
+        handoffMessageCount: 0,
+        createdAt,
+        updatedAt: createdAt,
+      }
+    })
     for (let i = 0; i < messages.length; i += 50)
       db.drizzle
         .insert(conversationMessages)
         .values(messages.slice(i, i + 50))
+        .run()
+    for (let i = 0; i < runs.length; i += 50)
+      db.drizzle
+        .insert(agentRuns)
+        .values(runs.slice(i, i + 50))
         .run()
     const current = vi.fn<() => boolean>(() => true)
     const reader = new FrozenSourceReader(
@@ -1494,6 +1537,11 @@ describe('session_history', () => {
 
   it('denies implicit grants, adds signed search navigation only with history and rejects corrupt terminals', async () => {
     const f = await fixture()
+    f.repo.applyEvent(f.sessionId, f.started.run.id, {
+      agentId: 'codex',
+      type: 'turn.started',
+      turnId: 'history-turn-1',
+    })
     const identity = f.reader.identity
     const messageId = f.started.run.userMessageId
     const query = { ...identity, source: 'search', query: 'immutable', offset: 0 }
@@ -1574,6 +1622,11 @@ describe('session_history', () => {
 
   it('checks the originating message on every cutoff page without granting the cutoff globally', async () => {
     const f = await fixture()
+    f.repo.applyEvent(f.sessionId, f.started.run.id, {
+      agentId: 'codex',
+      type: 'turn.started',
+      turnId: 'cutoff-turn-1',
+    })
     const sideChatId = f.repo.createSideChat({
       origin: 'btw',
       operationId: randomUUID(),
@@ -1877,6 +1930,11 @@ it('reports one source_read refusal and one aggregate on retirement without quer
 
 it('serves signed session_history through Antigravity only after a matching live ACP claim', async () => {
   const f = await fixture()
+  f.repo.applyEvent(f.sessionId, f.started.run.id, {
+    agentId: 'codex',
+    type: 'turn.started',
+    turnId: 'agy-claim-turn-1',
+  })
   const reader = new FrozenSourceReader(
     f.reader.identity,
     f.sessionId,

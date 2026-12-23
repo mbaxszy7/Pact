@@ -1,18 +1,4 @@
-import {
-  and,
-  asc,
-  desc,
-  eq,
-  gt,
-  inArray,
-  isNotNull,
-  isNull,
-  lte,
-  ne,
-  or,
-  sql,
-  type SQLWrapper,
-} from 'drizzle-orm'
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, or, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { setImmediate as yieldImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
@@ -43,7 +29,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
-import { historyAllowed } from '../live-predicates.js'
+import { acceptedHistoryMessage, historyAllowed } from '../live-predicates.js'
 import {
   agentRuns,
   anchoredComments,
@@ -56,18 +42,19 @@ import {
   conversationMessages,
   conversationQueueOperations,
   conversationRunSourceRefs,
-  nativeAgentContexts,
-  nativeForkIntents,
   roleDelegations,
-  sessionForkOperations,
   workflowTurns,
   workspaceChangeSets,
   workspaceFileChanges,
 } from '../schema/index.js'
 import {
+  handoffEligibility,
+  handoffRowFields,
   handoffRange,
-  readEphemeralColdTailSources,
+  EPHEMERAL_TAIL_MAX_BYTES,
+  truncateUtf8Safe,
   type EphemeralColdHandoffRow,
+  type EphemeralColdHandoffSelection,
 } from './context-engine-queries.js'
 import {
   delegatedWorkflowScope,
@@ -75,7 +62,6 @@ import {
   scopedWorkflowInput,
 } from './delegated-workflow-sources.js'
 import {
-  excludeDeliveredReports,
   findResumableDirectReadOnlyRunsForMessages,
   readSourceRows,
   canReadPreviousReport,
@@ -87,7 +73,6 @@ import {
   toComment,
   toTerminalAttachments,
 } from './helpers.js'
-import { resolvePersistentRoleId } from './native-control-queries.js'
 import {
   BODY_INTERNAL_READ_BYTES,
   COLLABORATION_INDEX_BYTES,
@@ -122,105 +107,15 @@ function handoffRows(
   targetRolePersistence: RolePersistence = 'persistent',
   resumeParentRunId?: string,
 ): HandoffRow[] {
-  const isEphemeralCold = targetRolePersistence === 'ephemeral_cold'
-  const resolvedRoleId = isEphemeralCold
-    ? (targetRoleId ?? LEAD_ROLE_ID)
-    : (resolvePersistentRoleId(repo.database, sessionId, targetAgentId, targetRoleId) ??
-      LEAD_ROLE_ID)
-  const rawTargetContext = isEphemeralCold
-    ? undefined
-    : repo.database
-        .select({
-          state: nativeAgentContexts.state,
-          nativeSessionId: nativeAgentContexts.nativeSessionId,
-          bindingGeneration: nativeAgentContexts.bindingGeneration,
-          rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
-          forkThroughSequence: nativeAgentContexts.forkThroughSequence,
-          occupiedFromGeneration: nativeAgentContexts.occupiedFromGeneration,
-        })
-        .from(nativeAgentContexts)
-        .where(
-          and(
-            eq(nativeAgentContexts.sessionId, sessionId),
-            eq(nativeAgentContexts.roleId, resolvedRoleId),
-          ),
-        )
-        .get()
-  const isMissingTargetContext = rawTargetContext?.state === 'missing'
-  const targetContext = isMissingTargetContext ? undefined : rawTargetContext
-  const forkOperation = isEphemeralCold
-    ? undefined
-    : repo.database
-        .select({
-          id: sessionForkOperations.id,
-          sourceSequence: sessionForkOperations.sourceSequence,
-        })
-        .from(sessionForkOperations)
-        .where(eq(sessionForkOperations.sessionId, sessionId))
-        .get()
-  const targetForkIntent =
-    !isEphemeralCold && forkOperation
-      ? repo.database
-          .select({
-            state: nativeForkIntents.state,
-            nativeSessionId: nativeForkIntents.nativeSessionId,
-          })
-          .from(nativeForkIntents)
-          .where(
-            and(
-              eq(nativeForkIntents.operationId, forkOperation.id),
-              eq(nativeForkIntents.agentId, targetAgentId),
-            ),
-          )
-          .get()
-      : undefined
-  const targetForkedNativeSessionId =
-    !isEphemeralCold &&
-    targetForkIntent?.state === 'ready' &&
-    targetForkIntent.nativeSessionId &&
-    targetContext?.nativeSessionId === targetForkIntent.nativeSessionId
-      ? targetForkIntent.nativeSessionId
-      : undefined
-  const rebuiltThrough = targetContext?.rebuiltThroughSequence ?? -1
-  const forkThrough = targetForkedNativeSessionId ? (targetContext?.forkThroughSequence ?? -1) : -1
-  const staleGenerationUncovered = (runTable: SQLWrapper) =>
-    isMissingTargetContext
-      ? sql`1`
-      : targetContext
-        ? sql`(${runTable}.binding_generation <> ${targetContext.bindingGeneration} AND ${conversationMessages.sequence} > ${rebuiltThrough})`
-        : sql`0`
-  const inheritedSameAgentRunUncovered = (runTable: SQLWrapper) =>
-    targetForkedNativeSessionId && targetContext
-      ? sql`(${runTable}.fork_source_run_id IS NOT NULL
-            AND NOT (${runTable}.native_session_id = ${targetForkedNativeSessionId}
-              AND ${runTable}.binding_generation = ${targetContext.bindingGeneration})
-            AND ${conversationMessages.sequence} > ${rebuiltThrough})`
-      : forkOperation
-        ? sql`(${runTable}.fork_source_run_id IS NOT NULL AND ${conversationMessages.sequence} > ${rebuiltThrough})`
-        : sql`0`
-  // Delivery evidence is binding-specific. A missing binding must receive
-  // history again, even if a previous generation acknowledged a report.
-  const includeReport =
-    resolvedRoleId === LEAD_ROLE_ID && !isEphemeralCold
-      ? excludeDeliveredReports(
-          sessionId,
-          targetAgentId,
-          resumeParentRunId,
-          isMissingTargetContext ? undefined : targetContext,
-        )
-      : undefined
+  const eligible = handoffEligibility(
+    repo,
+    sessionId,
+    targetRolePersistence === 'persistent'
+      ? { agentId: targetAgentId, roleId: targetRoleId, resumeParentRunId }
+      : undefined,
+  )
   const rows = repo.database
-    .select({
-      id: conversationMessages.id,
-      runId: conversationMessages.runId,
-      sourceMessageId: conversationMessages.sourceMessageId,
-      sequence: conversationMessages.sequence,
-      role: conversationMessages.role,
-      contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
-      attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0)`,
-      contentRevision: conversationMessages.contentRevision,
-      handledBy: sql<RuntimeAgentId>`coalesce(${agentRuns.agentId}, ${conversationMessages.agentId})`,
-    })
+    .select(handoffRowFields)
     .from(conversationMessages)
     .leftJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
     .where(
@@ -228,87 +123,9 @@ function handoffRows(
         eq(conversationMessages.sessionId, sessionId),
         eq(conversationMessages.isVisible, true),
         ...(excludeMessageId ? [ne(conversationMessages.id, excludeMessageId)] : []),
-        historyAllowed(),
+        eligible,
         gt(conversationMessages.sequence, afterSequence),
         lte(conversationMessages.sequence, throughSequence),
-        or(
-          and(
-            eq(conversationMessages.role, 'user'),
-            isNotNull(agentRuns.id),
-            isEphemeralCold
-              ? sql`EXISTS (
-                SELECT 1 FROM agent_runs AS accepted
-                WHERE (accepted.user_message_id = ${conversationMessages.id}
-                  OR accepted.id = ${conversationMessages.runId})
-                  AND accepted.native_turn_id IS NOT NULL
-                  AND (accepted.failure_kind IS NULL OR accepted.failure_kind NOT IN ('context_limit', 'unknown_delivery'))
-              )`
-              : sql`EXISTS (
-                SELECT 1 FROM agent_runs AS accepted
-                WHERE (accepted.user_message_id = ${conversationMessages.id}
-                  OR accepted.id = ${conversationMessages.runId})
-                  AND (accepted.role_id <> ${resolvedRoleId}
-                    OR accepted.agent_id <> ${targetAgentId}
-                    OR accepted.role_persistence = 'ephemeral_cold'
-                    OR ${staleGenerationUncovered(sql`accepted`)}
-                    OR ${inheritedSameAgentRunUncovered(sql`accepted`)})
-                  AND accepted.native_turn_id IS NOT NULL
-                  AND (accepted.failure_kind IS NULL OR accepted.failure_kind NOT IN ('context_limit', 'unknown_delivery'))
-              )`,
-          ),
-          and(
-            eq(conversationMessages.role, 'assistant'),
-            eq(conversationMessages.state, 'complete'),
-            includeReport,
-            ...(isEphemeralCold
-              ? []
-              : [
-                  or(
-                    ne(agentRuns.roleId, resolvedRoleId),
-                    ne(agentRuns.agentId, targetAgentId),
-                    eq(agentRuns.rolePersistence, 'ephemeral_cold'),
-                    // Occupied recovery inherits the native outputs, never the skipped chat.
-                    targetContext?.occupiedFromGeneration != null
-                      ? and(
-                          staleGenerationUncovered(agentRuns),
-                          sql`${agentRuns.bindingGeneration} NOT BETWEEN ${targetContext.occupiedFromGeneration} AND ${targetContext.bindingGeneration}`,
-                        )
-                      : staleGenerationUncovered(agentRuns),
-                    inheritedSameAgentRunUncovered(agentRuns),
-                  ),
-                ]),
-            isNotNull(agentRuns.nativeTurnId),
-            or(
-              sql`${agentRuns.failureKind} IS NULL`,
-              sql`${agentRuns.failureKind} NOT IN ('context_limit', 'unknown_delivery')`,
-            ),
-          ),
-          and(
-            eq(conversationMessages.role, 'assistant'),
-            eq(conversationMessages.state, 'complete'),
-            isNull(conversationMessages.runId),
-            isNotNull(conversationMessages.sourceMessageId),
-            ...(isEphemeralCold
-              ? []
-              : [
-                  or(
-                    isNull(conversationMessages.roleId),
-                    ne(conversationMessages.roleId, resolvedRoleId),
-                    ne(conversationMessages.agentId, targetAgentId),
-                    isMissingTargetContext ||
-                      (targetContext !== undefined && targetContext.nativeSessionId === null)
-                      ? sql`1`
-                      : sql`0`,
-                    forkOperation
-                      ? and(
-                          lte(conversationMessages.sequence, forkOperation.sourceSequence),
-                          gt(conversationMessages.sequence, Math.max(rebuiltThrough, forkThrough)),
-                        )
-                      : sql`0`,
-                  ),
-                ]),
-          ),
-        ),
       ),
     )
     .orderBy(asc(conversationMessages.sequence))
@@ -363,8 +180,119 @@ export function readHandoffPage(
   }
 }
 
-/** Internal complete sources: metadata pages stay small; oversized text is read in byte parts.
- * The caller consumes only one fixed <=8 MiB context, never a public oversized page. */
+function handoffOrigin(json: string | null): HandoffCrossSessionOrigin | undefined {
+  if (!json) return undefined
+  try {
+    const parsed = originCrossSessionSchema.safeParse(JSON.parse(json))
+    if (parsed.success) {
+      const { kind, sourceSessionId, hopDepth } = parsed.data
+      return { kind, sourceSessionId, hopDepth }
+    }
+  } catch {
+    // Ignore malformed historical origin payloads.
+  }
+  return undefined
+}
+
+function readPreviewPayload(repo: ConversationRepositoryHost, messageId: string, revision: number) {
+  const saved = repo.database
+    .select({
+      prefix: sql<Buffer>`substr(CAST(${conversationMessages.content} AS BLOB), 1, 32769)`,
+      origin: conversationMessages.originCrossSessionJson,
+    })
+    .from(conversationMessages)
+    .where(
+      and(
+        eq(conversationMessages.id, messageId),
+        eq(conversationMessages.contentRevision, revision),
+      ),
+    )
+    .get()
+  if (!saved) return undefined
+  const content = truncateUtf8Safe(saved.prefix.toString('utf8'), 32 * 1024).text
+  return {
+    content,
+    digest: createHash('sha256').update(content, 'utf8').digest('hex'),
+    origin: saved.origin,
+  }
+}
+
+function readBoundedPreview(
+  repo: ConversationRepositoryHost,
+  row: HandoffRow,
+  hint?: { readonly roleSlug: string; readonly runId: string },
+): HandoffBundle {
+  const preview = readPreviewPayload(repo, row.id, row.contentRevision)
+  if (!preview || row.role === 'system')
+    throw new HandoffSourceUnavailableError('A saved context source changed.')
+  const origin = row.role === 'user' ? handoffOrigin(preview.origin) : undefined
+  return {
+    messageId: row.id,
+    sequence: row.sequence,
+    contentRevision: row.contentRevision,
+    contextVersion: 'bounded_preview_v1',
+    ...(hint ? { resumableRoleSlug: hint.roleSlug, resumableRunId: hint.runId } : {}),
+    digest: preview.digest,
+    speaker: row.role === 'user' ? (origin ? 'cross_session_peer' : 'user') : row.handledBy,
+    ...(origin ? { originCrossSession: origin } : {}),
+    handledBy: row.handledBy,
+    content: preview.content,
+    comments: [],
+  }
+}
+
+function sealedMessageBody(sessionId: string, runId: string, messageId: string) {
+  return and(
+    eq(conversationBodyInputs.sessionId, sessionId),
+    eq(conversationBodyInputs.committedMessageId, messageId),
+    eq(conversationBodyInputs.sourceRunId, runId),
+    eq(conversationBodyInputs.sealed, true),
+  )
+}
+
+// Only probe the selected tail. Detached reports have their own mandatory carrier.
+function unsealedLargeMessages(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  tail: readonly EphemeralColdHandoffRow[],
+): Set<string> {
+  const large = tail.filter(
+    (row) => !row.oversized && row.runId !== null && row.contentBytes > CONVERSATION_MARKDOWN_BYTES,
+  )
+  const unsealed = new Set(large.map((row) => row.id))
+  const users = large.filter((row) => row.role === 'user').map((row) => row.id)
+  if (users.length) {
+    const batches = repo.database
+      .select({ id: conversationInputBatches.messageId })
+      .from(conversationInputBatches)
+      .where(
+        and(
+          eq(conversationInputBatches.sessionId, sessionId),
+          inArray(conversationInputBatches.messageId, users),
+          ne(conversationInputBatches.bodyDocumentJson, ''),
+        ),
+      )
+      .all()
+    for (const batch of batches) unsealed.delete(batch.id!)
+  }
+  if (unsealed.size) {
+    const bodies = repo.database
+      .selectDistinct({ id: conversationBodyInputs.committedMessageId })
+      .from(conversationBodyInputs)
+      .where(
+        or(
+          ...large
+            .filter((row) => unsealed.has(row.id))
+            .map((row) => sealedMessageBody(sessionId, row.runId!, row.id)),
+        ),
+      )
+      .all()
+    for (const body of bodies) unsealed.delete(body.id!)
+  }
+  return unsealed
+}
+
+/** Ordinary tails spend the byte budget newest first. Workflow pages retain complete sources. */
 export async function* readHandoffSources(
   repo: ConversationRepositoryHost,
   sessionId: string,
@@ -373,17 +301,62 @@ export async function* readHandoffSources(
   throughSequence: number,
   signal: AbortSignal,
   excludeMessageId?: string,
-  tail?: readonly EphemeralColdHandoffRow[],
+  selection?: EphemeralColdHandoffSelection,
   targetRoleId?: string,
   targetRolePersistence: RolePersistence = 'persistent',
   resumeParentRunId?: string,
+  onTailSelected?: (omittedEarlierCount: number) => void,
 ): AsyncIterable<HandoffBundle> {
   const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
-  if (tail) {
-    yield* readEphemeralColdTailSources(repo, sessionId, tail, signal, deadline, {
-      hydrateRow: readHandoffSource,
-      checkBackgroundReport: backgroundReportDocument,
-    })
+  const hintsFor = (rows: readonly HandoffRow[]) =>
+    targetRoleId === LEAD_ROLE_ID
+      ? findResumableDirectReadOnlyRunsForMessages(
+          repo.database,
+          rows.filter((row) => row.role === 'assistant').map((row) => row.id),
+        )
+      : undefined
+  if (selection) {
+    const tail = selection.rows
+    const hints = hintsFor(tail)
+    const unsealed = unsealedLargeMessages(repo, sessionId, tail)
+    const hydrated: HandoffBundle[] = []
+    let bytes = 0
+    for (let i = tail.length - 1; i >= 0; i--) {
+      if (signal.aborted || Date.now() >= deadline)
+        throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
+      const row = tail[i]!
+      if (isConversationBackgroundReport(row)) backgroundReportDocument(repo, sessionId, row.id)
+      let message: HandoffBundle
+      if (row.oversized) {
+        message = readBoundedPreview(repo, row, hints?.get(row.id))
+      } else if (unsealed.has(row.id)) {
+        message =
+          workflowSourceHandoff(repo, row) ?? readBoundedPreview(repo, row, hints?.get(row.id))
+      } else {
+        // oxlint-disable-next-line no-await-in-loop -- Charge each source before hydrating an older one.
+        message = await readHandoffSource(repo, row, signal, deadline, true, hints)
+      }
+      bytes += Buffer.byteLength(JSON.stringify(message))
+      if (bytes > EPHEMERAL_TAIL_MAX_BYTES) {
+        if (!hydrated.length) hydrated.push(readBoundedPreview(repo, row, hints?.get(row.id)))
+        break
+      }
+      hydrated.push(message)
+    }
+    if (onTailSelected) {
+      let omitted = tail.length - hydrated.length
+      if (selection.omittedCountPages) {
+        for (const count of selection.omittedCountPages()) {
+          omitted += count
+          // oxlint-disable-next-line no-await-in-loop -- Yield between bounded metadata scans.
+          await yieldImmediate(undefined, { signal })
+          if (Date.now() >= deadline)
+            throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
+        }
+      } else omitted += selection.omittedEarlierCount
+      onTailSelected(omitted)
+    }
+    yield* hydrated.toReversed()
     return
   }
   let cursor = afterSequence,
@@ -404,13 +377,7 @@ export async function* readHandoffSources(
     )
     if (!rows.length) return
     const pageRows = rows.slice(0, HANDOFF_PAGE_ITEMS)
-    const resumableHints =
-      targetRoleId === LEAD_ROLE_ID
-        ? findResumableDirectReadOnlyRunsForMessages(
-            repo.database,
-            pageRows.filter((r) => r.role === 'assistant').map((r) => r.id),
-          )
-        : undefined
+    const resumableHints = hintsFor(pageRows)
     for (const row of pageRows) {
       if (!workflowSourceHandoff(repo, row))
         admitHandoffRows(repo, [row], HANDOFF_SAFETY_BYTES - totalBytes)
@@ -1146,12 +1113,21 @@ export function messageDocument(
   runId: string,
   messageId: string,
 ): CollaborationDocument | undefined {
+  return quotedMessageDocument(repo, sessionId, runId, messageId)?.source
+}
+
+function quotedMessageDocument(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  runId: string,
+  messageId: string,
+  ref?: HandoffSourceRef,
+): { key: 'message' | 'bounded_preview_v1'; source: CollaborationDocument } | undefined {
   const row = repo.database
     .select({
-      bytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
       content: sql<
         string | null
-      >`CASE WHEN length(CAST(${conversationMessages.content} AS BLOB)) <= ${CONVERSATION_MARKDOWN_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
+      >`CASE WHEN octet_length(${conversationMessages.content}) <= ${CONVERSATION_MARKDOWN_BYTES} THEN ${conversationMessages.content} ELSE NULL END`,
       state: conversationMessages.state,
     })
     .from(conversationMessages)
@@ -1167,23 +1143,26 @@ export function messageDocument(
   const body = repo.database
     .select({ id: conversationBodyInputs.id })
     .from(conversationBodyInputs)
-    .where(
-      and(
-        eq(conversationBodyInputs.sessionId, sessionId),
-        eq(conversationBodyInputs.committedMessageId, messageId),
-        eq(conversationBodyInputs.sourceRunId, runId),
-        eq(conversationBodyInputs.sealed, true),
-      ),
-    )
+    .where(sealedMessageBody(sessionId, runId, messageId))
     .orderBy(desc(conversationBodyInputs.updatedAt), desc(conversationBodyInputs.createdAt))
     .limit(1)
     .get()
-  if (body) return documentReference(repo, sessionId, body.id)
+  if (body) return { key: 'message', source: documentReference(repo, sessionId, body.id) }
+  if (row.content === null && ref?.contextVersion === 'bounded_preview_v1') {
+    const preview = readPreviewPayload(repo, messageId, ref.revision)
+    if (!preview || preview.digest !== ref.digest)
+      throw new HandoffSourceUnavailableError('The quoted source changed before Run authorization.')
+    // Freeze only the verified excerpt. The full message remains available through session_history.
+    return {
+      key: ref.contextVersion,
+      source: repo.saveCollaborationDocument(runId, preview.content),
+    }
+  }
   if (row.content === null)
     throw new RunOperationConflictError(
       'The complete response has not been sealed into its source document.',
     )
-  return repo.saveCollaborationDocument(runId, row.content)
+  return { key: 'message', source: repo.saveCollaborationDocument(runId, row.content) }
 }
 
 function runChangeEvidence(repo: ConversationRepositoryHost, sessionId: string, runId: string) {
@@ -1243,6 +1222,7 @@ export function quotedSource(
   repo: ConversationRepositoryHost,
   sessionId: string,
   messageId: string,
+  ref?: HandoffSourceRef,
 ): {
   sourceMessageId: string
   sourceRevision: number
@@ -1298,11 +1278,11 @@ export function quotedSource(
   const inputBody = message.role === 'user' && batchRow ? batchRow.bodyDocumentJson : undefined
   // User inputs are sealed by their Batch; response documents belong to assistant Messages.
   const body = inputBody
-    ? collaborationDocumentSchema.parse(JSON.parse(inputBody))
-    : messageDocument(repo, sessionId, message.runId, messageId)
+    ? { key: 'message', source: collaborationDocumentSchema.parse(JSON.parse(inputBody)) }
+    : quotedMessageDocument(repo, sessionId, message.runId, messageId, ref)
   if (body) {
-    repo.collaborationDocumentRow(sessionId, body)
-    documents.push({ key: 'message', source: body })
+    repo.collaborationDocumentRow(sessionId, body.source)
+    documents.push(body)
   }
   if (message.role === 'user' && batchRow) {
     const declared = repo.userInformation(batchRow)
@@ -1385,14 +1365,22 @@ export function freezeRunSources(
   const run = repo.findRun(runId)!
   for (const ref of refs) {
     if (
-      repo.database
+      !repo.database
         .select({ id: conversationMessages.id })
         .from(conversationMessages)
-        .where(and(eq(conversationMessages.id, ref.id), sql`NOT ${historyAllowed()}`))
+        .where(
+          and(
+            eq(conversationMessages.id, ref.id),
+            eq(conversationMessages.sessionId, run.sessionId),
+            eq(conversationMessages.isVisible, true),
+            historyAllowed(),
+            acceptedHistoryMessage(),
+          ),
+        )
         .get()
     )
       throw new HandoffSourceUnavailableError('The source is outside the authorized handoff.')
-    const source = quotedSource(repo, run.sessionId, ref.id)
+    const source = quotedSource(repo, run.sessionId, ref.id, ref)
     if (source.sourceRevision !== ref.revision)
       throw new HandoffSourceUnavailableError('The quoted source changed before Run authorization.')
     repo.database
@@ -1863,35 +1851,23 @@ export async function readRunHandoff(
   const parsed: unknown = JSON.parse(run.sourceIds)
   if (!Array.isArray(parsed)) throw new HandoffSourceUnavailableError()
   const refs: HandoffSourceRef[] = parsed.map((value: unknown) => {
+    if (!value || typeof value !== 'object') throw new HandoffSourceUnavailableError()
+    const contextVersion: unknown = Reflect.get(value, 'contextVersion')
+    const id: unknown = Reflect.get(value, 'id')
+    const revision: unknown = Reflect.get(value, 'revision')
+    const digest: unknown = Reflect.get(value, 'digest')
     if (
-      !value ||
-      typeof value !== 'object' ||
-      typeof Reflect.get(value, 'id') !== 'string' ||
-      !Number.isInteger(Reflect.get(value, 'revision')) ||
-      typeof Reflect.get(value, 'digest') !== 'string' ||
-      !/^[a-f0-9]{64}$/u.test(Reflect.get(value, 'digest')) ||
-      (Reflect.get(value, 'contextVersion') !== undefined &&
-        !['native_workflow_v1', 'native_workflow_v1'].includes(
-          String(Reflect.get(value, 'contextVersion')),
-        ))
+      typeof id !== 'string' ||
+      typeof revision !== 'number' ||
+      !Number.isInteger(revision) ||
+      typeof digest !== 'string' ||
+      !/^[a-f0-9]{64}$/u.test(digest) ||
+      (contextVersion !== undefined &&
+        contextVersion !== 'native_workflow_v1' &&
+        contextVersion !== 'bounded_preview_v1')
     )
       throw new HandoffSourceUnavailableError()
-    return Object.assign(
-      {
-        id: Reflect.get(value, 'id'),
-        revision: Reflect.get(value, 'revision'),
-        digest: Reflect.get(value, 'digest'),
-      },
-      Reflect.get(value, 'contextVersion') === 'native_workflow_v1' ||
-        Reflect.get(value, 'contextVersion') === 'native_workflow_v1'
-        ? {
-            contextVersion:
-              Reflect.get(value, 'contextVersion') === 'native_workflow_v1'
-                ? ('native_workflow_v1' as const)
-                : ('native_workflow_v1' as const),
-          }
-        : {},
-    )
+    return contextVersion ? { id, revision, digest, contextVersion } : { id, revision, digest }
   })
   const context: HandoffBundle[] = []
   const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
@@ -1901,18 +1877,7 @@ export async function readRunHandoff(
       throw new HandoffSourceUnavailableError('Reading the saved Agent context timed out.')
     const page = refs.slice(offset, offset + HANDOFF_PAGE_ITEMS)
     const rows = repo.database
-      .select({
-        id: conversationMessages.id,
-        sessionId: conversationMessages.sessionId,
-        runId: conversationMessages.runId,
-        sourceMessageId: conversationMessages.sourceMessageId,
-        sequence: conversationMessages.sequence,
-        role: conversationMessages.role,
-        contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
-        attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0)`,
-        contentRevision: conversationMessages.contentRevision,
-        handledBy: sql<RuntimeAgentId>`coalesce(${agentRuns.agentId}, ${conversationMessages.agentId})`,
-      })
+      .select({ ...handoffRowFields, sessionId: conversationMessages.sessionId })
       .from(conversationMessages)
       .leftJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
       .where(
@@ -1932,20 +1897,15 @@ export async function readRunHandoff(
       )
         throw new HandoffSourceUnavailableError('A saved context source changed.')
       if (isConversationBackgroundReport(row)) backgroundReportDocument(repo, row.sessionId, row.id)
-      return row
+      return { row, ref }
     })
-    for (const row of ordered) {
-      const ref = page.find((candidate) => candidate.id === row.id)!
-      if (ref.contextVersion !== 'native_workflow_v1')
-        admitHandoffRows(repo, [row], HANDOFF_SAFETY_BYTES - totalBytes)
-      // oxlint-disable-next-line no-await-in-loop -- Each source must be read in its frozen digest version before continuing.
-      const message = await readHandoffSource(
-        repo,
-        row,
-        signal,
-        deadline,
-        ref.contextVersion ?? false,
-      )
+    for (const { row, ref } of ordered) {
+      if (!ref.contextVersion) admitHandoffRows(repo, [row], HANDOFF_SAFETY_BYTES - totalBytes)
+      const message =
+        ref.contextVersion === 'bounded_preview_v1'
+          ? readBoundedPreview(repo, row)
+          : // oxlint-disable-next-line no-await-in-loop -- Verify each frozen source before continuing.
+            await readHandoffSource(repo, row, signal, deadline, ref.contextVersion ?? false)
       if (message.contentRevision !== ref.revision || message.digest !== ref.digest)
         throw new HandoffSourceUnavailableError('A saved context source changed.')
       totalBytes += Buffer.byteLength(JSON.stringify(message), 'utf8')
@@ -2145,21 +2105,8 @@ function hydrateHandoffRows(
         .get()!.id,
       row.id,
     )
-    let originCrossSession: HandoffCrossSessionOrigin | undefined
-    if (row.role === 'user' && body.originCrossSessionJson) {
-      try {
-        const parsed = originCrossSessionSchema.safeParse(JSON.parse(body.originCrossSessionJson))
-        if (parsed.success) {
-          originCrossSession = {
-            kind: parsed.data.kind,
-            sourceSessionId: parsed.data.sourceSessionId,
-            hopDepth: parsed.data.hopDepth,
-          }
-        }
-      } catch {
-        /* Ignore malformed historical origin payload. */
-      }
-    }
+    const originCrossSession =
+      row.role === 'user' ? handoffOrigin(body.originCrossSessionJson) : undefined
     const terminalAttachments =
       row.role === 'user'
         ? toTerminalAttachments({

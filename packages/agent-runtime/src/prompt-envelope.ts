@@ -122,6 +122,7 @@ export interface AgentPromptEnvelope {
   supersededDelegations?: SupersededDelegations | undefined
   /** Ephemeral exact-root source capability, independent of historical frozen duty identities. */
   hasSessionHistory?: boolean | undefined
+  allowSessionSearch?: boolean | undefined
   foldedImageOmittedCount?: number | undefined
   workspaceCoverage?: 'missing' | 'partial' | undefined
   delegatedWorkflowSources?: DelegatedWorkflowSources | undefined
@@ -386,6 +387,8 @@ function formatHandoffSpineSection(
   spine: readonly HandoffSpineEntry[] | undefined,
   earlierOmittedCount: number | undefined,
   hasSourceGrant: boolean,
+  hasSessionHistory: boolean,
+  allowSessionSearch: boolean,
 ): string | undefined {
   const omittedEarlier = earlierOmittedCount ?? 0
   if (!spine?.length && omittedEarlier <= 0) return undefined
@@ -412,8 +415,12 @@ function formatHandoffSpineSection(
   }
   if (hasSourceGrant) {
     lines.push(
-      'To read full omitted messages or look up older session topics, call read_collaboration_source with source="handoff_sources" or source="search" (with a keyword query).',
+      'Use read_collaboration_source with source="handoff_sources" for frozen handoff references.',
     )
+    if (hasSessionHistory)
+      lines.push('Use source="session_history" for earlier messages and attachments.')
+    if (allowSessionSearch)
+      lines.push('Use source="search" with a keyword query to find older topics.')
   }
   lines.push('</pact_handoff_spine>')
   return lines.join('\n')
@@ -857,6 +864,8 @@ export function serializeAgentPromptEnvelope(
     envelope.handoffSpine,
     envelope.handoffEarlierOmittedCount,
     Boolean(envelope.sourceGrant),
+    Boolean(envelope.hasSessionHistory && !envelope.delegatedWorkflowSources),
+    Boolean(envelope.allowSessionSearch && !envelope.delegatedWorkflowSources),
   )
   const handoffMessagesSection = formatHandoffMessagesSection(visibleHandoff)
   const currentCommentsSection = formatCurrentCommentsSection(

@@ -52,6 +52,7 @@ import type {
   DirectFanoutOwner,
   PreparedSession,
   PreparingSend,
+  ResolvedSessionRoleConfig,
   SendOptions,
   SendSyncOptions,
 } from '../conversation-types'
@@ -1867,20 +1868,26 @@ export class SendAndSteerCoordinator {
           repairAttempts: 0,
         })
       }
-      if (
-        roleConfig.roleId === LEAD_ROLE_ID &&
-        !context.value.session.parentSessionId &&
-        !input.askOnly &&
-        !isReviewStage &&
-        !(turnWriteAccess === 'read_only' && collaboration?.stage === 'reply')
-      ) {
-        const isPlanningStage = collaboration?.stage === 'plan'
-        const compactRoster = buildLeadCompactRosterPrompt(activeRoles, {
-          leadReadOnly: roleConfig.roleCapability === 'read_only',
-          readOnlyOnly: isPlanningStage,
-        })
+      const syncLeadCompactRosterPrompt = (
+        roles: readonly SessionRole[],
+        config: ResolvedSessionRoleConfig,
+      ) => {
+        const eligible =
+          config.roleId === LEAD_ROLE_ID &&
+          !context.value.session.parentSessionId &&
+          !input.askOnly &&
+          !isReviewStage &&
+          !(turnWriteAccess === 'read_only' && collaboration?.stage === 'reply')
+        const compactRoster = eligible
+          ? buildLeadCompactRosterPrompt(roles, {
+              leadReadOnly: config.roleCapability === 'read_only',
+              readOnlyOnly: collaboration?.stage === 'plan',
+            })
+          : undefined
         if (compactRoster) prompt.compactRoster = compactRoster
+        else delete prompt.compactRoster
       }
+      syncLeadCompactRosterPrompt(activeRoles, roleConfig)
       if (collaboration) {
         prompt.collaboration = this.core.conversations.collaborationPromptState(collaboration)
         prompt.collaborationBasis = await loadCollaborationBasis(
@@ -1895,7 +1902,7 @@ export class SendAndSteerCoordinator {
         prompt.skillInvocation = skillInvocation
         prompt.targetAgentId = agentId
       }
-      const validatePrompt = () => {
+      const validatePrompt = (config: ResolvedSessionRoleConfig) => {
         if (!directFanoutBatchId) this.core.contextBroker.assertPromptFitsBudget(prompt, agentId)
         if (!collaboration)
           adapter?.preflightPrompt?.({
@@ -1907,11 +1914,11 @@ export class SendAndSteerCoordinator {
             peerAssistanceAllowed: false,
             cwd: context.value.projectDirectory,
             promptEnvelope: prompt,
-            model: roleConfig.model,
-            effort: roleConfig.effort,
+            model: config.model,
+            effort: config.effort,
           })
       }
-      validatePrompt()
+      validatePrompt(roleConfig)
       if (this.core.disposed) return this.core.shuttingDown()
       if (controller.signal.aborted) return timedOut
       if (options.originSideChat) {
@@ -1952,9 +1959,25 @@ export class SendAndSteerCoordinator {
           )
         }
       } else if (options.receivedInputId) {
-        const liveSession = this.core.sessions.find(input.sessionId)
+        let reconciledRevision = context.value.session.settingsRevision
+        let liveSession = this.core.sessions.find(input.sessionId)
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!liveSession || liveSession.status === 'archived') break
+          if (liveSession.settingsRevision === reconciledRevision) break
+          reconciledRevision = liveSession.settingsRevision
+          // oxlint-disable-next-line no-await-in-loop -- Only a fresh read after reconciliation can reveal another save.
+          await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
+          if (this.core.disposed) return this.core.shuttingDown()
+          if (controller.signal.aborted) return timedOut
+          liveSession = this.core.sessions.find(input.sessionId)
+        }
         if (!liveSession || liveSession.status === 'archived') {
           throw new RunOperationConflictError('Session is unavailable.')
+        }
+        if (liveSession.settingsRevision !== reconciledRevision) {
+          throw new RunOperationConflictError(
+            'Session settings changed repeatedly while preparing this queued message. Resume or edit it to retry.',
+          )
         }
         const liveActiveRoles = resolveActiveRoles(liveSession.settings.roles)
         const liveExplicitRole = isCrossSession
@@ -1974,14 +1997,12 @@ export class SendAndSteerCoordinator {
         )
         const retiredTarget = targets.find((target) => !liveAllowedAgents.has(target))
         if (retiredTarget) {
-          await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
           throw new RunOperationConflictError(
             `${agentDisplayName(retiredTarget)} is no longer configured in this Session.`,
           )
         }
         if (roleConfig.roleId === LEAD_ROLE_ID) {
           if (liveSession.settings.lead.agentId !== agentId) {
-            await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
             throw new RunOperationConflictError(
               'Lead Agent changed while preparing this queued message. Resume or edit it to retry.',
             )
@@ -1997,9 +2018,6 @@ export class SendAndSteerCoordinator {
               livePlanReviewer.agentId !== entryReviewer ||
               (commandPrefix.roleSlug && livePlanReviewer.slug !== commandPrefix.roleSlug)
             ) {
-              await this.core
-                .reconcileSessionSettingsChanged(input.sessionId)
-                .catch(() => undefined)
               throw new RunOperationConflictError(
                 'The selected plan reviewer changed or was retired while preparing this queued /plan. Resume or edit it to retry.',
               )
@@ -2018,14 +2036,10 @@ export class SendAndSteerCoordinator {
               commandPrefix.pact !== 'plan' &&
               liveRole.slug !== commandPrefix.roleSlug)
           ) {
-            await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
             throw new RunOperationConflictError(
               'Target role configuration changed while preparing this queued message. Resume or edit it to retry.',
             )
           }
-        }
-        if (liveSession.settingsRevision !== context.value.session.settingsRevision) {
-          await this.core.reconcileSessionSettingsChanged(input.sessionId).catch(() => undefined)
         }
         effectiveSettingsRevision = liveSession.settingsRevision
         effectiveSessionSettings = liveSession.settings
@@ -2042,6 +2056,10 @@ export class SendAndSteerCoordinator {
           throw new RunOperationConflictError(
             'Target role permissions changed while preparing this queued message. Resume or edit it to retry.',
           )
+        }
+        if (liveSession.settingsRevision !== context.value.session.settingsRevision) {
+          syncLeadCompactRosterPrompt(liveActiveRoles, effectiveRoleConfig)
+          validatePrompt(effectiveRoleConfig)
         }
       }
       const directFanoutRoles = resolveDirectFanoutRolesOrThrow({
@@ -2144,7 +2162,7 @@ export class SendAndSteerCoordinator {
           prompt.inputBatchRef = batch
           if (superseded?.length) prompt.supersededDelegations = superseded
           this.core.triage.attach(run, prompt, reports)
-          validatePrompt()
+          validatePrompt(effectiveRoleConfig)
         },
         assertSupersededDelegationsFit: (supersededDelegations, inputBatchRef) =>
           this.core.contextBroker.assertPromptFitsBudget(

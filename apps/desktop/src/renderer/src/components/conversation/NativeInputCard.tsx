@@ -23,13 +23,14 @@ import {
 import type { NativeInputDraft } from './useConversation'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { SettingsSelect } from '../settings/session/SettingsSelect'
 import { ScrollArea } from '../ui/ScrollArea'
 import { useNativeInteractionDetails } from './useNativeInteractionDetails'
 
 const PAGE_FIELDS = 4
 const RADIO_CHOICES = 6
 const control =
-  'h-9 w-full rounded-control border border-border bg-surface px-3 text-caption text-primary transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50'
+  'h-7 w-full rounded-[7px] border border-border bg-surface-raised px-2.5 text-caption text-primary transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:hover:border-border disabled:opacity-50'
 const secondaryAction =
   'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-control px-2.5 text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45'
 
@@ -222,14 +223,14 @@ export function NativeInputCard({
               ))}
             </ScrollArea>
           ) : (
-            <select
+            <SettingsSelect
+              inline
               disabled={busy}
               value={
                 typeof value === 'string' && field.options?.some((option) => option.value === value)
                   ? value
                   : ''
               }
-              className={control}
               aria-label={field.label}
               onChange={(event) => change(event.currentTarget.value)}
             >
@@ -240,7 +241,7 @@ export function NativeInputCard({
                   {option.description ? ` — ${option.description}` : ''}
                 </option>
               ))}
-            </select>
+            </SettingsSelect>
           )}
           {field.allowOther ? (
             <input

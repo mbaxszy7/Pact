@@ -89,6 +89,7 @@ import {
   sessionSettingsSaveInputSchema,
   sessionSidebarHiddenInputSchema,
   sessionSpeedSaveInputSchema,
+  sessionLeadModelSaveInputSchema,
   sessionUsageGetInputSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
@@ -987,6 +988,12 @@ export class RemoteRpcExecutor {
         return parsed.success
           ? this.utilityClient.saveSessionSpeed(parsed.data)
           : invalid('Invalid save session speed input.')
+      }
+      case 'session-lead-model.save.request': {
+        const parsed = sessionLeadModelSaveInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.saveSessionLeadModel(parsed.data)
+          : invalid('Invalid save session Lead model input.')
       }
       case 'session.fork.request': {
         const parsed = sessionForkInputSchema.safeParse(inputRaw)

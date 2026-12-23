@@ -251,6 +251,12 @@ export interface SessionModeState {
   initialNonPlanModeId: string
   currentModeId: string
   enteredPlanModeByPact: boolean
+  enteredAutoModeByPact: boolean
+  readonly defaultModel: string | undefined
+  readonly defaultEffort: string | undefined
+  readonly modelDefaultEfforts: Map<string, string>
+  modelOverriddenByPact: boolean
+  effortOverriddenByPact: boolean
 }
 
 export interface AcpConfigOptionEntry {

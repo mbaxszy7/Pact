@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  BUILTIN_ADVISOR_ROLE_ID,
+  LEAD_ROLE_ID,
+  resolveRoleExecutionPolicy,
+} from './role-execution-policy.js'
+import {
   buildBoundedDelegationSummary,
   buildBoundedFanoutBatchProjection,
   fanoutBatchProjectionSchema,
@@ -258,5 +263,95 @@ describe('M3a role delegation outcome_reason, bounded projections & settlement m
       declineCode: 'windows_codex_sandbox_blocked',
       declineReason: 'Windows AppLocker blocked Codex sandbox.',
     })
+  })
+
+  it('grants session_history to ordinary main-session Lead and direct/delegated writers while isolating Side Chats, independent reviews, and workflows', () => {
+    const leadOrdinary = resolveRoleExecutionPolicy({
+      roleId: LEAD_ROLE_ID,
+      capability: 'write',
+      turnWriteAccess: 'write',
+      invocation: { kind: 'lead' },
+    })
+    expect(leadOrdinary).toMatchObject({ ok: true, historyAccess: 'session_history' })
+
+    const leadReadOnly = resolveRoleExecutionPolicy({
+      roleId: LEAD_ROLE_ID,
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      invocation: { kind: 'lead' },
+    })
+    expect(leadReadOnly).toMatchObject({ ok: true, historyAccess: 'session_history' })
+
+    const directWriter = resolveRoleExecutionPolicy({
+      roleId: 'role-writer',
+      capability: 'write',
+      turnWriteAccess: 'write',
+      invocation: { kind: 'direct' },
+    })
+    expect(directWriter).toMatchObject({ ok: true, historyAccess: 'session_history' })
+
+    const delegatedWriter = resolveRoleExecutionPolicy({
+      roleId: 'role-writer',
+      capability: 'write',
+      turnWriteAccess: 'write',
+      invocation: { kind: 'delegated' },
+    })
+    expect(delegatedWriter).toMatchObject({ ok: true, historyAccess: 'session_history' })
+
+    const directReader = resolveRoleExecutionPolicy({
+      roleId: BUILTIN_ADVISOR_ROLE_ID,
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      invocation: { kind: 'direct' },
+    })
+    expect(directReader).toMatchObject({ ok: true, historyAccess: 'session_history' })
+
+    // Strict negative isolation boundaries MUST remain untouched.
+    expect(
+      resolveRoleExecutionPolicy({
+        roleId: LEAD_ROLE_ID,
+        capability: 'write',
+        turnWriteAccess: 'write',
+        invocation: { kind: 'lead' },
+        isSideChat: true,
+      }),
+    ).toMatchObject({ ok: true, historyAccess: 'none' })
+
+    expect(
+      resolveRoleExecutionPolicy({
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        invocation: { kind: 'direct', independentReview: true },
+      }),
+    ).toMatchObject({ ok: true, historyAccess: 'none' })
+
+    expect(
+      resolveRoleExecutionPolicy({
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        capability: 'read_only',
+        turnWriteAccess: 'read_only',
+        invocation: { kind: 'delegated' },
+      }),
+    ).toMatchObject({ ok: true, historyAccess: 'none' })
+
+    expect(
+      resolveRoleExecutionPolicy({
+        roleId: LEAD_ROLE_ID,
+        capability: 'write',
+        turnWriteAccess: 'read_only',
+        invocation: { kind: 'lead_clarification' },
+      }),
+    ).toMatchObject({ ok: true, historyAccess: 'none' })
+
+    expect(
+      resolveRoleExecutionPolicy({
+        roleId: 'role-writer',
+        capability: 'write',
+        turnWriteAccess: 'write',
+        invocation: { kind: 'delegated' },
+        collaborationStage: 'implement',
+      }),
+    ).toMatchObject({ ok: true, historyAccess: 'workflow' })
   })
 })

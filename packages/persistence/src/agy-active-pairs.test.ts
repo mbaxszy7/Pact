@@ -1955,32 +1955,32 @@ describe('Module 1 persistence: Antigravity (agy), Lead CLI switching, and Custo
       .from(conversationMessages)
       .where(eq(conversationMessages.id, codexAssistantMsgId))
       .get()!.contentRevision
-    const agyRunWithUnaccountedRef = repo.beginRun({
-      sessionId,
-      clientMessageId: randomUUID(),
-      content: 'Agy turn with mixed accounted + unaccounted refs',
-      expectedCommentsRevision: draftRevision(db, sessionId),
-      commentIds: [],
-      agentId: 'agy',
-      settingsRevision: agySession.settingsRevision,
-      model: null,
-      effort: null,
-      handoffSourceRefs: [
-        {
-          id: unacceptedCodexRun.userMessageId,
-          revision: unacceptedMsgRev,
-          digest: 'a'.repeat(64),
-        },
-        {
-          id: codexAssistantMsgId,
-          revision: codexAssistantMsgRev,
-          digest: 'b'.repeat(64),
-        },
-      ],
-    }).run
-    expect(agyRunWithUnaccountedRef.handoffMessageCount).toBe(2)
-    expect(agyRunWithUnaccountedRef.handoffSourceAgents).toBeUndefined()
-    expect(repo.findRun(agyRunWithUnaccountedRef.id)?.handoffSourceAgents).toBeUndefined()
+    // Unaccepted rejected user message must be rejected at freezeRunSources time (Astra XHigh Finding #6).
+    expect(() =>
+      repo.beginRun({
+        sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Agy turn with mixed accounted + unaccounted refs',
+        expectedCommentsRevision: draftRevision(db, sessionId),
+        commentIds: [],
+        agentId: 'agy',
+        settingsRevision: agySession.settingsRevision,
+        model: null,
+        effort: null,
+        handoffSourceRefs: [
+          {
+            id: unacceptedCodexRun.userMessageId,
+            revision: unacceptedMsgRev,
+            digest: 'a'.repeat(64),
+          },
+          {
+            id: codexAssistantMsgId,
+            revision: codexAssistantMsgRev,
+            digest: 'b'.repeat(64),
+          },
+        ],
+      }),
+    ).toThrow(/outside the authorized handoff/u)
   })
 
   it.each([

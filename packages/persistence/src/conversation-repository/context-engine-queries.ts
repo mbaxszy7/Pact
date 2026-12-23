@@ -1,7 +1,20 @@
-import { and, asc, desc, eq, gt, isNotNull, isNull, lte, max, ne, or, sql } from 'drizzle-orm'
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  isNotNull,
+  isNull,
+  lte,
+  max,
+  ne,
+  or,
+  sql,
+  type SQLWrapper,
+} from 'drizzle-orm'
 
 import {
-  isConversationBackgroundReport,
   LEAD_ROLE_ID,
   projectAssistantDisplayText,
   SESSION_SEARCH_MAX_BYTES,
@@ -11,13 +24,19 @@ import {
 } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
-import type { HandoffBundle, HandoffRow } from './types.js'
 
-import { historyAllowed, askOnlyAuthorization } from '../live-predicates.js'
+import {
+  acceptedHistoryMessage,
+  acceptedHistoryUser,
+  acceptedHistoryRun,
+  historyAllowed,
+  askOnlyAuthorization,
+} from '../live-predicates.js'
 import {
   agentRunActivities,
   agentRuns,
-  conversationBodyInputs,
+  nativeForkIntents,
+  sessionForkOperations,
   conversationMessages,
   nativeAgentContexts,
 } from '../schema/index.js'
@@ -27,11 +46,12 @@ import {
   isShortTrigramQuery,
   tokenizeSearchQuery,
 } from '../search-repository.js'
+import { excludeDeliveredReports } from './delegation-report-queries.js'
 import { resolvePersistentRoleId } from './native-control-queries.js'
 import {
-  HANDOFF_SAFETY_BYTES,
+  HANDOFF_READ_DEADLINE_MS,
   HandoffSourceUnavailableError,
-  HandoffTooLargeError,
+  type HandoffRow,
 } from './types.js'
 
 export const EPHEMERAL_TAIL_MAX_ROWS = 48
@@ -90,6 +110,7 @@ export interface EphemeralColdHandoffRow extends HandoffRow {
 export interface EphemeralColdHandoffSelection {
   readonly rows: EphemeralColdHandoffRow[]
   readonly omittedEarlierCount: number
+  readonly omittedCountPages?: () => Generator<number>
 }
 
 export function handoffRange(
@@ -210,210 +231,267 @@ export function truncateUtf8Safe(
   return { text: `${value.slice(0, end)}${ellipsis}`, truncated: true }
 }
 
-/**
- * Selects a bounded chronological tail of visible handoff rows for `ephemeral_cold` roles by
- * scanning newest-first so long sessions (>8 MiB cumulative history) never fail with
- * `HandoffTooLargeError` before L1 folding runs.
- */
-export function selectBoundedEphemeralColdHandoffRows(
+interface PersistentHandoffTarget {
+  agentId: RuntimeAgentId
+  roleId?: string | undefined
+  resumeParentRunId?: string | undefined
+  verifyCoverage?: boolean
+}
+
+export const handoffRowFields = {
+  id: sql<string>`${conversationMessages.id}`,
+  runId: sql<string | null>`${conversationMessages.runId}`,
+  sourceMessageId: sql<string | null>`${conversationMessages.sourceMessageId}`,
+  sequence: sql<number>`${conversationMessages.sequence}`,
+  role: sql<HandoffRow['role']>`${conversationMessages.role}`,
+  contentBytes: sql<number>`octet_length(${conversationMessages.content})`,
+  attachmentBytes: sql<number>`coalesce(octet_length(${conversationMessages.terminalAttachmentsJson}), 0)`,
+  contentRevision: sql<number>`${conversationMessages.contentRevision}`,
+  handledBy: sql<RuntimeAgentId>`coalesce(${agentRuns.agentId}, ${conversationMessages.agentId})`,
+}
+
+// Forward pages, reverse tails and resume coverage must agree on native binding ownership.
+export function handoffEligibility(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  target?: PersistentHandoffTarget,
+) {
+  const resolvedRoleId = target
+    ? (resolvePersistentRoleId(repo.database, sessionId, target.agentId, target.roleId) ??
+      LEAD_ROLE_ID)
+    : LEAD_ROLE_ID
+  const rawTargetContext = !target
+    ? undefined
+    : repo.database
+        .select({
+          state: nativeAgentContexts.state,
+          nativeSessionId: nativeAgentContexts.nativeSessionId,
+          bindingGeneration: nativeAgentContexts.bindingGeneration,
+          rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
+          forkThroughSequence: nativeAgentContexts.forkThroughSequence,
+          occupiedFromGeneration: nativeAgentContexts.occupiedFromGeneration,
+        })
+        .from(nativeAgentContexts)
+        .where(
+          and(
+            eq(nativeAgentContexts.sessionId, sessionId),
+            eq(nativeAgentContexts.roleId, resolvedRoleId),
+          ),
+        )
+        .get()
+  const isMissingTargetContext = rawTargetContext?.state === 'missing'
+  const targetContext = isMissingTargetContext ? undefined : rawTargetContext
+  const forkOperation = !target
+    ? undefined
+    : repo.database
+        .select({
+          id: sessionForkOperations.id,
+          sourceSequence: sessionForkOperations.sourceSequence,
+        })
+        .from(sessionForkOperations)
+        .where(eq(sessionForkOperations.sessionId, sessionId))
+        .get()
+  const targetForkIntent =
+    target && forkOperation
+      ? repo.database
+          .select({
+            state: nativeForkIntents.state,
+            nativeSessionId: nativeForkIntents.nativeSessionId,
+          })
+          .from(nativeForkIntents)
+          .where(
+            and(
+              eq(nativeForkIntents.operationId, forkOperation.id),
+              eq(nativeForkIntents.agentId, target.agentId),
+            ),
+          )
+          .get()
+      : undefined
+  const targetForkedNativeSessionId =
+    targetForkIntent?.state === 'ready' &&
+    targetForkIntent.nativeSessionId &&
+    targetContext?.nativeSessionId === targetForkIntent.nativeSessionId
+      ? targetForkIntent.nativeSessionId
+      : undefined
+  const rebuiltThrough = targetContext?.rebuiltThroughSequence ?? -1
+  const forkThrough = targetForkedNativeSessionId ? (targetContext?.forkThroughSequence ?? -1) : -1
+  const staleGenerationUncovered = (runTable: SQLWrapper) =>
+    isMissingTargetContext
+      ? sql`1`
+      : targetContext
+        ? sql`(${runTable}.binding_generation <> ${targetContext.bindingGeneration} AND ${conversationMessages.sequence} > ${rebuiltThrough})`
+        : sql`0`
+  const inheritedSameAgentRunUncovered = (runTable: SQLWrapper) =>
+    targetForkedNativeSessionId && targetContext
+      ? sql`(${runTable}.fork_source_run_id IS NOT NULL
+            AND NOT (${runTable}.native_session_id = ${targetForkedNativeSessionId}
+              AND ${runTable}.binding_generation = ${targetContext.bindingGeneration})
+            AND ${conversationMessages.sequence} > ${rebuiltThrough})`
+      : forkOperation
+        ? sql`(${runTable}.fork_source_run_id IS NOT NULL AND ${conversationMessages.sequence} > ${rebuiltThrough})`
+        : sql`0`
+  // Delivery evidence is binding-specific. A missing binding must receive
+  // history again, even if a previous generation acknowledged a report.
+  const includeReport =
+    resolvedRoleId === LEAD_ROLE_ID && target && !target.verifyCoverage
+      ? excludeDeliveredReports(sessionId, target.agentId, target.resumeParentRunId, targetContext)
+      : undefined
+  const uncovered = target
+    ? sql`accepted.role_id <> ${resolvedRoleId}
+        OR accepted.agent_id <> ${target.agentId}
+        OR accepted.role_persistence = 'ephemeral_cold'
+        OR ${staleGenerationUncovered(sql`accepted`)}
+        OR ${inheritedSameAgentRunUncovered(sql`accepted`)}`
+    : undefined
+  return and(
+    historyAllowed(),
+    eq(conversationMessages.state, 'complete'),
+    or(
+      and(
+        eq(conversationMessages.role, 'user'),
+        isNotNull(agentRuns.id),
+        acceptedHistoryUser(conversationMessages, uncovered),
+      ),
+      and(
+        eq(conversationMessages.role, 'assistant'),
+        includeReport,
+        !target
+          ? undefined
+          : or(
+              ne(agentRuns.roleId, resolvedRoleId),
+              ne(agentRuns.agentId, target.agentId),
+              eq(agentRuns.rolePersistence, 'ephemeral_cold'),
+              // Occupied recovery inherits the native outputs, never the skipped chat.
+              targetContext?.occupiedFromGeneration != null
+                ? and(
+                    staleGenerationUncovered(agentRuns),
+                    sql`${agentRuns.bindingGeneration} NOT BETWEEN ${targetContext.occupiedFromGeneration} AND ${targetContext.bindingGeneration}`,
+                  )
+                : staleGenerationUncovered(agentRuns),
+              inheritedSameAgentRunUncovered(agentRuns),
+            ),
+        acceptedHistoryRun(agentRuns),
+      ),
+      and(
+        eq(conversationMessages.role, 'assistant'),
+        isNull(conversationMessages.runId),
+        isNotNull(conversationMessages.sourceMessageId),
+        !target
+          ? undefined
+          : or(
+              isNull(conversationMessages.roleId),
+              ne(conversationMessages.roleId, resolvedRoleId),
+              ne(conversationMessages.agentId, target.agentId),
+              isMissingTargetContext ||
+                (targetContext !== undefined && targetContext.nativeSessionId === null)
+                ? sql`1`
+                : sql`0`,
+              forkOperation
+                ? and(
+                    lte(conversationMessages.sequence, forkOperation.sourceSequence),
+                    gt(conversationMessages.sequence, Math.max(rebuiltThrough, forkThrough)),
+                  )
+                : sql`0`,
+            ),
+      ),
+    ),
+  )!
+}
+
+// Project eligibility instead of filtering by it: LIMIT must bound physical candidates,
+// even across a long stretch of turns already covered by the same binding.
+export function selectBoundedHandoffRows(
   repo: ConversationRepositoryHost,
   sessionId: string,
   afterSequence: number,
   throughSequence: number,
   excludeMessageId?: string,
+  target?: PersistentHandoffTarget,
 ): EphemeralColdHandoffSelection {
-  if (throughSequence <= afterSequence) {
-    return { rows: [], omittedEarlierCount: 0 }
-  }
-  const candidates = repo.database
-    .select({
-      id: conversationMessages.id,
-      runId: conversationMessages.runId,
-      sourceMessageId: conversationMessages.sourceMessageId,
-      sequence: conversationMessages.sequence,
-      role: conversationMessages.role,
-      contentBytes: sql<number>`coalesce((SELECT b.bytes FROM ${conversationBodyInputs} b WHERE b.committed_message_id = ${conversationMessages.id} ORDER BY b.created_at DESC LIMIT 1), length(CAST(${conversationMessages.content} AS BLOB)))`,
-      attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0)`,
-      contentRevision: conversationMessages.contentRevision,
-      handledBy: sql<RuntimeAgentId>`coalesce(${agentRuns.agentId}, ${conversationMessages.agentId})`,
-    })
-    .from(conversationMessages)
-    .leftJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
-    .where(
-      and(
-        eq(conversationMessages.sessionId, sessionId),
-        eq(conversationMessages.isVisible, true),
-        historyAllowed(),
-        ...(excludeMessageId ? [ne(conversationMessages.id, excludeMessageId)] : []),
-        gt(conversationMessages.sequence, afterSequence),
-        lte(conversationMessages.sequence, throughSequence),
-        or(
-          and(
-            eq(conversationMessages.role, 'user'),
-            isNotNull(agentRuns.id),
-            sql`EXISTS (
-              SELECT 1 FROM agent_runs AS accepted
-              WHERE (accepted.user_message_id = ${conversationMessages.id}
-                OR accepted.id = ${conversationMessages.runId})
-                AND accepted.native_turn_id IS NOT NULL
-                AND (accepted.failure_kind IS NULL OR accepted.failure_kind NOT IN ('context_limit', 'unknown_delivery'))
-            )`,
-          ),
-          and(
-            eq(conversationMessages.role, 'assistant'),
-            eq(conversationMessages.state, 'complete'),
-            isNotNull(agentRuns.nativeTurnId),
-            or(
-              sql`${agentRuns.failureKind} IS NULL`,
-              sql`${agentRuns.failureKind} NOT IN ('context_limit', 'unknown_delivery')`,
-            ),
-          ),
-          and(
-            eq(conversationMessages.role, 'assistant'),
-            eq(conversationMessages.state, 'complete'),
-            isNull(conversationMessages.runId),
-            isNotNull(conversationMessages.sourceMessageId),
-          ),
-        ),
-      ),
-    )
-    .orderBy(desc(conversationMessages.sequence))
-    .limit(EPHEMERAL_TAIL_SCAN_LIMIT)
-    .all()
-
-  if (candidates.length === 0) {
-    return { rows: [], omittedEarlierCount: 0 }
-  }
-
-  const pickedDesc: EphemeralColdHandoffRow[] = []
+  if (throughSequence <= afterSequence) return { rows: [], omittedEarlierCount: 0 }
+  const eligible = handoffEligibility(repo, sessionId, target)
+  const picked: EphemeralColdHandoffRow[] = []
   let estimatedBytes = 0
-  let truncatedByBudget = false
-
-  for (const row of candidates) {
-    const rowBytes = Math.max(0, row.contentBytes) + Math.max(0, row.attachmentBytes) + 512
-    if (pickedDesc.length >= EPHEMERAL_TAIL_MAX_ROWS) {
-      truncatedByBudget = true
-      break
-    }
-    if (estimatedBytes + rowBytes > EPHEMERAL_TAIL_MAX_BYTES) {
-      truncatedByBudget = true
-      if (pickedDesc.length > 0) break
-      // Include a single oversized newest message only as a bounded preview without invoking the
-      // full-body hydrator (prevents >8 MiB HandoffTooLargeError on sealed large outputs).
-      pickedDesc.push({ ...row, oversized: true })
-      estimatedBytes += Math.min(rowBytes, EPHEMERAL_TAIL_MAX_BYTES)
-      break
-    }
-    pickedDesc.push(row)
-    estimatedBytes += rowBytes
-  }
-
-  const rows = pickedDesc.toReversed()
-  let omittedEarlierCount = 0
-  if (truncatedByBudget || candidates.length >= EPHEMERAL_TAIL_SCAN_LIMIT) {
-    const oldestIncluded = rows[0]?.sequence
-    if (oldestIncluded !== undefined && oldestIncluded > afterSequence + 1) {
-      const cappedRows = repo.database
-        .select({ id: conversationMessages.id })
-        .from(conversationMessages)
-        .where(
-          and(
-            eq(conversationMessages.sessionId, sessionId),
-            eq(conversationMessages.isVisible, true),
-            historyAllowed(),
-            ...(excludeMessageId ? [ne(conversationMessages.id, excludeMessageId)] : []),
-            gt(conversationMessages.sequence, afterSequence),
-            sql`${conversationMessages.sequence} < ${oldestIncluded}`,
-          ),
-        )
-        .orderBy(desc(conversationMessages.sequence))
-        .limit(1_000)
-        .all()
-      omittedEarlierCount = cappedRows.length
-    }
-  }
-
-  return { rows, omittedEarlierCount }
-}
-
-/**
- * Hydrates a bounded newest-first tail for `ephemeral_cold` roles and yields it in chronological
- * ascending order, stopping cleanly before exceeding `EPHEMERAL_TAIL_MAX_BYTES` instead of failing
- * with `HandoffTooLargeError` on long sessions (>8 MiB cumulative history).
- */
-export async function* readEphemeralColdTailSources(
-  repo: ConversationRepositoryHost,
-  sessionId: string,
-  rows: readonly EphemeralColdHandoffRow[],
-  signal: AbortSignal,
-  deadline: number,
-  deps: {
-    readonly hydrateRow: (
-      repo: ConversationRepositoryHost,
-      row: HandoffRow,
-      signal: AbortSignal,
-      deadline: number,
-    ) => Promise<HandoffBundle>
-    readonly checkBackgroundReport: (
-      repo: ConversationRepositoryHost,
-      sessionId: string,
-      messageId: string,
-    ) => void
-  },
-): AsyncIterable<HandoffBundle> {
-  if (rows.length === 0) return
-  const hydratedDesc: HandoffBundle[] = []
-  let totalBytes = 0
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    if (signal.aborted || Date.now() >= deadline) {
-      throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
-    }
-    const row = rows[index]!
-    if (isConversationBackgroundReport(row)) {
-      deps.checkBackgroundReport(repo, sessionId, row.id)
-    }
-    if (row.oversized) {
-      if (hydratedDesc.length > 0) break
-      const boundedRow = repo.database
-        .select({
-          content: sql<string>`substr(${conversationMessages.content}, 1, 32768)`,
-          role: conversationMessages.role,
-        })
-        .from(conversationMessages)
-        .where(eq(conversationMessages.id, row.id))
-        .get()
-      if (boundedRow) {
-        const preview = truncateUtf8Safe(boundedRow.content, 32 * 1024).text
-        hydratedDesc.push({
-          messageId: row.id,
-          sequence: row.sequence,
-          contentRevision: row.contentRevision,
-          digest: 'oversized-preview',
-          speaker: boundedRow.role === 'user' ? 'user' : row.handledBy,
-          handledBy: row.handledBy,
-          content: preview,
-          comments: [],
-        })
+  let upper = throughSequence
+  let truncated = false
+  for (let page = 0; page < 2 && upper > afterSequence; page++) {
+    const candidates = repo.database
+      .select({
+        ...handoffRowFields,
+        eligible: sql<number>`CASE WHEN ${eligible} THEN 1 ELSE 0 END`,
+      })
+      .from(
+        sql`${conversationMessages} INDEXED BY conversation_messages_session_visible_sequence_idx`,
+      )
+      .leftJoin(agentRuns, eq(agentRuns.id, conversationMessages.runId))
+      .where(
+        and(
+          eq(conversationMessages.sessionId, sessionId),
+          eq(conversationMessages.isVisible, true),
+          gt(conversationMessages.sequence, afterSequence),
+          lte(conversationMessages.sequence, upper),
+        ),
+      )
+      .orderBy(desc(conversationMessages.sequence))
+      .limit(EPHEMERAL_TAIL_SCAN_LIMIT)
+      .all()
+    for (const { eligible: allowed, ...row } of candidates) {
+      if (!allowed || row.id === excludeMessageId) continue
+      const bytes = row.contentBytes + row.attachmentBytes + 512
+      if (estimatedBytes + bytes > EPHEMERAL_TAIL_MAX_BYTES) {
+        if (!picked.length) picked.push({ ...row, oversized: true })
+        truncated = true
+        break
       }
-      break
+      estimatedBytes += bytes
+      picked.push(row)
+      if (picked.length === EPHEMERAL_TAIL_MAX_ROWS) {
+        truncated = true
+        break
+      }
     }
-    // oxlint-disable-next-line no-await-in-loop -- Hydrate bounded tail newest-first to enforce tail byte cap.
-    const message = await deps.hydrateRow(repo, row, signal, deadline)
-    const msgBytes = Buffer.byteLength(JSON.stringify(message), 'utf8')
-    if (msgBytes > HANDOFF_SAFETY_BYTES) {
-      throw new HandoffTooLargeError('A required Message exceeds the context working budget.')
-    }
-    if (totalBytes + msgBytes > EPHEMERAL_TAIL_MAX_BYTES) {
-      if (hydratedDesc.length > 0) break
-      const boundedPreview = truncateUtf8Safe(message.content, 32 * 1024)
-      hydratedDesc.push({ ...message, content: boundedPreview.text })
-      break
-    }
-    hydratedDesc.push(message)
-    totalBytes += msgBytes
+    if (truncated || candidates.length < EPHEMERAL_TAIL_SCAN_LIMIT) break
+    upper = candidates.at(-1)!.sequence - 1
+    truncated = page === 1 && upper > afterSequence
   }
-  for (let index = hydratedDesc.length - 1; index >= 0; index -= 1) {
-    yield hydratedDesc[index]!
+  const oldest = picked.at(-1)?.sequence ?? upper + 1
+  const rows = picked.toReversed()
+  if (!truncated || oldest <= afterSequence + 1) return { rows, omittedEarlierCount: 0 }
+
+  // LIMIT the physical window before counting. A page with zero eligible rows still advances.
+  function* omittedCountPages() {
+    const deadline = Date.now() + HANDOFF_READ_DEADLINE_MS
+    let before = oldest
+    while (before > afterSequence + 1) {
+      if (Date.now() >= deadline)
+        throw new HandoffSourceUnavailableError('Reading the Agent context timed out.')
+      const page = repo.database.get<{
+        oldest: number | null
+        scanned: number
+        omitted: number
+      }>(sql`
+        SELECT min(sequence) AS oldest, count(*) AS scanned, count(included) AS omitted FROM (
+          SELECT ${conversationMessages.sequence} AS sequence,
+            CASE WHEN ${eligible} ${excludeMessageId ? sql`AND ${conversationMessages.id} <> ${excludeMessageId}` : sql``} THEN 1 END AS included
+          FROM ${conversationMessages} INDEXED BY conversation_messages_session_visible_sequence_idx
+          LEFT JOIN ${agentRuns} ON ${agentRuns.id} = ${conversationMessages.runId}
+          WHERE ${conversationMessages.sessionId} = ${sessionId} AND ${conversationMessages.isVisible} = 1
+            AND ${conversationMessages.sequence} > ${afterSequence} AND ${conversationMessages.sequence} < ${before}
+          ORDER BY ${conversationMessages.sequence} DESC LIMIT 256
+        )`)
+      yield page.omitted
+      if (page.scanned < 256 || page.oldest === null) return
+      before = page.oldest
+    }
+  }
+  return {
+    rows,
+    omittedCountPages,
+    get omittedEarlierCount() {
+      let total = 0
+      for (const count of omittedCountPages()) total += count
+      return total
+    },
   }
 }
 
@@ -444,6 +522,8 @@ export function readInitialUserRequestAnchor(
         historyAllowed(),
         eq(conversationMessages.role, 'user'),
         isNull(conversationMessages.originCrossSessionJson),
+        eq(conversationMessages.state, 'complete'),
+        acceptedHistoryUser(conversationMessages),
         ...(options?.excludeMessageId
           ? [ne(conversationMessages.id, options.excludeMessageId)]
           : []),
@@ -700,7 +780,7 @@ export function searchSessionMessages(
               AND m.session_id = ${sessionId}
               AND m.is_visible = 1
               AND ${historyAllowed(sql`m`)}
-              AND m.state = 'complete'
+              AND ${acceptedHistoryMessage(sql`m`)}
               AND m.sequence <= ${maxSeq} AND m.sequence > ${after}
             ORDER BY bm25(search_fts, 4.0, 2.0, 1.0) ASC, m.sequence DESC
             LIMIT ${limit + 1}
@@ -724,7 +804,7 @@ export function searchSessionMessages(
               WHERE session_id = ${sessionId}
                 AND is_visible = 1
                 AND ${historyAllowed()}
-                AND state = 'complete'
+                AND ${acceptedHistoryMessage()}
                 AND sequence <= ${maxSeq} AND sequence > ${after}
               ORDER BY sequence DESC
               LIMIT ${SESSION_SEARCH_RECENT_FALLBACK_LIMIT}
@@ -768,7 +848,7 @@ export function searchSessionMessages(
               WHERE session_id = ${sessionId}
                 AND is_visible = 1
                 AND ${historyAllowed()}
-                AND state = 'complete'
+                AND ${acceptedHistoryMessage()}
                 AND sequence <= ${maxSeq} AND sequence > ${after}
               ORDER BY sequence DESC
               LIMIT ${SESSION_SEARCH_RECENT_FALLBACK_LIMIT}

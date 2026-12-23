@@ -59,16 +59,23 @@ export abstract class ConversationContextReader {
     onTailSelected?: (omittedEarlierCount: number) => void,
   ): AsyncIterable<HandoffBundle> {
     signal.throwIfAborted()
-    const tail =
-      targetRolePersistence === 'ephemeral_cold' && !workflow
+    const tail = workflow
+      ? undefined
+      : targetRolePersistence === 'ephemeral_cold'
         ? this.selectBoundedEphemeralColdHandoffRows(
             sessionId,
             afterSequence,
             throughSequence,
             excludeMessageId,
           )
-        : undefined
-    if (tail) onTailSelected?.(tail.omittedEarlierCount)
+        : contextEngineQueries.selectBoundedHandoffRows(
+            this.host,
+            sessionId,
+            afterSequence,
+            throughSequence,
+            excludeMessageId,
+            { agentId: targetAgentId, roleId: targetRoleId, resumeParentRunId },
+          )
     return handoffSourceQueries.readHandoffSources(
       this.host,
       sessionId,
@@ -77,10 +84,11 @@ export abstract class ConversationContextReader {
       throughSequence,
       signal,
       excludeMessageId,
-      tail?.rows,
+      tail,
       targetRoleId,
       targetRolePersistence,
       resumeParentRunId,
+      onTailSelected,
     )
   }
 
@@ -143,7 +151,7 @@ export abstract class ConversationContextReader {
     throughSequence: number,
     excludeMessageId?: string,
   ): contextEngineQueries.EphemeralColdHandoffSelection {
-    return contextEngineQueries.selectBoundedEphemeralColdHandoffRows(
+    return contextEngineQueries.selectBoundedHandoffRows(
       this.host,
       sessionId,
       afterSequence,

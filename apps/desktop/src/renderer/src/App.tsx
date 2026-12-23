@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react'
 
-import type { AppError, WorkspaceSearchResolution } from '@pact/contracts'
+import type { AppError, CollaborationSession, WorkspaceSearchResolution } from '@pact/contracts'
 
 import {
   isConfirmedHardRuntimeFailure,
@@ -165,11 +165,16 @@ function App(): React.JSX.Element {
   const handleSessionDeletedPushRef = useRef<
     (sessionId: string, projectId: string, hostKey?: string) => void
   >(() => undefined)
+  const syncOpenSessionSettingsRef = useRef<
+    (hostKey: string, session: CollaborationSession) => void
+  >(() => undefined)
   const notifications = useAppNotifications()
   const appearance = useAppearanceSettings()
   const remoteControl = useRemoteControl({
     onRemoteSessionDeleted: (hostId, sessionId, projectId) =>
       handleSessionDeletedPushRef.current(sessionId, projectId, `remote:${hostId}`),
+    onRemoteSessionChanged: (hostId, updated) =>
+      syncOpenSessionSettingsRef.current(`remote:${hostId}`, updated),
   })
   const presence = useWindowPresence({ showWarning: notifications.showWarning })
   const focusRelevantAgentsRef = useRef<readonly RuntimeAgentId[] | undefined>(undefined)
@@ -209,6 +214,7 @@ function App(): React.JSX.Element {
           : undefined,
       onRefreshRemoteCatalog: remoteControl.refreshRemoteHostCatalog,
     },
+    (hostKey, updated) => syncOpenSessionSettingsRef.current(hostKey, updated),
   )
 
   const retainSelectedNavigation = useEffectEvent((id: string | undefined) => {
@@ -249,6 +255,11 @@ function App(): React.JSX.Element {
         remoteControl.setRemoteProjectCustomDefaults(hostId, projectId, false),
     },
   })
+
+  const { syncOpenSession } = sessionSettings
+  useLayoutEffect(() => {
+    syncOpenSessionSettingsRef.current = syncOpenSession
+  }, [syncOpenSession])
 
   const conversationVisible =
     presence.documentVisible &&
@@ -1710,6 +1721,11 @@ function App(): React.JSX.Element {
           }}
           onSaveSessionPermission={(input) => sessionWorkspace.savePermission(input)}
           onSaveSessionSpeed={(input) => sessionWorkspace.saveSpeed(input)}
+          onSaveSessionLeadModel={(input) =>
+            sessionWorkspace.saveLeadModel
+              ? sessionWorkspace.saveLeadModel(input)
+              : Promise.resolve(false)
+          }
           projects={projectCatalog.catalog?.projects ?? []}
           sessions={sessionWorkspace.catalog?.sessions ?? []}
           sessionWorkspace={sessionWorkspace}

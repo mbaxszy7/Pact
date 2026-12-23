@@ -1798,16 +1798,45 @@ export function nativeContexts(
   repo: ConversationRepositoryHost,
   sessionId: string,
 ): NativeAgentContext[] {
+  const context = nativeAgentContexts
   return repo.database
-    .select()
-    .from(nativeAgentContexts)
-    .where(eq(nativeAgentContexts.sessionId, sessionId))
+    .select(getTableColumns(context))
+    .from(context)
+    .leftJoin(
+      sessionRoles,
+      and(eq(sessionRoles.sessionId, context.sessionId), eq(sessionRoles.id, context.roleId)),
+    )
+    .where(
+      and(
+        eq(context.sessionId, sessionId),
+        // Keep unknown bindings and recovery evidence. A terminal rebuild receipt alone is history.
+        or(
+          isNull(sessionRoles.retiredAt),
+          eq(context.roleId, LEAD_ROLE_ID),
+          sql`${context.roleId} GLOB 'legacy:*'`,
+          ne(context.state, 'superseded'),
+          isNotNull(context.nativeSessionId),
+          ne(context.continuationState, 'ready'),
+          ne(context.permissionRequestsJson, '[]'),
+          isNotNull(context.recoveryAction),
+          isNotNull(context.recoveryFailureKind),
+          sql`${context.roleId} IN (
+            SELECT role_id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_one_pending_idx
+            WHERE session_id = ${sessionId} AND stage IN ('preparing', 'creating', 'seeding', 'unconfirmed')
+          )`,
+          sql`${context.roleId} IN (
+            SELECT role_id FROM ${nativeRebuildOperations} INDEXED BY native_rebuild_operations_unsettled_work_idx
+            WHERE session_id = ${sessionId} AND native_work_state IN ('pending', 'unknown')
+          )`,
+        ),
+      ),
+    )
     .orderBy(
-      sql`CASE WHEN ${nativeAgentContexts.roleId} = ${LEAD_ROLE_ID} THEN 0 ELSE 1 END`,
-      desc(nativeAgentContexts.updatedAt),
+      sql`CASE WHEN ${context.roleId} = ${LEAD_ROLE_ID} THEN 0 ELSE 1 END`,
+      desc(context.updatedAt),
     )
     .all()
-    .map((context) => repo.projectNativeContext(context))
+    .map((row) => repo.projectNativeContext(row))
 }
 
 export function markNativeContextsMissing(

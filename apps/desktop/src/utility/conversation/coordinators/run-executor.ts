@@ -979,6 +979,8 @@ export class RunExecutor {
     const peerAssistanceAllowed = false
     const signal = execution.abortController.signal
     const isEphemeralCold = run.rolePersistence === 'ephemeral_cold'
+    const writableSynthesis =
+      run.runPurpose === 'delegation_synthesis' && run.turnWriteAccess === 'write'
     let adapter: AgentAdapter
     try {
       context = isEphemeralCold
@@ -1172,11 +1174,11 @@ export class RunExecutor {
         })
       }
       const runSession = this.core.sessions.find(run.sessionId)
-      const isSideChatRun = Boolean(runSession?.parentSessionId)
+      const isSideChat = Boolean(runSession?.parentSessionId)
       const authorizedCutoffIds =
         skipChatHandoff || delegatedWorkflow
           ? []
-          : broker.authorizedCutoffsForEnvelope(run, promptEnvelope, isSideChatRun)
+          : broker.authorizedCutoffsForEnvelope(run, promptEnvelope, isSideChat)
       dispatch.injectedCutoffIds =
         skipChatHandoff || delegatedWorkflow
           ? []
@@ -1189,44 +1191,11 @@ export class RunExecutor {
               {
                 roleId: run.roleId,
                 ephemeralCold: isEphemeralCold,
-                isSideChat: isSideChatRun,
+                isSideChat,
                 isCleanBrief: skipChatHandoff,
                 delegationId: run.delegationId,
               },
             )
-      const access = broker.historyAccess(
-        run,
-        promptEnvelope,
-        Boolean(runSession && !isSideChatRun),
-        run.fanoutBatchId && run.delegationId
-          ? this.core.delegations.fanoutContextCutoff(run.sessionId, run.fanoutBatchId)
-              ?.messageThroughSequence
-          : undefined,
-      )
-      const { history, allowSessionSearch, maxSearchSequence } = access
-      promptEnvelope.hasSessionHistory = !!history
-      dispatch.workspaceSyncThroughSeq = broker.prepareDelivery(run, promptEnvelope, signal, access)
-      const needsGrant = broker.needsSourceGrant(promptEnvelope, authorizedCutoffIds)
-      promptEnvelope.sourceGrant = needsGrant ? { runId: run.id, grant: generation } : undefined
-      if (promptEnvelope.sourceGrant) {
-        owner.sourceReader = new FrozenSourceReader(
-          promptEnvelope.sourceGrant,
-          run.sessionId,
-          this.core.conversations,
-          () => stillOwned() && !signal.aborted && this.ownsFrozenSourceRoot(run),
-          () => execution.promptEnvelope?.inputBatchRef?.id ?? promptEnvelope.inputBatchRef?.id,
-          {
-            agentId: run.agentId,
-            signal,
-            originalBatchId: originalInputBatch?.id,
-            authorizedCutoffIds,
-            images: this.core.images,
-            allowSessionSearch,
-            maxSearchSequence,
-            history,
-          },
-        )
-      }
       if (promptEnvelope.collaboration && !promptEnvelope.collaborationBasis) {
         promptEnvelope.collaborationBasis = await loadCollaborationBasis(
           this.core.conversations,
@@ -1269,7 +1238,6 @@ export class RunExecutor {
       const effectiveEffort = run.effort ?? resolvedRoleConfig.effort
       const effectiveSpeed = run.speed ?? resolvedRoleConfig.speed
 
-      const isSideChat = Boolean(runSession?.parentSessionId)
       const downgradedLead =
         effectiveRoleId === LEAD_ROLE_ID &&
         effectiveRoleCapability === 'write' &&
@@ -1284,10 +1252,9 @@ export class RunExecutor {
       const delegatedParentStrictFrozen =
         delegatedParentRun?.runPurpose === 'delegation_synthesis' &&
         this.core.conversations.delegationResumeFacts(delegatedParentRun.id).strictFrozenResume
-      const strictFrozenReadOnly =
+      const frozenByScope =
         execution.strictFrozenResume ||
         delegatedParentStrictFrozen ||
-        downgradedLead ||
         (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
         isDirectFrozenWorkflow ||
         Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID) ||
@@ -1295,6 +1262,44 @@ export class RunExecutor {
           delegatedWorkflow &&
           !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
         )
+      // A writer lease limits execution. Only freshness narrowing or a frozen scope limits history.
+      const strictFrozenReadOnly = frozenByScope || downgradedLead
+      const freshnessNarrowedSynthesis = writableSynthesis && run.turnWriteAccess === 'read_only'
+      const strictFrozenHistoryScope = frozenByScope || freshnessNarrowedSynthesis
+      const access = broker.historyAccess(
+        run,
+        promptEnvelope,
+        Boolean(runSession && !isSideChat),
+        run.fanoutBatchId && run.delegationId
+          ? this.core.delegations.fanoutContextCutoff(run.sessionId, run.fanoutBatchId)
+              ?.messageThroughSequence
+          : undefined,
+        strictFrozenHistoryScope,
+      )
+      const { history, allowSessionSearch, maxSearchSequence } = access
+      promptEnvelope.hasSessionHistory = !!history
+      dispatch.workspaceSyncThroughSeq = broker.prepareDelivery(run, promptEnvelope, signal, access)
+      const needsGrant = broker.needsSourceGrant(promptEnvelope, authorizedCutoffIds)
+      promptEnvelope.sourceGrant = needsGrant ? { runId: run.id, grant: generation } : undefined
+      if (promptEnvelope.sourceGrant) {
+        owner.sourceReader = new FrozenSourceReader(
+          promptEnvelope.sourceGrant,
+          run.sessionId,
+          this.core.conversations,
+          () => stillOwned() && !signal.aborted && this.ownsFrozenSourceRoot(run),
+          () => execution.promptEnvelope?.inputBatchRef?.id ?? promptEnvelope.inputBatchRef?.id,
+          {
+            agentId: run.agentId,
+            signal,
+            originalBatchId: originalInputBatch?.id,
+            authorizedCutoffIds,
+            images: this.core.images,
+            allowSessionSearch,
+            maxSearchSequence,
+            history,
+          },
+        )
+      }
       const effectiveRoleInstructions = buildRoleInstructions(
         resolvedRoleConfig.instructions,
         effectiveTurnWriteAccess === 'read_only' && !strictFrozenReadOnly && !run.delegationId,

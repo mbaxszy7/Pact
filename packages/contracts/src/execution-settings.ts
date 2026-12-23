@@ -7,6 +7,28 @@ export type AgentSpeed = z.infer<typeof agentSpeedSchema>
 export const sessionPermissionModeSchema = z.enum(['native', 'ask', 'auto', 'full'])
 export type SessionPermissionMode = z.infer<typeof sessionPermissionModeSchema>
 
+export const leadSwitchBlockReasonSchema = z.enum([
+  'active_lead_run',
+  'queued_lead_work',
+  'pending_permission_or_recovery',
+  'active_native_rebuild',
+  'active_collaboration_workflow',
+])
+export type LeadSwitchBlockReason = z.infer<typeof leadSwitchBlockReasonSchema>
+
+export const sessionLeadModelSaveInputSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    expectedRevision: z.number().int().positive().optional(),
+    model: z.string().trim().min(1).max(160).nullable(),
+    effort: z.string().trim().min(1).max(80).nullable(),
+  })
+  .refine((input) => input.model !== null || input.effort === null, {
+    message: 'A concrete effort requires a concrete model.',
+    path: ['effort'],
+  })
+export type SessionLeadModelSaveInput = z.infer<typeof sessionLeadModelSaveInputSchema>
+
 const digest = z.string().regex(/^[a-f0-9]{64}$/u)
 const nativeId = z.string().min(1).max(1024)
 export const runRequestedExecutionSettingsSchema = z.strictObject({

@@ -272,7 +272,7 @@ export function RoleEditorForm({
           <input
             id={`${idPrefix}-role-name`}
             type="text"
-            className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 text-body text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
+            className="mt-1 h-7 w-full rounded-[7px] border border-border bg-surface-raised px-2 text-caption text-primary outline-none transition-colors hover:border-border-strong focus:border-focus focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent disabled:cursor-not-allowed disabled:hover:border-border disabled:bg-surface-muted disabled:opacity-65"
             value={displayName}
             maxLength={MAX_ROLE_DISPLAY_NAME_CHARS}
             placeholder={t('role_editor.display_name_placeholder')}
@@ -289,7 +289,7 @@ export function RoleEditorForm({
           <input
             id={`${idPrefix}-role-slug`}
             type="text"
-            className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 font-mono text-code text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:bg-surface-muted disabled:opacity-65"
+            className="mt-1 h-7 w-full rounded-[7px] border border-border bg-surface-raised px-2 font-mono text-caption text-primary outline-none transition-colors hover:border-border-strong focus:border-focus focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent disabled:cursor-not-allowed disabled:hover:border-border disabled:bg-surface-muted disabled:opacity-65"
             value={slug}
             maxLength={32}
             placeholder={t('role_editor.slug_placeholder')}
@@ -317,7 +317,7 @@ export function RoleEditorForm({
         <input
           id={`${idPrefix}-role-specialty`}
           type="text"
-          className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 text-body text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
+          className="mt-1 h-7 w-full rounded-[7px] border border-border bg-surface-raised px-2 text-caption text-primary outline-none transition-colors hover:border-border-strong focus:border-focus focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent disabled:cursor-not-allowed disabled:hover:border-border disabled:bg-surface-muted disabled:opacity-65"
           value={specialty}
           maxLength={MAX_ROLE_SPECIALTY_CHARS}
           placeholder={t('role_editor.specialty_placeholder')}
@@ -333,7 +333,7 @@ export function RoleEditorForm({
         <legend className="text-caption font-medium text-secondary">
           {t('session_settings.access_level')}
         </legend>
-        <div className="inline-flex self-start rounded-control border border-border-strong bg-surface-muted p-0.5">
+        <div className="inline-flex self-start rounded-control border border-border bg-surface-muted p-0.5">
           <button
             type="button"
             className={`rounded-md px-3 py-1 text-caption font-medium transition-colors ${
@@ -376,7 +376,7 @@ export function RoleEditorForm({
           <input
             id={`${idPrefix}-role-scope`}
             type="text"
-            className="mt-1.5 h-9 w-full rounded-control border border-border-strong bg-surface-raised px-2.5 font-mono text-code text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
+            className="mt-1 h-7 w-full rounded-[7px] border border-border bg-surface-raised px-2 font-mono text-caption text-primary outline-none transition-colors hover:border-border-strong focus:border-focus focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent disabled:cursor-not-allowed disabled:hover:border-border disabled:bg-surface-muted disabled:opacity-65"
             value={writeScopeText}
             maxLength={MAX_WRITE_SCOPE_CHARS}
             placeholder="apps/desktop/src/renderer/**"
@@ -389,7 +389,7 @@ export function RoleEditorForm({
         </label>
       ) : null}
 
-      <div className={isCompact ? 'flex flex-col gap-2.5' : 'grid gap-2.5 sm:grid-cols-3'}>
+      <div className={isCompact ? 'flex flex-col gap-2' : 'grid gap-2.5 sm:grid-cols-3'}>
         <label className="block min-w-0 text-caption font-medium text-secondary">
           {t('session_settings.agent_cli')}
           <SettingsSelect
@@ -427,7 +427,11 @@ export function RoleEditorForm({
           </SettingsSelect>
         </label>
 
-        <div className={isCompact ? 'grid grid-cols-2 gap-2.5' : 'contents'}>
+        <div
+          className={
+            isCompact ? 'grid grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-2' : 'contents'
+          }
+        >
           <label className="block min-w-0 text-caption font-medium text-secondary">
             {t('session_settings.model')}
             <SettingsSelect
@@ -512,7 +516,7 @@ export function RoleEditorForm({
         <textarea
           id={`${idPrefix}-role-instructions`}
           rows={4}
-          className="mt-1.5 min-h-[84px] w-full resize-y rounded-control border border-border-strong bg-surface-raised px-2.5 py-2 font-mono text-code leading-relaxed text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:opacity-60"
+          className="mt-1 min-h-[84px] w-full resize-y rounded-[7px] border border-border bg-surface-raised px-2.5 py-2 font-mono text-caption leading-relaxed text-primary outline-none transition-colors hover:border-border-strong focus:border-focus focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent disabled:cursor-not-allowed disabled:hover:border-border disabled:bg-surface-muted disabled:opacity-65"
           value={instructions}
           placeholder={t('role_editor.instructions_placeholder')}
           disabled={disabled}

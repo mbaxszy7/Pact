@@ -316,6 +316,7 @@ describe('Agent Prompt envelope', () => {
       sessionId: 'session-1',
       contextMode: 'incremental_handoff',
       sourceGrant: { runId: 'run-1', grant: 'grant-1' },
+      allowSessionSearch: true,
       message: { id: 'msg-current', content: 'Audit the retry handler.' },
       comments: [],
       initialUserRequest: {
@@ -369,5 +370,27 @@ describe('Agent Prompt envelope', () => {
     expect(footer.handoffContext).toBeUndefined()
     expect(footer.handoffSpine).toBeUndefined()
     expect(containsPactPromptEnvelopeMarker('<pact_handoff_messages>')).toBe(true)
+
+    const withoutSearch = serializeAgentPromptEnvelope({
+      version: 'pact-agent-prompt-v1',
+      sessionId: 'session-1',
+      contextMode: 'incremental_handoff',
+      sourceGrant: { runId: 'run-1', grant: 'grant-1' },
+      allowSessionSearch: false,
+      message: { id: 'msg-current', content: 'Audit without search.' },
+      comments: [],
+      handoffEarlierOmittedCount: 3,
+      handoffSpine: [
+        {
+          messageId: 'msg-2',
+          sequence: 3,
+          speaker: 'claude',
+          chars: 500,
+          preview: 'Earlier turn',
+        },
+      ],
+    })
+    expect(withoutSearch).toContain('source="handoff_sources"')
+    expect(withoutSearch).not.toContain('source="search"')
   })
 })

@@ -80,8 +80,10 @@ export function DefaultPermissionCard({
               : t('session_settings.default_permission_all_readonly')}
           </p>
         </div>
-        <div className="-mt-1.5 w-48 shrink-0">
+        <div className="flex shrink-0">
           <SettingsSelect
+            inline
+            contentWidth
             id={`${idPrefix}-permission-select`}
             aria-label={t('session_settings.default_permission_aria')}
             value={effectivePermissionMode}

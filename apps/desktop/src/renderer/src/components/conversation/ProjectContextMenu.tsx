@@ -36,6 +36,7 @@ import {
   summarizeWorktreeDeliveryAction,
   type WorktreeDeliveryModalMode,
 } from '../project-file/WorktreeDeliveryBar'
+import { SettingsSelect } from '../settings/session/SettingsSelect'
 import { ScrollArea } from '../ui/ScrollArea'
 
 function focusMenu(menu: HTMLDivElement | null): void {
@@ -596,12 +597,13 @@ export function ProjectContextMenu({
                   <span>{t('conversation.project_menu.new_worktree')}</span>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
-                  <select
+                  <SettingsSelect
+                    size="sm"
+                    inline
                     aria-label={t('conversation.project_menu.base_branch_aria')}
                     value={newBaseRef}
                     disabled={loadingWorktrees || branchOptions.length === 0}
                     onChange={(event) => setNewBaseRef(event.target.value)}
-                    className="h-7 rounded-[6px] border border-border bg-surface-raised px-2 text-[11px] text-primary focus-visible:outline-2 focus-visible:outline-focus"
                   >
                     {branchOptions.length === 0 ? (
                       <option value="">{t('conversation.project_menu.base_head')}</option>
@@ -612,14 +614,14 @@ export function ProjectContextMenu({
                         </option>
                       ))
                     )}
-                  </select>
+                  </SettingsSelect>
                   <input
                     type="text"
                     aria-label={t('conversation.project_menu.new_branch_aria')}
                     value={newBranchName}
                     onChange={(event) => setNewBranchName(event.target.value)}
                     placeholder={t('conversation.project_menu.branch_auto_placeholder')}
-                    className="h-7 rounded-[6px] border border-border bg-surface-raised px-2 font-mono text-[11px] text-primary placeholder:text-tertiary focus-visible:outline-2 focus-visible:outline-focus"
+                    className="h-6 w-full min-w-0 rounded-[6px] border border-border/80 bg-surface-raised px-2 font-mono text-[11.5px] text-primary outline-none transition-colors hover:border-border-strong placeholder:text-tertiary focus:border-focus focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent"
                   />
                 </div>
                 <button

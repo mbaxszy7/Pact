@@ -21,6 +21,7 @@ import {
 import { VISION_IMAGE_BYTES, VISION_RESPONSE_BYTES, visionRegion } from '@pact/contracts/images'
 import { PactDatabase } from '@pact/persistence'
 import {
+  agentRuns,
   conversationMessages,
   conversationImageAssets,
   conversationMessageImages,
@@ -595,15 +596,44 @@ it('checks the Fork message link independently even when both sessions use the s
       roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
+  const forkRunId = randomUUID()
   db.drizzle
     .insert(conversationMessages)
     .values({
       id: messageId,
       sessionId,
+      runId: forkRunId,
       role: 'user',
       state: 'complete',
       content: 'Fork',
       sequence: 0,
+      createdAt,
+      updatedAt: createdAt,
+    })
+    .run()
+  db.drizzle
+    .insert(agentRuns)
+    .values({
+      id: forkRunId,
+      sessionId,
+      userMessageId: messageId,
+      agentId: 'codex',
+      roleId: 'lead',
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      contextMode: 'incremental_handoff',
+      turnWriteAccess: 'write',
+      status: 'completed',
+      attemptCount: 1,
+      nativeSessionId: 'fork-native-1',
+      nativeTurnId: 'fork-turn-1',
+      bindingGeneration: 1,
+      settingsRevision: 1,
+      permissionMode: 'ask',
+      handoffSourceIds: '[]',
+      handoffMessageCount: 0,
       createdAt,
       updatedAt: createdAt,
     })
