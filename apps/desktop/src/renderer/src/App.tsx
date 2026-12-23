@@ -215,6 +215,7 @@ function App(): React.JSX.Element {
       onRefreshRemoteCatalog: remoteControl.refreshRemoteHostCatalog,
     },
     (hostKey, updated) => syncOpenSessionSettingsRef.current(hostKey, updated),
+    notifications.showWarning,
   )
 
   const retainSelectedNavigation = useEffectEvent((id: string | undefined) => {
@@ -1741,6 +1742,7 @@ function App(): React.JSX.Element {
           renamingProjectId={projectCatalog.renamingProjectId}
           error={projectCatalog.error}
           sessionError={sessionWorkspace.error}
+          sessionSettingsError={sessionWorkspace.settingsError}
           updateAvailable={updates.state?.updateAvailable ?? false}
           agentClisAttention={localAgentClisAttention}
           remoteControlActive={Boolean(
@@ -1930,6 +1932,7 @@ function App(): React.JSX.Element {
           }
           onSessionSettingsOpenChange={(open) => {
             if (!open) {
+              sessionWorkspace.clearSettingsError?.()
               closeRightContext()
             } else {
               sessionSettings.setSessionSettingsOpen(true)

@@ -135,9 +135,13 @@ function WorkspaceContent({
           creating={props.creatingSession}
           error={props.sessionError}
           onCancel={props.onCancelSessionCreation}
-          onRetry={() =>
-            props.onStartSession(creatingProject.id, props.creatingGroupId, { forceForm: true })
-          }
+          onRetry={() => {
+            if (props.sessionWorkspace.checkingWrite) {
+              props.onRetrySessions()
+            } else {
+              props.onStartSession(creatingProject.id, props.creatingGroupId, { forceForm: true })
+            }
+          }}
           onCreate={(settings, worktree, options) =>
             props.onCreateSession(creatingProject.id, settings, worktree, options)
           }

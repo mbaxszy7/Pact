@@ -91,7 +91,6 @@ interface ProjectNavigationProps {
   workspace: SessionWorkspaceFlow
   navigationIntent?: NavigationIntent | undefined
   loading: boolean
-  error?: string | undefined
   adding: boolean
   archivingProjectId?: string | undefined
   renamingProjectId?: string | undefined
@@ -114,7 +113,6 @@ interface ProjectNavigationProps {
     | undefined
   onPinNotice?: ((message: string) => void) | undefined
   onCopyNotice?: ((message: string) => void) | undefined
-  onRetrySessions: () => void
   onStartSession: (
     projectId: string,
     groupId?: string,
@@ -211,7 +209,6 @@ export function ProjectNavigation({
   workspace,
   navigationIntent,
   loading,
-  error,
   adding,
   archivingProjectId,
   renamingProjectId,
@@ -232,7 +229,6 @@ export function ProjectNavigation({
   onOpenProjectDefaults,
   onPinNotice,
   onCopyNotice,
-  onRetrySessions,
   onStartSession,
   onSelectSession,
   onArchiveSession,
@@ -253,10 +249,6 @@ export function ProjectNavigation({
     session: CollaborationSession
     groupId: string | null
     placement?: SessionGroupPlacement | undefined
-  }>()
-  const [locationError, setLocationError] = useState<{
-    intent: NavigationIntent
-    message: string
   }>()
   const [dissolve, setDissolve] = useState<
     { phase: 'confirming'; group: SessionGroup } | { phase: 'refreshing' }
@@ -343,7 +335,6 @@ export function ProjectNavigation({
   ): Promise<void> => {
     const current = () => generation === intentGeneration.current
     if (!current()) return
-    setLocationError(undefined)
     try {
       const located = await workspace.locate(
         {
@@ -359,13 +350,13 @@ export function ProjectNavigation({
       window.clearTimeout(highlightTimer.current)
       highlightTimer.current = window.setTimeout(() => setHighlight(undefined), 1500)
     } catch (failure) {
-      if (current())
-        setLocationError({
-          intent,
-          message: saved
-            ? t('nav.saved_locate_failed')
-            : errorMessage(failure, t('nav.load_error_default')),
-        })
+      if (current()) {
+        const message = saved
+          ? t('nav.saved_locate_failed')
+          : errorMessage(failure, t('nav.load_error_default'))
+        if (onPinNotice) onPinNotice(message)
+        else setNotice({ message, visible: true })
+      }
     }
   }
 
@@ -375,7 +366,6 @@ export function ProjectNavigation({
     if (!intent) {
       if (previous) {
         intentGeneration.current++
-        setLocationError(undefined)
       }
       return
     }
@@ -1672,7 +1662,6 @@ export function ProjectNavigation({
                     onClick={() => {
                       if (row.pending) return
                       intentGeneration.current++
-                      setLocationError(undefined)
                       onSelectSession(session.id)
                     }}
                   >
@@ -1825,32 +1814,6 @@ export function ProjectNavigation({
         <output className={notice?.visible ? 'block px-2 text-secondary' : 'sr-only'}>
           {notice?.message}
         </output>
-        {(error || workspace.checkingWrite) && (
-          <div className="px-2 text-danger" role="alert">
-            <p>{error ?? t('nav.save_pending')}</p>
-            <button
-              className="underline underline-offset-2"
-              type="button"
-              onClick={onRetrySessions}
-            >
-              {workspace.checkingWrite
-                ? t('nav.check_saved_state')
-                : t('nav.retry_loading_sessions')}
-            </button>
-          </div>
-        )}
-        {locationError && (
-          <div className="px-2 text-danger" role="alert">
-            <p>{locationError.message}</p>
-            <button
-              className="underline underline-offset-2"
-              type="button"
-              onClick={() => void locate(locationError.intent)}
-            >
-              {t('nav.retry_locating_session')}
-            </button>
-          </div>
-        )}
       </div>
       <div className="mt-auto flex flex-col items-start gap-0.5 pt-1">
         <ProviderUsagePanel

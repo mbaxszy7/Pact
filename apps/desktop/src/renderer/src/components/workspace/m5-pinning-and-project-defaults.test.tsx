@@ -38,12 +38,14 @@ import {
   acceptSessionCatalogChange,
   installNavigationPages,
   PINNED,
+  removeDeletedSession,
   scopeKey,
   sessionScope,
   UNGROUPED,
   type SessionCatalogCache,
 } from './session-catalog-cache'
 import { SessionCreationView } from './SessionCreationView'
+import { useSessionWorkspace } from './useSessionWorkspace'
 
 afterEach(cleanup)
 
@@ -477,7 +479,6 @@ describe('M5-2: ProjectNavigation F1/F2 guards', () => {
             () => Promise<{ ok: false; error: { code: 'VALIDATION'; message: string } }>
           >()}
           onOpenSettings={vi.fn<() => void>()}
-          onRetrySessions={vi.fn<() => void>()}
           onStartSession={vi.fn<() => void>()}
           onSelectSession={vi.fn<() => void>()}
           onArchiveSession={vi.fn<() => void>()}
@@ -1003,7 +1004,6 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
           onArchiveProject={onArchiveProject}
           onRenameProject={onRenameProject}
           onOpenSettings={vi.fn<() => void>()}
-          onRetrySessions={vi.fn<() => void>()}
           onStartSession={vi.fn<() => void>()}
           onSelectSession={vi.fn<() => void>()}
           onArchiveSession={vi.fn<() => void>()}
@@ -1047,6 +1047,982 @@ describe('M5-2: ProjectDefaultsView & SessionCreationView', () => {
       if (originalOffsetHeight) {
         Object.defineProperty(HTMLElement.prototype, 'offsetHeight', originalOffsetHeight)
       }
+    }
+  })
+})
+
+describe('Sidebar error isolation and Load more cache/locate invariants (R01/R02/R03/R06)', () => {
+  it('isolates settingsError from sessionWorkspace.error, routes transient failures to onNotice, and renders zero sidebar error blocks (R01/R02/R03)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+    const s1 = makeSession(1)
+    const onNotice = vi.fn<(message: string) => void>()
+    const retiringError =
+      "Wait for the retiring role's background effects and turn status to settle before replacing it."
+    const originalPact = Reflect.get(window, 'pact')
+    Reflect.set(window, 'pact', {
+      getSessionPage: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: {
+          kind: 'page' as const,
+          projectId,
+          scope: UNGROUPED,
+          revision: 1,
+          groupRevision: 0,
+          sessions: [s1],
+          hasGroups: false,
+          hasPinned: false,
+        },
+      })),
+      saveSessionSettings: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: false as const,
+        error: { code: 'CONFLICT' as const, message: retiringError },
+      })),
+      saveSessionPermission: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: false as const,
+        error: { code: 'CONFLICT' as const, message: 'Permission save failed.' },
+      })),
+      getSessionSettings: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: false as const,
+        error: { code: 'CONFLICT' as const, message: 'Settings load failed.' },
+      })),
+      renameSession: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: false as const,
+        error: { code: 'CONFLICT' as const, message: 'Rename failed.' },
+      })),
+      createSessionGroup: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: false as const,
+        error: { code: 'CONFLICT' as const, message: 'Group create failed.' },
+      })),
+      getSessionGroups: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: {
+          kind: 'groups' as const,
+          projectId,
+          revision: 0,
+          groups: [],
+        },
+      })),
+      onSessionCatalogChanged: vi.fn<() => () => void>(() => () => undefined),
+    })
+
+    try {
+      const { result } = renderHook(
+        () =>
+          useSessionWorkspace(
+            true,
+            [project],
+            vi.fn<() => void>(),
+            undefined,
+            undefined,
+            undefined,
+            onNotice,
+          ),
+        { wrapper },
+      )
+
+      await waitFor(() => expect(result.current.catalog?.sessions).toHaveLength(1))
+
+      // 1. saveSettings failure populates ONLY settingsError, never sessionWorkspace.error.
+      await act(async () => {
+        await result.current.saveSettings(s1.id, appDefaultsSettings, 1)
+      })
+      expect(result.current.settingsError).toBe(retiringError)
+      expect(result.current.error).toBeUndefined()
+
+      // Closing Session settings clears settingsError immediately.
+      act(() => {
+        result.current.clearSettingsError?.()
+      })
+      expect(result.current.settingsError).toBeUndefined()
+
+      // 2. Transient actions (savePermission, rename, createGroup) notify via toast without polluting error/settingsError.
+      await act(async () => {
+        await result.current.savePermission({
+          sessionId: s1.id,
+          agentId: 'codex',
+          mode: 'auto',
+          expectedRevision: 1,
+          confirmedFullAccess: false,
+        })
+        await result.current.rename(s1.id, 'Updated')
+        await result.current.createGroup({
+          projectId,
+          groupId,
+          name: 'Work',
+          color: 'blue',
+        })
+      })
+      expect(onNotice).toHaveBeenCalledWith('Permission save failed.')
+      expect(onNotice).toHaveBeenCalledWith('Rename failed.')
+      expect(onNotice).toHaveBeenCalledWith('Group create failed.')
+      expect(result.current.error).toBeUndefined()
+      expect(result.current.settingsError).toBeUndefined()
+
+      // 3. ProjectNavigation never renders a red sidebar footer alert or "Retry loading Sessions".
+      const originalMatchMedia = window.matchMedia
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: vi.fn<(query: string) => MediaQueryList>(() => ({
+          matches: true,
+          media: '',
+          onchange: null,
+          addListener: vi.fn<() => void>(),
+          removeListener: vi.fn<() => void>(),
+          addEventListener: vi.fn<() => void>(),
+          removeEventListener: vi.fn<() => void>(),
+          dispatchEvent: vi.fn<() => boolean>(() => false),
+        })),
+      })
+      try {
+        render(
+          <ProjectNavigation
+            projects={[project]}
+            sessions={[s1]}
+            workspace={{ ...result.current, checkingWrite: true }}
+            loading={false}
+            adding={false}
+            settingsButtonRef={createRef<HTMLButtonElement>()}
+            onAddProject={vi.fn<() => void>()}
+            onArchiveProject={vi.fn<() => void>()}
+            onRenameProject={vi.fn<
+              () => Promise<{ ok: false; error: { code: 'VALIDATION'; message: string } }>
+            >()}
+            onOpenSettings={vi.fn<() => void>()}
+            onStartSession={vi.fn<() => void>()}
+            onSelectSession={vi.fn<() => void>()}
+            onArchiveSession={vi.fn<() => void>()}
+          />,
+        )
+        expect(screen.queryByRole('alert')).toBeNull()
+        expect(screen.queryByRole('button', { name: /Retry loading Sessions/iu })).toBeNull()
+      } finally {
+        Object.defineProperty(window, 'matchMedia', {
+          configurable: true,
+          value: originalMatchMedia,
+        })
+      }
+    } finally {
+      Reflect.set(window, 'pact', originalPact)
+    }
+  })
+
+  it('preserves expanded >5 session window on locate and clears stale nextCursor on unseen 6->5 archive/delete (R06)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+    const sessions = Array.from({ length: 8 }, (_, idx) => makeSession(8 - idx))
+    const locateSessionNavigation = vi.fn<() => Promise<unknown>>()
+    const originalPact = Reflect.get(window, 'pact')
+    Reflect.set(window, 'pact', {
+      getSessionPage: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: {
+          kind: 'page' as const,
+          projectId,
+          scope: UNGROUPED,
+          revision: 10,
+          groupRevision: 0,
+          sessions: sessions.slice(0, 5),
+          hasGroups: false,
+          hasPinned: false,
+          nextCursor: {
+            projectId,
+            scope: UNGROUPED,
+            revision: 10,
+            direction: 'older' as const,
+            id: sessions[4]!.id,
+            createdAt: sessions[4]!.createdAt,
+          },
+        },
+      })),
+      locateSessionNavigation,
+      onSessionCatalogChanged: vi.fn<() => () => void>(() => () => undefined),
+    })
+
+    try {
+      const { result } = renderHook(
+        () => useSessionWorkspace(true, [project], vi.fn<() => void>()),
+        { wrapper },
+      )
+      await waitFor(() => expect(result.current.catalog?.sessions).toHaveLength(5))
+
+      // A. Unseen 6th session archived (revision 11 > 10) marks the 5-item first-page window refresh: true.
+      const unseenSixth = sessions[5]!
+      acceptSessionCatalogChange(queryClient, {
+        kind: 'change',
+        revision: 11,
+        session: { ...unseenSixth, status: 'archived', archivedAt: '2026-12-08T01:00:00.000Z' },
+      })
+      const afterArchive = queryClient.getQueryData<SessionCatalogCache>(
+        sessionWorkspaceQueryKeys.catalog,
+      )
+      expect(afterArchive?.navigation?.projects[projectId]?.windows.ungrouped?.refresh).toBe(true)
+
+      // Reset clean 5-item window with nextCursor (revision 11) and test unseen 6th session permanently deleted (revision 12).
+      const resetCache = installNavigationPages(undefined, [
+        {
+          page: {
+            kind: 'page',
+            projectId,
+            scope: UNGROUPED,
+            revision: 11,
+            groupRevision: 0,
+            sessions: sessions.slice(0, 5),
+            hasGroups: false,
+            hasPinned: false,
+            nextCursor: {
+              projectId,
+              scope: UNGROUPED,
+              revision: 11,
+              direction: 'older',
+              id: sessions[4]!.id,
+              createdAt: sessions[4]!.createdAt,
+            },
+          },
+        },
+      ])
+      queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, resetCache)
+      removeDeletedSession(queryClient, {
+        sessionId: unseenSixth.id,
+        projectId,
+        groupId: null,
+        revision: 12,
+      })
+      const afterDelete = queryClient.getQueryData<SessionCatalogCache>(
+        sessionWorkspaceQueryKeys.catalog,
+      )
+      expect(afterDelete?.navigation?.projects[projectId]?.windows.ungrouped?.refresh).toBe(true)
+
+      // B. Expanded 7-item window (> 5): locate() on already-loaded session skips RPC & preserves all 7 items;
+      // archiving an unseen 8th session must NOT collapse the 7-item expanded window.
+      const expandedPage1 = installNavigationPages(undefined, [
+        {
+          page: {
+            kind: 'page',
+            projectId,
+            scope: UNGROUPED,
+            revision: 12,
+            groupRevision: 0,
+            sessions: sessions.slice(0, 5),
+            hasGroups: false,
+            hasPinned: false,
+            nextCursor: {
+              projectId,
+              scope: UNGROUPED,
+              revision: 12,
+              direction: 'older',
+              id: sessions[4]!.id,
+              createdAt: sessions[4]!.createdAt,
+            },
+          },
+        },
+      ])
+      const expanded7 = installNavigationPages(expandedPage1, [
+        {
+          direction: 'older',
+          page: {
+            kind: 'page',
+            projectId,
+            scope: UNGROUPED,
+            revision: 12,
+            groupRevision: 0,
+            sessions: sessions.slice(5, 7),
+            hasGroups: false,
+            hasPinned: false,
+            nextCursor: {
+              projectId,
+              scope: UNGROUPED,
+              revision: 12,
+              direction: 'older',
+              id: sessions[6]!.id,
+              createdAt: sessions[6]!.createdAt,
+            },
+          },
+        },
+      ])
+      queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, expanded7)
+
+      let located = false
+      await act(async () => {
+        located = await result.current.locate({ projectId, sessionId: sessions[1]!.id })
+      })
+      expect(located).toBe(true)
+      expect(locateSessionNavigation).not.toHaveBeenCalled()
+      const afterLocate = queryClient.getQueryData<SessionCatalogCache>(
+        sessionWorkspaceQueryKeys.catalog,
+      )
+      expect(afterLocate?.navigation?.projects[projectId]?.windows.ungrouped?.ids).toHaveLength(7)
+
+      // Archiving unseen 8th session does not mark >5 expanded window refresh: true.
+      acceptSessionCatalogChange(queryClient, {
+        kind: 'change',
+        revision: 13,
+        session: { ...sessions[7]!, status: 'archived', archivedAt: '2026-12-08T02:00:00.000Z' },
+      })
+      const afterUnseenArchiveOnExpanded = queryClient.getQueryData<SessionCatalogCache>(
+        sessionWorkspaceQueryKeys.catalog,
+      )
+      expect(
+        afterUnseenArchiveOnExpanded?.navigation?.projects[projectId]?.windows.ungrouped?.refresh,
+      ).toBeUndefined()
+    } finally {
+      Reflect.set(window, 'pact', originalPact)
+    }
+  })
+
+  it('bounds writeGroup UNCERTAIN readback without deadlock and surfaces Quick-Create UNCERTAIN in SessionCreationView (Finding 1a, 1c)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+    const projectWithDefaults: Project = { ...project, hasCustomSessionDefaults: true }
+    queryClient.setQueryData(projectCatalogQueryKeys.catalog, {
+      projects: [projectWithDefaults],
+      revision: 1,
+    })
+    const onNotice = vi.fn<(message: string) => void>()
+    const createSessionGroup = vi.fn<() => Promise<unknown>>()
+    const getSessionGroup = vi.fn<() => Promise<unknown>>()
+    const getSessionGroups = vi.fn<() => Promise<unknown>>(async () => ({
+      ok: true as const,
+      value: { kind: 'groups' as const, projectId, revision: 1, groups: [] },
+    }))
+    const createSession = vi.fn<() => Promise<unknown>>()
+    const getSessionCreationState = vi.fn<() => Promise<unknown>>()
+    const prepareSessionCreation = vi.fn<() => Promise<unknown>>()
+    const s1 = makeSession(1)
+    const originalPact = Reflect.get(window, 'pact')
+    Reflect.set(window, 'pact', {
+      getSessionPage: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: {
+          kind: 'page' as const,
+          projectId,
+          scope: UNGROUPED,
+          revision: 1,
+          groupRevision: 1,
+          sessions: [s1],
+          hasGroups: false,
+          hasPinned: false,
+        },
+      })),
+      createSessionGroup,
+      getSessionGroup,
+      getSessionGroups,
+      createSession,
+      getSessionCreationState,
+      prepareSessionCreation,
+      onSessionCatalogChanged: vi.fn<() => () => void>(() => () => undefined),
+    })
+
+    try {
+      const epochRef = { current: 0 }
+      const beginUserSelection = () => {
+        epochRef.current += 1
+        return epochRef.current
+      }
+      const setSelectedSessionId = vi.fn<() => void>()
+      const { result } = renderHook(
+        () => {
+          const sessionWorkspace = useSessionWorkspace(
+            true,
+            [projectWithDefaults],
+            vi.fn<() => void>(),
+            undefined,
+            undefined,
+            undefined,
+            onNotice,
+          )
+          const settingsFlow = useSessionSettingsFlow({
+            sessionWorkspace,
+            userSelectionEpochRef: epochRef,
+            beginUserSelection,
+            requestSessionLocation: vi.fn<() => void>(),
+            recordSessionOpened: vi.fn<() => void>(),
+            setSelectedProjectId: vi.fn<() => void>(),
+            setSelectedSessionId,
+            setSettingsPage: vi.fn<() => void>(),
+            setNativeAttentionOpen: vi.fn<() => void>(),
+            onPrepareCreation: vi.fn<() => void>(),
+            onPrepareSessionSettings: vi.fn<() => void>(),
+          })
+          return { sessionWorkspace, sessionSettings: settingsFlow }
+        },
+        { wrapper },
+      )
+      await waitFor(() => expect(result.current.sessionWorkspace.catalog?.sessions).toHaveLength(1))
+
+      // 1a. writeGroup UNCERTAIN with persistently failing reconcile releases write lock after bounded attempts.
+      createSessionGroup.mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: 'UNCERTAIN' as const, message: 'Group write dropped.' },
+      })
+      getSessionGroup.mockResolvedValue({
+        ok: false as const,
+        error: { code: 'INTERNAL' as const, message: 'Still settling.' },
+      })
+      await act(async () => {
+        const res = await result.current.sessionWorkspace.createGroup({
+          projectId,
+          groupId,
+          name: 'Sprint',
+          color: 'blue',
+        })
+        expect(res).toBeUndefined()
+      })
+      expect(getSessionGroup).toHaveBeenCalledTimes(3)
+      expect(result.current.sessionWorkspace.isWriteBusy?.()).toBe(false)
+      expect(result.current.sessionWorkspace.writingOrganization).toBe(false)
+      expect(onNotice).toHaveBeenCalled()
+
+      // Subsequent write succeeds cleanly (no permanent deadlock).
+      createSessionGroup.mockResolvedValueOnce({
+        ok: true as const,
+        value: {
+          kind: 'group-change' as const,
+          revision: 2,
+          group: {
+            id: groupId,
+            projectId,
+            name: 'Sprint',
+            color: 'blue' as const,
+            position: 0,
+            creationOrdinal: 1,
+            collapsed: false,
+            createdAt: '2026-12-08T00:00:00.000Z',
+            updatedAt: '2026-12-08T00:00:00.000Z',
+          },
+        } satisfies SessionGroupMutation,
+      })
+      let createdGroup: SessionGroupMutation | undefined
+      await act(async () => {
+        createdGroup = await result.current.sessionWorkspace.createGroup({
+          projectId,
+          groupId,
+          name: 'Sprint',
+          color: 'blue',
+        })
+      })
+      expect(createdGroup?.group?.id).toBe(groupId)
+
+      // 1c. Quick-Create UNCERTAIN (pending then present on retry) opens SessionCreationView without calling prepareCreation.
+      createSession.mockResolvedValueOnce({
+        ok: false as const,
+        error: { code: 'UNCERTAIN' as const, message: 'Create transport dropped.' },
+      })
+      getSessionCreationState
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: { state: 'pending' as const, revision: 2, catalogRevision: 2 },
+        })
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: { state: 'absent' as const, revision: 2, catalogRevision: 2 },
+        })
+      let quickRun!: Promise<void>
+      act(() => {
+        quickRun = result.current.sessionSettings.startSessionCreation(projectId)
+      })
+      await waitFor(() => expect(result.current.sessionWorkspace.checkingWrite).toBe(true))
+      expect(result.current.sessionSettings.creatingProjectId).toBe(projectId)
+      expect(prepareSessionCreation).not.toHaveBeenCalled()
+
+      act(() => {
+        result.current.sessionWorkspace.retry()
+      })
+      await act(async () => {
+        await quickRun
+      })
+      expect(result.current.sessionWorkspace.checkingWrite).toBe(false)
+      expect(result.current.sessionWorkspace.error).toBe('Create transport dropped.')
+      expect(result.current.sessionSettings.creatingProjectId).toBe(projectId)
+      expect(prepareSessionCreation).not.toHaveBeenCalled()
+    } finally {
+      Reflect.set(window, 'pact', originalPact)
+    }
+  })
+
+  it('converges stale-revision 7->6->5 overlap, concurrent loadGroups/multi-window drains, and local setSidebarHidden refresh (Finding 2)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+    const sessions = Array.from({ length: 7 }, (_, idx) => makeSession(7 - idx))
+    const pinnedSession: CollaborationSession = {
+      ...makeSession(20),
+      pinnedAt: '2026-12-08T00:20:00.000Z',
+    }
+    let pushHandler: ((event: unknown) => void) | undefined
+    let resolvePage1: ((value: unknown) => void) | undefined
+    let resolveGroups: ((value: unknown) => void) | undefined
+    const getSessionPage = vi.fn<(input: { scope: { kind: string } }) => Promise<unknown>>()
+    const getSessionGroups = vi.fn<() => Promise<unknown>>()
+    const resolveNativeSession = vi.fn<() => Promise<unknown>>()
+    const setSessionSidebarHidden = vi.fn<() => Promise<unknown>>()
+    const originalPact = Reflect.get(window, 'pact')
+
+    // Initial startup load: 5 active sessions + nextCursor at rev 10.
+    getSessionPage.mockResolvedValueOnce({
+      ok: true as const,
+      value: {
+        kind: 'page' as const,
+        projectId,
+        scope: UNGROUPED,
+        revision: 10,
+        groupRevision: 0,
+        sessions: sessions.slice(0, 5),
+        hasGroups: false,
+        hasPinned: false,
+        nextCursor: {
+          projectId,
+          scope: UNGROUPED,
+          revision: 10,
+          direction: 'older' as const,
+          id: sessions[4]!.id,
+          createdAt: sessions[4]!.createdAt,
+        },
+      },
+    })
+
+    Reflect.set(window, 'pact', {
+      getSessionPage,
+      getSessionGroups,
+      resolveNativeSession,
+      setSessionSidebarHidden,
+      onSessionCatalogChanged: vi.fn<(cb: (event: unknown) => void) => () => void>((cb) => {
+        pushHandler = cb
+        return () => {
+          pushHandler = undefined
+        }
+      }),
+    })
+
+    try {
+      const { result } = renderHook(
+        () => useSessionWorkspace(true, [project], vi.fn<() => void>()),
+        { wrapper },
+      )
+      await waitFor(() => expect(result.current.catalog?.sessions).toHaveLength(5))
+
+      // 2a. 7->6 (rev 11) starts in-flight P1; while P1 is in flight, 6->5 (rev 12) arrives ->
+      // P1 returning rev 11 must preserve refresh (refreshRevision=12) and immediately trigger P2 (rev 12, no nextCursor).
+      getSessionPage
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolvePage1 = resolve
+            }),
+        )
+        .mockResolvedValueOnce({
+          ok: true as const,
+          value: {
+            kind: 'page' as const,
+            projectId,
+            scope: UNGROUPED,
+            revision: 12,
+            groupRevision: 0,
+            sessions: sessions.slice(0, 5),
+            hasGroups: false,
+            hasPinned: false,
+          },
+        })
+
+      act(() => {
+        pushHandler?.({
+          kind: 'session-change',
+          change: {
+            kind: 'change',
+            revision: 11,
+            session: {
+              ...sessions[6]!,
+              status: 'archived',
+              archivedAt: '2026-12-08T01:00:00.000Z',
+            },
+          },
+        })
+      })
+      await waitFor(() => expect(resolvePage1).toBeDefined())
+
+      // 6->5 arrives while P1 is still in flight.
+      act(() => {
+        pushHandler?.({
+          kind: 'session-change',
+          change: {
+            kind: 'change',
+            revision: 12,
+            session: {
+              ...sessions[5]!,
+              status: 'archived',
+              archivedAt: '2026-12-08T01:01:00.000Z',
+            },
+          },
+        })
+      })
+
+      await act(async () => {
+        resolvePage1?.({
+          ok: true as const,
+          value: {
+            kind: 'page' as const,
+            projectId,
+            scope: UNGROUPED,
+            revision: 11,
+            groupRevision: 0,
+            sessions: sessions.slice(0, 5),
+            hasGroups: false,
+            hasPinned: false,
+            nextCursor: {
+              projectId,
+              scope: UNGROUPED,
+              revision: 11,
+              direction: 'older' as const,
+              id: sessions[4]!.id,
+              createdAt: sessions[4]!.createdAt,
+            },
+          },
+        })
+      })
+
+      await waitFor(() => {
+        const win = queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
+          ?.navigation?.projects[projectId]?.windows.ungrouped
+        expect(win?.revision).toBe(12)
+        expect(win?.nextCursor).toBeUndefined()
+        expect(win?.refresh).toBeUndefined()
+      })
+
+      // 2b. Concurrent loadGroups + multi-window [ungrouped, pinned] marked refresh serially drain without drops.
+      const multiCache = installNavigationPages(undefined, [
+        {
+          page: {
+            kind: 'page',
+            projectId,
+            scope: UNGROUPED,
+            revision: 12,
+            groupRevision: 1,
+            sessions: sessions.slice(0, 5),
+            hasGroups: true,
+            hasPinned: true,
+            nextCursor: {
+              projectId,
+              scope: UNGROUPED,
+              revision: 12,
+              direction: 'older',
+              id: sessions[4]!.id,
+              createdAt: sessions[4]!.createdAt,
+            },
+          },
+        },
+        {
+          page: {
+            kind: 'page',
+            projectId,
+            scope: PINNED,
+            revision: 12,
+            groupRevision: 1,
+            sessions: [pinnedSession],
+            hasGroups: true,
+            hasPinned: true,
+            nextCursor: {
+              projectId,
+              scope: PINNED,
+              revision: 12,
+              direction: 'older',
+              id: pinnedSession.id,
+              createdAt: pinnedSession.createdAt,
+              pinnedAt: pinnedSession.pinnedAt,
+            },
+          },
+        },
+      ])
+      queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, multiCache)
+      getSessionGroups.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveGroups = resolve
+          }),
+      )
+      getSessionPage.mockClear()
+      getSessionPage.mockImplementation(async (input) => ({
+        ok: true as const,
+        value: {
+          kind: 'page' as const,
+          projectId,
+          scope: input.scope,
+          revision: 13,
+          groupRevision: 2,
+          sessions: input.scope.kind === 'pinned' ? [pinnedSession] : sessions.slice(0, 5),
+          hasGroups: true,
+          hasPinned: true,
+        },
+      }))
+
+      act(() => {
+        pushHandler?.({
+          kind: 'session-deleted',
+          sessionId: sessions[5]!.id,
+          projectId,
+          groupId: null,
+          revision: 13,
+          groupRevision: 2,
+        })
+      })
+      await waitFor(() => expect(resolveGroups).toBeDefined())
+      await act(async () => {
+        resolveGroups?.({
+          ok: true as const,
+          value: { kind: 'groups' as const, projectId, revision: 2, groups: [] },
+        })
+      })
+      await waitFor(() => {
+        const navProj = queryClient.getQueryData<SessionCatalogCache>(
+          sessionWorkspaceQueryKeys.catalog,
+        )?.navigation?.projects[projectId]
+        expect(navProj?.windows.ungrouped?.revision).toBe(13)
+        expect(navProj?.windows.ungrouped?.nextCursor).toBeUndefined()
+        expect(navProj?.windows.pinned?.revision).toBe(13)
+        expect(navProj?.windows.pinned?.nextCursor).toBeUndefined()
+      })
+
+      // 2c. Local setSidebarHidden(unseen6th, true) triggers refresh after releasing writePending.
+      const beforeHide = installNavigationPages(undefined, [
+        {
+          page: {
+            kind: 'page',
+            projectId,
+            scope: UNGROUPED,
+            revision: 13,
+            groupRevision: 2,
+            sessions: sessions.slice(0, 5),
+            hasGroups: false,
+            hasPinned: false,
+            nextCursor: {
+              projectId,
+              scope: UNGROUPED,
+              revision: 13,
+              direction: 'older',
+              id: sessions[4]!.id,
+              createdAt: sessions[4]!.createdAt,
+            },
+          },
+        },
+      ])
+      queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, beforeHide)
+      const hiddenTarget = sessions[5]!
+      resolveNativeSession.mockResolvedValueOnce({
+        ok: true as const,
+        value: { kind: 'change' as const, revision: 13, groupRevision: 2, session: hiddenTarget },
+      })
+      setSessionSidebarHidden.mockResolvedValueOnce({
+        ok: true as const,
+        value: {
+          kind: 'change' as const,
+          revision: 14,
+          groupRevision: 2,
+          session: { ...hiddenTarget, sidebarHidden: true },
+        },
+      })
+      getSessionPage.mockResolvedValueOnce({
+        ok: true as const,
+        value: {
+          kind: 'page' as const,
+          projectId,
+          scope: UNGROUPED,
+          revision: 14,
+          groupRevision: 2,
+          sessions: sessions.slice(0, 5),
+          hasGroups: false,
+          hasPinned: false,
+        },
+      })
+      await act(async () => {
+        await result.current.setSidebarHidden(hiddenTarget.id, true)
+      })
+      await waitFor(() => {
+        const win = queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
+          ?.navigation?.projects[projectId]?.windows.ungrouped
+        expect(win?.revision).toBe(14)
+        expect(win?.nextCursor).toBeUndefined()
+      })
+    } finally {
+      Reflect.set(window, 'pact', originalPact)
+    }
+  })
+
+  it('orders equal-createdAt ungrouped sessions by SQLite BINARY codepoint descending (Finding 3)', () => {
+    const queryClient = new QueryClient()
+    const ts = '2026-12-08T00:00:00.000Z'
+    const makeSameTime = (id: string): CollaborationSession => ({
+      ...makeSession(1),
+      id,
+      title: id,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+    // UTF-16/BINARY descending order: 's_1' (95) > 's-2' (45) > 'a' (97? Wait: 's'=115 > 'a'=97 > 'A'=65)
+    // Specifically: 's_1' (115,95) > 's-2' (115,45) > 'a' (97) > 'A' (65).
+    const sUnderscore = makeSameTime('s_1')
+    const sHyphen = makeSameTime('s-2')
+    const sLower = makeSameTime('a')
+    const sUpper = makeSameTime('A')
+
+    const initial = installNavigationPages(undefined, [
+      {
+        page: {
+          kind: 'page',
+          projectId,
+          scope: UNGROUPED,
+          revision: 5,
+          groupRevision: 0,
+          sessions: [sHyphen, sLower],
+          hasGroups: false,
+          hasPinned: false,
+          nextCursor: {
+            projectId,
+            scope: UNGROUPED,
+            revision: 5,
+            direction: 'older',
+            id: sLower.id,
+            createdAt: ts,
+          },
+        },
+      },
+    ])
+    queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, initial)
+
+    // 's_1' sorts before 's-2' in BINARY ('_'=95 > '-'=45) -> inserted at index 0.
+    acceptSessionCatalogChange(queryClient, { kind: 'change', revision: 6, session: sUnderscore })
+    // 'A' (65) sorts after 'a' (97) in BINARY -> belongsAfterPage=true when nextCursor is present -> NOT prepended!
+    acceptSessionCatalogChange(queryClient, { kind: 'change', revision: 7, session: sUpper })
+
+    const ids = queryClient.getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
+      ?.navigation?.projects[projectId]?.windows.ungrouped?.ids
+    expect(ids).toEqual(['s_1', 's-2', 'a'])
+  })
+
+  it('drops stale loadSettings/saveSettings rejections after clearSettingsError, drawer close, or host switch (Finding 4)', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+    const s1 = makeSession(1)
+    let activeHostKey = 'local'
+    let rejectSave: ((error: Error) => void) | undefined
+    let rejectLoad: ((error: Error) => void) | undefined
+    const originalPact = Reflect.get(window, 'pact')
+    Reflect.set(window, 'pact', {
+      getSessionPage: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: {
+          kind: 'page' as const,
+          projectId,
+          scope: UNGROUPED,
+          revision: 1,
+          groupRevision: 0,
+          sessions: [s1],
+          hasGroups: false,
+          hasPinned: false,
+        },
+      })),
+      saveSessionSettings: vi.fn<() => Promise<unknown>>(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectSave = reject
+          }),
+      ),
+      getSessionSettings: vi.fn<() => Promise<unknown>>(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectLoad = reject
+          }),
+      ),
+      onSessionCatalogChanged: vi.fn<() => () => void>(() => () => undefined),
+    })
+
+    try {
+      const epochRef = { current: 0 }
+      const { result, rerender } = renderHook(
+        () => {
+          const sessionWorkspace = useSessionWorkspace(
+            true,
+            [project],
+            vi.fn<() => void>(),
+            undefined,
+            {
+              isRemoteActive: activeHostKey.startsWith('remote:'),
+              activeHostKey,
+              getActiveHostKey: () => activeHostKey,
+              onRemoteSessionChange: vi.fn<() => void>(),
+              onRemoteSessionDeleted: vi.fn<() => void>(),
+            },
+          )
+          const settingsFlow = useSessionSettingsFlow({
+            sessionWorkspace,
+            userSelectionEpochRef: epochRef,
+            beginUserSelection: () => ++epochRef.current,
+            requestSessionLocation: vi.fn<() => void>(),
+            recordSessionOpened: vi.fn<() => void>(),
+            setSelectedProjectId: vi.fn<() => void>(),
+            setSelectedSessionId: vi.fn<() => void>(),
+            setSettingsPage: vi.fn<() => void>(),
+            setNativeAttentionOpen: vi.fn<() => void>(),
+            onPrepareCreation: vi.fn<() => void>(),
+            onPrepareSessionSettings: vi.fn<() => void>(),
+          })
+          return { sessionWorkspace, sessionSettings: settingsFlow }
+        },
+        { wrapper },
+      )
+      await waitFor(() => expect(result.current.sessionWorkspace.catalog?.sessions).toHaveLength(1))
+
+      // 4a. Closing Session settings while saveSettings is in flight invalidates epoch -> late rejection ignored.
+      let savePromise!: Promise<unknown>
+      act(() => {
+        savePromise = result.current.sessionWorkspace.saveSettings(s1.id, {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        })
+      })
+      await waitFor(() => expect(rejectSave).toBeDefined())
+      act(() => {
+        result.current.sessionSettings.setSessionSettingsOpen(false)
+      })
+      await act(async () => {
+        rejectSave?.(new Error('Late save failure after drawer closed'))
+        await savePromise
+      })
+      expect(result.current.sessionWorkspace.settingsError).toBeUndefined()
+
+      // 4b. Switching host while loadSettings is in flight ignores late rejection.
+      let loadPromise!: Promise<unknown>
+      act(() => {
+        loadPromise = result.current.sessionWorkspace.loadSettings(s1.id)
+      })
+      await waitFor(() => expect(rejectLoad).toBeDefined())
+      activeHostKey = 'remote:host-1'
+      rerender()
+      await act(async () => {
+        rejectLoad?.(new Error('Late load failure after host switch'))
+        await loadPromise
+      })
+      expect(result.current.sessionWorkspace.settingsError).toBeUndefined()
+    } finally {
+      Reflect.set(window, 'pact', originalPact)
     }
   })
 })

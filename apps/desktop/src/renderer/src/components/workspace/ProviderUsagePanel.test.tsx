@@ -527,7 +527,6 @@ describe('ProviderUsagePanel & useProviderUsage', () => {
         onArchiveProject={vi.fn<() => void>()}
         onRenameProject={vi.fn<() => Promise<{ ok: true; value: never }>>()}
         onOpenSettings={vi.fn<() => void>()}
-        onRetrySessions={vi.fn<() => void>()}
         onStartSession={vi.fn<() => void>()}
         onSelectSession={vi.fn<() => void>()}
         onArchiveSession={vi.fn<() => void>()}

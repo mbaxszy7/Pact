@@ -163,6 +163,7 @@ export interface WorkspaceViewProps {
   renamingProjectId?: string | undefined
   error?: string | undefined
   sessionError?: string | undefined
+  sessionSettingsError?: string | undefined
   updateAvailable?: boolean
   agentClisAttention?: boolean
   remoteControlActive?: boolean
@@ -1643,7 +1644,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         }
         loading={props.sessionSettingsLoading}
         saving={props.savingSessionSettings}
-        error={props.sessionError}
+        error={props.sessionSettingsError}
         isGitProject={selectedProject?.kind === 'git'}
         liveLeadPermissionMode={selectedSession.settings.lead.permissionMode}
         onClose={closeInspector}
@@ -1792,7 +1793,6 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               workspace={props.sessionWorkspace}
               navigationIntent={props.navigationIntent}
               loading={props.loading || props.sessionsLoading}
-              error={props.sessionError}
               adding={props.adding}
               archivingProjectId={props.archivingProjectId}
               renamingProjectId={props.renamingProjectId}
@@ -1810,7 +1810,6 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               onOpenProjectDefaults={props.onOpenProjectDefaults}
               onPinNotice={props.onNotice}
               onCopyNotice={props.onCopyNotice}
-              onRetrySessions={props.onRetrySessions}
               onStartSession={props.onStartSession}
               onSelectSession={props.onSelectSession}
               onArchiveSession={props.onArchiveSession}
