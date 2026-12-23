@@ -20,6 +20,7 @@ import {
 import {
   activitySegmentKey,
   collectActiveProtectedSegmentKeys,
+  conversationWindowEndOrder,
   mergeActivityPage,
   mergeConversationPatch,
   mergeMessagePage,
@@ -28,6 +29,7 @@ import {
   pruneResidentActivityState,
   windowFromPage,
 } from './conversation-window'
+import { projectConversationTranscriptRows } from './transcript-row-projection'
 
 describe('native rebuild projection', () => {
   it('retains an unbound candidate across cold pages and patches without inventing a binding', () => {
@@ -2221,5 +2223,459 @@ describe('turn timeline historical merge guards', () => {
         },
       }),
     ).toBeUndefined()
+  })
+
+  it('merges forward newer pages with <= 100 head eviction, live tail reconnection, and pinned sourceMessageId deferredAnswer', () => {
+    const firstChunk = Array.from({ length: 80 }, (_, index) => message(index))
+    const p0 = page(firstChunk, { observationSequence: 10, hasOlder: false, hasNewer: true })
+    const w0 = windowFromPage(p0)
+    expect(conversationWindowEndOrder(w0)).toEqual({
+      sequence: 79,
+      rank: 1,
+      id: firstChunk[79]!.id,
+    })
+
+    // Sliding forward by 35 messages exceeds CONVERSATION_WINDOW_MESSAGES (100), evicting 15 from head.
+    const nextChunk = Array.from({ length: 35 }, (_, index) => message(80 + index))
+    const p1 = page(nextChunk, { observationSequence: 11, hasOlder: true, hasNewer: false })
+    const w1 = mergeMessagePage(w0, p1, 'newer')
+    expect(w1.view.messages).toHaveLength(CONVERSATION_WINDOW_MESSAGES)
+    expect(w1.view.messages[0]?.sequence).toBe(15)
+    expect(w1.view.messages.at(-1)?.sequence).toBe(114)
+    expect(w1.hasOlder).toBe(true)
+    expect(w1.hasNewer).toBe(false)
+
+    // Pinned sourceMessageId blocking a newer reply in the same reply slot keeps hasNewer=true until evicted.
+    const userMsg = message(200)
+    const oldReply: ConversationMessage = {
+      ...message(201),
+      role: 'assistant',
+      agentId: 'codex',
+      replyToMessageId: userMsg.id,
+      state: 'incomplete',
+      content: 'Old pinned source',
+    }
+    const replacementReply: ConversationMessage = {
+      ...message(202),
+      role: 'assistant',
+      agentId: 'codex',
+      replyToMessageId: userMsg.id,
+      state: 'incomplete',
+      content: 'Newer replacement reply',
+    }
+    const pinnedPage = page([userMsg, oldReply], {
+      observationSequence: 20,
+      hasOlder: false,
+      hasNewer: true,
+    })
+    pinnedPage.sourceMessageId = oldReply.id
+    const wPinned = windowFromPage(pinnedPage)
+    const newerWithReplacement = page([replacementReply], {
+      observationSequence: 21,
+      hasOlder: true,
+      hasNewer: false,
+    })
+    const wDeferred = mergeMessagePage(wPinned, newerWithReplacement, 'newer')
+    expect(wDeferred.sourceMessageId).toBe(oldReply.id)
+    expect(wDeferred.view.messages.some((m) => m.id === oldReply.id)).toBe(true)
+    expect(wDeferred.view.messages.some((m) => m.id === replacementReply.id)).toBe(false)
+    expect(wDeferred.hasNewer).toBe(true)
+
+    // Once head eviction pushes oldReply out of the 100-message window, sourceMessageId releases cleanly.
+    const tailFill = Array.from({ length: 100 }, (_, i) => message(203 + i))
+    const wReleased = mergeMessagePage(
+      wDeferred,
+      page(tailFill, { observationSequence: 22, hasOlder: true, hasNewer: false }),
+      'newer',
+    )
+    expect(wReleased.sourceMessageId).toBeUndefined()
+    expect(wReleased.hasOlder).toBe(true)
+    expect(wReleased.hasNewer).toBe(false)
+  })
+
+  it('evicts settled historical fanoutBatches & terminalPreStartDelegations sharing rootUserMessageId when unanchored (eb4d6138), while retaining retryable resumeFailedAt batches', () => {
+    const rootUser = message(0)
+    const oldParentRunId = crypto.randomUUID()
+    const oldSpecRunId = crypto.randomUUID()
+    const latestLeadRunId = crypto.randomUUID()
+    const settledBatchId = crypto.randomUUID()
+    const retryableBatchId = crypto.randomUUID()
+    const blockedRetryBatchId = crypto.randomUUID()
+
+    const mkRun = (id: string, extras?: Partial<AgentRun>): AgentRun => ({
+      id,
+      sessionId,
+      userMessageId: rootUser.id,
+      agentId: 'claude',
+      status: 'completed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      contextMode: 'incremental_handoff',
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      ...extras,
+    })
+    const oldParentRun = mkRun(oldParentRunId)
+    const oldSpecRun = mkRun(oldSpecRunId, {
+      roleId: 'role-audit',
+      roleSlug: 'audit',
+      delegationId: crypto.randomUUID(),
+      fanoutBatchId: settledBatchId,
+      status: 'failed',
+      failureKind: 'agent_process_crash',
+    })
+    const latestLeadRun = mkRun(latestLeadRunId, {
+      workspaceChanges: {
+        id: crypto.randomUUID(),
+        runId: latestLeadRunId,
+        sessionId,
+        projectId: crypto.randomUUID(),
+        agentId: 'claude',
+        state: 'ready',
+        revision: 1,
+        fileCount: 1,
+        additions: 1,
+        deletions: 0,
+        undoUnavailableReason: null,
+        createdAt: timestamp,
+        finalizedAt: timestamp,
+      },
+      dispatchPhase: 'ended',
+    })
+
+    const settledBatch: FanoutBatchProjection = {
+      batchId: settledBatchId,
+      parentRunId: oldParentRunId,
+      rootUserMessageId: rootUser.id,
+      members: [
+        {
+          delegationId: oldSpecRun.delegationId!,
+          ordinal: 1,
+          roleSlug: 'audit',
+          agentId: 'claude',
+          status: 'failed',
+          specialistRunId: oldSpecRunId,
+          canSkip: false,
+        },
+      ],
+    }
+    const retryableBatch: FanoutBatchProjection = {
+      batchId: retryableBatchId,
+      parentRunId: crypto.randomUUID(),
+      rootUserMessageId: rootUser.id,
+      members: [
+        {
+          delegationId: crypto.randomUUID(),
+          ordinal: 1,
+          roleSlug: 'reviewer',
+          agentId: 'claude',
+          status: 'completed',
+          resumeFailedAt: timestamp,
+          retryBlockedByBatch: false,
+          canSkip: false,
+        },
+      ],
+    }
+    const blockedRetryBatch: FanoutBatchProjection = {
+      batchId: blockedRetryBatchId,
+      parentRunId: crypto.randomUUID(),
+      rootUserMessageId: rootUser.id,
+      members: [
+        {
+          delegationId: crypto.randomUUID(),
+          ordinal: 1,
+          roleSlug: 'reviewer',
+          agentId: 'claude',
+          status: 'completed',
+          resumeFailedAt: timestamp,
+          retryBlockedByBatch: true,
+          canSkip: false,
+        },
+      ],
+    }
+    const preStartTerminal: RoleDelegationSummary = {
+      id: crypto.randomUUID(),
+      sessionId,
+      rootUserMessageId: rootUser.id,
+      parentRunId: oldParentRunId,
+      targetRoleId: 'role-audit',
+      targetRoleSlug: 'audit',
+      targetRoleDisplayName: 'Audit',
+      targetRoleRevision: 1,
+      targetAgentId: 'claude',
+      goal: 'Old pre-start declined',
+      doneCriteria: 'Done',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'declined',
+      turnSequenceOrdinal: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+
+    // Window starts with rootUser + oldParent message so everything is initially anchored.
+    const oldParentMsg: ConversationMessage = {
+      ...message(1),
+      role: 'assistant',
+      agentId: 'claude',
+      runId: oldParentRunId,
+      replyToMessageId: rootUser.id,
+    }
+    const initPage = page([rootUser, oldParentMsg], {
+      observationSequence: 1,
+      hasOlder: false,
+      hasNewer: true,
+    })
+    initPage.runs = [oldParentRun, oldSpecRun, latestLeadRun]
+    initPage.header.latestRun = latestLeadRun
+    initPage.fanoutBatches = [settledBatch, retryableBatch, blockedRetryBatch]
+    initPage.terminalPreStartDelegations = [preStartTerminal]
+    initPage.runArtifacts = [
+      {
+        userMessageId: rootUser.id,
+        agentId: 'claude',
+        latestRunId: latestLeadRunId,
+        totalCount: 1,
+      },
+    ]
+    const w0 = windowFromPage(initPage)
+    expect(w0.view.fanoutBatches?.map((b) => b.batchId)).toEqual(
+      expect.arrayContaining([settledBatchId, retryableBatchId, blockedRetryBatchId]),
+    )
+    expect(w0.view.terminalPreStartDelegations).toHaveLength(1)
+
+    // Scroll forward via `newer` past 100 messages: rootUser and oldParentMsg are evicted,
+    // while the newest Lead reply STILL shares replyToMessageId = rootUser.id & runArtifacts.
+    const filler = Array.from({ length: 99 }, (_, i) => message(10 + i))
+    const tailLeadMsg: ConversationMessage = {
+      ...message(120),
+      role: 'assistant',
+      agentId: 'claude',
+      runId: latestLeadRunId,
+      replyToMessageId: rootUser.id,
+    }
+    const newerPage = page([...filler, tailLeadMsg], {
+      observationSequence: 2,
+      hasOlder: true,
+      hasNewer: false,
+    })
+    newerPage.runs = [latestLeadRun]
+    newerPage.header.latestRun = latestLeadRun
+    const wNewer = mergeMessagePage(w0, newerPage, 'newer')
+    expect(wNewer.view.messages.some((m) => m.id === rootUser.id)).toBe(false)
+    expect(wNewer.view.fanoutBatches?.some((b) => b.batchId === settledBatchId)).toBe(false)
+    expect(wNewer.view.fanoutBatches?.some((b) => b.batchId === blockedRetryBatchId)).toBe(false)
+    // Retryable resumeFailedAt batch without retryBlockedByBatch stays retained as live!
+    expect(wNewer.view.fanoutBatches?.some((b) => b.batchId === retryableBatchId)).toBe(true)
+    expect(wNewer.view.terminalPreStartDelegations).toBeUndefined()
+    expect(wNewer.view.runs.some((r) => r.id === oldSpecRunId)).toBe(false)
+
+    // Same invariant holds across mergeConversationPatch at the live tail when new messages push rootUser out.
+    let wPatched = windowFromPage({ ...initPage, hasNewer: false })
+    wPatched = mergeConversationPatch(wPatched, {
+      ...patch(2),
+      messages: [...filler, tailLeadMsg].map((m) => ({
+        mode: 'replace' as const,
+        message: m,
+        text: m.content,
+        hasComments: false,
+      })),
+      runs: [latestLeadRun],
+      latestRunId: latestLeadRunId,
+    }).window
+    expect(wPatched.view.messages.some((m) => m.id === rootUser.id)).toBe(false)
+    expect(wPatched.view.fanoutBatches?.some((b) => b.batchId === settledBatchId)).toBe(false)
+    expect(wPatched.view.fanoutBatches?.some((b) => b.batchId === blockedRetryBatchId)).toBe(false)
+    expect(wPatched.view.fanoutBatches?.some((b) => b.batchId === retryableBatchId)).toBe(true)
+    expect(wPatched.view.terminalPreStartDelegations).toBeUndefined()
+
+    // Conversely, when rootUser is evicted but oldParentMsg remains in window, settledBatch
+    // stays anchored via parentRunId and its zero-output failed specialistRunId stays inspectable.
+    const parentAnchoredPage = page([oldParentMsg, tailLeadMsg], {
+      observationSequence: 3,
+      hasOlder: true,
+      hasNewer: false,
+    })
+    parentAnchoredPage.runs = [oldParentRun, oldSpecRun, latestLeadRun]
+    parentAnchoredPage.fanoutBatches = [settledBatch]
+    const wParentAnchored = windowFromPage(parentAnchoredPage)
+    expect(wParentAnchored.view.fanoutBatches?.some((b) => b.batchId === settledBatchId)).toBe(true)
+    expect(wParentAnchored.view.runs.some((r) => r.id === oldSpecRunId)).toBe(true)
+  })
+
+  it('retains standalone zero-output failed specialist via parentRunId across Stage 2 -> Stage 3 until both rootUser and parentRunId leave the window (R17)', () => {
+    const rootUser = message(0, 'Initial request')
+    const oldParentRunId = crypto.randomUUID()
+    const standaloneSpecRunId = crypto.randomUUID()
+    const standaloneDelegationId = crypto.randomUUID()
+    const latestLeadRunId = crypto.randomUUID()
+
+    const oldParentRun: AgentRun = {
+      id: oldParentRunId,
+      sessionId,
+      userMessageId: rootUser.id,
+      agentId: 'claude',
+      model: 'claude-opus-4-6',
+      effort: 'high',
+      contextMode: 'incremental_handoff',
+      status: 'completed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const standaloneSpecRun: AgentRun = {
+      id: standaloneSpecRunId,
+      sessionId,
+      userMessageId: rootUser.id,
+      agentId: 'claude',
+      model: 'claude-opus-4-6',
+      effort: 'high',
+      roleId: 'role-reviewer',
+      roleSlug: 'reviewer',
+      roleDisplayName: 'Reviewer',
+      delegationId: standaloneDelegationId,
+      runPurpose: 'delegated_specialist',
+      contextMode: 'incremental_handoff',
+      status: 'failed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const standaloneDelegation: RoleDelegationSummary = {
+      id: standaloneDelegationId,
+      sessionId,
+      rootUserMessageId: rootUser.id,
+      parentRunId: oldParentRunId,
+      specialistRunId: standaloneSpecRunId,
+      targetRoleId: 'role-reviewer',
+      targetRoleSlug: 'reviewer',
+      targetRoleDisplayName: 'Reviewer',
+      targetRoleRevision: 1,
+      targetAgentId: 'claude',
+      goal: 'Check edge case',
+      doneCriteria: 'Report findings',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'failed',
+      turnSequenceOrdinal: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+    const latestLeadRun: AgentRun = {
+      id: latestLeadRunId,
+      sessionId,
+      userMessageId: rootUser.id,
+      agentId: 'claude',
+      model: 'claude-opus-4-6',
+      effort: 'high',
+      contextMode: 'incremental_handoff',
+      status: 'completed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    }
+
+    const oldParentMsg: ConversationMessage = {
+      ...message(1, 'Lead parent answer'),
+      role: 'assistant',
+      agentId: 'claude',
+      runId: oldParentRunId,
+      replyToMessageId: rootUser.id,
+    }
+    const middleMsg = message(2, 'Follow-up turn')
+    const tailLeadMsg: ConversationMessage = {
+      ...message(3, 'Latest Lead answer'),
+      role: 'assistant',
+      agentId: 'claude',
+      runId: latestLeadRunId,
+      replyToMessageId: middleMsg.id,
+    }
+
+    // 1. Direct cold windowFromPage where rootUser is outside the window but oldParentMsg is resident.
+    const parentOnlyPage = page([oldParentMsg, middleMsg, tailLeadMsg], {
+      observationSequence: 1,
+      hasOlder: true,
+      hasNewer: false,
+    })
+    parentOnlyPage.runs = [oldParentRun, standaloneSpecRun, latestLeadRun]
+    parentOnlyPage.pageDelegations = [standaloneDelegation]
+    const wCold = windowFromPage(parentOnlyPage)
+    expect(wCold.view.runs.some((r) => r.id === standaloneSpecRunId)).toBe(true)
+    expect(wCold.view.delegations?.some((d) => d.id === standaloneDelegationId)).toBe(true)
+
+    const coldRows = projectConversationTranscriptRows({
+      snapshot: wCold.view,
+      messageMeta: wCold.messageMeta,
+      sourceMessageId: wCold.sourceMessageId,
+      runArtifacts: wCold.runArtifacts,
+      activeRun: undefined,
+      activeRunHasMessage: false,
+      runsById: new Map(wCold.view.runs.map((r) => [r.id, r])),
+      isSideChat: false,
+      workflowRestartPaused: false,
+      hasNewerHistory: wCold.hasNewer,
+    })
+    const parentRowIdx = coldRows.findIndex((row) => row.message?.id === oldParentMsg.id)
+    const specRowIdx = coldRows.findIndex((row) => row.run?.id === standaloneSpecRunId)
+    expect(parentRowIdx).toBeGreaterThanOrEqual(0)
+    expect(specRowIdx).toBe(parentRowIdx + 1)
+
+    // 2. Sliding forward via mergeMessagePage('newer'): rootUser evicted, oldParentMsg still resident (99 newer msgs).
+    const startPage = page([rootUser, oldParentMsg], {
+      observationSequence: 1,
+      hasOlder: false,
+      hasNewer: true,
+    })
+    startPage.runs = [oldParentRun, standaloneSpecRun]
+    startPage.pageDelegations = [standaloneDelegation]
+    const wStart = windowFromPage(startPage)
+    const ninetyNineFillers = Array.from({ length: 99 }, (_, i) => message(10 + i))
+    const slideKeepParentPage = page(ninetyNineFillers, {
+      observationSequence: 2,
+      hasOlder: true,
+      hasNewer: false,
+    })
+    slideKeepParentPage.runs = []
+    const wKeepParent = mergeMessagePage(wStart, slideKeepParentPage, 'newer')
+    expect(wKeepParent.view.messages.some((m) => m.id === rootUser.id)).toBe(false)
+    expect(wKeepParent.view.messages.some((m) => m.id === oldParentMsg.id)).toBe(true)
+    expect(wKeepParent.view.runs.some((r) => r.id === standaloneSpecRunId)).toBe(true)
+    expect(wKeepParent.view.delegations?.some((d) => d.id === standaloneDelegationId)).toBe(true)
+
+    // 3. Live patch adding 1 more message evicts oldParentMsg too -> both run and delegation are evicted.
+    const evictParentPatch = mergeConversationPatch(wKeepParent, {
+      ...patch(3),
+      messages: [
+        {
+          mode: 'replace' as const,
+          message: message(200, 'Pushes parent out'),
+          text: 'Pushes parent out',
+          hasComments: false,
+        },
+      ],
+    }).window
+    expect(evictParentPatch.view.messages.some((m) => m.id === oldParentMsg.id)).toBe(false)
+    expect(evictParentPatch.view.runs.some((r) => r.id === standaloneSpecRunId)).toBe(false)
+    expect(evictParentPatch.view.delegations?.some((d) => d.id === standaloneDelegationId)).toBe(
+      false,
+    )
+    const evictedRows = projectConversationTranscriptRows({
+      snapshot: evictParentPatch.view,
+      messageMeta: evictParentPatch.messageMeta,
+      sourceMessageId: evictParentPatch.sourceMessageId,
+      runArtifacts: evictParentPatch.runArtifacts,
+      activeRun: undefined,
+      activeRunHasMessage: false,
+      runsById: new Map(evictParentPatch.view.runs.map((r) => [r.id, r])),
+      isSideChat: false,
+      workflowRestartPaused: false,
+      hasNewerHistory: evictParentPatch.hasNewer,
+    })
+    expect(evictedRows.some((row) => row.run?.id === standaloneSpecRunId)).toBe(false)
   })
 })

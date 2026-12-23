@@ -353,6 +353,13 @@ export function conversationWindowStartOrder(
   return first ? conversationMessageOrder(first) : undefined
 }
 
+export function conversationWindowEndOrder(
+  window: ConversationWindow,
+): ConversationDisplayOrder | undefined {
+  const last = window.view.messages.at(-1)
+  return last ? conversationMessageOrder(last) : undefined
+}
+
 // A shared projection for the Composer and file-Comment surface; never infer
 // native execution from file recording or transport timeout metadata.
 export function nativeRecoveryTargets(view: ConversationViewProjection | undefined): Array<{
@@ -474,29 +481,38 @@ function boundRunArtifacts(
   let trimmed = false
   let runs = allRuns
   let groups = window.runArtifacts ?? []
+  let prunedFanoutBatches = window.view.fanoutBatches
+  let finalAnchorRunIds = new Set<string>()
   for (;;) {
+    const msgIds = new Set(messages.map((message) => message.id))
     const users = new Set(messages.map(turnRootUserId))
     groups = (window.runArtifacts ?? []).filter((group) => users.has(group.userMessageId))
-    const retainedIds = new Set([
+    // Filter historical fan-out batches strictly against resident message runs + live runs
+    // before expanding retainedIds with runArtifacts / artifactHistory / latestRun / worker runs.
+    finalAnchorRunIds = new Set([
       ...messages.flatMap((message) => (message.runId ? [message.runId] : [])),
+      ...collectLiveRetainedRunIds(allRuns, window.view.delegations, window.view.fanoutBatches),
+    ])
+    prunedFanoutBatches = mergeFanoutBatches(
+      window.view.fanoutBatches,
+      undefined,
+      undefined,
+      finalAnchorRunIds,
+      msgIds,
+    )
+    const retainedIds = new Set([
+      ...finalAnchorRunIds,
       ...groups.map((group) => group.latestRunId),
       ...(opened?.runIds ?? []),
       ...(window.latestRun ? [window.latestRun.id] : []),
-      ...collectLiveRetainedRunIds(allRuns, window.view.delegations, window.view.fanoutBatches),
-      ...collectRetainedDelegatedWorkerRunIds(allRuns, users, window.view.fanoutBatches),
+      ...collectRetainedDelegatedWorkerRunIds(
+        allRuns,
+        msgIds,
+        prunedFanoutBatches,
+        finalAnchorRunIds,
+        [window.view.delegations],
+      ),
     ])
-    for (const batch of window.view.fanoutBatches ?? []) {
-      if (
-        users.has(batch.rootUserMessageId) ||
-        batch.members.some(
-          (member) => member.specialistRunId && retainedIds.has(member.specialistRunId),
-        )
-      ) {
-        for (const member of batch.members) {
-          if (member.specialistRunId) retainedIds.add(member.specialistRunId)
-        }
-      }
-    }
     runs = allRuns.filter((run) => retainedIds.has(run.id))
     const artifacts = runs.filter(artifactRun)
     if (
@@ -537,13 +553,13 @@ function boundRunArtifacts(
         finalRetainedRunIds,
         {
           allRuns: runs,
-          fanoutBatches: window.view.fanoutBatches,
+          fanoutBatches: prunedFanoutBatches,
           terminalPreStartDelegations: window.view.terminalPreStartDelegations,
         },
       )
     : undefined
   const activeProtectedKeys = collectActiveProtectedSegmentKeys(runs, window.latestRun)
-  const activityRetainedRunIds = collectRetainedActivityRunIds(runs, window.view.fanoutBatches)
+  const activityRetainedRunIds = collectRetainedActivityRunIds(runs, prunedFanoutBatches)
   const prunedActivities = pruneResidentActivityState({
     activities: window.view.activities,
     activityMeta: window.activityMeta,
@@ -565,10 +581,11 @@ function boundRunArtifacts(
       runs,
       activities: prunedActivities.activities,
       delegations: liveOrRetainedDelegations,
+      fanoutBatches: prunedFanoutBatches,
       terminalPreStartDelegations: mergeTerminalPreStartDelegations(
         window.view.terminalPreStartDelegations,
         undefined,
-        finalRetainedRunIds,
+        finalAnchorRunIds,
         ids,
       ),
     },
@@ -842,7 +859,7 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
 export function mergeMessagePage(
   current: ConversationWindow,
   page: MessagePage,
-  direction: 'older' | 'around',
+  direction: 'older' | 'newer' | 'around',
 ): ConversationWindow {
   if (current.view.sessionId !== page.sessionId) return current
   const sameIncarnation = current.view.observation.incarnation === page.observation.incarnation
@@ -860,6 +877,7 @@ export function mergeMessagePage(
   const currentMessages = new Map(current.view.messages.map((message) => [message.id, message]))
   const messages = new Map(replacing ? [] : currentMessages)
   const meta: ConversationWindow['messageMeta'] = replacing ? {} : { ...current.messageMeta }
+  let deferredAnswer = false
   for (const item of page.messages) {
     const id = item.message.id
     if (
@@ -892,8 +910,10 @@ export function mergeMessagePage(
           : body,
         sourceMessageId,
       )
-    )
+    ) {
+      if (direction === 'newer') deferredAnswer = true
       continue
+    }
     meta[id] = keepBody ? current.messageMeta[id]! : projectPageMessageMeta(item)
     if (keepCurrentValues && current.messageMeta[id]) {
       meta[id] = {
@@ -955,13 +975,12 @@ export function mergeMessagePage(
     retainedUsers.has(current.artifactHistory.userMessageId)
       ? current.artifactHistory
       : undefined
-  const runIds = new Set(retained.flatMap((message) => (message.runId ? [message.runId] : [])))
-  for (const group of runArtifacts) runIds.add(group.latestRunId)
-  for (const id of artifactHistory?.runIds ?? []) runIds.add(id)
+  const anchorRunIds = new Set(
+    retained.flatMap((message) => (message.runId ? [message.runId] : [])),
+  )
   const latestRun = keepCurrentValues
     ? current.latestRun
     : (page.header.latestRun ?? (sameIncarnation ? current.latestRun : undefined))
-  if (latestRun) runIds.add(latestRun.id)
   const effectiveLiveDelegations = keepCurrentValues
     ? current.view.delegations
     : (page.header.delegations ?? current.view.delegations)
@@ -991,12 +1010,40 @@ export function mergeMessagePage(
     effectiveLiveDelegations,
     preliminaryPageFanoutBatches,
   )) {
-    runIds.add(id)
+    anchorRunIds.add(id)
   }
+  // Filter historical fan-out batches & terminal pre-start rows strictly against real resident
+  // messages and live runs before expanding runIds with artifacts/latestRun/worker runs.
+  const nextPageFanoutBatches = mergeFanoutBatches(
+    sameIncarnation ? current.view.fanoutBatches : undefined,
+    page.fanoutBatches,
+    keepCurrentValues ? undefined : page.header.fanoutBatch,
+    anchorRunIds,
+    retainedIds,
+    keepCurrentValues,
+  )
+  const nextPageTerminalPreStart = mergeTerminalPreStartDelegations(
+    sameIncarnation ? current.view.terminalPreStartDelegations : undefined,
+    page.terminalPreStartDelegations,
+    anchorRunIds,
+    retainedIds,
+  )
+  const runIds = new Set(anchorRunIds)
+  for (const group of runArtifacts) runIds.add(group.latestRunId)
+  for (const id of artifactHistory?.runIds ?? []) runIds.add(id)
+  if (latestRun) runIds.add(latestRun.id)
   for (const id of collectRetainedDelegatedWorkerRunIds(
     delegatedCandidateRuns,
-    retainedUsers,
-    preliminaryPageFanoutBatches,
+    retainedIds,
+    nextPageFanoutBatches,
+    anchorRunIds,
+    keepCurrentValues
+      ? [current.view.delegations, page.pageDelegations, page.header.delegations]
+      : [
+          page.header.delegations,
+          page.pageDelegations,
+          sameIncarnation ? current.view.delegations : undefined,
+        ],
   )) {
     runIds.add(id)
   }
@@ -1044,20 +1091,6 @@ export function mergeMessagePage(
   const activitiesById = new Map(activities.map((activity) => [activity.id, activity]))
   const trimmed = bounded.trimmed
   const pageRuns = [...runs.values()].filter((run) => runIds.has(run.id))
-  const nextPageFanoutBatches = mergeFanoutBatches(
-    sameIncarnation ? current.view.fanoutBatches : undefined,
-    page.fanoutBatches,
-    keepCurrentValues ? undefined : page.header.fanoutBatch,
-    runIds,
-    retainedIds,
-    keepCurrentValues,
-  )
-  const nextPageTerminalPreStart = mergeTerminalPreStartDelegations(
-    sameIncarnation ? current.view.terminalPreStartDelegations : undefined,
-    page.terminalPreStartDelegations,
-    runIds,
-    retainedIds,
-  )
   return boundRunArtifacts(
     {
       bodyResyncObservation: sameIncarnation ? current.bodyResyncObservation : undefined,
@@ -1148,10 +1181,20 @@ export function mergeMessagePage(
         : Object.fromEntries(
             Object.entries(current.loadedCommentMessageIds).filter(([id]) => retainedIds.has(id)),
           ),
-      hasOlder: page.hasOlder,
+      hasOlder:
+        direction === 'newer'
+          ? current.hasOlder || trimmed
+          : replacing
+            ? page.hasOlder || trimmed
+            : page.hasOlder,
       // An older page reports messages after its own end, including rows already
-      // resident here. Only replacement or trimming can move this window's end.
-      hasNewer: replacing ? page.hasNewer || trimmed : current.hasNewer || trimmed,
+      // resident here; a newer page reports messages after the new bottom edge.
+      hasNewer:
+        direction === 'newer'
+          ? page.hasNewer || deferredAnswer
+          : replacing
+            ? page.hasNewer || trimmed
+            : current.hasNewer || trimmed,
       sourceMessageId:
         sourceMessageId && retainedIds.has(sourceMessageId) ? sourceMessageId : undefined,
       latestRun,
@@ -2014,21 +2057,9 @@ export function mergeConversationPatch(
       .toReversed()
   }
 
-  const retainedRunIds = new Set(
+  const anchorRunIds = new Set(
     retainedMessages.flatMap((message) => (message.runId ? [message.runId] : [])),
   )
-  for (const run of patch.runs) retainedRunIds.add(run.id)
-  for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
-  for (const id of current.artifactHistory?.runIds ?? []) retainedRunIds.add(id)
-  if (latestRun) retainedRunIds.add(latestRun.id)
-  const residentRootIds = new Set<string>(retainedMessageIds)
-  for (const message of retainedMessages) {
-    if (message.replyToMessageId) residentRootIds.add(message.replyToMessageId)
-  }
-  for (const id of retainedRunIds) {
-    const run = runs.get(id)
-    if (run) residentRootIds.add(run.userMessageId)
-  }
   const nextFanoutBatches = mergeFanoutBatches(
     current.view.fanoutBatches,
     undefined,
@@ -2039,28 +2070,30 @@ export function mergeConversationPatch(
     patch.delegations ?? current.view.delegations,
     nextFanoutBatches,
   )) {
-    retainedRunIds.add(id)
+    anchorRunIds.add(id)
   }
-  for (const id of collectRetainedDelegatedWorkerRunIds(
-    [...runs.values()],
-    residentRootIds,
-    nextFanoutBatches,
-  )) {
-    retainedRunIds.add(id)
-  }
+  // Filter historical fan-out batches & terminal pre-start rows strictly against real resident
+  // messages and live runs before expanding retainedRunIds with patch/artifacts/latestRun.
   const finalFanoutBatches = mergeFanoutBatches(
     current.view.fanoutBatches,
     undefined,
     patch.fanoutBatch,
-    retainedRunIds,
-    residentRootIds,
+    anchorRunIds,
+    retainedMessageIds,
   )
-  for (const batch of finalFanoutBatches ?? []) {
-    for (const member of batch.members) {
-      if (member.specialistRunId && runs.has(member.specialistRunId)) {
-        retainedRunIds.add(member.specialistRunId)
-      }
-    }
+  const retainedRunIds = new Set(anchorRunIds)
+  for (const run of patch.runs) retainedRunIds.add(run.id)
+  for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
+  for (const id of current.artifactHistory?.runIds ?? []) retainedRunIds.add(id)
+  if (latestRun) retainedRunIds.add(latestRun.id)
+  for (const id of collectRetainedDelegatedWorkerRunIds(
+    [...runs.values()],
+    retainedMessageIds,
+    finalFanoutBatches,
+    anchorRunIds,
+    [patch.delegations, current.view.delegations],
+  )) {
+    retainedRunIds.add(id)
   }
   const retainedRuns = [...runs.values()].filter((run) => retainedRunIds.has(run.id))
   const activityRetainedRunIds = collectRetainedActivityRunIds(
@@ -2124,7 +2157,7 @@ export function mergeConversationPatch(
   const finalTerminalPreStart = mergeTerminalPreStartDelegations(
     current.view.terminalPreStartDelegations,
     patch.terminalPreStartDelegations,
-    retainedRunIds,
+    anchorRunIds,
     retainedMessageIds,
   )
   const shouldReconcileDelegations =

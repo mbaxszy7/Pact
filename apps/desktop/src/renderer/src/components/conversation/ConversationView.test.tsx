@@ -6309,3 +6309,290 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(settledRow.querySelector('[data-pact-expert-row-reason]')).toBeNull()
   })
 })
+
+describe('Stage 3 virtual scroll UX & floating pills', () => {
+  it('prefetches newer history on downward scroll, enforces pinned-source A3 zero-progress guard, and handles focused-child keyboard navigation', async () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const loadNewer = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+    const messages = Array.from({ length: 12 }, (_, sequence) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: sequence % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      ...(sequence % 2 === 1 ? { agentId: 'codex' as const } : {}),
+      content: `Turn message ${sequence}`,
+      contentRevision: 1,
+      state: 'complete' as const,
+      sequence,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }))
+    props.snapshot!.messages = messages
+    props.history.loadNewer = loadNewer
+    props.history.window = {
+      ...props.history.window!,
+      view: props.snapshot!,
+      hasOlder: true,
+      hasNewer: true,
+      sourceMessageId: messages.at(-1)!.id,
+    }
+    const { container, getByRole } = render(<ConversationView {...props} />)
+    const transcript = container.querySelector<HTMLElement>('[data-pact-transcript]')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 3000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+
+    // Floating Jump to latest pill is shown when hasNewerHistory is true.
+    expect(getByRole('button', { name: 'Jump to latest' })).toBeTruthy()
+
+    // Downward scroll into bottom prefetch zone triggers loadNewer once.
+    await act(async () => {
+      fireEvent.wheel(transcript, { deltaY: 200 })
+      transcript.scrollTop = 2200
+      fireEvent.scroll(transcript)
+    })
+    expect(loadNewer).toHaveBeenCalledTimes(1)
+
+    // Repeat downward scroll with pinned sourceMessageId and unchanged endOrder -> A3 guard prevents loop!
+    await act(async () => {
+      fireEvent.wheel(transcript, { deltaY: 150 })
+      transcript.scrollTop = 2350
+      fireEvent.scroll(transcript)
+    })
+    expect(loadNewer).toHaveBeenCalledTimes(1)
+
+    // Focused child inside a message handles End -> calls loadLatest when hasNewerHistory is true!
+    const childMsg = container.querySelector<HTMLElement>('[data-pact-message-id]')!
+    await act(async () => {
+      fireEvent.keyDown(childMsg, { key: 'End' })
+    })
+    expect(props.history.loadLatest).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows floating Scroll to bottom pill when scrolled away from bottom without newer history and protects active pointer-drag selection', async () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const messages = Array.from({ length: 16 }, (_, sequence) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: 'user' as const,
+      content: `Selectable record ${sequence}`,
+      contentRevision: 1,
+      state: 'complete' as const,
+      sequence,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }))
+    props.snapshot!.messages = messages
+    props.history.window = {
+      ...props.history.window!,
+      view: props.snapshot!,
+      hasOlder: false,
+      hasNewer: false,
+    }
+    const { container, getByRole, queryByRole } = render(<ConversationView {...props} />)
+    const transcript = container.querySelector<HTMLElement>('[data-pact-transcript]')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 3000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+    expect(queryByRole('button', { name: 'Scroll to bottom' })).toBeNull()
+
+    // Scroll up far from bottom -> floating Scroll to bottom pill appears.
+    await act(async () => {
+      transcript.scrollTop = 2400
+      fireEvent.scroll(transcript)
+      fireEvent.wheel(transcript, { deltaY: -200 })
+      transcript.scrollTop = 200
+      fireEvent.scroll(transcript)
+    })
+    const scrollBottomButton = getByRole('button', { name: 'Scroll to bottom' })
+    expect(scrollBottomButton).toBeTruthy()
+
+    // Pointer-drag selection inside a message must NOT be cleared mid-drag during scroll.
+    const msgEl = container.querySelector<HTMLElement>('[data-pact-message-id]')!
+    const textNode = msgEl.querySelector('[data-pact-message-content]')!.firstChild!
+    const range = document.createRange()
+    range.selectNodeContents(textNode)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    const removeAllRangesSpy = vi.spyOn(selection, 'removeAllRanges')
+
+    // Simulate active pointer drag inside message while scrolling so row leaves viewport.
+    vi.spyOn(transcript, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 900,
+      width: 900,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+    vi.spyOn(msgEl, 'getBoundingClientRect').mockReturnValue({
+      top: -300,
+      bottom: -200,
+      left: 0,
+      right: 900,
+      width: 900,
+      height: 100,
+      x: 0,
+      y: -300,
+      toJSON: () => ({}),
+    })
+
+    await act(async () => {
+      fireEvent.pointerDown(msgEl)
+      transcript.scrollTop = 400
+      fireEvent.scroll(transcript)
+    })
+    expect(removeAllRangesSpy).not.toHaveBeenCalled()
+
+    // Once pointerup finishes, a subsequent offscreen scroll disposes the ordinary selection.
+    await act(async () => {
+      fireEvent.pointerUp(window)
+      transcript.scrollTop = 600
+      fireEvent.scroll(transcript)
+    })
+    expect(removeAllRangesSpy).toHaveBeenCalled()
+
+    // Clicking Scroll to bottom returns cleanly to the bottom and hides the pill.
+    await act(async () => {
+      fireEvent.click(scrollBottomButton)
+    })
+    expect(queryByRole('button', { name: 'Scroll to bottom' })).toBeNull()
+  })
+
+  it('admits OverlayScrollbars track-click scrolling after pointerup, ignores opposite-direction layout shrink after downward nudge, and protects margin drag-selection', async () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const messages = Array.from({ length: 16 }, (_, sequence) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: 'user' as const,
+      content: `Gesture message ${sequence}`,
+      contentRevision: 1,
+      state: 'complete' as const,
+      sequence,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }))
+    props.snapshot!.messages = messages
+    props.history.window = {
+      ...props.history.window!,
+      view: props.snapshot!,
+      hasOlder: true,
+      hasNewer: false,
+    }
+    const { container, getByRole, queryByRole } = render(<ConversationView {...props} />)
+    const transcript = container.querySelector<HTMLElement>('[data-pact-transcript]')!
+    const host = transcript.parentElement!
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 3000 },
+      clientHeight: { configurable: true, value: 600 },
+      clientWidth: { configurable: true, value: 900 },
+    })
+
+    // Start pinned at bottom.
+    await act(async () => {
+      transcript.scrollTop = 2400
+      fireEvent.scroll(transcript)
+    })
+
+    // Downward wheel nudge at bottom followed by an upward layout shrink must NOT detach live tail or call loadOlder.
+    await act(async () => {
+      fireEvent.wheel(host, { deltaY: 120 })
+      transcript.scrollTop = 200
+      fireEvent.scroll(transcript)
+    })
+    expect(queryByRole('button', { name: 'Scroll to bottom' })).toBeNull()
+    expect(props.history.loadOlder).not.toHaveBeenCalled()
+
+    const msgEl = container.querySelector<HTMLElement>('[data-pact-message-id]')!
+    vi.spyOn(transcript, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 900,
+      width: 900,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+    const msgRectSpy = vi.spyOn(msgEl, 'getBoundingClientRect').mockReturnValue({
+      top: 40,
+      bottom: 140,
+      left: 0,
+      right: 900,
+      width: 900,
+      height: 100,
+      x: 0,
+      y: 40,
+      toJSON: () => ({}),
+    })
+
+    // Reset scrollTop to bottom, then simulate fast OverlayScrollbars track click (pointerup BEFORE scroll).
+    const fakeScrollbar = document.createElement('div')
+    fakeScrollbar.className = 'os-scrollbar'
+    host.appendChild(fakeScrollbar)
+    await act(async () => {
+      transcript.scrollTop = 2400
+      fireEvent.scroll(transcript)
+      fireEvent.pointerDown(fakeScrollbar, { button: 0, pointerType: 'mouse' })
+      fireEvent.pointerUp(window)
+      transcript.scrollTop = 400
+      fireEvent.scroll(transcript)
+    })
+    expect(getByRole('button', { name: 'Scroll to bottom' })).toBeTruthy()
+    expect(props.history.loadOlder).toHaveBeenCalled()
+
+    // Continuous scrollbar thumb drag down to bottom and back up WITHOUT pointerup must stay admitted.
+    await act(async () => {
+      fireEvent.pointerDown(fakeScrollbar, { button: 0, pointerType: 'mouse' })
+      transcript.scrollTop = 2400
+      fireEvent.scroll(transcript)
+    })
+    expect(queryByRole('button', { name: 'Scroll to bottom' })).toBeNull()
+    await act(async () => {
+      transcript.scrollTop = 1000
+      fireEvent.scroll(transcript)
+      fireEvent.pointerUp(window)
+    })
+    expect(getByRole('button', { name: 'Scroll to bottom' })).toBeTruthy()
+    fakeScrollbar.remove()
+
+    // Margin pointerdown inside transcript viewport (offsetX < clientWidth) protects active selection mid-drag.
+    const textNode = msgEl.querySelector('[data-pact-message-content]')!.firstChild!
+    const range = document.createRange()
+    range.selectNodeContents(textNode)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    const removeAllRangesSpy = vi.spyOn(selection, 'removeAllRanges')
+    msgRectSpy.mockReturnValue({
+      top: -300,
+      bottom: -200,
+      left: 0,
+      right: 900,
+      width: 900,
+      height: 100,
+      x: 0,
+      y: -300,
+      toJSON: () => ({}),
+    })
+
+    await act(async () => {
+      const marginDown = new MouseEvent('pointerdown', { bubbles: true, button: 0 })
+      Object.defineProperty(marginDown, 'offsetX', { value: 20 })
+      Object.defineProperty(marginDown, 'offsetY', { value: 50 })
+      transcript.dispatchEvent(marginDown)
+      transcript.scrollTop = 600
+      fireEvent.scroll(transcript)
+    })
+    expect(removeAllRangesSpy).not.toHaveBeenCalled()
+  })
+})

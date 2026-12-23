@@ -1,4 +1,4 @@
-import { defaultRangeExtractor, useVirtualizer } from '@tanstack/react-virtual'
+import { defaultRangeExtractor, elementScroll, useVirtualizer } from '@tanstack/react-virtual'
 import {
   useCallback,
   useEffect,
@@ -9,54 +9,37 @@ import {
   type FocusEvent,
   type KeyboardEvent,
   type PointerEvent,
+  type RefObject,
   type UIEvent,
   type WheelEvent,
 } from 'react'
 
-import type {
-  AgentRun,
-  ConversationDisplayOrder,
-  ConversationMessage,
-  FanoutBatchProjection,
-  FanoutMemberProjection,
-  IncrementalTriage,
-  MessageCommentAnchor,
-  RoleDelegationStatus,
-  RoleDelegationSummary,
-} from '@pact/contracts'
+import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@pact/contracts'
 
 import {
-  buildBoundedFanoutBatchProjection,
-  fanoutTerminationReason,
   compareConversationDisplayOrder,
   CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
   conversationMessageOrder,
-  isLeadProgressEligible,
-  LEAD_ROLE_ID,
-  USER_SKIPPED_QUEUED_REASON,
 } from '@pact/contracts'
 
 import type { ConversationViewProjection } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
-import type { ParallelFanoutEntry } from './ParallelFanoutCard'
 import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
 import {
   buildTranscriptVirtualRange,
-  findStandaloneSpecialistInsertIndex,
-  hasRecordingWarning,
-  hasVisibleChanges,
   isDelegatedSpecialistMessage,
-  needsStandaloneSpecialistPlaceholderRow,
-  rowBelongsToTurnBeforeDelegation,
   OLDER_HISTORY_SCROLL_THRESHOLD,
   TRANSCRIPT_OVERSCAN,
   useTranscriptHandoff,
 } from './conversation-view-helpers'
-import { activitySegmentKey, conversationWindowStartOrder } from './conversation-window'
-import { reconcileFanoutMemberDelegation } from './conversation-window-delegations'
+import {
+  activitySegmentKey,
+  conversationWindowEndOrder,
+  conversationWindowStartOrder,
+} from './conversation-window'
 import {
   captureTranscriptSelectionRestore,
   clearMessagePulse,
@@ -68,9 +51,32 @@ import {
   reportSelectionSource,
   reportSourceSelector,
 } from './message-selection'
+import { projectConversationTranscriptRows } from './transcript-row-projection'
+import {
+  areVirtualItemsLayoutSynced,
+  classifyTranscriptScrollKey,
+  computePendingVirtualRowStartDelta,
+  computeTranscriptPrefetchThreshold,
+  cursorSignature,
+  estimateTranscriptRowHeight,
+  isEditableScrollKeyTarget,
+  ProgrammaticScrollFence,
+  resolveTranscriptAnchorElement,
+  resolveTranscriptRowTimelineTarget,
+  TRANSCRIPT_BOTTOM_STICK_EPSILON_PX,
+  TRANSCRIPT_EDGE_SPINNER_DELAY_MS,
+  TRANSCRIPT_EDGE_SPINNER_THRESHOLD_PX,
+  TRANSCRIPT_SCROLL_AWAY_MIN_PX,
+  TranscriptHeightCache,
+  UserScrollGestureTracker,
+  type LiveReadingAnchor,
+  type PendingSlideCompensation,
+} from './transcript-scroll-engine'
 
 const TIMELINE_JUMP_TOP_OFFSET_PX = 28
 const TIMELINE_ANCHOR_PROBE_OFFSET_PX = TIMELINE_JUMP_TOP_OFFSET_PX + 12
+const TARGET_CONVERGE_MAX_FRAMES = 12
+const TARGET_CONVERGE_DEADLINE_MS = 400
 
 export interface ConversationTimelineAnchor {
   readonly userMessageId?: string | undefined
@@ -88,8 +94,8 @@ export interface ConversationTimelineBindings {
   >
   readonly hasNewerHistory: boolean
   readonly activeAnchor: ConversationTimelineAnchor
-  readonly transcriptRef: React.RefObject<HTMLElement | null>
-  readonly transcriptContentRef: React.RefObject<HTMLElement | null>
+  readonly transcriptRef: RefObject<HTMLElement | null>
+  readonly transcriptContentRef: RefObject<HTMLElement | null>
   readonly onJumpToTurn: (userMessageId: string) => void
 }
 
@@ -105,6 +111,7 @@ export interface UseConversationTranscriptVirtualizerOptions {
   readonly runsById: ReadonlyMap<string, AgentRun>
   readonly activityOwnerMessageByRun: ReadonlyMap<string, string>
   readonly queuedInputId: string | undefined
+  readonly queueDockRef?: RefObject<HTMLDivElement | null> | undefined
   readonly messageNavigation: ConversationMessageNavigation | undefined
   readonly dismissedNavigation: ConversationMessageNavigation | undefined
   readonly dismissCommentNavigation: () => void
@@ -113,9 +120,10 @@ export interface UseConversationTranscriptVirtualizerOptions {
 }
 
 /**
- * Cohesive hook owning the virtualized transcript rows, measurement pruning, scroll intent,
- * stick-to-bottom behavior, prepend anchoring, reading-position & selection protection,
- * gap resync/restoration, comment navigation scrolling, and message copy feedback.
+ * Cohesive hook owning the virtualized transcript rows, width-bucketed height cache,
+ * zero-jump bidirectional sliding-window compensation, programmatic scroll fence,
+ * streaming follow/detach, pointer-drag selection protection, gap restoration,
+ * multi-frame target convergence, and floating pill / edge-loading states.
  */
 export function useConversationTranscriptVirtualizer(
   options: UseConversationTranscriptVirtualizerOptions,
@@ -132,6 +140,7 @@ export function useConversationTranscriptVirtualizer(
     runsById,
     activityOwnerMessageByRun,
     queuedInputId,
+    queueDockRef: externalQueueDockRef,
     messageNavigation,
     dismissedNavigation,
     dismissCommentNavigation,
@@ -148,7 +157,14 @@ export function useConversationTranscriptVirtualizer(
   const transcriptRef = useRef<HTMLElement>(null)
   const transcriptContentRef = useRef<HTMLDivElement>(null)
   const messageListRef = useRef<HTMLOListElement>(null)
-  const [listOffset, setListOffset] = useState(24)
+  const fallbackQueueDockRef = useRef<HTMLDivElement>(null)
+  const queueDockRef = externalQueueDockRef ?? fallbackQueueDockRef
+  const [listOffset, setListOffset] = useState(28)
+  const [scrolledAwayFromBottom, setScrolledAwayFromBottom] = useState(false)
+  const [nearLoadingEdge, setNearLoadingEdge] = useState<'top' | 'bottom' | undefined>(undefined)
+  const [showEdgeLoadingPill, setShowEdgeLoadingPill] = useState<'top' | 'bottom' | undefined>(
+    undefined,
+  )
   const [selectionMessageIds, setSelectionMessageIds] = useState<string[]>([])
   const [selectionPlan, setSelectionPlan] = useState<MessageCommentAnchor['plan']>()
   const [selectionReport, setSelectionReport] = useState<MessageCommentAnchor['report']>()
@@ -178,23 +194,62 @@ export function useConversationTranscriptVirtualizer(
   useLayoutEffect(() => {
     sessionIdRef.current = snapshot?.sessionId
   }, [snapshot?.sessionId])
+
+  const heightCacheRef = useRef(new TranscriptHeightCache())
+  const containerWidthRef = useRef(900)
+  const scrollFenceRef = useRef(new ProgrammaticScrollFence())
+  const scrollKeyStartRef = useRef(false)
+  const isPointerSelectingRef = useRef(false)
+  const scrollGestureRef = useRef(new UserScrollGestureTracker())
   const olderRequestedRef = useRef(false)
-  const scrollIntentRef = useRef<'older' | 'newer' | 'drag' | 'start' | undefined>(undefined)
-  const lastScrollRef = useRef({ top: 0, backward: false })
+  const newerRequestedRef = useRef(false)
+  const wasLoadingPageRef = useRef(false)
+  const lastAttemptedNewerCursorRef = useRef<string | undefined>(undefined)
+  const lastScrollTopRef = useRef(0)
+  const liveAnchorRef = useRef<LiveReadingAnchor | undefined>(undefined)
+  const pendingSlideRef = useRef<PendingSlideCompensation | undefined>(undefined)
+  const prevRowKeysRef = useRef<readonly string[]>([])
+  const prevRowsRef = useRef<readonly ConversationTranscriptRow[]>([])
+  const prevMessageMetaRef = useRef(history.window?.messageMeta)
+  const prevRunsByIdRef = useRef<ReadonlyMap<string, AgentRun>>(new Map())
+  const historyLoadingPageRef = useRef(history.loadingPage)
+  const historyWindowRef = useRef(history.window)
+  const prevSessionForCacheRef = useRef<string | undefined>(snapshot?.sessionId)
+  const userCancelledTargetRef = useRef(false)
+  const targetConvergeRafRef = useRef<number | undefined>(undefined)
+  const targetConvergeSettledRef = useRef<(() => void) | undefined>(undefined)
+  const cancelTargetConvergence = useCallback((): void => {
+    userCancelledTargetRef.current = true
+    if (targetConvergeRafRef.current !== undefined) {
+      cancelAnimationFrame(targetConvergeRafRef.current)
+      targetConvergeRafRef.current = undefined
+    }
+    const onSettled = targetConvergeSettledRef.current
+    targetConvergeSettledRef.current = undefined
+    onSettled?.()
+  }, [])
+  useEffect(() => cancelTargetConvergence, [cancelTargetConvergence])
   const historyReadDirectionRef = useRef<
     | 'older'
+    | 'newer'
     | 'latest'
     | { readonly mode: 'around'; readonly messageId: string; readonly historicalSource: boolean }
     | { readonly mode: 'gap_latest' }
     | { readonly mode: 'gap_around'; readonly messageId: string }
   >('older')
   const prependAnchorRef = useRef<
-    { messageId: string; top: number; beforeDisplay: ConversationDisplayOrder } | undefined
+    | {
+        messageId: string
+        rowKey?: string | undefined
+        top: number
+        beforeDisplay: ConversationDisplayOrder
+        passes?: number | undefined
+      }
+    | undefined
   >(undefined)
   const focusAfterPageRef = useRef<'latest' | undefined>(undefined)
   const messageRefs = useRef(new Map<string, HTMLElement>())
   const messagesRef = useRef(snapshot?.messages)
-  const queueDockRef = useRef<HTMLDivElement>(null)
   const appliedGapResyncRef = useRef(0)
   const gapRestoreRef = useRef<
     | {
@@ -220,13 +275,16 @@ export function useConversationTranscriptVirtualizer(
     messagesRef.current = snapshot?.messages
   }, [snapshot?.messages])
 
-  const scrollVersion = `${snapshot?.messages.at(-1)?.id ?? ''}:${snapshot?.messages.length ?? 0}:${snapshot?.activities.length ?? 0}:${snapshot?.runs.length ?? 0}:${loading}`
+  const tailMessage = snapshot?.messages.at(-1)
+  const scrollVersion = `${tailMessage?.id ?? ''}:${tailMessage?.contentRevision ?? 0}:${tailMessage?.content.length ?? 0}:${snapshot?.messages.length ?? 0}:${snapshot?.activities.length ?? 0}:${snapshot?.runs.length ?? 0}:${loading}`
   const residentMessages = snapshot?.messages
   const navigationMessage = messageNavigation
     ? residentMessages?.find((message) => message.id === messageNavigation.messageId)
     : undefined
 
   const historyLoadingPage = history.loadingPage
+  historyLoadingPageRef.current = historyLoadingPage
+  historyWindowRef.current = history.window
   const hasOlderHistory = history.window?.hasOlder
   const hasNewerHistory = Boolean(
     history.window &&
@@ -245,6 +303,48 @@ export function useConversationTranscriptVirtualizer(
   const gapRecoveryPending = history.gapRecoveryPending
   const historyResyncToken = history.historyResyncToken
   const protectReading = history.protectReading
+
+  // Reset per-session caches and transient scroll state on session switch.
+  useLayoutEffect(() => {
+    if (prevSessionForCacheRef.current === snapshot?.sessionId) return
+    prevSessionForCacheRef.current = snapshot?.sessionId
+    cancelTargetConvergence()
+    heightCacheRef.current.clear()
+    liveAnchorRef.current = undefined
+    pendingSlideRef.current = undefined
+    prependAnchorRef.current = undefined
+    lastAttemptedNewerCursorRef.current = undefined
+    scrollGestureRef.current.clear()
+    scrollKeyStartRef.current = false
+    isPointerSelectingRef.current = false
+    prevRowKeysRef.current = []
+    prevRowsRef.current = []
+    prevMessageMetaRef.current = undefined
+    prevRunsByIdRef.current = new Map()
+    stickToBottomRef.current = true
+    scrollFenceRef.current.clear()
+    setScrolledAwayFromBottom(false)
+    setNearLoadingEdge(undefined)
+    setShowEdgeLoadingPill(undefined)
+  }, [snapshot?.sessionId, cancelTargetConvergence])
+
+  // Clear A3 zero-progress guard whenever the bottom cursor advances or sourceMessageId releases.
+  const currentEndCursorKey = cursorSignature(
+    snapshot?.sessionId,
+    history.window?.view.observation.incarnation,
+    history.window ? conversationWindowEndOrder(history.window) : undefined,
+  )
+  useEffect(() => {
+    if (!history.window?.sourceMessageId || history.pageError) {
+      lastAttemptedNewerCursorRef.current = undefined
+    } else if (
+      lastAttemptedNewerCursorRef.current &&
+      currentEndCursorKey &&
+      lastAttemptedNewerCursorRef.current !== currentEndCursorKey
+    ) {
+      lastAttemptedNewerCursorRef.current = undefined
+    }
+  }, [currentEndCursorKey, history.pageError, history.window?.sourceMessageId])
 
   const registerMessageElement = useCallback(
     (messageId: string, element: HTMLElement | null): void => {
@@ -309,6 +409,7 @@ export function useConversationTranscriptVirtualizer(
   }, [])
 
   const clearOffscreenOrdinarySelection = useCallback((): void => {
+    if (isPointerSelectingRef.current) return
     const selection = window.getSelection()
     const transcript = transcriptRef.current
     if (
@@ -350,799 +451,33 @@ export function useConversationTranscriptVirtualizer(
     setSelectionMessageIds([])
   }, [selectionMessageIds, selectionPlan])
 
-  const rows = useMemo<ConversationTranscriptRow[]>(() => {
-    const hasArchivedLeadProgress = (run: AgentRun | undefined): boolean =>
-      Boolean(
-        run &&
-        !isSideChat &&
-        isLeadProgressEligible({ roleId: run.roleId, delegationId: run.delegationId }) &&
-        (run.progressSteps?.length ?? 0) > 0,
-      )
-    const isSilentClarificationLeadRun = (run: AgentRun | undefined): boolean =>
-      Boolean(
-        run &&
-        (run.runPurpose === 'incremental_triage' ||
-          (run.delegationId &&
-            (run.roleId === LEAD_ROLE_ID ||
-              (run.roleId == null && run.rolePersistence === 'ephemeral_cold')))),
-      )
-
-    const lastAssistantMessageByRunId = new Map<string, ConversationMessage>()
-    for (const message of snapshot?.messages ?? []) {
-      if (message.role === 'assistant' && message.runId) {
-        lastAssistantMessageByRunId.set(message.runId, message)
-      }
-    }
-
-    const fanoutGroups = new Map<string, AgentRun[]>()
-    const latestRunByDelegation = new Map<string, AgentRun>()
-    const runsByRootUserMessage = new Map<string, AgentRun[]>()
-    for (const run of snapshot?.runs ?? []) {
-      const rootRuns = runsByRootUserMessage.get(run.userMessageId) ?? []
-      rootRuns.push(run)
-      runsByRootUserMessage.set(run.userMessageId, rootRuns)
-      if ((run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) continue
-      if (run.delegationId) {
-        const prior = latestRunByDelegation.get(run.delegationId)
-        if (
-          !prior ||
-          run.createdAt > prior.createdAt ||
-          (run.createdAt === prior.createdAt && run.id > prior.id)
-        ) {
-          latestRunByDelegation.set(run.delegationId, run)
-        }
-      }
-      if (!run.fanoutBatchId) continue
-      const list = fanoutGroups.get(run.fanoutBatchId) ?? []
-      list.push(run)
-      fanoutGroups.set(run.fanoutBatchId, list)
-    }
-    const groupedFanoutBatches = new Map<
-      string,
-      {
-        readonly batchId: string
-        readonly parentRunId?: string | undefined
-        readonly rootUserMessageId?: string | undefined
-        readonly entries: readonly ParallelFanoutEntry[]
-        readonly acceptedCount?: number | undefined
-        readonly deliveryUncertain?: boolean | undefined
-        readonly incrementalTriage?: IncrementalTriage | undefined
-      }
-    >()
-    const groupedRunToBatch = new Map<string, string>()
-    const groupedDelegationIds = new Set<string>()
-    const delegationsById = new Map<string, RoleDelegationSummary>()
-    for (const item of snapshot?.delegations ?? []) {
-      delegationsById.set(item.id, item)
-    }
-    for (const item of snapshot?.terminalPreStartDelegations ?? []) {
-      const existing = delegationsById.get(item.id)
-      if (
-        !existing ||
-        (item.specialistRunId == null &&
-          (item.status === 'failed' || item.status === 'declined' || item.status === 'cancelled') &&
-          (existing.specialistRunId == null || item.updatedAt >= existing.updatedAt))
-      ) {
-        delegationsById.set(item.id, item)
-      }
-    }
-
-    const delegationsByBatchId = new Map<string, RoleDelegationSummary[]>()
-    for (const delegation of delegationsById.values()) {
-      if (!delegation.fanoutBatchId) continue
-      const list = delegationsByBatchId.get(delegation.fanoutBatchId) ?? []
-      list.push(delegation)
-      delegationsByBatchId.set(delegation.fanoutBatchId, list)
-    }
-
-    const resolveBoundSpecialistRun = (
-      delegationId: string,
-      explicitRunId: string | null | undefined,
-      status: RoleDelegationSummary['status'],
-      rawDelegation: RoleDelegationSummary | undefined,
-      fromAuthoritativeBatch: boolean,
-    ): AgentRun | undefined => {
-      const explicitRaw = explicitRunId ? runsById.get(explicitRunId) : undefined
-      const explicit =
-        explicitRaw && (explicitRaw.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
-          ? explicitRaw
-          : undefined
-      const latest = latestRunByDelegation.get(delegationId)
-      if (
-        status === 'cancelled' ||
-        status === 'declined' ||
-        status === 'failed' ||
-        status === 'completed'
-      ) {
-        return explicit ?? (status === 'completed' ? latest : undefined)
-      }
-      if (latest && ['starting', 'running', 'recovering'].includes(latest.status)) {
-        return latest
-      }
-      if (
-        fromAuthoritativeBatch &&
-        !explicitRunId &&
-        (status === 'queued_on_turn' || status === 'approved')
-      ) {
-        return undefined
-      }
-      if (rawDelegation?.clarification != null) {
-        if (
-          status === 'awaiting_approval' &&
-          rawDelegation.clarification.status === 'pending_user'
-        ) {
-          return explicit ?? latest
-        }
-        return latest &&
-          latest.createdAt > rawDelegation.updatedAt &&
-          latest.id !== rawDelegation.specialistRunId
-          ? latest
-          : undefined
-      }
-      if (!explicitRunId && status === 'approved') {
-        return latest && (!rawDelegation || latest.createdAt >= rawDelegation.updatedAt)
-          ? latest
-          : undefined
-      }
-      if (explicit && latest) {
-        if (
-          latest.createdAt > explicit.createdAt ||
-          (latest.createdAt === explicit.createdAt && latest.id >= explicit.id)
-        ) {
-          return latest
-        }
-        return explicit
-      }
-      return latest ?? explicit
-    }
-
-    // 1. Collect authoritative `FanoutBatchProjection` entries and synthesize Remote Wire v1
-    // fallbacks from merged `delegations` + `terminalPreStartDelegations` + batch `runs` when
-    // `fanoutBatches` is omitted, ensuring >4-member batches never drop active runs or entries.
-    const authoritativeBatches = (snapshot?.fanoutBatches ?? []).filter(
-      (batch) => batch.members.length >= 2,
-    )
-    const authoritativeBatchIds = new Set(authoritativeBatches.map((batch) => batch.batchId))
-    const effectiveFanoutBatches: FanoutBatchProjection[] = [...authoritativeBatches]
-
-    const fallbackBatchIds = new Set<string>(delegationsByBatchId.keys())
-    for (const batchId of authoritativeBatchIds) fallbackBatchIds.delete(batchId)
-    for (const [batchId, batchRuns] of fanoutGroups) {
-      if (
-        !authoritativeBatchIds.has(batchId) &&
-        batchRuns.some((run) => Boolean(run.delegationId))
-      ) {
-        fallbackBatchIds.add(batchId)
-      }
-    }
-
-    const resolveRunMappedDelegationStatus = (run: AgentRun): RoleDelegationStatus => {
-      if (run.status === 'completed') return 'completed'
-      if (run.status === 'failed') return 'failed'
-      if (run.status === 'interrupted') return 'cancelled'
-      return 'running'
-    }
-
-    for (const batchId of fallbackBatchIds) {
-      const summaryDelegations = [...(delegationsByBatchId.get(batchId) ?? [])].toSorted(
-        (left, right) =>
-          left.turnSequenceOrdinal - right.turnSequenceOrdinal ||
-          left.createdAt.localeCompare(right.createdAt) ||
-          left.id.localeCompare(right.id),
-      )
-
-      const firstDelegation = summaryDelegations[0]
-      const batchRuns = fanoutGroups.get(batchId) ?? []
-      const firstDelegatedRun = batchRuns.find((run) => Boolean(run.delegationId))
-      const inferredRootUserId =
-        firstDelegation?.rootUserMessageId ?? firstDelegatedRun?.userMessageId
-      // Bind strictly to explicit parentRunId when present so another same-root Lead turn cannot alias it.
-      const inferredParentLead = firstDelegation
-        ? runsById.get(firstDelegation.parentRunId)
-        : inferredRootUserId
-          ? (runsByRootUserMessage.get(inferredRootUserId) ?? []).find(
-              (run) =>
-                (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && !isSilentClarificationLeadRun(run),
-            )
-          : undefined
-      const parentRunId = firstDelegation?.parentRunId ?? inferredParentLead?.id
-      const rootUserMessageId = inferredRootUserId
-      if (!parentRunId || !rootUserMessageId) continue
-
-      const parentRun = runsById.get(parentRunId) ?? inferredParentLead
-      // Exclude silent Lead clarification micro-turns on the same delegation chain so sibling
-      // queued checks keep Skip parity with SQLite `isLeadRunSupersededTx`.
-      const hasSubsequentLeadRun = Boolean(
-        parentRun &&
-        (runsByRootUserMessage.get(rootUserMessageId) ?? []).some(
-          (run) =>
-            run.id !== parentRun.id &&
-            (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
-            !isSilentClarificationLeadRun(run) &&
-            (run.createdAt > parentRun.createdAt ||
-              (run.createdAt === parentRun.createdAt && run.id > parentRun.id)),
-        ),
-      )
-      // Remote Wire v1 omits nativeCallId / resumeClaimedAt, so require settled/not_dispatched
-      // parent effects and no workflow restart pause before advertising canSkip.
-      const parentReadyForSkip =
-        parentRun !== undefined &&
-        parentRun.status === 'completed' &&
-        parentRun.controlDisposition !== 'abandoned' &&
-        (parentRun.nativeEffectsState === 'settled' ||
-          parentRun.nativeEffectsState === 'not_dispatched') &&
-        !workflowRestartPaused &&
-        !hasSubsequentLeadRun
-
-      const seenBatchDelegationIds = new Set<string>()
-      const members: (Omit<FanoutMemberProjection, 'goal'> & {
-        readonly goal?: string | null | undefined
-      })[] = []
-      let maxOrdinal = 0
-
-      for (const delegation of summaryDelegations) {
-        seenBatchDelegationIds.add(delegation.id)
-        if (delegation.turnSequenceOrdinal > maxOrdinal) maxOrdinal = delegation.turnSequenceOrdinal
-        const validRun = resolveBoundSpecialistRun(
-          delegation.id,
-          delegation.specialistRunId,
-          delegation.status,
-          delegation,
-          false,
-        )
-        let status = delegation.status
-        let outcomeKind = delegation.outcomeKind ?? undefined
-        let supersededByRun = false
-        if (validRun) {
-          const runIsActive = ['starting', 'running', 'recovering'].includes(validRun.status)
-          const pendingClarification =
-            delegation.clarification?.status === 'pending_user' ||
-            delegation.clarification?.status === 'pending_lead'
-          const newerPostClarificationRun =
-            validRun.createdAt > delegation.updatedAt && delegation.specialistRunId !== validRun.id
-          const awaitingPostClarificationSlot =
-            delegation.status === 'approved' &&
-            delegation.specialistRunId == null &&
-            !runIsActive &&
-            delegation.clarification?.status === 'answered'
-          const supersedesSummary =
-            runIsActive ||
-            newerPostClarificationRun ||
-            (!pendingClarification &&
-              !awaitingPostClarificationSlot &&
-              (delegation.specialistRunId === validRun.id ||
-                (delegation.specialistRunId == null &&
-                  delegation.clarification?.status !== 'answered') ||
-                validRun.createdAt > delegation.updatedAt ||
-                (delegation.specialistRunId != null && delegation.specialistRunId !== validRun.id)))
-          if (
-            supersedesSummary &&
-            (delegation.status === 'queued_on_turn' ||
-              delegation.status === 'awaiting_approval' ||
-              delegation.status === 'approved' ||
-              delegation.status === 'running')
-          ) {
-            status = resolveRunMappedDelegationStatus(validRun)
-            if (validRun.status === 'failed') outcomeKind ??= 'blocked'
-            supersededByRun = true
-          }
-        }
-        const isTerminal =
-          status === 'cancelled' ||
-          status === 'completed' ||
-          status === 'declined' ||
-          status === 'failed'
-        const rawClarStatus = delegation.clarification?.status
-        const clarificationStatus =
-          (isTerminal || supersededByRun) &&
-          (rawClarStatus === 'pending_lead' || rawClarStatus === 'pending_user')
-            ? undefined
-            : rawClarStatus
-        const skipped =
-          status === 'declined' && delegation.declineCode === USER_SKIPPED_QUEUED_REASON
-        const awaitingSlotAfterAnswer =
-          status === 'approved' && !validRun && delegation.specialistRunId == null
-        const hasHistoricalAttempt =
-          !awaitingSlotAfterAnswer && (validRun !== undefined || delegation.specialistRunId != null)
-        const canSkip =
-          parentReadyForSkip &&
-          delegation.capability === 'read_only' &&
-          delegation.turnWriteAccess === 'read_only' &&
-          (status === 'queued_on_turn' || status === 'approved') &&
-          !hasHistoricalAttempt &&
-          clarificationStatus === undefined &&
-          delegation.resumeLeadRunId == null &&
-          !delegation.resumeFailedAt
-        const activeOrBoundRunId =
-          validRun &&
-          (status !== 'approved' || ['starting', 'running', 'recovering'].includes(validRun.status))
-            ? validRun.id
-            : (delegation.specialistRunId ?? undefined)
-        members.push({
-          delegationId: delegation.id,
-          ordinal: delegation.turnSequenceOrdinal,
-          roleSlug: delegation.targetRoleSlug,
-          roleId: delegation.targetRoleId,
-          agentId: delegation.targetAgentId,
-          status,
-          goal: delegation.goal,
-          canSkip,
-          ...(activeOrBoundRunId ? { specialistRunId: activeOrBoundRunId } : {}),
-          ...(clarificationStatus ? { clarificationStatus } : {}),
-          ...(outcomeKind ? { outcomeKind } : {}),
-          ...(status === 'completed' &&
-          (outcomeKind === 'partial' || outcomeKind === 'blocked') &&
-          delegation.outcomeReason
-            ? { outcomeReason: delegation.outcomeReason }
-            : {}),
-          ...(skipped ? { skipped: true } : {}),
-          ...(delegation.cancelledBy ? { cancelledBy: delegation.cancelledBy } : {}),
-          ...(delegation.cancelReason ? { cancelReason: delegation.cancelReason } : {}),
-          ...(delegation.waitingForWriteLease ? { waitingForWriteLease: true } : {}),
-          terminationReason: isTerminal
-            ? fanoutTerminationReason(delegation.declineCode)
-            : undefined,
-        })
-      }
-
-      const missingRunDelegations = batchRuns
-        .filter((run) => run.delegationId && !seenBatchDelegationIds.has(run.delegationId))
-        .toSorted((left, right) =>
-          left.createdAt === right.createdAt
-            ? left.id.localeCompare(right.id)
-            : left.createdAt.localeCompare(right.createdAt),
-        )
-      let extraIndex = 0
-      for (const run of missingRunDelegations) {
-        if (!run.delegationId || seenBatchDelegationIds.has(run.delegationId)) continue
-        seenBatchDelegationIds.add(run.delegationId)
-        const latest = latestRunByDelegation.get(run.delegationId) ?? run
-        extraIndex += 1
-        members.push({
-          delegationId: run.delegationId,
-          ordinal: maxOrdinal + extraIndex,
-          roleSlug: latest.roleSlug ?? 'advisor',
-          roleId: latest.roleId ?? undefined,
-          agentId: latest.agentId,
-          status: resolveRunMappedDelegationStatus(latest),
-          specialistRunId: latest.id,
-          canSkip: false,
-          ...(latest.status === 'failed' ? { outcomeKind: 'blocked' as const } : {}),
-        })
-      }
-
-      const projected = buildBoundedFanoutBatchProjection({
-        batchId,
-        parentRunId,
-        rootUserMessageId,
-        members,
-      })
-      if (projected && projected.members.length >= 2) {
-        effectiveFanoutBatches.push(projected)
-      }
-    }
-
-    for (const batch of effectiveFanoutBatches) {
-      const fromAuthoritativeBatch = authoritativeBatchIds.has(batch.batchId)
-      const representedDelegationIds = new Set<string>()
-      const entries: ParallelFanoutEntry[] = batch.members.map((member) => {
-        groupedDelegationIds.add(member.delegationId)
-        representedDelegationIds.add(member.delegationId)
-        const rawDelegation = delegationsById.get(member.delegationId)
-        const validRun = resolveBoundSpecialistRun(
-          member.delegationId,
-          member.specialistRunId,
-          member.status,
-          rawDelegation,
-          fromAuthoritativeBatch,
-        )
-        if (validRun) groupedRunToBatch.set(validRun.id, batch.batchId)
-        const canonicalMsg = validRun ? lastAssistantMessageByRunId.get(validRun.id) : undefined
-        const effectiveDelegation = rawDelegation
-          ? reconcileFanoutMemberDelegation(member, rawDelegation, validRun?.id)
-          : undefined
-        return {
-          key: member.delegationId,
-          run: validRun,
-          message: canonicalMsg,
-          delegation: effectiveDelegation,
-          member,
-        }
-      })
-      // Attach any clarification/retry runs belonging only to represented delegations in this batch.
-      for (const batchRun of fanoutGroups.get(batch.batchId) ?? []) {
-        if (batchRun.delegationId && representedDelegationIds.has(batchRun.delegationId)) {
-          groupedRunToBatch.set(batchRun.id, batch.batchId)
-        }
-      }
-      groupedFanoutBatches.set(batch.batchId, {
-        batchId: batch.batchId,
-        parentRunId: batch.parentRunId,
-        rootUserMessageId: batch.rootUserMessageId,
-        entries,
-        ...(batch.acceptedCount !== undefined ? { acceptedCount: batch.acceptedCount } : {}),
-        ...(batch.deliveryUncertain ? { deliveryUncertain: true } : {}),
-        ...(batch.incrementalTriage ? { incrementalTriage: batch.incrementalTriage } : {}),
-      })
-    }
-
-    // 2. Direct multi-@role batches (without RoleDelegation records) keep Run-based grouping intact.
-    for (const [batchId, batchRuns] of fanoutGroups) {
-      if (groupedFanoutBatches.has(batchId) || batchRuns.length < 2) continue
-      const ordered = batchRuns.toSorted((left, right) =>
-        left.createdAt === right.createdAt
-          ? left.id.localeCompare(right.id)
-          : left.createdAt.localeCompare(right.createdAt),
-      )
-      const entries: ParallelFanoutEntry[] = ordered.map((run) => {
-        groupedRunToBatch.set(run.id, batchId)
-        const canonicalMsg = lastAssistantMessageByRunId.get(run.id)
-        const matchingDelegation = snapshot?.delegations?.find(
-          (candidate) =>
-            candidate.specialistRunId === run.id ||
-            (run.delegationId !== undefined && candidate.id === run.delegationId),
-        )
-        if (matchingDelegation) groupedDelegationIds.add(matchingDelegation.id)
-        return {
-          key: run.id,
-          run,
-          message: canonicalMsg,
-          delegation: matchingDelegation,
-        }
-      })
-      groupedFanoutBatches.set(batchId, { batchId, entries })
-    }
-
-    const messages = (snapshot?.messages ?? []).filter((message) => {
-      if (message.role === 'assistant' && message.runId) {
-        if (isSilentClarificationLeadRun(runsById.get(message.runId))) return false
-      }
-      return (
-        message.role !== 'assistant' ||
-        message.content.trim() ||
-        history.window?.messageMeta[message.id]?.oversized ||
-        history.window?.messageMeta[message.id]?.hasComments ||
-        Boolean(
-          message.runId &&
-          (hasVisibleChanges(runsById.get(message.runId)) ||
-            runsById.get(message.runId)?.collaboration ||
-            hasArchivedLeadProgress(runsById.get(message.runId))),
-        )
-      )
-    })
-    const result: ConversationTranscriptRow[] = messages.map((message) => ({
-      key:
-        message.segmentOrdinal !== undefined && message.segmentOrdinal > 0
-          ? `message:${message.id}`
-          : history.window?.sourceMessageId === message.id
-            ? `source:${message.id}`
-            : message.replyToMessageId
-              ? `reply:${message.replyToMessageId}:${message.agentId ?? 'unknown'}:${message.runId ?? 'unknown'}`
-              : `message:${message.id}`,
-      message,
-      run: undefined,
-    }))
-    result.sort((left, right) =>
-      compareConversationDisplayOrder(
-        conversationMessageOrder(left.message!),
-        conversationMessageOrder(right.message!),
-      ),
-    )
-    for (const run of snapshot?.runs ?? []) {
-      if (
-        !run.steerSummary ||
-        run.steerSummary.hasActiveSegmentBody ||
-        ['starting', 'running', 'recovering'].includes(run.status)
-      )
-        continue
-      const needsTailRow =
-        run.status === 'interrupted' ||
-        run.status === 'failed' ||
-        Boolean(run.steerSummary.workLogSummary)
-      if (!needsTailRow) continue
-      const steerAnchorIndex = result.findIndex(
-        (row) => row.message?.id === run.steerSummary?.lastInputMessageId,
-      )
-      if (steerAnchorIndex < 0) continue
-      result.splice(steerAnchorIndex + 1, 0, {
-        key: `post-steer-tail:${run.id}`,
-        message: undefined,
-        run: undefined,
-        postSteerTailRun: run,
-      })
-    }
-    const artifactGroups = history.window?.runArtifacts ?? []
-    const latestArtifactIds = new Set(artifactGroups.map((group) => group.latestRunId))
-    for (const run of snapshot?.runs ?? []) {
-      if (!hasVisibleChanges(run) && !hasRecordingWarning(run)) continue
-      const isDelegatedSpecialistRun =
-        Boolean(run.delegationId) && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
-      const exactRunRowIndex = result.findLastIndex(
-        (row) => row.message?.role === 'assistant' && row.message.runId === run.id,
-      )
-      // Preserve completed non-abandoned Lead turn segments along a multi-turn delegation chain
-      // so earlier Lead file edits remain visible right under their own Lead message.
-      const isDistinctCompletedSegment =
-        !isDelegatedSpecialistRun &&
-        exactRunRowIndex >= 0 &&
-        run.status === 'completed' &&
-        run.controlDisposition !== 'abandoned'
-      if (!latestArtifactIds.has(run.id) && !isDistinctCompletedSegment) continue
-      // Delegated specialist runs render their borderless WorkspaceChangesCard inside
-      // their Collapsible Expert Row rather than duplicating a separate changes row.
-      if (isDelegatedSpecialistRun && exactRunRowIndex >= 0) continue
-      const tailRowIndex = result.findIndex((row) => row.postSteerTailRun?.id === run.id)
-      const steerAnchorIndex = run.steerSummary
-        ? result.findIndex((row) => row.message?.id === run.steerSummary?.lastInputMessageId)
-        : -1
-      const replyIndex =
-        tailRowIndex >= 0
-          ? tailRowIndex
-          : exactRunRowIndex >= 0 && exactRunRowIndex > steerAnchorIndex
-            ? exactRunRowIndex
-            : steerAnchorIndex >= 0
-              ? steerAnchorIndex
-              : result.findLastIndex(
-                  (row) =>
-                    row.message?.replyToMessageId === run.userMessageId &&
-                    row.message.agentId === run.agentId &&
-                    (row.message.roleId ?? LEAD_ROLE_ID) === (run.roleId ?? LEAD_ROLE_ID) &&
-                    !row.message.delegationId &&
-                    !run.delegationId,
-                )
-      const userIndex =
-        replyIndex >= 0
-          ? replyIndex
-          : result.findIndex(
-              (row) =>
-                row.message?.id === run.userMessageId ||
-                row.message?.replyToMessageId === run.userMessageId,
-            )
-      if (userIndex < 0) continue
-      let index = userIndex + 1
-      while (index < result.length) {
-        const next = result[index]!
-        if (
-          next.message?.replyToMessageId !== run.userMessageId &&
-          next.run?.userMessageId !== run.userMessageId &&
-          next.message?.runId !== run.id
-        )
-          break
-        const nextRun =
-          next.run ?? (next.message?.runId ? runsById.get(next.message.runId) : undefined)
-        if (nextRun && nextRun.createdAt > run.createdAt) break
-        index += 1
-      }
-      result.splice(index, 0, { key: `changes:${run.id}`, message: undefined, run })
-    }
-    for (const run of snapshot?.runs ?? []) {
-      if (
-        (!run.collaboration && !hasArchivedLeadProgress(run)) ||
-        ['starting', 'running', 'recovering'].includes(run.status) ||
-        result.some(
-          (row) =>
-            row.run?.id === run.id ||
-            (row.message?.role === 'assistant' && row.message.runId === run.id),
-        )
-      )
-        continue
-      const userIndex = result.findIndex((row) => row.message?.id === run.userMessageId)
-      if (userIndex >= 0)
-        result.splice(userIndex + 1, 0, {
-          key: `reply:${run.userMessageId}:${run.agentId}:${run.id}`,
-          message: undefined,
-          run,
-        })
-    }
-    if (
-      activeRun &&
-      !activeRunHasMessage &&
-      !isSilentClarificationLeadRun(activeRun) &&
-      !groupedRunToBatch.has(activeRun.id)
-    ) {
-      const activeAnchorId = activeRun.steerSummary?.lastInputMessageId ?? activeRun.userMessageId
-      const placeholder: ConversationTranscriptRow = {
-        key: `reply:${activeAnchorId}:${activeRun.agentId}:${activeRun.id}`,
-        message: undefined,
-        run: activeRun,
-      }
-      const anchorIndex = activeRun.steerSummary
-        ? result.findIndex((row) => row.message?.id === activeAnchorId)
-        : -1
-      if (anchorIndex >= 0) {
-        result.splice(anchorIndex + 1, 0, placeholder)
-      } else {
-        result.push(placeholder)
-      }
-    }
-    for (const run of snapshot?.runs ?? []) {
-      if (
-        run.id === activeRun?.id ||
-        groupedRunToBatch.has(run.id) ||
-        isSilentClarificationLeadRun(run) ||
-        result.some(
-          (row) =>
-            row.run?.id === run.id ||
-            (row.message?.role === 'assistant' && row.message.runId === run.id),
-        )
-      )
-        continue
-      const matchingDelegation = run.delegationId
-        ? delegationsById.get(run.delegationId)
-        : undefined
-      if (!needsStandaloneSpecialistPlaceholderRow(run, matchingDelegation)) continue
-      const insertAt = findStandaloneSpecialistInsertIndex(result, run, runsById)
-      result.splice(insertAt, 0, {
-        key: `reply:${run.userMessageId}:${run.agentId}:${run.id}`,
-        message: undefined,
-        run,
-      })
-    }
-
-    const renderedDelegationIds = new Set<string>(
-      (snapshot?.runs ?? []).flatMap((run) => (run.delegationId ? [run.delegationId] : [])),
-    )
-    const waitingWriteDelegations = (snapshot?.delegations ?? []).filter(
-      (item) =>
-        item.waitingForWriteLease &&
-        !item.fanoutBatchId &&
-        item.specialistRunId == null &&
-        ['queued_on_turn', 'approved'].includes(item.status),
-    )
-    const preStartCandidates = [
-      ...(snapshot?.terminalPreStartDelegations ?? []),
-      ...waitingWriteDelegations,
-    ]
-    const seenPreStartIds = new Set<string>()
-    for (const delegation of preStartCandidates) {
-      if (
-        seenPreStartIds.has(delegation.id) ||
-        delegation.specialistRunId != null ||
-        renderedDelegationIds.has(delegation.id) ||
-        groupedDelegationIds.has(delegation.id) ||
-        !(
-          ['failed', 'declined', 'cancelled'].includes(delegation.status) ||
-          (delegation.waitingForWriteLease &&
-            ['queued_on_turn', 'approved'].includes(delegation.status))
-        )
-      ) {
-        continue
-      }
-      seenPreStartIds.add(delegation.id)
-      const parentMessageIndex = result.findLastIndex(
-        (row) => row.message?.role === 'assistant' && row.message.runId === delegation.parentRunId,
-      )
-      const parentTailIndex =
-        parentMessageIndex < 0
-          ? result.findIndex((row) => row.postSteerTailRun?.id === delegation.parentRunId)
-          : -1
-      const fallbackRootIndex =
-        parentMessageIndex < 0 && parentTailIndex < 0
-          ? result.findIndex((row) => row.message?.id === delegation.rootUserMessageId)
-          : -1
-      const anchorIndex =
-        parentMessageIndex >= 0
-          ? parentMessageIndex
-          : parentTailIndex >= 0
-            ? parentTailIndex
-            : fallbackRootIndex
-      if (anchorIndex < 0) continue
-      const parentRunCreatedAt = runsById.get(delegation.parentRunId)?.createdAt
-      let insertAt = anchorIndex + 1
-      while (insertAt < result.length) {
-        const next = result[insertAt]!
-        if (
-          next.key === `changes:${delegation.parentRunId}` ||
-          next.preStartDelegation?.parentRunId === delegation.parentRunId ||
-          (parentMessageIndex < 0 &&
-            parentTailIndex < 0 &&
-            rowBelongsToTurnBeforeDelegation(next, delegation, runsById, parentRunCreatedAt))
-        ) {
-          insertAt += 1
-          continue
-        }
-        break
-      }
-      result.splice(insertAt, 0, {
-        key: `pre-start-delegation:${delegation.id}`,
-        message: undefined,
-        run: undefined,
-        preStartDelegation: delegation,
-      })
-    }
-
-    if (groupedFanoutBatches.size === 0) return result
-
-    const emittedBatches = new Set<string>()
-    const collapsed: ConversationTranscriptRow[] = []
-    for (const row of result) {
-      const rowRunId =
-        row.run?.id ?? (row.message?.role === 'assistant' ? row.message.runId : undefined)
-      const batchId = rowRunId ? groupedRunToBatch.get(rowRunId) : undefined
-      if (!batchId) {
-        collapsed.push(row)
-        continue
-      }
-      if (!emittedBatches.has(batchId)) {
-        emittedBatches.add(batchId)
-        const group = groupedFanoutBatches.get(batchId)!
-        collapsed.push({
-          key: `fanout:${batchId}`,
-          message: undefined,
-          run: undefined,
-          fanout: group,
-        })
-      }
-    }
-    for (const [batchId, group] of groupedFanoutBatches) {
-      if (emittedBatches.has(batchId)) continue
-      const firstRun = group.entries.find((entry) => entry.run)?.run
-      const fanoutRow: ConversationTranscriptRow = {
-        key: `fanout:${batchId}`,
-        message: undefined,
-        run: undefined,
-        fanout: {
-          batchId: group.batchId,
-          entries: group.entries,
-          ...(group.acceptedCount !== undefined ? { acceptedCount: group.acceptedCount } : {}),
-          ...(group.deliveryUncertain ? { deliveryUncertain: true } : {}),
-          ...(group.incrementalTriage ? { incrementalTriage: group.incrementalTriage } : {}),
-        },
-      }
-      const parentMsgIndex = group.parentRunId
-        ? collapsed.findLastIndex(
-            (row) => row.message?.role === 'assistant' && row.message.runId === group.parentRunId,
-          )
-        : -1
-      const parentTailIndex =
-        parentMsgIndex < 0 && group.parentRunId
-          ? collapsed.findIndex((row) => row.postSteerTailRun?.id === group.parentRunId)
-          : -1
-      const rootUserId = group.rootUserMessageId ?? firstRun?.userMessageId
-      const userIndex =
-        parentMsgIndex < 0 && parentTailIndex < 0 && rootUserId
-          ? collapsed.findIndex((row) => row.message?.id === rootUserId)
-          : -1
-      const anchorIndex =
-        parentMsgIndex >= 0 ? parentMsgIndex : parentTailIndex >= 0 ? parentTailIndex : userIndex
-      if (anchorIndex >= 0) {
-        let insertAt = anchorIndex + 1
-        while (insertAt < collapsed.length) {
-          const next = collapsed[insertAt]
-          if (
-            (group.parentRunId && next?.key === `changes:${group.parentRunId}`) ||
-            (parentMsgIndex < 0 &&
-              parentTailIndex < 0 &&
-              rootUserId &&
-              next?.fanout &&
-              next.key.startsWith('fanout:'))
-          ) {
-            insertAt += 1
-            continue
-          }
-          break
-        }
-        collapsed.splice(insertAt, 0, fanoutRow)
-      } else {
-        collapsed.push(fanoutRow)
-      }
-    }
-    return collapsed
-  }, [
-    snapshot?.messages,
-    snapshot?.delegations,
-    snapshot?.fanoutBatches,
-    snapshot?.terminalPreStartDelegations,
-    history.window?.messageMeta,
-    history.window?.sourceMessageId,
-    activeRun,
-    activeRunHasMessage,
-    snapshot?.runs,
-    history.window?.runArtifacts,
-    isSideChat,
-    workflowRestartPaused,
-    runsById,
-  ])
+  const rows = useMemo<ConversationTranscriptRow[]>(
+    () =>
+      projectConversationTranscriptRows({
+        snapshot,
+        messageMeta: history.window?.messageMeta,
+        sourceMessageId: history.window?.sourceMessageId,
+        runArtifacts: history.window?.runArtifacts,
+        activeRun,
+        activeRunHasMessage,
+        runsById,
+        isSideChat,
+        workflowRestartPaused,
+        hasNewerHistory,
+      }),
+    [
+      snapshot,
+      history.window?.messageMeta,
+      history.window?.sourceMessageId,
+      history.window?.runArtifacts,
+      activeRun,
+      activeRunHasMessage,
+      runsById,
+      isSideChat,
+      workflowRestartPaused,
+      hasNewerHistory,
+    ],
+  )
 
   const rowKeySignature = useMemo(() => rows.map((row) => row.key).join('\0'), [rows])
   const rowKeys = useMemo(
@@ -1150,6 +485,13 @@ export function useConversationTranscriptVirtualizer(
     [rowKeySignature],
   )
   const getRowKey = useCallback((index: number) => rowKeys[index]!, [rowKeys])
+  const rowsRef = useRef(rows)
+  const messageMetaRef = useRef(history.window?.messageMeta)
+  const runsByIdRef = useRef(runsById)
+  rowsRef.current = rows
+  messageMetaRef.current = history.window?.messageMeta
+  runsByIdRef.current = runsById
+
   const pinnedIndexes = useMemo(() => {
     const ids = new Set(selectionMessageIds)
     const manualSegmentKeys = new Set(
@@ -1232,13 +574,6 @@ export function useConversationTranscriptVirtualizer(
       !messageNavigation.plan &&
       !isNavigationApplied(messageNavigation)),
   )
-  if (
-    snapshot?.sessionId &&
-    initialTailSettledForSession !== snapshot.sessionId &&
-    hasExplicitNavigation
-  ) {
-    setInitialTailSettledForSession(snapshot.sessionId)
-  }
   const needsInitialTailRange = Boolean(
     snapshot?.sessionId &&
     rows.length > 0 &&
@@ -1246,16 +581,47 @@ export function useConversationTranscriptVirtualizer(
     !hasExplicitNavigation,
   )
 
+  const estimateRowSize = useCallback((index: number): number => {
+    const row = rowsRef.current[index]
+    if (!row) return 120
+    const cached = heightCacheRef.current.get(row.key)
+    if (cached !== undefined) return cached
+    return estimateTranscriptRowHeight(
+      row,
+      messageMetaRef.current,
+      runsByIdRef.current,
+      containerWidthRef.current,
+    )
+  }, [])
+
   // oxlint-disable-next-line react/incompatible-library -- The transcript viewport owner consumes this mutable instance directly, never through memoized props.
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => transcriptRef.current,
-    estimateSize: () => 180,
+    estimateSize: estimateRowSize,
     getItemKey: getRowKey,
     overscan: TRANSCRIPT_OVERSCAN,
-    useFlushSync: true,
-    measureElement: (element, entry) =>
-      entry?.borderBoxSize[0]?.blockSize ?? element.getBoundingClientRect().height,
+    useFlushSync: false,
+    measureElement: (element, entry, instance) => {
+      instance?.getTotalSize?.()
+      const height = entry?.borderBoxSize[0]?.blockSize ?? element.getBoundingClientRect().height
+      const rowKey = element instanceof HTMLElement ? element.dataset.pactRowKey : undefined
+      if (rowKey && height > 0) {
+        heightCacheRef.current.set(rowKey, height)
+      }
+      return height
+    },
+    scrollToFn: (offset, canSmooth, instance) => {
+      const el = instance.scrollElement
+      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : offset
+      const clampedTarget = Math.max(0, Math.min(offset + (canSmooth.adjustments ?? 0), maxScroll))
+      if (canSmooth.behavior === 'smooth' && el) {
+        scrollFenceRef.current.markSmooth(el.scrollTop, clampedTarget)
+      } else {
+        scrollFenceRef.current.mark(clampedTarget)
+      }
+      elementScroll(offset, canSmooth, instance)
+    },
     scrollMargin: listOffset,
     scrollPaddingStart: TIMELINE_JUMP_TOP_OFFSET_PX,
     rangeExtractor: useCallback(
@@ -1270,56 +636,349 @@ export function useConversationTranscriptVirtualizer(
       [needsInitialTailRange, pinnedIndexes],
     ),
   })
-  if (needsInitialTailRange && snapshot?.sessionId && (virtualizer.scrollOffset ?? 0) > 0) {
-    setInitialTailSettledForSession(snapshot.sessionId)
+  const virtualizerRef = useRef(virtualizer)
+  virtualizerRef.current = virtualizer
+
+  const windowStartOrder = history.window ? conversationWindowStartOrder(history.window) : undefined
+  const isPrependCommitting = Boolean(
+    prependAnchorRef.current &&
+    windowStartOrder &&
+    compareConversationDisplayOrder(windowStartOrder, prependAnchorRef.current.beforeDisplay) < 0,
+  )
+
+  // Migrate virtualizer.scrollOffset synchronously when rows shift above the reading anchor
+  // (head prepend on loadOlder or head eviction on loadNewer / live patch) so visible rows stay mounted.
+  const prevRowKeys = prevRowKeysRef.current
+  if (
+    prevRowKeys.length > 0 &&
+    rowKeys.length > 0 &&
+    prevRowKeys !== rowKeys &&
+    !stickToBottomRef.current &&
+    !requestedResponse &&
+    !gapRestoreRef.current
+  ) {
+    const anchor = liveAnchorRef.current
+    const anchorKey = anchor?.rowKey ?? prependAnchorRef.current?.rowKey
+    const anchorMessageId = anchor?.messageId ?? prependAnchorRef.current?.messageId
+    const oldIdx = anchorKey ? prevRowKeys.indexOf(anchorKey) : (anchor?.rowIndex ?? -1)
+    let newIdx = anchorKey ? rowKeys.indexOf(anchorKey) : -1
+    if (newIdx < 0 && anchorMessageId) {
+      newIdx = rows.findIndex((row) => row.message?.id === anchorMessageId)
+    }
+    if (oldIdx >= 0 && newIdx >= 0 && newIdx !== oldIdx) {
+      const prevRows = prevRowsRef.current
+      let deltaPx = 0
+      if (newIdx > oldIdx) {
+        // Prepended rows above anchor: estimate added prefix height.
+        for (let i = 0; i < newIdx - oldIdx; i += 1) {
+          const added = rows[i]
+          if (!added) continue
+          deltaPx +=
+            heightCacheRef.current.get(added.key) ??
+            estimateTranscriptRowHeight(
+              added,
+              history.window?.messageMeta,
+              runsById,
+              containerWidthRef.current,
+            )
+        }
+      } else {
+        // Head eviction above anchor: subtract removed prefix height using cached measurements
+        // and the pre-eviction metadata/run maps before they are replaced.
+        for (let i = 0; i < oldIdx - newIdx; i += 1) {
+          const removed = prevRows[i]
+          if (!removed) continue
+          const cachedMeasurement =
+            virtualizer.measurementsCache[i]?.key === removed.key
+              ? virtualizer.measurementsCache[i]?.size
+              : undefined
+          deltaPx -=
+            cachedMeasurement ??
+            virtualizer.itemSizeCache.get(removed.key) ??
+            heightCacheRef.current.get(removed.key) ??
+            estimateTranscriptRowHeight(
+              removed,
+              prevMessageMetaRef.current,
+              prevRunsByIdRef.current,
+              containerWidthRef.current,
+            )
+        }
+      }
+      if (deltaPx !== 0 && virtualizer.scrollOffset != null) {
+        const nextOffset = Math.max(0, virtualizer.scrollOffset + deltaPx)
+        virtualizer.scrollOffset = nextOffset
+        if (anchor && !isPrependCommitting) {
+          pendingSlideRef.current = {
+            rowKey: rowKeys[newIdx]!,
+            messageId: anchorMessageId,
+            expectedClientTop: anchor.clientTop,
+            expectedOffsetFromViewportTop: anchor.offsetFromViewportTop,
+          }
+        }
+      }
+    }
   }
-  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
-    if (scrollIntentRef.current === 'start') return false
+  prevRowKeysRef.current = rowKeys
+  prevRowsRef.current = rows
+  prevMessageMetaRef.current = history.window?.messageMeta
+  prevRunsByIdRef.current = runsById
+
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
+    if (scrollKeyStartRef.current || pendingSlideRef.current || isPrependCommitting) return false
     const top = transcriptRef.current?.scrollTop ?? instance.scrollOffset ?? 0
-    return instance.itemSizeCache.has(item.key) ? item.end <= top : item.start < top
+    const shouldAdjust = instance.itemSizeCache.has(item.key) ? item.end <= top : item.start < top
+    if (shouldAdjust) {
+      const el = transcriptRef.current
+      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : top + delta
+      scrollFenceRef.current.mark(Math.max(0, Math.min(top + delta, maxScroll)))
+    }
+    return shouldAdjust
   }
   const virtualRows = virtualizer.getVirtualItems()
-  const isViewportCommitted = useCallback(
-    (transcript: HTMLElement): boolean => {
-      if (Math.abs((virtualizer.scrollOffset ?? 0) - transcript.scrollTop) > 1) return false
-      const current = virtualizer.getVirtualItems()
-      return (
-        current.length === virtualRows.length &&
-        current.every((item, index) => {
-          const rendered = virtualRows[index]!
-          return (
-            item.index === rendered.index &&
-            item.key === rendered.key &&
-            item.start === rendered.start &&
-            item.size === rendered.size
-          )
-        })
-      )
+  const virtualRowsRef = useRef(virtualRows)
+  virtualRowsRef.current = virtualRows
+
+  // Move initial tail settlement out of render body into useLayoutEffect.
+  useLayoutEffect(() => {
+    const id = snapshot?.sessionId
+    if (!id || initialTailSettledForSession === id) return
+    if (hasExplicitNavigation || (needsInitialTailRange && (virtualizer.scrollOffset ?? 0) > 0)) {
+      setInitialTailSettledForSession(id)
+    }
+  }, [
+    snapshot?.sessionId,
+    initialTailSettledForSession,
+    hasExplicitNavigation,
+    needsInitialTailRange,
+    virtualizer.scrollOffset,
+  ])
+
+  const writeScrollTop = useCallback((element: HTMLElement, nextTop: number): void => {
+    const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+    const clamped = Math.max(0, Math.min(nextTop, maxScroll))
+    element.scrollTop = clamped
+    scrollFenceRef.current.mark(element.scrollTop)
+    lastScrollTopRef.current = element.scrollTop
+  }, [])
+
+  const scrollToOffsetFenced = useCallback(
+    (offset: number, scrollOptions?: { readonly behavior?: 'auto' | 'smooth' }): void => {
+      const el = transcriptRef.current
+      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : offset
+      const clamped = Math.max(0, Math.min(offset, maxScroll))
+      if (scrollOptions?.behavior === 'smooth' && el) {
+        scrollFenceRef.current.markSmooth(el.scrollTop, clamped)
+      } else {
+        scrollFenceRef.current.mark(clamped)
+      }
+      virtualizerRef.current.scrollToOffset(clamped, scrollOptions)
+      if (el) {
+        lastScrollTopRef.current = el.scrollTop
+      }
     },
-    [virtualizer, virtualRows],
+    [],
   )
+
+  const scrollToIndexFenced = useCallback(
+    (
+      index: number,
+      scrollOptions?: { readonly align?: 'auto' | 'start' | 'center' | 'end' },
+    ): void => {
+      const estimated = virtualizerRef.current.getOffsetForIndex(index, scrollOptions?.align)?.[0]
+      if (estimated !== undefined) {
+        scrollToOffsetFenced(estimated)
+        return
+      }
+      const el = transcriptRef.current
+      if (el) scrollFenceRef.current.mark(el.scrollTop)
+      virtualizerRef.current.scrollToIndex(index, scrollOptions)
+      if (el) lastScrollTopRef.current = el.scrollTop
+    },
+    [scrollToOffsetFenced],
+  )
+
+  const isViewportCommitted = useCallback((transcript: HTMLElement): boolean => {
+    const v = virtualizerRef.current
+    return (
+      Math.abs((v.scrollOffset ?? 0) - transcript.scrollTop) <= 1 &&
+      areVirtualItemsLayoutSynced(virtualRowsRef.current, v.getVirtualItems())
+    )
+  }, [])
   const mountedRowKeys = virtualRows.map((row) => row.key).join(':')
+  const virtualLayoutSignature = virtualRows
+    .map((row) => `${row.key}@${row.start}:${row.size}`)
+    .join('|')
   const retainedRowKeys = useMemo(() => new Set(rowKeys), [rowKeys])
   const pruneMeasurements = useCallback(() => {
-    for (const key of virtualizer.itemSizeCache.keys()) {
-      if (!retainedRowKeys.has(String(key))) virtualizer.itemSizeCache.delete(key)
+    const v = virtualizerRef.current
+    for (const key of v.itemSizeCache.keys()) {
+      if (!retainedRowKeys.has(String(key))) v.itemSizeCache.delete(key)
     }
-  }, [virtualizer, retainedRowKeys])
-  const measureRow = useCallback(
-    (element: HTMLLIElement | null) => {
-      if (element) pruneMeasurements()
-      virtualizer.measureElement(element)
-    },
-    [virtualizer, pruneMeasurements],
-  )
+  }, [retainedRowKeys])
+
+  // 100% referentially stable ref callback: never detaches/re-attaches across row updates.
+  const measureRow = useCallback((element: HTMLLIElement | null) => {
+    const v = virtualizerRef.current
+    if (!v) return
+    v.measureElement(element)
+    if (element) {
+      const rowKey = element.dataset.pactRowKey
+      if (rowKey) {
+        const measured = v.itemSizeCache.get(rowKey)
+        if (measured && measured > 0) {
+          heightCacheRef.current.set(rowKey, measured)
+        }
+      }
+    }
+  }, [])
+
   useLayoutEffect(() => {
     pruneMeasurements()
   }, [pruneMeasurements])
+
+  const captureLiveReadingAnchor = useCallback((scrollElement: HTMLElement | null): void => {
+    if (!scrollElement) return
+    const list = messageListRef.current
+    if (!list) return
+    const viewportTop = scrollElement.getBoundingClientRect().top
+    const viewportBottom = scrollElement.getBoundingClientRect().bottom
+    for (const child of list.children) {
+      if (!(child instanceof HTMLElement)) continue
+      const rowKey = child.dataset.pactRowKey
+      if (!rowKey) continue
+      const rect = child.getBoundingClientRect()
+      if (rect.bottom <= viewportTop || rect.top >= viewportBottom) continue
+      const index = Number(child.dataset.index)
+      const row = Number.isFinite(index) ? rowsRef.current[index] : undefined
+      liveAnchorRef.current = {
+        rowKey,
+        messageId: row?.message?.id,
+        rowIndex: Number.isFinite(index) ? index : -1,
+        offsetFromViewportTop: rect.top - viewportTop,
+        clientTop: rect.top,
+      }
+      return
+    }
+  }, [])
+
+  // Pre-paint synchronous measurement + exact scrollTop compensation on head eviction / window slide.
+  useLayoutEffect(() => {
+    const list = messageListRef.current
+    const transcript = transcriptRef.current
+    if (!list || !transcript) return
+    const v = virtualizerRef.current
+    for (const child of list.children) {
+      if (!(child instanceof HTMLLIElement) || !child.dataset.pactRowKey) continue
+      const rowKey = child.dataset.pactRowKey
+      if (!v.itemSizeCache.has(rowKey)) {
+        const measured =
+          v.options.measureElement?.(child, undefined, v) ?? child.getBoundingClientRect().height
+        if (measured > 0) {
+          heightCacheRef.current.set(rowKey, measured)
+          const idx = Number(child.dataset.index)
+          if (Number.isFinite(idx) && idx >= 0 && idx < rows.length) {
+            v.getTotalSize?.()
+            v.resizeItem(idx, measured)
+          }
+        }
+      }
+    }
+    const pending = pendingSlideRef.current
+    if (pending && !stickToBottomRef.current) {
+      v.getTotalSize()
+      const layoutSynced = areVirtualItemsLayoutSynced(virtualRowsRef.current, v.getVirtualItems())
+      const anchorEl = resolveTranscriptAnchorElement(
+        messageRefs.current,
+        list,
+        pending.messageId,
+        pending.rowKey,
+      )
+      if (anchorEl) {
+        const pendingDelta = computePendingVirtualRowStartDelta(
+          anchorEl,
+          virtualRowsRef.current,
+          v.measurementsCache,
+        )
+        const delta =
+          anchorEl.getBoundingClientRect().top + pendingDelta - pending.expectedClientTop
+        if (Math.abs(delta) > 0.5) {
+          writeScrollTop(transcript, transcript.scrollTop + delta)
+        }
+        const nextPasses = (pending.passes ?? 0) + 1
+        if (layoutSynced || nextPasses >= 3) {
+          pendingSlideRef.current = undefined
+        } else {
+          const nextPending = { ...pending, passes: nextPasses }
+          pendingSlideRef.current = nextPending
+          requestAnimationFrame(() => {
+            if (pendingSlideRef.current === nextPending) pendingSlideRef.current = undefined
+          })
+        }
+      } else {
+        pendingSlideRef.current = undefined
+        const fallbackIdx = rows.findIndex(
+          (row) =>
+            row.key === pending.rowKey ||
+            (pending.messageId != null && row.message?.id === pending.messageId),
+        )
+        if (fallbackIdx >= 0) {
+          scrollToIndexFenced(fallbackIdx, { align: 'start' })
+        }
+      }
+    }
+    if (!stickToBottomRef.current && !isPrependCommitting && !pendingSlideRef.current) {
+      captureLiveReadingAnchor(transcript)
+    }
+  }, [
+    rows,
+    virtualLayoutSignature,
+    isPrependCommitting,
+    captureLiveReadingAnchor,
+    scrollToIndexFenced,
+    writeScrollTop,
+  ])
+
   const cancelPrepend = useCallback(() => {
     if (!prependAnchorRef.current) return
     prependAnchorRef.current = undefined
     setRestorationMessageIds([])
   }, [])
+
+  // Pointer-drag selection & scrollbar/touch gesture release listeners.
+  useEffect(() => {
+    const onPointerUp = (): void => {
+      isPointerSelectingRef.current = false
+      scrollGestureRef.current.onPointerRelease('up')
+    }
+    const onPointerCancel = (): void => {
+      isPointerSelectingRef.current = false
+      scrollGestureRef.current.onPointerRelease('cancel')
+    }
+    const onBlur = (): void => {
+      isPointerSelectingRef.current = false
+      scrollGestureRef.current.onPointerRelease('blur')
+    }
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [])
+
+  // Delayed subtle edge loading indicator (180ms) only when parked near top/bottom edge during load.
+  useEffect(() => {
+    if (!historyLoadingPage || !nearLoadingEdge) {
+      setShowEdgeLoadingPill(undefined)
+      return undefined
+    }
+    const timer = window.setTimeout(() => {
+      setShowEdgeLoadingPill(nearLoadingEdge)
+    }, TRANSCRIPT_EDGE_SPINNER_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [historyLoadingPage, nearLoadingEdge])
 
   useEffect(() => {
     const protectSelection = (): void => {
@@ -1359,7 +1018,7 @@ export function useConversationTranscriptVirtualizer(
       if (ids.length > 0) {
         settleInitialTail()
         stickToBottomRef.current = false
-        scrollIntentRef.current = undefined
+        scrollGestureRef.current.clear()
       }
       setSelectionReport((previous) =>
         JSON.stringify(previous) === JSON.stringify(report) ? previous : report,
@@ -1381,15 +1040,17 @@ export function useConversationTranscriptVirtualizer(
 
   useLayoutEffect(() => {
     const element = transcriptRef.current
-    if (visible && scrollVersion && element && stickToBottomRef.current)
-      element.scrollTop = element.scrollHeight
-  }, [scrollVersion, visible, mountedRowKeys])
+    if (visible && scrollVersion && element && stickToBottomRef.current) {
+      writeScrollTop(element, element.scrollHeight)
+    }
+  }, [scrollVersion, visible, mountedRowKeys, writeScrollTop])
 
   useLayoutEffect(() => {
     if (wasVisibleRef.current === visible) return
     wasVisibleRef.current = visible
     if (visible) return
     cancelPrepend()
+    scrollGestureRef.current.clear()
     responseNavGenerationRef.current += 1
     setRequestedResponse(undefined)
     clearMessagePulse()
@@ -1417,7 +1078,6 @@ export function useConversationTranscriptVirtualizer(
     setRestorationReport(selected?.report)
     protectReading(anchor.messageId)
     stickToBottomRef.current = false
-    scrollIntentRef.current = undefined
   }, [
     cancelNavigation,
     protectReading,
@@ -1427,42 +1087,94 @@ export function useConversationTranscriptVirtualizer(
     visibleReadingSource,
   ])
 
+  // Prepend anchor stabilization after loadOlder inserts older messages at the head.
+  // Compensates once using the latest pre-commit anchor position and clears immediately
+  // so ongoing wheel momentum or keyboard scrolling is never yanked back (F3).
   useLayoutEffect(() => {
-    if (!residentMessages) return undefined
+    if (!residentMessages) return
     const anchor = prependAnchorRef.current
-    if (!anchor) return undefined
+    if (!anchor) return
     const oldest = history.window ? conversationWindowStartOrder(history.window) : undefined
-    if (!oldest || compareConversationDisplayOrder(oldest, anchor.beforeDisplay) >= 0)
-      return undefined
-    const message = messageRefs.current.get(anchor.messageId)
+    if (!oldest || compareConversationDisplayOrder(oldest, anchor.beforeDisplay) >= 0) return
     const transcript = transcriptRef.current
-    if (!transcript) return undefined
-    if (!message) {
-      const index = rows.findIndex((row) => row.message?.id === anchor.messageId)
-      if (index >= 0) virtualizer.scrollToIndex(index, { align: 'start' })
-      else {
-        prependAnchorRef.current = undefined
-        setRestorationMessageIds([])
-      }
-      return undefined
-    }
-    virtualizer.scrollToOffset(
-      transcript.scrollTop + message.getBoundingClientRect().top - anchor.top,
-    )
-    const frame = requestAnimationFrame(() => {
-      if (
-        prependAnchorRef.current !== anchor ||
-        !message.isConnected ||
-        !isViewportCommitted(transcript) ||
-        Math.abs(message.getBoundingClientRect().top - anchor.top) > 2
-      )
-        return undefined
+    if (!transcript) {
       prependAnchorRef.current = undefined
       setRestorationMessageIds([])
-      return undefined
-    })
-    return () => cancelAnimationFrame(frame)
-  }, [residentMessages, history.window, rows, virtualizer, virtualRows, isViewportCommitted])
+      return
+    }
+    const v = virtualizerRef.current
+    v.getTotalSize()
+    const layoutSynced = areVirtualItemsLayoutSynced(virtualRowsRef.current, v.getVirtualItems())
+    const isInitialPass = (anchor.passes ?? 0) === 0
+    const latestAnchor = isInitialPass ? liveAnchorRef.current : undefined
+    const latestElement = latestAnchor
+      ? resolveTranscriptAnchorElement(
+          messageRefs.current,
+          messageListRef.current,
+          latestAnchor.messageId,
+          latestAnchor.rowKey,
+        )
+      : undefined
+    const lockedElement = resolveTranscriptAnchorElement(
+      messageRefs.current,
+      messageListRef.current,
+      anchor.messageId,
+      anchor.rowKey,
+    )
+    const targetElement = latestElement ?? lockedElement
+    const expectedTop = latestElement && latestAnchor ? latestAnchor.clientTop : anchor.top
+    if (!targetElement) {
+      const index = rows.findIndex(
+        (row) =>
+          (latestAnchor?.rowKey != null && row.key === latestAnchor.rowKey) ||
+          (anchor.rowKey != null && row.key === anchor.rowKey) ||
+          row.message?.id === anchor.messageId,
+      )
+      if (index >= 0) scrollToIndexFenced(index, { align: 'start' })
+      prependAnchorRef.current = undefined
+      setRestorationMessageIds([])
+      return
+    }
+    const pendingDelta = computePendingVirtualRowStartDelta(
+      targetElement,
+      virtualRowsRef.current,
+      v.measurementsCache,
+    )
+    const delta = targetElement.getBoundingClientRect().top + pendingDelta - expectedTop
+    if (Math.abs(delta) > 0.5) {
+      writeScrollTop(transcript, transcript.scrollTop + delta)
+    }
+    const nextPasses = (anchor.passes ?? 0) + 1
+    if (layoutSynced || nextPasses >= 3) {
+      prependAnchorRef.current = undefined
+      setRestorationMessageIds([])
+      captureLiveReadingAnchor(transcript)
+    } else {
+      const nextAnchor = {
+        ...anchor,
+        messageId:
+          latestElement && latestAnchor?.messageId ? latestAnchor.messageId : anchor.messageId,
+        rowKey: latestElement && latestAnchor?.rowKey ? latestAnchor.rowKey : anchor.rowKey,
+        top: expectedTop,
+        passes: nextPasses,
+      }
+      prependAnchorRef.current = nextAnchor
+      requestAnimationFrame(() => {
+        if (prependAnchorRef.current === nextAnchor) {
+          prependAnchorRef.current = undefined
+          setRestorationMessageIds([])
+        }
+      })
+    }
+  }, [
+    residentMessages,
+    history.window,
+    rows,
+    virtualLayoutSignature,
+    scrollToIndexFenced,
+    writeScrollTop,
+    captureLiveReadingAnchor,
+  ])
 
   useLayoutEffect(() => {
     const restore = gapRestoreRef.current
@@ -1477,6 +1189,7 @@ export function useConversationTranscriptVirtualizer(
     )
       return undefined
     if (!restore && !readingPositionLost) return undefined
+    scrollGestureRef.current.clear()
     const message = restore?.plan
       ? transcript
           .querySelector<HTMLElement>(`[data-pact-plan-run-id="${restore.plan.runId}"]`)
@@ -1488,7 +1201,7 @@ export function useConversationTranscriptVirtualizer(
     if (restore && !message && !readingPositionLost) {
       const index = rows.findIndex((row) => row.message?.id === restore.messageId)
       if (index >= 0) {
-        virtualizer.scrollToIndex(index, { align: 'start' })
+        scrollToIndexFenced(index, { align: 'start' })
         return undefined
       }
     }
@@ -1500,7 +1213,7 @@ export function useConversationTranscriptVirtualizer(
       setRestorationReport(undefined)
       protectReading(undefined)
       stickToBottomRef.current = true
-      transcript.scrollTop = transcript.scrollHeight
+      writeScrollTop(transcript, transcript.scrollHeight)
       if (!readingPositionLost) void loadLatestForGap()
       return undefined
     }
@@ -1516,7 +1229,7 @@ export function useConversationTranscriptVirtualizer(
     ) {
       const index = rows.findIndex((row) => row.message?.id === restore.selection!.messageId)
       if (index >= 0) {
-        virtualizer.scrollToIndex(index, { align: 'start' })
+        scrollToIndexFenced(index, { align: 'start' })
         return undefined
       }
       gapRestoreRef.current = {
@@ -1531,9 +1244,7 @@ export function useConversationTranscriptVirtualizer(
         currentSelection?.removeAllRanges()
       return undefined
     }
-    virtualizer.scrollToOffset(
-      transcript.scrollTop + message.getBoundingClientRect().top - restore.top,
-    )
+    scrollToOffsetFenced(transcript.scrollTop + message.getBoundingClientRect().top - restore.top)
     const content = restore.selection?.plan
       ? transcript.querySelector<HTMLElement>(
           `[data-pact-plan-run-id="${restore.selection.plan.runId}"] [data-pact-message-content]`,
@@ -1582,10 +1293,12 @@ export function useConversationTranscriptVirtualizer(
     readingPositionLost,
     loadLatestForGap,
     rows,
-    virtualizer,
     virtualRows,
     isViewportCommitted,
     messageNavigation,
+    scrollToIndexFenced,
+    scrollToOffsetFenced,
+    writeScrollTop,
   ])
 
   useEffect(() => {
@@ -1602,7 +1315,7 @@ export function useConversationTranscriptVirtualizer(
     appliedGapResyncRef.current = token
     if (!gapRecoveryPending) return
     cancelPrepend()
-    scrollIntentRef.current = undefined
+    scrollGestureRef.current.clear()
     const transcript = transcriptRef.current
     const firstVisible = visibleReadingSource()
     const selected = captureTranscriptSelectionRestore(
@@ -1618,7 +1331,7 @@ export function useConversationTranscriptVirtualizer(
       setRestorationReport(undefined)
       protectReading(undefined)
       stickToBottomRef.current = true
-      if (transcript) transcript.scrollTop = transcript.scrollHeight
+      if (transcript) writeScrollTop(transcript, transcript.scrollHeight)
       void loadLatestForGap()
       return
     }
@@ -1652,6 +1365,7 @@ export function useConversationTranscriptVirtualizer(
     visibleReadingSource,
     cancelPrepend,
     settleInitialTail,
+    writeScrollTop,
   ])
 
   useEffect(() => {
@@ -1664,26 +1378,129 @@ export function useConversationTranscriptVirtualizer(
     }
   }, [historyLoadingPage, hasNewerHistory, residentMessages])
 
+  // Track container width bucket changes, rounded listOffset, and stick-to-bottom pin on resize.
   useLayoutEffect(() => {
     const content = transcriptContentRef.current
     if (!content || typeof ResizeObserver === 'undefined') return undefined
-    const observer = new ResizeObserver(() => {
+    const observer = new ResizeObserver((entries) => {
       const transcript = transcriptRef.current
       const list = messageListRef.current
-      if (transcript && list)
-        setListOffset(
+      const nextWidth = entries[0]?.contentRect.width ?? content.clientWidth
+      if (nextWidth > 0) {
+        containerWidthRef.current = nextWidth
+        if (heightCacheRef.current.syncWidth(nextWidth)) {
+          virtualizerRef.current.measure()
+        }
+      }
+      if (transcript && list) {
+        const nextOffset = Math.round(
           list.getBoundingClientRect().top -
             transcript.getBoundingClientRect().top +
             transcript.scrollTop,
         )
+        setListOffset((prev) => (Math.abs(nextOffset - prev) >= 1 ? nextOffset : prev))
+      }
       if (transcript && !document.hidden && stickToBottomRef.current) {
-        transcript.scrollTop = transcript.scrollHeight
+        writeScrollTop(transcript, transcript.scrollHeight)
         if (transcript.scrollHeight <= transcript.clientHeight + 1) settleInitialTail()
       }
     })
     observer.observe(content)
     return () => observer.disconnect()
-  }, [settleInitialTail])
+  }, [settleInitialTail, writeScrollTop])
+
+  // Multi-frame convergence for Turn Timeline, comment quotes, and saved-response jumps owned by
+  // targetConvergeRafRef (cancelled immediately by user scroll/wheel/key/session switch).
+  const startRectTargetConvergence = useCallback(
+    (
+      getTargetRect: () => DOMRect | undefined,
+      targetGen: number,
+      align: 'start' | 'center',
+      onSettled?: () => void,
+    ): void => {
+      cancelTargetConvergence()
+      userCancelledTargetRef.current = false
+      const transcript = transcriptRef.current
+      if (!transcript) {
+        onSettled?.()
+        return
+      }
+      targetConvergeSettledRef.current = onSettled
+      const finish = (): void => {
+        const cb = targetConvergeSettledRef.current
+        targetConvergeSettledRef.current = undefined
+        cb?.()
+      }
+      const startedAt = performance.now()
+      let frames = 0
+      let settledFrames = 0
+      const converge = (): void => {
+        targetConvergeRafRef.current = undefined
+        if (responseNavGenerationRef.current !== targetGen) {
+          targetConvergeSettledRef.current = undefined
+          return
+        }
+        if (
+          userCancelledTargetRef.current ||
+          frames >= TARGET_CONVERGE_MAX_FRAMES ||
+          performance.now() - startedAt > TARGET_CONVERGE_DEADLINE_MS
+        ) {
+          finish()
+          return
+        }
+        frames += 1
+        const elRect = getTargetRect()
+        const vpRect = transcript.getBoundingClientRect()
+        if (!elRect || (elRect.height <= 0 && elRect.width <= 0) || vpRect.height <= 0) {
+          finish()
+          return
+        }
+        const desiredTop =
+          align === 'start' || elRect.height > vpRect.height
+            ? vpRect.top + TIMELINE_JUMP_TOP_OFFSET_PX
+            : vpRect.top + Math.max(0, (vpRect.height - elRect.height) / 2)
+        const drift = elRect.top - desiredTop
+        const maxScroll = Math.max(0, transcript.scrollHeight - transcript.clientHeight)
+        const nextTop = Math.max(0, Math.min(maxScroll, transcript.scrollTop + drift))
+        if (Math.abs(drift) > 2 && Math.abs(nextTop - transcript.scrollTop) > 1) {
+          settledFrames = 0
+          writeScrollTop(transcript, nextTop)
+          targetConvergeRafRef.current = requestAnimationFrame(converge)
+          return
+        }
+        // Require >=2 consecutive settled frames so ResizeObserver notifications flushed after
+        // Frame 1 rAF are still caught before terminating convergence.
+        settledFrames += 1
+        if (settledFrames < 2) {
+          targetConvergeRafRef.current = requestAnimationFrame(converge)
+          return
+        }
+        finish()
+      }
+      targetConvergeRafRef.current = requestAnimationFrame(converge)
+    },
+    [cancelTargetConvergence, writeScrollTop],
+  )
+
+  const startTargetConvergence = useCallback(
+    (
+      targetId: string,
+      targetGen: number,
+      align: 'start' | 'center',
+      onSettled?: () => void,
+    ): void => {
+      startRectTargetConvergence(
+        () => {
+          const el = messageRefs.current.get(targetId)
+          return el?.isConnected ? el.getBoundingClientRect() : undefined
+        },
+        targetGen,
+        align,
+        onSettled,
+      )
+    },
+    [startRectTargetConvergence],
+  )
 
   useEffect(() => {
     if (!visible || !messageNavigation || dismissedNavigation === messageNavigation)
@@ -1697,7 +1514,7 @@ export function useConversationTranscriptVirtualizer(
     setRequestedResponse(undefined)
     clearMessagePulse()
     stickToBottomRef.current = false
-    scrollIntentRef.current = undefined
+    scrollGestureRef.current.clear()
     gapRestoreRef.current = undefined
     setRestorationMessageIds([])
     setRestorationPlan(undefined)
@@ -1746,7 +1563,7 @@ export function useConversationTranscriptVirtualizer(
               ),
             ),
         )
-        if (index >= 0) virtualizer.scrollToIndex(index, { align: 'center' })
+        if (index >= 0) scrollToIndexFenced(index, { align: 'center' })
       }
       return undefined
     }
@@ -1755,7 +1572,7 @@ export function useConversationTranscriptVirtualizer(
       : undefined
     if (!message && navigationMessage) {
       const index = rows.findIndex((row) => row.message?.id === messageNavigation.messageId)
-      if (index >= 0) virtualizer.scrollToIndex(index, { align: 'center' })
+      if (index >= 0) scrollToIndexFenced(index, { align: 'center' })
       return undefined
     }
     if (message) {
@@ -1773,13 +1590,24 @@ export function useConversationTranscriptVirtualizer(
           const transcript = transcriptRef.current
           const range = window.getSelection()?.getRangeAt(0).getBoundingClientRect()
           if (transcript && range) {
-            virtualizer.scrollToOffset(
+            scrollToOffsetFenced(
               transcript.scrollTop +
                 range.top -
                 transcript.getBoundingClientRect().top -
                 transcript.clientHeight / 2 +
                 range.height / 2,
-              { behavior: 'smooth' },
+            )
+            const navGen = ++responseNavGenerationRef.current
+            startRectTargetConvergence(
+              () => {
+                const selection = window.getSelection()
+                if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+                  return selection.getRangeAt(0).getBoundingClientRect()
+                }
+                return message.isConnected ? message.getBoundingClientRect() : undefined
+              },
+              navGen,
+              'center',
             )
           }
           markNavigationApplied(messageNavigation)
@@ -1792,13 +1620,18 @@ export function useConversationTranscriptVirtualizer(
           const transcript = transcriptRef.current
           const rect = message.getBoundingClientRect()
           if (transcript && rect.height > 0) {
-            virtualizer.scrollToOffset(
+            scrollToOffsetFenced(
               transcript.scrollTop +
                 rect.top -
                 transcript.getBoundingClientRect().top -
                 transcript.clientHeight / 2 +
                 rect.height / 2,
-              { behavior: 'smooth' },
+            )
+            const navGen = ++responseNavGenerationRef.current
+            startRectTargetConvergence(
+              () => (message.isConnected ? message.getBoundingClientRect() : undefined),
+              navGen,
+              'center',
             )
           }
           pulseMessageTarget(message)
@@ -1819,6 +1652,7 @@ export function useConversationTranscriptVirtualizer(
     hasProtectedSelection,
     messageNavigation,
     queuedInputId,
+    queueDockRef,
     history.warmRefreshPending,
     history.window?.sourceMessageId,
     visible,
@@ -1826,11 +1660,13 @@ export function useConversationTranscriptVirtualizer(
     mountedRowKeys,
     rows,
     runsById,
-    virtualizer,
     cancelPrepend,
     settleInitialTail,
     isNavigationApplied,
     markNavigationApplied,
+    scrollToIndexFenced,
+    scrollToOffsetFenced,
+    startRectTargetConvergence,
   ])
 
   useEffect(() => clearProjectionHighlight, [messageNavigation, dismissedNavigation])
@@ -1866,22 +1702,30 @@ export function useConversationTranscriptVirtualizer(
     if (requestedResponse.exitHistoricalSource && history.window?.sourceMessageId) return
     const index = rows.findIndex((row) => row.message?.id === requestedResponse.id)
     if (index < 0) return
-    virtualizer.scrollToIndex(index, { align: requestedResponse.pulse ? 'start' : 'center' })
+    const align = requestedResponse.pulse ? 'start' : 'center'
+    scrollToIndexFenced(index, { align })
     const element = messageRefs.current.get(requestedResponse.id)
     if (!element) return
     if (requestedResponse.pulse) {
       pulseMessageTarget(element)
     }
     element.focus({ preventScroll: true })
+    const targetId = requestedResponse.id
+    const targetGen = requestedResponse.generation
     setRequestedResponse(undefined)
-    setRestorationMessageIds([])
+    startTargetConvergence(targetId, targetGen, align, () => {
+      if (responseNavGenerationRef.current === targetGen) {
+        setRestorationMessageIds((cur) => (cur.length === 1 && cur[0] === targetId ? [] : cur))
+      }
+    })
   }, [
     history.window?.sourceMessageId,
     requestedResponse,
     visible,
     rows,
     mountedRowKeys,
-    virtualizer,
+    scrollToIndexFenced,
+    startTargetConvergence,
   ])
 
   useEffect(() => {
@@ -1932,33 +1776,112 @@ export function useConversationTranscriptVirtualizer(
     })
     const element = firstVisible ? messageRefs.current.get(firstVisible.id) : undefined
     if (!firstVisible || !element) return
+    const startOrder = history.window ? conversationWindowStartOrder(history.window) : undefined
+    if (!startOrder) return
     olderRequestedRef.current = true
     settleInitialTail()
     responseNavGenerationRef.current += 1
     setRequestedResponse(undefined)
-    scrollIntentRef.current = undefined
     historyReadDirectionRef.current = 'older'
     stickToBottomRef.current = false
-    if (firstVisible && element) {
-      prependAnchorRef.current = {
-        messageId: firstVisible.id,
-        top: element.getBoundingClientRect().top,
-        beforeDisplay: conversationWindowStartOrder(history.window!)!,
-      }
-      setRestorationMessageIds([firstVisible.id])
+    const matchingRow = rowsRef.current.find((row) => row.message?.id === firstVisible.id)
+    const anchorToken = {
+      messageId: firstVisible.id,
+      rowKey: matchingRow?.key,
+      top: element.getBoundingClientRect().top,
+      beforeDisplay: startOrder,
     }
+    prependAnchorRef.current = anchorToken
+    setRestorationMessageIds([firstVisible.id])
     try {
       await history.loadOlder()
+    } catch {
+      if (prependAnchorRef.current === anchorToken) {
+        prependAnchorRef.current = undefined
+        setRestorationMessageIds([])
+      }
     } finally {
       olderRequestedRef.current = false
+      queueMicrotask(() => {
+        if (prependAnchorRef.current !== anchorToken || historyLoadingPageRef.current) return
+        const oldest = historyWindowRef.current
+          ? conversationWindowStartOrder(historyWindowRef.current)
+          : undefined
+        if (!oldest || compareConversationDisplayOrder(oldest, anchorToken.beforeDisplay) >= 0) {
+          prependAnchorRef.current = undefined
+          setRestorationMessageIds([])
+        }
+      })
     }
   }, [snapshot, history, hasProtectedSelection, hasOlderHistory, settleInitialTail])
 
+  // Clear prependAnchorRef if an older page fetch finishes with an error or zero progress (F3).
+  useEffect(() => {
+    const wasLoading = wasLoadingPageRef.current
+    wasLoadingPageRef.current = historyLoadingPage
+    if (historyLoadingPage || !prependAnchorRef.current) return
+    const anchor = prependAnchorRef.current
+    const oldest = history.window ? conversationWindowStartOrder(history.window) : undefined
+    const didNotAdvance =
+      !oldest || compareConversationDisplayOrder(oldest, anchor.beforeDisplay) >= 0
+    if (history.pageError || (wasLoading && didNotAdvance)) {
+      prependAnchorRef.current = undefined
+      setRestorationMessageIds([])
+    }
+  }, [historyLoadingPage, history.pageError, history.window])
+
+  const loadNewer = useCallback(async (): Promise<void> => {
+    if (!history.loadNewer || newerRequestedRef.current || history.loadingPage || !hasNewerHistory)
+      return
+    if (
+      snapshot &&
+      snapshot.messages.length >= CONVERSATION_WINDOW_MESSAGES &&
+      hasProtectedSelection()
+    ) {
+      return
+    }
+    const cursorKey = cursorSignature(
+      snapshot?.sessionId,
+      history.window?.view.observation.incarnation,
+      history.window ? conversationWindowEndOrder(history.window) : undefined,
+    )
+    // Advisory A3 guard: avoid zero-progress loadNewer loops when a pinned sourceMessageId blocks tail advance.
+    if (
+      history.window?.sourceMessageId &&
+      cursorKey &&
+      lastAttemptedNewerCursorRef.current === cursorKey
+    ) {
+      return
+    }
+    newerRequestedRef.current = true
+    lastAttemptedNewerCursorRef.current = cursorKey
+    captureLiveReadingAnchor(transcriptRef.current)
+    settleInitialTail()
+    responseNavGenerationRef.current += 1
+    setRequestedResponse(undefined)
+    historyReadDirectionRef.current = 'newer'
+    try {
+      await history.loadNewer()
+    } finally {
+      newerRequestedRef.current = false
+    }
+  }, [
+    captureLiveReadingAnchor,
+    hasNewerHistory,
+    hasProtectedSelection,
+    history,
+    settleInitialTail,
+    snapshot,
+  ])
+
   const retireNavigationForLatest = useCallback((): void => {
+    userCancelledTargetRef.current = true
     responseNavGenerationRef.current += 1
     setRequestedResponse(undefined)
     clearMessagePulse()
     gapRestoreRef.current = undefined
+    pendingSlideRef.current = undefined
+    lastAttemptedNewerCursorRef.current = undefined
     setRestorationPlan(undefined)
     setRestorationReport(undefined)
     cancelPrepend()
@@ -1966,8 +1889,9 @@ export function useConversationTranscriptVirtualizer(
     dismissCommentNavigation()
     protectReading(undefined)
     focusAfterPageRef.current = undefined
-    scrollIntentRef.current = undefined
+    scrollGestureRef.current.clear()
     stickToBottomRef.current = true
+    setScrolledAwayFromBottom(false)
   }, [cancelPrepend, dismissCommentNavigation, protectReading])
 
   const loadLatest = useCallback(async (): Promise<void> => {
@@ -1982,26 +1906,80 @@ export function useConversationTranscriptVirtualizer(
     await history.loadLatest()
   }, [history, historyResyncToken, retireNavigationForLatest])
 
-  const requestOlderAtTop = useCallback(
-    (scrollTop: number): void => {
-      if (
-        visible &&
-        !loading &&
-        !history.pageError &&
-        !history.loadingPage &&
-        !gapRecoveryPending &&
-        scrollTop < OLDER_HISTORY_SCROLL_THRESHOLD
-      )
-        void loadOlder()
-    },
-    [visible, loading, history.pageError, history.loadingPage, gapRecoveryPending, loadOlder],
-  )
-  useLayoutEffect(() => {
-    const intent = scrollIntentRef.current
+  const scrollToBottom = useCallback((): void => {
     const transcript = transcriptRef.current
-    if (transcript && (intent === 'older' || (intent === 'drag' && lastScrollRef.current.backward)))
-      requestOlderAtTop(transcript.scrollTop)
-  }, [virtualRows, requestOlderAtTop])
+    if (!transcript) return
+    cancelTargetConvergence()
+    settleInitialTail()
+    stickToBottomRef.current = true
+    scrollGestureRef.current.clear()
+    setScrolledAwayFromBottom(false)
+    protectReading(undefined)
+    const targetTop = Math.max(0, transcript.scrollHeight - transcript.clientHeight)
+    if (typeof transcript.scrollTo === 'function') {
+      try {
+        scrollFenceRef.current.markSmooth(transcript.scrollTop, targetTop)
+        transcript.scrollTo({ top: targetTop, behavior: 'smooth' })
+        return
+      } catch {
+        // Fallback below for environments without ScrollToOptions support.
+      }
+    }
+    writeScrollTop(transcript, targetTop)
+  }, [cancelTargetConvergence, protectReading, settleInitialTail, writeScrollTop])
+
+  const maybePrefetchHistory = useCallback(
+    (element: HTMLElement, direction: 'older' | 'newer' | 'either'): void => {
+      if (!visible || loading || history.pageError || history.loadingPage || gapRecoveryPending)
+        return
+      const prefetchThreshold = computeTranscriptPrefetchThreshold(
+        element.clientHeight,
+        element.scrollHeight,
+        OLDER_HISTORY_SCROLL_THRESHOLD,
+      )
+      const distanceFromBottom = Math.max(
+        0,
+        element.scrollHeight - element.scrollTop - element.clientHeight,
+      )
+      if (
+        (direction === 'older' || direction === 'either') &&
+        hasOlderHistory &&
+        element.scrollTop < prefetchThreshold
+      ) {
+        void loadOlder()
+        return
+      }
+      if (
+        (direction === 'newer' || direction === 'either') &&
+        hasNewerHistory &&
+        history.loadNewer &&
+        distanceFromBottom < prefetchThreshold
+      ) {
+        void loadNewer()
+      }
+    },
+    [
+      visible,
+      loading,
+      history.pageError,
+      history.loadingPage,
+      history.loadNewer,
+      gapRecoveryPending,
+      hasOlderHistory,
+      hasNewerHistory,
+      loadOlder,
+      loadNewer,
+    ],
+  )
+
+  // Re-evaluate edge prefetch after virtualRows commits (critical after fast fling,
+  // scrollbar drag, Home/End, or programmatic scrollTop jumps where new top/bottom rows mount 1 frame later).
+  useLayoutEffect(() => {
+    const transcript = transcriptRef.current
+    const dir = scrollGestureRef.current.activeDirection()
+    if (!transcript || !dir || stickToBottomRef.current) return
+    maybePrefetchHistory(transcript, dir)
+  }, [virtualRows, historyLoadingPage, maybePrefetchHistory])
 
   const handlePlanReady = useCallback(
     (host: HTMLElement, onApplied?: () => void): (() => void) | undefined => {
@@ -2072,15 +2050,27 @@ export function useConversationTranscriptVirtualizer(
           return false
         const transcript = transcriptRef.current
         const range = window.getSelection()?.getRangeAt(0).getBoundingClientRect()
-        if (transcript && range)
-          virtualizer.scrollToOffset(
+        if (transcript && range) {
+          scrollToOffsetFenced(
             transcript.scrollTop +
               range.top -
               transcript.getBoundingClientRect().top -
               transcript.clientHeight / 2 +
               range.height / 2,
-            { behavior: 'smooth' },
           )
+          const navGen = ++responseNavGenerationRef.current
+          startRectTargetConvergence(
+            () => {
+              const selection = window.getSelection()
+              if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+                return selection.getRangeAt(0).getBoundingClientRect()
+              }
+              return content.isConnected ? content.getBoundingClientRect() : undefined
+            },
+            navGen,
+            'center',
+          )
+        }
         markNavigationApplied(messageNavigation)
         return true
       }
@@ -2101,9 +2091,10 @@ export function useConversationTranscriptVirtualizer(
       history.window?.sourceMessageId,
       hasProtectedSelection,
       isViewportCommitted,
-      virtualizer,
       isNavigationApplied,
       markNavigationApplied,
+      scrollToOffsetFenced,
+      startRectTargetConvergence,
     ],
   )
 
@@ -2121,7 +2112,7 @@ export function useConversationTranscriptVirtualizer(
   const beginDetailRead = useCallback((): void => {
     settleInitialTail()
     stickToBottomRef.current = false
-    scrollIntentRef.current = undefined
+    scrollGestureRef.current.clear()
   }, [settleInitialTail])
 
   const viewSavedResponse = useCallback(
@@ -2130,7 +2121,7 @@ export function useConversationTranscriptVirtualizer(
       cancelPrepend()
       clearMessagePulse()
       stickToBottomRef.current = false
-      scrollIntentRef.current = undefined
+      scrollGestureRef.current.clear()
       historyReadDirectionRef.current = { mode: 'around', messageId, historicalSource: true }
       setRequestedResponse({
         id: messageId,
@@ -2168,54 +2159,22 @@ export function useConversationTranscriptVirtualizer(
         )
         return
       }
-      const items = virtualizer.getVirtualItems()
+      const items = virtualizerRef.current.getVirtualItems()
       const anchorItem =
         items.find(
           (item) => item.end > scrollElement.scrollTop + TIMELINE_ANCHOR_PROBE_OFFSET_PX,
         ) ?? items[0]
       if (!anchorItem) return
-      const row = rows[anchorItem.index]
-      if (!row) return
-      const userMessageId =
-        row.message?.role === 'user' && !row.message.workflowHandoff
-          ? row.message.id
-          : row.postSteerTailRun
-            ? (row.postSteerTailRun.steerSummary?.lastInputMessageId ??
-              row.postSteerTailRun.userMessageId)
-            : row.run
-              ? row.run.steerSummary?.lastInputMessageId &&
-                row.key.startsWith(`reply:${row.run.steerSummary.lastInputMessageId}:`)
-                ? row.run.steerSummary.lastInputMessageId
-                : row.run.userMessageId
-              : row.fanout
-                ? (row.fanout.entries.find((entry) => entry.run)?.run?.userMessageId ??
-                  row.fanout.entries.find((entry) => entry.delegation)?.delegation
-                    ?.rootUserMessageId)
-                : row.preStartDelegation?.rootUserMessageId
-      let sequence = row.message?.sequence
-      if (sequence === undefined) {
-        for (let i = anchorItem.index - 1; i >= 0; i -= 1) {
-          if (rows[i]?.message?.sequence !== undefined) {
-            sequence = rows[i]!.message!.sequence
-            break
-          }
-        }
-      }
-      if (sequence === undefined) {
-        for (let i = anchorItem.index + 1; i < rows.length; i += 1) {
-          if (rows[i]?.message?.sequence !== undefined) {
-            sequence = rows[i]!.message!.sequence
-            break
-          }
-        }
-      }
+      const target = resolveTranscriptRowTimelineTarget(rows, anchorItem.index)
+      if (!target) return
+      const { userMessageId, sequence } = target
       setActiveTimelineAnchor((prev) =>
         !prev.atLatestTail && prev.userMessageId === userMessageId && prev.sequence === sequence
           ? prev
           : { userMessageId, sequence, atLatestTail: false },
       )
     },
-    [hasNewerHistory, rows, virtualizer],
+    [hasNewerHistory, rows],
   )
 
   useLayoutEffect(() => {
@@ -2240,7 +2199,7 @@ export function useConversationTranscriptVirtualizer(
         setSelectionMessageIds([])
       }
       stickToBottomRef.current = false
-      scrollIntentRef.current = undefined
+      scrollGestureRef.current.clear()
       historyReadDirectionRef.current = {
         mode: 'around',
         messageId: userMessageId,
@@ -2273,10 +2232,9 @@ export function useConversationTranscriptVirtualizer(
       }
       const transcript = transcriptRef.current
       if (!transcript || !Number.isFinite(delta) || Math.abs(delta) <= 0.5) return
-      scrollIntentRef.current = undefined
-      transcript.scrollTop = Math.max(0, transcript.scrollHeight - transcript.clientHeight)
+      writeScrollTop(transcript, Math.max(0, transcript.scrollHeight - transcript.clientHeight))
     },
-    [hasProtectedSelection, visible],
+    [hasProtectedSelection, visible, writeScrollTop],
   )
 
   const resetScrollForSubmit = useCallback((): void => {
@@ -2308,80 +2266,143 @@ export function useConversationTranscriptVirtualizer(
   const handleTranscriptPointerDown = useCallback(
     (event: PointerEvent<HTMLElement>): void => {
       settleInitialTail()
-      cancelPrepend()
+      cancelTargetConvergence()
+      scrollKeyStartRef.current = false
       const scrollbar =
         event.target instanceof Element ? event.target.closest('.os-scrollbar') : null
       const isOwnScrollbar = scrollbar !== null && scrollbar.parentElement === event.currentTarget
-      scrollIntentRef.current =
-        event.target === event.currentTarget ||
-        event.target === transcriptRef.current ||
-        isOwnScrollbar ||
-        event.pointerType === 'touch'
-          ? 'drag'
-          : undefined
+      const transcriptEl = transcriptRef.current
+      const isNativeScrollbarHit =
+        event.target === transcriptEl &&
+        transcriptEl !== null &&
+        (event.nativeEvent.offsetX >= transcriptEl.clientWidth ||
+          event.nativeEvent.offsetY >= transcriptEl.clientHeight)
+      if (isOwnScrollbar || isNativeScrollbarHit) {
+        scrollGestureRef.current.beginScrollbar()
+      } else if (event.pointerType === 'touch' || event.pointerType === 'pen') {
+        scrollGestureRef.current.beginTouchOrPen()
+      } else if (event.button === 1) {
+        scrollGestureRef.current.beginMiddleClickAutoscroll()
+      } else {
+        scrollGestureRef.current.clear()
+        if (event.button === 0) isPointerSelectingRef.current = true
+        return
+      }
+      cancelPrepend()
+      scrollFenceRef.current.clear()
     },
-    [cancelPrepend, settleInitialTail],
+    [cancelPrepend, cancelTargetConvergence, settleInitialTail],
   )
 
   const handleTranscriptWheel = useCallback(
     (event: WheelEvent<HTMLElement>): void => {
       settleInitialTail()
-      cancelPrepend()
-      scrollIntentRef.current = event.deltaY < 0 ? 'older' : 'newer'
-      if (scrollIntentRef.current === 'older') {
+      cancelTargetConvergence()
+      scrollKeyStartRef.current = false
+      scrollFenceRef.current.clear()
+      const transcript = transcriptRef.current ?? event.currentTarget
+      if (event.deltaY < 0) {
         stickToBottomRef.current = false
-        requestOlderAtTop(transcriptRef.current?.scrollTop ?? event.currentTarget.scrollTop)
+        scrollGestureRef.current.recordWheel('older')
+        maybePrefetchHistory(transcript, 'older')
+      } else if (event.deltaY > 0) {
+        scrollGestureRef.current.recordWheel('newer')
+        maybePrefetchHistory(transcript, 'newer')
       }
     },
-    [cancelPrepend, requestOlderAtTop, settleInitialTail],
+    [cancelTargetConvergence, maybePrefetchHistory, settleInitialTail],
   )
 
   const handleTranscriptKeyDown = useCallback(
     (event: KeyboardEvent<HTMLElement>): void => {
-      if (event.target !== event.currentTarget) return
+      if (event.defaultPrevented || isEditableScrollKeyTarget(event.target, event.key)) return
+      const keyDir = classifyTranscriptScrollKey(event.key, event.shiftKey)
+      if (!keyDir) return
       settleInitialTail()
-      cancelPrepend()
-      scrollIntentRef.current =
-        event.key === 'Home'
-          ? 'start'
-          : ['PageUp', 'ArrowUp'].includes(event.key)
-            ? 'older'
-            : ['End', 'PageDown', 'ArrowDown'].includes(event.key)
-              ? 'newer'
-              : undefined
-      if (scrollIntentRef.current === 'older' || scrollIntentRef.current === 'start') {
-        stickToBottomRef.current = false
-        requestOlderAtTop(event.currentTarget.scrollTop)
+      cancelTargetConvergence()
+      scrollFenceRef.current.clear()
+      scrollKeyStartRef.current = event.key === 'Home'
+      const transcript = transcriptRef.current ?? event.currentTarget
+      if (event.key === 'End' && hasNewerHistory) {
+        event.preventDefault()
+        void loadLatest()
+        return
       }
+      if (keyDir === 'older') stickToBottomRef.current = false
+      scrollGestureRef.current.recordKey(keyDir)
+      maybePrefetchHistory(transcript, keyDir)
     },
-    [cancelPrepend, requestOlderAtTop, settleInitialTail],
+    [cancelTargetConvergence, hasNewerHistory, loadLatest, maybePrefetchHistory, settleInitialTail],
   )
 
   const handleTranscriptScroll = useCallback(
     (event: UIEvent<HTMLElement>): void => {
       const element = event.currentTarget
-      const scrollingUp = element.scrollTop < lastScrollRef.current.top
-      lastScrollRef.current = { top: element.scrollTop, backward: scrollingUp }
+      const currentTop = element.scrollTop
+      const prevTop = lastScrollTopRef.current
+      lastScrollTopRef.current = currentTop
+      const isProgrammatic = scrollFenceRef.current.consumeIfProgrammatic(currentTop)
       clearOffscreenOrdinarySelection()
-      const intent = scrollIntentRef.current
-      if (intent === 'older' || intent === 'start' || (intent === 'drag' && scrollingUp))
-        stickToBottomRef.current = false
-      else if (intent === 'newer' || intent === 'drag')
-        stickToBottomRef.current =
-          element.scrollHeight - element.scrollTop - element.clientHeight < 36
-      if (!stickToBottomRef.current) settleInitialTail()
+
+      const distanceFromBottom = Math.max(
+        0,
+        element.scrollHeight - currentTop - element.clientHeight,
+      )
+      const scrollingUp = currentTop < prevTop - 0.5
+      const scrollingDown = currentTop > prevTop + 0.5
+
+      if (!isProgrammatic) {
+        if (scrollingUp && scrollGestureRef.current.admitScroll('older')) {
+          stickToBottomRef.current = false
+          settleInitialTail()
+          maybePrefetchHistory(element, 'older')
+        } else if (scrollingDown && scrollGestureRef.current.admitScroll('newer')) {
+          scrollKeyStartRef.current = false
+          if (!hasNewerHistory && distanceFromBottom <= TRANSCRIPT_BOTTOM_STICK_EPSILON_PX) {
+            stickToBottomRef.current = true
+            scrollGestureRef.current.onReachedBottom()
+          }
+          maybePrefetchHistory(element, 'newer')
+        }
+      }
+
       if (stickToBottomRef.current && !hasProtectedSelection()) {
         protectReading(undefined)
       }
-      if ((intent === 'older' || intent === 'start' || intent === 'drag') && scrollingUp)
-        requestOlderAtTop(element.scrollTop)
+
+      const scrollAwayThreshold = Math.max(
+        TRANSCRIPT_SCROLL_AWAY_MIN_PX,
+        (element.clientHeight || 600) * 0.85,
+      )
+      const nextScrolledAway =
+        !hasNewerHistory && !stickToBottomRef.current && distanceFromBottom > scrollAwayThreshold
+      setScrolledAwayFromBottom((prev) => (prev === nextScrolledAway ? prev : nextScrolledAway))
+
+      const nextEdge: 'top' | 'bottom' | undefined =
+        hasOlderHistory && currentTop <= TRANSCRIPT_EDGE_SPINNER_THRESHOLD_PX
+          ? 'top'
+          : hasNewerHistory && distanceFromBottom <= TRANSCRIPT_EDGE_SPINNER_THRESHOLD_PX
+            ? 'bottom'
+            : undefined
+      setNearLoadingEdge((prev) => (prev === nextEdge ? prev : nextEdge))
+
+      if (
+        !stickToBottomRef.current &&
+        !pendingSlideRef.current &&
+        !prependAnchorRef.current?.passes
+      ) {
+        captureLiveReadingAnchor(element)
+      }
       syncActiveTimelineAnchor(element)
     },
     [
+      captureLiveReadingAnchor,
       clearOffscreenOrdinarySelection,
+      hasNewerHistory,
+      hasOlderHistory,
       hasProtectedSelection,
+      maybePrefetchHistory,
       protectReading,
-      requestOlderAtTop,
       settleInitialTail,
       syncActiveTimelineAnchor,
     ],
@@ -2401,8 +2422,19 @@ export function useConversationTranscriptVirtualizer(
       return
     }
     if (direction === 'latest') void loadLatest()
-    else void loadOlder()
-  }, [history, jumpToTimelineTurn, loadLatest, loadLatestForGap, loadOlder, viewSavedResponse])
+    else if (direction === 'newer') {
+      lastAttemptedNewerCursorRef.current = undefined
+      void loadNewer()
+    } else void loadOlder()
+  }, [
+    history,
+    jumpToTimelineTurn,
+    loadLatest,
+    loadLatestForGap,
+    loadNewer,
+    loadOlder,
+    viewSavedResponse,
+  ])
 
   const timelineBindings = useMemo<ConversationTimelineBindings>(
     () => ({
@@ -2440,6 +2472,8 @@ export function useConversationTranscriptVirtualizer(
     measureRow,
     hasOlderHistory,
     hasNewerHistory,
+    scrolledAwayFromBottom,
+    showEdgeLoadingPill,
     copyFeedback,
     revealReport,
     revealReportRequestId,
@@ -2447,6 +2481,7 @@ export function useConversationTranscriptVirtualizer(
     registerMessageElement,
     copyMessage,
     loadLatest,
+    scrollToBottom,
     handlePlanReady,
     beginDetailRead,
     viewSavedResponse,

@@ -16,6 +16,7 @@ import {
   agentRuns,
   anchoredComments,
   conversationMessages,
+  roleDelegations,
 } from '../../../packages/persistence/src/schema/index.js'
 import { quitPact } from '../native-quit.js'
 import { test } from '../runtime-fixture.js'
@@ -342,6 +343,431 @@ test('Comment navigation mounts the exact offscreen source and preserves its sel
     await fixture.dispose()
   }
 })
+
+test('bidirectional scrolling preserves anchor across loadOlder/loadNewer, floating bottom pill works, and settled historical fanout never pins at tail', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({ mode: 'ui' })
+  const seeded = await seedLongConversation(fixture)
+  await seedHistoricalSettledFanout(fixture.databaseFile, seeded.sessionId, 9860)
+  const app = await fixture.launch()
+
+  try {
+    const window = await app.firstWindow()
+    await window.getByRole('button', { name: seeded.sessionTitle, exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    await expect(virtualTranscript).toHaveAttribute(
+      'data-pact-resident-message-count',
+      String(pageItems),
+    )
+
+    // R15: settled historical fan-out batch outside the resident window must never pin at tail.
+    await expect(window.locator('[data-pact-fanout-card]')).toHaveCount(0)
+    await expect(window.getByRole('button', { name: 'Scroll to bottom', exact: true })).toHaveCount(
+      0,
+    )
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toHaveCount(0)
+
+    // Floating 'Scroll to bottom' pill appears when scrolled away within the latest window and returns cleanly to bottom.
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+      const awayDistance = Math.max(420, Math.ceil(el.clientHeight))
+      el.scrollTop = Math.max(400, el.scrollHeight - el.clientHeight - awayDistance)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    const scrollToBottom = window.getByRole('button', { name: 'Scroll to bottom', exact: true })
+    await expect(scrollToBottom).toBeVisible()
+    await scrollToBottom.click()
+    await expect(scrollToBottom).toHaveCount(0)
+    await expect
+      .poll(() =>
+        transcript.evaluate(
+          (el) => Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) <= 24,
+        ),
+      )
+      .toBe(true)
+
+    // R02: Multi-step upward scrolling through 6 pages keeps resident count <= 100 and anchors
+    // reading position without teleporting to top (every page must verify a mounted anchor non-vacuously).
+    for (let pageIndex = 0; pageIndex < 6; pageIndex += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Park just outside top prefetch with an upward wheel gesture so stickToBottom detaches cleanly and rows mount before crossing into loadOlder.
+      await transcript.evaluate((el) => {
+        const ch = el.clientHeight || 600
+        const threshold = Math.max(240, Math.min(Math.max(720, ch * 1.5), el.scrollHeight * 0.45))
+        const parkTop = Math.min(Math.max(0, el.scrollHeight - ch), Math.ceil(threshold + 140))
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }))
+        el.scrollTop = parkTop
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for mounted rows intersecting viewport before triggering upward loadOlder.
+      await expect
+        .poll(() =>
+          window.evaluate(() => {
+            const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+            const bounds = scroller.getBoundingClientRect()
+            return [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')].some(
+              (candidate) => {
+                const rect = candidate.getBoundingClientRect()
+                return rect.bottom > bounds.top && rect.top < bounds.bottom
+              },
+            )
+          }),
+        )
+        .toBe(true)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Ensure previous load settled before stepping into top prefetch.
+      await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Step upward across top prefetch and synchronously capture the mounted anchor.
+      const beforeAnchor = await window.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+        const ch = scroller.clientHeight || 600
+        const threshold = Math.max(
+          240,
+          Math.min(Math.max(720, ch * 1.5), scroller.scrollHeight * 0.45),
+        )
+        const targetTop = Math.max(
+          40,
+          Math.min(scroller.scrollTop - 200, Math.floor(threshold - 120)),
+        )
+        scroller.dispatchEvent(
+          new WheelEvent('wheel', {
+            deltaY: Math.min(-120, targetTop - scroller.scrollTop),
+            bubbles: true,
+          }),
+        )
+        scroller.scrollTop = targetTop
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+        const bounds = scroller.getBoundingClientRect()
+        const row = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')].find(
+          (candidate) => {
+            const rect = candidate.getBoundingClientRect()
+            return rect.bottom > bounds.top && rect.top < bounds.bottom
+          },
+        )
+        return row ? { id: row.dataset.pactMessageId!, top: row.getBoundingClientRect().top } : null
+      })
+      expect(beforeAnchor).not.toBeNull()
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for each older page commit.
+      await expect(virtualTranscript).toHaveAttribute(
+        'data-pact-oldest-sequence',
+        String(messageCount - pageItems * (pageIndex + 2)),
+      )
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for busy flag to clear.
+      await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Verify anchor stayed anchored after prepend (no jump to scrollTop 0).
+      const afterTop = await window.evaluate((id) => {
+        const row = document.querySelector<HTMLElement>(`[data-pact-message-id="${id}"]`)
+        return row ? row.getBoundingClientRect().top : null
+      }, beforeAnchor!.id)
+      expect(afterTop).not.toBeNull()
+      expect(Math.abs(afterTop! - beforeAnchor!.top)).toBeLessThanOrEqual(4)
+    }
+
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '100')
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toBeVisible()
+
+    // R15 positive hydration check: seq 9860 is inside the current 9825..9924 resident window,
+    // so scrolling to ~35% of the window must positively render the seeded historical fan-out card.
+    await transcript.evaluate((el) => {
+      el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) * 0.35)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect(window.locator('[data-pact-fanout-card]')).toHaveCount(1)
+
+    // R03: Scroll downward across page boundaries to trigger loadNewer (afterDisplay) and verify head eviction preserves visible anchor <= 2px.
+    // Start in the middle of the 100-message window (far from both edges), then step downward naturally.
+    await transcript.evaluate((el) => {
+      el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) * 0.5)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect
+      .poll(() =>
+        window.evaluate(() => {
+          const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+          const bounds = scroller.getBoundingClientRect()
+          return [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')].some(
+            (candidate) => {
+              const rect = candidate.getBoundingClientRect()
+              return rect.top >= bounds.top && rect.bottom <= bounds.bottom
+            },
+          )
+        }),
+      )
+      .toBe(true)
+    await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    const oldestBeforeNewer = Number(
+      await virtualTranscript.getAttribute('data-pact-oldest-sequence'),
+    )
+    let downwardAnchor: { id: string; top: number } | null = null
+    for (let step = 0; step < 30; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Step downward naturally until crossing the bottom prefetch zone.
+      const stepResult = await window.evaluate((baselineOldest) => {
+        const vt = document.querySelector<HTMLElement>('[data-pact-virtual-transcript]')!
+        const oldestBeforeStep = Number(vt.getAttribute('data-pact-oldest-sequence'))
+        if (oldestBeforeStep > baselineOldest) {
+          return {
+            alreadyAdvanced: true,
+            anchor: null,
+            busy: false,
+            oldest: oldestBeforeStep,
+            distanceFromBottom: 0,
+          }
+        }
+        const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+        scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 260, bubbles: true }))
+        scroller.scrollTop = Math.min(
+          Math.max(0, scroller.scrollHeight - scroller.clientHeight),
+          scroller.scrollTop + 260,
+        )
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+        const bounds = scroller.getBoundingClientRect()
+        const row = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')].find(
+          (candidate) => {
+            const rect = candidate.getBoundingClientRect()
+            return rect.top >= bounds.top && rect.bottom <= bounds.bottom
+          },
+        )
+        const busy = vt.getAttribute('aria-busy') === 'true'
+        const oldestAfterStep = Number(vt.getAttribute('data-pact-oldest-sequence'))
+        const distanceFromBottom = Math.max(
+          0,
+          scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+        )
+        return {
+          alreadyAdvanced: false,
+          anchor: row
+            ? { id: row.dataset.pactMessageId!, top: row.getBoundingClientRect().top }
+            : null,
+          busy,
+          oldest: oldestAfterStep,
+          distanceFromBottom,
+        }
+      }, oldestBeforeNewer)
+      if (stepResult.alreadyAdvanced || stepResult.oldest > oldestBeforeNewer) {
+        // Head eviction already committed; preserve the pre-eviction downwardAnchor!
+        break
+      }
+      if (stepResult.anchor) downwardAnchor = stepResult.anchor
+      if (stepResult.busy || stepResult.distanceFromBottom < 240) {
+        break
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Allow virtualizer to mount next overscan rows between steps.
+      await window.evaluate(
+        () => new Promise<void>((resolveFrame) => requestAnimationFrame(() => resolveFrame())),
+      )
+    }
+    expect(downwardAnchor).not.toBeNull()
+    await expect
+      .poll(async () => Number(await virtualTranscript.getAttribute('data-pact-oldest-sequence')))
+      .toBeGreaterThan(oldestBeforeNewer)
+    await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '100')
+    await expect
+      .poll(() =>
+        window.evaluate(({ id, top }) => {
+          const row = document.querySelector<HTMLElement>(`[data-pact-message-id="${id}"]`)
+          return row ? Math.abs(row.getBoundingClientRect().top - top) : Number.POSITIVE_INFINITY
+        }, downwardAnchor!),
+      )
+      .toBeLessThanOrEqual(2)
+
+    // Continue scrolling downward until reconnected to the live tail.
+    for (let step = 0; step < 12; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Check whether live tail is already reached before scrolling further.
+      const hasJump = await window
+        .getByRole('button', { name: 'Jump to latest', exact: true })
+        .count()
+      if (hasJump === 0) break
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for each downward page commit before advancing.
+      const prevOldest = Number(await virtualTranscript.getAttribute('data-pact-oldest-sequence'))
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Scroll to bottom of resident window to trigger next loadNewer page.
+      await transcript.evaluate((el) => {
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: 240, bubbles: true }))
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Let loadNewer settle and advance window.
+      await expect
+        .poll(async () => {
+          const busy = await virtualTranscript.getAttribute('aria-busy')
+          const oldest = Number(await virtualTranscript.getAttribute('data-pact-oldest-sequence'))
+          const jumpCount = await window
+            .getByRole('button', { name: 'Jump to latest', exact: true })
+            .count()
+          return busy === 'false' && (oldest > prevOldest || jumpCount === 0)
+        })
+        .toBe(true)
+    }
+
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toHaveCount(0)
+    // Head-eviction anchor preservation keeps reading position above the newly appended final page;
+    // scroll to the bottom of the live tail to bring the latest message into view.
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: 240, bubbles: true }))
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect(
+      window.getByText('Long message · Plain-text preview for performance'),
+    ).toBeVisible()
+    // R15: Settled historical fan-out batch remains evicted after reconnecting to live tail.
+    await expect(window.locator('[data-pact-fanout-card]')).toHaveCount(0)
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+async function seedHistoricalSettledFanout(
+  databaseFile: string,
+  sessionId: string,
+  targetUserSequence: number,
+): Promise<void> {
+  const database = await PactDatabase.open({ filePath: databaseFile, migrationsFolder })
+  try {
+    const allMessages = database.drizzle
+      .select({ id: conversationMessages.id, sequence: conversationMessages.sequence })
+      .from(conversationMessages)
+      .all()
+      .filter(
+        (row) => row.sequence === targetUserSequence || row.sequence === targetUserSequence + 1,
+      )
+    const rootUser = allMessages.find((row) => row.sequence === targetUserSequence)
+    if (!rootUser) throw new Error('Missing target user message for historical fan-out fixture.')
+    const createdAt = '2026-09-25T12:00:00.000Z'
+    const advisorRoleId = randomUUID()
+    const parentRunId = randomUUID()
+    const batchId = randomUUID()
+    const specRunA = randomUUID()
+    const specRunB = randomUUID()
+    const delA = randomUUID()
+    const delB = randomUUID()
+    database.drizzle
+      .insert(agentRuns)
+      .values([
+        {
+          id: parentRunId,
+          sessionId,
+          userMessageId: rootUser.id,
+          agentId: 'codex',
+          contextMode: 'incremental_handoff',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: 'gpt-5.6-sol',
+          effort: 'high',
+          createdAt,
+          updatedAt: createdAt,
+        },
+        {
+          id: specRunA,
+          sessionId,
+          userMessageId: rootUser.id,
+          agentId: 'claude',
+          roleId: advisorRoleId,
+          roleSlug: 'advisor',
+          roleDisplayName: 'Advisor',
+          roleCapability: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          turnWriteAccess: 'read_only',
+          runPurpose: 'delegated_specialist',
+          delegationId: delA,
+          fanoutBatchId: batchId,
+          contextMode: 'clean_brief',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: 'claude-opus-4-6',
+          effort: 'high',
+          createdAt,
+          updatedAt: createdAt,
+        },
+        {
+          id: specRunB,
+          sessionId,
+          userMessageId: rootUser.id,
+          agentId: 'claude',
+          roleId: advisorRoleId,
+          roleSlug: 'advisor',
+          roleDisplayName: 'Advisor',
+          roleCapability: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          turnWriteAccess: 'read_only',
+          runPurpose: 'delegated_specialist',
+          delegationId: delB,
+          fanoutBatchId: batchId,
+          contextMode: 'clean_brief',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: 'claude-opus-4-6',
+          effort: 'high',
+          createdAt,
+          updatedAt: createdAt,
+        },
+      ])
+      .run()
+    database.drizzle
+      .insert(roleDelegations)
+      .values([
+        {
+          id: delA,
+          sessionId,
+          rootUserMessageId: rootUser.id,
+          parentRunId,
+          fanoutBatchId: batchId,
+          nativeCallId: `hist-fanout-${delA}`,
+          turnSequenceOrdinal: 1,
+          targetRoleId: advisorRoleId,
+          targetRoleSlug: 'advisor',
+          targetRoleDisplayName: 'Advisor',
+          targetRoleRevision: 1,
+          targetAgentId: 'claude',
+          capability: 'read_only',
+          turnWriteAccess: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          contextMode: 'clean_brief',
+          goal: 'Historical fanout member A',
+          doneCriteria: 'Done',
+          status: 'completed',
+          outcomeKind: 'done',
+          specialistRunId: specRunA,
+          resumeClaimedAt: createdAt,
+          createdAt,
+          updatedAt: createdAt,
+        },
+        {
+          id: delB,
+          sessionId,
+          rootUserMessageId: rootUser.id,
+          parentRunId,
+          fanoutBatchId: batchId,
+          nativeCallId: `hist-fanout-${delB}`,
+          turnSequenceOrdinal: 2,
+          targetRoleId: advisorRoleId,
+          targetRoleSlug: 'advisor',
+          targetRoleDisplayName: 'Advisor',
+          targetRoleRevision: 1,
+          targetAgentId: 'claude',
+          capability: 'read_only',
+          turnWriteAccess: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          contextMode: 'clean_brief',
+          goal: 'Historical fanout member B',
+          doneCriteria: 'Done',
+          status: 'completed',
+          outcomeKind: 'done',
+          specialistRunId: specRunB,
+          resumeClaimedAt: createdAt,
+          createdAt,
+          updatedAt: createdAt,
+        },
+      ])
+      .run()
+  } finally {
+    database.close()
+  }
+}
 
 async function readMessagePage(
   window: Page,

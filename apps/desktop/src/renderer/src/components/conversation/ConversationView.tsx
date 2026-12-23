@@ -1,5 +1,5 @@
 import { BookOpen, Info } from 'lucide-react'
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import type {
   AnchoredComment,
@@ -42,7 +42,6 @@ import type {
 
 import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
-import { ScrollArea } from '../ui/ScrollArea'
 import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import {
   composerHasContent,
@@ -54,7 +53,6 @@ import {
   agentName,
   buildLastAssistantMessageIdByRun,
   buildMentionOptions,
-  buildTurnFooterPlacements,
   canAnswerIncompleteDecisionRun,
   CONVERSATION_WIDTH,
   EMPTY_COMMENTS,
@@ -65,27 +63,20 @@ import {
   isDelegatedSpecialistMessage,
   resolveActiveConversationRun,
   resolveSessionRoleLabel,
-  transcriptRowSpacing,
   type MentionQuery,
 } from './conversation-view-helpers'
-import {
-  activitySegmentKey,
-  conversationWindowStartOrder,
-  nativeInputRequests,
-} from './conversation-window'
-import {
-  ConversationOverlays,
-  ConversationPlanPanelPortal,
-  ConversationTranscriptEmptyState,
-} from './ConversationOverlays'
+import { activitySegmentKey, nativeInputRequests } from './conversation-window'
+import { ConversationOverlays, ConversationPlanPanelPortal } from './ConversationOverlays'
 import { ConversationPendingDock, useUnifiedPendingDock } from './ConversationPendingDock'
-import { ConversationTurnTimeline } from './ConversationTurnTimeline'
-import { EditorialMessageItem } from './EditorialMessageItem'
+import {
+  ConversationTranscriptList,
+  type ConversationTranscriptListHandle,
+} from './ConversationTranscriptList'
 import { LeadHandoffBar } from './LeadHandoffBar'
 import { useLoopBreakerControl } from './LoopBreakerBar'
 import { ActiveReviewDock } from './ReviewFindingsCard'
 import { RichPreviewProvider, type RichPreviewPayload } from './rich-media/WorkspaceImageEmbed'
-import { NativeForkRecovery, type SessionForkOpening } from './SessionFork'
+import { type SessionForkOpening } from './SessionFork'
 import { useSessionUsage } from './SessionUsageControl'
 import {
   useSpecialistInspectorRegistration,
@@ -101,7 +92,6 @@ import {
   type ConversationMessageNavigation,
 } from './useConversationPlanPreview'
 import { useConversationReviewRepair } from './useConversationReviewRepair'
-import { useConversationTranscriptVirtualizer } from './useConversationTranscriptVirtualizer'
 import {
   useConversationWorkspaceChanges,
   type RenderWorkspaceChangesFn,
@@ -402,20 +392,9 @@ export function ConversationView({
     query: MentionQuery | undefined
     activeIndex: number
   }>({ sessionId: session.id, query: undefined, activeIndex: 0 })
-  const [turnHoverState, setTurnHoverState] = useState<{
-    sessionId: string
-    turnKey: string
-  }>()
-  const [turnFocusState, setTurnFocusState] = useState<{
-    sessionId: string
-    turnKey: string
-  }>()
-  const turnLeaveTimerRef = useRef<number | undefined>(undefined)
   if (prevSessionId !== session.id) {
     setPrevSessionId(session.id)
     if (forkPoint !== undefined) setForkPoint(undefined)
-    if (turnHoverState !== undefined) setTurnHoverState(undefined)
-    if (turnFocusState !== undefined) setTurnFocusState(undefined)
     if (
       mentionState.sessionId !== session.id ||
       mentionState.query !== undefined ||
@@ -424,74 +403,6 @@ export function ConversationView({
       setMentionState({ sessionId: session.id, query: undefined, activeIndex: 0 })
     }
   }
-  const hoveredTurnKey =
-    turnHoverState?.sessionId === session.id ? turnHoverState.turnKey : undefined
-  const focusedTurnKey =
-    turnFocusState?.sessionId === session.id ? turnFocusState.turnKey : undefined
-  useEffect(() => {
-    return () => {
-      if (turnLeaveTimerRef.current !== undefined) {
-        window.clearTimeout(turnLeaveTimerRef.current)
-        turnLeaveTimerRef.current = undefined
-      }
-    }
-  }, [])
-  const handleTurnPointerEnter = useCallback(
-    (turnKey: string): void => {
-      if (turnLeaveTimerRef.current !== undefined) {
-        window.clearTimeout(turnLeaveTimerRef.current)
-        turnLeaveTimerRef.current = undefined
-      }
-      setTurnHoverState({ sessionId: session.id, turnKey })
-    },
-    [session.id],
-  )
-  const handleTurnPointerLeave = useCallback(
-    (turnKey: string): void => {
-      if (turnLeaveTimerRef.current !== undefined) {
-        window.clearTimeout(turnLeaveTimerRef.current)
-      }
-      const leavingSessionId = session.id
-      turnLeaveTimerRef.current = window.setTimeout(() => {
-        turnLeaveTimerRef.current = undefined
-        setTurnHoverState((current) =>
-          current?.sessionId === leavingSessionId && current.turnKey === turnKey
-            ? undefined
-            : current,
-        )
-      }, 40)
-    },
-    [session.id],
-  )
-  const handleTurnFocusCapture = useCallback(
-    (turnKey: string, event: React.FocusEvent<HTMLElement>): void => {
-      if (event.target instanceof Element) {
-        try {
-          if (!event.target.matches(':focus-visible')) return
-        } catch {
-          // Environments without :focus-visible fall back to revealing on focus.
-        }
-      }
-      setTurnFocusState({ sessionId: session.id, turnKey })
-    },
-    [session.id],
-  )
-  const handleTurnBlurCapture = useCallback(
-    (turnKey: string, event: React.FocusEvent<HTMLElement>): void => {
-      const nextTurnKey =
-        event.relatedTarget instanceof Element
-          ? event.relatedTarget.closest<HTMLElement>('[data-pact-turn-key]')?.dataset.pactTurnKey
-          : undefined
-      if (nextTurnKey === turnKey) return
-      const leavingSessionId = session.id
-      setTurnFocusState((current) =>
-        current?.sessionId === leavingSessionId && current.turnKey === turnKey
-          ? undefined
-          : current,
-      )
-    },
-    [session.id],
-  )
   const mentionQuery = mentionState.sessionId === session.id ? mentionState.query : undefined
   const activeMentionIndex = mentionState.sessionId === session.id ? mentionState.activeIndex : 0
   const setMentionQuery = useCallback<
@@ -1089,61 +1000,14 @@ export function ConversationView({
     unfinishedTask.pauseReason === 'restart',
   )
 
-  const {
-    transcriptRef,
-    transcriptContentRef,
-    messageListRef,
-    queueDockRef,
-    listOffset,
-    rows,
-    transcriptHandoff,
-    virtualizer,
-    virtualRows,
-    measureRow,
-    hasOlderHistory,
-    hasNewerHistory,
-    copyFeedback,
-    revealReport,
-    revealReportRequestId,
-    revealReportOffset,
-    registerMessageElement,
-    copyMessage,
-    loadLatest,
-    handlePlanReady,
-    beginDetailRead,
-    viewSavedResponse,
-    timelineBindings,
-    handleInputHeightDelta,
-    resetScrollForSubmit,
-    handleTranscriptFocusCapture,
-    handleTranscriptBlurCapture,
-    handleTranscriptPointerDown,
-    handleTranscriptWheel,
-    handleTranscriptKeyDown,
-    handleTranscriptScroll,
-    handleRetryHistoryPage,
-  } = useConversationTranscriptVirtualizer({
-    visible,
-    loading,
-    isSideChat,
-    workflowRestartPaused,
-    snapshot,
-    history,
-    activeRun,
-    activeRunHasMessage,
-    runsById,
-    activityOwnerMessageByRun,
-    queuedInputId: queuedInput?.id,
-    messageNavigation,
-    dismissedNavigation,
-    dismissCommentNavigation,
-    isNavigationApplied,
-    markNavigationApplied,
-  })
-  const turnFooterPlacements = useMemo(
-    () => buildTurnFooterPlacements(rows, runsById),
-    [rows, runsById],
-  )
+  const transcriptListHandleRef = useRef<ConversationTranscriptListHandle>(null)
+  const queueDockRef = useRef<HTMLDivElement>(null)
+  const resetScrollForSubmit = useCallback((): void => {
+    transcriptListHandleRef.current?.resetScrollForSubmit()
+  }, [])
+  const handleInputHeightDelta = useCallback((delta: number): void => {
+    transcriptListHandleRef.current?.handleInputHeightDelta(delta)
+  }, [])
 
   const reviewRepair = useConversationReviewRepair({
     session,
@@ -1585,279 +1449,78 @@ export function ConversationView({
           </div>
         ) : null}
 
-        <ScrollArea
-          as="section"
-          axis="both"
-          inset="sheet"
-          viewportRef={transcriptRef}
-          data-pact-transcript
-          data-pact-transcript-scroll
-          // Keyboard focus lets PageUp/PageDown/Home/End operate the scroll region.
-          tabIndex={0}
-          aria-label={t('conversation.transcript.aria')}
-          className="min-h-0 flex-1 px-section pt-7 pb-8"
-          viewportClassName="focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
-          style={{ overflowAnchor: 'none' }}
-          hostProps={{
-            onPointerDownCapture: handleTranscriptPointerDown,
-            onWheelCapture: handleTranscriptWheel,
-          }}
-          onFocusCapture={handleTranscriptFocusCapture}
-          onBlurCapture={handleTranscriptBlurCapture}
-          onKeyDown={handleTranscriptKeyDown}
-          onScroll={handleTranscriptScroll}
-        >
-          <div
-            ref={transcriptContentRef}
-            className={`mx-auto flex min-h-full ${CONVERSATION_WIDTH} flex-col`}
-          >
-            <output className="sr-only" aria-live="polite">
-              {history.loadingPage
-                ? t('conversation.transcript.loading')
-                : hasOlderHistory
-                  ? t('conversation.transcript.scroll_earlier')
-                  : t('conversation.transcript.beginning')}
-            </output>
-            {history.pageError && !hasNewerHistory ? (
-              <div
-                className="mb-group flex items-center justify-center gap-2 text-caption text-danger"
-                role="alert"
-              >
-                <span>{history.pageError}</span>
-                <button
-                  className="cursor-pointer font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus"
-                  type="button"
-                  onClick={handleRetryHistoryPage}
-                >
-                  {t('side_chats.retry')}
-                </button>
-              </div>
-            ) : null}
-            {rows.length ? (
-              <ol
-                ref={messageListRef}
-                data-pact-virtual-transcript
-                className={transcriptHandoff.listArriveClass}
-                aria-busy={history.loadingPage}
-                data-pact-resident-message-count={snapshot?.messages.length ?? 0}
-                data-pact-oldest-sequence={
-                  history.window
-                    ? conversationWindowStartOrder(history.window)?.sequence
-                    : undefined
-                }
-              >
-                {virtualRows.map((virtualRow, position) => {
-                  const row = rows[virtualRow.index]!
-                  const nextRow = rows[virtualRow.index + 1]
-                  const placement = turnFooterPlacements[virtualRow.index]
-                  const turnKey = placement?.turnKey
-                  const paddingClass = transcriptRowSpacing(row, nextRow, runsById, placement)
-                  const turnActionsVisible = Boolean(
-                    turnKey && (hoveredTurnKey === turnKey || focusedTurnKey === turnKey),
-                  )
-                  const previousEnd = position === 0 ? listOffset : virtualRows[position - 1]!.end
-                  return (
-                    <Fragment key={virtualRow.key}>
-                      <li
-                        aria-hidden="true"
-                        style={{ height: Math.max(0, virtualRow.start - previousEnd) }}
-                      />
-                      <li
-                        ref={measureRow}
-                        data-index={virtualRow.index}
-                        data-pact-row-key={virtualRow.key}
-                        data-pact-turn-key={turnKey}
-                        aria-posinset={virtualRow.index + 1}
-                        aria-setsize={-1}
-                        className={paddingClass}
-                        onPointerEnter={turnKey ? () => handleTurnPointerEnter(turnKey) : undefined}
-                        onPointerLeave={turnKey ? () => handleTurnPointerLeave(turnKey) : undefined}
-                        onFocusCapture={
-                          turnKey ? (event) => handleTurnFocusCapture(turnKey, event) : undefined
-                        }
-                        onBlurCapture={
-                          turnKey ? (event) => handleTurnBlurCapture(turnKey, event) : undefined
-                        }
-                      >
-                        <EditorialMessageItem
-                          archived={archived}
-                          row={row}
-                          rows={rows}
-                          suppressInlineActions={placement?.suppressInlineActions}
-                          suppressLeadHeader={placement?.suppressLeadHeader}
-                          turnFooterMessage={placement?.footerMessage}
-                          turnActionsVisible={turnActionsVisible}
-                          session={session}
-                          snapshot={snapshot}
-                          history={history}
-                          isSideChat={isSideChat}
-                          activeRun={activeRun}
-                          latestRun={latestRun}
-                          runsById={runsById}
-                          activitiesBySegment={activitiesBySegment}
-                          activityOwnerMessageByRun={activityOwnerMessageByRun}
-                          pendingRoutedMessage={pendingRoutedMessage}
-                          pendingRoutedAgentId={pendingRoutedAgentId}
-                          recoveryLocked={recoveryLocked}
-                          inputTakeover={inputTakeover}
-                          disabled={disabled}
-                          responseInProgress={responseInProgress}
-                          feedbackDraft={feedbackDraft}
-                          loading={loading}
-                          sending={sending}
-                          stopping={stopping}
-                          canFork={!archived && Boolean(onForkSessionCreated)}
-                          copyFeedback={copyFeedback}
-                          revealReport={revealReport}
-                          revealReportRequestId={revealReportRequestId}
-                          revealReportBasis={
-                            messageNavigation?.textBasis === 'plain-visible-v1'
-                              ? 'plain-visible-v1'
-                              : undefined
-                          }
-                          revealReportOffset={revealReportOffset}
-                          onRegisterMessageElement={registerMessageElement}
-                          onBeginDetailRead={beginDetailRead}
-                          onCopyMessage={copyMessage}
-                          onRequestFork={requestForkForMessage}
-                          onOpenProjectFile={openProjectFile}
-                          onCreateMessageComment={handleCreateMessageComment}
-                          onCreatePlanComment={handleCreatePlanComment}
-                          onAskInSideChat={onAskInSideChat}
-                          independentCheckRoleSlug={independentCheckRoleSlug}
-                          onIndependentCheck={
-                            independentCheckRoleSlug ? handleIndependentCheck : undefined
-                          }
-                          selectedSpecialistRunId={selectedSpecialistRunId}
-                          pendingApprovalRunIds={pendingApprovalRunIds}
-                          liveStepByRunId={liveStepByRunId}
-                          onSelectSpecialistRun={onSelectSpecialistRun}
-                          onStopSpecialistRun={onStopSpecialistRun}
-                          resendFreshDisabled={resendFreshDisabled}
-                          onResendFreshThread={resendInFreshThread}
-                          onSkipQueuedDelegation={delegationActions?.skipQueued}
-                          onCancelWaitingWrite={delegationActions?.cancelWaitingWrite}
-                          onFocusPendingForRun={handleFocusPendingForRun}
-                          onRetryResumeDelegation={delegationActions?.retryResume}
-                          selectedLinkedActionId={selectedLinkedActionId}
-                          onInspectLinkedWorktree={onInspectLinkedWorktree}
-                          onOpenSideChat={onOpenSideChat}
-                          onOpenSession={onOpenSession}
-                          resolveSideChatTitle={resolveSideChatTitle}
-                          onOpenComment={onOpenComment}
-                          onOpenGallery={openMessageGallery}
-                          onOpenRecordedPlan={openRecordedPlan}
-                          onReportReady={handlePlanReady}
-                          onViewSavedResponse={viewSavedResponse}
-                          onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
-                          renderWorkspaceChanges={
-                            sharedRenderWorkspaceChanges ?? internalRenderWorkspaceChanges
-                          }
-                          reviewRepairSelection={reviewRepair.activeReviewSelection}
-                          onReviewRepairSelectionChange={reviewRepair.setSelectionState}
-                          draftComments={draftComments}
-                          activeDockVisible={reviewRepair.showActiveReviewDock}
-                          findingsRefreshKey={reviewRepair.findingsRefreshKey}
-                        />
-                      </li>
-                    </Fragment>
-                  )
-                })}
-                <li
-                  aria-hidden="true"
-                  style={{
-                    height: Math.max(
-                      0,
-                      virtualizer.getTotalSize() -
-                        ((virtualRows.at(-1)?.end ?? listOffset) - listOffset),
-                    ),
-                  }}
-                />
-              </ol>
-            ) : (
-              <ConversationTranscriptEmptyState
-                isRemoteSchemaMismatch={isRemoteSchemaMismatch}
-                remoteHostName={remoteHostName}
-                hasSnapshot={Boolean(snapshot)}
-                showSlowLoading={transcriptHandoff.showSlowLoading}
-                hasReadError={Boolean(history.readError)}
-                loading={loading}
-                emptyStateClass={transcriptHandoff.emptyStateClass}
-                isSideChat={isSideChat}
-                sideChatSettingsState={sideChatSettingsState}
-                primaryName={primaryName}
-                onRetryRead={history.retryRead}
-              />
-            )}
-
-            {snapshot?.forkOperation && !snapshot.forkOperation.ready ? (
-              <NativeForkRecovery operation={snapshot.forkOperation} />
-            ) : null}
-
-            {hasNewerHistory ? (
-              <div className="mx-auto mt-group">
-                <button
-                  className="pact-pressable min-h-8 cursor-pointer rounded-xl border border-border bg-surface-raised px-3 text-caption font-medium text-secondary hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
-                  type="button"
-                  disabled={history.loadingPage}
-                  onClick={() => void loadLatest()}
-                >
-                  {history.loadingPage
-                    ? t('conversation.transcript.loading_latest')
-                    : t('conversation.transcript.jump_latest')}
-                </button>
-              </div>
-            ) : null}
-            {hasNewerHistory && history.pageError ? (
-              <div
-                className="mt-1 flex items-center justify-center gap-2 text-caption text-danger"
-                role="alert"
-              >
-                <span>{history.pageError}</span>
-                <button
-                  className="cursor-pointer font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus"
-                  type="button"
-                  onClick={handleRetryHistoryPage}
-                >
-                  {t('side_chats.retry')}
-                </button>
-              </div>
-            ) : null}
-
-            {history.readError && !(isRemoteSchemaMismatch && rows.length === 0) ? (
-              <p
-                className={`mt-group flex items-center gap-2 text-caption ${
-                  isRemoteSchemaMismatch ? 'text-status-warning-foreground' : 'text-danger'
-                }`}
-                role="alert"
-              >
-                <span>
-                  {isRemoteSchemaMismatch
-                    ? remoteHostName
-                      ? t('conversation.remote.version_mismatch_title', { host: remoteHostName })
-                      : t('conversation.remote.version_mismatch_title_generic')
-                    : history.readError}
-                </span>
-                <button
-                  className="min-h-8 cursor-pointer font-medium hover:underline disabled:opacity-50"
-                  type="button"
-                  aria-label={t('conversation.transcript.retry_loading_aria')}
-                  disabled={loading}
-                  onClick={history.retryRead}
-                >
-                  {t('side_chats.retry')}
-                </button>
-              </p>
-            ) : null}
-            {error ? (
-              <p className="mt-group text-caption text-danger" role="alert">
-                {error}
-              </p>
-            ) : null}
-          </div>
-        </ScrollArea>
-
-        <ConversationTurnTimeline session={session} bindings={timelineBindings} />
+        <ConversationTranscriptList
+          handleRef={transcriptListHandleRef}
+          queueDockRef={queueDockRef}
+          visible={visible}
+          loading={loading}
+          archived={archived}
+          isSideChat={isSideChat}
+          workflowRestartPaused={workflowRestartPaused}
+          isRemoteSchemaMismatch={isRemoteSchemaMismatch}
+          remoteHostName={remoteHostName}
+          sideChatSettingsState={sideChatSettingsState}
+          primaryName={primaryName}
+          session={session}
+          snapshot={snapshot}
+          history={history}
+          activeRun={activeRun}
+          activeRunHasMessage={activeRunHasMessage}
+          latestRun={latestRun}
+          runsById={runsById}
+          activitiesBySegment={activitiesBySegment}
+          activityOwnerMessageByRun={activityOwnerMessageByRun}
+          queuedInputId={queuedInput?.id}
+          pendingRoutedMessage={pendingRoutedMessage}
+          pendingRoutedAgentId={pendingRoutedAgentId}
+          recoveryLocked={recoveryLocked}
+          inputTakeover={inputTakeover}
+          disabled={disabled}
+          responseInProgress={responseInProgress}
+          feedbackDraft={feedbackDraft}
+          sending={sending}
+          stopping={stopping}
+          canFork={!archived && Boolean(onForkSessionCreated)}
+          error={error}
+          messageNavigation={messageNavigation}
+          dismissedNavigation={dismissedNavigation}
+          dismissCommentNavigation={dismissCommentNavigation}
+          isNavigationApplied={isNavigationApplied}
+          markNavigationApplied={markNavigationApplied}
+          onRequestFork={requestForkForMessage}
+          onOpenProjectFile={openProjectFile}
+          onCreateMessageComment={handleCreateMessageComment}
+          onCreatePlanComment={handleCreatePlanComment}
+          onAskInSideChat={onAskInSideChat}
+          independentCheckRoleSlug={independentCheckRoleSlug}
+          onIndependentCheck={independentCheckRoleSlug ? handleIndependentCheck : undefined}
+          selectedSpecialistRunId={selectedSpecialistRunId}
+          pendingApprovalRunIds={pendingApprovalRunIds}
+          liveStepByRunId={liveStepByRunId}
+          onSelectSpecialistRun={onSelectSpecialistRun}
+          onStopSpecialistRun={onStopSpecialistRun}
+          resendFreshDisabled={resendFreshDisabled}
+          onResendFreshThread={resendInFreshThread}
+          onSkipQueuedDelegation={delegationActions?.skipQueued}
+          onCancelWaitingWrite={delegationActions?.cancelWaitingWrite}
+          onFocusPendingForRun={handleFocusPendingForRun}
+          onRetryResumeDelegation={delegationActions?.retryResume}
+          selectedLinkedActionId={selectedLinkedActionId}
+          onInspectLinkedWorktree={onInspectLinkedWorktree}
+          onOpenSideChat={onOpenSideChat}
+          onOpenSession={onOpenSession}
+          resolveSideChatTitle={resolveSideChatTitle}
+          onOpenComment={onOpenComment}
+          onOpenGallery={openMessageGallery}
+          onOpenRecordedPlan={openRecordedPlan}
+          onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
+          renderWorkspaceChanges={sharedRenderWorkspaceChanges ?? internalRenderWorkspaceChanges}
+          reviewRepairSelection={reviewRepair.activeReviewSelection}
+          onReviewRepairSelectionChange={reviewRepair.setSelectionState}
+          draftComments={draftComments}
+          activeDockVisible={reviewRepair.showActiveReviewDock}
+          findingsRefreshKey={reviewRepair.findingsRefreshKey}
+        />
 
         <ComposerIsland
           archiveRestore={archiveRestore}

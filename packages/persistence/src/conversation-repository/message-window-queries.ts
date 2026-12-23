@@ -815,6 +815,7 @@ export function readPage(
     if (
       Number(input.beforeSequence !== undefined) +
         Number(input.beforeDisplay !== undefined) +
+        Number(input.afterDisplay !== undefined) +
         Number(input.aroundMessageId !== undefined) >
       1
     ) {
@@ -872,7 +873,7 @@ export function readPage(
     }
     // For a direct Comment jump, admit the target first. Filling context before the
     // target could exhaust the byte budget and return a page that never contains it.
-    const goingNewer = targetSequence !== undefined
+    const goingNewer = targetSequence !== undefined || input.afterDisplay !== undefined
     const archivedBackground = hasArchivedBackgroundReports(repo.database, input.sessionId)
     const timelineFor = (filter: ReturnType<typeof sql>, newer: boolean) =>
       outputTimelineSql(input.sessionId, {
@@ -885,13 +886,15 @@ export function readPage(
       target && input.includeHistoricalSource && !target.visible ? target : undefined
     const directionCondition = input.beforeDisplay
       ? beforeOutputOrder(input.beforeDisplay)
-      : input.beforeSequence !== undefined
-        ? sql`sequence<${input.beforeSequence}`
-        : targetOrder
-          ? afterOutputOrder({ ...targetOrder, id: targetOrder.id }, true)
-          : targetSequence !== undefined
-            ? sql`sequence>=${targetSequence}`
-            : sql`1=1`
+      : input.afterDisplay
+        ? afterOutputOrder(input.afterDisplay, false)
+        : input.beforeSequence !== undefined
+          ? sql`sequence<${input.beforeSequence}`
+          : targetOrder
+            ? afterOutputOrder({ ...targetOrder, id: targetOrder.id }, true)
+            : targetSequence !== undefined
+              ? sql`sequence>=${targetSequence}`
+              : sql`1=1`
     const pageCondition = oldHistoricalSource
       ? oldHistoricalSource.replyTo && oldHistoricalSource.roleId
         ? sql`${directionCondition} AND id<>${oldHistoricalSource.id}
@@ -1529,11 +1532,16 @@ export function readPage(
     }
     const first = admitted[0]
     const last = admitted.at(-1)
+    const olderProbe = first
+      ? beforeOutputOrder(first)
+      : input.afterDisplay
+        ? beforeOutputOrder(input.afterDisplay, true)
+        : undefined
     page.hasOlder =
-      first !== undefined &&
+      olderProbe !== undefined &&
       Boolean(
         repo.database.get(
-          sql`${timelineFor(beforeOutputOrder(first), false)} SELECT id FROM timeline WHERE ${beforeOutputOrder(first)} LIMIT 1`,
+          sql`${timelineFor(olderProbe, false)} SELECT id FROM timeline WHERE ${olderProbe} LIMIT 1`,
         ),
       )
     page.hasNewer =
@@ -1584,7 +1592,10 @@ export function readPage(
     }
     attachFittedActiveBatchPageDelegations(repo.database, input.sessionId, page, {
       activeFanoutBatchId: activeFanoutBatch?.batchId,
-      isOlderHistoryPage: input.beforeSequence !== undefined || input.beforeDisplay !== undefined,
+      isOlderHistoryPage:
+        input.beforeSequence !== undefined ||
+        input.beforeDisplay !== undefined ||
+        (input.afterDisplay !== undefined && page.hasNewer),
       timelineBatchIds,
       headerDelegationIds,
       admittedPageDelegationIds,

@@ -134,6 +134,7 @@ export interface ConversationHistoryControls {
     | { key: string; runId: string; segmentOrdinal: number; message: string }
     | undefined
   loadOlder: () => Promise<void>
+  loadNewer?: (() => Promise<void>) | undefined
   loadLatest: () => Promise<void>
   recoverLatest?: (() => Promise<void>) | undefined
   recoverFromGap: (messageId: string) => Promise<void>
@@ -1211,18 +1212,25 @@ export function clearReachedFloor(
   return floor && !isBeforeObservationFloor(floor, obs) ? undefined : floor
 }
 
+export type HistoryPageDirection = 'older' | 'newer' | 'latest' | 'around'
+
 export interface ActivePageRead {
-  readonly direction: 'older' | 'latest' | 'around'
+  readonly direction: HistoryPageDirection
   readonly navigationGeneration: number
   readonly explicit: boolean
   readonly messageId?: string | undefined
 }
 
 export interface PendingPageNavigation {
+  readonly direction: HistoryPageDirection
   readonly messageId?: string | undefined
   readonly historicalSource: boolean
   readonly exactTarget?: boolean | undefined
   readonly explicit: boolean
+}
+
+function isDirectionalPageRead(direction: HistoryPageDirection | undefined): boolean {
+  return direction === 'older' || direction === 'newer'
 }
 
 export function queuePendingPageNavigation(
@@ -1230,7 +1238,7 @@ export function queuePendingPageNavigation(
   active: ActivePageRead | undefined,
   navigationGeneration: number,
   next: {
-    readonly direction: 'older' | 'latest' | 'around'
+    readonly direction: HistoryPageDirection
     readonly messageId?: string | undefined
     readonly historicalSource: boolean
     readonly exactTarget?: boolean | undefined
@@ -1243,6 +1251,7 @@ export function queuePendingPageNavigation(
   if (next.direction === 'around' && next.messageId) {
     return next.explicit || (!pending?.explicit && !activeExplicit)
       ? {
+          direction: 'around',
           messageId: next.messageId,
           historicalSource: next.historicalSource,
           exactTarget: next.exactTarget,
@@ -1251,11 +1260,105 @@ export function queuePendingPageNavigation(
       : pending
   }
   if (next.direction === 'latest') {
-    return next.explicit || (!pending && !activeExplicit)
-      ? { historicalSource: false, explicit: next.explicit }
+    return next.explicit ||
+      ((!pending || isDirectionalPageRead(pending.direction)) && !activeExplicit)
+      ? { direction: 'latest', historicalSource: false, explicit: next.explicit }
       : pending
   }
+  if (
+    isDirectionalPageRead(next.direction) &&
+    !activeExplicit &&
+    isDirectionalPageRead(active?.direction) &&
+    (!pending || isDirectionalPageRead(pending.direction))
+  ) {
+    const activeCurrent = Boolean(active && active.navigationGeneration === navigationGeneration)
+    // Only deduplicate against the still-current active direction; a cancelled in-flight read
+    // or a directional reversal queues the requested direction cleanly.
+    return activeCurrent && next.direction === active?.direction
+      ? undefined
+      : { direction: next.direction, historicalSource: false, explicit: false }
+  }
   return pending
+}
+
+export function resolveGapRecoveryBudget(
+  existing: GapRecoveryBudget | undefined,
+  isGapRecoveryRun: boolean,
+  internalContinuation: boolean,
+  intentKey: string,
+  nowMs: number,
+): { readonly budget: GapRecoveryBudget; readonly nextStored: GapRecoveryBudget | undefined } {
+  if (isGapRecoveryRun && internalContinuation && existing?.intentKey === intentKey) {
+    return { budget: existing, nextStored: existing }
+  }
+  const budget: GapRecoveryBudget = {
+    intentKey,
+    attemptsUsed: 0,
+    deadlineAt: nowMs + 30_000,
+  }
+  return { budget, nextStored: isGapRecoveryRun ? budget : undefined }
+}
+
+export function buildHistoryPageRequest(params: {
+  readonly sessionId: string
+  readonly direction: HistoryPageDirection
+  readonly activeWindow: ConversationWindow
+  readonly messageId?: string | undefined
+  readonly historicalSource: boolean
+  readonly fallbackToLatest: boolean
+  readonly startBoundary: import('@pact/contracts').ConversationDisplayOrder | undefined
+  readonly endBoundary: import('@pact/contracts').ConversationDisplayOrder | undefined
+  readonly conflictAroundAnchor?:
+    | { readonly active: true; readonly anchorId?: string | undefined }
+    | undefined
+}): {
+  readonly effectiveDirection: 'older' | 'newer' | 'around'
+  readonly attemptIncarnation: string
+  readonly request: Extract<ConversationGetInput, { scope: 'messages' }>
+} {
+  const attemptIncarnation = params.activeWindow.view.observation.incarnation
+  if (params.conflictAroundAnchor?.active) {
+    const anchorId = params.fallbackToLatest ? undefined : params.conflictAroundAnchor.anchorId
+    return {
+      effectiveDirection: 'around',
+      attemptIncarnation,
+      request: {
+        scope: 'messages',
+        sessionId: params.sessionId,
+        incarnation: attemptIncarnation,
+        ...(anchorId
+          ? { aroundMessageId: anchorId, includeHistoricalSource: params.historicalSource }
+          : {}),
+      },
+    }
+  }
+  const effectiveDirection: 'older' | 'newer' | 'around' =
+    params.direction === 'older' || params.direction === 'newer' ? params.direction : 'around'
+  return {
+    effectiveDirection,
+    attemptIncarnation,
+    request: {
+      scope: 'messages',
+      sessionId: params.sessionId,
+      incarnation: attemptIncarnation,
+      ...(params.direction === 'older' ? { beforeDisplay: params.startBoundary } : {}),
+      ...(params.direction === 'newer' ? { afterDisplay: params.endBoundary } : {}),
+      ...(params.direction === 'around' && params.messageId && !params.fallbackToLatest
+        ? { aroundMessageId: params.messageId, includeHistoricalSource: params.historicalSource }
+        : {}),
+    },
+  }
+}
+
+export function resolveHistoryConflictAnchorId(
+  direction: HistoryPageDirection,
+  fallbackToLatest: boolean,
+  messageId: string | undefined,
+  window: ConversationWindow,
+): string | undefined {
+  if (direction === 'latest' || fallbackToLatest) return undefined
+  if (direction === 'newer') return window.view.messages.at(-1)?.id
+  return messageId ?? window.view.messages[0]?.id
 }
 
 export function canReuseActiveLatestRead(

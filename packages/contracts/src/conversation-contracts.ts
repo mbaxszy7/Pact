@@ -1188,14 +1188,25 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
     operationId: z.string().uuid(),
     offset: z.number().int().nonnegative(),
   }),
-  conversationPageBaseInputSchema.extend({
-    scope: z.literal('messages'),
-    beforeSequence: z.number().int().nonnegative().optional(),
-    beforeDisplay: conversationDisplayOrderSchema.optional(),
-    aroundMessageId: z.string().uuid().optional(),
-    includeHistoricalSource: z.boolean().optional(),
-    incarnation: z.string().uuid().optional(),
-  }),
+  conversationPageBaseInputSchema
+    .extend({
+      scope: z.literal('messages'),
+      beforeSequence: z.number().int().nonnegative().optional(),
+      beforeDisplay: conversationDisplayOrderSchema.optional(),
+      afterDisplay: conversationDisplayOrderSchema.optional(),
+      aroundMessageId: z.string().uuid().optional(),
+      includeHistoricalSource: z.boolean().optional(),
+      incarnation: z.string().uuid().optional(),
+    })
+    .refine(
+      (v) =>
+        Number(v.beforeSequence !== undefined) +
+          Number(v.beforeDisplay !== undefined) +
+          Number(v.afterDisplay !== undefined) +
+          Number(v.aroundMessageId !== undefined) <=
+        1,
+      'Choose one Conversation history direction.',
+    ),
   conversationPageBaseInputSchema.extend({
     scope: z.literal('drafts'),
     afterPosition: z.number().int().nonnegative().optional(),

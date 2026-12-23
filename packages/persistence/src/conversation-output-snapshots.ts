@@ -681,8 +681,10 @@ export function outputTimelineSql(
     timeline AS (SELECT * FROM normal_candidates UNION ALL SELECT * FROM archived_background_candidates)`
 }
 
-export function beforeOutputOrder(order: ConversationDisplayOrder): SQL {
-  return sql`(sequence,rank,id)<(${order.sequence},${order.rank},${order.id})`
+export function beforeOutputOrder(order: ConversationDisplayOrder, inclusive = false): SQL {
+  return inclusive
+    ? sql`(sequence,rank,id)<=(${order.sequence},${order.rank},${order.id})`
+    : sql`(sequence,rank,id)<(${order.sequence},${order.rank},${order.id})`
 }
 export function afterOutputOrder(order: ConversationDisplayOrder, inclusive = false): SQL {
   return inclusive

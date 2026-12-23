@@ -41,7 +41,7 @@ export function isLiveDelegation(item: RoleDelegationSummary): boolean {
   )
 }
 
-function isLiveFanoutBatch(batch: FanoutBatchProjection): boolean {
+export function isLiveFanoutBatch(batch: FanoutBatchProjection): boolean {
   return batch.members.some(
     (member) =>
       member.status === 'queued_on_turn' ||
@@ -49,7 +49,8 @@ function isLiveFanoutBatch(batch: FanoutBatchProjection): boolean {
       member.status === 'approved' ||
       member.status === 'running' ||
       member.clarificationStatus === 'pending_lead' ||
-      member.clarificationStatus === 'pending_user',
+      member.clarificationStatus === 'pending_user' ||
+      (Boolean(member.resumeFailedAt) && !member.retryBlockedByBatch),
   )
 }
 
@@ -82,7 +83,6 @@ export function mergeFanoutBatches(
   const retained: FanoutBatchProjection[] = []
   for (const batch of byId.values()) {
     if (
-      activeBatch?.batchId === batch.batchId ||
       isLiveFanoutBatch(batch) ||
       !retainedRunIds ||
       !retainedMessageIds ||
@@ -148,15 +148,26 @@ export function collectLiveRetainedRunIds(
 }
 
 /**
- * Retains non-abandoned, non-triage terminal (`failed`/`interrupted`) delegated worker runs
- * belonging to resident turns (for pre-first-char crash placeholders) plus `specialistRunId`
- * entries of retained fan-out batches (so failed zero-message rows remain clickable to inspect).
+ * Retains non-abandoned, non-triage terminal delegated worker runs that need an inline placeholder:
+ * - standalone failed/interrupted (or terminal failed/cancelled/declined delegation) workers whose
+ *   `userMessageId` is resident in the window OR whose delegation's `parentRunId` is in `anchorRunIds`
+ * - every `specialistRunId` belonging to already-filtered `retainedFanoutBatches` (so failed
+ *   zero-message rows inside retained batches remain clickable to inspect without resurrecting
+ *   evicted historical batches).
  */
 export function collectRetainedDelegatedWorkerRunIds(
   runs: readonly ConversationSnapshot['runs'][number][],
-  residentUserOrMessageIds: ReadonlySet<string>,
-  fanoutBatches?: readonly FanoutBatchProjection[],
+  residentMessageIds: ReadonlySet<string>,
+  retainedFanoutBatches?: readonly FanoutBatchProjection[],
+  anchorRunIds?: ReadonlySet<string>,
+  candidateDelegations?: ReadonlyArray<readonly RoleDelegationSummary[] | undefined>,
 ): Set<string> {
+  const delegationById = new Map<string, RoleDelegationSummary>()
+  for (const list of candidateDelegations ?? []) {
+    for (const item of list ?? []) {
+      if (!delegationById.has(item.id)) delegationById.set(item.id, item)
+    }
+  }
   const retained = new Set<string>()
   for (const run of runs) {
     if (
@@ -167,18 +178,28 @@ export function collectRetainedDelegatedWorkerRunIds(
     ) {
       continue
     }
+    const delegation = delegationById.get(run.delegationId)
+    const isStandalone = !run.fanoutBatchId && !delegation?.fanoutBatchId
+    const needsPlaceholder =
+      run.status === 'failed' ||
+      run.status === 'interrupted' ||
+      (isStandalone &&
+        (delegation?.status === 'failed' ||
+          delegation?.status === 'cancelled' ||
+          delegation?.status === 'declined'))
     if (
-      (run.status === 'failed' || run.status === 'interrupted') &&
-      residentUserOrMessageIds.has(run.userMessageId)
+      needsPlaceholder &&
+      (residentMessageIds.has(run.userMessageId) ||
+        (isStandalone &&
+          delegation?.parentRunId != null &&
+          Boolean(anchorRunIds?.has(delegation.parentRunId))))
     ) {
       retained.add(run.id)
     }
   }
-  for (const batch of fanoutBatches ?? []) {
-    if (residentUserOrMessageIds.has(batch.rootUserMessageId)) {
-      for (const member of batch.members) {
-        if (member.specialistRunId) retained.add(member.specialistRunId)
-      }
+  for (const batch of retainedFanoutBatches ?? []) {
+    for (const member of batch.members) {
+      if (member.specialistRunId) retained.add(member.specialistRunId)
     }
   }
   return retained
