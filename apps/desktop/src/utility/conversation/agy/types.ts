@@ -367,7 +367,19 @@ export interface AgyToolState {
   startedEmitted: boolean
   completedEmitted: boolean
   suppressToolActivity?: boolean | undefined
-  observedKind?: 'edit' | 'write' | 'delete' | 'move' | 'read' | 'execute' | 'other' | undefined
+  observedKind?:
+    | 'edit'
+    | 'write'
+    | 'delete'
+    | 'move'
+    | 'read'
+    | 'search'
+    | 'fetch'
+    | 'execute'
+    | 'other'
+    | undefined
+  observedNonLocalReadKind?: boolean | undefined
+  observedForbiddenLocalReadArg?: boolean | undefined
   observedFileEdit?: boolean | undefined
   observedMoveOrRename?: boolean | undefined
   observedTargetPaths?: string[] | undefined

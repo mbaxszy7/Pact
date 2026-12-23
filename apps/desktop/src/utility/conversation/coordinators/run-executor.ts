@@ -1262,10 +1262,20 @@ export class RunExecutor {
           delegatedWorkflow &&
           !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
         )
-      // A writer lease limits execution. Only freshness narrowing or a frozen scope limits history.
+      const historyFrozenByScope =
+        Boolean(execution.workflowOrSideChatFrozenResume) ||
+        delegatedParentStrictFrozen ||
+        (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
+        isDirectFrozenWorkflow ||
+        Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID) ||
+        Boolean(
+          delegatedWorkflow &&
+          !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
+        )
+      // A writer lease or main-chat intentChanged limits execution, while only freshness narrowing or a frozen workflow/side-chat scope limits history.
       const strictFrozenReadOnly = frozenByScope || downgradedLead
       const freshnessNarrowedSynthesis = writableSynthesis && run.turnWriteAccess === 'read_only'
-      const strictFrozenHistoryScope = frozenByScope || freshnessNarrowedSynthesis
+      const strictFrozenHistoryScope = historyFrozenByScope || freshnessNarrowedSynthesis
       const access = broker.historyAccess(
         run,
         promptEnvelope,

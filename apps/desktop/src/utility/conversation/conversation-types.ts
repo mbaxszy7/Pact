@@ -286,6 +286,7 @@ export const BACKGROUND_STOP_TIMEOUT_MS = 5_000
 export interface ActiveExecution {
   readonly synthesisFanoutBatchId?: string | undefined
   readonly strictFrozenResume?: boolean | undefined
+  readonly workflowOrSideChatFrozenResume?: boolean | undefined
   readonly isSideChat?: boolean | undefined
   background?: boolean | undefined
   adapter?: AgentAdapter | undefined

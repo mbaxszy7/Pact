@@ -21,6 +21,7 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
+  SESSION_CONTROL_READ_TOOL_NAMES,
   SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
   buildLeadCompactRosterPrompt,
   collaborationTaskSchema,
@@ -59,7 +60,10 @@ import {
 } from './agy/permission-and-elicitation.js'
 import { AGY_MCP_MAX_CORRELATION_BYTES } from './agy/types.js'
 import { ClaudeAgentAdapter } from './claude-agent-adapter.js'
-import { permissionHandler } from './claude/permissions-and-settings.js'
+import {
+  isClaudeLiveHandoffToolAllowed,
+  permissionHandler,
+} from './claude/permissions-and-settings.js'
 import {
   ClaudePlanCaptureCoordinator,
   digestDelegateRoleInput,
@@ -9263,6 +9267,297 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       expect(abCapture.isDelegationSlotTaken('write')).toBe(false)
     } finally {
       abCapture.dispose()
+    }
+  })
+
+  it('Claude strictFrozenReadOnly + Full access allows cross-dir local Read/Grep/Glob/LS without bypassPermissions, hard-denies writes/Bash/Web/UNC/Ask/workflow, and admits LS/ToolSearch/read_session in live handoff', async () => {
+    const capturedOptions: Array<Parameters<typeof claudeQueryFn>[0]['options']> = []
+    const mockQuery: typeof claudeQueryFn = (params) => {
+      capturedOptions.push(params.options)
+      const sid = params.options?.sessionId ?? params.options?.resume ?? randomUUID()
+      async function* stream(): AsyncGenerator<SDKMessage, void, void> {
+        let userUuid = ''
+        if (typeof params.prompt !== 'string') {
+          for await (const raw of params.prompt) {
+            userUuid = typeof raw.uuid === 'string' ? raw.uuid : ''
+            break
+          }
+        }
+        const initMsg = {
+          type: 'system',
+          subtype: 'init',
+          session_id: sid,
+          uuid: randomUUID(),
+          cwd: params.options?.cwd ?? '',
+          tools: [],
+          mcp_servers: [],
+          model: 'claude-sonnet-5-5',
+          permissionMode: params.options?.permissionMode ?? 'default',
+          slash_commands: [],
+          output_style: 'default',
+          apiKeySource: 'none',
+          claude_code_version: '2.0.0',
+          skills: [],
+          plugins: [],
+        }
+        const userEchoMsg = {
+          type: 'user',
+          session_id: sid,
+          uuid: userUuid,
+          parent_tool_use_id: null,
+          message: { role: 'user', content: 'prompt' },
+        }
+        const assistantMsg = {
+          type: 'assistant',
+          session_id: sid,
+          uuid: randomUUID(),
+          parent_tool_use_id: null,
+          user_message_uuid: userUuid,
+          message: {
+            id: randomUUID(),
+            role: 'assistant',
+            model: 'claude-sonnet-5-5',
+            content: [{ type: 'text', text: 'ok' }],
+          },
+        }
+        const resultMsg = {
+          type: 'result',
+          subtype: 'success',
+          uuid: randomUUID(),
+          is_error: false,
+          user_message_uuid: userUuid,
+          session_id: sid,
+          result: 'ok',
+        }
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixtures.
+        yield initMsg as unknown as SDKMessage
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixtures.
+        yield userEchoMsg as unknown as SDKMessage
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixtures.
+        yield assistantMsg as unknown as SDKMessage
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude SDK stream fixtures.
+        yield resultMsg as unknown as SDKMessage
+      }
+      const gen = stream()
+      const queryHandle = Object.assign(gen, {
+        interrupt: async () => undefined,
+        close: () => undefined,
+        initializationResult: async () => ({
+          current_permission_mode: params.options?.permissionMode ?? 'default',
+          models: [],
+        }),
+        setPermissionMode: async () => undefined,
+        supportedCommands: async () => [],
+      })
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Synthetic Claude Query handle.
+      return queryHandle as unknown as ReturnType<typeof claudeQueryFn>
+    }
+
+    const cwd = await mkdtemp(join(tmpdir(), 'pact-claude-strict-cwd-'))
+    const siblingDir = await mkdtemp(join(tmpdir(), 'pact-public-wt-shortcuts-'))
+    const siblingFile = join(siblingDir, 'probe.json')
+    await writeFile(siblingFile, '{"ok":true}', 'utf8')
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: mockQuery,
+      getSessionInfo: async () => undefined,
+      getSessionMessages: async () => [],
+    })
+    try {
+      const sessionId = randomUUID()
+      await collectEvents(
+        adapter.run(
+          {
+            runId: randomUUID(),
+            sessionId,
+            roleId: LEAD_ROLE_ID,
+            roleSlug: LEAD_ROLE_ID,
+            roleCapability: 'read_only',
+            rolePersistence: 'persistent',
+            turnWriteAccess: 'read_only',
+            strictFrozenReadOnly: true,
+            subagentDepth: 0,
+            permissionMode: 'full',
+            cwd,
+            model: null,
+            effort: null,
+            promptEnvelope: {
+              version: 'pact-agent-prompt-v1',
+              sessionId,
+              message: { id: randomUUID(), content: 'Inspect sibling worktree' },
+              comments: [],
+            },
+          },
+          new AbortController().signal,
+        ),
+      )
+      const fullOpts = capturedOptions[0]!
+      // Keeps permissionMode='default' with zero bypassPermissions!
+      expect(fullOpts?.permissionMode).toBe('default')
+      expect(fullOpts?.allowDangerouslySkipPermissions).toBeUndefined()
+      expect(fullOpts?.strictMcpConfig).toBe(true)
+
+      // Direct permissionHandler verification for active turn, subagent, UNC, Ask, post-terminal
+      let turnEnded = false
+      const requestPerm = vi.fn<() => Promise<'allow'>>(async () => 'allow')
+      const strictFullHandler = permissionHandler(
+        {
+          cwd,
+          permissionMode: 'ask',
+          readOnly: true,
+          strictFrozenReadOnly: true,
+          roleReadOnly: false,
+          allowFullAccessLocalReadTools: true,
+          allowReadOnlySubagents: true,
+          isTurnEnded: () => turnEnded,
+          requestPermission: requestPerm,
+        },
+        new AbortController().signal,
+        new NativePermissionWait(),
+      )
+      const sig = new AbortController().signal
+      expect(
+        (
+          await strictFullHandler(
+            'Read',
+            { file_path: siblingFile },
+            { signal: sig, requestId: 'r1', toolUseID: 'tu1', blockedPath: siblingFile },
+          )
+        )?.behavior,
+      ).toBe('allow')
+      expect(
+        (
+          await strictFullHandler(
+            'Grep',
+            { path: siblingDir, pattern: 'ok' },
+            { signal: sig, requestId: 'r2', toolUseID: 'tu2' },
+          )
+        )?.behavior,
+      ).toBe('allow')
+      expect(
+        (
+          await strictFullHandler(
+            'Glob',
+            { path: siblingDir, pattern: '*.json' },
+            { signal: sig, requestId: 'r3', toolUseID: 'tu3' },
+          )
+        )?.behavior,
+      ).toBe('allow')
+      expect(
+        (
+          await strictFullHandler(
+            'LS',
+            { path: siblingDir },
+            { signal: sig, requestId: 'r4', toolUseID: 'tu4' },
+          )
+        )?.behavior,
+      ).toBe('allow')
+      // Depth-1 pact_read_only subagent also allowed when allowReadOnlySubagents=true
+      expect(
+        (
+          await strictFullHandler(
+            'Read',
+            { file_path: siblingFile },
+            { signal: sig, requestId: 'r5', toolUseID: 'tu5', agentID: 'sub-1' },
+          )
+        )?.behavior,
+      ).toBe('allow')
+      // Writes, Bash, WebFetch, WebSearch, MCP, UNC, drive-relative all hard-denied
+      for (const [tool, inputObj, extra] of [
+        ['Write', { file_path: siblingFile, content: 'x' }, {}],
+        ['Edit', { file_path: siblingFile }, {}],
+        ['Bash', { command: 'ls' }, {}],
+        ['WebFetch', { url: 'https://example.com' }, {}],
+        ['WebSearch', { query: 'test' }, {}],
+        ['Read', { file_path: siblingFile }, { mcpServer: { name: 'external', source: 'user' } }],
+        ['Read', { file_path: '\\\\attacker\\share\\a.txt' }, {}],
+        ['Read', { file_path: '//attacker/share/a.txt' }, {}],
+        ['Read', { file_path: '/\\attacker\\share\\a.txt' }, {}],
+        ['Read', { file_path: '\\/attacker/share/a.txt' }, {}],
+        ['Read', { file_path: '\\/?\\C:\\Windows\\win.ini' }, {}],
+        ['Read', { file_path: 'C:rel.txt' }, {}],
+      ] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- Sequential assertions over denied cases.
+        const dec = await strictFullHandler(tool, inputObj, {
+          signal: sig,
+          requestId: `d-${tool}`,
+          toolUseID: `tu-d-${tool}`,
+          ...extra,
+        })
+        expect(dec?.behavior).toBe('deny')
+      }
+      // Post-terminal denies cross-dir Read
+      turnEnded = true
+      expect(
+        (
+          await strictFullHandler(
+            'Read',
+            { file_path: siblingFile },
+            { signal: sig, requestId: 'r-late', toolUseID: 'tu-late' },
+          )
+        )?.behavior,
+      ).toBe('deny')
+
+      // Ask mode & disabled subagents stay hard-denied
+      const strictAskHandler = permissionHandler(
+        {
+          cwd,
+          permissionMode: 'ask',
+          readOnly: true,
+          strictFrozenReadOnly: true,
+          roleReadOnly: false,
+          allowFullAccessLocalReadTools: false,
+          allowReadOnlySubagents: false,
+          requestPermission: requestPerm,
+        },
+        new AbortController().signal,
+        new NativePermissionWait(),
+      )
+      expect(
+        (
+          await strictAskHandler(
+            'Read',
+            { file_path: siblingFile },
+            { signal: sig, requestId: 'r-ask', toolUseID: 'tu-ask' },
+          )
+        )?.behavior,
+      ).toBe('deny')
+      const noSubagentFullHandler = permissionHandler(
+        {
+          cwd,
+          permissionMode: 'ask',
+          readOnly: true,
+          strictFrozenReadOnly: true,
+          roleReadOnly: false,
+          allowFullAccessLocalReadTools: true,
+          allowReadOnlySubagents: false,
+        },
+        new AbortController().signal,
+        new NativePermissionWait(),
+      )
+      expect(
+        (
+          await noSubagentFullHandler(
+            'Read',
+            { file_path: siblingFile },
+            { signal: sig, requestId: 'r-sub-deny', toolUseID: 'tu-sub-deny', agentID: 'sub-2' },
+          )
+        )?.behavior,
+      ).toBe('deny')
+      expect(requestPerm).not.toHaveBeenCalled()
+
+      // Live handoff tools include LS, ToolSearch, and pact_lead session-control read tools for root only
+      expect(isClaudeLiveHandoffToolAllowed('LS', undefined)).toBe(true)
+      expect(isClaudeLiveHandoffToolAllowed('ToolSearch', undefined)).toBe(true)
+      for (const toolName of SESSION_CONTROL_READ_TOOL_NAMES) {
+        const qualified = `mcp__${PACT_MCP_SERVER_NAMES.lead}__${toolName}`
+        expect(isClaudeLiveHandoffToolAllowed(qualified, undefined)).toBe(true)
+        expect(isClaudeLiveHandoffToolAllowed(qualified, 'sub-1')).toBe(false)
+      }
+      expect(isClaudeLiveHandoffToolAllowed('Bash', undefined)).toBe(false)
+    } finally {
+      await adapter.dispose()
+      await rm(cwd, { recursive: true, force: true })
+      await rm(siblingDir, { recursive: true, force: true })
     }
   })
 })

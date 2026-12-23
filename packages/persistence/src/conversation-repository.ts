@@ -1433,6 +1433,10 @@ export class ConversationRepository extends ConversationContextReader {
     return nativeControlQueries.hasCompleteBackgroundReport(this.host, runId)
   }
 
+  hasCompleteOutputForSessionIssue(runId: string): boolean {
+    return nativeControlQueries.hasCompleteOutputForSessionIssue(this.host, runId)
+  }
+
   bindingHasUnsettledWork(
     sessionId: string,
     agentId: RuntimeAgentId,

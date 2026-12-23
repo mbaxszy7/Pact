@@ -366,8 +366,55 @@ export function hasCompletedBackgroundReport(database: Reader, runId: string): b
   )
 }
 
+export function hasCompletedLeadDelegationHandoffForSessionIssue(
+  database: Reader,
+  runId: string,
+): boolean {
+  const hasIncompleteVisible = Boolean(
+    database.get(sql`
+      SELECT 1 FROM conversation_messages
+      WHERE run_id=${runId} AND role='assistant' AND is_visible=1 AND state<>'complete'
+      LIMIT 1
+    `),
+  )
+  if (hasIncompleteVisible) return false
+  const hasOutputUnavailable = Boolean(
+    database.get(sql`
+      SELECT 1 FROM agent_event_journal
+      WHERE run_id=${runId} AND event_type='pact.output_unavailable'
+      LIMIT 1
+    `),
+  )
+  if (hasOutputUnavailable) return false
+  const hasUnfrozenCut = Boolean(
+    database.get(sql`
+      SELECT 1 FROM conversation_output_snapshots
+      WHERE run_id=${runId} AND frozen=0
+      LIMIT 1
+    `),
+  )
+  if (hasUnfrozenCut) return false
+  return Boolean(
+    database.get(sql`
+      SELECT 1 FROM role_delegations d
+      INNER JOIN agent_runs r ON r.id = d.parent_run_id
+      WHERE r.id = ${runId}
+        AND r.role_id = 'lead'
+        AND r.status = 'completed'
+        AND r.dispatch_phase = 'ended'
+        AND r.native_outcome = 'completed'
+        AND r.failure_kind IS NULL
+      LIMIT 1
+    `),
+  )
+}
+
 export function hasCompleteOutputForSessionIssue(database: Reader, runId: string): boolean {
-  return hasCompletedRunOutput(database, runId) || hasCompletedBackgroundReport(database, runId)
+  return (
+    hasCompletedRunOutput(database, runId) ||
+    hasCompletedBackgroundReport(database, runId) ||
+    hasCompletedLeadDelegationHandoffForSessionIssue(database, runId)
+  )
 }
 
 /**

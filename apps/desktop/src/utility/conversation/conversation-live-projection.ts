@@ -429,10 +429,7 @@ export class ConversationLiveProjection {
       if (run.status === 'interrupted' && isStopFailure(run.failureKind)) {
         return this.core.conversations.hasOutputUnavailable(run.id) ? [run.id] : []
       }
-      return !this.core.conversations.hasCompleteResponse(run.id) &&
-        !this.core.conversations.hasCompleteBackgroundReport(run.id)
-        ? [run.id]
-        : []
+      return !this.core.conversations.hasCompleteOutputForSessionIssue(run.id) ? [run.id] : []
     })
     const stoppingExecution = activeSessionExecutions.find(
       (entry) => entry.stopRequested && !isDelegatedReader(entry.run),

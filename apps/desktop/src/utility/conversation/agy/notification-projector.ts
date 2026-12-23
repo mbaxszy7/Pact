@@ -62,12 +62,13 @@ import {
 } from './permission-and-elicitation'
 import {
   accumulateAgyToolSecurityFacts,
+  accumulateExistingAgyPermissionToolState,
   classifyAgyFileOperation,
   computeCompactAgyToolStateBytes,
   computeFullAgyToolStateBytes,
   isAgyRoleReadOnlyDisallowedWorkspaceWrite,
+  isAgyStrictReadOnlyAllowedLocalRead,
   releaseCompletedToolEvidenceIfIdle,
-  tryAccumulateAgyToolSecurityFacts,
 } from './role-readonly-guard'
 import {
   AGY_MAX_REASONING_BYTES,
@@ -127,6 +128,7 @@ export class AgyNotificationProjector {
     onBrainPlanWriteApproved: (toolCallId: string) => void
     readOnlyStage: boolean
     roleReadOnly?: boolean | undefined
+    allowStrictReadOnlyLocalReads?: boolean | undefined
     planModeStage: boolean
     permissionMode: SessionPermissionMode
     permissionWait: NativePermissionWait
@@ -173,6 +175,7 @@ export class AgyNotificationProjector {
       onBrainPlanWriteApproved,
       readOnlyStage,
       roleReadOnly = false,
+      allowStrictReadOnlyLocalReads = false,
       planModeStage,
       permissionMode,
       permissionWait,
@@ -539,38 +542,40 @@ export class AgyNotificationProjector {
       }
     }
 
-    // 3. Read-Only Ironclad Wall (`B4`): for strict frozen stages, deterministically reject ALL
-    // workspace/read_file/command/other permission requests using `reject_once` / `deny`.
-    // For non-frozen `roleReadOnly`, FIRST monotonically merge security facts from this
-    // same-execution permission frame into any existing `AgyToolState` (so a second frame that
-    // introduces a workspace write target or conflict poisons any pending first card BEFORE
-    // early-deny returns!), then deny direct repository file-write tools targeting inside `cwd`.
-    if (readOnlyStage && !roleReadOnly) {
+    // 3. Accumulate security facts before strict/role checks; enforce B4 wall or roleReadOnly.
+    let accumulatedExistingState = false
+    const existingTracked = validTcId !== undefined ? tools.get(validTcId) : undefined
+    if (existingTracked) {
+      if (
+        !accumulateExistingAgyPermissionToolState(
+          existingTracked,
+          params.toolCall,
+          validated,
+          resizeToolStateBytes,
+        )
+      ) {
+        await denyPermission()
+        return
+      }
+      accumulatedExistingState = true
+    }
+    const autoAllowStrictLocalRead =
+      readOnlyStage &&
+      !roleReadOnly &&
+      allowStrictReadOnlyLocalReads &&
+      isAgyStrictReadOnlyAllowedLocalRead(
+        exactToolName,
+        params.toolCall,
+        validated,
+        effectivePermArgsEvidence,
+        cwd,
+        this.runtime.appDataDirs,
+        validTcId !== undefined ? tools.get(validTcId) : undefined,
+      )
+    if (readOnlyStage && !roleReadOnly && !autoAllowStrictLocalRead) {
+      if (existingTracked) existingTracked.denyPendingPermissions = true
       await denyPermission()
       return
-    }
-    let accumulatedExistingState = false
-    if (validTcId !== undefined) {
-      const existingTracked = tools.get(validTcId)
-      if (existingTracked) {
-        if (validated.explicitToolNameInvalid) {
-          existingTracked.toolIdentityConflicted = true
-          existingTracked.denyPendingPermissions = true
-        }
-        if (isPlainObject(params.toolCall)) {
-          const mergedOk = tryAccumulateAgyToolSecurityFacts(
-            existingTracked,
-            params.toolCall,
-            validated,
-            resizeToolStateBytes,
-          )
-          if (!mergedOk) {
-            await denyPermission()
-            return
-          }
-        }
-        accumulatedExistingState = true
-      }
     }
     const effectiveRoleReadOnlyToolName =
       exactToolName ||
@@ -636,7 +641,7 @@ export class AgyNotificationProjector {
             NonNullable<NonNullable<AgentRunInput['host']>['interactions']>['requestPermission']
           >
         }
-    if (autoAllowRoleReadOnlyFull) {
+    if (autoAllowRoleReadOnlyFull || autoAllowStrictLocalRead) {
       const allowOnceOptionId = findAllowOnceOptionId(params.options)
       if (
         !activeRun ||
@@ -730,6 +735,9 @@ export class AgyNotificationProjector {
         trackedToolState,
         isFenceCurrent: isAutoAllowFenceCurrent,
         allowOnceOptionId: resolvedDispatch.allowOnceOptionId,
+        ...(autoAllowStrictLocalRead
+          ? { strictLocalReadAppDataDirs: this.runtime.appDataDirs }
+          : {}),
       })
     }
     if (resolvedDispatch.kind === 'auto_allow') {

@@ -320,6 +320,7 @@ export function beginDelegationResumeLeadRun(
       readonly run: AgentRun
       readonly intentChanged: boolean
       readonly strictFrozenResume: boolean
+      readonly workflowOrSideChatFrozenResume: boolean
       readonly batchProgress?: DelegationBatchProgress | undefined
       readonly synthesisFanoutBatchId?: string | undefined
       readonly delegation: StoredRoleDelegationRecord
@@ -972,11 +973,11 @@ export function beginDelegationResumeLeadRun(
       session.parentSessionId !== null ||
       resumingPlanDraft ||
       (nextTask && !['implement', 'repair', 'collaborate'].includes(nextTask.stage)) ||
-      (currentTask &&
+      (!nextTask &&
+        currentTask &&
         !currentTask.ending &&
         currentTask.status !== 'complete' &&
-        !currentTask.openMode &&
-        !['implement', 'repair', 'collaborate'].includes(currentTask.stage)),
+        !currentTask.openMode),
     )
     const strictFrozenResume = intentChanged || workflowOrSideChatFrozenResume
     const synthesisFanoutBatchId =
@@ -1160,6 +1161,7 @@ export function beginDelegationResumeLeadRun(
         intentRevision: session.intentRevision,
         intentChanged,
         strictFrozenResume,
+        workflowOrSideChatFrozenResume,
         synthesisFanoutBatchId,
         ...(cancelledDelegationIds.length ? { cancelledDelegationIds } : {}),
         results: deliveries.map(({ taskId, resultRevision }) => ({ taskId, resultRevision })),
@@ -1204,6 +1206,7 @@ export function beginDelegationResumeLeadRun(
       run: startedRun,
       intentChanged,
       strictFrozenResume,
+      workflowOrSideChatFrozenResume,
       batchProgress: batchProgress(allMembers, latest, deliveryResults),
       synthesisFanoutBatchId,
       delegationOutcome: event
@@ -1242,6 +1245,7 @@ export function beginDelegationResumeLeadRun(
     run: claimed.run,
     intentChanged: claimed.intentChanged,
     strictFrozenResume: claimed.strictFrozenResume,
+    workflowOrSideChatFrozenResume: claimed.workflowOrSideChatFrozenResume,
     batchProgress: claimed.batchProgress,
     synthesisFanoutBatchId: claimed.synthesisFanoutBatchId,
     delegation: toDelegationRecord(claimed.delegation),
