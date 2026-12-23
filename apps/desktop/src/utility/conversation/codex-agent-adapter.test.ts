@@ -2375,6 +2375,54 @@ describe('Codex Agent lifecycle', () => {
     }
   })
 
+  it('Targeted closure #8: fails closed before turn/start on resumed thread when config/read omits model and model/list fails instead of sending sticky resume echo', async () => {
+    const methods: string[] = []
+    const child = fakeCodexProcess(
+      (request, respond) => {
+        const id = Reflect.get(request, 'id')
+        const method = Reflect.get(request, 'method')
+        if (method === 'initialize') respond({ id, result: {} })
+      },
+      (request, respond) => {
+        const id = Reflect.get(request, 'id')
+        const method = Reflect.get(request, 'method')
+        if (typeof method === 'string') methods.push(method)
+        if (method === 'thread/resume') {
+          respond({
+            id,
+            result: {
+              thread: { id: 'thread-sticky' },
+              model: 'gpt-sticky-b',
+              reasoningEffort: 'high',
+            },
+          })
+          return true
+        }
+        if (method === 'model/list') {
+          respond({ id, error: { code: -32000, message: 'Catalog temporarily unavailable' } })
+          return true
+        }
+        return false
+      },
+    )
+    const adapter = new CodexAgentAdapter('/fake/codex', () => child)
+    try {
+      const outcome = await collectRun(adapter, {
+        nativeSessionId: 'thread-sticky',
+        model: null,
+        effort: null,
+      }).then(
+        () => ({ ok: true as const, kind: undefined }),
+        (error: unknown) => ({ ok: false as const, kind: Reflect.get(error as object, 'kind') }),
+      )
+      expect(outcome.ok).toBe(false)
+      expect(outcome.kind).toBe('runtime_incompatible')
+      expect(methods).not.toContain('turn/start')
+    } finally {
+      await adapter.dispose()
+    }
+  })
+
   it('refuses an incomplete Native readback and a mismatching confirmation before model dispatch', async () => {
     const methods: string[] = []
     const child = fakeCodexProcess(
@@ -5250,6 +5298,21 @@ function fakeCodexProcess(
               approvalsReviewer: Reflect.get(params, 'approvalsReviewer'),
               sandboxPolicy: Reflect.get(params, 'sandboxPolicy'),
             },
+          },
+        })
+      } else if (method === 'model/list') {
+        send({
+          id,
+          result: {
+            data: [
+              {
+                id: 'gpt-test',
+                model: 'gpt-test',
+                isDefault: true,
+                defaultReasoningEffort: 'medium',
+              },
+            ],
+            nextCursor: null,
           },
         })
       } else onRequest(request, send, send)

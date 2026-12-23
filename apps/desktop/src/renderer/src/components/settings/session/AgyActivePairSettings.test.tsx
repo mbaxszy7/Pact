@@ -393,12 +393,12 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
       />,
     )
 
-    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent CLI' }), {
-      target: { value: 'codex' },
-    })
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(true)
     expect(
       screen.getByText(
-        /Resolve Claude Code’s active work or recovery before switching the Lead agent/u,
+        /Wait for Claude Code’s current reply to finish or stop it before switching the Lead agent/u,
       ),
     ).toBeTruthy()
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save changes' }).disabled).toBe(
@@ -1173,5 +1173,683 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
     expect(screen.getByText('Claude Code needs sign-in.')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Review setup' }))
     expect(onReview).toHaveBeenCalledTimes(1)
+  })
+
+  it('SessionSettingsPanel preserves per-CLI Lead model/effort drafts, syncs open-drawer revisions from Composer, shows idle carryover notice, and disables Lead CLI with localized block reason', () => {
+    const baseSession: CollaborationSession = {
+      id: '11111111-1111-4111-8111-111111111111',
+      projectId: '22222222-2222-4222-8222-222222222222',
+      title: 'Panel Polish',
+      titleSource: 'local',
+      status: 'idle',
+      hasUnread: false,
+      settingsRevision: 1,
+      settings: makeSessionSettings('claude', 'codex', 'ask'),
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+      activity: { state: 'idle' },
+    }
+    const baseEditorState: SessionSettingsEditorState = {
+      session: baseSession,
+      leadSwitchBlockReason: null,
+      modelCatalogs: {
+        claude: makeCatalog('claude'),
+        codex: makeCatalog('codex'),
+        agy: makeCatalog('agy'),
+      },
+    }
+
+    const onSave = vi.fn<(settings: DefaultSessionSettings) => void>()
+    const { rerender } = render(
+      <SessionSettingsPanel
+        editorState={baseEditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    // 1. Pick Claude model + effort, toggle Lead CLI Claude -> Codex -> Claude before Save -> restores unsaved draft!
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent Model' }), {
+      target: { value: 'claude-pro' },
+    })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent Effort' }), {
+      target: { value: 'high' },
+    })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent CLI' }), {
+      target: { value: 'codex' },
+    })
+    expect(
+      screen.getByText(
+        'Switching Lead CLI starts a fresh session and carries recent context automatically.',
+      ),
+    ).toBeTruthy()
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).value,
+    ).toBe('')
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent CLI' }), {
+      target: { value: 'claude' },
+    })
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).value,
+    ).toBe('claude-pro')
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Effort' }).value,
+    ).toBe('high')
+
+    // 2. Incoming revision update from Composer syncs clean fields when drawer is open.
+    const syncedEditorState: SessionSettingsEditorState = {
+      ...baseEditorState,
+      session: {
+        ...baseSession,
+        settingsRevision: 2,
+        settings: {
+          ...baseSession.settings,
+          lead: {
+            ...baseSession.settings.lead,
+            model: 'claude-pro',
+            effort: 'medium',
+          },
+        },
+      },
+    }
+    // Reset local state first to clean rev 1, then advance to rev 2.
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent Model' }), {
+      target: { value: '' },
+    })
+    rerender(
+      <SessionSettingsPanel
+        editorState={syncedEditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).value,
+    ).toBe('claude-pro')
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Effort' }).value,
+    ).toBe('medium')
+
+    // 3. Backend leadSwitchBlockReason disables Lead CLI selector and displays exact localized reason while keeping Model enabled.
+    rerender(
+      <SessionSettingsPanel
+        editorState={{ ...syncedEditorState, leadSwitchBlockReason: 'queued_lead_work' }}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(true)
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).disabled,
+    ).toBe(false)
+    expect(
+      screen.getByText(
+        'Wait for queued messages to finish or clear them before switching the Lead agent.',
+      ),
+    ).toBeTruthy()
+  })
+
+  it('SessionSettingsPanel preserves unsaved drafts across settingsRevision bumps, clamps dirty effort on incoming model: null, and dynamically unlocks stale active_lead_run block when conversation settles', () => {
+    const sessionId = '33333333-3333-4333-8333-333333333333'
+    const baseSession: CollaborationSession = {
+      id: sessionId,
+      projectId: '22222222-2222-4222-8222-222222222222',
+      title: 'Open Drawer Sync & Unlock',
+      titleSource: 'local',
+      status: 'idle',
+      hasUnread: false,
+      settingsRevision: 1,
+      settings: {
+        ...makeSessionSettings('claude', 'codex', 'ask'),
+        lead: {
+          ...makeSessionSettings('claude', 'codex', 'ask').lead,
+          model: 'claude-pro',
+          effort: 'medium',
+        },
+      },
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+      activity: { state: 'idle' },
+    }
+    const baseEditorState: SessionSettingsEditorState = {
+      session: baseSession,
+      leadSwitchBlockReason: 'active_lead_run',
+      modelCatalogs: {
+        claude: makeCatalog('claude'),
+        codex: makeCatalog('codex'),
+        agy: makeCatalog('agy'),
+      },
+    }
+    const runningConversation = {
+      observation: { incarnation: 'inc-1', sequence: 1 },
+      sessionId,
+      session: {
+        id: sessionId,
+        title: baseSession.title,
+        titleSource: baseSession.titleSource,
+        status: 'idle' as const,
+        activity: { state: 'agent_working' as const, agentId: 'claude' as const },
+        hasUnread: false,
+        updatedAt: checkedAt,
+      },
+      messages: [],
+      draftComments: [],
+      commentsRevision: 0,
+      activities: [],
+      runs: [
+        {
+          contextMode: 'incremental_handoff' as const,
+          id: 'run-active-1',
+          sessionId,
+          userMessageId: 'msg-1',
+          agentId: 'claude' as const,
+          status: 'running' as const,
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: 'claude-pro',
+          effort: 'medium',
+          dispatchPhase: 'accepted' as const,
+          nativeEffectsState: 'pending' as const,
+          createdAt: checkedAt,
+          updatedAt: checkedAt,
+        },
+      ],
+      nativeContexts: [],
+    }
+
+    const onSave = vi.fn<(settings: DefaultSessionSettings) => void>()
+    const { rerender } = render(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={baseEditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={runningConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    // 1. Initially blocked by active_lead_run
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(true)
+
+    // 2. Dirty Lead effort ('medium' -> 'high') while Composer resets model to null (settingsRevision 1 -> 2).
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent Effort' }), {
+      target: { value: 'high' },
+    })
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Effort' }).value,
+    ).toBe('high')
+
+    const rev2EditorState: SessionSettingsEditorState = {
+      ...baseEditorState,
+      session: {
+        ...baseSession,
+        settingsRevision: 2,
+        settings: {
+          ...baseSession.settings,
+          lead: {
+            ...baseSession.settings.lead,
+            model: null,
+            effort: null,
+          },
+        },
+      },
+    }
+    rerender(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={rev2EditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={runningConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+    // Effort MUST be clamped to '' (null) when incoming model becomes null (never { model: null, effort: 'high' }).
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).value,
+    ).toBe('')
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Effort' }).value,
+    ).toBe('')
+
+    // 3. Conversation finishes and settles idle while editorState STILL carries stale leadSwitchBlockReason: 'active_lead_run'.
+    const settledConversation = {
+      ...runningConversation,
+      observation: { incarnation: 'inc-1', sequence: 2 },
+      session: {
+        ...runningConversation.session,
+        activity: { state: 'idle' as const },
+      },
+      runs: [
+        {
+          ...runningConversation.runs[0]!,
+          status: 'completed' as const,
+          nativeOutcome: 'completed' as const,
+          nativeEffectsState: 'settled' as const,
+        },
+      ],
+    }
+    rerender(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={rev2EditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={settledConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+    // Lead CLI selector dynamically unlocks and active-run block banner clears!
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(false)
+    expect(
+      screen.queryByText(
+        /Wait for Claude Code’s current reply to finish or stop it before switching the Lead agent/u,
+      ),
+    ).toBeNull()
+  })
+
+  it('Astra XHigh #9 & #10: allows Lead CLI switch when historical unknown run is unlocked by backend null and reconciles hidden per-CLI Lead draft on Composer narrow save', () => {
+    const sessionId = '44444444-4444-4444-8444-444444444444'
+    const baseSession: CollaborationSession = {
+      id: sessionId,
+      projectId: '22222222-2222-4222-8222-222222222222',
+      title: 'Hidden Draft & Historical Unknown',
+      titleSource: 'local',
+      status: 'idle',
+      hasUnread: false,
+      settingsRevision: 1,
+      settings: {
+        ...makeSessionSettings('claude', 'codex', 'ask'),
+        lead: {
+          ...makeSessionSettings('claude', 'codex', 'ask').lead,
+          model: 'claude-pro',
+          effort: 'medium',
+        },
+      },
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+      activity: { state: 'idle' },
+    }
+    const baseEditorState: SessionSettingsEditorState = {
+      session: baseSession,
+      leadSwitchBlockReason: null,
+      modelCatalogs: {
+        claude: makeCatalog('claude'),
+        codex: makeCatalog('codex'),
+        agy: makeCatalog('agy'),
+      },
+    }
+    const historicalUnknownConversation = {
+      observation: { incarnation: 'inc-2', sequence: 5 },
+      sessionId,
+      session: {
+        id: sessionId,
+        title: baseSession.title,
+        titleSource: baseSession.titleSource,
+        status: 'idle' as const,
+        activity: { state: 'idle' as const },
+        hasUnread: false,
+        updatedAt: checkedAt,
+      },
+      messages: [],
+      draftComments: [],
+      commentsRevision: 0,
+      activities: [],
+      runs: [
+        {
+          contextMode: 'incremental_handoff' as const,
+          id: 'run-historical-unknown',
+          sessionId,
+          userMessageId: 'msg-old',
+          agentId: 'claude' as const,
+          status: 'failed' as const,
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: 'claude-pro',
+          effort: 'medium',
+          dispatchPhase: 'accepted' as const,
+          nativeOutcome: 'failed' as const,
+          nativeEffectsState: 'unknown' as const,
+          createdAt: checkedAt,
+          updatedAt: checkedAt,
+        },
+      ],
+      nativeContexts: [],
+    }
+
+    const onSave = vi.fn<(settings: DefaultSessionSettings) => void>()
+    const { rerender } = render(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={baseEditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={historicalUnknownConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    // #9: Historical unknown run does NOT override authoritative backend leadSwitchBlockReason: null!
+    const leadCliSelect = screen.getByRole<HTMLSelectElement>('combobox', {
+      name: 'Lead Agent CLI',
+    })
+    expect(leadCliSelect.disabled).toBe(false)
+
+    // #10: Stage unsaved Codex draft while initial Claude was claude-pro/medium.
+    fireEvent.change(leadCliSelect, { target: { value: 'codex' } })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Lead Agent Model' }), {
+      target: { value: 'codex-pro' },
+    })
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).value,
+    ).toBe('codex-pro')
+
+    // While drawer is viewing Codex, Composer narrows Claude Lead model from claude-pro -> claude-fast (rev 2).
+    const rev2EditorState: SessionSettingsEditorState = {
+      ...baseEditorState,
+      session: {
+        ...baseSession,
+        settingsRevision: 2,
+        settings: {
+          ...baseSession.settings,
+          lead: {
+            ...baseSession.settings.lead,
+            model: 'claude-fast',
+            effort: 'low',
+          },
+        },
+      },
+    }
+    rerender(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={rev2EditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={historicalUnknownConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    // Active Codex draft MUST stay intact ('codex-pro').
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).value,
+    ).toBe('codex-pro')
+
+    // Switching back to Claude MUST restore reconciled 'claude-fast' / 'low' (NOT stale 'claude-pro'!)
+    fireEvent.change(leadCliSelect, { target: { value: 'claude' } })
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).value,
+    ).toBe('claude-fast')
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Effort' }).value,
+    ).toBe('low')
+
+    // Switching back to Codex STILL preserves unsaved 'codex-pro' draft!
+    fireEvent.change(leadCliSelect, { target: { value: 'codex' } })
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent Model' }).value,
+    ).toBe('codex-pro')
+  })
+
+  it('Targeted closure #9 & #10: unlocks crash-restarted accepted/no-outcome unknown run while keeping pending blocked, and remounts RoleEditorForm on external definitionRevision bump while preserving unconflicted role drafts', () => {
+    const sessionId = '55555555-5555-4555-8555-555555555550'
+    const roleA = {
+      id: '55555555-5555-4555-8555-555555555551',
+      slug: 'alpha',
+      isBuiltin: false,
+      displayName: 'Alpha',
+      specialty: 'Architecture',
+      capability: 'read_only' as const,
+      agentId: 'codex' as const,
+      model: null,
+      effort: null,
+      speed: 'native' as const,
+      instructions: 'Alpha v1 instructions',
+      position: 1,
+      definitionRevision: 1,
+    }
+    const roleB = {
+      id: '55555555-5555-4555-8555-555555555552',
+      slug: 'beta',
+      isBuiltin: false,
+      displayName: 'Beta',
+      specialty: 'Tests',
+      capability: 'read_only' as const,
+      agentId: 'codex' as const,
+      model: null,
+      effort: null,
+      speed: 'native' as const,
+      instructions: 'Beta v1 instructions',
+      position: 2,
+      definitionRevision: 1,
+    }
+    const baseSession: CollaborationSession = {
+      id: sessionId,
+      projectId: 'project-1',
+      title: 'Targeted closure session',
+      titleSource: 'user',
+      status: 'idle',
+      hasUnread: false,
+      settingsRevision: 1,
+      settings: {
+        lead: {
+          agentId: 'claude',
+          model: 'claude-pro',
+          effort: 'medium',
+          speed: 'native',
+          capability: 'write',
+          permissionMode: 'ask',
+        },
+        roles: [{ ...defaultBuiltInAdvisorRole('codex'), definitionRevision: 1 }, roleA, roleB],
+      },
+      createdAt: checkedAt,
+      updatedAt: checkedAt,
+      activity: { state: 'idle' },
+    }
+    const baseEditorState: SessionSettingsEditorState = {
+      session: baseSession,
+      modelCatalogs: {
+        claude: makeCatalog('claude'),
+        codex: makeCatalog('codex'),
+        agy: makeCatalog('agy'),
+      },
+      effectiveDefaultPermissionMode: 'ask',
+      leadSwitchBlockReason: null,
+    }
+
+    // #9: Crash-restarted historical run (interrupted/retained/unknown/accepted, NO nativeOutcome)
+    // must NOT override authoritative backend leadSwitchBlockReason: null.
+    const crashRestartConversation = {
+      observation: { incarnation: 'inc-3', sequence: 10 },
+      sessionId,
+      session: {
+        id: sessionId,
+        title: baseSession.title,
+        titleSource: baseSession.titleSource,
+        status: 'idle' as const,
+        activity: { state: 'idle' as const },
+        hasUnread: false,
+        updatedAt: checkedAt,
+      },
+      messages: [],
+      draftComments: [],
+      commentsRevision: 0,
+      activities: [],
+      runs: [
+        {
+          contextMode: 'incremental_handoff' as const,
+          id: 'run-crash-restart',
+          sessionId,
+          userMessageId: 'msg-crash',
+          agentId: 'claude' as const,
+          status: 'interrupted' as const,
+          controlDisposition: 'retained' as const,
+          attemptCount: 1,
+          settingsRevision: 1,
+          model: 'claude-pro',
+          effort: 'medium',
+          dispatchPhase: 'accepted' as const,
+          nativeEffectsState: 'unknown' as const,
+          createdAt: checkedAt,
+          updatedAt: checkedAt,
+        },
+      ],
+      nativeContexts: [],
+    }
+
+    const onSave = vi.fn<(settings: DefaultSessionSettings) => void>()
+    const { rerender } = render(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={baseEditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={crashRestartConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(false)
+
+    // Real pending native effects MUST still block!
+    const pendingEffectsConversation = {
+      ...crashRestartConversation,
+      observation: { incarnation: 'inc-3', sequence: 11 },
+      runs: [
+        {
+          ...crashRestartConversation.runs[0]!,
+          nativeEffectsState: 'pending' as const,
+        },
+      ],
+    }
+    rerender(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={baseEditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={pendingEffectsConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+    expect(
+      screen.getByRole<HTMLSelectElement>('combobox', { name: 'Lead Agent CLI' }).disabled,
+    ).toBe(true)
+
+    // Restore unlocked conversation for #10 concurrent role edit check.
+    rerender(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={baseEditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={crashRestartConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    // Edit Beta locally and save into drawer draft, then open Alpha in RoleEditorForm and type stale draft.
+    // Roles list order: [0] @advisor, [1] @alpha, [2] @beta.
+    fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[2]!)
+    const betaInstructions = screen.getByLabelText<HTMLTextAreaElement>(/Instructions/u)
+    fireEvent.change(betaInstructions, { target: { value: 'Beta local unconflicted draft' } })
+    fireEvent.submit(document.getElementById(`session-role-editor-${sessionId}`)!)
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[1]!)
+    const alphaInstructions = screen.getByLabelText<HTMLTextAreaElement>(/Instructions/u)
+    fireEvent.change(alphaInstructions, { target: { value: 'Alpha stale window A draft' } })
+
+    // External window B updates Alpha (definitionRevision 1 -> 2) and submits settingsRevision 2.
+    const externalRev2EditorState: SessionSettingsEditorState = {
+      ...baseEditorState,
+      session: {
+        ...baseSession,
+        settingsRevision: 2,
+        settings: {
+          ...baseSession.settings,
+          roles: [
+            { ...defaultBuiltInAdvisorRole('codex'), definitionRevision: 1 },
+            {
+              ...roleA,
+              instructions: 'Alpha authoritative v2 from Window B',
+              definitionRevision: 2,
+            },
+            roleB,
+          ],
+        },
+      },
+    }
+    rerender(
+      <SessionSettingsPanel
+        key={sessionId}
+        editorState={externalRev2EditorState}
+        runtimePreparation={makePreparation({ claude: 'ready', codex: 'ready', agy: 'ready' })}
+        conversation={crashRestartConversation}
+        loading={false}
+        saving={false}
+        onClose={vi.fn<() => void>()}
+        onRetry={vi.fn<() => void>()}
+        onSave={onSave}
+      />,
+    )
+
+    // RoleEditorForm MUST have remounted onto Alpha's authoritative v2 instructions (preventing stale v1 overwrite)!
+    expect(screen.getByLabelText<HTMLTextAreaElement>(/Instructions/u).value).toBe(
+      'Alpha authoritative v2 from Window B',
+    )
+
+    // Cancel Alpha editor and verify unconflicted Beta draft survived external revision 2!
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[2]!)
+    expect(screen.getByLabelText<HTMLTextAreaElement>(/Instructions/u).value).toBe(
+      'Beta local unconflicted draft',
+    )
   })
 })

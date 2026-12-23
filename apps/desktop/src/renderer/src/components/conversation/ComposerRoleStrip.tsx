@@ -10,12 +10,14 @@ import {
   type RuntimeAgentId,
   type RuntimeAgentReadiness,
   type RuntimePreparation,
+  type SessionLeadModelSaveInput,
   type SessionSettings,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { runtimeReadinessUnavailableReason } from '../runtime-preparation/RuntimePreparationView'
 import { ScrollArea } from '../ui/ScrollArea'
+import { ComposerLeadModelFields } from './ComposerLeadModelFields'
 import { hidePopoverSafely, speakerDotClass } from './conversation-view-helpers'
 
 export interface ComposerRoleSummary {
@@ -38,6 +40,39 @@ function shortCliName(agentId: RuntimeAgentId): string {
 function normalizeEffortLabel(effort: string | null | undefined): string | undefined {
   const trimmed = effort?.trim()
   return trimmed ? trimmed : undefined
+}
+
+function resolveRoleReadinessDisplay(
+  agentId: RuntimeAgentId,
+  readinessByAgent: ReadonlyMap<RuntimeAgentId, RuntimeAgentReadiness>,
+  t: ReturnType<typeof useI18n>['t'],
+): {
+  isDisabledCli: boolean
+  hasHardFailure: boolean
+  unavailableReason: string | undefined
+  dotClass: string
+  dotTitle: string | undefined
+} {
+  const agentReadiness = readinessByAgent.get(agentId)
+  const isDisabledCli = Boolean(agentReadiness && !isRuntimeAgentEnabled(agentReadiness))
+  const hasHardFailure = Boolean(agentReadiness && isConfirmedHardRuntimeFailure(agentReadiness))
+  const unavailableReason =
+    isDisabledCli || hasHardFailure
+      ? runtimeReadinessUnavailableReason(agentReadiness, t)
+      : undefined
+  const dotClass = hasHardFailure
+    ? 'bg-status-warning ring-2 ring-status-warning-muted'
+    : isDisabledCli
+      ? 'bg-tertiary'
+      : speakerDotClass(agentId)
+  const dotTitle =
+    (hasHardFailure || isDisabledCli) && unavailableReason
+      ? t('onboarding.degraded.role_hard_failure', {
+          agent: agentDisplayName(agentId),
+          reason: unavailableReason,
+        })
+      : undefined
+  return { isDisabledCli, hasHardFailure, unavailableReason, dotClass, dotTitle }
 }
 
 export function buildComposerRoleSummaries(
@@ -75,20 +110,26 @@ export function buildComposerRoleSummaries(
 export function ComposerRoleStrip({
   sessionId,
   settings,
+  settingsRevision,
+  activeRunInProgress = false,
   runtimePreparation,
   disabled,
   insertDisabled,
   visible = true,
+  onSaveLeadModel,
   onOpenSessionSettings,
   onOpenSetup,
   onInsertRoleMention,
 }: {
   sessionId: string
   settings: SessionSettings
+  settingsRevision?: number | undefined
+  activeRunInProgress?: boolean | undefined
   runtimePreparation?: RuntimePreparation | undefined
   disabled?: boolean | undefined
   insertDisabled?: boolean | undefined
   visible?: boolean | undefined
+  onSaveLeadModel?: ((input: SessionLeadModelSaveInput) => Promise<boolean>) | undefined
   onOpenSessionSettings?: (() => void) | undefined
   onOpenSetup?: (() => void) | undefined
   onInsertRoleMention?: ((slug: string) => void) | undefined
@@ -122,6 +163,7 @@ export function ComposerRoleStrip({
   }, [visible])
 
   const leadRole = roles[0]!
+  const leadReadiness = resolveRoleReadinessDisplay(leadRole.agentId, readinessByAgent, t)
   const specialistCount = Math.max(0, roles.length - 1)
   const canInsertRole = Boolean(onInsertRoleMention && !insertDisabled)
   const hasAnyDisabledRole = roles.some((role) => {
@@ -193,7 +235,7 @@ export function ComposerRoleStrip({
           bottom: 'anchor(top)',
           top: 'auto',
           margin: '0 0 8px',
-          width: 'min(420px, calc(100vw - 32px))',
+          width: 'min(336px, calc(100vw - 32px))',
         }}
         className="pact-composer-popover overflow-hidden p-0 text-caption"
       >
@@ -219,61 +261,94 @@ export function ComposerRoleStrip({
             </button>
           ) : null}
         </div>
-        <ScrollArea
-          axis="y"
-          inset="compact"
-          className="max-h-60 p-1.5"
-          viewportClassName="flex flex-col gap-0.5"
-        >
-          {roles.map((role) => {
-            const capabilityLabel =
-              role.capability === 'write'
-                ? t('session_settings.can_edit_short')
-                : role.capability === 'read_only'
-                  ? t('session_settings.read_only')
-                  : undefined
-            const modelMeta = role.effortLabel
-              ? `${role.cliShort} · ${role.modelLabel} · ${role.effortLabel}`
-              : `${role.cliShort} · ${role.modelLabel}`
-            const agentReadiness = readinessByAgent.get(role.agentId)
-            const isDisabledCli = Boolean(agentReadiness && !isRuntimeAgentEnabled(agentReadiness))
-            const hasHardFailure = Boolean(
-              agentReadiness && isConfirmedHardRuntimeFailure(agentReadiness),
-            )
-            const unavailableReason =
-              isDisabledCli || hasHardFailure
-                ? runtimeReadinessUnavailableReason(agentReadiness, t)
-                : undefined
-            const dotClass = hasHardFailure
-              ? 'bg-status-warning ring-2 ring-status-warning-muted'
-              : isDisabledCli
-                ? 'bg-tertiary'
-                : speakerDotClass(role.agentId)
-            const dotTitle =
-              (hasHardFailure || isDisabledCli) && unavailableReason
-                ? t('onboarding.degraded.role_hard_failure', {
-                    agent: agentDisplayName(role.agentId),
-                    reason: unavailableReason,
-                  })
-                : undefined
+        {onSaveLeadModel ? (
+          <ComposerLeadModelFields
+            sessionId={sessionId}
+            settings={settings}
+            settingsRevision={settingsRevision}
+            activeRunInProgress={activeRunInProgress}
+            disabled={disabled}
+            isDisabledCli={leadReadiness.isDisabledCli}
+            hasHardFailure={leadReadiness.hasHardFailure}
+            unavailableReason={leadReadiness.unavailableReason}
+            dotClass={leadReadiness.dotClass}
+            dotTitle={leadReadiness.dotTitle}
+            popoverOpen={popoverOpen}
+            onSaveLeadModel={onSaveLeadModel}
+            onOpenSessionSettings={onOpenSessionSettings}
+            onClosePopover={() => hidePopoverSafely(popoverRef.current)}
+          />
+        ) : null}
+        {(onSaveLeadModel ? roles.slice(1) : roles).length > 0 ? (
+          <ScrollArea
+            axis="y"
+            inset="compact"
+            className="max-h-60 p-1.5"
+            viewportClassName="flex flex-col gap-0.5"
+          >
+            {(onSaveLeadModel ? roles.slice(1) : roles).map((role) => {
+              const capabilityLabel =
+                role.capability === 'write'
+                  ? t('session_settings.can_edit_short')
+                  : role.capability === 'read_only'
+                    ? t('session_settings.read_only')
+                    : undefined
+              const modelMeta = role.effortLabel
+                ? `${role.cliShort} · ${role.modelLabel} · ${role.effortLabel}`
+                : `${role.cliShort} · ${role.modelLabel}`
+              const { isDisabledCli, hasHardFailure, unavailableReason, dotClass, dotTitle } =
+                resolveRoleReadinessDisplay(role.agentId, readinessByAgent, t)
 
-            if (role.slug && canInsertRole && onInsertRoleMention && !isDisabledCli) {
-              const slug = role.slug
+              if (role.slug && canInsertRole && onInsertRoleMention && !isDisabledCli) {
+                const slug = role.slug
+                return (
+                  <button
+                    key={role.id}
+                    type="button"
+                    data-pact-role-roster-row={role.id}
+                    data-pact-role-roster-insert={slug}
+                    data-pact-role-hard-failure={hasHardFailure ? 'true' : undefined}
+                    data-pact-role-disabled-cli={isDisabledCli ? 'true' : undefined}
+                    aria-label={t('conversation.composer.roster_insert_role_aria', { slug })}
+                    title={dotTitle}
+                    onClick={() => {
+                      hidePopoverSafely(popoverRef.current)
+                      onInsertRoleMention(slug)
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        aria-hidden="true"
+                        className={`size-1.5 shrink-0 rounded-full ${dotClass}`}
+                      />
+                      <span className="truncate font-medium text-primary">{role.label}</span>
+                      {capabilityLabel ? (
+                        <span className="shrink-0 rounded bg-surface-muted px-1.5 py-0.5 text-caption leading-none text-tertiary">
+                          {capabilityLabel}
+                        </span>
+                      ) : null}
+                    </span>
+                    <span
+                      className={`min-w-0 truncate text-right ${hasHardFailure ? 'text-status-warning-foreground' : 'text-tertiary'}`}
+                      title={dotTitle ?? modelMeta}
+                    >
+                      {(hasHardFailure || isDisabledCli) && unavailableReason
+                        ? `${role.cliShort} · ${unavailableReason}`
+                        : modelMeta}
+                    </span>
+                  </button>
+                )
+              }
+
               return (
-                <button
+                <div
                   key={role.id}
-                  type="button"
                   data-pact-role-roster-row={role.id}
-                  data-pact-role-roster-insert={slug}
                   data-pact-role-hard-failure={hasHardFailure ? 'true' : undefined}
                   data-pact-role-disabled-cli={isDisabledCli ? 'true' : undefined}
-                  aria-label={t('conversation.composer.roster_insert_role_aria', { slug })}
                   title={dotTitle}
-                  onClick={() => {
-                    hidePopoverSafely(popoverRef.current)
-                    onInsertRoleMention(slug)
-                  }}
-                  className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus"
+                  className="flex items-center justify-between gap-2 rounded-control px-2 py-1.5"
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span
@@ -295,43 +370,11 @@ export function ComposerRoleStrip({
                       ? `${role.cliShort} · ${unavailableReason}`
                       : modelMeta}
                   </span>
-                </button>
+                </div>
               )
-            }
-
-            return (
-              <div
-                key={role.id}
-                data-pact-role-roster-row={role.id}
-                data-pact-role-hard-failure={hasHardFailure ? 'true' : undefined}
-                data-pact-role-disabled-cli={isDisabledCli ? 'true' : undefined}
-                title={dotTitle}
-                className="flex items-center justify-between gap-2 rounded-control px-2 py-1.5"
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span
-                    aria-hidden="true"
-                    className={`size-1.5 shrink-0 rounded-full ${dotClass}`}
-                  />
-                  <span className="truncate font-medium text-primary">{role.label}</span>
-                  {capabilityLabel ? (
-                    <span className="shrink-0 rounded bg-surface-muted px-1.5 py-0.5 text-caption leading-none text-tertiary">
-                      {capabilityLabel}
-                    </span>
-                  ) : null}
-                </span>
-                <span
-                  className={`min-w-0 truncate text-right ${hasHardFailure ? 'text-status-warning-foreground' : 'text-tertiary'}`}
-                  title={dotTitle ?? modelMeta}
-                >
-                  {(hasHardFailure || isDisabledCli) && unavailableReason
-                    ? `${role.cliShort} · ${unavailableReason}`
-                    : modelMeta}
-                </span>
-              </div>
-            )
-          })}
-        </ScrollArea>
+            })}
+          </ScrollArea>
+        ) : null}
         {hasAnyDisabledRole && onOpenSetup ? (
           <div className="flex items-center justify-between gap-2 border-t border-border px-3 py-1.5 text-caption text-secondary">
             <span>{t('agent_clis.roster_disabled_hint')}</span>

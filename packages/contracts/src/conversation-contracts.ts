@@ -40,7 +40,11 @@ import {
   PROJECT_IMAGE_PREVIEW_BYTES,
   PROJECT_IMAGE_STREAM_BYTES,
 } from './directory-file-operations.js'
-import { agentSpeedSchema, sessionPermissionModeSchema } from './execution-settings.js'
+import {
+  agentSpeedSchema,
+  leadSwitchBlockReasonSchema,
+  sessionPermissionModeSchema,
+} from './execution-settings.js'
 import { conversationImageSchema, conversationImagesSchema } from './images.js'
 import { appErrorSchema, CONVERSATION_INTEREST_ITEMS } from './ipc-and-health.js'
 import { projectImageMimeTypeSchema } from './local-image-path.js'
@@ -286,12 +290,21 @@ export const sessionEditorModelCatalogsSchema = z.strictObject({
   agy: agentModelCatalogSchema.optional(),
 })
 
+export {
+  leadSwitchBlockReasonSchema,
+  sessionLeadModelSaveInputSchema,
+  type LeadSwitchBlockReason,
+  type SessionLeadModelSaveInput,
+} from './execution-settings.js'
+
 export const sessionSettingsEditorStateSchema = z.strictObject({
+  leadSwitchBlockReason: leadSwitchBlockReasonSchema.nullable().default(null),
   session: collaborationSessionSchema,
   modelCatalogs: sessionEditorModelCatalogsSchema,
   effectiveDefaultPermissionMode: sessionPermissionModeSchema.optional(),
 })
-export type SessionSettingsEditorState = z.infer<typeof sessionSettingsEditorStateSchema>
+export type SessionSettingsEditorState = z.input<typeof sessionSettingsEditorStateSchema>
+export type ResolvedSessionSettingsEditorState = z.output<typeof sessionSettingsEditorStateSchema>
 
 export const sessionSettingsSaveResultSchema = z.strictObject({
   catalogChange: sessionCatalogChangeSchema,

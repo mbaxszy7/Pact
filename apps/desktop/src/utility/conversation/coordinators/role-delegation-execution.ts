@@ -1890,6 +1890,7 @@ export class RoleDelegationExecution {
             expectedResultRevision: resultRevision,
             delegationId: delegation.id,
             handoffSourceRefs: handoff.sourceRefs,
+            handoffThroughSequence: handoff.throughSequence,
             expectedHandoff,
             writerActiveReadOnly: !ticket,
             bindWriteLease: (run) => {

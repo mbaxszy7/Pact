@@ -27,27 +27,39 @@ export function visibleModelOptions(
   )
 }
 
-type SettingsSelectProps = Omit<SelectHTMLAttributes<HTMLSelectElement>, 'className'>
+type SettingsSelectSize = 'sm' | 'md'
+
+type SettingsSelectProps = Omit<SelectHTMLAttributes<HTMLSelectElement>, 'className' | 'size'> & {
+  readonly size?: SettingsSelectSize | undefined
+  readonly inline?: boolean | undefined
+  readonly contentWidth?: boolean | undefined
+}
 
 export function SettingsSelect({
   children,
   disabled,
+  size = 'md',
+  inline = false,
+  contentWidth = false,
   ...props
 }: SettingsSelectProps): React.JSX.Element {
+  const isSm = size === 'sm'
+  const wrapperClass = isSm
+    ? `relative ${inline ? '' : 'mt-1 '}${contentWidth ? 'inline-block max-w-full' : 'block min-w-0'}`
+    : `relative ${inline ? '' : 'mt-1 '}${contentWidth ? 'inline-block min-w-[116px] max-w-[210px]' : 'block min-w-0'}`
+  const selectClass = isSm
+    ? `block h-6 ${contentWidth ? 'w-auto min-w-full max-w-full' : 'w-full'} cursor-pointer appearance-none truncate rounded-[6px] border border-border/80 bg-surface-muted/80 py-0 pl-2 pr-5 text-[11.5px] leading-[1.35] font-medium text-primary outline-none transition-colors hover:border-border-strong hover:bg-surface-raised focus:border-focus focus:bg-surface-raised focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent disabled:cursor-not-allowed disabled:border-border/60 disabled:bg-surface-muted/60 disabled:text-tertiary disabled:opacity-75`
+    : `block h-7 ${contentWidth ? 'w-auto min-w-full max-w-full' : 'w-full'} cursor-pointer appearance-none truncate rounded-[7px] border border-border bg-surface-raised py-0 pl-2 pr-6 text-caption text-primary outline-none transition-colors hover:border-border-strong focus:border-focus focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent disabled:cursor-not-allowed disabled:hover:border-border disabled:bg-surface-muted disabled:text-tertiary disabled:opacity-70`
+  const chevronClass = isSm
+    ? `pointer-events-none absolute right-1.5 top-1/2 size-3 -translate-y-1/2 text-tertiary ${disabled ? 'opacity-45' : ''}`
+    : `pointer-events-none absolute right-2 top-1/2 size-3 -translate-y-1/2 text-secondary ${disabled ? 'opacity-45' : ''}`
+
   return (
-    <span className="relative mt-1.5 block">
-      <select
-        {...props}
-        disabled={disabled}
-        className="h-9 w-full appearance-none rounded-control border border-border-strong bg-surface-raised py-0 pl-2.5 pr-8 text-body text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:bg-surface-muted disabled:opacity-60"
-      >
+    <span className={wrapperClass}>
+      <select {...props} disabled={disabled} className={selectClass}>
         {children}
       </select>
-      <ChevronDown
-        aria-hidden="true"
-        className={`pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-secondary ${disabled ? 'opacity-45' : ''}`}
-        strokeWidth={1.75}
-      />
+      <ChevronDown aria-hidden="true" className={chevronClass} strokeWidth={1.8} />
     </span>
   )
 }

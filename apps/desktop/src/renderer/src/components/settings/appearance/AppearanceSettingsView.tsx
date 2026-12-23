@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Info, TriangleAlert } from 'lucide-react'
+import { Check, Info, TriangleAlert } from 'lucide-react'
 import { useRef } from 'react'
 
 import type {
@@ -21,6 +21,7 @@ import {
 import { APPEARANCE_TEXT_SIZE_METRICS } from '../../../app/useAppearanceSettings'
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { ScrollArea } from '../../ui/ScrollArea'
+import { SettingsSelect } from '../session/SettingsSelect'
 
 interface AppearanceSettingsViewProps {
   settings: AppearanceSettings | undefined
@@ -284,8 +285,10 @@ export function AppearanceSettingsView({
                   : t('appearance.language.description')}
               </p>
             </div>
-            <span className="relative inline-block w-48 shrink-0">
-              <select
+            <div className="flex shrink-0">
+              <SettingsSelect
+                inline
+                contentWidth
                 id="appearance-language-select"
                 aria-labelledby="appearance-language-heading"
                 value={selectedLanguageValue}
@@ -296,18 +299,12 @@ export function AppearanceSettingsView({
                     void setLocalePreference(next)
                   }
                 }}
-                className="h-9 w-full cursor-pointer appearance-none rounded-control border border-border-strong bg-surface py-0 pl-3 pr-8 text-body font-medium text-primary outline-none focus:border-focus focus:ring-2 focus:ring-accent-soft disabled:cursor-not-allowed disabled:bg-surface-muted disabled:opacity-60"
               >
                 <option value="system">{t('appearance.language.follow_system')}</option>
                 <option value="en">{UI_LANGUAGE_NATIVE_LABELS.en}</option>
                 <option value="zh-Hans">{UI_LANGUAGE_NATIVE_LABELS['zh-Hans']}</option>
-              </select>
-              <ChevronDown
-                aria-hidden="true"
-                className={`pointer-events-none absolute right-2.5 top-1/2 size-4 -translate-y-1/2 text-secondary ${localeSaving ? 'opacity-45' : ''}`}
-                strokeWidth={1.75}
-              />
-            </span>
+              </SettingsSelect>
+            </div>
           </div>
           {localeSaveError ? (
             <p className="mt-2.5 text-caption text-danger" role="alert">

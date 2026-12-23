@@ -31,6 +31,8 @@ import type {
   SessionTitleSource,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
+  LeadSwitchBlockReason,
+  SessionLeadModelSaveInput,
   SessionCatalogChange,
   SessionCatalogCursor,
   SessionCatalogPage,
@@ -188,6 +190,8 @@ import {
   saveSessionPermission as saveSessionPermissionMutation,
   saveSessionSettings as saveSessionSettingsMutation,
   saveSessionSpeed as saveSessionSpeedMutation,
+  getLeadSwitchBlockReason,
+  saveSessionLeadModel,
   SessionSettingsConflictError,
   type SessionSettingsHost,
 } from './session-repository/session-settings-mutations.js'
@@ -1419,6 +1423,14 @@ export class SessionRepository {
 
   savePermission(input: SessionPermissionSaveInput): SessionCatalogChange {
     return saveSessionPermissionMutation(this.settingsHost(), input)
+  }
+
+  getLeadSwitchBlockReason(sessionId: string): LeadSwitchBlockReason | null {
+    return getLeadSwitchBlockReason(this.database, sessionId)
+  }
+
+  saveLeadModel(input: SessionLeadModelSaveInput): SessionCatalogChange {
+    return saveSessionLeadModel(this.settingsHost(), input)
   }
 
   saveSpeed(input: SessionSpeedSaveInput): SessionCatalogChange {

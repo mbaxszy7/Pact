@@ -1046,8 +1046,8 @@ export class AgyTurnSession {
       }
 
       const sessionState = this.runtime.bootstrap.rememberSessionModeState(
-        resolvedSessionId,
-        descriptor.currentModeId,
+        descriptor,
+        createdFreshSession,
       )
 
       // Enforce permission & read-only mode transitions BEFORE preparing or writing `session/prompt`.
@@ -1086,6 +1086,7 @@ export class AgyTurnSession {
           onServerRequest: (req) => {
             handleOrderedServerRequest(req)
           },
+          sessionState,
           requestedModel: input.model,
           requestedEffort: input.effort,
           signal: runSignal,

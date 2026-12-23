@@ -1405,6 +1405,16 @@ export const enConversationCatalog = {
   'conversation.composer.roster_popover_aria': 'All configured roles',
   'conversation.composer.roster_insert_hint': 'Click any @role to insert into input',
   'conversation.composer.roster_insert_role_aria': 'Insert @{slug} into input',
+  'conversation.composer.lead_switch_cli': 'Switch CLI…',
+  'conversation.composer.lead_switch_cli_aria': 'Switch CLI in Session settings',
+  'conversation.composer.lead_active_run_notice':
+    'Current reply keeps its settings. New settings apply next turn.',
+  'conversation.composer.lead_model_saving': 'Saving…',
+  'conversation.composer.lead_models_unavailable': 'Model list unavailable.',
+  'conversation.composer.lead_cli_default': 'CLI default',
+  'conversation.composer.lead_effort_none': 'Effort: —',
+  'conversation.composer.lead_effort_fixed': 'Effort: Fixed',
+  'conversation.composer.lead_effort_default': 'Effort: Default',
 
   // Rich message media & sandboxed previews (Module 5A)
   'message.preview.tab_preview': 'Preview',

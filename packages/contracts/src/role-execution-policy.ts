@@ -113,9 +113,7 @@ export function resolveRoleExecutionPolicy(
       ? 'workflow'
       : !ordinary || contextMode === 'clean_brief'
         ? 'none'
-        : reader || delegated
-          ? 'session_history'
-          : 'search'
+        : 'session_history'
   return {
     ok: true,
     threadMode,

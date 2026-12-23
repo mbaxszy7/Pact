@@ -600,6 +600,13 @@ export function dispatchUtilityRpcRequest(
         ),
       )
       return
+    case 'session-lead-model.save.request':
+      replyAsync('session-catalog.response', request.requestId, () =>
+        sessionWorkspace.saveLeadModel(request.input, (sessionId) =>
+          conversation.reconcileSessionSettingsChanged(sessionId),
+        ),
+      )
+      return
     case 'session-speed.save.request':
       replySync('session-catalog.response', request.requestId, () =>
         sessionWorkspace.saveSpeed(request.input),

@@ -3,6 +3,7 @@ import { ArrowRight, Folder, GitBranch, GitCommitHorizontal, Info } from 'lucide
 import type { Project, ProjectWorktreeOverview, SessionCreateWorktreeInput } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { SettingsSelect } from '../settings/session/SettingsSelect'
 
 export interface SessionWorktreeDraft {
   mode: 'main' | 'worktree'
@@ -201,19 +202,19 @@ export function SessionWorktreeSection({
           {draft.subMode === 'new' || existingCount === 0 ? (
             <div className="space-y-group">
               <div className="grid gap-group sm:grid-cols-2">
-                <div>
+                <div className="min-w-0">
                   <label
                     htmlFor="worktree-base-branch"
                     className="mb-1 block text-caption font-medium text-secondary"
                   >
                     {t('worktree_section.base_branch')}
                   </label>
-                  <select
+                  <SettingsSelect
+                    inline
                     id="worktree-base-branch"
                     disabled={disabled || branchOptions.length === 0}
                     value={effectiveBaseRef}
                     onChange={(event) => onChange({ ...draft, baseRef: event.target.value })}
-                    className="h-9 w-full rounded-control border border-border bg-surface-raised px-2.5 text-caption text-primary focus-visible:outline-2 focus-visible:outline-focus"
                   >
                     {branchOptions.length === 0 ? (
                       <option value="">
@@ -228,9 +229,9 @@ export function SessionWorktreeSection({
                         </option>
                       ))
                     )}
-                  </select>
+                  </SettingsSelect>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label
                     htmlFor="worktree-branch-name"
                     className="mb-1 block text-caption font-medium text-secondary"
@@ -247,7 +248,7 @@ export function SessionWorktreeSection({
                     value={draft.branchName}
                     onChange={(event) => onChange({ ...draft, branchName: event.target.value })}
                     placeholder={t('worktree_section.branch_placeholder')}
-                    className="h-9 w-full rounded-control border border-border bg-surface-raised px-2.5 font-mono text-caption text-primary placeholder:text-tertiary focus-visible:outline-2 focus-visible:outline-focus"
+                    className="h-7 w-full rounded-[7px] border border-border bg-surface-raised px-2 font-mono text-caption text-primary outline-none transition-colors hover:border-border-strong placeholder:text-tertiary focus:border-focus focus:ring-2 focus:ring-accent-soft focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-transparent disabled:cursor-not-allowed disabled:hover:border-border disabled:bg-surface-muted disabled:opacity-70"
                   />
                 </div>
               </div>

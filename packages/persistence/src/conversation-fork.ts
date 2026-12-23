@@ -639,7 +639,6 @@ export function forkResponse(
   }
   if (lastRowSequence === undefined)
     throw new Error('The completed native response is unavailable at the selected cutoff.')
-  const lastRow = { sequence: lastRowSequence }
   const cursor = database.get<{ sequence: number }>(sql`
     SELECT max(sequence) AS sequence FROM ${conversationMessages}
     WHERE session_id=(SELECT session_id FROM ${agentRuns} WHERE id=${runId})
@@ -648,13 +647,14 @@ export function forkResponse(
         id=(SELECT user_message_id FROM ${agentRuns} WHERE id=${runId}) OR
         (run_id=${runId} AND role='user' AND state='complete') OR
         id IN (SELECT json_extract(value,'$.id') FROM json_each(
-          (SELECT handoff_source_ids FROM ${agentRuns} WHERE id=${runId}))))
+          (SELECT handoff_source_ids FROM ${agentRuns} WHERE id=${runId}
+            AND run_purpose <> 'delegation_synthesis'))))
   `)
   if (cursor?.sequence === undefined || cursor.sequence === null)
     throw new Error('The source native delivery cursor is unavailable.')
   return {
     responseHash: createHash('sha256').update(fullContent).digest('hex'),
-    sequence: Math.max(lastRow.sequence, cursor.sequence),
+    sequence: Math.max(lastRowSequence, cursor.sequence),
     deliveryCursor: cursor.sequence,
   }
 }

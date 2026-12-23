@@ -171,6 +171,18 @@ export const enSettingsShellCatalog = {
     'Side chat settings are inherited from the main session and cannot be edited.',
   'session_settings.notice_lead_blocked':
     'Resolve {agent}’s active work or recovery before switching the Lead agent.',
+  'session_settings.notice_lead_cli_carryover':
+    'Switching Lead CLI starts a fresh session and carries recent context automatically.',
+  'session_settings.lead_switch_blocked.active_lead_run':
+    'Wait for {agent}’s current reply to finish or stop it before switching the Lead agent.',
+  'session_settings.lead_switch_blocked.queued_lead_work':
+    'Wait for queued messages to finish or clear them before switching the Lead agent.',
+  'session_settings.lead_switch_blocked.pending_permission_or_recovery':
+    'Resolve {agent}’s pending approval or recovery before switching the Lead agent.',
+  'session_settings.lead_switch_blocked.active_native_rebuild':
+    'Wait for {agent}’s context restore to finish before switching the Lead agent.',
+  'session_settings.lead_switch_blocked.active_collaboration_workflow':
+    'Finish or end the active collaboration workflow before switching the Lead agent.',
   'session_settings.notice_full_access_reset':
     '{agent} Full access resets when switching the Lead agent.',
   'session_settings.notice_workflow_turns':

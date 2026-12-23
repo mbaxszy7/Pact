@@ -60,6 +60,7 @@ import {
   type CodexRelayPermissionInput,
   type CodexRunConfiguration,
   type CodexSettingsBarrier,
+  type CodexToolConfig,
   type NativeBackground,
 } from './types'
 
@@ -69,6 +70,81 @@ const MAX_LOADED_THREAD_OWNERS = 512
 
 const MAX_UNCONFIRMED_CLOSING_CONNECTIONS = 2
 const CODEX_GRACEFUL_UNSUBSCRIBE_TIMEOUT_MS = 1_000
+
+// Missing config values require a bounded, uncached catalog read. A configured
+// effort belongs to the native model only, never to another explicit selection.
+export async function resolveCodexModelDefaults(
+  connection: CodexAppServerConnection,
+  configured: CodexToolConfig['nativeDefaults'],
+  requestedModel: string | null,
+  signal: AbortSignal,
+  timeoutMs = 10_000,
+): Promise<{ model: string; effort: string | null | undefined }> {
+  signal.throwIfAborted()
+  const model = requestedModel ?? configured?.model
+  const effort = !requestedModel || requestedModel === configured?.model ? configured?.effort : null
+  if (model && effort) return { model, effort }
+
+  let cursor: string | undefined
+  let items = 0
+  let bytes = 0
+  const controller = new AbortController()
+  const observed = AbortSignal.any([signal, controller.signal])
+  const deadline = setTimeout(() => controller.abort(), Math.min(timeoutMs, 10_000))
+  try {
+    do {
+      observed.throwIfAborted()
+      // oxlint-disable-next-line no-await-in-loop -- Native catalog cursor pages are ordered.
+      const page = await connection.request(
+        'model/list',
+        { limit: 25, includeHidden: true, ...(cursor ? { cursor } : {}) },
+        { timeoutMs, signal: observed },
+      )
+      observed.throwIfAborted()
+      const result = Reflect.get(page, 'result')
+      const data = result && typeof result === 'object' ? Reflect.get(result, 'data') : undefined
+      const next =
+        result && typeof result === 'object' ? Reflect.get(result, 'nextCursor') : undefined
+      if (
+        Reflect.get(page, 'error') ||
+        !Array.isArray(data) ||
+        data.length > 25 ||
+        (next && !data.length) ||
+        (next != null && (typeof next !== 'string' || next.length > 8192 || next === cursor))
+      )
+        throw new Error('Invalid native defaults catalog page.')
+      items += data.length
+      bytes += Buffer.byteLength(JSON.stringify(result))
+      if (items > 200 || bytes > 256 * 1024)
+        throw new Error('Native defaults catalog exceeded its bounded read.')
+      for (const entry of data) {
+        if (!entry || typeof entry !== 'object') throw new Error('Invalid native model entry.')
+        const name = Reflect.get(entry, 'model')
+        const id = Reflect.get(entry, 'id')
+        if (model ? name !== model && id !== model : Reflect.get(entry, 'isDefault') !== true)
+          continue
+        const selected = model ?? (typeof name === 'string' && name ? name : id)
+        if (typeof selected !== 'string' || !selected)
+          throw new Error('Invalid native default model.')
+        const listed = Reflect.get(entry, 'defaultReasoningEffort')
+        return {
+          model: selected,
+          effort:
+            effort ??
+            (typeof listed === 'string' && listed ? listed : listed === null ? null : undefined),
+        }
+      }
+      if (next && items === 200)
+        throw new Error('Native defaults catalog exceeded its bounded read.')
+      cursor = next ?? undefined
+    } while (cursor)
+    if (model) return { model, effort: undefined }
+    throw new Error('The native default model is unavailable.')
+  } finally {
+    clearTimeout(deadline)
+    controller.abort()
+  }
+}
 
 /**
  * Deep connection, process-group, permission-relay, and settings manager for Codex app-server.
@@ -1726,12 +1802,7 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
       readonly strictFrozenReadOnly?: boolean | undefined
       readonly roleReadOnly?: boolean | undefined
     } = {},
-  ): Promise<{
-    config: object
-    nativePolicy: object
-    settingsPolicy?: object | undefined
-    hasExternalMcpServers: boolean
-  }> {
+  ): Promise<CodexToolConfig> {
     const serverName = options.serverName ?? PACT_MCP_SERVER_NAMES.lead
     const { strictFrozenReadOnly, roleReadOnly } = resolveReadOnlyModeFlags(options)
     const response = await connection.request(
@@ -1856,7 +1927,17 @@ export class CodexConnectionManager implements CodexConnectionManagerPort {
               approvalsReviewer: mode === 'auto' ? 'auto_review' : 'user',
               ...(mode === 'full' ? { sandboxPolicy: policy } : { permissions: ':workspace' }),
             }
+    // Reuse this connection's CWD-scoped config/read. Never forward the native settings block.
+    const model = Reflect.get(config, 'model')
+    const effort = Reflect.get(config, 'model_reasoning_effort')
     return {
+      nativeDefaults:
+        model === undefined && effort === undefined
+          ? undefined
+          : {
+              model: typeof model === 'string' && model ? model : null,
+              effort: typeof effort === 'string' && effort ? effort : null,
+            },
       // Capability-scoped Pact endpoint; strict frozen read-only turns also disable user MCP servers.
       config: {
         ...(!strictFrozenReadOnly &&

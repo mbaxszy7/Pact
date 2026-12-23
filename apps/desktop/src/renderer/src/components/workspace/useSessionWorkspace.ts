@@ -13,6 +13,7 @@ import type {
   SessionCatalogPushEvent,
   SessionCreateWorktreeInput,
   SessionSettingsEditorState,
+  SessionLeadModelSaveInput,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SessionWorktreeArchiveDisposition,
@@ -184,6 +185,7 @@ export type SessionQuickCreateOutcome =
 export interface SessionWorkspaceFlow {
   savePermission(input: SessionPermissionSaveInput): Promise<boolean>
   saveSpeed(input: SessionSpeedSaveInput): Promise<boolean>
+  saveLeadModel?: ((input: SessionLeadModelSaveInput) => Promise<boolean>) | undefined
   catalog: SessionCatalogCache | undefined
   loading: boolean
   creating: boolean
@@ -288,12 +290,39 @@ export interface SessionWorkspaceRemoteRouting {
   readonly onRefreshRemoteCatalog?: (hostId: string) => Promise<unknown>
 }
 
+function mergeMonotonicSettingsEditor(
+  previous: SessionSettingsEditorState | undefined,
+  incoming: SessionSettingsEditorState,
+): SessionSettingsEditorState {
+  if (!previous || previous.session.id !== incoming.session.id) return incoming
+  const preservedEffectiveMode =
+    incoming.effectiveDefaultPermissionMode ??
+    (previous.session.projectId === incoming.session.projectId
+      ? previous.effectiveDefaultPermissionMode
+      : undefined)
+  if (incoming.session.settingsRevision >= previous.session.settingsRevision) {
+    return {
+      ...incoming,
+      ...(preservedEffectiveMode ? { effectiveDefaultPermissionMode: preservedEffectiveMode } : {}),
+    }
+  }
+  return {
+    ...incoming,
+    session: previous.session,
+    ...(previous.leadSwitchBlockReason !== undefined
+      ? { leadSwitchBlockReason: previous.leadSwitchBlockReason }
+      : {}),
+    ...(preservedEffectiveMode ? { effectiveDefaultPermissionMode: preservedEffectiveMode } : {}),
+  }
+}
+
 export function useSessionWorkspace(
   enabled: boolean,
   projects: Project[] | undefined,
   onUtilityRecovered: () => void,
   onSessionDeleted?: (event: Extract<SessionCatalogPushEvent, { kind: 'session-deleted' }>) => void,
   remoteRouting?: SessionWorkspaceRemoteRouting,
+  onAgentSettingSaved?: (hostKey: string, session: CollaborationSession) => void,
 ): SessionWorkspaceFlow {
   const { t, tKey } = useI18n()
   const queryClient = useQueryClient()
@@ -301,6 +330,10 @@ export function useSessionWorkspace(
   useLayoutEffect(() => {
     onSessionDeletedRef.current = onSessionDeleted
   }, [onSessionDeleted])
+  const onAgentSettingSavedRef = useRef(onAgentSettingSaved)
+  useLayoutEffect(() => {
+    onAgentSettingSavedRef.current = onAgentSettingSaved
+  }, [onAgentSettingSaved])
   const remoteRoutingRef = useRef(remoteRouting)
   useLayoutEffect(() => {
     remoteRoutingRef.current = remoteRouting
@@ -1327,8 +1360,15 @@ export function useSessionWorkspace(
     try {
       const editor = unwrapRpcResult(await window.pact.getSessionSettings(sessionId))
       if (originHostKey !== currentHostKey()) return undefined
-      queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(sessionId), editor)
-      return editor
+      let merged = editor
+      queryClient.setQueryData<SessionSettingsEditorState>(
+        sessionWorkspaceQueryKeys.settings(sessionId),
+        (previous) => {
+          merged = mergeMonotonicSettingsEditor(previous, editor)
+          return merged
+        },
+      )
+      return merged
     } catch (error) {
       if (originHostKey !== currentHostKey()) return undefined
       setActionError(
@@ -1680,11 +1720,18 @@ export function useSessionWorkspace(
           ? { effectiveDefaultPermissionMode: preservedEffectiveMode }
           : {}),
       }
+      let merged = editor
       if (sameHost) {
-        queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(sessionId), editor)
+        queryClient.setQueryData<SessionSettingsEditorState>(
+          sessionWorkspaceQueryKeys.settings(sessionId),
+          (previous) => {
+            merged = mergeMonotonicSettingsEditor(previous, editor)
+            return merged
+          },
+        )
       }
       applyCatalogChange(saved.catalogChange, originHostKey)
-      return sameHost ? editor : undefined
+      return sameHost ? merged : undefined
     } catch (error) {
       setActionError(error instanceof Error ? error : 'Session settings could not be saved.')
       return undefined
@@ -1695,7 +1742,7 @@ export function useSessionWorkspace(
   }
 
   const saveAgentSetting = async (
-    input: SessionPermissionSaveInput | SessionSpeedSaveInput,
+    input: SessionPermissionSaveInput | SessionSpeedSaveInput | SessionLeadModelSaveInput,
   ): Promise<boolean> => {
     if (settingsMutationPending.current) return false
     const originHostKey = currentHostKey()
@@ -1704,28 +1751,36 @@ export function useSessionWorkspace(
     setActionError(undefined)
     try {
       const saved = unwrapRpcResult(
-        await ('speed' in input
-          ? window.pact.saveSessionSpeed(input)
-          : window.pact.saveSessionPermission(input)),
+        await ('model' in input
+          ? window.pact.saveSessionLeadModel(input)
+          : 'speed' in input
+            ? window.pact.saveSessionSpeed(input)
+            : window.pact.saveSessionPermission(input)),
       )
       applyCatalogChange(saved, originHostKey)
-      queryClient.setQueryData<SessionSettingsEditorState>(
-        sessionWorkspaceQueryKeys.settings(input.sessionId),
-        (previous) => (previous ? { ...previous, session: saved.session } : undefined),
-      )
+      if (currentHostKey() === originHostKey) {
+        queryClient.setQueryData<SessionSettingsEditorState>(
+          sessionWorkspaceQueryKeys.settings(input.sessionId),
+          (previous) => {
+            if (!previous) return undefined
+            if (saved.session.settingsRevision < previous.session.settingsRevision) return previous
+            return { ...previous, session: saved.session }
+          },
+        )
+        onAgentSettingSavedRef.current?.(originHostKey, saved.session)
+      }
       return true
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Agent settings could not be saved.')
+      setActionError(error instanceof Error ? error : 'Agent settings could not be saved.')
       // A lost reply may follow a committed setting. Read this exact Session back ONLY if still on originHostKey.
       if (currentHostKey() === originHostKey) {
         try {
           const editor = unwrapRpcResult(await window.pact.getSessionSettings(input.sessionId))
+          if (currentHostKey() !== originHostKey) return false
           if (editor.session.id !== input.sessionId)
             throw new Error('Agent settings readback returned another Session.', { cause: error })
           if (originHostKey.startsWith('remote:')) {
-            if (currentHostKey() === originHostKey) {
-              remoteRoutingRef.current?.onRemoteSessionChange(editor.session)
-            }
+            remoteRoutingRef.current?.onRemoteSessionChange(editor.session)
           } else {
             patchCatalogSession(queryClient, {
               id: editor.session.id,
@@ -1734,7 +1789,15 @@ export function useSessionWorkspace(
               updatedAt: editor.session.updatedAt,
             })
           }
-          queryClient.setQueryData(sessionWorkspaceQueryKeys.settings(input.sessionId), editor)
+          let merged = editor
+          queryClient.setQueryData<SessionSettingsEditorState>(
+            sessionWorkspaceQueryKeys.settings(input.sessionId),
+            (previous) => {
+              merged = mergeMonotonicSettingsEditor(previous, editor)
+              return merged
+            },
+          )
+          onAgentSettingSavedRef.current?.(originHostKey, merged.session)
         } catch {
           // Keep the original failure visible; never resend an uncertain mutation.
         }
@@ -1753,6 +1816,19 @@ export function useSessionWorkspace(
       // pushes are isolated in ActiveHostRouter), so ALWAYS apply them to the local catalog.
       if (event.kind === 'session-change') {
         acceptSessionCatalogChange(queryClient, event.change)
+        if (currentHostKey() === 'local') {
+          queryClient.setQueryData<SessionSettingsEditorState>(
+            sessionWorkspaceQueryKeys.settings(event.change.session.id),
+            (previous) => {
+              if (!previous) return undefined
+              if (event.change.session.settingsRevision < previous.session.settingsRevision) {
+                return previous
+              }
+              return { ...previous, session: event.change.session }
+            },
+          )
+          onAgentSettingSavedRef.current?.('local', event.change.session)
+        }
         if (writePending.current) return
         const projectId = event.change.session.projectId
         if (!activeProjects.current.has(projectId)) return
@@ -1858,6 +1934,7 @@ export function useSessionWorkspace(
     catalog: catalogQuery.data,
     savePermission: saveAgentSetting,
     saveSpeed: saveAgentSetting,
+    saveLeadModel: saveAgentSetting,
     loading: catalogQuery.isFetching,
     creating,
     writingOrganization,

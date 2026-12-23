@@ -14,7 +14,7 @@ import { visionImageSchema, type ConversationImage } from '@pact/contracts/image
 
 import type { ConversationRepositoryHost } from './context.js'
 
-import { historyAllowed } from '../live-predicates.js'
+import { acceptedHistoryMessage, historyAllowed } from '../live-predicates.js'
 import { sliceValidUtf8Window, trimToSurrogateSafePrefix } from '../side-chat-cutoff-storage.js'
 
 /** Captured by the host, never parsed from tool arguments. */
@@ -105,14 +105,15 @@ export function readSessionHistory(
     part === 'catalog' && request.source === 'session_history'
       ? throughSequence - offset
       : throughSequence
-  const eligible = sql`m.session_id = ${sessionId} AND m.is_visible = 1 AND m.state = 'complete'
-    AND m.role IN ('user','assistant') AND m.sequence > ${afterSequence} AND m.sequence <= ${upper}
+  const eligible = sql`m.session_id = ${sessionId} AND m.is_visible = 1
+    AND m.sequence > ${afterSequence} AND m.sequence <= ${upper}
     AND ${historyAllowed(sql`m`)}
-    ${
+    AND ${
       workflowScope
-        ? sql`AND EXISTS (SELECT 1 FROM workflow_turns w WHERE w.run_id = m.run_id
-      AND w.task_id = ${workflowScope.taskId} AND w.input_sequence <= ${workflowScope.inputSequence})`
-        : sql``
+        ? sql`m.state = 'complete' AND m.role IN ('user','assistant') AND EXISTS (
+          SELECT 1 FROM workflow_turns w WHERE w.run_id = m.run_id
+            AND w.task_id = ${workflowScope.taskId} AND w.input_sequence <= ${workflowScope.inputSequence})`
+        : acceptedHistoryMessage(sql`m`)
     }`
   const origin = sql`(SELECT c.id FROM conversation_cutoffs c
     WHERE c.id = json_extract(m.origin_side_chat_json, '$.cutoffId') AND c.owner_kind = 'sync_main'

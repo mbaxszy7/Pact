@@ -186,6 +186,7 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   saveSessionSettings: { rpc: 'session-settings.save.request', wrapInput: true },
   saveSessionPermission: { rpc: 'session-permission.save.request', wrapInput: true },
   saveSessionSpeed: { rpc: 'session-speed.save.request', wrapInput: true },
+  saveSessionLeadModel: { rpc: 'session-lead-model.save.request', wrapInput: true },
   forkSession: { rpc: 'session.fork.request', wrapInput: true },
   getConversation: { rpc: 'conversation.get.request', wrapInput: true },
   sendConversationMessage: { rpc: 'conversation.send.request', wrapInput: true },

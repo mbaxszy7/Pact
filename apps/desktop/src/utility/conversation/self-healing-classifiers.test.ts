@@ -79,6 +79,21 @@ function createFakeCodexProcess(
             },
           },
         })
+      } else if (method === 'model/list') {
+        sendToAdapter({
+          id,
+          result: {
+            data: [
+              {
+                id: 'gpt-test',
+                model: 'gpt-test',
+                isDefault: true,
+                defaultReasoningEffort: 'medium',
+              },
+            ],
+            nextCursor: null,
+          },
+        })
       } else {
         onRequest(request, sendToAdapter)
       }

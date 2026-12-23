@@ -17,9 +17,11 @@ import type {
   SessionGroupPageCursor,
   SessionPageCursor,
   SessionPageScope,
+  SessionSettingsEditorState,
   WriteApprovalGrant,
 } from '@pact/contracts'
 
+import { sessionWorkspaceQueryKeys } from '../query-client'
 import { clearRendererHostCaches } from './remote-host-scope'
 
 const MAX_REMOTE_CATALOG_PROJECTS = 64
@@ -477,12 +479,15 @@ export interface RemoteControlFlow {
 
 export function useRemoteControl(options?: {
   readonly onRemoteSessionDeleted?: (hostId: string, sessionId: string, projectId: string) => void
+  readonly onRemoteSessionChanged?: (hostId: string, session: CollaborationSession) => void
 }): RemoteControlFlow {
   const queryClient = useQueryClient()
   const onRemoteSessionDeletedRef = useRef(options?.onRemoteSessionDeleted)
+  const onRemoteSessionChangedRef = useRef(options?.onRemoteSessionChanged)
   useLayoutEffect(() => {
     onRemoteSessionDeletedRef.current = options?.onRemoteSessionDeleted
-  }, [options?.onRemoteSessionDeleted])
+    onRemoteSessionChangedRef.current = options?.onRemoteSessionChanged
+  }, [options?.onRemoteSessionDeleted, options?.onRemoteSessionChanged])
   const [status, setStatus] = useState<RemoteControlStatus | undefined>(undefined)
   const [hostResolved, setHostResolved] = useState(
     () => typeof window.pact?.getRemoteControlStatus !== 'function',
@@ -547,6 +552,9 @@ export function useRemoteControl(options?: {
 
   const activeHostKey = status?.activeHost.hostKey ?? 'local'
   const activeHostKeyRef = useRef<string>(activeHostKey)
+  useLayoutEffect(() => {
+    activeHostKeyRef.current = activeHostKey
+  }, [activeHostKey])
   const applyStatus = useCallback((next: RemoteControlStatus): void => {
     activeHostKeyRef.current = next.activeHost.hostKey
     setStatus(next)
@@ -681,8 +689,21 @@ export function useRemoteControl(options?: {
         const chg = event.event.change.session
         if (chg.status === 'archived') {
           recordDeletedRemoteSession(event.hostId, chg.id)
-        } else if (event.event.created) {
-          clearDeletedRemoteSession(event.hostId, chg.id)
+        } else {
+          if (event.event.created) {
+            clearDeletedRemoteSession(event.hostId, chg.id)
+          }
+          if (activeHostKeyRef.current === `remote:${event.hostId}`) {
+            queryClient.setQueryData<SessionSettingsEditorState>(
+              sessionWorkspaceQueryKeys.settings(chg.id),
+              (previous) => {
+                if (!previous) return undefined
+                if (chg.settingsRevision < previous.session.settingsRevision) return previous
+                return { ...previous, session: chg }
+              },
+            )
+          }
+          onRemoteSessionChangedRef.current?.(event.hostId, chg)
         }
         const prevCat = remoteCatalogRef.current
         if (prevCat?.hostId === event.hostId) {
@@ -713,6 +734,7 @@ export function useRemoteControl(options?: {
     cancelActiveLoad,
     clearDeletedRemoteSession,
     markHostLoadDirty,
+    queryClient,
     recordDeletedRemoteSession,
     reloadRemoteGroupScope,
   ])

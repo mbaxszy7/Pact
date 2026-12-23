@@ -689,6 +689,7 @@ export interface SessionSettingsFlow {
   ) => Promise<void>
   clearCreationState: () => void
   clearSessionSettingsState: () => void
+  syncOpenSession: (hostKey: string, updated: CollaborationSession) => void
 }
 
 export function useSessionSettingsFlow({
@@ -748,6 +749,12 @@ export function useSessionSettingsFlow({
   const [sessionSettingsLoading, setSessionSettingsLoading] = useState(false)
   const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false)
   const [sessionSettingsNavigationToken, setSessionSettingsNavigationToken] = useState(0)
+  const activeSettingsTargetRef = useRef<
+    { hostKey: string; sessionId: string; selectionEpoch: number } | undefined
+  >(undefined)
+  const latestKnownSessionRef = useRef<
+    { hostKey: string; session: CollaborationSession } | undefined
+  >(undefined)
 
   const clearCreationState = (): void => {
     setCreatingProjectId(undefined)
@@ -1084,8 +1091,42 @@ export function useSessionSettingsFlow({
     )
   }
 
+  const readActiveHostKey = (): string =>
+    remoteContextRef.current?.getActiveHostKey?.() ??
+    remoteContextRef.current?.activeHostKey ??
+    'local'
+
+  const syncOpenSession = (hostKey: string, updated: CollaborationSession): void => {
+    const activeHostKey = readActiveHostKey()
+    if (hostKey !== activeHostKey) return
+    const target = activeSettingsTargetRef.current
+    if (target && target.hostKey === hostKey && target.sessionId === updated.id) {
+      const prevKnown = latestKnownSessionRef.current
+      if (
+        !prevKnown ||
+        prevKnown.hostKey !== hostKey ||
+        prevKnown.session.id !== updated.id ||
+        updated.settingsRevision >= prevKnown.session.settingsRevision
+      ) {
+        latestKnownSessionRef.current = { hostKey, session: updated }
+      }
+    }
+    setSessionSettingsEditorState((current) => {
+      if (!current || current.session.id !== updated.id) return current
+      if (updated.settingsRevision < current.session.settingsRevision) return current
+      return { ...current, session: updated }
+    })
+  }
+
+  const readLatestKnownSession = ():
+    | { hostKey: string; session: CollaborationSession }
+    | undefined => latestKnownSessionRef.current
+
   const openSessionSettings = async (sessionId: string): Promise<void> => {
     const selectionEpoch = beginUserSelection()
+    const originHostKey = readActiveHostKey()
+    activeSettingsTargetRef.current = { hostKey: originHostKey, sessionId, selectionEpoch }
+    latestKnownSessionRef.current = undefined
     onPrepareSessionSettings()
     setSessionSettingsEditorState(undefined)
     setSessionSettingsLoading(true)
@@ -1093,7 +1134,22 @@ export function useSessionSettingsFlow({
     setSessionSettingsNavigationToken((current) => current + 1)
     try {
       const editor = await sessionWorkspace.loadSettings(sessionId)
-      if (selectionEpoch === userSelectionEpochRef.current) setSessionSettingsEditorState(editor)
+      const currentHostKey = readActiveHostKey()
+      if (selectionEpoch === userSelectionEpochRef.current && currentHostKey === originHostKey) {
+        if (!editor) {
+          setSessionSettingsEditorState(undefined)
+        } else {
+          const latestKnown = readLatestKnownSession()
+          const mergedSession =
+            latestKnown &&
+            latestKnown.hostKey === originHostKey &&
+            latestKnown.session.id === editor.session.id &&
+            latestKnown.session.settingsRevision > editor.session.settingsRevision
+              ? latestKnown.session
+              : editor.session
+          setSessionSettingsEditorState({ ...editor, session: mergedSession })
+        }
+      }
     } finally {
       if (selectionEpoch === userSelectionEpochRef.current) setSessionSettingsLoading(false)
     }
@@ -1105,6 +1161,7 @@ export function useSessionSettingsFlow({
     stopReadOnlyRoleIds?: string[],
   ): Promise<void> => {
     const selectionEpoch = userSelectionEpochRef.current
+    const originHostKey = readActiveHostKey()
     const expectedRevision =
       sessionSettingsEditorState?.session.id === sessionId
         ? sessionSettingsEditorState.session.settingsRevision
@@ -1115,8 +1172,31 @@ export function useSessionSettingsFlow({
       expectedRevision,
       stopReadOnlyRoleIds,
     )
-    if (editor && selectionEpoch === userSelectionEpochRef.current)
-      setSessionSettingsEditorState(editor)
+    const currentHostKey = readActiveHostKey()
+    if (
+      editor &&
+      selectionEpoch === userSelectionEpochRef.current &&
+      currentHostKey === originHostKey
+    ) {
+      const latestKnown = readLatestKnownSession()
+      const mergedFromKnown =
+        latestKnown &&
+        latestKnown.hostKey === originHostKey &&
+        latestKnown.session.id === editor.session.id &&
+        latestKnown.session.settingsRevision > editor.session.settingsRevision
+          ? latestKnown.session
+          : editor.session
+      latestKnownSessionRef.current = { hostKey: originHostKey, session: mergedFromKnown }
+      setSessionSettingsEditorState((current) => {
+        const chosenSession =
+          current &&
+          current.session.id === editor.session.id &&
+          current.session.settingsRevision > mergedFromKnown.settingsRevision
+            ? current.session
+            : mergedFromKnown
+        return { ...editor, session: chosenSession }
+      })
+    }
   }
 
   return {
@@ -1140,5 +1220,6 @@ export function useSessionSettingsFlow({
     saveSessionSettings,
     clearCreationState,
     clearSessionSettingsState,
+    syncOpenSession,
   }
 }

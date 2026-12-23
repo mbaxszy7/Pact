@@ -57,6 +57,7 @@ export type WorkspaceRpcClient = Pick<
   | 'saveSessionSettings'
   | 'saveSessionPermission'
   | 'saveSessionSpeed'
+  | 'saveSessionLeadModel'
   | 'forkSession'
   | 'setConversationInterests'
   | 'getConversation'

@@ -380,6 +380,7 @@ export interface SessionRoleReconciliationPlan {
   }>
   readonly removedActiveRoles: SessionRoleRow[]
   readonly gatedRoleIds: string[]
+  readonly protectedReviewerRoleIds: string[]
 }
 
 export function planSessionRoleReconciliation(
@@ -433,6 +434,7 @@ export function planSessionRoleReconciliation(
     (row) => !row.isBuiltin && !matchedActiveIds.has(row.id),
   )
   const gatedRoleIds: string[] = removedActiveRoles.map((row) => row.id)
+  const protectedReviewerRoleIds = [...gatedRoleIds]
   for (const entry of resolvedIncoming) {
     if (!entry.isExistingActive) continue
     const existing = activeRolesById.get(entry.targetId)
@@ -443,6 +445,14 @@ export function planSessionRoleReconciliation(
     ) {
       gatedRoleIds.push(existing.id)
     }
+    if (
+      existing.agentId !== entry.role.agentId ||
+      existing.model !== entry.role.model ||
+      existing.effort !== entry.role.effort ||
+      existing.capability !== entry.role.capability
+    ) {
+      protectedReviewerRoleIds.push(existing.id)
+    }
   }
 
   return {
@@ -451,6 +461,7 @@ export function planSessionRoleReconciliation(
     resolvedIncoming,
     removedActiveRoles,
     gatedRoleIds,
+    protectedReviewerRoleIds,
   }
 }
 
@@ -478,6 +489,13 @@ export function applySessionRoleReconciliationTx(
       .set({ retiredAt: updatedAt, updatedAt })
       .where(and(eq(sessionRoles.sessionId, sessionId), eq(sessionRoles.id, removed.id)))
       .run()
+    resetRoleNativeContextForCliSwitch(
+      transaction,
+      sessionId,
+      removed.id,
+      removed.agentId,
+      updatedAt,
+    )
     const retiredDelegations = transaction
       .update(roleDelegations)
       .set({

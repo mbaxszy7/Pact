@@ -56,6 +56,7 @@ import {
   sessionSettingsSaveInputSchema,
   sessionPermissionSaveInputSchema,
   sessionSpeedSaveInputSchema,
+  sessionLeadModelSaveInputSchema,
   sessionCheckpointRestoreAndForkInputSchema,
   sessionCheckpointRestoreInputSchema,
   sessionCheckpointRestorePreviewInputSchema,
@@ -737,6 +738,17 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.sessionLeadModelSave, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionLeadModelSaveInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.saveSessionLeadModel(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid Lead model and effort.' },
+        })
+  })
+
   ipcMain.handle(IPC_CHANNELS.projectPreviewCancel, (event, rawRequestId: unknown) => {
     trust.assertTrustedMainFrame(event)
     if (
@@ -1325,6 +1337,7 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionSettingsSave)
     ipcMain.removeHandler(IPC_CHANNELS.sessionPermissionSave)
     ipcMain.removeHandler(IPC_CHANNELS.sessionSpeedSave)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionLeadModelSave)
     ipcMain.removeHandler(IPC_CHANNELS.projectFileRead)
     ipcMain.removeHandler(IPC_CHANNELS.projectImageRead)
     ipcMain.removeHandler(IPC_CHANNELS.projectPreviewCancel)

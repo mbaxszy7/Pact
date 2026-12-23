@@ -1262,6 +1262,15 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.composer.roster_popover_aria': '全部已配置角色',
   'conversation.composer.roster_insert_hint': '点击任意 @角色 可直接插入输入框',
   'conversation.composer.roster_insert_role_aria': '在输入框插入 @{slug}',
+  'conversation.composer.lead_switch_cli': '切换 CLI…',
+  'conversation.composer.lead_switch_cli_aria': '在会话设置中切换 CLI',
+  'conversation.composer.lead_active_run_notice': '当前回复保持原设置，新设置将在下一轮生效。',
+  'conversation.composer.lead_model_saving': '保存中…',
+  'conversation.composer.lead_models_unavailable': '暂无法加载模型列表。',
+  'conversation.composer.lead_cli_default': 'CLI 默认模型',
+  'conversation.composer.lead_effort_none': '强度：—',
+  'conversation.composer.lead_effort_fixed': '强度：固定',
+  'conversation.composer.lead_effort_default': '强度：默认',
 
   // Rich message media & sandboxed previews (Module 5A)
   'message.preview.tab_preview': '预览',

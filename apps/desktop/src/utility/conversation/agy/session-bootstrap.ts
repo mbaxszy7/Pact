@@ -1178,9 +1178,10 @@ export class AgySessionBootstrapper {
   }
 
   rememberSessionModeState(
-    sessionId: string,
-    reportedModeId: string | undefined,
+    descriptor: AcpSessionDescriptor,
+    isFreshSession = true,
   ): SessionModeState {
+    const { sessionId, currentModeId: reportedModeId, configOptions } = descriptor
     const existing = this.runtime.sessionModes.get(sessionId)
     if (existing) {
       if (reportedModeId) existing.currentModeId = reportedModeId
@@ -1194,10 +1195,35 @@ export class AgySessionBootstrapper {
     }
     const currentModeId = reportedModeId ?? 'default'
     const initialNonPlanModeId = currentModeId !== 'plan' ? currentModeId : 'default'
+    // A session/load after cache eviction can echo a sticky override. Only a fresh
+    // session/new descriptor establishes trusted native default model/effort baselines.
+    const modelFamily = configOptions.find((option) => option.id === 'model')?.currentValue
+    const model = isFreshSession ? (descriptor.currentModelId ?? modelFamily) : undefined
+    const effort = isFreshSession
+      ? configOptions.find((option) => option.id === 'thought_level')?.currentValue
+      : undefined
     const state: SessionModeState = {
       initialNonPlanModeId,
       currentModeId,
       enteredPlanModeByPact: false,
+      enteredAutoModeByPact: false,
+      defaultModel: model && model.length <= 160 ? model : undefined,
+      defaultEffort: effort && effort.length <= 80 ? effort : undefined,
+      modelDefaultEfforts: new Map(),
+      modelOverriddenByPact: false,
+      effortOverriddenByPact: false,
+    }
+    if (state.defaultModel && state.defaultEffort) {
+      state.modelDefaultEfforts.set(state.defaultModel, state.defaultEffort)
+      if (
+        modelFamily &&
+        modelFamily.length <= 160 &&
+        modelFamily !== state.defaultModel &&
+        (descriptor.currentModelId === undefined ||
+          descriptor.currentModelId.startsWith(`${modelFamily}-`))
+      ) {
+        state.modelDefaultEfforts.set(modelFamily, state.defaultEffort)
+      }
     }
     this.runtime.sessionModes.set(sessionId, state)
     return state
@@ -1287,6 +1313,7 @@ export class AgySessionBootstrapper {
       await this.setAndConfirmSessionMode(connection, sessionId, 'plan', signal, drainOptions)
       sessionState.currentModeId = 'plan'
       sessionState.enteredPlanModeByPact = true
+      sessionState.enteredAutoModeByPact = false
       return
     }
 
@@ -1300,6 +1327,7 @@ export class AgySessionBootstrapper {
       await this.setAndConfirmSessionMode(connection, sessionId, 'default', signal, drainOptions)
       sessionState.currentModeId = 'default'
       sessionState.enteredPlanModeByPact = false
+      sessionState.enteredAutoModeByPact = false
       return
     }
 
@@ -1312,11 +1340,15 @@ export class AgySessionBootstrapper {
       await this.setAndConfirmSessionMode(connection, sessionId, 'auto', signal, drainOptions)
       sessionState.currentModeId = 'auto'
       sessionState.enteredPlanModeByPact = false
+      sessionState.enteredAutoModeByPact = true
       return
     }
 
     if (permissionMode === 'native' || permissionMode === 'full') {
-      if (needsPlanRetirement) {
+      if (
+        needsPlanRetirement ||
+        (permissionMode === 'native' && sessionState.enteredAutoModeByPact)
+      ) {
         const restoreMode = sessionState.initialNonPlanModeId || 'default'
         await this.setAndConfirmSessionMode(
           connection,
@@ -1326,6 +1358,7 @@ export class AgySessionBootstrapper {
           drainOptions,
         )
         sessionState.currentModeId = restoreMode
+        sessionState.enteredAutoModeByPact = false
         sessionState.enteredPlanModeByPact = false
       }
     }
@@ -1339,6 +1372,7 @@ export class AgySessionBootstrapper {
     onMetadataNotification: (notification: object, seq?: number) => void
     onReplySeq?: ((seq: number) => void) | undefined
     onServerRequest?: ((req: Extract<AgyIngress, { kind: 'server_request' }>) => void) | undefined
+    sessionState: SessionModeState
     requestedModel: string | null
     requestedEffort: string | null
     signal: AbortSignal
@@ -1351,7 +1385,7 @@ export class AgySessionBootstrapper {
       onMetadataNotification,
       onReplySeq,
       onServerRequest,
-      requestedModel,
+      sessionState,
       requestedEffort,
       signal,
     } = params
@@ -1387,6 +1421,11 @@ export class AgySessionBootstrapper {
       configOptions.find((entry) => entry.id === id)
 
     const initialModelOption = findOption('model')
+    const priorModelId = descriptor.currentModelId ?? initialModelOption?.currentValue
+    const restoreModel =
+      sessionState.modelOverriddenByPact && sessionState.defaultModel !== priorModelId
+    const requestedModel =
+      params.requestedModel ?? (restoreModel ? sessionState.defaultModel : undefined) ?? null
     const declaredModelFamilies = initialModelOption?.options?.map((opt) => opt.value)
     const concreteModelMatches = (actualModelId: string): boolean => {
       if (requestedModel === null) return true
@@ -1402,7 +1441,6 @@ export class AgySessionBootstrapper {
       if (actualValue === requestedModel) return true
       return isFamilyPrefixOf(actualValue, requestedModel)
     }
-    const priorModelId = descriptor.currentModelId ?? initialModelOption?.currentValue
     const didSwitchModel = requestedModel !== null && priorModelId !== requestedModel
     const isAmbiguousSharedFamilyUpdate = (notifiedModel: string): boolean =>
       didSwitchModel &&
@@ -1685,6 +1723,7 @@ export class AgySessionBootstrapper {
       }
     }
 
+    sessionState.modelOverriddenByPact = params.requestedModel !== null
     const trailingBeforeEffort = await drainNotifiedConfigOptions((options) => {
       const notifiedModel = options.find((opt) => opt.id === 'model')?.currentValue
       if (notifiedModel === undefined) {
@@ -1722,9 +1761,63 @@ export class AgySessionBootstrapper {
       configOptions = trailingBeforeEffort
     }
 
-    const effectiveRequestedEffort = requestedEffort ?? derivedEffortFromModelVariant ?? null
+    const thoughtOption = findOption('thought_level')
+    const { defaultModel, defaultEffort } = sessionState
+    const activeModelFamily = findOption('model')?.currentValue
+    const effectiveModel = requestedModel ?? activeModelFamily ?? currentModelId
+    const usingDefaultModel =
+      defaultModel !== undefined &&
+      (effectiveModel === defaultModel ||
+        (derivedEffortFromModelVariant === undefined &&
+          effectiveModel !== undefined &&
+          isFamilyPrefixOf(effectiveModel, defaultModel)))
+    // Capture only a model-attributed refresh, before Pact sets thought_level.
+    // A subsequent session/load may already echo our override.
+    const baselines = sessionState.modelDefaultEfforts
+    const observed = thoughtOption?.currentValue
+    const rememberBaseline = (key: string | undefined, value: string): void => {
+      if (!key || key.length > 160 || baselines.has(key)) return
+      if (baselines.size >= 32) baselines.delete(baselines.keys().next().value!)
+      baselines.set(key, value)
+    }
+    if (
+      didSwitchModel &&
+      configOptions !== descriptor.configOptions &&
+      observed &&
+      observed.length <= 80
+    ) {
+      rememberBaseline(effectiveModel, observed)
+      if (
+        derivedEffortFromModelVariant === undefined &&
+        activeModelFamily &&
+        activeModelFamily !== effectiveModel
+      ) {
+        rememberBaseline(activeModelFamily, observed)
+      }
+    }
+    const lookupFamily = derivedEffortFromModelVariant === undefined ? activeModelFamily : undefined
+    const targetDefaultEffort =
+      (usingDefaultModel ? defaultEffort : undefined) ??
+      (effectiveModel ? baselines.get(effectiveModel) : undefined) ??
+      (lookupFamily ? baselines.get(lookupFamily) : undefined)
+    const restoreEffort =
+      requestedEffort === null &&
+      derivedEffortFromModelVariant === undefined &&
+      sessionState.effortOverriddenByPact &&
+      targetDefaultEffort &&
+      thoughtOption &&
+      thoughtOption.currentValue !== targetDefaultEffort &&
+      (!thoughtOption.options ||
+        thoughtOption.options.some((option) => option.value === targetDefaultEffort))
+        ? targetDefaultEffort
+        : null
+    const effectiveRequestedEffort =
+      requestedEffort ??
+      (configOptions.length && (params.requestedModel !== null || thoughtOption)
+        ? derivedEffortFromModelVariant
+        : undefined) ??
+      restoreEffort
     if (effectiveRequestedEffort !== null) {
-      const thoughtOption = findOption('thought_level')
       if (configOptions.length > 0 && !thoughtOption) {
         throw new AgentExecutionError(
           'runtime_incompatible',
@@ -1779,6 +1872,20 @@ export class AgySessionBootstrapper {
       )
     }
     const finalThoughtOption = findOption('thought_level')
+    if (
+      requestedEffort !== null ||
+      (params.requestedModel !== null && derivedEffortFromModelVariant !== undefined)
+    ) {
+      sessionState.effortOverriddenByPact = true
+    } else if (
+      configOptions.length > 0 &&
+      (!finalThoughtOption ||
+        effectiveRequestedEffort !== null ||
+        (targetDefaultEffort !== undefined &&
+          finalThoughtOption.currentValue === targetDefaultEffort))
+    ) {
+      sessionState.effortOverriddenByPact = false
+    }
     const modelKnown =
       requestedModel !== null ||
       finalModelOption?.currentValue !== undefined ||

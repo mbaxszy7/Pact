@@ -65,6 +65,7 @@ export const CONTEXT_BROKER_L1_MAX_BYTES = 32 * 1024
 export const CONTEXT_BROKER_L1_TIGHT_BYTES = 12 * 1024
 export const CONTEXT_BROKER_L1_MODERATE_BYTES = 20 * 1024
 export const CONTEXT_BROKER_L1_EXPANDED_BYTES = 48 * 1024
+const CONTEXT_BROKER_ASSISTANT_INLINE_SOFT_CAP_BYTES = 8 * 1024
 const CONTEXT_BROKER_RECENT_TURNS = 6
 const CONTEXT_BROKER_SPINE_PREVIEW_CHARS = 160
 const CONTEXT_BROKER_MAX_SPINE_ENTRIES = 128
@@ -91,6 +92,9 @@ export function computeDynamicL1BudgetBytes(
   return CONTEXT_BROKER_L1_MAX_BYTES
 }
 
+type InlineBundle = HandoffBundle & { historyHintOffset?: number }
+const HISTORY_HINT = '. Read the full text via read_collaboration_source / session_history'
+
 export interface CollectedHandoff {
   targetAgentId: RuntimeAgentId
   contextMode?: ContextMode | undefined
@@ -100,7 +104,7 @@ export interface CollectedHandoff {
   initialUserRequest?: InitialUserRequestSummary | undefined
   recentActivitySummary?: RecentActivityPromptEntry[] | undefined
   earlierOmittedCount?: number | undefined
-  inlineBundles: HandoffBundle[]
+  inlineBundles: InlineBundle[]
   foldedImageGroups: Array<{
     messageId: string
     sequence: number
@@ -161,6 +165,38 @@ function handoffText(speaker: HandoffBundle['speaker'], content: string): string
   return speaker === 'user' || speaker === 'cross_session_peer'
     ? content
     : projectAssistantDisplayText(content, { phase: 'preview' })
+}
+
+function inlineHistoryBundle(bundle: HandoffBundle): InlineBundle {
+  if (bundle.speaker === 'user' || bundle.speaker === 'cross_session_peer') return bundle
+  const text = projectAssistantDisplayText(bundle.content, { phase: 'preview' })
+  if (Buffer.byteLength(text) <= CONTEXT_BROKER_ASSISTANT_INLINE_SOFT_CAP_BYTES) {
+    return Buffer.byteLength(bundle.content) <= CONTEXT_BROKER_ASSISTANT_INLINE_SOFT_CAP_BYTES
+      ? bundle
+      : { ...bundle, content: text }
+  }
+  const marker = `\n\n[… middle omitted for messageId="${bundle.messageId}" (revision ${bundle.contentRevision})`
+  const suffix = ' …]\n\n'
+  const edge = Math.min(
+    3900,
+    Math.floor(
+      (CONTEXT_BROKER_ASSISTANT_INLINE_SOFT_CAP_BYTES -
+        Buffer.byteLength(marker + HISTORY_HINT + suffix)) /
+        2,
+    ),
+  )
+  const bytes = Buffer.from(text)
+  let end = edge
+  let start = bytes.length - edge
+  // Neither boundary may fall inside a UTF-8 continuation sequence.
+  while ((bytes[end]! & 0xc0) === 0x80) end--
+  while ((bytes[start]! & 0xc0) === 0x80) start++
+  const head = bytes.toString('utf8', 0, end) + marker
+  return {
+    ...bundle,
+    content: head + suffix + bytes.toString('utf8', start),
+    historyHintOffset: head.length,
+  }
 }
 
 function toSpineEntry(bundle: HandoffBundle, includeResumableHints = false): HandoffSpineEntry {
@@ -226,7 +262,16 @@ export class CrossAgentContextBroker {
     }
   >()
   private readonly envelopeTargets = new WeakMap<AgentPromptEnvelope, RuntimeAgentId>()
-  private readonly envelopeInlineSequences = new WeakMap<AgentPromptEnvelope, Map<string, number>>()
+  private readonly inlineMetadata = new WeakMap<
+    AgentPromptEnvelope,
+    ReadonlyMap<
+      string,
+      {
+        sequence: number
+        excerpt?: { text: string; offset: number }
+      }
+    >
+  >()
   private readonly envelopeL1Budgets = new WeakMap<AgentPromptEnvelope, number>()
 
   constructor(private readonly deps: CrossAgentContextBrokerDeps) {}
@@ -294,7 +339,7 @@ export class CrossAgentContextBroker {
     )
     let earlierOmittedCount = 0,
       historySelections = 0
-    const inlineBundles: HandoffBundle[] = []
+    const inlineBundles: InlineBundle[] = []
     const foldedImageGroups: CollectedHandoff['foldedImageGroups'] = []
     const spine: HandoffSpineEntry[] = []
     const sourceRefs: HandoffSourceRef[] = []
@@ -346,7 +391,7 @@ export class CrossAgentContextBroker {
       }
     }
 
-    // Complete handoff guarantee: never catch HandoffTooLargeError or return a truncated prefix.
+    // Only the repository selects sources. Folding changes the inline view, never the grants.
     for await (const message of this.deps.conversations.readHandoffSources(
       sessionId,
       targetAgentId,
@@ -402,6 +447,11 @@ export class CrossAgentContextBroker {
     }
 
     // Enforce the shared dynamic L1 budget across metadata, spine, and inline unseen turns.
+    if (!workflow) {
+      for (const [index, bundle] of inlineBundles.entries()) {
+        inlineBundles[index] = inlineHistoryBundle(bundle)
+      }
+    }
     let inlineBytes = encodedJsonBytes(inlineBundles)
     while (
       inlineBundles.length > 0 &&
@@ -669,9 +719,16 @@ export class CrossAgentContextBroker {
       this.envelopeL1Budgets.set(envelope, handoff.l1BudgetBytes)
     }
     if (inlineBundles.length > 0) {
-      this.envelopeInlineSequences.set(
+      this.inlineMetadata.set(
         envelope,
-        new Map(inlineBundles.map((bundle) => [bundle.messageId, bundle.sequence])),
+        new Map(
+          inlineBundles.map(({ messageId, sequence, content, historyHintOffset }) => [
+            messageId,
+            historyHintOffset === undefined
+              ? { sequence }
+              : { sequence, excerpt: { text: content, offset: historyHintOffset } },
+          ]),
+        ),
       )
     }
     return envelope
@@ -690,7 +747,7 @@ export class CrossAgentContextBroker {
       0,
     )
     const range = this.ranges.get(base)
-    const sequences = this.envelopeInlineSequences.get(base)
+    const metadata = this.inlineMetadata.get(base)
     let firstError: unknown
     const targets = roles.flatMap((role, index) => {
       const targetOrdinal = index + 1
@@ -705,7 +762,7 @@ export class CrossAgentContextBroker {
       }
       this.ranges.set(prompt, { ...range, targetOrdinal })
       this.envelopeL1Budgets.set(prompt, this.l1BudgetForEnvelope(base))
-      if (sequences) this.envelopeInlineSequences.set(prompt, new Map(sequences))
+      if (metadata) this.inlineMetadata.set(prompt, metadata)
       try {
         this.assertPromptFitsBudget(prompt, role.agentId, role.instructions)
         return [{ role, prompt, targetOrdinal }]
@@ -930,7 +987,7 @@ export class CrossAgentContextBroker {
       encodedJsonBytes(envelope.recentActivitySummary ?? []) +
       encodedJsonBytes(envelope.handoffSpine ?? []) +
       encodedJsonBytes(envelope.handoffContext ?? [])
-    const inlineSequences = this.envelopeInlineSequences.get(envelope)
+    const metadata = this.inlineMetadata.get(envelope)
     while (
       envelope.handoffSpine &&
       envelope.handoffSpine.length > 0 &&
@@ -966,7 +1023,7 @@ export class CrossAgentContextBroker {
           : baseText
       const spineEntry: HandoffSpineEntry = {
         messageId: folded.messageId,
-        sequence: inlineSequences?.get(folded.messageId) ?? 0,
+        sequence: metadata?.get(folded.messageId)?.sequence ?? 0,
         speaker: folded.speaker,
         ...(folded.originCrossSession ? { originCrossSession: folded.originCrossSession } : {}),
         ...(folded.resumableRoleSlug && folded.resumableRunId
@@ -1142,6 +1199,7 @@ export class CrossAgentContextBroker {
     envelope: AgentPromptEnvelope,
     mainSession: boolean,
     fanoutThrough?: number,
+    strictFrozenHistoryScope = false,
   ) {
     const workflow = envelope.delegatedWorkflowSources
     const parent = run.delegationId
@@ -1191,6 +1249,7 @@ export class CrossAgentContextBroker {
       invocation,
       collaborationStage: stage,
       isSideChat: !mainSession,
+      strictFrozenReadOnly: strictFrozenHistoryScope,
       planReviewReply: stage === 'reply' && run.rolePersistence === 'persistent',
     })
     if (!policy.ok) throw new HandoffSourceUnavailableError(policy.message)
@@ -1199,9 +1258,8 @@ export class CrossAgentContextBroker {
       (!run.delegationId || !!parent)
     const throughSequence =
       allowSessionSearch || workflow
-        ? ((run.fanoutBatchId && !run.delegationId
-            ? this.ranges.get(envelope)?.throughSequence
-            : undefined) ?? this.historyThroughSequence(run, fanoutThrough))
+        ? (this.ranges.get(envelope)?.throughSequence ??
+          this.historyThroughSequence(run, fanoutThrough))
         : undefined
     const history =
       throughSequence === undefined
@@ -1231,6 +1289,22 @@ export class CrossAgentContextBroker {
     access: ReturnType<CrossAgentContextBroker['historyAccess']>,
   ) {
     const { policy, invocation, stage } = access
+    envelope.allowSessionSearch = access.allowSessionSearch
+    // Collection precedes authorization. Only amend the marker we generated, never quoted text.
+    const metadata = this.inlineMetadata.get(envelope)
+    const entries = envelope.handoffContext
+    if (metadata && entries) {
+      for (const [index, entry] of entries.entries()) {
+        const excerpt = metadata.get(entry.messageId)?.excerpt
+        if (!excerpt) continue
+        const { text, offset } = excerpt
+        const content =
+          access.history && access.allowSessionSearch
+            ? text.slice(0, offset) + HISTORY_HINT + text.slice(offset)
+            : text
+        if (content !== entry.content) entries[index] = Object.freeze({ ...entry, content })
+      }
+    }
     const sync = policy.syncWorkspace ? this.deps.conversations.workspaceDelivery(run) : undefined
     if (sync) {
       const { peers, partial } = this.collectPeerWorkspaceChanges(sync.candidates, signal)

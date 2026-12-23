@@ -165,6 +165,7 @@ import {
   type SessionSettingsSaveResult,
   type SessionSidebarHiddenInput,
   type SessionSpeedSaveInput,
+  type SessionLeadModelSaveInput,
   type SessionWorktreeBindInput,
   type SessionWorktreeMutationResult,
   type SessionWorktreeRecreateInput,
@@ -369,6 +370,7 @@ export interface UtilityProcessClient {
   forkSession(input: SessionForkInput): Promise<RpcResult<SessionForkResult>>
   saveSessionPermission(input: SessionPermissionSaveInput): Promise<RpcResult<SessionCatalogChange>>
   saveSessionSpeed(input: SessionSpeedSaveInput): Promise<RpcResult<SessionCatalogChange>>
+  saveSessionLeadModel(input: SessionLeadModelSaveInput): Promise<RpcResult<SessionCatalogChange>>
   readNativeInput(input: NativeInputRead): Promise<RpcResult<NativeInteractionDetails>>
   respondNativeInput(input: NativeInputRespond): Promise<RpcResult<ConversationPatch>>
   confirmNativeInputURL(input: NativeInputRead): Promise<RpcResult<ConversationPatch>>
@@ -1328,6 +1330,17 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
         { type: 'session-speed.save.request', input },
         'session-catalog.response',
         WORKSPACE_OPERATION_TIMEOUT_MS,
+      ),
+    )
+  }
+  async saveSessionLeadModel(
+    input: SessionLeadModelSaveInput,
+  ): Promise<RpcResult<SessionCatalogChange>> {
+    return ElectronUtilityProcessClient.toSessionCatalogChangeResult(
+      await this.transport.request(
+        { type: 'session-lead-model.save.request', input },
+        'session-catalog.response',
+        DEFAULT_SESSION_SETTINGS_TIMEOUT_MS,
       ),
     )
   }

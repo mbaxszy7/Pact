@@ -165,6 +165,18 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'session_settings.notice_side_chat': '侧边对话继承主会话配置，暂不支持单独修改。',
   'session_settings.notice_lead_blocked':
     '请先处理 {agent} 正在进行的任务或恢复状态，再切换主 Agent。',
+  'session_settings.notice_lead_cli_carryover':
+    '切换主 Agent CLI 将开启新的运行会话，并自动衔接近期上下文。',
+  'session_settings.lead_switch_blocked.active_lead_run':
+    '请等待 {agent} 完成当前回复或先停止任务，再切换主 Agent。',
+  'session_settings.lead_switch_blocked.queued_lead_work':
+    '请等待或清理排队中的消息，再切换主 Agent。',
+  'session_settings.lead_switch_blocked.pending_permission_or_recovery':
+    '请先处理 {agent} 待确认的权限或恢复状态，再切换主 Agent。',
+  'session_settings.lead_switch_blocked.active_native_rebuild':
+    '请等待 {agent} 完成上下文恢复，再切换主 Agent。',
+  'session_settings.lead_switch_blocked.active_collaboration_workflow':
+    '请先完成或结束当前协作流程，再切换主 Agent。',
   'session_settings.notice_full_access_reset': '切换主 Agent 后，{agent} 的完全访问权限将被重置。',
   'session_settings.notice_workflow_turns': '正在进行的协作步骤会沿用当前配置直至完成。',
   'session_settings.approvals_heading': '本会话临时授权',

@@ -211,6 +211,7 @@ function WorkspaceContent({
                 platform={props.platform}
                 onSaveSessionPermission={props.onSaveSessionPermission}
                 onSaveSessionSpeed={props.onSaveSessionSpeed}
+                onSaveSessionLeadModel={props.onSaveSessionLeadModel}
                 sessionSettingsSaving={props.savingSessionSettings}
                 session={selectedSession}
                 onOpenSessionSettings={() => props.onOpenSessionSettings(selectedSession.id)}
