@@ -298,6 +298,7 @@ export function restorePreDispatchContext(
             recoveryFailureKind: null,
             recoveryFailureMessage: null,
             recoveryAction: null,
+            deliveredInstructionsSha256: null,
             updatedAt: new Date().toISOString(),
           })
           .where(

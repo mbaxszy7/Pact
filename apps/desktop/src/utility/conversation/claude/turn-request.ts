@@ -874,6 +874,7 @@ export class ClaudeTurnRequest {
         workflow: this.owner.policy.workflow,
         authorization: this.owner.policy.authorization,
         leadReadOnly: this.owner.policy.effectiveReadOnly && this.owner.policy.isLeadRoot,
+        isLeadRoot: this.owner.policy.isLeadRoot,
         hasSourceReader: this.owner.hasSourceReader,
         roleInstructions: this.owner.input.roleInstructions,
         compactRoster:

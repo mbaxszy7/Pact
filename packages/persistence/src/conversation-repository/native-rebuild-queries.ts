@@ -1507,6 +1507,7 @@ export function completeNativeRebuild(
       rebuiltThroughSequence:
         row.throughSequence !== null && row.throughSequence >= 0 ? row.throughSequence : null,
       deliveredCutoffIdsJson: null,
+      deliveredInstructionsSha256: null,
       workspaceSyncJournalSeq: coveredWorkspaceSyncSeq,
       occupiedFromGeneration: null,
       updatedAt: now,

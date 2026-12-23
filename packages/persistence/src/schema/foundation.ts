@@ -129,6 +129,7 @@ export const defaultSessionSettings = sqliteTable(
     leadCapability: text('lead_capability', { enum: ['read_only', 'write'] })
       .notNull()
       .default('write'),
+    leadInstructions: text('lead_instructions').notNull().default(''),
     permissionMode: text('permission_mode', { enum: ['native', 'ask', 'auto', 'full'] }),
     runningMessagePolicy: text('running_message_policy', {
       enum: ['immediate_safe_point', 'next_round'],
@@ -149,6 +150,10 @@ export const defaultSessionSettings = sqliteTable(
     check(
       'default_session_settings_lead_capability_check',
       sql.raw("lead_capability IN ('read_only', 'write')"),
+    ),
+    check(
+      'default_session_settings_lead_instructions_len_check',
+      sql.raw('octet_length(lead_instructions) <= 16384'),
     ),
     check(
       'default_session_settings_permission_mode_check',

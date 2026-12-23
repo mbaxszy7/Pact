@@ -1355,6 +1355,7 @@ export function buildClaudeSystemPromptOption(input: {
   readonly workflow: Parameters<typeof collaborationInstructions>[0] | undefined
   readonly authorization: Parameters<typeof collaborationInstructions>[1]
   readonly leadReadOnly: boolean
+  readonly isLeadRoot?: boolean | undefined
   readonly hasSourceReader: boolean
   readonly roleInstructions: string | undefined
   readonly compactRoster: string | undefined
@@ -1371,7 +1372,10 @@ export function buildClaudeSystemPromptOption(input: {
   )
   if (instructions) appendParts.push(instructions)
   const roleInstructions = input.roleInstructions?.trim()
-  if (roleInstructions) appendParts.push(`Role instructions:\n${roleInstructions}`)
+  if (roleInstructions)
+    appendParts.push(
+      `${input.isLeadRoot ? 'Lead instructions' : 'Role instructions'}:\n${roleInstructions}`,
+    )
   const compactRoster = input.compactRoster?.trim()
   if (compactRoster) appendParts.push(compactRoster)
   const append = appendParts.join('\n\n')

@@ -137,6 +137,10 @@ import {
   type RecordSessionControlActionInput,
   type SaveLeadHandoffProposalResult,
 } from './session-control-queries.js'
+import {
+  readDeliveredInstructionsSha256,
+  recordDeliveredInstructionsSha256,
+} from './session-repository/session-role-queries.js'
 import { WorkspaceArchiveRepository } from './workspace-archive-repository.js'
 
 export {
@@ -1942,6 +1946,27 @@ export class ConversationRepository extends ConversationContextReader {
     roleId?: string,
   ): NativeAgentContext | undefined {
     return nativeControlQueries.nativeContext(this.host, sessionId, agentId, roleId)
+  }
+
+  getDeliveredInstructionsSha256(
+    sessionId: string,
+    roleId: string,
+    expected?: {
+      readonly bindingGeneration?: number | undefined
+      readonly nativeSessionId?: string | undefined
+    },
+  ): string | null {
+    return readDeliveredInstructionsSha256(this.host.database, sessionId, roleId, expected)
+  }
+
+  recordDeliveredInstructionsSha256(input: {
+    readonly sessionId: string
+    readonly roleId: string
+    readonly bindingGeneration: number
+    readonly nativeSessionId: string
+    readonly sha256: string
+  }): boolean {
+    return recordDeliveredInstructionsSha256(this.host.database, input)
   }
 
   recordSystemMessage(sessionId: string, runId: string, content: string): ConversationPatch {

@@ -487,16 +487,18 @@ export function buildAgyTurnSystemAppend(params: {
   readonly roleReadOnly?: boolean | undefined
   readonly planModeStage: boolean
   readonly leadReadOnly?: boolean | undefined
+  readonly isLeadRoot?: boolean | undefined
   readonly mcpServer: AgyRunMcpServer
   readonly roleInstructions?: string | undefined
   readonly compactRoster?: string | undefined
 }): {
   readonly systemAppend: string
+  readonly turnHostAppend: string
   readonly includedRoster: string | undefined
   readonly systemPromptMeta: Record<string, unknown>
 } {
   if (params.runPurpose === 'incremental_triage')
-    return { systemAppend: '', systemPromptMeta: {}, includedRoster: undefined }
+    return { systemAppend: '', turnHostAppend: '', systemPromptMeta: {}, includedRoster: undefined }
   const {
     workflow,
     authorization,
@@ -504,11 +506,13 @@ export function buildAgyTurnSystemAppend(params: {
     roleReadOnly = false,
     planModeStage,
     leadReadOnly,
+    isLeadRoot = false,
     mcpServer,
     roleInstructions,
     compactRoster,
   } = params
   const systemAppendParts: string[] = []
+  const turnHostAppendParts: string[] = []
   const effectiveReadOnly = readOnlyStage || roleReadOnly
   const canDelegate = mcpServer.allowedToolNames.has('delegate_role')
   const includedRoster = canDelegate ? compactRoster?.trim() : undefined
@@ -526,44 +530,51 @@ export function buildAgyTurnSystemAppend(params: {
     : roleReadOnly
       ? AGY_ROLE_READ_ONLY_INSTRUCTIONS
       : undefined
+  const pushHostPart = (part: string): void => {
+    systemAppendParts.push(part)
+    turnHostAppendParts.push(part)
+  }
   if (workflow) {
-    systemAppendParts.push(
+    pushHostPart(
       collaborationInstructions(workflow, authorization, mcpServer.sourceCapability, {
         leadReadOnly,
         delegationAvailable: canDelegate,
       }),
     )
     if (readOnlyBlock) {
-      systemAppendParts.push([readOnlyBlock, delegateRoleLine].filter(Boolean).join('\n'))
+      pushHostPart([readOnlyBlock, delegateRoleLine].filter(Boolean).join('\n'))
     }
     if (planModeStage) {
-      systemAppendParts.push(AGY_PLAN_SUBMISSION_INSTRUCTIONS)
+      pushHostPart(AGY_PLAN_SUBMISSION_INSTRUCTIONS)
     }
   } else {
     if (readOnlyBlock) {
-      systemAppendParts.push([readOnlyBlock, delegateRoleLine].filter(Boolean).join('\n'))
+      pushHostPart([readOnlyBlock, delegateRoleLine].filter(Boolean).join('\n'))
     }
     if (mcpServer.allowedToolNames.has('read_collaboration_source')) {
-      systemAppendParts.push(buildSourceInstructions(mcpServer.sourceCapability))
+      pushHostPart(buildSourceInstructions(mcpServer.sourceCapability))
     }
   }
   const trimmedRoleInstructions = roleInstructions?.trim()
   if (trimmedRoleInstructions) {
-    systemAppendParts.push(`Role instructions:\n${trimmedRoleInstructions}`)
+    systemAppendParts.push(
+      `${isLeadRoot ? 'Lead instructions' : 'Role instructions'}:\n${trimmedRoleInstructions}`,
+    )
   }
   if (includedRoster) systemAppendParts.push(includedRoster)
   if (mcpServer.allowedToolNames.has('cancel_task'))
-    systemAppendParts.push(
+    pushHostPart(
       'List active tasks before cancelling. A cancelling receipt does not confirm termination.',
     )
   if (mcpServer.hasTools) {
-    systemAppendParts.push(mcpServer.formatToolUsageInstructions())
+    pushHostPart(mcpServer.formatToolUsageInstructions())
   }
   const systemAppend = systemAppendParts.filter(Boolean).join('\n\n')
+  const turnHostAppend = turnHostAppendParts.filter(Boolean).join('\n\n')
   const systemPromptMeta = systemAppend
     ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } }
     : {}
-  return { systemAppend, systemPromptMeta, includedRoster }
+  return { systemAppend, turnHostAppend, systemPromptMeta, includedRoster }
 }
 
 export async function prepareAgyTurnPromptBlocks(params: {
@@ -572,6 +583,7 @@ export async function prepareAgyTurnPromptBlocks(params: {
   readonly runSignal: AbortSignal
   readonly workflow: CollaborationTask | undefined
   readonly systemAppend: string
+  readonly turnHostAppend?: string | undefined
   readonly includedRoster: string | undefined
   readonly mcpServer: AgyRunMcpServer
   readonly sourceReader: AgentCollaborationSourceReader | undefined
@@ -586,6 +598,7 @@ export async function prepareAgyTurnPromptBlocks(params: {
     runSignal,
     workflow,
     systemAppend,
+    turnHostAppend,
     mcpServer,
     sourceReader,
     reservePromptMemory,
@@ -625,10 +638,11 @@ export async function prepareAgyTurnPromptBlocks(params: {
     pactRunId: runId,
     ...(omitCompactRoster ? { omitCompactRoster: true } : {}),
   })
-  if ((workflow || mcpServer.hasTools) && systemAppend && promptBlocks[0]?.type === 'text') {
+  const hostPrefix = (turnHostAppend ?? systemAppend).trim()
+  if ((workflow || mcpServer.hasTools) && hostPrefix && promptBlocks[0]?.type === 'text') {
     promptBlocks[0] = {
       type: 'text',
-      text: `Pact host instructions for this turn:\n${systemAppend}\n\n${promptBlocks[0].text}`,
+      text: `Pact host instructions for this turn:\n${hostPrefix}\n\n${promptBlocks[0].text}`,
     }
   }
   const expectedFullPromptText = promptBlocks

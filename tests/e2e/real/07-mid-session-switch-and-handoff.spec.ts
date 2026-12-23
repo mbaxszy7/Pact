@@ -22,6 +22,8 @@ test(
     })
     try {
       const token = authMarker('MID_SWITCH')
+      const instrMarkerV1 = authMarker('LEAD_INSTR_V1')
+      const instrMarkerV2 = authMarker('LEAD_INSTR_V2')
 
       // 1. Turn 1 on real Claude Lead establishes a unique continuity token.
       await sendRealMessage(
@@ -126,6 +128,13 @@ test(
           'Switching Lead CLI starts a fresh session and carries recent context automatically.',
         ),
       ).toBeVisible()
+      const leadInstructionsInput = ctx.page.getByRole('textbox', {
+        name: 'Instructions (Markdown)',
+        exact: true,
+      })
+      await leadInstructionsInput.fill(
+        `### Output format\n- Always include the exact token ${instrMarkerV1} on a new line at the end of every reply.`,
+      )
       const saveChanges = ctx.page.getByRole('button', { name: 'Save changes', exact: true })
       await expect(saveChanges).toBeEnabled({ timeout: 30_000 })
       await saveChanges.click()
@@ -134,10 +143,11 @@ test(
       })
       await ctx.page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
 
-      // 4. Turn 3 on real Codex Lead recalls Turn 1's exact continuity token via cross-CLI incremental handoff!
+      // 4. Turn 3 on real Codex Lead recalls Turn 1's exact continuity token via cross-CLI incremental handoff
+      //    and obeys Lead Markdown instructions V1 on thread/start.
       await sendRealMessage(
         ctx,
-        'What exact non-sensitive continuity token (starting with MID_SWITCH_) appeared in my first message in this conversation? Reply with only that token and do not use tools.',
+        'What exact non-sensitive continuity token (starting with MID_SWITCH_) appeared in my first message in this conversation? State that token clearly and do not use tools.',
         'primary',
       )
       const afterTurn3 = await waitForRealCompletion(ctx, 3)
@@ -153,6 +163,35 @@ test(
       ).toBe(true)
       const answer3 = afterTurn3.messages.findLast((msg) => msg.role === 'assistant')?.content ?? ''
       expect(answer3).toContain(token)
+      expect(answer3).toContain(instrMarkerV1)
+
+      // 5. Update Lead Markdown instructions mid-session (V1 -> V2) on the SAME persistent Codex thread
+      //    and verify Turn 4 receives the live developer update without starting a new thread.
+      await ctx.page.locator('[data-pact-role-strip-trigger]').click()
+      await ctx.page.locator('[data-pact-composer-switch-cli]').click()
+      await expect(leadInstructionsInput).toBeVisible({ timeout: 30_000 })
+      await leadInstructionsInput.fill(
+        `### Output format\n- Always include the exact token ${instrMarkerV2} at the end of every reply, and never output ${instrMarkerV1}.`,
+      )
+      await expect(saveChanges).toBeEnabled({ timeout: 30_000 })
+      await saveChanges.click()
+      await expect(ctx.page.getByText('Up to date', { exact: true })).toBeVisible({
+        timeout: 30_000,
+      })
+      await ctx.page.getByRole('button', { name: 'Close Session settings', exact: true }).click()
+
+      await sendRealMessage(
+        ctx,
+        'Reply with READY and follow your current output format instructions. Do not use tools.',
+        'primary',
+      )
+      const afterTurn4 = await waitForRealCompletion(ctx, 4)
+      const run4 = afterTurn4.runs[3]!
+      expect(run4.agentId).toBe('codex')
+      expect(run4.nativeSessionId).toBe(run3.nativeSessionId)
+      const answer4 = afterTurn4.messages.findLast((msg) => msg.role === 'assistant')?.content ?? ''
+      expect(answer4).toContain(instrMarkerV2)
+      expect(answer4).not.toContain(instrMarkerV1)
     } finally {
       await closeRealWorkspace(ctx)
     }

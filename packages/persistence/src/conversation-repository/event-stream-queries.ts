@@ -918,6 +918,7 @@ function applyEventWithinTransaction(
         rebuildMessageCount: nativeAgentContexts.rebuildMessageCount,
         rebuiltThroughSequence: nativeAgentContexts.rebuiltThroughSequence,
         deliveredCutoffIdsJson: nativeAgentContexts.deliveredCutoffIdsJson,
+        deliveredInstructionsSha256: nativeAgentContexts.deliveredInstructionsSha256,
         workspaceSyncJournalSeq: nativeAgentContexts.workspaceSyncJournalSeq,
       })
       .from(nativeAgentContexts)
@@ -954,6 +955,7 @@ function applyEventWithinTransaction(
         recoveryFailureKind: null,
         recoveryFailureMessage: null,
         deliveredCutoffIdsJson: null,
+        deliveredInstructionsSha256: null,
         workspaceSyncJournalSeq: -1,
         updatedAt: now,
       })
@@ -974,6 +976,9 @@ function applyEventWithinTransaction(
           rebuildMessageCount: sameNativeContext ? priorContext.rebuildMessageCount : null,
           rebuiltThroughSequence: sameNativeContext ? priorContext.rebuiltThroughSequence : null,
           deliveredCutoffIdsJson: sameNativeContext ? priorContext.deliveredCutoffIdsJson : null,
+          deliveredInstructionsSha256: sameNativeContext
+            ? priorContext.deliveredInstructionsSha256
+            : null,
           workspaceSyncJournalSeq: sameNativeContext ? priorContext.workspaceSyncJournalSeq : -1,
           updatedAt: now,
         },

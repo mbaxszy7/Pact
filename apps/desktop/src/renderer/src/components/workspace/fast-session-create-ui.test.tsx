@@ -781,7 +781,10 @@ describe('Module 1 Frontend: Quick-Create, Remote Compat, Error Preservation & U
       act(() => {
         staleRun = result.current.sessionSettings.startSessionCreation(projectAId)
       })
-      await waitFor(() => expect(result.current.sessionSettings.creatingProjectId).toBe(projectAId))
+      await waitFor(() => {
+        expect(result.current.sessionSettings.creatingProjectId).toBe(projectAId)
+        expect(result.current.sessionSettings.creationLoading).toBe(true)
+      })
 
       // User starts creating in Project B (new epoch, clears actionError, sets creationLoading = true):
       let freshRun!: Promise<void>

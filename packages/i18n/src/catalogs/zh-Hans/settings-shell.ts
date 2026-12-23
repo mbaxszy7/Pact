@@ -138,6 +138,26 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'session_settings.can_edit_hint': '可修改仓库代码。',
   'session_settings.lead_readonly_hint':
     '主 Agent 将不会直接编辑文件。如需委派修改代码，请添加一个「可编辑文件」角色。',
+  'session_settings.lead_instructions_label': '指令（Markdown）',
+  'session_settings.lead_instructions_placeholder': '可选，支持 Markdown 标题、列表与代码块…',
+  'session_settings.lead_instructions_write_tab': '编辑',
+  'session_settings.lead_instructions_preview_tab': '预览',
+  'session_settings.lead_instructions_preview_large_fallback':
+    '指令内容超出预览渲染上限，以下按纯文本显示。',
+  'session_settings.lead_instructions_hint_session':
+    '追加在原生规则与 Pact 安全约束之后，保存后从下一轮生效。',
+  'session_settings.lead_instructions_hint_defaults':
+    '追加在原生规则与 Pact 安全约束之后，新建会话时自动继承。',
+  'session_settings.lead_instructions_hint_readonly': '继承自主会话（只读）。',
+  'session_settings.lead_instructions_expand_aria': '在完整面板中编辑指令',
+  'session_settings.lead_instructions_panel_title': '主 Agent 指令',
+  'session_settings.lead_instructions_panel_subtitle': '追加在原生规则与 Pact 安全约束之后。',
+  'session_settings.lead_instructions_back_aria': '返回会话设置',
+  'session_settings.lead_instructions_clear': '清空',
+  'session_settings.lead_instructions_done': '完成',
+  'session_settings.lead_instructions_over_limit':
+    '指令内容不能超过 16 KiB（UTF-8），请精简后再保存。',
+  'session_settings.lead_instructions_meter': '{used} / 16 KiB',
   'session_settings.default_permission': '默认权限',
   'session_settings.default_permission_scope': '作用于所有可写角色',
   'session_settings.default_permission_all_readonly': '全部角色为只读',

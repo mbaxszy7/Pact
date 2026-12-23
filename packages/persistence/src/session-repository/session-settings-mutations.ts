@@ -76,6 +76,7 @@ export function buildSessionSettingsRevisionValues(
     leadEffort: settings.lead.effort,
     leadSpeed: settings.lead.speed ?? 'native',
     leadCapability: settings.lead.capability ?? 'write',
+    leadInstructions: (settings.lead.instructions ?? '').trim(),
     leadPermissionMode:
       settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
     runningMessagePolicy: 'next_round',
@@ -588,6 +589,10 @@ function saveSessionSettingsInternal(
     const updatedAt = new Date().toISOString()
     const leadAgentChanged = currentSettingsRow.leadAgentId !== next.lead.agentId
     const nextLeadCapability = next.lead.capability ?? currentSettingsRow.leadCapability
+    const nextLeadInstructions =
+      next.lead.instructions !== undefined
+        ? next.lead.instructions.trim()
+        : currentSettingsRow.leadInstructions
     let nextLeadPermissionMode = options.allowPermissionMutation
       ? (next.lead.permissionMode ?? currentSettingsRow.leadPermissionMode)
       : currentSettingsRow.leadPermissionMode
@@ -653,6 +658,7 @@ function saveSessionSettingsInternal(
           ? 'native'
           : (next.lead.speed ?? currentSettingsRow.leadSpeed ?? 'native'),
         capability: nextLeadCapability,
+        instructions: nextLeadInstructions,
         permissionMode: nextLeadPermissionMode,
       },
       updatedAt,

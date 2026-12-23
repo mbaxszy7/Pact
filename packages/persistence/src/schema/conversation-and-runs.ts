@@ -622,6 +622,7 @@ export const nativeAgentContexts = sqliteTable(
     forkThroughSequence: integer('fork_through_sequence'),
     occupiedFromGeneration: integer('occupied_from_generation'),
     deliveredCutoffIdsJson: text('delivered_cutoff_ids_json'),
+    deliveredInstructionsSha256: text('delivered_instructions_sha256'),
     workspaceSyncJournalSeq: integer('workspace_sync_journal_seq').notNull().default(-1),
     updatedAt: text('updated_at').notNull(),
   },

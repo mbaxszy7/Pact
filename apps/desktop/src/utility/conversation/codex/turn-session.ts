@@ -90,6 +90,11 @@ import { NativeWorkingMemory } from '../native-working-memory'
 import { TurnResourceScope } from '../turn-resource-scope'
 import { extractCodexTokenUsage } from '../usage-metrics-normalizer'
 import { resolveCodexModelDefaults } from './connection-and-settings'
+import {
+  buildCodexLeadDeveloperInstructionsField,
+  createDeferredCodexLeadInstructionsRecorder,
+  syncCodexLeadDeveloperInstructions,
+} from './lead-instructions'
 import { CodexTurnNativeObserver } from './native-event-observer'
 import { openCodexThread, unsubscribeAndConfirmCodexThreadUnload } from './thread-open'
 import {
@@ -982,6 +987,7 @@ export class CodexTurnSession {
                       },
                       ...toolConfig.nativePolicy,
                       ...(input.model ? { model: input.model } : {}),
+                      ...buildCodexLeadDeveloperInstructionsField(input),
                     }
 
                     let forkResp: object
@@ -1379,7 +1385,23 @@ export class CodexTurnSession {
       if (!threadId) {
         throw new AgentExecutionError('protocol_error', 'Codex returned no Thread ID.', false)
       }
-      this.runtime.preflightPrompt({ ...input, nativeSessionId: threadId })
+      const confirmedThreadId = threadId
+      const leadSync = await syncCodexLeadDeveloperInstructions({
+        connection,
+        input: effectiveInput,
+        threadId: confirmedThreadId,
+        bindingGeneration: effectiveInput.bindingGeneration ?? 1,
+        wasExistingThread: Boolean(input.nativeSessionId),
+        timeoutMs: CODEX_THREAD_RPC_TIMEOUT_MS,
+        signal,
+        classifyRpcError: classifyCodexRpcError,
+      })
+      const recordDeferredLeadInstructions = createDeferredCodexLeadInstructionsRecorder(
+        effectiveInput,
+        confirmedThreadId,
+        leadSync,
+      )
+      this.runtime.preflightPrompt({ ...effectiveInput, nativeSessionId: confirmedThreadId })
       if (input.promptEnvelope.skillInvocation) {
         const selected = input.promptEnvelope.skillInvocation.bindings.filter(
           (entry) => entry.agentId === 'codex',
@@ -1449,6 +1471,7 @@ export class CodexTurnSession {
         modeEffort: modeConfiguration?.effort,
         serviceTier: speed.serviceTier,
         omitCompactRoster: !canDelegate,
+        leadInstructionFallbackText: leadSync.fallbackInputText,
       })
       const rootOperation = connection.requestOwned('turn/start', turnStartParams, {
         timeoutMs: Math.max(1, acceptanceDeadline - Date.now()),
@@ -1505,7 +1528,9 @@ export class CodexTurnSession {
             observer.maybeSettle()
             return
           }
-          observer.bindRootTurn(lateTurnId, 'late_ack')
+          if (observer.bindRootTurn(lateTurnId, 'late_ack')) {
+            recordDeferredLeadInstructions()
+          }
         },
       })
       rootTurnRequested = rootOperation.requestId !== null
@@ -1554,6 +1579,7 @@ export class CodexTurnSession {
           false,
         )
       }
+      recordDeferredLeadInstructions()
       const isTurnRootCurrent = () =>
         this.runtime.connection === nativeConnection &&
         nativeConnection.isOpen &&

@@ -355,6 +355,9 @@ export async function executeRecoverOccupiedNativeContext(
             effort: roleConfig.effort,
             permissionMode: roleConfig.permissionMode,
             readOnly: roleConfig.roleCapability === 'read_only',
+            ...(roleConfig.roleId === LEAD_ROLE_ID
+              ? { leadInstructions: roleConfig.instructions.trim() }
+              : {}),
             canDispatch: () =>
               !controller.signal.aborted &&
               validateRecoveryEligibility(core, input, targetRoleId, expectedNativeSessionId).ok,
