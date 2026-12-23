@@ -610,6 +610,16 @@ export async function runAgyAcpProbe<T>(request: AgyAcpProbeRequest<T>): Promise
       pending.clear()
     }
 
+    // Keep attached through stdin.end() in finally so a late EPIPE is absorbed cleanly.
+    const onStdinError = (error: Error): void => {
+      rejectAllPending(
+        new AgyProbeError('protocol', 'Antigravity ACP stdin failed.', undefined, {
+          cause: error,
+        }),
+      )
+    }
+    runningChild.stdin.on('error', onStdinError)
+
     const writeFrame = (payload: unknown): void => {
       if (transportClosed || runningChild.stdin.destroyed || !runningChild.stdin.writable) {
         throw new AgyProbeError('protocol', 'Antigravity ACP stdin is closed.')

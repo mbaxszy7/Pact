@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict'
 import { AsyncLocalStorage, createHook } from 'node:async_hooks'
-import { execFileSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import {
+  execFileSync,
+  spawn as spawnChildProcess,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process'
 import { getEventListeners, once } from 'node:events'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { NativeFrameWriteError, writeNativeFrame } from './conversation/native-frame-writer'
+import { runCodexInfoProbe } from './native-info-probe'
 import { OwnedProcessGroup, OwnedProcessIdentityError } from './owned-process-group'
+import { AgyProbeError, runAgyAcpProbe } from './runtime-preparation/agy-acp-probe'
 
 await import('../../../../tests/native/windows-process-owner-setup.js')
 
@@ -214,6 +221,45 @@ afterEach(async () => {
     directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
   )
 })
+
+function createBareProbe(options?: {
+  onCloseInput?: (() => void | Promise<void>) | undefined
+  emitStdinError?: Error | undefined
+}): OwnedProcessGroup {
+  const owner = new OwnedProcessGroup()
+  let spawned: ChildProcessWithoutNullStreams | undefined
+  let childClosed: Promise<unknown> | undefined
+  let released = false
+  vi.spyOn(owner, 'released', 'get').mockImplementation(() => released)
+  vi.spyOn(owner, 'spawn').mockImplementation((command, args, spawnOptions = {}) => {
+    const child = spawnChildProcess(
+      options?.emitStdinError ? process.execPath : command,
+      options?.emitStdinError ? ['-e', 'setInterval(()=>{},1000)'] : args,
+      {
+        ...spawnOptions,
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+      },
+    )
+    spawned = child
+    childClosed = once(child, 'close').catch(() => undefined)
+    if (options?.emitStdinError) {
+      const errorToEmit = options.emitStdinError
+      setImmediate(() => child.stdin.emit('error', errorToEmit))
+    }
+    return child
+  })
+  vi.spyOn(owner, 'close').mockImplementation(async () => {
+    await options?.onCloseInput?.()
+    if (spawned && spawned.exitCode === null && spawned.signalCode === null) {
+      spawned.kill('SIGKILL')
+    }
+    await childClosed
+    released = true
+  })
+  return owner
+}
 
 function timeoutCount(): number {
   return process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length
@@ -750,6 +796,177 @@ describe('Owned physical process groups', () => {
       await released
       expect(resolved).toBe(true)
       expect(fixture.owner.released).toBe(true)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'guards POSIX child.stdin errors across fast-exit writes while preserving writeNativeFrame error propagation',
+    async () => {
+      const uncaught: unknown[] = []
+      const onUncaught = (error: unknown): void => {
+        uncaught.push(error)
+      }
+      process.on('uncaughtException', onUncaught)
+      try {
+        for (let index = 0; index < 8; index++) {
+          const owner = new OwnedProcessGroup()
+          const child = owner.spawn('/bin/sh', ['-c', 'exit 2'])
+          expect(child.stdin.listenerCount('error')).toBe(1)
+          if (!child.stdin.destroyed) {
+            child.stdin.write('{"method":"initialize","id":0}\n')
+            child.stdin.end()
+          }
+          // oxlint-disable-next-line no-await-in-loop -- Reap each short-lived fixture before launching the next.
+          await once(child, 'close')
+          // oxlint-disable-next-line no-await-in-loop -- Verify each group releases cleanly.
+          await expect(owner.close()).resolves.toBeUndefined()
+        }
+
+        const fixture = await createFixture('normal')
+        const pipeFailure = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+        // Direct late stdin error on OwnedProcessGroup child must not become uncaughtException.
+        fixture.child.stdin.emit('error', pipeFailure)
+        expect(uncaught).toEqual([])
+
+        // writeNativeFrame must still observe the stdin error event and reject with NativeFrameWriteError.
+        const writeTask = writeNativeFrame(
+          fixture.child.stdin,
+          async function* () {
+            yield new Uint8Array([123])
+            await new Promise<void>((resolve) => setTimeout(resolve, 250))
+            yield new Uint8Array([125, 0x0a])
+          },
+          { onFirstWrite: () => undefined, deadlineMs: 2_000 },
+        )
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        fixture.child.stdin.emit('error', pipeFailure)
+        const writeError: unknown = await writeTask.then(
+          () => undefined,
+          (error: unknown) => error,
+        )
+        expect(writeError).toBeInstanceOf(NativeFrameWriteError)
+        expect(writeError).toMatchObject({
+          message: 'The native input pipe failed while writing a frame.',
+          possiblyWritten: true,
+        })
+        expect(uncaught).toEqual([])
+      } finally {
+        process.off('uncaughtException', onUncaught)
+      }
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'contains fast-exit stdin EPIPE in runCodexInfoProbe and runAgyAcpProbe even without OwnedProcessGroup stdin guards',
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'pact-probe-epipe-'))
+      directories.push(directory)
+      const fastExitBin = join(directory, 'fast-exit-cli')
+      await writeFile(fastExitBin, '#!/bin/sh\nexit 2\n', 'utf8')
+      await chmod(fastExitBin, 0o755)
+
+      const uncaught: unknown[] = []
+      const onUncaught = (error: unknown): void => {
+        uncaught.push(error)
+      }
+      process.on('uncaughtException', onUncaught)
+      try {
+        for (let index = 0; index < 8; index++) {
+          let fastExitError: unknown
+          // oxlint-disable-next-line no-await-in-loop -- Exercise sequential fast-exit Codex probe races.
+          const fallback = await runCodexInfoProbe<string>({
+            executablePath: fastExitBin,
+            workingDirectory: directory,
+            signal: new AbortController().signal,
+            timeoutMs: 1_000,
+            maxFrameBytes: 64 * 1024,
+            maxTotalBytes: 256 * 1024,
+            initializeParams: { clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' } },
+            ownProbe: (_signal, onCloseInput) => createBareProbe({ onCloseInput }),
+            inspect: async () => 'unexpected',
+            onFailure: (error) => {
+              fastExitError = error
+              return 'unavailable'
+            },
+          })
+          expect(fallback).toBe('unavailable')
+          expect(fastExitError).toBeInstanceOf(Error)
+          expect(fastExitError instanceof Error ? fastExitError.message : '').not.toMatch(
+            /timed out/iu,
+          )
+        }
+
+        // Also assert runCodexInfoProbe propagates asynchronous stdin EPIPE via setImmediate before exit.
+        const codexStdinFailure = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+        let observedCodexError: unknown
+        const codexFallback = await runCodexInfoProbe<string>({
+          executablePath: process.execPath,
+          workingDirectory: directory,
+          signal: new AbortController().signal,
+          timeoutMs: 1_000,
+          maxFrameBytes: 64 * 1024,
+          maxTotalBytes: 256 * 1024,
+          initializeParams: { clientInfo: { name: 'pact', title: 'Pact', version: '0.0.0' } },
+          ownProbe: (_signal, onCloseInput) =>
+            createBareProbe({ onCloseInput, emitStdinError: codexStdinFailure }),
+          inspect: async () => 'unexpected',
+          onFailure: (error) => {
+            observedCodexError = error
+            return 'stdin-failed'
+          },
+        })
+        expect(codexFallback).toBe('stdin-failed')
+        expect(observedCodexError).toBe(codexStdinFailure)
+
+        // Assert runAgyAcpProbe handles stdin EPIPE without uncaughtException or close_unconfirmed masking.
+        const agyStdinFailure = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+        let agyStdinArtifactRemoved: boolean | undefined
+        const agyStdinError: unknown = await runAgyAcpProbe({
+          executablePath: process.execPath,
+          timeoutMs: 1_000,
+          maxFrameBytes: 64 * 1024,
+          maxTotalBytes: 256 * 1024,
+          ownProbe: (_signal, onCloseInput) =>
+            createBareProbe({ onCloseInput, emitStdinError: agyStdinFailure }),
+          onProbeSettled: (_probe, _artifact, artifactRemoved) => {
+            agyStdinArtifactRemoved = artifactRemoved
+          },
+          inspectSession: async () => 'unreachable',
+        }).then(
+          () => undefined,
+          (error: unknown) => error,
+        )
+        expect(agyStdinError).toBeInstanceOf(AgyProbeError)
+        expect(agyStdinError).toMatchObject({
+          kind: 'protocol',
+          message: 'Antigravity ACP stdin failed.',
+          cause: agyStdinFailure,
+        })
+        expect(agyStdinArtifactRemoved).toBe(true)
+
+        let agyFastExitArtifactRemoved: boolean | undefined
+        const agyFastExitError: unknown = await runAgyAcpProbe({
+          executablePath: fastExitBin,
+          timeoutMs: 1_000,
+          maxFrameBytes: 64 * 1024,
+          maxTotalBytes: 256 * 1024,
+          ownProbe: (_signal, onCloseInput) => createBareProbe({ onCloseInput }),
+          onProbeSettled: (_probe, _artifact, artifactRemoved) => {
+            agyFastExitArtifactRemoved = artifactRemoved
+          },
+          inspectSession: async () => 'unreachable',
+        }).then(
+          () => undefined,
+          (error: unknown) => error,
+        )
+        expect(agyFastExitError).toBeInstanceOf(AgyProbeError)
+        expect(agyFastExitError).toMatchObject({ kind: 'protocol' })
+        expect(agyFastExitArtifactRemoved).toBe(true)
+
+        expect(uncaught).toEqual([])
+      } finally {
+        process.off('uncaughtException', onUncaught)
+      }
     },
   )
 })
