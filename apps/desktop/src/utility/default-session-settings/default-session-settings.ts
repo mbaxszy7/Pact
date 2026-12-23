@@ -1,5 +1,7 @@
 import type { ModelInfo } from '@anthropic-ai/claude-agent-sdk'
 
+import { isDeepStrictEqual } from 'node:util'
+
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
 
 import {
@@ -7,6 +9,7 @@ import {
   resolveConfiguredAgents,
   type AgentModelCatalog,
   type AgentModelOption,
+  type AppError,
   type DefaultSessionSettings as DefaultSessionSettingsValue,
   type DefaultSessionSettingsEditorState,
   type DefaultSessionSettingsSaveInput,
@@ -44,7 +47,10 @@ import {
   type AgyAcpRpcTransport,
   type UnconfirmedAgyProbeArtifact,
 } from '../runtime-preparation/agy-acp-probe'
-import { buildAgentDisabledError } from '../runtime-preparation/readiness-cache-store'
+import {
+  buildAgentDisabledError,
+  buildUnavailableRequiredAgentError,
+} from '../runtime-preparation/readiness-cache-store'
 import {
   type AgyReadinessSessionHook,
   runtimeAgentDisplayName,
@@ -125,9 +131,16 @@ interface CollectedEditorState {
 }
 
 interface CachedEditorStateEntry {
+  readonly agentsKey: string
+  readonly collectedSeq: number
   readonly expiresAtMs: number
   readonly state: CollectedEditorState
   readonly isAuto?: boolean
+}
+
+interface CatalogCacheHit {
+  readonly cacheKey: string
+  readonly agentsKey: string
 }
 
 const CATALOG_CACHE_TTL_MS = 30_000
@@ -153,6 +166,7 @@ export class DefaultSessionSettings {
   private readonly unconfirmedAgyProbeDirs = new Set<string>()
   private readonly catalogReads = new Map<string, InFlightCatalogRead>()
   private readonly completedCatalogs = new Map<string, CachedEditorStateEntry>()
+  private nextCollectedSeq = 1
   private readonly projectDefaultsEpochs = new Map<string, number>()
   private nextSubscriberSeq = 1
   private disposed = false
@@ -294,6 +308,112 @@ export class DefaultSessionSettings {
 
   effectiveDefaultPermissionMode(projectId: string): SessionPermissionMode | undefined {
     return this.repository.readEffectivePermissionMode(projectId).permissionMode
+  }
+
+  readCustomProjectDefaultsSnapshot(
+    projectId: string,
+    expected?: DefaultSessionSettingsState,
+  ): RpcResult<DefaultSessionSettingsState> {
+    const { mode, effective } = this.repository.readProjectDefaultsState(projectId)
+    if (
+      mode !== 'custom' ||
+      !effective?.settings ||
+      (expected &&
+        (effective.updatedAt !== expected.updatedAt ||
+          !isDeepStrictEqual(effective.settings, expected.settings)))
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'CONFLICT',
+          message: 'Project custom session defaults are no longer active.',
+          messageKey: 'session_create.error.project_defaults_inactive',
+        },
+      }
+    }
+    return { ok: true, value: effective }
+  }
+
+  async validateProjectDefaultsForQuickCreate(
+    projectId: string,
+  ): Promise<RpcResult<DefaultSessionSettingsState>> {
+    if (this.disposed || this.operations.size >= 4) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: this.disposed
+            ? 'Settings are shutting down.'
+            : 'Catalog capacity is unavailable.',
+        },
+      }
+    }
+
+    const controller = new AbortController()
+    const { promise: done, resolve: resolveDone } = Promise.withResolvers<void>()
+    const operation = { controller, done }
+    this.operations.add(operation)
+    try {
+      const snapshot = this.readCustomProjectDefaultsSnapshot(projectId)
+      if (!snapshot.ok) return snapshot
+      const { settings } = snapshot.value
+      const disabledAgent = this.findDisabledAgentForSettings(settings)
+      if (disabledAgent) {
+        return { ok: false, error: buildAgentDisabledError(disabledAgent, 'VALIDATION') }
+      }
+
+      const deadline = Date.now() + OPERATION_TIMEOUT_MS
+      await this.runtimePreparation.prepareEnvironment(controller.signal, deadline)
+      const leadFailure = await this.checkLeadReadiness(
+        settings.lead.agentId,
+        deadline,
+        controller.signal,
+      )
+      controller.signal.throwIfAborted()
+      if (leadFailure?.kind === 'probe_error') return { ok: false, error: leadFailure.error }
+      const liveDisabled = this.findDisabledAgentForSettings(settings)
+      if (liveDisabled) {
+        return { ok: false, error: buildAgentDisabledError(liveDisabled, 'VALIDATION') }
+      }
+      if (leadFailure) {
+        // A confirmed readiness failure precedes any write and permits remote form fallback.
+        return { ok: false, error: { ...leadFailure.error, code: 'VALIDATION' } }
+      }
+      return snapshot
+    } catch {
+      return {
+        ok: false,
+        error: this.disposed
+          ? { code: 'RUNTIME_UNAVAILABLE', message: 'Settings are shutting down.' }
+          : {
+              code: 'INTERNAL',
+              message: 'Project session defaults could not be validated.',
+              messageKey: 'session_create.error.project_defaults_validation_failed',
+            },
+      }
+    } finally {
+      this.operations.delete(operation)
+      resolveDone()
+    }
+  }
+
+  private async checkLeadReadiness(
+    agentId: RuntimeAgentId,
+    deadline: number,
+    signal?: AbortSignal,
+  ): Promise<{ kind: 'probe_error' | 'lead_unavailable'; error: AppError } | undefined> {
+    signal?.throwIfAborted()
+    if (this.disposed) throw new Error('Settings are shutting down.')
+    const readiness = await this.runtimePreparation.inspectReadiness(signal, [agentId], deadline)
+    signal?.throwIfAborted()
+    if (!readiness.ok) return { kind: 'probe_error', error: readiness.error }
+    if (this.disposed) throw new Error('Settings are shutting down.')
+    if (Date.now() >= deadline) throw new Error('The settings readiness deadline was reached.')
+    const lead = readiness.value.agents.find((agent) => agent.agentId === agentId)
+    if (lead?.enabled === false || lead?.state !== 'ready' || !lead.executablePath) {
+      return { kind: 'lead_unavailable', error: buildUnavailableRequiredAgentError(agentId, lead) }
+    }
+    return undefined
   }
 
   invalidateAutoCatalogCache(): void {
@@ -509,16 +629,48 @@ export class DefaultSessionSettings {
     settings: DefaultSessionSettingsValue | SessionSettingsSavePayload,
     workingDirectory: string,
     options?: {
+      readonly allowCache?: boolean
       readonly existingRoles?: readonly { readonly id: string; readonly agentId: RuntimeAgentId }[]
     },
   ): Promise<RpcResult<DefaultSessionSettingsEditorState>> {
     try {
       const configuredAgents = resolveConfiguredAgents(settings)
-      const { editorState, preparation } = await this.collectEditorState(
+      const deadlineAt = Date.now() + OPERATION_TIMEOUT_MS
+      let collected = await this.collectEditorState(
         workingDirectory,
         configuredAgents,
-        { allowCache: false },
+        options?.allowCache
+          ? { allowCache: true, allowCoveringCache: true, deadlineAt }
+          : { allowCache: false },
       )
+      const { cacheHit } = collected
+      let leadFailure = cacheHit
+        ? await this.checkLeadReadiness(settings.lead.agentId, deadlineAt)
+        : undefined
+      if (
+        cacheHit &&
+        this.runtimePreparation.catalogIdentity(workingDirectory, cacheHit.agentsKey) !==
+          cacheHit.cacheKey
+      ) {
+        // A Role's executable can change while the Lead check is pending. Refresh once.
+        if (Date.now() >= deadlineAt) throw new Error('The settings catalog deadline was reached.')
+        collected = await this.collectEditorState(workingDirectory, configuredAgents, {
+          allowCache: false,
+          deadlineAt,
+        })
+        if (Date.now() >= deadlineAt) throw new Error('The settings catalog deadline was reached.')
+        const lead = collected.preparation.agents.find(
+          (agent) => agent.agentId === settings.lead.agentId,
+        )
+        leadFailure =
+          lead?.enabled !== false && lead?.state === 'ready' && Boolean(lead.executablePath)
+            ? undefined
+            : {
+                kind: 'lead_unavailable',
+                error: buildUnavailableRequiredAgentError(settings.lead.agentId, lead),
+              }
+      }
+      const { editorState, preparation } = collected
       const disabledAgent = DefaultSessionSettings.findDisabledAgentInSettings(
         settings,
         preparation,
@@ -549,6 +701,7 @@ export class DefaultSessionSettings {
       if (liveDisabled) {
         return { ok: false, error: buildAgentDisabledError(liveDisabled, 'VALIDATION') }
       }
+      if (leadFailure) return { ok: false, error: leadFailure.error }
       return { ok: true, value: editorState }
     } catch {
       return {
@@ -621,10 +774,11 @@ export class DefaultSessionSettings {
     options?: {
       scopeKey?: string
       allowCache?: boolean
+      allowCoveringCache?: boolean
       deadlineAt?: number
       projectId?: string
     },
-  ): Promise<CollectedEditorState> {
+  ): Promise<CollectedEditorState & { readonly cacheHit?: CatalogCacheHit }> {
     const deadline =
       options?.deadlineAt !== undefined
         ? Math.min(options.deadlineAt, Date.now() + OPERATION_TIMEOUT_MS)
@@ -710,10 +864,16 @@ export class DefaultSessionSettings {
 
     const key = this.runtimePreparation.catalogIdentity(workingDirectory, agentsKey)
     if (options?.allowCache) {
-      const cached = this.readCompletedCatalogCache(key, projectId)
+      const cached = this.readCompletedCatalogCache(
+        key,
+        workingDirectory,
+        projectId,
+        options.allowCoveringCache ? effectiveAgents : undefined,
+      )
       if (cached) {
         this.pruneScopeState(scopeKey, scopeState)
-        return cached
+        const { state, ...cacheHit } = cached
+        return { ...state, cacheHit }
       }
     }
 
@@ -755,7 +915,7 @@ export class DefaultSessionSettings {
         if (this.runtimePreparation.catalogIdentity(workingDirectory, agentsKey) !== key) {
           throw new Error('The native model catalog configuration changed during discovery.')
         }
-        this.writeCompletedCatalogCache(key, result, requestedAgents === undefined)
+        this.writeCompletedCatalogCache(key, agentsKey, result, requestedAgents === undefined)
         return result
       })
       const createdRead: InFlightCatalogRead = {
@@ -864,22 +1024,47 @@ export class DefaultSessionSettings {
 
   private readCompletedCatalogCache(
     key: string,
+    workingDirectory: string,
     projectId?: string,
-  ): CollectedEditorState | undefined {
+    coveringAgents?: readonly RuntimeAgentId[],
+  ): (CatalogCacheHit & { readonly state: CollectedEditorState }) | undefined {
     const nowMs = Date.now()
     for (const [entryKey, entry] of this.completedCatalogs) {
       if (entry.expiresAtMs <= nowMs) this.completedCatalogs.delete(entryKey)
     }
-    const hit = this.completedCatalogs.get(key)
+    let hitKey = key
+    let hit = this.completedCatalogs.get(key)
+    if (!hit && coveringAgents?.length) {
+      // LRU promotions change eviction order, not when a catalog was collected.
+      for (const [entryKey, entry] of this.completedCatalogs) {
+        if (
+          (!hit || entry.collectedSeq > hit.collectedSeq) &&
+          coveringAgents.every(
+            (id) =>
+              entry.state.requestedAgents.includes(id) &&
+              entry.state.editorState.modelCatalogs[id]?.status === 'available',
+          ) &&
+          this.runtimePreparation.catalogIdentity(workingDirectory, entry.agentsKey) === entryKey
+        ) {
+          hitKey = entryKey
+          hit = entry
+        }
+      }
+    }
     if (!hit) return undefined
-    // Refresh LRU order.
-    this.completedCatalogs.delete(key)
-    this.completedCatalogs.set(key, hit)
-    return this.rebindCollectedState(hit.state, projectId)
+    // Promote the original entry without aliasing it or renewing its TTL.
+    this.completedCatalogs.delete(hitKey)
+    this.completedCatalogs.set(hitKey, hit)
+    return {
+      state: this.rebindCollectedState(hit.state, projectId),
+      cacheKey: hitKey,
+      agentsKey: hit.agentsKey,
+    }
   }
 
   private writeCompletedCatalogCache(
     key: string,
+    agentsKey: string,
     state: CollectedEditorState,
     isAuto = false,
   ): void {
@@ -891,6 +1076,8 @@ export class DefaultSessionSettings {
     }
     this.completedCatalogs.delete(key)
     this.completedCatalogs.set(key, {
+      agentsKey,
+      collectedSeq: this.nextCollectedSeq++,
       expiresAtMs: Date.now() + CATALOG_CACHE_TTL_MS,
       state,
       ...(isAuto ? { isAuto: true } : {}),

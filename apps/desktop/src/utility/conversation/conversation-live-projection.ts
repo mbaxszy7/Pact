@@ -50,17 +50,22 @@ function isPendingNonBackgroundDrain(run: AgentRun, stopRequested = false): bool
   return stopRequested
 }
 
+type PreparingReason = 'dispatch' | 'occupied_wait'
+
 /** Runtime-only message, catalog and issue projections share the same live observations. */
 export class ConversationLiveProjection {
   private readonly projectedLiveBackgroundQueuedHint = new Map<string, boolean>()
-  private readonly preparingRunIds = new Map<string, string>()
+  private readonly preparingRunIds = new Map<
+    string,
+    { sessionId: string; reasons: Set<PreparingReason> }
+  >()
 
   constructor(private readonly core: ConversationRuntimeCore) {}
 
   clearSession(sessionId: string): void {
     this.projectedLiveBackgroundQueuedHint.delete(sessionId)
-    for (const [runId, ownerSessionId] of this.preparingRunIds) {
-      if (ownerSessionId === sessionId) {
+    for (const [runId, entry] of this.preparingRunIds) {
+      if (entry.sessionId === sessionId) {
         this.preparingRunIds.delete(runId)
       }
     }
@@ -71,19 +76,41 @@ export class ConversationLiveProjection {
     this.projectedLiveBackgroundQueuedHint.clear()
   }
 
-  setRunPreparing(sessionId: string, runId: string, active: boolean): void {
-    const had = this.preparingRunIds.has(runId)
-    if (active === had) return
-    if (active) {
-      while (this.preparingRunIds.size >= 32) {
-        const oldest = this.preparingRunIds.keys().next().value
-        if (!oldest) break
-        this.preparingRunIds.delete(oldest)
+  setRunPreparing(
+    sessionId: string,
+    runId: string,
+    preparing: boolean,
+    reason: PreparingReason,
+  ): void {
+    const entry = this.preparingRunIds.get(runId)
+    if (entry && entry.sessionId !== sessionId) return
+    if (!preparing) {
+      if (entry?.reasons.delete(reason) && entry.reasons.size === 0) {
+        this.clearRunPreparing(sessionId, runId)
       }
-      this.preparingRunIds.set(runId, sessionId)
-    } else {
-      this.preparingRunIds.delete(runId)
+      return
     }
+    if (this.core.disposed) return
+    if (entry) {
+      entry.reasons.add(reason)
+      return
+    }
+    while (this.preparingRunIds.size >= 32) {
+      const oldest = this.preparingRunIds.keys().next().value
+      if (!oldest) break
+      this.preparingRunIds.delete(oldest)
+    }
+    this.preparingRunIds.set(runId, { sessionId, reasons: new Set([reason]) })
+    this.publishPreparingChange(sessionId, runId)
+  }
+
+  clearRunPreparing(sessionId: string, runId: string): void {
+    if (this.preparingRunIds.get(runId)?.sessionId !== sessionId) return
+    this.preparingRunIds.delete(runId)
+    this.publishPreparingChange(sessionId, runId)
+  }
+
+  private publishPreparingChange(sessionId: string, runId: string): void {
     if (!this.core.disposed) {
       try {
         this.core.publish(
@@ -97,7 +124,11 @@ export class ConversationLiveProjection {
   }
 
   private decorateRun(run: AgentRun | undefined): void {
-    if (run && this.preparingRunIds.has(run.id)) {
+    if (
+      run &&
+      this.preparingRunIds.has(run.id) &&
+      (run.status === 'starting' || run.status === 'running' || run.status === 'recovering')
+    ) {
       run.preparing = true
     }
   }

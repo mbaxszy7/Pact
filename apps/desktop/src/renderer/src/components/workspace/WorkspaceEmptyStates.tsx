@@ -78,11 +78,13 @@ export function ProjectEmptyState({
 
 export function ProjectReadyState({
   project,
+  creating = false,
   error,
   onCreate,
   onRetry,
 }: {
   project: Project
+  creating?: boolean | undefined
   error?: string | undefined
   onCreate: () => void
   onRetry: () => void
@@ -110,9 +112,20 @@ export function ProjectReadyState({
           {t('workspace.ready.subtitle')}
         </p>
         {error ? <ErrorNotice message={error} onRetry={onRetry} /> : null}
-        <button className="primary-action-button mt-section" type="button" onClick={onCreate}>
-          <Plus aria-hidden="true" className="size-4" strokeWidth={1.8} />
-          {t('workspace.ready.new_session')}
+        <button
+          className="primary-action-button mt-section"
+          type="button"
+          disabled={creating}
+          data-busy={creating}
+          aria-busy={creating}
+          onClick={onCreate}
+        >
+          {creating ? (
+            <span className="primary-action-spinner" aria-hidden="true" />
+          ) : (
+            <Plus aria-hidden="true" className="size-4" strokeWidth={1.8} />
+          )}
+          {creating ? t('workspace.ready.creating_session') : t('workspace.ready.new_session')}
         </button>
       </div>
     </main>

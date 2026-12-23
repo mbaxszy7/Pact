@@ -18,7 +18,7 @@ import { diagnosticEventSchema } from '@pact/contracts/diagnostics'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { AgentExecutionError, classifyAgentError } from './agent-execution-error'
-import { AgentStreamBuffer } from './agent-stream-buffer'
+import { AgentStreamBuffer, type StreamCommitClock } from './agent-stream-buffer'
 import { NativeWorkingMemory, type NativeMemoryReservation } from './native-working-memory'
 
 export function recordProtocolAnomaly(
@@ -128,6 +128,7 @@ export class RunOutputArchiver {
   readonly archiveMemory = new NativeWorkingMemory()
   readonly foregroundBuffer: AgentStreamBuffer
 
+  private readonly commitClock: StreamCommitClock = { lastCommitAtMs: undefined }
   private archiveBufferValue: AgentStreamBuffer | undefined
   private archiveTailValue: Promise<void> | undefined
   private archivePendingValue = 0
@@ -147,6 +148,7 @@ export class RunOutputArchiver {
       (error) => {
         this.markAborted(error)
       },
+      { leadingEdge: true, commitClock: this.commitClock },
     )
   }
 
@@ -348,6 +350,7 @@ export class RunOutputArchiver {
           (error) => {
             this.markAborted(error)
           },
+          { commitClock: this.commitClock },
         )
         this.archiveBufferValue.push(fact)
         return

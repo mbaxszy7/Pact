@@ -466,17 +466,39 @@ describe('RunOutputArchiver deterministic single-writer invariants', () => {
         type: 'text.delta',
         turnId: 'turn-1',
         outputId: 'out-1',
+        text: 'leading delta',
+      },
+      'foreground',
+    )
+    await shutdownArchiver.admitEvent(
+      {
+        agentId: 'codex',
+        type: 'text.delta',
+        turnId: 'turn-1',
+        outputId: 'out-1',
         text: 'tail before 250ms checkpoint',
       },
       'foreground',
     )
+    expect(shutdownArchiver.foregroundBuffer.diagnostics().pendingItems).toBe(1)
     disposed = true
     expect(shutdownArchiver.foregroundBuffer.dispose()).toBe(true)
-    expect(batchFlags).toEqual([false])
+    expect(batchFlags).toEqual([false, false])
 
-    // 2. S1-F6: archive buffer commits seq N via capacity before 75ms timer; foreground flushes seq N+1;
-    //    published order across progress patches is strictly ascending [N, N+1].
+    // 2. S1-F6: after the leading-edge foreground delta commits seq 1, a cooldown foreground delta stays
+    //    pending while archive commits seq 2 via capacity before 75ms timer; foreground then flushes seq 3;
+    //    published order across progress patches is strictly ascending [1, 2, 3].
     const orderHarness = createHarness({ seed: 20_004 })
+    await orderHarness.archiver.admitEvent(
+      {
+        agentId: 'codex',
+        type: 'text.delta',
+        turnId: 'turn-1',
+        outputId: 'out-cap',
+        text: 'fg-leading',
+      },
+      'foreground',
+    )
     await orderHarness.archiver.admitEvent(
       {
         agentId: 'codex',
@@ -495,12 +517,12 @@ describe('RunOutputArchiver deterministic single-writer invariants', () => {
       outputId: 'out-cap',
       text: 'a'.repeat(CONVERSATION_STREAM_BATCH_BYTES + 2048),
     })
-    expect(orderHarness.archiver.archiveBuffer?.peekNextCommittedSequence()).toBe(1)
+    expect(orderHarness.archiver.archiveBuffer?.peekNextCommittedSequence()).toBe(2)
     // Force foreground flush BEFORE archive's 75ms visible timer fires.
     orderHarness.archiver.foregroundBuffer.flush()
     orderHarness.archiver.dispose()
     const publishedSeqs = orderHarness.publishedLabels.map((l) => Number(l.split(':')[0]))
-    expect(publishedSeqs.length).toBeGreaterThanOrEqual(2)
+    expect(publishedSeqs.length).toBeGreaterThanOrEqual(3)
     expect(publishedSeqs).toEqual([...publishedSeqs].toSorted((a, b) => a - b))
   })
 })

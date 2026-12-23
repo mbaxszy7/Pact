@@ -459,4 +459,46 @@ it('enforces redacted settlement metadata and fanoutTelemetry partial+blocked <=
       },
     }).success,
   ).toBe(false)
+
+  // R10: sendTiming strictly accepts bounded non-negative int durations and rejects unknown/invalid fields.
+  expect(
+    diagnosticEventSchema.safeParse({
+      operation: 'send',
+      scope: 'run',
+      phase: 'completed',
+      sendTiming: {
+        freshnessMs: 2,
+        writesStartMs: 45,
+        adapterMs: 12,
+        turnStartedMs: 90,
+        firstDeltaMs: 240,
+      },
+    }).success,
+  ).toBe(true)
+  expect(
+    diagnosticEventSchema.safeParse({
+      operation: 'send',
+      scope: 'run',
+      phase: 'completed',
+      sendTiming: {
+        freshnessMs: 0,
+        readOnlyBaselineMs: 15,
+      },
+    }).success,
+  ).toBe(true)
+  for (const invalidSendTiming of [
+    { freshnessMs: -1 },
+    { writesStartMs: 12.5 },
+    { firstDeltaMs: '100' },
+    { extraField: 1 },
+  ]) {
+    expect(
+      diagnosticEventSchema.safeParse({
+        operation: 'send',
+        scope: 'run',
+        phase: 'completed',
+        sendTiming: invalidSendTiming,
+      }).success,
+    ).toBe(false)
+  }
 })

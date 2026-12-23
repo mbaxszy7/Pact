@@ -68,6 +68,17 @@ const INITIAL_CATALOG_DEADLINE_MS = 30_000
 const LOAD_MORE_DEADLINE_MS = 10_000
 const MAX_LOAD_MORE_PAGES = Math.ceil(20_000 / SESSION_CATALOG_PAGE_ITEMS) + 1
 const MAX_PINNED_PAGES = Math.ceil(MAX_PINNED_SESSIONS_PER_PROJECT / SESSION_CATALOG_PAGE_ITEMS) + 1
+const MAX_PENDING_UNCONFIRMED_CREATES = 8
+
+interface PendingUnconfirmedCreate {
+  readonly hostKey: string
+  readonly projectId: string
+  readonly sessionId: string
+  readonly groupId?: string | undefined
+  readonly kind: 'quick' | 'explicit'
+  readonly saveAsProjectDefaults?: boolean | undefined
+  readonly intentSignature: string
+}
 
 type ReadPriority = 'startup' | 'visible' | 'explicit'
 type QueuedRead = { run: () => void; cancel: () => void }
@@ -128,7 +139,47 @@ export interface SessionCreateOptions {
   saveAsProjectDefaults?: boolean | undefined
   confirmedFullAccess?: boolean | undefined
   targetHostKey?: string | undefined
+  isCurrent?: (() => boolean) | undefined
 }
+
+export interface QuickCreatingTarget {
+  readonly projectId: string
+  readonly groupId?: string | undefined
+  readonly hostKey: string
+}
+
+export interface PrepareCreationOptions {
+  readonly preserveActionError?: boolean | undefined
+  readonly isCurrent?: (() => boolean) | undefined
+}
+
+export interface QuickCreateSessionOptions {
+  readonly targetHostKey?: string | undefined
+  readonly isCurrent?: (() => boolean) | undefined
+}
+
+export type SessionQuickCreateFailureReason =
+  | 'busy'
+  | 'legacy_remote_protocol'
+  | 'host_switched'
+  | 'conflict'
+  | 'uncertain'
+  | 'error'
+
+class SwitchedHostReadbackError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SwitchedHostReadbackError'
+  }
+}
+
+export type SessionQuickCreateOutcome =
+  | { readonly ok: true; readonly session: CollaborationSession }
+  | {
+      readonly ok: false
+      readonly reason: SessionQuickCreateFailureReason
+      readonly error?: AppError | Error | string | undefined
+    }
 
 export interface SessionWorkspaceFlow {
   savePermission(input: SessionPermissionSaveInput): Promise<boolean>
@@ -144,6 +195,7 @@ export interface SessionWorkspaceFlow {
   restoringSessionId: string | undefined
   pinningSessionId: string | undefined
   error: string | undefined
+  isWriteBusy?: (() => boolean) | undefined
   retry(): void
   setVisibleWindows(keys: ReadonlySet<string>): void
   retainSelected(sessionId: string | undefined): void
@@ -169,6 +221,7 @@ export interface SessionWorkspaceFlow {
   prepareCreation(
     projectId: string,
     targetHostKey?: string,
+    options?: PrepareCreationOptions,
   ): Promise<DefaultSessionSettingsEditorState | undefined>
   create(
     projectId: string,
@@ -178,6 +231,11 @@ export interface SessionWorkspaceFlow {
     onWorktreeNotice?: (message: string) => void,
     options?: SessionCreateOptions,
   ): Promise<CollaborationSession | undefined>
+  createWithProjectDefaults(
+    projectId: string,
+    groupId?: string,
+    options?: QuickCreateSessionOptions,
+  ): Promise<SessionQuickCreateOutcome>
   setPinned(sessionId: string, pinned: boolean): Promise<SessionPinOutcome | undefined>
   rename(sessionId: string, title: string): Promise<boolean>
   archive(
@@ -217,6 +275,7 @@ export interface SessionWorkspaceFlow {
 export interface SessionWorkspaceRemoteRouting {
   readonly isRemoteActive: boolean
   readonly activeHostKey: string
+  readonly getActiveHostKey?: (() => string) | undefined
   readonly onRemoteSessionChange: (session: CollaborationSession, targetHostId?: string) => void
   readonly onRemoteCatalogChange?: (
     change: SessionCatalogChange,
@@ -246,7 +305,10 @@ export function useSessionWorkspace(
   useLayoutEffect(() => {
     remoteRoutingRef.current = remoteRouting
   }, [remoteRouting])
-  const currentHostKey = (): string => remoteRoutingRef.current?.activeHostKey ?? 'local'
+  const currentHostKey = (): string =>
+    remoteRoutingRef.current?.getActiveHostKey?.() ??
+    remoteRoutingRef.current?.activeHostKey ??
+    'local'
   const applyCatalogChange = (
     change: SessionCatalogChange,
     originHostKey?: string,
@@ -278,6 +340,37 @@ export function useSessionWorkspace(
   const visible = useRef<ReadonlySet<string>>(new Set())
   const writePending = useRef(false)
   const checkWrite = useRef<(() => void) | undefined>(undefined)
+  const readbackSeqRef = useRef(0)
+  const activeReadbackIdRef = useRef<number | undefined>(undefined)
+  const activeReadbackHostKeyRef = useRef<string | undefined>(undefined)
+  const activeReadbackCancelRef = useRef<(() => void) | undefined>(undefined)
+  const pendingUnconfirmedCreatesRef = useRef<Map<string, PendingUnconfirmedCreate>>(new Map())
+  const observedActiveHostKey = remoteRouting?.activeHostKey ?? 'local'
+  useEffect(() => {
+    if (
+      activeReadbackHostKeyRef.current !== undefined &&
+      activeReadbackHostKeyRef.current !== observedActiveHostKey
+    ) {
+      activeReadbackCancelRef.current?.()
+    }
+  }, [observedActiveHostKey])
+  const recordUnconfirmedCreate = (entry: PendingUnconfirmedCreate): void => {
+    const key = `${entry.hostKey}\0${entry.projectId}`
+    pendingUnconfirmedCreatesRef.current.set(key, entry)
+  }
+  const syncSavedProjectDefaults = (projectId: string, originHostKey: string): void => {
+    if (originHostKey.startsWith('remote:')) {
+      remoteRoutingRef.current?.onRemoteProjectDefaultsSaved?.(
+        originHostKey.slice('remote:'.length),
+        projectId,
+      )
+    } else {
+      void queryClient.invalidateQueries({ queryKey: projectCatalogQueryKeys.catalog })
+      void queryClient.invalidateQueries({
+        queryKey: sessionWorkspaceQueryKeys.creation(projectId),
+      })
+    }
+  }
   const projectSignatureRef = useRef<string | undefined>(undefined)
   const projectSignature = projects?.map((project) => project.id).join(':')
   const activeProjects = useRef(new Set<string>())
@@ -646,38 +739,65 @@ export function useSessionWorkspace(
     new Promise<T>((resolve, reject) => {
       const startedHostKey = originHostKey ?? currentHostKey()
       const startedRemote = startedHostKey.startsWith('remote:')
+      const enforceHostOwnership = startedRemote || originHostKey !== undefined
+      const readbackId = ++readbackSeqRef.current
+      let settled = false
       let checking = false
       let recoverRuntime = false
-      const check = (): void => {
-        if (checking) return
-        // A write's readback MUST NEVER query a different host or trigger local recovery for a remote write.
-        const activeKey = currentHostKey()
-        if ((startedRemote || originHostKey !== undefined) && activeKey !== startedHostKey) {
-          checkWrite.current = undefined
+      const clearOwnerRefs = (): void => {
+        if (activeReadbackIdRef.current !== readbackId) return
+        activeReadbackIdRef.current = undefined
+        activeReadbackHostKeyRef.current = undefined
+        activeReadbackCancelRef.current = undefined
+        checkWrite.current = undefined
+      }
+      const isOwner = (): boolean =>
+        !settled &&
+        activeReadbackIdRef.current === readbackId &&
+        (!enforceHostOwnership || currentHostKey() === startedHostKey)
+      const cancelForHostSwitch = (): void => {
+        if (settled) return
+        settled = true
+        if (activeReadbackIdRef.current === readbackId) {
+          clearOwnerRefs()
           setCheckingWrite(false)
           setActionError(undefined)
-          reject(new Error(t('remote_control.error.switched_host')))
+        }
+        reject(new SwitchedHostReadbackError(t('remote_control.error.switched_host')))
+      }
+      const check = (): void => {
+        if (settled || checking) return
+        // A write's readback MUST NEVER query a different host or trigger local recovery for a remote write.
+        if (!isOwner()) {
+          cancelForHostSwitch()
           return
         }
         checking = true
         const inspect = async (): Promise<T | undefined> => {
           if (recoverRuntime && !startedRemote) {
             unwrapRpcResult(await window.pact.recoverSessionOrganization())
+            if (!isOwner()) return undefined
             onUtilityRecovered()
           }
           recoverRuntime = false
+          if (!isOwner()) return undefined
           return readback()
         }
         void inspect()
           .then(
             (value) => {
+              if (!isOwner()) {
+                cancelForHostSwitch()
+                return undefined
+              }
               if (value === undefined) {
                 setCheckingWrite(true)
                 setActionError(
                   'The save result is pending. Check the saved state before another change.',
                 )
               } else {
-                checkWrite.current = undefined
+                settled = true
+                clearOwnerRefs()
                 setCheckingWrite(false)
                 setActionError(undefined)
                 resolve(value)
@@ -685,6 +805,10 @@ export function useSessionWorkspace(
               return undefined
             },
             (failure: unknown) => {
+              if (!isOwner()) {
+                cancelForHostSwitch()
+                return
+              }
               setCheckingWrite(true)
               recoverRuntime =
                 !startedRemote &&
@@ -701,6 +825,9 @@ export function useSessionWorkspace(
             checking = false
           })
       }
+      activeReadbackIdRef.current = readbackId
+      activeReadbackHostKeyRef.current = enforceHostOwnership ? startedHostKey : undefined
+      activeReadbackCancelRef.current = cancelForHostSwitch
       checkWrite.current = check
       check()
     })
@@ -708,8 +835,11 @@ export function useSessionWorkspace(
   const prepareCreation = async (
     projectId: string,
     targetHostKey?: string,
+    options?: PrepareCreationOptions,
   ): Promise<DefaultSessionSettingsEditorState | undefined> => {
-    setActionError(undefined)
+    if (!options?.preserveActionError) {
+      setActionError(undefined)
+    }
     const isRemote = Boolean(targetHostKey?.startsWith('remote:'))
     try {
       const prepared = unwrapRpcResult(
@@ -722,30 +852,112 @@ export function useSessionWorkspace(
       }
       return prepared
     } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : 'Session settings could not be loaded.',
-      )
+      if (options?.isCurrent && !options.isCurrent()) {
+        return undefined
+      }
+      const nextError = error instanceof Error ? error : 'Session settings could not be loaded.'
+      if (options?.preserveActionError) {
+        setActionError((current) => current ?? nextError)
+      } else {
+        setActionError(nextError)
+      }
       return undefined
     }
   }
 
-  const create = async (
+  const runCreateSession = async (
+    mode:
+      | { readonly kind: 'quick'; readonly options?: QuickCreateSessionOptions | undefined }
+      | {
+          readonly kind: 'explicit'
+          readonly settings: DefaultSessionSettings
+          readonly worktree?: SessionCreateWorktreeInput | undefined
+          readonly onWorktreeNotice?: ((message: string) => void) | undefined
+          readonly options?: SessionCreateOptions | undefined
+        },
     projectId: string,
-    settings: DefaultSessionSettings,
     groupId?: string,
-    worktree?: SessionCreateWorktreeInput,
-    onWorktreeNotice?: (message: string) => void,
-    options?: SessionCreateOptions,
-  ): Promise<CollaborationSession | undefined> => {
-    if (writePending.current) return undefined
+  ): Promise<SessionQuickCreateOutcome> => {
+    if (writePending.current) return { ok: false, reason: 'busy' }
     writePending.current = true
     setCreating(true)
     setActionError(undefined)
-    const originHostKey = options?.targetHostKey ?? 'local'
+    const originHostKey =
+      (mode.kind === 'quick' ? mode.options?.targetHostKey : mode.options?.targetHostKey) ?? 'local'
     const isRemoteTarget = originHostKey.startsWith('remote:')
     const remoteHostId = isRemoteTarget ? originHostKey.slice('remote:'.length) : undefined
-    const sessionId = crypto.randomUUID()
+    const isCurrent = mode.kind === 'quick' ? mode.options?.isCurrent : mode.options?.isCurrent
+    const saveAsProjectDefaults =
+      mode.kind === 'explicit' ? Boolean(mode.options?.saveAsProjectDefaults) : false
+    const currentIntentSignature =
+      mode.kind === 'quick'
+        ? `quick:${groupId ?? ''}`
+        : `explicit:${groupId ?? ''}:${JSON.stringify(mode.settings)}:${JSON.stringify(mode.worktree ?? null)}:${Boolean(mode.options?.confirmedFullAccess)}:${saveAsProjectDefaults}`
+    const unconfirmedKey = `${originHostKey}\0${projectId}`
+    let failureReason: SessionQuickCreateFailureReason = 'error'
     try {
+      const priorUnconfirmed = pendingUnconfirmedCreatesRef.current.get(unconfirmedKey)
+      if (priorUnconfirmed) {
+        failureReason = 'uncertain'
+        const verified = await waitForReadback(async () => {
+          const value = unwrapRpcResult(
+            await window.pact.getSessionCreationState({
+              projectId,
+              sessionId: priorUnconfirmed.sessionId,
+              ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
+            }),
+          )
+          return value.state === 'pending' ? undefined : value
+        }, originHostKey)
+        pendingUnconfirmedCreatesRef.current.delete(unconfirmedKey)
+        if (verified.state === 'present') {
+          if (
+            verified.session.id !== priorUnconfirmed.sessionId ||
+            verified.session.projectId !== projectId
+          ) {
+            throw new Error('The saved Session does not match the requested identity.')
+          }
+          const recoveredChange: SessionCatalogChange = {
+            kind: 'change',
+            revision: verified.catalogRevision,
+            groupRevision: verified.revision,
+            session: verified.session,
+          }
+          applyCatalogChange(recoveredChange, originHostKey, { allowInsert: true })
+          if (priorUnconfirmed.saveAsProjectDefaults) {
+            syncSavedProjectDefaults(projectId, originHostKey)
+          }
+          if (priorUnconfirmed.intentSignature === currentIntentSignature) {
+            return { ok: true, session: recoveredChange.session }
+          }
+          throw new RpcError({
+            code: 'CONFLICT',
+            message:
+              'A previous unconfirmed Session was recovered and added to the sidebar. Review it or try creating again.',
+            messageKey: 'session_create.error.previous_create_recovered',
+          })
+        }
+        if (originHostKey !== currentHostKey()) {
+          return { ok: false, reason: 'host_switched' }
+        }
+        if (isCurrent && !isCurrent()) {
+          return { ok: false, reason: 'uncertain' }
+        }
+        failureReason = 'error'
+      }
+      if (
+        !pendingUnconfirmedCreatesRef.current.has(unconfirmedKey) &&
+        pendingUnconfirmedCreatesRef.current.size >= MAX_PENDING_UNCONFIRMED_CREATES
+      ) {
+        failureReason = 'uncertain'
+        throw new RpcError({
+          code: 'CONFLICT',
+          message:
+            'Too many unconfirmed Session creations are pending verification. Check an existing project before creating another Session.',
+          messageKey: 'session_create.error.unconfirmed_capacity_reached',
+        })
+      }
+      const sessionId = crypto.randomUUID()
       let expectedGroupRevision: number | undefined
       if (groupId) {
         if (isRemoteTarget && remoteHostId) {
@@ -758,6 +970,12 @@ export function useSessionWorkspace(
               projectId,
               targetHostKey: originHostKey,
             })
+            if (originHostKey !== currentHostKey()) {
+              return { ok: false, reason: 'host_switched' }
+            }
+            if (isCurrent && !isCurrent()) {
+              return { ok: false, reason: 'uncertain' }
+            }
             if (page.ok) expectedGroupRevision = page.value.revision
           }
         } else {
@@ -767,22 +985,58 @@ export function useSessionWorkspace(
           throw new Error('Load the group before creating a Session.')
         }
       }
-      const result = await window.pact.createSession({
-        projectId,
-        sessionId,
-        settings,
-        groupId,
-        expectedGroupRevision,
-        ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
-        ...(options?.confirmedFullAccess ? { confirmedFullAccess: true } : {}),
-        ...(options?.saveAsProjectDefaults ? { saveAsProjectDefaults: true } : {}),
-        ...(worktree ? { worktree } : {}),
-      })
+      const result = await window.pact.createSession(
+        mode.kind === 'quick'
+          ? {
+              projectId,
+              sessionId,
+              useProjectDefaults: true,
+              groupId,
+              expectedGroupRevision,
+              ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
+            }
+          : {
+              projectId,
+              sessionId,
+              settings: mode.settings,
+              groupId,
+              expectedGroupRevision,
+              ...(isRemoteTarget ? { targetHostKey: originHostKey } : {}),
+              ...(mode.options?.confirmedFullAccess ? { confirmedFullAccess: true } : {}),
+              ...(mode.options?.saveAsProjectDefaults ? { saveAsProjectDefaults: true } : {}),
+              ...(mode.worktree ? { worktree: mode.worktree } : {}),
+            },
+      )
       let change: SessionCatalogChange
       if (result.ok) change = result.value
       else {
-        if (result.error.code !== 'UNCERTAIN' && result.error.code !== 'CONFLICT')
+        if (result.error.code === 'UNCERTAIN' || result.error.code === 'CONFLICT') {
+          recordUnconfirmedCreate({
+            hostKey: originHostKey,
+            projectId,
+            sessionId,
+            groupId,
+            kind: mode.kind,
+            ...(saveAsProjectDefaults ? { saveAsProjectDefaults: true } : {}),
+            intentSignature: currentIntentSignature,
+          })
+        }
+        if (originHostKey !== currentHostKey()) {
+          return { ok: false, reason: 'host_switched' }
+        }
+        if (
+          mode.kind === 'quick' &&
+          isRemoteTarget &&
+          result.error.code === 'VALIDATION' &&
+          result.error.message === 'Invalid create session input.'
+        ) {
+          return { ok: false, reason: 'legacy_remote_protocol', error: result.error }
+        }
+        if (result.error.code !== 'UNCERTAIN' && result.error.code !== 'CONFLICT') {
+          failureReason = 'error'
           throw new RpcError(result.error)
+        }
+        failureReason = result.error.code === 'UNCERTAIN' ? 'uncertain' : 'conflict'
         const state = await waitForReadback(async () => {
           const value = unwrapRpcResult(
             await window.pact.getSessionCreationState({
@@ -793,8 +1047,9 @@ export function useSessionWorkspace(
           )
           return value.state === 'pending' ? undefined : value
         }, originHostKey)
+        pendingUnconfirmedCreatesRef.current.delete(unconfirmedKey)
         if (state.state !== 'present') {
-          if (groupId && result.error.code === 'CONFLICT') {
+          if (groupId && result.error.code === 'CONFLICT' && originHostKey === currentHostKey()) {
             if (isRemoteTarget && remoteHostId) {
               await remoteRoutingRef.current
                 ?.onRefreshRemoteCatalog?.(remoteHostId)
@@ -815,29 +1070,64 @@ export function useSessionWorkspace(
         }
       }
       applyCatalogChange(change, originHostKey, { allowInsert: true })
-      if (options?.saveAsProjectDefaults) {
-        if (isRemoteTarget && remoteHostId) {
-          remoteRoutingRef.current?.onRemoteProjectDefaultsSaved?.(remoteHostId, projectId)
-        } else {
-          void queryClient.invalidateQueries({ queryKey: projectCatalogQueryKeys.catalog })
-          void queryClient.invalidateQueries({
-            queryKey: sessionWorkspaceQueryKeys.creation(projectId),
-          })
-        }
+      if (saveAsProjectDefaults) {
+        syncSavedProjectDefaults(projectId, originHostKey)
       }
-      if (change.session.worktree && worktree?.mode === 'new' && onWorktreeNotice) {
+      if (
+        mode.kind === 'explicit' &&
+        originHostKey === currentHostKey() &&
+        change.session.worktree &&
+        mode.worktree?.mode === 'new' &&
+        mode.onWorktreeNotice
+      ) {
         const notice = formatWorktreeEnvSkipNotice(change.skippedEnvSymlinks)
-        if (notice) onWorktreeNotice(notice)
+        if (notice) mode.onWorktreeNotice(notice)
       }
-      return change.session
+      return { ok: true, session: change.session }
     } catch (error) {
-      setActionError(error instanceof Error ? error : 'Session could not be created.')
-      return undefined
+      if (error instanceof SwitchedHostReadbackError) {
+        return { ok: false, reason: 'host_switched', error }
+      }
+      const normalizedError = error instanceof Error ? error : 'Session could not be created.'
+      if (originHostKey !== currentHostKey()) {
+        return { ok: false, reason: 'host_switched', error: normalizedError }
+      }
+      if (!isCurrent || isCurrent()) {
+        setActionError(normalizedError)
+      }
+      return {
+        ok: false,
+        reason: failureReason,
+        error: normalizedError,
+      }
     } finally {
       writePending.current = false
       setCreating(false)
     }
   }
+
+  const create = async (
+    projectId: string,
+    settings: DefaultSessionSettings,
+    groupId?: string,
+    worktree?: SessionCreateWorktreeInput,
+    onWorktreeNotice?: (message: string) => void,
+    options?: SessionCreateOptions,
+  ): Promise<CollaborationSession | undefined> => {
+    const outcome = await runCreateSession(
+      { kind: 'explicit', settings, worktree, onWorktreeNotice, options },
+      projectId,
+      groupId,
+    )
+    return outcome.ok ? outcome.session : undefined
+  }
+
+  const createWithProjectDefaults = (
+    projectId: string,
+    groupId?: string,
+    options?: QuickCreateSessionOptions,
+  ): Promise<SessionQuickCreateOutcome> =>
+    runCreateSession({ kind: 'quick', options }, projectId, groupId)
 
   const writeGroup = async (
     projectId: string,
@@ -1578,6 +1868,7 @@ export function useSessionWorkspace(
     restoringSessionId,
     pinningSessionId,
     error: localizeAppError(actionError ?? catalogQuery.error ?? undefined, tKey, t),
+    isWriteBusy: () => writePending.current,
     retry: () => {
       if (checkWrite.current) checkWrite.current()
       else {
@@ -1623,6 +1914,7 @@ export function useSessionWorkspace(
     setGroup,
     prepareCreation,
     create,
+    createWithProjectDefaults,
     setPinned,
     rename,
     archive,

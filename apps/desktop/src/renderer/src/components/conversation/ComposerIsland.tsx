@@ -352,6 +352,22 @@ function ArchivedComposer({
   )
 }
 
+function renderSendArrowIcon(
+  spinning: boolean,
+  sizeClass: string,
+  arrowStroke: number,
+): React.JSX.Element {
+  return spinning ? (
+    <LoaderCircle
+      aria-hidden="true"
+      className={`${sizeClass} animate-spin motion-reduce:animate-none`}
+      strokeWidth={2}
+    />
+  ) : (
+    <ArrowUp aria-hidden="true" className={sizeClass} strokeWidth={arrowStroke} />
+  )
+}
+
 function InteractiveComposerIsland({
   session,
   snapshot,
@@ -529,10 +545,21 @@ function InteractiveComposerIsland({
   const [dismissedArriveKey, setDismissedArriveKey] = useState<string | number | undefined>()
   const [prevMainRoute, setPrevMainRoute] = useState(isMainRoute)
   const [animateSendIcon, setAnimateSendIcon] = useState(false)
+  const [sendSpinnerSessionId, setSendSpinnerSessionId] = useState<string | undefined>(undefined)
   if (prevMainRoute !== isMainRoute) {
     setPrevMainRoute(isMainRoute)
     setAnimateSendIcon(true)
   }
+  useEffect(() => {
+    if (!sending) return undefined
+    const activeSessionId = session.id
+    const timer = window.setTimeout(() => setSendSpinnerSessionId(activeSessionId), 150)
+    return () => {
+      window.clearTimeout(timer)
+      setSendSpinnerSessionId((current) => (current === activeSessionId ? undefined : current))
+    }
+  }, [sending, session.id])
+  const showSendSpinner = sending && sendSpinnerSessionId === session.id
   const focusedArriveKeyRef = useRef<string | number | undefined>(undefined)
   const skillMenuRef = useRef<HTMLDivElement>(null)
   const skillPopoverOpen = useRef(false)
@@ -1333,6 +1360,7 @@ function InteractiveComposerIsland({
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
                         event.preventDefault()
+                        if (sending) return
                         void onSubmit()
                         return
                       }
@@ -1484,6 +1512,10 @@ function InteractiveComposerIsland({
                         }
                       }
                       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+                        if (sending) {
+                          event.preventDefault()
+                          return
+                        }
                         if (
                           !isBtwReady &&
                           !isMainRoute &&
@@ -2075,6 +2107,24 @@ function InteractiveComposerIsland({
                                 (issue.roleId ?? LEAD_ROLE_ID) === targetRoleId,
                             ),
                           )
+                          const sendButtonLabel = isMainRoute
+                            ? t('conversation.composer.send_to_main')
+                            : reviewRepairSelection
+                              ? t('conversation.composer.send_repair_with', {
+                                  action: formatReviewRepairSendLabel(reviewRepairSelection, t),
+                                  role: resolveSessionRoleLabel(
+                                    session.settings,
+                                    { agentId: reviewRepairSelection.repairActor },
+                                    { t },
+                                  ),
+                                })
+                              : sending
+                                ? t('conversation.composer.sending')
+                                : showSendAgainLabel
+                                  ? t('conversation.composer.send_again')
+                                  : t('conversation.composer.send_message')
+                          const showingSendButtonSpinner =
+                            showSendSpinner && !isMainRoute && !reviewRepairSelection
                           return (
                             <button
                               className={`pact-pressable cursor-pointer rounded-xl bg-surface-inverse text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40 ${
@@ -2083,45 +2133,12 @@ function InteractiveComposerIsland({
                                   : 'grid size-9 place-items-center'
                               }`}
                               type="button"
-                              aria-label={
-                                isMainRoute
-                                  ? t('conversation.composer.send_to_main')
-                                  : reviewRepairSelection
-                                    ? t('conversation.composer.send_repair_with', {
-                                        action: formatReviewRepairSendLabel(
-                                          reviewRepairSelection,
-                                          t,
-                                        ),
-                                        role: resolveSessionRoleLabel(
-                                          session.settings,
-                                          { agentId: reviewRepairSelection.repairActor },
-                                          { t },
-                                        ),
-                                      })
-                                    : showSendAgainLabel
-                                      ? t('conversation.composer.send_again')
-                                      : t('conversation.composer.send_message')
-                              }
-                              title={
-                                isMainRoute
-                                  ? t('conversation.composer.send_to_main')
-                                  : reviewRepairSelection
-                                    ? t('conversation.composer.send_repair_with', {
-                                        action: formatReviewRepairSendLabel(
-                                          reviewRepairSelection,
-                                          t,
-                                        ),
-                                        role: resolveSessionRoleLabel(
-                                          session.settings,
-                                          { agentId: reviewRepairSelection.repairActor },
-                                          { t },
-                                        ),
-                                      })
-                                    : showSendAgainLabel
-                                      ? t('conversation.composer.send_again')
-                                      : t('conversation.composer.send_message')
-                              }
+                              aria-busy={sending || undefined}
+                              data-sending-spinner={showingSendButtonSpinner ? 'true' : undefined}
+                              aria-label={sendButtonLabel}
+                              title={sendButtonLabel}
                               disabled={
+                                sending ||
                                 worktreeMissing ||
                                 switchingWorkspace ||
                                 recreatingWorktree ||
@@ -2158,28 +2175,12 @@ function InteractiveComposerIsland({
                                       ? t('conversation.composer.sending')
                                       : formatReviewRepairSendLabel(reviewRepairSelection, t)}
                                   </span>
-                                  {fixSubmitting ? (
-                                    <LoaderCircle
-                                      aria-hidden="true"
-                                      className="size-3.5 animate-spin"
-                                      strokeWidth={2}
-                                    />
-                                  ) : (
-                                    <ArrowUp
-                                      aria-hidden="true"
-                                      className="size-3.5"
-                                      strokeWidth={2.1}
-                                    />
-                                  )}
+                                  {renderSendArrowIcon(fixSubmitting, 'size-3.5', 2.1)}
                                 </>
                               ) : showSendAgainLabel ? (
                                 <>
                                   <span>{t('conversation.composer.send_again')}</span>
-                                  <ArrowUp
-                                    aria-hidden="true"
-                                    className="size-3.5"
-                                    strokeWidth={2.1}
-                                  />
+                                  {renderSendArrowIcon(showSendSpinner, 'size-3.5', 2.1)}
                                 </>
                               ) : (
                                 <span
@@ -2187,11 +2188,7 @@ function InteractiveComposerIsland({
                                   data-animate={animateSendIcon ? 'true' : undefined}
                                   className="pact-send-icon inline-flex items-center justify-center"
                                 >
-                                  <ArrowUp
-                                    aria-hidden="true"
-                                    className="size-4"
-                                    strokeWidth={1.9}
-                                  />
+                                  {renderSendArrowIcon(showSendSpinner, 'size-4', 1.9)}
                                 </span>
                               )}
                             </button>

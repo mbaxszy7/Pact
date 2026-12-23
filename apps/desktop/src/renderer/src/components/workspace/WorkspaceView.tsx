@@ -59,7 +59,11 @@ import type {
 } from '../conversation/useConversation'
 import type { RenderWorkspaceChangesFn } from '../conversation/useConversationWorkspaceChanges'
 import type { NavigationIntent } from './ProjectNavigation'
-import type { SessionCreateOptions, SessionWorkspaceFlow } from './useSessionWorkspace'
+import type {
+  QuickCreatingTarget,
+  SessionCreateOptions,
+  SessionWorkspaceFlow,
+} from './useSessionWorkspace'
 
 import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -190,7 +194,7 @@ export interface WorkspaceViewProps {
   selectedSessionId?: string | undefined
   selectedProjectId?: string | undefined
   creatingProjectId?: string | undefined
-  quickCreatingProjectId?: string | undefined
+  quickCreating?: QuickCreatingTarget | undefined
   creatingGroupId?: string | undefined
   creationEditorState?: DefaultSessionSettingsEditorState | undefined
   creationLoading: boolean
@@ -1790,7 +1794,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               adding={props.adding}
               archivingProjectId={props.archivingProjectId}
               renamingProjectId={props.renamingProjectId}
-              quickCreatingProjectId={props.quickCreatingProjectId}
+              quickCreating={props.quickCreating}
               archivingSessionId={props.archivingSessionId}
               selectedSessionId={props.selectedSessionId}
               platform={props.platform}

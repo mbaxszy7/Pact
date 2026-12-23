@@ -194,24 +194,33 @@ export const sessionCreationPrepareInputSchema = z.strictObject({
 })
 export type SessionCreationPrepareInput = z.infer<typeof sessionCreationPrepareInputSchema>
 
+const sessionCreateBaseSchema = z.strictObject({
+  projectId: z.string().uuid(),
+  sessionId: z.string().uuid(),
+  groupId: z.string().uuid().optional(),
+  expectedGroupRevision: z.number().int().nonnegative().optional(),
+  targetHostKey: targetHostKeySchema,
+})
+
 export const sessionCreateInputSchema = z
-  .strictObject({
-    projectId: z.string().uuid(),
-    sessionId: z.string().uuid(),
-    groupId: z.string().uuid().optional(),
-    expectedGroupRevision: z.number().int().nonnegative().optional(),
-    settings: defaultSessionSettingsSchema,
-    confirmedFullAccess: z.boolean().optional(),
-    saveAsProjectDefaults: z.boolean().optional(),
-    worktree: sessionCreateWorktreeInputSchema.optional(),
-    targetHostKey: targetHostKeySchema,
-  })
+  .union([
+    sessionCreateBaseSchema.extend({
+      useProjectDefaults: z.literal(true),
+    }),
+    sessionCreateBaseSchema.extend({
+      settings: defaultSessionSettingsSchema,
+      confirmedFullAccess: z.boolean().optional(),
+      saveAsProjectDefaults: z.boolean().optional(),
+      worktree: sessionCreateWorktreeInputSchema.optional(),
+    }),
+  ])
   .refine(
     (input) => Boolean(input.groupId) === (input.expectedGroupRevision !== undefined),
     'Group creation requires the current organization revision.',
   )
   .refine(
     (input) =>
+      'useProjectDefaults' in input ||
       !input.saveAsProjectDefaults ||
       input.settings.permissionMode !== 'full' ||
       input.confirmedFullAccess === true,

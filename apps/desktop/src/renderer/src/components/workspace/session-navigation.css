@@ -105,7 +105,13 @@
   border-radius: inherit;
 }
 @media (hover: hover) {
-  .pact-nav-project-header:is(:hover, :focus-within, [data-menu-open='true']) .pact-nav-fade-title {
+  .pact-nav-project-header:is(
+      :hover,
+      :focus-within,
+      [data-menu-open='true'],
+      [data-creating='true']
+    )
+    .pact-nav-fade-title {
     mask-image: linear-gradient(to right, #000 calc(100% - 76px), transparent calc(100% - 58px));
     -webkit-mask-image: linear-gradient(
       to right,
