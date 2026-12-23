@@ -1004,6 +1004,7 @@ export interface NativeInteractionOwner {
   rolePersistence?: RolePersistence | undefined
   bindingGeneration?: number
   executorId?: string | undefined
+  strictFrozenReadOnly?: boolean | undefined
   valid: () => boolean
 }
 

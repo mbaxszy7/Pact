@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 
-import type { WorkspaceIdentity } from '@pact/contracts'
+import type { ExpectedBackgroundHandoff, WorkspaceIdentity } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './context.js'
 
@@ -12,6 +12,8 @@ import {
   workspaceWriteLeases as leases,
   workspaceReviewEvidence as evidence,
 } from '../schema/index.js'
+import { ordinaryLiveParent } from './delegation-background.js'
+import { recordNativeEffects } from './native-control-queries.js'
 import { repointOrClearAwaitingDelegationOnPlanTx } from './role-delegation-queries.js'
 import { RunOperationConflictError } from './types.js'
 
@@ -174,6 +176,143 @@ export class WorkspaceWriteLeaseQueries {
   }
   effectOwner(runId: string) {
     return this.db.select().from(leases).where(eq(leases.effectRunId, runId)).get()
+  }
+  liveClaudeLead(sessionId: string, target: ExpectedBackgroundHandoff) {
+    return ordinaryLiveParent(this.host, sessionId, target.runId, target)
+  }
+  // The cursor still names the old executor. Only this one unsent successor may
+  // intervene, without weakening the general native control/Stop predicates.
+  isPreparingClaudeHandoff(
+    sessionId: string,
+    from: ExpectedBackgroundHandoff,
+    nextId: string,
+    requireWritable = true,
+  ): boolean {
+    if (
+      this.host.hasCommittedStop(from.runId) ||
+      this.host.hasCommittedStop(nextId) ||
+      this.host.pendingNativeRebuild(sessionId, 'claude', 'lead')
+    )
+      return false
+    if (!requireWritable) {
+      return Boolean(
+        this.db.get(sql`SELECT 1 FROM agent_runs p
+          JOIN native_agent_contexts c ON c.session_id=p.session_id AND c.role_id='lead'
+          JOIN sessions s ON s.id=p.session_id
+          JOIN session_settings_revisions cfg ON cfg.session_id=s.id AND cfg.revision=s.settings_revision
+          JOIN agent_runs n ON n.session_id=p.session_id AND n.id=${nextId}
+          WHERE p.id=${from.runId} AND p.session_id=${sessionId} AND s.parent_session_id IS NULL
+          AND s.status<>'archived' AND cfg.lead_agent_id='claude'
+          AND (n.run_purpose='delegation_synthesis'
+            OR (n.run_purpose='ordinary' AND s.settings_revision=n.settings_revision AND cfg.lead_permission_mode=n.permission_mode))
+          AND c.agent_id='claude' AND c.last_run_id=p.id AND c.state='active' AND c.continuation_state='ready'
+          AND c.executor_id=${from.executorId} AND c.native_session_id=${from.nativeSessionId}
+          AND c.binding_generation=${from.bindingGeneration}
+          AND p.executor_id=c.executor_id AND p.native_session_id=c.native_session_id
+          AND p.agent_id='claude' AND p.role_id='lead' AND p.role_persistence='persistent'
+          AND p.binding_generation=c.binding_generation AND p.control_disposition='retained'
+          AND p.status='completed' AND p.dispatch_phase='ended' AND p.native_outcome='completed'
+          AND p.native_effects_state='pending' AND p.collaboration_task_id IS NULL AND p.delegation_id IS NULL
+          AND p.fork_source_run_id IS NULL AND n.fork_source_run_id IS NULL
+          AND n.rowid>p.rowid AND n.agent_id='claude' AND n.role_id='lead' AND n.role_persistence='persistent'
+          AND n.run_purpose IN ('ordinary','delegation_synthesis') AND n.collaboration_task_id IS NULL AND n.delegation_id IS NULL
+          AND n.binding_generation=c.binding_generation AND n.control_disposition='retained'
+          AND n.status IN ('starting','running') AND n.dispatch_phase='not_sent' AND n.native_effects_state IN ('not_dispatched','pending')
+          AND n.native_turn_id IS NULL AND n.native_outcome IS NULL
+          AND (n.executor_id IS NULL OR n.executor_id=c.executor_id)
+          AND (n.native_session_id IS NULL OR n.native_session_id=c.native_session_id)
+          AND NOT EXISTS(SELECT 1 FROM agent_runs x WHERE x.session_id=p.session_id AND x.role_id='lead'
+            AND x.role_persistence='persistent' AND x.rowid>p.rowid AND x.id<>n.id
+            AND NOT(x.status IN ('failed','interrupted') AND x.dispatch_phase IN ('not_sent','rejected')))`),
+      )
+    }
+    return Boolean(
+      this.db.get(sql`SELECT 1 FROM agent_runs p
+          JOIN native_agent_contexts c ON c.session_id=p.session_id AND c.role_id='lead'
+          JOIN sessions s ON s.id=p.session_id
+          JOIN session_settings_revisions cfg ON cfg.session_id=s.id AND cfg.revision=s.settings_revision
+          JOIN agent_runs n ON n.session_id=p.session_id AND n.id=${nextId}
+          JOIN workspace_write_leases l ON l.session_id=p.session_id AND coalesce(l.effect_run_id,l.run_id)=p.id
+          CROSS JOIN agent_runs r ON r.session_id=p.session_id AND r.id=l.run_id
+          WHERE p.id=${from.runId} AND p.session_id=${sessionId} AND s.parent_session_id IS NULL
+          AND s.status<>'archived' AND s.settings_revision=n.settings_revision
+          AND cfg.lead_capability='write' AND cfg.lead_agent_id='claude' AND cfg.lead_permission_mode=n.permission_mode
+          AND c.agent_id='claude' AND c.last_run_id=p.id AND c.state='active' AND c.continuation_state='ready'
+          AND c.executor_id=${from.executorId} AND c.native_session_id=${from.nativeSessionId}
+          AND c.binding_generation=${from.bindingGeneration}
+          AND p.executor_id=c.executor_id AND p.native_session_id=c.native_session_id
+          AND p.agent_id='claude' AND p.role_id='lead' AND p.role_persistence='persistent'
+          AND p.binding_generation=c.binding_generation AND p.control_disposition='retained'
+          AND p.status='completed' AND p.dispatch_phase='ended' AND p.native_outcome='completed'
+          AND p.native_effects_state='pending' AND p.collaboration_task_id IS NULL AND p.delegation_id IS NULL
+          AND r.agent_id='claude' AND r.role_id='lead' AND r.turn_write_access='write'
+          AND r.role_persistence='persistent' AND r.control_disposition='retained'
+          AND (p.id=r.id OR (r.native_effects_state='settled' AND r.native_effects_reason='background_handed_off'))
+          AND p.fork_source_run_id IS NULL AND n.fork_source_run_id IS NULL AND n.fanout_batch_id IS NULL
+          AND r.binding_generation=c.binding_generation AND r.executor_id=c.executor_id AND r.native_session_id=c.native_session_id
+          AND n.rowid>p.rowid AND n.agent_id='claude' AND n.role_id='lead' AND n.role_persistence='persistent'
+          AND n.run_purpose='ordinary' AND n.collaboration_task_id IS NULL AND n.delegation_id IS NULL
+          AND n.binding_generation=c.binding_generation AND n.control_disposition='retained'
+          AND n.status IN ('starting','running') AND n.dispatch_phase='not_sent' AND n.native_effects_state IN ('not_dispatched','pending')
+          AND n.native_turn_id IS NULL AND n.native_outcome IS NULL AND n.role_capability='write'
+          AND n.turn_write_access='write' AND (n.executor_id IS NULL OR n.executor_id=c.executor_id)
+          AND (n.native_session_id IS NULL OR n.native_session_id=c.native_session_id)
+          AND NOT EXISTS(SELECT 1 FROM agent_runs x WHERE x.session_id=p.session_id AND x.role_id='lead'
+            AND x.role_persistence='persistent' AND x.rowid>p.rowid AND x.id<>n.id
+            AND NOT(x.status IN ('failed','interrupted') AND x.dispatch_phase IN ('not_sent','rejected')))`),
+    )
+  }
+  inheritClaudeBackground(from: ExpectedBackgroundHandoff, sessionId: string, nextId: string) {
+    this.db.transaction(
+      (tx) => {
+        if (
+          !this.isPreparingClaudeHandoff(sessionId, from, nextId, false) ||
+          tx.run(sql`UPDATE agent_runs SET executor_id=${from.executorId},
+            native_session_id=${from.nativeSessionId},
+            native_effects_state='pending',
+            native_effects_reason='background_inherited'
+            WHERE id=${nextId} AND session_id=${sessionId}
+              AND native_effects_state IN ('not_dispatched','pending')`).changes !== 1
+        )
+          throw new RunOperationConflictError('The Claude background owner changed before handoff.')
+        tx.run(sql`UPDATE workspace_write_leases SET effect_run_id=${nextId}
+          WHERE session_id=${sessionId} AND coalesce(effect_run_id,run_id)=${from.runId}`)
+        tx.run(sql`UPDATE native_agent_contexts SET last_run_id=${nextId}
+          WHERE session_id=${sessionId} AND role_id='lead' AND last_run_id=${from.runId}`)
+        recordNativeEffects(this.host, from.runId, 'settled', 'background_handed_off', nextId)
+      },
+      { behavior: 'immediate' },
+    )
+  }
+  inheritClaudeWrite(
+    lease: { token: string; recorderId: string; checkout: WorkspaceIdentity; recording: boolean },
+    from: ExpectedBackgroundHandoff,
+    sessionId: string,
+    nextId: string,
+    persistBoundary: () => void,
+  ) {
+    this.db.transaction(
+      (tx) => {
+        if (
+          !this.isPreparingClaudeHandoff(sessionId, from, nextId) ||
+          tx.run(sql`UPDATE workspace_write_leases SET run_id=${nextId}, effect_run_id=NULL
+          WHERE token=${lease.token} AND session_id=${sessionId} AND checkout_id=${lease.checkout.checkoutId}
+          AND canonical_root=${lease.checkout.canonicalRoot} AND recording=${Number(lease.recording)}
+          AND run_id=${lease.recorderId} AND coalesce(effect_run_id,run_id)=${from.runId} AND prior_run_id IS NULL
+          AND EXISTS(SELECT 1 FROM agent_runs WHERE id=${nextId} AND native_effects_state='pending')`)
+            .changes !== 1
+        )
+          throw new RunOperationConflictError('The Claude checkout owner changed before handoff.')
+        persistBoundary()
+        tx.run(sql`UPDATE agent_runs SET executor_id=${from.executorId}, native_session_id=${from.nativeSessionId},
+        native_effects_reason='background_inherited' WHERE id=${nextId}`)
+        // Transfer control without advancing dispatch or acknowledging the new user input.
+        tx.run(sql`UPDATE native_agent_contexts SET last_run_id=${nextId}
+          WHERE session_id=${sessionId} AND role_id='lead' AND last_run_id=${from.runId}`)
+        recordNativeEffects(this.host, from.runId, 'settled', 'background_handed_off', nextId)
+      },
+      { behavior: 'immediate' },
+    )
   }
   owner(runId: string) {
     return this.db.select().from(leases).where(eq(leases.runId, runId)).get()

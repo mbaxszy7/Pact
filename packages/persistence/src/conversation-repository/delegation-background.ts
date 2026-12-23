@@ -97,6 +97,117 @@ export function ordinaryLiveParent(
   return Boolean(ordinary) && liveLeadBackground(host, sessionId, parentRunId, expected)
 }
 
+function hasUnbrokenHandoffChain(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  parentRunId: string,
+  expected?: ExpectedBackgroundHandoff,
+): boolean {
+  if (!expected || expected.runId === parentRunId) return false
+  const task = collaboration(host, sessionId)
+  if (task && task.status !== 'complete') return false
+  if (host.hasCommittedStop(parentRunId)) return false
+  return Boolean(
+    host.database.get(sql`
+      SELECT 1 FROM agent_runs p
+      JOIN sessions s ON s.id=p.session_id
+      JOIN agent_runs o ON o.id=${expected.runId} AND o.session_id=p.session_id
+      WHERE p.id=${parentRunId} AND p.session_id=${sessionId}
+        AND s.parent_session_id IS NULL AND s.status<>'archived'
+        AND p.agent_id='claude' AND p.role_id='lead' AND p.role_persistence='persistent'
+        AND p.delegation_id IS NULL AND p.collaboration_task_id IS NULL
+        AND p.collaboration_stage IS NULL AND p.fork_source_run_id IS NULL
+        AND p.status='completed' AND p.dispatch_phase='ended' AND p.native_outcome='completed'
+        AND p.control_disposition='retained' AND p.native_effects_state='settled'
+        AND p.native_effects_reason='background_handed_off'
+        AND p.executor_id=${expected.executorId}
+        AND p.native_session_id=${expected.nativeSessionId}
+        AND p.binding_generation=${expected.bindingGeneration}
+        AND o.rowid>p.rowid
+        AND o.executor_id=${expected.executorId}
+        AND o.native_session_id=${expected.nativeSessionId}
+        AND o.binding_generation=${expected.bindingGeneration}
+        AND NOT EXISTS(SELECT 1 FROM workflow_turns w WHERE w.run_id IN (p.id, o.id))
+        AND NOT EXISTS(
+          SELECT 1 FROM agent_runs x INDEXED BY agent_runs_native_role_latest_idx
+          WHERE x.session_id=p.session_id AND x.role_id='lead'
+            AND x.role_persistence='persistent' AND x.rowid>p.rowid AND x.rowid<o.rowid
+            AND NOT (
+              (
+                x.agent_id='claude' AND x.delegation_id IS NULL
+                AND x.collaboration_task_id IS NULL AND x.collaboration_stage IS NULL
+                AND x.fork_source_run_id IS NULL AND x.status='completed'
+                AND x.dispatch_phase='ended' AND x.native_outcome='completed'
+                AND x.control_disposition='retained'
+                AND x.native_effects_state='settled'
+                AND x.native_effects_reason='background_handed_off'
+                AND x.executor_id=${expected.executorId}
+                AND x.native_session_id=${expected.nativeSessionId}
+                AND x.binding_generation=${expected.bindingGeneration}
+                AND NOT EXISTS(SELECT 1 FROM workflow_turns w WHERE w.run_id=x.id)
+                AND NOT EXISTS(
+                  SELECT 1 FROM agent_event_journal j
+                  WHERE j.run_id=x.id AND j.event_type IN ('run.interrupted','delegation.lead_stop_committed')
+                )
+              )
+              OR (
+                x.status IN ('failed','interrupted')
+                AND x.dispatch_phase IN ('not_sent','rejected')
+                AND x.native_turn_id IS NULL AND x.native_outcome IS NULL
+                AND coalesce(x.failure_kind, '') NOT IN ('user_stopped', 'lead_cancelled', 'unknown_delivery')
+                AND (
+                  (x.native_effects_state='not_dispatched'
+                    AND coalesce(x.native_effects_reason, '')<>'background_inherited')
+                  OR (
+                    x.native_effects_state='settled'
+                    AND x.native_effects_reason IN ('native_turn_not_started', 'workflow_input_withheld')
+                  )
+                )
+                AND NOT EXISTS(
+                  SELECT 1 FROM agent_event_journal j
+                  WHERE j.run_id=x.id AND j.event_type IN ('run.interrupted','delegation.lead_stop_committed')
+                )
+              )
+            )
+        )
+    `),
+  )
+}
+
+export function ordinaryHandedOffLiveOwner(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  parentRunId: string,
+  expected?: ExpectedBackgroundHandoff,
+): boolean {
+  return (
+    hasUnbrokenHandoffChain(host, sessionId, parentRunId, expected) &&
+    ordinaryLiveParent(host, sessionId, expected!.runId, expected)
+  )
+}
+
+export function isDrainingHandedOffSuccessor(
+  host: ConversationRepositoryHost,
+  sessionId: string,
+  parentRunId: string,
+  expected?: ExpectedBackgroundHandoff,
+): boolean {
+  if (!hasUnbrokenHandoffChain(host, sessionId, parentRunId, expected)) return false
+  if (ordinaryLiveParent(host, sessionId, expected!.runId, expected)) return true
+  return Boolean(
+    host.database.get(sql`
+      SELECT 1 FROM agent_runs o
+      WHERE o.id=${expected!.runId} AND o.session_id=${sessionId}
+        AND o.agent_id='claude' AND o.role_id='lead' AND o.role_persistence='persistent'
+        AND o.delegation_id IS NULL AND o.collaboration_task_id IS NULL
+        AND o.collaboration_stage IS NULL AND o.fork_source_run_id IS NULL
+        AND o.dispatch_phase='rejected' AND o.native_effects_state='pending'
+        AND o.native_effects_reason='background_inherited'
+        AND o.control_disposition<>'abandoned'
+    `),
+  )
+}
+
 export function provenBackgroundReader(
   host: ConversationRepositoryHost,
   sessionId: string,
@@ -133,7 +244,25 @@ export function admitsDelegationBackground(
   const { sessionId, parentRunId, fanoutBatchId } = member
   const parent = host.findRun(parentRunId)
   if (!parent || parent.nativeEffectsState === 'unknown') return false
-  if (parent.nativeEffectsState !== 'pending') return !expected
+  if (parent.nativeEffectsState !== 'pending') {
+    if (!expected) return true
+    if (
+      launchingWriter ||
+      !isConcurrentReadDelegation(member) ||
+      !ordinaryHandedOffLiveOwner(host, sessionId, parentRunId, expected)
+    )
+      return false
+    return !host.database.get(sql`
+      SELECT 1 FROM agent_runs INDEXED BY agent_runs_session_unsettled_work_idx
+      WHERE session_id=${sessionId} AND id<>${expected.runId}
+        AND native_effects_state IN ('pending', 'unknown')
+        AND fork_source_run_id IS NULL AND native_effects_state='pending'
+        AND NOT (fanout_batch_id IS ${fanoutBatchId} AND fanout_batch_id IS NOT NULL
+          AND turn_write_access='read_only' AND role_persistence='ephemeral_cold'
+          AND status IN ('starting','running','recovering','completed'))
+      LIMIT 1
+    `)
+  }
   if (launchingWriter) return !expected && provenBackgroundReader(host, sessionId, parentRunId)
   if (
     !expected ||
@@ -148,7 +277,7 @@ export function admitsDelegationBackground(
       AND fork_source_run_id IS NULL AND native_effects_state='pending'
       AND NOT (fanout_batch_id IS ${fanoutBatchId} AND fanout_batch_id IS NOT NULL
         AND turn_write_access='read_only' AND role_persistence='ephemeral_cold'
-        AND status IN ('starting','running','recovering'))
+        AND status IN ('starting','running','recovering','completed'))
     LIMIT 1
   `)
 }

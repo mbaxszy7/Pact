@@ -1,6 +1,10 @@
 import { lstat } from 'node:fs/promises'
 
-import type { SessionSettings } from '@pact/contracts'
+import type {
+  ExpectedBackgroundHandoff,
+  SessionSettings,
+  WorkspaceChangeSet,
+} from '@pact/contracts'
 
 import { physicalState, protectsWorkspace, workspaceEffect } from '@pact/agent-runtime'
 import {
@@ -20,11 +24,25 @@ import {
 } from '../../session-workspace/workspace-identity'
 export { workspaceIdentity, overlaps } from '../../session-workspace/workspace-identity'
 import { verifyGitWorktreeRoot } from '../../workspace-changes/git-checkpoint-store'
-import { RECORDING_RUNS } from '../../workspace-changes/workspace-changes'
+import {
+  NON_GIT_UNAVAILABLE_REASON,
+  RECORDING_RUNS,
+} from '../../workspace-changes/workspace-changes'
 import { collaborationReadOnly } from '../collaboration-prompt'
 import { type DirectWriter, resolveSessionRoleConfig } from '../conversation-types'
 
 type Target = { id: string; sessionId: string; parentRunId: string }
+export type LeadHandoffAccess =
+  | { kind: 'deferred' | 'coordinate_read_only' | 'acquire_write' }
+  | {
+      kind: 'inherit_write'
+      token: string
+      recorderId: string
+      checkout: WorkspaceIdentity
+      recording: boolean
+    }
+export type InheritedWrite = Extract<LeadHandoffAccess, { kind: 'inherit_write' }>
+
 export class WorkspaceWriteLeaseCoordinator {
   constructor(private readonly core: ConversationRuntimeCore) {}
   private get store() {
@@ -124,7 +142,8 @@ export class WorkspaceWriteLeaseCoordinator {
     if (
       !this.occupied(sessionId) ||
       this.core.delegations.isAdvancingSession(sessionId) ||
-      this.core.conversations.tasks.hasParkedQuestion(sessionId)
+      this.core.conversations.tasks.hasParkedQuestion(sessionId) ||
+      this.core.conversations.tasks.hasUnstartedWake(sessionId)
     )
       return false
     const task = this.core.conversations.collaboration(sessionId)
@@ -187,6 +206,64 @@ export class WorkspaceWriteLeaseCoordinator {
     const loc = this.location(sessionId)
     if (!loc) throw new RunOperationConflictError('Workspace is unavailable.')
     return workspaceIdentity(loc.cwd).checkoutId
+  }
+  leadHandoffAccess(
+    sessionId: string,
+    target: ExpectedBackgroundHandoff,
+    cwd: string,
+  ): LeadHandoffAccess {
+    const wait = { kind: 'deferred' } as const
+    const repo = this.core.conversations
+    const session = this.core.sessions.find(sessionId)
+    const owner = this.core.nativeObservations.get(target.runId)
+    if (
+      !session ||
+      session.status === 'archived' ||
+      session.settings.lead.agentId !== 'claude' ||
+      session.settings.lead.capability === 'read_only' ||
+      !this.store.liveClaudeLead(sessionId, target) ||
+      this.core.executor.hasFailedWorkspaceFinalization(sessionId) ||
+      repo.archives.blocksSession(sessionId) ||
+      !owner ||
+      owner.backgroundStop ||
+      owner.backgroundStopUnconfirmed ||
+      owner.observationController.signal.aborted ||
+      this.location(sessionId)?.cwd !== cwd
+    )
+      return wait
+    const writable = owner.adapter.backgroundWriteCapable?.(target.runId, target.executorId)
+    const checkout = workspaceIdentity(cwd)
+    if (writable === undefined || this.hostBusy(checkout)) return wait
+    const rows = this.store.retireRecovered(checkout, this.live)
+    const conflicts = rows.filter((row) => overlaps(row, checkout))
+    if (rows.length > 64 || conflicts.length > 1) return wait
+    const lease = conflicts[0]
+    if (
+      lease &&
+      (lease.priorRunId || lease.token.startsWith('legacy:') || lease.effectRunId === 'unconfirmed')
+    )
+      return wait
+    if (!writable) return { kind: 'coordinate_read_only' }
+    if (!lease) {
+      if (this.store.owner(target.runId) || this.store.effectOwner(target.runId)) return wait
+      return { kind: 'acquire_write' }
+    }
+    if ((lease.effectRunId ?? lease.runId) !== target.runId) return { kind: 'coordinate_read_only' }
+    if (
+      !lease.runId ||
+      lease.sessionId !== sessionId ||
+      lease.checkoutId !== checkout.checkoutId ||
+      lease.canonicalRoot !== checkout.canonicalRoot ||
+      (lease.recording && !this.core.workspaceChanges?.recordingOwners?.().has(lease.runId))
+    )
+      return wait
+    return {
+      kind: 'inherit_write',
+      token: lease.token,
+      recorderId: lease.runId,
+      checkout,
+      recording: lease.recording,
+    }
   }
   directWriter(
     session: ReturnType<ConversationRuntimeCore['sessions']['find']>,
@@ -332,11 +409,96 @@ export class WorkspaceWriteLeaseCoordinator {
     if (issue)
       this.core.publish(this.core.conversations.recordWorkspaceRecordingUnavailable(run.id, issue))
   }
+  async prepareHandoff(
+    run: AgentRun,
+    from: ExpectedBackgroundHandoff,
+    lease: InheritedWrite,
+    signal: AbortSignal,
+  ) {
+    const { checkout, recorderId, recording } = lease
+    const workspace = this.core.workspaceChanges
+    const repo = this.core.conversations
+    if (recording && !workspace) throw new RunOperationConflictError('No active Git recorder.')
+    const boundary = await workspace?.prepareHandoffBoundary(recorderId, run, recording, signal)
+    return {
+      ...(boundary?.discard ? { discard: boundary.discard } : {}),
+      commit: () => {
+        signal.throwIfAborted()
+        const previous = this.core.nativeObservations.get(from.runId)
+        const current = this.core.nativeObservations.get(run.id)
+        const location = this.location(run.sessionId)
+        const identity = location && workspaceIdentity(location.cwd)
+        const rows = this.store.owners(checkout.canonicalRoot, checkout.checkoutId)
+        if (
+          !previous ||
+          previous.handoffToRunId !== run.id ||
+          !current ||
+          !repo.ownsNativeControl(run.id) ||
+          previous.adapter !== current.adapter ||
+          previous.backgroundStop ||
+          previous.backgroundStopUnconfirmed ||
+          previous.observationController.signal.aborted ||
+          previous.backgroundReportRecordingError ||
+          previous.archiver.outputFailure ||
+          previous.archiver.failureRecordingError ||
+          current.observationController.signal.aborted ||
+          this.core.disposed ||
+          repo.archives.blocksSession(run.sessionId) ||
+          this.hostBusy(checkout) ||
+          !identity ||
+          location?.git !== recording ||
+          checkout.checkoutId !== identity.checkoutId ||
+          checkout.canonicalRoot !== identity.canonicalRoot ||
+          rows.length > 64 ||
+          rows.some((row) => row.token !== lease.token && overlaps(row, checkout))
+        )
+          throw new RunOperationConflictError('The background workspace changed before handoff.')
+        const commit = (persist: () => WorkspaceChangeSet | undefined) =>
+          this.store.inheritClaudeWrite(lease, from, run.sessionId, run.id, () => {
+            const summary = persist()
+            if (summary?.fileCount) repo.recordWorkspaceChanges(summary)
+            if (workspace && !recording)
+              repo.recordWorkspaceRecordingUnavailable(run.id, NON_GIT_UNAVAILABLE_REASON)
+          })
+        if (boundary) boundary.commit(commit)
+        else commit(() => undefined)
+      },
+    }
+  }
+  prepareReadOnlyHandoff(run: AgentRun, from: ExpectedBackgroundHandoff, signal: AbortSignal) {
+    const repo = this.core.conversations
+    return Promise.resolve({
+      commit: () => {
+        signal.throwIfAborted()
+        const previous = this.core.nativeObservations.get(from.runId)
+        const current = this.core.nativeObservations.get(run.id)
+        if (
+          !previous ||
+          previous.handoffToRunId !== run.id ||
+          !current ||
+          !repo.ownsNativeControl(run.id) ||
+          previous.adapter !== current.adapter ||
+          previous.backgroundStop ||
+          previous.backgroundStopUnconfirmed ||
+          previous.observationController.signal.aborted ||
+          previous.backgroundReportRecordingError ||
+          previous.archiver.outputFailure ||
+          previous.archiver.failureRecordingError ||
+          current.observationController.signal.aborted ||
+          this.core.disposed ||
+          repo.archives.blocksSession(run.sessionId)
+        )
+          throw new RunOperationConflictError('The background owner changed before handoff.')
+        this.store.inheritClaudeBackground(from, run.sessionId, run.id)
+      },
+    })
+  }
   discardBeforeDispatch(run: AgentRun) {
     // A foreground Stop is compatible with a proven unsent turn. Delivery
     // uncertainty or a transferred recorder must always go through settlement.
     if (
       run.turnWriteAccess !== 'write' ||
+      run.nativeEffectsReason === 'background_inherited' ||
       (run.status !== 'failed' && run.status !== 'interrupted') ||
       run.failureKind === 'unknown_delivery' ||
       run.nativeTurnId ||
@@ -356,6 +518,7 @@ export class WorkspaceWriteLeaseCoordinator {
   }
   async finish(run: AgentRun) {
     const source = this.store.owner(run.id)
+    if (!source && run.nativeEffectsReason === 'background_handed_off') return undefined
     if (source?.effectRunId) return undefined
     const owner = source ?? this.store.effectOwner(run.id)
     if (owner && run.nativeEffectsState === 'pending') return undefined

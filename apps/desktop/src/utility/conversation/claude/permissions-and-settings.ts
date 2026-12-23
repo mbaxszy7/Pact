@@ -79,6 +79,7 @@ import { claudeQuestions, nativeElicitation } from '../native-user-input'
 import { NativeWorkingMemory, type NativeMemoryReservation } from '../native-working-memory'
 import {
   FAST_MODE_CHECK_TIMEOUT_MS,
+  isExactClaudeMissingSessionError,
   PERMISSION_MODE_TIMEOUT_MS,
   type ClaudeEffort,
   type ClaudeSteeringInput,
@@ -129,12 +130,26 @@ export function permissionOptions(mode?: SessionPermissionMode) {
     : { permissionMode: mode === 'auto' ? ('auto' as const) : ('default' as const) }
 }
 
+export function usesNativeBypassPermissions(
+  policy: Pick<
+    ClaudeTurnPolicy,
+    'nativePlanning' | 'strictFrozenReadOnly' | 'effectivePermissionMode'
+  >,
+): boolean {
+  return (
+    !policy.nativePlanning &&
+    !policy.strictFrozenReadOnly &&
+    policy.effectivePermissionMode === 'full'
+  )
+}
+
 /** Preserve native permission defaults while retiring a prior workflow's Plan mode. */
 export async function confirmNativeExecutionMode(
   session: ReturnType<typeof query>,
   signal: AbortSignal,
   timeoutMs: number,
-  planning = false,
+  expected: 'plan' | 'bypassPermissions' | 'native' = 'native',
+  nativeSessionId?: string,
 ): Promise<void> {
   let active = true
   try {
@@ -142,6 +157,10 @@ export async function confirmNativeExecutionMode(
       (async () => {
         const initialization = await session.initializationResult()
         if (!active || signal.aborted) return
+        if (expected === 'bypassPermissions') {
+          await session.setPermissionMode('bypassPermissions')
+          return
+        }
         const mode = Reflect.get(initialization, 'current_permission_mode')
         if (
           !['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'].includes(
@@ -151,12 +170,24 @@ export async function confirmNativeExecutionMode(
           throw new PermissionModeRejectedError(
             'Claude did not acknowledge its native permission mode. Nothing was submitted.',
           )
-        if (planning && mode !== 'plan') await session.setPermissionMode('plan')
-        else if (!planning && mode === 'plan') await session.setPermissionMode('default')
+        if (expected === 'plan' && mode !== 'plan') await session.setPermissionMode('plan')
+        else if (expected === 'native' && mode === 'plan')
+          await session.setPermissionMode('default')
       })(),
       timeoutMs,
       signal,
     )
+  } catch (error) {
+    if (
+      expected === 'bypassPermissions' &&
+      !signal.aborted &&
+      !isClaudeHookOnFailureUnsupportedError(error) &&
+      !(nativeSessionId && isExactClaudeMissingSessionError(error, nativeSessionId))
+    )
+      throw new PermissionModeRejectedError(
+        'Claude did not confirm Full access. Nothing was submitted.',
+      )
+    throw error
   } finally {
     active = false
   }
@@ -293,6 +324,7 @@ export async function configureFastMode(
 }
 
 export async function readClaudeAppliedSettings(params: {
+  readonly confirmedFull: boolean
   readonly session: ReturnType<typeof query>
   readonly actor: ChildProcess | undefined
   readonly input: Pick<AgentRunInput, 'speed' | 'permissionMode'>
@@ -301,7 +333,9 @@ export async function readClaudeAppliedSettings(params: {
 }): Promise<RunEffectiveExecutionSettings | undefined> {
   const initialization = await params.session.initializationResult()
   const actual = await readRunSettings(params.actor, params.signal, params.memory)
-  const permission = Reflect.get(initialization, 'current_permission_mode')
+  const permission = params.confirmedFull
+    ? 'bypassPermissions'
+    : Reflect.get(initialization, 'current_permission_mode')
   const speed =
     actual.fastMode === true
       ? 'fast'
@@ -309,6 +343,7 @@ export async function readClaudeAppliedSettings(params: {
         ? 'standard'
         : undefined
   if (
+    (params.input.permissionMode === 'full' && !params.confirmedFull) ||
     !speed ||
     !actual.configurationSha256 ||
     typeof permission !== 'string' ||
@@ -974,6 +1009,54 @@ export function nextWithCancellation(
   })
 }
 
+export const CLAUDE_LIVE_HANDOFF_READ_ONLY_TURN_NOTICE =
+  'This turn is temporarily read-only because an earlier background task is still active. Use Read, Grep, Glob, and authorized Pact coordination tools. Bash, Skill, file edits, and native subagents are unavailable. Continue with inspection or delegate_role where appropriate. Do not retry blocked tools.'
+
+// A reused Query retains its launch permissions. Keep the handoff ceiling independent
+// of the broader tool set for a Query launched in read-only mode.
+const CLAUDE_LIVE_HANDOFF_TOOLS: ReadonlySet<string> = new Set([
+  'Read',
+  'Grep',
+  'Glob',
+  `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
+  `mcp__${PACT_MCP_SERVER_NAMES.lead}__read_collaboration_source`,
+  `mcp__${PACT_MCP_SERVER_NAMES.lead}__list_active_tasks`,
+  `mcp__${PACT_MCP_SERVER_NAMES.lead}__list_task_results`,
+  `mcp__${PACT_MCP_SERVER_NAMES.lead}__read_task_result`,
+  `mcp__${PACT_MCP_SERVER_NAMES.lead}__cancel_task`,
+])
+
+export function isClaudeLiveHandoffToolAllowed(toolName: string, agentId: unknown): boolean {
+  return !agentId && CLAUDE_LIVE_HANDOFF_TOOLS.has(toolName)
+}
+
+export function claudeLiveHandoffToolDenialReason(options: {
+  readonly hasOwner: boolean
+  readonly enableBlockOnFailure: boolean
+  readonly agentId: unknown
+}): string {
+  if (!options.hasOwner) return 'This Claude turn does not authorize that tool.'
+  if (!options.enableBlockOnFailure)
+    return 'This Claude session cannot enforce read-only background handoff tool restrictions.'
+  if (options.agentId)
+    return 'Subagent tool calls are disabled during a temporary read-only background handoff turn.'
+  return 'This turn is temporarily read-only while earlier background work continues. Use Read, Grep, Glob, or authorized Pact tools such as delegate_role. Do not retry this tool.'
+}
+
+export function shouldInjectClaudeTemporaryHandoffReadOnlyNotice(input: AgentRunInput): boolean {
+  return Boolean(
+    input.expectedBackgroundHandoff &&
+    (!input.runPurpose || input.runPurpose === 'ordinary') &&
+    input.turnWriteAccess === 'read_only' &&
+    input.roleCapability === 'write' &&
+    input.strictFrozenReadOnly === true &&
+    (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+    !input.isSideChat &&
+    !input.delegationId &&
+    (input.subagentDepth ?? 0) === 0,
+  )
+}
+
 export async function* promptMessages(
   input: AgentRunInput,
   sessionId: string,
@@ -991,6 +1074,12 @@ export async function* promptMessages(
   if (permissionInput && !(await permissionInput)) return
   if (skillInput && !(await skillInput)) return
   if (signal?.aborted) return
+  const handoffNotice = shouldInjectClaudeTemporaryHandoffReadOnlyNotice(input)
+    ? CLAUDE_LIVE_HANDOFF_READ_ONLY_TURN_NOTICE
+    : undefined
+  const messagePrefix = [handoffNotice, steering?.prefix]
+    .filter((part): part is string => Boolean(part))
+    .join('\n\n')
   const preparationBytes =
     freezeNativeJsonFrame(input.promptEnvelope) +
     nativeImagePreparationBytes(
@@ -1012,10 +1101,10 @@ export async function* promptMessages(
       type: 'user',
       message: {
         role: 'user',
-        content: steering?.prefix
+        content: messagePrefix
           ? typeof content === 'string'
-            ? `${steering.prefix}\n\n${content}`
-            : [{ type: 'text', text: steering.prefix }, ...content]
+            ? `${messagePrefix}\n\n${content}`
+            : [{ type: 'text', text: messagePrefix }, ...content]
           : content,
       },
       parent_tool_use_id: null,

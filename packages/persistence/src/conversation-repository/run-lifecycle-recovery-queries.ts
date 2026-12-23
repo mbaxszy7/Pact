@@ -27,6 +27,7 @@ import { syncMessageSearchDocTx } from '../search-index-mutations.js'
 import { supersedePendingLeadHandoffProposalsTx } from '../session-control-queries.js'
 import { allocateSessionMessageSequence } from '../side-chat-persistence.js'
 import { confirmedNativeInitialization, recordOutputFailure } from './native-control-queries.js'
+import { recoverUnsentOrdinaryClaimReadyDeliveries } from './result-delivery.js'
 import { activeRunStatuses, RunOperationConflictError } from './types.js'
 
 export function hasOutputUnavailable(repo: ConversationRepositoryHost, runId: string): boolean {
@@ -498,6 +499,7 @@ export function recoverInterruptedRuns(repo: ConversationRepositoryHost): string
     .run()
   // Supersede any pending non-Lead handoff proposals across cold restarts.
   supersedePendingLeadHandoffProposalsTx(repo.database)
+  recoverUnsentOrdinaryClaimReadyDeliveries(repo)
   return [...recovered]
 }
 

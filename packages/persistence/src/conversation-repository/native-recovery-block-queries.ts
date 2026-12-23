@@ -8,7 +8,11 @@ import { forkBlocksInput } from '../conversation-fork.js'
 import { isPersistentTurnNotSupersededSql } from '../native-presence-metadata.js'
 import { agentRuns } from '../schema/index.js'
 import { confirmedWriteRisk } from './delegation-approval-prompt.js'
-import { provenBackgroundReader, synthesisPeerSql } from './delegation-background.js'
+import {
+  ordinaryHandedOffLiveOwner,
+  provenBackgroundReader,
+  synthesisPeerSql,
+} from './delegation-background.js'
 import { liveLeadBackground } from './native-control-queries.js'
 
 export type NativeRecoveryBlockMode =
@@ -250,12 +254,19 @@ export function nativeRecoveryBlocksInput(
     scope.parentRunId &&
     provenBackgroundReader(repo, sessionId, scope.parentRunId)
       ? scope.parentRunId
-      : (mode === 'delegation_lead_resume' || mode === 'delegated_read_only') &&
+      : mode === 'delegated_read_only' &&
           handoff &&
-          handoff.runId === scope.parentRunId &&
-          liveLeadBackground(repo, sessionId, handoff.runId, handoff)
+          scope.parentRunId &&
+          ((handoff.runId === scope.parentRunId &&
+            liveLeadBackground(repo, sessionId, handoff.runId, handoff)) ||
+            ordinaryHandedOffLiveOwner(repo, sessionId, scope.parentRunId, handoff))
         ? handoff.runId
-        : undefined
+        : mode === 'delegation_lead_resume' &&
+            handoff &&
+            handoff.runId === scope.parentRunId &&
+            liveLeadBackground(repo, sessionId, handoff.runId, handoff)
+          ? handoff.runId
+          : undefined
   return Boolean(db.get(recoveryBlockingRunQuery(sessionId, mode, scope, handoffRunId, confirmed)))
 }
 

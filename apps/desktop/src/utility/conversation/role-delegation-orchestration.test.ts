@@ -29,6 +29,7 @@ import {
   collaborationAvailableActions,
   defaultBuiltInAdvisorRole,
   deriveCollaborationDecision,
+  diagnosticEventSchema,
   hasAnyWritableParticipant,
   isActiveRunEffectivelyReadOnly,
 } from '@pact/contracts'
@@ -43,6 +44,7 @@ import type {
   ReadOnlyGitSnapshot,
   ReadOnlyGitSubmoduleEntry,
 } from './coordinators/read-only-dirty-check'
+import type { RoleDelegationExecution } from './coordinators/role-delegation-execution.js'
 
 import * as utilityLog from '../../diagnostics/utility-log.js'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
@@ -51,6 +53,7 @@ import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-s
 import * as gitStore from '../workspace-changes/git-checkpoint-store.js'
 import { WorkspaceChanges } from '../workspace-changes/workspace-changes.js'
 import { Conversation } from './conversation.js'
+import { settleDelegatedSpecialistRun } from './coordinators/delegation-settlement.js'
 import { stamp } from './coordinators/freshness-evidence-coordinator'
 import {
   buildLeadResumePromptPayload,
@@ -6070,4 +6073,1149 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(resolution.summary).toContain(finalVerdict)
     expect(resolution.summary).not.toContain('Let me inspect the repository first')
   })
+
+  it('M1 (e07b9e6a): keeps 4 queued_on_turn read-only delegations intact across an unrelated prior synthesis finalizeWorkspaceChanges window and launches all 4 upon release (R66-R70, R75)', async () => {
+    const aideRole = makeCustomRole({ slug: 'aide', capability: 'read_only', agentId: 'claude' })
+    const triageRole = makeCustomRole({
+      slug: 'triage',
+      capability: 'read_only',
+      agentId: 'claude',
+      position: 2,
+    })
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      extraRoles: [aideRole, triageRole],
+      gitRepo: true,
+    })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const aideStarted = Promise.withResolvers<void>()
+    const aideHold = Promise.withResolvers<void>()
+    const turn2Hold = Promise.withResolvers<void>()
+    const turn2Started = Promise.withResolvers<void>()
+    const synthFinalizeEntered = Promise.withResolvers<string>()
+    const synthFinalizeRelease = Promise.withResolvers<void>()
+    let synthRunId: string | undefined
+    const origFinish = core.writes.finish.bind(core.writes)
+    vi.spyOn(core.writes, 'finish').mockImplementation(async (run) => {
+      if (run.id === synthRunId) {
+        synthFinalizeEntered.resolve(run.id)
+        await synthFinalizeRelease.promise
+      }
+      return origFinish(run)
+    })
+
+    let turn2RunId: string | undefined
+    let batchFourCount = 0
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID && (!input.runPurpose || input.runPurpose === 'ordinary')) {
+        const promptText = input.promptEnvelope.message.content
+        if (promptText.includes('Start prior aide')) {
+          return {
+            delegate: {
+              roleSlug: 'aide',
+              goal: 'Check prior issue',
+              doneCriteria: 'Return prior check',
+            },
+            answer: 'Delegated to @aide.',
+          }
+        }
+        if (promptText.includes('Queue four new checks')) {
+          turn2RunId = input.runId
+          return {
+            hold: turn2Hold.promise,
+            onRun: (runInput) => {
+              turn2Started.resolve()
+              const enqueue = runInput.host?.workflow?.enqueueDelegation
+              void enqueue?.({
+                nativeCallId: randomUUID(),
+                roleSlug: 'advisor',
+                goal: 'Check angle 1',
+                doneCriteria: 'Done 1',
+              })
+              for (const n of [2, 3, 4]) {
+                void enqueue?.({
+                  nativeCallId: randomUUID(),
+                  roleSlug: 'triage',
+                  goal: `Check angle ${n}`,
+                  doneCriteria: `Done ${n}`,
+                })
+              }
+            },
+            answer: 'Queued four read-only checks.',
+          }
+        }
+      }
+      if (input.roleSlug === 'aide') {
+        return {
+          hold: aideHold.promise,
+          onRun: () => aideStarted.resolve(),
+          answer: 'Prior @aide finished.\n<pact_outcome status="done" />',
+        }
+      }
+      if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+        if (!synthRunId) {
+          synthRunId = input.runId
+          return { answer: 'Synthesized prior @aide.' }
+        }
+        return { answer: 'Synthesized all four new checks.' }
+      }
+      batchFourCount += 1
+      return { answer: `Check #${batchFourCount} complete.\n<pact_outcome status="done" />` }
+    }
+
+    expect((await f.flow.send(f.makeSendInput('Start prior aide'))).ok).toBe(true)
+    await aideStarted.promise
+
+    // User sends Turn 2 while @aide is still running (advances intentRevision).
+    expect((await f.flow.send(f.makeSendInput('Queue four new checks'))).ok).toBe(true)
+    await turn2Started.promise
+    // @aide finishes while Turn 2 is active -> synthesis deferred in queue ahead of new 4-task batch.
+    aideHold.resolve()
+    await vi.waitFor(() => {
+      const aideDel = f.db.conversationRepository
+        .listDelegationsForSession(f.sessionId)
+        .find((d) => d.targetRoleSlug === 'aide')
+      expect(aideDel?.status).toBe('completed')
+    })
+    turn2Hold.resolve()
+
+    // Wait until prior @aide synthesis enters finalizeWorkspaceChanges (reproducing the 806ms Git audit window).
+    const activeSynthId = await synthFinalizeEntered.promise
+    try {
+      expect(core.executor.isFinalizingWorkspaceChanges(activeSynthId)).toBe(true)
+
+      const queuedFour = () =>
+        f.db.conversationRepository
+          .listDelegationsForSession(f.sessionId)
+          .filter((d) => d.parentRunId === turn2RunId)
+      expect(queuedFour()).toHaveLength(4)
+
+      // Repeated reconciler sweeps during the unrelated synthesis's finalizeWorkspaceChanges MUST NOT cancel them.
+      for (let i = 0; i < 3; i += 1) {
+        core.delegations.reconcilePendingSessions()
+      }
+      for (const row of queuedFour()) {
+        expect(row.status).toBe('queued_on_turn')
+        expect(row.declineCode).toBeUndefined()
+        expect(row.specialistRunId).toBeUndefined()
+      }
+    } finally {
+      synthFinalizeRelease.resolve()
+    }
+    await f.waitForIdle()
+
+    const finishedFour = f.db.conversationRepository
+      .listDelegationsForSession(f.sessionId)
+      .filter((d) => d.parentRunId === turn2RunId)
+    expect(finishedFour).toHaveLength(4)
+    expect(finishedFour.every((row) => row.status === 'completed')).toBe(true)
+    expect(finishedFour.every((row) => Boolean(row.specialistRunId))).toBe(true)
+    expect(batchFourCount).toBe(4)
+  })
+
+  it('M1 (two-batch chat): running @triage and newly triggered @advisor never mutually cancel across Git finalization and synthesis', async () => {
+    const triageRole = makeCustomRole({
+      slug: 'triage',
+      capability: 'read_only',
+      agentId: 'claude',
+      position: 2,
+    })
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      extraRoles: [triageRole],
+      gitRepo: true,
+    })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const triageStarted = Promise.withResolvers<void>()
+    const triageHold = Promise.withResolvers<void>()
+    const triageFinalizeEntered = Promise.withResolvers<void>()
+    const triageFinalizeRelease = Promise.withResolvers<void>()
+    let triageRunId: string | undefined
+    const origFinish = core.writes.finish.bind(core.writes)
+    vi.spyOn(core.writes, 'finish').mockImplementation(async (run) => {
+      if (run.id === triageRunId) {
+        triageFinalizeEntered.resolve()
+        await triageFinalizeRelease.promise
+      }
+      return origFinish(run)
+    })
+
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID && (!input.runPurpose || input.runPurpose === 'ordinary')) {
+        const promptText = input.promptEnvelope.message.content
+        if (promptText.includes('Run triage first')) {
+          return {
+            delegate: {
+              roleSlug: 'triage',
+              goal: 'Inspect triage logs',
+              doneCriteria: 'Return triage summary',
+            },
+            answer: 'Delegated to @triage.',
+          }
+        }
+        return {
+          delegate: {
+            roleSlug: 'advisor',
+            goal: 'Advise on architecture',
+            doneCriteria: 'Return architectural advice',
+          },
+          answer: 'Delegated to @advisor.',
+        }
+      }
+      if (input.roleSlug === 'triage') {
+        triageRunId = input.runId
+        return {
+          hold: triageHold.promise,
+          onRun: () => triageStarted.resolve(),
+          answer: 'Triage complete.\n<pact_outcome status="done" />',
+        }
+      }
+      if (input.roleSlug === 'advisor') {
+        return { answer: 'Advisor complete.\n<pact_outcome status="done" />' }
+      }
+      return { answer: 'Lead synthesis complete.' }
+    }
+
+    expect((await f.flow.send(f.makeSendInput('Run triage first'))).ok).toBe(true)
+    await triageStarted.promise
+
+    // While @triage is running, user chats with Lead and Lead queues @advisor.
+    expect((await f.flow.send(f.makeSendInput('Now also trigger advisor'))).ok).toBe(true)
+    await vi.waitFor(() => {
+      const advisor = f.db.conversationRepository
+        .listDelegationsForSession(f.sessionId)
+        .find((d) => d.targetRoleSlug === 'advisor')
+      expect(advisor?.status).toBe('queued_on_turn')
+    })
+
+    // @triage finishes and enters read-only Git finalization; reconciler MUST defer (not cancel) @advisor.
+    triageHold.resolve()
+    await triageFinalizeEntered.promise
+    try {
+      core.delegations.reconcilePendingSessions()
+      const advisorMidFinalize = f.db.conversationRepository
+        .listDelegationsForSession(f.sessionId)
+        .find((d) => d.targetRoleSlug === 'advisor')
+      expect(advisorMidFinalize?.status).toBe('queued_on_turn')
+      expect(advisorMidFinalize?.declineCode).toBeUndefined()
+    } finally {
+      triageFinalizeRelease.resolve()
+    }
+    await f.waitForIdle()
+
+    const all = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+    expect(all.find((d) => d.targetRoleSlug === 'triage')?.status).toBe('completed')
+    expect(all.find((d) => d.targetRoleSlug === 'advisor')?.status).toBe('completed')
+  })
+
+  it('M1 (R73, R92-R95): emits schema-valid delegationReason on background cancellations, maps uncertain effects, and omits non-allowlisted codes', async () => {
+    const f = await createDelegationFixture({ leadAgent: 'claude', advisorAgent: 'claude' })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const emitted: Parameters<typeof utilityLog.recordDiagnostic>[0][] = []
+    const spy = vi.spyOn(utilityLog, 'recordDiagnostic').mockImplementation((event) => {
+      emitted.push(event)
+    })
+    try {
+      const started = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Seed run for settlement diagnostic coverage',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        route: { type: 'primary', agentId: 'claude' },
+      })
+      const advisorRole = f.db.sessionRepository
+        .find(f.sessionId)!
+        .settings.roles.find((r) => r.slug === 'advisor')!
+      const cases = [
+        {
+          declineCode: 'background_work_active' as const,
+          expectedReason: 'background_work_active',
+          expectedLevel: 'warn',
+        },
+        {
+          declineCode: 'background_effects_uncertain' as const,
+          expectedReason: 'background_work_unconfirmed',
+          expectedLevel: 'warn',
+        },
+        {
+          declineCode: 'user_stopped' as const,
+          expectedReason: undefined,
+          expectedLevel: 'info',
+        },
+      ]
+      for (const entry of cases) {
+        emitted.length = 0
+        const enq = f.db.conversationRepository.enqueueRoleDelegation({
+          sessionId: f.sessionId,
+          parentRunId: started.run.id,
+          rootUserMessageId: started.run.userMessageId,
+          nativeCallId: randomUUID(),
+          roleSlug: 'advisor',
+          goal: `Diagnostic test ${entry.declineCode}`,
+          doneCriteria: 'Verify diagnostic emission',
+          expectedRole: advisorRole,
+        })
+        if (!enq.ok) throw new Error(`Expected enqueue ok, got ${enq.code}`)
+        settleDelegatedSpecialistRun(core, {
+          delegationId: enq.delegationId,
+          status: 'cancelled',
+          declineCode: entry.declineCode,
+        })
+        const settlementEvent = emitted.find((ev) => ev.delegationStage === 'settlement')
+        expect(settlementEvent).toBeDefined()
+        expect(settlementEvent?.delegationReason).toBe(entry.expectedReason)
+        expect(settlementEvent?.level).toBe(entry.expectedLevel)
+        expect(() => diagnosticEventSchema.parse(settlementEvent)).not.toThrow()
+      }
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('M1 (R72, R73): cancels queued delegations on failed workspace finalization or permanent unknown parent effects instead of deferring forever', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      gitRepo: true,
+    })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const emitted: Parameters<typeof utilityLog.recordDiagnostic>[0][] = []
+    const diagSpy = vi.spyOn(utilityLog, 'recordDiagnostic').mockImplementation((event) => {
+      emitted.push(event)
+    })
+    const completeSeedRun = (runId: string, effectsState: 'unknown' | 'settled') => {
+      const turnId = `turn-${runId.slice(0, 8)}`
+      f.db.conversationRepository.applyEvent(f.sessionId, runId, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId,
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, runId, {
+        type: 'text.completed',
+        agentId: 'claude',
+        turnId,
+        outputId: `${runId}:answer`,
+        text: 'Done',
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, runId, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId,
+        outcome: 'completed',
+      })
+      f.db.conversationRepository.recordNativeEffects(runId, effectsState)
+    }
+    try {
+      // R73: parent run with permanent nativeEffectsState='unknown' must cancel queued fanout with background_effects_uncertain.
+      const session = f.db.sessionRepository.find(f.sessionId)!
+      const started = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Seed run with unknown parent effects',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: session.settingsRevision,
+        model: null,
+        effort: null,
+        route: { type: 'primary', agentId: 'claude' },
+      })
+      const advisorRole = session.settings.roles.find((r) => r.slug === 'advisor')!
+      const enq = f.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: started.run.id,
+        rootUserMessageId: started.run.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Should cancel under unknown effects',
+        doneCriteria: 'Cancelled',
+        expectedRole: advisorRole,
+      })
+      if (!enq.ok) throw new Error(`Expected enqueue ok, got ${enq.code}`)
+      completeSeedRun(started.run.id, 'unknown')
+
+      const admission = core.gate.delegationBackgroundAdmission(
+        f.db.conversationRepository.getRoleDelegation(enq.delegationId)!,
+        'read',
+      )
+      expect(admission).toEqual({ kind: 'blocked', reason: 'background_work_unconfirmed' })
+
+      core.delegations.reconcilePendingSessions()
+      await vi.waitFor(() => {
+        const row = f.db.conversationRepository
+          .listDelegationsForSession(f.sessionId)
+          .find((d) => d.id === enq.delegationId)
+        expect(row?.status).toBe('cancelled')
+        expect(row?.declineCode).toBe('background_effects_uncertain')
+      })
+      const unknownSettlement = emitted.find((ev) => ev.delegationStage === 'settlement')
+      expect(unknownSettlement?.delegationReason).toBe('background_work_unconfirmed')
+      expect(unknownSettlement?.level).toBe('warn')
+      expect(() => diagnosticEventSchema.parse(unknownSettlement)).not.toThrow()
+
+      // R72: failed workspace finalization returns blocked (not deferred) and cancels via verifyParentTurnForFanoutDispatch with warn diagnostic.
+      emitted.length = 0
+      const cleanParent = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Clean parent run',
+        expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: session.settingsRevision,
+        model: null,
+        effort: null,
+        route: { type: 'primary', agentId: 'claude' },
+      })
+      const enq2 = f.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: cleanParent.run.id,
+        rootUserMessageId: cleanParent.run.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Should block on failed finalization',
+        doneCriteria: 'Blocked',
+        expectedRole: advisorRole,
+      })
+      if (!enq2.ok) throw new Error(`Expected enqueue ok, got ${enq2.code}`)
+      completeSeedRun(cleanParent.run.id, 'settled')
+      const row2 = f.db.conversationRepository.getRoleDelegation(enq2.delegationId)!
+      const finSpy = vi
+        .spyOn(core.executor, 'isSessionFinalizingWorkspaceChanges')
+        .mockReturnValue(true)
+      const failSpy = vi
+        .spyOn(core.executor, 'hasFailedWorkspaceFinalization')
+        .mockReturnValue(true)
+      try {
+        expect(core.gate.delegationBackgroundAdmission(row2, 'read')).toEqual({
+          kind: 'blocked',
+          reason: 'background_work_active',
+        })
+        core.delegations.reconcilePendingSessions()
+        await vi.waitFor(() => {
+          const cancelled = f.db.conversationRepository
+            .listDelegationsForSession(f.sessionId)
+            .find((d) => d.id === enq2.delegationId)
+          expect(cancelled?.status).toBe('cancelled')
+          expect(cancelled?.declineCode).toBe('background_work_active')
+        })
+        const settlement = emitted.find((ev) => ev.delegationStage === 'settlement')
+        expect(settlement?.delegationReason).toBe('background_work_active')
+        expect(settlement?.level).toBe('warn')
+      } finally {
+        finSpy.mockRestore()
+        failSpy.mockRestore()
+      }
+    } finally {
+      diagSpy.mockRestore()
+    }
+  })
+
+  it('M1 (F2 anti-false-green): defers during in-flight finalization even with a live observer, skips bindingWriteGate approval when deferred, and preserves background_work_unconfirmed in execution paths', async () => {
+    const coderRole = makeCustomRole({
+      slug: 'coder',
+      capability: 'write',
+      agentId: 'claude',
+      position: 2,
+    })
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      extraRoles: [coderRole],
+      gitRepo: true,
+    })
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const execution: RoleDelegationExecution = Reflect.get(core.delegations, 'execution')
+    const emitted: Parameters<typeof utilityLog.recordDiagnostic>[0][] = []
+    const diagSpy = vi.spyOn(utilityLog, 'recordDiagnostic').mockImplementation((event) => {
+      emitted.push(event)
+    })
+    const completeRun = (runId: string) => {
+      const turnId = `turn-${runId.slice(0, 8)}`
+      f.db.conversationRepository.applyEvent(f.sessionId, runId, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId,
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, runId, {
+        type: 'text.completed',
+        agentId: 'claude',
+        turnId,
+        outputId: `${runId}:answer`,
+        text: 'Done',
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, runId, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId,
+        outcome: 'completed',
+      })
+      f.db.conversationRepository.recordNativeEffects(runId, 'settled')
+    }
+    try {
+      const session = f.db.sessionRepository.find(f.sessionId)!
+      const advisorRole = session.settings.roles.find((r) => r.slug === 'advisor')!
+      const writerRole = session.settings.roles.find((r) => r.slug === 'coder')!
+
+      // (1) Gate L1546-1553: in-flight finalization WITH an unrelated live background observer must defer, then block once finalization ends.
+      const parent1 = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Parent 1 for gate finalization + observer check',
+        expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: session.settingsRevision,
+        model: null,
+        effort: null,
+        route: { type: 'primary', agentId: 'claude' },
+      })
+      const enqRead = f.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: parent1.run.id,
+        rootUserMessageId: parent1.run.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Check gate deferral with live observer',
+        doneCriteria: 'Verified',
+        expectedRole: advisorRole,
+      })
+      if (!enqRead.ok) throw new Error(`Expected enqueue ok, got ${enqRead.code}`)
+      completeRun(parent1.run.id)
+      const readRow = f.db.conversationRepository.getRoleDelegation(enqRead.delegationId)!
+
+      // Create an unrelated run still observing live background work so backgroundBlockedExcept is true even ignoring finalization.
+      const unrelatedRun = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Unrelated finalizing run with live observer',
+        expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: session.settingsRevision,
+        model: null,
+        effort: null,
+        route: { type: 'primary', agentId: 'claude' },
+      })
+      f.db.conversationRepository.recordNativeEffects(unrelatedRun.run.id, 'pending')
+      const finSpy = vi
+        .spyOn(core.executor, 'isSessionFinalizingWorkspaceChanges')
+        .mockReturnValue(true)
+      const failSpy = vi
+        .spyOn(core.executor, 'hasFailedWorkspaceFinalization')
+        .mockReturnValue(false)
+      try {
+        expect(core.gate.delegationBackgroundAdmission(readRow, 'read')).toEqual({
+          kind: 'deferred',
+          reason: 'background_work_active',
+        })
+        finSpy.mockReturnValue(false)
+        expect(core.gate.delegationBackgroundAdmission(readRow, 'read')).toEqual({
+          kind: 'blocked',
+          reason: 'background_work_active',
+        })
+      } finally {
+        finSpy.mockRestore()
+        failSpy.mockRestore()
+        completeRun(unrelatedRun.run.id)
+      }
+
+      // (2) RoleDelegationExecution L998: deferred admission must short-circuit BEFORE bindingWriteGate triggers prepareDelegationApproval.
+      const parent2 = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Parent 2 for deferred write delegation check',
+        expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        roleId: LEAD_ROLE_ID,
+        roleSlug: LEAD_ROLE_ID,
+        roleDisplayName: 'Lead',
+        roleCapability: 'write',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'write',
+        settingsRevision: session.settingsRevision,
+        model: null,
+        effort: null,
+        route: { type: 'primary', agentId: 'claude' },
+      })
+      const enqWrite = f.db.conversationRepository.enqueueRoleDelegation({
+        sessionId: f.sessionId,
+        parentRunId: parent2.run.id,
+        rootUserMessageId: parent2.run.userMessageId,
+        nativeCallId: randomUUID(),
+        roleSlug: 'coder',
+        goal: 'Write task blocked by transient finalization',
+        doneCriteria: 'Deferred without reprompting approval',
+        expectedRole: writerRole,
+      })
+      if (!enqWrite.ok) throw new Error(`Expected enqueue ok, got ${enqWrite.code}`)
+      completeRun(parent2.run.id)
+      const waiting = f.db.conversationRepository.prepareDelegationApproval(
+        enqWrite.delegationId,
+        true,
+      )
+      expect(waiting).toBeDefined()
+      const approvedPromptId = waiting?.patch.delegations?.find(
+        (d) => d.id === enqWrite.delegationId,
+      )?.approvalPrompt?.promptId
+      expect(approvedPromptId).toBeDefined()
+      f.db.conversationRepository.recordDelegationDecision({
+        sessionId: f.sessionId,
+        delegationId: enqWrite.delegationId,
+        decision: 'allow_once',
+        isGitRepo: true,
+        expectedPromptId: approvedPromptId!,
+      })
+
+      const deferAdmissionSpy = vi
+        .spyOn(core.gate, 'delegationBackgroundAdmission')
+        .mockReturnValue({ kind: 'deferred', reason: 'background_work_active' })
+      const gateSpy = vi
+        .spyOn(core.conversations, 'bindingWriteGate')
+        .mockReturnValueOnce({ kind: 'clear' })
+        .mockReturnValue({
+          kind: 'unconfirmed',
+          blockingRunId: parent2.run.id,
+          bindingGeneration: 1,
+          riskFingerprint: 'fp-1',
+        })
+      try {
+        const res = await execution.dispatchApprovedSpecialist(enqWrite.delegationId, {
+          mode: 'user_approved',
+        })
+        expect(res).toBeUndefined()
+        // Only the pre-slot L789 check runs; L998 defers before the post-prep L1000 bindingWriteGate check.
+        expect(gateSpy).toHaveBeenCalledTimes(1)
+      } finally {
+        deferAdmissionSpy.mockRestore()
+        gateSpy.mockRestore()
+      }
+
+      // (3) RoleDelegationExecution L1051: dispatchApprovedSpecialist preserves admission.reason = background_work_unconfirmed.
+      emitted.length = 0
+      const blockedDispatchSpy = vi
+        .spyOn(core.gate, 'delegationBackgroundAdmission')
+        .mockReturnValue({ kind: 'blocked', reason: 'background_work_unconfirmed' })
+      const recoveryFalseSpy = vi
+        .spyOn(core.conversations, 'nativeRecoveryBlocksInput')
+        .mockReturnValue(false)
+      try {
+        await execution.dispatchApprovedSpecialist(enqWrite.delegationId, {
+          mode: 'user_approved',
+        })
+      } finally {
+        blockedDispatchSpy.mockRestore()
+        recoveryFalseSpy.mockRestore()
+      }
+      const blockedRow = f.db.conversationRepository.getRoleDelegation(enqWrite.delegationId)
+      expect(blockedRow?.status).toBe('failed')
+      expect(blockedRow?.declineCode).toBe('background_work_unconfirmed')
+      const dispatchSettlement = emitted.find((ev) => ev.delegationStage === 'settlement')
+      expect(dispatchSettlement?.delegationReason).toBe('background_work_unconfirmed')
+
+      // (4) RoleDelegationExecution L1802: resumeLeadAfterDelegation preserves admission.reason = background_work_unconfirmed.
+      const f2 = await createDelegationFixture({
+        leadAgent: 'claude',
+        advisorAgent: 'claude',
+        gitRepo: true,
+      })
+      const core2: ConversationRuntimeCore = Reflect.get(f2.flow, 'core')
+      const advisorStarted = Promise.withResolvers<void>()
+      const advisorHold = Promise.withResolvers<void>()
+      harness.handler = (input) => {
+        if (
+          input.roleId === LEAD_ROLE_ID &&
+          (!input.runPurpose || input.runPurpose === 'ordinary')
+        ) {
+          return {
+            delegate: {
+              roleSlug: 'advisor',
+              goal: 'Check resume blocked reason preservation',
+              doneCriteria: 'Verified',
+            },
+            answer: 'Delegated to @advisor.',
+          }
+        }
+        if (input.roleSlug === 'advisor') {
+          return {
+            hold: advisorHold.promise,
+            onRun: () => advisorStarted.resolve(),
+            answer: 'Advisor done.\n<pact_outcome status="done" />',
+          }
+        }
+        return { answer: 'Resume done.' }
+      }
+      expect(
+        (await f2.flow.send(f2.makeSendInput('Run advisor for resume blocked check'))).ok,
+      ).toBe(true)
+      await advisorStarted.promise
+      emitted.length = 0
+      const blockedResumeSpy = vi
+        .spyOn(core2.gate, 'delegationBackgroundAdmission')
+        .mockImplementation((_row, phase) =>
+          phase === 'resume'
+            ? { kind: 'blocked', reason: 'background_work_unconfirmed' }
+            : { kind: 'clear' },
+        )
+      try {
+        advisorHold.resolve()
+        await vi.waitFor(() => {
+          const resumeDiag = emitted.find((ev) => ev.delegationStage === 'resume')
+          expect(resumeDiag?.delegationReason).toBe('background_work_unconfirmed')
+        })
+      } finally {
+        blockedResumeSpy.mockRestore()
+      }
+      await f2.waitForIdle()
+    } finally {
+      diagSpy.mockRestore()
+    }
+  })
+
+  it('M4 (R103-R110, R124-R126): preserves Full access on intentChanged synthesis and its read-only descendants while enforcing strictFrozenReadOnly and monotonic Ask', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      extraRoles: [makeWriteFrontendRole()],
+      gitRepo: true,
+    })
+    const repo = f.db.conversationRepository
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    f.db.sessionRepository.savePermission({
+      sessionId: f.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const permSpy = vi.spyOn(core.interactions, 'requestNativePermission')
+    const advisor1Hold = Promise.withResolvers<void>()
+    const advisor1Started = Promise.withResolvers<void>()
+    let synthDelegated = false
+    let writeDelegationResult: unknown
+    let resumeDelegationResult: unknown
+    let synthesisInput: AgentRunInput | undefined
+    let descendantInput: AgentRunInput | undefined
+
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID && (!input.runPurpose || input.runPurpose === 'ordinary')) {
+        if (input.promptEnvelope.message.content.includes('Start review')) {
+          return {
+            delegate: {
+              roleSlug: 'advisor',
+              goal: 'Initial review',
+              doneCriteria: 'Report',
+            },
+            answer: 'Delegated initial review.',
+          }
+        }
+        return { answer: 'Second user turn completed.' }
+      }
+      if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+        if (!synthDelegated) {
+          synthDelegated = true
+          synthesisInput = input
+          return {
+            onRun: () => {
+              // R105 + Finding #5: write delegation and resumeDelegationId from strictFrozenResume synthesis must be rejected at enqueue time!
+              writeDelegationResult = input.host?.workflow?.enqueueDelegation?.({
+                nativeCallId: 'synth-forbidden-write',
+                roleSlug: 'frontend',
+                goal: 'Try editing during frozen synthesis',
+                doneCriteria: 'Blocked',
+              })
+              const priorId = repo.listDelegationsForSession(f.sessionId)[0]!.id
+              resumeDelegationResult = repo.enqueueRoleDelegation({
+                sessionId: f.sessionId,
+                parentRunId: input.runId,
+                rootUserMessageId: repo.findRun(input.runId)!.userMessageId,
+                nativeCallId: 'synth-forbidden-resume',
+                roleSlug: 'advisor',
+                goal: 'Try resuming prior thread under strictFrozenResume',
+                doneCriteria: 'Blocked',
+                resumeDelegationId: priorId,
+              })
+            },
+            // R104: read-only descendant specialist is allowed and must inherit full + strictFrozenReadOnly.
+            delegate: {
+              nativeCallId: 'synth-allowed-read',
+              roleSlug: 'advisor',
+              goal: 'Follow-up read-only check',
+              doneCriteria: 'Verified',
+            },
+            answer: 'Delegated read-only follow-up from frozen synthesis.',
+          }
+        }
+        return { answer: 'Final synthesis done.' }
+      }
+      if (input.roleSlug === 'advisor') {
+        if (!synthDelegated) {
+          return {
+            hold: advisor1Hold.promise,
+            onRun: () => advisor1Started.resolve(),
+            answer: 'Initial findings.\n<pact_outcome status="done" />',
+          }
+        }
+        descendantInput = input
+        return { answer: 'Descendant findings.\n<pact_outcome status="done" />' }
+      }
+      return { answer: 'Done.' }
+    }
+
+    // Turn 1 delegates @advisor; while @advisor runs, user sends Turn 2 to bump intentRevision (intentChanged = true).
+    expect((await f.flow.send(f.makeSendInput('Start review'))).ok).toBe(true)
+    await advisor1Started.promise
+    expect((await f.flow.send(f.makeSendInput('Change user intent'))).ok).toBe(true)
+    await vi.waitFor(() =>
+      expect(
+        harness.runs.some((r) => r.promptEnvelope.message.content.includes('Change user intent')),
+      ).toBe(true),
+    )
+    advisor1Hold.resolve()
+    await vi.waitFor(() => expect(descendantInput).toBeDefined(), { timeout: 10_000 })
+    await f.waitForIdle()
+
+    // R103: ordinary main-chat intentChanged synthesis preserves permissionMode='full', turnWriteAccess='read_only', strictFrozenReadOnly=true, and omits requestPermission!
+    expect(synthesisInput).toBeDefined()
+    expect(synthesisInput?.permissionMode).toBe('full')
+    expect(synthesisInput?.turnWriteAccess).toBe('read_only')
+    expect(synthesisInput?.strictFrozenReadOnly).toBe(true)
+    expect(synthesisInput?.host?.interactions?.requestPermission).toBeUndefined()
+    expect(repo.findRun(synthesisInput!.runId)?.permissionMode).toBe('full')
+    // R105 + Finding #5: write delegation and resumeDelegationId from strictFrozenResume synthesis are forbidden at SQLite enqueue time.
+    expect(writeDelegationResult).toMatchObject({ ok: false })
+    expect(resumeDelegationResult).toMatchObject({ ok: false, code: 'invalid_arguments' })
+
+    // R104: descendant read-only specialist inherits permissionMode='full' AND strictFrozenReadOnly=true, with zero approval callback!
+    expect(descendantInput?.permissionMode).toBe('full')
+    expect(descendantInput?.turnWriteAccess).toBe('read_only')
+    expect(descendantInput?.strictFrozenReadOnly).toBe(true)
+    expect(descendantInput?.host?.interactions?.requestPermission).toBeUndefined()
+    expect(repo.findRun(descendantInput!.runId)?.permissionMode).toBe('full')
+    expect(permSpy).not.toHaveBeenCalled()
+
+    // R108 & R109: monotonic Ask preservation (historical Ask parent & downgraded Ask session stay 'ask').
+    const askFixture = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      gitRepo: true,
+    })
+    const askRepo = askFixture.db.conversationRepository
+    const askAdvisorHold = Promise.withResolvers<void>()
+    const askAdvisorStarted = Promise.withResolvers<void>()
+    let askSynthInput: AgentRunInput | undefined
+    harness.handler = (input) => {
+      if (input.roleId === LEAD_ROLE_ID && (!input.runPurpose || input.runPurpose === 'ordinary')) {
+        if (input.promptEnvelope.message.content.includes('Ask parent turn')) {
+          return {
+            delegate: { roleSlug: 'advisor', goal: 'Review under Ask', doneCriteria: 'Done' },
+            answer: 'Delegated under Ask.',
+          }
+        }
+        return { answer: 'Intent bumped under Full.' }
+      }
+      if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+        askSynthInput = input
+        return { answer: 'Ask synthesis done.' }
+      }
+      if (input.roleSlug === 'advisor') {
+        return {
+          hold: askAdvisorHold.promise,
+          onRun: () => askAdvisorStarted.resolve(),
+          answer: 'Reviewed.\n<pact_outcome status="done" />',
+        }
+      }
+      return { answer: 'Done.' }
+    }
+    // Session starts in Ask mode -> Turn 1 delegates @advisor (parentRun.permissionMode === 'ask').
+    expect((await askFixture.flow.send(askFixture.makeSendInput('Ask parent turn'))).ok).toBe(true)
+    await askAdvisorStarted.promise
+    // Upgrade session to Full access AFTER Ask parent delegated -> R108 requires synthesis to stay monotonic 'ask'!
+    askFixture.db.sessionRepository.savePermission({
+      sessionId: askFixture.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: askFixture.db.sessionRepository.find(askFixture.sessionId)!
+        .settingsRevision,
+      confirmedFullAccess: true,
+    })
+    askAdvisorHold.resolve()
+    await vi.waitFor(() => expect(askSynthInput).toBeDefined(), { timeout: 10_000 })
+    await askFixture.waitForIdle()
+    expect(askSynthInput?.permissionMode).toBe('ask')
+    expect(askRepo.findRun(askSynthInput!.runId)?.permissionMode).toBe('ask')
+    expect(askSynthInput?.host?.interactions?.requestPermission).toBeDefined()
+  }, 25_000)
+
+  it('Astra R1 (A5/B2, B1, B3, B5): preserves handoff chain across unsent settled failures, protects queued read-only delegations during Claude pending parent, admits completed/pending batch siblings, and recovers inherited_background_released claims', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'claude',
+      gitRepo: true,
+    })
+    const repo = f.db.conversationRepository
+    const now = new Date().toISOString()
+
+    // Seed R2 (Claude Lead completed with pending background) + R3 (unsent failed handoff with settled/native_turn_not_started) + R4 (handed-off live owner).
+    const r2 = repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'R2 starts bg and delegates advisor',
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    const delRes1 = repo.enqueueRoleDelegation({
+      sessionId: f.sessionId,
+      parentRunId: r2.id,
+      rootUserMessageId: r2.userMessageId,
+      nativeCallId: 'b1-read-0',
+      roleSlug: 'advisor',
+      goal: 'Sibling check 0',
+      doneCriteria: 'Report',
+    })
+    expect(delRes1.ok).toBe(true)
+    const delRes = repo.enqueueRoleDelegation({
+      sessionId: f.sessionId,
+      parentRunId: r2.id,
+      rootUserMessageId: r2.userMessageId,
+      nativeCallId: 'b1-read-1',
+      roleSlug: 'advisor',
+      goal: 'Check repo while R3 prepares handoff',
+      doneCriteria: 'Report',
+    })
+    expect(delRes.ok).toBe(true)
+    const delId = delRes.ok ? delRes.delegationId : ''
+    const delRow = repo.getRoleDelegation(delId)!
+    expect(delRow.fanoutBatchId).toBeTruthy()
+    const execId = randomUUID()
+    const nativeSessionId = 'claude-ns-r1-guard'
+    f.db.drizzle.run(sql`
+      UPDATE agent_runs
+      SET status='completed', dispatch_phase='ended', native_outcome='completed',
+          native_effects_state='pending', control_disposition='retained',
+          executor_id=${execId}, native_session_id=${nativeSessionId}, binding_generation=1
+      WHERE id=${r2.id}
+    `)
+    f.db.drizzle.run(sql`
+      INSERT OR REPLACE INTO native_agent_contexts (
+        session_id, role_id, agent_id, native_session_id, executor_id,
+        binding_generation, state, continuation_state, last_run_id, updated_at
+      ) VALUES (
+        ${f.sessionId}, 'lead', 'claude', ${nativeSessionId}, ${execId},
+        1, 'active', 'ready', ${r2.id}, ${now}
+      )
+    `)
+
+    // B1: Starting R3 while R2 is Claude pending MUST NOT supersede R2's queued read-only delegation!
+    const r3 = repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'R3 preparing handoff then fails unsent',
+      expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    const reconciled = repo.reconcileLeadTurnDelegations(r2.id, { planSubmitted: false })
+    expect(reconciled.supersededDelegationId).toBeUndefined()
+    expect(repo.getRoleDelegation(delId)?.status).toBe('queued_on_turn')
+
+    // A5/B2: Mark R2 handed off, R3 settled as unsent native_turn_not_started, and R4 as live owner -> ordinaryHandedOffLiveOwner(R2 -> R4) MUST be true!
+    f.db.drizzle.run(sql`
+      UPDATE agent_runs
+      SET status='failed', dispatch_phase='rejected', native_turn_id=NULL, native_outcome=NULL,
+          native_effects_state='settled', native_effects_reason='native_turn_not_started',
+          failure_kind='runtime_incompatible'
+      WHERE id=${r3.id}
+    `)
+    const r4 = repo.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'R4 inherits bg after unsent R3',
+      expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      rolePersistence: 'persistent',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    f.db.drizzle.run(sql`
+      UPDATE agent_runs
+      SET native_effects_state='settled', native_effects_reason='background_handed_off'
+      WHERE id=${r2.id}
+    `)
+    f.db.drizzle.run(sql`
+      UPDATE agent_runs
+      SET status='completed', dispatch_phase='ended', native_outcome='completed',
+          native_effects_state='pending', control_disposition='retained',
+          executor_id=${execId}, native_session_id=${nativeSessionId}, binding_generation=1
+      WHERE id=${r4.id}
+    `)
+    f.db.drizzle.run(sql`
+      UPDATE native_agent_contexts SET last_run_id=${r4.id} WHERE session_id=${f.sessionId} AND role_id='lead'
+    `)
+    const expectedR4 = {
+      runId: r4.id,
+      executorId: execId,
+      nativeSessionId,
+      bindingGeneration: 1,
+    }
+    expect(repo.ordinaryHandedOffLiveOwner(f.sessionId, r2.id, expectedR4)).toBe(true)
+
+    // B3: Same-batch completed/pending cold reader + unrelated historical cold unknown run MUST NOT block sibling read-only admission!
+    const siblingCompletedPendingId = randomUUID()
+    const historicalColdUnknownId = randomUUID()
+    f.db.drizzle.run(sql`
+      INSERT INTO agent_runs (
+        id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+        run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+        fanout_batch_id, status, dispatch_phase, native_outcome, native_effects_state,
+        control_disposition, attempt_count, settings_revision, binding_generation, created_at, updated_at
+      ) VALUES
+        (${siblingCompletedPendingId}, ${f.sessionId}, ${r2.userMessageId}, 'claude', ${delRow.targetRoleId}, 'advisor', 'Advisor',
+         'delegated_specialist', 'read_only', 'ephemeral_cold', 'clean_brief', 'read_only',
+         ${delRow.fanoutBatchId}, 'completed', 'ended', 'completed', 'pending',
+         'retained', 1, 1, 1, ${now}, ${now}),
+        (${historicalColdUnknownId}, ${f.sessionId}, ${r2.userMessageId}, 'claude', ${delRow.targetRoleId}, 'advisor', 'Advisor',
+         'delegated_specialist', 'read_only', 'ephemeral_cold', 'clean_brief', 'read_only',
+         NULL, 'completed', 'ended', 'completed', 'unknown',
+         'retained', 1, 1, 1, ${now}, ${now})
+    `)
+    const siblingStart = repo.beginDelegatedSpecialistRun({
+      delegationId: delId,
+      authorization: { mode: 'auto', isGitRepo: true },
+      expectedBackground: expectedR4,
+    })
+    expect(siblingStart.ok).toBe(true)
+
+    // B5 (Part 1): Unstarted delegation_synthesis settled with inherited_background_released is reverted cleanly.
+    const synthRunId = randomUUID()
+    f.db.drizzle.run(sql`
+      INSERT INTO agent_runs (
+        id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+        run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+        status, dispatch_phase, native_turn_id, native_outcome, native_effects_state,
+        native_effects_reason, failure_kind, control_disposition, attempt_count,
+        settings_revision, binding_generation, created_at, updated_at
+      ) VALUES (
+        ${synthRunId}, ${f.sessionId}, ${r2.userMessageId}, 'claude', 'lead', 'lead', 'Lead',
+        'delegation_synthesis', 'write', 'persistent', 'incremental_handoff', 'read_only',
+        'failed', 'rejected', NULL, NULL, 'settled',
+        'inherited_background_released', 'runtime_incompatible', 'retained', 1, 1, 1, ${now}, ${now}
+      )
+    `)
+    f.db.drizzle.run(sql`
+      UPDATE role_delegations
+      SET status='completed', resume_lead_run_id=${synthRunId}, resume_claimed_at=${now}
+      WHERE id=${delId}
+    `)
+    f.db.drizzle.run(sql`
+      INSERT OR REPLACE INTO result_deliveries (
+        task_id, result_revision, session_id, origin_run_id, intent_revision, lead_delivery_state,
+        delivery_run_id, delivery_intent_revision
+      ) VALUES (
+        ${delId}, 1, ${f.sessionId}, ${r2.id}, 1, 'claimed', ${synthRunId}, 1
+      )
+    `)
+    const reverted = repo.revertUnstartedDelegationResumeLeadRun({
+      sessionId: f.sessionId,
+      runId: synthRunId,
+      reason: 'Synthesis failed before dispatch',
+    })
+    expect(reverted.reverted).toBe(true)
+    expect(repo.getRoleDelegation(delId)?.resumeLeadRunId).toBeNull()
+    expect(
+      f.db.drizzle.get<{ state: string }>(
+        sql`SELECT lead_delivery_state state FROM result_deliveries WHERE task_id=${delId}`,
+      )?.state,
+    ).toBe('pending')
+
+    // B5 (Part 2): Crash-interrupted ordinary claimReady run with inherited_background_released restores claims on cold-start recoverInterruptedRuns!
+    const ordinaryCrashRunId = randomUUID()
+    f.db.drizzle.run(sql`
+      INSERT INTO agent_runs (
+        id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+        run_purpose, role_capability, role_persistence, context_mode, turn_write_access,
+        status, dispatch_phase, native_turn_id, native_outcome, native_effects_state,
+        native_effects_reason, failure_kind, control_disposition, attempt_count,
+        settings_revision, binding_generation, created_at, updated_at
+      ) VALUES (
+        ${ordinaryCrashRunId}, ${f.sessionId}, ${r4.userMessageId}, 'claude', 'lead', 'lead', 'Lead',
+        'ordinary', 'write', 'persistent', 'incremental_handoff', 'write',
+        'interrupted', 'rejected', NULL, NULL, 'settled',
+        'inherited_background_released', 'agent_process_crash', 'retained', 1, 1, 1, ${now}, ${now}
+      )
+    `)
+    f.db.drizzle.run(sql`
+      UPDATE role_delegations SET resume_claimed_at=${now}, resume_failed_at=NULL WHERE id=${delId}
+    `)
+    f.db.drizzle.run(sql`
+      UPDATE result_deliveries
+      SET lead_delivery_state='claimed', delivery_run_id=${ordinaryCrashRunId}, delivery_intent_revision=1
+      WHERE task_id=${delId}
+    `)
+    repo.recoverInterruptedRuns()
+    expect(
+      f.db.drizzle.get<{ state: string; deliveryRunId: string | null }>(
+        sql`SELECT lead_delivery_state state, delivery_run_id deliveryRunId FROM result_deliveries WHERE task_id=${delId}`,
+      ),
+    ).toEqual({ state: 'pending', deliveryRunId: null })
+    expect(repo.getRoleDelegation(delId)?.resumeClaimedAt).toBeNull()
+  }, 25_000)
 })

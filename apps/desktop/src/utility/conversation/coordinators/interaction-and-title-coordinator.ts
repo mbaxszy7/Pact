@@ -528,6 +528,20 @@ export class InteractionAndTitleCoordinator {
     details?: NativeInteractionDetails,
   ): Promise<T> {
     const ownerRun = this.core.conversations.findRun(owner.id)
+    const effectiveFullAccess = ownerRun
+      ? ownerRun.permissionMode === 'full'
+      : this.core.sessions.find(owner.sessionId)?.settings.lead.permissionMode === 'full'
+    if (
+      (details?.kind ?? input.kind ?? 'approval') === 'approval' &&
+      (effectiveFullAccess || owner.strictFrozenReadOnly)
+    )
+      throw new AgentExecutionError(
+        'permission_blocked',
+        owner.strictFrozenReadOnly
+          ? 'A strictly read-only turn cannot request tool approval.'
+          : 'Full access cannot request additional tool approval.',
+        false,
+      )
     const resolvedOwnerRoleId =
       owner.roleId ??
       ownerRun?.roleId ??

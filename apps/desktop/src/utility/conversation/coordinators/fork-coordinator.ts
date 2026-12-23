@@ -917,8 +917,13 @@ export class ForkCoordinator {
           }),
         )
       },
-      requestPermission: (request, signal) =>
-        this.core.interactions.requestNativePermission(actor(), request, signal),
+      ...(roleConfig.permissionMode === 'full' ||
+      prepared.session.settings.lead.permissionMode === 'full'
+        ? {}
+        : {
+            requestPermission: (request, signal) =>
+              this.core.interactions.requestNativePermission(actor(), request, signal),
+          }),
       requestUserInput: (request, signal) =>
         this.core.interactions.requestNativeUserInput(actor(), request, signal),
     }

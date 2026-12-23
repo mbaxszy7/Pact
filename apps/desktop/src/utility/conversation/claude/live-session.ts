@@ -18,6 +18,7 @@ import type {
   LiveBackgroundTurn,
   AgentCollaborationSourceReader,
   AgentRunInput,
+  RunLifecycleSink,
 } from '@pact/agent-runtime'
 import type { RunEffectiveExecutionSettings, SessionPermissionMode } from '@pact/contracts'
 
@@ -28,6 +29,8 @@ import type { ClaudeNativeWorkHandoffState } from './wake-lease'
 import { AgentExecutionError, ClaudeHandoffUnavailableError } from '../agent-execution-error'
 import { buildClaudeChromeProcessEnv, resolveClaudeInChromeLaunch } from './chrome-default'
 import {
+  claudeLiveHandoffToolDenialReason,
+  isClaudeLiveHandoffToolAllowed,
   resolveClaudeTurnPolicy,
   withDeadline,
   type ClaudeTurnPolicy,
@@ -41,6 +44,7 @@ export const CLAUDE_IDLE_SESSION_TTL_MS = 180_000
  * or `speed` forces a clean `restart_and_resume` instead of reusing the process.
  */
 export interface ClaudeSessionReuseSignature {
+  readonly startupWriteCapable?: boolean
   readonly key: string
   readonly sessionId: string
   readonly roleId: string
@@ -112,7 +116,12 @@ export function computeClaudeSessionConfigHash(payload: Record<string, unknown>)
  * cannot mark it as `possibly_sent`.
  */
 export class ClaudePromptInbox {
-  private current: AsyncIterator<SDKUserMessage> | undefined
+  private current:
+    | {
+        readonly iterator: AsyncIterator<SDKUserMessage>
+        readonly onSourceError?: ((error: unknown) => void) | undefined
+      }
+    | undefined
   private wakeTurn: (() => void) | undefined
   private closed = false
 
@@ -120,9 +129,12 @@ export class ClaudePromptInbox {
     return !this.closed
   }
 
-  attachTurn(iterable: AsyncIterable<SDKUserMessage>): boolean {
+  attachTurn(
+    iterable: AsyncIterable<SDKUserMessage>,
+    onSourceError?: (error: unknown) => void,
+  ): boolean {
     if (this.closed) return false
-    this.current = iterable[Symbol.asyncIterator]()
+    this.current = { iterator: iterable[Symbol.asyncIterator](), onSourceError }
     const wake = this.wakeTurn
     this.wakeTurn = undefined
     wake?.()
@@ -134,7 +146,7 @@ export class ClaudePromptInbox {
     this.closed = true
     const active = this.current
     this.current = undefined
-    void active?.return?.(undefined)?.catch(() => undefined)
+    void active?.iterator.return?.(undefined)?.catch(() => undefined)
     const wake = this.wakeTurn
     this.wakeTurn = undefined
     wake?.()
@@ -153,11 +165,23 @@ export class ClaudePromptInbox {
             })
             continue
           }
-          // oxlint-disable-next-line no-await-in-loop -- Pull strictly on SDK demand.
-          const result = await source.next()
-          if (!result.done) return result
-          if (this.current === source) {
-            this.current = undefined
+          try {
+            // oxlint-disable-next-line no-await-in-loop -- Pull strictly on SDK demand.
+            const result = await source.iterator.next()
+            if (!result.done) return result
+            if (this.current === source) {
+              this.current = undefined
+            }
+          } catch (error) {
+            if (this.current === source) {
+              this.current = undefined
+            }
+            void source.iterator.return?.(undefined)?.catch(() => undefined)
+            try {
+              source.onSourceError?.(error)
+            } catch {
+              // Never let a turn-level error callback abort the shared Query inbox.
+            }
           }
         }
       },
@@ -188,17 +212,18 @@ export function wrapClaudeLiveSessionHooks(
                 (turn?.expectedBackgroundHandoff &&
                   turn.turnWriteAccess === 'read_only' &&
                   (!enableBlockOnFailure ||
-                    hook.agent_id ||
-                    !/^(?:Read|Grep|Glob|mcp__pact_lead__(?:delegate_role|list_active_tasks|list_task_results|read_task_result|cancel_task|read_collaboration_source))$/u.test(
-                      hook.tool_name,
-                    )))
+                    !isClaudeLiveHandoffToolAllowed(hook.tool_name, hook.agent_id)))
               ) {
                 void Reflect.get(hook, 'tool_name')
                 return {
                   hookSpecificOutput: {
                     hookEventName: 'PreToolUse' as const,
                     permissionDecision: 'deny' as const,
-                    permissionDecisionReason: 'This Claude turn does not authorize that tool.',
+                    permissionDecisionReason: claudeLiveHandoffToolDenialReason({
+                      hasOwner: Boolean(live.owner),
+                      enableBlockOnFailure,
+                      agentId: hook.agent_id,
+                    }),
                   },
                 }
               }
@@ -293,6 +318,7 @@ export class ClaudeLiveSession {
   readonly inbox = new ClaudePromptInbox()
   readonly abortController = new AbortController()
   signature: ClaudeSessionReuseSignature
+  readonly startupWriteCapable: boolean
   blockingHooks = false
   // A new Query receives the system append. A compacted Query needs a fresh
   // copy in its next input. A late ACK for an earlier input cannot restore it.
@@ -340,13 +366,18 @@ export class ClaudeLiveSession {
   actorExitCode: number | null = null
   actorExitSignal: NodeJS.Signals | null = null
   nativeQueueCancellationSupported = false
+  skillCatalogVersion = 0
   cachedSpeedDetail: string | undefined
   cachedEffectiveSettings: RunEffectiveExecutionSettings | undefined
   pendingRead: Promise<IteratorResult<SDKMessage>> | undefined
   owner: ClaudeLiveSessionOwner | undefined
   lastOwnerRunId: string | undefined
   backgroundHandoffHandler:
-    | ((callerSignal?: AbortSignal) => Promise<ClaudeBackgroundHandoff | undefined>)
+    | ((
+        callerSignal?: AbortSignal,
+        prepare?: RunLifecycleSink['prepareBackgroundHandoff'],
+        canCommit?: () => boolean,
+      ) => Promise<ClaudeBackgroundHandoff | undefined>)
     | undefined
   private closed = false
   private closingTask: Promise<boolean> | undefined
@@ -368,6 +399,7 @@ export class ClaudeLiveSession {
     executorId: string = randomUUID(),
   ) {
     this.signature = signature
+    this.startupWriteCapable = signature.startupWriteCapable === true
     this.executorId = executorId
   }
 
@@ -391,6 +423,45 @@ export class ClaudeLiveSession {
     return !this.closed && this.owner === undefined && this.backgroundHandoffHandler === undefined
   }
 
+  // The resident Query keeps its launch flags even across multiple read-only owners.
+  handoffSignature(
+    input: AgentRunInput,
+    policy: ClaudeTurnPolicy,
+    nativeId: string,
+    chrome: boolean,
+    taskControls = Boolean(policy.taskControlToolNames?.length),
+  ): ClaudeSessionReuseSignature | undefined {
+    if (!policy.persistentEligible || (!this.startupWriteCapable && !policy.effectiveReadOnly))
+      return undefined
+    if (policy.requireBlockingReadOnlyHook && !this.blockingHooks) return undefined
+    if (this.startupWriteCapable && policy.effectiveReadOnly) {
+      if (
+        !this.blockingHooks ||
+        !policy.requireBlockingReadOnlyHook ||
+        !policy.strictFrozenReadOnly ||
+        input.roleCapability !== 'write' ||
+        input.turnWriteAccess !== 'read_only' ||
+        !policy.isLeadRoot ||
+        input.isSideChat
+      )
+        return undefined
+      input = {
+        ...input,
+        turnWriteAccess: 'write',
+        strictFrozenReadOnly: false,
+        requireBlockingReadOnlyHook: false,
+      }
+      policy = resolveClaudeTurnPolicy(input, Boolean(input.host?.workflow?.sourceReader))
+    }
+    const signature = {
+      ...buildClaudeSessionReuseSignature(input, policy, nativeId, chrome),
+      taskControls,
+    }
+    return decideClaudeSessionTransition(this.signature, signature, false).type === 'reuse'
+      ? signature
+      : undefined
+  }
+
   projectHandOffBackground(
     target: LiveBackgroundTurn & {
       readonly chromeEnabled: boolean | undefined
@@ -404,6 +475,8 @@ export class ClaudeLiveSession {
       !this.iterator ||
       !current ||
       current.runId !== target.runId ||
+      current.sessionId !== target.sessionId ||
+      (current.roleId ?? LEAD_ROLE_ID) !== (target.roleId ?? LEAD_ROLE_ID) ||
       this.executorId !== target.executorId ||
       !target.nativeSessionId ||
       Boolean(current.host?.workflow?.sourceReader) !== target.hasSourceReader
@@ -422,7 +495,8 @@ export class ClaudeLiveSession {
       roleCapability: target.roleCapability,
       turnWriteAccess: target.turnWriteAccess,
       strictFrozenReadOnly: downgradedLead,
-      requireBlockingReadOnlyHook: downgradedLead && !current.isSideChat,
+      requireBlockingReadOnlyHook:
+        target.requireBlockingReadOnlyHook ?? (downgradedLead && !current.isSideChat),
       roleInstructions: target.roleInstructions,
       model: target.model ?? null,
       effort: target.effort ?? null,
@@ -434,20 +508,15 @@ export class ClaudeLiveSession {
     else delete candidate.promptEnvelope.requestSessionTitle
     if (!target.speed) delete candidate.speed
     const policy = resolveClaudeTurnPolicy(candidate, target.hasSourceReader)
-    if (!policy.persistentEligible) return 'unavailable'
     const effectiveChrome = target.chromeEnabled ?? this.signature.chromeEnabled
-    const signature = buildClaudeSessionReuseSignature(
-      candidate,
-      policy,
-      target.nativeSessionId,
-      effectiveChrome,
-    )
     if (
-      decideClaudeSessionTransition(
-        this.signature,
-        { ...signature, taskControls: target.taskControls ?? signature.taskControls ?? false },
-        false,
-      ).type !== 'reuse'
+      !this.handoffSignature(
+        candidate,
+        policy,
+        target.nativeSessionId,
+        effectiveChrome,
+        target.taskControls,
+      )
     ) {
       return 'unavailable'
     }
@@ -636,6 +705,7 @@ export function buildClaudeSessionReuseSignature(
   const key = `${input.sessionId}:${roleId}:${input.isSideChat ? 'side' : 'main'}:${input.delegationId ?? ''}:${input.subagentDepth ?? 0}`
   return {
     key,
+    startupWriteCapable: !policy.effectiveReadOnly,
     sessionId: input.sessionId,
     roleId,
     cwd: input.cwd,
@@ -760,6 +830,10 @@ export async function acquireClaudeLiveSession(params: {
   readonly startupDeadline: number
   readonly signal: AbortSignal
   readonly isDisposed?: (() => boolean) | undefined
+  readonly verifyHandoff?: (
+    session: ReturnType<typeof query>,
+    catalogVersion: number,
+  ) => Promise<void>
 }): Promise<ClaudeLiveSessionSelection> {
   const { liveSessions, input, policy, resolvedSessionId, startupDeadline, signal, isDisposed } =
     params
@@ -887,55 +961,51 @@ export async function acquireClaudeLiveSession(params: {
 
   if (existing && !existing.isClosed) {
     throwIfCancelled()
-    if (existing.backgroundHandoffHandler) {
-      // The loaded SDK Query has immutable launch settings. Only its fail-closed,
-      // per-owner PreToolUse hook can narrow access without killing live children.
-      let launchSignature = candidateSignature
-      if (
-        expectedHandoff &&
-        input.turnWriteAccess === 'read_only' &&
-        input.roleCapability === 'write' &&
-        policy.strictFrozenReadOnly &&
-        existing.owner?.input.turnWriteAccess === 'write'
-      ) {
-        if (!existing.blockingHooks)
-          throw new ClaudeHandoffUnavailableError(
-            'This Claude session cannot enforce read-only handoff.',
-          )
-        const launch = {
-          ...input,
-          turnWriteAccess: 'write' as const,
-          strictFrozenReadOnly: false,
-          requireBlockingReadOnlyHook: false,
-          host: existing.owner.input.host,
-        }
-        launchSignature = {
-          ...buildClaudeSessionReuseSignature(
-            launch,
-            resolveClaudeTurnPolicy(launch, Boolean(input.host?.workflow?.sourceReader)),
-            resolvedSessionId,
-            chrome.enabled,
-          ),
-          taskControls: candidateSignature.taskControls ?? false,
-        }
-      }
-      const transition = decideClaudeSessionTransition(
-        existing.signature,
-        launchSignature,
-        typeof existing.query?.setModel === 'function',
-      )
-      if (transition.type === 'reuse') {
+    if (expectedHandoff && existing.backgroundHandoffHandler) {
+      const launch = existing.handoffSignature(input, policy, resolvedSessionId, chrome.enabled)
+      if (launch) {
         throwIfCancelled()
-        const received = await existing.backgroundHandoffHandler(signal)
-        if (received && !existing.isClosed) {
+        let received
+        try {
+          const hasSkills = Boolean(input.promptEnvelope.skillInvocation)
+          const verifiedCatalogVersion = existing.skillCatalogVersion
+          if (hasSkills && existing.query) {
+            await params.verifyHandoff?.(existing.query, verifiedCatalogVersion)
+            if (existing.skillCatalogVersion !== verifiedCatalogVersion) {
+              throw new ClaudeHandoffUnavailableError(
+                'The native Skill catalog changed before handoff. Your message was not sent.',
+              )
+            }
+          }
+          throwIfCancelled()
+          if (matchesExpectedHandoff(existing))
+            received = await existing.backgroundHandoffHandler?.(
+              signal,
+              input.host?.lifecycle?.prepareBackgroundHandoff,
+              hasSkills ? () => existing.skillCatalogVersion === verifiedCatalogVersion : undefined,
+            )
+        } catch {
+          throwIfCancelled()
+          throw new ClaudeHandoffUnavailableError(
+            'Claude background handoff could not be committed. Your message was not sent.',
+          )
+        }
+        if (received) {
           handoff = received
           reuseLive = existing
-          persistentSignature = launchSignature
-        } else {
-          throwIfCancelled()
-        }
+          persistentSignature = launch
+        } else throwIfCancelled()
       }
     }
+    // A prepared writer cannot reuse a parked Query after losing its lease predecessor.
+    if (
+      !reuseLive &&
+      input.host?.lifecycle?.prepareBackgroundHandoff &&
+      input.turnWriteAccess === 'write'
+    )
+      throw new ClaudeHandoffUnavailableError(
+        'The Claude background owner changed. Your message was not sent.',
+      )
     if (!reuseLive && !existing.isClosed) {
       throwIfCancelled()
       if (existing.isIdle) {

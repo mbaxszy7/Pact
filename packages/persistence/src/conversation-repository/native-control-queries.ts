@@ -237,7 +237,11 @@ export function recordNativeEffects(
       sessionId: run.sessionId,
       runId,
       eventType: 'run.native_effects_observed',
-      payload: JSON.stringify({ state, ...(reason ? { reason: reason.slice(0, 128) } : {}) }),
+      payload: JSON.stringify({
+        state,
+        ...(reason ? { reason: reason.slice(0, 128) } : {}),
+        ...(reason === 'background_handed_off' && handoffToRunId ? { handoffToRunId } : {}),
+      }),
       createdAt: updatedAt,
     })
   })

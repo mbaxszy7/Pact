@@ -1,7 +1,9 @@
 import { expect, type ElectronApplication } from '@playwright/test'
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 
 import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
@@ -9,7 +11,24 @@ import { quitPact } from '../native-quit.js'
 import { ReadonlyFixtureDatabase } from '../readonly-fixture-database.js'
 import { createRuntimeFixture, test } from '../runtime-fixture.js'
 
+const execFileAsync = promisify(execFile)
 const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
+
+async function initGitCommit(directory: string): Promise<void> {
+  await writeFile(join(directory, 'README.md'), '# Background handoff fixture\n', 'utf8')
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Pact Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@pact.invalid',
+    GIT_COMMITTER_NAME: 'Pact Fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@pact.invalid',
+  }
+  await execFileAsync('git', ['add', 'README.md'], { cwd: directory, env: gitEnv })
+  await execFileAsync('git', ['commit', '-q', '-m', 'Initial commit'], {
+    cwd: directory,
+    env: gitEnv,
+  })
+}
 
 test('Controlled Stop preserves partial text, draft, and unsaved Comment before exactly one continuation across restart', async () => {
   const fixture = await createRuntimeFixture({
@@ -241,6 +260,110 @@ test('active foreground turn queues a follow-up durably, while active background
       .poll(async () => (await fixture.readClaudeFacts()).stoppedTasks ?? [], { timeout: 15_000 })
       .toContain('bg-work-1')
   } finally {
+    if (app) await quitPact(app)
+    db.close()
+    await fixture.dispose()
+  }
+})
+
+test('Full access Claude Lead stays continuously writable across multi-turn live-background handoffs on Git with zero approval/Ask state leak', async () => {
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    claudeConversation: 'background_task',
+  })
+  const gitDir = await fixture.createProjectDirectory('full-access-bg-handoff', true)
+  await initGitCommit(gitDir)
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  let observer: ReadonlyFixtureDatabase | undefined
+  let app: ElectronApplication | undefined
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Full Access Background Handoff',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Full Access Handoff Session', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    db.sessionRepository.savePermission({
+      sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: db.sessionRepository.find(sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    db.close()
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    observer = ReadonlyFixtureDatabase.open(fixture)
+
+    await page.getByRole('button', { name: 'Full Access Handoff Session', exact: true }).click()
+    const composer = page.getByRole('combobox', { name: 'Message', exact: true })
+
+    // Turn 1: starts live background job in Full access + write mode.
+    await composer.fill('Trigger CI monitor background job')
+    await composer.press('Enter')
+    await expect(page.getByText('Started background audit job.', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect(page.getByText('Working in background', { exact: true })).toBeVisible({
+      timeout: 15_000,
+    })
+    const stopBgBtn = page.getByRole('button', { name: 'Stop background', exact: true })
+    await expect(stopBgBtn).toBeVisible()
+
+    // Turn 2: direct writable handoff while background job stays alive.
+    await composer.fill('Second turn writable handoff')
+    await composer.press('Enter')
+    await expect(
+      page.getByText('Follow-up answered while background active (#2).', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 })
+    await expect(stopBgBtn).toBeVisible()
+
+    // Turn 3: second consecutive writable handoff on the same binding with zero approval prompts or Ask/pending_next leak.
+    await composer.fill('Third turn writable handoff')
+    await composer.press('Enter')
+    await expect(
+      page.getByText('Follow-up answered while background active (#3).', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 })
+    await expect(stopBgBtn).toBeVisible()
+    await expect(
+      page.getByRole('button', { name: 'Allow this tool call', exact: true }),
+    ).toHaveCount(0)
+    await expect(page.getByText(/Applies next turn|下一轮生效/u)).toHaveCount(0)
+
+    // Verify all 3 runs stayed writable + Full access on one continuous Claude nativeSessionId.
+    await expect
+      .poll(() => observer!.conversationRepository.read(sessionId).runs.length, { timeout: 15_000 })
+      .toBe(3)
+    const runs = observer.conversationRepository.read(sessionId).runs
+    expect(runs.map((run) => run.status)).toEqual(['completed', 'completed', 'completed'])
+    expect(runs.map((run) => run.turnWriteAccess)).toEqual(['write', 'write', 'write'])
+    expect(runs.map((run) => run.permissionMode)).toEqual(['full', 'full', 'full'])
+    expect(new Set(runs.map((run) => run.nativeSessionId)).size).toBe(1)
+    expect(runs[0]?.nativeEffectsReason).toBe('background_handed_off')
+    expect(runs[1]?.nativeEffectsReason).toBe('background_handed_off')
+    expect(runs[2]?.nativeEffectsState).toBe('pending')
+
+    // Independent Stop background stops bg-work-1 cleanly and leaves composer unlocked.
+    await stopBgBtn.click()
+    await expect(stopBgBtn).toHaveCount(0, { timeout: 20_000 })
+    await expect(composer).toBeEnabled()
+    await expect
+      .poll(async () => (await fixture.readClaudeFacts()).stoppedTasks ?? [], { timeout: 15_000 })
+      .toContain('bg-work-1')
+  } finally {
+    observer?.close()
     if (app) await quitPact(app)
     db.close()
     await fixture.dispose()

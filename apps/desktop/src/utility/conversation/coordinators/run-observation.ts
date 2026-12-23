@@ -36,6 +36,7 @@ export function settleOrphanedPendingEffects(
   if (saved?.nativeEffectsState !== 'pending') return
   if (
     !deliveryPossible &&
+    saved.nativeEffectsReason !== 'background_inherited' &&
     (saved.dispatchPhase === 'not_sent' || saved.dispatchPhase === 'rejected') &&
     !saved.nativeTurnId &&
     !saved.nativeOutcome
@@ -311,7 +312,12 @@ export function createRunObservation(
     const provenUnsent =
       savedRun.dispatchPhase === 'rejected' ||
       (!dispatch.runDeliveryPossible && savedRun.dispatchPhase === 'not_sent')
-    if (!provenUnsent || savedRun.nativeEffectsState === 'unknown') return
+    if (
+      !provenUnsent ||
+      savedRun.nativeEffectsState === 'unknown' ||
+      savedRun.nativeEffectsReason === 'background_inherited'
+    )
+      return
     if (savedRun.nativeEffectsState === 'pending' && !hasRunBackground()) {
       core.publish(
         core.conversations.recordNativeEffects(
@@ -687,6 +693,20 @@ export function createRunObservation(
           return
         }
         if (!stillOwned() || report.runId !== run.id || report.generation !== generation) return
+        if (
+          owner.handoffToRunId &&
+          core.conversations.findRun(run.id)?.nativeEffectsReason === 'background_handed_off'
+        ) {
+          if (report.reason !== 'background_handed_off') return
+          // The checkout transaction already settled this owner and journaled the transfer.
+          try {
+            core.publish(core.conversations.runPatch(run.id))
+          } finally {
+            release()
+            core.collaboration.schedulePendingRoutedContinuations()
+          }
+          return
+        }
         // A-4: When `recordOutputFailure` failed to persist into SQLite (`failureRecordingError`),
         // retry recording it before settling effects; if it still cannot persist, converge to `unknown`
         // so SQLite never shows clean `settled` with zero persistence-failure evidence.
@@ -752,17 +772,43 @@ export function createRunObservation(
               }
             }
             const saved = core.conversations.findRun(run.id)
+            const confirmedUnsent =
+              Boolean(saved) &&
+              !saved!.nativeTurnId &&
+              !saved!.nativeOutcome &&
+              ['not_sent', 'rejected'].includes(saved!.dispatchPhase ?? '')
             if (
               committedState === 'settled' &&
               (reasonToCommit === 'workflow_input_withheld' ||
-                reasonToCommit === 'native_turn_not_started') &&
+                reasonToCommit === 'native_turn_not_started' ||
+                reasonToCommit === 'inherited_background_released') &&
               saved &&
-              !saved.nativeTurnId &&
-              !saved.nativeOutcome &&
-              ['not_sent', 'rejected'].includes(saved.dispatchPhase ?? '') &&
+              confirmedUnsent &&
               core.conversations.ownsNativeControl(run.id)
             ) {
-              restorePreDispatchBinding(saved, reasonToCommit === 'workflow_input_withheld')
+              restorePreDispatchBinding(
+                saved,
+                reasonToCommit === 'workflow_input_withheld' ||
+                  reasonToCommit === 'inherited_background_released',
+              )
+            }
+            if (
+              committedState === 'settled' &&
+              reasonToCommit === 'inherited_background_released' &&
+              saved &&
+              confirmedUnsent
+            ) {
+              if (saved.runPurpose === 'delegation_synthesis') {
+                const reverted = core.conversations.revertUnstartedDelegationResumeLeadRun({
+                  sessionId: saved.sessionId,
+                  runId: saved.id,
+                  reason: saved.failureMessage ?? 'Lead synthesis failed before dispatch.',
+                })
+                if (reverted.reverted) core.publish(reverted.patch)
+              } else {
+                const returned = core.conversations.returnUnsentRunInput(saved.sessionId, saved.id)
+                if (returned) core.publish(returned)
+              }
             }
             if (committedState === 'settled' && saved) settleDelayedPreDispatchFailure(saved)
             core.publish(core.conversations.reconcileCompletedCollaboration(run.id))

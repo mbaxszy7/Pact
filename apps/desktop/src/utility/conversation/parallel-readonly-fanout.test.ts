@@ -4310,7 +4310,9 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       slug: string
       permissionMode: string | undefined
       strictFrozenReadOnly: boolean | undefined
+      hasRequestPermission: boolean
     }> = []
+    let askModePerfDecline = false
 
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID) {
@@ -4325,14 +4327,28 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
             ],
           }
         }
-        resumeResolutions = input.promptEnvelope.delegationResolutions
+        if (leadTurns === 3) {
+          return {
+            delegates: [
+              { roleSlug: 'perf', goal: 'Measure query timing under ask', doneCriteria: 'Report' },
+            ],
+          }
+        }
+        resumeResolutions =
+          input.promptEnvelope.delegationResolutions ??
+          (input.promptEnvelope.delegationResolution
+            ? [input.promptEnvelope.delegationResolution]
+            : undefined)
         return { answer: 'Synthesized honest outcomes.' }
       }
-      observedSpecialists.push({
-        slug: input.roleSlug ?? '',
-        permissionMode: input.permissionMode,
-        strictFrozenReadOnly: input.strictFrozenReadOnly,
-      })
+      if (!askModePerfDecline) {
+        observedSpecialists.push({
+          slug: input.roleSlug ?? '',
+          permissionMode: input.permissionMode,
+          strictFrozenReadOnly: input.strictFrozenReadOnly,
+          hasRequestPermission: Boolean(input.host?.interactions?.requestPermission),
+        })
+      }
       if (input.roleSlug === 'advisor') {
         return {
           answer:
@@ -4354,8 +4370,11 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
             'Checked primary traces; secondary trace archive was truncated.\n<pact_outcome status="partial" reason="Secondary trace archive truncated"/>',
         }
       }
-      // @perf declines a permission prompt without an explicit <pact_outcome/> tag -> settles as
-      // neutral 'done' (never silently downgraded to 'partial') while still recording the denial fact.
+      if (!askModePerfDecline) {
+        return { answer: 'Metrics collected under Full access.' }
+      }
+      // Under Ask mode, @perf declines a permission prompt without an explicit <pact_outcome/> tag ->
+      // settles as neutral 'done' (never silently downgraded to 'partial') while still recording the denial fact.
       return {
         onStarted: async (runInput) => {
           const permPromise = runInput.host?.interactions?.requestPermission?.(
@@ -4400,10 +4419,12 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(leadTurns).toBe(2)
 
     // Non-frozen custom read-only roles inherit 'full' permissionMode with strictFrozenReadOnly === false
+    // and never expose requestPermission under Full access (M4 zero-approval invariant).
     expect(observedSpecialists).toHaveLength(4)
     for (const s of observedSpecialists) {
       expect(s.permissionMode).toBe('full')
       expect(s.strictFrozenReadOnly).toBe(false)
+      expect(s.hasRequestPermission).toBe(false)
     }
 
     // Verify persisted outcomes & Layer 3 Git dirty diff + tag stripped from resultSummary
@@ -4427,11 +4448,6 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(perfDel.outcomeKind).toBe('done')
     expect(auditorDel.outcomeKind).toBe('partial')
     expect(auditorDel.resultSummary).not.toContain('<pact_outcome')
-    // Permission denial fact remains durably recorded in journal even though outcomeKind stays 'done'.
-    expect(
-      f.db.conversationRepository.readPersistedRunAuditEvidence(perfDel.specialistRunId!)
-        .permissionDeniedCount,
-    ).toBe(1)
 
     // Verify Lead received outcomeKind + repoModifiedPaths in delegationResolutions
     expect(resumeResolutions?.find((r) => r.targetRoleSlug === 'advisor')?.outcomeKind).toBe(
@@ -4445,6 +4461,31 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(triageRes?.outcomeKind).toBe('done')
     expect(triageRes?.repoModifiedPaths).toContain('docs-trace-cache.log')
     expect(triageRes?.repoModifiedCount).toBeGreaterThanOrEqual(1)
+
+    // Phase B: under Ask mode, a declined permission prompt stays durably recorded in journal while
+    // outcomeKind remains neutral 'done' without an explicit <pact_outcome/> tag.
+    askModePerfDecline = true
+    f.db.sessionRepository.savePermission({
+      sessionId: f.sessionId,
+      agentId: 'claude',
+      mode: 'ask',
+      expectedRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+      confirmedFullAccess: false,
+    })
+    expect((await f.flow.send(f.makeSendInput('Run @perf under Ask mode'))).ok).toBe(true)
+    await f.waitForIdle()
+    expect(leadTurns).toBe(4)
+    const askPerfDel = f.db.conversationRepository
+      .listDelegationsForSession(f.sessionId)
+      .filter((d) => d.targetRoleSlug === 'perf')
+      .map((d) => f.db.conversationRepository.getRoleDelegation(d.id)!)
+      .find((d) => d.id !== perfDel.id)!
+    expect(askPerfDel.outcomeKind).toBe('done')
+    expect(
+      f.db.conversationRepository.readPersistedRunAuditEvidence(askPerfDel.specialistRunId!)
+        .permissionDeniedCount,
+    ).toBe(1)
+    expect(resumeResolutions?.find((r) => r.targetRoleSlug === 'perf')?.outcomeKind).toBe('done')
   }, 15_000)
 
   it('runs 16-member fan-out under 12/8/4 foreground reserve, enforces skip_queued CAS + non-ban, fits 64 KiB patch & 8 KiB batch projection, and preserves Lead warm adapter', async () => {

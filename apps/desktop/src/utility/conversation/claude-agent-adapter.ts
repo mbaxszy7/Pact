@@ -193,6 +193,13 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     return owner?.executorId === executorId ? owner.projectedWork?.() : undefined
   }
 
+  backgroundWorkStartedAt(runId: string, executorId: string): string | undefined {
+    if (!executorId || this.runtime.disposed) return undefined
+    const owner = this.runtime.backgroundRuns.get(runId)
+    if (owner?.executorId !== executorId || owner.observation.signal.aborted) return undefined
+    return owner.backgroundStartedAt?.()
+  }
+
   async stopBackgroundWork(runId: string, executorId: string, signal: AbortSignal): Promise<void> {
     const owner = this.runtime.backgroundRuns.get(runId)
     if (owner?.executorId !== executorId || owner.work?.() !== 'stoppable' || !owner.stopWork)
@@ -212,6 +219,14 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     )
   }
 
+  backgroundWriteCapable(runId: string, executorId: string): boolean | undefined {
+    for (const live of this.runtime.liveSessions.values()) {
+      if (!live.isClosed && live.executorId === executorId && live.owner?.input.runId === runId)
+        return live.startupWriteCapable
+    }
+    return undefined
+  }
+
   projectTurnWithLiveBackground(input: LiveBackgroundTurn): LiveBackgroundHandoffProjectionState {
     if (this.isBackgroundWakeRunning(input.runId, input.executorId)) return 'unavailable'
     const roleId = input.roleId ?? LEAD_ROLE_ID
@@ -219,6 +234,14 @@ export class ClaudeAgentAdapter implements AgentAdapter {
     let sawUnconfirmed = false
     for (const live of this.runtime.liveSessions.values()) {
       if (live.signature.sessionId === input.sessionId && live.signature.roleId === roleId) {
+        if (
+          this.runtime.hookOnFailureSupported === false &&
+          input.turnWriteAccess === 'read_only' &&
+          roleId === LEAD_ROLE_ID &&
+          input.roleCapability === 'write' &&
+          !live.owner?.input.isSideChat
+        )
+          continue
         const state = live.projectHandOffBackground({ ...input, chromeEnabled })
         if (state === 'available') return 'available'
         if (state === 'unconfirmed') sawUnconfirmed = true

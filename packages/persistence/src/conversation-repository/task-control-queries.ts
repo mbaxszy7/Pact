@@ -148,9 +148,22 @@ export class TaskControlQueries {
     return !!this.host.database
       .get(sql`SELECT 1 FROM role_delegations d JOIN agent_runs p ON p.id=d.parent_run_id
         WHERE d.session_id=${sessionId} AND ${active} AND d.capability='read_only'
-        ${scope === 'started' ? sql`AND d.specialist_run_id IS NOT NULL` : sql``}
+        ${scope === 'started' ? sql`AND d.specialist_run_id IS NOT NULL` : sql`AND (d.specialist_run_id IS NOT NULL OR d.native_call_id NOT LIKE 'claude:wake:%')`}
         AND d.turn_write_access='read_only' AND d.role_persistence='ephemeral_cold' AND p.collaboration_task_id IS NULL
         AND p.status='completed' AND p.control_disposition='retained' LIMIT 1`)
+  }
+  hasUnstartedWake(sessionId: string) {
+    return !!this.host.database.get(sql`SELECT 1 FROM role_delegations d
+      WHERE d.session_id=${sessionId} AND ${active}
+        AND d.specialist_run_id IS NULL AND d.native_call_id LIKE 'claude:wake:%' LIMIT 1`)
+  }
+  hasNonReaderPending(sessionId: string, includeUnstartedWrites: boolean) {
+    const nonReader = sql`(d.capability<>'read_only' OR d.turn_write_access<>'read_only' OR d.role_persistence<>'ephemeral_cold')`
+    return !!this.host.database.get(sql`SELECT 1 FROM role_delegations d
+      WHERE d.session_id=${sessionId} AND ${nonReader} AND (
+        (d.status IN ('completed','declined','failed') AND d.resume_claimed_at IS NULL AND d.resume_failed_at IS NULL)
+        ${includeUnstartedWrites ? sql`OR (d.status IN ('queued_on_turn','approved','awaiting_approval') AND d.specialist_run_id IS NULL)` : sql``}
+      ) LIMIT 1`)
   }
   hasReadySingleReader(sessionId: string) {
     return !!this.host.database.get(sql`SELECT 1 FROM result_deliveries rd
@@ -167,6 +180,7 @@ export class TaskControlQueries {
     return !!this.host.database.get(sql`SELECT 1 FROM role_delegations d
       WHERE d.session_id=${sessionId} AND ${active} AND (
         json_extract(d.clarification_json,'$.status') IN ('pending_lead','pending_user')
+        OR (d.specialist_run_id IS NULL AND d.native_call_id LIKE 'claude:wake:%')
         OR ((d.status='running' OR d.specialist_run_id IS NOT NULL)
           AND (d.capability<>'read_only' OR d.turn_write_access<>'read_only' OR d.role_persistence<>'ephemeral_cold'))
       ) LIMIT 1`)

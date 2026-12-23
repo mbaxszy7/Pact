@@ -3,6 +3,8 @@ import type {
   classifySpecialistOutcome,
   DelegationOutcome,
   DelegationSettlementMetadata,
+  DiagnosticEvent,
+  RoleDelegationDeclineCode,
   RuntimeAgentId,
 } from '@pact/contracts'
 
@@ -34,24 +36,7 @@ export function recordDelegationDiagnostic(
       | 'settlement'
       | 'resume'
       | 'retry_resume'
-    readonly reason?:
-      | 'brief_conflict'
-      | 'duplicate_brief_conflict'
-      | 'prep_timeout'
-      | 'role_cli_unavailable'
-      | 'role_definition_changed'
-      | 'background_work_active'
-      | 'background_work_unconfirmed'
-      | 'native_recovery_required'
-      | 'dispatch_failed'
-      | 'handoff_failed'
-      | 'settings_changed'
-      | 'loop_breaker_paused'
-      | 'resume_failed'
-      | 'capacity_deferred'
-      | 'approval_required'
-      | 'user_skipped_queued'
-      | undefined
+    readonly reason?: DiagnosticEvent['delegationReason']
   },
 ): void {
   if (core.disposed) return
@@ -107,6 +92,28 @@ export function resolveAndRecordReadOnlyRepoAudit(
   }
 }
 
+function settlementDiagnosticReason(
+  code: RoleDelegationDeclineCode | null | undefined,
+): DiagnosticEvent['delegationReason'] {
+  switch (code) {
+    case 'background_effects_uncertain':
+      return 'background_work_unconfirmed'
+    case 'background_work_active':
+    case 'background_work_unconfirmed':
+    case 'native_recovery_required':
+    case 'role_definition_changed':
+    case 'loop_breaker_paused':
+    case 'role_cli_unavailable':
+    case 'prep_timeout':
+    case 'dispatch_failed':
+    case 'handoff_failed':
+    case 'user_skipped_queued':
+      return code
+    default:
+      return undefined
+  }
+}
+
 export function settleDelegatedSpecialistRun(
   core: ConversationRuntimeCore,
   input: Parameters<ConversationRuntimeCore['conversations']['settleDelegatedSpecialistRun']>[0],
@@ -114,6 +121,9 @@ export function settleDelegatedSpecialistRun(
   const settled = core.conversations.settleDelegatedSpecialistRun(input)
   if (settled.updated && settled.delegation) {
     const row = settled.delegation
+    const reason = settled.delegationOutcome
+      ? 'brief_conflict'
+      : settlementDiagnosticReason(row.declineCode ?? input.declineCode)
     const settlement = delegationSettlementMetadata(
       row.status,
       row.outcomeKind,
@@ -135,12 +145,11 @@ export function settleDelegatedSpecialistRun(
               : 'completed',
       stage: 'settlement',
       settlement,
-      ...(settled.delegationOutcome
-        ? {
-            reason: 'brief_conflict',
-            delegationOutcome: settled.delegationOutcome,
-          }
+      reason,
+      ...(row.status === 'cancelled' && reason && reason !== 'user_skipped_queued'
+        ? { level: 'warn' as const }
         : {}),
+      ...(settled.delegationOutcome ? { delegationOutcome: settled.delegationOutcome } : {}),
     })
   }
   return settled

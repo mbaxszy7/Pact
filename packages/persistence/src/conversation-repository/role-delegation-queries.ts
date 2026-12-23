@@ -58,6 +58,7 @@ import {
   supersededWriteRejection,
   cancelSupersededWriteTx,
 } from './delegation-user-input.js'
+import { delegationResumeFacts } from './native-control-queries.js'
 import {
   writerConflictRejection,
   parseJsonStringArray,
@@ -1184,6 +1185,7 @@ export function resolveParentRunDelegationPolicyTx(
     readonly sessionId: string
     readonly roleId: string | null
     readonly delegationId: string | null
+    readonly runPurpose?: string | null | undefined
     readonly collaborationStage: string | null
   },
   isSideChat: boolean,
@@ -1192,7 +1194,7 @@ export function resolveParentRunDelegationPolicyTx(
   const task = auth ? collaboration(host, parentRun.sessionId) : undefined
   const sameTask = task && auth && task.id === auth.taskId ? task : undefined
   const stage = auth?.stage ?? parentRun.collaborationStage ?? undefined
-  return resolveLeadDelegationPolicy({
+  const base = resolveLeadDelegationPolicy({
     roleId: parentRun.roleId ?? LEAD_ROLE_ID,
     subagentDepth: parentRun.delegationId ? 1 : 0,
     isSideChat,
@@ -1201,6 +1203,14 @@ export function resolveParentRunDelegationPolicyTx(
     replyIntentKind: auth?.replyIntentBasis?.kind,
     isReviewCommand: stage === 'plan_review' || stage === 'code_review',
   })
+  if (
+    base !== 'none' &&
+    parentRun.runPurpose === 'delegation_synthesis' &&
+    delegationResumeFacts(host, parentRun.id).strictFrozenResume
+  ) {
+    return 'read_only_only'
+  }
+  return base
 }
 
 export function isLeadRunSupersededTx(
@@ -1275,7 +1285,16 @@ export function isLeadRunSupersededTx(
     parentMeta?.role === LEAD_ROLE_ID &&
     !parentMeta.workflow &&
     !parentMeta.fork &&
-    nativeEffectsState === 'settled'
+    (nativeEffectsState === 'settled' ||
+      (nativeEffectsState === 'pending' &&
+        parentAgentId === 'claude' &&
+        !transaction.get(sql`
+          SELECT 1 FROM role_delegations d
+          WHERE d.parent_run_id = ${parentRun.id}
+            AND d.status IN ('queued_on_turn', 'awaiting_approval', 'approved', 'running')
+            AND (d.capability = 'write' OR d.native_call_id LIKE 'claude:wake:%')
+          LIMIT 1
+        `)))
   ) {
     const task = collaboration(host, parentRun.sessionId)
     if (!task || task.status === 'complete') return false
@@ -1359,6 +1378,7 @@ function validateRoleDelegationCandidateTx(
     readonly sessionId: string
     readonly userMessageId: string
     readonly ordinaryLead: boolean
+    readonly runPurpose: string | null
     readonly status: string
     readonly turnWriteAccess: string | null
   },
@@ -1544,7 +1564,11 @@ function validateRoleDelegationCandidateTx(
       nextStep: 'Omit deliveryMode or use "with_batch".',
     }
   }
+  const parentStrictFrozenResume =
+    parentRun.runPurpose === 'delegation_synthesis' &&
+    delegationResumeFacts(host, parentRun.id).strictFrozenResume
   const isStrictFrozen = Boolean(
+    parentStrictFrozenResume ||
     (wfTurn && !['implement', 'repair', 'collaborate'].includes(wfTurn.stage)) ||
     parentAuth?.replyIntentBasis?.kind === 'ask_only' ||
     (parentAuth && !['implement', 'repair', 'collaborate'].includes(parentAuth.stage)),
@@ -1726,6 +1750,7 @@ function resolveRoleDelegationCallerContextTx(
       status: agentRuns.status,
       roleId: agentRuns.roleId,
       delegationId: agentRuns.delegationId,
+      runPurpose: agentRuns.runPurpose,
       turnWriteAccess: agentRuns.turnWriteAccess,
       collaborationStage: agentRuns.collaborationStage,
       ordinaryLead:

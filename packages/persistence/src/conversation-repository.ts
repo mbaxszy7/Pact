@@ -29,6 +29,7 @@ import type {
   CreateSideChatInput,
   CreateSideChatReceipt,
   DelegateRoleResult,
+  ExpectedBackgroundHandoff,
   FrozenSkillInvocation,
   NativeAgentContext,
   NativeBackgroundReport,
@@ -94,7 +95,9 @@ import { createConversationRepositoryHost } from './conversation-repository/crea
 import * as crossSessionInboxQueries from './conversation-repository/cross-session-inbox-queries.js'
 import {
   convergeInvalidatedParentDelegations,
+  isDrainingHandedOffSuccessor,
   listLiveBackgroundDelegationRoles,
+  ordinaryHandedOffLiveOwner,
 } from './conversation-repository/delegation-background.js'
 import * as delegationReportQueries from './conversation-repository/delegation-report-queries.js'
 import * as eventStreamQueries from './conversation-repository/event-stream-queries.js'
@@ -1331,6 +1334,22 @@ export class ConversationRepository extends ConversationContextReader {
 
   ownsBackgroundControl(runId: string): boolean {
     return nativeControlQueries.ownsBackgroundControl(this.host, runId)
+  }
+
+  ordinaryHandedOffLiveOwner(
+    sessionId: string,
+    parentRunId: string,
+    expected?: ExpectedBackgroundHandoff,
+  ): boolean {
+    return ordinaryHandedOffLiveOwner(this.host, sessionId, parentRunId, expected)
+  }
+
+  isDrainingHandedOffSuccessor(
+    sessionId: string,
+    parentRunId: string,
+    expected?: ExpectedBackgroundHandoff,
+  ): boolean {
+    return isDrainingHandedOffSuccessor(this.host, sessionId, parentRunId, expected)
   }
 
   setContinuation(

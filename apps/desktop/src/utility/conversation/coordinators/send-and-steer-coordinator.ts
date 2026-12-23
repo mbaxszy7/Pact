@@ -1652,6 +1652,10 @@ export class SendAndSteerCoordinator {
           : 'write'
       const requestedAccess = accessFor(roleConfig.roleCapability)
       const ordinaryLead = roleConfig.roleId === LEAD_ROLE_ID && !options.collaboration
+      const mainLeadHandoff =
+        ordinaryLead &&
+        !context.value.session.parentSessionId &&
+        Boolean(options.expectedBackgroundHandoff)
       if (
         requestedAccess === 'write' &&
         roleConfig.roleId !== LEAD_ROLE_ID &&
@@ -1661,8 +1665,8 @@ export class SendAndSteerCoordinator {
         if (claim.kind !== 'acquired')
           return { kind: 'queue_required', admission: { kind: 'queue', reason: 'write_lease' } }
         ticket = claim.ticket
-      } else if (!ordinaryLead || !options.expectedBackgroundHandoff) {
-        // A live Lead handoff stays read-only. Only reserve a writer if it drains before commit.
+      } else if (!mainLeadHandoff) {
+        // A live Lead rechecks the projected checkout at commit, after async preparation.
         ticket = this.core.writes.reserveSend(input.sessionId, requestedAccess, ordinaryLead)
       }
       let turnWriteAccess: 'read_only' | 'write' = ticket ? 'write' : 'read_only'
@@ -2087,9 +2091,25 @@ export class SendAndSteerCoordinator {
       })
       if (admission.kind === 'blocked') return this.core.gate.rejectSend(input.sessionId, admission)
       if (admission.kind === 'queue') return { kind: 'queue_required', admission }
-      if (options.expectedBackgroundHandoff && admission.kind === 'immediate' && !ticket) {
-        ticket = this.core.writes.reserveSend(input.sessionId, requestedAccess, true)
-        if (ticket) turnWriteAccess = 'write'
+      let inheritedWrite
+      if (options.expectedBackgroundHandoff && !ticket && requestedAccess === 'write') {
+        const access =
+          admission.kind === 'handoff' &&
+          mainLeadHandoff &&
+          agentId === 'claude' &&
+          adapter?.backgroundWriteCapable
+            ? this.core.writes.leadHandoffAccess(
+                input.sessionId,
+                admission.target,
+                context.value.projectDirectory,
+              )
+            : undefined
+        if (access?.kind === 'deferred')
+          return { kind: 'queue_required', admission: { kind: 'queue', reason: 'live_background' } }
+        if (access?.kind === 'inherit_write') inheritedWrite = access
+        if (admission.kind === 'immediate' || access?.kind === 'acquire_write')
+          ticket = this.core.writes.reserveSend(input.sessionId, requestedAccess, true)
+        if (ticket || inheritedWrite) turnWriteAccess = 'write'
       }
       if (this.core.gate.hasBusyNativeContext(input.sessionId, options.allowDelegatedReaders))
         return this.core.nativeBusy()
@@ -2242,6 +2262,7 @@ export class SendAndSteerCoordinator {
             handoffFirstSlot,
             adapter,
             admission.kind === 'handoff' ? admission.target : undefined,
+            inheritedWrite,
           )
           handoffFirstSlot = undefined
         }

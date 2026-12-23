@@ -1441,4 +1441,231 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     expect(afterCheckpoints.map((cp) => cp.id)).toEqual(beforeCheckpoints.map((cp) => cp.id))
     expect(afterCheckpoints.some((cp) => cp.kind === 'protective_restore')).toBe(false)
   }, 20_000)
+
+  it('M3 R51-R52: allows in-place prepareHandoffBoundary slot inheritance at 5/5 RECORDING_RUNS while still blocking a 6th independent checkout', async () => {
+    const f = await createFixture()
+    const extraRepos: string[] = []
+    const extraRunIds: string[] = []
+    try {
+      // Fill slot #1 on primary fixture
+      const r1 = await f.startRun('claude', 'Slot 1 run 1')
+      // Fill slots #2..#5 on 4 independent Git repos sharing the same WorkspaceChanges owner
+      const slotDirs = [2, 3, 4, 5].map((i) => ({ i, repoDir: join(f.base, `repo-${i}`) }))
+      await Promise.all(
+        slotDirs.map(({ repoDir }) =>
+          copyDirectory(templateGitRepo!, repoDir, { recursive: true }),
+        ),
+      )
+      const extraStarted = slotDirs.map(({ i, repoDir }) => {
+        extraRepos.push(repoDir)
+        const pid = randomUUID()
+        const sid = randomUUID()
+        const now = new Date().toISOString()
+        f.db.projectCatalogRepository.add({
+          id: pid,
+          name: `Repo ${i}`,
+          directoryPath: repoDir,
+          kind: 'git',
+          createdAt: now,
+        })
+        f.db.sessionRepository.create(
+          { id: sid, projectId: pid, title: `Session ${i}`, createdAt: now },
+          settings,
+        )
+        return f.db.conversationRepository.beginRun({
+          sessionId: sid,
+          clientMessageId: randomUUID(),
+          content: `Slot ${i}`,
+          expectedCommentsRevision: 0,
+          commentIds: [],
+          agentId: 'claude',
+          roleCapability: 'write',
+          turnWriteAccess: 'write',
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+        }).run
+      })
+      const startIssues = await Promise.all(
+        extraStarted.map((run) => f.module.start(run, new AbortController().signal)),
+      )
+      for (const issue of startIssues) expect(issue).toBeUndefined()
+      for (const run of extraStarted) extraRunIds.push(run.id)
+      expect(f.module.recordingOwners().size).toBe(5)
+
+      // 6th independent checkout MUST be blocked for recording capacity (R52)
+      const repo6 = join(f.base, 'repo-6')
+      await copyDirectory(templateGitRepo!, repo6, { recursive: true })
+      extraRepos.push(repo6)
+      const pid6 = randomUUID()
+      const sid6 = randomUUID()
+      const now6 = new Date().toISOString()
+      f.db.projectCatalogRepository.add({
+        id: pid6,
+        name: 'Repo 6',
+        directoryPath: repo6,
+        kind: 'git',
+        createdAt: now6,
+      })
+      f.db.sessionRepository.create(
+        { id: sid6, projectId: pid6, title: 'Session 6', createdAt: now6 },
+        settings,
+      )
+      const run6 = f.db.conversationRepository.beginRun({
+        sessionId: sid6,
+        clientMessageId: randomUUID(),
+        content: 'Slot 6 blocked',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        agentId: 'claude',
+        roleCapability: 'write',
+        turnWriteAccess: 'write',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      }).run
+      expect(await f.module.start(run6, new AbortController().signal)).toMatch(
+        /concurrent|recording|limit/iu,
+      )
+
+      // Meanwhile slot #1's in-place handoff R1 -> R2 succeeds at 5/5 capacity (R51)
+      f.db.conversationRepository.applyEvent(f.sessionId, r1.run.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId: 'turn-1',
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, r1.run.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: 'turn-1',
+        outcome: 'completed',
+      })
+      await writeFile(join(f.projectRoot, 'handoff.txt'), 'at-5-of-5\n')
+      const r2 = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Slot 1 run 2 handoff',
+        expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        roleCapability: 'write',
+        turnWriteAccess: 'write',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      }).run
+      const boundary = await f.module.prepareHandoffBoundary(
+        r1.run.id,
+        r2,
+        true,
+        new AbortController().signal,
+      )
+      boundary.commit((persist) => {
+        persist()
+      })
+      expect(f.module.recordingOwners().size).toBe(5)
+      expect(f.module.recordingOwners().has(r2.id)).toBe(true)
+      expect(f.module.recordingOwners().has(r1.run.id)).toBe(false)
+      expect(f.db.workspaceChangesRepository.find(r1.run.id)?.postTreeOid).toBe(
+        f.db.workspaceChangesRepository.find(r2.id)?.preTreeOid,
+      )
+      await f.module.finish(r2.id)
+    } finally {
+      await Promise.all(extraRunIds.map((id) => f.module.finish(id).catch(() => undefined)))
+    }
+  }, 30_000)
+
+  it('Astra R1 (A7 + Advisory A1): prunes checkpoints post-commit to <= 12 and verifies reused preCheckpointId hidden refs', async () => {
+    const f = await createFixture()
+    let prev = (await f.startRun('claude', 'Handoff round 0')).run
+    for (let i = 1; i <= 13; i++) {
+      f.db.conversationRepository.applyEvent(f.sessionId, prev.id, {
+        type: 'turn.started',
+        agentId: 'claude',
+        turnId: `t-${i}`,
+      })
+      f.db.conversationRepository.applyEvent(f.sessionId, prev.id, {
+        type: 'turn.completed',
+        agentId: 'claude',
+        turnId: `t-${i}`,
+        outcome: 'completed',
+      })
+      // oxlint-disable-next-line no-await-in-loop -- Sequential handoff rounds mutate the same checkout.
+      await writeFile(join(f.projectRoot, 'src', 'app.ts'), `handoff edit ${i}\n`)
+      const next = f.db.conversationRepository.beginRun({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: `Handoff round ${i}`,
+        expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'claude',
+        roleCapability: 'write',
+        turnWriteAccess: 'write',
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+      }).run
+      // oxlint-disable-next-line no-await-in-loop -- Each handoff boundary depends on the previous committed run.
+      const boundary = await f.module.prepareHandoffBoundary(
+        prev.id,
+        next,
+        true,
+        new AbortController().signal,
+      )
+      boundary.commit((persist) => {
+        persist()
+      })
+      prev = next
+    }
+    // Advisory A1: delete prev's preCheckpointId hidden ref externally and hand off with zero edits -> must restage a fresh valid ref!
+    const currentSet = f.db.workspaceChangesRepository.find(prev.id)!
+    const prevCp = f.db.workspaceChangesRepository.findCheckpoint(currentSet.preCheckpointId!)!
+    git(f.projectRoot, ['update-ref', '-d', prevCp.refName])
+    f.db.conversationRepository.applyEvent(f.sessionId, prev.id, {
+      type: 'turn.started',
+      agentId: 'claude',
+      turnId: 't-no-edit',
+    })
+    f.db.conversationRepository.applyEvent(f.sessionId, prev.id, {
+      type: 'turn.completed',
+      agentId: 'claude',
+      turnId: 't-no-edit',
+      outcome: 'completed',
+    })
+    const finalRun = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Zero-edit handoff after deleted ref',
+      expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'claude',
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    const reverifyBoundary = await f.module.prepareHandoffBoundary(
+      prev.id,
+      finalRun,
+      true,
+      new AbortController().signal,
+    )
+    reverifyBoundary.commit((persist) => {
+      persist()
+    })
+    const finalSet = f.db.workspaceChangesRepository.find(finalRun.id)!
+    expect(finalSet.preCheckpointId).not.toBe(prevCp.id)
+    const restagedCp = f.db.workspaceChangesRepository.findCheckpoint(finalSet.preCheckpointId!)!
+    expect(
+      execFileSync('git', ['rev-parse', '--verify', restagedCp.refName], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      }).trim(),
+    ).toBe(restagedCp.commitOid)
+    // Finish finalRun with zero edits -> post-commit prune from 13+ handoffs must cap retained checkpoints at <= 12!
+    await f.module.dispose()
+    const retained = f.db.workspaceChangesRepository.listCheckpointsPage(f.sessionId, 100)
+    expect(retained.checkpoints.length).toBeLessThanOrEqual(12)
+  }, 30_000)
 })

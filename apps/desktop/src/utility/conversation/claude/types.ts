@@ -103,6 +103,7 @@ export interface ClaudeBackgroundRunOwner {
   steer?: (input: AgentSteerInput, signal: AbortSignal) => Promise<AgentSteerResult>
   work?: () => 'working' | 'stoppable' | undefined
   projectedWork?: () => 'working' | 'stoppable' | undefined
+  backgroundStartedAt?: () => string | undefined
   stopWork?: (signal: AbortSignal) => Promise<void>
 }
 
