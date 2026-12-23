@@ -6394,4 +6394,440 @@ describe('Claude persistent live session & slim wake lease', () => {
     await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
     db.drizzle.run(sql`DELETE FROM workspace_write_leases WHERE run_id=${extRun.id}`)
   }, 30_000)
+
+  it('reports isPostTerminalDraining across all cold-exit drain sub-windows and rejects active/wake/unconfirmed states', async () => {
+    const harness = createControlledLiveHarness()
+    const adapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: harness.query,
+      spawn: harness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    onTestFinished(async () => {
+      await adapter.dispose()
+    })
+
+    // 1. Cold specialist exits foreground with no background work -> enters post-terminal drain.
+    const coldRunId = randomUUID()
+    const coldNativeId = randomUUID()
+    let coldExecutorId = ''
+    let settledState: string | undefined
+    const coldInput = makeRunInput({
+      runId: coldRunId,
+      roleId: 'role-triage',
+      roleSlug: 'triage',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      persistNativeThread: false,
+      turnWriteAccess: 'read_only',
+      nativeSessionId: coldNativeId,
+      host: {
+        lifecycle: {
+          recordExecutor: (id) => {
+            coldExecutorId = id
+          },
+          recordDispatch: () => undefined,
+        },
+        effects: {
+          reportNativeEffects: (report) => {
+            settledState = report.state
+          },
+        },
+      },
+    })
+    const coldEvents: NormalizedAgentEvent[] = []
+    const coldConsumer = (async () => {
+      for await (const event of adapter.run(coldInput, new AbortController().signal)) {
+        coldEvents.push(event)
+      }
+    })()
+
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(1))
+    expect(coldExecutorId).toBeTruthy()
+    // While foreground is still running, NOT post-terminal draining.
+    expect(adapter.isPostTerminalDraining(coldRunId, coldExecutorId)).toBe(false)
+
+    harness.push({
+      type: 'system',
+      subtype: 'init',
+      session_id: coldNativeId,
+    } as SDKMessage)
+    harness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: coldNativeId,
+      user_message_uuid: coldRunId,
+      result: 'Cold triage done',
+    } as SDKMessage)
+    await coldConsumer
+    expect(coldEvents.some((ev) => ev.type === 'turn.completed')).toBe(true)
+
+    // Sub-window A: foreground released, waiting for SDK EOF (readerSettled=false, actorExited=false).
+    expect(adapter.backgroundWork(coldRunId, coldExecutorId)).toBeUndefined()
+    expect(adapter.isPostTerminalDraining(coldRunId, coldExecutorId)).toBe(true)
+    expect(adapter.isPostTerminalDraining(coldRunId, 'wrong-executor')).toBe(false)
+
+    // Sub-window B: SDK stream hits EOF (readerSettled=true) while child process has not closed yet (actorExited=false).
+    harness.closeStream()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(settledState).toBeUndefined()
+    expect(adapter.isPostTerminalDraining(coldRunId, coldExecutorId)).toBe(true)
+
+    // Sub-window C -> settled: child exits -> releaseExitedQuery finishes and releases transport.
+    harness.child.exitCode = 0
+    harness.child.emit('close', 0, null)
+    await vi.waitFor(() => expect(settledState).toBe('settled'))
+    expect(adapter.isPostTerminalDraining(coldRunId, coldExecutorId)).toBe(false)
+
+    // 2. Cold run with real active background task stays false during background_active,
+    //    awaiting_wake, and stopBackgroundWork, and flips true only once cleanly draining.
+    const bgHarness = createControlledLiveHarness()
+    const bgAdapter = new ClaudeAgentAdapter('/fake/claude', {
+      query: bgHarness.query,
+      spawn: bgHarness.spawn as never,
+      getSessionInfo: vi.fn() as never,
+    })
+    onTestFinished(async () => {
+      await bgAdapter.dispose()
+    })
+    const bgRunId = randomUUID()
+    const bgNativeId = randomUUID()
+    let bgExecutorId = ''
+    let bgSettled: string | undefined
+    const bgInput = makeRunInput({
+      runId: bgRunId,
+      roleId: 'role-triage',
+      roleSlug: 'triage',
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      persistNativeThread: false,
+      turnWriteAccess: 'read_only',
+      nativeSessionId: bgNativeId,
+      host: {
+        lifecycle: {
+          recordExecutor: (id) => {
+            bgExecutorId = id
+          },
+          recordDispatch: () => undefined,
+        },
+        effects: {
+          reportNativeEffects: (report) => {
+            bgSettled = report.state
+          },
+        },
+      },
+    })
+    const bgConsumer = (async () => {
+      for await (const ev of bgAdapter.run(bgInput, new AbortController().signal)) {
+        void ev
+      }
+    })()
+    await vi.waitFor(() => expect(bgHarness.receivedPrompts).toHaveLength(1))
+    bgHarness.push({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'bg-task-1',
+      session_id: bgNativeId,
+    } as SDKMessage)
+    bgHarness.push({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: bgNativeId,
+      user_message_uuid: bgRunId,
+      result: 'Started background monitor',
+    } as SDKMessage)
+    await bgConsumer
+    expect(bgAdapter.backgroundWork(bgRunId, bgExecutorId)).toBe('stoppable')
+    expect(bgAdapter.isPostTerminalDraining(bgRunId, bgExecutorId)).toBe(false)
+
+    // Task completes via notification -> enters awaiting_wake (must stay false!).
+    bgHarness.push({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'bg-task-1',
+      status: 'completed',
+      summary: 'Monitor finished',
+      session_id: bgNativeId,
+    } as SDKMessage)
+    await vi.waitFor(() =>
+      expect(bgAdapter.backgroundWork(bgRunId, bgExecutorId)).toBe('stoppable'),
+    )
+    expect(bgAdapter.isPostTerminalDraining(bgRunId, bgExecutorId)).toBe(false)
+
+    // Explicit stopBackgroundWork enters draining with backgroundStopRequested=true -> F3 guard MUST stay false!
+    await bgAdapter.stopBackgroundWork(bgRunId, bgExecutorId, new AbortController().signal)
+    expect(bgAdapter.isPostTerminalDraining(bgRunId, bgExecutorId)).toBe(false)
+
+    bgHarness.closeStream()
+    bgHarness.child.exitCode = 0
+    bgHarness.child.emit('close', 0, null)
+    await vi.waitFor(() => expect(bgSettled).toBe('settled'))
+    expect(bgAdapter.isPostTerminalDraining(bgRunId, bgExecutorId)).toBe(false)
+
+    // 3. F3 guards: active ambient task (nativeWork.pending=true), unclosed tool_use, and foreign background
+    //    attribution contradiction must all keep isPostTerminalDraining === false!
+    const runF3Case = async (
+      setup: (h: ControlledLiveHarness, nativeId: string, runId: string) => void,
+    ) => {
+      const h = createControlledLiveHarness()
+      const a = new ClaudeAgentAdapter('/fake/claude', {
+        query: h.query,
+        spawn: h.spawn as never,
+        getSessionInfo: vi.fn() as never,
+      })
+      onTestFinished(async () => {
+        await a.dispose()
+      })
+      const rId = randomUUID()
+      const nId = randomUUID()
+      let eId = ''
+      const events: NormalizedAgentEvent[] = []
+      const consumer = (async () => {
+        for await (const ev of a.run(
+          makeRunInput({
+            runId: rId,
+            roleId: 'role-triage',
+            roleSlug: 'triage',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            persistNativeThread: false,
+            turnWriteAccess: 'read_only',
+            nativeSessionId: nId,
+            host: {
+              lifecycle: {
+                recordExecutor: (id) => {
+                  eId = id
+                },
+                recordDispatch: () => undefined,
+              },
+            },
+          }),
+          new AbortController().signal,
+        )) {
+          events.push(ev)
+        }
+      })()
+      await vi.waitFor(() => expect(h.receivedPrompts).toHaveLength(1))
+      h.push({ type: 'system', subtype: 'init', session_id: nId } as SDKMessage)
+      setup(h, nId, rId)
+      h.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nId,
+        user_message_uuid: rId,
+        result: 'Ended with non-clean state',
+      } as SDKMessage)
+      await consumer
+      const draining = a.isPostTerminalDraining(rId, eId)
+      h.closeStream()
+      h.child.exitCode = 0
+      h.child.emit('close', 0, null)
+      return { draining, events }
+    }
+
+    // 3a. Ambient task still active -> nativeWork.pending === true -> false.
+    expect(
+      (
+        await runF3Case((h, nId) => {
+          h.push({
+            type: 'system',
+            subtype: 'task_started',
+            task_id: 'ambient-1',
+            ambient: true,
+            session_id: nId,
+          } as SDKMessage)
+        })
+      ).draining,
+    ).toBe(false)
+
+    // 3b. Unclosed tool_use -> outstandingToolCount > 0 -> false.
+    const f3ToolCase = await runF3Case((h, nId, rId) => {
+      h.push({
+        type: 'assistant',
+        parent_tool_use_id: null,
+        session_id: nId,
+        user_message_uuid: rId,
+        message: {
+          id: 'msg-tool-open',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu-open-1', name: 'Read', input: { file_path: 'a' } }],
+        },
+      } as unknown as SDKMessage)
+    })
+    expect(f3ToolCase.events.some((ev) => ev.type === 'tool.started')).toBe(true)
+    expect(f3ToolCase.draining).toBe(false)
+
+    // 3c. Foreign background attribution contradiction during awaiting_wake -> enters draining('abort') -> false.
+    {
+      const h = createControlledLiveHarness()
+      const a = new ClaudeAgentAdapter('/fake/claude', {
+        query: h.query,
+        spawn: h.spawn as never,
+        getSessionInfo: vi.fn() as never,
+      })
+      onTestFinished(async () => {
+        await a.dispose()
+      })
+      const rId = randomUUID()
+      const nId = randomUUID()
+      let eId = ''
+      const consumer = (async () => {
+        for await (const ev of a.run(
+          makeRunInput({
+            runId: rId,
+            roleId: 'role-triage',
+            roleSlug: 'triage',
+            roleCapability: 'read_only',
+            rolePersistence: 'ephemeral_cold',
+            persistNativeThread: false,
+            turnWriteAccess: 'read_only',
+            nativeSessionId: nId,
+            host: {
+              lifecycle: {
+                recordExecutor: (id) => {
+                  eId = id
+                },
+                recordDispatch: () => undefined,
+              },
+            },
+          }),
+          new AbortController().signal,
+        )) {
+          void ev
+        }
+      })()
+      await vi.waitFor(() => expect(h.receivedPrompts).toHaveLength(1))
+      h.push({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 'bg-foreign-1',
+        session_id: nId,
+      } as SDKMessage)
+      h.push({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: nId,
+        user_message_uuid: rId,
+        result: 'Wait for wake',
+      } as SDKMessage)
+      await consumer
+      h.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-foreign-1',
+        status: 'completed',
+        summary: 'Done',
+        session_id: nId,
+      } as SDKMessage)
+      // Inject post-terminal foreign assistant echo to trigger onWakeAttributionContradicted -> enterDraining('abort').
+      h.push({
+        type: 'assistant',
+        parent_tool_use_id: null,
+        session_id: nId,
+        user_message_uuid: randomUUID(),
+        message: {
+          id: 'msg-foreign-echo',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'External reply' }],
+        },
+      } as unknown as SDKMessage)
+      // Prompt closure proves enterDraining('abort') ran (postTerminalPhase === 'draining'), yet
+      // isPostTerminalDraining MUST stay false due to hasForeignBackgroundInput().
+      await vi.waitFor(() => expect(h.isPromptClosed()).toBe(true))
+      expect(a.isPostTerminalDraining(rId, eId)).toBe(false)
+      h.closeStream()
+      h.child.exitCode = 0
+      h.child.emit('close', 0, null)
+    }
+
+    // 4. F4 guard: Detached persistent Claude run settling via settlePersistentTurnToIdle MUST commit
+    //    SQLite settlement synchronously with backgroundRuns.delete — NEVER exposing a blocked window across microtasks!
+    {
+      const {
+        db,
+        core,
+        repo,
+        harness: liveH,
+        run1,
+        run2,
+        nativeSessionId,
+        sessionId,
+      } = await startLiveBackground(0)
+      const advisorRole = core.sessions
+        .find(sessionId)!
+        .settings.roles.find((r) => r.slug === 'advisor')!
+      // Stage a queued_on_turn delegation under already-settled run1 so admission inspects run2's
+      // persistent binding.lastRunId cleanly without altering binding state.
+      const probeDelegationId = randomUUID()
+      const now = new Date().toISOString()
+      db.drizzle.run(sql`
+        INSERT INTO role_delegations (
+          id, intent_revision, session_id, root_user_message_id, parent_run_id, native_call_id,
+          turn_sequence_ordinal, target_role_id, target_role_slug, target_role_display_name,
+          target_role_revision, target_agent_id, capability, turn_write_access, role_persistence,
+          context_mode, goal, done_criteria, status, delivery_mode, created_at, updated_at
+        ) VALUES (
+          ${probeDelegationId}, 1, ${sessionId}, ${run1.userMessageId}, ${run1.id}, 'f4-monotonic-probe',
+          1, ${advisorRole.id}, 'advisor', 'Advisor', 1, 'codex', 'read_only', 'read_only', 'ephemeral_cold',
+          'clean_brief', 'Monotonic admission check', 'Never blocked', 'queued_on_turn', 'with_batch', ${now}, ${now}
+        )
+      `)
+      const probeRow = repo.getRoleDelegation(probeDelegationId)!
+
+      // Transition run2 from background_active -> awaiting_wake first, then start sampling right
+      // before the wake result triggers enterDraining('result') -> settlePersistentTurnToIdle().
+      liveH.push({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'bg-live-1',
+        status: 'completed',
+        session_id: nativeSessionId,
+        user_message_uuid: run2.id,
+      } as unknown as SDKMessage)
+      await new Promise((done) => setTimeout(done, 15))
+
+      // Schedule microtask sampling on every publish (including enterDraining + finalizeCommonOwnership's
+      // notifyBackgroundWorkIfChanged): without F4, the 2-microtask gap before emitEffectsSettlement
+      // exposes backgroundRuns=empty with sqlite=pending -> 'blocked'. With F4, SQLite settles
+      // synchronously before any microtask runs, so admission stays strictly deferred -> clear.
+      const observedKinds: string[] = []
+      const obs = core.nativeObservations.get(run2.id)!
+      const origPublish = core.publish.bind(core)
+      const publishSpy = vi.spyOn(core, 'publish').mockImplementation((patch) => {
+        origPublish(patch)
+        queueMicrotask(() => {
+          observedKinds.push(core.gate.delegationBackgroundAdmission(probeRow, 'read').kind)
+        })
+      })
+      try {
+        liveH.push({
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          session_id: nativeSessionId,
+          result: 'Background finished.',
+        } as SDKMessage)
+        // Also sample across consecutive microtasks right after the wake result frame is pushed.
+        for (let i = 0; i < 8; i += 1) {
+          // oxlint-disable-next-line no-await-in-loop -- Intentional microtask boundary sampling for F4 race guard.
+          await Promise.resolve()
+          observedKinds.push(core.gate.delegationBackgroundAdmission(probeRow, 'read').kind)
+        }
+        await vi.waitFor(() => expect(repo.findRun(run2.id)?.nativeEffectsState).toBe('settled'))
+        observedKinds.push(core.gate.delegationBackgroundAdmission(probeRow, 'read').kind)
+        expect(obs).toBeDefined()
+        // Before enterDraining runs, awaiting_wake is 'blocked'; once draining begins ('deferred'),
+        // admission must transition monotonically deferred -> clear without ever falling back to 'blocked'.
+        const drainingStart = observedKinds.indexOf('deferred')
+        expect(drainingStart).toBeGreaterThanOrEqual(0)
+        expect(observedKinds.slice(drainingStart)).not.toContain('blocked')
+        expect(observedKinds.at(-1)).toBe('clear')
+      } finally {
+        publishSpy.mockRestore()
+      }
+    }
+  }, 30_000)
 })

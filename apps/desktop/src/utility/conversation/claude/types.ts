@@ -97,6 +97,7 @@ export interface ClaudeBackgroundRunOwner {
   observation: AbortController
   executorId: string
   isWakeRunning: () => boolean
+  isPostTerminalDraining: () => boolean
   isDetached: () => boolean
   sourceGrant?: { runId: string; grant: string; active: boolean } | undefined
   sourceReader?: AgentCollaborationSourceReader | undefined

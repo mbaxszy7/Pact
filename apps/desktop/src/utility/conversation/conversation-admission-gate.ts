@@ -695,7 +695,8 @@ export class ConversationAdmissionGate {
       ) {
         continue
       }
-      if (ignoreBatch && run.fanoutBatchId === ignoreBatch) continue
+      if (ignoreBatch && run.fanoutBatchId === ignoreBatch && run.nativeEffectsState === 'pending')
+        continue
       const work = run.executorId
         ? owner.adapter.backgroundWork?.(run.id, run.executorId)
         : undefined
@@ -1671,6 +1672,17 @@ export class ConversationAdmissionGate {
         (phase === 'read' && batchId && this.hasBatchSynthesisOwner(sessionId, batchId))
       )
         return { kind: 'deferred', reason: 'background_work_active' }
+      const drainingRunIds = this.drainingTransientRunIds(sessionId, ignoreFanoutBatchId)
+      if (
+        drainingRunIds.length > 0 &&
+        !this.backgroundBlockedExcept(
+          sessionId,
+          { ignoreFanoutBatchId, liveReaderIds, ignoreRunIds: drainingRunIds },
+          writer,
+        )
+      ) {
+        return { kind: 'deferred', reason: 'background_work_active' }
+      }
       return { kind: 'blocked', reason: 'background_work_active' }
     }
     const wait = { kind: 'deferred', reason: 'background_work_active' } as const
@@ -1764,16 +1776,44 @@ export class ConversationAdmissionGate {
     return this.backgroundBlockedExcept(sessionId, options)
   }
 
+  private drainingTransientRunIds(
+    sessionId: string,
+    ignoreFanoutBatchId?: string | null,
+  ): string[] {
+    return this.listLiveBackgroundOwners(sessionId, {
+      ignoreFanoutBatchId,
+      includeEndingForeground: true,
+    })
+      .filter(
+        ({ run, owner, work, stopping, stopUnconfirmed }) =>
+          !!run.executorId &&
+          this.core.adapterOwnsExecutor(owner.adapter, run.executorId) &&
+          !stopping &&
+          !stopUnconfirmed &&
+          !work &&
+          run.nativeEffectsState === 'pending' &&
+          run.dispatchPhase === 'ended' &&
+          run.controlDisposition !== 'abandoned' &&
+          owner.adapter.isPostTerminalDraining?.(run.id, run.executorId) === true,
+      )
+      .map(({ run }) => run.id)
+  }
+
   private backgroundBlockedExcept(
     sessionId: string,
     options?: {
       readonly ignoreFanoutBatchId?: string | null | undefined
       readonly allowDelegatedReaders?: boolean | undefined
       readonly liveReaderIds?: readonly string[] | undefined
+      readonly ignoreRunIds?: readonly string[] | undefined
     },
     admittedParentId?: string,
   ): boolean {
     const ignoreBatch = options?.ignoreFanoutBatchId ?? null
+    const exemptRunIds = new Set([
+      ...(options?.liveReaderIds ?? []),
+      ...(options?.ignoreRunIds ?? []),
+    ])
     const activeExecutions = this.core.activeExecutions.forSession(sessionId)
     if (
       activeExecutions.some(
@@ -1786,16 +1826,17 @@ export class ConversationAdmissionGate {
       return true
     }
     if (
-      this.listLiveBackgroundOwners(sessionId, options).some(
-        ({ run }) => run.id !== admittedParentId && !options?.liveReaderIds?.includes(run.id),
-      ) ||
+      this.listLiveBackgroundOwners(sessionId, {
+        ...options,
+        includeEndingForeground: true,
+      }).some(({ run }) => run.id !== admittedParentId && !exemptRunIds.has(run.id)) ||
       this.hasWorkspaceFinalizationBarrier(sessionId, ignoreBatch, options?.allowDelegatedReaders)
     ) {
       return true
     }
     const activeRunIds = new Set([
       ...activeExecutions.map((entry) => entry.run.id),
-      ...(options?.liveReaderIds ?? []),
+      ...exemptRunIds,
     ])
     const contexts = this.core.conversations.nativeContexts(sessionId)
     const isLiveForRun = (runId: string): boolean => {
@@ -1825,7 +1866,13 @@ export class ConversationAdmissionGate {
         return true
       }
       const run = binding.lastRunId && this.core.conversations.findRun(binding.lastRunId)
-      if (!run || run.id === admittedParentId || !this.isCurrentBackground(run)) return false
+      if (
+        !run ||
+        run.id === admittedParentId ||
+        exemptRunIds.has(run.id) ||
+        !this.isCurrentBackground(run)
+      )
+        return false
       if (run.nativeEffectsState === 'pending') return true
       return isLiveForRun(run.id)
     })
@@ -1834,6 +1881,7 @@ export class ConversationAdmissionGate {
       sessionId,
       undefined,
       ignoreBatch,
+      [...activeRunIds],
     )
     if (unsettledCold && !activeRunIds.has(unsettledCold.id)) {
       if (unsettledCold.nativeEffectsState === 'pending' || isLiveForRun(unsettledCold.id)) {

@@ -901,6 +901,29 @@ export class ClaudeTurnSession {
     }
   }
 
+  private isPostTerminalDraining(): boolean {
+    return (
+      !this.transportReleased &&
+      this.terminalKnown &&
+      this.postTerminalPhase === 'draining' &&
+      !this.nativeWork.pending &&
+      this.wakeState === 'idle' &&
+      !this.rootObservationUnknown &&
+      !this.permissionWait.waiting &&
+      !this.backgroundStopRequested &&
+      !this.backgroundStopTask &&
+      !this.interruptRequested &&
+      !this.interruptTask &&
+      !this.signal.aborted &&
+      !this.runtime.disposed &&
+      !this.wakeToolOverflow &&
+      !this.projectionFailure &&
+      !this.request.unfinishedSteering() &&
+      this.projector.outstandingToolCount === 0 &&
+      !this.projector.hasForeignBackgroundInput()
+    )
+  }
+
   private backgroundWork(): 'working' | 'stoppable' | undefined {
     this.syncLiveBackgroundHandoff()
     return this.readBackgroundWork(true)
@@ -1124,6 +1147,9 @@ export class ClaudeTurnSession {
     await this.settleStopReceipts()
     const live = this.liveSession
     if (!live || live.isClosed || !this.canParkLiveSessionIdle()) {
+      if (this.terminalKnown && this.postTerminalPhase === 'foreground') {
+        this.postTerminalPhase = 'draining'
+      }
       this.cancelWakeTimers()
       this.closeInput('stop')
       this.liveSession?.inbox.close()
@@ -1140,10 +1166,12 @@ export class ClaudeTurnSession {
     this.pendingRead = undefined
     live.parkIdle(parkedRead)
     this.nativeWork.resetForNextTurn()
+    // Commit SQLite settlement synchronously before yielding so concurrent admission checks
+    // never observe an empty backgroundRuns map while binding.lastRunId is still pending.
+    await this.emitEffectsSettlement(true, 'native_observation_released')
     // Yield two microtasks so finite in-memory generators observe EOF and close cleanly before returning.
     await Promise.resolve()
     await Promise.resolve()
-    await this.emitEffectsSettlement(true, 'native_observation_released')
   }
 
   private async settlePersistentTurnForHandoff(): Promise<void> {
@@ -1481,6 +1509,7 @@ export class ClaudeTurnSession {
     this.runtime.backgroundRuns.set(this.input.runId, {
       observation: this.observation,
       isWakeRunning: () => this.wakeState !== 'idle' || this.postTerminalPhase === 'wake_running',
+      isPostTerminalDraining: () => this.isPostTerminalDraining(),
       isDetached: () => this.foregroundReleased,
       sourceGrant: this.sourceGrant,
       sourceReader: this.sourceReader,
@@ -1966,6 +1995,9 @@ export class ClaudeTurnSession {
       if (canParkDirectly) {
         await this.settlePersistentTurnToIdle()
       } else if (this.session && this.iterator && !this.iteratorDone && !emptyRejectedOwner) {
+        if (this.terminalKnown && this.postTerminalPhase === 'foreground') {
+          this.postTerminalPhase = 'draining'
+        }
         void this.startDrain(this.iterator)
       } else {
         this.cancelWakeTimers('wake')
