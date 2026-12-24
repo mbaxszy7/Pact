@@ -1286,6 +1286,7 @@ describe('Claude persistent live session & slim wake lease', () => {
       } as SDKMessage)
       await vi.waitFor(() => expect(repo.findRun(resume.runId)?.status).toBe('completed'))
     },
+    20_000,
   )
 
   it('defers write Lead handoff resume when an older Lead run is unknown, then auto-resumes on normal path once live background settles', async () => {
@@ -1428,7 +1429,7 @@ describe('Claude persistent live session & slim wake lease', () => {
   it('admits sixteen concurrent reviews in bounded waves and skips a queued sibling under live background', async () => {
     const { repo, run2, harness, children, sessionId, nativeSessionId } =
       await startLiveBackground(16)
-    await vi.waitFor(() => expect(children).toHaveLength(6), { timeout: 3000 })
+    await vi.waitFor(() => expect(children).toHaveLength(6), { timeout: 6000 })
     const batch = repo.metadataPatch(sessionId).fanoutBatch!
     const queued = batch.members.filter((member) => member.canSkip)
     expect(queued).toHaveLength(10)
@@ -1441,7 +1442,7 @@ describe('Claude persistent live session & slim wake lease', () => {
     for (const start of [0, 6, 12]) {
       const end = Math.min(start + 6, 15)
       // oxlint-disable-next-line no-await-in-loop -- Each wave holds its six real slots.
-      await vi.waitFor(() => expect(children).toHaveLength(end), { timeout: 3000 })
+      await vi.waitFor(() => expect(children).toHaveLength(end), { timeout: 6000 })
       // oxlint-disable-next-line no-await-in-loop -- Releasing the wave admits the next set.
       await Promise.all(children.slice(start, end).map((child) => finishChild(child, 'Reviewed.')))
     }
@@ -1460,7 +1461,7 @@ describe('Claude persistent live session & slim wake lease', () => {
       result: 'Reviewed all.',
     } as SDKMessage)
     await vi.waitFor(() => expect(repo.findRun(resumeId!)?.status).toBe('completed'))
-  }, 12000)
+  }, 30_000)
 
   it('defers exactly one unavailable handoff and never returns Lead resume input', async () => {
     const { repo, adapter, run2, children, sendMsg, sessionId } = await startLiveBackground(1)

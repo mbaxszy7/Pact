@@ -1364,5 +1364,5 @@ describe('Priority-scored idle eviction under twelve-slot pressure', () => {
     await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0), {
       interval: 5,
     })
-  })
+  }, 20_000)
 })

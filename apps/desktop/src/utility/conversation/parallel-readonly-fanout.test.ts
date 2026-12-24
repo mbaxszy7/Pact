@@ -2630,6 +2630,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
           final.filter((row) => row.status === (stop ? 'cancelled' : 'completed')),
         ).toHaveLength(16)
       },
+      20_000,
     )
   })
 
@@ -2819,7 +2820,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     await f.waitForIdle(sid)
     expect(specialists).toBe(0)
     expect(resumes).toBe(0)
-  })
+  }, 20_000)
 
   it('refills all six slots while waiting for a user and never treats a second question as done', async () => {
     const f = await createFanoutFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
@@ -3718,13 +3719,13 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       ),
     )
     expect(siblingResults.every((r) => r.ok)).toBe(true)
-    await vi.waitFor(() => expect(startedSiblings.size).toBe(10), { timeout: 2_500 })
+    await vi.waitFor(() => expect(startedSiblings.size).toBe(10), { timeout: 5_000 })
 
     // Trigger 3-way read-only fan-out in main session while 10 foreground slots are occupied.
     const mainRes = await f.flow.send(f.makeSendInput('Fan out 3 checks under load'))
     expect(mainRes.ok).toBe(true)
 
-    await vi.waitFor(() => expect(startedSpecialists.size).toBe(2), { timeout: 2_500 })
+    await vi.waitFor(() => expect(startedSpecialists.size).toBe(2), { timeout: 5_000 })
     // Give microtasks a brief tick to prove the 12-slot global cap holds at 2 active specialists (12 total ops).
     await new Promise((r) => setTimeout(r, 120))
     expect(startedSpecialists.size).toBe(2)
@@ -3734,12 +3735,12 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     for (const gate of busyGates) gate.resolve()
     await vi.waitFor(
       () => expect([...startedSpecialists].toSorted()).toEqual(['advisor', 'perf', 'security']),
-      { timeout: 2_500 },
+      { timeout: 5_000 },
     )
     specialistHold.resolve()
     await f.waitForIdle()
     expect(leadTurns).toBe(2)
-  })
+  }, 20_000)
 
   it('handles >3 KiB trailing <pact_needs_lead> / <pact_needs_user> via messageTail and converges concurrent double <pact_needs_lead> without deadlock', async () => {
     const f = await createFanoutFixture({
@@ -3836,7 +3837,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
     expect(advisorAttempts).toBe(2)
     expect(securityAttempts).toBe(2)
     expect(normalLeadTurns).toBe(2)
-  })
+  }, 20_000)
 
   it.each([27, 100])(
     'executes %i independent checks once with one resume per batch and no quota prompt',

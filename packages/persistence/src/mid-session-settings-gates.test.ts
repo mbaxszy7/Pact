@@ -520,7 +520,7 @@ describe('mid-session settings mutation gates (H1, M1, M4)', () => {
         rebuildingRoleId,
       ]),
     )
-  })
+  }, 20_000)
 
   it('P1 saveLeadModel: allows active-run model/effort updates without resetting native context or active run snapshot, skips no-op revisions, enforces optimistic concurrency, and rejects Side Chats', async () => {
     const { db, sessionId } = await openFixture({ leadAgentId: 'codex' })

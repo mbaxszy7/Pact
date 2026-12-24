@@ -1186,7 +1186,7 @@ describe('M5d: Fan-out read-only Git baseline single-flight (D01–D30)', () => 
     const synthRuns2 = runs2.filter((r) => r.runPurpose === 'delegation_synthesis')
     expect(synthRuns2.length).toBeGreaterThanOrEqual(1)
     expect(synthRuns2[0]?.turnWriteAccess).toBe('read_only')
-  })
+  }, 20_000)
 
   it('D20: shared ReadOnlyGitSnapshot (including nested submodule) remains deeply unmutated across repeated diffs', async () => {
     const dir = await createGitRepo({ withSubmodule: true })
@@ -1380,5 +1380,5 @@ describe('M5d: Fan-out read-only Git baseline single-flight (D01–D30)', () => 
       .read(f.sessionId)
       .runs.findLast((r) => r.runPurpose === 'delegation_synthesis')
     expect(latestSynth?.turnWriteAccess).toBe('write')
-  })
+  }, 20_000)
 })

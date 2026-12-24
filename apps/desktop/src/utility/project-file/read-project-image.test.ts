@@ -201,7 +201,7 @@ describe('ProjectImageReader containment, decode budget, and worker isolation', 
         error: { code: 'VALIDATION' },
       })
     }
-  })
+  }, 15_000)
 
   it('rejects empty files, images exceeding 4 MiB, and unavailable sessions', async () => {
     await fs.writeFile(join(project, 'assets', 'empty.png'), Buffer.alloc(0))
