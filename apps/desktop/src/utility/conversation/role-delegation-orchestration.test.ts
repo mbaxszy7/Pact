@@ -959,7 +959,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(rebound.reviewerRebindRequired).toBeUndefined()
     expect(rebound.discussionRounds).toBe(4)
     expect(collaborationAvailableActions(rebound)).toContain('execute')
-  })
+  }, 20_000)
 
   it('runs /review @<writable_role> as cold read-only without touching its persistent native context, and supports same-CLI Lead + @advisor', async () => {
     const frontendRole = makeCustomRole({

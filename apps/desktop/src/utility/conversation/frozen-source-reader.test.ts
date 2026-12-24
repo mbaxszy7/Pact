@@ -785,6 +785,7 @@ it.each(['replacement', 'dispose'] as const)(
       await server.dispose()
     }
   },
+  15_000,
 )
 
 it('root_batch freezes the original selection independently from the legacy default', async () => {

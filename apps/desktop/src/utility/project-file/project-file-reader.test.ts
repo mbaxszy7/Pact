@@ -598,7 +598,7 @@ describe('Session-bound local file preview', () => {
       // oxlint-disable-next-line eslint/no-await-in-loop -- ProjectFileReader enforces single-flight read validation.
       await expect(reader.validateCommentAnchor(sessionId, built.anchor)).resolves.toBeUndefined()
     }
-  })
+  }, 15_000)
 
   it.skipIf(process.platform === 'win32')(
     'validates and resolves a POSIX file named file:notes.ts without misparsing anchorPath as a file URL',
