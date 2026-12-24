@@ -15,6 +15,7 @@ import {
   agentRuns,
   conversationMessages,
   nativeAgentContexts,
+  roleDelegations,
 } from '../../../packages/persistence/src/schema/index.js'
 import { quitPact } from '../native-quit.js'
 import { ReadonlyFixtureDatabase } from '../readonly-fixture-database.js'
@@ -859,6 +860,444 @@ test('2537c664 notice E2E: empty completed reply renders localized neutral notic
       page.getByText('上一轮执行已结束但未输出可见回复。会话上下文已保留，发送消息即可继续。'),
     ).toBeVisible({ timeout: 15_000 })
     await expect(page.getByText('连接中断')).toHaveCount(0)
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('scrolling up to an older live/retryable fan-out batch and jumping back to latest never drops the older card below the latest batch or steals its footer', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'delegation',
+    claudeConversation: 'delegation',
+  })
+  const gitDir = await fixture.createProjectDirectory('fanout-scroll-isolation', true)
+  await initGitCommit(gitDir)
+
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const baseMs = Date.parse('2026-12-24T02:00:00.000Z')
+  const iso = (offsetSec: number) => new Date(baseMs + offsetSec * 1000).toISOString()
+
+  const triageRole = {
+    id: randomUUID(),
+    slug: 'triage',
+    isBuiltin: false,
+    displayName: 'Triage',
+    specialty: 'CI trace triage specialist',
+    capability: 'read_only' as const,
+    agentId: 'claude' as const,
+    model: null,
+    effort: null,
+    speed: 'native' as const,
+    instructions: '',
+    writeScope: [] as string[],
+    position: 1,
+  }
+  const batchAId = randomUUID()
+  const batchBId = randomUUID()
+  const turnAUserMsgId = randomUUID()
+  const turnALeadRunId = randomUUID()
+  const turnALeadMsgId = randomUUID()
+  const turnBUserMsgId = randomUUID()
+  const turnBLeadRunId = randomUUID()
+  const turnBLeadMsgId = randomUUID()
+
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Fanout Scroll Project',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt: iso(0),
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Fanout Scroll Regression', createdAt: iso(0) },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude'), triageRole],
+      },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+
+    // Turn A (older, >100 messages earlier) with a 2-member retryable/live fan-out batch
+    // where one specialist finishes LATE (sequence = 205, after Turn B).
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: turnAUserMsgId,
+        sessionId,
+        role: 'user',
+        content: 'Start older batch A',
+        state: 'complete',
+        sequence: 1,
+        createdAt: iso(10),
+        updatedAt: iso(10),
+      })
+      .run()
+    db.drizzle
+      .insert(agentRuns)
+      .values({
+        id: turnALeadRunId,
+        sessionId,
+        userMessageId: turnAUserMsgId,
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'read_only',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'read_only',
+        contextMode: 'incremental_handoff',
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        nativeSessionId: 'native-lead-scroll',
+        nativeTurnId: 'turn-a-scroll',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        dispatchPhase: 'ended',
+        createdAt: iso(12),
+        updatedAt: iso(18),
+      })
+      .run()
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: turnALeadMsgId,
+        sessionId,
+        runId: turnALeadRunId,
+        replyToMessageId: turnAUserMsgId,
+        role: 'assistant',
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        content: 'Dispatching older batch A now.',
+        state: 'complete',
+        sequence: 2,
+        createdAt: iso(16),
+        updatedAt: iso(18),
+      })
+      .run()
+
+    const batchAMembers = [
+      {
+        status: 'completed' as const,
+        goal: 'Batch A retryable specialist',
+        summary: 'Completed earlier but Lead resume failed.',
+        late: false,
+        resumeFailed: true,
+      },
+      {
+        status: 'completed' as const,
+        goal: 'Batch A late specialist',
+        summary: 'Finished after Turn B started.',
+        late: true,
+        resumeFailed: false,
+      },
+    ]
+    for (let i = 0; i < batchAMembers.length; i += 1) {
+      const member = batchAMembers[i]!
+      const delId = randomUUID()
+      const specRunId = randomUUID()
+      const specMsgId = randomUUID()
+      const finishedAt = member.late ? iso(5060) : iso(40)
+      db.drizzle
+        .insert(agentRuns)
+        .values({
+          id: specRunId,
+          sessionId,
+          userMessageId: turnAUserMsgId,
+          agentId: 'claude',
+          roleId: triageRole.id,
+          roleSlug: triageRole.slug,
+          roleDisplayName: triageRole.displayName,
+          roleCapability: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          turnWriteAccess: 'read_only',
+          contextMode: 'clean_brief',
+          delegationId: delId,
+          fanoutBatchId: batchAId,
+          runPurpose: 'delegated_specialist',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          nativeEffectsState: 'settled',
+          dispatchPhase: 'ended',
+          createdAt: iso(20 + i),
+          updatedAt: finishedAt,
+        })
+        .run()
+      db.drizzle
+        .insert(conversationMessages)
+        .values({
+          id: specMsgId,
+          sessionId,
+          runId: specRunId,
+          replyToMessageId: turnAUserMsgId,
+          role: 'assistant',
+          agentId: 'claude',
+          roleId: triageRole.id,
+          roleSlug: triageRole.slug,
+          roleDisplayName: triageRole.displayName,
+          delegationId: delId,
+          content: member.summary,
+          state: 'complete',
+          isVisible: true,
+          sequence: member.late ? 205 : 3 + i,
+          createdAt: finishedAt,
+          updatedAt: finishedAt,
+        })
+        .run()
+      db.drizzle
+        .insert(roleDelegations)
+        .values({
+          id: delId,
+          sessionId,
+          rootUserMessageId: turnAUserMsgId,
+          parentRunId: turnALeadRunId,
+          fanoutBatchId: batchAId,
+          nativeCallId: `scroll-a-${i}`,
+          turnSequenceOrdinal: i + 1,
+          targetRoleId: triageRole.id,
+          targetRoleSlug: triageRole.slug,
+          targetRoleDisplayName: triageRole.displayName,
+          targetRoleRevision: 1,
+          targetAgentId: 'claude',
+          capability: 'read_only',
+          turnWriteAccess: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          contextMode: 'clean_brief',
+          goal: member.goal,
+          doneCriteria: 'Done',
+          status: member.status,
+          outcomeKind: 'done',
+          resultSummary: member.summary,
+          specialistRunId: specRunId,
+          resumeFailedAt: member.resumeFailed ? iso(45) : null,
+          resumeFailureReason: member.resumeFailed ? 'dispatch_not_started' : null,
+          createdAt: iso(20 + i),
+          updatedAt: finishedAt,
+        })
+        .run()
+    }
+
+    // 110 intermediate messages (> CONVERSATION_WINDOW_MESSAGES = 100) so scrolling up evicts tail.
+    let seq = 10
+    for (let k = 0; k < 55; k += 1) {
+      const uId = randomUUID()
+      const aId = randomUUID()
+      const rId = randomUUID()
+      db.drizzle
+        .insert(conversationMessages)
+        .values({
+          id: uId,
+          sessionId,
+          role: 'user',
+          content: `Intermediate check #${k + 1}`,
+          state: 'complete',
+          sequence: seq++,
+          createdAt: iso(1000 + k * 60),
+          updatedAt: iso(1000 + k * 60),
+        })
+        .run()
+      db.drizzle
+        .insert(agentRuns)
+        .values({
+          id: rId,
+          sessionId,
+          userMessageId: uId,
+          agentId: 'claude',
+          roleId: 'lead',
+          roleSlug: 'lead',
+          roleDisplayName: 'Lead',
+          roleCapability: 'read_only',
+          rolePersistence: 'persistent',
+          turnWriteAccess: 'read_only',
+          contextMode: 'incremental_handoff',
+          status: 'completed',
+          attemptCount: 1,
+          settingsRevision: 1,
+          nativeEffectsState: 'settled',
+          dispatchPhase: 'ended',
+          createdAt: iso(1000 + k * 60),
+          updatedAt: iso(1020 + k * 60),
+        })
+        .run()
+      db.drizzle
+        .insert(conversationMessages)
+        .values({
+          id: aId,
+          sessionId,
+          runId: rId,
+          replyToMessageId: uId,
+          role: 'assistant',
+          agentId: 'claude',
+          roleId: 'lead',
+          roleSlug: 'lead',
+          roleDisplayName: 'Lead',
+          content: `Intermediate reply #${k + 1}`,
+          state: 'complete',
+          sequence: seq++,
+          createdAt: iso(1020 + k * 60),
+          updatedAt: iso(1020 + k * 60),
+        })
+        .run()
+    }
+
+    // Turn B (latest) with its own 2-member batch B.
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: turnBUserMsgId,
+        sessionId,
+        role: 'user',
+        content: 'Start latest batch B',
+        state: 'complete',
+        sequence: 200,
+        createdAt: iso(5000),
+        updatedAt: iso(5000),
+      })
+      .run()
+    db.drizzle
+      .insert(agentRuns)
+      .values({
+        id: turnBLeadRunId,
+        sessionId,
+        userMessageId: turnBUserMsgId,
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        roleCapability: 'read_only',
+        rolePersistence: 'persistent',
+        turnWriteAccess: 'read_only',
+        contextMode: 'incremental_handoff',
+        status: 'completed',
+        attemptCount: 1,
+        settingsRevision: 1,
+        nativeSessionId: 'native-lead-scroll',
+        nativeTurnId: 'turn-b-scroll',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'settled',
+        dispatchPhase: 'ended',
+        createdAt: iso(5002),
+        updatedAt: iso(5020),
+      })
+      .run()
+    db.drizzle
+      .insert(conversationMessages)
+      .values({
+        id: turnBLeadMsgId,
+        sessionId,
+        runId: turnBLeadRunId,
+        replyToMessageId: turnBUserMsgId,
+        role: 'assistant',
+        agentId: 'claude',
+        roleId: 'lead',
+        roleSlug: 'lead',
+        roleDisplayName: 'Lead',
+        content: 'Dispatching latest batch B now.',
+        state: 'complete',
+        sequence: 201,
+        createdAt: iso(5010),
+        updatedAt: iso(5020),
+      })
+      .run()
+    for (let i = 0; i < 2; i += 1) {
+      db.drizzle
+        .insert(roleDelegations)
+        .values({
+          id: randomUUID(),
+          sessionId,
+          rootUserMessageId: turnBUserMsgId,
+          parentRunId: turnBLeadRunId,
+          fanoutBatchId: batchBId,
+          nativeCallId: `scroll-b-${i}`,
+          turnSequenceOrdinal: i + 1,
+          targetRoleId: triageRole.id,
+          targetRoleSlug: triageRole.slug,
+          targetRoleDisplayName: triageRole.displayName,
+          targetRoleRevision: 1,
+          targetAgentId: 'claude',
+          capability: 'read_only',
+          turnWriteAccess: 'read_only',
+          rolePersistence: 'ephemeral_cold',
+          contextMode: 'clean_brief',
+          goal: `Batch B task ${i + 1}`,
+          doneCriteria: 'Done',
+          status: 'cancelled',
+          declineCode: 'user_stopped',
+          specialistRunId: null,
+          createdAt: iso(5015 + i),
+          updatedAt: iso(5015 + i),
+        })
+        .run()
+    }
+    db.drizzle
+      .insert(nativeAgentContexts)
+      .values({
+        sessionId,
+        agentId: 'claude',
+        roleId: 'lead',
+        nativeSessionId: 'native-lead-scroll',
+        bindingGeneration: 1,
+        state: 'active',
+        continuationState: 'ready',
+        lastRunId: turnBLeadRunId,
+        updatedAt: iso(5020),
+      })
+      .run()
+  } finally {
+    db.close()
+  }
+
+  let app: ElectronApplication | undefined
+  try {
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Fanout Scroll Regression', exact: true }).click()
+
+    const batchACard = page.locator(`[data-pact-fanout-card="${batchAId}"]`)
+    const batchBCard = page.locator(`[data-pact-fanout-card="${batchBId}"]`)
+    await expect(batchBCard).toBeVisible({ timeout: 20_000 })
+    await expect(batchACard).toHaveCount(0)
+
+    // Scroll up via real wheel events until Turn A + Batch A load into view.
+    const scroller = page.locator('[data-pact-transcript-scroll]').first()
+    await expect(scroller).toBeVisible({ timeout: 10_000 })
+    const box = await scroller.boundingBox()
+    if (!box) throw new Error('Transcript scroller boundingBox unavailable')
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await expect
+      .poll(
+        async () => {
+          if ((await batchACard.count()) > 0) return true
+          await page.mouse.wheel(0, -2400)
+          return (await batchACard.count()) > 0
+        },
+        { timeout: 15_000, intervals: [350] },
+      )
+      .toBe(true)
+    await expect(batchACard).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByText('Dispatching older batch A now.')).toBeVisible()
+
+    // Jump back to latest: Batch A MUST stay off-window and MUST NOT drop below Batch B.
+    const jumpLatest = page.locator('[data-pact-transcript-pill="jump-latest"]')
+    await expect(jumpLatest).toBeVisible({ timeout: 10_000 })
+    await jumpLatest.click()
+    await expect(batchBCard).toBeVisible({ timeout: 15_000 })
+    await expect(batchACard).toHaveCount(0)
+    await expect(
+      batchBCard.locator('xpath=ancestor::li[1]').locator('[data-pact-message-actions]'),
+    ).toHaveCount(1)
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

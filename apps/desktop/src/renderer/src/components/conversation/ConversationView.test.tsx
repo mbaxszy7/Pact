@@ -34,7 +34,11 @@ import { WorkspaceHostScope } from '../../app/remote-host-scope'
 import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { collaborationFixture, reportPage, markdownPage } from './collaboration.test-helper'
 import { composerBridgeFixture } from './composer.test-helper'
-import { resolveSessionRoleLabel } from './conversation-view-helpers'
+import {
+  buildTurnFooterPlacements,
+  resolveSessionRoleLabel,
+  transcriptRowSpacing,
+} from './conversation-view-helpers'
 import { windowFromPage } from './conversation-window'
 import { ConversationView } from './ConversationView'
 import { CurrentPlanPanel, type CurrentPlanDocument } from './CurrentPlanPanel'
@@ -6594,5 +6598,198 @@ describe('Stage 3 virtual scroll UX & floating pills', () => {
       fireEvent.scroll(transcript)
     })
     expect(removeAllRangesSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('buildTurnFooterPlacements & transcriptRowSpacing foreign fanout boundaries', () => {
+  it('R01/R02: keeps Turn B footer attached to Batch B and separates adjacent foreign-parentRunId cards with pb-6', () => {
+    const sessionId = crypto.randomUUID()
+    const createdAt = '2026-12-24T03:00:00.000Z'
+    const turnBUserId = crypto.randomUUID()
+    const turnBRunId = crypto.randomUUID()
+    const turnARunId = crypto.randomUUID()
+    const turnAUserId = crypto.randomUUID()
+    const batchBId = crypto.randomUUID()
+    const batchAId = crypto.randomUUID()
+
+    const leadMsg = {
+      id: crypto.randomUUID(),
+      sessionId,
+      runId: turnBRunId,
+      replyToMessageId: turnBUserId,
+      role: 'assistant' as const,
+      agentId: 'claude' as const,
+      roleId: LEAD_ROLE_ID,
+      content: 'Dispatching Batch B.',
+      contentRevision: 1,
+      state: 'complete' as const,
+      sequence: 10,
+      createdAt,
+      updatedAt: createdAt,
+    }
+    const leadRun: AgentRun = {
+      id: turnBRunId,
+      sessionId,
+      userMessageId: turnBUserId,
+      responseMessageId: leadMsg.id,
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      status: 'completed',
+      attemptCount: 1,
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      contextMode: 'incremental_handoff',
+      createdAt,
+      updatedAt: createdAt,
+    }
+    const rows = [
+      { key: `message:${leadMsg.id}`, message: leadMsg, run: undefined },
+      {
+        key: `fanout:${batchBId}`,
+        message: undefined,
+        run: undefined,
+        fanout: {
+          batchId: batchBId,
+          parentRunId: turnBRunId,
+          rootUserMessageId: turnBUserId,
+          entries: [{ key: 'b-1' }],
+        },
+      },
+      {
+        key: `fanout:${batchAId}`,
+        message: undefined,
+        run: undefined,
+        fanout: {
+          batchId: batchAId,
+          parentRunId: turnARunId,
+          rootUserMessageId: turnAUserId,
+          entries: [{ key: 'a-1' }],
+        },
+      },
+    ]
+    const runsById = new Map<string, AgentRun>([[leadRun.id, leadRun]])
+    const placements = buildTurnFooterPlacements(rows, runsById)
+
+    expect(placements[0]!.turnKey).toBe(rows[0]!.key)
+    expect(placements[1]!.turnKey).toBe(rows[0]!.key)
+    expect(placements[1]!.hasBottomHoverActions).toBe(true)
+    expect(placements[1]!.footerMessage?.id).toBe(leadMsg.id)
+    expect(placements[2]!.turnKey).toBeUndefined()
+    expect(placements[2]!.footerMessage).toBeUndefined()
+    expect(placements[2]!.hasBottomHoverActions).toBe(false)
+
+    // Foreign-parentRunId cards must separate with pb-6 instead of fusing into pb-2.
+    expect(transcriptRowSpacing(rows[1]!, rows[2], runsById, placements[1])).toBe('pb-6')
+    // Same-parentRunId peer cards remain tightly grouped with pb-2.
+    const sameParentPeer = {
+      ...rows[2]!,
+      fanout: {
+        batchId: batchAId,
+        entries: [{ key: 'a-1' }],
+        parentRunId: turnBRunId,
+        rootUserMessageId: turnBUserId,
+      },
+    }
+    expect(transcriptRowSpacing(rows[1]!, sameParentPeer, runsById, placements[1])).toBe('pb-2')
+
+    // Foreign direct batch (no parentRunId, mismatched rootUserMessageId) also flushes Turn B.
+    const directForeignRows = [
+      rows[0]!,
+      rows[1]!,
+      {
+        key: `fanout:${crypto.randomUUID()}`,
+        message: undefined,
+        run: undefined,
+        fanout: {
+          batchId: crypto.randomUUID(),
+          rootUserMessageId: turnAUserId,
+          entries: [{ key: 'd-1' }],
+        },
+      },
+    ]
+    const directPlacements = buildTurnFooterPlacements(directForeignRows, runsById)
+    expect(directPlacements[1]!.footerMessage?.id).toBe(leadMsg.id)
+    expect(directPlacements[2]!.footerMessage).toBeUndefined()
+    expect(directPlacements[2]!.turnKey).toBeUndefined()
+    expect(
+      transcriptRowSpacing(
+        directForeignRows[1]!,
+        directForeignRows[2],
+        runsById,
+        directPlacements[1],
+      ),
+    ).toBe('pb-6')
+
+    // Two direct batches with distinct rootUserMessageId also separate with pb-6.
+    const directPairA = {
+      key: `fanout:${crypto.randomUUID()}`,
+      message: undefined,
+      run: undefined,
+      fanout: {
+        batchId: crypto.randomUUID(),
+        rootUserMessageId: turnBUserId,
+        entries: [{ key: 'da-1' }],
+      },
+    }
+    const directPairB = {
+      key: `fanout:${crypto.randomUUID()}`,
+      message: undefined,
+      run: undefined,
+      fanout: {
+        batchId: crypto.randomUUID(),
+        rootUserMessageId: turnAUserId,
+        entries: [{ key: 'db-1' }],
+      },
+    }
+    expect(transcriptRowSpacing(directPairA, directPairB, runsById)).toBe('pb-6')
+
+    // FanoutB followed by a foreign standalone specialist separates with pb-6.
+    const foreignStandaloneSpecRow = {
+      key: 'spec:foreign',
+      message: undefined,
+      run: {
+        ...leadRun,
+        id: crypto.randomUUID(),
+        userMessageId: turnAUserId,
+        roleId: 'role-perf',
+        delegationId: crypto.randomUUID(),
+      },
+    }
+    expect(transcriptRowSpacing(rows[1]!, foreignStandaloneSpecRow, runsById)).toBe('pb-6')
+
+    // ownerMessage without runId still flushes before a foreign fanout that has parentRunId set.
+    const noRunIdLeadMsg = {
+      ...leadMsg,
+      id: crypto.randomUUID(),
+      runId: undefined,
+      replyToMessageId: turnBUserId,
+    }
+    const noRunIdRows = [
+      { key: `message:${noRunIdLeadMsg.id}`, message: noRunIdLeadMsg, run: undefined },
+      rows[2]!,
+    ]
+    const noRunIdPlacements = buildTurnFooterPlacements(noRunIdRows, runsById)
+    expect(noRunIdPlacements[0]!.hasBottomHoverActions).toBe(true)
+    expect(noRunIdPlacements[1]!.footerMessage).toBeUndefined()
+    expect(noRunIdPlacements[1]!.turnKey).toBeUndefined()
+
+    // Standalone specialist message whose runId is absent from runsById falls back to replyToMessageId.
+    const missingRunSpecMsg = {
+      ...leadMsg,
+      id: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      roleId: 'role-perf',
+      delegationId: crypto.randomUUID(),
+      replyToMessageId: turnAUserId,
+    }
+    const missingRunRows = [
+      rows[0]!,
+      { key: `message:${missingRunSpecMsg.id}`, message: missingRunSpecMsg, run: undefined },
+    ]
+    const missingRunPlacements = buildTurnFooterPlacements(missingRunRows, runsById)
+    expect(missingRunPlacements[0]!.hasBottomHoverActions).toBe(true)
+    expect(missingRunPlacements[1]!.footerMessage).toBeUndefined()
+    expect(missingRunPlacements[1]!.turnKey).toBeUndefined()
   })
 })
