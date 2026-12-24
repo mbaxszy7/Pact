@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest'
+import { Virtualizer } from '@tanstack/react-virtual'
+import { describe, expect, it, vi } from 'vitest'
 
 import type {
   AgentRun,
@@ -14,10 +15,13 @@ import type { ConversationTranscriptRow } from './EditorialMessageItem'
 import { projectConversationTranscriptRows } from './transcript-row-projection'
 import {
   areVirtualItemsLayoutSynced,
-  computePendingVirtualRowStartDelta,
+  computeTranscriptWindowSlideMigration,
   estimateTranscriptRowHeight,
   isEditableScrollKeyTarget,
+  isNestedScrollableConsumingWheel,
   ProgrammaticScrollFence,
+  shouldCompensateItemSizeChange,
+  syncVirtualizerToDomScrollTop,
   TranscriptHeightCache,
   transcriptWidthBucket,
   UserScrollGestureTracker,
@@ -261,36 +265,257 @@ describe('transcript-scroll-engine', () => {
     expect(tracker.activeDirection()).toBeUndefined()
   })
 
-  it('detects pre-re-render virtual row layout shifts and computes exact pending translateY deltas', () => {
+  it('detects pre-re-render virtual row layout shifts via areVirtualItemsLayoutSynced', () => {
     const rendered = [
       { index: 24, key: 'message:older-24', start: 3492.8, size: 168 },
       { index: 25, key: 'message:anchor', start: 3660.8, size: 112 },
     ]
     const postMeasureCache = [
-      ...Array.from({ length: 24 }, (_, i) => ({
-        index: i,
-        key: `message:older-${i}`,
-        start: i * 145,
-        size: 145,
-      })),
       { index: 24, key: 'message:older-24', start: 3492.8, size: 107.203125 },
       { index: 25, key: 'message:anchor', start: 3600.003125, size: 112 },
     ]
-    expect(areVirtualItemsLayoutSynced(rendered, postMeasureCache.slice(24))).toBe(false)
+    expect(areVirtualItemsLayoutSynced(rendered, postMeasureCache)).toBe(false)
+    expect(areVirtualItemsLayoutSynced(postMeasureCache, postMeasureCache)).toBe(true)
+  })
 
-    const li = document.createElement('li')
-    li.dataset.pactRowKey = 'message:anchor'
-    li.dataset.index = '25'
-    const article = document.createElement('article')
-    li.append(article)
+  it('prevents top-fold spanning downward overshoot and suppresses adjustment during stickToBottom/gapRestore/slide', () => {
+    const base = {
+      itemStart: 2000,
+      itemEnd: 3120,
+      hasMeasuredOnce: false,
+      viewportTop: 2150,
+      activeDirection: 'newer' as const,
+      stickToBottom: false,
+      suppressForHomeKey: false,
+      suppressForPendingSlide: false,
+      suppressForPrependCommit: false,
+      suppressForGapRestore: false,
+    }
+    // Downward or stationary first measurement spanning viewportTop must NEVER adjust (-1010px overshoot).
+    expect(shouldCompensateItemSizeChange(base)).toBe(false)
+    expect(shouldCompensateItemSizeChange({ ...base, activeDirection: undefined })).toBe(false)
+    // Upward first measurement spanning viewportTop DOES adjust so visible lower rows stay anchored.
+    expect(shouldCompensateItemSizeChange({ ...base, activeDirection: 'older' })).toBe(true)
+    // Items strictly above viewportTop (itemEnd <= viewportTop) adjust regardless of direction.
+    expect(
+      shouldCompensateItemSizeChange({
+        ...base,
+        itemStart: 1000,
+        itemEnd: 2150,
+        hasMeasuredOnce: true,
+      }),
+    ).toBe(true)
+    // Suppressed while pinned to bottom, restoring a gap, sliding, prepending, or jumping Home.
+    expect(shouldCompensateItemSizeChange({ ...base, itemEnd: 1500, stickToBottom: true })).toBe(
+      false,
+    )
+    expect(
+      shouldCompensateItemSizeChange({ ...base, itemEnd: 1500, suppressForGapRestore: true }),
+    ).toBe(false)
+    expect(
+      shouldCompensateItemSizeChange({ ...base, itemEnd: 1500, suppressForPendingSlide: true }),
+    ).toBe(false)
+    expect(
+      shouldCompensateItemSizeChange({ ...base, itemEnd: 1500, suppressForPrependCommit: true }),
+    ).toBe(false)
+    expect(
+      shouldCompensateItemSizeChange({ ...base, itemEnd: 1500, suppressForHomeKey: true }),
+    ).toBe(false)
+  })
 
-    const pendingDelta = computePendingVirtualRowStartDelta(article, rendered, postMeasureCache)
-    expect(pendingDelta).toBeCloseTo(-60.796875, 5)
+  it('syncs virtualizer offset to live DOM scrollTop and clears stale _clampedAdjustment/scrollState', () => {
+    const fakeVirtualizer = {
+      scrollOffset: 0 as number | null,
+      scrollAdjustments: -320,
+      _clampedAdjustment: { target: 9000, maxAtWrite: 8000 } as unknown,
+      _intendedScrollOffset: 9000 as number | null,
+      scrollState: { behavior: 'smooth' } as unknown,
+    }
+    syncVirtualizerToDomScrollTop(fakeVirtualizer, 4200)
+    expect(fakeVirtualizer.scrollOffset).toBe(4200)
+    expect(fakeVirtualizer.scrollAdjustments).toBe(0)
+    expect(Reflect.get(fakeVirtualizer, '_clampedAdjustment')).not.toBeNull()
 
-    // Once Commit 2 flushes the updated virtualRows, layout is synced and pending delta is 0.
-    const syncedRendered = postMeasureCache.slice(24)
-    expect(areVirtualItemsLayoutSynced(syncedRendered, postMeasureCache.slice(24))).toBe(true)
-    expect(computePendingVirtualRowStartDelta(article, syncedRendered, postMeasureCache)).toBe(0)
+    syncVirtualizerToDomScrollTop(fakeVirtualizer, 6100, { clearClampedAndScrollState: true })
+    expect(fakeVirtualizer.scrollOffset).toBe(6100)
+    expect(Reflect.get(fakeVirtualizer, '_clampedAdjustment')).toBeNull()
+    expect(Reflect.get(fakeVirtualizer, '_intendedScrollOffset')).toBeNull()
+    expect(fakeVirtualizer.scrollState).toBeNull()
+  })
+
+  it('notifies a real @tanstack/virtual-core Virtualizer immediately on writeScrollTop-style sync without 150ms stall under 50ms repeated writes', () => {
+    vi.useFakeTimers()
+    try {
+      const scroller = document.createElement('div')
+      Object.defineProperties(scroller, {
+        scrollHeight: { configurable: true, value: 10_000 },
+        clientHeight: { configurable: true, value: 600 },
+      })
+      const onChangeCalls: number[] = []
+      const virtualizer = new Virtualizer<HTMLElement, HTMLElement>({
+        count: 100,
+        getScrollElement: () => scroller,
+        estimateSize: () => 100,
+        overscan: 2,
+        observeElementRect: (_inst, cb) => {
+          cb({ width: 800, height: 600 })
+          return () => undefined
+        },
+        observeElementOffset: (inst, cb) => {
+          const el = inst.scrollElement
+          if (!el) return () => undefined
+          const onScroll = () => cb(el.scrollTop, true)
+          cb(el.scrollTop, false)
+          el.addEventListener('scroll', onScroll)
+          return () => el.removeEventListener('scroll', onScroll)
+        },
+        scrollToFn: () => undefined,
+        onChange: (inst) => {
+          onChangeCalls.push(inst.getVirtualItems()[0]?.index ?? -1)
+        },
+      })
+      const didMount: unknown = Reflect.get(virtualizer, '_didMount')
+      const willUpdate: unknown = Reflect.get(virtualizer, '_willUpdate')
+      const cleanup: unknown =
+        typeof didMount === 'function' ? Reflect.apply(didMount, virtualizer, []) : undefined
+      if (typeof willUpdate === 'function') Reflect.apply(willUpdate, virtualizer, [])
+      expect(virtualizer.getVirtualItems()[0]?.index).toBe(0)
+
+      // Repeated imperative writes spaced 50ms apart (< 150ms debounce) must immediately update
+      // rendered range via notify: true instead of starving behind observeElementOffset's guard.
+      for (const [targetTop, expectedMinIndex] of [
+        [2500, 20],
+        [5200, 48],
+        [8600, 80],
+      ] as const) {
+        const prevCalls = onChangeCalls.length
+        scroller.scrollTop = targetTop
+        syncVirtualizerToDomScrollTop(virtualizer, scroller.scrollTop, {
+          clearClampedAndScrollState: true,
+          notify: true,
+        })
+        scroller.dispatchEvent(new Event('scroll'))
+        expect(onChangeCalls.length).toBeGreaterThan(prevCalls)
+        expect(virtualizer.getVirtualItems()[0]?.index).toBeGreaterThanOrEqual(expectedMinIndex)
+        vi.advanceTimersByTime(50)
+      }
+      if (typeof cleanup === 'function') Reflect.apply(cleanup, undefined, [])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('detects nested scrollable descendants consuming vertical or horizontal wheel events', () => {
+    const transcript = document.createElement('div')
+    const pre = document.createElement('pre')
+    const code = document.createElement('code')
+    pre.style.overflowY = 'auto'
+    pre.style.overflowX = 'auto'
+    Object.defineProperties(pre, {
+      scrollHeight: { configurable: true, value: 400 },
+      clientHeight: { configurable: true, value: 120 },
+      scrollWidth: { configurable: true, value: 800 },
+      clientWidth: { configurable: true, value: 300 },
+    })
+    pre.scrollTop = 50
+    pre.scrollLeft = 0
+    pre.append(code)
+    transcript.append(pre)
+    document.body.append(transcript)
+    try {
+      expect(isNestedScrollableConsumingWheel(code, transcript, 0, -40)).toBe(true)
+      expect(isNestedScrollableConsumingWheel(code, transcript, 0, 40)).toBe(true)
+      // SVG icon descendant inside scrollable <pre> also consumes vertical wheel.
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+      pre.scrollTop = 40
+      pre.append(svg)
+      expect(isNestedScrollableConsumingWheel(svg, transcript, 0, -40)).toBe(true)
+      // At top boundary, upward wheel bubbles to transcript.
+      pre.scrollTop = 0
+      expect(isNestedScrollableConsumingWheel(code, transcript, 0, -40)).toBe(false)
+      // Horizontal wheel inside scrollable <pre> consumes gesture instead of detaching transcript.
+      expect(isNestedScrollableConsumingWheel(code, transcript, 60, -2)).toBe(true)
+      expect(isNestedScrollableConsumingWheel(code, transcript, -60, -2)).toBe(false)
+    } finally {
+      transcript.remove()
+    }
+  })
+
+  it('preserves in-flight scroll drift during window slide and falls back to deltaPx when anchor is stale', () => {
+    const makeRows = (start: number, count: number): ConversationTranscriptRow[] =>
+      Array.from({ length: count }, (_, i) => {
+        const message = makeMessage(start + i)
+        return { key: `message:${start + i}`, message, run: undefined }
+      })
+    const prevRows = makeRows(0, 10)
+    const nextRows = makeRows(2, 10)
+    const heightCache = new TranscriptHeightCache()
+    for (const r of prevRows) heightCache.set(r.key, 100)
+    for (const r of nextRows) heightCache.set(r.key, 100)
+
+    // Fresh anchor with +260px in-flight downward scroll: expectedClientTop shifts by -260px.
+    const fresh = computeTranscriptWindowSlideMigration({
+      prevRowKeys: prevRows.map((r) => r.key),
+      rowKeys: nextRows.map((r) => r.key),
+      prevRows,
+      rows: nextRows,
+      anchor: {
+        rowKey: 'message:5',
+        messageId: prevRows[5]!.message!.id,
+        rowIndex: 5,
+        offsetFromViewportTop: 40,
+        clientTop: 140,
+        capturedAtScrollTop: 500,
+      },
+      prependAnchor: undefined,
+      isPrependCommitting: false,
+      currentDomTop: 760,
+      viewportClientHeight: 600,
+      containerWidth: 900,
+      heightCache,
+      measurementsCache: [],
+      itemSizeCache: new Map(),
+      messageMeta: undefined,
+      prevMessageMeta: undefined,
+      runsById: new Map(),
+      prevRunsById: new Map(),
+    })
+    expect(fresh?.nextScrollOffset).toBe(560)
+    expect(fresh?.pendingSlide?.rowKey).toBe('message:5')
+    expect(fresh?.pendingSlide?.expectedClientTop).toBe(140 - 260)
+    expect(fresh?.pendingSlide?.fallbackTargetScrollTop).toBe(560)
+
+    // Stale anchor far away from live DOM scrollTop: emits pre-commit absolute target with empty
+    // rowKey so browser scrollTop clamping during DOM commit is never double-subtracted.
+    const stale = computeTranscriptWindowSlideMigration({
+      prevRowKeys: prevRows.map((r) => r.key),
+      rowKeys: nextRows.map((r) => r.key),
+      prevRows,
+      rows: nextRows,
+      anchor: {
+        rowKey: 'message:5',
+        messageId: prevRows[5]!.message!.id,
+        rowIndex: 5,
+        offsetFromViewportTop: 40,
+        clientTop: 140,
+        capturedAtScrollTop: 500,
+      },
+      prependAnchor: undefined,
+      isPrependCommitting: false,
+      currentDomTop: 5000,
+      viewportClientHeight: 600,
+      containerWidth: 900,
+      heightCache,
+      measurementsCache: [],
+      itemSizeCache: new Map(),
+      messageMeta: undefined,
+      prevMessageMeta: undefined,
+      runsById: new Map(),
+      prevRunsById: new Map(),
+    })
+    expect(stale?.nextScrollOffset).toBe(4800)
+    expect(stale?.pendingSlide?.rowKey).toBe('')
+    expect(stale?.pendingSlide?.fallbackTargetScrollTop).toBe(4800)
   })
 })
 

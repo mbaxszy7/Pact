@@ -2,8 +2,10 @@ import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@
 
 import type { ConversationWindow } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
+import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
 import { hasRecordingWarning, hasVisibleChanges } from './conversation-view-helpers'
+import { activitySegmentKey } from './conversation-window'
 import { planSelectionSource } from './message-selection'
 
 export const TRANSCRIPT_HEIGHT_CACHE_CAPACITY = 512
@@ -430,6 +432,7 @@ export interface LiveReadingAnchor {
   readonly rowIndex: number
   readonly offsetFromViewportTop: number
   readonly clientTop: number
+  readonly capturedAtScrollTop: number
 }
 
 export interface PendingSlideCompensation {
@@ -437,7 +440,130 @@ export interface PendingSlideCompensation {
   readonly messageId?: string | undefined
   readonly expectedClientTop: number
   readonly expectedOffsetFromViewportTop: number
+  readonly fallbackTargetScrollTop?: number | undefined
   readonly passes?: number | undefined
+}
+
+export interface VirtualizerScrollSyncTarget {
+  scrollOffset: number | null
+  scrollAdjustments?: number
+}
+
+/**
+ * Synchronizes TanStack Virtual's cached scroll offset to the authoritative live DOM `scrollTop`
+ * and optionally clears stale internal `_clampedAdjustment`, `_intendedScrollOffset`, and
+ * `scrollState` fields that could otherwise fire delayed jumps during streaming growth.
+ * Pass `notify: true` from imperative DOM writes (`writeScrollTop`) so TanStack does not drop
+ * range recalculation behind its 150ms duplicate-scroll guard.
+ */
+export function syncVirtualizerToDomScrollTop(
+  virtualizer: VirtualizerScrollSyncTarget | null | undefined,
+  domScrollTop: number,
+  options?: {
+    readonly clearClampedAndScrollState?: boolean | undefined
+    readonly notify?: boolean | undefined
+  },
+): void {
+  if (!virtualizer || !Number.isFinite(domScrollTop)) return
+  virtualizer.scrollOffset = Math.max(0, domScrollTop)
+  if ('scrollAdjustments' in virtualizer) {
+    virtualizer.scrollAdjustments = 0
+  }
+  if (options?.clearClampedAndScrollState) {
+    if ('_clampedAdjustment' in virtualizer) {
+      Reflect.set(virtualizer, '_clampedAdjustment', null)
+    }
+    if ('_intendedScrollOffset' in virtualizer) {
+      Reflect.set(virtualizer, '_intendedScrollOffset', null)
+    }
+    if ('scrollState' in virtualizer) {
+      Reflect.set(virtualizer, 'scrollState', null)
+    }
+  }
+  if (options?.notify) {
+    const maybeNotify: unknown = Reflect.get(virtualizer, 'maybeNotify')
+    if (typeof maybeNotify === 'function') {
+      Reflect.apply(maybeNotify, virtualizer, [])
+    }
+  }
+}
+
+export interface ItemSizeCompensationInput {
+  readonly itemStart: number
+  readonly itemEnd: number
+  readonly hasMeasuredOnce: boolean
+  readonly viewportTop: number
+  readonly activeDirection: TranscriptScrollDirection | undefined
+  readonly stickToBottom: boolean
+  readonly suppressForHomeKey: boolean
+  readonly suppressForPendingSlide: boolean
+  readonly suppressForPrependCommit: boolean
+  readonly suppressForGapRestore: boolean
+}
+
+/**
+ * Decides whether a row height change should compensate `scrollTop`.
+ * Prevents downward-scroll top-fold spanning overshoots (`itemStart < top < itemEnd` on
+ * overestimated rows) by allowing `itemStart < top` only on first measurement while actively
+ * scrolling upward (`older`), and strictly requiring `itemEnd <= top` otherwise.
+ */
+export function shouldCompensateItemSizeChange(input: ItemSizeCompensationInput): boolean {
+  if (
+    input.stickToBottom ||
+    input.suppressForHomeKey ||
+    input.suppressForPendingSlide ||
+    input.suppressForPrependCommit ||
+    input.suppressForGapRestore
+  ) {
+    return false
+  }
+  if (!input.hasMeasuredOnce && input.activeDirection === 'older') {
+    return input.itemStart < input.viewportTop
+  }
+  return input.itemEnd <= input.viewportTop
+}
+
+/**
+ * Returns `true` when a wheel gesture targets a scrollable descendant inside the transcript
+ * (such as a `<pre>` code block) that can still scroll in the wheel's primary direction.
+ */
+export function isNestedScrollableConsumingWheel(
+  target: EventTarget | null,
+  transcript: HTMLElement | null,
+  deltaX: number,
+  deltaY: number,
+): boolean {
+  if (!(target instanceof Element) || !transcript || !transcript.contains(target)) {
+    return false
+  }
+  const absX = Math.abs(deltaX)
+  const absY = Math.abs(deltaY)
+  if (absX === 0 && absY === 0) return false
+  let node: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement
+  while (node && node !== transcript) {
+    const style = window.getComputedStyle(node)
+    if (absY >= absX && absY > 0) {
+      const oy = style.overflowY
+      if (
+        (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+        node.scrollHeight > node.clientHeight + 1
+      ) {
+        if (deltaY < 0 && node.scrollTop > 0.5) return true
+        if (deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 0.5) return true
+      }
+    } else if (absX > absY) {
+      const ox = style.overflowX
+      if (
+        (ox === 'auto' || ox === 'scroll' || ox === 'overlay') &&
+        node.scrollWidth > node.clientWidth + 1
+      ) {
+        if (deltaX < 0 && node.scrollLeft > 0.5) return true
+        if (deltaX > 0 && node.scrollLeft + node.clientWidth < node.scrollWidth - 0.5) return true
+      }
+    }
+    node = node.parentElement
+  }
+  return false
 }
 
 export function cursorSignature(
@@ -472,24 +598,6 @@ export function areVirtualItemsLayoutSynced(
       )
     })
   )
-}
-
-export function computePendingVirtualRowStartDelta(
-  targetElement: HTMLElement,
-  rendered: readonly VirtualItemGeometry[],
-  measurementsCache: readonly VirtualItemGeometry[],
-): number {
-  const rowLi = targetElement.closest<HTMLElement>('[data-pact-row-key]')
-  const rowKey = rowLi?.dataset.pactRowKey
-  if (!rowKey) return 0
-  const renderedItem = rendered.find((item) => String(item.key) === rowKey)
-  if (!renderedItem) return 0
-  const rowIndex = Number(rowLi.dataset.index)
-  const indexed =
-    Number.isFinite(rowIndex) && String(measurementsCache[rowIndex]?.key) === rowKey
-      ? measurementsCache[rowIndex]
-      : measurementsCache.find((item) => String(item.key) === rowKey)
-  return indexed ? indexed.start - renderedItem.start : 0
 }
 
 export function resolveTranscriptRowTimelineTarget(
@@ -573,4 +681,344 @@ export function findVisibleReadingSource(
     if (plan && messageId && element) consider({ messageId, element, plan })
   }
   return first
+}
+
+export interface PinnedTranscriptRowIndexesInput {
+  readonly rows: readonly ConversationTranscriptRow[]
+  readonly selectionMessageIds: readonly string[]
+  readonly restorationMessageIds: readonly string[]
+  readonly focusedRowKey: string | undefined
+  readonly activitySegments: ConversationWindow['activitySegments'] | undefined
+  readonly selectionPlan: MessageCommentAnchor['plan'] | undefined
+  readonly selectionReport: MessageCommentAnchor['report'] | undefined
+  readonly restorationPlan: MessageCommentAnchor['plan'] | undefined
+  readonly restorationReport: MessageCommentAnchor['report'] | undefined
+  readonly messageNavigation: ConversationMessageNavigation | undefined
+  readonly dismissedNavigation: ConversationMessageNavigation | undefined
+  readonly activityOwnerMessageByRun: ReadonlyMap<string, string>
+}
+
+export function computePinnedTranscriptRowIndexes(
+  input: PinnedTranscriptRowIndexesInput,
+): number[] {
+  const {
+    rows,
+    selectionMessageIds,
+    restorationMessageIds,
+    focusedRowKey,
+    activitySegments,
+    selectionPlan,
+    selectionReport,
+    restorationPlan,
+    restorationReport,
+    messageNavigation,
+    dismissedNavigation,
+    activityOwnerMessageByRun,
+  } = input
+  const ids = new Set(selectionMessageIds)
+  const manualSegmentKeys = new Set(
+    Object.values(activitySegments ?? {})
+      .filter((segment) => segment.manual)
+      .map((segment) => segment.key),
+  )
+  const planRunId =
+    selectionPlan?.runId ??
+    selectionReport?.runId ??
+    restorationReport?.runId ??
+    restorationPlan?.runId ??
+    (messageNavigation && dismissedNavigation !== messageNavigation
+      ? (messageNavigation.plan?.runId ?? messageNavigation.report?.runId)
+      : undefined)
+  for (const id of restorationMessageIds) ids.add(id)
+  if (messageNavigation && dismissedNavigation !== messageNavigation) {
+    ids.add(messageNavigation.messageId)
+  }
+  return rows.flatMap((row, index) => {
+    const rowManualWorkLog =
+      manualSegmentKeys.size > 0 &&
+      Boolean(
+        (row.message?.role === 'assistant' &&
+          row.message.runId &&
+          manualSegmentKeys.has(
+            activitySegmentKey(row.message.runId, row.message.segmentOrdinal ?? 0),
+          )) ||
+        (row.run &&
+          manualSegmentKeys.has(
+            activitySegmentKey(row.run.id, row.run.steerSummary?.activeSegmentOrdinal ?? 0),
+          )) ||
+        (row.postSteerTailRun &&
+          manualSegmentKeys.has(
+            activitySegmentKey(
+              row.postSteerTailRun.id,
+              row.postSteerTailRun.steerSummary?.activeSegmentOrdinal ?? 1,
+            ),
+          )),
+      )
+    return row.key === focusedRowKey ||
+      (row.message && ids.has(row.message.id)) ||
+      Boolean(
+        planRunId &&
+        (row.run?.id === planRunId ||
+          (row.message?.runId === planRunId &&
+            row.message.id === activityOwnerMessageByRun.get(planRunId))),
+      ) ||
+      rowManualWorkLog
+      ? [index]
+      : []
+  })
+}
+
+export function readFirstVisibleLiveReadingAnchor(
+  scrollElement: HTMLElement | null,
+  list: HTMLElement | null,
+  rows: readonly ConversationTranscriptRow[],
+): LiveReadingAnchor | undefined {
+  if (!scrollElement || !list) return undefined
+  const viewportBounds = scrollElement.getBoundingClientRect()
+  const viewportTop = viewportBounds.top
+  const viewportBottom = viewportBounds.bottom
+  for (const child of list.children) {
+    if (!(child instanceof HTMLElement)) continue
+    const rowKey = child.dataset.pactRowKey
+    if (!rowKey) continue
+    const rect = child.getBoundingClientRect()
+    if (rect.bottom <= viewportTop || rect.top >= viewportBottom) continue
+    const index = Number(child.dataset.index)
+    const row = Number.isFinite(index) ? rows[index] : undefined
+    return {
+      rowKey,
+      messageId: row?.message?.id,
+      rowIndex: Number.isFinite(index) ? index : -1,
+      offsetFromViewportTop: rect.top - viewportTop,
+      clientTop: rect.top,
+      capturedAtScrollTop: scrollElement.scrollTop,
+    }
+  }
+  return undefined
+}
+
+export interface TranscriptWindowSlideMigrationInput {
+  readonly prevRowKeys: readonly string[]
+  readonly rowKeys: readonly string[]
+  readonly prevRows: readonly ConversationTranscriptRow[]
+  readonly rows: readonly ConversationTranscriptRow[]
+  readonly anchor: LiveReadingAnchor | undefined
+  readonly prependAnchor:
+    | { readonly rowKey?: string | undefined; readonly messageId: string }
+    | undefined
+  readonly isPrependCommitting: boolean
+  readonly currentDomTop: number
+  readonly viewportClientHeight: number
+  readonly containerWidth: number
+  readonly heightCache: TranscriptHeightCache
+  readonly measurementsCache: ReadonlyArray<{
+    readonly key: string | number | bigint
+    readonly size: number
+  }>
+  readonly itemSizeCache: ReadonlyMap<string | number | bigint, number>
+  readonly messageMeta: ConversationWindow['messageMeta'] | undefined
+  readonly prevMessageMeta: ConversationWindow['messageMeta'] | undefined
+  readonly runsById: ReadonlyMap<string, AgentRun>
+  readonly prevRunsById: ReadonlyMap<string, AgentRun>
+}
+
+export function computeTranscriptWindowSlideMigration(input: TranscriptWindowSlideMigrationInput):
+  | {
+      readonly nextScrollOffset: number
+      readonly pendingSlide?: PendingSlideCompensation | undefined
+    }
+  | undefined {
+  const {
+    prevRowKeys,
+    rowKeys,
+    prevRows,
+    rows,
+    anchor,
+    prependAnchor,
+    isPrependCommitting,
+    currentDomTop,
+    viewportClientHeight,
+    containerWidth,
+    heightCache,
+    measurementsCache,
+    itemSizeCache,
+    messageMeta,
+    prevMessageMeta,
+    runsById,
+    prevRunsById,
+  } = input
+  const anchorKey = anchor?.rowKey ?? prependAnchor?.rowKey
+  const anchorMessageId = anchor?.messageId ?? prependAnchor?.messageId
+  const oldIdx = anchorKey ? prevRowKeys.indexOf(anchorKey) : (anchor?.rowIndex ?? -1)
+  let newIdx = anchorKey ? rowKeys.indexOf(anchorKey) : -1
+  if (newIdx < 0 && anchorMessageId) {
+    newIdx = rows.findIndex((row) => row.message?.id === anchorMessageId)
+  }
+  if (oldIdx < 0 || newIdx < 0 || newIdx === oldIdx) return undefined
+
+  let deltaPx = 0
+  if (newIdx > oldIdx) {
+    for (let i = 0; i < newIdx - oldIdx; i += 1) {
+      const added = rows[i]
+      if (!added) continue
+      deltaPx +=
+        heightCache.get(added.key) ??
+        estimateTranscriptRowHeight(added, messageMeta, runsById, containerWidth)
+    }
+  } else {
+    for (let i = 0; i < oldIdx - newIdx; i += 1) {
+      const removed = prevRows[i]
+      if (!removed) continue
+      const cachedMeasurement =
+        measurementsCache[i]?.key === removed.key ? measurementsCache[i]?.size : undefined
+      deltaPx -=
+        cachedMeasurement ??
+        itemSizeCache.get(removed.key) ??
+        heightCache.get(removed.key) ??
+        estimateTranscriptRowHeight(removed, prevMessageMeta, prevRunsById, containerWidth)
+    }
+  }
+  if (deltaPx === 0) return undefined
+
+  const nextScrollOffset = Math.max(0, currentDomTop + deltaPx)
+  if (!anchor || isPrependCommitting) {
+    return { nextScrollOffset }
+  }
+  const scrollDrift = currentDomTop - anchor.capturedAtScrollTop
+  const isFresh = Math.abs(scrollDrift) <= (viewportClientHeight || 600) * 1.5
+  return {
+    nextScrollOffset,
+    pendingSlide: isFresh
+      ? {
+          rowKey: rowKeys[newIdx]!,
+          messageId: anchorMessageId,
+          expectedClientTop: anchor.clientTop - scrollDrift,
+          expectedOffsetFromViewportTop: anchor.offsetFromViewportTop,
+          fallbackTargetScrollTop: nextScrollOffset,
+        }
+      : {
+          rowKey: '',
+          expectedClientTop: 0,
+          expectedOffsetFromViewportTop: 0,
+          fallbackTargetScrollTop: nextScrollOffset,
+        },
+  }
+}
+
+export interface RectTargetConvergenceOptions {
+  readonly transcript: HTMLElement
+  readonly getTargetRect: () => DOMRect | undefined
+  readonly align: 'start' | 'center'
+  readonly topOffsetPx: number
+  readonly maxFrames: number
+  readonly deadlineMs: number
+  readonly isStaleGeneration: () => boolean
+  readonly isCancelled: () => boolean
+  readonly setFrameId: (frameId: number | undefined) => void
+  readonly writeScrollTop: (element: HTMLElement, nextTop: number) => void
+  readonly onStale: () => void
+  readonly onFinish: () => void
+}
+
+export function runRectTargetConvergence(options: RectTargetConvergenceOptions): void {
+  const {
+    transcript,
+    getTargetRect,
+    align,
+    topOffsetPx,
+    maxFrames,
+    deadlineMs,
+    isStaleGeneration,
+    isCancelled,
+    setFrameId,
+    writeScrollTop,
+    onStale,
+    onFinish,
+  } = options
+  const startedAt = performance.now()
+  let frames = 0
+  let settledFrames = 0
+  const converge = (): void => {
+    setFrameId(undefined)
+    if (isStaleGeneration()) {
+      onStale()
+      return
+    }
+    if (isCancelled() || frames >= maxFrames || performance.now() - startedAt > deadlineMs) {
+      onFinish()
+      return
+    }
+    frames += 1
+    const elRect = getTargetRect()
+    const vpRect = transcript.getBoundingClientRect()
+    if (!elRect || (elRect.height <= 0 && elRect.width <= 0) || vpRect.height <= 0) {
+      onFinish()
+      return
+    }
+    const desiredTop =
+      align === 'start' || elRect.height > vpRect.height
+        ? vpRect.top + topOffsetPx
+        : vpRect.top + Math.max(0, (vpRect.height - elRect.height) / 2)
+    const drift = elRect.top - desiredTop
+    const maxScroll = Math.max(0, transcript.scrollHeight - transcript.clientHeight)
+    const nextTop = Math.max(0, Math.min(maxScroll, transcript.scrollTop + drift))
+    if (Math.abs(drift) > 2 && Math.abs(nextTop - transcript.scrollTop) > 1) {
+      settledFrames = 0
+      writeScrollTop(transcript, nextTop)
+      setFrameId(requestAnimationFrame(converge))
+      return
+    }
+    settledFrames += 1
+    if (settledFrames < 2) {
+      setFrameId(requestAnimationFrame(converge))
+      return
+    }
+    onFinish()
+  }
+  setFrameId(requestAnimationFrame(converge))
+}
+
+export function isSelectionOffscreenInTranscript(
+  transcript: HTMLElement,
+  selection: Selection,
+  selectionMessageIds: readonly string[],
+  selectionPlanRunId: string | undefined,
+  messageRefs: ReadonlyMap<string, HTMLElement>,
+): boolean {
+  const anchor = selection.anchorNode
+  const selectedMessageId = (
+    anchor instanceof HTMLElement ? anchor : anchor?.parentElement
+  )?.closest<HTMLElement>('[data-pact-message-id]')?.dataset.pactMessageId
+  const selectedIds = selectionMessageIds.length
+    ? selectionMessageIds
+    : selectedMessageId
+      ? [selectedMessageId]
+      : []
+  const viewport = transcript.getBoundingClientRect()
+  const selectedRows = selectionPlanRunId
+    ? [transcript.querySelector<HTMLElement>(`[data-pact-plan-run-id="${selectionPlanRunId}"]`)]
+    : selectedIds.map((id) => messageRefs.get(id))
+  return selectedRows.some((row) => {
+    if (!row) return true
+    const rect = row.getBoundingClientRect()
+    return rect.bottom <= viewport.top || rect.top >= viewport.bottom
+  })
+}
+
+export function findDelegatedSpecialistRowIndex(
+  rows: readonly ConversationTranscriptRow[],
+  messageId: string,
+  runId: string | undefined,
+): number {
+  return rows.findIndex(
+    (row) =>
+      row.message?.id === messageId ||
+      (runId !== undefined && row.run?.id === runId) ||
+      Boolean(
+        row.fanout?.entries.some(
+          (entry) =>
+            entry.message?.id === messageId || (runId !== undefined && entry.run?.id === runId),
+        ),
+      ),
+  )
 }
