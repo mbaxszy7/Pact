@@ -5,9 +5,12 @@ import { constants as fsConstants } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 
+import { gitOidSchema } from '@pact/contracts'
+
 import { isPathInsideRoot, WorkspaceGitCommandError, workspaceGitBuffer } from './workspace-git'
 
 export const METADATA_OUTPUT_BYTES = 4 * 1024 * 1024
+export const HASH_CONCURRENCY = 4
 export const RAW_TREE_BASELINE_MAX_REPOS = 8
 export const RAW_TREE_BASELINE_MAX_ENTRIES = 20_000
 export const RAW_TREE_BASELINE_TTL_MS = 15 * 60_000
@@ -34,6 +37,11 @@ export interface RawTreeBaseline {
 }
 
 const rawTreeBaselineByRepo = new Map<string, RawTreeBaseline>()
+let rawTreeBaselineEpoch = 0
+
+export function getRawTreeBaselineEpoch(): number {
+  return rawTreeBaselineEpoch
+}
 
 export function getRawTreeBaseline(scopeRoot: string, nowMs: number): RawTreeBaseline | undefined {
   const key = resolve(scopeRoot)
@@ -63,6 +71,7 @@ export function setRawTreeBaseline(scopeRoot: string, baseline: RawTreeBaseline)
 }
 
 export function clearRawTreeBaseline(cwd?: string): void {
+  rawTreeBaselineEpoch += 1
   if (cwd === undefined) {
     rawTreeBaselineByRepo.clear()
     return
@@ -703,4 +712,341 @@ export async function computeStreamingRawFileBlobOid(
   } finally {
     await handle?.close().catch(() => undefined)
   }
+}
+
+export interface RawDiffTreeEntry {
+  beforeMode: string
+  afterMode: string
+  beforeOid: string
+  afterOid: string
+  statusCode: 'A' | 'M' | 'D' | 'R' | 'C' | 'T'
+  path: string
+  previousPath: string | null
+}
+
+export async function hasSymlinkAncestor(
+  cwd: string,
+  relPath: string,
+  cache: Map<string, boolean>,
+): Promise<boolean> {
+  const slash = relPath.lastIndexOf('/')
+  if (slash <= 0) return false
+  const dirRel = relPath.slice(0, slash)
+  const cached = cache.get(dirRel)
+  if (cached !== undefined) return cached
+  let prefix = ''
+  let current = cwd
+  for (const seg of dirRel.split('/')) {
+    prefix = prefix ? `${prefix}/${seg}` : seg
+    current = join(current, seg)
+    let bad = cache.get(prefix)
+    if (bad === undefined) {
+      // oxlint-disable-next-line no-await-in-loop -- Cached per unique directory prefix.
+      bad = await lstat(current).then(
+        (info) => info.isSymbolicLink(),
+        () => false,
+      )
+      cache.set(prefix, bad)
+    }
+    if (bad) {
+      cache.set(dirRel, true)
+      return true
+    }
+  }
+  cache.set(dirRel, false)
+  return false
+}
+
+export async function verifyLiveBlobOids(
+  cwd: string,
+  oids: readonly string[],
+  objectEnv: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Set<string>> {
+  const unique = [...new Set(oids)]
+  const present = new Set<string>()
+  const envOpt = Object.keys(objectEnv).length > 0 ? { env: objectEnv } : {}
+  const CHUNK_SIZE = 2048
+  for (let offset = 0; offset < unique.length; offset += CHUNK_SIZE) {
+    const chunk = unique.slice(offset, offset + CHUNK_SIZE)
+    // oxlint-disable-next-line no-await-in-loop -- Bounded batches verify cached OIDs against live Git store.
+    const checked = await workspaceGitBuffer(
+      ['cat-file', '--batch-check=%(objecttype)'],
+      cwd,
+      signal,
+      {
+        ...envOpt,
+        stdin: `${chunk.join('\n')}\n`,
+        maxOutputBytes: METADATA_OUTPUT_BYTES,
+      },
+    )
+    const lines = checked.stdout.toString('utf8').split(/\r?\n/u)
+    for (let j = 0; j < chunk.length; j += 1) {
+      if (lines[j]?.trim() === 'blob') present.add(chunk[j]!)
+    }
+  }
+  return present
+}
+
+export async function hashRegularWorktreeFiles(
+  topLevel: string,
+  entries: ReadonlyArray<{ path: string }>,
+  objectEnv: Record<string, string>,
+  durableArgs: readonly string[],
+  signal: AbortSignal,
+  repoPrefix = '',
+): Promise<string[]> {
+  const results: string[] = Array.from({ length: entries.length })
+  const batchIndices: number[] = []
+  const individualIndices: number[] = []
+  const prefixedPaths = entries.map((entry) => `${repoPrefix}${entry.path}`)
+  for (let i = 0; i < prefixedPaths.length; i += 1) {
+    const path = prefixedPaths[i]!
+    if (path.includes('\n') || path.includes('\r') || path.startsWith('"')) {
+      individualIndices.push(i)
+    } else {
+      batchIndices.push(i)
+    }
+  }
+  const envOpt = Object.keys(objectEnv).length > 0 ? { env: objectEnv } : {}
+  const CHUNK_SIZE = 256
+  const chunks: number[][] = []
+  for (let offset = 0; offset < batchIndices.length; offset += CHUNK_SIZE) {
+    chunks.push(batchIndices.slice(offset, offset + CHUNK_SIZE))
+  }
+  await runBoundedPool(chunks, HASH_CONCURRENCY, signal, async (chunk) => {
+    const stdin = `${chunk.map((idx) => prefixedPaths[idx]!).join('\n')}\n`
+    const hashed = await workspaceGitBuffer(
+      [...durableArgs, 'hash-object', '-w', '--no-filters', '--stdin-paths'],
+      topLevel,
+      signal,
+      { ...envOpt, stdin, maxOutputBytes: METADATA_OUTPUT_BYTES },
+    )
+    const oids = hashed.stdout
+      .toString('utf8')
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    if (oids.length !== chunk.length) {
+      throw new Error('Git hash-object returned an unexpected number of object identifiers.')
+    }
+    for (let j = 0; j < chunk.length; j += 1) {
+      results[chunk[j]!] = gitOidSchema.parse(oids[j]!)
+    }
+  })
+  for (const idx of individualIndices) {
+    // oxlint-disable-next-line no-await-in-loop -- Exotic filenames containing newlines/quotes are rare.
+    const hashed = await workspaceGitBuffer(
+      [...durableArgs, 'hash-object', '-w', '--no-filters', '--', prefixedPaths[idx]!],
+      topLevel,
+      signal,
+      { ...envOpt, maxOutputBytes: 4096 },
+    )
+    results[idx] = gitOidSchema.parse(hashed.stdout.toString('utf8').trim())
+  }
+  return results
+}
+
+export async function runBoundedPool<T>(
+  items: readonly T[],
+  concurrency: number,
+  signal: AbortSignal,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return
+  let nextIndex = 0
+  let firstError: unknown
+  const runner = async (): Promise<void> => {
+    for (;;) {
+      if (firstError !== undefined || signal.aborted) return
+      const currentIndex = nextIndex
+      if (currentIndex >= items.length) return
+      nextIndex += 1
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- Fixed worker pool sequentially pulls from shared cursor.
+        await worker(items[currentIndex]!)
+      } catch (error) {
+        if (firstError === undefined) firstError = error
+        return
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => runner()))
+  if (firstError !== undefined) throw firstError
+  signal.throwIfAborted()
+}
+
+export function readEffectiveScopedConfigValue(stdout: Buffer): string {
+  if (stdout.length === 0) return ''
+  const tokens = stdout.toString('utf8').split('\0')
+  let effective = ''
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const scope = tokens[i]?.trim().toLowerCase()
+    const value = tokens[i + 1]?.trim().toLowerCase() ?? ''
+    if (!scope || scope === 'command') continue
+    effective = value
+  }
+  return effective
+}
+
+export function hasHiddenIndexFlags(lsFilesVOutput: Buffer): boolean {
+  if (lsFilesVOutput.length === 0) return false
+  for (const token of lsFilesVOutput.toString('utf8').split('\0')) {
+    if (!token) continue
+    const tag = token[0]
+    if (tag === 'S' || (tag !== undefined && tag >= 'a' && tag <= 'z')) return true
+  }
+  return false
+}
+
+export function stripRepoPrefix(rawPath: string, repoPrefix: string): string | null {
+  if (!repoPrefix) return rawPath
+  if (!rawPath.startsWith(repoPrefix)) return null
+  const stripped = rawPath.slice(repoPrefix.length)
+  return stripped.length > 0 ? stripped : null
+}
+
+export function parseStatusZEntries(
+  buffer: Buffer,
+  repoPrefix = '',
+): { livePaths: Set<string>; removedOnly: Set<string> } {
+  const tokens = buffer.toString('utf8').split('\0')
+  const livePaths = new Set<string>()
+  const removedOnly = new Set<string>()
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]
+    if (!token || token.length < 4) continue
+    const x = token[0]!
+    const y = token[1]!
+    const path = stripRepoPrefix(token.slice(3), repoPrefix)
+    if (path) {
+      // `D ` (staged delete / `git rm --cached`) or ` D` (deleted from disk): remove from temp index
+      // unless another entry explicitly marks it live (e.g., untracked non-ignored `??`).
+      if ((x === 'D' && y !== '?') || (x === ' ' && y === 'D')) {
+        removedOnly.add(path)
+      } else {
+        livePaths.add(path)
+      }
+    }
+    if (x === 'R' || x === 'C') {
+      index += 1
+      const original = tokens[index] ? stripRepoPrefix(tokens[index]!, repoPrefix) : null
+      if (original) removedOnly.add(original)
+    }
+  }
+  for (const p of livePaths) removedOnly.delete(p)
+  return { livePaths, removedOnly }
+}
+
+export function parseDiffTreeRawZ(buffer: Buffer): RawDiffTreeEntry[] {
+  if (buffer.length === 0) return []
+  const tokens = buffer.toString('utf8').split('\0')
+  const entries: RawDiffTreeEntry[] = []
+  for (let index = 0; index < tokens.length;) {
+    const header = tokens[index++]
+    if (!header?.startsWith(':')) continue
+    const [beforeMode, afterMode, beforeOid, afterOid, rawStatus] = header.slice(1).split(' ')
+    const code = rawStatus?.[0]
+    if (!beforeMode || !afterMode || !beforeOid || !afterOid || !code) continue
+    if (
+      code !== 'R' &&
+      code !== 'C' &&
+      code !== 'A' &&
+      code !== 'M' &&
+      code !== 'D' &&
+      code !== 'T'
+    ) {
+      continue
+    }
+    const previousPath = code === 'R' || code === 'C' ? (tokens[index++] ?? '') || null : null
+    const path = tokens[index++] ?? ''
+    if (path) {
+      entries.push({
+        beforeMode,
+        afterMode,
+        beforeOid,
+        afterOid,
+        statusCode: code,
+        path,
+        previousPath,
+      })
+    }
+  }
+  return entries
+}
+
+function parseNumstatCount(raw: string): number | null {
+  if (raw === '-') return null
+  const parsed = Number.parseInt(raw, 10)
+  return Number.isSafeInteger(parsed) ? parsed : null
+}
+
+export function parseDiffTreeNumstatZ(
+  buffer: Buffer,
+): Map<string, { additions: number | null; deletions: number | null }> {
+  const result = new Map<string, { additions: number | null; deletions: number | null }>()
+  if (buffer.length === 0) return result
+  const tokens = buffer.toString('utf8').split('\0')
+  for (let index = 0; index < tokens.length;) {
+    const token = tokens[index++]
+    if (!token) continue
+    const tab1 = token.indexOf('\t')
+    const tab2 = tab1 >= 0 ? token.indexOf('\t', tab1 + 1) : -1
+    if (tab1 < 0 || tab2 < 0) continue
+    const stats = {
+      additions: parseNumstatCount(token.slice(0, tab1)),
+      deletions: parseNumstatCount(token.slice(tab1 + 1, tab2)),
+    }
+    const inlinePath = token.slice(tab2 + 1)
+    if (inlinePath.length > 0) result.set(inlinePath, stats)
+    else {
+      const newPath = tokens[index + 1] ?? ''
+      index += 2
+      if (newPath) result.set(newPath, stats)
+    }
+  }
+  return result
+}
+
+export async function batchCheckObjectSizes(
+  cwd: string,
+  oids: string[],
+  signal: AbortSignal,
+  objectEnv?: Record<string, string>,
+): Promise<Map<string, number>> {
+  const sizes = new Map<string, number>()
+  if (oids.length === 0) return sizes
+  const stdin = `${oids.join('\n')}\n`
+  const result = await workspaceGitBuffer(
+    ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
+    cwd,
+    signal,
+    { ...(objectEnv ? { env: objectEnv } : {}), stdin, maxOutputBytes: METADATA_OUTPUT_BYTES },
+  )
+  for (const line of result.stdout.toString('utf8').split(/\r?\n/u)) {
+    if (!line) continue
+    const [oid, type, rawSize] = line.split(' ')
+    if (!oid || type !== 'blob' || !rawSize) continue
+    const size = Number.parseInt(rawSize, 10)
+    if (Number.isSafeInteger(size) && size >= 0) sizes.set(oid, size)
+  }
+  return sizes
+}
+
+export function isMissingGitObjectError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /not a valid object|bad object|invalid object|missing blob|could not read/iu.test(message)
+}
+
+export function isEnoentOrEnotdir(error: unknown): boolean {
+  return Boolean(
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    (error.code === 'ENOENT' || error.code === 'ENOTDIR'),
+  )
+}
+
+export function gitModeToPosix(gitMode: string): number {
+  return gitMode === '100755' ? 0o755 : gitMode === '100644' ? 0o644 : 0
 }

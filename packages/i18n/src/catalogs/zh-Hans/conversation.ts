@@ -544,7 +544,16 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.composer.placeholder_default': '接下来想处理什么？',
   'conversation.composer.placeholder_workers_active': '角色检查中，随时可直接向主 Agent 发消息…',
   'conversation.composer.placeholder_writer_active':
-    '正在修改文件，随时可向主 Agent 发消息（修改完成前主 Agent 保持只读）…',
+    '正在修改文件，随时可向主 Agent 发消息或运行命令…',
+  'conversation.composer.write_lease_other_session':
+    '「{title}」正在修改此目录 · 当前可对话与运行命令，暂不改文件',
+  'conversation.composer.write_lease_other_session_untitled':
+    '另一会话正在修改此目录 · 当前可对话与运行命令，暂不改文件',
+  'conversation.composer.write_lease_view_session': '查看该会话',
+  'conversation.composer.write_lease_current_role':
+    '@{role} 正在后台修改文件 · 当前可对话与运行命令，完成后自动恢复改文件',
+  'conversation.composer.write_lease_current_background':
+    '后台任务正在修改文件 · 当前可对话与运行命令，完成后自动恢复改文件',
   'conversation.composer.placeholder_main_only': '输入 @Main 发送到主对话',
   'conversation.composer.placeholder_paused': 'Agent 操作已暂停',
   'conversation.composer.message_aria': '消息',

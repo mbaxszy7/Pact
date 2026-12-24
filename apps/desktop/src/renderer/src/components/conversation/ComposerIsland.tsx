@@ -1,12 +1,14 @@
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- Composer autocomplete follows the ARIA listbox pattern; native select/options cannot insert inline Mention tokens. */
 import {
   ArrowUp,
+  ArrowUpRight,
   AtSign,
   BookOpen,
   Check,
   CornerUpLeft,
   ImagePlus,
   LoaderCircle,
+  Lock,
   Square,
   SquareTerminal,
   TriangleAlert,
@@ -1141,6 +1143,58 @@ function InteractiveComposerIsland({
                   onSelectResumeRunId={onSelectResumeRunId}
                 />
               ) : null}
+
+              {!isSideChat &&
+              !planPanelExpanded &&
+              session.settings.lead.capability !== 'read_only' &&
+              snapshot?.activeWriteLease
+                ? (() => {
+                    const activeWriteLease = snapshot.activeWriteLease
+                    return (
+                      <div
+                        role="status"
+                        data-pact-write-lease-strip={activeWriteLease.scope}
+                        className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border border-border bg-surface-raised px-3 py-1.5 text-caption"
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5 text-secondary">
+                          <Lock
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0 text-status-warning-foreground"
+                            strokeWidth={1.85}
+                          />
+                          <span className="min-w-0 break-words">
+                            {activeWriteLease.scope === 'other_session'
+                              ? activeWriteLease.sessionTitle
+                                ? t('conversation.composer.write_lease_other_session', {
+                                    title: activeWriteLease.sessionTitle,
+                                  })
+                                : t('conversation.composer.write_lease_other_session_untitled')
+                              : activeWriteLease.roleSlug
+                                ? t('conversation.composer.write_lease_current_role', {
+                                    role: activeWriteLease.roleSlug,
+                                  })
+                                : t('conversation.composer.write_lease_current_background')}
+                          </span>
+                        </span>
+                        {activeWriteLease.scope === 'other_session' && onJumpToSession ? (
+                          <button
+                            type="button"
+                            data-pact-write-lease-jump
+                            className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+                            onClick={() => onJumpToSession(activeWriteLease.sessionId)}
+                          >
+                            <span>{t('conversation.composer.write_lease_view_session')}</span>
+                            <ArrowUpRight
+                              aria-hidden="true"
+                              className="size-3 shrink-0"
+                              strokeWidth={2}
+                            />
+                          </button>
+                        ) : null}
+                      </div>
+                    )
+                  })()
+                : null}
 
               <div
                 ref={composerBoxRef}

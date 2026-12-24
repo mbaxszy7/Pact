@@ -78,6 +78,9 @@ export class ArchiveAndQuitCoordinator {
 
   sessionTitleChanged(sessionId: string): void {
     this.core.interactions.scheduleNativeTitleSync(sessionId)
+    if (this.core.disposed || this.core.gate.nativeQuitSealed()) return
+    const updated = this.core.sessions.find(sessionId)
+    if (updated) this.core.writes.notifySessionTitleIfLeaseOwner(updated)
   }
 
   subscribeNativePresence(listener: (version: NativePresenceVersion) => void): () => void {

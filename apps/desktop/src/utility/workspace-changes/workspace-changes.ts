@@ -1,5 +1,4 @@
 /* oxlint-disable no-await-in-loop -- Project Git operations and startup recovery pages are deliberately serialized to protect per-repo consistency and memory budgets. */
-import { statSync } from 'node:fs'
 import { mkdir, realpath, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 
@@ -11,7 +10,6 @@ import {
   sessionCheckpointsListInputSchema,
   sessionCheckpointsListSchema,
   sessionDiffFileReadInputSchema,
-  sessionDiffPageSchema,
   sessionDiffReadInputSchema,
   workingTreeDiffFileReadInputSchema,
   workingTreeDiffReadInputSchema,
@@ -80,6 +78,7 @@ import {
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
 import { GitLockPool } from './git-lock-pool'
+import { getRawTreeBaseline, getRawTreeBaselineEpoch } from './git-raw-snapshot-helpers'
 import {
   emptyWorkingTreeDiffPage,
   readWorkingTreeDiffFilePreview,
@@ -92,10 +91,13 @@ import {
   directoryIdentity,
   emptySessionDiffPage,
   findPrunableSessionCheckpoints,
+  hasOverlappingRecoveryRoots,
   matchesArchiveScope,
   pruneSessionCheckpoints,
   raceWithAbort,
   readDiffEntryPreview,
+  readSessionDiffFileFromContext,
+  readSessionDiffPageFromContext,
   sameStringSet,
   stageSessionCheckpointRef,
   stripBlobOids,
@@ -155,6 +157,10 @@ export class WorkspaceChanges {
   private readonly lockPool: GitLockPool
   private readonly activeWriteOps = new Set<ActiveWriteOperation>()
   private readonly pendingPrunes = new Set<Promise<void>>()
+  private readonly prewarmingByScope = new Map<
+    string,
+    { controller: AbortController; done: Promise<void> }
+  >()
   private protectedLiveDbScope: ProtectedLiveDbScope | undefined
   private onChangeSetsUpdated: ((summaries: WorkspaceChangeSet[]) => void) | undefined
   private isSessionArchiveBlocked: ((sessionId: string) => boolean) | undefined
@@ -242,39 +248,7 @@ export class WorkspaceChanges {
     rootDevice?: string | null,
     rootInode?: string | null,
   ): boolean {
-    const { entries, truncated } = this.repository.listOverlappingRecoveryRoots(canonicalRoot)
-    for (const entry of entries) {
-      if (entry.root !== canonicalRoot && !rootsOverlap(entry.root, canonicalRoot)) continue
-      if (entry.rootDevice === null && entry.rootInode === null) return true
-      if (entry.root === canonicalRoot && rootDevice !== undefined && rootInode !== undefined) {
-        if (matchesPhysicalRoot(entry.rootDevice, entry.rootInode, rootDevice, rootInode)) {
-          return true
-        }
-        continue
-      }
-      try {
-        const info = statSync(entry.root, { bigint: true })
-        if (
-          matchesPhysicalRoot(
-            entry.rootDevice,
-            entry.rootInode,
-            info.dev.toString(),
-            info.ino.toString(),
-          )
-        ) {
-          return true
-        }
-      } catch (error) {
-        const code =
-          error && typeof error === 'object' && 'code' in error
-            ? (error as { code?: unknown }).code
-            : undefined
-        // Only treat provably absent directories as stale; fail closed on EACCES/EIO/etc.
-        if (code === 'ENOENT' || code === 'ENOTDIR') continue
-        return true
-      }
-    }
-    return truncated
+    return hasOverlappingRecoveryRoots(this.repository, canonicalRoot, rootDevice, rootInode)
   }
 
   /**
@@ -449,10 +423,18 @@ export class WorkspaceChanges {
     )
   }
 
+  private abortPrewarmForScope(canonicalDir: string): void {
+    for (const [scopeRoot, entry] of this.prewarmingByScope) {
+      if (rootsOverlap(scopeRoot, canonicalDir)) entry.controller.abort()
+    }
+  }
+
   private captureCheckpointTree(
     root: VerifiedGitRoot,
     protectedDb: ProtectedLiveDbScope,
     signal: AbortSignal,
+    sessionId?: string,
+    projectId?: string,
   ) {
     const { scopeRoot, topLevel, repoPrefix, gitDir, gitCommonDir } = root
     return captureTreeSnapshot(scopeRoot, this.storageRoot, signal, {
@@ -461,7 +443,98 @@ export class WorkspaceChanges {
       gitDir,
       gitCommonDir,
       protectedLiveDbScope: protectedDb,
+      ...(sessionId && projectId
+        ? {
+            resolvePersistedSeedTreeOid: () =>
+              this.repository.findLatestCompleteSeedTreeOid({
+                projectId,
+                sessionId,
+                rootDevice: root.rootDevice,
+                rootInode: root.rootInode,
+              }),
+          }
+        : {}),
     })
+  }
+
+  /**
+   * Triggers a bounded, single-flight, zero-write background baseline warm when a Git Session
+   * becomes interested after App startup. Skips ordinary POSIX repos, busy roots, and brand-new
+   * repos with no persisted complete checkpoint tree matching `(rootDevice, rootInode)`.
+   */
+  prewarmSessionBaseline(sessionId: string): void {
+    if (this.disposed || this.prewarmingByScope.size >= 2) return
+    const session = this.sessions.find(sessionId)
+    const project = session ? this.projects.find(session.projectId) : undefined
+    if (!session || session.status === 'archived' || !project || project.archivedAt) return
+    if (project.kind !== 'git') return
+    const workspace = this.resolveSessionWorkspaceRoot(session, project)
+    const canonicalRoot = canonicalizePathSync(workspace.effectiveCwd)
+    if (
+      [...this.prewarmingByScope.keys()].some((root) => rootsOverlap(root, canonicalRoot)) ||
+      this.hasActiveOrUnsettledWorkInRoot(project.id, canonicalRoot) ||
+      this.isExternalRootBusy?.(canonicalRoot) ||
+      getRawTreeBaseline(canonicalRoot, performance.now()) !== undefined
+    ) {
+      return
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 15_000)
+    timer.unref?.()
+    const warmEpoch = getRawTreeBaselineEpoch()
+    const done = (async () => {
+      try {
+        const verifiedRoot = await verifyGitWorktreeRoot(
+          workspace.effectiveCwd,
+          controller.signal,
+          { allowSubdirectory: true, requireCanonicalMatch: true },
+        )
+        if (controller.signal.aborted || this.disposed) return
+        if (
+          this.hasActiveOrUnsettledWorkInRoot(project.id, verifiedRoot.scopeRoot) ||
+          this.isExternalRootBusy?.(verifiedRoot.scopeRoot) ||
+          getRawTreeBaseline(verifiedRoot.scopeRoot, performance.now()) !== undefined ||
+          getRawTreeBaselineEpoch() !== warmEpoch
+        ) {
+          return
+        }
+        const persistedSeedTreeOid = this.repository.findLatestCompleteSeedTreeOid({
+          projectId: project.id,
+          sessionId,
+          rootDevice: verifiedRoot.rootDevice,
+          rootInode: verifiedRoot.rootInode,
+        })
+        if (!persistedSeedTreeOid) return
+        const protectedDb =
+          this.protectedLiveDbScope ?? (await resolveProtectedLiveDbPaths(this.liveDatabaseFile))
+        if (controller.signal.aborted || this.disposed) return
+        const snapshot = await captureTreeSnapshot(
+          verifiedRoot.scopeRoot,
+          this.storageRoot,
+          controller.signal,
+          {
+            topLevel: verifiedRoot.topLevel,
+            repoPrefix: verifiedRoot.repoPrefix,
+            gitDir: verifiedRoot.gitDir,
+            gitCommonDir: verifiedRoot.gitCommonDir,
+            gitObjectsDir: verifiedRoot.gitObjectsDir,
+            protectedLiveDbScope: protectedDb,
+            persistedSeedTreeOid,
+            readOnlyWarmOnly: true,
+            baselineWarmEpoch: warmEpoch,
+          },
+        )
+        await snapshot.cleanup()
+      } catch {
+        // Best-effort zero-write warm; never surface background failures.
+      } finally {
+        clearTimeout(timer)
+        if (this.prewarmingByScope.get(canonicalRoot)?.controller === controller) {
+          this.prewarmingByScope.delete(canonicalRoot)
+        }
+      }
+    })()
+    this.prewarmingByScope.set(canonicalRoot, { controller, done })
   }
 
   private async prepareGitBaseline(
@@ -500,7 +573,13 @@ export class WorkspaceChanges {
             return 'File change recording is unavailable because its bounded recording slots are occupied. The native Agent can continue; these edits cannot be undone in Pact.'
           }
 
-          const snapshot = await this.captureCheckpointTree(verifiedRoot, protectedDb, signal)
+          const snapshot = await this.captureCheckpointTree(
+            verifiedRoot,
+            protectedDb,
+            signal,
+            run.sessionId,
+            projectId,
+          )
           const latest = this.repository.findLatestCheckpoint(run.sessionId, {
             excludeProtective: true,
           })
@@ -718,7 +797,13 @@ export class WorkspaceChanges {
     signal: AbortSignal,
   ) {
     const runId = active.run.id
-    const postSnapshot = await this.captureCheckpointTree(verifiedRoot, protectedDb, signal)
+    const postSnapshot = await this.captureCheckpointTree(
+      verifiedRoot,
+      protectedDb,
+      signal,
+      active.run.sessionId,
+      active.projectId,
+    )
     const diff = await diffTrees(
       verifiedRoot.topLevel,
       active.preTreeOid,
@@ -798,6 +883,7 @@ export class WorkspaceChanges {
       this.failedFinalizations.has(recorderId)
     )
       fail('WORKSPACE_BUSY', 'The previous workspace recorder is unavailable.')
+    this.abortPrewarmForScope(active?.root ?? native.canonicalRoot)
     const boundary = active
       ? await this.withLockedGitRoot(
           active.root,
@@ -913,6 +999,7 @@ export class WorkspaceChanges {
         ? this.repository.recoverInterruptedRecording(runId)
         : this.repository.summary(runId)
     }
+    this.abortPrewarmForScope(active.root)
     let persisted = false
     try {
       const result = await this.withLockedGitRoot(
@@ -1217,6 +1304,8 @@ export class WorkspaceChanges {
               verifiedRoot,
               protectedDb,
               signal,
+              latestRecord.sessionId,
+              latestRecord.projectId,
             )
             if (preUndoSnapshot.incomplete || preUndoSnapshot.skippedPaths.length > 0) {
               fail(
@@ -1526,60 +1615,13 @@ export class WorkspaceChanges {
       effectiveCwd,
       baseline,
       target,
-      async (ctx) => {
-        let diff: Awaited<ReturnType<typeof diffTrees>>
-        try {
-          diff = await diffTrees(
-            ctx.verifiedRoot.topLevel,
-            ctx.baseline.treeOid,
-            ctx.treeOid,
-            ctx.signal,
-            {
-              ...(parsed.ignoreWhitespace !== undefined
-                ? { ignoreWhitespace: parsed.ignoreWhitespace }
-                : {}),
-              preSkippedPaths: ctx.baseline.skippedPaths,
-              postSkippedPaths: ctx.skippedPaths,
-              sameCheckpoint:
-                ctx.headCheckpointId !== null && ctx.headCheckpointId === ctx.baseline.id,
-              ...(ctx.objectEnv ? { objectEnv: ctx.objectEnv } : {}),
-            },
-          )
-        } catch (error) {
-          if (error instanceof GitObjectMissingError) {
-            return emptySessionDiffPage(parsed.sessionId, target, error.message)
-          }
-          throw error
-        }
-        const publicFiles = diff.files.map(stripBlobOids)
-        const additions = publicFiles.reduce((sum, file) => sum + (file.additions ?? 0), 0)
-        const deletions = publicFiles.reduce((sum, file) => sum + (file.deletions ?? 0), 0)
-        const unavailableReason = diff.truncated
-          ? 'Session diff exceeded 256 files; inspect full changes in Git.'
-          : ctx.baseline.incomplete || ctx.incomplete
-            ? 'One or more checkpoints skipped >256 oversized files; inspect full changes in Git.'
-            : null
-        const base = {
+      (ctx) =>
+        readSessionDiffPageFromContext(ctx, {
           sessionId: parsed.sessionId,
-          baselineCheckpointId: ctx.baseline.id,
-          headCheckpointId: ctx.headCheckpointId,
           target,
-          fileCount: publicFiles.length,
-          additions,
-          deletions,
-          unavailableReason,
-        }
-        const paged = paginateWorkspaceFileList(
-          publicFiles,
-          parsed.afterPath,
-          (files, nextPath) => ({
-            ...base,
-            files,
-            nextPath,
-          }),
-        )
-        return sessionDiffPageSchema.parse({ ...base, ...paged })
-      },
+          ignoreWhitespace: parsed.ignoreWhitespace,
+          afterPath: parsed.afterPath,
+        }),
     )
   }
 
@@ -1600,62 +1642,13 @@ export class WorkspaceChanges {
       effectiveCwd,
       baseline,
       target,
-      async (ctx) => {
-        let diff: Awaited<ReturnType<typeof diffTrees>>
-        try {
-          diff = await diffTrees(
-            ctx.verifiedRoot.topLevel,
-            ctx.baseline.treeOid,
-            ctx.treeOid,
-            ctx.signal,
-            {
-              preSkippedPaths: ctx.baseline.skippedPaths,
-              postSkippedPaths: ctx.skippedPaths,
-              computeSha256: false,
-              pathFilter: [safePath],
-              ...(ctx.objectEnv ? { objectEnv: ctx.objectEnv } : {}),
-            },
-          )
-        } catch (error) {
-          if (error instanceof GitObjectMissingError) {
-            return unavailableFilePreview(
-              ctx.baseline.id,
-              parsed.sessionId,
-              safePath,
-              parsed.side,
-              'blob_missing',
-            )
-          }
-          throw error
-        }
-        const match = diff.files.find((file) => file.path === safePath)
-        if (!match) fail('VALIDATION', 'The requested file is not in this Session diff.')
-        const sideUncertain =
-          (parsed.side === 'before' && match.beforeBlobOid === null && ctx.baseline.incomplete) ||
-          (parsed.side === 'after' && match.afterBlobOid === null && ctx.incomplete)
-        if (sideUncertain) {
-          return unavailableFilePreview(
-            ctx.baseline.id,
-            parsed.sessionId,
-            match.path,
-            parsed.side,
-            'too_large',
-          )
-        }
-        return await this.readDiffEntryPreview({
-          cwd: ctx.verifiedRoot.topLevel,
-          scopeRoot: ctx.verifiedRoot.scopeRoot,
-          repoPrefix: ctx.verifiedRoot.repoPrefix,
-          changeSetId: ctx.baseline.id,
+      (ctx) =>
+        readSessionDiffFileFromContext(ctx, {
           sessionId: parsed.sessionId,
-          entry: match,
+          safePath,
           side: parsed.side,
-          updatedAt: ctx.baseline.createdAt,
-          signal: ctx.signal,
-          ...(ctx.objectEnv ? { objectEnv: ctx.objectEnv } : {}),
-          ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
-        })
-      },
+          remoteRestricted: options?.remoteRestricted,
+        }),
     )
   }
 
@@ -1733,6 +1726,7 @@ export class WorkspaceChanges {
   }
 
   private cancelPreflightWritesForScope(canonicalDir: string): void {
+    this.abortPrewarmForScope(canonicalDir)
     for (const op of this.activeWriteOps) {
       if (op.phase === 'preflight' && rootsOverlap(op.canonicalRoot, canonicalDir)) {
         op.controller.abort(
@@ -1875,12 +1869,20 @@ export class WorkspaceChanges {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    const pendingPrewarms = [...this.prewarmingByScope.values()].map((entry) => {
+      entry.controller.abort()
+      return entry.done
+    })
+    this.prewarmingByScope.clear()
     for (const op of this.activeWriteOps) {
       if (op.phase === 'preflight') {
         op.controller.abort(new WorkspaceChangeError('PERMISSION_DENIED', 'Pact is closing.'))
       }
     }
-    await Promise.all([...this.preparingRuns.values()].map((p) => p.attempt.catch(() => undefined)))
+    await Promise.all([
+      ...pendingPrewarms,
+      ...[...this.preparingRuns.values()].map((p) => p.attempt.catch(() => undefined)),
+    ])
     for (const runId of this.runs.keys()) {
       if (!this.finishingRuns.has(runId)) void this.finish(runId).catch(() => undefined)
     }
@@ -1932,6 +1934,7 @@ export class WorkspaceChanges {
   }): Promise<T> {
     if (this.disposed) fail('PERMISSION_DENIED', 'Pact is closing.')
     const initialCanonicalRoot = canonicalizePathSync(input.directoryPath)
+    this.abortPrewarmForScope(initialCanonicalRoot)
     this.assertArchiveAndBusyClear(
       input.sessionId,
       input.projectId,

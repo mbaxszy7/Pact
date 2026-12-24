@@ -1043,6 +1043,9 @@ export function nextWithCancellation(
 export const CLAUDE_LIVE_HANDOFF_READ_ONLY_TURN_NOTICE =
   'This turn is temporarily read-only because an earlier background task is still active. Use Read, Grep, Glob, and authorized Pact coordination tools. Bash, Skill, file edits, and native subagents are unavailable. Continue with inspection or delegate_role where appropriate. Do not retry blocked tools.'
 
+export const CLAUDE_TEMPORARY_CHECKOUT_LOCK_NOTICE =
+  'Temporary checkout file-edit lock: another active task currently holds the file-edit lock for this directory. For this turn only, direct repository file-edit tools are paused, while shell commands, inspection tools, MCP tools, and writing temporary scratch files under the system temp directory remain available under session permissions. Do not modify repository files via shell commands; file editing resumes automatically once the other task finishes.'
+
 // A reused Query retains its launch permissions. Keep the handoff ceiling independent
 // of the broader tool set for a Query launched in read-only mode.
 const CLAUDE_LIVE_HANDOFF_TOOLS: ReadonlySet<string> = new Set([
@@ -1091,6 +1094,20 @@ export function shouldInjectClaudeTemporaryHandoffReadOnlyNotice(input: AgentRun
   )
 }
 
+export function shouldInjectClaudeTemporaryCheckoutLockNotice(input: AgentRunInput): boolean {
+  return (
+    !input.expectedBackgroundHandoff &&
+    (!input.runPurpose || input.runPurpose === 'ordinary') &&
+    input.turnWriteAccess === 'read_only' &&
+    input.roleCapability === 'write' &&
+    input.strictFrozenReadOnly === false &&
+    (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+    !input.isSideChat &&
+    !input.delegationId &&
+    (input.subagentDepth ?? 0) === 0
+  )
+}
+
 export async function* promptMessages(
   input: AgentRunInput,
   sessionId: string,
@@ -1110,7 +1127,9 @@ export async function* promptMessages(
   if (signal?.aborted) return
   const handoffNotice = shouldInjectClaudeTemporaryHandoffReadOnlyNotice(input)
     ? CLAUDE_LIVE_HANDOFF_READ_ONLY_TURN_NOTICE
-    : undefined
+    : shouldInjectClaudeTemporaryCheckoutLockNotice(input)
+      ? CLAUDE_TEMPORARY_CHECKOUT_LOCK_NOTICE
+      : undefined
   const messagePrefix = [handoffNotice, steering?.prefix]
     .filter((part): part is string => Boolean(part))
     .join('\n\n')

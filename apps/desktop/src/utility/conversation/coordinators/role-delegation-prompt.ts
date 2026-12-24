@@ -267,6 +267,7 @@ export function effectiveRoleInstructions(
   options?: {
     readonly isLead?: boolean | undefined
     readonly isClarification?: boolean | undefined
+    readonly temporaryCheckoutLock?: boolean | undefined
   },
 ): string {
   const trimmed = instructions?.trim()
@@ -276,7 +277,9 @@ export function effectiveRoleInstructions(
       ? 'Protocol precedence: Follow the required <pact_lead_clarification> or <pact_needs_user> terminal tag and length limit strictly; custom Lead instructions never override required protocol output tags.'
       : undefined,
     directReadOnly
-      ? 'Read-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.'
+      ? options?.temporaryCheckoutLock
+        ? 'Temporary checkout file-edit lock: another active task currently holds the file-edit lock for this directory. For this turn only, direct repository file-edit tools are paused, while shell commands, inspection tools, MCP tools, and writing temporary scratch files under the system temp directory remain available under session permissions. Do not modify repository files via shell commands; file editing resumes automatically once the other task finishes.'
+        : 'Read-only role boundary: do not modify repository files; write any temporary scratch files only under the system temp directory.'
       : undefined,
     directSpecialist ? USER_FACING_REPLY_REMINDER : undefined,
   ]

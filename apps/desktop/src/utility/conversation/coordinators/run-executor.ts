@@ -1275,7 +1275,12 @@ export class RunExecutor {
           !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
         )
       // A writer lease or main-chat intentChanged limits execution, while only freshness narrowing or a frozen workflow/side-chat scope limits history.
-      const strictFrozenReadOnly = frozenByScope || downgradedLead
+      // Live Claude background handoffs and synthesis downgrades must keep strictFrozenReadOnly + blocking hooks because the resident Query may be startupWriteCapable.
+      // Ordinary foreground Lead turns downgraded solely by a checkout write lease run as roleReadOnly so Bash/MCP remain available while direct file edits are paused.
+      const liveHandoffOrSynthesisDowngrade =
+        downgradedLead &&
+        (Boolean(expectedBackgroundHandoff) || run.runPurpose === 'delegation_synthesis')
+      const strictFrozenReadOnly = frozenByScope || liveHandoffOrSynthesisDowngrade
       const freshnessNarrowedSynthesis = writableSynthesis && run.turnWriteAccess === 'read_only'
       const strictFrozenHistoryScope = historyFrozenByScope || freshnessNarrowedSynthesis
       const access = broker.historyAccess(
@@ -1325,11 +1330,22 @@ export class RunExecutor {
         ? ''
         : buildRoleInstructions(
             isPersistentCodexLead ? undefined : resolvedRoleConfig.instructions,
-            effectiveTurnWriteAccess === 'read_only' && !strictFrozenReadOnly && !run.delegationId,
+            effectiveTurnWriteAccess === 'read_only' &&
+              !strictFrozenReadOnly &&
+              !run.delegationId &&
+              !(downgradedLead && run.agentId === 'claude'),
             !run.delegationId && effectiveRoleId !== LEAD_ROLE_ID,
             {
               isLead: effectiveRoleId === LEAD_ROLE_ID,
               isClarification: run.runPurpose === 'delegation_clarification',
+              // Claude receives temporary checkout lock notices ephemerally in `promptMessages`
+              // so sticky `systemPrompt` / `ClaudeSessionReuseSignature.configHash` stay intact
+              // for subsequent live-background handoffs.
+              temporaryCheckoutLock:
+                downgradedLead &&
+                !strictFrozenReadOnly &&
+                !run.delegationId &&
+                run.agentId !== 'claude',
             },
           )
       const budgetRoleInstructions = [codexLeadInstructions, effectiveRoleInstructions]
@@ -1625,7 +1641,7 @@ export class RunExecutor {
       const runInput: AgentRunInput = {
         runPurpose: run.runPurpose,
         requireBlockingReadOnlyHook:
-          (downgradedLead || execution.strictFrozenResume === true) &&
+          (liveHandoffOrSynthesisDowngrade || execution.strictFrozenResume === true) &&
           !isSideChat &&
           !isDirectFrozenWorkflow &&
           !run.delegationId,

@@ -3571,9 +3571,155 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     const composer = screen.getByRole('combobox', { name: 'Message' })
     expect(composer.getAttribute('aria-disabled')).toBe('false')
     expect(composer.getAttribute('data-placeholder')).toBe(
-      'Files are being updated — message Lead anytime (read-only while edits finish)…',
+      'Files are being updated — chat or run commands anytime…',
     )
     expect(screen.queryByRole('button', { name: /Stop .*response/i })).toBeNull()
+  })
+
+  it('Module 2 (R2-05..R2-08): renders quiet activeWriteLease strip for other_session and current_session, jumps on click, hides on read-only Lead/Side Chat, and clears on null resync', async () => {
+    const otherSessionId = crypto.randomUUID()
+    const onJumpToSession = vi.fn<(sessionId: string) => void>()
+    const base = fixture()
+    const { rerender } = render(
+      <ConversationView
+        {...base}
+        onJumpToSession={onJumpToSession}
+        snapshot={{
+          ...base.snapshot!,
+          writerActiveReadOnly: true,
+          activeWriteLease: {
+            scope: 'other_session',
+            sessionId: otherSessionId,
+            sessionTitle: 'Fix virtual scroll jump',
+          },
+        }}
+      />,
+    )
+    const crossStrip = document.querySelector('[data-pact-write-lease-strip="other_session"]')
+    expect(crossStrip).not.toBeNull()
+    expect(crossStrip?.textContent).toContain('Fix virtual scroll jump')
+    const jumpBtn =
+      crossStrip?.querySelector<HTMLButtonElement>('[data-pact-write-lease-jump]') ?? null
+    expect(jumpBtn).not.toBeNull()
+    fireEvent.click(jumpBtn!)
+    expect(onJumpToSession).toHaveBeenCalledWith(otherSessionId)
+
+    // Same-session specialist strip shows @coder with zero View session button.
+    rerender(
+      <ConversationView
+        {...base}
+        onJumpToSession={onJumpToSession}
+        snapshot={{
+          ...base.snapshot!,
+          writerActiveReadOnly: true,
+          activeWriteLease: { scope: 'current_session', roleSlug: 'coder' },
+        }}
+      />,
+    )
+    const sameStrip = document.querySelector('[data-pact-write-lease-strip="current_session"]')
+    expect(sameStrip).not.toBeNull()
+    expect(sameStrip?.textContent).toContain('@coder')
+    expect(sameStrip?.querySelector('[data-pact-write-lease-jump]')).toBeNull()
+
+    // Hidden when Lead capability is explicitly read_only.
+    rerender(
+      <ConversationView
+        {...base}
+        session={{
+          ...base.session,
+          settings: {
+            ...base.session.settings,
+            lead: { ...base.session.settings.lead, capability: 'read_only' },
+          },
+        }}
+        onJumpToSession={onJumpToSession}
+        snapshot={{
+          ...base.snapshot!,
+          writerActiveReadOnly: true,
+          activeWriteLease: { scope: 'current_session', roleSlug: 'coder' },
+        }}
+      />,
+    )
+    expect(document.querySelector('[data-pact-write-lease-strip]')).toBeNull()
+
+    // Null activeWriteLease clears strip on patch/resync.
+    rerender(
+      <ConversationView
+        {...base}
+        onJumpToSession={onJumpToSession}
+        snapshot={{
+          ...base.snapshot!,
+          writerActiveReadOnly: false,
+          activeWriteLease: null,
+        }}
+      />,
+    )
+    expect(document.querySelector('[data-pact-write-lease-strip]')).toBeNull()
+
+    // Verify conversation-window resync clears stale activeWriteLease when header sends null (R2-07).
+    const { mergeMessagePage, mergeConversationPatch } = await import('./conversation-window')
+    const baseSnapshot = {
+      ...base.snapshot!,
+      writerActiveReadOnly: true,
+      activeWriteLease: {
+        scope: 'other_session' as const,
+        sessionId: otherSessionId,
+        sessionTitle: 'Fix virtual scroll jump',
+      },
+    }
+    const baseWindow = windowFromPage({
+      scope: 'messages',
+      sessionId: base.session.id,
+      observation: { incarnation: baseSnapshot.observation.incarnation, sequence: 1 },
+      hasOlder: false,
+      hasNewer: false,
+      messages: [],
+      runs: [],
+      pageDelegations: [],
+      header: {
+        writerActiveReadOnly: true,
+        activeWriteLease: baseSnapshot.activeWriteLease,
+        session: base.session,
+        commentsRevision: 0,
+        nativeContexts: [],
+      },
+    })
+    expect(baseWindow.view.activeWriteLease?.scope).toBe('other_session')
+    const clearedByPage = mergeMessagePage(
+      baseWindow,
+      {
+        scope: 'messages',
+        sessionId: base.session.id,
+        observation: { incarnation: baseSnapshot.observation.incarnation, sequence: 2 },
+        hasOlder: false,
+        hasNewer: false,
+        messages: [],
+        runs: [],
+        pageDelegations: [],
+        header: {
+          writerActiveReadOnly: false,
+          activeWriteLease: null,
+          session: base.session,
+          commentsRevision: 0,
+          nativeContexts: [],
+        },
+      },
+      'around',
+    )
+    expect(clearedByPage.view.activeWriteLease).toBeNull()
+    const clearedByPatch = mergeConversationPatch(baseWindow, {
+      version: 'conversation-patch-v1',
+      writerActiveReadOnly: false,
+      activeWriteLease: null,
+      sessionId: base.session.id,
+      observation: { incarnation: baseSnapshot.observation.incarnation, sequence: 3 },
+      session: base.session,
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    expect(clearedByPatch.window.view.activeWriteLease).toBeNull()
   })
 
   it('renders neutral Stopped Work Log and keeps Stopping button visible without warning cards during clean user stop', () => {

@@ -422,6 +422,58 @@ export class WorkspaceChangesRepository {
     return row ? WorkspaceChangesRepository.toCheckpointRecord(row) : undefined
   }
 
+  /**
+   * Returns the latest non-incomplete, zero-skipped-paths checkpoint `treeOid` matching the exact
+   * physical `(rootDevice, rootInode)` — preferring the current Session, then falling back to any
+   * sibling Session on the same checkout.
+   */
+  findLatestCompleteSeedTreeOid(input: {
+    projectId: string
+    sessionId: string
+    rootDevice: string
+    rootInode: string
+  }): string | undefined {
+    if (!input.rootDevice || !input.rootInode) return undefined
+    const common = and(
+      eq(sessionCheckpoints.rootDevice, input.rootDevice),
+      eq(sessionCheckpoints.rootInode, input.rootInode),
+      eq(sessionCheckpoints.incomplete, false),
+      eq(sessionCheckpoints.skippedPathsJson, '[]'),
+    )
+    const ownRow = this.database
+      .select({ treeOid: sessionCheckpoints.treeOid })
+      .from(sessionCheckpoints)
+      .where(and(eq(sessionCheckpoints.sessionId, input.sessionId), common))
+      .orderBy(desc(sessionCheckpoints.sequence))
+      .limit(1)
+      .get()
+    if (ownRow) return ownRow.treeOid
+    const recentSiblings = this.database
+      .select({ id: sessions.id })
+      .from(sessions)
+      .where(
+        and(
+          eq(sessions.projectId, input.projectId),
+          sql`${sessions.status} <> 'archived'`,
+          ne(sessions.id, input.sessionId),
+        ),
+      )
+      .orderBy(desc(sessions.createdAt), desc(sessions.id))
+      .limit(16)
+      .all()
+    for (const sibling of recentSiblings) {
+      const siblingRow = this.database
+        .select({ treeOid: sessionCheckpoints.treeOid })
+        .from(sessionCheckpoints)
+        .where(and(eq(sessionCheckpoints.sessionId, sibling.id), common))
+        .orderBy(desc(sessionCheckpoints.sequence))
+        .limit(1)
+        .get()
+      if (siblingRow) return siblingRow.treeOid
+    }
+    return undefined
+  }
+
   private assertPinLimitAvailable(sessionId: string): void {
     const countRow = this.database
       .select({ count: sql<number>`count(*)` })

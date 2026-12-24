@@ -1,6 +1,7 @@
 import { lstat } from 'node:fs/promises'
 
 import type {
+  ActiveWorkspaceWriteLease,
   ExpectedBackgroundHandoff,
   SessionSettings,
   WorkspaceChangeSet,
@@ -44,6 +45,7 @@ export type LeadHandoffAccess =
 export type InheritedWrite = Extract<LeadHandoffAccess, { kind: 'inherit_write' }>
 
 export class WorkspaceWriteLeaseCoordinator {
+  private readonly lastBroadcastOwnerTitle = new Map<string, string>()
   constructor(private readonly core: ConversationRuntimeCore) {}
   private get store() {
     return this.core.conversations.writes
@@ -136,6 +138,79 @@ export class WorkspaceWriteLeaseCoordinator {
       return owners.some((o) => (!ignoreRun || o.runId !== ignoreRun) && overlaps(o, identity))
     } catch {
       return true
+    }
+  }
+  describeActiveBlocker(sessionId: string): ActiveWorkspaceWriteLease | null {
+    try {
+      const session = this.core.sessions.find(sessionId)
+      if (!session || session.status === 'archived' || session.parentSessionId) {
+        return null
+      }
+      const location = this.location(sessionId)
+      if (!location) return null
+      const identity = workspaceIdentity(location.cwd)
+      const owners = this.store
+        .retireRecovered(identity, this.live)
+        .filter((o) => Boolean(o.runId) && overlaps(o, identity))
+      if (owners.length === 0 || owners.length > 64) return null
+      const external = owners.find((o) => o.sessionId !== sessionId)
+      if (external) {
+        const other = this.core.sessions.find(external.sessionId)
+        return {
+          scope: 'other_session',
+          sessionId: external.sessionId,
+          sessionTitle: (other?.title ?? '').trim().slice(0, 300),
+        }
+      }
+      const own = owners[0]!
+      const ownerRunId =
+        own.effectRunId && own.effectRunId !== 'unconfirmed' ? own.effectRunId : own.runId
+      const ownerRun = ownerRunId ? this.core.conversations.findRun(ownerRunId) : undefined
+      if (ownerRun && (ownerRun.roleId ?? 'lead') !== 'lead') {
+        return {
+          scope: 'current_session',
+          ...(ownerRun.roleSlug ? { roleSlug: ownerRun.roleSlug } : {}),
+        }
+      }
+      if (
+        ownerRun &&
+        !this.core.activeExecutions.getByRunId(ownerRun.id) &&
+        this.core.nativeObservations.has(ownerRun.id)
+      ) {
+        const obs = this.core.nativeObservations.get(ownerRun.id)
+        if (
+          !ownerRun.executorId ||
+          obs?.adapter.backgroundWriteCapable?.(ownerRun.id, ownerRun.executorId) !== true
+        ) {
+          return { scope: 'current_session' }
+        }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+  notifySessionTitleIfLeaseOwner(session: { id: string; title: string }): void {
+    if (this.core.disposed || this.core.interestedSessionIds.size === 0) return
+    const targets = [...this.core.interestedSessionIds].filter((id) => id !== session.id)
+    if (targets.length === 0) return
+    const ownerLeases = this.store
+      .owners()
+      .filter((o) => Boolean(o.runId) && o.sessionId === session.id)
+    if (ownerLeases.length === 0) return
+    if (this.lastBroadcastOwnerTitle.get(session.id) === session.title) return
+    this.lastBroadcastOwnerTitle.set(session.id, session.title)
+    for (const id of targets) {
+      if (!this.core.sessions.find(id)) continue
+      try {
+        const loc = this.location(id)
+        if (!loc) continue
+        const identity = workspaceIdentity(loc.cwd)
+        if (!ownerLeases.some((o) => overlaps(o, identity))) continue
+      } catch {
+        continue
+      }
+      this.core.publish(this.core.conversations.metadataPatch(id))
     }
   }
   canCoordinate(sessionId: string) {
@@ -366,6 +441,15 @@ export class WorkspaceWriteLeaseCoordinator {
   }
   wake(sessionId?: string) {
     if (this.core.disposed) return
+    const activeOwners = this.store.owners().filter((o) => Boolean(o.runId))
+    const activeSessionIds = new Set(activeOwners.map((o) => o.sessionId))
+    for (const id of this.lastBroadcastOwnerTitle.keys()) {
+      if (!activeSessionIds.has(id)) this.lastBroadcastOwnerTitle.delete(id)
+    }
+    for (const ownerSessionId of activeSessionIds) {
+      const ownerSession = this.core.sessions.find(ownerSessionId)
+      if (ownerSession) this.lastBroadcastOwnerTitle.set(ownerSessionId, ownerSession.title)
+    }
     this.core.collaboration.schedulePendingRoutedContinuations()
     for (const id of new Set([
       ...(sessionId ? [sessionId] : []),

@@ -1992,7 +1992,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         const second = harness.runs[1]!
         expect(second).toMatchObject({
           turnWriteAccess: 'read_only',
-          strictFrozenReadOnly: true,
+          strictFrozenReadOnly: false,
           rolePersistence: 'persistent',
         })
         expect(second.host?.taskControl).toBeDefined()
@@ -2095,7 +2095,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
       expect(harness.runs[1]).toMatchObject({
         turnWriteAccess: 'read_only',
-        strictFrozenReadOnly: true,
+        strictFrozenReadOnly: false,
       })
       const task = () => repo.listDelegationsForSession(f.sessionId)[0]
       await vi.waitFor(() => expect(task()?.waitingForWriteLease).toBe(true), { timeout: 3000 })
@@ -2447,7 +2447,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(await f.flow.send(f.makeSendInput('Progress'))).toMatchObject({ ok: true })
     await f.waitForIdle()
     expect(harness.runs[0]).toMatchObject({
-      strictFrozenReadOnly: true,
+      strictFrozenReadOnly: false,
       turnWriteAccess: 'read_only',
     })
     busy.mockRestore()
@@ -2518,7 +2518,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       expect(core.writes.occupied(other)).toBe(true)
       expect(await f.flow.send(f.makeSendInput('Status', other))).toMatchObject({ ok: true })
       await vi.waitFor(() => expect(harness.runs).toHaveLength(2))
-      expect(harness.runs[1]?.strictFrozenReadOnly).toBe(true)
+      expect(harness.runs[1]?.strictFrozenReadOnly).toBe(false)
       await vi.waitFor(() => expect(core.activeExecutions.hasAnyExecution(other)).toBe(false))
       expect(await f.flow.send(f.makeSendInput('@frontend Edit', other))).toMatchObject({
         ok: true,

@@ -2062,7 +2062,11 @@ export class ConversationRuntimeCore {
         check.controller.abort()
       }
     }
+    const previousInterests = this.interestedSessionIds
     this.interestedSessionIds = new Set(input.data.sessionIds)
+    for (const id of this.interestedSessionIds) {
+      if (!previousInterests.has(id)) this.workspaceChanges?.prewarmSessionBaseline(id)
+    }
     return { ok: true, value: { ready: true } }
   }
 
@@ -2358,6 +2362,7 @@ export class ConversationRuntimeCore {
       this.liveProjection.decorateLivePatch(patch)
       if (!progress) {
         patch.writerActiveReadOnly = this.writes.occupied(patch.sessionId)
+        patch.activeWriteLease = this.writes.describeActiveBlocker(patch.sessionId)
         this.archiveAndQuit.nativeMetadataChanged()
         this.collaboration.schedulePendingRoutedContinuations()
         this.liveProjection.decorateMetadata(patch)
@@ -2395,6 +2400,10 @@ export class ConversationRuntimeCore {
       this.publishedProgress += 1
     }
     this.notifyListeners(this.listeners, patch, progress)
+    if (!progress && patch.session && !this.disposed && !this.gate.nativeQuitSealed()) {
+      const updatedSession = patch.session
+      queueMicrotask(() => this.writes.notifySessionTitleIfLeaseOwner(updatedSession))
+    }
     if (!this.disposed && !this.gate.nativeQuitSealed()) {
       for (const event of notificationEvents) {
         this.notifyListeners(this.notificationListeners, event)

@@ -17,14 +17,17 @@ import {
   type WorkspaceChangeSet,
   type WorkspaceFileChange,
 } from '@pact/contracts'
-import { matchesPhysicalRoot } from '@pact/persistence'
+import { matchesPhysicalRoot, paginateWorkspaceFileList } from '@pact/persistence'
 
 import type { GitLockPool } from './git-lock-pool'
 
+import { rootsOverlap } from '../session-workspace/workspace-identity'
 import {
   checkpointRefNameFor,
   deleteCheckpointRef,
   deleteCheckpointRefsBatch,
+  diffTrees,
+  GitObjectMissingError,
   listCheckpointRefsForSession,
   readBlobPreview,
   unavailableFilePreview,
@@ -423,5 +426,171 @@ export async function readDiffEntryPreview(input: {
     updatedAt,
     signal,
     ...(objectEnv ? { objectEnv } : {}),
+  })
+}
+
+export function hasOverlappingRecoveryRoots(
+  repository: WorkspaceChangesRepository,
+  canonicalRoot: string,
+  rootDevice?: string | null,
+  rootInode?: string | null,
+): boolean {
+  const { entries, truncated } = repository.listOverlappingRecoveryRoots(canonicalRoot)
+  for (const entry of entries) {
+    if (entry.root !== canonicalRoot && !rootsOverlap(entry.root, canonicalRoot)) continue
+    if (entry.rootDevice === null && entry.rootInode === null) return true
+    if (entry.root === canonicalRoot && rootDevice !== undefined && rootInode !== undefined) {
+      if (matchesPhysicalRoot(entry.rootDevice, entry.rootInode, rootDevice, rootInode)) {
+        return true
+      }
+      continue
+    }
+    try {
+      const info = statSync(entry.root, { bigint: true })
+      if (
+        matchesPhysicalRoot(
+          entry.rootDevice,
+          entry.rootInode,
+          info.dev.toString(),
+          info.ino.toString(),
+        )
+      ) {
+        return true
+      }
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' && 'code' in error
+          ? (error as { code?: unknown }).code
+          : undefined
+      // Only treat provably absent directories as stale; fail closed on EACCES/EIO/etc.
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue
+      return true
+    }
+  }
+  return truncated
+}
+
+export async function readSessionDiffPageFromContext(
+  ctx: SessionDiffContext,
+  input: {
+    sessionId: string
+    target: 'latest_checkpoint' | 'working_tree'
+    ignoreWhitespace?: boolean | undefined
+    afterPath?: string | undefined
+  },
+): Promise<SessionDiffPage> {
+  let diff: Awaited<ReturnType<typeof diffTrees>>
+  try {
+    diff = await diffTrees(
+      ctx.verifiedRoot.topLevel,
+      ctx.baseline.treeOid,
+      ctx.treeOid,
+      ctx.signal,
+      {
+        ...(input.ignoreWhitespace !== undefined
+          ? { ignoreWhitespace: input.ignoreWhitespace }
+          : {}),
+        preSkippedPaths: ctx.baseline.skippedPaths,
+        postSkippedPaths: ctx.skippedPaths,
+        sameCheckpoint: ctx.headCheckpointId !== null && ctx.headCheckpointId === ctx.baseline.id,
+        ...(ctx.objectEnv ? { objectEnv: ctx.objectEnv } : {}),
+      },
+    )
+  } catch (error) {
+    if (error instanceof GitObjectMissingError) {
+      return emptySessionDiffPage(input.sessionId, input.target, error.message)
+    }
+    throw error
+  }
+  const publicFiles = diff.files.map(stripBlobOids)
+  const additions = publicFiles.reduce((sum, file) => sum + (file.additions ?? 0), 0)
+  const deletions = publicFiles.reduce((sum, file) => sum + (file.deletions ?? 0), 0)
+  const unavailableReason = diff.truncated
+    ? 'Session diff exceeded 256 files; inspect full changes in Git.'
+    : ctx.baseline.incomplete || ctx.incomplete
+      ? 'One or more checkpoints skipped >256 oversized files; inspect full changes in Git.'
+      : null
+  const base = {
+    sessionId: input.sessionId,
+    baselineCheckpointId: ctx.baseline.id,
+    headCheckpointId: ctx.headCheckpointId,
+    target: input.target,
+    fileCount: publicFiles.length,
+    additions,
+    deletions,
+    unavailableReason,
+  }
+  const paged = paginateWorkspaceFileList(publicFiles, input.afterPath, (files, nextPath) => ({
+    ...base,
+    files,
+    nextPath,
+  }))
+  return sessionDiffPageSchema.parse({ ...base, ...paged })
+}
+
+export async function readSessionDiffFileFromContext(
+  ctx: SessionDiffContext,
+  input: {
+    sessionId: string
+    safePath: string
+    side: 'before' | 'after'
+    remoteRestricted?: boolean | undefined
+  },
+): Promise<WorkspaceChangeFilePreview> {
+  let diff: Awaited<ReturnType<typeof diffTrees>>
+  try {
+    diff = await diffTrees(
+      ctx.verifiedRoot.topLevel,
+      ctx.baseline.treeOid,
+      ctx.treeOid,
+      ctx.signal,
+      {
+        preSkippedPaths: ctx.baseline.skippedPaths,
+        postSkippedPaths: ctx.skippedPaths,
+        computeSha256: false,
+        pathFilter: [input.safePath],
+        ...(ctx.objectEnv ? { objectEnv: ctx.objectEnv } : {}),
+      },
+    )
+  } catch (error) {
+    if (error instanceof GitObjectMissingError) {
+      return unavailableFilePreview(
+        ctx.baseline.id,
+        input.sessionId,
+        input.safePath,
+        input.side,
+        'blob_missing',
+      )
+    }
+    throw error
+  }
+  const match = diff.files.find((file) => file.path === input.safePath)
+  if (!match) {
+    throw new WorkspaceChangeError('VALIDATION', 'The requested file is not in this Session diff.')
+  }
+  const sideUncertain =
+    (input.side === 'before' && match.beforeBlobOid === null && ctx.baseline.incomplete) ||
+    (input.side === 'after' && match.afterBlobOid === null && ctx.incomplete)
+  if (sideUncertain) {
+    return unavailableFilePreview(
+      ctx.baseline.id,
+      input.sessionId,
+      match.path,
+      input.side,
+      'too_large',
+    )
+  }
+  return await readDiffEntryPreview({
+    cwd: ctx.verifiedRoot.topLevel,
+    scopeRoot: ctx.verifiedRoot.scopeRoot,
+    repoPrefix: ctx.verifiedRoot.repoPrefix,
+    changeSetId: ctx.baseline.id,
+    sessionId: input.sessionId,
+    entry: match,
+    side: input.side,
+    updatedAt: ctx.baseline.createdAt,
+    signal: ctx.signal,
+    ...(ctx.objectEnv ? { objectEnv: ctx.objectEnv } : {}),
+    ...(input.remoteRestricted ? { remoteRestricted: true } : {}),
   })
 }
