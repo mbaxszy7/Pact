@@ -6,6 +6,7 @@ import {
   agentDisplayName,
   BUILTIN_ADVISOR_ROLE_ID,
   canAutoDispatchWhenQueueDisabled,
+  clampCrossSessionPermissionMode,
   collaborationActor,
   collaborationInputGate,
   collaborationInputProcessing,
@@ -14,7 +15,7 @@ import {
   collaborationTaskSchema,
   CONVERSATION_PATCH_TEXT_BYTES,
   counterpartAgent,
-  crossSessionTargetExceedsSourcePrivilege,
+  crossSessionReadOnlyEscalation,
   hasValidDispatchAfterStop,
   isCollaborationOpenMode,
   isPlanReviewReplyTurn,
@@ -1003,7 +1004,11 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
             speed: resolved.speed,
           }
         })()
-    if (input.receivedInputId && effectiveOriginCrossSession?.sourcePermissionMode) {
+    if (
+      input.receivedInputId &&
+      (effectiveOriginCrossSession?.sourcePermissionMode ||
+        effectiveOriginCrossSession?.sourceReadOnly)
+    ) {
       const hasManualResume = Boolean(
         transaction
           .select({ id: conversationQueueOperations.id })
@@ -1027,10 +1032,8 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           !input.delegationId &&
           sessionHasActiveWritableRoleTx(transaction, input.sessionId)
         if (
-          crossSessionTargetExceedsSourcePrivilege({
-            sourceMode: effectiveOriginCrossSession.sourcePermissionMode,
+          crossSessionReadOnlyEscalation({
             sourceReadOnly: effectiveOriginCrossSession.sourceReadOnly === true,
-            targetMode: resolvedRunSettings.permissionMode ?? 'ask',
             targetReadOnly:
               (runRoleCapability === 'read_only' || runTurnWriteAccess === 'read_only') &&
               !targetCanDelegateWrite,
@@ -1038,6 +1041,12 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         ) {
           throw new RunOperationConflictError(
             'Received from a lower-permission session. Resume in this session when ready.',
+          )
+        }
+        if (!isStrictFrozenRun) {
+          resolvedRunSettings.permissionMode = clampCrossSessionPermissionMode(
+            resolvedRunSettings.permissionMode ?? 'ask',
+            effectiveOriginCrossSession.sourcePermissionMode ?? 'ask',
           )
         }
       }

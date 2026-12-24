@@ -1432,6 +1432,13 @@ const scheduleReply=async(prefix,readSource,callTask)=>{
   }
   const [,action,arg]=prefix.match(/\[pact-test:([a-z-]+)(?::([a-z0-9,-]+))?\]/u)??[]
   note('instruction',{action,arg})
+  if(action==='pong')return {text:'Cross-session target replied.'}
+  if(action==='send-session'){
+    return {tool:'send_session_message',args:{targetSessionId:arg,message:'Cross-session ping [pact-test:pong]'},text:'Dispatched cross-session ping.'}
+  }
+  if(action==='hold'){
+    return {text:'Held turn settled '+arg,hold:arg}
+  }
   if(action==='fan'||action==='fan-gate'||action==='edit'||action==='background'){
     const jobs=arg.split(',')
     return {tools:jobs.map((job,index)=>({tool:'delegate_role',args:{roleSlug:action==='fan'||action==='fan-gate'?job:'writer',goal:'Check [pact-job:'+job+']',doneCriteria:'Report '+job,...(action==='fan-gate'&&index===0?{deliveryMode:'on_result'}:{})}})),
@@ -1736,7 +1743,15 @@ for (;;) {
       for (const entry of toolCalls) {
         const own=pactServer(),id=randomUUID(),name='mcp__'+own+'__'+entry.tool
         send({type:'assistant',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,user_message_uuid:message.uuid,message:{id:randomUUID(),role:'assistant',type:'message',model:'claude-fixture',content:[{type:'tool_use',id,name,input:entry.args}],stop_reason:'tool_use',stop_sequence:null,usage:{input_tokens:0,output_tokens:0}}})
-        const result=await sdkCall(entry.tool,entry.args,entry.tool==='delegate_role'?{'claudecode/toolUseId':id}:undefined)
+        const isHookAdmitted = entry.tool==='send_session_message'||entry.tool==='create_session'||entry.tool==='organize_session'
+        if(isHookAdmitted){
+          const cwd=realpathSync(process.cwd())
+          for(const group of sdkHooks.PreToolUse??[]){
+            if(group.matcher&&!(new RegExp(group.matcher,'u').test(name)))continue
+            for(const callback of group.hookCallbackIds??[])await sdkControl({subtype:'hook_callback',callback_id:callback,tool_use_id:id,input:{hook_event_name:'PreToolUse',session_id:sessionId,prompt_id:message.uuid,cwd,transcript_path:'',tool_name:name,tool_use_id:id,tool_input:entry.args}})
+          }
+        }
+        const result=await sdkCall(entry.tool,entry.args,entry.tool==='delegate_role'||isHookAdmitted?{'claudecode/toolUseId':id}:undefined)
         send({type:'user',session_id:sessionId,uuid:randomUUID(),parent_tool_use_id:null,message:{role:'user',content:[{type:'tool_result',tool_use_id:id,content:result.content,is_error:result.isError??false}]}})
       }
       if(report.background){
@@ -2037,7 +2052,7 @@ for await (const line of lines) {
         if(report.fileChange){const filePath=join(request.params.cwd??process.cwd(),report.fileChange.name);writeFileSync(filePath,report.fileChange.content);send({method:'item/completed',params:{threadId,turnId,item:{id:'fc-'+turnId,type:'fileChange',status:'completed',changes:[{path:filePath,kind:{type:'add'},diff:'@@ -0,0 +1,1 @@\\n+'+report.fileChange.content.trim()}]}}})}
         const toolCalls = report.tools ?? (report.tool ? [{ tool: report.tool, args: report.args }] : [])
         for (const [toolIndex, entry] of toolCalls.entries()) {
-          const meta=entry.tool==='delegate_role'?{threadId,'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}:undefined
+          const meta=entry.tool==='delegate_role'||entry.tool==='send_session_message'||entry.tool==='create_session'?{threadId,'x-codex-turn-metadata':{thread_id:threadId,turn_id:turnId}}:undefined
           let result=await call(entry.tool,entry.args,meta)
           if(entry.tool==='delegate_role'&&result.isError){
             for(let attempt=0;attempt<12&&result.isError;attempt++){
@@ -2118,6 +2133,10 @@ for await (const line of lines) {
         setTimeout(() => send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed', error: 'context window exceeded' } } }), 1_000)
       } else complete()
     }
+  } else if (request.method === 'turn/steer') {
+    const steerTurnId = request.params.expectedTurnId ?? pendingStop?.turnId ?? 'turn-1'
+    note('steered', { threadId: request.params.threadId, turnId: steerTurnId })
+    send({ id: request.id, result: { turnId: steerTurnId } })
   } else if (request.method === 'thread/turns/list' && scenario !== 'retry_inspection_silent') {
     if (request.params.itemsView !== 'notLoaded') throw new Error('Native metadata fixture requested hydrated Turns.')
     const recoveredTurn = recovered(request.params.threadId)

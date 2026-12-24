@@ -9,38 +9,27 @@ import type {
 } from '@pact/persistence'
 
 import {
-  DIAGNOSTIC_LOG_READ_TIMEOUT_MS,
   LEAD_HANDOFF_PROPOSAL_MAX_BYTES,
   LEAD_ROLE_ID,
-  MAX_MCP_TERMINAL_TAIL_BYTES,
-  MAX_TERMINALS_PER_PROJECT,
   SESSION_CONTROL_CREATE_MAX_PER_TURN,
   SESSION_CONTROL_INBOX_MAX_ITEMS,
-  SESSION_CONTROL_LOGS_MAX_BYTES,
-  SESSION_CONTROL_LOGS_MAX_ROWS,
   SESSION_CONTROL_MAX_HOP_DEPTH,
   SESSION_CONTROL_ORGANIZE_MAX_PER_TURN,
   SESSION_CONTROL_PAIR_MAX_SENDS,
   SESSION_CONTROL_PAIR_WINDOW_MS,
   SESSION_CONTROL_REPLY_SUMMARY_MAX_CHARS,
-  SESSION_CONTROL_RUN_FAILURES_MAX_ITEMS,
   SESSION_CONTROL_SEND_MAX_PER_TURN,
   SESSION_CONTROL_UNTRUSTED_RECEIPT_NOTICE,
-  SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
   clampCreatedSessionPermissionMode,
   createSessionToolInputSchema,
+  crossSessionReadOnlyEscalation,
   crossSessionTargetExceedsSourcePrivilege,
   defaultLeadPermissionMode,
   isActiveRunEffectivelyReadOnly,
-  listSessionsToolInputSchema,
-  listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
   projectAssistantDisplayText,
   proposeLeadSessionActionToolInputSchema,
-  readPactLogsToolInputSchema,
   readParentSessionToolInputSchema,
-  readSessionToolInputSchema,
-  readTerminalToolInputSchema,
   sanitizeDiagnosticFailureText,
   sendSessionMessageToolInputSchema,
   type AgentRun,
@@ -48,20 +37,14 @@ import {
   type ConversationPatch,
   type CreateSessionToolResult,
   type DefaultSessionSettings,
-  type ListSessionsToolResult,
-  type ListTerminalsToolResult,
   type OrganizeSessionToolResult,
   type OriginCrossSession,
   type ProposeLeadSessionActionToolResult,
-  type ReadPactLogsToolResult,
   type ReadParentSessionToolResult,
-  type ReadSessionToolResult,
-  type ReadTerminalToolResult,
   type SendSessionMessageToolResult,
   type SessionCatalogPushEvent,
   type SessionControlActionSummary,
   type SessionControlOrganizeChange,
-  type SessionControlTerminalSummary,
   type SessionControlToolError,
   type SessionPermissionMode,
 } from '@pact/contracts'
@@ -74,10 +57,10 @@ import type { ConversationTerminalCoordinator } from './conversation-types'
 import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
 
 import { createSideChatParentReadPort, isSessionEffectivelyReadOnly } from './collaboration-prompt'
-import { sliceTerminalTailUtf8, stripTerminalAnsiAndControl } from './conversation-types'
+import { createSessionControlReadHandlers } from './session-control-read-tools'
 
 const CREATE_WORKTREE_MCP_TIMEOUT_MS = 6_000
-const TERMINAL_MCP_READ_TIMEOUT_MS = 6_000
+const STEER_MCP_WAIT_BUDGET_MS = 6_000
 const CROSS_SESSION_BODY_OWNER = 'pact:session-control'
 const PAUSED_PRIVILEGE_REASON =
   'Received from a lower-permission session. Resume in this session when ready.'
@@ -113,6 +96,7 @@ export interface SessionControlToolBrokerDeps {
   readonly publishPatch?: ((patch: ConversationPatch) => void) | undefined
   readonly publishCatalogPush?: ((event: SessionCatalogPushEvent) => void) | undefined
   readonly scheduleTargetContinuations?: (() => void) | undefined
+  readonly wakeTargetSession?: ((sessionId: string) => void) | undefined
   readonly hasActiveSessionWork?: ((sessionId: string) => boolean) | undefined
   readonly canSteerTarget?: ((sessionId: string) => boolean) | undefined
   readonly steerQueuedTarget?:
@@ -120,6 +104,7 @@ export interface SessionControlToolBrokerDeps {
         readonly sessionId: string
         readonly inputId: string
         readonly expectedQueueRevision: number
+        readonly autoFallbackToQueue?: boolean | undefined
       }) => Promise<boolean | { readonly outcome: 'steered' | 'refused' | 'unknown' | 'conflict' }>)
     | undefined
   readonly onTitleChanged?: ((sessionId: string) => void) | undefined
@@ -131,15 +116,6 @@ function makeToolError(
   message: string,
 ): SessionControlToolError {
   return { ok: false, code, message: message.slice(0, 512) }
-}
-
-function normalizeNullableBoundedText(
-  value: string | null | undefined,
-  maxLength: number,
-): string | null {
-  if (!value) return null
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed.slice(0, maxLength) : null
 }
 
 function summarizeMessagePreview(text: string): string {
@@ -854,380 +830,17 @@ export class SessionControlToolBroker {
       canOrganize,
       canProposeLeadHandoff,
 
-      listSessions: async (
-        rawInput: unknown,
-      ): Promise<ListSessionsToolResult | SessionControlToolError> => {
-        const denied = assertActive()
-        if (denied) return denied
-        const parsed = listSessionsToolInputSchema.safeParse(rawInput ?? {})
-        if (!parsed.success) {
-          return makeToolError(
-            'invalid_arguments',
-            parsed.error.issues[0]?.message ?? 'Invalid list_sessions arguments.',
-          )
-        }
-        try {
-          return this.deps.sessions.listForSessionControl(parsed.data)
-        } catch {
-          return makeToolError('internal_error', 'Failed to list Pact sessions.')
-        }
-      },
-
-      readSession: async (
-        rawInput: unknown,
-      ): Promise<ReadSessionToolResult | SessionControlToolError> => {
-        const denied = assertActive()
-        if (denied) return denied
-        const parsed = readSessionToolInputSchema.safeParse(rawInput ?? {})
-        if (!parsed.success) {
-          return makeToolError(
-            'invalid_arguments',
-            parsed.error.issues[0]?.message ?? 'Invalid read_session arguments.',
-          )
-        }
-        try {
-          const same = parsed.data.sessionId === context.sessionId
-          if (same && !Number.isSafeInteger(context.sameSessionThroughSequence)) {
-            return makeToolError(
-              'unauthorized_caller',
-              'This Turn has no current-session history grant.',
-            )
-          }
-          const result = this.deps.sessions.readForSessionControl(
-            parsed.data,
-            same ? context.sameSessionThroughSequence : undefined,
-          )
-          if (!result) {
-            return makeToolError('not_found', 'Session not found.')
-          }
-          return result
-        } catch {
-          return makeToolError('internal_error', 'Failed to read session excerpt.')
-        }
-      },
-
-      readPactLogs: async (
-        rawInput: unknown,
-        signal?: AbortSignal,
-      ): Promise<ReadPactLogsToolResult | SessionControlToolError> => {
-        const denied = assertActive()
-        if (denied) return denied
-        const parsed = readPactLogsToolInputSchema.safeParse(rawInput ?? {})
-        if (!parsed.success) {
-          return makeToolError(
-            'invalid_arguments',
-            parsed.error.issues[0]?.message ?? 'Invalid read_pact_logs arguments.',
-          )
-        }
-
-        const input = parsed.data
-        const includeRunFailures = input.includeRunFailures !== false
-        const warnings: string[] = []
-        let runFailures: ReadPactLogsToolResult['runFailures'] = []
-        let failuresTruncated = false
-
-        const MAX_RUN_FAILURES_BYTES = 12 * 1024
-        const ENVELOPE_RESERVE_BYTES = 1024
-        let failuresBytes = 2
-
-        if (includeRunFailures) {
-          try {
-            const failureResult = this.deps.conversations.listSanitizedRunFailures(
-              {
-                ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-                ...(input.runId !== undefined ? { runId: input.runId } : {}),
-                ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
-                ...(input.since !== undefined ? { since: input.since } : {}),
-              },
-              SESSION_CONTROL_RUN_FAILURES_MAX_ITEMS,
-            )
-            failuresTruncated = failureResult.truncated
-            const boundedFailures: ReadPactLogsToolResult['runFailures'] = []
-            for (const failure of failureResult.failures) {
-              const itemBytes =
-                Buffer.byteLength(JSON.stringify(failure), 'utf8') +
-                (boundedFailures.length > 0 ? 1 : 0)
-              if (failuresBytes + itemBytes > MAX_RUN_FAILURES_BYTES) {
-                failuresTruncated = true
-                break
-              }
-              boundedFailures.push(failure)
-              failuresBytes += itemBytes
-            }
-            runFailures = boundedFailures
-          } catch {
-            warnings.push('Sanitized run failure summaries could not be queried.')
-          }
-        }
-
-        let logDirectoryAvailable = false
-        let entries: ReadPactLogsToolResult['entries'] = []
-        let entriesTruncated = false
-
-        if (this.deps.readDiagnosticLogs) {
-          const localController = new AbortController()
-          this.activeControllers.add(localController)
-          const signals = [
-            localController.signal,
-            ...(context.runSignal ? [context.runSignal] : []),
-            ...(signal ? [signal] : []),
-          ]
-          const mergedSignal =
-            signals.length === 1 ? localController.signal : AbortSignal.any(signals)
-          try {
-            const entriesByteBudget = Math.max(
-              1024,
-              SESSION_CONTROL_LOGS_MAX_BYTES - ENVELOPE_RESERVE_BYTES - failuresBytes,
-            )
-            const logResult = await this.deps.readDiagnosticLogs(
-              {
-                ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
-                ...(input.runId !== undefined ? { runId: input.runId } : {}),
-                ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
-                ...(input.level !== undefined ? { level: input.level } : {}),
-                ...(input.operation !== undefined ? { operation: input.operation } : {}),
-                ...(input.since !== undefined ? { since: input.since } : {}),
-                limit: input.limit ?? SESSION_CONTROL_LOGS_MAX_ROWS,
-                maxBytes: entriesByteBudget,
-                deadlineAt: Date.now() + DIAGNOSTIC_LOG_READ_TIMEOUT_MS,
-              },
-              mergedSignal,
-            )
-            if (logResult.ok) {
-              logDirectoryAvailable = true
-              entries = logResult.entries
-              entriesTruncated = logResult.truncated
-              if (logResult.warnings) {
-                for (const warning of logResult.warnings) {
-                  if (warnings.length < 8) warnings.push(warning)
-                }
-              }
-            } else {
-              logDirectoryAvailable = logResult.code !== 'UNAVAILABLE'
-              warnings.push(logResult.message.slice(0, 240))
-            }
-          } catch {
-            warnings.push('Diagnostic log reader failed unexpectedly.')
-          } finally {
-            this.activeControllers.delete(localController)
-          }
-        } else {
-          warnings.push('Diagnostic log reader is not connected in this runtime.')
-        }
-
-        const postReadDenied = assertActive()
-        if (postReadDenied) return postReadDenied
-
-        const boundedEntries = [...entries]
-        const boundedFailures = [...runFailures]
-        const boundedWarnings = warnings.slice(0, 8)
-        let truncated = entriesTruncated || failuresTruncated
-
-        const buildResult = (): ReadPactLogsToolResult => ({
-          ok: true,
-          order: 'newest_first',
-          logDirectoryAvailable,
-          entries: boundedEntries,
-          runFailures: boundedFailures,
-          truncated,
-          ...(boundedWarnings.length > 0 ? { warnings: boundedWarnings } : {}),
-        })
-
-        let finalResult = buildResult()
-        while (
-          Buffer.byteLength(JSON.stringify(finalResult), 'utf8') > SESSION_CONTROL_LOGS_MAX_BYTES
-        ) {
-          truncated = true
-          if (boundedEntries.length > 0) {
-            boundedEntries.pop()
-          } else if (boundedFailures.length > 0) {
-            boundedFailures.pop()
-          } else if (boundedWarnings.length > 0) {
-            boundedWarnings.pop()
-          } else {
-            break
-          }
-          finalResult = buildResult()
-        }
-
-        return finalResult
-      },
-
-      listTerminals: async (
-        rawInput: unknown,
-        signal?: AbortSignal,
-      ): Promise<ListTerminalsToolResult | SessionControlToolError> => {
-        const denied = assertActive()
-        if (denied) return denied
-        if (signal?.aborted || context.runSignal?.aborted) {
-          return makeToolError('unavailable', 'Terminal listing was cancelled.')
-        }
-        const parsed = listTerminalsToolInputSchema.safeParse(rawInput ?? {})
-        if (!parsed.success) {
-          return makeToolError(
-            'invalid_arguments',
-            parsed.error.issues[0]?.message ?? 'Invalid list_terminals arguments.',
-          )
-        }
-        const callerSession = this.deps.sessions.find(context.sessionId)
-        if (!callerSession || callerSession.status === 'archived') {
-          return makeToolError('not_found', 'Current session does not exist or is archived.')
-        }
-        const terminalCoordinator = this.deps.terminals
-        if (!terminalCoordinator?.listProjectTerminalSummaries) {
-          return makeToolError('unavailable', 'Terminal inspection is unavailable in this runtime.')
-        }
-        try {
-          const projectSummaries = terminalCoordinator
-            .listProjectTerminalSummaries(callerSession.projectId)
-            .filter((entry) => entry.projectId === callerSession.projectId)
-            .slice(0, MAX_TERMINALS_PER_PROJECT)
-          const terminals: SessionControlTerminalSummary[] = projectSummaries.map((entry) => ({
-            terminalId: entry.id,
-            index: entry.index,
-            title: entry.title,
-            cwd: entry.cwd,
-            worktreeBranch: normalizeNullableBoundedText(entry.worktreeBranch, 255),
-            state: entry.state,
-            hasActiveChild: entry.hasActiveChild,
-            foregroundCommand: normalizeNullableBoundedText(entry.foregroundCommand, 128),
-            exitCode: entry.exitCode ?? null,
-            exitSignal: normalizeNullableBoundedText(entry.exitSignal, 32),
-            cols: entry.cols,
-            rows: entry.rows,
-          }))
-          return {
-            ok: true,
-            projectId: callerSession.projectId,
-            terminals,
-            total: terminals.length,
-          }
-        } catch {
-          return makeToolError('internal_error', 'Failed to list project terminals.')
-        }
-      },
-
-      readTerminal: async (
-        rawInput: unknown,
-        signal?: AbortSignal,
-      ): Promise<ReadTerminalToolResult | SessionControlToolError> => {
-        const denied = assertActive()
-        if (denied) return denied
-        const parsed = readTerminalToolInputSchema.safeParse(rawInput ?? {})
-        if (!parsed.success) {
-          return makeToolError(
-            'invalid_arguments',
-            parsed.error.issues[0]?.message ?? 'Invalid read_terminal arguments.',
-          )
-        }
-        const callerSession = this.deps.sessions.find(context.sessionId)
-        if (!callerSession || callerSession.status === 'archived') {
-          return makeToolError('not_found', 'Current session does not exist or is archived.')
-        }
-        const terminalCoordinator = this.deps.terminals
-        if (
-          !terminalCoordinator?.findTerminalSummary ||
-          !terminalCoordinator.readPlainTailForContext
-        ) {
-          return makeToolError('unavailable', 'Terminal inspection is unavailable in this runtime.')
-        }
-        const preSummary = terminalCoordinator.findTerminalSummary(parsed.data.terminalId)
-        if (!preSummary || preSummary.projectId !== callerSession.projectId) {
-          return makeToolError('not_found', 'Terminal not found in this project.')
-        }
-
-        const clampedMaxBytes = Math.min(
-          MAX_MCP_TERMINAL_TAIL_BYTES,
-          Math.max(256, parsed.data.maxBytes ?? MAX_MCP_TERMINAL_TAIL_BYTES),
-        )
-        const localController = new AbortController()
-        this.activeControllers.add(localController)
-        const timeout = setTimeout(() => localController.abort(), TERMINAL_MCP_READ_TIMEOUT_MS)
-        const signals = [
-          localController.signal,
-          ...(context.runSignal ? [context.runSignal] : []),
-          ...(signal ? [signal] : []),
-        ]
-        const mergedSignal =
-          signals.length === 1 ? localController.signal : AbortSignal.any(signals)
-
-        let tailResult:
-          | Awaited<
-              ReturnType<NonNullable<ConversationTerminalCoordinator['readPlainTailForContext']>>
-            >
-          | undefined
-        try {
-          if (mergedSignal.aborted) {
-            return assertActive() ?? makeToolError('unavailable', 'Terminal read was cancelled.')
-          }
-          const readPromise = terminalCoordinator.readPlainTailForContext(
-            parsed.data.terminalId,
-            clampedMaxBytes,
-          )
-          // Suppress unhandled rejection if abort wins the race.
-          void readPromise.catch(() => undefined)
-          let onAbort: (() => void) | undefined
-          const abortPromise = new Promise<undefined>((resolve) => {
-            onAbort = () => resolve(undefined)
-            mergedSignal.addEventListener('abort', onAbort, { once: true })
-          })
-          try {
-            tailResult = await Promise.race([readPromise, abortPromise])
-          } finally {
-            if (onAbort) mergedSignal.removeEventListener('abort', onAbort)
-          }
-        } catch {
-          return makeToolError('internal_error', 'Failed to read terminal output.')
-        } finally {
-          clearTimeout(timeout)
-          this.activeControllers.delete(localController)
-        }
-
-        const postDenied = assertActive()
-        if (postDenied) return postDenied
-        if (mergedSignal.aborted || !tailResult) {
-          return makeToolError('unavailable', 'Terminal read timed out or was cancelled.')
-        }
-        const postCallerSession = this.deps.sessions.find(context.sessionId)
-        if (
-          !postCallerSession ||
-          postCallerSession.status === 'archived' ||
-          postCallerSession.projectId !== callerSession.projectId
-        ) {
-          return makeToolError('not_found', 'Current session does not exist or is archived.')
-        }
-        const postSummary = terminalCoordinator.findTerminalSummary(parsed.data.terminalId)
-        if (!postSummary || postSummary.projectId !== callerSession.projectId) {
-          return makeToolError('not_found', 'Terminal not found in this project.')
-        }
-        if (!tailResult.ok) {
-          return makeToolError(
-            tailResult.error.code === 'INTERNAL' ? 'internal_error' : 'unavailable',
-            tailResult.error.message,
-          )
-        }
-
-        const cleaned = stripTerminalAnsiAndControl(tailResult.value.text)
-        const sliced = sliceTerminalTailUtf8(cleaned, clampedMaxBytes)
-        const bytes = Buffer.byteLength(sliced.text, 'utf8')
-        return {
-          ok: true,
-          untrustedTerminalOutput: true,
-          untrustedDataNotice: SESSION_CONTROL_UNTRUSTED_TERMINAL_NOTICE,
-          terminalId: postSummary.id,
-          projectId: postSummary.projectId,
-          title: postSummary.title,
-          cwd: postSummary.cwd,
-          worktreeBranch: normalizeNullableBoundedText(postSummary.worktreeBranch, 255),
-          state: postSummary.state,
-          hasActiveChild: postSummary.hasActiveChild,
-          foregroundCommand: normalizeNullableBoundedText(postSummary.foregroundCommand, 128),
-          exitCode: tailResult.value.exitCode ?? postSummary.exitCode ?? null,
-          truncated: tailResult.value.truncated || sliced.clamped,
-          bytes,
-          text: sliced.text,
-        }
-      },
+      ...createSessionControlReadHandlers(
+        {
+          sessions: this.deps.sessions,
+          conversations: this.deps.conversations,
+          terminals: this.deps.terminals,
+          readDiagnosticLogs: this.deps.readDiagnosticLogs,
+          activeControllers: this.activeControllers,
+        },
+        context,
+        assertActive,
+      ),
 
       createSession: (
         rawInput: unknown,
@@ -1463,10 +1076,8 @@ export class SessionControlToolBroker {
               let shouldSchedule = false
 
               if (input.initialPrompt) {
-                const pauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
-                  sourceMode: sourcePermission,
+                const pauseForPrivilege = crossSessionReadOnlyEscalation({
                   sourceReadOnly,
-                  targetMode: clampedPermission,
                   targetReadOnly: clampedSettings.lead.capability === 'read_only',
                 })
                 const originCrossSession: OriginCrossSession = {
@@ -1575,11 +1186,19 @@ export class SessionControlToolBroker {
                 created: true,
               })
               this.deps.onNativeMetadataChanged?.()
-              if (txResult.targetPatch) {
-                this.deps.publishPatch?.(txResult.targetPatch)
-              }
-              if (txResult.shouldSchedule) {
-                this.deps.scheduleTargetContinuations?.()
+              if (
+                txResult.shouldSchedule &&
+                txResult.result.starterDeliveryStatus === 'dispatched' &&
+                this.deps.wakeTargetSession
+              ) {
+                this.deps.wakeTargetSession(txResult.result.sessionId)
+              } else {
+                if (txResult.targetPatch) {
+                  this.deps.publishPatch?.(txResult.targetPatch)
+                }
+                if (txResult.shouldSchedule) {
+                  this.deps.scheduleTargetContinuations?.()
+                }
               }
               this.deps.publishPatch?.(
                 this.deps.conversations.createSessionControlPatch(context.sessionId, [
@@ -1698,18 +1317,13 @@ export class SessionControlToolBroker {
                 context.sourceReadOnly ?? isSessionEffectivelyReadOnly(sourceSession)
               const targetPermission = targetSession.settings.lead.permissionMode ?? 'ask'
               const targetReadOnly = isSessionEffectivelyReadOnly(targetSession)
-              const pauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
-                sourceMode: sourcePermission,
+              const pauseForPrivilege = crossSessionReadOnlyEscalation({
                 sourceReadOnly,
-                targetMode: targetPermission,
                 targetReadOnly,
               })
               const targetTask = this.deps.conversations.collaboration(targetSession.id)
               const pauseForWorkflow = Boolean(
-                targetTask &&
-                targetTask.status !== 'complete' &&
-                targetTask.status !== 'running' &&
-                !targetTask.ending,
+                targetTask && targetTask.status !== 'complete' && !targetTask.ending,
               )
               const pauseReason = pauseForPrivilege
                 ? PAUSED_PRIVILEGE_REASON
@@ -1717,7 +1331,7 @@ export class SessionControlToolBroker {
                   ? PAUSED_WORKFLOW_REASON
                   : undefined
               const shouldPause = pauseForPrivilege || pauseForWorkflow
-              const deliveryMode = input.delivery ?? 'queue'
+              const deliveryMode = input.delivery ?? 'auto'
               const targetHasActiveWorkflow = Boolean(
                 targetTask && targetTask.status !== 'complete' && !targetTask.ending,
               )
@@ -1872,24 +1486,98 @@ export class SessionControlToolBroker {
 
             let finalResult: SendSessionMessageToolResult = txResult.result
             let finalAction = txResult.action
+            let steerTimedOut = false
             if (
               txResult.attemptSteer &&
               txResult.result.deliveredMessageId &&
               this.deps.steerQueuedTarget
             ) {
-              const rawSteer = await this.deps
+              const steerPromise = this.deps
                 .steerQueuedTarget({
                   sessionId: txResult.targetSessionId,
                   inputId: txResult.result.deliveredMessageId,
                   expectedQueueRevision: txResult.queueRevision,
+                  autoFallbackToQueue: (input.delivery ?? 'auto') === 'auto',
                 })
                 .catch(() => ({ outcome: 'conflict' as const }))
-              const steerOutcome =
-                typeof rawSteer === 'boolean'
-                  ? rawSteer
-                    ? 'steered'
-                    : 'refused'
-                  : rawSteer.outcome
+              let waitTimer: ReturnType<typeof setTimeout> | undefined
+              const rawSteer = await Promise.race([
+                steerPromise,
+                new Promise<undefined>((resolve) => {
+                  waitTimer = setTimeout(() => resolve(undefined), STEER_MCP_WAIT_BUDGET_MS)
+                }),
+              ]).finally(() => {
+                if (waitTimer) clearTimeout(waitTimer)
+              })
+              let steerOutcome: 'steered' | 'refused' | 'unknown' | 'conflict' | 'pending'
+              if (rawSteer === undefined) {
+                steerTimedOut = true
+                const liveQueued = this.deps.conversations.receivedCollaborationInput(
+                  txResult.targetSessionId,
+                )
+                if (!liveQueued || liveQueued.id !== txResult.result.deliveredMessageId) {
+                  steerOutcome = 'steered'
+                } else if (liveQueued.queueState === 'unknown') {
+                  steerOutcome = 'unknown'
+                } else {
+                  steerOutcome = 'pending'
+                }
+                void steerPromise.then((lateRawSteer) => {
+                  if (this.disposed) return undefined
+                  try {
+                    const lateOutcome =
+                      typeof lateRawSteer === 'boolean'
+                        ? lateRawSteer
+                          ? 'steered'
+                          : 'refused'
+                        : lateRawSteer.outcome
+                    let reconciledStatus: 'steered' | 'queued' | 'queued_paused' | undefined
+                    if (lateOutcome === 'steered') {
+                      reconciledStatus = 'steered'
+                    } else if (lateOutcome === 'unknown') {
+                      reconciledStatus = 'queued_paused'
+                    } else {
+                      const liveQueueState = this.deps.conversations.queueState(
+                        txResult.targetSessionId,
+                      )
+                      if (
+                        liveQueueState.input?.id === txResult.result.deliveredMessageId &&
+                        liveQueueState.input.state === 'paused'
+                      ) {
+                        reconciledStatus = 'queued_paused'
+                      } else if (
+                        liveQueueState.input?.id === txResult.result.deliveredMessageId &&
+                        liveQueueState.input.state === 'queued'
+                      ) {
+                        reconciledStatus = 'queued'
+                      }
+                    }
+                    if (!reconciledStatus) return undefined
+                    const updated =
+                      this.deps.conversations.updateSessionControlActionDeliveryStatus(
+                        txResult.action.id,
+                        reconciledStatus,
+                      )
+                    if (updated) {
+                      this.deps.publishPatch?.(
+                        this.deps.conversations.createSessionControlPatch(context.sessionId, [
+                          updated,
+                        ]),
+                      )
+                    }
+                  } catch {
+                    /* Best-effort post-timeout reconciliation. */
+                  }
+                  return undefined
+                })
+              } else {
+                steerOutcome =
+                  typeof rawSteer === 'boolean'
+                    ? rawSteer
+                      ? 'steered'
+                      : 'refused'
+                    : rawSteer.outcome
+              }
               if (steerOutcome === 'steered') {
                 finalResult = { ...finalResult, deliveryStatus: 'steered' }
                 finalAction =
@@ -1905,6 +1593,25 @@ export class SessionControlToolBroker {
                     txResult.action.id,
                     'queued_paused',
                   ) ?? finalAction
+              } else if (steerOutcome === 'pending') {
+                if (input.delivery === 'steer') {
+                  return makeToolError(
+                    'unavailable',
+                    'Live steer did not settle within the interactive tool time budget; message remains queued.',
+                  )
+                }
+                const liveQueueState = this.deps.conversations.queueState(txResult.targetSessionId)
+                if (
+                  liveQueueState.input?.id === txResult.result.deliveredMessageId &&
+                  liveQueueState.input.state === 'paused'
+                ) {
+                  finalResult = { ...finalResult, deliveryStatus: 'queued_paused' }
+                  finalAction =
+                    this.deps.conversations.updateSessionControlActionDeliveryStatus(
+                      txResult.action.id,
+                      'queued_paused',
+                    ) ?? finalAction
+                }
               } else if (input.delivery === 'steer') {
                 // Explicit delivery:'steer' refused/conflicted before delivery: roll back ONLY if
                 // this queued item was not coalesced with another caller's message, using the live
@@ -1939,13 +1646,16 @@ export class SessionControlToolBroker {
                     liveQueued.queueState !== 'unknown' &&
                     liveCoalescedCount <= 1
                   ) {
-                    const removedPatch = this.deps.conversations.removeQueuedConversationMessage({
-                      sessionId: txResult.targetSessionId,
-                      inputId: liveQueued.id,
-                      expectedRevision: liveQueueState.revision,
-                      operationId: randomUUID(),
+                    const removedPatch = this.deps.conversations.runAtomic(() => {
+                      const patch = this.deps.conversations.removeQueuedConversationMessage({
+                        sessionId: txResult.targetSessionId,
+                        inputId: liveQueued.id,
+                        expectedRevision: liveQueueState.revision,
+                        operationId: randomUUID(),
+                      })
+                      this.deps.conversations.deleteSessionControlAction(txResult.action.id)
+                      return patch
                     })
-                    this.deps.conversations.deleteSessionControlAction(txResult.action.id)
                     this.deps.publishPatch?.(removedPatch)
                   }
                 } catch {
@@ -1971,11 +1681,20 @@ export class SessionControlToolBroker {
               }
             }
             try {
-              if (finalResult.deliveryStatus !== 'steered') {
+              const suppressUpfrontPatch =
+                finalResult.deliveryStatus === 'steered' ||
+                steerTimedOut ||
+                (finalResult.deliveryStatus === 'dispatched' &&
+                  Boolean(this.deps.wakeTargetSession))
+              if (!suppressUpfrontPatch) {
                 this.deps.publishPatch?.(txResult.targetPatch)
               }
               if (txResult.shouldSchedule && finalResult.deliveryStatus !== 'steered') {
-                this.deps.scheduleTargetContinuations?.()
+                if (finalResult.deliveryStatus === 'dispatched' && this.deps.wakeTargetSession) {
+                  this.deps.wakeTargetSession(txResult.targetSessionId)
+                } else {
+                  this.deps.scheduleTargetContinuations?.()
+                }
               }
               this.deps.publishPatch?.(
                 this.deps.conversations.createSessionControlPatch(context.sessionId, [finalAction]),
@@ -2415,21 +2134,33 @@ export class SessionControlToolBroker {
         }
         const parentSession = this.deps.sessions.find(action.sourceSessionId)
         if (!parentSession || parentSession.status === 'archived') continue
-        const parentPerm: SessionPermissionMode =
-          parentSession.settings.lead.permissionMode ?? 'ask'
         const parentReadOnly = isSessionEffectivelyReadOnly(parentSession)
-        const pauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
-          sourceMode: childPerm,
-          sourceReadOnly: childReadOnly,
-          targetMode: parentPerm,
+        const parentSourceRun = action.sourceRunId
+          ? this.deps.conversations.findRun(action.sourceRunId)
+          : undefined
+        const parentHasActiveWritableRole = parentSession.settings.roles.some(
+          (role) => !role.retiredAt && role.capability === 'write',
+        )
+        const effectiveSourcePermission: SessionPermissionMode =
+          parentSourceRun?.permissionMode ?? childPerm
+        const effectiveSourceReadOnly = parentSourceRun
+          ? isActiveRunEffectivelyReadOnly({
+              turnWriteAccess: parentSourceRun.turnWriteAccess,
+              roleId: parentSourceRun.roleId,
+              delegationId: parentSourceRun.delegationId,
+              collaborationStage: parentSourceRun.collaboration?.stage,
+              sessionReadOnly:
+                parentReadOnly ||
+                (parentSourceRun.roleCapability === 'read_only' && !parentHasActiveWritableRole),
+            }) || this.deps.conversations.readRunTriggerOriginReadOnly(parentSourceRun.id)
+          : childReadOnly
+        const pauseForPrivilege = crossSessionReadOnlyEscalation({
+          sourceReadOnly: effectiveSourceReadOnly,
           targetReadOnly: parentReadOnly,
         })
         const parentTask = this.deps.conversations.collaboration(parentSession.id)
         const pauseForWorkflow = Boolean(
-          parentTask &&
-          parentTask.status !== 'complete' &&
-          parentTask.status !== 'running' &&
-          !parentTask.ending,
+          parentTask && parentTask.status !== 'complete' && !parentTask.ending,
         )
         const pauseReason = pauseForPrivilege
           ? PAUSED_PRIVILEGE_REASON
@@ -2447,8 +2178,8 @@ export class SessionControlToolBroker {
           actionId: action.actionId,
           crossProject: childSession.projectId !== parentSession.projectId,
           hopDepth: nextHopDepth,
-          sourcePermissionMode: childPerm,
-          ...(childReadOnly ? { sourceReadOnly: true } : {}),
+          sourcePermissionMode: effectiveSourcePermission,
+          ...(effectiveSourceReadOnly ? { sourceReadOnly: true } : {}),
         }
         const delivered = this.deps.conversations.runAtomic(() => {
           if (!this.deps.conversations.claimCallerReplyActionTx(action.actionId)) {
@@ -2465,9 +2196,18 @@ export class SessionControlToolBroker {
           })
         })
         if (!delivered) continue
-        this.deps.publishPatch?.(delivered.targetPatch)
-        if (!pauseForPrivilege && !pauseForWorkflow) {
-          this.deps.scheduleTargetContinuations?.()
+        if (
+          !pauseForPrivilege &&
+          !pauseForWorkflow &&
+          delivered.deliveryStatus === 'dispatched' &&
+          this.deps.wakeTargetSession
+        ) {
+          this.deps.wakeTargetSession(parentSession.id)
+        } else {
+          this.deps.publishPatch?.(delivered.targetPatch)
+          if (!pauseForPrivilege && !pauseForWorkflow) {
+            this.deps.scheduleTargetContinuations?.()
+          }
         }
         this.notifyParentSessionsOfChildUpdate(childSession.id)
       } catch {

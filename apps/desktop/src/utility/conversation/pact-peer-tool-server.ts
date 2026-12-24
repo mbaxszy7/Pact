@@ -1497,7 +1497,7 @@ export class PactPeerToolServer {
                   name: 'send_session_message',
                   agyEnabled: allowCreateOrMessageListing,
                   description:
-                    'Deliver a cross-session message to another Pact root session Lead (coalesces up to 4 queued messages; optional delivery "auto"|"queue"|"steer" and replyToCaller). Main Lead only (<= 3/turn, max hop depth 2).',
+                    'Deliver a cross-session message to another Pact root session Lead (defaults to delivery "auto": dispatches immediately when idle with per-turn permission clamping, live-steers compatible active turns, or queues for the next turn; coalesces up to 4 queued messages; optional replyToCaller). Main Lead only (<= 3/turn, max hop depth 2).',
                   inputSchema: sendSessionMessageToolInputSchema.toJSONSchema(),
                   annotations: {
                     readOnlyHint: false,

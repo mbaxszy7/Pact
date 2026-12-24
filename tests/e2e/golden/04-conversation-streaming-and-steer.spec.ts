@@ -372,3 +372,173 @@ test('attaches images, delivers exact bytes to Lead, opens Gallery, and persists
     await fixture.dispose()
   }
 })
+
+test('Cross-session send_session_message dispatches directly with per-turn clamping on idle full target and live-steers busy ask target via default auto', async () => {
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    claudeConversation: 'scheduling',
+    codexAppServer: 'scheduling',
+  })
+  let app: ElectronApplication | undefined
+  try {
+    const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+    const now = new Date().toISOString()
+    const projectA = randomUUID()
+    const projectB = randomUUID()
+    const projectC = randomUUID()
+    const sessionA = randomUUID()
+    const sessionB = randomUUID()
+    const sessionC = randomUUID()
+    try {
+      db.projectCatalogRepository.add({
+        id: projectA,
+        name: 'Cross Send A',
+        directoryPath: await fixture.createProjectDirectory('cross-send-a'),
+        kind: 'git',
+        createdAt: now,
+      })
+      db.projectCatalogRepository.add({
+        id: projectB,
+        name: 'Cross Send B',
+        directoryPath: await fixture.createProjectDirectory('cross-send-b'),
+        kind: 'git',
+        createdAt: now,
+      })
+      db.projectCatalogRepository.add({
+        id: projectC,
+        name: 'Cross Send C',
+        directoryPath: await fixture.createProjectDirectory('cross-send-c'),
+        kind: 'git',
+        createdAt: now,
+      })
+      db.sessionRepository.create(
+        { id: sessionA, projectId: projectA, title: 'Sender Ask', createdAt: now },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          permissionMode: 'ask',
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+      db.sessionRepository.create(
+        { id: sessionB, projectId: projectB, title: 'Idle Target Full', createdAt: now },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          permissionMode: 'full',
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+        null,
+        undefined,
+        undefined,
+        { confirmedFullAccess: true },
+      )
+      db.sessionRepository.create(
+        { id: sessionC, projectId: projectC, title: 'Busy Target Ask', createdAt: now },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          permissionMode: 'ask',
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+    } finally {
+      db.close()
+    }
+
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+
+    // 1. ask Session A -> idle full Session B: executes directly without pausing in Queue, clamped to 'ask'.
+    await page.getByRole('button', { name: 'Sender Ask', exact: true }).click()
+    const composer = page.getByRole('combobox', { name: 'Message', exact: true })
+    await composer.fill(`[pact-test:send-session:${sessionB}]`)
+    await composer.press('Enter')
+    await expect(page.getByText('Dispatched cross-session ping.', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(async (id) => {
+            const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+            const res = await bridge.getConversation({ scope: 'messages', sessionId: id })
+            const settingsRes = await bridge.getSessionSettings(id)
+            if (!res.ok || res.value.scope !== 'messages') return { text: '', perm: '' }
+            const reply = res.value.messages.find(
+              (entry) =>
+                entry.kind === 'complete' &&
+                entry.message.role === 'assistant' &&
+                entry.message.content.includes('Cross-session target replied.'),
+            )
+            return {
+              text: reply?.kind === 'complete' ? reply.message.content : '',
+              perm: res.value.header.latestRun?.permissionMode ?? '',
+              savedPerm: settingsRes.ok
+                ? (settingsRes.value.session.settings.lead.permissionMode ?? '')
+                : '',
+              queueState: res.value.header.queue?.input?.state ?? '',
+            }
+          }, sessionB),
+        { timeout: 30_000 },
+      )
+      .toMatchObject({
+        text: 'Cross-session target replied.',
+        perm: 'ask',
+        savedPerm: 'full',
+        queueState: '',
+      })
+
+    // 2. Start held turn on ask Session C, then send from ask Session A omitting delivery (defaults to 'auto').
+    await page.locator(`[data-session-menu="${sessionC}"] > button`).first().click()
+    await composer.fill('[pact-test:hold:busy-c]')
+    await composer.press('Enter')
+
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(async (id) => {
+            const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+            const res = await bridge.getConversation({ scope: 'messages', sessionId: id })
+            if (!res.ok || res.value.scope !== 'messages') return ''
+            return res.value.header.latestRun?.dispatchPhase ?? ''
+          }, sessionC),
+        { timeout: 30_000 },
+      )
+      .toBe('accepted')
+
+    await page.locator(`[data-session-menu="${sessionA}"] > button`).first().click()
+    await composer.fill(`[pact-test:send-session:${sessionC}]`)
+    await composer.press('Enter')
+
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(
+            async ({ senderId, targetId }) => {
+              const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+              const res = await bridge.getConversation({ scope: 'messages', sessionId: senderId })
+              if (!res.ok || res.value.scope !== 'messages') return ''
+              const action = res.value.sessionControlActions?.find(
+                (entry) => entry.targetSessionId === targetId,
+              )
+              return action?.summary.deliveryStatus ?? ''
+            },
+            { senderId: sessionA, targetId: sessionC },
+          ),
+        { timeout: 30_000 },
+      )
+      .toBe('steered')
+
+    await writeFile(join(fixture.directory, 'release-busy-c'), 'ready')
+    await page.locator(`[data-session-menu="${sessionC}"] > button`).first().click()
+    await expect(page.getByText('Cross-session ping [pact-test:pong]')).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect(page.getByText('Held turn settled busy-c', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+  } finally {
+    await writeFile(join(fixture.directory, 'release-busy-c'), 'ready').catch(() => undefined)
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})

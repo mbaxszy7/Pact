@@ -1194,7 +1194,10 @@ export class AgySessionBootstrapper {
       if (oldestKey !== undefined) this.runtime.sessionModes.delete(oldestKey)
     }
     const currentModeId = reportedModeId ?? 'default'
-    const initialNonPlanModeId = currentModeId !== 'plan' ? currentModeId : 'default'
+    const initialNonPlanModeId =
+      currentModeId !== 'plan' && (isFreshSession || currentModeId !== 'auto')
+        ? currentModeId
+        : 'default'
     // A session/load after cache eviction can echo a sticky override. Only a fresh
     // session/new descriptor establishes trusted native default model/effort baselines.
     const modelFamily = configOptions.find((option) => option.id === 'model')?.currentValue
@@ -1344,10 +1347,26 @@ export class AgySessionBootstrapper {
       return
     }
 
-    if (permissionMode === 'native' || permissionMode === 'full') {
+    if (permissionMode === 'full') {
       if (
         needsPlanRetirement ||
-        (permissionMode === 'native' && sessionState.enteredAutoModeByPact)
+        sessionState.enteredAutoModeByPact ||
+        sessionState.currentModeId === 'auto' ||
+        descriptor.currentModeId === 'auto'
+      ) {
+        await this.setAndConfirmSessionMode(connection, sessionId, 'default', signal, drainOptions)
+        sessionState.currentModeId = 'default'
+        sessionState.enteredAutoModeByPact = false
+        sessionState.enteredPlanModeByPact = false
+      }
+      return
+    }
+
+    if (permissionMode === 'native') {
+      if (
+        needsPlanRetirement ||
+        sessionState.enteredAutoModeByPact ||
+        (sessionState.currentModeId === 'auto' && sessionState.initialNonPlanModeId !== 'auto')
       ) {
         const restoreMode = sessionState.initialNonPlanModeId || 'default'
         await this.setAndConfirmSessionMode(

@@ -135,6 +135,7 @@ export {
   querySessionControlList,
   querySessionControlRead,
   readRunTriggerOriginHopDepth,
+  readRunTriggerOriginReadOnly,
   recordSessionControlAction,
   resolveLeadHandoffProposalRow,
   saveLeadHandoffProposal,

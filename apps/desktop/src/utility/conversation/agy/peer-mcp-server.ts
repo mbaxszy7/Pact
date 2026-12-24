@@ -1002,7 +1002,7 @@ export class AgyRunMcpServer {
       tools.push({
         name: 'send_session_message',
         description:
-          'Deliver a cross-session message to another existing active root Pact session Lead (coalesces up to 4 queued messages; optional delivery "auto"|"queue"|"steer" and replyToCaller for a read-only completion receipt; queued for user review if the target has higher privileges). Max 3 sends per turn.',
+          'Deliver a cross-session message to another existing active root Pact session Lead (defaults to delivery "auto": dispatches immediately when idle with per-turn permission clamping, live-steers compatible active turns, or queues for the next turn; coalesces up to 4 queued messages; optional replyToCaller for a read-only completion receipt; queued for user review only for pure read-only sources targeting writable sessions or active workflows). Max 3 sends per turn.',
         inputSchema: sendSessionMessageToolInputSchema.toJSONSchema(),
       })
     }

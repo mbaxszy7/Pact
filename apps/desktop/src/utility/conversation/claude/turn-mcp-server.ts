@@ -1096,7 +1096,7 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
             ),
             tool(
               'send_session_message',
-              'Deliver a cross-session message to another Pact root session Lead (coalesces up to 4 queued messages; optional delivery "auto"|"queue"|"steer" for non-workflow turns and replyToCaller for read-only completion receipt). Main Lead only (<= 3/turn, max hop depth 2).',
+              'Deliver a cross-session message to another Pact root session Lead (defaults to delivery "auto": dispatches immediately when idle with per-turn permission clamping, live-steers compatible active turns, or queues for the next turn; coalesces up to 4 queued messages; optional replyToCaller for read-only completion receipt). Main Lead only (<= 3/turn, max hop depth 2).',
               sendSessionMessageToolInputShape,
               async (raw, extra) => {
                 const port = currentInput().host?.sessionControl

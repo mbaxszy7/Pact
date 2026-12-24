@@ -367,6 +367,7 @@ export class ConversationRuntimeCore {
       publishPatch: (patch) => this.publish(patch),
       publishCatalogPush: (event) => this.publishSessionCatalogPush(event),
       scheduleTargetContinuations: () => this.collaboration?.schedulePendingRoutedContinuations(),
+      wakeTargetSession: (sessionId) => this.collaboration?.wakeSession(sessionId),
       hasActiveSessionWork: (sessionId) =>
         this.gate.hasSessionOperation(sessionId, { includeBackground: true }),
       canSteerTarget: (sessionId) => this.sendAndSteer?.canLiveSteerSession(sessionId) ?? false,
