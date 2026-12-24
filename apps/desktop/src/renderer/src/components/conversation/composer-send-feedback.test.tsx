@@ -409,286 +409,310 @@ describe('Module 2 Frontend: Composer 150ms anti-flicker spinner & double-submit
     }
   })
 
-  it('R11: projects same-key optimistic user row + Preparing… placeholder and deduplicates seamlessly when authoritative message arrives', async () => {
-    const { projectConversationTranscriptRows } = await import('./transcript-row-projection.js')
-    const clientMessageId = '55555555-5555-4555-8555-555555555555'
-    const sessionId = '11111111-1111-4111-8111-111111111111'
-    const pending = {
-      kind: 'message' as const,
-      operationId: 'op-1',
-      clientMessageId,
-      content: 'Optimize baseline snapshot',
-      composerSnapshot: 'Optimize baseline snapshot',
-      sourceDocument: { text: 'Optimize baseline snapshot' },
-      imageIds: [],
-      commentIds: [],
-      expectedCommentsRevision: 0,
-      optimistic: {
-        createdAt: '2026-12-24T00:00:00.000Z',
-        targetAgentId: 'agy' as const,
-        showAgentPlaceholder: true,
-      },
-    }
-
-    // 1. Pre-ACK: appends same-key user row (`message:${clientMessageId}`) + preparing agent row.
-    const preAckRows = projectConversationTranscriptRows({
-      snapshot: undefined,
-      messageMeta: undefined,
-      sourceMessageId: undefined,
-      runArtifacts: undefined,
-      activeRun: undefined,
-      activeRunHasMessage: false,
-      runsById: new Map(),
-      isSideChat: false,
-      workflowRestartPaused: false,
-      hasNewerHistory: false,
-      optimisticSubmission: pending,
-      leadAgentId: 'agy',
-    })
-    expect(preAckRows).toHaveLength(2)
-    expect(preAckRows[0]?.key).toBe(`message:${clientMessageId}`)
-    expect(preAckRows[0]?.optimistic).toBe(true)
-    expect(preAckRows[0]?.message?.content).toBe('Optimize baseline snapshot')
-    expect(preAckRows[1]?.key).toBe(`reply:${clientMessageId}:agy:optimistic`)
-    expect(preAckRows[1]?.optimistic).toBe(true)
-    expect(preAckRows[1]?.run?.preparing).toBe(true)
-
-    // 2. When viewing older history (`hasNewerHistory: true`), optimistic rows are NOT projected.
-    const historicalRows = projectConversationTranscriptRows({
-      snapshot: undefined,
-      messageMeta: undefined,
-      sourceMessageId: undefined,
-      runArtifacts: undefined,
-      activeRun: undefined,
-      activeRunHasMessage: false,
-      runsById: new Map(),
-      isSideChat: false,
-      workflowRestartPaused: false,
-      hasNewerHistory: true,
-      optimisticSubmission: pending,
-      leadAgentId: 'agy',
-    })
-    expect(historicalRows).toHaveLength(0)
-
-    // 3. Once authoritative message with the same clientMessageId lands, zero duplicate rows exist!
-    const postAckRows = projectConversationTranscriptRows({
-      snapshot: {
+  it.each(['claude', 'codex', 'agy'] as const)(
+    'R01/R02/R03 (%s): keeps Turn 2+ AgentRun continuously active across started.patch, pre-session.started phases, and streaming, while releasing on ended/recovery_required',
+    async (agentId) => {
+      const [{ resolveActiveConversationRun }, { projectConversationTranscriptRows }] =
+        await Promise.all([
+          import('./conversation-view-helpers.js'),
+          import('./transcript-row-projection.js'),
+        ])
+      const sessionId = '11111111-1111-4111-8111-111111111111'
+      const u1Id = '22222222-2222-4222-8222-222222222221'
+      const a1Id = '22222222-2222-4222-8222-222222222222'
+      const run1Id = '33333333-3333-4333-8333-333333333331'
+      const u2Id = '22222222-2222-4222-8222-222222222223'
+      const a2Id = '22222222-2222-4222-8222-222222222224'
+      const run2Id = '33333333-3333-4333-8333-333333333332'
+      const now1 = '2026-12-24T00:00:00.000Z'
+      const now2 = '2026-12-24T00:01:00.000Z'
+      const session: CollaborationSession = {
+        ...makeSession(sessionId),
+        settings: {
+          lead: {
+            agentId,
+            model: null,
+            effort: null,
+            speed: 'native',
+            capability: 'write',
+            permissionMode: 'ask',
+          },
+          roles: [defaultBuiltInSessionAdvisorRole(agentId === 'codex' ? 'claude' : 'codex')],
+        },
+      }
+      const u1 = {
+        id: u1Id,
         sessionId,
-        session: makeSession(sessionId),
+        role: 'user' as const,
+        content: `Turn 1 for ${agentId}`,
+        contentRevision: 0,
+        state: 'complete' as const,
+        sequence: 0,
+        createdAt: now1,
+        updatedAt: now1,
+      }
+      const a1 = {
+        id: a1Id,
+        sessionId,
+        runId: run1Id,
+        replyToMessageId: u1Id,
+        role: 'assistant' as const,
+        agentId,
+        roleId: 'builtin:lead',
+        content: `Turn 1 reply from ${agentId}`,
+        contentRevision: 1,
+        state: 'complete' as const,
+        sequence: 1,
+        createdAt: now1,
+        updatedAt: now1,
+      }
+      const run1 = {
+        id: run1Id,
+        sessionId,
+        userMessageId: u1Id,
+        agentId,
+        roleId: 'builtin:lead',
+        rolePersistence: 'persistent' as const,
+        contextMode: 'incremental_handoff' as const,
+        status: 'completed' as const,
+        dispatchPhase: 'ended' as const,
+        nativeOutcome: 'completed' as const,
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        nativeSessionId: `native-${agentId}-1`,
+        bindingGeneration: 1,
+        createdAt: now1,
+        updatedAt: now1,
+      }
+      const turn1ReadyContext = {
+        sessionId,
+        agentId,
+        roleId: 'builtin:lead',
+        nativeSessionId: `native-${agentId}-1`,
+        bindingGeneration: 1,
+        lastRunId: run1Id,
+        state: 'active' as const,
+        continuationState: 'ready' as const,
+        updatedAt: now1,
+      }
+      const makeSnapshot = (overrides: {
+        messages: import('@pact/contracts').ConversationMessage[]
+        runs: import('@pact/contracts').AgentRun[]
+        nativeContexts: import('@pact/contracts').NativeAgentContext[]
+      }): import('./conversation-window').ConversationViewProjection => ({
+        sessionId,
+        session,
         draftComments: [],
         commentsRevision: 0,
-        messages: [
-          {
-            id: clientMessageId,
-            sessionId,
-            role: 'user',
-            content: 'Optimize baseline snapshot',
-            contentRevision: 0,
-            state: 'complete',
-            sequence: 1,
-            createdAt: '2026-12-24T00:00:00.000Z',
-            updatedAt: '2026-12-24T00:00:00.000Z',
-          },
-        ],
-        runs: [],
         activities: [],
-        nativeContexts: [],
         delegations: [],
         sessionControlActions: [],
-        observation: { incarnation: '11111111-1111-4111-8111-111111111111', sequence: 1 },
-      },
-      messageMeta: undefined,
-      sourceMessageId: undefined,
-      runArtifacts: undefined,
-      activeRun: undefined,
-      activeRunHasMessage: false,
-      runsById: new Map(),
-      isSideChat: false,
-      workflowRestartPaused: false,
-      hasNewerHistory: false,
-      optimisticSubmission: pending,
-      leadAgentId: 'agy',
-    })
-    const matchingUserRows = postAckRows.filter((row) => row.message?.id === clientMessageId)
-    expect(matchingUserRows).toHaveLength(1)
-    expect(matchingUserRows[0]?.key).toBe(`message:${clientMessageId}`)
-    expect(matchingUserRows[0]?.optimistic).toBeUndefined()
-  })
+        observation: { incarnation: sessionId, sequence: 1 },
+        ...overrides,
+      })
 
-  it('review-final F1: discards IME composition started during readOnly optimistic mask and restores draft without overwrite on send failure', async () => {
-    stubLocale('en')
-    const prevRect = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect')
-    Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
-      configurable: true,
-      value: () => new DOMRect(0, 0, 0, 16),
-    })
-    try {
-      const { ComposerEditor } = await import('./ComposerEditor')
-      const onChange = vi.fn<() => boolean>(() => true)
-      const editorRef = createRef<import('./ComposerEditor').ComposerEditorHandle>()
-      const emptyMasked = { text: '', skills: [] }
-      const restoredDraft = { text: 'Original unsent draft', skills: [] }
+      // 1. After Turn 1 settles, no foreground run is active.
+      const settledTurn1 = makeSnapshot({
+        messages: [u1, a1],
+        runs: [run1],
+        nativeContexts: [turn1ReadyContext],
+      })
+      expect(resolveActiveConversationRun(settledTurn1, run1)).toBeUndefined()
+      expect(
+        projectConversationTranscriptRows({
+          snapshot: settledTurn1,
+          messageMeta: undefined,
+          sourceMessageId: undefined,
+          runArtifacts: undefined,
+          activeRun: undefined,
+          activeRunHasMessage: false,
+          runsById: new Map([[run1.id, run1]]),
+          isSideChat: false,
+          workflowRestartPaused: false,
+          hasNewerHistory: false,
+        }),
+      ).toHaveLength(2)
 
-      const { container, rerender } = render(
-        <LocaleProvider>
-          <ComposerEditor
-            value={emptyMasked}
-            disabled={false}
-            readOnly
-            placeholder="Message..."
-            onChange={onChange}
-            onCursor={noop}
-            onKeyDown={noop}
-            onSkillOpen={noop}
-            onNotice={noop}
-            editorRef={editorRef}
-            expanded={false}
-          />
-        </LocaleProvider>,
-      )
+      // 2. Turn 2 started.patch arrives (~20ms) while nativeContexts STILL holds Turn 1's ready cursor.
+      const u2 = {
+        id: u2Id,
+        sessionId,
+        role: 'user' as const,
+        content: `Turn 2 for ${agentId}`,
+        contentRevision: 0,
+        state: 'complete' as const,
+        sequence: 2,
+        createdAt: now2,
+        updatedAt: now2,
+      }
+      const run2Starting = {
+        ...run1,
+        id: run2Id,
+        userMessageId: u2Id,
+        status: 'starting' as const,
+        preparing: true as const,
+        dispatchPhase: undefined,
+        nativeOutcome: undefined,
+        nativeSessionId: undefined,
+        createdAt: now2,
+        updatedAt: now2,
+      }
+      const expectedReplyKey = `reply:${u2Id}:${agentId}:${run2Id}`
 
-      const host = container.querySelector<HTMLElement>('[contenteditable="true"]')!
-      expect(host).toBeTruthy()
-      host.focus()
-
-      // User starts CJK/IME composition while readOnly mask is active during in-flight send.
-      fireEvent.compositionStart(host)
-      host.textContent = 'ni'
-      fireEvent.input(host)
-
-      // Send fails while composing -> readOnly clears and external value reverts to original draft.
-      rerender(
-        <LocaleProvider>
-          <ComposerEditor
-            value={restoredDraft}
-            disabled={false}
-            readOnly={false}
-            placeholder="Message..."
-            onChange={onChange}
-            onCursor={noop}
-            onKeyDown={noop}
-            onSkillOpen={noop}
-            onNotice={noop}
-            editorRef={editorRef}
-            expanded={false}
-          />
-        </LocaleProvider>,
-      )
-
-      // IME commits preedit -> MUST discard preedit and re-project restored draft without calling onChange!
-      fireEvent.compositionEnd(host)
-      expect(onChange).not.toHaveBeenCalled()
-      expect(host.textContent).toBe('Original unsent draft')
-      expect(editorRef.current?.document().text).toBe('Original unsent draft')
-    } finally {
-      if (prevRect) Object.defineProperty(Range.prototype, 'getBoundingClientRect', prevRect)
-      else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect')
-    }
-  })
-
-  it('review-final F2: keeps returned-input Restore/Dismiss buttons and @/image buttons disabled while sending, and projects explicit agent route crest', async () => {
-    stubLocale('en')
-    const { projectConversationTranscriptRows } = await import('./transcript-row-projection')
-    const sessionId = '11111111-1111-4111-8111-111111111111'
-    const clientMessageId = '33333333-3333-4333-8333-333333333333'
-
-    // 1. Explicit non-Lead agent route projects the targeted agent crest, not Lead.
-    const rows = projectConversationTranscriptRows({
-      snapshot: undefined,
-      messageMeta: undefined,
-      sourceMessageId: undefined,
-      runArtifacts: undefined,
-      activeRun: undefined,
-      activeRunHasMessage: false,
-      runsById: new Map(),
-      isSideChat: false,
-      workflowRestartPaused: false,
-      hasNewerHistory: false,
-      optimisticSubmission: {
-        kind: 'message',
-        sourceDocument: { text: 'Route directly to Codex', skills: [] },
-        imageIds: [],
-        composerRevision: 1,
-        routeIntent: 'explicit',
-        operationId: '44444444-4444-4444-8444-444444444444',
-        content: 'Route directly to Codex',
-        composerSnapshot: 'Route directly to Codex',
-        commentIds: [],
-        expectedCommentsRevision: 0,
-        clientMessageId,
-        route: { type: 'agent', agentId: 'codex' },
-        optimistic: {
-          createdAt: '2026-12-24T00:00:00.000Z',
-          targetAgentId: 'codex',
-          showAgentPlaceholder: true,
+      // Verify Turn 2 across started.patch, pre-session.started updates (model resolved / early turn.started),
+      // session.started, turn.started, and streaming text.delta with ZERO missing frames and same React key.
+      const preSessionPhases: Array<{
+        label: string
+        run: import('@pact/contracts').AgentRun
+        context: import('@pact/contracts').NativeAgentContext
+      }> = [
+        { label: 'started.patch', run: run2Starting, context: turn1ReadyContext },
+        {
+          label: 'pre-session model resolved',
+          run: { ...run2Starting, model: 'test-model' },
+          context: turn1ReadyContext,
         },
-      },
-      leadAgentId: 'claude',
-    })
-    expect(rows).toHaveLength(2)
-    expect(rows[1]?.run?.agentId).toBe('codex')
+        {
+          label: 'pre-session early turn.started',
+          run: {
+            ...run2Starting,
+            status: 'running',
+            dispatchPhase: 'accepted',
+            preparing: undefined,
+          },
+          context: turn1ReadyContext,
+        },
+        {
+          label: 'session.started',
+          run: { ...run2Starting, status: 'running', nativeSessionId: `native-${agentId}-1` },
+          context: { ...turn1ReadyContext, lastRunId: run2Id, continuationState: 'responding' },
+        },
+        {
+          label: 'turn.started',
+          run: {
+            ...run2Starting,
+            status: 'running',
+            dispatchPhase: 'accepted',
+            preparing: undefined,
+            nativeSessionId: `native-${agentId}-1`,
+          },
+          context: { ...turn1ReadyContext, lastRunId: run2Id, continuationState: 'responding' },
+        },
+      ]
 
-    // 2. While sending, Restore/Dismiss on returnedInput and @/image toolbar buttons stay disabled.
-    const baseProps = makeComposerProps({
-      sending: true,
-      composer: '',
-      editorValue: { text: '', skills: [] },
-      onTriggerMention: noop,
-      onChooseComposerImages: asyncVoidMock(),
-    })
-    render(
-      <LocaleProvider>
-        <ComposerIsland
-          {...baseProps}
-          history={{
-            ...baseProps.history,
-            window: {
-              view: {
-                sessionId,
-                session: makeSession(sessionId),
-                draftComments: [],
-                commentsRevision: 0,
-                messages: [],
-                runs: [],
-                activities: [],
-                nativeContexts: [],
-                delegations: [],
-                sessionControlActions: [],
-                observation: {
-                  incarnation: '11111111-1111-4111-8111-111111111111',
-                  sequence: 1,
-                },
-                rebuildInputRecovery: {
-                  operationId: '55555555-5555-4555-8555-555555555555',
-                  agentId: 'claude',
-                  messageId: '66666666-6666-4666-8666-666666666666',
-                  bindingGeneration: 1,
-                  state: 'pending',
-                  route: { type: 'agent', agentId: 'claude' },
-                  commentIds: [],
-                },
-              },
-              messageMeta: {},
-              activityMeta: {},
-              activityBodyResync: {},
-              activitySegments: {},
-              activitySegmentClock: 0,
-              sentCommentsByMessage: {},
-              loadedCommentMessageIds: {},
-              hasOlder: false,
-              hasNewer: false,
-            },
-          }}
-        />
-      </LocaleProvider>,
-    )
-    expect(
-      screen.getByRole<HTMLButtonElement>('button', { name: /Restore to input/iu }).disabled,
-    ).toBe(true)
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: /Dismiss/iu }).disabled).toBe(true)
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: /Mention/iu }).disabled).toBe(true)
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: /Add images/iu }).disabled).toBe(
-      true,
-    )
-  })
+      for (const phase of preSessionPhases) {
+        const snap = makeSnapshot({
+          messages: [u1, a1, u2],
+          runs: [run1, phase.run],
+          nativeContexts: [phase.context],
+        })
+        const active = resolveActiveConversationRun(snap, phase.run)
+        expect(active?.id, `activeRun missing during ${phase.label}`).toBe(run2Id)
+        const rows = projectConversationTranscriptRows({
+          snapshot: snap,
+          messageMeta: undefined,
+          sourceMessageId: undefined,
+          runArtifacts: undefined,
+          activeRun: active,
+          activeRunHasMessage: false,
+          runsById: new Map([
+            [run1.id, run1],
+            [phase.run.id, phase.run],
+          ]),
+          isSideChat: false,
+          workflowRestartPaused: false,
+          hasNewerHistory: false,
+        })
+        expect(rows, `row count mismatch during ${phase.label}`).toHaveLength(4)
+        expect(rows[3]?.key).toBe(expectedReplyKey)
+        expect(rows[3]?.run?.id).toBe(run2Id)
+      }
+
+      // 3. First non-empty streaming delta keeps the exact same React key (zero remount!).
+      const a2Streaming = {
+        id: a2Id,
+        sessionId,
+        runId: run2Id,
+        replyToMessageId: u2Id,
+        role: 'assistant' as const,
+        agentId,
+        roleId: 'builtin:lead',
+        content: `Turn 2 streaming from ${agentId}`,
+        contentRevision: 1,
+        state: 'streaming' as const,
+        sequence: 3,
+        createdAt: now2,
+        updatedAt: now2,
+      }
+      const run2Streaming = {
+        ...run2Starting,
+        status: 'running' as const,
+        dispatchPhase: 'accepted' as const,
+        preparing: undefined,
+        nativeSessionId: `native-${agentId}-1`,
+      }
+      const streamingSnap = makeSnapshot({
+        messages: [u1, a1, u2, a2Streaming],
+        runs: [run1, run2Streaming],
+        nativeContexts: [
+          { ...turn1ReadyContext, lastRunId: run2Id, continuationState: 'responding' },
+        ],
+      })
+      const streamingActive = resolveActiveConversationRun(streamingSnap, run2Streaming)
+      expect(streamingActive?.id).toBe(run2Id)
+      const streamingRows = projectConversationTranscriptRows({
+        snapshot: streamingSnap,
+        messageMeta: undefined,
+        sourceMessageId: undefined,
+        runArtifacts: undefined,
+        activeRun: streamingActive,
+        activeRunHasMessage: true,
+        runsById: new Map<string, import('@pact/contracts').AgentRun>([
+          [run1.id, run1],
+          [run2Streaming.id, run2Streaming],
+        ]),
+        isSideChat: false,
+        workflowRestartPaused: false,
+        hasNewerHistory: false,
+      })
+      expect(streamingRows).toHaveLength(4)
+      expect(streamingRows[3]?.key).toBe(expectedReplyKey)
+      expect(streamingRows[3]?.message?.id).toBe(a2Id)
+
+      // 4. R02: Once run2's own root ends (background recording continues), activeRun releases to undefined.
+      const run2BackgroundRecording = {
+        ...run2Streaming,
+        dispatchPhase: 'ended' as const,
+        nativeOutcome: 'completed' as const,
+      }
+      expect(
+        resolveActiveConversationRun(
+          makeSnapshot({
+            messages: [u1, a1, u2, a2Streaming],
+            runs: [run1, run2BackgroundRecording],
+            nativeContexts: [
+              { ...turn1ReadyContext, lastRunId: run2Id, continuationState: 'ready' },
+            ],
+          }),
+          run2BackgroundRecording,
+        ),
+      ).toBeUndefined()
+
+      // 5. R03: Mid-run recovery_required on run2's own cursor also releases activeRun to undefined.
+      expect(
+        resolveActiveConversationRun(
+          makeSnapshot({
+            messages: [u1, a1, u2],
+            runs: [run1, run2Streaming],
+            nativeContexts: [
+              { ...turn1ReadyContext, lastRunId: run2Id, continuationState: 'recovery_required' },
+            ],
+          }),
+          run2Streaming,
+        ),
+      ).toBeUndefined()
+    },
+  )
 })

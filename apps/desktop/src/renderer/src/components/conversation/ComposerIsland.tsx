@@ -1149,7 +1149,6 @@ function InteractiveComposerIsland({
                 onDragEnter={(event) => {
                   if (
                     !composerDisabled &&
-                    !sending &&
                     !inputTakeover &&
                     event.dataTransfer.types.includes('Files')
                   ) {
@@ -1160,7 +1159,6 @@ function InteractiveComposerIsland({
                 onDragOver={(event) => {
                   if (
                     !composerDisabled &&
-                    !sending &&
                     !inputTakeover &&
                     event.dataTransfer.types.includes('Files')
                   ) {
@@ -1182,7 +1180,6 @@ function InteractiveComposerIsland({
                     event.dataTransfer.files.length &&
                     onAddComposerImages &&
                     !composerDisabled &&
-                    !sending &&
                     !inputTakeover
                   ) {
                     event.preventDefault()
@@ -1259,7 +1256,6 @@ function InteractiveComposerIsland({
                             type="button"
                             className="cursor-pointer rounded-control px-2 py-1 text-primary hover:bg-surface-muted disabled:cursor-default disabled:opacity-40"
                             disabled={Boolean(
-                              sending ||
                               composer ||
                               hasDecisionAnswers(history.decisionDraft) ||
                               composerImages.length ||
@@ -1279,7 +1275,7 @@ function InteractiveComposerIsland({
                             <button
                               type="button"
                               className="cursor-pointer rounded-control px-2 py-1 hover:bg-surface-muted disabled:cursor-default disabled:opacity-40"
-                              disabled={Boolean(sending || history.restoringInput)}
+                              disabled={Boolean(history.restoringInput)}
                               onClick={() => void history.discardReturnedInput?.()}
                             >
                               {t('terminal.dismiss')}
@@ -1368,7 +1364,6 @@ function InteractiveComposerIsland({
                               : t('conversation.composer.placeholder_paused')
                     }
                     disabled={composerDisabled || inputTakeover}
-                    readOnly={sending}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
                         event.preventDefault()
@@ -2016,7 +2011,7 @@ function InteractiveComposerIsland({
                       className="pact-pressable grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-surface-muted hover:text-primary disabled:cursor-default disabled:opacity-40"
                       aria-label={t('conversation.composer.mention_button_aria')}
                       title={t('conversation.composer.mention_button_aria')}
-                      disabled={composerDisabled || sending || inputTakeover}
+                      disabled={composerDisabled || inputTakeover}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={onTriggerMention}
                     >
@@ -2030,7 +2025,7 @@ function InteractiveComposerIsland({
                       className="pact-pressable grid size-8 shrink-0 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-surface-muted hover:text-primary disabled:cursor-default disabled:opacity-40"
                       aria-label={t('conversation.composer.add_images_aria')}
                       title={t('conversation.composer.add_images_title')}
-                      disabled={composerDisabled || sending || choosingImages}
+                      disabled={composerDisabled || choosingImages}
                       aria-busy={choosingImages}
                       onClick={() => void onChooseComposerImages()}
                     >

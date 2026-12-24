@@ -14,12 +14,7 @@ import {
   type WheelEvent,
 } from 'react'
 
-import type {
-  AgentRun,
-  ConversationDisplayOrder,
-  MessageCommentAnchor,
-  RuntimeAgentId,
-} from '@pact/contracts'
+import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@pact/contracts'
 
 import {
   compareConversationDisplayOrder,
@@ -28,7 +23,6 @@ import {
   conversationMessageOrder,
 } from '@pact/contracts'
 
-import type { PendingSubmission } from './conversation-draft-helpers'
 import type { ConversationViewProjection } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
 import type { ConversationHistoryControls } from './useConversation'
@@ -125,8 +119,6 @@ export interface UseConversationTranscriptVirtualizerOptions {
   readonly dismissCommentNavigation: () => void
   readonly isNavigationApplied: (navigation: ConversationMessageNavigation) => boolean
   readonly markNavigationApplied: (navigation: ConversationMessageNavigation) => void
-  readonly optimisticSubmission?: PendingSubmission | undefined
-  readonly leadAgentId?: RuntimeAgentId | undefined
 }
 
 /**
@@ -156,8 +148,6 @@ export function useConversationTranscriptVirtualizer(
     dismissCommentNavigation,
     isNavigationApplied,
     markNavigationApplied,
-    optimisticSubmission,
-    leadAgentId,
   } = options
 
   const [copyFeedback, setCopyFeedback] = useState<
@@ -288,7 +278,7 @@ export function useConversationTranscriptVirtualizer(
   }, [snapshot?.messages])
 
   const tailMessage = snapshot?.messages.at(-1)
-  const scrollVersion = `${tailMessage?.id ?? ''}:${tailMessage?.contentRevision ?? 0}:${tailMessage?.content.length ?? 0}:${snapshot?.messages.length ?? 0}:${snapshot?.activities.length ?? 0}:${snapshot?.runs.length ?? 0}:${loading}:${optimisticSubmission?.clientMessageId ?? ''}`
+  const scrollVersion = `${tailMessage?.id ?? ''}:${tailMessage?.contentRevision ?? 0}:${tailMessage?.content.length ?? 0}:${snapshot?.messages.length ?? 0}:${snapshot?.activities.length ?? 0}:${snapshot?.runs.length ?? 0}:${loading}`
   const residentMessages = snapshot?.messages
   const navigationMessage = messageNavigation
     ? residentMessages?.find((message) => message.id === messageNavigation.messageId)
@@ -444,8 +434,6 @@ export function useConversationTranscriptVirtualizer(
         isSideChat,
         workflowRestartPaused,
         hasNewerHistory,
-        optimisticSubmission,
-        leadAgentId,
       }),
     [
       snapshot,
@@ -458,8 +446,6 @@ export function useConversationTranscriptVirtualizer(
       isSideChat,
       workflowRestartPaused,
       hasNewerHistory,
-      optimisticSubmission,
-      leadAgentId,
     ],
   )
 

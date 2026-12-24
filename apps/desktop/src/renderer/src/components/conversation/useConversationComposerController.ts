@@ -95,7 +95,6 @@ export interface UseConversationComposerControllerOptions {
   commonComposerBlocked: boolean
   mainSyncComposerBlocked: boolean
   sending: boolean
-  optimisticMaskActive?: boolean | undefined
   responseInProgress: boolean
   backgroundWorking?: boolean | undefined
   queueEnabled: boolean
@@ -197,7 +196,6 @@ export function useConversationComposerController({
   commonComposerBlocked,
   mainSyncComposerBlocked,
   sending,
-  optimisticMaskActive = false,
   responseInProgress,
   backgroundWorking = false,
   queueEnabled,
@@ -922,7 +920,6 @@ export function useConversationComposerController({
     cursor: number,
     composing: boolean,
   ): boolean => {
-    if (optimisticMaskActive || sending) return false
     if (onComposerDocumentChange) {
       if (onComposerDocumentChange(document) === false) return false
     } else {
@@ -960,7 +957,6 @@ export function useConversationComposerController({
   }
 
   const updateComposer = (value: string, cursor: number, edits?: ComposerEdit[]): void => {
-    if (optimisticMaskActive || sending) return
     try {
       const replacements = edits ?? [
         composerDifference((composerRef.current?.document() ?? editorValue).text, value),
@@ -1155,7 +1151,7 @@ export function useConversationComposerController({
     sessionId: session.id,
     composerRef,
     editorValue,
-    composerDisabled: composerDisabled || optimisticMaskActive || sending,
+    composerDisabled,
     inputTakeover,
     mentionQuery,
     dismissMentionMenu,

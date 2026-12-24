@@ -1237,6 +1237,7 @@ export function resolveActiveConversationRun(
       (context) =>
         context.agentId === candidate.agentId &&
         (context.roleId ?? LEAD_ROLE_ID) === roleId &&
+        (context.lastRunId === candidate.id || candidate.dispatchPhase === 'ended') &&
         context.continuationState &&
         !['responding', 'waiting_user'].includes(context.continuationState),
     )
