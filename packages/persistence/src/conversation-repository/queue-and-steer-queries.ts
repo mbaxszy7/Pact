@@ -7,6 +7,7 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   CONVERSATION_PAGE_BYTES,
   CONVERSATION_PAGE_ITEMS,
+  crossSessionReadOnlyEscalation,
   crossSessionTargetExceedsSourcePrivilege,
   frozenSkillInvocationSchema,
   isActiveRunEffectivelyReadOnly,
@@ -1377,7 +1378,7 @@ export function prepareQueuedSteer(
       Boolean(run.delegationId)
     )
       throw new RunOperationConflictError('This input cannot be steered into the target execution.')
-    if (meta.originCrossSession?.sourcePermissionMode) {
+    if (meta.originCrossSession?.sourcePermissionMode || meta.originCrossSession?.sourceReadOnly) {
       const hasManualResume = Boolean(
         repo.database
           .select({ id: conversationQueueOperations.id })
@@ -1414,13 +1415,11 @@ export function prepareQueuedSteer(
           targetRow?.leadCapability === 'read_only' &&
           (targetRow.parentSessionId !== null ||
             !sessionHasActiveWritableRoleTx(repo.database, input.sessionId))
-        const sourceMode = meta.originCrossSession.sourcePermissionMode
+        const sourceMode = meta.originCrossSession.sourcePermissionMode ?? 'ask'
         const sourceReadOnly = meta.originCrossSession.sourceReadOnly === true
         const targetMode = targetRow?.leadPermissionMode ?? 'ask'
-        const targetExceeds = crossSessionTargetExceedsSourcePrivilege({
-          sourceMode,
+        const readOnlyEscalation = crossSessionReadOnlyEscalation({
           sourceReadOnly,
-          targetMode,
           targetReadOnly: sessionReadOnly,
         })
         const activeRunExceeds = crossSessionTargetExceedsSourcePrivilege({
@@ -1434,7 +1433,7 @@ export function prepareQueuedSteer(
             sessionReadOnly,
           }),
         })
-        if (targetExceeds || activeRunExceeds) {
+        if (readOnlyEscalation || activeRunExceeds) {
           throw new RunOperationConflictError(
             'Received from a lower-permission session. Resume in this session when ready.',
           )
@@ -1558,8 +1557,16 @@ export function markQueuedSteerRefused(
   operationId: string,
   reason = 'The provider did not accept this input. It remains queued.',
   provenNativeRejection = false,
+  requeueIfPrepared = false,
 ): ConversationPatch {
-  return transitionQueuedSteer(repo, operationId, 'refused', reason, provenNativeRejection)
+  return transitionQueuedSteer(
+    repo,
+    operationId,
+    'refused',
+    reason,
+    provenNativeRejection,
+    requeueIfPrepared,
+  )
 }
 
 function transitionQueuedSteer(
@@ -1568,6 +1575,7 @@ function transitionQueuedSteer(
   state: 'possibly_sent' | 'unknown' | 'refused',
   reason?: string,
   provenNativeRejection = false,
+  requeueIfPrepared = false,
 ): ConversationPatch {
   return repo.database.transaction(() => {
     const op = repo.database
@@ -1597,6 +1605,11 @@ function transitionQueuedSteer(
     const historical =
       row?.queueState === 'removed' ||
       repo.findRun(op.targetRunId)?.controlDisposition === 'abandoned'
+    const shouldRequeue =
+      state === 'refused' &&
+      requeueIfPrepared &&
+      op.state === 'prepared' &&
+      row?.queueState !== 'paused'
     repo.database
       .update(conversationQueueOperations)
       .set({ state, updatedAt: new Date().toISOString() })
@@ -1607,12 +1620,18 @@ function transitionQueuedSteer(
         .update(collaborationInputs)
         .set({
           queueState:
-            state === 'refused' ? 'paused' : state === 'unknown' ? 'unknown' : 'dispatching',
-          queueReason: reason?.slice(0, 512) ?? null,
+            state === 'refused'
+              ? shouldRequeue
+                ? 'queued'
+                : 'paused'
+              : state === 'unknown'
+                ? 'unknown'
+                : 'dispatching',
+          queueReason: shouldRequeue ? null : (reason?.slice(0, 512) ?? null),
         })
         .where(eq(collaborationInputs.id, op.inputId))
         .run()
-    if (state === 'refused' && !historical) if (!historical) advanceQueue(repo, op.sessionId)
+    if (state === 'refused' && !historical) advanceQueue(repo, op.sessionId)
     repo.nativeFact(op.targetRunId, `conversation.steer_${state}`, {
       operationId,
       inputId: op.inputId,

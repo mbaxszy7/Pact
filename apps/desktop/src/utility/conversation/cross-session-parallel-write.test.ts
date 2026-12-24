@@ -120,6 +120,7 @@ async function createPhase3Fixture(options?: {
     sessionId: string,
     runId: string,
     sourcePermissionMode: SessionPermissionMode = 'ask',
+    sourceReadOnly = false,
   ) =>
     broker.createPortForRun({
       sessionId,
@@ -131,7 +132,7 @@ async function createPhase3Fixture(options?: {
       canCreateOrMessage: true,
       canOrganize: true,
       sourcePermissionMode,
-      sourceReadOnly: false,
+      sourceReadOnly,
       isTurnActive: () => true,
     })!
 
@@ -210,12 +211,12 @@ describe('Phase 3 Cross-Session Parallel Multi-Write Return Flow', () => {
       { nativeCallId: 'send-3' },
     )
 
-    expect(res1).toMatchObject({ ok: true, deliveryStatus: 'queued_paused' })
-    expect(res2).toMatchObject({ ok: true, deliveryStatus: 'queued_paused', coalescedCount: 2 })
-    expect(res3).toMatchObject({ ok: true, deliveryStatus: 'queued_paused', coalescedCount: 3 })
+    expect(res1).toMatchObject({ ok: true, deliveryStatus: 'queued' })
+    expect(res2).toMatchObject({ ok: true, deliveryStatus: 'coalesced', coalescedCount: 2 })
+    expect(res3).toMatchObject({ ok: true, deliveryStatus: 'coalesced', coalescedCount: 3 })
     expect(res4).toMatchObject({
       ok: true,
-      deliveryStatus: 'queued_paused',
+      deliveryStatus: 'coalesced',
       coalescedCount: SESSION_CONTROL_INBOX_MAX_ITEMS,
     })
 
@@ -231,10 +232,10 @@ describe('Phase 3 Cross-Session Parallel Multi-Write Return Flow', () => {
     )
     expect(fifth).toMatchObject({ ok: false, code: 'conflict' })
 
-    // Verify coalesced queue body contains all 4 messages & origin metadata tracks coalescedCount=4.
+    // Verify coalesced queue body contains all 4 messages & origin metadata tracks minimum privilege ('ask') + coalescedCount=4.
     const received = f.db.conversationRepository.readReceivedInput(f.targetSessionId)
-    expect(received?.queueState).toBe('paused')
-    expect(received?.metadata.pauseReasonCode).toBe('cross_session_permission')
+    expect(received?.queueState).toBe('queued')
+    expect(received?.metadata.originCrossSession?.sourcePermissionMode).toBe('ask')
     expect(received?.metadata.originCrossSession?.coalescedCount).toBe(4)
     expect(received?.metadata.originCrossSession?.coalescedSources).toHaveLength(4)
     expect(received?.content).toContain('Receipt 1: auth done')
@@ -427,8 +428,8 @@ describe('Phase 3 Cross-Session Parallel Multi-Write Return Flow', () => {
     const parentAfterStop = f.db.conversationRepository.readReceivedInput(f.parentSessionId)
     expect(parentAfterStop?.metadata.originCrossSession?.coalescedCount).toBe(2)
 
-    // Monotonic privilege check: lower-privilege child (`ask`) replying to higher-privilege parent (`auto`)
-    // MUST land as `paused` (`cross_session_permission`) rather than auto-running!
+    // R05: caller_reply attributes authorization to parent's originating Run (auto/write), so even
+    // when the child was downgraded to 'ask', the requested receipt delivers directly without pausing.
     const highParentId = f.createSession('High Priv Parent', 'auto')
     const highRun = f.createLeadRun(highParentId, 'Spawn lower-priv child')
     const highPort = f.createLeadPort(highParentId, highRun.id, 'auto')
@@ -450,8 +451,10 @@ describe('Phase 3 Cross-Session Parallel Multi-Write Return Flow', () => {
     const lowChildRun = settleChild(lowChild.sessionId, 'Finished analysis.', 'completed')
     f.broker.onChildRunSettled(lowChildRun)
     const highParentReceived = f.db.conversationRepository.readReceivedInput(highParentId)
-    expect(highParentReceived?.queueState).toBe('paused')
-    expect(highParentReceived?.metadata.pauseReasonCode).toBe('cross_session_permission')
+    expect(highParentReceived?.queueState).toBe('queued')
+    expect(highParentReceived?.metadata.originCrossSession?.sourcePermissionMode).toBe('auto')
+    expect(highParentReceived?.metadata.originCrossSession?.sourceReadOnly).toBeUndefined()
+    expect(highParentReceived?.metadata.pauseReasonCode).toBeUndefined()
   })
 
   it('enforces delivery: steer / auto / queue semantics and hydrates liveTarget projections on parent session', async () => {
@@ -581,15 +584,16 @@ describe('Phase 3 Cross-Session Parallel Multi-Write Return Flow', () => {
       steerResult: false,
     })
 
-    // C2: lower-priv message paused on 'full' parent -> user resumes -> new 'full' message coalesces ->
+    // C2: read-only source message paused on writable 'full' parent -> user resumes -> new 'full' message coalesces ->
     // prior resume operation must be consumed and merged batch re-paused with sessions.queuePauseReason synced!
     const parentRun = f.createLeadRun(f.parentSessionId, 'Running full parent')
-    const askPort = f.createLeadPort(
+    const readOnlyPort = f.createLeadPort(
       f.senderASessionId,
-      f.createLeadRun(f.senderASessionId, 'Ask sender').id,
+      f.createLeadRun(f.senderASessionId, 'Read-only sender').id,
       'ask',
+      true,
     )
-    const firstMsg = await askPort.sendSessionMessage!(
+    const firstMsg = await readOnlyPort.sendSessionMessage!(
       {
         targetSessionId: f.parentSessionId,
         message: `Low-priv item 1 ${'x'.repeat(4_500)}`,

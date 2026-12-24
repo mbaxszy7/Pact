@@ -129,6 +129,7 @@ import {
   listSessionControlActionsTargetingChild,
   querySanitizedRunFailures,
   readRunTriggerOriginHopDepth,
+  readRunTriggerOriginReadOnly,
   deleteSessionControlAction,
   recordSessionControlAction,
   updateSessionControlActionDeliveryStatus,
@@ -978,12 +979,14 @@ export class ConversationRepository extends ConversationContextReader {
     operationId: string,
     reason = 'The provider did not accept this input. It remains queued.',
     provenNativeRejection = false,
+    requeueIfPrepared = false,
   ): ConversationPatch {
     return queueAndSteerQueries.markQueuedSteerRefused(
       this.host,
       operationId,
       reason,
       provenNativeRejection,
+      requeueIfPrepared,
     )
   }
 
@@ -2297,6 +2300,10 @@ export class ConversationRepository extends ConversationContextReader {
 
   readRunTriggerOriginHopDepth(sourceRunId: string): number {
     return readRunTriggerOriginHopDepth(this.host.database, sourceRunId)
+  }
+
+  readRunTriggerOriginReadOnly(sourceRunId: string): boolean {
+    return readRunTriggerOriginReadOnly(this.host.database, sourceRunId)
   }
 
   listSessionControlActionsForRuns(

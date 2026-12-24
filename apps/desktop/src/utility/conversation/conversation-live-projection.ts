@@ -3,6 +3,7 @@ import type {
   AgentRun,
   ConversationPage,
   ConversationPatch,
+  ConversationQueueState,
   RuntimeAgentId,
   SessionActivity,
   SessionCatalogPushEvent,
@@ -140,6 +141,14 @@ export class ConversationLiveProjection {
     }
   }
 
+  private decorateQueueState(
+    queue: ConversationQueueState | undefined,
+  ): ConversationQueueState | undefined {
+    if (!queue?.input || queue.input.state !== 'queued') return queue
+    if (!this.core.preparingSends.has(queue.input.id)) return queue
+    return { ...queue, input: { ...queue.input, state: 'dispatching' } }
+  }
+
   decorateLivePage(
     page: Extract<ConversationPage, { scope: 'messages' }>,
     sessionId: string,
@@ -149,6 +158,8 @@ export class ConversationLiveProjection {
     page.header.forkBlocked = this.core.gate.forkBlocked(sessionId)
     page.header.writerActiveReadOnly = this.core.writes.occupied(page.header.session.id)
     page.header.session = this.decorateSessionActivity(page.header.session)
+    const projectedQueue = this.decorateQueueState(page.header.queue)
+    if (projectedQueue) page.header.queue = projectedQueue
     this.decorateRuns(page.runs)
     this.decorateRun(page.header.latestRun)
     page.header.sessionIssues = this.sessionIssues(sessionId, page.header.nativeContexts ?? [])
@@ -160,11 +171,15 @@ export class ConversationLiveProjection {
     if (this.core.nativeObservations.size > 0) {
       patch.session = this.decorateSessionActivity(patch.session)
     }
+    const projectedQueue = this.decorateQueueState(patch.queue)
+    if (projectedQueue) patch.queue = projectedQueue
     this.decorateRuns(patch.runs)
   }
 
   decorateMetadata(patch: ConversationPatch): void {
     patch.forkBlocked = this.core.gate.forkBlocked(patch.sessionId)
+    const projectedQueue = this.decorateQueueState(patch.queue)
+    if (projectedQueue) patch.queue = projectedQueue
     if (patch.nativeContexts !== undefined) {
       patch.sessionIssues = this.sessionIssues(patch.sessionId, patch.nativeContexts)
     }

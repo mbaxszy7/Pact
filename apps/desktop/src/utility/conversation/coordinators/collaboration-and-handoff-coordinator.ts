@@ -21,11 +21,12 @@ import {
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
-  crossSessionTargetExceedsSourcePrivilege,
+  crossSessionReadOnlyEscalation,
   activeQueuedStopTarget,
   canAutoDispatchWhenQueueDisabled,
   hasAnyWritableParticipant,
   hasValidDispatchAfterStop,
+  nativeContextBusyMessageKey,
   resolveActiveRoles,
   resolveAdvisorRole,
   resolveRoleById,
@@ -604,6 +605,33 @@ export class CollaborationAndHandoffCoordinator {
     }
   }
 
+  private readonly announcedCrossSessionWaits = new Map<string, string>()
+
+  private publishQueuedCrossSessionWait(sessionId: string): void {
+    const waiting = this.core.conversations.receivedCollaborationInput(sessionId)
+    if (waiting?.queueState !== 'queued') {
+      this.announcedCrossSessionWaits.delete(sessionId)
+      return
+    }
+    const waitKey = `${waiting.id}:${waiting.queueRevision}`
+    if (this.announcedCrossSessionWaits.get(sessionId) === waitKey) return
+    try {
+      const meta: unknown = JSON.parse(waiting.metadataJson)
+      if (meta && typeof meta === 'object' && Reflect.get(meta, 'originCrossSession')) {
+        this.announcedCrossSessionWaits.delete(sessionId)
+        while (this.announcedCrossSessionWaits.size >= 256) {
+          const oldest = this.announcedCrossSessionWaits.keys().next().value
+          if (oldest === undefined) break
+          this.announcedCrossSessionWaits.delete(oldest)
+        }
+        this.announcedCrossSessionWaits.set(sessionId, waitKey)
+        this.core.publish(this.core.conversations.metadataPatch(sessionId))
+      }
+    } catch {
+      /* ignore malformed metadata during best-effort wait projection */
+    }
+  }
+
   async dispatchReceivedInput(sessionId: string): Promise<void> {
     if (this.core.recovery.reconcilePendingStopRevocation(sessionId)) return
     if (
@@ -615,6 +643,7 @@ export class CollaborationAndHandoffCoordinator {
         liveReaderIds: this.core.gate.liveReaderIds(sessionId),
       })
     ) {
+      this.publishQueuedCrossSessionWait(sessionId)
       return
     }
     if (this.core.executor.hasFailedWorkspaceFinalization(sessionId)) {
@@ -652,10 +681,13 @@ export class CollaborationAndHandoffCoordinator {
         includeBackground: true,
         allowDelegatedReaders: true,
       })
-    )
+    ) {
+      this.publishQueuedCrossSessionWait(sessionId)
       return
+    }
     this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS) {
+      this.publishQueuedCrossSessionWait(sessionId)
       return
     }
     const queue = this.core.conversations.queueState(sessionId)
@@ -707,8 +739,10 @@ export class CollaborationAndHandoffCoordinator {
     if (
       !allowDelegatedReaders &&
       this.core.gate.hasSessionOperation(sessionId, { includeBackground: true })
-    )
+    ) {
+      this.publishQueuedCrossSessionWait(sessionId)
       return
+    }
     const anchorRunForGate =
       isCrossSessionInput && input.anchorRunId === input.id
         ? undefined
@@ -829,13 +863,12 @@ export class CollaborationAndHandoffCoordinator {
     if (
       isCrossSessionInput &&
       !input.manuallyResumed &&
-      input.metadata.originCrossSession?.sourcePermissionMode
+      (input.metadata.originCrossSession?.sourcePermissionMode ||
+        input.metadata.originCrossSession?.sourceReadOnly)
     ) {
       if (
-        crossSessionTargetExceedsSourcePrivilege({
-          sourceMode: input.metadata.originCrossSession.sourcePermissionMode,
+        crossSessionReadOnlyEscalation({
           sourceReadOnly: input.metadata.originCrossSession.sourceReadOnly === true,
-          targetMode: session.settings.lead.permissionMode ?? 'ask',
           targetReadOnly: !hasAnyWritableParticipant(session.settings, {
             isSideChat: Boolean(session.parentSessionId),
           }),
@@ -1179,6 +1212,20 @@ export class CollaborationAndHandoffCoordinator {
           : explicitRole
             ? explicitRole.id
             : frozenTargetRoleId
+    // Same-checkout courtesy: wait for an active writer on the shared checkout (typically the
+    // caller session finishing its current turn) rather than launching a writable cross-session
+    // Lead silently downgraded to strictFrozenReadOnly.
+    if (
+      isCrossSessionInput &&
+      resolvedQueuedRoleId === LEAD_ROLE_ID &&
+      (session.settings.lead.capability ?? 'write') === 'write' &&
+      !input.metadata.originCrossSession?.sourceReadOnly &&
+      this.core.writes.occupied(sessionId)
+    ) {
+      this.publishQueuedCrossSessionWait(sessionId)
+      return
+    }
+    this.announcedCrossSessionWaits.delete(sessionId)
     const currentDrafts = this.core.conversations.readPage({ scope: 'drafts', sessionId })
     if (currentDrafts.scope !== 'drafts') return
     const queuedSession = this.core.sessions.find(sessionId)
@@ -1293,7 +1340,12 @@ export class CollaborationAndHandoffCoordinator {
           !latestQueued.taskId &&
           !latestQueued.metadata.originCrossSession &&
           !latestStillAllowedWhenDisabled)
-      if (queueEligibilityChanged) {
+      const transientWaitFailure =
+        result.error.code === 'AGENT_CAPACITY' ||
+        result.error.messageKey === nativeContextBusyMessageKey
+      if (transientWaitFailure) {
+        this.publishQueuedCrossSessionWait(sessionId)
+      } else if (queueEligibilityChanged) {
         // Queue settings, state, or coalesced input changed during async prep:
         // preserve the newer intent and re-evaluate eligibility instead of pausing.
         this.schedulePendingRoutedContinuations()
@@ -1314,6 +1366,11 @@ export class CollaborationAndHandoffCoordinator {
 
   private queueScanDone = false
   private workflowScanDone = false
+
+  wakeSession(sessionId: string): void {
+    if (this.core.disposed) return
+    void this.deliveryLoop.wake(sessionId)
+  }
 
   schedulePendingRoutedContinuations(continueWorkflowScan = false): void {
     if (this.core.disposed) return

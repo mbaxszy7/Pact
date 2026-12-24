@@ -10,7 +10,6 @@ import type {
   ConversationQueueEnabledInput,
   ConversationQueueReturnInput,
   ConversationSendInput,
-  FrozenSkillInvocation,
   FanoutDispatchFailure,
   RpcResult,
   RuntimeAgentId,
@@ -28,13 +27,11 @@ import {
   collaborationInputProcessing,
   collaborationTaskSchema,
   deriveRolePersistence,
-  isActiveRunEffectivelyReadOnly,
   isCollaborationOpenMode,
   isPlanReviewReplyTurn,
   LEAD_ROLE_ID,
   pactCommandRouteAllowed,
   parseComposerCommandPrefix,
-  crossSessionTargetExceedsSourcePrivilege,
   RETIRED_ALL_MENTION_ERROR,
   resolveActiveRoles,
   resolveAdvisorRole,
@@ -59,7 +56,6 @@ import type {
 
 import { buildAgentDisabledError } from '../../runtime-preparation/readiness-cache-store'
 import { assertAgySendCapacity, executionCapacityFailure } from '../adapter-capacity'
-import { isSessionEffectivelyReadOnly } from '../collaboration-prompt'
 import { persistentRoleSuffix } from '../conversation-types'
 import {
   classifyWaitAnchorRun,
@@ -84,6 +80,13 @@ import {
   noteLocalTelemetryDirectFanoutPreExecFailure,
 } from '../local-telemetry-tracker'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
+import {
+  canLiveSteerSession as canLiveSteerSessionImpl,
+  steerCrossSessionQueuedTarget as steerCrossSessionQueuedTargetImpl,
+  steerQueuedConversationMessage as steerQueuedConversationMessageImpl,
+  type CrossSessionSteerRequest,
+  type CrossSessionSteerResult,
+} from './queued-steer-runner'
 import { preflightRoleSendPrompt } from './role-delegation-prompt'
 import { resolveTerminalAttachments } from './terminal-attachment-resolver'
 type QueueAdmission = Extract<SendAdmission, { kind: 'queue' }>
@@ -803,390 +806,22 @@ export class SendAndSteerCoordinator {
       requiredInputScopeRef: authorization?.sourceManifestRef ?? undefined,
     }
   }
-  async steerCrossSessionQueuedTarget(params: {
-    readonly sessionId: string
-    readonly inputId: string
-    readonly expectedQueueRevision: number
-  }): Promise<{ readonly outcome: 'steered' | 'refused' | 'unknown' | 'conflict' }> {
-    const operationId = randomUUID()
-    const result = await this.steerQueuedConversationMessage({
-      sessionId: params.sessionId,
-      inputId: params.inputId,
-      operationId,
-      expectedRevision: params.expectedQueueRevision,
-    })
-    const remaining = this.core.conversations.receivedCollaborationInput(params.sessionId)
-    if (!remaining || remaining.id !== params.inputId) {
-      return { outcome: result.ok ? 'steered' : 'conflict' }
-    }
-    if (remaining.queueState === 'unknown') {
-      return { outcome: 'unknown' }
-    }
-    return { outcome: result.ok ? 'refused' : 'conflict' }
+  steerCrossSessionQueuedTarget(
+    params: CrossSessionSteerRequest,
+  ): Promise<CrossSessionSteerResult> {
+    return steerCrossSessionQueuedTargetImpl(this.core, params, (execution) =>
+      this.refreshExecutionInputScope(execution),
+    )
   }
   canLiveSteerSession(sessionId: string): boolean {
-    if (this.core.disposed || this.core.gate.nativeQuitSealed()) return false
-    if (this.core.conversations.archives.blocksSession(sessionId)) return false
-    const execution = this.core.activeExecutions.getActiveLead(sessionId)
-    if (!execution || execution.steering || execution.abortController.signal.aborted) return false
-    if (!execution.promptEnvelope || !execution.adapter?.steer) return false
-    const run = this.core.conversations.findRun(execution.run.id)
-    if (!run || run.status !== 'running' || run.dispatchPhase !== 'accepted') return false
-    if ((run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || run.delegationId) return false
-    if (!run.nativeSessionId || !run.nativeTurnId) return false
-    const session = this.core.sessions.find(sessionId)
-    if (!session || run.agentId !== session.settings.lead.agentId) return false
-    return this.core.nativeObservations.has(run.id)
+    return canLiveSteerSessionImpl(this.core, sessionId)
   }
-  async steerQueuedConversationMessage(
+  steerQueuedConversationMessage(
     input: ConversationQueueActionInput,
   ): Promise<RpcResult<ConversationPatch>> {
-    if (this.core.disposed) return this.core.shuttingDown()
-    if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
-    if (this.core.conversations.archives.blocksSession(input.sessionId))
-      return this.core.archiveBusy()
-    const execution = this.core.activeExecutions.foregroundForSession(input.sessionId)
-    if (execution?.steering)
-      return execution.steering.operationId === input.operationId
-        ? execution.steering.task
-        : {
-            ok: false,
-            error: { code: 'CONFLICT', message: 'A steering request is already being checked.' },
-          }
-    try {
-      const receipt = this.core.conversations.queuedSteerReceipt(input)
-      if (receipt) return { ok: true, value: receipt }
-    } catch (error) {
-      return this.core.sendFailure(error)
-    }
-    const run = execution && this.core.conversations.findRun(execution.run.id)
-    const owner = run && this.core.nativeObservations.get(run.id)
-    const adapter = execution?.adapter
-    if (run && ((run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID || run.delegationId))
-      return {
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message:
-            'Steering is only available while the Lead Agent is running. Your message remains queued.',
-        },
-      }
-    if (
-      !execution ||
-      !run?.nativeSessionId ||
-      !run.nativeTurnId ||
-      !owner ||
-      !adapter?.steer ||
-      execution.abortController.signal.aborted ||
-      !execution.promptEnvelope
+    return steerQueuedConversationMessageImpl(this.core, input, (execution) =>
+      this.refreshExecutionInputScope(execution),
     )
-      return {
-        ok: false,
-        error: {
-          code: 'CONFLICT',
-          message:
-            'The current execution cannot accept native steering. Your message remains queued.',
-        },
-      }
-    const sessionId = input.sessionId
-    const signal = execution.abortController.signal
-    const current = (): boolean =>
-      !this.core.disposed &&
-      this.core.activeExecutions.getByRunId(execution.run.id) === execution &&
-      this.core.nativeObservations.get(run.id) === owner &&
-      this.core.conversations.ownsNativeControl(run.id) &&
-      !signal.aborted
-    const work = Promise.resolve().then(async (): Promise<RpcResult<ConversationPatch>> => {
-      let prepared = false
-      const delivery = {
-        phase: 'prepared' as 'prepared' | 'possibly_sent' | 'accepted' | 'rejected',
-      }
-      let invocation: FrozenSkillInvocation | undefined
-      let revokeNewlyAuthorizedCutoffs: (() => void) | undefined
-      try {
-        const queued = this.core.conversations.readReceivedInput(sessionId)
-        if (!queued || queued.id !== input.inputId)
-          throw new RunOperationConflictError('This queued message is no longer current.')
-        const isCrossSession = Boolean(queued.metadata.originCrossSession)
-        const prefix: ComposerCommandPrefix = isCrossSession
-          ? { skills: [], argumentsStart: 0 }
-          : parseComposerCommandPrefix(queued.content, queued.metadata.skills)
-        if (
-          prefix.pact ||
-          prefix.roleSlug ||
-          (queued.metadata.targetRoleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
-          (queued.metadata.targetRoleCapability === 'read_only' &&
-            run.turnWriteAccess === 'write') ||
-          queued.metadata.route?.type === 'all' ||
-          queued.actor !== run.agentId
-        )
-          throw new RunOperationConflictError(
-            'This message must stay queued for its selected task and recipient.',
-          )
-        if (
-          isCrossSession &&
-          !queued.manuallyResumed &&
-          queued.metadata.originCrossSession?.sourcePermissionMode
-        ) {
-          const targetSession = this.core.sessions.find(sessionId)
-          const sourceMode = queued.metadata.originCrossSession.sourcePermissionMode
-          const sourceReadOnly = queued.metadata.originCrossSession.sourceReadOnly === true
-          const targetSessionReadOnly = targetSession
-            ? isSessionEffectivelyReadOnly(targetSession)
-            : false
-          const targetSettingsExceeds = crossSessionTargetExceedsSourcePrivilege({
-            sourceMode,
-            sourceReadOnly,
-            targetMode: targetSession?.settings.lead.permissionMode ?? 'ask',
-            targetReadOnly: targetSessionReadOnly,
-          })
-          const activeRunExceeds = crossSessionTargetExceedsSourcePrivilege({
-            sourceMode,
-            sourceReadOnly,
-            targetMode: run.permissionMode ?? targetSession?.settings.lead.permissionMode ?? 'ask',
-            targetReadOnly: isActiveRunEffectivelyReadOnly({
-              turnWriteAccess: run.turnWriteAccess,
-              roleId: run.roleId,
-              delegationId: run.delegationId,
-              collaborationStage: run.collaboration?.stage,
-              sessionReadOnly: targetSessionReadOnly,
-            }),
-          })
-          if (targetSettingsExceeds || activeRunExceeds) {
-            if (targetSettingsExceeds) {
-              this.core.publish(
-                this.core.conversations.pauseConversationQueue(
-                  sessionId,
-                  'Received from a lower-permission session. Resume in this session when ready.',
-                  'cross_session_permission',
-                ),
-              )
-            }
-            throw new RunOperationConflictError(
-              'Received from a lower-permission session. Resume in this session when ready.',
-            )
-          }
-        }
-        invocation = isCrossSession
-          ? undefined
-          : await this.core.skills.prepareSkillInvocation(
-              { sessionId, content: queued.content, skills: queued.metadata.skills },
-              [run.agentId],
-              signal,
-            )
-        if (execution.steering?.operationId === input.operationId)
-          execution.steering.invocation = invocation
-        if (!current())
-          throw new RunOperationConflictError('The target execution ended before steering.')
-        const attempt = this.core.conversations.prepareQueuedSteer(
-          input,
-          {
-            runId: run.id,
-            bindingGeneration: run.bindingGeneration ?? 1,
-            nativeTurnId: run.nativeTurnId!,
-            ...(run.executorId ? { executorId: run.executorId } : {}),
-          },
-          invocation,
-        )
-        if (!attempt.created)
-          return { ok: true, value: this.core.conversations.metadataPatch(sessionId) }
-        prepared = true
-        const images = this.core.conversations.resolveMessageImages(
-          sessionId,
-          queued.metadata.imageIds,
-        )
-        const envelope = this.core.contextBroker.buildPromptEnvelope({
-          sessionId,
-          message: { id: queued.id, content: queued.content },
-          comments: [],
-          handoff: undefined,
-          pendingImages: images,
-          imageOwner: undefined,
-        })
-        if (queued.metadata.originCrossSession) {
-          envelope.originCrossSession = queued.metadata.originCrossSession
-        }
-        const steerSession = this.core.sessions.find(sessionId)
-        const steerIsSideChat = Boolean(steerSession?.parentSessionId)
-        if (queued.metadata.terminalAttachments?.length) {
-          envelope.terminalAttachments = queued.metadata.terminalAttachments
-          envelope.sessionWorktreeBranch = steerSession?.worktree?.branchName ?? null
-        }
-        if (queued.inputBatchRef)
-          envelope.inputBatchRef = {
-            id: queued.inputBatchRef.id,
-            revision: queued.inputBatchRef.commentsRevision,
-            memberCount: queued.inputBatchRef.memberCount,
-          }
-        this.core.contextBroker.inlineCurrentComments(envelope, {
-          sessionId,
-          runId: run.id,
-          batchId: envelope.inputBatchRef?.id,
-        })
-        envelope.sourceGrant = { runId: run.id, grant: owner.generation }
-        envelope.targetAgentId = run.agentId
-        envelope.skillInvocation = invocation
-        envelope.collaboration = this.core.conversations.collaboration(sessionId, run.id, false)
-        envelope.collaborationAuthorization =
-          this.core.conversations.collaborationTurnAuthorization(run.id)
-        envelope.requiredInputScopeRef =
-          envelope.collaborationAuthorization?.sourceManifestRef ?? undefined
-        const { steerCutoffs, steerInjectedCutoffs } =
-          this.core.contextBroker.attachSteerCutoffSupplement({
-            sessionId,
-            userMessageId: queued.id,
-            queuedCutoffId: queued.metadata.originSideChat?.cutoffId,
-            isSideChat: steerIsSideChat,
-            run,
-            envelope,
-          })
-        const newlyAuthorizedCutoffs = steerCutoffs.length
-          ? (this.core.nativeObservations
-              .get(run.id)
-              ?.sourceReader?.authorizeCutoffs(steerCutoffs) ?? [])
-          : []
-        revokeNewlyAuthorizedCutoffs = () => {
-          if (newlyAuthorizedCutoffs.length) {
-            this.core.nativeObservations
-              .get(run.id)
-              ?.sourceReader?.revokeCutoffs(newlyAuthorizedCutoffs)
-          }
-        }
-        let steerCutoffsMarked = false
-        const markSteerCutoffs = (): void => {
-          if (
-            run.rolePersistence === 'ephemeral_cold' ||
-            steerCutoffsMarked ||
-            !steerInjectedCutoffs.length
-          )
-            return
-          const marked = this.core.conversations.markCutoffsDelivered(
-            run.sessionId,
-            run.agentId,
-            run.bindingGeneration ?? 1,
-            steerInjectedCutoffs,
-            run.roleId,
-          )
-          if (marked.length > 0) steerCutoffsMarked = true
-        }
-        this.refreshExecutionInputScope(execution)
-        this.core.publish(this.core.conversations.metadataPatch(sessionId))
-        const accepted = (): void => {
-          if (!this.core.disposed && this.core.nativeObservations.get(run.id) === owner)
-            this.core.executor.flushRunOutput(run)
-          markSteerCutoffs()
-          this.core.resetBreakerOnUserInput(sessionId)
-          this.core.publish(
-            this.core.conversations.markQueuedSteerAccepted(input.operationId, invocation),
-          )
-          this.refreshExecutionInputScope(execution)
-        }
-        const result = await adapter.steer!(
-          {
-            runId: run.id,
-            inputId: queued.id,
-            nativeSessionId: run.nativeSessionId!,
-            nativeTurnId: run.nativeTurnId!,
-            bindingGeneration: run.bindingGeneration ?? 1,
-            nativeGeneration: owner.generation,
-            promptEnvelope: envelope,
-            recordDispatch: (next) => {
-              if (
-                next === 'possibly_sent'
-                  ? !current()
-                  : this.core.nativeObservations.get(run.id) !== owner
-              )
-                throw new RunOperationConflictError(
-                  'The steering observation changed before its receipt.',
-                )
-              if (next === 'possibly_sent')
-                this.core.publish(
-                  this.core.conversations.markQueuedSteerPossiblySent(input.operationId),
-                )
-              else if (next === 'accepted') accepted()
-              else {
-                revokeNewlyAuthorizedCutoffs?.()
-                this.core.publish(
-                  this.core.conversations.markQueuedSteerRefused(
-                    input.operationId,
-                    'The native execution refused this steering request.',
-                    true,
-                  ),
-                )
-              }
-              delivery.phase = next
-              this.refreshExecutionInputScope(execution)
-            },
-            recordConsumption: (id) => {
-              if (id !== queued.id || this.core.nativeObservations.get(run.id) !== owner) return
-              if (!this.core.disposed && this.core.nativeObservations.get(run.id) === owner)
-                this.core.executor.flushRunOutput(run)
-              markSteerCutoffs()
-              this.core.publish(
-                this.core.conversations.markQueuedSteerConsumed(input.operationId, id, invocation),
-              )
-              this.refreshExecutionInputScope(execution)
-            },
-          },
-          signal,
-        )
-        if (result.status === 'accepted' && delivery.phase !== 'accepted') accepted()
-        else if (
-          (result.status === 'unsupported' || result.status === 'rejected') &&
-          delivery.phase !== 'rejected'
-        ) {
-          revokeNewlyAuthorizedCutoffs?.()
-          this.core.publish(
-            this.core.conversations.markQueuedSteerRefused(
-              input.operationId,
-              result.reason,
-              result.status === 'rejected',
-            ),
-          )
-        }
-        this.refreshExecutionInputScope(execution)
-        return { ok: true, value: this.core.conversations.metadataPatch(sessionId) }
-      } catch (error) {
-        if (prepared) {
-          // The original observer can persist incorporation before this RPC
-          // loses its ACK. That stronger fact must not be downgraded or retried.
-          const consumed = this.core.conversations.queuedSteerReceipt(input, run.id)
-          if (consumed) {
-            this.refreshExecutionInputScope(execution)
-            return { ok: true, value: consumed }
-          }
-          if (delivery.phase === 'prepared') {
-            revokeNewlyAuthorizedCutoffs?.()
-            this.core.publish(
-              this.core.conversations.markQueuedSteerRefused(
-                input.operationId,
-                'Steering could not be prepared. Your message remains queued.',
-              ),
-            )
-          } else if (delivery.phase !== 'rejected' && delivery.phase !== 'accepted')
-            this.core.publish(
-              this.core.conversations.markQueuedSteerUnknown(
-                input.operationId,
-                'Native steering delivery could not be confirmed. It will not be sent again automatically.',
-              ),
-            )
-          this.refreshExecutionInputScope(execution)
-        }
-        return this.core.sendFailure(error)
-      }
-    })
-    const entry: NonNullable<ActiveExecution['steering']> = {
-      operationId: input.operationId,
-      inputId: input.inputId,
-      task: work,
-    }
-    execution.steering = entry
-    try {
-      return await work
-    } finally {
-      if (execution.steering === entry) execution.steering = undefined
-      this.core.collaboration.schedulePendingRoutedContinuations()
-    }
   }
   enqueueSend(
     input: ConversationSendInput,
@@ -1218,7 +853,7 @@ export class SendAndSteerCoordinator {
     }
     let entry: PreparingSend | undefined
     const queueOrReject = (decision: QueueAdmission) =>
-      decision.reason === 'write_lease' && options.receivedInputId
+      options.receivedInputId
         ? Promise.resolve({
             ok: true as const,
             value: this.core.conversations.metadataPatch(input.sessionId),
@@ -1239,6 +874,13 @@ export class SendAndSteerCoordinator {
     })
     entry = { input, options, controller, task }
     this.core.preparingSends.set(input.clientMessageId, entry)
+    if (options.receivedInputId && !this.core.disposed) {
+      try {
+        this.core.publish(this.core.conversations.metadataPatch(input.sessionId))
+      } catch {
+        /* best-effort live dispatching projection */
+      }
+    }
     if (!this.core.writes.occupied(input.sessionId))
       this.core.workspaceChanges?.cancelUndoForNativeSession(input.sessionId)
     const release = (): void => {
@@ -1670,6 +1312,14 @@ export class SendAndSteerCoordinator {
       } else if (!mainLeadHandoff) {
         // A live Lead rechecks the projected checkout at commit, after async preparation.
         ticket = this.core.writes.reserveSend(input.sessionId, requestedAccess, ordinaryLead)
+        if (
+          isCrossSession &&
+          !options.originCrossSession?.sourceReadOnly &&
+          requestedAccess === 'write' &&
+          !ticket
+        ) {
+          return { kind: 'queue_required', admission: { kind: 'queue', reason: 'write_lease' } }
+        }
       }
       let turnWriteAccess: 'read_only' | 'write' = ticket ? 'write' : 'read_only'
       const rolePersistence = deriveRolePersistence(

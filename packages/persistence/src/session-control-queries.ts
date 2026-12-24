@@ -1222,18 +1222,18 @@ export function countRecentCrossSessionSends(
   return row?.value ?? 0
 }
 
-export function readRunTriggerOriginHopDepth(
+function queryRunTriggerOriginCrossSessions(
   database: PactDrizzleDatabase,
   sourceRunId: string,
-): number {
+): string[] {
   const trigger = database
     .select({ sessionId: agentRuns.sessionId, userMessageId: agentRuns.userMessageId })
     .from(agentRuns)
     .where(eq(agentRuns.id, sourceRunId))
     .get()
-  if (!trigger) return 0
+  if (!trigger) return []
   // Include all runs sharing this logical root user message so delegation auto-resumes inherit
-  // the maximum hop depth of any cross-session Steer delivered to earlier runs in the same task.
+  // the origin metadata of any cross-session Steer delivered to earlier runs in the same task.
   const relatedRunsSubquery = database
     .select({ id: agentRuns.id })
     .from(agentRuns)
@@ -1243,7 +1243,7 @@ export function readRunTriggerOriginHopDepth(
         eq(agentRuns.userMessageId, trigger.userMessageId),
       ),
     )
-  const rows = database
+  return database
     .select({ originCrossSessionJson: conversationMessages.originCrossSessionJson })
     .from(conversationMessages)
     .where(
@@ -1258,11 +1258,17 @@ export function readRunTriggerOriginHopDepth(
       ),
     )
     .all()
+    .flatMap((row) => (row.originCrossSessionJson ? [row.originCrossSessionJson] : []))
+}
+
+export function readRunTriggerOriginHopDepth(
+  database: PactDrizzleDatabase,
+  sourceRunId: string,
+): number {
   let maxHopDepth = 0
-  for (const row of rows) {
-    if (!row.originCrossSessionJson) continue
+  for (const raw of queryRunTriggerOriginCrossSessions(database, sourceRunId)) {
     try {
-      const parsed = originCrossSessionSchema.safeParse(JSON.parse(row.originCrossSessionJson))
+      const parsed = originCrossSessionSchema.safeParse(JSON.parse(raw))
       if (parsed.success && parsed.data.hopDepth > maxHopDepth) {
         maxHopDepth = parsed.data.hopDepth
       }
@@ -1271,6 +1277,23 @@ export function readRunTriggerOriginHopDepth(
     }
   }
   return maxHopDepth
+}
+
+export function readRunTriggerOriginReadOnly(
+  database: PactDrizzleDatabase,
+  sourceRunId: string,
+): boolean {
+  for (const raw of queryRunTriggerOriginCrossSessions(database, sourceRunId)) {
+    try {
+      const parsed = originCrossSessionSchema.safeParse(JSON.parse(raw))
+      if (parsed.success && parsed.data.sourceReadOnly === true) {
+        return true
+      }
+    } catch {
+      // Ignore malformed historical origin payload.
+    }
+  }
+  return false
 }
 
 export function listSessionControlActionsForRuns(

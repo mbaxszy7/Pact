@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-
 import { randomUUID } from 'node:crypto'
 
 import {
-  crossSessionTargetExceedsSourcePrivilege,
+  crossSessionReadOnlyEscalation,
   LEAD_ROLE_ID,
   nativePermissionRequestSchema,
   originCrossSessionSchema,
@@ -279,10 +279,8 @@ export function coalesceCrossSessionQueuedInput(
       sessionTargetRow?.leadCapability === 'read_only' &&
       (sessionTargetRow.parentSessionId !== null ||
         !sessionHasActiveWritableRoleTx(repo.database, params.targetSessionId))
-    const mergedPauseForPrivilege = crossSessionTargetExceedsSourcePrivilege({
-      sourceMode: mergedOrigin.sourcePermissionMode ?? 'ask',
+    const mergedPauseForPrivilege = crossSessionReadOnlyEscalation({
       sourceReadOnly: mergedOrigin.sourceReadOnly === true,
-      targetMode: sessionTargetRow?.leadPermissionMode ?? 'ask',
       targetReadOnly,
     })
 

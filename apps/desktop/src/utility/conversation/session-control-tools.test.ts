@@ -949,21 +949,84 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
     )
     expect(sideChatSend.ok).toBe(false)
 
-    // Send from 'ask' source to 'full' target -> MUST pause for user review without waking auto-dispatch
-    const pausedRes = await port1.sendSessionMessage!(
+    // R01: Send from 'ask' source to idle 'full' target -> dispatches directly and clamps ONLY that run to 'ask'!
+    const directClampedRes = await port1.sendSessionMessage!(
       { targetSessionId: rootSessionId, message: 'Please run the migration script.' },
       { nativeCallId: 'call-paused-1' },
+    )
+    expect(directClampedRes.ok).toBe(true)
+    if (!directClampedRes.ok) throw new Error(directClampedRes.message)
+    expect(directClampedRes.deliveryStatus).toBe('dispatched')
+    expect(directClampedRes.pausedReason).toBeUndefined()
+    expect(wakeRouted).toHaveBeenCalledTimes(1)
+
+    // User's private draft comment in target session must remain untouched!
+    const preservedDraft = db.conversationRepository.comment(draftCommentId)
+    expect(preservedDraft?.status).toBe('draft')
+    expect(preservedDraft?.body).toBe('User private draft comment')
+
+    // Verify beginRun clamps this run to 'ask' while keeping target session settings at 'full'.
+    const clampedPage = db.conversationRepository.readPage({
+      sessionId: rootSessionId,
+      scope: 'messages',
+    })
+    if (clampedPage.scope !== 'messages') throw new Error('Expected messages page')
+    const clampedQueued = db.conversationRepository.readReceivedInput(rootSessionId)!
+    expect(clampedQueued.queueState).toBe('queued')
+    const clampedDrafts = db.conversationRepository.readPage({
+      sessionId: rootSessionId,
+      scope: 'drafts',
+    })
+    const clampedRun = db.conversationRepository.beginRun({
+      sessionId: rootSessionId,
+      clientMessageId: clampedQueued.id,
+      receivedInputId: clampedQueued.id,
+      content: clampedQueued.content,
+      commentIds: [],
+      agentId: 'claude',
+      roleId: LEAD_ROLE_ID,
+      model: null,
+      effort: null,
+      settingsRevision: db.sessionRepository.find(rootSessionId)!.settingsRevision,
+      expectedCommentsRevision:
+        clampedDrafts.scope === 'drafts' ? clampedDrafts.commentsRevision : 0,
+      preserveDraftComments: true,
+      originCrossSession: clampedQueued.metadata.originCrossSession,
+    }).run
+    expect(clampedRun.permissionMode).toBe('ask')
+    expect(db.sessionRepository.find(rootSessionId)?.settings.lead.permissionMode).toBe('full')
+    db.conversationRepository.applyEvent(rootSessionId, clampedRun.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'clamped-turn-done',
+      outcome: 'completed',
+    })
+    db.conversationRepository.recordNativeEffects(clampedRun.id, 'settled')
+
+    // R03: Pure read-only source -> writable 'full' target MUST still pause as queued_paused.
+    const roPort = broker.createPortForRun({
+      sessionId: askSenderId,
+      runId: senderRun1,
+      roleId: LEAD_ROLE_ID,
+      isSideChat: false,
+      subagentDepth: 0,
+      hasReviewTool: false,
+      canCreateOrMessage: true,
+      canOrganize: true,
+      sourcePermissionMode: 'ask',
+      sourceReadOnly: true,
+      isTurnActive: () => true,
+    })!
+    wakeRouted.mockClear()
+    const pausedRes = await roPort.sendSessionMessage!(
+      { targetSessionId: rootSessionId, message: 'Write files please.' },
+      { nativeCallId: 'call-paused-ro' },
     )
     expect(pausedRes.ok).toBe(true)
     if (!pausedRes.ok) throw new Error(pausedRes.message)
     expect(pausedRes.deliveryStatus).toBe('queued_paused')
     expect(pausedRes.pausedReason).toBeTruthy()
     expect(wakeRouted).not.toHaveBeenCalled()
-
-    // User's private draft comment in target session must remain untouched!
-    const preservedDraft = db.conversationRepository.comment(draftCommentId)
-    expect(preservedDraft?.status).toBe('draft')
-    expect(preservedDraft?.body).toBe('User private draft comment')
 
     // User resumes paused idle queue cleanly (self-anchored queue) -> ready to dispatch!
     const pausedTargetPage = db.conversationRepository.readPage({
@@ -996,13 +1059,7 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
     }
     cancelQueueSlot()
 
-    // Pair rate limit (3 sends / 5min): send #2 and #3 succeed; #4 in a fresh run is rate_limited
-    const send2 = await port1.sendSessionMessage!(
-      { targetSessionId: rootSessionId, message: 'Follow-up 2' },
-      { nativeCallId: 'call-paused-2' },
-    )
-    expect(send2.ok).toBe(true)
-    cancelQueueSlot()
+    // Pair rate limit (3 sends / 5min): directClampedRes (#1) + pausedRes (#2) + send3 (#3) succeed; #4 in a fresh run is rate_limited
     const send3 = await port1.sendSessionMessage!(
       { targetSessionId: rootSessionId, message: 'Follow-up 3' },
       { nativeCallId: 'call-paused-3' },
@@ -1415,7 +1472,7 @@ describe('SessionControlToolBroker (Module A read-only foundation)', () => {
       canCreateOrMessage: true,
       canOrganize: true,
       sourcePermissionMode: 'ask',
-      sourceReadOnly: false,
+      sourceReadOnly: true,
       isTurnActive: () => true,
     })!
     const pausedSend = await lowerPort.sendSessionMessage!(

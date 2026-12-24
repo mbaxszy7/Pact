@@ -687,7 +687,20 @@ export class CodexAgentAdapter implements AgentAdapter {
             ...codexPromptInput(
               input.promptEnvelope,
               ownerSourceReader
-                ? (target) => ownerSourceReader.navigation(target, owner.sourceReadForm ?? 'legacy')
+                ? (target) =>
+                    // Steer batches stay unauthorized until accepted/consumed; emit only the
+                    // unsigned native-root selector here and let readNativeRoot authorize on read.
+                    owner.sourceReadForm === 'nativeRoot' &&
+                    target.source === 'batch' &&
+                    target.batchId &&
+                    target.batchId === input.promptEnvelope.inputBatchRef?.id
+                      ? {
+                          context: 'native-root-v1',
+                          source: 'batch',
+                          batchId: target.batchId,
+                          offset: 0,
+                        }
+                      : ownerSourceReader.navigation(target, owner.sourceReadForm ?? 'legacy')
                 : undefined,
               cutoffSourceNavigator(ownerSourceReader, owner.sourceReadForm ?? 'legacy'),
               !canDelegate ? { omitCompactRoster: true } : undefined,

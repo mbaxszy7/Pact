@@ -123,6 +123,35 @@ export function crossSessionTargetExceedsSourcePrivilege(input: {
 }
 
 /**
+ * Checks strictly whether a cross-session message crosses from a read-only source into a writable
+ * target (the sole static cross-session escalation axis that requires pausing for user review).
+ */
+export function crossSessionReadOnlyEscalation(input: {
+  readonly sourceReadOnly?: boolean | undefined
+  readonly targetReadOnly?: boolean | undefined
+}): boolean {
+  return Boolean(input.sourceReadOnly) && !input.targetReadOnly
+}
+
+/**
+ * Clamps a single target Run's permissionMode to no higher than the authorizing source Run's mode.
+ * - Preserves `targetMode` when `rank(targetMode) <= rank(sourceMode)` so peer-rank modes
+ *   (`ask` <-> `native`) never cause unnecessary live-session restarts or Codex native errors.
+ * - Normalizes `native` -> `ask` when downgrading a higher-privilege target so Codex never rejects
+ *   `thread/settings/update` on an already-loaded thread without an explicit user config policy.
+ */
+export function clampCrossSessionPermissionMode(
+  targetMode: SessionPermissionMode,
+  sourceMode: SessionPermissionMode | undefined,
+): SessionPermissionMode {
+  if (!sourceMode) return targetMode
+  const targetRank = permissionModePrivilegeRank(targetMode, false)
+  const sourceRank = permissionModePrivilegeRank(sourceMode, false)
+  if (targetRank <= sourceRank) return targetMode
+  return sourceMode === 'native' ? 'ask' : sourceMode
+}
+
+/**
  * Clamps a newly created session's initial permissionMode so a lower-privilege Lead can never
  * silently spawn a higher-privilege background session (e.g. ask -> full).
  */
