@@ -33,6 +33,7 @@ import {
   supersedingUserInputQuery,
   unstartedWriteFilter,
 } from './conversation-repository/delegation-user-input.js'
+import { priorSpecialistRunsQuery } from './conversation-repository/fanout-delegation-queries.js'
 import { recoveryBlockingRunQuery } from './conversation-repository/native-recovery-block-queries.js'
 import { PactDatabase } from './pact-database.js'
 import {
@@ -752,6 +753,180 @@ describe('Delegation decision and delivery boundaries', () => {
       /differently/,
     )
     expect(db.conversationRepository.listExecutableDelegationCandidates().items).toHaveLength(1)
+  })
+
+  it('returns full untruncated resolved clarification and priorSpecialistRunIds only when includeResolved is true while preserving fail-closed pending_user default (R01, R02, R07)', async () => {
+    const { db, repo, sessionId, delegationId, specialistRunId: run1Id } = await completedAttempt()
+    const fullQuestion = '提问内容：'.concat('无命令行无法读取构建日志与trace'.repeat(20))
+    const fullAnswer = '静默答复：'.concat('请停止定性并整理待下载路径清单交回'.repeat(30))
+    expect(fullQuestion.length).toBeGreaterThan(300)
+    expect(fullQuestion.length).toBeLessThanOrEqual(400)
+    expect(fullAnswer.length).toBeGreaterThan(450)
+    expect(fullAnswer.length).toBeLessThanOrEqual(600)
+
+    repo.recordDelegationClarification({
+      delegationId,
+      expectedSpecialistRunId: run1Id,
+      status: 'pending_lead',
+      question: fullQuestion,
+      options: [{ label: '选项 A', recommended: true }, { label: '选项 B' }],
+    })
+
+    // R01: default query (includeResolved omitted/false) MUST fail closed for pending_lead.
+    expect(repo.readPage({ sessionId, scope: 'delegation-clarification', delegationId })).toEqual({
+      scope: 'delegation-clarification',
+      sessionId,
+      delegationId,
+      clarification: null,
+    })
+
+    // While still on Run #1 (pending_lead), includeResolved returns full question with NO duplicate priorSpecialistRunIds.
+    const pendingPage = repo.readPage({
+      sessionId,
+      scope: 'delegation-clarification',
+      delegationId,
+      includeResolved: true,
+    })
+    expect(pendingPage).toEqual({
+      scope: 'delegation-clarification',
+      sessionId,
+      delegationId,
+      clarification: {
+        status: 'pending_lead',
+        question: fullQuestion,
+        options: [{ label: '选项 A', recommended: true }, { label: '选项 B' }],
+      },
+    })
+
+    // Silent Lead micro-turn runs on the same delegationId — MUST NOT appear in priorSpecialistRunIds!
+    const leadMicro = repo.beginFanoutClarificationLeadRun({ delegationId })
+    expect(leadMicro).toBeDefined()
+    completeRun(
+      db,
+      sessionId,
+      leadMicro!.run.id,
+      leadMicro!.run.agentId,
+      `<pact_lead_clarification>${fullAnswer}</pact_lead_clarification>`,
+    )
+
+    repo.resolveDelegationClarification({
+      sessionId,
+      delegationId,
+      answer: fullAnswer,
+      resolvedBy: 'lead',
+    })
+
+    // Start & complete Run #2 (post-clarification specialist attempt).
+    const run2Started = repo.beginDelegatedSpecialistRun({
+      delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: true },
+    })
+    if (!run2Started.ok) throw new Error(run2Started.reason)
+    const run2Id = run2Started.run.id
+    completeRun(db, sessionId, run2Id, run2Started.run.agentId, 'Post-reply final report.')
+    repo.settleDelegatedSpecialistRun({
+      delegationId,
+      expectedSpecialistRunId: run2Id,
+      status: 'completed',
+      outcomeKind: 'partial',
+      outcomeReason: 'Awaiting downloaded traces',
+      resultSummary: 'Post-reply final report.',
+    })
+
+    // R01: Default query STILL returns null after answer + completion.
+    expect(repo.readPage({ sessionId, scope: 'delegation-clarification', delegationId })).toEqual({
+      scope: 'delegation-clarification',
+      sessionId,
+      delegationId,
+      clarification: null,
+    })
+
+    // R02: Mismatched sessionId fails closed even when includeResolved is true.
+    expect(
+      repo.readPage({
+        sessionId: randomUUID(),
+        scope: 'delegation-clarification',
+        delegationId,
+        includeResolved: true,
+      }),
+    ).toMatchObject({ clarification: null })
+
+    // Insert an abandoned specialist run on the same delegationId — MUST be excluded from priorSpecialistRunIds.
+    const abandonedRunId = randomUUID()
+    db.drizzle
+      .insert(agentRuns)
+      .values({
+        id: abandonedRunId,
+        sessionId,
+        userMessageId: run2Started.run.userMessageId,
+        agentId: run2Started.run.agentId,
+        roleId: run2Started.run.roleId ?? BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: 'advisor',
+        roleDisplayName: 'Advisor',
+        roleCapability: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        turnWriteAccess: 'read_only',
+        contextMode: 'clean_brief',
+        delegationId,
+        runPurpose: 'delegated_specialist',
+        status: 'interrupted',
+        controlDisposition: 'abandoned',
+        attemptCount: 1,
+        settingsRevision: 1,
+        createdAt: '2026-12-06T12:00:01.000Z',
+        updatedAt: '2026-12-06T12:00:02.000Z',
+      })
+      .run()
+
+    // Verify SQLite uses partial index `agent_runs_delegation_idx` for the exact production prior-specialist lookup.
+    const planRows = db.drizzle.all<{ detail: string }>(
+      sql`EXPLAIN QUERY PLAN ${priorSpecialistRunsQuery(sessionId, delegationId, run2Id)}`,
+    )
+    expect(planRows.some((row) => row.detail.includes('agent_runs_delegation_idx'))).toBe(true)
+    expect(planRows.some((row) => /\bSCAN agent_runs\b/u.test(row.detail))).toBe(false)
+
+    // includeResolved: true returns full untruncated question + answer + priorSpecialistRunIds=[run1Id] (excluding run2, Lead micro-turn, and abandoned runs).
+    const resolvedPage = repo.readPage({
+      sessionId,
+      scope: 'delegation-clarification',
+      delegationId,
+      includeResolved: true,
+    })
+    expect(resolvedPage).toEqual({
+      scope: 'delegation-clarification',
+      sessionId,
+      delegationId,
+      clarification: {
+        status: 'answered',
+        question: fullQuestion,
+        options: [{ label: '选项 A', recommended: true }, { label: '选项 B' }],
+        answer: fullAnswer,
+        resolvedBy: 'lead',
+      },
+      priorSpecialistRunIds: [run1Id],
+    })
+
+    // R02: Terminal row with stale pending_lead JSON must be suppressed (clarification: null, no priorSpecialistRunIds).
+    db.drizzle
+      .update(roleDelegations)
+      .set({
+        clarificationJson: JSON.stringify({ status: 'pending_lead', question: 'Stale question' }),
+      })
+      .where(eq(roleDelegations.id, delegationId))
+      .run()
+    expect(
+      repo.readPage({
+        sessionId,
+        scope: 'delegation-clarification',
+        delegationId,
+        includeResolved: true,
+      }),
+    ).toEqual({
+      scope: 'delegation-clarification',
+      sessionId,
+      delegationId,
+      clarification: null,
+    })
   })
 
   async function queuedBatch(size = 16, filePath?: string) {

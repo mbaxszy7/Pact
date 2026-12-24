@@ -12,6 +12,7 @@ import {
 } from '../../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
 import {
+  agentRunActivities,
   agentRuns,
   conversationMessages,
   nativeAgentContexts,
@@ -1298,6 +1299,336 @@ test('scrolling up to an older live/retryable fan-out batch and jumping back to 
     await expect(
       batchBCard.locator('xpath=ancestor::li[1]').locator('[data-pact-message-actions]'),
     ).toHaveCount(1)
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('Silent Lead Q&A displays untruncated reply on expand and SpecialistDetailPanel replays full pre-clarification + Lead reply + post-reply history', async () => {
+  test.setTimeout(120_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'delegation',
+    claudeConversation: 'delegation',
+  })
+  const projectDir = await fixture.createProjectDirectory('silent-lead-qa-e2e', false)
+  await writeFile(join(projectDir, 'README.md'), '# Silent Lead Q&A E2E\n', 'utf8')
+
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const triageRoleId = randomUUID()
+  const aideRoleId = randomUUID()
+  const baseMs = Date.parse('2026-12-24T04:00:00.000Z')
+  const iso = (sec: number) => new Date(baseMs + sec * 1000).toISOString()
+
+  const fullQuestion =
+    '我没有命令行，读不到四个构建的 trace。请指派能执行命令的角色把 trace 下载解压到 %TEMP%/handoff/master1224/triage-release-extra/<build>/ 后重派（优先 hippo #360 和 speech #95），或者确认是否先基于现有日志给初判并列出待下载清单？'
+  const fullAnswer =
+    '不接受用替代证据定论：E2E 失败必须看实际 trace 才能区分产品回归与环境问题。请先不要下最终结论，现在直接结束本任务，把 15 个 case 的日志初判和精确的 trace 下载解压路径清单交回，我会安排有命令行的步骤先下载 trace 再重派给你核验。'
+
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Silent QA E2E Project',
+      directoryPath: projectDir,
+      kind: 'directory',
+      createdAt: iso(0),
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Silent QA Full History E2E', createdAt: iso(0) },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [
+          defaultBuiltInAdvisorRole('claude'),
+          {
+            id: triageRoleId,
+            slug: 'triage',
+            isBuiltin: false,
+            displayName: 'Triage',
+            specialty: 'Trace triage specialist',
+            capability: 'read_only',
+            agentId: 'claude',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            writeScope: [],
+            position: 1,
+          },
+          {
+            id: aideRoleId,
+            slug: 'aide',
+            isBuiltin: false,
+            displayName: 'Aide',
+            specialty: 'Commit verification specialist',
+            capability: 'read_only',
+            agentId: 'claude',
+            model: null,
+            effort: null,
+            speed: 'native',
+            instructions: '',
+            writeScope: [],
+            position: 2,
+          },
+        ],
+      },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+
+    const repo = db.conversationRepository
+    const finishRun = (runId: string, agentId: 'claude' | 'codex', text: string): void => {
+      repo.applyEvent(sessionId, runId, {
+        type: 'session.started',
+        agentId,
+        nativeSessionId: `native-${runId.slice(0, 8)}`,
+      })
+      repo.applyEvent(sessionId, runId, {
+        type: 'turn.started',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+      })
+      repo.applyEvent(sessionId, runId, {
+        type: 'text.completed',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+        outputId: `out-${runId.slice(0, 8)}`,
+        text,
+      })
+      repo.applyEvent(sessionId, runId, {
+        type: 'turn.completed',
+        agentId,
+        turnId: `turn-${runId.slice(0, 8)}`,
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(runId, 'settled')
+    }
+
+    const lead = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Check release traces and branch landing.',
+      agentId: 'codex',
+      roleId: 'lead',
+      roleSlug: 'lead',
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    })
+    const d1 = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: lead.run.userMessageId,
+      parentRunId: lead.run.id,
+      nativeCallId: 'call-triage-e2e',
+      roleSlug: 'triage',
+      goal: 'Check four ei-master release builds via Playwright traces',
+      doneCriteria: 'Verify all 15 failing cases strictly using trace evidence',
+    })
+    const d2 = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: lead.run.userMessageId,
+      parentRunId: lead.run.id,
+      nativeCallId: 'call-aide-e2e',
+      roleSlug: 'aide',
+      goal: 'Check master merge status for cross-chat spec edits',
+      doneCriteria: 'Report commit status',
+    })
+    if (!d1.ok || !d2.ok) throw new Error('Failed to enqueue delegations')
+
+    finishRun(lead.run.id, 'codex', 'Dispatched @triage and @aide in parallel.')
+    repo.reconcileLeadTurnDelegations(lead.run.id, { planSubmitted: false })
+
+    // Delegation 1 (@triage): Run #1 (preamble + activity) -> Silent Lead Q&A -> Run #2 (post-reply Partial)
+    const run1 = repo.beginDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!run1.ok) throw new Error(run1.reason)
+    db.drizzle
+      .insert(agentRunActivities)
+      .values({
+        id: randomUUID(),
+        sessionId,
+        runId: run1.run.id,
+        agentId: 'claude',
+        nativeId: 'prior-tool-1',
+        kind: 'tool',
+        toolName: 'read_file',
+        title: 'Read release-index-prior.json',
+        detail: 'Read release-index-prior.json',
+        detailRevision: 1,
+        status: 'completed',
+        segmentOrdinal: 0,
+        sequence: 1,
+        createdAt: iso(10),
+        updatedAt: iso(80),
+      })
+      .run()
+    finishRun(
+      run1.run.id,
+      'claude',
+      `Initial console log inventory completed before asking Lead.\n<pact_needs_lead>${JSON.stringify({ question: fullQuestion, needsUserDecision: false })}</pact_needs_lead>`,
+    )
+    repo.recordDelegationClarification({
+      delegationId: d1.delegationId,
+      expectedSpecialistRunId: run1.run.id,
+      status: 'pending_lead',
+      question: fullQuestion,
+    })
+    repo.resolveDelegationClarification({
+      sessionId,
+      delegationId: d1.delegationId,
+      answer: fullAnswer,
+      resolvedBy: 'lead',
+    })
+    const run2 = repo.beginDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: false },
+    })
+    if (!run2.ok) throw new Error(run2.reason)
+    db.drizzle
+      .insert(agentRunActivities)
+      .values({
+        id: randomUUID(),
+        sessionId,
+        runId: run2.run.id,
+        agentId: 'claude',
+        nativeId: 'post-tool-1',
+        kind: 'tool',
+        toolName: 'read_file',
+        title: 'Read release-summary-post.md',
+        detail: 'Read release-summary-post.md',
+        detailRevision: 1,
+        status: 'completed',
+        segmentOrdinal: 0,
+        sequence: 2,
+        createdAt: iso(100),
+        updatedAt: iso(150),
+      })
+      .run()
+    finishRun(
+      run2.run.id,
+      'claude',
+      'Post-reply triage response: 15 cases listed with priority download paths.\n<pact_outcome status="partial" reason="Awaiting downloaded traces"/>',
+    )
+    repo.settleDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      expectedSpecialistRunId: run2.run.id,
+      status: 'completed',
+      outcomeKind: 'partial',
+      outcomeReason: 'Awaiting downloaded traces',
+      resultSummary: 'Post-reply triage response',
+    })
+
+    // Delegation 2 (@aide): Ordinary run with NO clarification
+    const aideRun = repo.beginDelegatedSpecialistRun({
+      delegationId: d2.delegationId,
+      authorization: { mode: 'auto', isGitRepo: false },
+    })
+    if (!aideRun.ok) throw new Error(aideRun.reason)
+    finishRun(aideRun.run.id, 'claude', 'Aide verified master status without clarification.')
+    repo.settleDelegatedSpecialistRun({
+      delegationId: d2.delegationId,
+      expectedSpecialistRunId: aideRun.run.id,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Aide verified master status',
+    })
+  } finally {
+    db.close()
+  }
+
+  let app: ElectronApplication | undefined
+  try {
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Silent QA Full History E2E', exact: true }).click()
+
+    // 1. Expand Silent Lead Q&A in ParallelFanoutCard and verify full untruncated CJK answer loads.
+    const qaToggle = page.locator('[data-pact-fanout-silent-qa-toggle]').first()
+    await expect(qaToggle).toBeVisible({ timeout: 20_000 })
+    await qaToggle.click()
+    await expect(page.getByText(fullQuestion)).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByText(fullAnswer)).toBeVisible({ timeout: 15_000 })
+
+    // 2. Open @triage in SpecialistDetailPanel and verify full chronological thread:
+    //    Run #1 preamble + collapsible prior activity + question -> Lead silent reply -> Run #2 activity + findings.
+    await page
+      .locator('[data-pact-fanout-row][data-pact-fanout-role="triage"] button')
+      .first()
+      .click()
+    const detailPanel = page.locator('[data-pact-specialist-panel]')
+    await expect(
+      detailPanel.locator('[data-pact-specialist-clarification-thread="answered"]'),
+    ).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(
+      detailPanel.getByText('Initial console log inventory completed before asking Lead.'),
+    ).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(detailPanel.locator('[data-pact-specialist-clarification-question]')).toHaveText(
+      fullQuestion,
+    )
+    await expect(detailPanel.locator('[data-pact-specialist-clarification-answer]')).toHaveText(
+      fullAnswer,
+    )
+    await expect(detailPanel.getByText('Read release-summary-post.md')).toBeVisible()
+    await expect(
+      detailPanel.getByText(
+        'Post-reply triage response: 15 cases listed with priority download paths.',
+      ),
+    ).toBeVisible()
+
+    // Expanding prior attempt's activity list reveals Run #1's tool call.
+    await detailPanel.locator('[data-pact-specialist-prior-attempt] button').first().click()
+    await expect(detailPanel.getByText('Read release-index-prior.json')).toBeVisible({
+      timeout: 10_000,
+    })
+
+    // 3. Switching to @aide (no clarification) clears the clarification thread cleanly.
+    await page
+      .locator('[data-pact-fanout-row][data-pact-fanout-role="aide"] button')
+      .first()
+      .click()
+    await expect(
+      detailPanel.getByText('Aide verified master status without clarification.'),
+    ).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(detailPanel.locator('[data-pact-specialist-clarification-thread]')).toHaveCount(0)
+
+    // 4. Switch live to zh-Hans and verify localized Silent Lead Q&A + SpecialistDetailPanel thread.
+    await page.getByRole('button', { name: /^(?:Open settings|Settings\b)/u }).click()
+    await page.getByRole('button', { name: 'Appearance', exact: true }).click()
+    await page.getByRole('combobox', { name: 'Language' }).selectOption('zh-Hans')
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hans')
+    await page.getByRole('button', { name: '返回应用' }).click()
+
+    await expect(page.locator('[data-pact-fanout-silent-qa-toggle]').first()).toContainText(
+      'Lead 已静默答复（1）',
+    )
+    await page
+      .locator('[data-pact-fanout-row][data-pact-fanout-role="triage"] button')
+      .first()
+      .click()
+    await expect(
+      detailPanel.locator('[data-pact-specialist-clarification-reply="lead"]'),
+    ).toContainText('静默答复')
+    await expect(detailPanel.locator('[data-pact-specialist-clarification-answer]')).toHaveText(
+      fullAnswer,
+    )
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

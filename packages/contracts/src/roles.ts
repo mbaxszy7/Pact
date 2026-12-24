@@ -1960,14 +1960,16 @@ export function buildBoundedDelegationSummary(
       : normalizedModifiedPaths.length > 0
         ? normalizedModifiedPaths.length
         : undefined
+  const trimmedClarificationAnswer = input.clarification?.answer?.trim()
   const baseClarification: DelegationClarification | undefined = input.clarification
     ? {
         status: input.clarification.status,
-        question: sliceCodePoints(
-          input.clarification.question.trim() || 'Clarification needed',
-          280,
-        ),
-        ...(input.clarification.options?.length
+        question:
+          sliceUtf16(
+            sliceCodePoints(input.clarification.question.trim() || 'Clarification needed', 280),
+            400,
+          ) || 'Clarification needed',
+        ...(input.clarification.status !== 'answered' && input.clarification.options?.length
           ? {
               options: input.clarification.options.slice(0, 4).map((opt) => {
                 const label = sliceUtf16(opt.label.trim() || 'Option', 120)
@@ -1975,8 +1977,11 @@ export function buildBoundedDelegationSummary(
               }),
             }
           : {}),
-        ...(input.clarification.answer
-          ? { answer: sliceCodePoints(input.clarification.answer.trim(), 280) }
+        ...(trimmedClarificationAnswer
+          ? {
+              answer:
+                sliceUtf16(sliceCodePoints(trimmedClarificationAnswer, 280), 600) || undefined,
+            }
           : {}),
         ...(input.clarification.resolvedBy ? { resolvedBy: input.clarification.resolvedBy } : {}),
       }
@@ -2045,101 +2050,122 @@ export function buildBoundedDelegationSummary(
     updatedAt: input.updatedAt,
   }
 
-  let excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+  const recomputeExcess = () =>
+    utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+  let excess = recomputeExcess()
   if (excess <= 0) return summary
+
+  const shrink = (value: string, minBytes: number): string => {
+    const cur = utf8ByteLength(JSON.stringify(value))
+    const cut = Math.min(Math.max(0, cur - minBytes), excess)
+    return cut > 0 ? truncateStringToJsonBytes(value, cur - cut, '…') : value
+  }
+  const compactClarification = (minAnswerBytes: number, minQuestionBytes: number): void => {
+    if (excess <= 0 || !summary.clarification) return
+    if (summary.clarification.answer) {
+      summary.clarification = {
+        ...summary.clarification,
+        answer: shrink(summary.clarification.answer, minAnswerBytes),
+      }
+      excess = recomputeExcess()
+      if (excess <= 0) return
+    }
+    summary.clarification = {
+      ...summary.clarification,
+      question: shrink(summary.clarification.question, minQuestionBytes),
+    }
+    excess = recomputeExcess()
+  }
 
   if (summary.outcomeReason) {
     const available = utf8ByteLength(JSON.stringify(summary.outcomeReason)) - excess
     if (available >= 9)
       summary.outcomeReason = truncateStringToJsonBytes(summary.outcomeReason, available, '…')
     else delete summary.outcomeReason
-    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-    if (excess <= 0) return summary
+    if ((excess = recomputeExcess()) <= 0) return summary
   }
   if (summary.cancelReason) {
     delete summary.cancelReason
-    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-    if (excess <= 0) return summary
+    if ((excess = recomputeExcess()) <= 0) return summary
   }
-  if (summary.repoModifiedPaths && summary.repoModifiedPaths.length > 0) {
+  if (summary.repoModifiedPaths?.length) {
     while (excess > 0 && summary.repoModifiedPaths.length > 1) {
       summary.repoModifiedPaths = summary.repoModifiedPaths.slice(0, -1)
-      excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+      excess = recomputeExcess()
     }
     if (excess > 0) {
       delete summary.repoModifiedPaths
-      excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+      excess = recomputeExcess()
     }
     if (excess <= 0) return summary
   }
+
+  summary.doneCriteria = shrink(summary.doneCriteria, 32)
+  if ((excess = recomputeExcess()) <= 0) return summary
+  if (summary.declineReason) {
+    summary.declineReason = shrink(summary.declineReason, 32)
+    if ((excess = recomputeExcess()) <= 0) return summary
+  }
+  if (summary.resumeFailureReason) {
+    summary.resumeFailureReason = shrink(summary.resumeFailureReason, 32)
+    if ((excess = recomputeExcess()) <= 0) return summary
+  }
+  // Keep a readable goal preview before compacting clarification Q&A.
+  summary.goal = shrink(summary.goal, 180)
+  if ((excess = recomputeExcess()) <= 0) return summary
 
   if (summary.clarification) {
-    if (summary.clarification.answer) {
-      const answerBytes = utf8ByteLength(JSON.stringify(summary.clarification.answer))
-      const cut = Math.min(Math.max(0, answerBytes - 48), excess)
-      if (cut > 0) {
-        summary.clarification = {
-          ...summary.clarification,
-          answer: truncateStringToJsonBytes(summary.clarification.answer, answerBytes - cut, '…'),
-        }
-        excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-        if (excess <= 0) return summary
-      }
-    }
     const qBytes = utf8ByteLength(JSON.stringify(summary.clarification.question))
-    const qCut = Math.min(Math.max(0, qBytes - 64), excess)
-    if (qCut > 0) {
+    const aBytes = summary.clarification.answer
+      ? utf8ByteLength(JSON.stringify(summary.clarification.answer))
+      : 0
+    const qSpare = Math.max(0, qBytes - 120)
+    const aSpare = summary.clarification.answer ? Math.max(0, aBytes - 160) : 0
+    const totalSpare = qSpare + aSpare
+    if (totalSpare > 0) {
+      const share = Math.min(excess, totalSpare)
+      const aCut = aSpare > 0 ? Math.min(aSpare, Math.round((share * aSpare) / totalSpare)) : 0
+      const qCut = Math.min(qSpare, share - aCut)
+      const finalACut = aCut + (aSpare > aCut ? Math.min(aSpare - aCut, share - aCut - qCut) : 0)
       summary.clarification = {
         ...summary.clarification,
-        question: truncateStringToJsonBytes(summary.clarification.question, qBytes - qCut, '…'),
+        ...(qCut > 0
+          ? {
+              question: truncateStringToJsonBytes(
+                summary.clarification.question,
+                qBytes - qCut,
+                '…',
+              ),
+            }
+          : {}),
+        ...(finalACut > 0 && summary.clarification.answer
+          ? {
+              answer: truncateStringToJsonBytes(
+                summary.clarification.answer,
+                aBytes - finalACut,
+                '…',
+              ),
+            }
+          : {}),
       }
-      excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-      if (excess <= 0) return summary
+      if ((excess = recomputeExcess()) <= 0) return summary
     }
   }
 
+  summary.goal = shrink(summary.goal, 24)
+  if ((excess = recomputeExcess()) <= 0) return summary
   if (summary.declineReason) {
-    const currentBytes = utf8ByteLength(JSON.stringify(summary.declineReason))
-    const targetBytes = Math.max(32, currentBytes - excess)
-    summary.declineReason = truncateStringToJsonBytes(summary.declineReason, targetBytes, '…')
-    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-    if (excess <= 0) return summary
-  }
-
-  if (summary.resumeFailureReason) {
-    const currentBytes = utf8ByteLength(JSON.stringify(summary.resumeFailureReason))
-    const targetBytes = Math.max(32, currentBytes - excess)
-    summary.resumeFailureReason = truncateStringToJsonBytes(
-      summary.resumeFailureReason,
-      targetBytes,
-      '…',
-    )
-    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-    if (excess <= 0) return summary
-  }
-
-  const doneBytes = utf8ByteLength(JSON.stringify(summary.doneCriteria))
-  const goalBytes = utf8ByteLength(JSON.stringify(summary.goal))
-  const minDoneBytes = 32
-  const doneCut = Math.min(Math.max(0, doneBytes - minDoneBytes), excess)
-  if (doneCut > 0) {
-    summary.doneCriteria = truncateStringToJsonBytes(summary.doneCriteria, doneBytes - doneCut, '…')
-    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-    if (excess <= 0) return summary
-  }
-
-  const targetGoalBytes = Math.max(24, goalBytes - excess)
-  summary.goal = truncateStringToJsonBytes(summary.goal, targetGoalBytes, '…')
-  excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-  if (excess > 0 && summary.declineReason) {
     delete summary.declineReason
-    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    if ((excess = recomputeExcess()) <= 0) return summary
   }
-  if (excess > 0 && summary.resumeFailureReason) {
+  if (summary.resumeFailureReason) {
     delete summary.resumeFailureReason
-    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+    if ((excess = recomputeExcess()) <= 0) return summary
   }
-  if (excess > 0 && summary.clarification?.options?.length) {
+  compactClarification(48, 64)
+  if (excess <= 0) return summary
+
+  if (summary.clarification?.options?.length) {
     const opts = summary.clarification.options
     const perOptMax = Math.max(
       16,
@@ -2155,12 +2181,8 @@ export function buildBoundedDelegationSummary(
         label: truncateStringToJsonBytes(opt.label, perOptMax, '…'),
       })),
     }
-    excess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
-    while (
-      excess > 0 &&
-      summary.clarification.options &&
-      summary.clarification.options.length > 0
-    ) {
+    excess = recomputeExcess()
+    while (excess > 0 && summary.clarification.options?.length) {
       summary.clarification = {
         ...summary.clarification,
         options: summary.clarification.options.map((opt) => ({
@@ -2175,13 +2197,32 @@ export function buildBoundedDelegationSummary(
           ),
         })),
       }
-      const nextExcess = utf8ByteLength(JSON.stringify(summary)) - MAX_DELEGATION_SUMMARY_BYTES
+      const nextExcess = recomputeExcess()
       if (nextExcess >= excess) {
         const { options: _dropped, ...restClarification } = summary.clarification
         summary.clarification = restClarification
         break
       }
       excess = nextExcess
+    }
+  }
+  if ((excess = recomputeExcess()) > 0) {
+    if (summary.clarification?.options) {
+      const { options: _dropped, ...restClarification } = summary.clarification
+      summary.clarification = restClarification
+      excess = recomputeExcess()
+    }
+    compactClarification(5, 5)
+    if (excess > 0) {
+      summary.doneCriteria = shrink(summary.doneCriteria, 5)
+      excess = recomputeExcess()
+    }
+    if (excess > 0) {
+      summary.goal = shrink(summary.goal, 5)
+      excess = recomputeExcess()
+    }
+    if (excess > 0) {
+      summary.targetRoleDisplayName = shrink(summary.targetRoleDisplayName, 5)
     }
   }
   return summary

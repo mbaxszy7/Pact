@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { conversationGetInputSchema, conversationPageSchema } from './conversation-contracts.js'
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   LEAD_ROLE_ID,
@@ -437,5 +438,183 @@ describe('Lead instructions contract validation (R19, R20)', () => {
         unexpectedField: true,
       }).success,
     ).toBe(false)
+  })
+})
+
+describe('Silent Lead Q&A summary compaction & on-demand full clarification contracts (R03)', () => {
+  it('omits options on answered clarifications and compacts doneCriteria before starving clarification answer within 1,536 B', () => {
+    const longQuestion =
+      '我没有命令行，读不到四个构建的 trace。请指派能执行命令的角色把 trace 下载解压到 %TEMP%/handoff/master1224/triage-release-extra/<build>/ 后重派，或者确认是否先基于现有日志给初判并列出待下载清单？'
+    const longAnswer =
+      '不接受用替代证据定论：E2E 失败必须看实际 trace 才能区分产品回归与环境问题。请先不要下最终结论，现在直接结束本任务，把 15 个 case 的日志初判和精确的 trace 下载解压路径清单交回，我会安排有命令行的步骤先下载 trace 再重派给你核验。'
+    const summary = buildBoundedDelegationSummary({
+      id: uuid(),
+      sessionId: uuid(),
+      parentRunId: uuid(),
+      rootUserMessageId: uuid(),
+      fanoutBatchId: uuid(),
+      specialistRunId: uuid(),
+      turnSequenceOrdinal: 1,
+      targetRoleId: uuid(),
+      targetRoleSlug: 'triage',
+      targetRoleDisplayName: 'Triage',
+      targetRoleRevision: 1,
+      targetAgentId: 'claude',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'completed',
+      outcomeKind: 'partial',
+      outcomeReason: '四个构建的 trace 尚未下载，本角色没有命令行；15 个 case 均未确认',
+      goal: '看 trace 判断监控名单之外的 ei-master release 构建（hippo #360、speech #95、ei-web cno release #42、uct-pw #188）',
+      doneCriteria:
+        '结合实际 Playwright trace 给出所有 15 个失败 case 的完整归因结论与证据路径，严禁仅靠控制台日志拍脑袋定性。'.repeat(
+          2,
+        ),
+      clarification: {
+        status: 'answered',
+        question: longQuestion,
+        options: [
+          { label: '选项 A：先交回初判与待下载清单', recommended: true },
+          { label: '选项 B：仅依据控制台摘要给结论' },
+        ],
+        answer: longAnswer,
+        resolvedBy: 'lead',
+      },
+      createdAt: '2026-12-24T04:00:00.000Z',
+      updatedAt: '2026-12-24T04:05:00.000Z',
+    })
+
+    expect(roleDelegationSummarySchema.parse(summary)).toEqual(summary)
+    expect(utf8Bytes(summary)).toBeLessThanOrEqual(MAX_DELEGATION_SUMMARY_BYTES)
+    expect(summary.clarification?.options).toBeUndefined()
+    // Must not starve answer down to the legacy 48-byte (~14 CJK char) cutoff.
+    expect(utf8Bytes(summary.clarification?.answer ?? '')).toBeGreaterThan(100)
+    expect(utf8Bytes(summary.clarification?.question ?? '')).toBeGreaterThan(100)
+  })
+
+  it('validates includeResolved input and priorSpecialistRunIds output bounds on delegation-clarification scope', () => {
+    const sessionId = uuid()
+    const delegationId = uuid()
+    expect(
+      conversationGetInputSchema.parse({
+        scope: 'delegation-clarification',
+        sessionId,
+        delegationId,
+        includeResolved: true,
+      }),
+    ).toMatchObject({ includeResolved: true })
+
+    const validPage = conversationPageSchema.parse({
+      scope: 'delegation-clarification',
+      sessionId,
+      delegationId,
+      clarification: {
+        status: 'answered',
+        question: 'Q',
+        answer: 'A',
+        resolvedBy: 'lead',
+      },
+      priorSpecialistRunIds: [uuid(), uuid()],
+    })
+    expect(validPage.scope).toBe('delegation-clarification')
+
+    // Exceeding max 4 priorSpecialistRunIds must fail schema validation.
+    expect(
+      conversationPageSchema.safeParse({
+        scope: 'delegation-clarification',
+        sessionId,
+        delegationId,
+        clarification: null,
+        priorSpecialistRunIds: [uuid(), uuid(), uuid(), uuid(), uuid()],
+      }).success,
+    ).toBe(false)
+  })
+
+  it('keeps emoji surrogate pairs, whitespace-only answers, and maximal co-occurring fields schema-valid and <= 1,536 B (F2)', () => {
+    // 250 emojis = 500 UTF-16 units (> 400 max on delegationClarificationSchema.question)
+    const emojiSummary = buildBoundedDelegationSummary({
+      id: uuid(),
+      sessionId: uuid(),
+      parentRunId: uuid(),
+      rootUserMessageId: uuid(),
+      turnSequenceOrdinal: 1,
+      targetRoleId: uuid(),
+      targetRoleSlug: 'triage',
+      targetRoleDisplayName: 'Triage',
+      targetRoleRevision: 1,
+      targetAgentId: 'claude',
+      capability: 'read_only',
+      turnWriteAccess: 'read_only',
+      status: 'completed',
+      goal: 'Check emoji',
+      doneCriteria: 'Done',
+      clarification: {
+        status: 'answered',
+        question: '😀'.repeat(250),
+        answer: '   ',
+        resolvedBy: 'lead',
+      },
+      createdAt: '2026-12-24T04:00:00.000Z',
+      updatedAt: '2026-12-24T04:05:00.000Z',
+    })
+    expect(roleDelegationSummarySchema.parse(emojiSummary)).toEqual(emojiSummary)
+    expect((emojiSummary.clarification?.question ?? '').length).toBeLessThanOrEqual(400)
+    expect(emojiSummary.clarification?.answer).toBeUndefined()
+
+    // Maximal co-occurring optional fields + 48 CJK display name + approvalPrompt + clarification
+    const maxSummary = buildBoundedDelegationSummary({
+      id: uuid(),
+      sessionId: uuid(),
+      parentRunId: uuid(),
+      rootUserMessageId: uuid(),
+      fanoutBatchId: uuid(),
+      resumeFromDelegationId: uuid(),
+      specialistRunId: uuid(),
+      resumeLeadRunId: uuid(),
+      turnSequenceOrdinal: 16,
+      targetRoleId: uuid(),
+      targetRoleSlug: 'specialist-maximum-slug-length-1',
+      targetRoleDisplayName: '超长中文专家角色名称边界压力测试专用标签'.repeat(3).slice(0, 48),
+      targetRoleRevision: 99,
+      targetAgentId: 'claude',
+      capability: 'write',
+      turnWriteAccess: 'write',
+      contextMode: 'clean_brief',
+      status: 'awaiting_approval',
+      outcomeKind: 'blocked',
+      outcomeReason: '阻塞原因'.repeat(40),
+      approvalPrompt: {
+        promptId: uuid(),
+        baseKind: 'limit_exceeded',
+        unconfirmedPriorWrite: true,
+        noGitUndo: true,
+      },
+      goal: '完整目标描述'.repeat(40),
+      doneCriteria: '完整完成标准'.repeat(40),
+      hasBrief: true,
+      declineCode: 'background_effects_uncertain',
+      declineReason: '拒绝原因'.repeat(40),
+      resumeFailureCode: 'background_work_unconfirmed',
+      resumeFailureReason: '恢复失败原因'.repeat(40),
+      resumeFailedAt: '2026-12-24T04:05:00.000Z',
+      repoModifiedPaths: ['a/b/c.ts'],
+      repoModifiedCount: 12,
+      clarification: {
+        status: 'pending_user',
+        question: '完整提问'.repeat(80),
+        options: [
+          { label: '选项一'.repeat(25), recommended: true },
+          { label: '选项二'.repeat(25) },
+          { label: '选项三'.repeat(25) },
+          { label: '选项四'.repeat(25) },
+        ],
+        answer: '完整回答'.repeat(80),
+        resolvedBy: 'lead',
+      },
+      createdAt: '2026-12-24T04:00:00.000Z',
+      updatedAt: '2026-12-24T04:05:00.000Z',
+    })
+    expect(roleDelegationSummarySchema.parse(maxSummary)).toEqual(maxSummary)
+    expect(utf8Bytes(maxSummary)).toBeLessThanOrEqual(MAX_DELEGATION_SUMMARY_BYTES)
   })
 })

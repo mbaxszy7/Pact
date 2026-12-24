@@ -1170,6 +1170,7 @@ export const conversationGetInputSchema = z.discriminatedUnion('scope', [
   conversationPageBaseInputSchema.extend({
     scope: z.literal('delegation-clarification'),
     delegationId: z.string().uuid(),
+    includeResolved: z.boolean().optional(),
   }),
   conversationPageBaseInputSchema.extend({
     scope: z.literal('delegation-brief'),
@@ -1430,6 +1431,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
     sessionId: z.string().uuid(),
     delegationId: z.string().uuid(),
     clarification: delegationClarificationSchema.nullable(),
+    priorSpecialistRunIds: z.array(z.string().uuid()).max(4).optional(),
   }),
   z.strictObject({
     scope: z.literal('delegation-brief'),

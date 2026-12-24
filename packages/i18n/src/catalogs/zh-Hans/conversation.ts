@@ -273,6 +273,11 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.specialist_pane.stop_only': '仅停止 @{slug}（不影响其他并行专家）',
   'conversation.specialist_pane.follow_up': '继续追问 @{slug}',
   'conversation.specialist_pane.follow_up_selected': '已选定追问 @{slug}',
+  'conversation.specialist_pane.clarification_lead_speaker': 'Lead',
+  'conversation.specialist_pane.clarification_lead_silent_tag': '静默答复',
+  'conversation.specialist_pane.clarification_user_speaker': '你',
+  'conversation.specialist_pane.clarification_pending_user': '等待你拍板…',
+  'conversation.specialist_pane.clarification_recommended': '推荐',
   'conversation.delegation.resume_failed_title': '主 Agent 自动续跑失败',
   'conversation.delegation.resume_paused_title': '主 Agent 自动续跑已暂停',
   'conversation.delegation.resume_failed_default':

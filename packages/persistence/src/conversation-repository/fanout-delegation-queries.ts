@@ -59,11 +59,70 @@ import {
   RunOperationConflictError,
 } from './types.js'
 
+export function priorSpecialistRunsQuery(
+  sessionId: string,
+  delegationId: string,
+  currentSpecialistRunId: string | null | undefined,
+) {
+  return sql`SELECT id FROM agent_runs
+    WHERE delegation_id IS NOT NULL
+      AND delegation_id = ${delegationId}
+      AND +session_id = ${sessionId}
+      AND control_disposition <> 'abandoned'
+      AND coalesce(role_id, 'lead') <> ${LEAD_ROLE_ID}
+      ${currentSpecialistRunId ? sql`AND id <> ${currentSpecialistRunId}` : sql``}
+    ORDER BY created_at ASC, rowid ASC
+    LIMIT 4`
+}
+
 export function readPendingQuestion(
   host: ConversationRepositoryHost,
   sessionId: string,
   delegationId: string,
-) {
+  options?: { readonly includeResolved?: boolean | undefined },
+): {
+  readonly scope: 'delegation-clarification'
+  readonly sessionId: string
+  readonly delegationId: string
+  readonly clarification: DelegationClarification | null
+  readonly priorSpecialistRunIds?: string[] | undefined
+} {
+  if (options?.includeResolved) {
+    const row = host.database
+      .select({
+        status: roleDelegations.status,
+        specialistRunId: roleDelegations.specialistRunId,
+        raw: roleDelegations.clarificationJson,
+      })
+      .from(roleDelegations)
+      .where(and(eq(roleDelegations.sessionId, sessionId), eq(roleDelegations.id, delegationId)))
+      .get()
+    const parsed = row?.raw ? parseDelegationClarification(row.raw) : undefined
+    const isTerminalStatus =
+      row?.status === 'cancelled' ||
+      row?.status === 'completed' ||
+      row?.status === 'declined' ||
+      row?.status === 'failed'
+    const clarification =
+      parsed &&
+      !(isTerminalStatus && (parsed.status === 'pending_lead' || parsed.status === 'pending_user'))
+        ? parsed
+        : null
+    const priorSpecialistRunIds = clarification
+      ? host.database
+          .all<{ id: string }>(
+            priorSpecialistRunsQuery(sessionId, delegationId, row?.specialistRunId),
+          )
+          .map((item) => item.id)
+      : []
+    return {
+      scope: 'delegation-clarification' as const,
+      sessionId,
+      delegationId,
+      clarification,
+      ...(priorSpecialistRunIds.length > 0 ? { priorSpecialistRunIds } : {}),
+    }
+  }
   const row = host.database
     .select({ raw: roleDelegations.clarificationJson })
     .from(roleDelegations)
