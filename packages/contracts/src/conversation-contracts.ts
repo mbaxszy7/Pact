@@ -987,8 +987,22 @@ export const conversationQueueEnabledInputSchema = z.strictObject({
 })
 export type ConversationQueueEnabledInput = z.infer<typeof conversationQueueEnabledInputSchema>
 
+export const activeWorkspaceWriteLeaseSchema = z.discriminatedUnion('scope', [
+  z.strictObject({
+    scope: z.literal('other_session'),
+    sessionId: z.string().uuid(),
+    sessionTitle: z.string().max(300),
+  }),
+  z.strictObject({
+    scope: z.literal('current_session'),
+    roleSlug: z.string().min(1).max(64).optional(),
+  }),
+])
+export type ActiveWorkspaceWriteLease = z.infer<typeof activeWorkspaceWriteLeaseSchema>
+
 export const conversationSnapshotSchema = z.strictObject({
   writerActiveReadOnly: z.boolean().optional(),
+  activeWriteLease: activeWorkspaceWriteLeaseSchema.nullable().optional(),
   observation: z.strictObject({
     incarnation: z.string().uuid(),
     sequence: z.number().int().positive(),
@@ -1309,6 +1323,7 @@ export type ConversationPageMessage = z.infer<typeof conversationPageMessageSche
 
 const conversationPageHeaderSchema = z.strictObject({
   writerActiveReadOnly: z.boolean().optional(),
+  activeWriteLease: activeWorkspaceWriteLeaseSchema.nullable().optional(),
   queue: conversationQueueStateSchema.optional(),
   receivedInputIds: z.array(z.string().uuid()).max(1).optional(),
   session: conversationSnapshotSchema.shape.session,
@@ -1663,6 +1678,7 @@ export const conversationPatchSchema = z
       .optional(),
     version: z.literal('conversation-patch-v1'),
     writerActiveReadOnly: z.boolean().optional(),
+    activeWriteLease: activeWorkspaceWriteLeaseSchema.nullable().optional(),
     queue: conversationQueueStateSchema.optional(),
     commentDraftReceipt: z
       .strictObject({ requestId: z.string().uuid(), commentId: z.string().uuid() })

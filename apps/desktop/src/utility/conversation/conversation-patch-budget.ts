@@ -70,6 +70,7 @@ export function boundConversationPatchToBudget(patch: ConversationPatch): Conver
     'nativeContexts',
     'sessionIssues',
     'loopBreaker',
+    'activeWriteLease',
   ] as const
   for (const key of sheddableKeys) {
     if (fits()) break

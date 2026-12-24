@@ -602,7 +602,16 @@ export const enConversationCatalog = {
   'conversation.composer.placeholder_workers_active':
     'Roles are checking in the background — message Lead anytime…',
   'conversation.composer.placeholder_writer_active':
-    'Files are being updated — message Lead anytime (read-only while edits finish)…',
+    'Files are being updated — chat or run commands anytime…',
+  'conversation.composer.write_lease_other_session':
+    '“{title}” is editing this folder · Chat and commands work; file edits wait',
+  'conversation.composer.write_lease_other_session_untitled':
+    'Another session is editing this folder · Chat and commands work; file edits wait',
+  'conversation.composer.write_lease_view_session': 'View session',
+  'conversation.composer.write_lease_current_role':
+    '@{role} is editing files · Chat and commands work; file edits resume when done',
+  'conversation.composer.write_lease_current_background':
+    'Background work is editing files · Chat and commands work; file edits resume when done',
   'conversation.composer.placeholder_main_only': 'Mention @Main to send to main chat',
   'conversation.composer.placeholder_paused': 'Agent actions are paused',
   'conversation.composer.message_aria': 'Message',

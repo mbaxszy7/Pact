@@ -18,6 +18,7 @@ import {
 import { compareUtf8Path, type PersistedWorkspaceFileChange } from '@pact/persistence'
 
 import {
+  batchCheckObjectSizes,
   clearRawTreeBaseline,
   collectFinalGitlinksForBaseline,
   collectOccupiedAncestorAndExactPaths,
@@ -25,16 +26,33 @@ import {
   diffWorktreeAgainstRawBaseline,
   emptyProtectedLiveDbScope,
   extractHeadTreeSpecialMaps,
+  getRawTreeBaseline,
+  getRawTreeBaselineEpoch,
+  gitModeToPosix,
+  HASH_CONCURRENCY,
+  hasHiddenIndexFlags,
+  hasSymlinkAncestor,
   hasTrackedProtectedDbInHead,
+  hashRegularWorktreeFiles,
   inspectBaselineDiskDirs,
+  isEnoentOrEnotdir,
+  isMissingGitObjectError,
   isProtectedLiveDbPath,
   METADATA_OUTPUT_BYTES,
+  parseDiffTreeNumstatZ,
+  parseDiffTreeRawZ,
   parseLsTreeEntriesZ,
   parseNullDelimitedStrings,
+  parseStatusZEntries,
   persistRawTreeBaseline,
+  readEffectiveScopedConfigValue,
   resolveVerifiedRawTreeBaseline,
+  runBoundedPool,
+  verifyGitTreeObjectExists,
+  verifyLiveBlobOids,
   verifyScopeNotRedirected,
   type ProtectedLiveDbScope,
+  type RawDiffTreeEntry,
   type RawTreeBaseline,
 } from './git-raw-snapshot-helpers'
 import {
@@ -52,7 +70,6 @@ export {
 } from './git-raw-snapshot-helpers'
 
 const STAT_CONCURRENCY = 16
-const HASH_CONCURRENCY = 4
 const MAX_CACHED_REPOS = 8
 const MAX_RAW_BLOB_CACHE_ENTRIES = 20_000
 const RAW_BLOB_CACHE_TTL_MS = 15 * 60_000
@@ -383,6 +400,14 @@ export async function captureTreeSnapshot(
     protectedLiveDbScope?: ProtectedLiveDbScope
     ephemeralPreview?: boolean
     maxRoundBytes?: number
+    /** Optional persisted complete checkpoint tree OID matching `(rootDevice, rootInode)` for cold-start CRLF diff seeding. */
+    persistedSeedTreeOid?: string
+    /** Lazy callback invoked only when a cold full raw scan misses `RawTreeBaseline`. */
+    resolvePersistedSeedTreeOid?: () => string | undefined
+    /** When true, only warms `RawTreeBaseline` if a full raw scan matches cleanly with zero writes. */
+    readOnlyWarmOnly?: boolean
+    /** Monotonic epoch captured before a lock-free pre-warm to reject hydration after invalidation. */
+    baselineWarmEpoch?: number
   } = {},
 ): Promise<CapturedTreeSnapshot> {
   const topLevel = options.topLevel ?? scopeRoot
@@ -397,6 +422,9 @@ export async function captureTreeSnapshot(
   let headCommitOid: string | null = null
   let headSubtreeOid: string | null = null
   let headEntriesByPath: Map<string, { mode: string; type: string; oid: string }> | null = null
+  let comparisonTreeOid: string | null = null
+  let comparisonEntriesByPath: Map<string, { mode: string; type: string; oid: string }> | null =
+    null
   let liveCandidatePaths: string[] = []
   let usedFullRawScan = false
   let validBaseline: RawTreeBaseline | null = null
@@ -410,6 +438,8 @@ export async function captureTreeSnapshot(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     removePathsSet.clear()
     headEntriesByPath = null
+    comparisonTreeOid = null
+    comparisonEntriesByPath = null
     validBaseline = null
     // oxlint-disable-next-line no-await-in-loop -- Bounded 2-attempt HEAD-consistency retry.
     const rawHead = await revParseQuiet(topLevel, 'HEAD^{commit}', signal)
@@ -536,6 +566,17 @@ export async function captureTreeSnapshot(
       }
     }
     usedFullRawScan = headSubtreeOid === null || requiresFullRawScan
+    if (options.readOnlyWarmOnly && !usedFullRawScan) {
+      return {
+        treeOid: headSubtreeOid ?? '',
+        headCommitOid,
+        headSubtreeOid,
+        skippedPaths: [],
+        skippedPathStats: {},
+        incomplete: false,
+        cleanup: async () => undefined,
+      }
+    }
 
     if (headSubtreeOid !== null && !requiresFullRawScan) {
       // oxlint-disable-next-line no-await-in-loop
@@ -629,8 +670,50 @@ export async function captureTreeSnapshot(
         )
         const parsedHead = parseLsTreeEntriesZ(headTree.stdout)
         headEntriesByPath = parsedHead
-        for (const headPath of parsedHead.keys()) {
-          if (!liveSet.has(headPath)) removePathsSet.add(headPath)
+        comparisonTreeOid = headSubtreeOid
+        comparisonEntriesByPath = parsedHead
+        const candidateSeedOid =
+          options.persistedSeedTreeOid ?? options.resolvePersistedSeedTreeOid?.()
+        if (candidateSeedOid && candidateSeedOid !== headSubtreeOid) {
+          const validSeedOid = gitOidSchema.safeParse(candidateSeedOid)
+          if (validSeedOid.success) {
+            try {
+              const seedIsTree =
+                // oxlint-disable-next-line no-await-in-loop -- Ensure corrupted/non-tree OIDs are never peeled.
+                await verifyGitTreeObjectExists(
+                  topLevel,
+                  validSeedOid.data,
+                  options.gitObjectsDir ? { GIT_OBJECT_DIRECTORY: options.gitObjectsDir } : {},
+                  signal,
+                )
+              if (seedIsTree) {
+                // oxlint-disable-next-line no-await-in-loop -- Bounded single seed-tree read avoids cold CRLF re-hashing.
+                const seedTree = await workspaceGitBuffer(
+                  ['ls-tree', '-r', '-z', validSeedOid.data],
+                  topLevel,
+                  signal,
+                  { allowedExitCodes: [0, 128], maxOutputBytes: METADATA_OUTPUT_BYTES },
+                )
+                if (seedTree.code === 0) {
+                  const parsedSeed = parseLsTreeEntriesZ(seedTree.stdout)
+                  comparisonTreeOid = validSeedOid.data
+                  comparisonEntriesByPath = parsedSeed
+                }
+              }
+            } catch (error) {
+              if (
+                !(
+                  error instanceof WorkspaceGitCommandError &&
+                  error.kind === 'output_budget_exceeded'
+                )
+              ) {
+                throw error
+              }
+            }
+          }
+        }
+        for (const basePath of comparisonEntriesByPath.keys()) {
+          if (!liveSet.has(basePath)) removePathsSet.add(basePath)
         }
       } catch (error) {
         if (
@@ -640,6 +723,8 @@ export async function captureTreeSnapshot(
         }
         // Giant repositories (>40k files) fall back gracefully to name-only listing + hash-object.
         headEntriesByPath = null
+        comparisonTreeOid = null
+        comparisonEntriesByPath = null
         // oxlint-disable-next-line no-await-in-loop
         const headFiles = await workspaceGitBuffer(
           ['ls-tree', '-r', '--name-only', '-z', headSubtreeOid],
@@ -650,6 +735,17 @@ export async function captureTreeSnapshot(
         for (const headPath of parseNullDelimitedStrings(headFiles.stdout)) {
           if (!liveSet.has(headPath)) removePathsSet.add(headPath)
         }
+      }
+    }
+    if (options.readOnlyWarmOnly && comparisonEntriesByPath === null) {
+      return {
+        treeOid: headSubtreeOid ?? '',
+        headCommitOid,
+        headSubtreeOid,
+        skippedPaths: [],
+        skippedPathStats: {},
+        incomplete: false,
+        cleanup: async () => undefined,
       }
     }
     liveCandidatePaths = [...liveSet]
@@ -746,86 +842,107 @@ export async function captureTreeSnapshot(
   // Handle HEAD-committed file → disk directory swaps AND submodule (160000) commit changes.
   let liveGitlinkDirs = new Set<string>()
   let liveGitlinkOidsByPath = new Map<string, string>()
-  if (diskDirsToCheckInHead.length > 0) {
-    const occupiedPaths = collectOccupiedAncestorAndExactPaths(regularEntries, symlinkEntries)
-    if (validBaseline !== null) {
-      const inspected = await inspectBaselineDiskDirs({
-        baseline: validBaseline,
-        diskDirs: diskDirsToCheckInHead,
-        occupiedPaths,
-        scopeRoot,
+  let resolvedLiveGitlinksByPath: Map<string, string> | null = null
+  const occupiedPaths =
+    diskDirsToCheckInHead.length > 0 || comparisonEntriesByPath !== null
+      ? collectOccupiedAncestorAndExactPaths(regularEntries, symlinkEntries)
+      : new Set<string>()
+  if (validBaseline !== null && diskDirsToCheckInHead.length > 0) {
+    const inspected = await inspectBaselineDiskDirs({
+      baseline: validBaseline,
+      diskDirs: diskDirsToCheckInHead,
+      occupiedPaths,
+      scopeRoot,
+      topLevel,
+      signal,
+      resolveSubmoduleHead: async (dirPath) => {
+        const sub = await revParseQuiet(dirPath, 'HEAD^{commit}', signal, topLevel).catch(
+          () => null,
+        )
+        return sub ? gitOidSchema.parse(sub) : null
+      },
+    })
+    for (const removed of inspected.removedPaths) removePathsSet.add(removed)
+    liveGitlinkDirs = inspected.liveGitlinkDirs
+    liveGitlinkOidsByPath = inspected.liveGitlinkOidsByPath
+    for (const entry of inspected.changedGitlinks) gitlinkEntries.push(entry)
+  } else if (headSubtreeOid !== null && comparisonEntriesByPath !== null) {
+    resolvedLiveGitlinksByPath = new Map<string, string>()
+    for (const path of diskDirsToCheckInHead) {
+      const compEntry = comparisonEntriesByPath.get(path)
+      if (compEntry?.type === 'blob') {
+        removePathsSet.add(path)
+      }
+      const headEntry = headEntriesByPath!.get(path)
+      if (headEntry?.mode === '160000' && headEntry.type === 'commit') {
+        if (occupiedPaths.has(path)) {
+          if (compEntry?.mode === '160000') removePathsSet.add(path)
+          continue
+        }
+        // oxlint-disable-next-line no-await-in-loop -- Submodule gitlink changes are rare.
+        const subHead = await revParseQuiet(
+          join(scopeRoot, path),
+          'HEAD^{commit}',
+          signal,
+          topLevel,
+        ).catch(() => null)
+        const effectiveOid = subHead ? gitOidSchema.parse(subHead) : headEntry.oid
+        resolvedLiveGitlinksByPath.set(path, effectiveOid)
+      }
+    }
+    for (const [compPath, compEntry] of comparisonEntriesByPath) {
+      if (
+        compEntry.mode === '160000' &&
+        compEntry.type === 'commit' &&
+        !resolvedLiveGitlinksByPath.has(compPath)
+      ) {
+        removePathsSet.add(compPath)
+      }
+    }
+    for (const [subPath, effectiveOid] of resolvedLiveGitlinksByPath) {
+      const compSub = comparisonEntriesByPath.get(subPath)
+      if (
+        compSub?.mode !== '160000' ||
+        compSub.type !== 'commit' ||
+        compSub.oid !== effectiveOid ||
+        removePathsSet.has(subPath)
+      ) {
+        gitlinkEntries.push({ path: subPath, commitOid: effectiveOid })
+      }
+    }
+  } else if (headSubtreeOid !== null && diskDirsToCheckInHead.length > 0) {
+    const CHUNK = 128
+    for (let offset = 0; offset < diskDirsToCheckInHead.length; offset += CHUNK) {
+      const chunk = diskDirsToCheckInHead.slice(offset, offset + CHUNK)
+      // oxlint-disable-next-line no-await-in-loop -- Bounded chunks checking rare D/F swaps & gitlinks.
+      const res = await workspaceGitBuffer(
+        ['--literal-pathspecs', 'ls-tree', '-z', headSubtreeOid, '--', ...chunk],
         topLevel,
         signal,
-        resolveSubmoduleHead: async (dirPath) => {
-          const sub = await revParseQuiet(dirPath, 'HEAD^{commit}', signal, topLevel).catch(
-            () => null,
-          )
-          return sub ? gitOidSchema.parse(sub) : null
-        },
-      })
-      for (const removed of inspected.removedPaths) removePathsSet.add(removed)
-      liveGitlinkDirs = inspected.liveGitlinkDirs
-      liveGitlinkOidsByPath = inspected.liveGitlinkOidsByPath
-      for (const entry of inspected.changedGitlinks) gitlinkEntries.push(entry)
-    } else if (headSubtreeOid !== null) {
-      if (headEntriesByPath !== null) {
-        for (const path of diskDirsToCheckInHead) {
-          const headEntry = headEntriesByPath.get(path)
-          if (!headEntry) continue
-          if (headEntry.type === 'blob') {
+        { maxOutputBytes: METADATA_OUTPUT_BYTES },
+      )
+      for (const token of parseNullDelimitedStrings(res.stdout)) {
+        const tab = token.indexOf('\t')
+        if (tab <= 0) continue
+        const meta = token.slice(0, tab).split(' ')
+        const path = token.slice(tab + 1)
+        if (!path) continue
+        if (meta[1] === 'blob') {
+          removePathsSet.add(path)
+        } else if (meta[0] === '160000' && meta[1] === 'commit') {
+          if (occupiedPaths.has(path)) {
             removePathsSet.add(path)
-          } else if (headEntry.mode === '160000' && headEntry.type === 'commit') {
-            if (occupiedPaths.has(path)) {
-              removePathsSet.add(path)
-              continue
-            }
-            // oxlint-disable-next-line no-await-in-loop -- Submodule gitlink changes are rare.
-            const subHead = await revParseQuiet(
-              join(scopeRoot, path),
-              'HEAD^{commit}',
-              signal,
-              topLevel,
-            ).catch(() => null)
-            if (subHead && subHead !== headEntry.oid) {
-              gitlinkEntries.push({ path, commitOid: gitOidSchema.parse(subHead) })
-            }
+            continue
           }
-        }
-      } else {
-        const CHUNK = 128
-        for (let offset = 0; offset < diskDirsToCheckInHead.length; offset += CHUNK) {
-          const chunk = diskDirsToCheckInHead.slice(offset, offset + CHUNK)
-          // oxlint-disable-next-line no-await-in-loop -- Bounded chunks checking rare D/F swaps & gitlinks.
-          const res = await workspaceGitBuffer(
-            ['--literal-pathspecs', 'ls-tree', '-z', headSubtreeOid, '--', ...chunk],
-            topLevel,
+          // oxlint-disable-next-line no-await-in-loop -- Submodule gitlink changes are rare.
+          const subHead = await revParseQuiet(
+            join(scopeRoot, path),
+            'HEAD^{commit}',
             signal,
-            { maxOutputBytes: METADATA_OUTPUT_BYTES },
-          )
-          for (const token of parseNullDelimitedStrings(res.stdout)) {
-            const tab = token.indexOf('\t')
-            if (tab <= 0) continue
-            const meta = token.slice(0, tab).split(' ')
-            const path = token.slice(tab + 1)
-            if (!path) continue
-            if (meta[1] === 'blob') {
-              removePathsSet.add(path)
-            } else if (meta[0] === '160000' && meta[1] === 'commit') {
-              if (occupiedPaths.has(path)) {
-                removePathsSet.add(path)
-                continue
-              }
-              // oxlint-disable-next-line no-await-in-loop -- Submodule gitlink changes are rare.
-              const subHead = await revParseQuiet(
-                join(scopeRoot, path),
-                'HEAD^{commit}',
-                signal,
-                topLevel,
-              ).catch(() => null)
-              if (subHead && subHead !== meta[2]) {
-                gitlinkEntries.push({ path, commitOid: gitOidSchema.parse(subHead) })
-              }
-            }
+            topLevel,
+          ).catch(() => null)
+          if (subHead && subHead !== meta[2]) {
+            gitlinkEntries.push({ path, commitOid: gitOidSchema.parse(subHead) })
           }
         }
       }
@@ -886,43 +1003,105 @@ export async function captureTreeSnapshot(
     headDiffRegularWriteIndices = baselineDiff.dirtyRegularIndices
     headDiffPreResolvedRecords = []
     headDiffDirtySymlinks = baselineDiff.dirtySymlinks
-  } else if (headSubtreeOid !== null && headEntriesByPath !== null) {
-    const oidLength = headSubtreeOid.length === 64 ? 64 : 40
+  } else if (
+    headSubtreeOid !== null &&
+    comparisonTreeOid !== null &&
+    comparisonEntriesByPath !== null
+  ) {
+    seedTreeOid = comparisonTreeOid
+    const isSeedTree = comparisonTreeOid !== headSubtreeOid
+    const oidLength = comparisonTreeOid.length === 64 ? 64 : 40
     const hashAlgo = oidLength === 64 ? 'sha256' : 'sha1'
-    const repoCache = getRepoRawBlobCache(scopeRoot)
+    const canMutateCache = (): boolean =>
+      !options.ephemeralPreview &&
+      (options.baselineWarmEpoch === undefined ||
+        getRawTreeBaselineEpoch() === options.baselineWarmEpoch)
+    const repoCache = canMutateCache()
+      ? getRepoRawBlobCache(scopeRoot)
+      : (rawBlobCacheByRepo.get(scopeRoot) ?? new Map<string, RawBlobCacheEntry>())
     const nowMs = performance.now()
     const preResolvedRecords: string[] = []
     const dirtyWriteIndices: number[] = []
     const oidsToVerify: Array<{ idx: number; path: string; oid: string; isModeOnly: boolean }> = []
+    const seedMatchesToVerify: Array<{
+      idx: number
+      path: string
+      oid: string
+      sig: string
+      expectedMode: '100644' | '100755'
+      compMode: string
+      fromStream: boolean
+    }> = []
     const streamMissIndices: number[] = []
     let unchangedRegularCount = 0
 
+    const recordMatchedRegular = (
+      idx: number,
+      entry: (typeof regularEntries)[number],
+      rawOid: string,
+      compEntry: { mode: string; type: string; oid: string },
+      fromStream: boolean,
+    ): void => {
+      const expectedMode: '100644' | '100755' =
+        process.platform === 'win32'
+          ? headExecutableOidsByPath.get(entry.path) === rawOid
+            ? '100755'
+            : compEntry.mode === '100755' && !isSeedTree
+              ? '100755'
+              : '100644'
+          : entry.mode
+      const modeMatches =
+        process.platform === 'win32' && !isSeedTree
+          ? compEntry.mode === '100644' || compEntry.mode === '100755'
+          : expectedMode === compEntry.mode
+      if (isSeedTree) {
+        seedMatchesToVerify.push({
+          idx,
+          path: entry.path,
+          oid: rawOid,
+          sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+          expectedMode,
+          compMode: compEntry.mode,
+          fromStream,
+        })
+        return
+      }
+      if (fromStream && canMutateCache()) {
+        setRepoRawBlobCacheEntry(repoCache, entry.path, {
+          sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+          oid: rawOid,
+          expiresAt: performance.now() + RAW_BLOB_CACHE_TTL_MS,
+        })
+      }
+      if (modeMatches) {
+        unchangedRegularCount += 1
+        resolvedRegularByIndex.set(idx, {
+          oid: rawOid,
+          treeMode: compEntry.mode === '100755' ? '100755' : '100644',
+        })
+      } else {
+        oidsToVerify.push({ idx, path: entry.path, oid: rawOid, isModeOnly: true })
+      }
+    }
+
     for (let i = 0; i < regularEntries.length; i += 1) {
       const entry = regularEntries[i]!
-      const headEntry = headEntriesByPath.get(entry.path)
+      const compEntry = comparisonEntriesByPath.get(entry.path)
       const sig = `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`
       const cached = repoCache.get(entry.path)
       if (cached && cached.sig === sig && cached.expiresAt > nowMs) {
-        if (headEntry?.type === 'blob' && cached.oid === headEntry.oid) {
-          const modeMatches =
-            process.platform === 'win32'
-              ? headEntry.mode === '100644' || headEntry.mode === '100755'
-              : entry.mode === headEntry.mode
-          if (modeMatches) {
-            unchangedRegularCount += 1
-            resolvedRegularByIndex.set(i, {
-              oid: cached.oid,
-              treeMode: headEntry.mode === '100755' ? '100755' : '100644',
-            })
-          } else {
-            oidsToVerify.push({ idx: i, path: entry.path, oid: cached.oid, isModeOnly: true })
-          }
+        if (
+          compEntry?.type === 'blob' &&
+          compEntry.mode !== '120000' &&
+          cached.oid === compEntry.oid
+        ) {
+          recordMatchedRegular(i, entry, cached.oid, compEntry, false)
         } else {
           oidsToVerify.push({ idx: i, path: entry.path, oid: cached.oid, isModeOnly: false })
         }
       } else {
         if (cached) repoCache.delete(entry.path)
-        if (headEntry?.type !== 'blob') {
+        if (compEntry?.type !== 'blob' || compEntry.mode === '120000') {
           dirtyWriteIndices.push(i)
         } else {
           streamMissIndices.push(i)
@@ -960,30 +1139,12 @@ export async function captureTreeSnapshot(
         if (!rawOid) {
           driftedDuringHash = true
           skippedPaths.push(entry.path)
+          removePathsSet.add(entry.path)
           continue
         }
-        const headEntry = headEntriesByPath.get(entry.path)
-        if (headEntry?.type === 'blob' && rawOid === headEntry.oid) {
-          if (!options.ephemeralPreview) {
-            setRepoRawBlobCacheEntry(repoCache, entry.path, {
-              sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
-              oid: rawOid,
-              expiresAt: performance.now() + RAW_BLOB_CACHE_TTL_MS,
-            })
-          }
-          const modeMatches =
-            process.platform === 'win32'
-              ? headEntry.mode === '100644' || headEntry.mode === '100755'
-              : entry.mode === headEntry.mode
-          if (modeMatches) {
-            unchangedRegularCount += 1
-            resolvedRegularByIndex.set(origIdx, {
-              oid: rawOid,
-              treeMode: headEntry.mode === '100755' ? '100755' : '100644',
-            })
-          } else {
-            oidsToVerify.push({ idx: origIdx, path: entry.path, oid: rawOid, isModeOnly: true })
-          }
+        const compEntry = comparisonEntriesByPath.get(entry.path)
+        if (compEntry?.type === 'blob' && compEntry.mode !== '120000' && rawOid === compEntry.oid) {
+          recordMatchedRegular(origIdx, entry, rawOid, compEntry, true)
         } else {
           mismatchCount += 1
           // Dirty/new file: never cache an unpersisted OID; hash-object -w will persist and cache it.
@@ -994,9 +1155,9 @@ export async function captureTreeSnapshot(
     }
 
     if (streamMissIndices.length > 32) {
-      // Probe a small slice first: if raw disk bytes diverge systematically from HEAD (e.g.
-      // Windows core.autocrlf=true CRLF worktree vs LF HEAD), bail out of JS pre-hashing so
-      // `hash-object -w --no-filters` hashes the worktree once instead of twice.
+      // Probe a small slice first: if raw disk bytes diverge systematically from the comparison
+      // tree (e.g. cold Windows core.autocrlf=true CRLF worktree with no persisted seed tree),
+      // bail out of JS pre-hashing so `hash-object -w --no-filters` hashes the worktree once.
       const PROBE_SIZE = 16
       const probeMismatches = await streamHashSlice(streamMissIndices.slice(0, PROBE_SIZE))
       if (probeMismatches >= 8) {
@@ -1010,10 +1171,36 @@ export async function captureTreeSnapshot(
       await streamHashSlice(streamMissIndices)
     }
 
-    if (oidsToVerify.length > 0) {
+    const dirtySymlinks: Array<{ path: string; target: string }> = []
+    const seedSymlinksToVerify: Array<{ entry: { path: string; target: string }; oid: string }> = []
+    let unchangedSymlinkCount = 0
+    for (const entry of symlinkEntries) {
+      const compEntry = comparisonEntriesByPath.get(entry.path)
+      const targetOid = computeGitBlobOid(Buffer.from(entry.target, 'utf8'), oidLength)
+      if (
+        compEntry?.mode === '120000' &&
+        compEntry.type === 'blob' &&
+        compEntry.oid === targetOid
+      ) {
+        if (isSeedTree) {
+          seedSymlinksToVerify.push({ entry, oid: targetOid })
+        } else {
+          unchangedSymlinkCount += 1
+        }
+      } else {
+        dirtySymlinks.push(entry)
+      }
+    }
+
+    const allOidsToVerify = [
+      ...oidsToVerify.map((item) => item.oid),
+      ...seedMatchesToVerify.map((item) => item.oid),
+      ...seedSymlinksToVerify.map((item) => item.oid),
+    ]
+    if (allOidsToVerify.length > 0) {
       const presentOids = await verifyLiveBlobOids(
         topLevel,
-        oidsToVerify.map((item) => item.oid),
+        allOidsToVerify,
         options.gitObjectsDir ? { GIT_OBJECT_DIRECTORY: options.gitObjectsDir } : {},
         signal,
       )
@@ -1028,34 +1215,50 @@ export async function captureTreeSnapshot(
           dirtyWriteIndices.push(item.idx)
         }
       }
-    }
-
-    const dirtySymlinks: Array<{ path: string; target: string }> = []
-    let unchangedSymlinkCount = 0
-    for (const entry of symlinkEntries) {
-      const headEntry = headEntriesByPath.get(entry.path)
-      const targetOid = computeGitBlobOid(Buffer.from(entry.target, 'utf8'), oidLength)
-      if (
-        headEntry?.mode === '120000' &&
-        headEntry.type === 'blob' &&
-        headEntry.oid === targetOid
-      ) {
-        unchangedSymlinkCount += 1
-      } else {
-        dirtySymlinks.push(entry)
+      for (const item of seedMatchesToVerify) {
+        if (!presentOids.has(item.oid)) {
+          repoCache.delete(item.path)
+          dirtyWriteIndices.push(item.idx)
+          continue
+        }
+        if (item.fromStream && canMutateCache()) {
+          setRepoRawBlobCacheEntry(repoCache, item.path, {
+            sig: item.sig,
+            oid: item.oid,
+            expiresAt: performance.now() + RAW_BLOB_CACHE_TTL_MS,
+          })
+        }
+        if (item.compMode === item.expectedMode) {
+          unchangedRegularCount += 1
+          resolvedRegularByIndex.set(item.idx, { oid: item.oid, treeMode: item.expectedMode })
+        } else {
+          resolvedRegularByIndex.set(item.idx, { oid: item.oid, treeMode: item.expectedMode })
+          preResolvedRecords.push(`${item.expectedMode} ${item.oid}\t${item.path}`)
+        }
+      }
+      for (const item of seedSymlinksToVerify) {
+        if (presentOids.has(item.oid)) {
+          unchangedSymlinkCount += 1
+        } else {
+          dirtySymlinks.push(item.entry)
+        }
       }
     }
 
     const changedGitlinkPaths = new Set(gitlinkEntries.map((entry) => entry.path))
     let unchangedGitlinkCount = 0
-    for (const [path, headEntry] of headEntriesByPath) {
-      if (
-        headEntry.mode === '160000' &&
-        headEntry.type === 'commit' &&
-        !removePathsSet.has(path) &&
-        !changedGitlinkPaths.has(path)
-      ) {
-        unchangedGitlinkCount += 1
+    if (resolvedLiveGitlinksByPath !== null) {
+      for (const [path, effectiveOid] of resolvedLiveGitlinksByPath) {
+        const compEntry = comparisonEntriesByPath.get(path)
+        if (
+          compEntry?.mode === '160000' &&
+          compEntry.type === 'commit' &&
+          compEntry.oid === effectiveOid &&
+          !removePathsSet.has(path) &&
+          !changedGitlinkPaths.has(path)
+        ) {
+          unchangedGitlinkCount += 1
+        }
       }
     }
 
@@ -1068,12 +1271,18 @@ export async function captureTreeSnapshot(
       dirtySymlinks.length === 0 &&
       gitlinkEntries.length === 0 &&
       unchangedRegularCount + unchangedSymlinkCount + unchangedGitlinkCount ===
-        headEntriesByPath.size
+        comparisonEntriesByPath.size
     ) {
-      if (usedFullRawScan && !options.ephemeralPreview) {
+      const canHydrateBaseline =
+        usedFullRawScan &&
+        !options.ephemeralPreview &&
+        (options.baselineWarmEpoch === undefined ||
+          (getRawTreeBaselineEpoch() === options.baselineWarmEpoch &&
+            getRawTreeBaseline(scopeRoot, performance.now()) === undefined))
+      if (canHydrateBaseline) {
         persistRawTreeBaseline({
           scopeRoot,
-          treeOid: headSubtreeOid,
+          treeOid: comparisonTreeOid,
           headCommitOid,
           headSubtreeOid,
           protectedDbKey,
@@ -1081,12 +1290,24 @@ export async function captureTreeSnapshot(
           regularEntries,
           resolvedRegularByIndex,
           symlinkEntries,
-          liveGitlinksByPath: headGitlinksByPath,
+          liveGitlinksByPath: resolvedLiveGitlinksByPath ?? headGitlinksByPath,
           headGitlinksByPath,
           headExecutableOidsByPath,
           ttlMs: RAW_BLOB_CACHE_TTL_MS,
         })
       }
+      return {
+        treeOid: comparisonTreeOid,
+        headCommitOid,
+        headSubtreeOid,
+        skippedPaths: [],
+        skippedPathStats: {},
+        incomplete: false,
+        cleanup: async () => undefined,
+      }
+    }
+
+    if (options.readOnlyWarmOnly) {
       return {
         treeOid: headSubtreeOid,
         headCommitOid,
@@ -1208,6 +1429,7 @@ export async function captureTreeSnapshot(
             }
           },
         )
+        const driftedPathsToRemove: string[] = []
         for (let missPos = 0; missPos < headDiffRegularWriteIndices.length; missPos += 1) {
           const origIdx = headDiffRegularWriteIndices[missPos]!
           const entry = regularEntries[origIdx]!
@@ -1215,11 +1437,24 @@ export async function captureTreeSnapshot(
           if (driftedDirty.has(missPos) || !oid) {
             driftedDuringHash = true
             skippedPaths.push(entry.path)
+            driftedPathsToRemove.push(entry.path)
             continue
           }
           const treeMode = resolveTreeMode(entry.path, entry.mode, oid)
           resolvedRegularByIndex.set(origIdx, { oid, treeMode })
           indexInfoRecords.push(`${treeMode} ${oid}\t${entry.path}`)
+        }
+        if (driftedPathsToRemove.length > 0) {
+          await workspaceGitBuffer(
+            [...splitIndexOffArgs, 'update-index', '--force-remove', '-z', '--stdin'],
+            topLevel,
+            signal,
+            {
+              env: indexEnv,
+              stdin: Buffer.from(`${driftedPathsToRemove.join('\0')}\0`, 'utf8'),
+              maxOutputBytes: 64 * 1024,
+            },
+          )
         }
       }
     } else if (regularEntries.length > 0) {
@@ -1374,6 +1609,18 @@ export async function captureTreeSnapshot(
       skippedPaths.length === 0 &&
       (validBaseline !== null || headEntriesByPath !== null || headSubtreeOid === null)
     ) {
+      const liveGitlinksForBaseline =
+        resolvedLiveGitlinksByPath !== null
+          ? resolvedLiveGitlinksByPath
+          : collectFinalGitlinksForBaseline({
+              validBaseline,
+              liveGitlinkOidsByPath,
+              headGitlinksByPath,
+              effectiveRemovePathsSet,
+              regularEntries,
+              symlinkEntries,
+              gitlinkEntries,
+            })
       persistRawTreeBaseline({
         scopeRoot,
         treeOid,
@@ -1384,15 +1631,7 @@ export async function captureTreeSnapshot(
         regularEntries,
         resolvedRegularByIndex,
         symlinkEntries,
-        liveGitlinksByPath: collectFinalGitlinksForBaseline({
-          validBaseline,
-          liveGitlinkOidsByPath,
-          headGitlinksByPath,
-          effectiveRemovePathsSet,
-          regularEntries,
-          symlinkEntries,
-          gitlinkEntries,
-        }),
+        liveGitlinksByPath: liveGitlinksForBaseline,
         headGitlinksByPath,
         headExecutableOidsByPath,
         ttlMs: RAW_BLOB_CACHE_TTL_MS,
@@ -2127,341 +2366,4 @@ export async function mergeThreeWay(
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => undefined)
   }
-}
-
-// Internal parsers & helpers
-
-interface RawDiffTreeEntry {
-  beforeMode: string
-  afterMode: string
-  beforeOid: string
-  afterOid: string
-  statusCode: 'A' | 'M' | 'D' | 'R' | 'C' | 'T'
-  path: string
-  previousPath: string | null
-}
-
-async function hasSymlinkAncestor(
-  cwd: string,
-  relPath: string,
-  cache: Map<string, boolean>,
-): Promise<boolean> {
-  const slash = relPath.lastIndexOf('/')
-  if (slash <= 0) return false
-  const dirRel = relPath.slice(0, slash)
-  const cached = cache.get(dirRel)
-  if (cached !== undefined) return cached
-  let prefix = ''
-  let current = cwd
-  for (const seg of dirRel.split('/')) {
-    prefix = prefix ? `${prefix}/${seg}` : seg
-    current = join(current, seg)
-    let bad = cache.get(prefix)
-    if (bad === undefined) {
-      // oxlint-disable-next-line no-await-in-loop -- Cached per unique directory prefix.
-      bad = await lstat(current).then(
-        (info) => info.isSymbolicLink(),
-        () => false,
-      )
-      cache.set(prefix, bad)
-    }
-    if (bad) {
-      cache.set(dirRel, true)
-      return true
-    }
-  }
-  cache.set(dirRel, false)
-  return false
-}
-
-async function verifyLiveBlobOids(
-  cwd: string,
-  oids: readonly string[],
-  objectEnv: Record<string, string>,
-  signal: AbortSignal,
-): Promise<Set<string>> {
-  const unique = [...new Set(oids)]
-  const present = new Set<string>()
-  const envOpt = Object.keys(objectEnv).length > 0 ? { env: objectEnv } : {}
-  const CHUNK_SIZE = 2048
-  for (let offset = 0; offset < unique.length; offset += CHUNK_SIZE) {
-    const chunk = unique.slice(offset, offset + CHUNK_SIZE)
-    // oxlint-disable-next-line no-await-in-loop -- Bounded batches verify cached OIDs against live Git store.
-    const checked = await workspaceGitBuffer(
-      ['cat-file', '--batch-check=%(objecttype)'],
-      cwd,
-      signal,
-      {
-        ...envOpt,
-        stdin: `${chunk.join('\n')}\n`,
-        maxOutputBytes: METADATA_OUTPUT_BYTES,
-      },
-    )
-    const lines = checked.stdout.toString('utf8').split(/\r?\n/u)
-    for (let j = 0; j < chunk.length; j += 1) {
-      if (lines[j]?.trim() === 'blob') present.add(chunk[j]!)
-    }
-  }
-  return present
-}
-
-async function hashRegularWorktreeFiles(
-  topLevel: string,
-  entries: ReadonlyArray<{ path: string }>,
-  objectEnv: Record<string, string>,
-  durableArgs: readonly string[],
-  signal: AbortSignal,
-  repoPrefix = '',
-): Promise<string[]> {
-  const results: string[] = Array.from({ length: entries.length })
-  const batchIndices: number[] = []
-  const individualIndices: number[] = []
-  const prefixedPaths = entries.map((entry) => `${repoPrefix}${entry.path}`)
-  for (let i = 0; i < prefixedPaths.length; i += 1) {
-    const path = prefixedPaths[i]!
-    if (path.includes('\n') || path.includes('\r') || path.startsWith('"')) {
-      individualIndices.push(i)
-    } else {
-      batchIndices.push(i)
-    }
-  }
-  const envOpt = Object.keys(objectEnv).length > 0 ? { env: objectEnv } : {}
-  const CHUNK_SIZE = 256
-  for (let offset = 0; offset < batchIndices.length; offset += CHUNK_SIZE) {
-    const chunk = batchIndices.slice(offset, offset + CHUNK_SIZE)
-    const stdin = `${chunk.map((idx) => prefixedPaths[idx]!).join('\n')}\n`
-    // oxlint-disable-next-line no-await-in-loop -- Bounded chunks keep stdin & stdout sizes predictable.
-    const hashed = await workspaceGitBuffer(
-      [...durableArgs, 'hash-object', '-w', '--no-filters', '--stdin-paths'],
-      topLevel,
-      signal,
-      { ...envOpt, stdin, maxOutputBytes: METADATA_OUTPUT_BYTES },
-    )
-    const oids = hashed.stdout
-      .toString('utf8')
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter(Boolean)
-    if (oids.length !== chunk.length) {
-      throw new Error('Git hash-object returned an unexpected number of object identifiers.')
-    }
-    for (let j = 0; j < chunk.length; j += 1) {
-      results[chunk[j]!] = gitOidSchema.parse(oids[j]!)
-    }
-  }
-  for (const idx of individualIndices) {
-    // oxlint-disable-next-line no-await-in-loop -- Exotic filenames containing newlines/quotes are rare.
-    const hashed = await workspaceGitBuffer(
-      [...durableArgs, 'hash-object', '-w', '--no-filters', '--', prefixedPaths[idx]!],
-      topLevel,
-      signal,
-      { ...envOpt, maxOutputBytes: 4096 },
-    )
-    results[idx] = gitOidSchema.parse(hashed.stdout.toString('utf8').trim())
-  }
-  return results
-}
-
-async function runBoundedPool<T>(
-  items: readonly T[],
-  concurrency: number,
-  signal: AbortSignal,
-  worker: (item: T) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return
-  let nextIndex = 0
-  let firstError: unknown
-  const runner = async (): Promise<void> => {
-    for (;;) {
-      if (firstError !== undefined || signal.aborted) return
-      const currentIndex = nextIndex
-      if (currentIndex >= items.length) return
-      nextIndex += 1
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- Fixed worker pool sequentially pulls from shared cursor.
-        await worker(items[currentIndex]!)
-      } catch (error) {
-        if (firstError === undefined) firstError = error
-        return
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => runner()))
-  if (firstError !== undefined) throw firstError
-  signal.throwIfAborted()
-}
-
-function readEffectiveScopedConfigValue(stdout: Buffer): string {
-  if (stdout.length === 0) return ''
-  const tokens = stdout.toString('utf8').split('\0')
-  let effective = ''
-  for (let i = 0; i + 1 < tokens.length; i += 2) {
-    const scope = tokens[i]?.trim().toLowerCase()
-    const value = tokens[i + 1]?.trim().toLowerCase() ?? ''
-    if (!scope || scope === 'command') continue
-    effective = value
-  }
-  return effective
-}
-
-function hasHiddenIndexFlags(lsFilesVOutput: Buffer): boolean {
-  if (lsFilesVOutput.length === 0) return false
-  for (const token of lsFilesVOutput.toString('utf8').split('\0')) {
-    if (!token) continue
-    const tag = token[0]
-    if (tag === 'S' || (tag !== undefined && tag >= 'a' && tag <= 'z')) return true
-  }
-  return false
-}
-
-function stripRepoPrefix(rawPath: string, repoPrefix: string): string | null {
-  if (!repoPrefix) return rawPath
-  if (!rawPath.startsWith(repoPrefix)) return null
-  const stripped = rawPath.slice(repoPrefix.length)
-  return stripped.length > 0 ? stripped : null
-}
-
-function parseStatusZEntries(
-  buffer: Buffer,
-  repoPrefix = '',
-): { livePaths: Set<string>; removedOnly: Set<string> } {
-  const tokens = buffer.toString('utf8').split('\0')
-  const livePaths = new Set<string>()
-  const removedOnly = new Set<string>()
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index]
-    if (!token || token.length < 4) continue
-    const x = token[0]!
-    const y = token[1]!
-    const path = stripRepoPrefix(token.slice(3), repoPrefix)
-    if (path) {
-      // `D ` (staged delete / `git rm --cached`) or ` D` (deleted from disk): remove from temp index
-      // unless another entry explicitly marks it live (e.g., untracked non-ignored `??`).
-      if ((x === 'D' && y !== '?') || (x === ' ' && y === 'D')) {
-        removedOnly.add(path)
-      } else {
-        livePaths.add(path)
-      }
-    }
-    if (x === 'R' || x === 'C') {
-      index += 1
-      const original = tokens[index] ? stripRepoPrefix(tokens[index]!, repoPrefix) : null
-      if (original) removedOnly.add(original)
-    }
-  }
-  for (const p of livePaths) removedOnly.delete(p)
-  return { livePaths, removedOnly }
-}
-
-function parseDiffTreeRawZ(buffer: Buffer): RawDiffTreeEntry[] {
-  if (buffer.length === 0) return []
-  const tokens = buffer.toString('utf8').split('\0')
-  const entries: RawDiffTreeEntry[] = []
-  for (let index = 0; index < tokens.length;) {
-    const header = tokens[index++]
-    if (!header?.startsWith(':')) continue
-    const [beforeMode, afterMode, beforeOid, afterOid, rawStatus] = header.slice(1).split(' ')
-    const code = rawStatus?.[0]
-    if (!beforeMode || !afterMode || !beforeOid || !afterOid || !code) continue
-    if (
-      code !== 'R' &&
-      code !== 'C' &&
-      code !== 'A' &&
-      code !== 'M' &&
-      code !== 'D' &&
-      code !== 'T'
-    ) {
-      continue
-    }
-    const previousPath = code === 'R' || code === 'C' ? (tokens[index++] ?? '') || null : null
-    const path = tokens[index++] ?? ''
-    if (path) {
-      entries.push({
-        beforeMode,
-        afterMode,
-        beforeOid,
-        afterOid,
-        statusCode: code,
-        path,
-        previousPath,
-      })
-    }
-  }
-  return entries
-}
-
-function parseNumstatCount(raw: string): number | null {
-  if (raw === '-') return null
-  const parsed = Number.parseInt(raw, 10)
-  return Number.isSafeInteger(parsed) ? parsed : null
-}
-
-function parseDiffTreeNumstatZ(
-  buffer: Buffer,
-): Map<string, { additions: number | null; deletions: number | null }> {
-  const result = new Map<string, { additions: number | null; deletions: number | null }>()
-  if (buffer.length === 0) return result
-  const tokens = buffer.toString('utf8').split('\0')
-  for (let index = 0; index < tokens.length;) {
-    const token = tokens[index++]
-    if (!token) continue
-    const tab1 = token.indexOf('\t')
-    const tab2 = tab1 >= 0 ? token.indexOf('\t', tab1 + 1) : -1
-    if (tab1 < 0 || tab2 < 0) continue
-    const stats = {
-      additions: parseNumstatCount(token.slice(0, tab1)),
-      deletions: parseNumstatCount(token.slice(tab1 + 1, tab2)),
-    }
-    const inlinePath = token.slice(tab2 + 1)
-    if (inlinePath.length > 0) result.set(inlinePath, stats)
-    else {
-      const newPath = tokens[index + 1] ?? ''
-      index += 2
-      if (newPath) result.set(newPath, stats)
-    }
-  }
-  return result
-}
-
-async function batchCheckObjectSizes(
-  cwd: string,
-  oids: string[],
-  signal: AbortSignal,
-  objectEnv?: Record<string, string>,
-): Promise<Map<string, number>> {
-  const sizes = new Map<string, number>()
-  if (oids.length === 0) return sizes
-  const stdin = `${oids.join('\n')}\n`
-  const result = await workspaceGitBuffer(
-    ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
-    cwd,
-    signal,
-    { ...(objectEnv ? { env: objectEnv } : {}), stdin, maxOutputBytes: METADATA_OUTPUT_BYTES },
-  )
-  for (const line of result.stdout.toString('utf8').split(/\r?\n/u)) {
-    if (!line) continue
-    const [oid, type, rawSize] = line.split(' ')
-    if (!oid || type !== 'blob' || !rawSize) continue
-    const size = Number.parseInt(rawSize, 10)
-    if (Number.isSafeInteger(size) && size >= 0) sizes.set(oid, size)
-  }
-  return sizes
-}
-
-function isMissingGitObjectError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  return /not a valid object|bad object|invalid object|missing blob|could not read/iu.test(message)
-}
-
-function isEnoentOrEnotdir(error: unknown): boolean {
-  return Boolean(
-    error &&
-    typeof error === 'object' &&
-    'code' in error &&
-    (error.code === 'ENOENT' || error.code === 'ENOTDIR'),
-  )
-}
-
-function gitModeToPosix(gitMode: string): number {
-  return gitMode === '100755' ? 0o755 : gitMode === '100644' ? 0o644 : 0
 }

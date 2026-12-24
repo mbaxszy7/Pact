@@ -5111,7 +5111,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       expect((await f.flow.send(f.makeSendInput('Status'))).ok).toBe(true)
       await vi.waitFor(() => expect(turns).toBe(3))
       expect(harness.runs.at(-1)).toMatchObject({
-        requireBlockingReadOnlyHook: true,
+        requireBlockingReadOnlyHook: false,
         turnWriteAccess: 'read_only',
       })
       expect(core.gate.operationCount()).toBe(8)

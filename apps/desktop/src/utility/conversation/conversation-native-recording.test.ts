@@ -474,7 +474,7 @@ it.each(['codex', 'claude'] as const)(
       const secondId = queuedReceipt.value.runs[0]!.id
       expect(native.inputs.get(secondId)).toMatchObject({
         turnWriteAccess: 'read_only',
-        strictFrozenReadOnly: true,
+        strictFrozenReadOnly: false,
       })
       expect(f.workspace.summary(secondId)).toBeUndefined()
       expect(f.db.conversationRepository.writes.owner(firstId)).toBeDefined()

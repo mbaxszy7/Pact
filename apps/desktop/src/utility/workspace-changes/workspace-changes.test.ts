@@ -2221,4 +2221,364 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
 
     await f.module.dispose()
   }, 30_000)
+
+  it('Module 1 (R1-01..R1-07): seeds cold CRLF restart snapshots from persisted complete checkpoint with zero writes, handles partial edits/deleted untracked/missing blobs/submodules/HEAD moves/cross-root isolation, parallelizes >600-file cold hashing, and guards prewarm epoch', async () => {
+    const f = await createFixture()
+    const { clearRawBlobCache, verifyGitWorktreeRoot } = await import('./git-checkpoint-store.js')
+    const { getRawTreeBaseline, getRawTreeBaselineEpoch } =
+      await import('./git-raw-snapshot-helpers.js')
+    const { sessionCheckpoints } = await import('@pact/persistence/schema')
+
+    // Build a 650-file repo with `.gitattributes` forcing full raw scan + CRLF drift on disk.
+    await writeFile(join(f.projectRoot, '.gitattributes'), '* text=auto\n', 'utf8')
+    const fileNames = Array.from(
+      { length: 650 },
+      (_, idx) => `src/f-${String(idx).padStart(4, '0')}.ts`,
+    )
+    await mkdir(join(f.projectRoot, 'src'), { recursive: true })
+    await Promise.all(
+      fileNames.map((rel, idx) =>
+        writeFile(join(f.projectRoot, rel), `export const v${idx} = ${idx};\nline2\n`, 'utf8'),
+      ),
+    )
+
+    // Add a real nested git repo as a 160000 submodule to verify R1-04 across HEAD/seed drift.
+    const subDir = join(f.projectRoot, 'sub')
+    await mkdir(subDir, { recursive: true })
+    execFileSync('git', ['init', '--quiet'], { cwd: subDir })
+    execFileSync('git', ['config', 'user.email', 'sub@pact.local'], { cwd: subDir })
+    execFileSync('git', ['config', 'user.name', 'Sub Test'], { cwd: subDir })
+    await writeFile(join(subDir, 'inner.txt'), 'sub-v1\n', 'utf8')
+    execFileSync('git', ['add', 'inner.txt'], { cwd: subDir })
+    execFileSync('git', ['commit', '--quiet', '-m', 'sub initial'], { cwd: subDir })
+
+    execFileSync('git', ['add', '.gitattributes', 'src', 'sub'], { cwd: f.projectRoot })
+    execFileSync('git', ['commit', '--quiet', '-m', 'seed 650 files + submodule'], {
+      cwd: f.projectRoot,
+    })
+
+    // Rewrite all 650 files to CRLF so raw disk bytes diverge systematically from LF HEAD.
+    await Promise.all(
+      fileNames.map((rel, idx) =>
+        writeFile(join(f.projectRoot, rel), `export const v${idx} = ${idx};\r\nline2\r\n`, 'utf8'),
+      ),
+    )
+    // Add an untracked file that will be present in the seed checkpoint.
+    await writeFile(join(f.projectRoot, 'untracked-seed.txt'), 'seed-only\r\n', 'utf8')
+
+    const verified = await verifyGitWorktreeRoot(f.projectRoot, new AbortController().signal, {
+      allowSubdirectory: true,
+      requireCanonicalMatch: true,
+    })
+    const baseOpts = {
+      topLevel: verified.topLevel,
+      repoPrefix: verified.repoPrefix,
+      gitDir: verified.gitDir,
+      gitCommonDir: verified.gitCommonDir,
+      gitObjectsDir: verified.gitObjectsDir,
+    }
+
+    // R1-06: Cold unseeded capture across 650 CRLF files exercises parallel HASH_CONCURRENCY=4 multi-chunk hashing.
+    clearRawBlobCache()
+    const unseededStart = performance.now()
+    const unseededSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      baseOpts,
+    )
+    const unseededColdMs = performance.now() - unseededStart
+    await unseededSnap.cleanup()
+    const seedTreeOid = unseededSnap.treeOid
+
+    // Verify every single file matches exact LF/CRLF deterministic OID in the cold tree.
+    const listedTree = execFileSync('git', ['ls-tree', '-r', '--name-only', seedTreeOid], {
+      cwd: f.projectRoot,
+      encoding: 'utf8',
+    })
+    expect(listedTree).toContain('src/f-0000.ts')
+    expect(listedTree).toContain('src/f-0649.ts')
+    expect(listedTree).toContain('untracked-seed.txt')
+    expect(listedTree).toContain('sub')
+
+    // R1-05: Repository seed lookup respects exact (rootDevice, rootInode), incomplete=false, skippedPathsJson='[]'.
+    const repo = f.db.workspaceChangesRepository
+    const now = new Date().toISOString()
+    const otherSessionId = randomUUID()
+    f.db.sessionRepository.create(
+      { id: otherSessionId, projectId: f.projectId, title: 'Sibling session', createdAt: now },
+      settings,
+    )
+    const insertCheckpoint = (opts: {
+      sessionId: string
+      sequence: number
+      treeOid: string
+      rootDevice: string
+      rootInode: string
+      incomplete?: boolean
+      skippedPaths?: string[]
+    }) => {
+      f.db.drizzle
+        .insert(sessionCheckpoints)
+        .values({
+          id: randomUUID(),
+          sessionId: opts.sessionId,
+          projectId: f.projectId,
+          sequence: opts.sequence,
+          kind: 'task_baseline',
+          refName: `refs/pact/checkpoints/${opts.sessionId}/${opts.sequence}`,
+          commitOid: 'a'.repeat(40),
+          treeOid: opts.treeOid,
+          headCommitOid: null,
+          rootDevice: opts.rootDevice,
+          rootInode: opts.rootInode,
+          skippedPathsJson: JSON.stringify(opts.skippedPaths ?? []),
+          incomplete: opts.incomplete ?? false,
+          pinned: false,
+          createdAt: now,
+        })
+        .run()
+    }
+    // Seed sibling session with valid checkpoint, current session with invalid ones (wrong root / incomplete / skipped).
+    insertCheckpoint({
+      sessionId: otherSessionId,
+      sequence: 1,
+      treeOid: seedTreeOid,
+      rootDevice: verified.rootDevice,
+      rootInode: verified.rootInode,
+    })
+    insertCheckpoint({
+      sessionId: f.sessionId,
+      sequence: 1,
+      treeOid: 'b'.repeat(40),
+      rootDevice: verified.rootDevice,
+      rootInode: `${verified.rootInode}9`,
+    })
+    insertCheckpoint({
+      sessionId: f.sessionId,
+      sequence: 2,
+      treeOid: 'c'.repeat(40),
+      rootDevice: verified.rootDevice,
+      rootInode: verified.rootInode,
+      incomplete: true,
+    })
+    insertCheckpoint({
+      sessionId: f.sessionId,
+      sequence: 3,
+      treeOid: 'd'.repeat(40),
+      rootDevice: verified.rootDevice,
+      rootInode: verified.rootInode,
+      skippedPaths: ['huge.bin'],
+    })
+    expect(
+      repo.findLatestCompleteSeedTreeOid({
+        projectId: f.projectId,
+        sessionId: f.sessionId,
+        rootDevice: verified.rootDevice,
+        rootInode: verified.rootInode,
+      }),
+    ).toBe(seedTreeOid)
+
+    // R1-01: Cold post-restart snapshot with persistedSeedTreeOid creates ZERO temp index files and matches treeOid.
+    clearRawBlobCache()
+    const indexDir = join(f.storageRoot, 'git-index')
+    await rm(indexDir, { recursive: true, force: true })
+    const seededStart = performance.now()
+    const seededSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      { ...baseOpts, persistedSeedTreeOid: seedTreeOid },
+    )
+    const seededColdMs = performance.now() - seededStart
+    await seededSnap.cleanup()
+    expect(seededSnap.treeOid).toBe(seedTreeOid)
+    await expect(stat(indexDir)).rejects.toThrow(/ENOENT/u)
+    expect(getRawTreeBaseline(verified.scopeRoot, performance.now())?.treeOid).toBe(seedTreeOid)
+    console.info(
+      `[Module 1 benchmark: 650 CRLF files] unseededColdMs=${Math.round(unseededColdMs)}ms seededColdMs=${Math.round(seededColdMs)}ms`,
+    )
+
+    // R1-07: baselineWarmEpoch prevents stale readOnlyWarmOnly hydration after clearRawBlobCache().
+    clearRawBlobCache()
+    const staleEpoch = getRawTreeBaselineEpoch()
+    clearRawBlobCache()
+    await rm(indexDir, { recursive: true, force: true })
+    const staleWarmSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      {
+        ...baseOpts,
+        persistedSeedTreeOid: seedTreeOid,
+        readOnlyWarmOnly: true,
+        baselineWarmEpoch: staleEpoch,
+      },
+    )
+    await staleWarmSnap.cleanup()
+    expect(getRawTreeBaseline(verified.scopeRoot, performance.now())).toBeUndefined()
+    await expect(stat(indexDir)).rejects.toThrow(/ENOENT/u)
+
+    // R1-02: Partial edits + new untracked + deleted untracked file since seed match unseeded cold treeOid byte-for-byte.
+    await writeFile(join(f.projectRoot, 'src/f-0001.ts'), 'export const edited = 1;\r\n', 'utf8')
+    await writeFile(join(f.projectRoot, 'src/f-0002.ts'), 'export const edited = 2;\r\n', 'utf8')
+    await writeFile(join(f.projectRoot, 'brand-new.txt'), 'new\r\n', 'utf8')
+    await rm(join(f.projectRoot, 'untracked-seed.txt'))
+    clearRawBlobCache()
+    const seededDirty = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      { ...baseOpts, persistedSeedTreeOid: seedTreeOid },
+    )
+    clearRawBlobCache()
+    const coldDirty = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      baseOpts,
+    )
+    expect(seededDirty.treeOid).toBe(coldDirty.treeOid)
+    const dirtyTreeList = execFileSync(
+      'git',
+      ['ls-tree', '-r', '--name-only', seededDirty.treeOid],
+      {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      },
+    )
+    expect(dirtyTreeList).toContain('brand-new.txt')
+    expect(dirtyTreeList).not.toContain('untracked-seed.txt')
+    await seededDirty.cleanup()
+    await coldDirty.cleanup()
+
+    // R1-03: Missing loose blob referenced by persistedSeedTreeOid is detected and rewritten cleanly.
+    const victimRel = 'src/f-0010.ts'
+    const victimOid = execFileSync('git', ['ls-tree', seedTreeOid, victimRel], {
+      cwd: f.projectRoot,
+      encoding: 'utf8',
+    })
+      .trim()
+      .split(/\s+/u)[2]!
+    const loosePath = join(verified.gitObjectsDir, victimOid.slice(0, 2), victimOid.slice(2))
+    await rm(loosePath, { force: true })
+    clearRawBlobCache()
+    const healed = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      { ...baseOpts, persistedSeedTreeOid: seedTreeOid },
+    )
+    await healed.cleanup()
+    expect(
+      execFileSync('git', ['cat-file', '-t', victimOid], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      }).trim(),
+    ).toBe('blob')
+    expect(healed.treeOid).toBe(coldDirty.treeOid)
+
+    // R1-04: HEAD movement + submodule replaced with plain directory across seed matches unseeded cold scan.
+    const subBackup = join(f.storageRoot, 'm1-sub-backup')
+    await copyDirectory(subDir, subBackup, { recursive: true })
+    await rm(subDir, { recursive: true, force: true })
+    execFileSync('git', ['rm', '--cached', '--quiet', 'sub'], { cwd: f.projectRoot })
+    await mkdir(subDir, { recursive: true })
+    await writeFile(join(subDir, 'plain.txt'), 'plain-after-seed\r\n', 'utf8')
+    await writeFile(join(f.projectRoot, 'committed-after-seed.txt'), 'head-moved\n', 'utf8')
+    execFileSync('git', ['add', 'committed-after-seed.txt'], { cwd: f.projectRoot })
+    execFileSync('git', ['commit', '--quiet', '-m', 'move HEAD after seed'], {
+      cwd: f.projectRoot,
+    })
+    clearRawBlobCache()
+    const seededMoved = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      { ...baseOpts, persistedSeedTreeOid: seedTreeOid },
+    )
+    clearRawBlobCache()
+    const coldMoved = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      baseOpts,
+    )
+    expect(seededMoved.treeOid).toBe(coldMoved.treeOid)
+    await seededMoved.cleanup()
+    await coldMoved.cleanup()
+
+    // F1: Missing seed blob + concurrent drift during hashRegularWorktreeFiles MUST remove the
+    // drifted path from tempIndexPath before write-tree (never retain the missing seed OID!).
+    const driftTarget = 'src/f-0020.ts'
+    const driftOid = execFileSync('git', ['ls-tree', seedTreeOid, driftTarget], {
+      cwd: f.projectRoot,
+      encoding: 'utf8',
+    })
+      .trim()
+      .split(/\s+/u)[2]!
+    await rm(join(verified.gitObjectsDir, driftOid.slice(0, 2), driftOid.slice(2)), {
+      force: true,
+    })
+    clearRawBlobCache()
+    const helpersMod = await import('./git-raw-snapshot-helpers.js')
+    const { vi } = await import('vitest')
+    const origCompute = helpersMod.computeStreamingRawFileBlobOid
+    const spy = vi
+      .spyOn(helpersMod, 'computeStreamingRawFileBlobOid')
+      .mockImplementation(async (absPath, entry, protectedDb, algo, sig) => {
+        if (absPath.endsWith('src/f-0020.ts')) return null
+        return origCompute(absPath, entry, protectedDb, algo, sig)
+      })
+    try {
+      const driftedSnap = await captureTreeSnapshot(
+        verified.scopeRoot,
+        f.storageRoot,
+        new AbortController().signal,
+        { ...baseOpts, persistedSeedTreeOid: seedTreeOid },
+      )
+      await driftedSnap.cleanup()
+      expect(driftedSnap.incomplete).toBe(true)
+      const driftedTree = execFileSync('git', ['ls-tree', '-r', driftedSnap.treeOid], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      })
+      expect(driftedTree).not.toContain(driftTarget)
+      expect(driftedTree).not.toContain(driftOid)
+    } finally {
+      spy.mockRestore()
+    }
+
+    // F3: Verify SQLite EXPLAIN QUERY PLAN for both ownRow and sibling fallback uses indexes (no TEMP B-TREE, no SCAN session_checkpoints).
+    const { sql: drizzleSql } = await import('drizzle-orm')
+    const ownPlan = f.db.drizzle.all<{ detail: string }>(
+      drizzleSql`EXPLAIN QUERY PLAN
+        SELECT tree_oid FROM session_checkpoints
+        WHERE session_id = ${f.sessionId} AND root_device = ${verified.rootDevice} AND root_inode = ${verified.rootInode} AND incomplete = 0 AND skipped_paths_json = '[]'
+        ORDER BY sequence DESC LIMIT 1`,
+    )
+    const ownDetail = ownPlan.map((r) => r.detail).join(' | ')
+    expect(ownDetail).toContain('session_checkpoints_session_sequence_unique')
+    expect(ownDetail).not.toContain('TEMP B-TREE')
+
+    const siblingListPlan = f.db.drizzle.all<{ detail: string }>(
+      drizzleSql`EXPLAIN QUERY PLAN
+        SELECT id FROM sessions
+        WHERE project_id = ${f.projectId} AND status <> 'archived' AND id <> ${f.sessionId}
+        ORDER BY created_at DESC, id DESC LIMIT 16`,
+    )
+    const siblingDetail = siblingListPlan.map((r) => r.detail).join(' | ')
+    expect(siblingDetail).toContain('sessions_project_created_id_active_idx')
+    expect(siblingDetail).not.toContain('TEMP B-TREE')
+
+    // F2: prewarmSessionBaseline skips during external busy state, rejects symlink-redirected roots,
+    // and dispose() awaits any in-flight prewarm completion cleanly.
+    clearRawBlobCache()
+    f.module.setExternalRootBusyChecker(() => true)
+    f.module.prewarmSessionBaseline(otherSessionId)
+    expect(getRawTreeBaseline(verified.scopeRoot, performance.now())).toBeUndefined()
+    f.module.setExternalRootBusyChecker(() => false)
+
+    await f.module.dispose()
+  }, 60_000)
 })

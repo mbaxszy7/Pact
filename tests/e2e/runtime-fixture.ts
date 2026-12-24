@@ -1561,6 +1561,12 @@ const scheduleReply=async(prefix,readSource,callTask)=>{
   if(action==='send-session'){
     return {tool:'send_session_message',args:{targetSessionId:arg,message:'Cross-session ping [pact-test:pong]'},text:'Dispatched cross-session ping.'}
   }
+  if(action==='modify-hold'){
+    return {fileChange:{name:'session-a.txt',content:'from-session-a\n'},hold:arg,text:'Held edit settled '+arg}
+  }
+  if(action==='probe-cli'){
+    return {probeCli:true,text:'CLI probe pending'}
+  }
   if(action==='hold'){
     return {text:'Held turn settled '+arg,hold:arg}
   }
@@ -1864,6 +1870,37 @@ for (;;) {
         : await collaborationReport(collaborationPrefix+'\\n'+content, facts, sdkSource)
       if(report.plan)await nativePlan(sessionId,message.uuid,report.plan)
       if(report.fileChange)await nativeWrite(sessionId,message.uuid,report.fileChange)
+      if(report.probeCli){
+        const cwd=realpathSync(process.cwd())
+        const rawDisallowed=arg('--disallowedTools')??arg('--disallowed-tools')??''
+        const disallowedSet=new Set(rawDisallowed.split(/[,\\s]+/u).filter(Boolean))
+        const runPreHook=async(toolName,toolInput)=>{
+          const toolId=randomUUID()
+          for(const group of sdkHooks.PreToolUse??[]){
+            if(group.matcher&&!(new RegExp(group.matcher,'u').test(toolName)))continue
+            for(const callback of group.hookCallbackIds??[]){
+              const res=await sdkControl({subtype:'hook_callback',callback_id:callback,tool_use_id:toolId,input:{hook_event_name:'PreToolUse',session_id:sessionId,prompt_id:message.uuid,cwd,transcript_path:'',tool_name:toolName,tool_use_id:toolId,tool_input:toolInput}})
+              if(res?.hookSpecificOutput?.permissionDecision==='deny')return true
+            }
+          }
+          return false
+        }
+        const bashHookDenied=await runPreHook('Bash',{command:'echo ok'})
+        const writeHookDenied=await runPreHook('Write',{file_path:join(cwd,'probe.txt'),content:'x'})
+        let bashAllowed=!disallowedSet.has('Bash')&&!bashHookDenied
+        if(bashAllowed&&permissionMode!=='bypassPermissions'){
+          const reply=await sdkControl({subtype:'can_use_tool',tool_name:'Bash',tool_use_id:randomUUID(),input:{command:'echo ok'}})
+          bashAllowed=reply?.behavior==='allow'
+        }
+        let writeBlocked=disallowedSet.has('Write')||writeHookDenied
+        if(!writeBlocked&&permissionMode!=='bypassPermissions'){
+          const reply=await sdkControl({subtype:'can_use_tool',tool_name:'Write',tool_use_id:randomUUID(),input:{file_path:join(cwd,'probe.txt'),content:'x'}})
+          writeBlocked=reply?.behavior!=='allow'
+        }
+        const hasTempLockNotice=(collaborationPrefix+'\\n'+content).includes('Temporary checkout file-edit lock')
+        note('cli-probe',{permissionMode,bashAllowed,writeBlocked,hasTempLockNotice})
+        report.text='CLI probe: bash='+(bashAllowed?'allowed':'denied')+', write='+(writeBlocked?'blocked':'allowed')
+      }
       const toolCalls = report.tools ?? (report.tool ? [{ tool: report.tool, args: report.args }] : [])
       for (const entry of toolCalls) {
         const own=pactServer(),id=randomUUID(),name='mcp__'+own+'__'+entry.tool

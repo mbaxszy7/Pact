@@ -9560,4 +9560,155 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       await rm(siblingDir, { recursive: true, force: true })
     }
   })
+
+  it('Module 2 (R2-01..R2-03): resolves roleReadOnly (not strictFrozenReadOnly) with ephemeral temporaryCheckoutLock prompt across Claude, Codex, and AGY for checkout-lock downgraded Lead', async () => {
+    const { effectiveRoleInstructions } = await import('./coordinators/role-delegation-prompt.js')
+    const { resolveClaudeTurnPolicy } = await import('./claude/permissions-and-settings.js')
+
+    // 1. Shared flag resolution: ordinary downgraded Lead (no strictFrozenReadOnly) -> roleReadOnly=true across all 3 CLIs.
+    const downgradedFlags = resolveReadOnlyModeFlags({
+      strictFrozenReadOnly: false,
+      turnWriteAccess: 'read_only',
+      roleCapability: 'write',
+      isSideChat: false,
+    })
+    expect(downgradedFlags).toEqual({
+      strictFrozenReadOnly: false,
+      roleReadOnly: true,
+      effectiveReadOnly: true,
+    })
+
+    // 2. Claude turn policy keeps bypassPermissions under Full access when roleReadOnly (Bash/MCP active, Write/Edit hook-denied).
+    const claudePolicy = resolveClaudeTurnPolicy(
+      {
+        runId: randomUUID(),
+        sessionId: randomUUID(),
+        roleId: LEAD_ROLE_ID,
+        roleCapability: 'write',
+        turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: false,
+        permissionMode: 'full',
+        cwd: process.cwd(),
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId: randomUUID(),
+          message: { id: randomUUID(), content: 'Check CI via Bash' },
+          comments: [],
+        },
+      },
+      false,
+    )
+    expect(claudePolicy.strictFrozenReadOnly).toBe(false)
+    expect(claudePolicy.roleReadOnly).toBe(true)
+    expect(claudePolicy.effectivePermissionMode).toBe('full')
+
+    // 3. Ephemeral lock notice explains temporary pause + available CLI without mutating sticky instructions.
+    const lockPrompt = effectiveRoleInstructions('Keep answers terse.', true, false, {
+      isLead: true,
+      temporaryCheckoutLock: true,
+    })
+    expect(lockPrompt).toContain('Keep answers terse.')
+    expect(lockPrompt).toContain('Temporary checkout file-edit lock')
+    expect(lockPrompt).toContain('shell commands')
+    expect(lockPrompt).not.toContain('Read-only role boundary')
+
+    const normalReadOnlyPrompt = effectiveRoleInstructions('Keep answers terse.', true, false, {
+      isLead: false,
+    })
+    expect(normalReadOnlyPrompt).toContain('Read-only role boundary')
+    expect(normalReadOnlyPrompt).not.toContain('Temporary checkout file-edit lock')
+  })
+
+  it('Module 2 Review F1/F2: syncs lease owner title changes to single-window overlapping interested sessions (auto + manual rename) and flags non-write-inheritable background Lead leases', async () => {
+    const { WorkspaceWriteLeaseCoordinator } =
+      await import('./coordinators/workspace-write-lease-coordinator.js')
+    const { ArchiveAndQuitCoordinator } =
+      await import('./coordinators/archive-and-quit-coordinator.js')
+    const { workspaceIdentity } = await import('../session-workspace/workspace-identity.js')
+    const { realpathSync } = await import('node:fs')
+    const dir = await mkdtemp(join(tmpdir(), 'pact-m2-review-'))
+    try {
+      const root = realpathSync(dir)
+      const identity = workspaceIdentity(root)
+      const sessionA = { id: randomUUID(), title: 'Initial title', status: 'idle', projectId: 'p1' }
+      const sessionB = {
+        id: randomUUID(),
+        title: 'Viewer session',
+        status: 'idle',
+        projectId: 'p1',
+      }
+      const sessionsById = new Map<string, typeof sessionA>([
+        [sessionA.id, sessionA],
+        [sessionB.id, sessionB],
+      ])
+      const leaseRow = {
+        runId: randomUUID(),
+        effectRunId: null as string | null,
+        sessionId: sessionA.id,
+        ...identity,
+      }
+      const ownerRun = {
+        id: leaseRow.runId,
+        roleId: LEAD_ROLE_ID,
+        roleSlug: 'lead',
+        executorId: 'exec-1',
+      }
+      let backgroundCapable: boolean | undefined = undefined
+      const published: string[] = []
+      const fakeCore: any = {
+        disposed: false,
+        interestedSessionIds: new Set([sessionB.id]),
+        sessions: { find: (id: string) => sessionsById.get(id) },
+        projects: { find: () => ({ id: 'p1', kind: 'git', directoryPath: root }) },
+        resolveSessionWorkspaceRoot: () => ({ effectiveCwd: root }),
+        activeExecutions: { getByRunId: () => undefined },
+        nativeObservations: new Map([
+          [ownerRun.id, { adapter: { backgroundWriteCapable: () => backgroundCapable } }],
+        ]),
+        gate: { nativeQuitSealed: () => false },
+        interactions: { scheduleNativeTitleSync: vi.fn<(sessionId: string) => void>() },
+        conversations: {
+          writes: {
+            owners: () => [leaseRow],
+            retireRecovered: () => [leaseRow],
+          },
+          findRun: (id: string) => (id === ownerRun.id ? ownerRun : undefined),
+          metadataPatch: (id: string) => ({ sessionId: id }),
+        },
+        publish: (patch: { sessionId: string } | undefined) => {
+          if (patch) published.push(patch.sessionId)
+        },
+      }
+      const writes = new WorkspaceWriteLeaseCoordinator(fakeCore)
+      fakeCore.writes = writes
+      const archiveAndQuit = new ArchiveAndQuitCoordinator(fakeCore)
+
+      // F1a: Single-window interestedSessionIds = Set([sessionB]) receives Session A auto-title change.
+      sessionA.title = 'Auto renamed title'
+      writes.notifySessionTitleIfLeaseOwner(sessionA)
+      expect(published).toEqual([sessionB.id])
+      // Duplicate notification with unchanged title is suppressed.
+      writes.notifySessionTitleIfLeaseOwner(sessionA)
+      expect(published).toEqual([sessionB.id])
+
+      // F1b: Manual/tool rename via ArchiveAndQuitCoordinator.sessionTitleChanged pushes Session B update.
+      sessionA.title = 'Manually renamed title'
+      archiveAndQuit.sessionTitleChanged(sessionA.id)
+      expect(published).toEqual([sessionB.id, sessionB.id])
+
+      // F2: Codex/AGY (backgroundWriteCapable === undefined) -> current_session strip.
+      backgroundCapable = undefined
+      expect(writes.describeActiveBlocker(sessionA.id)).toEqual({ scope: 'current_session' })
+      // F2: Claude write-inheritable background (=== true) -> null (no false lock strip).
+      backgroundCapable = true
+      expect(writes.describeActiveBlocker(sessionA.id)).toBeNull()
+      // F2: Claude non-inheritable background (=== false) -> current_session strip.
+      backgroundCapable = false
+      expect(writes.describeActiveBlocker(sessionA.id)).toEqual({ scope: 'current_session' })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

@@ -452,6 +452,33 @@ export class ClaudeLiveSession {
         requireBlockingReadOnlyHook: false,
       }
       policy = resolveClaudeTurnPolicy(input, Boolean(input.host?.workflow?.sourceReader))
+    } else if (
+      !this.startupWriteCapable &&
+      policy.strictFrozenReadOnly &&
+      input.roleCapability === 'write' &&
+      input.turnWriteAccess === 'read_only' &&
+      policy.isLeadRoot &&
+      !input.isSideChat
+    ) {
+      if (!this.blockingHooks || !policy.requireBlockingReadOnlyHook) return undefined
+      // Reuse a parked `roleReadOnly` Query (originally launched under a checkout write lock)
+      // while `wrapClaudeLiveSessionHooks` enforces the 9-tool handoff ceiling on this turn.
+      const roleCandidate = {
+        ...input,
+        strictFrozenReadOnly: false,
+        requireBlockingReadOnlyHook: false,
+      }
+      const rolePolicy = resolveClaudeTurnPolicy(
+        roleCandidate,
+        Boolean(input.host?.workflow?.sourceReader),
+      )
+      const roleSignature = {
+        ...buildClaudeSessionReuseSignature(roleCandidate, rolePolicy, nativeId, chrome),
+        taskControls,
+      }
+      if (decideClaudeSessionTransition(this.signature, roleSignature, false).type === 'reuse') {
+        return roleSignature
+      }
     }
     const signature = {
       ...buildClaudeSessionReuseSignature(input, policy, nativeId, chrome),

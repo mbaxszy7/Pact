@@ -97,6 +97,7 @@ function seed(
     readers?: string[]
     projectId?: string
     writer?: boolean
+    fullAccess?: boolean
   } = {},
 ): Session {
   const id = randomUUID(),
@@ -143,6 +144,15 @@ function seed(
     undefined,
     { titleSource: 'user' },
   )
+  if (options.fullAccess) {
+    db.sessionRepository.savePermission({
+      sessionId: id,
+      agentId: options.claude ? 'claude' : 'codex',
+      mode: 'full',
+      expectedRevision: db.sessionRepository.find(id)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+  }
   return { id, title, root }
 }
 async function setup<T>(f: RuntimeFixture, seedData: (db: PactDatabase) => T) {
@@ -1293,5 +1303,112 @@ test('E2E-7 | Trajectory A on_result early delivery, Partial outcomeReason UI, S
       .filter((d) => d.sessionId === session.id)
     expect(deliveries).toHaveLength(3)
     expect(deliveries.every((d) => d.leadDeliveryState === 'accepted')).toBe(true)
+  })
+})
+
+test('checkout write lease preserves Full access Lead Bash CLI via roleReadOnly, renders live cross-session and same-session lock strip, and auto-clears on release without polluting Undo', async () => {
+  await journey(async (j, f) => {
+    const root = await checkout(f, 'checkout-lease-ux')
+    const { projectId, sessionA, sessionB } = await setup(f, (db) => {
+      const pid = randomUUID()
+      db.projectCatalogRepository.add({
+        id: pid,
+        directoryPath: root,
+        name: 'Lease UX project',
+        kind: 'git',
+        createdAt: new Date().toISOString(),
+      })
+      const a = seed(db, root, 'Fix virtual scroll jump', {
+        projectId: pid,
+        claude: true,
+        fullAccess: true,
+      })
+      const b = seed(db, root, 'CI status monitor', {
+        projectId: pid,
+        claude: true,
+        fullAccess: true,
+        writer: true,
+      })
+      return { projectId: pid, sessionA: a, sessionB: b }
+    })
+    void projectId
+    await j.launch()
+
+    // 1. Start a writable edit turn in Session A holding workspace_write_leases.
+    await j.select(sessionA)
+    await j.send('[pact-test:modify-hold:s1]')
+    await expect
+      .poll(() => j.leases().some((l) => l.sessionId === sessionA.id), { timeout })
+      .toBe(true)
+
+    // 2. Switch to Session B: first prove Bash CLI works while Write is blocked (reproduces the bug RED!),
+    // then verify cross-session strip stays visible while typing, jump link works, and Full access stays untouched.
+    await j.select(sessionB)
+    await expect(j.page.getByRole('button', { name: /Full access/u })).toBeVisible({ timeout })
+    await j.send('[pact-test:probe-cli]')
+    await expect.poll(async () => (await facts(f, 'cli-probe')).length, { timeout }).toBe(1)
+    const probesAfterCross = await facts(f, 'cli-probe')
+    expect(probesAfterCross.at(-1)).toMatchObject({
+      bashAllowed: true,
+      writeBlocked: true,
+      hasTempLockNotice: true,
+    })
+    await j.reply('CLI probe: bash=allowed, write=blocked')
+
+    const crossStrip = j.page.locator('[data-pact-write-lease-strip="other_session"]')
+    await expect(crossStrip).toBeVisible({ timeout: 5_000 })
+    await expect(crossStrip).toContainText('Fix virtual scroll jump')
+    const composer = j.page.getByRole('combobox', { name: 'Message', exact: true })
+    await composer.fill('Draft kept while strip stays visible')
+    await expect(crossStrip).toBeVisible()
+    await crossStrip.locator('[data-pact-write-lease-jump]').click()
+    await expect(j.page.getByRole('heading', { name: sessionA.title, exact: true })).toBeVisible({
+      timeout,
+    })
+
+    await j.select(sessionB)
+    await expect(crossStrip).toBeVisible({ timeout })
+
+    // 3. Release Session A's lease -> strip auto-clears in real time without transcript noise,
+    // and Session A's Undo card stays 100% undoable (zero overlap corruption).
+    await release(f, 's1')
+    await expect(j.page.locator('[data-pact-write-lease-strip]')).toHaveCount(0, { timeout })
+    const changeSetsA = j.db.drizzle
+      .select()
+      .from(workspaceChangeSets)
+      .limit(16)
+      .all()
+      .filter((row) => row.sessionId === sessionA.id)
+    expect(changeSetsA.length).toBeGreaterThanOrEqual(1)
+    expect(changeSetsA[0]!.undoUnavailableReason).toBeNull()
+    expect(changeSetsA[0]!.fileCount).toBeGreaterThanOrEqual(1)
+
+    // 4. Delegate writable @writer in Session B -> same-session strip shows @writer with zero View session button,
+    // and Lead's Bash CLI stays allowed while Write is blocked.
+    await j.send('[pact-test:edit:w1]')
+    await waitJob(f, 'w1')
+    const sameStrip = j.page.locator('[data-pact-write-lease-strip="current_session"]')
+    await expect(sameStrip).toBeVisible({ timeout })
+    await expect(sameStrip).toContainText('@writer')
+    await expect(sameStrip.locator('[data-pact-write-lease-jump]')).toHaveCount(0)
+    await j.send('[pact-test:probe-cli]')
+    await expect.poll(async () => (await facts(f, 'cli-probe')).length, { timeout }).toBe(2)
+    expect((await facts(f, 'cli-probe')).at(-1)).toMatchObject({
+      bashAllowed: true,
+      writeBlocked: true,
+      hasTempLockNotice: true,
+    })
+
+    // 5. Release @writer -> wait for synthesis completion & strip auto-clear -> next probe-cli runs fully writable!
+    await release(f, 'w1')
+    await j.reply('Joined reports: writer completed')
+    await expect(j.page.locator('[data-pact-write-lease-strip]')).toHaveCount(0, { timeout })
+    await j.send('[pact-test:probe-cli]')
+    await expect.poll(async () => (await facts(f, 'cli-probe')).length, { timeout }).toBe(3)
+    expect((await facts(f, 'cli-probe')).at(-1)).toMatchObject({
+      bashAllowed: true,
+      writeBlocked: false,
+      hasTempLockNotice: false,
+    })
   })
 })

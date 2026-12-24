@@ -75,6 +75,7 @@ export interface ConversationViewProjection {
   forkOperation?: ConversationSnapshot['forkOperation']
   forkBlocked?: boolean | undefined
   writerActiveReadOnly?: boolean | undefined
+  activeWriteLease?: ConversationSnapshot['activeWriteLease'] | undefined
   rebuildOperations?: ConversationSnapshot['rebuildOperations']
   delegations?: RoleDelegationSummary[] | undefined
   fanoutBatches?: FanoutBatchProjection[] | undefined
@@ -833,6 +834,7 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
         forkOperation: page.header.forkOperation,
         forkBlocked: page.header.forkBlocked,
         writerActiveReadOnly: page.header.writerActiveReadOnly,
+        activeWriteLease: page.header.activeWriteLease,
         rebuildInputRecovery: page.header.rebuildInputRecovery,
         sessionIssues: page.header.sessionIssues,
         queue: page.header.queue,
@@ -1117,6 +1119,11 @@ export function mergeMessagePage(
         writerActiveReadOnly: keepCurrentValues
           ? current.view.writerActiveReadOnly
           : (page.header.writerActiveReadOnly ?? current.view.writerActiveReadOnly),
+        activeWriteLease: keepCurrentValues
+          ? current.view.activeWriteLease
+          : page.header.activeWriteLease !== undefined
+            ? page.header.activeWriteLease
+            : current.view.activeWriteLease,
         rebuildOperations: keepCurrentValues
           ? current.view.rebuildOperations
           : (page.header.rebuildOperations ?? current.view.rebuildOperations),
@@ -2203,6 +2210,10 @@ export function mergeConversationPatch(
         patch.writerActiveReadOnly === undefined
           ? current.view.writerActiveReadOnly
           : patch.writerActiveReadOnly,
+      activeWriteLease:
+        patch.activeWriteLease === undefined
+          ? current.view.activeWriteLease
+          : patch.activeWriteLease,
       rebuildInputRecovery:
         patch.rebuildInputRecovery === undefined
           ? current.view.rebuildInputRecovery
