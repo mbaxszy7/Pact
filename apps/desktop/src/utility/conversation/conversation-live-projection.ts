@@ -13,6 +13,7 @@ import type {
 
 import {
   AGENTS,
+  isConfirmedUnstartedRunFields,
   isDelegatedReader,
   isStopFailure,
   LEAD_ROLE_ID,
@@ -29,6 +30,10 @@ import {
 } from './conversation-admission-gate'
 import { safeNativePermissionText } from './native-permission-wait'
 import { presentSessionIssues } from './session-issues'
+import {
+  isInternalSubRun,
+  type SessionNotificationObserveContext,
+} from './session-notification-projector'
 
 function projectedBackgroundWork(adapter: AgentAdapter, run: AgentRun) {
   if (!run.executorId) return undefined
@@ -197,6 +202,47 @@ export class ConversationLiveProjection {
     if (patch.loopBreaker === undefined) {
       const breakerState = this.core.loopBreakerState(patch.sessionId)
       if (breakerState) patch.loopBreaker = breakerState
+    }
+  }
+
+  notificationObserveContext(patch: ConversationPatch): SessionNotificationObserveContext {
+    const candidateParentRunIds: string[] = []
+    const candidateUnstartedResumeRunIds: string[] = []
+    const directFanoutBatchIds: string[] = []
+    for (const run of patch.runs) {
+      if (isInternalSubRun(run)) continue
+      if ((run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID && run.status === 'completed') {
+        candidateParentRunIds.push(run.id)
+      }
+      if (run.runPurpose === 'delegation_synthesis' && isConfirmedUnstartedRunFields(run, true)) {
+        candidateUnstartedResumeRunIds.push(run.id)
+      }
+      if (run.fanoutBatchId) {
+        directFanoutBatchIds.push(run.fanoutBatchId)
+      }
+    }
+    if (patch.runs.length === 0 && patch.latestRunId) {
+      candidateParentRunIds.push(patch.latestRunId)
+    }
+    const checkLatestRunId =
+      patch.latestRunId && !patch.runs.some((run) => run.id === patch.latestRunId)
+        ? patch.latestRunId
+        : undefined
+    const facts = this.core.conversations.readSessionNotificationFacts(patch.sessionId, {
+      ...(candidateParentRunIds.length > 0 ? { candidateParentRunIds } : {}),
+      ...(candidateUnstartedResumeRunIds.length > 0 ? { candidateUnstartedResumeRunIds } : {}),
+      ...(checkLatestRunId ? { checkLatestRunId } : {}),
+      ...(directFanoutBatchIds.length > 0 ? { directFanoutBatchIds } : {}),
+    })
+    return {
+      ...facts,
+      pendingDirectFanoutBatchIds: this.core.sendAndSteer.pendingDirectFanoutBatchIds(
+        patch.sessionId,
+      ),
+      abortedDirectFanoutBatchIds: this.core.sendAndSteer.abortedDirectFanoutBatchIds(
+        patch.sessionId,
+      ),
+      loopBreaker: patch.loopBreaker ?? this.core.loopBreakerState(patch.sessionId),
     }
   }
 

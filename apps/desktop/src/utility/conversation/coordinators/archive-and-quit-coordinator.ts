@@ -864,6 +864,7 @@ export class ArchiveAndQuitCoordinator {
         this.core.titleEnrichments.delete(sid)
       }
       const revokes = this.core.notificationProjector.forgetSession(sid)
+      this.core.sendAndSteer.clearDirectFanoutHistory(sid)
       for (const event of revokes) {
         for (const listener of this.core.notificationListeners) {
           try {
@@ -2197,6 +2198,7 @@ export class ArchiveAndQuitCoordinator {
     this.core.seenBreakerToolStarts.clear()
     this.core.seenBreakerToolEnds.clear()
     this.core.notificationProjector.dispose()
+    this.core.sendAndSteer.clearDirectFanoutHistory()
     this.core.liveProjection.dispose()
     this.core.gate.dispose()
     this.core.recovery.dispose()
