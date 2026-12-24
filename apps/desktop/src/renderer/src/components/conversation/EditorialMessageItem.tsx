@@ -105,6 +105,8 @@ export interface ConversationTranscriptRow {
   fanout?:
     | {
         readonly batchId: string
+        readonly parentRunId?: string | undefined
+        readonly rootUserMessageId?: string | undefined
         readonly entries: readonly ParallelFanoutEntry[]
         readonly acceptedCount?: number | undefined
         readonly deliveryUncertain?: boolean | undefined

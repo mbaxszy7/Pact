@@ -1391,7 +1391,25 @@ export function buildTurnFooterPlacements(
       continue
     }
 
-    if (groupStart < 0) {
+    if (ownerMessage !== undefined && isDelegationClusterRow(row, runsById)) {
+      const ownerRootUserId =
+        ownerMessage.replyToMessageId ??
+        (ownerMessage.runId ? runsById.get(ownerMessage.runId)?.userMessageId : undefined)
+      const clusterOwner = delegationClusterOwner(row, runsById)
+      const foreignParent =
+        clusterOwner.parentRunId !== undefined &&
+        ownerMessage.runId !== undefined &&
+        clusterOwner.parentRunId !== ownerMessage.runId
+      const foreignRoot =
+        clusterOwner.rootUserMessageId !== undefined &&
+        ownerRootUserId !== undefined &&
+        clusterOwner.rootUserMessageId !== ownerRootUserId
+      if (foreignParent || foreignRoot) {
+        flushGroup(index - 1)
+      }
+    }
+
+    if (groupStart < 0 && !isDelegationClusterRow(row, runsById)) {
       groupStart = index
     }
   }
@@ -1415,6 +1433,41 @@ export function formatElapsedDuration(
   return remaining > 0
     ? t('conversation.duration.minutes_seconds', { minutes, seconds: remaining })
     : t('conversation.duration.minutes', { minutes })
+}
+
+function delegationClusterOwner(
+  row: import('./EditorialMessageItem').ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): {
+  readonly parentRunId?: string | undefined
+  readonly rootUserMessageId?: string | undefined
+} {
+  if (row.fanout) {
+    return {
+      parentRunId: row.fanout.parentRunId,
+      rootUserMessageId: row.fanout.rootUserMessageId,
+    }
+  }
+  if (row.preStartDelegation) {
+    return {
+      parentRunId: row.preStartDelegation.parentRunId,
+      rootUserMessageId: row.preStartDelegation.rootUserMessageId,
+    }
+  }
+  if (row.postSteerTailRun) {
+    return {
+      parentRunId: row.postSteerTailRun.id,
+      rootUserMessageId: row.postSteerTailRun.userMessageId,
+    }
+  }
+  if (isDelegatedSpecialistRow(row, runsById)) {
+    const specUserId =
+      row.run?.userMessageId ??
+      (row.message?.runId ? runsById.get(row.message.runId)?.userMessageId : undefined) ??
+      row.message?.replyToMessageId
+    return { rootUserMessageId: specUserId }
+  }
+  return {}
 }
 
 function isDelegationClusterRow(
@@ -1467,6 +1520,18 @@ export function transcriptRowSpacing(
 
   // Peer specialist/fanout cards remain tightly grouped.
   if (currentIsDelegationBlock && nextIsDelegationBlock) {
+    const curOwner = delegationClusterOwner(row, runsById)
+    const nextOwner = delegationClusterOwner(nextRow, runsById)
+    if (
+      (curOwner.parentRunId &&
+        nextOwner.parentRunId &&
+        curOwner.parentRunId !== nextOwner.parentRunId) ||
+      (curOwner.rootUserMessageId &&
+        nextOwner.rootUserMessageId &&
+        curOwner.rootUserMessageId !== nextOwner.rootUserMessageId)
+    ) {
+      return 'pb-6'
+    }
     return 'pb-2'
   }
 

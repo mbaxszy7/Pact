@@ -49,6 +49,120 @@ export interface ProjectConversationTranscriptRowsInput {
   readonly hasNewerHistory: boolean
 }
 
+function parseIsoMs(value: string | null | undefined): number | undefined {
+  if (!value) return undefined
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : undefined
+}
+
+function minDefinedMs(values: readonly (number | undefined)[]): number | undefined {
+  let min: number | undefined
+  for (const value of values) {
+    if (value !== undefined && (min === undefined || value < min)) {
+      min = value
+    }
+  }
+  return min
+}
+
+function fanoutGroupOriginMs(
+  group: {
+    readonly parentRunId?: string | undefined
+    readonly entries: readonly ParallelFanoutEntry[]
+  },
+  runsById: ReadonlyMap<string, AgentRun>,
+): number | undefined {
+  return minDefinedMs([
+    group.parentRunId ? parseIsoMs(runsById.get(group.parentRunId)?.createdAt) : undefined,
+    ...group.entries.flatMap((entry) => [
+      parseIsoMs(entry.delegation?.createdAt),
+      parseIsoMs(entry.run?.createdAt),
+      parseIsoMs(entry.member?.resumeFailedAt),
+    ]),
+  ])
+}
+
+function isDelegatedSpecialistTranscriptRow(
+  row: ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): boolean {
+  const rowRun = row.run ?? (row.message?.runId ? runsById.get(row.message.runId) : undefined)
+  const delegationId = row.message?.delegationId ?? rowRun?.delegationId
+  const roleId = row.message?.roleId ?? rowRun?.roleId ?? LEAD_ROLE_ID
+  return Boolean(delegationId) && roleId !== LEAD_ROLE_ID
+}
+
+function residentWindowOriginFloorMs(
+  rows: readonly ConversationTranscriptRow[],
+  runsById: ReadonlyMap<string, AgentRun>,
+  excludedBatchRuns?: ReadonlyMap<string, string>,
+): number | undefined {
+  const primaryValues: (number | undefined)[] = []
+  for (const row of rows) {
+    const rowRunId =
+      row.run?.id ?? (row.message?.role === 'assistant' ? row.message.runId : undefined)
+    if (rowRunId && excludedBatchRuns?.has(rowRunId)) continue
+    if (isDelegatedSpecialistTranscriptRow(row, runsById)) continue
+    primaryValues.push(rowOriginMs(row, runsById))
+  }
+  const primaryFloor = minDefinedMs(primaryValues)
+  if (primaryFloor !== undefined) return primaryFloor
+  return minDefinedMs(rows.map((row) => rowOriginMs(row, runsById)))
+}
+
+function rowOriginMs(
+  row: ConversationTranscriptRow,
+  runsById: ReadonlyMap<string, AgentRun>,
+): number | undefined {
+  if (row.fanout) return fanoutGroupOriginMs(row.fanout, runsById)
+  if (row.preStartDelegation) {
+    return minDefinedMs([
+      row.preStartDelegation.parentRunId
+        ? parseIsoMs(runsById.get(row.preStartDelegation.parentRunId)?.createdAt)
+        : undefined,
+      parseIsoMs(row.preStartDelegation.createdAt),
+    ])
+  }
+  if (row.postSteerTailRun) return parseIsoMs(row.postSteerTailRun.createdAt)
+  if (row.message) {
+    return minDefinedMs([
+      parseIsoMs(row.message.createdAt),
+      row.message.runId ? parseIsoMs(runsById.get(row.message.runId)?.createdAt) : undefined,
+    ])
+  }
+  if (row.run) return parseIsoMs(row.run.createdAt)
+  return undefined
+}
+
+function rowBelongsToRootUserTurn(
+  row: ConversationTranscriptRow,
+  rootUserId: string,
+  runsById: ReadonlyMap<string, AgentRun>,
+): boolean {
+  if (row.message) {
+    return (
+      row.message.role !== 'user' &&
+      (row.message.replyToMessageId === rootUserId ||
+        (row.message.runId !== undefined &&
+          runsById.get(row.message.runId)?.userMessageId === rootUserId))
+    )
+  }
+  if (row.run) return row.run.userMessageId === rootUserId
+  if (row.postSteerTailRun) return row.postSteerTailRun.userMessageId === rootUserId
+  if (row.preStartDelegation) return row.preStartDelegation.rootUserMessageId === rootUserId
+  if (row.fanout) {
+    return (
+      row.fanout.rootUserMessageId === rootUserId ||
+      row.fanout.entries.some(
+        (entry) =>
+          entry.run?.userMessageId === rootUserId ||
+          entry.delegation?.rootUserMessageId === rootUserId,
+      )
+    )
+  }
+  return false
+}
+
 function isLiveFanoutGroup(group: {
   readonly entries: readonly ParallelFanoutEntry[]
   readonly deliveryUncertain?: boolean | undefined
@@ -519,7 +633,11 @@ export function projectConversationTranscriptRows(
         delegation: matchingDelegation,
       }
     })
-    groupedFanoutBatches.set(batchId, { batchId, entries })
+    groupedFanoutBatches.set(batchId, {
+      batchId,
+      rootUserMessageId: ordered[0]?.userMessageId,
+      entries,
+    })
   }
 
   const messages = (snapshot?.messages ?? []).filter((message) => {
@@ -712,11 +830,38 @@ export function projectConversationTranscriptRows(
       (ACTIVE_RUN_STATUSES.has(run.status) ||
         (matchingDelegation != null && isLiveDelegation(matchingDelegation)))
     ) {
-      result.push({
+      const specOriginMs = minDefinedMs([
+        matchingDelegation?.parentRunId
+          ? parseIsoMs(runsById.get(matchingDelegation.parentRunId)?.createdAt)
+          : undefined,
+        parseIsoMs(matchingDelegation?.createdAt),
+        parseIsoMs(run.createdAt),
+      ])
+      const firstResidentMs = residentWindowOriginFloorMs(result, runsById, groupedRunToBatch)
+      if (
+        specOriginMs !== undefined &&
+        firstResidentMs !== undefined &&
+        specOriginMs < firstResidentMs
+      ) {
+        continue
+      }
+      const placeholderRow: ConversationTranscriptRow = {
         key: `reply:${run.userMessageId}:${run.agentId}:${run.id}`,
         message: undefined,
         run,
-      })
+      }
+      if (specOriginMs !== undefined) {
+        const idx = result.findIndex(
+          (entry) => (rowOriginMs(entry, runsById) ?? -Infinity) > specOriginMs,
+        )
+        if (idx >= 0) {
+          result.splice(idx, 0, placeholderRow)
+        } else {
+          result.push(placeholderRow)
+        }
+      } else {
+        result.push(placeholderRow)
+      }
     }
   }
 
@@ -794,36 +939,54 @@ export function projectConversationTranscriptRows(
 
   if (groupedFanoutBatches.size === 0) return result
 
-  const emittedBatches = new Set<string>()
   const collapsed: ConversationTranscriptRow[] = []
+  const firstMemberAtTop = new Map<string, boolean>()
+  const firstMemberNextRowKey = new Map<string, string>()
+  const pendingDirectAnchorBatches: string[] = []
+  const hadMemberRowInResult = new Set<string>()
   for (const row of result) {
     const rowRunId =
       row.run?.id ?? (row.message?.role === 'assistant' ? row.message.runId : undefined)
     const batchId = rowRunId ? groupedRunToBatch.get(rowRunId) : undefined
     if (!batchId) {
+      while (pendingDirectAnchorBatches.length > 0) {
+        const pendingBatchId = pendingDirectAnchorBatches.pop()!
+        firstMemberNextRowKey.set(pendingBatchId, row.key)
+      }
       collapsed.push(row)
       continue
     }
-    if (!emittedBatches.has(batchId)) {
-      emittedBatches.add(batchId)
-      const group = groupedFanoutBatches.get(batchId)!
-      collapsed.push({
-        key: `fanout:${batchId}`,
-        message: undefined,
-        run: undefined,
-        fanout: group,
-      })
+    hadMemberRowInResult.add(batchId)
+    if (!firstMemberAtTop.has(batchId)) {
+      firstMemberAtTop.set(batchId, collapsed.length === 0)
+      pendingDirectAnchorBatches.push(batchId)
     }
   }
-  for (const [batchId, group] of groupedFanoutBatches) {
-    if (emittedBatches.has(batchId)) continue
+  const hadNonFanoutRows = collapsed.length > 0
+  const firstNonFanoutOriginMs = residentWindowOriginFloorMs(collapsed, runsById)
+  const orderedFanoutBatches = [...groupedFanoutBatches.entries()]
+    .map(([batchId, group], originalIndex) => ({
+      batchId,
+      group,
+      originalIndex,
+      originMs: fanoutGroupOriginMs(group, runsById),
+    }))
+    .toSorted(
+      (left, right) =>
+        (left.originMs ?? Infinity) - (right.originMs ?? Infinity) ||
+        left.originalIndex - right.originalIndex,
+    )
+  for (const { batchId, group, originMs: batchOriginMs } of orderedFanoutBatches) {
     const firstRun = group.entries.find((entry) => entry.run)?.run
+    const rootUserId = group.rootUserMessageId ?? firstRun?.userMessageId
     const fanoutRow: ConversationTranscriptRow = {
       key: `fanout:${batchId}`,
       message: undefined,
       run: undefined,
       fanout: {
         batchId: group.batchId,
+        ...(group.parentRunId !== undefined ? { parentRunId: group.parentRunId } : {}),
+        ...(rootUserId !== undefined ? { rootUserMessageId: rootUserId } : {}),
         entries: group.entries,
         ...(group.acceptedCount !== undefined ? { acceptedCount: group.acceptedCount } : {}),
         ...(group.deliveryUncertain ? { deliveryUncertain: true } : {}),
@@ -839,24 +1002,47 @@ export function projectConversationTranscriptRows(
       parentMsgIndex < 0 && group.parentRunId
         ? collapsed.findIndex((row) => row.postSteerTailRun?.id === group.parentRunId)
         : -1
-    const rootUserId = group.rootUserMessageId ?? firstRun?.userMessageId
     const userIndex =
       parentMsgIndex < 0 && parentTailIndex < 0 && rootUserId
         ? collapsed.findIndex((row) => row.message?.id === rootUserId)
         : -1
+    if (!group.parentRunId && userIndex < 0 && hadMemberRowInResult.has(batchId)) {
+      if (
+        !firstMemberAtTop.get(batchId) &&
+        batchOriginMs !== undefined &&
+        firstNonFanoutOriginMs !== undefined &&
+        batchOriginMs < firstNonFanoutOriginMs
+      ) {
+        continue
+      }
+      const nextKey = firstMemberNextRowKey.get(batchId)
+      const targetIdx = nextKey ? collapsed.findIndex((row) => row.key === nextKey) : -1
+      collapsed.splice(targetIdx >= 0 ? targetIdx : collapsed.length, 0, fanoutRow)
+      continue
+    }
     const anchorIndex =
       parentMsgIndex >= 0 ? parentMsgIndex : parentTailIndex >= 0 ? parentTailIndex : userIndex
     if (anchorIndex >= 0) {
       let insertAt = anchorIndex + 1
       while (insertAt < collapsed.length) {
-        const next = collapsed[insertAt]
+        const next = collapsed[insertAt]!
         if (
-          (group.parentRunId && next?.key === `changes:${group.parentRunId}`) ||
-          (parentMsgIndex < 0 &&
-            parentTailIndex < 0 &&
-            rootUserId &&
-            next?.fanout &&
-            next.key.startsWith('fanout:'))
+          group.parentRunId !== undefined &&
+          (next.key === `changes:${group.parentRunId}` ||
+            next.preStartDelegation?.parentRunId === group.parentRunId ||
+            next.fanout?.parentRunId === group.parentRunId)
+        ) {
+          insertAt += 1
+          continue
+        }
+        if (
+          parentMsgIndex < 0 &&
+          parentTailIndex < 0 &&
+          rootUserId !== undefined &&
+          rowBelongsToRootUserTurn(next, rootUserId, runsById) &&
+          (batchOriginMs === undefined
+            ? Boolean(next.fanout && next.key.startsWith('fanout:'))
+            : (rowOriginMs(next, runsById) ?? Infinity) <= batchOriginMs)
         ) {
           insertAt += 1
           continue
@@ -864,9 +1050,31 @@ export function projectConversationTranscriptRows(
         break
       }
       collapsed.splice(insertAt, 0, fanoutRow)
+    } else if (!hadNonFanoutRows) {
+      if ((!hasNewerHistory && isLiveFanoutGroup(group)) || hadMemberRowInResult.has(batchId)) {
+        collapsed.push(fanoutRow)
+      }
+    } else if (
+      batchOriginMs !== undefined &&
+      firstNonFanoutOriginMs !== undefined &&
+      batchOriginMs < firstNonFanoutOriginMs
+    ) {
+      // Off-window above: keep older live batch anchored at its historical turn when scrolled up.
+      continue
     } else if (!hasNewerHistory && isLiveFanoutGroup(group)) {
-      // Never pin settled or off-window tail fan-out cards below unrelated messages (eb4d6138).
-      collapsed.push(fanoutRow)
+      if (batchOriginMs !== undefined) {
+        const idx = collapsed.findIndex(
+          (row) => (rowOriginMs(row, runsById) ?? -Infinity) > batchOriginMs,
+        )
+        if (idx >= 0) {
+          collapsed.splice(idx, 0, fanoutRow)
+        } else {
+          collapsed.push(fanoutRow)
+        }
+      } else {
+        // Never pin settled or off-window tail fan-out cards below unrelated messages (eb4d6138).
+        collapsed.push(fanoutRow)
+      }
     }
   }
   return collapsed
