@@ -602,7 +602,7 @@ function App(): React.JSX.Element {
     presence.beginUserSelection()
     bumpInspectorNavigationEpoch()
     presence.setNativeAttentionOpen(false)
-    panels.clearContextPanels()
+    panels.clearContextPanels({ clearMessageNavigation: true })
     sessionSettings.setSessionSettingsOpen(false)
     setSideChatsOpen(false)
     setPreviewBackToSideChatId(undefined)
@@ -795,7 +795,7 @@ function App(): React.JSX.Element {
     prepareCreationRef.current = () => {
       bumpInspectorNavigationEpoch()
       projectDefaults.clear()
-      panels.clearContextPanels()
+      panels.clearContextPanels({ clearMessageNavigation: true })
       if (activeSideChatId) {
         sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
       }

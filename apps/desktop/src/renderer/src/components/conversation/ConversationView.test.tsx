@@ -1071,6 +1071,189 @@ it('preserves the visible row when an asynchronous offscreen card changes height
   ).toBe(anchoredPixel)
 })
 
+it('does not yank scrollTop backward on downward first-measurement overestimate and never teleports to a stale historical anchor on head eviction', async () => {
+  virtualState.interactive = true
+  const props = fixture()
+  const makeMsg = (sequence: number, content: string) => ({
+    id: crypto.randomUUID(),
+    sessionId: props.session.id,
+    role: sequence % 2 === 0 ? ('user' as const) : ('assistant' as const),
+    ...(sequence % 2 === 1 ? { agentId: 'codex' as const } : {}),
+    content,
+    contentRevision: 0,
+    state: 'complete' as const,
+    sequence,
+    createdAt: props.session.createdAt,
+    updatedAt: props.session.updatedAt,
+  })
+  const initialMessages = Array.from({ length: 100 }, (_, i) =>
+    makeMsg(
+      50 + i,
+      i === 40
+        ? `[Summary step 90](https://example.com/${'segment/'.repeat(450)})`
+        : `History message ${50 + i}`,
+    ),
+  )
+  props.snapshot!.messages = initialMessages
+  const { container, rerender } = render(<ConversationView {...props} />)
+  const transcript = container.querySelector<HTMLElement>('[data-pact-transcript]')!
+  Object.defineProperties(transcript, {
+    scrollHeight: { configurable: true, value: 12000 },
+    clientHeight: { configurable: true, value: 600 },
+  })
+  const virtualizer = virtualState.instance!
+
+  // 1. Scroll up to capture a historical reading anchor near message 62, then scroll back to bottom.
+  await act(async () => {
+    fireEvent.wheel(transcript, { deltaY: -200 })
+    transcript.scrollTop = 1200
+    fireEvent.scroll(transcript)
+  })
+  await act(async () => {
+    fireEvent.wheel(transcript, { deltaY: 800 })
+    transcript.scrollTop = 11400
+    fireEvent.scroll(transcript)
+  })
+  expect(transcript.scrollTop).toBe(11400)
+
+  // 2. Detach from stickToBottom via a small upward wheel tick without scrolling away,
+  // then commit a 100-message head eviction (50..149 -> 51..150). Viewport must NOT teleport to ~1200!
+  await act(async () => {
+    fireEvent.wheel(transcript, { deltaY: -40 })
+  })
+  const nextSnapshot = {
+    ...props.snapshot!,
+    messages: [...initialMessages.slice(1), makeMsg(150, 'New live turn message')],
+  }
+  await act(async () => {
+    rerender(<ConversationView {...props} snapshot={nextSnapshot} />)
+  })
+  expect(transcript.scrollTop).toBeGreaterThan(10000)
+
+  // 3. Downward scrolling onto an unmeasured overestimated row spanning scrollTop must NOT yank backward.
+  const overestimatedIndex = 39
+  virtualizer.getTotalSize()
+  const overestimatedItem = virtualizer.measurementsCache[overestimatedIndex]!
+  const spanningTop = Math.round(overestimatedItem.start + 80)
+  expect(overestimatedItem.end).toBeGreaterThan(spanningTop)
+  await act(async () => {
+    fireEvent.wheel(transcript, { deltaY: 400 })
+    transcript.scrollTop = spanningTop
+    fireEvent.scroll(transcript)
+  })
+  const topBeforeResize = transcript.scrollTop
+  expect(topBeforeResize).toBeGreaterThanOrEqual(spanningTop)
+  await act(async () => {
+    virtualizer.resizeItem(overestimatedIndex, 110)
+  })
+  expect(transcript.scrollTop).toBe(topBeforeResize)
+})
+
+it('preserves gapRestore across >1000ms hidden visit and passive selectionchange, while pointer-drag cancels it and head eviction clamp never double-subtracts', async () => {
+  virtualState.interactive = true
+  const props = fixture()
+  const makeMsg = (sequence: number, content: string) => ({
+    id: crypto.randomUUID(),
+    sessionId: props.session.id,
+    role: 'user' as const,
+    content,
+    contentRevision: 0,
+    state: 'complete' as const,
+    sequence,
+    createdAt: props.session.createdAt,
+    updatedAt: props.session.updatedAt,
+  })
+  const messages = Array.from({ length: 30 }, (_, i) => makeMsg(i, `Restore message ${i}`))
+  props.snapshot!.messages = messages
+  const { container, rerender } = render(<ConversationView {...props} visible />)
+  const transcript = container.querySelector<HTMLElement>('[data-pact-transcript]')!
+  Object.defineProperties(transcript, {
+    scrollHeight: { configurable: true, writable: true, value: 3000 },
+    clientHeight: { configurable: true, value: 600 },
+  })
+  vi.spyOn(transcript, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600))
+
+  // Detach from bottom at scrollTop = 500 with msg[5] visible at top = 120.
+  await act(async () => {
+    fireEvent.wheel(transcript, { deltaY: -200 })
+    transcript.scrollTop = 500
+    fireEvent.scroll(transcript)
+  })
+  const anchorEl = container.querySelector<HTMLElement>(
+    `[data-pact-message-id="${messages[5]!.id}"]`,
+  )!
+  expect(anchorEl).toBeTruthy()
+  const scrollTopBeforeHide = transcript.scrollTop
+  expect(scrollTopBeforeHide).toBeGreaterThanOrEqual(500)
+  vi.spyOn(anchorEl, 'getBoundingClientRect').mockImplementation(
+    () => new DOMRect(0, scrollTopBeforeHide + 120 - transcript.scrollTop, 900, 100),
+  )
+
+  // Hide view (e.g. open Settings) and spend >1500ms away before returning.
+  let now = 10_000
+  const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now)
+  try {
+    await act(async () => {
+      rerender(<ConversationView {...props} visible={false} />)
+    })
+    now += 1_500
+    // Simulate scrollTop drift while hidden and a passive selectionchange (not pointer drag).
+    transcript.scrollTop = scrollTopBeforeHide + 400
+    const textNode = anchorEl.querySelector('[data-pact-message-content]')!.firstChild!
+    const range = document.createRange()
+    range.selectNodeContents(textNode)
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    await act(async () => {
+      document.dispatchEvent(new Event('selectionchange'))
+      rerender(<ConversationView {...props} visible />)
+    })
+    // Restoration MUST run instead of expiring at 350ms or being aborted by passive selectionchange.
+    expect(transcript.scrollTop).toBe(scrollTopBeforeHide)
+
+    // Conversely, an active pointer-drag selection (pointerdown button 0 + selectionchange)
+    // MUST cancel pending gapRestoreRef so user dragging is never fought.
+    await act(async () => {
+      rerender(<ConversationView {...props} visible={false} />)
+    })
+    transcript.scrollTop = scrollTopBeforeHide + 400
+    await act(async () => {
+      fireEvent.pointerDown(anchorEl, { button: 0 })
+      document.dispatchEvent(new Event('selectionchange'))
+      fireEvent.pointerUp(window)
+      rerender(<ConversationView {...props} visible />)
+    })
+    expect(transcript.scrollTop).toBe(scrollTopBeforeHide + 400)
+
+    // Now test head eviction with browser scrollTop clamp prior to useLayoutEffect:
+    // detach near bottom (scrollTop = 2350), evict 10 rows (1000px) and clamp scrollHeight -> 1800
+    // (browser clamps scrollTop 2350 -> 1200 before useLayoutEffect). Must NOT double-subtract to 200!
+    await act(async () => {
+      fireEvent.wheel(transcript, { deltaY: -40 })
+      transcript.scrollTop = 2350
+      fireEvent.scroll(transcript)
+    })
+    // Evict rows 0..9 (1000px) while appending 2 short rows; simulate browser clamping scrollTop to 1200.
+    Object.defineProperty(transcript, 'scrollHeight', {
+      configurable: true,
+      writable: true,
+      value: 1800,
+    })
+    transcript.scrollTop = 1200
+    const evictedSnapshot = {
+      ...props.snapshot!,
+      messages: [...messages.slice(10), makeMsg(30, 'Tail 30'), makeMsg(31, 'Tail 31')],
+    }
+    await act(async () => {
+      rerender(<ConversationView {...props} snapshot={evictedSnapshot} visible />)
+    })
+    expect(transcript.scrollTop).toBeGreaterThanOrEqual(1100)
+  } finally {
+    nowSpy.mockRestore()
+  }
+})
+
 it.each([
   { actor: 'codex', inferred: false },
   { actor: 'claude', inferred: false },

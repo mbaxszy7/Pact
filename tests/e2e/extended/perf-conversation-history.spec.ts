@@ -618,6 +618,391 @@ test('bidirectional scrolling preserves anchor across loadOlder/loadNewer, float
   }
 })
 
+test('downward scrolling across overestimated rows/loadNewer never jumps backward and live streaming never teleports to historical reading anchors', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'retry_progress',
+  })
+  const seeded = await seedOverestimatedStreamingConversation(fixture)
+  const app = await fixture.launch()
+
+  const readViewportState = async (window: Page) =>
+    window.evaluate((seqMap) => {
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      const bounds = scroller.getBoundingClientRect()
+      const mounted = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')]
+      const visibleSeqs: number[] = []
+      for (const row of mounted) {
+        const rect = row.getBoundingClientRect()
+        if (rect.bottom > bounds.top + 1 && rect.top < bounds.bottom - 1) {
+          const seq = seqMap[row.dataset.pactMessageId ?? '']
+          if (typeof seq === 'number') visibleSeqs.push(seq)
+        }
+      }
+      visibleSeqs.sort((a, b) => a - b)
+      return {
+        firstVisibleSeq: visibleSeqs[0] ?? null,
+        lastVisibleSeq: visibleSeqs.at(-1) ?? null,
+        scrollTop: scroller.scrollTop,
+        scrollHeight: scroller.scrollHeight,
+        clientHeight: scroller.clientHeight,
+        distanceFromBottom: Math.max(
+          0,
+          scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight,
+        ),
+      }
+    }, seeded.sequenceByMessageId)
+
+  try {
+    const window = await app.firstWindow()
+    await window.getByRole('button', { name: seeded.sessionTitle, exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    await expect(virtualTranscript).toHaveAttribute(
+      'data-pact-resident-message-count',
+      String(pageItems),
+    )
+
+    // Sub-scenario A: Load 4 older pages so resident window is 25..124 (100 msgs, hasNewer = true).
+    for (let pageIndex = 0; pageIndex < 4; pageIndex += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for each older page commit sequentially.
+      await transcript.evaluate((el) => {
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+        el.scrollTop = 0
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Confirm bounded window shifted by one page.
+      await expect(virtualTranscript).toHaveAttribute(
+        'data-pact-oldest-sequence',
+        String(150 - pageItems * (pageIndex + 2)),
+      )
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for page request to settle.
+      await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    }
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '25')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '100')
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toBeVisible()
+
+    // Park near the top of 25..124, then simulate fast downward trackpad swipes (+1400px)
+    // across unmeasured overestimated rows and loadNewer so unmeasured overestimated rows land
+    // spanning the top fold (item.start < scrollTop < item.end) on first measurement.
+    await transcript.evaluate((el) => {
+      el.scrollTop = 120
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect.poll(async () => (await readViewportState(window)).firstVisibleSeq).not.toBeNull()
+    await window.evaluate(
+      () =>
+        new Promise<void>((resolveFrame) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame())),
+        ),
+    )
+
+    let maxFirstVisibleSeq = (await readViewportState(window)).firstVisibleSeq!
+    const history: Array<{
+      step: number
+      beforeSeq: number | null
+      afterSeq: number | null
+      beforeTop: number
+      afterTop: number
+      oldestBefore: string | null
+      oldestAfter: string | null
+      busy: string | null
+    }> = []
+    let midFlightNudged = false
+    let worstBackwardJump = 0
+    let backwardJumpDetail = ''
+
+    for (let step = 0; step < 60; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Capture oldest sequence before this downward step.
+      const oldestBefore = await virtualTranscript.getAttribute('data-pact-oldest-sequence')
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Simulate continuous downward wheel momentum (two ticks back-to-back, with a second advance before ResizeObserver settles).
+      const stepInfo = await transcript.evaluate((el) => {
+        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 2
+        if (atBottom) return { atBottom: true, busy: false, topAfterScroll: el.scrollTop }
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: 520, bubbles: true }))
+        el.scrollTop = Math.min(Math.max(0, el.scrollHeight - el.clientHeight), el.scrollTop + 520)
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+        const vt = document.querySelector<HTMLElement>('[data-pact-virtual-transcript]')
+        return {
+          atBottom: false,
+          busy: vt?.getAttribute('aria-busy') === 'true',
+          topAfterScroll: el.scrollTop,
+        }
+      })
+
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Capture sequence right after scroll before/during measurement settle.
+      const beforeSettle = await readViewportState(window)
+
+      if (stepInfo.busy && !midFlightNudged) {
+        midFlightNudged = true
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Advance +260px mid-flight while loadNewer IPC is pending.
+        await transcript.evaluate((el) => {
+          el.dispatchEvent(new WheelEvent('wheel', { deltaY: 260, bubbles: true }))
+          el.scrollTop = Math.min(
+            Math.max(0, el.scrollHeight - el.clientHeight),
+            el.scrollTop + 260,
+          )
+          el.dispatchEvent(new Event('scroll', { bubbles: true }))
+        })
+      } else if (!stepInfo.atBottom && step % 3 === 0) {
+        // Simulate real trackpad momentum: advance scrollTop +220px without firing an immediate
+        // synchronous scroll event first so any ResizeObserver / resizeItem sees live DOM scrollTop
+        // ahead of TanStack's cached instance.scrollOffset.
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Exercise stale virtualizer.scrollOffset vs live DOM scrollTop race.
+        await transcript.evaluate((el) => {
+          el.dispatchEvent(new WheelEvent('wheel', { deltaY: 220, bubbles: true }))
+          el.scrollTop = Math.min(
+            Math.max(0, el.scrollHeight - el.clientHeight),
+            el.scrollTop + 220,
+          )
+        })
+      }
+
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait 2 frames for virtualizer measurement & ResizeObserver reactions.
+      await window.evaluate(
+        () =>
+          new Promise<void>((resolveFrame) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame())),
+          ),
+      )
+
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Inspect viewport progress after every downward swipe settles.
+      const state = await readViewportState(window)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Inspect busy and oldest sequence after settle.
+      const [busy, oldestAfter] = await Promise.all([
+        virtualTranscript.getAttribute('aria-busy'),
+        virtualTranscript.getAttribute('data-pact-oldest-sequence'),
+      ])
+      history.push({
+        step,
+        beforeSeq: beforeSettle.firstVisibleSeq,
+        afterSeq: state.firstVisibleSeq,
+        beforeTop: Math.round(stepInfo.topAfterScroll),
+        afterTop: Math.round(state.scrollTop),
+        oldestBefore,
+        oldestAfter,
+        busy,
+      })
+      const stepBaseline =
+        beforeSettle.firstVisibleSeq !== null
+          ? Math.max(maxFirstVisibleSeq, beforeSettle.firstVisibleSeq)
+          : maxFirstVisibleSeq
+      if (state.firstVisibleSeq !== null) {
+        const drop = stepBaseline - state.firstVisibleSeq
+        if (drop > worstBackwardJump) {
+          worstBackwardJump = drop
+          backwardJumpDetail = `step=${step}, baseline=${stepBaseline}, after=${state.firstVisibleSeq}, trail=${JSON.stringify(history.slice(-6))}`
+        }
+        maxFirstVisibleSeq = Math.max(maxFirstVisibleSeq, state.firstVisibleSeq)
+      }
+
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Check whether we reconnected to the live tail and reached bottom.
+      const hasJump = await window
+        .getByRole('button', { name: 'Jump to latest', exact: true })
+        .count()
+      if (hasJump === 0 && state.distanceFromBottom <= 4 && busy === 'false') {
+        break
+      }
+    }
+
+    expect
+      .soft(
+        worstBackwardJump,
+        `Downward scroll jumped backward by ${worstBackwardJump} messages! ${backwardJumpDetail}`,
+      )
+      .toBe(0)
+
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toHaveCount(0)
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '50')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '100')
+
+    // Sub-scenario B: Scroll up inside 50..149 so sequence 62 is visible (captures liveAnchorRef),
+    // return via 'Scroll to bottom' (making msg-62 unmounted), start a live turn, detach from bottom
+    // via a small wheel tick / text selection before the reply commits (head eviction 51 -> 52),
+    // and assert the viewport NEVER teleports back to sequence 62!
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Scroll upward smoothly until sequence 62 is visible near viewport top.
+      const state = await readViewportState(window)
+      if (
+        state.firstVisibleSeq !== null &&
+        state.firstVisibleSeq <= 64 &&
+        state.firstVisibleSeq >= 58
+      ) {
+        break
+      }
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Move toward sequence 62 (~12% from top of 50..149).
+      await transcript.evaluate((el, seq) => {
+        const direction = seq !== null && seq < 60 ? 180 : -600
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: direction, bubbles: true }))
+        el.scrollTop = Math.max(
+          0,
+          Math.min(
+            el.scrollHeight - el.clientHeight,
+            seq === null || seq > 70
+              ? Math.floor((el.scrollHeight - el.clientHeight) * 0.12)
+              : el.scrollTop + direction,
+          ),
+        )
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      }, state.firstVisibleSeq)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait 2 frames for layout and live anchor capture.
+      await window.evaluate(
+        () =>
+          new Promise<void>((resolveFrame) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame())),
+          ),
+      )
+    }
+    const anchorState = await readViewportState(window)
+    expect(anchorState.firstVisibleSeq).not.toBeNull()
+    expect(anchorState.firstVisibleSeq!).toBeLessThanOrEqual(66)
+
+    const scrollToBottom = window.getByRole('button', { name: 'Scroll to bottom', exact: true })
+    await expect(scrollToBottom).toBeVisible()
+    await scrollToBottom.click()
+    await expect(scrollToBottom).toHaveCount(0)
+    await expect
+      .poll(async () => (await readViewportState(window)).distanceFromBottom)
+      .toBeLessThanOrEqual(24)
+
+    const composer = window.getByRole('combobox', { name: 'Message', exact: true })
+    await composer.fill('Stream a live turn with reasoning.')
+    await composer.press('Enter')
+
+    // Wait for the user message (seq 150) and LiveActivityBar to commit, then detach stickToBottom
+    // via a small upward wheel tick (e.g. hovering a nested <pre> or initial trackpad tick) while
+    // reasoning is active and BEFORE the assistant reply commits (head eviction 51 -> 52).
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '51', {
+      timeout: 10_000,
+    })
+    const liveToggle = window.locator('[data-pact-live-activity-toggle]')
+    await expect(liveToggle).toBeVisible({ timeout: 10_000 })
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true }))
+    })
+
+    // Wait for assistant reply commit (which slides oldestSequence 51 -> 52 via head eviction).
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '52', {
+      timeout: 15_000,
+    })
+    await window.evaluate(
+      () =>
+        new Promise<void>((resolveFrame) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolveFrame())),
+        ),
+    )
+
+    const afterTurn1 = await readViewportState(window)
+    expect
+      .soft(
+        afterTurn1.firstVisibleSeq ?? -1,
+        `Live streaming teleported back to historical anchor! state=${JSON.stringify(afterTurn1)}`,
+      )
+      .toBeGreaterThanOrEqual(140)
+
+    // Toggle Settings open/closed while slightly off bottom, return to bottom, send a second live turn,
+    // and assert live bottom follow stays pinned through completion (no leaked gapRestoreRef / _clampedAdjustment).
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -200, bubbles: true }))
+      el.scrollTop = Math.max(0, el.scrollTop - 200)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await window.getByRole('button', { name: /^Settings(?:\b|$)/u }).click()
+    await expect(window.getByRole('heading', { name: 'Default session settings' })).toBeVisible()
+    await window.getByRole('button', { name: 'Back to app', exact: true }).click()
+
+    if (await scrollToBottom.count()) {
+      await scrollToBottom.click()
+    } else {
+      await transcript.evaluate((el) => {
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: 400, bubbles: true }))
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+    }
+    await expect
+      .poll(async () => (await readViewportState(window)).distanceFromBottom)
+      .toBeLessThanOrEqual(24)
+
+    await composer.fill('Second live turn.')
+    await composer.press('Enter')
+    await expect(window.getByText('Bounded lifecycle response.', { exact: true })).toHaveCount(2, {
+      timeout: 15_000,
+    })
+    const afterTurn2 = await readViewportState(window)
+    expect.soft(afterTurn2.distanceFromBottom).toBeLessThan(400)
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+async function seedOverestimatedStreamingConversation(fixture: RuntimeFixture): Promise<{
+  sessionId: string
+  sessionTitle: string
+  sequenceByMessageId: Record<string, number>
+}> {
+  const database = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const sessionTitle = 'Overestimated Scroll & Live Stream fixture'
+  const createdAt = '2026-09-26T00:00:00.000Z'
+  const directoryPath = await fixture.createProjectDirectory('overestimated-scroll-project')
+  const totalSeeded = 150
+  const sequenceByMessageId: Record<string, number> = {}
+  try {
+    database.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Overestimated Scroll project',
+      directoryPath,
+      kind: 'git',
+      createdAt,
+    })
+    database.sessionRepository.create(
+      { id: sessionId, projectId, title: sessionTitle, createdAt },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+    )
+    const rows = Array.from({ length: totalSeeded }, (_, sequence) => {
+      const id = randomUUID()
+      sequenceByMessageId[id] = sequence
+      const role = sequence % 2 === 0 ? ('user' as const) : ('assistant' as const)
+      const overestimatedLink =
+        role === 'assistant' && sequence >= 40 && sequence <= 145 && sequence % 6 === 1
+      return {
+        id,
+        sessionId,
+        role,
+        ...(role === 'assistant' ? { agentId: 'codex' as const } : {}),
+        content: overestimatedLink
+          ? `[Summary step ${sequence}](https://example.com/${'segment/'.repeat(450)})`
+          : `Scroll fixture message ${sequence}`,
+        contentRevision: 0,
+        state: 'complete' as const,
+        sequence,
+        createdAt,
+        updatedAt: createdAt,
+      }
+    })
+    database.drizzle.transaction((transaction) => {
+      for (let offset = 0; offset < rows.length; offset += 50) {
+        transaction
+          .insert(conversationMessages)
+          .values(rows.slice(offset, offset + 50))
+          .run()
+      }
+    })
+  } finally {
+    database.close()
+  }
+  return { sessionId, sessionTitle, sequenceByMessageId }
+}
+
 async function seedHistoricalSettledFanout(
   databaseFile: string,
   sessionId: string,
