@@ -561,7 +561,8 @@ export class RoleDelegationCoordinator {
   private breakerPauseSignature(sessionId: string): string | undefined {
     const state = this.core.loopBreakerState(sessionId)
     if (!state || state.status !== 'paused_for_user') return undefined
-    return `${state.reason ?? ''}|${state.updatedAt ?? ''}|${state.roleSlug ?? ''}|${state.toolName ?? ''}|${state.repeatCount ?? 0}`
+    const pauseEpoch = this.core.loopBreakers.get(sessionId)?.getPauseEpoch() ?? 0
+    return `${state.reason ?? ''}|epoch:${pauseEpoch}|${state.roleSlug ?? ''}|${state.toolName ?? ''}|${state.repeatCount ?? 0}`
   }
 
   private captureBreakerPauseSnapshot(delegation: {
@@ -656,7 +657,7 @@ export class RoleDelegationCoordinator {
 
   private isBreakerAutoPaused(sessionId: string): boolean {
     const state = this.core.loopBreakerState(sessionId)
-    return Boolean(state && state.status === 'paused_for_user' && state.autoPauseEnabled)
+    return Boolean(state && state.status === 'paused_for_user')
   }
 
   isDelegationBreakerPaused(delegation: {
@@ -1495,8 +1496,8 @@ export class RoleDelegationCoordinator {
           // Only clear and consume a breaker pause that strictly matches the recorded signature.
           if (recordedSig && currentSig && recordedSig === currentSig) {
             this.core.loopBreakerFor(input.sessionId).onUserAction('continue', Date.now())
-            this.breakerPauses.deleteSnapshot(pauseKey)
           }
+          this.breakerPauses.deleteSnapshot(pauseKey)
           this.breakerPauses.deleteBatchPaused(pauseKey)
         }
         this.core.publish(outcome.patch)
