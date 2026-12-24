@@ -19,9 +19,12 @@ import {
   type AgentActivity,
   type AgentRun,
   type ConversationMessage,
+  type ConversationPageActivity,
+  type DelegationClarification,
   type FanoutMemberProjection,
   type RoleDelegationSummary,
   type RuntimeAgentId,
+  type WorkLogSegmentSummary,
   type WorkspaceChangeSet,
 } from '@pact/contracts'
 
@@ -39,6 +42,7 @@ import {
   formatElapsedDuration,
   hasVisibleChanges,
   speakerCrestClasses,
+  speakerForegroundClass,
 } from './conversation-view-helpers'
 import { activitySegmentKey, getValidHydratedRunMessage } from './conversation-window'
 import {
@@ -194,6 +198,19 @@ export interface SpecialistDetailPanelProps {
 
 const ACTIVE_RUN_STATUSES = new Set<AgentRun['status']>(['starting', 'running', 'recovering'])
 
+interface PriorSpecialistAttempt {
+  readonly runId: string
+  readonly run?: AgentRun | undefined
+  readonly messageContent?: string | undefined
+  readonly oversizedPreview?: string | undefined
+  readonly workLogSummary?: WorkLogSegmentSummary | undefined
+  readonly activities: readonly AgentActivity[]
+  readonly oversizedActivities?:
+    | Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
+    | undefined
+  readonly truncated: boolean
+}
+
 function synthesizeHydratingRun(
   sessionId: string,
   conversation: ConversationViewProjection,
@@ -248,7 +265,7 @@ export function useInspectedSpecialistState(
       }
     | undefined,
   conversation: ConversationViewProjection | undefined,
-  conversationHistory: ConversationHistoryControls,
+  conversationHistory: Pick<ConversationHistoryControls, 'window'>,
 ): {
   readonly run: AgentRun | undefined
   readonly isHydratingRun: boolean
@@ -256,17 +273,77 @@ export function useInspectedSpecialistState(
   readonly segmentOrdinal: number
   readonly incarnation: string | undefined
 } {
+  const [trackedDelegation, setTrackedDelegation] = useState<
+    | { readonly sessionId: string; readonly runId: string; readonly delegationId: string }
+    | undefined
+  >(undefined)
   const targetRunId =
     selectedSessionId && inspectedSpecialist?.sessionId === selectedSessionId
       ? inspectedSpecialist.runId
       : undefined
-  const residentRun = targetRunId
+  const directResidentRun = targetRunId
     ? conversation?.runs.find((candidate) => candidate.id === targetRunId)
+    : undefined
+  const directDelegationId = directResidentRun?.delegationId
+
+  if (!targetRunId || !selectedSessionId) {
+    if (trackedDelegation !== undefined) {
+      setTrackedDelegation(undefined)
+    }
+  } else if (
+    directDelegationId &&
+    (trackedDelegation?.sessionId !== selectedSessionId ||
+      trackedDelegation.runId !== targetRunId ||
+      trackedDelegation.delegationId !== directDelegationId)
+  ) {
+    setTrackedDelegation({
+      sessionId: selectedSessionId,
+      runId: targetRunId,
+      delegationId: directDelegationId,
+    })
+  }
+
+  const trackedDelegationId =
+    directDelegationId ??
+    (targetRunId &&
+    selectedSessionId &&
+    trackedDelegation?.sessionId === selectedSessionId &&
+    trackedDelegation.runId === targetRunId
+      ? trackedDelegation.delegationId
+      : undefined)
+
+  const effectiveTargetRunId = (() => {
+    if (!targetRunId || inspectedSpecialist?.messageId || !trackedDelegationId || !conversation) {
+      return targetRunId
+    }
+    const matchingDelegation = conversation.delegations?.find(
+      (candidate) => candidate.id === trackedDelegationId,
+    )
+    const matchingMember = conversation.fanoutBatches
+      ?.flatMap((batch) => batch.members)
+      .find((candidate) => candidate.delegationId === trackedDelegationId)
+    const latestRunId =
+      matchingDelegation?.specialistRunId ??
+      matchingMember?.specialistRunId ??
+      conversation.runs.findLast(
+        (candidate) =>
+          candidate.delegationId === trackedDelegationId &&
+          (candidate.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
+          candidate.controlDisposition !== 'abandoned',
+      )?.id
+    if (latestRunId && latestRunId !== targetRunId) {
+      return latestRunId
+    }
+    return targetRunId
+  })()
+
+  const residentRun = effectiveTargetRunId
+    ? conversation?.runs.find((candidate) => candidate.id === effectiveTargetRunId)
     : undefined
   const run =
     residentRun ??
-    (targetRunId && selectedSessionId && conversation
-      ? synthesizeHydratingRun(selectedSessionId, conversation, targetRunId)
+    (effectiveTargetRunId && selectedSessionId && conversation
+      ? synthesizeHydratingRun(selectedSessionId, conversation, effectiveTargetRunId)
       : undefined)
   const isHydratingRun = Boolean(run && !residentRun)
   const incarnation = conversation?.observation.incarnation
@@ -411,8 +488,9 @@ export function SpecialistInspectorPane({
       : undefined
   const delegationAllowsResume =
     !run.delegationId ||
-    !delegation ||
-    (delegation.status === 'completed' && delegation.specialistRunId === run.id)
+    ((!delegation ||
+      (delegation.status === 'completed' && delegation.specialistRunId === run.id)) &&
+      (!member || (member.status === 'completed' && member.specialistRunId === run.id)))
   const followUpEligible = Boolean(
     !isHydratingRun &&
     run.resumable &&
@@ -528,12 +606,178 @@ export function SpecialistDetailPanel({
     | undefined
   >(undefined)
   const briefRequestSeqRef = useRef(0)
+  const clarificationRequestSeqRef = useRef(0)
+  const [clarificationDetail, setClarificationDetail] = useState<
+    | {
+        readonly key: string
+        readonly clarification: DelegationClarification | null
+        readonly rawPriorRunIds: readonly string[]
+        readonly priorAttempts: readonly PriorSpecialistAttempt[]
+      }
+    | undefined
+  >(undefined)
   const findingsRef = useRef<HTMLDivElement>(null)
   const lastAppliedNavRef = useRef<ConversationMessageNavigation | undefined>(undefined)
 
   const delegationId = delegation?.id
+  const delegationStatus = delegation?.status ?? member?.status
+  const isDelegationTerminal =
+    delegationStatus === 'completed' ||
+    delegationStatus === 'failed' ||
+    delegationStatus === 'cancelled' ||
+    delegationStatus === 'declined'
+  const clarificationDelegationId = delegation?.id ?? member?.delegationId ?? run.delegationId
+  const rawSummaryClarification = delegation?.clarification ?? undefined
+  const summaryClarification =
+    rawSummaryClarification &&
+    !(
+      isDelegationTerminal &&
+      (rawSummaryClarification.status === 'pending_lead' ||
+        rawSummaryClarification.status === 'pending_user')
+    )
+      ? rawSummaryClarification
+      : undefined
+  const rawClarificationStatus = summaryClarification?.status ?? member?.clarificationStatus
+  const clarificationStatus =
+    rawClarificationStatus &&
+    !(
+      isDelegationTerminal &&
+      (rawClarificationStatus === 'pending_lead' || rawClarificationStatus === 'pending_user')
+    )
+      ? rawClarificationStatus
+      : undefined
+  const clarificationFetchKey =
+    clarificationDelegationId && clarificationStatus
+      ? `${run.sessionId}:${run.id}:${clarificationDelegationId}:${clarificationStatus}`
+      : undefined
   const hasBrief = Boolean(delegation?.hasBrief && delegationId)
   const briefExpanded = Boolean(delegationId && expandedBriefDelegationId === delegationId)
+
+  useEffect(() => {
+    if (
+      !clarificationFetchKey ||
+      !clarificationDelegationId ||
+      typeof window.pact?.getConversation !== 'function'
+    ) {
+      return undefined
+    }
+    let cancelled = false
+    const seq = (clarificationRequestSeqRef.current += 1)
+    void (async () => {
+      try {
+        const res = await window.pact.getConversation({
+          scope: 'delegation-clarification',
+          sessionId: run.sessionId,
+          delegationId: clarificationDelegationId,
+          includeResolved: true,
+        })
+        if (cancelled || clarificationRequestSeqRef.current !== seq) return
+        if (
+          !res.ok ||
+          res.value.scope !== 'delegation-clarification' ||
+          res.value.sessionId !== run.sessionId ||
+          res.value.delegationId !== clarificationDelegationId
+        ) {
+          setClarificationDetail({
+            key: clarificationFetchKey,
+            clarification: summaryClarification ?? null,
+            rawPriorRunIds: [],
+            priorAttempts: [],
+          })
+          return
+        }
+        const loadedClarification = res.value.clarification
+        const rawPriorRunIds = res.value.priorSpecialistRunIds ?? []
+        const priorIds = rawPriorRunIds.filter((id) => id !== run.id)
+        let priorAttemptsLoaded: PriorSpecialistAttempt[] = []
+        if (loadedClarification && priorIds.length > 0) {
+          const priorPages = await Promise.all(
+            priorIds.map(async (priorRunId): Promise<PriorSpecialistAttempt | undefined> => {
+              try {
+                const pageRes = await window.pact.getConversation({
+                  scope: 'activities',
+                  sessionId: run.sessionId,
+                  runId: priorRunId,
+                  segmentOrdinal: 0,
+                })
+                if (
+                  !pageRes.ok ||
+                  pageRes.value.scope !== 'activities' ||
+                  pageRes.value.sessionId !== run.sessionId
+                ) {
+                  return undefined
+                }
+                const page = pageRes.value
+                const unwrappedActivities: AgentActivity[] = []
+                let oversizedMap:
+                  | Record<string, Extract<ConversationPageActivity, { kind: 'oversized' }>>
+                  | undefined
+                for (const entry of page.activities) {
+                  if (entry.kind === 'complete') {
+                    unwrappedActivities.push(entry.activity)
+                  } else {
+                    unwrappedActivities.push(entry.activity)
+                    if (!oversizedMap) oversizedMap = {}
+                    oversizedMap[entry.activity.id] = entry
+                  }
+                }
+                const resp = page.responseMessage
+                return {
+                  runId: priorRunId,
+                  run: page.run,
+                  messageContent: resp?.kind === 'complete' ? resp.message.content : undefined,
+                  oversizedPreview: resp?.kind === 'oversized' ? resp.preview : undefined,
+                  workLogSummary: resp?.workLogSummary ?? page.run?.steerSummary?.workLogSummary,
+                  activities: unwrappedActivities,
+                  oversizedActivities: oversizedMap,
+                  truncated: page.truncated,
+                }
+              } catch {
+                return undefined
+              }
+            }),
+          )
+          if (cancelled || clarificationRequestSeqRef.current !== seq) return
+          priorAttemptsLoaded = priorPages.filter((item): item is PriorSpecialistAttempt =>
+            Boolean(item),
+          )
+        }
+        setClarificationDetail({
+          key: clarificationFetchKey,
+          clarification: loadedClarification,
+          rawPriorRunIds,
+          priorAttempts: priorAttemptsLoaded,
+        })
+      } catch {
+        if (!cancelled && clarificationRequestSeqRef.current === seq) {
+          setClarificationDetail({
+            key: clarificationFetchKey,
+            clarification: summaryClarification ?? null,
+            rawPriorRunIds: [],
+            priorAttempts: [],
+          })
+        }
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed deterministically by clarificationFetchKey
+  }, [clarificationFetchKey, clarificationDelegationId, run.sessionId, run.id])
+
+  const activeClarificationDetail =
+    clarificationDetail?.key === clarificationFetchKey ? clarificationDetail : undefined
+  const effectiveClarification = activeClarificationDetail
+    ? (activeClarificationDetail.clarification ?? undefined)
+    : summaryClarification
+  const priorAttempts = activeClarificationDetail?.priorAttempts ?? []
+  const rawPriorRunIds = activeClarificationDetail?.rawPriorRunIds ?? []
+  const activeSpecialistRunId = delegation?.specialistRunId ?? member?.specialistRunId
+  const isCurrentRunPreClarification =
+    effectiveClarification?.status === 'answered' &&
+    (rawPriorRunIds.includes(run.id) ||
+      delegationStatus === 'approved' ||
+      (delegationStatus === 'awaiting_approval' && !activeSpecialistRunId))
 
   const toggleBrief = (): void => {
     if (!delegationId || !hasBrief) return
@@ -583,9 +827,11 @@ export function SpecialistDetailPanel({
   const isWriteRole = (run.roleCapability ?? delegation?.capability) === 'write'
   const showNoPriorChatBadge = !isResumedReview && !isWriteRole && run.contextMode === 'clean_brief'
   const delegationAllowsResume =
-    !run.delegationId ||
-    !delegation ||
-    (delegation.status === 'completed' && delegation.specialistRunId === run.id)
+    !isCurrentRunPreClarification &&
+    (!run.delegationId ||
+      ((!delegation ||
+        (delegation.status === 'completed' && delegation.specialistRunId === run.id)) &&
+        (!member || (member.status === 'completed' && member.specialistRunId === run.id))))
   const showFollowUpAction = Boolean(
     !active &&
     !canStopSpecialistIndividually(run) &&
@@ -606,9 +852,16 @@ export function SpecialistDetailPanel({
     ? projectAssistantDisplayText(message.content, { phase: displayPhase })
     : ''
 
+  const clarificationHydrationPending = Boolean(
+    clarificationFetchKey &&
+    typeof window.pact?.getConversation === 'function' &&
+    clarificationDetail?.key !== clarificationFetchKey,
+  )
+
   useEffect(() => {
     if (
       !navigation ||
+      clarificationHydrationPending ||
       lastAppliedNavRef.current === navigation ||
       message?.id !== navigation.messageId ||
       (!content && !messageMeta?.oversized)
@@ -637,6 +890,7 @@ export function SpecialistDetailPanel({
     return () => cancelAnimationFrame(frame)
   }, [
     navigation,
+    clarificationHydrationPending,
     message?.id,
     messageMeta?.oversized,
     messageMeta?.bodyResync,
@@ -646,7 +900,9 @@ export function SpecialistDetailPanel({
   const settlementDelegation = matchDelegationSettlementForRun(run.id, delegation)
   const settlementMember = matchDelegationSettlementForRun(run.id, member)
   const presentation = resolveSpecialistOutcomePresentation(
-    { run, delegation: settlementDelegation, member: settlementMember },
+    isCurrentRunPreClarification
+      ? { run: undefined, delegation, member }
+      : { run, delegation: settlementDelegation, member: settlementMember },
     t,
   )
   const headerBadgeClass =
@@ -690,6 +946,123 @@ export function SpecialistDetailPanel({
     if (!onStopSpecialist || disabled || stopping) return
     setStopping(true)
     void Promise.resolve(onStopSpecialist(run.id)).finally(() => setStopping(false))
+  }
+
+  const currentActivityTruncationNotice = activitiesTruncated
+    ? messageMeta?.workLogSummary &&
+      messageMeta.workLogSummary.toolSteps > activities.filter((a) => a.kind === 'tool').length
+      ? t('conversation.work_log.latest_50_of_total', {
+          total: messageMeta.workLogSummary.toolSteps,
+        })
+      : t('conversation.work_log.latest_50')
+    : undefined
+
+  const renderCurrentActivityList = (showEmptyWhenIdle: boolean): React.JSX.Element | null => {
+    if (activities.length > 0 || activityError) {
+      return (
+        <AgentActivityList
+          activities={[...activities]}
+          summary={messageMeta?.workLogSummary}
+          segmentOrdinal={segmentOrdinal}
+          segmentOutcome={segmentOutcome}
+          active={active}
+          agentId={run.agentId}
+          defaultExpanded
+          preserveExpanded
+          loading={activitiesLoading}
+          error={activityError}
+          onRetry={onRetryActivities}
+          truncationNotice={currentActivityTruncationNotice}
+          oversizedActivities={oversizedActivities}
+          expandedBody={expandedActivityBody}
+          onLoadMoreBody={onLoadMoreActivityBody}
+        />
+      )
+    }
+    if (!showEmptyWhenIdle && !activitiesLoading && !active) return null
+    return (
+      <p className="text-caption text-tertiary">
+        {activitiesLoading
+          ? t('conversation.specialist_pane.loading_steps')
+          : active
+            ? t('conversation.specialist_pane.no_steps')
+            : t('conversation.specialist_pane.no_steps_completed')}
+      </p>
+    )
+  }
+
+  const renderCurrentFindingsBody = (): React.JSX.Element => {
+    if (messageMeta?.oversized) {
+      return (
+        <LargeMessagePreview
+          preview={projectAssistantDisplayText(messageMeta.oversized.preview, {
+            phase: 'preview',
+          })}
+        />
+      )
+    }
+    if (content.trim()) {
+      return (
+        <MessageMarkdown
+          content={content}
+          streaming={message?.state === 'streaming'}
+          onOpenProjectFile={onOpenProjectFile}
+          messageId={message?.id}
+          onCreateComment={message?.state === 'streaming' ? undefined : onCreateComment}
+          onAskInSideChat={message?.state === 'streaming' ? undefined : onAskInSideChat}
+          independentCheckRoleSlug={independentCheckRoleSlug}
+          onIndependentCheck={message?.state === 'streaming' ? undefined : onIndependentCheck}
+        />
+      )
+    }
+    if (reportHydrationPending) {
+      if (activityError) {
+        return (
+          <div className="space-y-1.5" role="alert">
+            <p className="text-caption text-status-warning-foreground">{activityError}</p>
+            {onRetryReport ? (
+              <button
+                type="button"
+                onClick={onRetryReport}
+                className="pact-pressable inline-flex min-h-7 cursor-pointer items-center rounded-control border border-border px-2.5 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
+              >
+                {t('common.retry')}
+              </button>
+            ) : null}
+          </div>
+        )
+      }
+      if (!activitiesLoading && !isHydratingRun && onRetryReport) {
+        return (
+          <div className="space-y-1.5">
+            <p className="text-caption text-tertiary">
+              {t('conversation.specialist_pane.loading_findings')}
+            </p>
+            <button
+              type="button"
+              onClick={onRetryReport}
+              className="pact-pressable inline-flex min-h-7 cursor-pointer items-center rounded-control border border-border px-2.5 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
+            >
+              {t('common.retry')}
+            </button>
+          </div>
+        )
+      }
+      return (
+        <p data-pact-specialist-loading-findings className="text-caption text-tertiary">
+          {t('conversation.specialist_pane.loading_findings')}
+        </p>
+      )
+    }
+    return (
+      <p data-pact-specialist-empty-findings className="text-caption text-tertiary">
+        {active
+          ? t('conversation.specialist_pane.no_findings_running')
+          : presentation.isAbnormalTerminal
+            ? t('conversation.specialist_pane.no_findings_ended')
+            : t('conversation.specialist_pane.no_findings')}
+      </p>
+    )
   }
 
   return (
@@ -893,112 +1266,366 @@ export function SpecialistDetailPanel({
           </div>
         ) : null}
 
-        <div className="space-y-1.5">
-          <h3 className="text-[11px] font-medium tracking-wide text-tertiary uppercase">
-            {t('conversation.specialist_pane.steps_heading')}
-          </h3>
-          {activities.length > 0 || activityError ? (
-            <AgentActivityList
-              activities={[...activities]}
-              summary={messageMeta?.workLogSummary}
-              segmentOrdinal={segmentOrdinal}
-              segmentOutcome={segmentOutcome}
-              active={active}
-              agentId={run.agentId}
-              defaultExpanded
-              preserveExpanded
-              loading={activitiesLoading}
-              error={activityError}
-              onRetry={onRetryActivities}
-              truncationNotice={
-                activitiesTruncated
-                  ? messageMeta?.workLogSummary &&
-                    messageMeta.workLogSummary.toolSteps >
-                      activities.filter((a) => a.kind === 'tool').length
-                    ? t('conversation.work_log.latest_50_of_total', {
-                        total: messageMeta.workLogSummary.toolSteps,
-                      })
-                    : t('conversation.work_log.latest_50')
-                  : undefined
-              }
-              oversizedActivities={oversizedActivities}
-              expandedBody={expandedActivityBody}
-              onLoadMoreBody={onLoadMoreActivityBody}
-            />
-          ) : (
-            <p className="text-caption text-tertiary">
-              {activitiesLoading
-                ? t('conversation.specialist_pane.loading_steps')
-                : active
-                  ? t('conversation.specialist_pane.no_steps')
-                  : t('conversation.specialist_pane.no_steps_completed')}
-            </p>
-          )}
-        </div>
-
-        <div ref={findingsRef} className="space-y-1.5">
-          <h3 className="text-[11px] font-medium tracking-wide text-tertiary uppercase">
-            {t('conversation.specialist_pane.findings_heading')}
-          </h3>
-          {messageMeta?.oversized ? (
-            <LargeMessagePreview
-              preview={projectAssistantDisplayText(messageMeta.oversized.preview, {
-                phase: 'preview',
-              })}
-            />
-          ) : content.trim() ? (
-            <MessageMarkdown
-              content={content}
-              streaming={message?.state === 'streaming'}
-              onOpenProjectFile={onOpenProjectFile}
-              messageId={message?.id}
-              onCreateComment={message?.state === 'streaming' ? undefined : onCreateComment}
-              onAskInSideChat={message?.state === 'streaming' ? undefined : onAskInSideChat}
-              independentCheckRoleSlug={independentCheckRoleSlug}
-              onIndependentCheck={message?.state === 'streaming' ? undefined : onIndependentCheck}
-            />
-          ) : reportHydrationPending ? (
-            activityError ? (
-              <div className="space-y-1.5" role="alert">
-                <p className="text-caption text-status-warning-foreground">{activityError}</p>
-                {onRetryReport ? (
-                  <button
-                    type="button"
-                    onClick={onRetryReport}
-                    className="pact-pressable inline-flex min-h-7 cursor-pointer items-center rounded-control border border-border px-2.5 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
+        {effectiveClarification ? (
+          <div
+            data-pact-specialist-clarification-thread={effectiveClarification.status}
+            className="border-t border-border/75 divide-y divide-border/70"
+          >
+            {effectiveClarification.status === 'answered' ? (
+              (() => {
+                const replyBlock = (
+                  <div
+                    data-pact-specialist-clarification-reply={
+                      effectiveClarification.resolvedBy ?? 'lead'
+                    }
+                    className="py-3"
                   >
-                    {t('common.retry')}
-                  </button>
-                ) : null}
-              </div>
-            ) : !activitiesLoading && !isHydratingRun && onRetryReport ? (
-              <div className="space-y-1.5">
-                <p className="text-caption text-tertiary">
-                  {t('conversation.specialist_pane.loading_findings')}
-                </p>
-                <button
-                  type="button"
-                  onClick={onRetryReport}
-                  className="pact-pressable inline-flex min-h-7 cursor-pointer items-center rounded-control border border-border px-2.5 text-caption font-medium text-primary hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus"
-                >
-                  {t('common.retry')}
-                </button>
-              </div>
+                    <div className="space-y-1.5 rounded-control bg-accent-soft/25 px-3 py-2.5">
+                      <div className="flex items-center gap-1.5 text-caption">
+                        <span
+                          className={`inline-flex items-center gap-1.5 font-semibold ${
+                            effectiveClarification.resolvedBy === 'user'
+                              ? 'text-primary'
+                              : 'text-focus'
+                          }`}
+                        >
+                          <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                          <span>
+                            {effectiveClarification.resolvedBy === 'user'
+                              ? t('conversation.specialist_pane.clarification_user_speaker')
+                              : t('conversation.specialist_pane.clarification_lead_speaker')}
+                          </span>
+                        </span>
+                        {effectiveClarification.resolvedBy !== 'user' ? (
+                          <span className="text-tertiary">
+                            · {t('conversation.specialist_pane.clarification_lead_silent_tag')}
+                          </span>
+                        ) : null}
+                      </div>
+                      {effectiveClarification.answer ? (
+                        <p
+                          data-pact-specialist-clarification-answer
+                          className="whitespace-pre-wrap break-words text-body leading-[1.66] text-primary"
+                        >
+                          {effectiveClarification.answer}
+                        </p>
+                      ) : null}
+                    </div>
+                  </div>
+                )
+                if (isCurrentRunPreClarification) {
+                  return (
+                    <>
+                      <div className="space-y-2.5 py-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`inline-flex items-center gap-1.5 text-caption font-semibold ${speakerForegroundClass(run.agentId)}`}
+                          >
+                            <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                            <span>{crestLabel}</span>
+                          </span>
+                          {durationLabel ? (
+                            <span className="font-mono text-[11px] tabular-nums text-tertiary">
+                              {durationLabel}
+                            </span>
+                          ) : null}
+                        </div>
+                        {renderCurrentActivityList(false)}
+                        <div ref={findingsRef} className="space-y-2">
+                          {messageMeta?.oversized ? (
+                            <LargeMessagePreview
+                              preview={projectAssistantDisplayText(messageMeta.oversized.preview, {
+                                phase: 'preview',
+                              })}
+                            />
+                          ) : content.trim() ? (
+                            <MessageMarkdown
+                              content={content}
+                              streaming={message?.state === 'streaming'}
+                              onOpenProjectFile={onOpenProjectFile}
+                              messageId={message?.id}
+                            />
+                          ) : null}
+                          <p
+                            data-pact-specialist-clarification-question
+                            className={`whitespace-pre-wrap break-words text-body leading-[1.66] text-primary ${
+                              messageMeta?.oversized || content.trim()
+                                ? 'border-l-2 border-border-strong pl-2.5'
+                                : ''
+                            }`}
+                          >
+                            {effectiveClarification.question}
+                          </p>
+                        </div>
+                      </div>
+                      {replyBlock}
+                      <div
+                        data-pact-specialist-clarification-requeued
+                        className="space-y-1.5 py-3.5"
+                      >
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-caption font-semibold ${speakerForegroundClass(run.agentId)}`}
+                        >
+                          <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                          <span>{crestLabel}</span>
+                        </span>
+                        <p className="text-caption text-tertiary">
+                          {delegationStatus === 'awaiting_approval'
+                            ? t('conversation.fanout.status.needs_approval')
+                            : t('conversation.fanout.default_queued_summary')}
+                        </p>
+                      </div>
+                    </>
+                  )
+                }
+                return (
+                  <>
+                    {priorAttempts.length > 0 ? (
+                      priorAttempts.map((attempt, attemptIndex) => {
+                        const isLastPrior = attemptIndex === priorAttempts.length - 1
+                        const priorAgentId = attempt.run?.agentId ?? run.agentId
+                        const priorDuration =
+                          attempt.run?.usage?.durationMs !== undefined &&
+                          attempt.run.usage.durationMs > 0
+                            ? formatCompactDuration(attempt.run.usage.durationMs)
+                            : attempt.run
+                              ? formatElapsedDuration(
+                                  attempt.run.createdAt,
+                                  attempt.run.updatedAt,
+                                  t,
+                                )
+                              : undefined
+                        const priorText = attempt.messageContent
+                          ? projectAssistantDisplayText(attempt.messageContent, {
+                              phase: 'complete',
+                              audience: 'delegated',
+                            })
+                          : ''
+                        const hasPriorProse = Boolean(attempt.oversizedPreview || priorText.trim())
+                        return (
+                          <div
+                            key={attempt.runId}
+                            data-pact-specialist-prior-attempt={attempt.runId}
+                            className="space-y-2.5 py-3.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1.5 text-caption font-semibold ${speakerForegroundClass(priorAgentId)}`}
+                              >
+                                <span
+                                  aria-hidden="true"
+                                  className="size-1.5 rounded-full bg-current"
+                                />
+                                <span>{crestLabel}</span>
+                              </span>
+                              {priorDuration ? (
+                                <span className="font-mono text-[11px] tabular-nums text-tertiary">
+                                  {priorDuration}
+                                </span>
+                              ) : null}
+                            </div>
+                            {attempt.activities.length > 0 || attempt.workLogSummary ? (
+                              <AgentActivityList
+                                activities={[...attempt.activities]}
+                                summary={attempt.workLogSummary}
+                                segmentOrdinal={0}
+                                segmentOutcome="completed"
+                                active={false}
+                                agentId={priorAgentId}
+                                defaultExpanded={false}
+                                truncationNotice={
+                                  attempt.truncated
+                                    ? attempt.workLogSummary &&
+                                      attempt.workLogSummary.toolSteps >
+                                        attempt.activities.filter((a) => a.kind === 'tool').length
+                                      ? t('conversation.work_log.latest_50_of_total', {
+                                          total: attempt.workLogSummary.toolSteps,
+                                        })
+                                      : t('conversation.work_log.latest_50')
+                                    : undefined
+                                }
+                                oversizedActivities={attempt.oversizedActivities}
+                                expandedBody={expandedActivityBody}
+                                onLoadMoreBody={onLoadMoreActivityBody}
+                              />
+                            ) : null}
+                            {attempt.oversizedPreview ? (
+                              <LargeMessagePreview
+                                preview={projectAssistantDisplayText(attempt.oversizedPreview, {
+                                  phase: 'preview',
+                                  audience: 'delegated',
+                                })}
+                              />
+                            ) : priorText.trim() ? (
+                              <MessageMarkdown
+                                content={priorText}
+                                onOpenProjectFile={onOpenProjectFile}
+                              />
+                            ) : null}
+                            {isLastPrior ? (
+                              <p
+                                data-pact-specialist-clarification-question
+                                className={`whitespace-pre-wrap break-words text-body leading-[1.66] text-primary ${
+                                  hasPriorProse ? 'border-l-2 border-border-strong pl-2.5' : ''
+                                }`}
+                              >
+                                {effectiveClarification.question}
+                              </p>
+                            ) : null}
+                          </div>
+                        )
+                      })
+                    ) : (
+                      <div className="space-y-2 py-3.5">
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-caption font-semibold ${speakerForegroundClass(run.agentId)}`}
+                        >
+                          <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                          <span>{crestLabel}</span>
+                        </span>
+                        <p
+                          data-pact-specialist-clarification-question
+                          className="whitespace-pre-wrap break-words text-body leading-[1.66] text-primary"
+                        >
+                          {effectiveClarification.question}
+                        </p>
+                      </div>
+                    )}
+                    {replyBlock}
+                    <div className="space-y-2.5 py-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-caption font-semibold ${speakerForegroundClass(run.agentId)}`}
+                        >
+                          <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                          <span>{crestLabel}</span>
+                        </span>
+                        {durationLabel ? (
+                          <span className="font-mono text-[11px] tabular-nums text-tertiary">
+                            {durationLabel}
+                          </span>
+                        ) : null}
+                      </div>
+                      {renderCurrentActivityList(false)}
+                      <div ref={findingsRef} className="space-y-1.5">
+                        {renderCurrentFindingsBody()}
+                      </div>
+                    </div>
+                  </>
+                )
+              })()
             ) : (
-              <p data-pact-specialist-loading-findings className="text-caption text-tertiary">
-                {t('conversation.specialist_pane.loading_findings')}
-              </p>
-            )
-          ) : (
-            <p data-pact-specialist-empty-findings className="text-caption text-tertiary">
-              {active
-                ? t('conversation.specialist_pane.no_findings_running')
-                : presentation.isAbnormalTerminal
-                  ? t('conversation.specialist_pane.no_findings_ended')
-                  : t('conversation.specialist_pane.no_findings')}
-            </p>
-          )}
-        </div>
+              <>
+                <div className="space-y-2.5 py-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 text-caption font-semibold ${speakerForegroundClass(run.agentId)}`}
+                    >
+                      <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />
+                      <span>{crestLabel}</span>
+                    </span>
+                    {durationLabel ? (
+                      <span className="font-mono text-[11px] tabular-nums text-tertiary">
+                        {durationLabel}
+                      </span>
+                    ) : null}
+                  </div>
+                  {renderCurrentActivityList(false)}
+                  <div ref={findingsRef} className="space-y-2">
+                    {messageMeta?.oversized ? (
+                      <LargeMessagePreview
+                        preview={projectAssistantDisplayText(messageMeta.oversized.preview, {
+                          phase: 'preview',
+                        })}
+                      />
+                    ) : content.trim() ? (
+                      <MessageMarkdown
+                        content={content}
+                        streaming={message?.state === 'streaming'}
+                        onOpenProjectFile={onOpenProjectFile}
+                        messageId={message?.id}
+                      />
+                    ) : null}
+                    <p
+                      data-pact-specialist-clarification-question
+                      className={`whitespace-pre-wrap break-words text-body leading-[1.66] text-primary ${
+                        messageMeta?.oversized || content.trim()
+                          ? 'border-l-2 border-border-strong pl-2.5'
+                          : ''
+                      }`}
+                    >
+                      {effectiveClarification.question}
+                    </p>
+                    {effectiveClarification.options?.length ? (
+                      <ul className="space-y-1 pl-3 text-caption text-secondary">
+                        {(() => {
+                          const seenLabels = new Map<string, number>()
+                          return effectiveClarification.options.map((opt) => {
+                            const occurrence = (seenLabels.get(opt.label) ?? 0) + 1
+                            seenLabels.set(opt.label, occurrence)
+                            return (
+                              <li
+                                key={`${opt.label}#${occurrence}`}
+                                className="flex flex-wrap items-center gap-1.5"
+                              >
+                                <span>· {opt.label}</span>
+                                {opt.recommended ? (
+                                  <span className="rounded-pill bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-focus">
+                                    {t('conversation.specialist_pane.clarification_recommended')}
+                                  </span>
+                                ) : null}
+                              </li>
+                            )
+                          })
+                        })()}
+                      </ul>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div
+                  data-pact-specialist-clarification-pending={effectiveClarification.status}
+                  className="py-3"
+                >
+                  <div className="space-y-1.5 rounded-control bg-accent-soft/25 px-3 py-2.5">
+                    <div className="flex items-center gap-1.5 text-caption font-semibold text-focus">
+                      <span
+                        aria-hidden="true"
+                        className="size-1.5 animate-pulse rounded-full bg-current"
+                      />
+                      <span>
+                        {effectiveClarification.status === 'pending_user'
+                          ? t('conversation.specialist_pane.clarification_user_speaker')
+                          : t('conversation.specialist_pane.clarification_lead_speaker')}
+                      </span>
+                    </div>
+                    <p className="text-caption text-secondary">
+                      {effectiveClarification.status === 'pending_user'
+                        ? t('conversation.specialist_pane.clarification_pending_user')
+                        : t('conversation.fanout.silent_qa_pending')}
+                    </p>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="space-y-1.5">
+              <h3 className="text-[11px] font-medium tracking-wide text-tertiary uppercase">
+                {t('conversation.specialist_pane.steps_heading')}
+              </h3>
+              {renderCurrentActivityList(true)}
+            </div>
+
+            <div ref={findingsRef} className="space-y-1.5">
+              <h3 className="text-[11px] font-medium tracking-wide text-tertiary uppercase">
+                {t('conversation.specialist_pane.findings_heading')}
+              </h3>
+              {renderCurrentFindingsBody()}
+            </div>
+          </>
+        )}
       </ScrollArea>
 
       {!isHydratingRun && canStopSpecialistIndividually(run) && onStopSpecialist ? (

@@ -10,6 +10,8 @@ import type {
   SessionRoleDelegationRespondInput,
 } from '@pact/contracts'
 
+import type { ConversationViewProjection } from './conversation-window'
+
 import { LocaleProvider } from '../../i18n/LocaleProvider'
 import {
   canStopSpecialistIndividually,
@@ -21,7 +23,7 @@ import { DelegationClarificationDock } from './DelegationClarificationDock'
 import { DelegationProposalBar } from './DelegationProposalBar'
 import { ParallelFanoutCard, type ParallelFanoutEntry } from './ParallelFanoutCard'
 import { PreStartDelegationRow } from './PreStartDelegationRow'
-import { SpecialistDetailPanel } from './SpecialistDetailPanel'
+import { SpecialistDetailPanel, useInspectedSpecialistState } from './SpecialistDetailPanel'
 import { useScopedCleanBriefState } from './useConversationComposerController'
 
 afterEach(() => {
@@ -1872,6 +1874,756 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     const retryButtons = errorFindingsView.getAllByRole('button', { name: 'Try again' })
     fireEvent.click(retryButtons[retryButtons.length - 1]!)
     expect(onRetryReport).toHaveBeenCalledTimes(1)
+    cleanup()
+  })
+
+  it('loads full untruncated Silent Lead Q&A lazily on expand in ParallelFanoutCard with zero IPC while collapsed (R04)', async () => {
+    const fullQuestion =
+      '我没有命令行，读不到四个构建的 trace。请指派能执行命令的角色把 trace 下载解压后重派，或确认先交回初判清单？'
+    const fullAnswer =
+      '不接受用替代证据定论：E2E 失败必须看实际 trace 才能区分产品回归与环境问题。请先交回初判与精确下载路径清单，我会安排下载后再重派。'
+    const getConversation = vi.fn<DesktopBridge['getConversation']>(async () => ({
+      ok: true,
+      value: {
+        scope: 'delegation-clarification',
+        sessionId: 'sess-1',
+        delegationId: 'del-silent-full',
+        clarification: {
+          status: 'answered',
+          question: fullQuestion,
+          answer: fullAnswer,
+          resolvedBy: 'lead',
+        },
+      },
+    }))
+    vi.stubGlobal('pact', { getConversation })
+
+    const entries: ParallelFanoutEntry[] = [
+      {
+        run: makeRun({ id: 'run-triage-2', roleSlug: 'triage', status: 'completed' }),
+        delegation: makeDelegation({
+          id: 'del-silent-full',
+          targetRoleSlug: 'triage',
+          status: 'completed',
+          outcomeKind: 'partial',
+          clarification: {
+            status: 'answered',
+            question: '我没有命令行，读不到四个构建的 trace…',
+            answer: '不接受用替代证据定论：E2E 失败…',
+            resolvedBy: 'lead',
+          },
+        }),
+      },
+    ]
+
+    const { container } = render(
+      <LocaleProvider>
+        <ParallelFanoutCard batchId="batch-silent-full" entries={entries} />
+      </LocaleProvider>,
+    )
+
+    // R04: Collapsed Silent Lead Q&A must NOT trigger any IPC.
+    expect(getConversation).not.toHaveBeenCalled()
+
+    const qaToggle = container.querySelector<HTMLButtonElement>(
+      '[data-pact-fanout-silent-qa-toggle]',
+    )
+    expect(qaToggle).not.toBeNull()
+    await act(async () => {
+      fireEvent.click(qaToggle!)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(getConversation).toHaveBeenCalledTimes(1)
+    expect(getConversation).toHaveBeenCalledWith({
+      scope: 'delegation-clarification',
+      sessionId: 'sess-1',
+      delegationId: 'del-silent-full',
+      includeResolved: true,
+    })
+    expect(container.textContent).toContain(fullQuestion)
+    expect(container.textContent).toContain(fullAnswer)
+
+    // Collapsing and re-expanding with the same status reuses cached full clarification (zero redundant IPC).
+    await act(async () => {
+      fireEvent.click(qaToggle!)
+      fireEvent.click(qaToggle!)
+      await Promise.resolve()
+    })
+    expect(getConversation).toHaveBeenCalledTimes(1)
+    cleanup()
+  })
+
+  it('renders chronological full clarification history in SpecialistDetailPanel, guards row-switch races, transitions pending_lead -> answered, and keeps footer bound to current run (R04, R05, R07)', async () => {
+    const now = '2026-12-24T04:05:00.000Z'
+    const fullQuestion1 = '没有命令行读不到 trace，是否先交回初判清单？'
+    const fullAnswer1 =
+      '不接受替代证据定论：请先交回 15 个 case 的初判与待下载清单，我会安排下载后重派。'
+    const fullQuestion2 = '请选择处理方案 A 或 B？'
+    const fullAnswer2 = '选 A。请直接结束本轮并返回本地压缩包与缺失构建号清单。'
+
+    let resolveDel1!: (value: Awaited<ReturnType<DesktopBridge['getConversation']>>) => void
+    const del1Promise = new Promise<Awaited<ReturnType<DesktopBridge['getConversation']>>>(
+      (resolve) => {
+        resolveDel1 = resolve
+      },
+    )
+
+    const getConversation = vi.fn<DesktopBridge['getConversation']>(async (input) => {
+      if (input.scope === 'delegation-clarification' && input.delegationId === 'del-race-1') {
+        return await del1Promise
+      }
+      if (input.scope === 'delegation-clarification' && input.delegationId === 'del-race-2') {
+        return {
+          ok: true,
+          value: {
+            scope: 'delegation-clarification',
+            sessionId: 'sess-1',
+            delegationId: 'del-race-2',
+            clarification: {
+              status: 'answered',
+              question: fullQuestion2,
+              answer: fullAnswer2,
+              resolvedBy: 'lead',
+            },
+            priorSpecialistRunIds: ['run-prior-2'],
+          },
+        }
+      }
+      if (input.scope === 'activities' && input.runId === 'run-prior-2') {
+        return {
+          ok: true,
+          value: {
+            scope: 'activities',
+            sessionId: 'sess-1',
+            observation: { incarnation: '00000000-0000-4000-8000-000000000001', sequence: 1 },
+            runId: 'run-prior-2',
+            segmentOrdinal: 0,
+            run: makeRun({
+              id: 'run-prior-2',
+              roleSlug: 'triage',
+              status: 'completed',
+              usage: { durationMs: 245_000 },
+            }),
+            responseMessage: {
+              kind: 'complete',
+              message: {
+                id: 'msg-prior-2',
+                sessionId: 'sess-1',
+                runId: 'run-prior-2',
+                role: 'assistant',
+                agentId: 'claude',
+                content:
+                  'Run 1 preliminary findings before asking Lead.\n<pact_needs_lead>{"question":"ignored"}</pact_needs_lead>',
+                contentRevision: 1,
+                state: 'complete',
+                sequence: 1,
+                createdAt: now,
+                updatedAt: now,
+              },
+              workLogSummary: {
+                segmentOrdinal: 0,
+                toolSteps: 1,
+                failedSteps: 0,
+                interruptedSteps: 0,
+                hasThinking: false,
+                startedAt: '2026-12-24T04:00:00.000Z',
+                endedAt: '2026-12-24T04:04:05.000Z',
+              },
+              hasComments: false,
+            },
+            activities: [
+              {
+                kind: 'complete',
+                activity: {
+                  id: 'act-prior-2',
+                  sessionId: 'sess-1',
+                  runId: 'run-prior-2',
+                  agentId: 'claude',
+                  nativeId: 'n-1',
+                  kind: 'tool',
+                  toolName: 'read_file',
+                  title: 'Read continuous-summary.json',
+                  detail: 'Read continuous-summary.json',
+                  detailRevision: 1,
+                  status: 'completed',
+                  segmentOrdinal: 0,
+                  sequence: 1,
+                  createdAt: '2026-12-24T04:00:00.000Z',
+                  updatedAt: '2026-12-24T04:04:05.000Z',
+                },
+              },
+              {
+                kind: 'oversized',
+                activity: {
+                  id: 'act-prior-oversized',
+                  sessionId: 'sess-1',
+                  runId: 'run-prior-2',
+                  agentId: 'claude',
+                  nativeId: 'n-2',
+                  kind: 'tool',
+                  toolName: 'bash',
+                  title: 'Inspect build log',
+                  detailRevision: 1,
+                  status: 'completed',
+                  segmentOrdinal: 0,
+                  sequence: 2,
+                  createdAt: '2026-12-24T04:01:00.000Z',
+                  updatedAt: '2026-12-24T04:04:05.000Z',
+                },
+                detailBytes: 48_000,
+                preview: 'Oversized prior trace preview line...',
+                previewChars: 37,
+              },
+            ],
+            truncated: false,
+          },
+        }
+      }
+      if (input.scope === 'delegation-clarification' && input.delegationId === 'del-live') {
+        return {
+          ok: true,
+          value: {
+            scope: 'delegation-clarification',
+            sessionId: 'sess-1',
+            delegationId: 'del-live',
+            clarification: {
+              status: 'answered',
+              question: fullQuestion1,
+              answer: fullAnswer1,
+              resolvedBy: 'lead',
+            },
+            priorSpecialistRunIds: [],
+          },
+        }
+      }
+      throw new Error(`Unexpected getConversation call: ${JSON.stringify(input)}`)
+    })
+    vi.stubGlobal('pact', { getConversation })
+
+    // 1. R04: Ordinary specialist with NO clarification issues ZERO delegation-clarification calls.
+    const ordinaryRun = makeRun({ id: 'run-plain', roleSlug: 'aide', status: 'completed' })
+    const ordinaryView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={ordinaryRun}
+          delegation={makeDelegation({
+            id: 'del-plain',
+            targetRoleSlug: 'aide',
+            status: 'completed',
+          })}
+          activities={[]}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    expect(getConversation).not.toHaveBeenCalled()
+    expect(
+      ordinaryView.container.querySelector('[data-pact-specialist-clarification-thread]'),
+    ).toBeNull()
+    cleanup()
+
+    // 2. R05 + R07: Start slow request on row 1, switch to row 2 (member-only historical fallback!),
+    //    then resolve row 1 late -> row 2 MUST show its own prior attempt + full Lead reply + Run 2 findings,
+    //    NEVER leaking row 1, and Follow-up MUST stay bound to current run (run-curr-2).
+    const onLoadMoreActivityBody = vi.fn<() => void>()
+    const onFollowUp = vi.fn<(run: AgentRun) => void>()
+    const run1 = makeRun({
+      id: 'run-curr-1',
+      delegationId: 'del-race-1',
+      roleSlug: 'triage',
+      status: 'completed',
+      resumable: true,
+    })
+    const run2 = makeRun({
+      id: 'run-curr-2',
+      delegationId: 'del-race-2',
+      roleSlug: 'triage',
+      status: 'completed',
+      resumable: true,
+    })
+    const msg2: ConversationMessage = {
+      id: 'msg-curr-2',
+      sessionId: 'sess-1',
+      runId: 'run-curr-2',
+      role: 'assistant',
+      agentId: 'claude',
+      content: 'Run 2 post-reply response.',
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 2,
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    const raceView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={run1}
+          delegation={makeDelegation({
+            id: 'del-race-1',
+            targetRoleSlug: 'triage',
+            specialistRunId: 'run-curr-1',
+            status: 'completed',
+            clarification: {
+              status: 'answered',
+              question: 'clipped q1…',
+              answer: 'clipped a1…',
+              resolvedBy: 'lead',
+            },
+          })}
+          activities={[]}
+          onFollowUpSpecialistRun={onFollowUp}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+
+    // Switch immediately to row 2 with member-only clarificationStatus (no delegation summary in memory).
+    await act(async () => {
+      raceView.rerender(
+        <LocaleProvider>
+          <SpecialistDetailPanel
+            run={run2}
+            message={msg2}
+            member={{
+              delegationId: 'del-race-2',
+              ordinal: 2,
+              roleSlug: 'triage',
+              agentId: 'claude',
+              status: 'completed',
+              specialistRunId: 'run-curr-2',
+              canSkip: false,
+              clarificationStatus: 'answered',
+            }}
+            activities={[]}
+            onLoadMoreActivityBody={onLoadMoreActivityBody}
+            onFollowUpSpecialistRun={onFollowUp}
+            onClose={() => undefined}
+            onOpenProjectFile={() => undefined}
+          />
+        </LocaleProvider>,
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // Resolve stale row 1 request AFTER row 2 settled.
+    await act(async () => {
+      resolveDel1({
+        ok: true,
+        value: {
+          scope: 'delegation-clarification',
+          sessionId: 'sess-1',
+          delegationId: 'del-race-1',
+          clarification: {
+            status: 'answered',
+            question: fullQuestion1,
+            answer: fullAnswer1,
+            resolvedBy: 'lead',
+          },
+          priorSpecialistRunIds: [],
+        },
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(raceView.container.textContent).toContain(
+      'Run 1 preliminary findings before asking Lead.',
+    )
+    expect(raceView.container.textContent).not.toContain('<pact_needs_lead')
+    expect(raceView.container.textContent).toContain(fullQuestion2)
+    expect(raceView.container.textContent).toContain(fullAnswer2)
+    expect(raceView.container.textContent).toContain('Run 2 post-reply response.')
+    expect(raceView.container.textContent).not.toContain(fullAnswer1)
+
+    // Prior attempt activity list expands on demand to show Run #1's tool steps + oversized preview/Load more (F3).
+    const priorToggle = raceView.container.querySelector<HTMLButtonElement>(
+      '[data-pact-specialist-prior-attempt="run-prior-2"] button',
+    )
+    expect(priorToggle).not.toBeNull()
+    fireEvent.click(priorToggle!)
+    expect(raceView.container.textContent).toContain('Read continuous-summary.json')
+    expect(raceView.container.textContent).toContain('Oversized prior trace preview line...')
+    const loadMoreBtn = raceView.getByRole('button', { name: /Load more/i })
+    fireEvent.click(loadMoreBtn)
+    expect(onLoadMoreActivityBody).toHaveBeenCalledTimes(1)
+
+    // R07: Follow-up footer binds strictly to current run (run-curr-2), never prior run-prior-2.
+    const followUpBtn = raceView.container.querySelector<HTMLButtonElement>(
+      '[data-pact-specialist-follow-up="run-curr-2"]',
+    )
+    expect(followUpBtn).not.toBeNull()
+    fireEvent.click(followUpBtn!)
+    expect(onFollowUp).toHaveBeenCalledWith(run2)
+    cleanup()
+
+    // 3. R05: Live transition pending_lead -> answered refetches and updates full Lead reply.
+    const liveRun = makeRun({
+      id: 'run-live-1',
+      delegationId: 'del-live',
+      roleSlug: 'triage',
+      status: 'completed',
+    })
+    const liveView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={liveRun}
+          delegation={makeDelegation({
+            id: 'del-live',
+            targetRoleSlug: 'triage',
+            specialistRunId: 'run-live-1',
+            status: 'running',
+            clarification: { status: 'pending_lead', question: 'clipped…' },
+          })}
+          activities={[]}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    await act(async () => {
+      await Promise.resolve()
+    })
+    await act(async () => {
+      liveView.rerender(
+        <LocaleProvider>
+          <SpecialistDetailPanel
+            run={{ ...liveRun, id: 'run-live-2' }}
+            delegation={makeDelegation({
+              id: 'del-live',
+              targetRoleSlug: 'triage',
+              specialistRunId: 'run-live-2',
+              status: 'completed',
+              clarification: {
+                status: 'answered',
+                question: 'clipped…',
+                answer: 'clipped answer…',
+                resolvedBy: 'lead',
+              },
+            })}
+            activities={[]}
+            onClose={() => undefined}
+            onOpenProjectFile={() => undefined}
+          />
+        </LocaleProvider>,
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(
+      liveView.container.querySelector('[data-pact-specialist-clarification-answer]')?.textContent,
+    ).toBe(fullAnswer1)
+    cleanup()
+  })
+
+  it('guards F1 (approved pre-Run-#2 chronology & auto-advance on Run #2), F4a (navigation waits for prior attempts), and F4b (terminal stale pending_lead suppressed)', async () => {
+    const now = '2026-12-24T04:10:00.000Z'
+
+    // 1. F1a: Staying on Run #1 during status='approved' (specialistRunId=null, clarification answered)
+    //    keeps Run #1 prose ABOVE question, shows queued notice BELOW reply (no duplicate prose),
+    //    shows Queued header badge (not Done), and hides Follow-up even with member-only projection.
+    const preRun1 = makeRun({
+      id: 'run-pre-1',
+      delegationId: 'del-gap',
+      roleSlug: 'triage',
+      status: 'completed',
+      resumable: true,
+    })
+    const preMsg1: ConversationMessage = {
+      id: 'msg-pre-1',
+      sessionId: 'sess-1',
+      runId: 'run-pre-1',
+      role: 'assistant',
+      agentId: 'claude',
+      content:
+        'Run 1 initial check before asking.\n<pact_needs_lead>{"question":"Q"}</pact_needs_lead>',
+      contentRevision: 1,
+      state: 'complete',
+      sequence: 1,
+      createdAt: now,
+      updatedAt: now,
+    }
+    vi.stubGlobal('pact', {
+      getConversation: vi.fn<DesktopBridge['getConversation']>(async () => ({
+        ok: true,
+        value: {
+          scope: 'delegation-clarification',
+          sessionId: 'sess-1',
+          delegationId: 'del-gap',
+          clarification: {
+            status: 'answered',
+            question: 'Full question from Run 1',
+            answer: 'Lead silent answer while Run 2 is queued',
+            resolvedBy: 'lead',
+          },
+          priorSpecialistRunIds: ['run-pre-1'],
+        },
+      })),
+    })
+
+    const gapView = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={preRun1}
+          message={preMsg1}
+          member={{
+            delegationId: 'del-gap',
+            ordinal: 1,
+            roleSlug: 'triage',
+            agentId: 'claude',
+            status: 'approved',
+            canSkip: false,
+            clarificationStatus: 'answered',
+          }}
+          activities={[]}
+          onFollowUpSpecialistRun={vi.fn<() => void>()}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const gapText = gapView.container.textContent ?? ''
+    expect(gapText.indexOf('Run 1 initial check before asking.')).toBeGreaterThan(-1)
+    expect(gapText.indexOf('Full question from Run 1')).toBeGreaterThan(
+      gapText.indexOf('Run 1 initial check before asking.'),
+    )
+    expect(gapText.indexOf('Lead silent answer while Run 2 is queued')).toBeGreaterThan(
+      gapText.indexOf('Full question from Run 1'),
+    )
+    expect(
+      gapView.container.querySelector('[data-pact-specialist-clarification-requeued]'),
+    ).not.toBeNull()
+    expect(
+      gapView.container.querySelector('[data-pact-specialist-outcome="queued"]'),
+    ).not.toBeNull()
+    expect(gapView.container.querySelector('[data-pact-specialist-follow-up]')).toBeNull()
+    cleanup()
+
+    // 2. F1b: useInspectedSpecialistState advances from run1Id to run2Id on the same delegationId
+    //    and survives run1Id eviction from conversation.runs.
+    const observedRunIds: (string | undefined)[] = []
+    function HookHarness({ conversation }: { readonly conversation: ConversationViewProjection }) {
+      const state = useInspectedSpecialistState(
+        'sess-1',
+        { sessionId: 'sess-1', runId: 'run-pre-1' },
+        conversation,
+        { window: undefined },
+      )
+      observedRunIds.push(state.run?.id)
+      return <div data-observed-run={state.run?.id ?? 'none'} />
+    }
+    const baseConv: ConversationViewProjection = {
+      sessionId: 'sess-1',
+      session: {
+        id: 'sess-1',
+        title: 'Test session',
+        titleSource: 'user',
+        status: 'discussing',
+        activity: { state: 'idle' },
+        hasUnread: false,
+        updatedAt: now,
+      },
+      observation: { incarnation: 'inc-1', sequence: 1 },
+      messages: [],
+      draftComments: [],
+      commentsRevision: 0,
+      activities: [],
+      runs: [preRun1],
+      nativeContexts: [],
+      delegations: [
+        makeDelegation({
+          id: 'del-gap',
+          specialistRunId: 'run-pre-1',
+          status: 'running',
+        }),
+      ],
+      fanoutBatches: [],
+    }
+    const hookView = render(<HookHarness conversation={baseConv} />)
+    expect(hookView.container.querySelector('[data-observed-run="run-pre-1"]')).not.toBeNull()
+
+    const runPost2 = makeRun({
+      id: 'run-post-2',
+      delegationId: 'del-gap',
+      roleSlug: 'triage',
+      status: 'running',
+    })
+    // Run #1 evicted, Run #2 active on the same delegationId -> hook advances smoothly to run-post-2!
+    hookView.rerender(
+      <HookHarness
+        conversation={{
+          ...baseConv,
+          runs: [runPost2],
+          delegations: [
+            makeDelegation({
+              id: 'del-gap',
+              specialistRunId: 'run-post-2',
+              status: 'running',
+            }),
+          ],
+        }}
+      />,
+    )
+    expect(hookView.container.querySelector('[data-observed-run="run-post-2"]')).not.toBeNull()
+    expect(observedRunIds.at(-1)).toBe('run-post-2')
+    cleanup()
+
+    // 3. F4a: Navigation waits until clarification + prior attempts finish hydrating before applying.
+    let resolveNavClar!: (value: Awaited<ReturnType<DesktopBridge['getConversation']>>) => void
+    const navClarPromise = new Promise<Awaited<ReturnType<DesktopBridge['getConversation']>>>(
+      (resolve) => {
+        resolveNavClar = resolve
+      },
+    )
+    vi.stubGlobal('pact', {
+      getConversation: vi.fn<DesktopBridge['getConversation']>(async () => await navClarPromise),
+    })
+    const onNavigationApplied = vi.fn<() => void>()
+    const scrollIntoViewSpy = vi.fn<() => void>()
+    const originalScrollIntoViewDesc = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      'scrollIntoView',
+    )
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: scrollIntoViewSpy,
+    })
+    const rafOriginal = window.requestAnimationFrame
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    }
+    try {
+      const navRun = makeRun({ id: 'run-nav-2', delegationId: 'del-nav', status: 'completed' })
+      const navMsg: ConversationMessage = {
+        id: 'msg-nav-2',
+        sessionId: 'sess-1',
+        runId: 'run-nav-2',
+        role: 'assistant',
+        agentId: 'claude',
+        content: 'Final findings target quote.',
+        contentRevision: 1,
+        state: 'complete',
+        sequence: 2,
+        createdAt: now,
+        updatedAt: now,
+      }
+      render(
+        <LocaleProvider>
+          <SpecialistDetailPanel
+            run={navRun}
+            message={navMsg}
+            delegation={makeDelegation({
+              id: 'del-nav',
+              specialistRunId: 'run-nav-2',
+              status: 'completed',
+              clarification: {
+                status: 'answered',
+                question: 'Q',
+                answer: 'A',
+                resolvedBy: 'lead',
+              },
+            })}
+            navigation={{ messageId: 'msg-nav-2', startOffset: 0, endOffset: 0 }}
+            onNavigationApplied={onNavigationApplied}
+            activities={[]}
+            onClose={() => undefined}
+            onOpenProjectFile={() => undefined}
+          />
+        </LocaleProvider>,
+      )
+      await act(async () => {
+        await Promise.resolve()
+      })
+      // Must NOT consume navigation before clarification hydration settles.
+      expect(onNavigationApplied).not.toHaveBeenCalled()
+      await act(async () => {
+        resolveNavClar({
+          ok: true,
+          value: {
+            scope: 'delegation-clarification',
+            sessionId: 'sess-1',
+            delegationId: 'del-nav',
+            clarification: {
+              status: 'answered',
+              question: 'Q full',
+              answer: 'A full',
+              resolvedBy: 'lead',
+            },
+            priorSpecialistRunIds: [],
+          },
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(onNavigationApplied).toHaveBeenCalledTimes(1)
+      expect(scrollIntoViewSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      window.requestAnimationFrame = rafOriginal
+      if (originalScrollIntoViewDesc) {
+        Object.defineProperty(Element.prototype, 'scrollIntoView', originalScrollIntoViewDesc)
+      } else {
+        Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+      }
+    }
+    cleanup()
+
+    // 4. F4b: Terminal delegation with stale pending_lead renders zero pending Q&A UI and fires zero IPC.
+    const staleGetConversation = vi.fn<DesktopBridge['getConversation']>()
+    vi.stubGlobal('pact', { getConversation: staleGetConversation })
+    const staleDelegation = makeDelegation({
+      id: 'del-stale-terminal',
+      targetRoleSlug: 'triage',
+      specialistRunId: 'run-stale-1',
+      status: 'cancelled',
+      clarification: { status: 'pending_lead', question: 'Stale pending question' },
+    })
+    const staleCard = render(
+      <LocaleProvider>
+        <ParallelFanoutCard
+          batchId="batch-stale"
+          entries={[
+            {
+              run: makeRun({ id: 'run-stale-1', status: 'interrupted' }),
+              delegation: staleDelegation,
+            },
+          ]}
+        />
+      </LocaleProvider>,
+    )
+    expect(staleCard.container.querySelector('[data-pact-fanout-silent-qa-toggle]')).toBeNull()
+    cleanup()
+
+    const staleDetail = render(
+      <LocaleProvider>
+        <SpecialistDetailPanel
+          run={makeRun({
+            id: 'run-stale-1',
+            delegationId: 'del-stale-terminal',
+            status: 'interrupted',
+          })}
+          delegation={staleDelegation}
+          activities={[]}
+          onClose={() => undefined}
+          onOpenProjectFile={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      staleDetail.container.querySelector('[data-pact-specialist-clarification-thread]'),
+    ).toBeNull()
+    expect(staleGetConversation).not.toHaveBeenCalled()
     cleanup()
   })
 })

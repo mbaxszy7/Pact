@@ -17,6 +17,7 @@ import {
   USER_SKIPPED_QUEUED_REASON,
   type AgentRun,
   type ConversationMessage,
+  type DelegationClarification,
   type DelegationOutcomeKind,
   type FanoutMemberProjection,
   type IncrementalTriage,
@@ -695,6 +696,15 @@ export function ParallelFanoutCard({
     userExpandedOverride ??
     (!allSettled || hasPendingAttention || Boolean(retryableDelegation) || hasAttentionOutcome)
   const [qaExpanded, setQaExpanded] = useState(false)
+  const [fullClarifications, setFullClarifications] = useState<
+    ReadonlyMap<
+      string,
+      {
+        readonly status: DelegationClarification['status']
+        readonly data: DelegationClarification
+      }
+    >
+  >(() => new Map())
   const [stoppingRunIds, setStoppingRunIds] = useState<ReadonlySet<string>>(new Set())
   const [skippingDelegationIds, setSkippingDelegationIds] = useState<ReadonlySet<string>>(new Set())
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -713,6 +723,8 @@ export function ParallelFanoutCard({
     .map((entry) => ({
       entry,
       clarification: entry.delegation?.clarification,
+      delegationId: entry.delegation?.id ?? entry.member?.delegationId,
+      sessionId: entry.delegation?.sessionId ?? entry.run?.sessionId,
     }))
     .filter(
       (
@@ -720,13 +732,100 @@ export function ParallelFanoutCard({
       ): item is {
         entry: ParallelFanoutEntry
         clarification: NonNullable<RoleDelegationSummary['clarification']>
+        delegationId: string | undefined
+        sessionId: string | undefined
       } =>
         Boolean(
           item.clarification &&
           (item.clarification.resolvedBy === 'lead' ||
-            item.clarification.status === 'pending_lead'),
+            resolveClarificationStatus(item.entry) === 'pending_lead'),
         ),
     )
+
+  const silentQaFetchKey = qaExpanded
+    ? silentClarifications
+        .map((item) =>
+          item.delegationId && item.sessionId
+            ? `${item.sessionId}:${item.delegationId}:${item.clarification.status}`
+            : '',
+        )
+        .filter(Boolean)
+        .join('|')
+    : ''
+
+  useEffect(() => {
+    if (!qaExpanded || !silentQaFetchKey || typeof window.pact?.getConversation !== 'function') {
+      return undefined
+    }
+    const targets = silentClarifications.filter(
+      (
+        item,
+      ): item is {
+        entry: ParallelFanoutEntry
+        clarification: NonNullable<RoleDelegationSummary['clarification']>
+        delegationId: string
+        sessionId: string
+      } => {
+        if (!item.delegationId || !item.sessionId) return false
+        const cached = fullClarifications.get(item.delegationId)
+        return !cached || cached.status !== item.clarification.status
+      },
+    )
+    if (targets.length === 0) return undefined
+    let cancelled = false
+    void (async () => {
+      const results = await Promise.all(
+        targets.map(async (item) => {
+          try {
+            const res = await window.pact.getConversation({
+              scope: 'delegation-clarification',
+              sessionId: item.sessionId,
+              delegationId: item.delegationId,
+              includeResolved: true,
+            })
+            if (
+              res.ok &&
+              res.value.scope === 'delegation-clarification' &&
+              res.value.sessionId === item.sessionId &&
+              res.value.delegationId === item.delegationId &&
+              res.value.clarification
+            ) {
+              return {
+                delegationId: item.delegationId,
+                status: item.clarification.status,
+                data: res.value.clarification,
+              }
+            }
+          } catch {
+            /* Fall back to bounded summary projection when full detail read fails. */
+          }
+          return undefined
+        }),
+      )
+      if (cancelled) return
+      const loaded = results.filter(
+        (
+          item,
+        ): item is {
+          delegationId: string
+          status: DelegationClarification['status']
+          data: DelegationClarification
+        } => Boolean(item),
+      )
+      if (loaded.length === 0) return
+      setFullClarifications((prev) => {
+        const next = new Map(prev)
+        for (const item of loaded) {
+          next.set(item.delegationId, { status: item.status, data: item.data })
+        }
+        return next
+      })
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed deterministically by silentQaFetchKey
+  }, [qaExpanded, silentQaFetchKey])
 
   const handleStopSpecialist = (runId: string): void => {
     if (!onStopSpecialist || disabled || stoppingRunIds.has(runId)) return
@@ -1134,33 +1233,42 @@ export function ParallelFanoutCard({
               </button>
               {qaExpanded ? (
                 <ul id={qaId} className="mt-2 space-y-2 text-caption">
-                  {silentClarifications.map(({ entry, clarification }, qaIndex) => (
-                    <li
-                      key={`${resolveEntryKey(entry, qaIndex)}:qa`}
-                      className="rounded-control border border-border/70 bg-surface px-2.5 py-2"
-                    >
-                      <div className="text-caption text-secondary">
-                        <strong className="font-medium text-primary">
-                          {resolveRoleLabel(entry)}
-                        </strong>
-                        {': '}
-                        {clarification.question}
-                      </div>
-                      <div className="mt-1 text-caption text-tertiary">
-                        {clarification.answer ? (
-                          <>
-                            <span className="font-medium text-secondary">
-                              {t('conversation.fanout.silent_qa_lead')}
-                            </span>
-                            {': '}
-                            {clarification.answer}
-                          </>
-                        ) : (
-                          t('conversation.fanout.silent_qa_pending')
-                        )}
-                      </div>
-                    </li>
-                  ))}
+                  {silentClarifications.map(({ entry, clarification, delegationId }, qaIndex) => {
+                    const cached = delegationId ? fullClarifications.get(delegationId) : undefined
+                    const displayClarification =
+                      cached && cached.status === clarification.status
+                        ? cached.data
+                        : cached
+                          ? { ...clarification, question: cached.data.question }
+                          : clarification
+                    return (
+                      <li
+                        key={`${resolveEntryKey(entry, qaIndex)}:qa`}
+                        className="rounded-control border border-border/70 bg-surface px-2.5 py-2 leading-relaxed"
+                      >
+                        <div className="whitespace-pre-wrap break-words text-caption text-secondary">
+                          <strong className="font-medium text-primary">
+                            {resolveRoleLabel(entry)}
+                          </strong>
+                          {': '}
+                          {displayClarification.question}
+                        </div>
+                        <div className="mt-1.5 whitespace-pre-wrap break-words text-caption text-tertiary">
+                          {displayClarification.answer ? (
+                            <>
+                              <span className="font-medium text-secondary">
+                                {t('conversation.fanout.silent_qa_lead')}
+                              </span>
+                              {': '}
+                              {displayClarification.answer}
+                            </>
+                          ) : (
+                            t('conversation.fanout.silent_qa_pending')
+                          )}
+                        </div>
+                      </li>
+                    )
+                  })}
                 </ul>
               ) : null}
             </div>

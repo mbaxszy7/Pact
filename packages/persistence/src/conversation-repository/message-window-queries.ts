@@ -717,7 +717,9 @@ export function readPage(
   }
   if (input.scope === 'collaboration-findings') return repo.readCollaborationFindingsPage(input)
   if (input.scope === 'delegation-clarification')
-    return readPendingQuestion(repo, input.sessionId, input.delegationId)
+    return readPendingQuestion(repo, input.sessionId, input.delegationId, {
+      includeResolved: input.includeResolved,
+    })
   if (input.scope === 'delegation-brief') {
     return readDelegationBrief(repo, input.sessionId, input.delegationId)
   }

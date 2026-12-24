@@ -297,6 +297,11 @@ export const enConversationCatalog = {
   'conversation.specialist_pane.stop_only': 'Stop only @{slug} (keep other specialists running)',
   'conversation.specialist_pane.follow_up': 'Follow up with @{slug}',
   'conversation.specialist_pane.follow_up_selected': 'Following up with @{slug}',
+  'conversation.specialist_pane.clarification_lead_speaker': 'Lead',
+  'conversation.specialist_pane.clarification_lead_silent_tag': 'replied silently',
+  'conversation.specialist_pane.clarification_user_speaker': 'You',
+  'conversation.specialist_pane.clarification_pending_user': 'Waiting for your decision…',
+  'conversation.specialist_pane.clarification_recommended': 'Recommended',
   'conversation.delegation.resume_failed_title': 'Automatic Lead resumption failed',
   'conversation.delegation.resume_paused_title': 'Automatic Lead resumption paused',
   'conversation.delegation.resume_failed_default':
