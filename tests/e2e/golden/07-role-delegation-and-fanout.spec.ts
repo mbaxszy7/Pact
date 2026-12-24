@@ -1634,3 +1634,172 @@ test('Silent Lead Q&A displays untruncated reply on expand and SpecialistDetailP
     await fixture.dispose()
   }
 })
+
+async function setLoopBreakerAppearance(
+  page: Page,
+  locale: 'en' | 'zh-Hans',
+  theme: 'light' | 'dark',
+): Promise<void> {
+  await page.evaluate(
+    `(async () => {
+      await window.pact.updateLocaleSettings({ preference: ${JSON.stringify(locale)} })
+      const cur = await window.pact.getAppearanceSettings()
+      if (cur.ok) {
+        await window.pact.updateAppearanceSettings({
+          expectedRevision: cur.value.requested.revision,
+          theme: ${JSON.stringify(theme)},
+        })
+      }
+    })()`,
+  )
+  await expect(page.locator('html')).toHaveAttribute('lang', locale)
+  await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+  await page.waitForTimeout(250)
+}
+
+test('two-tier loop breaker stays silent on routine command failures, renders lightweight mild strip that self-heals, and upgrades genuine loops to escalated/auto-paused controls', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'loop_breaker',
+    claudeConversation: 'complete',
+  })
+  const gitDir = await fixture.createProjectDirectory('loop-breaker-e2e', true)
+  await initGitCommit(gitDir)
+
+  const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const sessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Loop Breaker Project',
+      directoryPath: gitDir,
+      kind: 'git',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'Loop Breaker Session', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+  } finally {
+    db.close()
+  }
+
+  const shotDir = process.env.PACT_CAPTURE_LOOP_BREAKER_SHOTS
+  const captureDockedShot = async (page: Page, name: string): Promise<void> => {
+    if (!shotDir) return
+    const dock = page.locator('.pact-conversation-input-dock').first()
+    await expect(dock).toBeVisible({ timeout: 10_000 })
+    await dock.screenshot({ path: join(shotDir, `${name}.png`) })
+  }
+
+  let app: ElectronApplication | undefined
+  try {
+    app = await fixture.launch()
+    const page = await app.firstWindow()
+    await page.getByRole('button', { name: 'Loop Breaker Session', exact: true }).click()
+
+    const breakerBar = page.locator('[data-pact-loop-breaker]')
+
+    // 1. R01: 4 distinct non-zero commands stay completely silent (zero bar shown).
+    await sendPrompt(page, '@advisor [loop:distinct4]')
+    await expect(page.locator('[data-pact-speaker="codex"]').first()).toBeVisible({
+      timeout: 20_000,
+    })
+    await page.waitForTimeout(300)
+    await expect(breakerBar).toHaveCount(0)
+    await writeFile(join(gitDir, '.loop-distinct4-release'), 'go', 'utf8')
+    await expect(page.getByText('Exploratory checks completed.')).toBeVisible({ timeout: 20_000 })
+    await expect(breakerBar).toHaveCount(0)
+
+    // 2. R02 & R03: 3 identical failed commands render Tier 1 lightweight mild strip (1 dismiss button only) and self-heal on recovery.
+    await sendPrompt(page, '@advisor [loop:mild3-recover]')
+    await expect(breakerBar).toBeVisible({ timeout: 20_000 })
+    await expect(breakerBar).toHaveAttribute('data-pact-loop-breaker', 'warning')
+    await expect(breakerBar).toHaveAttribute('data-pact-loop-breaker-tier', 'mild')
+    await expect(breakerBar).toContainText('@advisor')
+    await expect(breakerBar.locator('button')).toHaveCount(1)
+    await expect(breakerBar.locator('[data-pact-breaker-ignore]')).toBeVisible()
+    await expect(breakerBar.locator('[data-pact-breaker-auto-pause]')).toHaveCount(0)
+    await expect(breakerBar.locator('[data-pact-breaker-stop]')).toHaveCount(0)
+    await captureDockedShot(page, 'loop-breaker-tier1-en-light')
+    if (shotDir) {
+      await setLoopBreakerAppearance(page, 'zh-Hans', 'light')
+      await expect(breakerBar).toContainText('同一操作连续失败（3 次）')
+      await captureDockedShot(page, 'loop-breaker-tier1-zh-light')
+      await setLoopBreakerAppearance(page, 'zh-Hans', 'dark')
+      await captureDockedShot(page, 'loop-breaker-tier1-zh-dark')
+      await setLoopBreakerAppearance(page, 'en', 'light')
+    }
+
+    await writeFile(join(gitDir, '.loop-mild3-release'), 'go', 'utf8')
+    await expect(page.getByText('Recovered after mild command retry.')).toBeVisible({
+      timeout: 20_000,
+    })
+    await expect(breakerBar).toHaveCount(0)
+
+    // 3. R02, R04, R07: 5 identical failed commands render Tier 2A escalated dead-loop bar; enabling Auto-pause stops on step 6 into Tier 2B Auto-paused; dismissing returns focus to Composer.
+    await sendPrompt(page, '@advisor [loop:escalate5-autopause]')
+    await expect(breakerBar).toBeVisible({ timeout: 20_000 })
+    await expect(breakerBar).toHaveAttribute('data-pact-loop-breaker', 'warning')
+    await expect(breakerBar).toHaveAttribute('data-pact-loop-breaker-tier', 'escalated')
+    await expect(breakerBar.locator('[data-pact-breaker-auto-pause]')).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    )
+    await expect(breakerBar.locator('[data-pact-breaker-stop]')).toBeVisible()
+    await expect(breakerBar.locator('[data-pact-breaker-ignore]')).toBeVisible()
+    await captureDockedShot(page, 'loop-breaker-tier2a-en-light')
+    if (shotDir) {
+      await setLoopBreakerAppearance(page, 'zh-Hans', 'light')
+      await expect(breakerBar).toContainText('疑似陷入循环')
+      await captureDockedShot(page, 'loop-breaker-tier2a-zh-light')
+      await setLoopBreakerAppearance(page, 'zh-Hans', 'dark')
+      await captureDockedShot(page, 'loop-breaker-tier2a-zh-dark')
+      await setLoopBreakerAppearance(page, 'en', 'light')
+    }
+
+    // Turn Auto-pause ON (pure toggle, does not kill immediately) then advance step 6 to trigger graceful auto-pause.
+    await breakerBar.locator('[data-pact-breaker-auto-pause]').click()
+    await expect(breakerBar.locator('[data-pact-breaker-auto-pause]')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    await writeFile(join(gitDir, '.loop-escalate-step6'), 'go', 'utf8')
+
+    await expect(breakerBar).toHaveAttribute('data-pact-loop-breaker', 'paused_for_user', {
+      timeout: 20_000,
+    })
+    await expect(breakerBar).toHaveAttribute('data-pact-loop-breaker-tier', 'paused')
+    await expect(breakerBar).toContainText('Auto-paused')
+    await expect(breakerBar.locator('[data-pact-breaker-stop]')).toHaveCount(0)
+    await expect(breakerBar.locator('[data-pact-breaker-dismiss]')).toBeVisible()
+    await captureDockedShot(page, 'loop-breaker-tier2b-en-light')
+    if (shotDir) {
+      await setLoopBreakerAppearance(page, 'zh-Hans', 'light')
+      await expect(breakerBar).toContainText('已自动暂停')
+      await captureDockedShot(page, 'loop-breaker-tier2b-zh-light')
+      await setLoopBreakerAppearance(page, 'zh-Hans', 'dark')
+      await captureDockedShot(page, 'loop-breaker-tier2b-zh-dark')
+      await setLoopBreakerAppearance(page, 'en', 'light')
+    }
+
+    // Dismissing Tier 2B clears the bar and returns keyboard focus directly to the Composer.
+    await breakerBar.locator('[data-pact-breaker-dismiss]').click()
+    await expect(breakerBar).toHaveCount(0)
+    const composer = page.getByRole('combobox', { name: 'Message', exact: true })
+    await expect(composer).toBeFocused({ timeout: 5_000 })
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})

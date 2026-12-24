@@ -1318,7 +1318,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       const snap: unknown = Reflect.apply(loopBreakerStateFn, flowCore, [f3.sessionId])
       return snap && typeof snap === 'object' ? Reflect.get(snap, 'status') : undefined
     }
-    expect(readBreakerStatus()).toBe('paused_for_user')
+    expect(readBreakerStatus()).toBe('warning')
     harness.handler = () => ({ answer: 'Lead recovered cleanly.' })
     const retried3 = await f3.flow.respondRoleDelegation({
       sessionId: f3.sessionId,
@@ -1334,8 +1334,8 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       },
       { timeout: 5_000 },
     )
-    // Unrelated repeat_error alert MUST still be intact!
-    expect(readBreakerStatus()).toBe('paused_for_user')
+    // Unrelated escalated warning alert MUST still be intact!
+    expect(readBreakerStatus()).toBe('warning')
   })
 
   it('Astra Round 3 regressions: direct read-only Git dirty audit, cold unknown specialist reconciliation, pending_lead restart answer consumption, and strict breaker signature matching', async () => {
@@ -1668,7 +1668,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       const s: unknown = Reflect.apply(brkStateFn, brkCore, [fBrk.sessionId])
       return s && typeof s === 'object' ? Reflect.get(s, 'status') : undefined
     }
-    expect(readBrk()).toBe('paused_for_user')
+    expect(readBrk()).toBe('warning')
     harness.handler = () => ({ answer: 'Lead resumed.' })
     const retriedBrk = await fBrk.flow.respondRoleDelegation({
       sessionId: fBrk.sessionId,
@@ -1684,7 +1684,7 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
       },
       { timeout: 5_000 },
     )
-    expect(readBrk()).toBe('paused_for_user')
+    expect(readBrk()).toBe('warning')
   })
 
   it('Astra Round 4 regressions: real cold-restart recovery, mismatched auto-pause retry denial, unstarted Lead resume revert, and >512 dirty budget / redirected root audit_unavailable', async () => {
@@ -1960,6 +1960,23 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
     })
     expect(click1.ok).toBe(false)
     expect(click2.ok).toBe(false)
+    expect(readBrk2()).toBe('paused_for_user')
+
+    // Toggling auto-pause off while paused_for_user MUST still hold breaker_conflict (isBreakerAutoPaused
+    // depends on status === 'paused_for_user', not autoPauseEnabled), until explicitly dismissed.
+    expect(
+      fBrk2.flow.respondLoopBreaker({
+        sessionId: fBrk2.sessionId,
+        action: 'set_auto_pause',
+        autoPauseEnabled: false,
+      }).ok,
+    ).toBe(true)
+    const clickAfterToggleOff = await fBrk2.flow.respondRoleDelegation({
+      sessionId: fBrk2.sessionId,
+      delegationId: enqBrk2.delegationId,
+      decision: 'retry_resume',
+    })
+    expect(clickAfterToggleOff.ok).toBe(false)
     expect(readBrk2()).toBe('paused_for_user')
 
     // 3. R4-1A-3: Unstarted Lead resume failure reverts `resumeLeadRunId` to NULL and allows retry.
@@ -3218,5 +3235,147 @@ describe('Module 1 audit regressions (S1/S2/S4)', () => {
 
     releaseWriter()
     await f.waitForIdle()
+  })
+
+  it('keeps breakerPauseSignature intact and allows retry_resume when an auto-paused specialist settles failed after a prior role failure', async () => {
+    const f = await createFixture({ leadAgent: 'claude', advisorAgent: 'codex' })
+    const sess = f.db.sessionRepository.find(f.sessionId)!
+    const lead = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      agentId: 'claude',
+      settingsRevision: sess.settingsRevision,
+      expectedCommentsRevision: 0,
+      commentIds: [],
+      roleId: LEAD_ROLE_ID,
+      roleSlug: LEAD_ROLE_ID,
+      roleDisplayName: 'Lead',
+      roleCapability: 'write',
+      rolePersistence: 'persistent',
+      model: null,
+      effort: null,
+      content: 'Root for immutable auto-pause signature test',
+      clientMessageId: randomUUID(),
+      route: { type: 'primary' },
+    }).run
+    const enq = f.db.conversationRepository.enqueueRoleDelegation({
+      sessionId: f.sessionId,
+      rootUserMessageId: lead.userMessageId,
+      parentRunId: lead.id,
+      nativeCallId: 'brk-immutable-sig',
+      roleSlug: 'advisor',
+      goal: 'Inspect repo',
+      doneCriteria: 'Report findings',
+    })
+    if (!enq.ok) throw new Error('expected enq')
+    f.db.conversationRepository.applyEvent(f.sessionId, lead.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: 'lead-imm-t1',
+      outcome: 'completed',
+    })
+    f.db.conversationRepository.reconcileLeadTurnDelegations(lead.id, { planSubmitted: false })
+    const spec = f.db.conversationRepository.beginDelegatedSpecialistRun({
+      delegationId: enq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!spec.ok) throw new Error('expected spec')
+
+    // Enable Auto-pause and seed 1 prior @advisor delegation failure on the session breaker.
+    f.flow.respondLoopBreaker({
+      sessionId: f.sessionId,
+      action: 'set_auto_pause',
+      autoPauseEnabled: true,
+    })
+    const core: unknown = Reflect.get(f.flow, 'core')
+    const loopBreakerForFn: unknown =
+      core && typeof core === 'object' ? Reflect.get(core, 'loopBreakerFor') : undefined
+    const breaker: unknown =
+      typeof loopBreakerForFn === 'function'
+        ? Reflect.apply(loopBreakerForFn, core, [f.sessionId])
+        : undefined
+    const onDelFail: unknown =
+      breaker && typeof breaker === 'object'
+        ? Reflect.get(breaker, 'onDelegationFailure')
+        : undefined
+    const onToolCall: unknown =
+      breaker && typeof breaker === 'object' ? Reflect.get(breaker, 'onToolCall') : undefined
+    if (typeof onDelFail !== 'function' || typeof onToolCall !== 'function') {
+      throw new Error('expected loopBreaker methods')
+    }
+
+    const baseTs = Date.now()
+    Reflect.apply(onDelFail, breaker, [
+      { roleSlug: 'advisor', nowMs: baseTs, fanoutBatchId: 'prior-batch' },
+    ])
+    for (let i = 1; i <= 6; i += 1) {
+      Reflect.apply(onToolCall, breaker, [
+        {
+          runId: spec.run.id,
+          roleSlug: 'advisor',
+          toolName: 'bash',
+          argSignature: 'cmd:stuck',
+          nowMs: baseTs + i * 100,
+        },
+      ])
+    }
+
+    // Settle specialist as failed under auto-pause (which snapshots breakerPauseSignature),
+    // then simulate the late 2nd onDelegationFailure from settlement.
+    f.db.conversationRepository.applyEvent(f.sessionId, spec.run.id, {
+      agentId: 'codex',
+      type: 'turn.completed',
+      turnId: 'spec-imm-t1',
+      outcome: 'failed',
+    })
+    f.db.conversationRepository.recordNativeEffects(spec.run.id, 'settled')
+    f.db.conversationRepository.settleDelegatedSpecialistRun({
+      delegationId: enq.delegationId,
+      status: 'failed',
+      resultSummary: 'Aborted by loop circuit breaker.',
+    })
+    f.db.conversationRepository.pausePlanOnDelegationResumeFailure({
+      delegationId: enq.delegationId,
+      reason: 'Loop breaker paused automatic Lead resumption.',
+    })
+    const coordinator: unknown =
+      core && typeof core === 'object' ? Reflect.get(core, 'delegations') : undefined
+    const pauseSigFn: unknown =
+      coordinator && typeof coordinator === 'object'
+        ? Reflect.get(coordinator, 'breakerPauseSignature')
+        : undefined
+    const capturePauseSnapFn: unknown =
+      coordinator && typeof coordinator === 'object'
+        ? Reflect.get(coordinator, 'captureBreakerPauseSnapshot')
+        : undefined
+    if (typeof pauseSigFn !== 'function' || typeof capturePauseSnapFn !== 'function') {
+      throw new Error('expected coordinator pause snapshot helpers')
+    }
+    const recordedSig: unknown = Reflect.apply(pauseSigFn, coordinator, [f.sessionId])
+    Reflect.apply(capturePauseSnapFn, coordinator, [
+      { id: enq.delegationId, sessionId: f.sessionId },
+    ])
+
+    // Late 2nd delegation failure arrives AFTER snapshot -> signature MUST remain unchanged!
+    Reflect.apply(onDelFail, breaker, [
+      { roleSlug: 'advisor', nowMs: baseTs + 1_000, fanoutBatchId: 'aborted-batch' },
+    ])
+    expect(Reflect.apply(pauseSigFn, coordinator, [f.sessionId])).toBe(recordedSig)
+
+    // retry_resume MUST succeed instead of failing with breaker_conflict.
+    harness.handler = () => ({ answer: 'Lead resumed after immutable pause.' })
+    const retried = await f.flow.respondRoleDelegation({
+      sessionId: f.sessionId,
+      delegationId: enq.delegationId,
+      decision: 'retry_resume',
+    })
+    expect(retried.ok).toBe(true)
+    await vi.waitFor(
+      () => {
+        expect(
+          f.db.conversationRepository.getRoleDelegation(enq.delegationId)?.resumeLeadRunId,
+        ).toBeTruthy()
+      },
+      { timeout: 5_000 },
+    )
   })
 })

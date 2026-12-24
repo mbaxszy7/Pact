@@ -1382,7 +1382,7 @@ export const enConversationCatalog = {
 
   // Loop circuit breaker (4B)
   'conversation.breaker.aria': 'Loop protection',
-  'conversation.breaker.paused_badge': 'Paused',
+  'conversation.breaker.paused_badge': 'Auto-paused',
   'conversation.breaker.repeat_tool': 'Repeated {tool} ({count}x)',
   'conversation.breaker.repeat_tool_by_role': '{role} · Repeated {tool} ({count}x)',
   'conversation.breaker.repeat_error': 'Repeated errors ({count}x)',
@@ -1390,6 +1390,28 @@ export const enConversationCatalog = {
   'conversation.breaker.repeat_delegation': 'Repeated {role} failures ({count}x)',
   'conversation.breaker.repeat_generic': 'Repeated action ({count}x)',
   'conversation.breaker.repeat_generic_by_role': '{role} · Repeated action ({count}x)',
+  'conversation.breaker.mild.repeat_error': '{count} consecutive actions failed, still trying…',
+  'conversation.breaker.mild.repeat_error_by_role':
+    '{role} · {count} consecutive actions failed, still trying…',
+  'conversation.breaker.mild.same_error': 'Same action failed {count}x, still trying…',
+  'conversation.breaker.mild.same_error_by_role':
+    '{role} · Same action failed {count}x, still trying…',
+  'conversation.breaker.escalated.same_error': 'Possible loop: same action failed {count}x',
+  'conversation.breaker.escalated.same_error_by_role':
+    '{role} · Possible loop: same action failed {count}x',
+  'conversation.breaker.escalated.repeat_error':
+    'Possible loop: {count} consecutive actions failed',
+  'conversation.breaker.escalated.repeat_error_by_role':
+    '{role} · Possible loop: {count} consecutive actions failed',
+  'conversation.breaker.escalated.repeat_tool': 'Possible loop: repeated {tool} ({count}x)',
+  'conversation.breaker.escalated.repeat_tool_by_role':
+    '{role} · Possible loop: repeated {tool} ({count}x)',
+  'conversation.breaker.paused.same_error': 'Same action failed {count}x',
+  'conversation.breaker.paused.same_error_by_role': '{role} · Same action failed {count}x',
+  'conversation.breaker.hint_redirect': 'Type below to redirect',
+  'conversation.breaker.hint_paused_continue': 'Send a new message below to continue',
+  'conversation.breaker.ignore_aria': 'Ignore for 10 minutes',
+  'conversation.breaker.dismiss_aria': 'Dismiss alert',
   'conversation.breaker.action.steer': 'Steer',
   'conversation.breaker.action.ignore': 'Ignore',
   'conversation.breaker.action.continue': 'Continue',

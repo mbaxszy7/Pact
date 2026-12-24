@@ -32,7 +32,7 @@ describe('canonicalToolKey', () => {
 })
 
 describe('LoopCircuitBreaker', () => {
-  it('warns at 4 identical calls and escalates to paused_for_user at 6 without auto-pausing by default', () => {
+  it('warns at 4 identical calls and escalates to warning (escalated: true) at 6 without auto-pausing by default, self-healing on distinct progress or run finish', () => {
     const breaker = new LoopCircuitBreaker()
     const baseMs = 1_700_000_000_000
     expect(breaker.getState(baseMs)).toEqual({
@@ -42,6 +42,7 @@ describe('LoopCircuitBreaker', () => {
 
     for (let i = 1; i <= 3; i += 1) {
       const d = breaker.onToolCall({
+        runId: 'run-default',
         roleSlug: 'lead',
         toolName: 'bash',
         args: { cmd: 'pnpm test' },
@@ -53,6 +54,7 @@ describe('LoopCircuitBreaker', () => {
     }
 
     const warn = breaker.onToolCall({
+      runId: 'run-default',
       roleSlug: 'lead',
       toolName: 'bash',
       args: { cmd: 'pnpm test' },
@@ -61,33 +63,45 @@ describe('LoopCircuitBreaker', () => {
     expect(warn.changed).toBe(true)
     expect(warn.shouldAutoPause).toBe(false)
     expect(warn.state.status).toBe('warning')
+    expect(warn.state.escalated).toBeUndefined()
     expect(warn.state.reason).toBe('repeat_tool')
     expect(warn.state.repeatCount).toBe(4)
 
     const fifth = breaker.onToolCall({
+      runId: 'run-default',
       roleSlug: 'lead',
       toolName: 'bash',
       args: { cmd: 'pnpm test' },
       nowMs: baseMs + 5_000,
     })
     expect(fifth.state.status).toBe('warning')
+    expect(fifth.state.escalated).toBeUndefined()
     expect(fifth.state.repeatCount).toBe(5)
 
     const escalated = breaker.onToolCall({
+      runId: 'run-default',
       roleSlug: 'lead',
       toolName: 'bash',
       args: { cmd: 'pnpm test' },
       nowMs: baseMs + 6_000,
     })
     expect(escalated.changed).toBe(true)
-    expect(escalated.state.status).toBe('paused_for_user')
+    expect(escalated.state.status).toBe('warning')
+    expect(escalated.state.escalated).toBe(true)
     expect(escalated.state.reason).toBe('repeat_tool')
     expect(escalated.state.repeatCount).toBe(6)
     expect(escalated.shouldAutoPause).toBe(false)
     expect(escalated.state.autoPauseTriggered).toBeUndefined()
+    expect(breaker.getPauseEpoch()).toBe(0)
+
+    // Unpaused escalated warning self-heals cleanly when the run finishes normally.
+    const finished = breaker.onRunFinished('run-default', baseMs + 7_000)
+    expect(finished.changed).toBe(true)
+    expect(finished.state.status).toBe('healthy')
+    expect(finished.state.escalated).toBeUndefined()
   })
 
-  it('requests graceful auto-pause once when autoPauseEnabled is explicitly turned on', () => {
+  it('requests graceful auto-pause once when autoPauseEnabled is explicitly turned on and keeps pauseEpoch stable across toggles', () => {
     const breaker = new LoopCircuitBreaker({ autoPauseEnabled: true })
     const baseMs = 1_700_000_000_000
 
@@ -108,8 +122,18 @@ describe('LoopCircuitBreaker', () => {
       nowMs: baseMs + 6_000,
     })
     expect(sixth.state.status).toBe('paused_for_user')
+    expect(sixth.state.escalated).toBe(true)
     expect(sixth.shouldAutoPause).toBe(true)
     expect(sixth.state.autoPauseTriggered).toBe(true)
+    expect(breaker.getPauseEpoch()).toBe(1)
+
+    // Toggling auto-pause off/on while paused MUST NOT bump pauseEpoch or trigger immediate stop.
+    const toggleOff = breaker.setAutoPauseEnabled(false, baseMs + 6_500)
+    expect(toggleOff.shouldAutoPause).toBe(false)
+    expect(breaker.getPauseEpoch()).toBe(1)
+    const toggleOn = breaker.setAutoPauseEnabled(true, baseMs + 6_600)
+    expect(toggleOn.shouldAutoPause).toBe(false)
+    expect(breaker.getPauseEpoch()).toBe(1)
 
     // Subsequent call within quiet hold must NOT spam repeated auto-pause triggers.
     const seventh = breaker.onToolCall({
@@ -121,30 +145,210 @@ describe('LoopCircuitBreaker', () => {
     expect(seventh.shouldAutoPause).toBe(false)
   })
 
-  it('warns on 3 consecutive tool errors, escalates at 5, and clears warning on tool success', () => {
+  it('keeps 1-4 heterogeneous errors silent, warns at 5 / escalates at 8, catches same-command 3/5 and A-B ping-pong 5/6, and prevents repeat_tool flip-flop', () => {
     const breaker = new LoopCircuitBreaker()
     const baseMs = 1_700_000_000_000
 
-    breaker.onToolError({ roleSlug: 'lead', toolName: 'bash', nowMs: baseMs + 1_000 })
-    breaker.onToolError({ roleSlug: 'lead', toolName: 'bash', nowMs: baseMs + 2_000 })
-    const warn = breaker.onToolError({ roleSlug: 'lead', toolName: 'bash', nowMs: baseMs + 3_000 })
-    expect(warn.state.status).toBe('warning')
-    expect(warn.state.reason).toBe('repeat_error')
-    expect(warn.state.repeatCount).toBe(3)
+    // 1-4 unsigned/heterogeneous consecutive errors stay completely silent (R01).
+    for (let i = 1; i <= 4; i += 1) {
+      const d = breaker.onToolError({
+        runId: 'run-hetero',
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        nowMs: baseMs + i * 1_000,
+      })
+      expect(d.state.status).toBe('healthy')
+    }
+    const fifth = breaker.onToolError({
+      runId: 'run-hetero',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      nowMs: baseMs + 5_000,
+    })
+    expect(fifth.state.status).toBe('warning')
+    expect(fifth.state.escalated).toBeUndefined()
+    expect(fifth.state.sameCommandError).toBeUndefined()
+    expect(fifth.state.reason).toBe('repeat_error')
+    expect(fifth.state.repeatCount).toBe(5)
 
-    // Tool success resets consecutive error streak and clears warning.
-    const recovered = breaker.onToolSuccess(baseMs + 4_000)
+    // Tool success resets consecutive error streak and clears mild warning.
+    const recovered = breaker.onToolSuccess(baseMs + 6_000, 'run-hetero')
     expect(recovered.changed).toBe(true)
     expect(recovered.state.status).toBe('healthy')
 
-    for (let i = 1; i <= 5; i += 1) {
-      breaker.onToolError({ roleSlug: 'lead', toolName: 'bash', nowMs: baseMs + 10_000 + i * 100 })
+    // 8 consecutive heterogeneous errors escalate to warning (escalated: true) without fake paused_for_user.
+    for (let i = 1; i <= 8; i += 1) {
+      breaker.onToolError({
+        runId: 'run-hetero',
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        nowMs: baseMs + 10_000 + i * 100,
+      })
     }
-    expect(breaker.getState(baseMs + 11_000).status).toBe('paused_for_user')
-    expect(breaker.getState(baseMs + 11_000).reason).toBe('repeat_error')
+    expect(breaker.getState(baseMs + 11_000)).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      reason: 'repeat_error',
+      repeatCount: 8,
+    })
+    expect(breaker.getState(baseMs + 11_000).sameCommandError).toBeUndefined()
+    // Recovery on tool success clears unpaused escalated warning too (R03).
+    expect(breaker.onToolSuccess(baseMs + 12_000, 'run-hetero').state.status).toBe('healthy')
+
+    // Same signed command failing 3x -> Tier 1 (sameCommandError: true), 4th start does NOT flip-flop to repeat_tool, 5th fail -> Tier 2A (R02).
+    const sameSig = canonicalToolKey('bash', { cmd: 'pnpm test auth' })
+    const sameResults = [1, 2, 3].map((i) => {
+      breaker.onToolCall({
+        runId: 'run-same',
+        toolCallId: `s-${i}`,
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        argSignature: sameSig,
+        nowMs: baseMs + 20_000 + i * 100,
+      })
+      return breaker.onToolError({
+        runId: 'run-same',
+        toolCallId: `s-${i}`,
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        nowMs: baseMs + 20_050 + i * 100,
+      })
+    })
+    expect(sameResults[0]?.state.status).toBe('healthy')
+    expect(sameResults[1]?.state.status).toBe('healthy')
+    expect(sameResults[2]?.state).toMatchObject({
+      status: 'warning',
+      reason: 'repeat_error',
+      sameCommandError: true,
+      repeatCount: 3,
+    })
+    expect(sameResults[2]?.state.escalated).toBeUndefined()
+    // 4th identical onToolCall must NOT overwrite active repeat_error with repeat_tool!
+    const fourthStart = breaker.onToolCall({
+      runId: 'run-same',
+      toolCallId: 's-4',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      argSignature: sameSig,
+      nowMs: baseMs + 20_400,
+    })
+    expect(fourthStart.changed).toBe(false)
+    expect(fourthStart.state.reason).toBe('repeat_error')
+    breaker.onToolError({
+      runId: 'run-same',
+      toolCallId: 's-4',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      nowMs: baseMs + 20_450,
+    })
+    breaker.onToolCall({
+      runId: 'run-same',
+      toolCallId: 's-5',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      argSignature: sameSig,
+      nowMs: baseMs + 20_500,
+    })
+    const fifthSameErr = breaker.onToolError({
+      runId: 'run-same',
+      toolCallId: 's-5',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      nowMs: baseMs + 20_550,
+    })
+    expect(fifthSameErr.state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      sameCommandError: true,
+      reason: 'repeat_error',
+      repeatCount: 5,
+    })
+    breaker.onRunFinished('run-same', baseMs + 21_000)
+
+    // A <-> B ping-pong failing loop: A, B, A, B stay silent (4); 5th (A) -> Tier 1; 6th (B) -> Tier 2A!
+    const sigA = canonicalToolKey('bash', { cmd: 'check-a' })
+    const sigB = canonicalToolKey('bash', { cmd: 'check-b' })
+    const seq = [sigA, sigB, sigA, sigB, sigA, sigB]
+    const pingPongStates = seq.map((sig, idx) => {
+      const n = idx + 1
+      breaker.onToolCall({
+        runId: 'run-pingpong',
+        toolCallId: `pp-${n}`,
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        argSignature: sig,
+        nowMs: baseMs + 30_000 + n * 100,
+      })
+      return breaker.onToolError({
+        runId: 'run-pingpong',
+        toolCallId: `pp-${n}`,
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        nowMs: baseMs + 30_050 + n * 100,
+      }).state
+    })
+    expect(pingPongStates.slice(0, 4).map((s) => s.status)).toEqual([
+      'healthy',
+      'healthy',
+      'healthy',
+      'healthy',
+    ])
+    expect(pingPongStates[4]?.status).toBe('warning')
+    expect(pingPongStates[4]?.escalated).toBeUndefined()
+    expect(pingPongStates[5]).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      repeatCount: 6,
+    })
+    breaker.onRunFinished('run-pingpong', baseMs + 31_000)
+
+    // A×3 (Tier 1) followed by distinct B×1 monotonically updates repeatCount 3 -> 4 without clearing.
+    for (let i = 1; i <= 3; i += 1) {
+      breaker.onToolCall({
+        runId: 'run-mono',
+        toolCallId: `m-${i}`,
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        argSignature: sigA,
+        nowMs: baseMs + 40_000 + i * 100,
+      })
+      breaker.onToolError({
+        runId: 'run-mono',
+        toolCallId: `m-${i}`,
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        nowMs: baseMs + 40_050 + i * 100,
+      })
+    }
+    expect(breaker.getState(baseMs + 40_400)).toMatchObject({
+      status: 'warning',
+      repeatCount: 3,
+      sameCommandError: true,
+    })
+    breaker.onToolCall({
+      runId: 'run-mono',
+      toolCallId: 'm-4',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      argSignature: sigB,
+      nowMs: baseMs + 40_500,
+    })
+    const fourthMono = breaker.onToolError({
+      runId: 'run-mono',
+      toolCallId: 'm-4',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      nowMs: baseMs + 40_550,
+    })
+    expect(fourthMono.state).toMatchObject({
+      status: 'warning',
+      reason: 'repeat_error',
+      repeatCount: 4,
+    })
+    expect(fourthMono.state.sameCommandError).toBeUndefined()
   })
 
-  it('escalates after 2 consecutive failures delegating to the same specialist role', () => {
+  it('escalates after 2 consecutive failures delegating to the same specialist role (warning+escalated when autoPause off, paused_for_user when on)', () => {
     const breaker = new LoopCircuitBreaker()
     const baseMs = 1_700_000_000_000
 
@@ -153,10 +357,21 @@ describe('LoopCircuitBreaker', () => {
 
     const second = breaker.onDelegationFailure({ roleSlug: 'frontend', nowMs: baseMs + 2_000 })
     expect(second.changed).toBe(true)
-    expect(second.state.status).toBe('paused_for_user')
+    expect(second.state.status).toBe('warning')
+    expect(second.state.escalated).toBe(true)
     expect(second.state.reason).toBe('repeat_delegation_failure')
     expect(second.state.roleSlug).toBe('frontend')
     expect(second.state.repeatCount).toBe(2)
+
+    const autoBreaker = new LoopCircuitBreaker({ autoPauseEnabled: true })
+    autoBreaker.onDelegationFailure({ roleSlug: 'frontend', nowMs: baseMs + 1_000 })
+    const autoSecond = autoBreaker.onDelegationFailure({
+      roleSlug: 'frontend',
+      nowMs: baseMs + 2_000,
+    })
+    expect(autoSecond.state.status).toBe('paused_for_user')
+    expect(autoSecond.shouldAutoPause).toBe(true)
+    expect(autoBreaker.getPauseEpoch()).toBe(1)
   })
 
   it('resets delegation failure streak on delegation success or compaction end (fail -> success -> fail stays healthy)', () => {
@@ -307,7 +522,7 @@ describe('LoopCircuitBreaker', () => {
     }
     expect(breaker.getState(t0 + 500).status).toBe('warning')
 
-    // Ignore applies 10-minute cooldown.
+    // Ignore applies category-scoped 10-minute cooldown (silencing repeat_tool without blinding repeat_delegation_failure).
     const ignored = breaker.onUserAction('ignore', t0 + 1_000)
     expect(ignored.state.status).toBe('healthy')
 
@@ -320,6 +535,14 @@ describe('LoopCircuitBreaker', () => {
       })
       expect(d.state.status).toBe('healthy')
     }
+    // Unrelated delegation failures remain unblinded while repeat_tool is in cooldown (R07).
+    breaker.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 + 65_000 })
+    const unblindedDel = breaker.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 + 65_100 })
+    expect(unblindedDel.state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      reason: 'repeat_delegation_failure',
+    })
 
     // New user prompt/steer immediately clears cooldowns & streaks.
     breaker.onUserPromptOrSteer(t0 + 70_000)
@@ -410,17 +633,64 @@ describe('LoopCircuitBreaker', () => {
     const afterFinish = breaker.onRunFinished('run-a', t0 + 1_000)
     expect(afterFinish.state.status).toBe('healthy')
 
-    // Session-level repeat_delegation_failure remains session-owned across runs.
+    // Higher-rank Tier 2A on run-a MUST NOT be downgraded or cleared by a Tier 1 warning or finish on run-b (R06).
+    for (let i = 1; i <= 6; i += 1) {
+      breaker.onToolCall({
+        runId: 'run-a',
+        roleSlug: 'advisor',
+        toolName: 'read_file',
+        args: { path: 'src/a.ts' },
+        nowMs: t0 + 1_000 + i * 20,
+      })
+    }
+    expect(breaker.getState(t0 + 1_200)).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      roleSlug: 'advisor',
+    })
+    for (let i = 1; i <= 4; i += 1) {
+      const siblingMild = breaker.onToolCall({
+        runId: 'run-b',
+        roleSlug: 'security',
+        toolName: 'read_file',
+        args: { path: 'src/b.ts' },
+        nowMs: t0 + 1_300 + i * 10,
+      })
+      expect(siblingMild.state).toMatchObject({
+        status: 'warning',
+        escalated: true,
+        roleSlug: 'advisor',
+      })
+    }
+    expect(breaker.onRunFinished('run-b', t0 + 1_400).state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      roleSlug: 'advisor',
+    })
+    expect(breaker.onRunFinished('run-a', t0 + 1_500).state.status).toBe('healthy')
+
+    // Session-level repeat_delegation_failure remains session-owned across runs (Astra R1 A5).
     for (let i = 0; i < 2; i += 1) {
       breaker.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 + 2_000 + i * 100 })
     }
-    expect(breaker.getState(t0 + 2_500).status).toBe('paused_for_user')
-    expect(breaker.getState(t0 + 2_500).reason).toBe('repeat_delegation_failure')
+    expect(breaker.getState(t0 + 2_500)).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      reason: 'repeat_delegation_failure',
+    })
     // Sibling run compaction start/end, lower-severity warnings, and onRunFinished MUST NOT clear
-    // or downgrade a session-owned `paused_for_user` alert (Astra R1 A5).
-    expect(breaker.onCompactionStart(t0 + 2_520, 'run-b').state.status).toBe('paused_for_user')
-    expect(breaker.onCompactionEnd(t0 + 2_540, 'run-b').state.status).toBe('paused_for_user')
-    for (let i = 0; i < 4; i += 1) {
+    // or downgrade a session-owned `repeat_delegation_failure` alert (Astra R1 A5).
+    expect(breaker.onCompactionStart(t0 + 2_520, 'run-b').state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      reason: 'repeat_delegation_failure',
+    })
+    expect(breaker.onCompactionEnd(t0 + 2_540, 'run-b').state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      reason: 'repeat_delegation_failure',
+    })
+    for (let i = 0; i < 6; i += 1) {
       const d = breaker.onToolCall({
         runId: 'run-c',
         roleSlug: 'perf',
@@ -428,12 +698,19 @@ describe('LoopCircuitBreaker', () => {
         args: { path: 'src/c.ts' },
         nowMs: t0 + 2_550 + i * 10,
       })
-      expect(d.state.status).toBe('paused_for_user')
-      expect(d.state.reason).toBe('repeat_delegation_failure')
+      expect(d.state).toMatchObject({
+        status: 'warning',
+        escalated: true,
+        reason: 'repeat_delegation_failure',
+      })
     }
-    expect(breaker.onRunFinished('run-b', t0 + 2_600).state.status).toBe('paused_for_user')
-    expect(breaker.onRunFinished('run-c', t0 + 2_610).state.status).toBe('paused_for_user')
-    // Explicit user action clears the session-owned pause cleanly.
+    expect(breaker.onRunFinished('run-b', t0 + 2_600).state.reason).toBe(
+      'repeat_delegation_failure',
+    )
+    expect(breaker.onRunFinished('run-c', t0 + 2_610).state.reason).toBe(
+      'repeat_delegation_failure',
+    )
+    // Explicit user action clears the session-owned alert cleanly.
     expect(breaker.onUserAction('continue', t0 + 2_700).state.status).toBe('healthy')
 
     // R2-4: Enabling auto-pause AFTER a session-owned `repeat_delegation_failure` alert must still
@@ -442,10 +719,13 @@ describe('LoopCircuitBreaker', () => {
     expect(breaker2.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 }).shouldAutoPause).toBe(
       false,
     )
-    const sessPause = breaker2.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 + 100 })
-    expect(sessPause.state.status).toBe('paused_for_user')
-    expect(sessPause.state.reason).toBe('repeat_delegation_failure')
-    expect(sessPause.shouldAutoPause).toBe(false)
+    const sessAlert = breaker2.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 + 100 })
+    expect(sessAlert.state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      reason: 'repeat_delegation_failure',
+    })
+    expect(sessAlert.shouldAutoPause).toBe(false)
 
     breaker2.setAutoPauseEnabled(true, t0 + 200)
     let autoPauseTriggers = 0
@@ -462,6 +742,8 @@ describe('LoopCircuitBreaker', () => {
       expect(d.state.roleSlug).toBe('advisor')
     }
     expect(autoPauseTriggers).toBe(1)
+    expect(breaker2.getState(t0 + 400).status).toBe('paused_for_user')
+    expect(breaker2.getPauseEpoch()).toBe(1)
   })
 
   it('deduplicates same-fanoutBatchId sibling failures and exempts transientStartupFailure', () => {
@@ -501,7 +783,8 @@ describe('LoopCircuitBreaker', () => {
       nowMs: t0 + 2_000,
       fanoutBatchId: 'batch-2',
     })
-    expect(secondDistinctBatch.state.status).toBe('paused_for_user')
+    expect(secondDistinctBatch.state.status).toBe('warning')
+    expect(secondDistinctBatch.state.escalated).toBe(true)
     expect(secondDistinctBatch.state.reason).toBe('repeat_delegation_failure')
     expect(secondDistinctBatch.state.repeatCount).toBe(2)
   })
@@ -532,7 +815,7 @@ describe('LoopCircuitBreaker', () => {
       expect(decision.state.status).toBe('healthy')
     }
 
-    // Subsequent distinct failed waves reach warning at 3 and paused_for_user at 5.
+    // Subsequent distinct failed waves reach warning at 5 and escalated warning at 8.
     const failWave = (wave: number, waveTs: number) => {
       breaker.onToolCall({
         runId: 'run-wave',
@@ -552,34 +835,39 @@ describe('LoopCircuitBreaker', () => {
     }
 
     expect(failWave(2, t0 + 1_000).state.status).toBe('healthy')
-    const w3 = failWave(3, t0 + 2_000)
-    expect(w3.state.status).toBe('warning')
-    expect(w3.state.reason).toBe('repeat_error')
-    expect(w3.state.roleSlug).toBe('aide')
-    expect(w3.state.repeatCount).toBe(3)
+    expect(failWave(3, t0 + 2_000).state.status).toBe('healthy')
+    expect(failWave(4, t0 + 3_000).state.status).toBe('healthy')
+    const w5 = failWave(5, t0 + 4_000)
+    expect(w5.state.status).toBe('warning')
+    expect(w5.state.escalated).toBeUndefined()
+    expect(w5.state.reason).toBe('repeat_error')
+    expect(w5.state.roleSlug).toBe('aide')
+    expect(w5.state.repeatCount).toBe(5)
     expect(breaker.getLastAlert()).toMatchObject({
       status: 'warning',
       reason: 'repeat_error',
       roleSlug: 'aide',
       toolName: 'bash',
-      repeatCount: 3,
-      updatedAt: new Date(t0 + 2_050).toISOString(),
+      repeatCount: 5,
+      updatedAt: new Date(t0 + 4_050).toISOString(),
     })
 
-    expect(failWave(4, t0 + 3_000).state.status).toBe('warning')
-    const w5 = failWave(5, t0 + 4_000)
-    expect(w5.state.status).toBe('paused_for_user')
-    expect(w5.state.reason).toBe('repeat_error')
-    expect(w5.state.repeatCount).toBe(5)
+    expect(failWave(6, t0 + 5_000).state.escalated).toBeUndefined()
+    expect(failWave(7, t0 + 6_000).state.escalated).toBeUndefined()
+    const w8 = failWave(8, t0 + 7_000)
+    expect(w8.state.status).toBe('warning')
+    expect(w8.state.escalated).toBe(true)
+    expect(w8.state.reason).toBe('repeat_error')
+    expect(w8.state.repeatCount).toBe(8)
 
     // Steer clears active alert and stamps clearedAt on getLastAlert().
-    const steered = breaker.onUserPromptOrSteer(t0 + 5_000)
+    const steered = breaker.onUserPromptOrSteer(t0 + 8_000)
     expect(steered.state.status).toBe('healthy')
     expect(breaker.getLastAlert()).toMatchObject({
       reason: 'repeat_error',
       roleSlug: 'aide',
-      repeatCount: 5,
-      clearedAt: new Date(t0 + 5_000).toISOString(),
+      repeatCount: 8,
+      clearedAt: new Date(t0 + 8_000).toISOString(),
     })
 
     // (b) Tools started BEFORE Steer, compaction end, or during postCompactGraceMs MUST NOT
@@ -652,8 +940,8 @@ describe('LoopCircuitBreaker', () => {
         }).state.status,
       ).toBe('healthy')
     }
-    // Verify consecutiveErrorCount is still 0 (first real post-grace error + 1 more stay healthy, 3rd warns).
-    for (let i = 1; i <= 2; i += 1) {
+    // Verify consecutiveErrorCount is still 0 (4 distinct post-grace errors stay healthy, 5th warns).
+    for (let i = 1; i <= 4; i += 1) {
       isoBreaker.onToolCall({
         runId: 'run-iso',
         toolCallId: `real-${i}`,
@@ -683,16 +971,291 @@ describe('LoopCircuitBreaker', () => {
       nowMs: afterGraceTs + 10_000,
     })
     isoBreaker.onToolInterrupted('run-iso', 'interrupted-1')
-    // Follow-up error carrying same ID cannot borrow an old/cleared wave and still increments once (3rd warns).
+    // Follow-up error carrying same ID cannot borrow an old/cleared wave and still increments once (5th warns).
     expect(isoBreaker.getState(afterGraceTs + 10_100).status).toBe('healthy')
-    const thirdReal = isoBreaker.onToolError({
+    const fifthReal = isoBreaker.onToolError({
       runId: 'run-iso',
       toolCallId: 'interrupted-1',
       roleSlug: 'lead',
       toolName: 'bash',
       nowMs: afterGraceTs + 10_200,
     })
-    expect(thirdReal.state.status).toBe('warning')
-    expect(thirdReal.state.repeatCount).toBe(3)
+    expect(fifthReal.state.status).toBe('warning')
+    expect(fifthReal.state.repeatCount).toBe(5)
+  })
+
+  it('keeps paused_for_user metadata and pauseEpoch immutable under late delegation or sibling escalations', () => {
+    const t0 = 1_700_300_000_000
+    const breaker = new LoopCircuitBreaker({ autoPauseEnabled: true })
+
+    // Path A: 1 prior @advisor delegation failure, then 2nd @advisor run auto-pauses on repeat_tool (6x).
+    breaker.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0, fanoutBatchId: 'batch-1' })
+    let pausedDecision = breaker.onToolCall({
+      runId: 'run-spec',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      argSignature: 'cmd:loop',
+      nowMs: t0 + 1_000,
+    })
+    for (let i = 2; i <= 6; i += 1) {
+      pausedDecision = breaker.onToolCall({
+        runId: 'run-spec',
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        argSignature: 'cmd:loop',
+        nowMs: t0 + i * 1_000,
+      })
+    }
+    expect(pausedDecision.shouldAutoPause).toBe(true)
+    expect(pausedDecision.state.status).toBe('paused_for_user')
+    expect(pausedDecision.state.reason).toBe('repeat_tool')
+    expect(pausedDecision.state.toolName).toBe('bash')
+    expect(pausedDecision.state.repeatCount).toBe(6)
+    expect(breaker.getPauseEpoch()).toBe(1)
+
+    // Aborted specialist settles as failed -> triggers 2nd onDelegationFailure -> MUST NOT mutate paused state!
+    const lateDelegation = breaker.onDelegationFailure({
+      roleSlug: 'advisor',
+      nowMs: t0 + 7_000,
+      fanoutBatchId: 'batch-2',
+    })
+    expect(lateDelegation.changed).toBe(false)
+    expect(lateDelegation.shouldAutoPause).toBe(false)
+    expect(lateDelegation.state).toMatchObject({
+      status: 'paused_for_user',
+      reason: 'repeat_tool',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      repeatCount: 6,
+    })
+    expect(breaker.getPauseEpoch()).toBe(1)
+
+    // Path B: Late in-flight errors on same run or sibling run MUST NOT mutate paused metadata.
+    for (let i = 1; i <= 5; i += 1) {
+      const lateErr = breaker.onToolError({
+        runId: 'run-sibling',
+        roleSlug: 'security',
+        toolName: 'shell',
+        argSignature: 'cmd:sibling-fail',
+        nowMs: t0 + 8_000 + i * 100,
+      })
+      expect(lateErr.changed).toBe(false)
+      expect(lateErr.shouldAutoPause).toBe(false)
+    }
+    expect(breaker.getState(t0 + 9_000)).toMatchObject({
+      status: 'paused_for_user',
+      reason: 'repeat_tool',
+      roleSlug: 'advisor',
+      toolName: 'bash',
+      repeatCount: 6,
+    })
+    expect(breaker.getPauseEpoch()).toBe(1)
+  })
+
+  it('scopes onUserAction streak clearing by category and treats post-self-heal actions as no-ops', () => {
+    const t0 = 1_700_400_000_000
+    const breaker = new LoopCircuitBreaker()
+
+    // (1) 1 delegation failure + 3 identical tool calls (just below repeat_tool warning),
+    //     then 3 identical command errors -> ignore mild repeat_error.
+    breaker.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0, fanoutBatchId: 'b1' })
+    for (let i = 1; i <= 3; i += 1) {
+      breaker.onToolCall({
+        runId: 'run-tools',
+        roleSlug: 'lead',
+        toolName: 'read_file',
+        argSignature: 'rf:1',
+        nowMs: t0 + i * 100,
+      })
+    }
+    for (let i = 1; i <= 3; i += 1) {
+      breaker.onToolError({
+        runId: 'run-err',
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        argSignature: 'cmd:err',
+        nowMs: t0 + 1_000 + i * 100,
+      })
+    }
+    expect(breaker.getState(t0 + 1_400)).toMatchObject({
+      status: 'warning',
+      reason: 'repeat_error',
+    })
+
+    // Ignore repeat_error: MUST clear repeat_error only, preserving repeat_tool AND delegation failure streaks!
+    const ignoredErr = breaker.onUserAction('ignore', t0 + 1_500)
+    expect(ignoredErr.state.status).toBe('healthy')
+
+    // 4th identical tool call on run-tools STILL triggers mild repeat_tool warning!
+    const toolWarn = breaker.onToolCall({
+      runId: 'run-tools',
+      roleSlug: 'lead',
+      toolName: 'read_file',
+      argSignature: 'rf:1',
+      nowMs: t0 + 2_000,
+    })
+    expect(toolWarn.state).toMatchObject({
+      status: 'warning',
+      reason: 'repeat_tool',
+      repeatCount: 4,
+    })
+
+    // 2nd delegation failure STILL escalates repeat_delegation_failure!
+    const delEsc = breaker.onDelegationFailure({
+      roleSlug: 'advisor',
+      nowMs: t0 + 2_500,
+      fanoutBatchId: 'b2',
+    })
+    expect(delEsc.state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      reason: 'repeat_delegation_failure',
+      repeatCount: 2,
+    })
+
+    // (2) Self-heal race: ignore arriving AFTER onToolSuccess self-healed to healthy MUST be a no-op
+    //     (must NOT install a 10-min loopCooldownUntilMs or wipe live repeat_tool streak).
+    const raceBreaker = new LoopCircuitBreaker()
+    for (let i = 1; i <= 3; i += 1) {
+      raceBreaker.onToolCall({
+        runId: 'run-race-tool',
+        roleSlug: 'lead',
+        toolName: 'grep',
+        argSignature: 'grep:x',
+        nowMs: t0 + i * 10,
+      })
+      raceBreaker.onToolError({
+        runId: 'run-race-err',
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        argSignature: 'cmd:x',
+        nowMs: t0 + 100 + i * 10,
+      })
+    }
+    expect(raceBreaker.getState(t0 + 200).status).toBe('warning')
+    expect(raceBreaker.onToolSuccess(t0 + 300, 'run-race-err').state.status).toBe('healthy')
+
+    // Stale ignore click lands on healthy state -> no-op.
+    const staleIgnore = raceBreaker.onUserAction('ignore', t0 + 350)
+    expect(staleIgnore.changed).toBe(false)
+    expect(staleIgnore.state.status).toBe('healthy')
+
+    // 4th repeat_tool call immediately warns (proving no bogus loopCooldownUntilMs was installed and streak survived).
+    const fourthTool = raceBreaker.onToolCall({
+      runId: 'run-race-tool',
+      roleSlug: 'lead',
+      toolName: 'grep',
+      argSignature: 'grep:x',
+      nowMs: t0 + 400,
+    })
+    expect(fourthTool.state).toMatchObject({
+      status: 'warning',
+      reason: 'repeat_tool',
+      repeatCount: 4,
+    })
+  })
+
+  it('downgrades cleanly across concurrent run alerts and session alerts instead of falsely clearing to healthy', () => {
+    const t0 = 1_700_500_000_000
+    const breaker = new LoopCircuitBreaker()
+
+    // (1) Run A hits Tier 2A (rank 2), concurrent Run B hits Tier 1 (rank 1).
+    for (let i = 1; i <= 6; i += 1) {
+      breaker.onToolCall({
+        runId: 'run-a',
+        roleSlug: 'advisor',
+        toolName: 'bash',
+        argSignature: 'cmd:a',
+        nowMs: t0 + i * 100,
+      })
+    }
+    for (let i = 1; i <= 3; i += 1) {
+      breaker.onToolError({
+        runId: 'run-b',
+        roleSlug: 'security',
+        toolName: 'bash',
+        argSignature: 'cmd:b',
+        nowMs: t0 + 1_000 + i * 100,
+      })
+    }
+    expect(breaker.getState(t0 + 1_500)).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      roleSlug: 'advisor',
+      reason: 'repeat_tool',
+    })
+
+    // Finishing Run A MUST downgrade to Run B's active Tier 1 mild warning (NOT healthy!).
+    const afterA = breaker.onRunFinished('run-a', t0 + 2_000)
+    expect(afterA.changed).toBe(true)
+    expect(afterA.state).toMatchObject({
+      status: 'warning',
+      roleSlug: 'security',
+      reason: 'repeat_error',
+      sameCommandError: true,
+      repeatCount: 3,
+    })
+    expect(afterA.state.escalated).toBeUndefined()
+
+    // (2) Run B escalates to Tier 2A repeat_error (rank 2), Run C hits Tier 2A repeat_tool (rank 2).
+    for (let i = 4; i <= 5; i += 1) {
+      breaker.onToolError({
+        runId: 'run-b',
+        roleSlug: 'security',
+        toolName: 'bash',
+        argSignature: 'cmd:b',
+        nowMs: t0 + 3_000 + i * 100,
+      })
+    }
+    for (let i = 1; i <= 6; i += 1) {
+      breaker.onToolCall({
+        runId: 'run-c',
+        roleSlug: 'reviewer',
+        toolName: 'read_file',
+        argSignature: 'rf:c',
+        nowMs: t0 + 4_000 + i * 100,
+      })
+    }
+    // repeat_error beats repeat_tool at equal rank 2; finishing Run C keeps Run B's Tier 2A alert intact.
+    expect(breaker.getState(t0 + 5_000)).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      roleSlug: 'security',
+      reason: 'repeat_error',
+    })
+    const afterC = breaker.onRunFinished('run-c', t0 + 5_500)
+    expect(afterC.state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      roleSlug: 'security',
+      reason: 'repeat_error',
+    })
+
+    // (3) Session-owned repeat_delegation_failure (rank 3) sits above Run B (rank 2);
+    //     when delegation succeeds, breaker MUST downgrade back to Run B's Tier 2A alert!
+    breaker.onDelegationFailure({ roleSlug: 'advisor', nowMs: t0 + 6_000, fanoutBatchId: 'd1' })
+    const delAlert = breaker.onDelegationFailure({
+      roleSlug: 'advisor',
+      nowMs: t0 + 6_500,
+      fanoutBatchId: 'd2',
+    })
+    expect(delAlert.state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      roleSlug: 'advisor',
+      reason: 'repeat_delegation_failure',
+    })
+
+    const afterDelSuccess = breaker.onDelegationSuccess({ nowMs: t0 + 7_000 })
+    expect(afterDelSuccess.changed).toBe(true)
+    expect(afterDelSuccess.state).toMatchObject({
+      status: 'warning',
+      escalated: true,
+      roleSlug: 'security',
+      reason: 'repeat_error',
+    })
+
+    // Finally, recovering Run B clears the last live alert to healthy.
+    expect(breaker.onToolSuccess(t0 + 7_500, 'run-b').state.status).toBe('healthy')
   })
 })

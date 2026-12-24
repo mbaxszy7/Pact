@@ -1240,7 +1240,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
 
   // Loop circuit breaker (4B)
   'conversation.breaker.aria': '循环保护',
-  'conversation.breaker.paused_badge': '已暂停',
+  'conversation.breaker.paused_badge': '已自动暂停',
   'conversation.breaker.repeat_tool': '重复执行 {tool}（{count} 次）',
   'conversation.breaker.repeat_tool_by_role': '{role} · 重复执行 {tool}（{count} 次）',
   'conversation.breaker.repeat_error': '连续出错（{count} 次）',
@@ -1248,6 +1248,26 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.breaker.repeat_delegation': '重复委派 {role} 失败（{count} 次）',
   'conversation.breaker.repeat_generic': '重复操作（{count} 次）',
   'conversation.breaker.repeat_generic_by_role': '{role} · 重复操作（{count} 次）',
+  'conversation.breaker.mild.repeat_error': '连续 {count} 次操作未成功，仍在尝试…',
+  'conversation.breaker.mild.repeat_error_by_role': '{role} · 连续 {count} 次操作未成功，仍在尝试…',
+  'conversation.breaker.mild.same_error': '同一操作连续失败（{count} 次），仍在尝试…',
+  'conversation.breaker.mild.same_error_by_role':
+    '{role} · 同一操作连续失败（{count} 次），仍在尝试…',
+  'conversation.breaker.escalated.same_error': '疑似陷入循环：同一操作连续失败 {count} 次',
+  'conversation.breaker.escalated.same_error_by_role':
+    '{role} · 疑似陷入循环：同一操作连续失败 {count} 次',
+  'conversation.breaker.escalated.repeat_error': '疑似陷入循环：连续 {count} 次操作未成功',
+  'conversation.breaker.escalated.repeat_error_by_role':
+    '{role} · 疑似陷入循环：连续 {count} 次操作未成功',
+  'conversation.breaker.escalated.repeat_tool': '疑似陷入循环：重复执行 {tool}（{count} 次）',
+  'conversation.breaker.escalated.repeat_tool_by_role':
+    '{role} · 疑似陷入循环：重复执行 {tool}（{count} 次）',
+  'conversation.breaker.paused.same_error': '同一操作连续失败 {count} 次',
+  'conversation.breaker.paused.same_error_by_role': '{role} · 同一操作连续失败 {count} 次',
+  'conversation.breaker.hint_redirect': '可在下方输入调整方向',
+  'conversation.breaker.hint_paused_continue': '在下方输入新指令即可继续',
+  'conversation.breaker.ignore_aria': '忽略此类提醒（10 分钟）',
+  'conversation.breaker.dismiss_aria': '关闭提示',
   'conversation.breaker.action.steer': '引导',
   'conversation.breaker.action.ignore': '忽略',
   'conversation.breaker.action.continue': '继续',

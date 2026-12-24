@@ -50,10 +50,17 @@ function recordRecentCompaction(
 function recordLoopBreakerTransition(
   sessionId: string,
   previousStatus: LoopBreakerState['status'],
+  previousEscalated: boolean,
   decision: { readonly changed: boolean; readonly state: LoopBreakerState },
   context?: { readonly runId?: string | undefined; readonly agentId?: RuntimeAgentId | undefined },
 ): void {
-  if (!decision.changed || previousStatus === decision.state.status) return
+  if (
+    !decision.changed ||
+    (previousStatus === decision.state.status &&
+      previousEscalated === Boolean(decision.state.escalated))
+  ) {
+    return
+  }
   recordDiagnostic({
     operation: 'loop_breaker',
     phase:
@@ -74,11 +81,12 @@ function publishLoopBreakerIfChanged(
   core: ConversationRuntimeCore,
   sessionId: string,
   previousStatus: LoopBreakerState['status'],
+  previousEscalated: boolean,
   decision: { readonly changed: boolean; readonly state: LoopBreakerState },
   context?: { readonly runId?: string | undefined; readonly agentId?: RuntimeAgentId | undefined },
 ): void {
   if (!decision.changed) return
-  recordLoopBreakerTransition(sessionId, previousStatus, decision, context)
+  recordLoopBreakerTransition(sessionId, previousStatus, previousEscalated, decision, context)
   const patch = core.conversations.metadataPatch(sessionId)
   patch.loopBreaker = decision.state
   core.publish(patch)
@@ -172,7 +180,9 @@ export function observeSessionBreakerEvent(
     return
   }
   const breaker = loopBreakerForSession(core, sessionId)
-  const previousStatus = breaker.getState(nowMs).status
+  const prevState = breaker.getState(nowMs)
+  const previousStatus = prevState.status
+  const previousEscalated = Boolean(prevState.escalated)
   let decision: ReturnType<LoopCircuitBreaker['onToolCall']> | undefined
   if (event.type === 'tool.started') {
     if (
@@ -225,7 +235,10 @@ export function observeSessionBreakerEvent(
   }
   if (!decision) return
   const agentId = decision.changed ? core.conversations.findRun(runId)?.agentId : undefined
-  publishLoopBreakerIfChanged(core, sessionId, previousStatus, decision, { runId, agentId })
+  publishLoopBreakerIfChanged(core, sessionId, previousStatus, previousEscalated, decision, {
+    runId,
+    agentId,
+  })
   if (decision.shouldAutoPause) {
     if (core.delegations.onAutoPauseSession(sessionId)) {
       abortActiveExecutionsForSessionAutoPause(core, sessionId)
@@ -243,11 +256,16 @@ export function clearSessionLoopBreakerRun(
   const breaker = core.loopBreakers.get(sessionId)
   if (!breaker) return
   const nowMs = Date.now()
-  const previousStatus = breaker.getState(nowMs).status
+  const prevState = breaker.getState(nowMs)
+  const previousStatus = prevState.status
+  const previousEscalated = Boolean(prevState.escalated)
   const decision = breaker.onRunFinished(runId, nowMs)
   if (!core.disposed) {
     const agentId = decision.changed ? core.conversations.findRun(runId)?.agentId : undefined
-    publishLoopBreakerIfChanged(core, sessionId, previousStatus, decision, { runId, agentId })
+    publishLoopBreakerIfChanged(core, sessionId, previousStatus, previousEscalated, decision, {
+      runId,
+      agentId,
+    })
   }
 }
 
@@ -258,10 +276,12 @@ export function resetSessionLoopBreakerOnUserInput(
   const breaker = core.loopBreakers.get(sessionId)
   if (!breaker) return
   const nowMs = Date.now()
-  const previousStatus = breaker.getState(nowMs).status
+  const prevState = breaker.getState(nowMs)
+  const previousStatus = prevState.status
+  const previousEscalated = Boolean(prevState.escalated)
   const decision = breaker.onUserPromptOrSteer(nowMs)
   if (!core.disposed) {
-    recordLoopBreakerTransition(sessionId, previousStatus, decision)
+    recordLoopBreakerTransition(sessionId, previousStatus, previousEscalated, decision)
   }
 }
 
@@ -290,25 +310,32 @@ export function observeSessionBreakerDelegationSettlement(
   if (outcome === 'completed') {
     const existing = core.loopBreakers.get(sessionId)
     if (existing) {
-      const previousStatus = existing.getState(nowMs).status
+      const prevState = existing.getState(nowMs)
       publishLoopBreakerIfChanged(
         core,
         sessionId,
-        previousStatus,
+        prevState.status,
+        Boolean(prevState.escalated),
         existing.onDelegationSuccess({ nowMs }),
       )
     }
     return false
   }
   const breaker = loopBreakerForSession(core, sessionId)
-  const previousStatus = breaker.getState(nowMs).status
+  const prevState = breaker.getState(nowMs)
   const decision = breaker.onDelegationFailure({
     roleSlug,
     nowMs,
     fanoutBatchId: options?.fanoutBatchId,
     transientStartupFailure: options?.transientStartupFailure,
   })
-  publishLoopBreakerIfChanged(core, sessionId, previousStatus, decision)
+  publishLoopBreakerIfChanged(
+    core,
+    sessionId,
+    prevState.status,
+    Boolean(prevState.escalated),
+    decision,
+  )
   if (decision.shouldAutoPause) {
     abortActiveExecutionsForSessionAutoPause(core, sessionId)
     return true
@@ -363,11 +390,17 @@ export function respondSessionLoopBreaker(
   }
   const breaker = loopBreakerForSession(core, input.sessionId)
   const nowMs = Date.now()
-  const previousStatus = breaker.getState(nowMs).status
+  const prevState = breaker.getState(nowMs)
   const decision =
     input.action === 'set_auto_pause'
       ? breaker.setAutoPauseEnabled(Boolean(input.autoPauseEnabled), nowMs)
       : breaker.onUserAction(input.action, nowMs)
-  publishLoopBreakerIfChanged(core, input.sessionId, previousStatus, decision)
+  publishLoopBreakerIfChanged(
+    core,
+    input.sessionId,
+    prevState.status,
+    Boolean(prevState.escalated),
+    decision,
+  )
   return { ok: true, value: { sessionId: input.sessionId, state: decision.state } }
 }

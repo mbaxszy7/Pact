@@ -130,6 +130,10 @@ const LOOP_BREAKER_MAX_KEY_NAME_CHARS = 256
 export interface LoopCircuitBreakerPolicy {
   readonly repeatWarningThreshold: number
   readonly repeatEscalationThreshold: number
+  readonly sameErrorWarningThreshold: number
+  readonly sameErrorEscalationThreshold: number
+  readonly repeatedErrorWarningThreshold: number
+  readonly repeatedErrorEscalationThreshold: number
   readonly errorWarningThreshold: number
   readonly errorEscalationThreshold: number
   readonly delegationFailureThreshold: number
@@ -143,8 +147,12 @@ export interface LoopCircuitBreakerPolicy {
 export const DEFAULT_LOOP_CIRCUIT_BREAKER_POLICY: LoopCircuitBreakerPolicy = {
   repeatWarningThreshold: 4,
   repeatEscalationThreshold: 6,
-  errorWarningThreshold: 3,
-  errorEscalationThreshold: 5,
+  sameErrorWarningThreshold: 3,
+  sameErrorEscalationThreshold: 5,
+  repeatedErrorWarningThreshold: 3,
+  repeatedErrorEscalationThreshold: 4,
+  errorWarningThreshold: 5,
+  errorEscalationThreshold: 8,
   delegationFailureThreshold: 2,
   preCompactExemptionMs: 5 * 60_000,
   postCompactGraceMs: 90_000,
@@ -277,11 +285,13 @@ export function canonicalToolKey(toolName: string, args: unknown): string {
 const DEFAULT_BREAKER_RUN_KEY = '__session__'
 const MAX_TRACKED_BREAKER_RUNS = 32
 const MAX_IN_FLIGHT_BREAKER_TOOLS = 128
+const MAX_ERROR_KEY_COUNTS = 32
 
 interface InFlightToolRecord {
   readonly generation: number
   readonly startWaveEpoch: number
   readonly compactionExempt: boolean
+  readonly toolKey?: string | undefined
 }
 
 export interface LoopBreakerAlertSnapshot {
@@ -294,15 +304,32 @@ export interface LoopBreakerAlertSnapshot {
   readonly clearedAt?: string | undefined
 }
 
+interface ActiveWarningRecord {
+  readonly reason: LoopBreakerReason
+  readonly roleSlug: string
+  readonly toolName: string
+  readonly repeatCount: number
+  readonly escalated: boolean
+  readonly sameCommandError: boolean
+  readonly updatedAtMs: number
+}
+
 interface RunBreakerStreak {
   lastToolKey: string | undefined
   repeatToolCount: number
   consecutiveErrorCount: number
+  errorKeyCounts: Map<string, number>
+  repeatedSignedErrorCount: number
   errorWaveEpoch: number
   resetGeneration: number
   inFlightTools: Map<string, InFlightToolRecord>
   compactionStartedAtMs: number | undefined
   compactionEndedAtMs: number | undefined
+  activeAlert: ActiveWarningRecord | undefined
+}
+
+function warningReasonPriority(reason: LoopBreakerReason): number {
+  return reason === 'repeat_error' ? 2 : 1
 }
 
 /**
@@ -310,8 +337,9 @@ interface RunBreakerStreak {
  * Tracks tool/error/compaction streaks per `runId` so parallel read-only fan-out specialists
  * never cross-contaminate or falsely clear sibling streaks, while keeping
  * `repeat_delegation_failure` session-owned.
- * Default mode is warning-only (`autoPauseEnabled: false`); escalating to
- * `paused_for_user` only requests graceful stop when `autoPauseEnabled` is explicitly enabled.
+ * Default mode is warning-only (`autoPauseEnabled: false`): escalated dead-loop warnings stay in
+ * `status: 'warning'` with `escalated: true` so recovery/completion self-heals cleanly; only an
+ * actual auto-pause (`autoPauseEnabled: true`) transitions into `paused_for_user`.
  */
 export class LoopCircuitBreaker {
   private policy: LoopCircuitBreakerPolicy
@@ -322,16 +350,23 @@ export class LoopCircuitBreaker {
 
   private loopJudgedUntilMs = 0
   private errorJudgedUntilMs = 0
-  private warningCooldownUntilMs = 0
+  private delegationJudgedUntilMs = 0
+  private loopCooldownUntilMs = 0
+  private errorCooldownUntilMs = 0
+  private delegationCooldownUntilMs = 0
 
   private status: LoopBreakerState['status'] = 'healthy'
   private reason: LoopBreakerReason | undefined
   private toolName: string | undefined
   private roleSlug: string | undefined
   private repeatCount: number | undefined
+  private escalated = false
+  private sameCommandError = false
   private alertOwnerScope: 'none' | 'session' | 'run' = 'none'
   private alertOwnerRunId: string | undefined
+  private sessionAlert: ActiveWarningRecord | undefined
   private autoPauseTriggered = false
+  private pauseEpoch = 0
   private updatedAtMs: number | undefined
   private lastAlert: LoopBreakerAlertSnapshot | undefined
 
@@ -339,10 +374,51 @@ export class LoopCircuitBreaker {
     this.policy = { ...DEFAULT_LOOP_CIRCUIT_BREAKER_POLICY, ...policy }
   }
 
+  getPauseEpoch(): number {
+    return this.pauseEpoch
+  }
+
+  private applyQuietHoldForReason(reason: LoopBreakerReason, holdUntil: number): void {
+    if (reason === 'repeat_error') {
+      this.errorJudgedUntilMs = Math.max(this.errorJudgedUntilMs, holdUntil)
+    } else if (reason === 'repeat_delegation_failure') {
+      this.delegationJudgedUntilMs = Math.max(this.delegationJudgedUntilMs, holdUntil)
+    } else {
+      this.loopJudgedUntilMs = Math.max(this.loopJudgedUntilMs, holdUntil)
+    }
+  }
+
+  private applyCooldownForReason(reason: LoopBreakerReason, cooldownUntil: number): void {
+    if (reason === 'repeat_error') {
+      this.errorCooldownUntilMs = Math.max(this.errorCooldownUntilMs, cooldownUntil)
+    } else if (reason === 'repeat_delegation_failure') {
+      this.delegationCooldownUntilMs = Math.max(this.delegationCooldownUntilMs, cooldownUntil)
+    } else {
+      this.loopCooldownUntilMs = Math.max(this.loopCooldownUntilMs, cooldownUntil)
+    }
+  }
+
+  private pruneIdleRunStreak(key: string, streak: RunBreakerStreak): void {
+    if (
+      streak.lastToolKey === undefined &&
+      streak.repeatToolCount === 0 &&
+      streak.consecutiveErrorCount === 0 &&
+      streak.errorKeyCounts.size === 0 &&
+      streak.repeatedSignedErrorCount === 0 &&
+      streak.inFlightTools.size === 0 &&
+      streak.compactionStartedAtMs === undefined &&
+      streak.compactionEndedAtMs === undefined &&
+      streak.activeAlert === undefined
+    ) {
+      this.runStreaks.delete(key)
+    }
+  }
+
   private recordInFlightTool(
     streak: RunBreakerStreak,
     toolCallId: string | undefined,
     compactionExempt: boolean,
+    toolKey?: string,
   ): void {
     if (!toolCallId) return
     if (
@@ -363,6 +439,7 @@ export class LoopCircuitBreaker {
       generation: streak.resetGeneration,
       startWaveEpoch: streak.errorWaveEpoch,
       compactionExempt,
+      ...(toolKey !== undefined ? { toolKey } : {}),
     })
   }
 
@@ -371,14 +448,29 @@ export class LoopCircuitBreaker {
       streak.lastToolKey = undefined
       streak.repeatToolCount = 0
       streak.consecutiveErrorCount = 0
+      streak.errorKeyCounts.clear()
+      streak.repeatedSignedErrorCount = 0
+      streak.activeAlert = undefined
       streak.resetGeneration += 1
-      if (
-        streak.inFlightTools.size === 0 &&
-        streak.compactionStartedAtMs === undefined &&
-        streak.compactionEndedAtMs === undefined
-      ) {
-        this.runStreaks.delete(key)
+      this.pruneIdleRunStreak(key, streak)
+    }
+  }
+
+  private resetRunStreaksForReason(reason: 'repeat_tool' | 'repeat_error'): void {
+    for (const [key, streak] of this.runStreaks) {
+      if (reason === 'repeat_error') {
+        streak.consecutiveErrorCount = 0
+        streak.errorKeyCounts.clear()
+        streak.repeatedSignedErrorCount = 0
+        streak.resetGeneration += 1
+      } else {
+        streak.lastToolKey = undefined
+        streak.repeatToolCount = 0
       }
+      if (streak.activeAlert?.reason === reason) {
+        streak.activeAlert = undefined
+      }
+      this.pruneIdleRunStreak(key, streak)
     }
   }
 
@@ -394,11 +486,14 @@ export class LoopCircuitBreaker {
       lastToolKey: undefined,
       repeatToolCount: 0,
       consecutiveErrorCount: 0,
+      errorKeyCounts: new Map(),
+      repeatedSignedErrorCount: 0,
       errorWaveEpoch: 0,
       resetGeneration: 0,
       inFlightTools: new Map(),
       compactionStartedAtMs: undefined,
       compactionEndedAtMs: undefined,
+      activeAlert: undefined,
     }
     this.runStreaks.set(key, created)
     return created
@@ -446,12 +541,20 @@ export class LoopCircuitBreaker {
     streak.compactionStartedAtMs = nowMs
     streak.compactionEndedAtMs = undefined
     if (runId === undefined) {
+      this.sessionAlert = undefined
+      for (const entry of this.runStreaks.values()) {
+        entry.activeAlert = undefined
+      }
       return this.clearActiveAlert(nowMs)
     }
-    if (this.alertOwnerScope === 'run' && this.alertOwnerRunId === key) {
-      return this.clearActiveAlert(nowMs)
+    streak.activeAlert = undefined
+    if (this.status === 'paused_for_user') {
+      if (this.alertOwnerScope === 'run' && this.alertOwnerRunId === key) {
+        return this.clearActiveAlert(nowMs)
+      }
+      return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
-    return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
+    return this.syncProjectedWarning(nowMs)
   }
 
   onCompactionEnd(nowMs: number, runId?: string): LoopBreakerDecision {
@@ -462,29 +565,35 @@ export class LoopCircuitBreaker {
     streak.lastToolKey = undefined
     streak.repeatToolCount = 0
     streak.consecutiveErrorCount = 0
+    streak.errorKeyCounts.clear()
+    streak.repeatedSignedErrorCount = 0
+    streak.activeAlert = undefined
     streak.resetGeneration += 1
     if (runId === undefined) {
       this.lastFailedDelegationRole = undefined
       this.lastFailedDelegationBatchId = undefined
       this.consecutiveDelegationFailures = 0
+      this.sessionAlert = undefined
+      for (const entry of this.runStreaks.values()) {
+        entry.activeAlert = undefined
+      }
       return this.clearActiveAlert(nowMs)
     }
-    if (this.alertOwnerScope === 'run' && this.alertOwnerRunId === key) {
-      return this.clearActiveAlert(nowMs)
+    if (this.status === 'paused_for_user') {
+      if (this.alertOwnerScope === 'run' && this.alertOwnerRunId === key) {
+        return this.clearActiveAlert(nowMs)
+      }
+      return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
-    return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
+    return this.syncProjectedWarning(nowMs)
   }
 
   onRunFinished(runId: string, nowMs: number): LoopBreakerDecision {
     this.runStreaks.delete(runId)
-    if (
-      this.status === 'warning' &&
-      this.alertOwnerScope === 'run' &&
-      this.alertOwnerRunId === runId
-    ) {
-      return this.clearActiveAlert(nowMs)
+    if (this.status === 'paused_for_user') {
+      return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
-    return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
+    return this.syncProjectedWarning(nowMs)
   }
 
   onUserPromptOrSteer(nowMs: number): LoopBreakerDecision {
@@ -492,9 +601,13 @@ export class LoopCircuitBreaker {
     this.lastFailedDelegationRole = undefined
     this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
+    this.sessionAlert = undefined
     this.loopJudgedUntilMs = 0
     this.errorJudgedUntilMs = 0
-    this.warningCooldownUntilMs = 0
+    this.delegationJudgedUntilMs = 0
+    this.loopCooldownUntilMs = 0
+    this.errorCooldownUntilMs = 0
+    this.delegationCooldownUntilMs = 0
     return this.clearActiveAlert(nowMs)
   }
 
@@ -503,25 +616,40 @@ export class LoopCircuitBreaker {
     this.lastFailedDelegationRole = undefined
     this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
+    this.sessionAlert = undefined
     return this.clearActiveAlert(nowMs)
   }
 
   onUserAction(action: 'ignore' | 'continue' | 'dismiss', nowMs: number): LoopBreakerDecision {
+    if (this.status === 'healthy' || !this.reason) {
+      return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
+    }
+    const wasPaused = this.status === 'paused_for_user'
+    const activeReason = this.reason
     const holdUntil = nowMs + this.policy.quietHoldMs
     const cooldownUntil = nowMs + this.policy.warningCooldownMs
-    if (this.reason === 'repeat_error') {
-      this.errorJudgedUntilMs = Math.max(this.errorJudgedUntilMs, holdUntil)
-    } else {
-      this.loopJudgedUntilMs = Math.max(this.loopJudgedUntilMs, holdUntil)
-    }
+    this.applyQuietHoldForReason(activeReason, holdUntil)
     if (action === 'ignore' || action === 'dismiss') {
-      this.warningCooldownUntilMs = Math.max(this.warningCooldownUntilMs, cooldownUntil)
+      this.applyCooldownForReason(activeReason, cooldownUntil)
     }
-    this.resetAllRunStreaksPreservingInFlight()
-    this.lastFailedDelegationRole = undefined
-    this.lastFailedDelegationBatchId = undefined
-    this.consecutiveDelegationFailures = 0
-    return this.clearActiveAlert(nowMs)
+    if (activeReason === 'repeat_delegation_failure') {
+      this.lastFailedDelegationRole = undefined
+      this.lastFailedDelegationBatchId = undefined
+      this.consecutiveDelegationFailures = 0
+      this.sessionAlert = undefined
+    } else if (activeReason === 'repeat_error') {
+      this.resetRunStreaksForReason('repeat_error')
+    } else {
+      this.resetRunStreaksForReason('repeat_tool')
+    }
+    if (wasPaused) {
+      this.sessionAlert = undefined
+      for (const streak of this.runStreaks.values()) {
+        streak.activeAlert = undefined
+      }
+      return this.clearActiveAlert(nowMs)
+    }
+    return this.syncProjectedWarning(nowMs)
   }
 
   onToolCall(input: {
@@ -540,28 +668,27 @@ export class LoopCircuitBreaker {
     const runKey = runId || DEFAULT_BREAKER_RUN_KEY
     const exempt = this.isCompactionExempt(nowMs, runId)
     const streak = this.streakFor(runKey)
-    this.recordInFlightTool(streak, toolCallId, exempt)
     if (exempt) {
+      this.recordInFlightTool(streak, toolCallId, true, undefined)
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
     const key = argSignature ?? canonicalToolKey(toolName, args)
+    this.recordInFlightTool(streak, toolCallId, false, key)
     if (key === streak.lastToolKey) {
       streak.repeatToolCount = Math.min(LOOP_BREAKER_MAX_REPEAT_COUNT, streak.repeatToolCount + 1)
     } else {
       streak.lastToolKey = key
       streak.repeatToolCount = 1
-      if (
-        this.status === 'warning' &&
-        this.reason === 'repeat_tool' &&
-        this.alertOwnerScope === 'run' &&
-        this.alertOwnerRunId === runKey
-      ) {
-        return this.clearActiveAlert(nowMs)
+      if (streak.activeAlert?.reason === 'repeat_tool') {
+        streak.activeAlert = undefined
+        if (this.status !== 'paused_for_user') {
+          return this.syncProjectedWarning(nowMs)
+        }
       }
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
 
-    if (nowMs < this.loopJudgedUntilMs || nowMs < this.warningCooldownUntilMs) {
+    if (nowMs < this.loopJudgedUntilMs || nowMs < this.loopCooldownUntilMs) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
 
@@ -599,19 +726,17 @@ export class LoopCircuitBreaker {
     const runKey = runId || DEFAULT_BREAKER_RUN_KEY
     const exempt = this.isCompactionExempt(nowMs, runId)
     const streak = this.streakFor(runKey)
-    this.recordInFlightTool(streak, toolCallId, exempt)
+    this.recordInFlightTool(streak, toolCallId, exempt, undefined)
     if (exempt) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
     streak.lastToolKey = undefined
     streak.repeatToolCount = 0
-    if (
-      this.status === 'warning' &&
-      this.reason === 'repeat_tool' &&
-      this.alertOwnerScope === 'run' &&
-      this.alertOwnerRunId === runKey
-    ) {
-      return this.clearActiveAlert(nowMs)
+    if (streak.activeAlert?.reason === 'repeat_tool') {
+      streak.activeAlert = undefined
+      if (this.status !== 'paused_for_user') {
+        return this.syncProjectedWarning(nowMs)
+      }
     }
     return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
   }
@@ -627,9 +752,10 @@ export class LoopCircuitBreaker {
     readonly toolCallId?: string | undefined
     readonly roleSlug: string
     readonly toolName: string
+    readonly argSignature?: string | undefined
     readonly nowMs: number
   }): LoopBreakerDecision {
-    const { runId, toolCallId, roleSlug, toolName, nowMs } = input
+    const { runId, toolCallId, roleSlug, toolName, argSignature, nowMs } = input
     const runKey = runId || DEFAULT_BREAKER_RUN_KEY
     const streak = this.streakFor(runKey)
     const inFlight = toolCallId ? streak.inFlightTools.get(toolCallId) : undefined
@@ -650,26 +776,62 @@ export class LoopCircuitBreaker {
       streak.consecutiveErrorCount + 1,
     )
     streak.errorWaveEpoch += 1
-    if (nowMs < this.errorJudgedUntilMs || nowMs < this.warningCooldownUntilMs) {
+
+    const toolKey = argSignature ?? inFlight?.toolKey
+    let sameKeyCount = 0
+    if (toolKey !== undefined) {
+      const prevCount = streak.errorKeyCounts.get(toolKey) ?? 0
+      if (prevCount > 0) {
+        streak.repeatedSignedErrorCount = Math.min(
+          LOOP_BREAKER_MAX_REPEAT_COUNT,
+          streak.repeatedSignedErrorCount + 1,
+        )
+      }
+      sameKeyCount = Math.min(LOOP_BREAKER_MAX_REPEAT_COUNT, prevCount + 1)
+      streak.errorKeyCounts.delete(toolKey)
+      if (streak.errorKeyCounts.size >= MAX_ERROR_KEY_COUNTS) {
+        const oldest = streak.errorKeyCounts.keys().next().value
+        if (oldest !== undefined) streak.errorKeyCounts.delete(oldest)
+      }
+      streak.errorKeyCounts.set(toolKey, sameKeyCount)
+    }
+
+    if (nowMs < this.errorJudgedUntilMs || nowMs < this.errorCooldownUntilMs) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
-    if (streak.consecutiveErrorCount >= this.policy.errorEscalationThreshold) {
+
+    const isSameCommandEscalation = sameKeyCount >= this.policy.sameErrorEscalationThreshold
+    const isPingPongEscalation =
+      streak.repeatedSignedErrorCount >= this.policy.repeatedErrorEscalationThreshold
+    const isHeteroEscalation = streak.consecutiveErrorCount >= this.policy.errorEscalationThreshold
+    if (isSameCommandEscalation || isPingPongEscalation || isHeteroEscalation) {
       return this.escalate({
         reason: 'repeat_error',
         roleSlug,
         toolName,
-        repeatCount: streak.consecutiveErrorCount,
+        repeatCount: isSameCommandEscalation ? sameKeyCount : streak.consecutiveErrorCount,
+        sameCommandError: isSameCommandEscalation,
         ownerScope: 'run',
         ownerRunId: runKey,
         nowMs,
       })
     }
-    if (streak.consecutiveErrorCount >= this.policy.errorWarningThreshold) {
+
+    const isSameCommandWarning = sameKeyCount >= this.policy.sameErrorWarningThreshold
+    const isPingPongWarning =
+      streak.repeatedSignedErrorCount >= this.policy.repeatedErrorWarningThreshold
+    const isHeteroWarning = streak.consecutiveErrorCount >= this.policy.errorWarningThreshold
+    const hasActiveMildErrorOnRun =
+      streak.activeAlert !== undefined &&
+      !streak.activeAlert.escalated &&
+      streak.activeAlert.reason === 'repeat_error'
+    if (isSameCommandWarning || isPingPongWarning || isHeteroWarning || hasActiveMildErrorOnRun) {
       return this.warn({
         reason: 'repeat_error',
         roleSlug,
         toolName,
-        repeatCount: streak.consecutiveErrorCount,
+        repeatCount: isSameCommandWarning ? sameKeyCount : streak.consecutiveErrorCount,
+        sameCommandError: isSameCommandWarning,
         ownerScope: 'run',
         ownerRunId: runKey,
         nowMs,
@@ -687,13 +849,13 @@ export class LoopCircuitBreaker {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
     streak.consecutiveErrorCount = 0
-    if (
-      this.status === 'warning' &&
-      this.reason === 'repeat_error' &&
-      this.alertOwnerScope === 'run' &&
-      this.alertOwnerRunId === runKey
-    ) {
-      return this.clearActiveAlert(nowMs)
+    streak.errorKeyCounts.clear()
+    streak.repeatedSignedErrorCount = 0
+    if (streak.activeAlert?.reason === 'repeat_error') {
+      streak.activeAlert = undefined
+      if (this.status !== 'paused_for_user') {
+        return this.syncProjectedWarning(nowMs)
+      }
     }
     return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
   }
@@ -728,7 +890,7 @@ export class LoopCircuitBreaker {
       this.consecutiveDelegationFailures = 1
     }
     this.lastFailedDelegationBatchId = normalizedBatchId
-    if (nowMs < this.loopJudgedUntilMs || nowMs < this.warningCooldownUntilMs) {
+    if (nowMs < this.delegationJudgedUntilMs || nowMs < this.delegationCooldownUntilMs) {
       return { state: this.getState(nowMs), changed: false, shouldAutoPause: false }
     }
     if (this.consecutiveDelegationFailures >= this.policy.delegationFailureThreshold) {
@@ -748,12 +910,11 @@ export class LoopCircuitBreaker {
     this.lastFailedDelegationRole = undefined
     this.lastFailedDelegationBatchId = undefined
     this.consecutiveDelegationFailures = 0
-    if (
-      this.status === 'warning' &&
-      this.reason === 'repeat_delegation_failure' &&
-      this.alertOwnerScope === 'session'
-    ) {
-      return this.clearActiveAlert(input.nowMs)
+    if (this.sessionAlert !== undefined) {
+      this.sessionAlert = undefined
+      if (this.status !== 'paused_for_user') {
+        return this.syncProjectedWarning(input.nowMs)
+      }
     }
     return { state: this.getState(input.nowMs), changed: false, shouldAutoPause: false }
   }
@@ -766,6 +927,8 @@ export class LoopCircuitBreaker {
       ...(this.toolName ? { toolName: this.toolName } : {}),
       ...(this.roleSlug ? { roleSlug: this.roleSlug } : {}),
       ...(this.repeatCount !== undefined ? { repeatCount: this.repeatCount } : {}),
+      ...(this.escalated ? { escalated: true } : {}),
+      ...(this.sameCommandError ? { sameCommandError: true } : {}),
       ...(this.autoPauseTriggered ? { autoPauseTriggered: true } : {}),
       ...(this.updatedAtMs !== undefined
         ? { updatedAt: new Date(this.updatedAtMs).toISOString() }
@@ -777,11 +940,136 @@ export class LoopCircuitBreaker {
     return this.lastAlert
   }
 
+  private storeWarningRecord(input: {
+    readonly reason: LoopBreakerReason
+    readonly roleSlug: string
+    readonly toolName: string
+    readonly repeatCount: number
+    readonly escalated: boolean
+    readonly sameCommandError?: boolean | undefined
+    readonly ownerScope: 'session' | 'run'
+    readonly ownerRunId?: string | undefined
+    readonly nowMs: number
+  }): void {
+    const safeTool = input.toolName.trim().slice(0, 120) || 'tool'
+    const safeRole = input.roleSlug.trim().slice(0, 32) || 'lead'
+    const boundedCount = Math.min(LOOP_BREAKER_MAX_REPEAT_COUNT, Math.max(1, input.repeatCount))
+    const next: ActiveWarningRecord = {
+      reason: input.reason,
+      roleSlug: safeRole,
+      toolName: safeTool,
+      repeatCount: boundedCount,
+      escalated: input.escalated,
+      sameCommandError: Boolean(input.sameCommandError),
+      updatedAtMs: input.nowMs,
+    }
+    if (input.ownerScope === 'session') {
+      this.sessionAlert = next
+      return
+    }
+    const streak = this.streakFor(input.ownerRunId)
+    const existing = streak.activeAlert
+    if (existing) {
+      if (existing.escalated && !next.escalated) return
+      if (
+        existing.escalated === next.escalated &&
+        warningReasonPriority(existing.reason) > warningReasonPriority(next.reason)
+      ) {
+        return
+      }
+    }
+    streak.activeAlert = next
+  }
+
+  private syncProjectedWarning(nowMs: number): LoopBreakerDecision {
+    let winner:
+      | {
+          readonly alert: ActiveWarningRecord
+          readonly ownerScope: 'session' | 'run'
+          readonly ownerRunId: string | undefined
+          readonly rank: number
+        }
+      | undefined
+
+    if (this.sessionAlert) {
+      winner = {
+        alert: this.sessionAlert,
+        ownerScope: 'session',
+        ownerRunId: undefined,
+        rank: 3,
+      }
+    } else {
+      for (const [runKey, streak] of this.runStreaks) {
+        const alert = streak.activeAlert
+        if (!alert) continue
+        const rank = alert.escalated ? 2 : 1
+        if (!winner) {
+          winner = { alert, ownerScope: 'run', ownerRunId: runKey, rank }
+          continue
+        }
+        if (rank !== winner.rank) {
+          if (rank > winner.rank) {
+            winner = { alert, ownerScope: 'run', ownerRunId: runKey, rank }
+          }
+          continue
+        }
+        const candReasonPrio = warningReasonPriority(alert.reason)
+        const winReasonPrio = warningReasonPriority(winner.alert.reason)
+        if (candReasonPrio !== winReasonPrio) {
+          if (candReasonPrio > winReasonPrio) {
+            winner = { alert, ownerScope: 'run', ownerRunId: runKey, rank }
+          }
+          continue
+        }
+        if (alert.updatedAtMs > winner.alert.updatedAtMs) {
+          winner = { alert, ownerScope: 'run', ownerRunId: runKey, rank }
+        }
+      }
+    }
+
+    if (!winner) {
+      return this.clearActiveAlert(nowMs)
+    }
+
+    const { alert, ownerScope, ownerRunId } = winner
+    const changed =
+      this.status !== 'warning' ||
+      this.escalated !== alert.escalated ||
+      this.reason !== alert.reason ||
+      this.toolName !== alert.toolName ||
+      this.roleSlug !== alert.roleSlug ||
+      this.repeatCount !== alert.repeatCount ||
+      this.sameCommandError !== alert.sameCommandError
+    this.status = 'warning'
+    this.escalated = alert.escalated
+    this.sameCommandError = alert.sameCommandError
+    this.reason = alert.reason
+    this.toolName = alert.toolName
+    this.roleSlug = alert.roleSlug
+    this.repeatCount = alert.repeatCount
+    this.alertOwnerScope = ownerScope
+    this.alertOwnerRunId = ownerRunId
+    this.autoPauseTriggered = false
+    if (changed) {
+      this.updatedAtMs = nowMs
+      this.lastAlert = {
+        status: 'warning',
+        reason: alert.reason,
+        toolName: alert.toolName,
+        roleSlug: alert.roleSlug,
+        repeatCount: alert.repeatCount,
+        updatedAt: new Date(nowMs).toISOString(),
+      }
+    }
+    return { state: this.getState(nowMs), changed, shouldAutoPause: false }
+  }
+
   private warn(input: {
     readonly reason: LoopBreakerReason
     readonly roleSlug: string
     readonly toolName: string
     readonly repeatCount: number
+    readonly sameCommandError?: boolean | undefined
     readonly ownerScope: 'session' | 'run'
     readonly ownerRunId?: string | undefined
     readonly nowMs: number
@@ -789,33 +1077,8 @@ export class LoopCircuitBreaker {
     if (this.status === 'paused_for_user') {
       return { state: this.getState(input.nowMs), changed: false, shouldAutoPause: false }
     }
-    const safeTool = input.toolName.trim().slice(0, 120) || 'tool'
-    const safeRole = input.roleSlug.trim().slice(0, 32) || 'lead'
-    const boundedCount = Math.min(LOOP_BREAKER_MAX_REPEAT_COUNT, Math.max(1, input.repeatCount))
-    const changed =
-      this.status !== 'warning' ||
-      this.reason !== input.reason ||
-      this.toolName !== safeTool ||
-      this.roleSlug !== safeRole ||
-      this.repeatCount !== boundedCount
-    this.status = 'warning'
-    this.reason = input.reason
-    this.toolName = safeTool
-    this.roleSlug = safeRole
-    this.repeatCount = boundedCount
-    this.alertOwnerScope = input.ownerScope
-    this.alertOwnerRunId = input.ownerScope === 'run' ? input.ownerRunId : undefined
-    this.autoPauseTriggered = false
-    this.updatedAtMs = input.nowMs
-    this.lastAlert = {
-      status: 'warning',
-      reason: input.reason,
-      toolName: safeTool,
-      roleSlug: safeRole,
-      repeatCount: boundedCount,
-      updatedAt: new Date(input.nowMs).toISOString(),
-    }
-    return { state: this.getState(input.nowMs), changed, shouldAutoPause: false }
+    this.storeWarningRecord({ ...input, escalated: false })
+    return this.syncProjectedWarning(input.nowMs)
   }
 
   private escalate(input: {
@@ -823,19 +1086,23 @@ export class LoopCircuitBreaker {
     readonly roleSlug: string
     readonly toolName: string
     readonly repeatCount: number
+    readonly sameCommandError?: boolean | undefined
     readonly ownerScope: 'session' | 'run'
     readonly ownerRunId?: string | undefined
     readonly nowMs: number
   }): LoopBreakerDecision {
+    if (this.status === 'paused_for_user') {
+      return { state: this.getState(input.nowMs), changed: false, shouldAutoPause: false }
+    }
     const shouldAutoPause = this.policy.autoPauseEnabled && !this.autoPauseTriggered
-    if (
-      this.status === 'paused_for_user' &&
-      this.alertOwnerScope === 'session' &&
-      input.ownerScope === 'run'
-    ) {
+    if (this.sessionAlert && input.ownerScope === 'run') {
       if (!shouldAutoPause) {
-        return { state: this.getState(input.nowMs), changed: false, shouldAutoPause: false }
+        this.storeWarningRecord({ ...input, escalated: true })
+        return this.syncProjectedWarning(input.nowMs)
       }
+      this.pauseEpoch += 1
+      this.status = 'paused_for_user'
+      this.escalated = true
       this.autoPauseTriggered = true
       this.updatedAtMs = input.nowMs
       if (this.lastAlert) {
@@ -845,65 +1112,46 @@ export class LoopCircuitBreaker {
           updatedAt: new Date(input.nowMs).toISOString(),
         }
       }
-      if (input.reason === 'repeat_error') {
-        this.errorJudgedUntilMs = Math.max(
-          this.errorJudgedUntilMs,
-          input.nowMs + this.policy.quietHoldMs,
-        )
-      } else {
-        this.loopJudgedUntilMs = Math.max(
-          this.loopJudgedUntilMs,
-          input.nowMs + this.policy.quietHoldMs,
-        )
-      }
+      this.applyQuietHoldForReason(input.reason, input.nowMs + this.policy.quietHoldMs)
       return { state: this.getState(input.nowMs), changed: true, shouldAutoPause: true }
     }
-    const safeTool = input.toolName.trim().slice(0, 120) || 'tool'
-    const safeRole = input.roleSlug.trim().slice(0, 32) || 'lead'
-    const boundedCount = Math.min(LOOP_BREAKER_MAX_REPEAT_COUNT, Math.max(1, input.repeatCount))
-    const changed =
-      this.status !== 'paused_for_user' ||
-      this.reason !== input.reason ||
-      this.toolName !== safeTool ||
-      this.roleSlug !== safeRole ||
-      this.repeatCount !== boundedCount ||
-      shouldAutoPause
-    this.status = 'paused_for_user'
-    this.reason = input.reason
-    this.toolName = safeTool
-    this.roleSlug = safeRole
-    this.repeatCount = boundedCount
-    this.alertOwnerScope = input.ownerScope
-    this.alertOwnerRunId = input.ownerScope === 'run' ? input.ownerRunId : undefined
-    this.updatedAtMs = input.nowMs
-    this.lastAlert = {
-      status: 'paused_for_user',
-      reason: input.reason,
-      toolName: safeTool,
-      roleSlug: safeRole,
-      repeatCount: boundedCount,
-      updatedAt: new Date(input.nowMs).toISOString(),
-    }
     if (shouldAutoPause) {
+      const safeTool = input.toolName.trim().slice(0, 120) || 'tool'
+      const safeRole = input.roleSlug.trim().slice(0, 32) || 'lead'
+      const boundedCount = Math.min(LOOP_BREAKER_MAX_REPEAT_COUNT, Math.max(1, input.repeatCount))
+      const nextSameCommandError = Boolean(input.sameCommandError)
+      this.pauseEpoch += 1
+      this.status = 'paused_for_user'
+      this.escalated = true
+      this.sameCommandError = nextSameCommandError
+      this.reason = input.reason
+      this.toolName = safeTool
+      this.roleSlug = safeRole
+      this.repeatCount = boundedCount
+      this.alertOwnerScope = input.ownerScope
+      this.alertOwnerRunId = input.ownerScope === 'run' ? input.ownerRunId : undefined
       this.autoPauseTriggered = true
-      if (input.reason === 'repeat_error') {
-        this.errorJudgedUntilMs = Math.max(
-          this.errorJudgedUntilMs,
-          input.nowMs + this.policy.quietHoldMs,
-        )
-      } else {
-        this.loopJudgedUntilMs = Math.max(
-          this.loopJudgedUntilMs,
-          input.nowMs + this.policy.quietHoldMs,
-        )
+      this.updatedAtMs = input.nowMs
+      this.lastAlert = {
+        status: 'paused_for_user',
+        reason: input.reason,
+        toolName: safeTool,
+        roleSlug: safeRole,
+        repeatCount: boundedCount,
+        updatedAt: new Date(input.nowMs).toISOString(),
       }
+      this.applyQuietHoldForReason(input.reason, input.nowMs + this.policy.quietHoldMs)
+      return { state: this.getState(input.nowMs), changed: true, shouldAutoPause: true }
     }
-    return { state: this.getState(input.nowMs), changed, shouldAutoPause }
+    this.storeWarningRecord({ ...input, escalated: true })
+    return this.syncProjectedWarning(input.nowMs)
   }
 
   private clearActiveAlert(nowMs: number): LoopBreakerDecision {
     const changed = this.status !== 'healthy'
     this.status = 'healthy'
+    this.escalated = false
+    this.sameCommandError = false
     this.reason = undefined
     this.toolName = undefined
     this.roleSlug = undefined

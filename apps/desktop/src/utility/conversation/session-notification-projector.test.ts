@@ -1343,6 +1343,38 @@ describe('SessionNotificationProjector', () => {
       },
     ])
 
+    // Toggling Auto-pause while continuously paused_for_user updates updatedAt but MUST NOT revoke + re-raise.
+    const breakerToggledTs = '2026-11-16T10:05:30.000Z'
+    expect(
+      projector.observe(
+        makePatch({
+          sessionId,
+          status: 'paused',
+          activity: { state: 'paused', agentId: 'claude' },
+          loopBreaker: {
+            status: 'paused_for_user',
+            autoPauseEnabled: false,
+            reason: 'repeat_error',
+            updatedAt: breakerToggledTs,
+          },
+        }),
+        false,
+        {
+          resumeFailure: {
+            key: `${batchId}:${breakerTs}`,
+            reason: 'loop_breaker_paused',
+            agentId: 'claude',
+          },
+          loopBreaker: {
+            status: 'paused_for_user',
+            autoPauseEnabled: false,
+            reason: 'repeat_error',
+            updatedAt: breakerToggledTs,
+          },
+        },
+      ),
+    ).toEqual([])
+
     // Clearing loopBreaker revokes loop-breaker notification
     expect(
       projector.observe(

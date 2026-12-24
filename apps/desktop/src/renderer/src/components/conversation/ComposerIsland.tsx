@@ -1020,7 +1020,11 @@ function InteractiveComposerIsland({
                     delegationProposalBar ||
                     collaborationActionBar ||
                     leadHandoffBar ||
-                    (loopBreaker && loopBreaker.status !== 'healthy'),
+                    Boolean(
+                      loopBreaker &&
+                      loopBreaker.status !== 'healthy' &&
+                      (loopBreaker.status === 'paused_for_user' || loopBreaker.escalated),
+                    ),
                   )}
                 />
               ) : null}
@@ -1112,7 +1116,7 @@ function InteractiveComposerIsland({
                   responseInProgress={responseInProgress}
                   stopping={stopping}
                   disabled={recoveryLocked || inputTakeover || !agentActionsEnabled}
-                  onSteer={() => composerRef.current?.focus()}
+                  onReturnFocus={() => composerRef.current?.focus()}
                   onStop={onRequestStop}
                   onRespond={onRespondLoopBreaker}
                 />

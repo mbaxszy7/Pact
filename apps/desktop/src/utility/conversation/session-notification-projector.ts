@@ -491,15 +491,8 @@ export class SessionNotificationProjector {
     const run = latestRun(patch)
 
     if (loopBreakerPaused) {
-      const id = loopBreakerNotificationId(patch.sessionId, loopBreaker?.updatedAt)
-      if (previous.loopBreakerId !== id) {
-        if (previous.loopBreakerId) {
-          events.push({
-            kind: 'revoke',
-            id: previous.loopBreakerId,
-            sessionId: patch.sessionId,
-          })
-        }
+      if (!previous.loopBreakerId) {
+        const id = loopBreakerNotificationId(patch.sessionId, loopBreaker?.updatedAt)
         events.push(raise(patch, id, 'needs_input', patch.session.activity.agentId ?? run?.agentId))
         previous.loopBreakerId = id
       }

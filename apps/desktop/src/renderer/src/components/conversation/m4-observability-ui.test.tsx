@@ -185,8 +185,8 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     )
   })
 
-  it('4B: hides healthy breaker and dispatches warning/paused actions cleanly', async () => {
-    const onSteer = vi.fn<() => void>()
+  it('4B: renders lightweight mild strip, escalated loop alert, and auto-paused bar with focus return', async () => {
+    const onReturnFocus = vi.fn<() => void>()
     const onStop = vi.fn<() => Promise<boolean>>(async () => true)
     const onRespond = vi.fn<(input: LoopBreakerActionInput) => Promise<boolean>>(async () => true)
 
@@ -196,13 +196,14 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
         state={{ status: 'healthy', autoPauseEnabled: false }}
         responseInProgress={false}
         stopping={false}
-        onSteer={onSteer}
+        onReturnFocus={onReturnFocus}
         onStop={onStop}
         onRespond={onRespond}
       />,
     )
     expect(container.firstChild).toBeNull()
 
+    // Tier 1 (mild): neutral strip with ONLY one dismiss (×) button; no Auto-pause/Steer/Stop.
     rerender(
       <LoopBreakerBar
         sessionId="11111111-1111-4111-8111-111111111111"
@@ -215,101 +216,30 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
         }}
         responseInProgress
         stopping={false}
-        onSteer={onSteer}
+        onReturnFocus={onReturnFocus}
         onStop={onStop}
         onRespond={onRespond}
       />,
     )
+    expect(
+      document
+        .querySelector('[data-pact-loop-breaker]')
+        ?.getAttribute('data-pact-loop-breaker-tier'),
+    ).toBe('mild')
     expect(screen.getByText('Repeated pnpm test (4x)')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Steer' }))
-    expect(onSteer).toHaveBeenCalledTimes(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
-    expect(onStop).toHaveBeenCalledTimes(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Ignore' }))
+    expect(document.querySelectorAll('[data-pact-loop-breaker] button')).toHaveLength(1)
+    expect(document.querySelector('[data-pact-breaker-auto-pause]')).toBeNull()
+    expect(document.querySelector('[data-pact-breaker-stop]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Ignore for 10 minutes' }))
     await waitFor(() => {
       expect(onRespond).toHaveBeenCalledWith({
         sessionId: '11111111-1111-4111-8111-111111111111',
         action: 'ignore',
       })
-    })
-    await waitFor(() => {
-      const ignoreBtn = screen.getByRole('button', { name: 'Ignore' })
-      expect(ignoreBtn instanceof HTMLButtonElement && ignoreBtn.disabled).toBe(false)
+      expect(onReturnFocus).toHaveBeenCalledTimes(1)
     })
 
-    rerender(
-      <LoopBreakerBar
-        sessionId="11111111-1111-4111-8111-111111111111"
-        state={{
-          status: 'paused_for_user',
-          autoPauseEnabled: true,
-          reason: 'repeat_delegation_failure',
-          roleSlug: 'frontend',
-          repeatCount: 2,
-        }}
-        responseInProgress={false}
-        stopping={false}
-        onSteer={onSteer}
-        onStop={onStop}
-        onRespond={onRespond}
-      />,
-    )
-    expect(screen.getByText('Paused')).toBeTruthy()
-    expect(screen.getByText('Repeated @frontend failures (2x)')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
-    await waitFor(() => {
-      expect(onRespond).toHaveBeenCalledWith({
-        sessionId: '11111111-1111-4111-8111-111111111111',
-        action: 'continue',
-      })
-    })
-
-    // Escalated paused_for_user while run is still active (autoPauseEnabled: false) MUST NOT claim Paused or hide Stop
-    rerender(
-      <LoopBreakerBar
-        sessionId="11111111-1111-4111-8111-111111111111"
-        state={{
-          status: 'paused_for_user',
-          autoPauseEnabled: false,
-          reason: 'repeat_tool',
-          toolName: 'bash',
-          repeatCount: 6,
-        }}
-        responseInProgress
-        stopping={false}
-        onSteer={onSteer}
-        onStop={onStop}
-        onRespond={onRespond}
-      />,
-    )
-    expect(screen.queryByText('Paused')).toBeNull()
-    expect(document.querySelector('[data-pact-breaker-continue]')).toBeNull()
-    const stopBtn = document.querySelector('[data-pact-breaker-stop]')
-    expect(stopBtn).toBeTruthy()
-    if (stopBtn) fireEvent.click(stopBtn)
-    expect(onStop).toHaveBeenCalledTimes(2)
-
-    // Specialist role prefix (`@aide · ...`) renders for specialist runs, while Lead omits `@lead`.
-    rerender(
-      <LoopBreakerBar
-        sessionId="11111111-1111-4111-8111-111111111111"
-        state={{
-          status: 'warning',
-          autoPauseEnabled: false,
-          reason: 'repeat_tool',
-          roleSlug: 'aide',
-          toolName: 'bash',
-          repeatCount: 4,
-        }}
-        responseInProgress
-        stopping={false}
-        onSteer={onSteer}
-        onStop={onStop}
-        onRespond={onRespond}
-      />,
-    )
-    expect(screen.getByText('@aide · Repeated bash (4x)')).toBeTruthy()
-
+    // Tier 1 same-command & heterogeneous error copy with specialist role prefix (omitting @lead).
     rerender(
       <LoopBreakerBar
         sessionId="11111111-1111-4111-8111-111111111111"
@@ -319,15 +249,16 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
           reason: 'repeat_error',
           roleSlug: 'aide',
           repeatCount: 3,
+          sameCommandError: true,
         }}
         responseInProgress
         stopping={false}
-        onSteer={onSteer}
+        onReturnFocus={onReturnFocus}
         onStop={onStop}
         onRespond={onRespond}
       />,
     )
-    expect(screen.getByText('@aide · Repeated errors (3x)')).toBeTruthy()
+    expect(screen.getByText('@aide · Same action failed 3x, still trying…')).toBeTruthy()
 
     rerender(
       <LoopBreakerBar
@@ -337,17 +268,88 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
           autoPauseEnabled: false,
           reason: 'repeat_error',
           roleSlug: 'lead',
-          repeatCount: 3,
+          repeatCount: 5,
         }}
         responseInProgress
         stopping={false}
-        onSteer={onSteer}
+        onReturnFocus={onReturnFocus}
         onStop={onStop}
         onRespond={onRespond}
       />,
     )
-    expect(screen.getByText('Repeated errors (3x)')).toBeTruthy()
+    expect(screen.getByText('5 consecutive actions failed, still trying…')).toBeTruthy()
     expect(screen.queryByText(/@lead/u)).toBeNull()
+
+    // Tier 2A (escalated, unpaused): Auto-pause toggle + Stop (while running) + Ignore (×); no Steer.
+    rerender(
+      <LoopBreakerBar
+        sessionId="11111111-1111-4111-8111-111111111111"
+        state={{
+          status: 'warning',
+          escalated: true,
+          autoPauseEnabled: false,
+          reason: 'repeat_error',
+          roleSlug: 'aide',
+          repeatCount: 5,
+          sameCommandError: true,
+        }}
+        responseInProgress
+        stopping={false}
+        onReturnFocus={onReturnFocus}
+        onStop={onStop}
+        onRespond={onRespond}
+      />,
+    )
+    expect(
+      document
+        .querySelector('[data-pact-loop-breaker]')
+        ?.getAttribute('data-pact-loop-breaker-tier'),
+    ).toBe('escalated')
+    expect(screen.getByText('@aide · Possible loop: same action failed 5x')).toBeTruthy()
+    expect(document.querySelector('[data-pact-breaker-steer]')).toBeNull()
+    expect(document.querySelector('[data-pact-breaker-auto-pause]')).toBeTruthy()
+    const stopBtn = document.querySelector('[data-pact-breaker-stop]')
+    expect(stopBtn).toBeTruthy()
+    if (stopBtn) fireEvent.click(stopBtn)
+    expect(onStop).toHaveBeenCalledTimes(1)
+
+    // Tier 2B (paused_for_user): renders Auto-paused badge immediately (even while responseInProgress settles)
+    // with Auto-pause toggle + Dismiss (×) only (no redundant Continue/Steer/Stop).
+    rerender(
+      <LoopBreakerBar
+        sessionId="11111111-1111-4111-8111-111111111111"
+        state={{
+          status: 'paused_for_user',
+          escalated: true,
+          autoPauseEnabled: true,
+          reason: 'repeat_delegation_failure',
+          roleSlug: 'frontend',
+          repeatCount: 2,
+        }}
+        responseInProgress
+        stopping={false}
+        onReturnFocus={onReturnFocus}
+        onStop={onStop}
+        onRespond={onRespond}
+      />,
+    )
+    expect(
+      document
+        .querySelector('[data-pact-loop-breaker]')
+        ?.getAttribute('data-pact-loop-breaker-tier'),
+    ).toBe('paused')
+    expect(screen.getByText('Auto-paused')).toBeTruthy()
+    expect(screen.getByText('Repeated @frontend failures (2x)')).toBeTruthy()
+    expect(document.querySelector('[data-pact-breaker-stop]')).toBeNull()
+    expect(document.querySelector('[data-pact-breaker-continue]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss alert' }))
+    await waitFor(() => {
+      expect(onRespond).toHaveBeenCalledWith({
+        sessionId: '11111111-1111-4111-8111-111111111111',
+        action: 'dismiss',
+      })
+      expect(onReturnFocus).toHaveBeenCalledTimes(2)
+    })
   })
 
   it('4B: yields optimistic loopBreaker override on same-ms healthy patch and utility restart undefined', async () => {
@@ -359,10 +361,11 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
           sessionId: '11111111-1111-4111-8111-111111111111',
           state: {
             status: 'warning' as const,
+            escalated: true,
             autoPauseEnabled: true,
             reason: 'repeat_tool' as const,
             toolName: 'pnpm test',
-            repeatCount: 4,
+            repeatCount: 6,
             updatedAt: T,
           },
         },
@@ -387,22 +390,23 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
           state={ctrl.state}
           responseInProgress
           stopping={false}
-          onSteer={vi.fn<() => void>()}
+          onReturnFocus={vi.fn<() => void>()}
           onStop={vi.fn<() => Promise<boolean>>(async () => true)}
           onRespond={ctrl.respond}
         />
       )
     }
 
-    const initialWarning = {
+    const initialEscalated = {
       status: 'warning' as const,
+      escalated: true,
       autoPauseEnabled: false,
       reason: 'repeat_tool' as const,
       toolName: 'pnpm test',
-      repeatCount: 4,
+      repeatCount: 6,
       updatedAt: '2026-12-08T00:14:59.000Z',
     }
-    const { rerender, container } = render(<Harness snapshotState={initialWarning} />)
+    const { rerender, container } = render(<Harness snapshotState={initialEscalated} />)
     fireEvent.click(screen.getByRole('button', { name: 'Auto-pause' }))
     await waitFor(() => {
       expect(
@@ -417,7 +421,7 @@ describe('M4-2 UI: 4A usage, 4B breaker, 4D default permission & PermissionMenu,
     expect(container.firstChild).toBeNull()
 
     // Re-trigger override, then simulate utility restart/eviction -> snapshotState becomes undefined
-    rerender(<Harness snapshotState={initialWarning} />)
+    rerender(<Harness snapshotState={initialEscalated} />)
     fireEvent.click(screen.getByRole('button', { name: 'Auto-pause' }))
     await waitFor(() => {
       expect(respondLoopBreaker).toHaveBeenCalledTimes(2)

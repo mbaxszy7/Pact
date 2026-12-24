@@ -197,6 +197,7 @@ export interface RuntimeFixtureOptions {
     | 'collaboration'
     | 'delegation'
     | 'scheduling'
+    | 'loop_breaker'
 }
 
 export interface RuntimeFixture {
@@ -1874,7 +1875,7 @@ for await (const line of lines) {
       until('exit-'+stopped.job,()=>stopped.worker.stdin.end())
     }else end()
   }
-  else if (request.method === 'turn/interrupt' && scenario === 'controlled_stop') {
+  else if (request.method === 'turn/interrupt' && (scenario === 'controlled_stop' || scenario === 'loop_breaker')) {
     if (!pendingStop || pendingStop.threadId !== request.params.threadId || pendingStop.turnId !== request.params.turnId) throw new Error('Stop targeted a different fixture task')
     const stop = pendingStop; pendingStop = undefined
     clearTimeout(stop.timer)
@@ -2129,6 +2130,51 @@ for await (const line of lines) {
       } else if (scenario === 'retry_progress') {
         setTimeout(() => send({ method: 'item/reasoning/summaryTextDelta', params: { threadId, turnId, itemId: 'fixture-reasoning', delta: 'Reviewing the original request.' } }), 1_000)
         setTimeout(complete, 2_000)
+      } else if (scenario === 'loop_breaker') {
+        const promptText = request.params.input.filter((item) => item.type === 'text').map((item) => item.text).join('\\n')
+        const cwd = request.params.cwd ?? process.cwd()
+        const emitCommand = (index, command, exitCode) => {
+          const itemId = 'cmd-' + turnId + '-' + index
+          send({ method: 'item/started', params: { threadId, turnId, item: { id: itemId, type: 'commandExecution', command, cwd, status: 'inProgress' } } })
+          send({ method: 'item/completed', params: { threadId, turnId, item: { id: itemId, type: 'commandExecution', command, cwd, status: exitCode === 0 ? 'completed' : 'failed', exitCode } } })
+        }
+        const waitGate = (fileName, onReady) => {
+          const gatePath = join(cwd, fileName)
+          const timer = setTimeout(() => {
+            if (!pendingStop || pendingStop.turnId !== turnId) return
+            clearInterval(stream); pendingStop = undefined; complete()
+          }, 30_000)
+          const stream = setInterval(() => {
+            if (!existsSync(gatePath)) return
+            clearTimeout(timer); clearInterval(stream)
+            if (!pendingStop || pendingStop.turnId !== turnId) return
+            pendingStop = undefined
+            onReady()
+          }, 40)
+          pendingStop = { threadId, turnId, text, timer, stream }
+        }
+        if (promptText.includes('[loop:escalate5-autopause]')) {
+          text = 'Escalated loop check.'
+          for (let i = 1; i <= 5; i += 1) emitCommand(i, 'pnpm test auth', 1)
+          waitGate('.loop-escalate-step6', () => {
+            emitCommand(6, 'pnpm test auth', 1)
+            waitGate('.loop-escalate-finish', () => complete())
+          })
+        } else if (promptText.includes('[loop:mild3-recover]')) {
+          text = 'Recovered after mild command retry.'
+          for (let i = 1; i <= 3; i += 1) emitCommand(i, 'pnpm test auth', 1)
+          waitGate('.loop-mild3-release', () => {
+            emitCommand(4, 'pnpm test auth', 0)
+            complete()
+          })
+        } else if (promptText.includes('[loop:distinct4]')) {
+          text = 'Exploratory checks completed.'
+          for (let i = 1; i <= 4; i += 1) emitCommand(i, 'rg missing_symbol_' + i + ' src/', 1)
+          waitGate('.loop-distinct4-release', () => complete())
+        } else {
+          text = 'Clean loop-breaker reply.'
+          complete()
+        }
       } else if (scenario === 'context_limit') {
         setTimeout(() => send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'failed', error: 'context window exceeded' } } }), 1_000)
       } else complete()

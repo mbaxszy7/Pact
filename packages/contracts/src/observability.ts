@@ -81,6 +81,8 @@ export const loopBreakerStateSchema = z.strictObject({
   toolName: z.string().min(1).max(120).optional(),
   roleSlug: z.string().min(1).max(32).optional(),
   repeatCount: z.number().int().positive().max(10_000).optional(),
+  escalated: z.boolean().optional(),
+  sameCommandError: z.boolean().optional(),
   autoPauseTriggered: z.boolean().optional(),
   updatedAt: z.string().datetime().optional(),
 })
