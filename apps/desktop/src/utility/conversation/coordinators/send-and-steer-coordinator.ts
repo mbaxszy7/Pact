@@ -95,6 +95,7 @@ type SendPreparationResult =
   | { kind: 'queue_required'; admission: QueueAdmission }
 export class SendAndSteerCoordinator {
   private readonly activeDirectFanouts = new Map<string, Set<DirectFanoutOwner>>()
+  private readonly abortedDirectFanouts = new Map<string, Set<string>>()
   constructor(private readonly core: ConversationRuntimeCore) {}
   activeDirectFanoutCount(): number {
     return [...this.activeDirectFanouts.values()].reduce((sum, owners) => sum + owners.size, 0)
@@ -102,13 +103,49 @@ export class SendAndSteerCoordinator {
   hasDirectFanout(sessionId: string): boolean {
     return (this.activeDirectFanouts.get(sessionId)?.size ?? 0) > 0
   }
+  pendingDirectFanoutBatchIds(sessionId: string): ReadonlySet<string> {
+    const owners = this.activeDirectFanouts.get(sessionId)
+    if (!owners || owners.size === 0) return new Set()
+    const batchIds = new Set<string>()
+    for (const owner of owners) {
+      if (owner.pendingUnlaunchedCount > 0) batchIds.add(owner.batchId)
+    }
+    return batchIds
+  }
+  abortedDirectFanoutBatchIds(sessionId: string): ReadonlySet<string> {
+    return this.abortedDirectFanouts.get(sessionId) ?? new Set()
+  }
+  clearDirectFanoutHistory(sessionId?: string): void {
+    if (sessionId === undefined) this.abortedDirectFanouts.clear()
+    else this.abortedDirectFanouts.delete(sessionId)
+  }
+  private markDirectFanoutAborted(sessionId: string, batchId: string): void {
+    const existing = this.abortedDirectFanouts.get(sessionId) ?? new Set<string>()
+    existing.delete(batchId)
+    existing.add(batchId)
+    while (existing.size > 8) {
+      const oldest = existing.values().next().value
+      if (oldest === undefined) break
+      existing.delete(oldest)
+    }
+    this.abortedDirectFanouts.delete(sessionId)
+    this.abortedDirectFanouts.set(sessionId, existing)
+    while (this.abortedDirectFanouts.size > 64) {
+      const oldestSession = this.abortedDirectFanouts.keys().next().value
+      if (oldestSession === undefined) break
+      this.abortedDirectFanouts.delete(oldestSession)
+    }
+  }
   directFanoutSnapshots(): ReadonlyArray<DirectFanoutOwner> {
     return Array.from(this.activeDirectFanouts.values(), (owners) => Array.from(owners)).flat()
   }
   cancelDirectFanout(sessionId?: string): void {
     for (const [id, owners] of this.activeDirectFanouts) {
       if (sessionId && sessionId !== id) continue
-      for (const owner of owners) owner.controller.abort()
+      for (const owner of owners) {
+        this.markDirectFanoutAborted(owner.sessionId, owner.batchId)
+        owner.controller.abort()
+      }
     }
   }
   async send(
@@ -1893,6 +1930,29 @@ export class SendAndSteerCoordinator {
       let firstFailure: unknown
       let handoffFirstSlot: AdapterSlotReservation | undefined
       let frozenSettingsForExecution = effectiveSessionSettings
+      const fanoutController =
+        started.created && directFanoutBatchId ? new AbortController() : undefined
+      let fanoutOwner: DirectFanoutOwner | undefined
+      const removeFanoutOwner = (): void => {
+        if (!fanoutOwner) return
+        fanoutOwner.pendingUnlaunchedCount = 0
+        const currentSet = this.activeDirectFanouts.get(input.sessionId)
+        currentSet?.delete(fanoutOwner)
+        if (currentSet && currentSet.size === 0) this.activeDirectFanouts.delete(input.sessionId)
+      }
+      if (started.created && directFanoutBatchId && fanoutController) {
+        const sessionOwners =
+          this.activeDirectFanouts.get(input.sessionId) ?? new Set<DirectFanoutOwner>()
+        this.activeDirectFanouts.set(input.sessionId, sessionOwners)
+        fanoutOwner = {
+          sessionId: input.sessionId,
+          batchId: directFanoutBatchId,
+          controller: fanoutController,
+          pendingUnlaunchedCount: pendingTargets.length,
+          completion: Promise.resolve(),
+        }
+        sessionOwners.add(fanoutOwner)
+      }
       try {
         if (started.supersededDelegations && effectiveRoleConfig.roleId === LEAD_ROLE_ID)
           prompt.supersededDelegations = started.supersededDelegations
@@ -1935,44 +1995,41 @@ export class SendAndSteerCoordinator {
         }
       } catch (execError) {
         handoffFirstSlot?.release()
-        if (started.created) {
-          failUnstartedRunBestEffort(
-            this.core,
-            started.run.id,
-            execError,
-            'Execution failed to start.',
-            'run_start_failed',
-          )
-          if (primary)
-            this.core.contextBroker.reportFanoutFailure(
-              started.run,
-              primary.targetOrdinal,
-              'execute',
+        try {
+          if (started.created) {
+            failUnstartedRunBestEffort(
+              this.core,
+              started.run.id,
               execError,
+              'Execution failed to start.',
+              'run_start_failed',
             )
-          noteLocalTelemetryDirectFanoutPreExecFailure(
-            () => this.core.conversations.findRun(started.run.id),
-            started.run,
-            !pendingTargets.length,
-          )
+            if (primary)
+              this.core.contextBroker.reportFanoutFailure(
+                started.run,
+                primary.targetOrdinal,
+                'execute',
+                execError,
+              )
+            noteLocalTelemetryDirectFanoutPreExecFailure(
+              () => this.core.conversations.findRun(started.run.id),
+              started.run,
+              !pendingTargets.length,
+            )
+          }
+          if (!started.created || !pendingTargets.length) {
+            removeFanoutOwner()
+            throw execError
+          }
+          firstFailure = execError
+          firstFanoutSlot?.release()
+          firstFanoutSlot = undefined
+        } catch (cleanupError) {
+          removeFanoutOwner()
+          throw cleanupError
         }
-        if (!started.created || !pendingTargets.length) throw execError
-        firstFailure = execError
-        firstFanoutSlot?.release()
-        firstFanoutSlot = undefined
       }
-      if (started.created && directFanoutBatchId) {
-        const fanoutController = new AbortController()
-        const sessionOwners =
-          this.activeDirectFanouts.get(input.sessionId) ?? new Set<DirectFanoutOwner>()
-        this.activeDirectFanouts.set(input.sessionId, sessionOwners)
-        const fanoutOwner: DirectFanoutOwner = {
-          sessionId: input.sessionId,
-          batchId: directFanoutBatchId,
-          controller: fanoutController,
-          completion: Promise.resolve(),
-        }
-        sessionOwners.add(fanoutOwner)
+      if (started.created && directFanoutBatchId && fanoutOwner && fanoutController) {
         // The committed batch now owns cancellation and capacity, including a failed primary.
         if (preparing?.controller === controller)
           this.core.preparingSends.delete(input.clientMessageId)
@@ -1980,7 +2037,9 @@ export class SendAndSteerCoordinator {
         const isFanoutStopped = (): boolean =>
           fanoutController.signal.aborted || this.core.disposed || this.core.gate.nativeQuitSealed()
         let launched = !firstFailure
-        fanoutOwner.completion = (async () => {
+        const activeOwner = fanoutOwner
+        activeOwner.completion = (async () => {
+          let exitedWithUncreatedTargets = false
           const sleepBounded = (): Promise<void> =>
             sleepWithAbortSignal(250, fanoutController.signal)
           const waitForCapacity = async (
@@ -2028,9 +2087,15 @@ export class SendAndSteerCoordinator {
               try {
                 // oxlint-disable-next-line no-await-in-loop -- Preserve admission order and the foreground reserve.
                 slot = await waitForCapacity(role)
-                if (!slot) break
+                if (!slot) {
+                  exitedWithUncreatedTargets = true
+                  break
+                }
                 admitted = true
-                if (isFanoutStopped()) break
+                if (isFanoutStopped()) {
+                  exitedWithUncreatedTargets = true
+                  break
+                }
                 stage = 'create_run'
                 const sibling = this.core.conversations.beginDirectFanoutSiblingRun({
                   sessionId: input.sessionId,
@@ -2049,6 +2114,10 @@ export class SendAndSteerCoordinator {
                   handoffSourceRefs: handoff.sourceRefs,
                 })
                 run = sibling.run
+                activeOwner.pendingUnlaunchedCount = Math.max(
+                  0,
+                  activeOwner.pendingUnlaunchedCount - 1,
+                )
                 stage = 'publish'
                 this.core.publish(sibling.patch)
                 stage = 'sandbox'
@@ -2074,6 +2143,13 @@ export class SendAndSteerCoordinator {
                   admittedSibling.resolve()
                 }
               } catch (error) {
+                if (!run) {
+                  activeOwner.pendingUnlaunchedCount = Math.max(
+                    0,
+                    activeOwner.pendingUnlaunchedCount - 1,
+                  )
+                  exitedWithUncreatedTargets = true
+                }
                 this.core.contextBroker.reportFanoutFailure(
                   run ?? {
                     sessionId: input.sessionId,
@@ -2104,12 +2180,29 @@ export class SendAndSteerCoordinator {
               }
               pendingTargets.shift()
             }
+            if (pendingTargets.length > 0) exitedWithUncreatedTargets = true
           } finally {
             pendingTargets.length = 0
-            const currentSet = this.activeDirectFanouts.get(input.sessionId)
-            currentSet?.delete(fanoutOwner)
-            if (currentSet && currentSet.size === 0)
-              this.activeDirectFanouts.delete(input.sessionId)
+            if (fanoutController.signal.aborted) {
+              this.markDirectFanoutAborted(input.sessionId, directFanoutBatchId)
+            }
+            removeFanoutOwner()
+            if (
+              exitedWithUncreatedTargets &&
+              !fanoutController.signal.aborted &&
+              !this.core.disposed &&
+              !this.core.gate.nativeQuitSealed()
+            ) {
+              try {
+                this.core.publish(
+                  this.core.conversations.metadataPatch(input.sessionId, {
+                    fanoutBatchId: directFanoutBatchId,
+                  }),
+                )
+              } catch {
+                // Best-effort settlement notification refresh after pre-create fan-out exit.
+              }
+            }
             if (!this.core.disposed) this.core.collaboration.schedulePendingRoutedContinuations()
             if (!this.core.disposed && !this.core.gate.nativeQuitSealed())
               noteLocalTelemetryDirectFanoutLaunchDone(input.sessionId, directFanoutBatchId)
@@ -2118,7 +2211,7 @@ export class SendAndSteerCoordinator {
         if (firstFailure) {
           // Return the durable receipt once a sibling launches or admission is still queued.
           const finished = await Promise.race([
-            fanoutOwner.completion.then(() => true),
+            activeOwner.completion.then(() => true),
             admittedSibling.promise,
             sleepWithAbortSignal(250, fanoutController.signal),
           ])

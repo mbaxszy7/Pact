@@ -2366,7 +2366,11 @@ export class ConversationRuntimeCore {
           !this.disposed &&
           !this.gate.nativeQuitSealed()
         ) {
-          notificationEvents = this.notificationProjector.observe(patch, false)
+          notificationEvents = this.notificationProjector.observe(
+            patch,
+            false,
+            this.liveProjection.notificationObserveContext(patch),
+          )
         }
         boundConversationPatchToBudget(patch)
       }

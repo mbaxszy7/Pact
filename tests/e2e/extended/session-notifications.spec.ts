@@ -525,3 +525,191 @@ test('macOS Dock badge tracks unconfirmed background notifications and hands off
     await fixture.dispose()
   }
 })
+
+test('suppresses intermediate delegated specialist completions and notifies on delegation approval and final Lead synthesis', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'delegation',
+    claudeConversation: 'delegation',
+  })
+  const projectDir = await fixture.createProjectDirectory('delegation-notify-e2e', false)
+  const db = await PactDatabase.open({
+    filePath: fixture.databaseFile,
+    migrationsFolder: resolve(import.meta.dirname, '../../../packages/persistence/drizzle'),
+  })
+  const projectId = randomUUID()
+  const delegationSessionId = randomUUID()
+  const otherSessionId = randomUUID()
+  const createdAt = new Date().toISOString()
+  const workerRole = {
+    id: randomUUID(),
+    slug: 'worker',
+    isBuiltin: false,
+    displayName: 'Worker',
+    specialty: 'Writable Codex worker',
+    capability: 'write' as const,
+    agentId: 'codex' as const,
+    model: null,
+    effort: null,
+    speed: 'native' as const,
+    instructions: '',
+    writeScope: [] as string[],
+    position: 1,
+  }
+  const perfRole = {
+    id: randomUUID(),
+    slug: 'perf',
+    isBuiltin: false,
+    displayName: 'Perf',
+    specialty: 'Read-only performance specialist',
+    capability: 'read_only' as const,
+    agentId: 'claude' as const,
+    model: null,
+    effort: null,
+    speed: 'native' as const,
+    instructions: '',
+    writeScope: [] as string[],
+    position: 2,
+  }
+  try {
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Delegation Notify Project',
+      directoryPath: projectDir,
+      kind: 'directory',
+      createdAt,
+    })
+    db.sessionRepository.create(
+      { id: delegationSessionId, projectId, title: 'Delegation Alpha', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude'), workerRole, perfRole],
+      },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+    db.sessionRepository.create(
+      { id: otherSessionId, projectId, title: 'Other Beta', createdAt },
+      {
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      },
+      null,
+      undefined,
+      undefined,
+      { titleSource: 'user' },
+    )
+  } finally {
+    db.close()
+  }
+
+  const app = await fixture.launch()
+  try {
+    const page = await app.firstWindow()
+    await focusElectronWindow(app, page)
+
+    // Record every [data-session-reminder] card that ever renders so same-session coalescing
+    // cannot mask a premature "Finished" reminder before needs_input or final Lead synthesis.
+    await page.evaluate(() => {
+      const observed: Array<{ category: string; metadata: string }> = []
+      const capture = () => {
+        for (const el of document.querySelectorAll('[data-session-reminder]')) {
+          const category = el.getAttribute('data-session-reminder') ?? ''
+          const metadata = el.querySelectorAll('p')[1]?.textContent?.trim() ?? ''
+          const last = observed.at(-1)
+          if (!last || last.category !== category || last.metadata !== metadata) {
+            observed.push({ category, metadata })
+          }
+        }
+      }
+      const observer = new MutationObserver(capture)
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+      })
+      Reflect.set(window, 'pactObservedReminders', observed)
+      capture()
+    })
+
+    // 1. Trigger a write delegation in Delegation Alpha, then immediately switch to Other Beta.
+    //    Pre-delegation Lead turn MUST NOT raise completed; awaiting_approval MUST raise needs_input!
+    await page.getByRole('button', { name: 'Delegation Alpha', exact: true }).click()
+    const composer = page.getByRole('combobox', { name: 'Message', exact: true })
+    await expect(composer).toBeEnabled({ timeout: 30_000 })
+    await composer.fill('[delegate:worker|chain:1|write_file:notify-e2e.txt]')
+    await composer.press('Enter')
+
+    await page.getByRole('button', { name: 'Other Beta', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Other Beta', exact: true })).toBeVisible()
+
+    const needsCard = page.locator('[data-session-reminder="needs_input"]')
+    await expect(needsCard).toBeVisible({ timeout: 45_000 })
+    await expect(needsCard).toContainText('Delegation Alpha')
+    // Exact metadata line proves zero secondaryCategory " · Finished" coalescing occurred!
+    await expect(needsCard.locator('p').nth(1)).toHaveText('Codex · Needs your input')
+    await expect(needsCard).not.toContainText('Finished')
+    await expect(page.locator('[data-session-reminder="completed"]')).toHaveCount(0)
+
+    const readObservedReminders = async (): Promise<
+      Array<{ category: string; metadata: string }>
+    > =>
+      await page.evaluate(() => {
+        const raw: unknown = Reflect.get(window, 'pactObservedReminders')
+        if (!Array.isArray(raw)) return []
+        return raw.map((item: unknown) => ({
+          category: String(
+            item && typeof item === 'object' ? (Reflect.get(item, 'category') ?? '') : '',
+          ),
+          metadata: String(
+            item && typeof item === 'object' ? (Reflect.get(item, 'metadata') ?? '') : '',
+          ),
+        }))
+      })
+
+    const step1Reminders = await readObservedReminders()
+    expect(step1Reminders.some((item) => item.category === 'completed')).toBe(false)
+    expect(step1Reminders.some((item) => item.metadata.includes('Finished'))).toBe(false)
+
+    // 2. View Session -> approve @worker -> switch immediately back to Other Beta.
+    //    The @worker (Codex) specialist finishing MUST NOT emit "Codex · Finished";
+    //    only the final Lead synthesis (Claude Code) emits "Claude Code · Finished"!
+    await needsCard.getByRole('button', { name: 'View Session', exact: true }).click()
+    await expect(needsCard).toHaveCount(0)
+
+    await page.evaluate(() => {
+      const raw: unknown = Reflect.get(window, 'pactObservedReminders')
+      if (Array.isArray(raw)) raw.length = 0
+    })
+
+    const approvalBar = page.locator('[data-pact-delegation-bar="write_non_git"]')
+    await expect(approvalBar).toBeVisible({ timeout: 30_000 })
+    await approvalBar.getByRole('button', { name: 'Allow once without Undo', exact: true }).click()
+
+    await page.getByRole('button', { name: 'Other Beta', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Other Beta', exact: true })).toBeVisible()
+
+    const completedCard = page.locator('[data-session-reminder="completed"]')
+    await expect(completedCard).toBeVisible({ timeout: 60_000 })
+    await expect(completedCard).toContainText('Delegation Alpha')
+    // Exact metadata line proves @worker ("Codex · Finished") never raised and coalesced into secondaryCategory!
+    await expect(completedCard.locator('p').nth(1)).toHaveText('Claude Code · Finished')
+
+    const step2Reminders = await readObservedReminders()
+    expect(step2Reminders).toEqual([{ category: 'completed', metadata: 'Claude Code · Finished' }])
+
+    await completedCard.getByRole('button', { name: 'View Session', exact: true }).click()
+    await expect(completedCard).toHaveCount(0)
+    await expect(page.locator('article[data-pact-speaker="claude"]').last()).toContainText(
+      'Lead synthesized @worker (1/1):',
+      { timeout: 30_000 },
+    )
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})

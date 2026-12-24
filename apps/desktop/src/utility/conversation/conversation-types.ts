@@ -886,6 +886,7 @@ export interface DirectFanoutOwner {
   readonly sessionId: string
   readonly batchId: string
   readonly controller: AbortController
+  pendingUnlaunchedCount: number
   completion: Promise<void>
 }
 

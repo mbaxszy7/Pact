@@ -118,6 +118,7 @@ import * as roleDelegationResumeQueries from './conversation-repository/role-del
 import * as runLifecycleQueries from './conversation-repository/run-lifecycle-queries.js'
 import { TaskControlQueries } from './conversation-repository/task-control-queries.js'
 import * as usageQueries from './conversation-repository/usage-queries.js'
+import * as workLogAndDelegationQueries from './conversation-repository/work-log-and-delegation-queries.js'
 import * as workflowPlanQueries from './conversation-repository/workflow-plan-queries.js'
 import { WorkspaceWriteLeaseQueries } from './conversation-repository/workspace-write-lease-queries.js'
 import {
@@ -2406,5 +2407,11 @@ export class ConversationRepository extends ConversationContextReader {
   /** Runs a synchronous SQLite transaction across repositories sharing this database connection. */
   runAtomic<T>(fn: () => T): T {
     return this.host.database.transaction(() => fn())
+  }
+  readSessionNotificationFacts(
+    sessionId: string,
+    options?: workLogAndDelegationQueries.ReadSessionNotificationFactsOptions,
+  ): workLogAndDelegationQueries.SessionNotificationFacts {
+    return workLogAndDelegationQueries.readSessionNotificationFacts(this.host, sessionId, options)
   }
 }

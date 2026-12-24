@@ -4,6 +4,7 @@ import {
   buildBoundedFanoutBatchProjection,
   fanoutTerminationReason,
   isConcurrentReadDelegation,
+  isConfirmedUnstartedRunFields,
   CONVERSATION_PAGE_ITEMS,
   LEAD_ROLE_ID,
   MAX_DELEGATION_PATCH_ITEMS,
@@ -19,6 +20,7 @@ import {
   type FanoutBatchProjection,
   type FanoutMemberProjection,
   type RoleDelegationSummary,
+  type RuntimeAgentId,
   type WorkLogSegmentSummary,
   type WriteApprovalGrant,
 } from '@pact/contracts'
@@ -34,6 +36,7 @@ import {
   roleDelegations,
 } from '../schema/index.js'
 import { collaboration } from './collaboration-document-queries.js'
+import { storedApprovalPrompt } from './delegation-approval-prompt.js'
 import { ordinaryLiveParent } from './delegation-background.js'
 import { triageProjection } from './incremental-triage-queries.js'
 import {
@@ -969,5 +972,300 @@ export function attachFittedActiveBatchPageDelegations(
       break
     }
     options.admittedPageDelegationIds.add(id)
+  }
+}
+
+export interface SessionNotificationDelegationPromptFact {
+  readonly delegationId: string
+  readonly promptKey: string
+  readonly agentId: RuntimeAgentId
+}
+
+export interface SessionNotificationResumeFailureFact {
+  readonly key: string
+  readonly reason: string | null
+  readonly agentId: RuntimeAgentId
+}
+
+export interface SessionNotificationDirectFanoutFact {
+  readonly batchId: string
+  readonly hasUnsettledMember: boolean
+  readonly hasAbnormalFailure: boolean
+  readonly allUserStopped: boolean
+  readonly hasUserStoppedMember: boolean
+  readonly hasCompletedMember: boolean
+  readonly agentId: RuntimeAgentId | undefined
+}
+
+export interface SessionNotificationFacts {
+  readonly hasExecutableDelegationWork: boolean
+  readonly awaitingUserPrompts: readonly SessionNotificationDelegationPromptFact[]
+  readonly resumeFailure: SessionNotificationResumeFailureFact | undefined
+  readonly delegatedParentRunIds: ReadonlySet<string>
+  readonly pendingRevertResumeRunIds: ReadonlySet<string>
+  readonly latestRunIsInternalSubRun: boolean
+  readonly directFanoutBatches: ReadonlyMap<string, SessionNotificationDirectFanoutFact>
+}
+
+export interface ReadSessionNotificationFactsOptions {
+  readonly candidateParentRunIds?: readonly string[] | undefined
+  readonly candidateUnstartedResumeRunIds?: readonly string[] | undefined
+  readonly checkLatestRunId?: string | undefined
+  readonly directFanoutBatchIds?: readonly string[] | undefined
+}
+
+/**
+ * Bounded index-backed read of delegation and direct multi-role fan-out facts for
+ * Utility-local Session notification projection (immune to 64 KiB patch shedding and
+ * the 4-item header delegation cap).
+ */
+export function readSessionNotificationFacts(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  options?: ReadSessionNotificationFactsOptions,
+): SessionNotificationFacts {
+  const db = repo.database
+
+  const promptRows = db.all<{
+    id: string
+    approvalPromptJson: string | null
+    targetAgentId: RuntimeAgentId
+  }>(sql`
+    SELECT
+      id,
+      approval_prompt_json AS approvalPromptJson,
+      target_agent_id AS targetAgentId
+    FROM role_delegations INDEXED BY role_delegations_session_status_created_idx
+    WHERE session_id = ${sessionId}
+      AND status = 'awaiting_approval'
+      AND resume_claimed_at IS NULL
+    ORDER BY created_at ASC, id ASC
+    LIMIT 32
+  `)
+  const awaitingUserPrompts: SessionNotificationDelegationPromptFact[] = promptRows.map((row) => {
+    const prompt = storedApprovalPrompt(row.approvalPromptJson)
+    return {
+      delegationId: row.id,
+      promptKey: prompt?.promptId ? `${row.id}:${prompt.promptId}` : `${row.id}:clar`,
+      agentId: row.targetAgentId,
+    }
+  })
+
+  const hasExecutableDelegationWork = Boolean(
+    db.get(sql`
+      SELECT 1
+      FROM role_delegations INDEXED BY role_delegations_executable_idx
+      WHERE (
+        status IN ('queued_on_turn', 'approved', 'running')
+        OR (status IN ('completed', 'declined', 'failed') AND resume_claimed_at IS NULL)
+      )
+        AND session_id = ${sessionId}
+        AND (
+          (
+            status IN ('queued_on_turn', 'approved', 'running')
+            AND (
+              clarification_json IS NULL
+              OR coalesce(json_extract(clarification_json, '$.status'), '') <> 'pending_user'
+            )
+          )
+          OR (
+            status IN ('completed', 'declined', 'failed')
+            AND resume_claimed_at IS NULL
+            AND resume_failed_at IS NULL
+          )
+        )
+      LIMIT 1
+    `),
+  )
+
+  const resumeFailureRow = db.get<{
+    id: string
+    fanoutBatchId: string | null
+    targetAgentId: RuntimeAgentId
+    resumeFailedAt: string
+    resumeFailureReason: string | null
+    parentAgentId: RuntimeAgentId | null
+  }>(sql`
+    SELECT
+      d.id,
+      d.fanout_batch_id AS fanoutBatchId,
+      d.target_agent_id AS targetAgentId,
+      d.resume_failed_at AS resumeFailedAt,
+      d.resume_failure_reason AS resumeFailureReason,
+      p.agent_id AS parentAgentId
+    FROM role_delegations d INDEXED BY role_delegations_session_resume_failed_idx
+    LEFT JOIN agent_runs p ON p.id = d.parent_run_id
+    WHERE d.session_id = ${sessionId}
+      AND d.resume_failed_at IS NOT NULL
+      AND d.resume_lead_run_id IS NULL
+      AND d.status IN ('completed', 'declined', 'failed')
+    ORDER BY d.updated_at DESC, d.id DESC
+    LIMIT 1
+  `)
+  const resumeFailure: SessionNotificationResumeFailureFact | undefined = resumeFailureRow
+    ? {
+        key: `${resumeFailureRow.fanoutBatchId ?? resumeFailureRow.id}:${resumeFailureRow.resumeFailedAt}`,
+        reason: resumeFailureRow.resumeFailureReason,
+        agentId: resumeFailureRow.parentAgentId ?? resumeFailureRow.targetAgentId,
+      }
+    : undefined
+
+  const delegatedParentRunIds = new Set<string>()
+  const uniqueParents = options?.candidateParentRunIds
+    ? [...new Set(options.candidateParentRunIds)].slice(0, 8)
+    : []
+  if (uniqueParents.length > 0) {
+    const parentRows = db.all<{ parentRunId: string }>(sql`
+      SELECT DISTINCT parent_run_id AS parentRunId
+      FROM role_delegations INDEXED BY role_delegations_session_parent_ordinal_idx
+      WHERE session_id = ${sessionId}
+        AND parent_run_id IN (${sql.join(
+          uniqueParents.map((id) => sql`${id}`),
+          sql`, `,
+        )})
+        AND status <> 'cancelled'
+    `)
+    for (const row of parentRows) delegatedParentRunIds.add(row.parentRunId)
+
+    const triageLeadRows = db.all<{ leadRunId: string }>(sql`
+      SELECT DISTINCT lead_run_id AS leadRunId
+      FROM incremental_triages INDEXED BY triage_batch_attempt
+      WHERE session_id = ${sessionId}
+        AND lead_run_id IN (${sql.join(
+          uniqueParents.map((id) => sql`${id}`),
+          sql`, `,
+        )})
+    `)
+    for (const row of triageLeadRows) delegatedParentRunIds.add(row.leadRunId)
+  }
+
+  let latestRunIsInternalSubRun = false
+  const directBatchIds = new Set<string>(options?.directFanoutBatchIds ?? [])
+  const unstartedResumeIds = new Set<string>(options?.candidateUnstartedResumeRunIds ?? [])
+  if (options?.checkLatestRunId) {
+    const latestRow = db.get<{
+      id: string
+      delegationId: string | null
+      fanoutBatchId: string | null
+      runPurpose: string
+      status: string
+      failureKind: string | null
+      dispatchPhase: string | null
+      nativeEffectsState: string | null
+      nativeEffectsReason: string | null
+      nativeTurnId: string | null
+      nativeOutcome: string | null
+    }>(sql`
+      SELECT
+        id,
+        delegation_id AS delegationId,
+        fanout_batch_id AS fanoutBatchId,
+        run_purpose AS runPurpose,
+        status,
+        failure_kind AS failureKind,
+        dispatch_phase AS dispatchPhase,
+        native_effects_state AS nativeEffectsState,
+        native_effects_reason AS nativeEffectsReason,
+        native_turn_id AS nativeTurnId,
+        native_outcome AS nativeOutcome
+      FROM agent_runs
+      WHERE id = ${options.checkLatestRunId}
+        AND session_id = ${sessionId}
+      LIMIT 1
+    `)
+    if (latestRow) {
+      latestRunIsInternalSubRun =
+        latestRow.delegationId !== null ||
+        latestRow.runPurpose === 'delegated_specialist' ||
+        latestRow.runPurpose === 'delegation_clarification' ||
+        latestRow.runPurpose === 'incremental_triage'
+      if (!latestRunIsInternalSubRun && latestRow.fanoutBatchId !== null) {
+        directBatchIds.add(latestRow.fanoutBatchId)
+      }
+      if (
+        latestRow.runPurpose === 'delegation_synthesis' &&
+        isConfirmedUnstartedRunFields(latestRow, true)
+      ) {
+        unstartedResumeIds.add(latestRow.id)
+      }
+    }
+  }
+
+  const pendingRevertResumeRunIds = new Set<string>()
+  const uniqueUnstartedResumes = [...unstartedResumeIds].slice(0, 8)
+  if (uniqueUnstartedResumes.length > 0) {
+    const revertRows = db.all<{ runId: string }>(sql`
+      SELECT DISTINCT resume_lead_run_id AS runId
+      FROM role_delegations INDEXED BY role_delegations_resume_ordinal_idx
+      WHERE resume_lead_run_id IS NOT NULL
+        AND resume_lead_run_id IN (${sql.join(
+          uniqueUnstartedResumes.map((id) => sql`${id}`),
+          sql`, `,
+        )})
+        AND session_id = ${sessionId}
+    `)
+    for (const row of revertRows) pendingRevertResumeRunIds.add(row.runId)
+  }
+
+  const directFanoutBatches = new Map<string, SessionNotificationDirectFanoutFact>()
+  for (const batchId of [...directBatchIds].slice(0, 4)) {
+    const memberRows = db.all<{
+      agentId: RuntimeAgentId
+      status: string
+      failureKind: string | null
+      nativeEffectsState: string | null
+    }>(sql`
+      SELECT
+        agent_id AS agentId,
+        status,
+        failure_kind AS failureKind,
+        native_effects_state AS nativeEffectsState
+      FROM agent_runs INDEXED BY agent_runs_fanout_batch_idx
+      WHERE session_id = ${sessionId}
+        AND fanout_batch_id = ${batchId}
+        AND fanout_batch_id IS NOT NULL
+        AND delegation_id IS NULL
+        AND run_purpose = 'ordinary'
+        AND fork_source_run_id IS NULL
+        AND control_disposition <> 'abandoned'
+      LIMIT 32
+    `)
+    if (memberRows.length === 0) continue
+    const distinctAgents = new Set(memberRows.map((row) => row.agentId))
+    directFanoutBatches.set(batchId, {
+      batchId,
+      hasUnsettledMember: memberRows.some(
+        (row) =>
+          row.status === 'starting' ||
+          row.status === 'running' ||
+          row.status === 'recovering' ||
+          row.nativeEffectsState === 'pending' ||
+          row.nativeEffectsState === 'unknown',
+      ),
+      hasAbnormalFailure: memberRows.some(
+        (row) =>
+          (row.status === 'failed' || row.status === 'interrupted') &&
+          row.failureKind !== 'user_stopped' &&
+          row.failureKind !== 'lead_cancelled',
+      ),
+      allUserStopped: memberRows.every(
+        (row) => row.failureKind === 'user_stopped' || row.failureKind === 'lead_cancelled',
+      ),
+      hasUserStoppedMember: memberRows.some(
+        (row) => row.failureKind === 'user_stopped' || row.failureKind === 'lead_cancelled',
+      ),
+      hasCompletedMember: memberRows.some((row) => row.status === 'completed'),
+      agentId: distinctAgents.size === 1 ? memberRows[0]!.agentId : undefined,
+    })
+  }
+
+  return {
+    hasExecutableDelegationWork,
+    awaitingUserPrompts,
+    resumeFailure,
+    delegatedParentRunIds,
+    pendingRevertResumeRunIds,
+    latestRunIsInternalSubRun,
+    directFanoutBatches,
   }
 }
