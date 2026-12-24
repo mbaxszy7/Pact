@@ -762,9 +762,36 @@ describe('Module 2: Multi-reason Preparing Lifecycle & sendTiming Diagnostics (R
       expect(firstRunPatch?.runs.find((r) => r.id === runId)?.preparing).toBe(true)
 
       await enteredRun
+      const patchIndexBeforeRelease = publishedPatches.length
       releaseRun()
       await h.waitForIdle()
       expect(await h.isRunPreparingViaLoad(runId)).toBe(false)
+
+      // R04: turn.started must clear `preparing` atomically inside its own published patch with
+      // zero preceding standalone `runs`-only orphan patch clearing `preparing` first.
+      const postReleaseRunPatches = publishedPatches
+        .slice(patchIndexBeforeRelease)
+        .filter((patch) => patch.runs.some((r) => r.id === runId))
+      expect(postReleaseRunPatches.length).toBeGreaterThan(0)
+      const firstClearedIdx = postReleaseRunPatches.findIndex(
+        (patch) => patch.runs.find((r) => r.id === runId)?.preparing !== true,
+      )
+      expect(firstClearedIdx).toBe(0)
+      const firstClearedPatch = postReleaseRunPatches[0]!
+      const clearedRun = firstClearedPatch.runs.find((r) => r.id === runId)
+      expect(clearedRun?.preparing).not.toBe(true)
+      // Verify the patch that cleared `preparing` is the turn.started lifecycle patch (not a separate pre-patch).
+      const duplicateSameStateFollowup =
+        postReleaseRunPatches.length > 1 &&
+        postReleaseRunPatches[0]!.messages.length === 0 &&
+        postReleaseRunPatches[0]!.activities.length === 0 &&
+        postReleaseRunPatches[1]!.messages.length === 0 &&
+        postReleaseRunPatches[1]!.activities.length === 0 &&
+        postReleaseRunPatches[0]!.runs.find((r) => r.id === runId)?.status ===
+          postReleaseRunPatches[1]!.runs.find((r) => r.id === runId)?.status &&
+        postReleaseRunPatches[0]!.runs.find((r) => r.id === runId)?.preparing ===
+          postReleaseRunPatches[1]!.runs.find((r) => r.id === runId)?.preparing
+      expect(duplicateSameStateFollowup).toBe(false)
 
       // Synchronous execute() throw must immediately clear preparingRunIds so no slot leaks.
       const patchCountBeforeFail = publishedPatches.length

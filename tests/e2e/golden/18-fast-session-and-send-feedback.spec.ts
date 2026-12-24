@@ -280,12 +280,18 @@ test('Multi-CLI Turn 1 & Turn 2 E2E: claude, codex, and agy keep Agent response 
               minAfterAppear: Number.POSITIVE_INFINITY,
               maxAfterAppear: 0,
               remountCount: 0,
+              bubbleRemountCount: 0,
+              crestRemountCount: 0,
+              spinnerSvgRemountCount: 0,
               sawPreparingLabel: false,
               foreignSpeakerCount: 0,
               samples: 0,
               stopped: false,
             }
             let trackedReplyEl: Element | undefined
+            let trackedBubbleEl: Element | undefined
+            let trackedCrestEl: Element | undefined
+            let trackedSpinnerSvgEl: Element | undefined
             const sample = () => {
               state.samples += 1
               const articles = Array.from(document.querySelectorAll('article[data-pact-speaker]'))
@@ -309,11 +315,18 @@ test('Multi-CLI Turn 1 & Turn 2 E2E: claude, codex, and agy keep Agent response 
               }
               if (speakerCount >= baseline + 1) {
                 const currentReplyEl = speakerEls[baseline]
+                const currentBubbleEl = currentReplyEl?.querySelector('[data-pact-message-bubble]')
+                const currentCrestEl = currentBubbleEl?.querySelector('span')
+                const liveBar = currentReplyEl?.querySelector('[data-pact-live-activity-bar]')
+                const currentSpinnerSvgEl = liveBar?.querySelector('svg.session-activity-spin')
                 if (!state.sawAppear) {
                   state.sawAppear = true
                   state.minAfterAppear = speakerCount
                   state.maxAfterAppear = speakerCount
                   trackedReplyEl = currentReplyEl
+                  trackedBubbleEl = currentBubbleEl ?? undefined
+                  trackedCrestEl = currentCrestEl ?? undefined
+                  trackedSpinnerSvgEl = currentSpinnerSvgEl ?? undefined
                 } else {
                   if (speakerCount < state.minAfterAppear) state.minAfterAppear = speakerCount
                   if (speakerCount > state.maxAfterAppear) state.maxAfterAppear = speakerCount
@@ -324,8 +337,35 @@ test('Multi-CLI Turn 1 & Turn 2 E2E: claude, codex, and agy keep Agent response 
                     state.remountCount += 1
                     trackedReplyEl = currentReplyEl
                   }
+                  if (
+                    trackedBubbleEl &&
+                    (!trackedBubbleEl.isConnected || currentBubbleEl !== trackedBubbleEl)
+                  ) {
+                    state.bubbleRemountCount += 1
+                    trackedBubbleEl = currentBubbleEl ?? undefined
+                  } else if (!trackedBubbleEl && currentBubbleEl) {
+                    trackedBubbleEl = currentBubbleEl
+                  }
+                  if (
+                    trackedCrestEl &&
+                    (!trackedCrestEl.isConnected || currentCrestEl !== trackedCrestEl)
+                  ) {
+                    state.crestRemountCount += 1
+                    trackedCrestEl = currentCrestEl ?? undefined
+                  } else if (!trackedCrestEl && currentCrestEl) {
+                    trackedCrestEl = currentCrestEl
+                  }
+                  if (currentSpinnerSvgEl) {
+                    if (
+                      trackedSpinnerSvgEl &&
+                      (!trackedSpinnerSvgEl.isConnected ||
+                        currentSpinnerSvgEl !== trackedSpinnerSvgEl)
+                    ) {
+                      state.spinnerSvgRemountCount += 1
+                    }
+                    trackedSpinnerSvgEl = currentSpinnerSvgEl
+                  }
                 }
-                const liveBar = currentReplyEl?.querySelector('[data-pact-live-activity-bar]')
                 if (liveBar && /Preparing/u.test(liveBar.textContent ?? '')) {
                   state.sawPreparingLabel = true
                 }
@@ -402,6 +442,9 @@ test('Multi-CLI Turn 1 & Turn 2 E2E: claude, codex, and agy keep Agent response 
             minAfterAppear: Number(Reflect.get(result, 'minAfterAppear')),
             maxAfterAppear: Number(Reflect.get(result, 'maxAfterAppear')),
             remountCount: Number(Reflect.get(result, 'remountCount')),
+            bubbleRemountCount: Number(Reflect.get(result, 'bubbleRemountCount')),
+            crestRemountCount: Number(Reflect.get(result, 'crestRemountCount')),
+            spinnerSvgRemountCount: Number(Reflect.get(result, 'spinnerSvgRemountCount')),
             sawPreparingLabel: Boolean(Reflect.get(result, 'sawPreparingLabel')),
             foreignSpeakerCount: Number(Reflect.get(result, 'foreignSpeakerCount')),
             samples: Number(Reflect.get(result, 'samples')),
@@ -432,6 +475,18 @@ test('Multi-CLI Turn 1 & Turn 2 E2E: claude, codex, and agy keep Agent response 
         expect(
           report.remountCount,
           `${entry.agentId} turn ${turn}: reply DOM element unmounted/remounted mid-turn`,
+        ).toBe(0)
+        expect(
+          report.bubbleRemountCount,
+          `${entry.agentId} turn ${turn}: [data-pact-message-bubble] unmounted/remounted mid-turn`,
+        ).toBe(0)
+        expect(
+          report.crestRemountCount,
+          `${entry.agentId} turn ${turn}: speaker crest unmounted/remounted mid-turn`,
+        ).toBe(0)
+        expect(
+          report.spinnerSvgRemountCount,
+          `${entry.agentId} turn ${turn}: live activity spinner SVG unmounted/remounted mid-turn`,
         ).toBe(0)
         if (entry.agentId === 'agy' && turn === 2) {
           expect(

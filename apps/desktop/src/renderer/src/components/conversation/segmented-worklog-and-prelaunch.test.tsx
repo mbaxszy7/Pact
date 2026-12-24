@@ -114,6 +114,54 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     ).toBeTruthy()
   })
 
+  it('R01/R02: LiveActivityBar preserves exact LoaderCircle SVG DOM identity across canExpand=false -> true transition', () => {
+    const runId = crypto.randomUUID()
+    const onToggle = vi.fn<(next: boolean) => void>()
+
+    const { container, rerender } = render(
+      <LocaleProvider>
+        <LiveActivityBar
+          activities={[]}
+          fallbackLabel="Preparing…"
+          agentId="claude"
+          startedAt={now}
+          expanded={false}
+          onToggleExpanded={onToggle}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.querySelector('[data-pact-live-activity-toggle]')).toBeNull()
+    expect(container.querySelector('output')?.textContent).toContain('Preparing…')
+    const spinnerBefore = container.querySelector('svg.session-activity-spin')
+    expect(spinnerBefore).not.toBeNull()
+
+    rerender(
+      <LocaleProvider>
+        <LiveActivityBar
+          activities={[
+            makeActivity({
+              runId,
+              agentId: 'claude',
+              kind: 'reasoning',
+              title: 'Reasoning',
+              detail: 'Inspecting git snapshot behavior.',
+              status: 'running',
+            }),
+          ]}
+          agentId="claude"
+          startedAt={now}
+          expanded={false}
+          onToggleExpanded={onToggle}
+        />
+      </LocaleProvider>,
+    )
+
+    expect(container.querySelector('[data-pact-live-activity-toggle]')).not.toBeNull()
+    const spinnerAfter = container.querySelector('svg.session-activity-spin')
+    expect(spinnerAfter).toBe(spinnerBefore)
+  })
+
   it('R12: LiveActivityBar switches from completed tool to Thinking… or fallbackLabel/Working… without sticking on finished tools', () => {
     const runId = crypto.randomUUID()
     const onToggle = vi.fn<(next: boolean) => void>()
