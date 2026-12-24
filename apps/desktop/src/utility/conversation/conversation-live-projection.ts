@@ -82,17 +82,22 @@ export class ConversationLiveProjection {
     this.projectedLiveBackgroundQueuedHint.clear()
   }
 
+  hasPreparingReason(runId: string, reason: PreparingReason): boolean {
+    return Boolean(this.preparingRunIds.get(runId)?.reasons.has(reason))
+  }
+
   setRunPreparing(
     sessionId: string,
     runId: string,
     preparing: boolean,
     reason: PreparingReason,
+    options?: { readonly publish?: boolean },
   ): void {
     const entry = this.preparingRunIds.get(runId)
     if (entry && entry.sessionId !== sessionId) return
     if (!preparing) {
       if (entry?.reasons.delete(reason) && entry.reasons.size === 0) {
-        this.clearRunPreparing(sessionId, runId)
+        this.clearRunPreparing(sessionId, runId, options)
       }
       return
     }
@@ -107,13 +112,21 @@ export class ConversationLiveProjection {
       this.preparingRunIds.delete(oldest)
     }
     this.preparingRunIds.set(runId, { sessionId, reasons: new Set([reason]) })
-    this.publishPreparingChange(sessionId, runId)
+    if (options?.publish !== false) {
+      this.publishPreparingChange(sessionId, runId)
+    }
   }
 
-  clearRunPreparing(sessionId: string, runId: string): void {
+  clearRunPreparing(
+    sessionId: string,
+    runId: string,
+    options?: { readonly publish?: boolean },
+  ): void {
     if (this.preparingRunIds.get(runId)?.sessionId !== sessionId) return
     this.preparingRunIds.delete(runId)
-    this.publishPreparingChange(sessionId, runId)
+    if (options?.publish !== false) {
+      this.publishPreparingChange(sessionId, runId)
+    }
   }
 
   private publishPreparingChange(sessionId: string, runId: string): void {

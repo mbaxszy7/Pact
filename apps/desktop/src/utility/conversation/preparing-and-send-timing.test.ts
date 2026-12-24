@@ -712,4 +712,80 @@ describe('Module 2: Multi-reason Preparing Lifecycle & sendTiming Diagnostics (R
     expect(attempt).toBe(2)
     expect(await h.isRunPreparingViaLoad(retryRunId)).toBe(false)
   })
+
+  it('R03: started.patch carries preparing=true atomically on first emission without an orphan pre-patch, and cleans up on sync execute failure', async () => {
+    const h = await createConversationHarness()
+    const publishedPatches: ConversationPatch[] = []
+    const unsubscribe = h.core.subscribe((patch) => {
+      publishedPatches.push(patch)
+    })
+    let releaseRun!: () => void
+    const enteredRun = new Promise<void>((resolveRun) => {
+      harnessState.script = () => ({
+        run: async function* (agentId, executorId, runInput) {
+          const nativeId = randomUUID()
+          runInput.host?.lifecycle?.recordExecutor?.(executorId)
+          runInput.host?.lifecycle?.recordDispatch?.('accepted', nativeId, executorId)
+          yield { agentId, type: 'session.started', nativeSessionId: nativeId }
+          resolveRun()
+          await new Promise<void>((done) => {
+            releaseRun = done
+          })
+          yield { agentId, type: 'turn.started', turnId: runInput.runId }
+          yield {
+            agentId,
+            type: 'text.delta',
+            turnId: runInput.runId,
+            outputId: runInput.runId,
+            text: 'Atomic preparing reply',
+          }
+          yield { agentId, type: 'turn.completed', turnId: runInput.runId, outcome: 'completed' }
+          runInput.host?.effects?.reportNativeEffects?.({
+            runId: runInput.runId,
+            generation: runInput.nativeGeneration!,
+            state: 'settled',
+          })
+        },
+      })
+    })
+
+    try {
+      const sent = await h.flow.send(h.makeSendInput('Check atomic preparing'))
+      expect(sent.ok).toBe(true)
+      if (!sent.ok) throw new Error(sent.error.message)
+      const runId = sent.value.runs[0]!.id
+      // Returned started.patch MUST already carry preparing=true on the very first emission!
+      expect(sent.value.runs[0]?.preparing).toBe(true)
+      // First broadcast patch for this run MUST be the user message + run patch, not an orphan metadataPatch.
+      const firstRunPatch = publishedPatches.find((p) => p.runs.some((r) => r.id === runId))
+      expect(firstRunPatch?.messages.some((m) => m.message.role === 'user')).toBe(true)
+      expect(firstRunPatch?.runs.find((r) => r.id === runId)?.preparing).toBe(true)
+
+      await enteredRun
+      releaseRun()
+      await h.waitForIdle()
+      expect(await h.isRunPreparingViaLoad(runId)).toBe(false)
+
+      // Synchronous execute() throw must immediately clear preparingRunIds so no slot leaks.
+      const patchCountBeforeFail = publishedPatches.length
+      const execSpy = vi.spyOn(h.core.executor, 'execute').mockImplementationOnce(() => {
+        throw new Error('simulated sync execute conflict')
+      })
+      try {
+        const failedSend = await h.flow.send(h.makeSendInput('Trigger sync execute failure'))
+        expect(failedSend.ok).toBe(false)
+        const failedRunId = publishedPatches
+          .slice(patchCountBeforeFail)
+          .flatMap((p) => p.runs)
+          .find((r) => r.id !== runId)?.id
+        expect(failedRunId).toBeTruthy()
+        expect(h.core.liveProjection.hasPreparingReason(failedRunId!, 'dispatch')).toBe(false)
+        expect(await h.isRunPreparingViaLoad(failedRunId!)).toBe(false)
+      } finally {
+        execSpy.mockRestore()
+      }
+    } finally {
+      unsubscribe()
+    }
+  })
 })

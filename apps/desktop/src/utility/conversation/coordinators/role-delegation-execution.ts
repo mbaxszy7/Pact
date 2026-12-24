@@ -1264,6 +1264,7 @@ export class RoleDelegationExecution {
           }
 
           let dispatched = false
+          let premarkedPreparing = false
           try {
             const frozenSettings =
               this.host.core.sessions.findSettingsRevision(
@@ -1272,6 +1273,14 @@ export class RoleDelegationExecution {
               ) ?? session.settings
             ticket?.bind(started.run)
             specialistPrompt.delegatedWorkflowSources = started.delegatedWorkflowSources
+            this.host.core.liveProjection.setRunPreparing(
+              started.run.sessionId,
+              started.run.id,
+              true,
+              'dispatch',
+              { publish: false },
+            )
+            premarkedPreparing = true
             this.host.publish(started.patch)
             releaseSlot()
             void this.host.core.executor.execute(
@@ -1282,8 +1291,17 @@ export class RoleDelegationExecution {
               prepared.value.executablePaths,
               adapterReservation,
             )
+            premarkedPreparing = false
             dispatched = true
           } catch (error) {
+            if (premarkedPreparing) {
+              this.host.core.liveProjection.clearRunPreparing(
+                started.run.sessionId,
+                started.run.id,
+                { publish: false },
+              )
+              premarkedPreparing = false
+            }
             if (!dispatched) {
               adapterReservation.release()
               const message =
@@ -2056,20 +2074,36 @@ export class RoleDelegationExecution {
             leadPrompt.collaborationBasis = collaborationBasis
           }
 
-          this.host.publish(patch)
-          prepSignal.throwIfAborted()
-          releaseSlot()
-          void this.host.core.executor.execute(
-            run,
-            leadPrompt,
-            prepared.value.projectDirectory,
-            frozenSettings,
-            prepared.value.executablePaths,
-            leadAdapterReservation,
-            undefined,
-            expectedHandoff,
-          )
-          handedOffToExecutor = true
+          let premarkedPreparing = false
+          try {
+            this.host.core.liveProjection.setRunPreparing(run.sessionId, run.id, true, 'dispatch', {
+              publish: false,
+            })
+            premarkedPreparing = true
+            this.host.publish(patch)
+            prepSignal.throwIfAborted()
+            releaseSlot()
+            void this.host.core.executor.execute(
+              run,
+              leadPrompt,
+              prepared.value.projectDirectory,
+              frozenSettings,
+              prepared.value.executablePaths,
+              leadAdapterReservation,
+              undefined,
+              expectedHandoff,
+            )
+            premarkedPreparing = false
+            handedOffToExecutor = true
+          } catch (error) {
+            if (premarkedPreparing) {
+              this.host.core.liveProjection.clearRunPreparing(run.sessionId, run.id, {
+                publish: false,
+              })
+              premarkedPreparing = false
+            }
+            throw error
+          }
         } catch (error) {
           if (!handedOffToExecutor) leadAdapterReservation.release()
           const message = error instanceof Error ? error.message : 'dispatch_not_started'

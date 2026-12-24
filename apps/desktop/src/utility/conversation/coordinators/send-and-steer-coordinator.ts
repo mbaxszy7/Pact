@@ -1965,33 +1965,53 @@ export class SendAndSteerCoordinator {
           )
           prompt.requiredInputScopeRef = prompt.collaborationAuthorization?.sourceManifestRef
         }
-        if (started.created) {
-          this.core.resetBreakerOnUserInput(input.sessionId)
-        }
-        this.core.publish(started.patch)
-        if (started.created) {
-          this.core.interactions.cancelTitleEnrichment(input.sessionId)
-          frozenSettingsForExecution =
-            this.core.sessions.findSettingsRevision(
+        let premarkedPreparing = false
+        try {
+          if (started.created) {
+            this.core.resetBreakerOnUserInput(input.sessionId)
+            this.core.liveProjection.setRunPreparing(
               input.sessionId,
-              started.run.settingsRevision,
-            ) ?? effectiveSessionSettings
-          ticket?.bind(started.run)
-          if (preparing?.controller === controller) preparing.transferredToRun = true
-          handoffFirstSlot = firstFanoutSlot
-          firstFanoutSlot = undefined
-          void this.core.executor.execute(
-            started.run,
-            prompt,
-            context.value.projectDirectory,
-            frozenSettingsForExecution,
-            context.value.executablePaths,
-            handoffFirstSlot,
-            adapter,
-            admission.kind === 'handoff' ? admission.target : undefined,
-            inheritedWrite,
-          )
-          handoffFirstSlot = undefined
+              started.run.id,
+              true,
+              'dispatch',
+              { publish: false },
+            )
+            premarkedPreparing = true
+          }
+          this.core.publish(started.patch)
+          if (started.created) {
+            this.core.interactions.cancelTitleEnrichment(input.sessionId)
+            frozenSettingsForExecution =
+              this.core.sessions.findSettingsRevision(
+                input.sessionId,
+                started.run.settingsRevision,
+              ) ?? effectiveSessionSettings
+            ticket?.bind(started.run)
+            if (preparing?.controller === controller) preparing.transferredToRun = true
+            handoffFirstSlot = firstFanoutSlot
+            firstFanoutSlot = undefined
+            void this.core.executor.execute(
+              started.run,
+              prompt,
+              context.value.projectDirectory,
+              frozenSettingsForExecution,
+              context.value.executablePaths,
+              handoffFirstSlot,
+              adapter,
+              admission.kind === 'handoff' ? admission.target : undefined,
+              inheritedWrite,
+            )
+            premarkedPreparing = false
+            handoffFirstSlot = undefined
+          }
+        } catch (execError) {
+          if (premarkedPreparing) {
+            this.core.liveProjection.clearRunPreparing(input.sessionId, started.run.id, {
+              publish: false,
+            })
+            premarkedPreparing = false
+          }
+          throw execError
         }
       } catch (execError) {
         handoffFirstSlot?.release()
@@ -2119,28 +2139,54 @@ export class SendAndSteerCoordinator {
                   activeOwner.pendingUnlaunchedCount - 1,
                 )
                 stage = 'publish'
-                this.core.publish(sibling.patch)
-                stage = 'sandbox'
-                if (this.core.gate.failReadOnlyRunIfBatchSandboxBlocked(run)) {
-                  this.core.contextBroker.reportFanoutFailure(run, targetOrdinal, stage)
-                  noteLocalTelemetryDirectFanoutPreExecFailure(
-                    () => this.core.conversations.findRun(sibling.run.id),
-                    run,
-                  )
-                } else {
-                  stage = 'execute'
-                  this.core.directFanoutPreps.delete(input.sessionId)
-                  void this.core.executor.execute(
-                    run,
-                    siblingPrompt,
-                    context.value.projectDirectory,
-                    frozenSettingsForExecution,
-                    context.value.executablePaths,
-                    slot,
-                  )
-                  slot = undefined
-                  launched = true
-                  admittedSibling.resolve()
+                let premarkedSiblingPreparing = false
+                this.core.liveProjection.setRunPreparing(
+                  input.sessionId,
+                  run.id,
+                  true,
+                  'dispatch',
+                  {
+                    publish: false,
+                  },
+                )
+                premarkedSiblingPreparing = true
+                try {
+                  this.core.publish(sibling.patch)
+                  stage = 'sandbox'
+                  if (this.core.gate.failReadOnlyRunIfBatchSandboxBlocked(run)) {
+                    this.core.liveProjection.clearRunPreparing(input.sessionId, run.id, {
+                      publish: false,
+                    })
+                    premarkedSiblingPreparing = false
+                    this.core.contextBroker.reportFanoutFailure(run, targetOrdinal, stage)
+                    noteLocalTelemetryDirectFanoutPreExecFailure(
+                      () => this.core.conversations.findRun(sibling.run.id),
+                      run,
+                    )
+                  } else {
+                    stage = 'execute'
+                    this.core.directFanoutPreps.delete(input.sessionId)
+                    void this.core.executor.execute(
+                      run,
+                      siblingPrompt,
+                      context.value.projectDirectory,
+                      frozenSettingsForExecution,
+                      context.value.executablePaths,
+                      slot,
+                    )
+                    premarkedSiblingPreparing = false
+                    slot = undefined
+                    launched = true
+                    admittedSibling.resolve()
+                  }
+                } catch (siblingExecError) {
+                  if (premarkedSiblingPreparing) {
+                    this.core.liveProjection.clearRunPreparing(input.sessionId, run.id, {
+                      publish: false,
+                    })
+                    premarkedSiblingPreparing = false
+                  }
+                  throw siblingExecError
                 }
               } catch (error) {
                 if (!run) {

@@ -24,6 +24,7 @@ import type {
 import type { ConversationImage } from '@pact/contracts/images'
 
 import type { PlanTextSelection, ReportTextSelection } from './CollaborationReview'
+import type { PendingSubmission } from './conversation-draft-helpers'
 import type { ConversationViewProjection } from './conversation-window'
 import type { ProjectFileTarget } from './MessageMarkdown'
 import type { MessageTextSelection } from './MessageSelectionSurface'
@@ -135,6 +136,7 @@ export interface ConversationTranscriptListProps {
   readonly draftComments: readonly AnchoredComment[]
   readonly activeDockVisible?: boolean | undefined
   readonly findingsRefreshKey?: string | undefined
+  readonly optimisticSubmission?: PendingSubmission | undefined
 }
 
 interface TranscriptVirtualRowItemProps extends EditorialMessageItemProps {
@@ -257,6 +259,7 @@ export function ConversationTranscriptList({
   draftComments,
   activeDockVisible,
   findingsRefreshKey,
+  optimisticSubmission,
 }: ConversationTranscriptListProps): React.JSX.Element {
   const { t } = useI18n()
 
@@ -394,6 +397,8 @@ export function ConversationTranscriptList({
     dismissCommentNavigation,
     isNavigationApplied,
     markNavigationApplied,
+    optimisticSubmission,
+    leadAgentId: session.settings.lead.agentId,
   })
 
   useImperativeHandle(

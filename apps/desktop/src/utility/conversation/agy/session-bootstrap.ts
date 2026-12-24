@@ -229,6 +229,113 @@ export class AgySessionBootstrapper {
     return latest
   }
 
+  startPrePromptTrajectoryPrefetch(params: {
+    resolvedSessionId: string
+    cwd: string
+    observationSignal: AbortSignal
+    callerSignal: AbortSignal
+    runSignal: AbortSignal
+  }): {
+    resolve: () => Promise<AgyTrajectoryIdentityClientResult>
+    cancelAndDrain: () => Promise<void>
+  } {
+    const controller = new AbortController()
+    let settled = false
+    const promise = this.loadHostTrajectoryIdentityBeforePrompt({
+      resolvedSessionId: params.resolvedSessionId,
+      cwd: params.cwd,
+      observationSignal: params.observationSignal,
+      callerSignal: params.callerSignal,
+      loadSignal: AbortSignal.any([
+        params.runSignal,
+        params.observationSignal,
+        controller.signal,
+        AbortSignal.timeout(2_500),
+      ]),
+    })
+    void promise.catch(() => undefined)
+    return {
+      resolve: async (): Promise<AgyTrajectoryIdentityClientResult> => {
+        try {
+          return await promise
+        } finally {
+          settled = true
+        }
+      },
+      cancelAndDrain: async (): Promise<void> => {
+        if (settled) return
+        controller.abort()
+        await promise.catch(() => undefined)
+        settled = true
+      },
+    }
+  }
+
+  applyPrePromptHostTrajectory(params: {
+    hostTrajectory: AgyTrajectoryIdentityClientResult
+    resumedSession: boolean
+    hasRootStepIdx: boolean
+    pinHostTrajectoryId: (trajectoryId: string, stepCount: number) => void
+    setRootStepIdx: (stepCount: number) => void
+    disallowLazyStorageDbPin: () => void
+    recordHostBeforeRootStart: () => void
+  }): void {
+    const { hostTrajectory } = params
+    if (hostTrajectory.status === 'ok') {
+      params.pinHostTrajectoryId(hostTrajectory.trajectoryId, hostTrajectory.stepCount)
+      if (!params.hasRootStepIdx) {
+        params.setRootStepIdx(hostTrajectory.stepCount)
+      }
+      return
+    }
+    if (hostTrajectory.status === 'no_storage_root') {
+      params.disallowLazyStorageDbPin()
+      return
+    }
+    if (hostTrajectory.status === 'missing') {
+      if (!params.hasRootStepIdx) {
+        params.recordHostBeforeRootStart()
+        throw new AgentExecutionError(
+          'protocol_error',
+          hostTrajectory.reason ??
+            (params.resumedSession
+              ? 'Antigravity trajectory database for the resumed session is unavailable before prompt dispatch.'
+              : 'Antigravity trajectory database for the new session is missing before prompt dispatch.'),
+          false,
+        )
+      }
+      return
+    }
+    params.recordHostBeforeRootStart()
+    if (hostTrajectory.status === 'invalid') {
+      throw new AgentExecutionError(
+        'protocol_error',
+        hostTrajectory.reason ?? 'Antigravity trajectory storage metadata is invalid or corrupted.',
+        false,
+      )
+    }
+    if (hostTrajectory.status === 'budget_exceeded' || hostTrajectory.status === 'worker_error') {
+      throw new AgentExecutionError(
+        'runtime_incompatible',
+        hostTrajectory.reason ??
+          (hostTrajectory.status === 'budget_exceeded'
+            ? 'Antigravity trajectory storage exceeded the bounded identity read budget.'
+            : 'Antigravity trajectory identity worker failed before prompt dispatch.'),
+        false,
+      )
+    }
+    if (hostTrajectory.status === 'transient_churn' || hostTrajectory.status === 'timeout') {
+      throw new AgentExecutionError(
+        'transient_transport',
+        hostTrajectory.reason ??
+          (hostTrajectory.status === 'timeout'
+            ? 'Antigravity trajectory identity inspection timed out before prompt dispatch.'
+            : 'Antigravity trajectory storage remained unstable before prompt dispatch.'),
+        true,
+      )
+    }
+  }
+
   async allocateZeroTurnSessionShell(
     lease: AgyPoolLease,
     signal: AbortSignal,

@@ -177,10 +177,12 @@ test('Module 2 E2E: sending a message locks composer immediately, streams first 
     await composer.fill('Respond with immediate streamed output.')
     await composer.press('Enter')
 
-    // User message appears immediately and live activity / streamed answer renders and settles cleanly.
+    // User message + Preparing… appear immediately (<16ms optimistic mount + atomic preparing patch),
+    // Composer masks cleanly, and live activity / streamed answer settles cleanly.
     await expect(page.getByText('Respond with immediate streamed output.')).toBeVisible({
-      timeout: 10_000,
+      timeout: 5_000,
     })
+    await expect(composer).toHaveText('', { timeout: 5_000 })
     await expect(page.locator('[data-pact-live-activity-toggle]')).toBeVisible({ timeout: 15_000 })
     await expect(page.getByText('Background result complete.', { exact: true })).toBeVisible({
       timeout: 30_000,

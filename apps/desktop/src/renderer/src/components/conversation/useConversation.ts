@@ -572,6 +572,9 @@ export function useConversation(
         : undefined,
       warmRefreshPending: Boolean(visibleWindow && projectionSnapshot.warmRefreshPending),
       warmUnverified: Boolean(visibleWindow && projectionSnapshot.warmUnverified),
+      pendingSubmission: sessionId
+        ? composerSnapshot.pendingSubmissionsBySession[sessionId]
+        : undefined,
       retryRead: () => {
         if (sessionId && projection.isProjectionActive()) {
           void refetchConversation({ cancelRefetch: false })

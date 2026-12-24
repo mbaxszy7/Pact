@@ -53,6 +53,7 @@ import {
   type PendingSyncMain,
   type ReturnedInputRead,
 } from './conversation-draft-helpers'
+import { isLiveDelegation, isLiveFanoutBatch } from './conversation-window-delegations'
 
 export interface ConversationActionsHost {
   readonly sessionId: string | undefined
@@ -91,6 +92,16 @@ function snapshotToTerminalDraft(
   if (snap.worktreeBranch !== undefined) draft.worktreeBranch = snap.worktreeBranch
   if (snap.command !== undefined) draft.command = snap.command
   return draft
+}
+
+function isLiveRunForOptimistic(
+  run: { readonly controlDisposition?: string | undefined; readonly status: string } | undefined,
+): boolean {
+  return Boolean(
+    run &&
+    run.controlDisposition !== 'abandoned' &&
+    (run.status === 'starting' || run.status === 'running' || run.status === 'recovering'),
+  )
 }
 
 export function useConversationActions(host: ConversationActionsHost) {
@@ -356,7 +367,11 @@ export function useConversationActions(host: ConversationActionsHost) {
         }
       }
       if (pending) {
-        pending.acknowledgementError = t('conversation.actions.confirm_previous')
+        composerStore.setPendingSubmissionError(
+          sessionId,
+          pending.operationId,
+          t('conversation.actions.confirm_previous'),
+        )
         composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
           error: t('conversation.actions.confirm_previous'),
@@ -439,20 +454,6 @@ export function useConversationActions(host: ConversationActionsHost) {
       replyToDecision: preserved?.replyToDecision ?? decision?.reference,
       replaceTask: preserved?.replaceTask ?? replaceTask,
     }
-    if (
-      !composerStore.admitResidency(composerStore.getDraftsBySession(), {
-        sessionId,
-        value: frozen,
-      })
-    )
-      return false
-    composerStore.setPendingSubmission(sessionId, frozen)
-    composerStore.updateSessionOperations(sessionId, (current) => ({
-      ...current,
-      sendingOperationId: operationId,
-      error: undefined,
-    }))
-    let didSubmit = false
     const sendMetadata = {
       sessionId,
       clientMessageId,
@@ -483,11 +484,134 @@ export function useConversationActions(host: ConversationActionsHost) {
         ? { terminalAttachments: frozen.terminalAttachments }
         : {}),
     }
-    const inlineBytes =
+    const finalInlineBytes =
       bodyTextEncoder.encode(JSON.stringify({ ...sendMetadata, content: '' })).byteLength +
       composerEncodedTextBytes(content)
+
+    // Strict whitelist for <16ms optimistic transcript projection: only idle single-target
+    // inline user messages without comment drafts, queue/return pressure, or workflow commands.
+    const currentWindow = projection.getWindow()
+    const prefixForOptimistic = parseComposerCommandPrefix(content, frozen.skills ?? [])
+    const hasActiveRun = Boolean(
+      view?.runs.some((run) => isLiveRunForOptimistic(run)) ||
+      isLiveRunForOptimistic(currentWindow?.latestRun) ||
+      view?.nativeContexts.some(
+        (ctx) =>
+          ctx.continuationState === 'responding' ||
+          ctx.continuationState === 'waiting_user' ||
+          ctx.continuationState === 'rebuilding' ||
+          ctx.state === 'rebuilding',
+      ) ||
+      view?.delegations?.some(isLiveDelegation) ||
+      view?.fanoutBatches?.some(isLiveFanoutBatch),
+    )
+    const hasBackgroundActivity = Boolean(
+      view?.sessionIssues?.agents.some(
+        (issue) =>
+          issue.phase === 'background_working' ||
+          issue.phase === 'background_stopping' ||
+          issue.phase === 'background_check' ||
+          issue.phase === 'background_checking',
+      ),
+    )
+    const hasUnfinishedCollaboration = Boolean(
+      view?.collaborationTask && view.collaborationTask.status !== 'complete',
+    )
+    const roleSlugs = prefixForOptimistic.roleSlugs ?? []
+    const canProjectOptimistically =
+      frozen.kind === 'message' &&
+      !standalone &&
+      !frozen.askOnly &&
+      !frozen.replaceTask &&
+      !frozen.leadHandoffRunId &&
+      !frozen.resendFreshFromRunId &&
+      !frozen.returnedInputOperationId &&
+      !frozen.queueReturnOperationId &&
+      !frozen.userInformation &&
+      !frozen.independentReview &&
+      !frozen.resumeFromRunId &&
+      !view?.rebuildInputRecovery &&
+      !preserved &&
+      submissionCommentIds.length === 0 &&
+      !draftHasMore &&
+      !draftHasEarlier &&
+      finalInlineBytes <= INLINE_INPUT_BYTES &&
+      !frozen.inputId &&
+      !currentWindow?.hasNewer &&
+      !hasActiveRun &&
+      !hasBackgroundActivity &&
+      !view?.queue?.input &&
+      !hasUnfinishedCollaboration &&
+      !prefixForOptimistic.pact &&
+      !prefixForOptimistic.btw &&
+      !prefixForOptimistic.error &&
+      submissionRoute?.type !== 'all' &&
+      roleSlugs.length <= 1
+    if (canProjectOptimistically) {
+      const catalogSession = host.queryClient
+        .getQueryData<SessionCatalogCache>(sessionWorkspaceQueryKeys.catalog)
+        ?.sessions.find((candidate) => candidate.id === sessionId)
+      const activeRoles = catalogSession ? resolveActiveRoles(catalogSession.settings.roles) : []
+      const explicitRole =
+        roleSlugs.length === 1 ? activeRoles.find((role) => role.slug === roleSlugs[0]) : undefined
+      const readyImages = images
+        .map((entry) => entry.image)
+        .filter((img): img is ConversationImage => Boolean(img))
+      const optimisticNow = new Date().toISOString()
+      const readyTerminals: TerminalAttachmentSnapshot[] = (
+        sourceDocument.terminalAttachments ?? []
+      ).map((att) => {
+        const snapshot: TerminalAttachmentSnapshot = {
+          terminalId: att.terminalId,
+          title: att.title,
+          cwd: att.cwd ?? '',
+          state: att.state ?? 'running',
+          exitCode: att.exitCode ?? null,
+          excerpt: att.capturedText ?? '',
+          truncated: Boolean(att.capturedTruncated),
+          capturedAt: att.capturedAt ?? optimisticNow,
+        }
+        if (att.defaultTitleIndex) snapshot.defaultTitleIndex = att.defaultTitleIndex
+        if (att.worktreeBranch !== undefined) snapshot.worktreeBranch = att.worktreeBranch
+        if (att.command !== undefined) snapshot.command = att.command
+        return snapshot
+      })
+      frozen.optimistic = {
+        createdAt: optimisticNow,
+        ...(explicitRole
+          ? {
+              targetAgentId: explicitRole.agentId,
+              targetRoleId: explicitRole.id,
+              targetRoleSlug: explicitRole.slug,
+              targetRoleDisplayName: explicitRole.displayName,
+            }
+          : submissionRoute?.type === 'agent'
+            ? { targetAgentId: submissionRoute.agentId }
+            : catalogSession
+              ? { targetAgentId: catalogSession.settings.lead.agentId }
+              : {}),
+        showAgentPlaceholder: true,
+        ...(readyImages.length ? { images: readyImages } : {}),
+        ...(readyTerminals.length ? { terminalAttachments: readyTerminals } : {}),
+      }
+    }
+
+    if (
+      !composerStore.admitResidency(composerStore.getDraftsBySession(), {
+        sessionId,
+        value: frozen,
+      })
+    )
+      return false
+    composerStore.setPendingSubmission(sessionId, frozen)
+    composerStore.updateSessionOperations(sessionId, (current) => ({
+      ...current,
+      sendingOperationId: operationId,
+      error: undefined,
+    }))
+    let didSubmit = false
     try {
-      if (!frozen.inputId && inlineBytes > INLINE_INPUT_BYTES) {
+      if (!frozen.inputId && finalInlineBytes > INLINE_INPUT_BYTES) {
         const controller = new AbortController()
         frozen.inputPreparation = controller
         try {
@@ -549,7 +673,7 @@ export function useConversationActions(host: ConversationActionsHost) {
           composerStore.deletePendingSubmission(sessionId)
         }
         const localizedError = localizeError(result.error)
-        outstanding.acknowledgementError = localizedError
+        composerStore.setPendingSubmissionError(sessionId, operationId, localizedError)
         composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
           error: localizedError,
@@ -573,11 +697,12 @@ export function useConversationActions(host: ConversationActionsHost) {
       const outstanding = composerStore.getPendingSubmission(sessionId)
       if (outstanding?.operationId !== operationId) return true
       if (!didSubmit) composerStore.deletePendingSubmission(sessionId)
-      outstanding.acknowledgementError =
+      const fallbackError =
         error instanceof Error ? error.message : t('conversation.actions.send_failed')
+      composerStore.setPendingSubmissionError(sessionId, operationId, fallbackError)
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error: error instanceof Error ? error.message : t('conversation.actions.send_failed'),
+        error: fallbackError,
       }))
       return false
     } finally {

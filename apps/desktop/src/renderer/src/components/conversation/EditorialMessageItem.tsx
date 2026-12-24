@@ -100,6 +100,7 @@ export interface ConversationTranscriptRow {
   key: string
   message: ConversationViewProjection['messages'][number] | undefined
   run: AgentRun | undefined
+  optimistic?: boolean | undefined
   postSteerTailRun?: AgentRun | undefined
   preStartDelegation?: RoleDelegationSummary | undefined
   fanout?:
@@ -366,59 +367,60 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
   const placeholderRun = row.run ?? activeRun
   const forkDisabled =
     snapshot?.forkBlocked !== false || sending || stopping || responseInProgress || loading
-  const turnFooterElement = turnFooterMessage
-    ? (() => {
-        const footerRun = turnFooterMessage.runId
-          ? runsById.get(turnFooterMessage.runId)
-          : undefined
-        const footerMeta = history.window?.messageMeta[turnFooterMessage.id]
-        const footerIsLastInRun =
-          !turnFooterMessage.runId ||
-          activityOwnerMessageByRun.get(turnFooterMessage.runId) === turnFooterMessage.id
-        const footerSpeaker = resolveDirectRoleCrestLabel(
-          {
-            roleId: turnFooterMessage.roleId ?? footerRun?.roleId ?? LEAD_ROLE_ID,
-            roleDisplayName: turnFooterMessage.roleDisplayName ?? footerRun?.roleDisplayName,
-            roleSlug: turnFooterMessage.roleSlug ?? footerRun?.roleSlug,
-          },
-          t,
-        )
-        const footerContent =
-          turnFooterMessage.role === 'assistant'
-            ? projectAssistantDisplayText(turnFooterMessage.content, {
-                phase: assistantDisplayPhase(turnFooterMessage.state),
-              })
-            : turnFooterMessage.content
-        return (
-          <MessageHoverActions
-            messageId={turnFooterMessage.id}
-            content={footerContent}
-            longMessage={Boolean(footerMeta?.oversized)}
-            createdAt={turnFooterMessage.createdAt}
-            speaker={footerSpeaker}
-            isUser={false}
-            cardAttached
-            forceVisible={turnActionsVisible}
-            copyResult={
-              copyFeedback?.messageId === turnFooterMessage.id ? copyFeedback.result : undefined
-            }
-            onCopy={onCopyMessage}
-            onFork={
-              isMessageForkEligible({
-                message: turnFooterMessage,
-                messageRun: footerRun,
-                isLastAssistantInRun: footerIsLastInRun,
-                isSideChat,
-                canFork,
-              })
-                ? onRequestFork
-                : undefined
-            }
-            forkDisabled={forkDisabled}
-          />
-        )
-      })()
-    : null
+  const turnFooterElement =
+    !row.optimistic && turnFooterMessage
+      ? (() => {
+          const footerRun = turnFooterMessage.runId
+            ? runsById.get(turnFooterMessage.runId)
+            : undefined
+          const footerMeta = history.window?.messageMeta[turnFooterMessage.id]
+          const footerIsLastInRun =
+            !turnFooterMessage.runId ||
+            activityOwnerMessageByRun.get(turnFooterMessage.runId) === turnFooterMessage.id
+          const footerSpeaker = resolveDirectRoleCrestLabel(
+            {
+              roleId: turnFooterMessage.roleId ?? footerRun?.roleId ?? LEAD_ROLE_ID,
+              roleDisplayName: turnFooterMessage.roleDisplayName ?? footerRun?.roleDisplayName,
+              roleSlug: turnFooterMessage.roleSlug ?? footerRun?.roleSlug,
+            },
+            t,
+          )
+          const footerContent =
+            turnFooterMessage.role === 'assistant'
+              ? projectAssistantDisplayText(turnFooterMessage.content, {
+                  phase: assistantDisplayPhase(turnFooterMessage.state),
+                })
+              : turnFooterMessage.content
+          return (
+            <MessageHoverActions
+              messageId={turnFooterMessage.id}
+              content={footerContent}
+              longMessage={Boolean(footerMeta?.oversized)}
+              createdAt={turnFooterMessage.createdAt}
+              speaker={footerSpeaker}
+              isUser={false}
+              cardAttached
+              forceVisible={turnActionsVisible}
+              copyResult={
+                copyFeedback?.messageId === turnFooterMessage.id ? copyFeedback.result : undefined
+              }
+              onCopy={onCopyMessage}
+              onFork={
+                isMessageForkEligible({
+                  message: turnFooterMessage,
+                  messageRun: footerRun,
+                  isLastAssistantInRun: footerIsLastInRun,
+                  isSideChat,
+                  canFork,
+                })
+                  ? onRequestFork
+                  : undefined
+              }
+              forkDisabled={forkDisabled}
+            />
+          )
+        })()
+      : null
 
   if (row.fanout) {
     const card = (
@@ -1250,6 +1252,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
       }
       data-pact-speaker={isUser ? 'user' : (message.agentId ?? 'codex')}
       data-pact-message-id={message.id}
+      data-pact-optimistic-message={row.optimistic ? 'true' : undefined}
       ref={(element) => onRegisterMessageElement(message.id, element)}
     >
       <div className="min-w-0 w-full">
@@ -1445,9 +1448,12 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                   onOpenProjectFile={onOpenProjectFile}
                   messageId={message.id}
                   onCreateComment={
-                    recoveryLocked || inputTakeover ? undefined : onCreateMessageComment
+                    row.optimistic || recoveryLocked || inputTakeover
+                      ? undefined
+                      : onCreateMessageComment
                   }
                   onAskInSideChat={
+                    !row.optimistic &&
                     !isSideChat &&
                     !backgroundReport &&
                     !messageMeta?.oversized &&
@@ -1458,6 +1464,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                   }
                   independentCheckRoleSlug={independentCheckRoleSlug}
                   onIndependentCheck={
+                    !row.optimistic &&
                     !isSideChat &&
                     !recoveryLocked &&
                     !inputTakeover &&
@@ -1568,7 +1575,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
             </div>
           ) : null}
 
-          {!suppressInlineActions ? (
+          {!suppressInlineActions && !row.optimistic ? (
             <MessageHoverActions
               messageId={message.id}
               content={visibleContent}

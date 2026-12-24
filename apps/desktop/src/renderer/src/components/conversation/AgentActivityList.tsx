@@ -492,25 +492,25 @@ export function LiveActivityBar({
     return () => window.clearTimeout(timer)
   }, [expanded, contentMounted])
 
-  const latestTool =
-    activities.findLast((activity) => activity.kind === 'tool' && activity.status === 'running') ??
-    activities.findLast((activity) => activity.kind === 'tool')
-  const latestReasoning = activities.findLast((activity) => activity.kind === 'reasoning')
+  const runningTool = activities.findLast(
+    (activity) => activity.kind === 'tool' && activity.status === 'running',
+  )
+  const isThinking =
+    activities.some((activity) => activity.kind === 'reasoning' && activity.status === 'running') ||
+    activities.at(-1)?.kind === 'reasoning'
 
-  const latestToolDetail = latestTool?.detail
+  const runningToolDetail = runningTool?.detail
     ?.split(/\r?\n/u)
     .find((line) => line.trim().length > 0)
     ?.trim()
-  const latestToolTitle = latestTool ? localizeActivityTitle(latestTool, t) : undefined
-  const statusText = latestTool
-    ? latestTool.status === 'running' &&
-      classifyToolBucket(latestTool) === 'command' &&
-      latestToolDetail
-      ? t('conversation.work_log.running_command', { command: latestToolDetail })
-      : latestToolDetail && latestToolTitle && !latestToolTitle.includes(latestToolDetail)
-        ? `${latestToolTitle} · ${latestToolDetail}`
-        : (latestToolTitle ?? latestTool.title)
-    : latestReasoning
+  const runningToolTitle = runningTool ? localizeActivityTitle(runningTool, t) : undefined
+  const statusText = runningTool
+    ? classifyToolBucket(runningTool) === 'command' && runningToolDetail
+      ? t('conversation.work_log.running_command', { command: runningToolDetail })
+      : runningToolDetail && runningToolTitle && !runningToolTitle.includes(runningToolDetail)
+        ? `${runningToolTitle} · ${runningToolDetail}`
+        : (runningToolTitle ?? runningTool.title)
+    : isThinking
       ? t('conversation.work_log.thinking')
       : (fallbackLabel ?? t('conversation.work_log.working'))
 

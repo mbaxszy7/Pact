@@ -815,7 +815,9 @@ describe('MacOsShellPathGate recovery', () => {
       await Promise.resolve()
       await Promise.resolve()
       expect(gate.unconfirmedOwnerError()).toBeUndefined()
+      expect(gate.isSettled()).toBe(false)
       await expect(gate.prepare()).resolves.toBeUndefined()
+      expect(gate.isSettled()).toBe(true)
       expect(closeCalls).toBe(2)
     } finally {
       spawnSpy.mockRestore()
@@ -824,5 +826,37 @@ describe('MacOsShellPathGate recovery', () => {
       settledSpy.mockRestore()
       whenReleasedSpy.mockRestore()
     }
+  })
+
+  it('R02: BackgroundReadinessVerifier runs prepareEnvironment before lookupReadyCache when needsEnvironmentPreparation is true and skips probe on cache hit', async () => {
+    const order: string[] = []
+    let settled = false
+    const lookupFinished = Promise.withResolvers<void>()
+    const verifier = new BackgroundReadinessVerifier({
+      isDisposed: () => false,
+      isEnabled: () => true,
+      readSelectedPath: () => undefined,
+      readLiveObserved: () => undefined,
+      generationKey: (id) => `1:${id}@1`,
+      needsEnvironmentPreparation: () => !settled,
+      prepareEnvironment: async () => {
+        order.push('prepare')
+        settled = true
+      },
+      lookupReadyCache: async () => {
+        order.push('lookup')
+        lookupFinished.resolve()
+        return { state: 'ready' }
+      },
+      probeAgent: async () => {
+        order.push('probe')
+      },
+      emitInvalidated: () => undefined,
+      budgetMs: 5_000,
+    })
+    verifier.schedule(['claude'])
+    await lookupFinished.promise
+    await Promise.all(verifier.abortAllAndCollectTasks())
+    expect(order).toEqual(['prepare', 'lookup'])
   })
 })

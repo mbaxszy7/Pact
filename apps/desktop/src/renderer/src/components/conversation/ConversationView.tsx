@@ -255,6 +255,10 @@ export interface ConversationViewProps {
   runtimeRecoveryBar?: React.ReactNode | undefined
 }
 
+const EMPTY_OPTIMISTIC_EDITOR_VALUE: ComposerDocument = { text: '', skills: [] }
+const EMPTY_OPTIMISTIC_IMAGES: readonly DraftImage[] = []
+const EMPTY_OPTIMISTIC_TERMINALS: readonly ComposerTerminalAttachmentDraft[] = []
+
 export function ConversationView({
   archiveRestore,
   planPanelHost,
@@ -1053,6 +1057,59 @@ export function ConversationView({
     refreshTaskPlan,
   })
 
+  const pendingSubmission = history.pendingSubmission
+  const activeOptimisticSubmission = useMemo(() => {
+    if (
+      !sending ||
+      !pendingSubmission?.optimistic ||
+      pendingSubmission.acknowledgementError ||
+      snapshot?.messages.some((message) => message.id === pendingSubmission.clientMessageId)
+    ) {
+      return undefined
+    }
+    if (pendingSubmission.optimistic.targetAgentId) return pendingSubmission
+    const prefix = parseComposerCommandPrefix(
+      pendingSubmission.content,
+      pendingSubmission.skills ?? [],
+    )
+    const activeRoles = resolveActiveRoles(session.settings.roles)
+    const roleSlugs = prefix.roleSlugs ?? []
+    const explicitRole =
+      roleSlugs.length === 1 ? activeRoles.find((role) => role.slug === roleSlugs[0]) : undefined
+    return {
+      ...pendingSubmission,
+      optimistic: {
+        ...pendingSubmission.optimistic,
+        ...(explicitRole
+          ? {
+              targetAgentId: explicitRole.agentId,
+              targetRoleId: explicitRole.id,
+              targetRoleSlug: explicitRole.slug,
+              targetRoleDisplayName: explicitRole.displayName,
+            }
+          : pendingSubmission.route?.type === 'agent'
+            ? { targetAgentId: pendingSubmission.route.agentId }
+            : { targetAgentId: session.settings.lead.agentId }),
+      },
+    }
+  }, [pendingSubmission, sending, session.settings.lead.agentId, session.settings.roles, snapshot])
+  const optimisticMaskActive = Boolean(activeOptimisticSubmission)
+
+  const guardedAddComposerImages = useCallback(
+    (files: File[]): Promise<void> =>
+      optimisticMaskActive || sending || !onAddComposerImages
+        ? Promise.resolve()
+        : onAddComposerImages(files),
+    [onAddComposerImages, optimisticMaskActive, sending],
+  )
+  const guardedChooseComposerImages = useCallback(
+    (): Promise<void> =>
+      optimisticMaskActive || sending || !onChooseComposerImages
+        ? Promise.resolve()
+        : onChooseComposerImages(),
+    [onChooseComposerImages, optimisticMaskActive, sending],
+  )
+
   const {
     btwSubmitting,
     lastMainSync,
@@ -1110,6 +1167,7 @@ export function ConversationView({
     commonComposerBlocked,
     mainSyncComposerBlocked,
     sending,
+    optimisticMaskActive,
     responseInProgress,
     backgroundWorking,
     queueEnabled,
@@ -1520,6 +1578,7 @@ export function ConversationView({
           draftComments={draftComments}
           activeDockVisible={reviewRepair.showActiveReviewDock}
           findingsRefreshKey={reviewRepair.findingsRefreshKey}
+          optimisticSubmission={activeOptimisticSubmission}
         />
 
         <ComposerIsland
@@ -1579,32 +1638,38 @@ export function ConversationView({
           nativeRequests={nativeRequests}
           nativeQuestions={nativeQuestions}
           nativeInputDrafts={nativeInputDrafts}
-          composer={composer}
-          composerImages={composerImages}
-          composerTerminals={composerTerminals}
+          composer={optimisticMaskActive ? '' : composer}
+          composerImages={optimisticMaskActive ? EMPTY_OPTIMISTIC_IMAGES : composerImages}
+          composerTerminals={optimisticMaskActive ? EMPTY_OPTIMISTIC_TERMINALS : composerTerminals}
           projectTerminals={projectTerminals}
           choosingImages={choosingImages}
-          composerMention={composerMention}
-          composerReturnedInputOperationId={composerReturnedInputOperationId}
-          editorValue={editorValue}
-          pactCommandHint={pactCommandHint}
-          readOnlyThreadControl={readOnlyThreadControl}
+          composerMention={optimisticMaskActive ? undefined : composerMention}
+          composerReturnedInputOperationId={
+            optimisticMaskActive ? undefined : composerReturnedInputOperationId
+          }
+          editorValue={optimisticMaskActive ? EMPTY_OPTIMISTIC_EDITOR_VALUE : editorValue}
+          pactCommandHint={optimisticMaskActive ? undefined : pactCommandHint}
+          readOnlyThreadControl={
+            optimisticMaskActive
+              ? { ...readOnlyThreadControl, quoteChip: undefined }
+              : readOnlyThreadControl
+          }
           handoffArriveKey={handoffArriveKey}
           lastMainSync={lastMainSync}
           draftComments={draftComments}
           commentEditorView={commentEditorView}
           commentDraftsView={commentDraftsView}
           skillComposer={skillComposer}
-          skillMenuOpen={skillMenuOpen}
+          skillMenuOpen={optimisticMaskActive ? false : skillMenuOpen}
           activeSkillId={activeSkillId}
-          mentionQuery={mentionQuery}
+          mentionQuery={optimisticMaskActive ? undefined : mentionQuery}
           filteredMentionOptions={filteredMentionOptions}
           filteredTerminalMentions={filteredTerminalMentions}
           fileMentionHits={fileMentionSearch.hits}
           fileMentionsLoading={fileMentionSearch.loading}
           fileMentionsStale={fileMentionSearch.stale}
           fileMentionsSettled={fileMentionSearch.settled}
-          mentionListOpen={mentionListOpen}
+          mentionListOpen={optimisticMaskActive ? false : mentionListOpen}
           mentionListId={mentionListId}
           activeMentionIndex={clampedMentionIndex}
           activeMentionId={activeMentionId}
@@ -1621,8 +1686,8 @@ export function ConversationView({
           onOpenProjectFile={openProjectFile}
           onOpenSkillDocument={onOpenSkillDocument}
           onNotice={onNotice}
-          onAddComposerImages={onAddComposerImages}
-          onChooseComposerImages={onChooseComposerImages}
+          onAddComposerImages={onAddComposerImages ? guardedAddComposerImages : undefined}
+          onChooseComposerImages={onChooseComposerImages ? guardedChooseComposerImages : undefined}
           onRemoveComposerImage={onRemoveComposerImage}
           onOpenImageGallery={openImageGallery}
           onAcceptComposerDocument={acceptComposerDocument}
