@@ -18,14 +18,24 @@ import {
 import { compareUtf8Path, type PersistedWorkspaceFileChange } from '@pact/persistence'
 
 import {
+  clearRawTreeBaseline,
+  collectFinalGitlinksForBaseline,
+  collectOccupiedAncestorAndExactPaths,
   computeStreamingRawFileBlobOid,
+  diffWorktreeAgainstRawBaseline,
   emptyProtectedLiveDbScope,
+  extractHeadTreeSpecialMaps,
   hasTrackedProtectedDbInHead,
+  inspectBaselineDiskDirs,
   isProtectedLiveDbPath,
   METADATA_OUTPUT_BYTES,
   parseLsTreeEntriesZ,
   parseNullDelimitedStrings,
+  persistRawTreeBaseline,
+  resolveVerifiedRawTreeBaseline,
+  verifyScopeNotRedirected,
   type ProtectedLiveDbScope,
+  type RawTreeBaseline,
 } from './git-raw-snapshot-helpers'
 import {
   isPathInsideRoot,
@@ -88,8 +98,9 @@ function setRepoRawBlobCacheEntry(
   cache.set(relPath, entry)
 }
 
-/** Clears bounded in-process stat→rawBlobOid cache entries (all repos or entries overlapping `cwd`). */
+/** Clears bounded in-process stat→rawBlobOid and raw-tree baseline caches (all repos or entries overlapping `cwd`). */
 export function clearRawBlobCache(cwd?: string): void {
+  clearRawTreeBaseline(cwd)
   if (cwd === undefined) rawBlobCacheByRepo.clear()
   else {
     for (const cachedRoot of rawBlobCacheByRepo.keys()) {
@@ -388,12 +399,18 @@ export async function captureTreeSnapshot(
   let headEntriesByPath: Map<string, { mode: string; type: string; oid: string }> | null = null
   let liveCandidatePaths: string[] = []
   let usedFullRawScan = false
+  let validBaseline: RawTreeBaseline | null = null
+  const protectedDbKey =
+    protectedDb.dbDir && protectedDb.dbBaseName
+      ? join(protectedDb.dbDir, protectedDb.dbBaseName)
+      : ''
   const removePathsSet = new Set<string>()
 
   // Bounded 2-attempt loop handles concurrent HEAD movement on the clean fast-path safely.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     removePathsSet.clear()
     headEntriesByPath = null
+    validBaseline = null
     // oxlint-disable-next-line no-await-in-loop -- Bounded 2-attempt HEAD-consistency retry.
     const rawHead = await revParseQuiet(topLevel, 'HEAD^{commit}', signal)
     headCommitOid = rawHead ? gitOidSchema.parse(rawHead) : null
@@ -589,7 +606,17 @@ export async function captureTreeSnapshot(
       throw new Error('Git HEAD moved concurrently while capturing a workspace snapshot.')
     }
     const liveSet = new Set(parseNullDelimitedStrings(listed.stdout))
-    if (headSubtreeOid !== null) {
+    // oxlint-disable-next-line no-await-in-loop -- Single cat-file -t check avoids full ls-tree + temp-index rebuild.
+    validBaseline = await resolveVerifiedRawTreeBaseline({
+      scopeRoot,
+      topLevel,
+      headCommitOid,
+      headSubtreeOid,
+      protectedDbKey,
+      ...(options.gitObjectsDir ? { gitObjectsDir: options.gitObjectsDir } : {}),
+      signal,
+    })
+    if (validBaseline === null && headSubtreeOid !== null) {
       try {
         // Read full HEAD tree entries (mode, type, oid, path) so clean raw scans can verify
         // byte-for-byte identity against HEAD with zero temp-index / `hash-object -w` / fsync writes.
@@ -670,7 +697,7 @@ export async function captureTreeSnapshot(
         return
       }
       if (info.isDirectory()) {
-        if (headSubtreeOid !== null) diskDirsToCheckInHead.push(relPath)
+        if (headSubtreeOid !== null || validBaseline !== null) diskDirsToCheckInHead.push(relPath)
         return
       }
       if (!info.isFile()) {
@@ -717,46 +744,41 @@ export async function captureTreeSnapshot(
   signal.throwIfAborted()
 
   // Handle HEAD-committed file → disk directory swaps AND submodule (160000) commit changes.
-  if (headSubtreeOid !== null && diskDirsToCheckInHead.length > 0) {
-    if (headEntriesByPath !== null) {
-      for (const path of diskDirsToCheckInHead) {
-        const headEntry = headEntriesByPath.get(path)
-        if (!headEntry) continue
-        if (headEntry.type === 'blob') {
-          removePathsSet.add(path)
-        } else if (headEntry.mode === '160000' && headEntry.type === 'commit') {
-          // oxlint-disable-next-line no-await-in-loop -- Submodule gitlink changes are rare.
-          const subHead = await revParseQuiet(
-            join(scopeRoot, path),
-            'HEAD^{commit}',
-            signal,
-            topLevel,
-          ).catch(() => null)
-          if (subHead && subHead !== headEntry.oid) {
-            gitlinkEntries.push({ path, commitOid: gitOidSchema.parse(subHead) })
-          }
-        }
-      }
-    } else {
-      const CHUNK = 128
-      for (let offset = 0; offset < diskDirsToCheckInHead.length; offset += CHUNK) {
-        const chunk = diskDirsToCheckInHead.slice(offset, offset + CHUNK)
-        // oxlint-disable-next-line no-await-in-loop -- Bounded chunks checking rare D/F swaps & gitlinks.
-        const res = await workspaceGitBuffer(
-          ['--literal-pathspecs', 'ls-tree', '-z', headSubtreeOid, '--', ...chunk],
-          topLevel,
-          signal,
-          { maxOutputBytes: METADATA_OUTPUT_BYTES },
-        )
-        for (const token of parseNullDelimitedStrings(res.stdout)) {
-          const tab = token.indexOf('\t')
-          if (tab <= 0) continue
-          const meta = token.slice(0, tab).split(' ')
-          const path = token.slice(tab + 1)
-          if (!path) continue
-          if (meta[1] === 'blob') {
+  let liveGitlinkDirs = new Set<string>()
+  let liveGitlinkOidsByPath = new Map<string, string>()
+  if (diskDirsToCheckInHead.length > 0) {
+    const occupiedPaths = collectOccupiedAncestorAndExactPaths(regularEntries, symlinkEntries)
+    if (validBaseline !== null) {
+      const inspected = await inspectBaselineDiskDirs({
+        baseline: validBaseline,
+        diskDirs: diskDirsToCheckInHead,
+        occupiedPaths,
+        scopeRoot,
+        topLevel,
+        signal,
+        resolveSubmoduleHead: async (dirPath) => {
+          const sub = await revParseQuiet(dirPath, 'HEAD^{commit}', signal, topLevel).catch(
+            () => null,
+          )
+          return sub ? gitOidSchema.parse(sub) : null
+        },
+      })
+      for (const removed of inspected.removedPaths) removePathsSet.add(removed)
+      liveGitlinkDirs = inspected.liveGitlinkDirs
+      liveGitlinkOidsByPath = inspected.liveGitlinkOidsByPath
+      for (const entry of inspected.changedGitlinks) gitlinkEntries.push(entry)
+    } else if (headSubtreeOid !== null) {
+      if (headEntriesByPath !== null) {
+        for (const path of diskDirsToCheckInHead) {
+          const headEntry = headEntriesByPath.get(path)
+          if (!headEntry) continue
+          if (headEntry.type === 'blob') {
             removePathsSet.add(path)
-          } else if (meta[0] === '160000' && meta[1] === 'commit') {
+          } else if (headEntry.mode === '160000' && headEntry.type === 'commit') {
+            if (occupiedPaths.has(path)) {
+              removePathsSet.add(path)
+              continue
+            }
             // oxlint-disable-next-line no-await-in-loop -- Submodule gitlink changes are rare.
             const subHead = await revParseQuiet(
               join(scopeRoot, path),
@@ -764,8 +786,45 @@ export async function captureTreeSnapshot(
               signal,
               topLevel,
             ).catch(() => null)
-            if (subHead && subHead !== meta[2]) {
+            if (subHead && subHead !== headEntry.oid) {
               gitlinkEntries.push({ path, commitOid: gitOidSchema.parse(subHead) })
+            }
+          }
+        }
+      } else {
+        const CHUNK = 128
+        for (let offset = 0; offset < diskDirsToCheckInHead.length; offset += CHUNK) {
+          const chunk = diskDirsToCheckInHead.slice(offset, offset + CHUNK)
+          // oxlint-disable-next-line no-await-in-loop -- Bounded chunks checking rare D/F swaps & gitlinks.
+          const res = await workspaceGitBuffer(
+            ['--literal-pathspecs', 'ls-tree', '-z', headSubtreeOid, '--', ...chunk],
+            topLevel,
+            signal,
+            { maxOutputBytes: METADATA_OUTPUT_BYTES },
+          )
+          for (const token of parseNullDelimitedStrings(res.stdout)) {
+            const tab = token.indexOf('\t')
+            if (tab <= 0) continue
+            const meta = token.slice(0, tab).split(' ')
+            const path = token.slice(tab + 1)
+            if (!path) continue
+            if (meta[1] === 'blob') {
+              removePathsSet.add(path)
+            } else if (meta[0] === '160000' && meta[1] === 'commit') {
+              if (occupiedPaths.has(path)) {
+                removePathsSet.add(path)
+                continue
+              }
+              // oxlint-disable-next-line no-await-in-loop -- Submodule gitlink changes are rare.
+              const subHead = await revParseQuiet(
+                join(scopeRoot, path),
+                'HEAD^{commit}',
+                signal,
+                topLevel,
+              ).catch(() => null)
+              if (subHead && subHead !== meta[2]) {
+                gitlinkEntries.push({ path, commitOid: gitOidSchema.parse(subHead) })
+              }
             }
           }
         }
@@ -773,13 +832,61 @@ export async function captureTreeSnapshot(
     }
   }
 
-  // When full raw scan has the HEAD tree map, compare raw disk bytes against HEAD in-process
-  // without writing Git objects or temp indexes for unchanged files.
+  // When full raw scan has either a verified prior raw-tree baseline or the HEAD tree map,
+  // compare raw disk state in-process without rewriting Git objects or temp indexes for unchanged files.
+  const { headGitlinksByPath, headExecutableOidsByPath } =
+    validBaseline !== null
+      ? {
+          headGitlinksByPath: validBaseline.headGitlinksByPath,
+          headExecutableOidsByPath: validBaseline.headExecutableOidsByPath,
+        }
+      : extractHeadTreeSpecialMaps(headEntriesByPath)
+  const resolveTreeMode = (
+    path: string,
+    diskMode: '100644' | '100755',
+    oid: string,
+  ): '100644' | '100755' =>
+    process.platform === 'win32' && headExecutableOidsByPath.get(path) === oid ? '100755' : diskMode
+
+  let seedTreeOid: string | null = headSubtreeOid
+  let effectiveRemovePathsSet: Set<string> = removePathsSet
   let headDiffRegularWriteIndices: number[] | null = null
   let headDiffPreResolvedRecords: string[] | null = null
   let headDiffDirtySymlinks: Array<{ path: string; target: string }> | null = null
+  const resolvedRegularByIndex = new Map<number, { oid: string; treeMode: '100644' | '100755' }>()
 
-  if (headSubtreeOid !== null && headEntriesByPath !== null) {
+  if (validBaseline !== null) {
+    const baselineDiff = diffWorktreeAgainstRawBaseline({
+      baseline: validBaseline,
+      regularEntries,
+      symlinkEntries,
+      liveGitlinkDirs,
+      removePathsSet,
+    })
+    if (
+      !driftedDuringHash &&
+      skippedPaths.length === 0 &&
+      baselineDiff.baselineRemovePathsSet.size === 0 &&
+      baselineDiff.dirtyRegularIndices.length === 0 &&
+      baselineDiff.dirtySymlinks.length === 0 &&
+      gitlinkEntries.length === 0
+    ) {
+      return {
+        treeOid: validBaseline.treeOid,
+        headCommitOid,
+        headSubtreeOid,
+        skippedPaths: [],
+        skippedPathStats: {},
+        incomplete: false,
+        cleanup: async () => undefined,
+      }
+    }
+    seedTreeOid = validBaseline.treeOid
+    effectiveRemovePathsSet = baselineDiff.baselineRemovePathsSet
+    headDiffRegularWriteIndices = baselineDiff.dirtyRegularIndices
+    headDiffPreResolvedRecords = []
+    headDiffDirtySymlinks = baselineDiff.dirtySymlinks
+  } else if (headSubtreeOid !== null && headEntriesByPath !== null) {
     const oidLength = headSubtreeOid.length === 64 ? 64 : 40
     const hashAlgo = oidLength === 64 ? 'sha256' : 'sha1'
     const repoCache = getRepoRawBlobCache(scopeRoot)
@@ -803,6 +910,10 @@ export async function captureTreeSnapshot(
               : entry.mode === headEntry.mode
           if (modeMatches) {
             unchangedRegularCount += 1
+            resolvedRegularByIndex.set(i, {
+              oid: cached.oid,
+              treeMode: headEntry.mode === '100755' ? '100755' : '100644',
+            })
           } else {
             oidsToVerify.push({ idx: i, path: entry.path, oid: cached.oid, isModeOnly: true })
           }
@@ -819,11 +930,11 @@ export async function captureTreeSnapshot(
       }
     }
 
-    if (streamMissIndices.length > 0) {
+    const streamHashSlice = async (indices: number[]): Promise<number> => {
       const scopeBeforeHash = repoPrefix !== '' ? await lstat(scopeRoot, { bigint: true }) : null
-      const streamedOids: Array<string | null> = Array.from({ length: streamMissIndices.length })
+      const streamedOids: Array<string | null> = Array.from({ length: indices.length })
       await runBoundedPool(
-        streamMissIndices.map((origIdx, pos) => ({
+        indices.map((origIdx, pos) => ({
           origIdx,
           pos,
           entry: regularEntries[origIdx]!,
@@ -840,24 +951,10 @@ export async function captureTreeSnapshot(
           )
         },
       )
-      let scopeRedirectedDuringHash = false
-      if (scopeBeforeHash !== null) {
-        const [scopeRealAfter, scopeStatAfter] = await Promise.all([
-          realpath(scopeRoot).catch(() => null),
-          lstat(scopeRoot, { bigint: true }).catch(() => null),
-        ])
-        if (
-          scopeRealAfter !== scopeRoot ||
-          !scopeStatAfter ||
-          !scopeStatAfter.isDirectory() ||
-          scopeStatAfter.dev !== scopeBeforeHash.dev ||
-          scopeStatAfter.ino !== scopeBeforeHash.ino
-        ) {
-          scopeRedirectedDuringHash = true
-        }
-      }
-      for (let pos = 0; pos < streamMissIndices.length; pos += 1) {
-        const origIdx = streamMissIndices[pos]!
+      const scopeRedirectedDuringHash = await verifyScopeNotRedirected(scopeRoot, scopeBeforeHash)
+      let mismatchCount = 0
+      for (let pos = 0; pos < indices.length; pos += 1) {
+        const origIdx = indices[pos]!
         const entry = regularEntries[origIdx]!
         const rawOid = scopeRedirectedDuringHash ? null : streamedOids[pos]!
         if (!rawOid) {
@@ -880,14 +977,37 @@ export async function captureTreeSnapshot(
               : entry.mode === headEntry.mode
           if (modeMatches) {
             unchangedRegularCount += 1
+            resolvedRegularByIndex.set(origIdx, {
+              oid: rawOid,
+              treeMode: headEntry.mode === '100755' ? '100755' : '100644',
+            })
           } else {
             oidsToVerify.push({ idx: origIdx, path: entry.path, oid: rawOid, isModeOnly: true })
           }
         } else {
+          mismatchCount += 1
           // Dirty/new file: never cache an unpersisted OID; hash-object -w will persist and cache it.
           dirtyWriteIndices.push(origIdx)
         }
       }
+      return mismatchCount
+    }
+
+    if (streamMissIndices.length > 32) {
+      // Probe a small slice first: if raw disk bytes diverge systematically from HEAD (e.g.
+      // Windows core.autocrlf=true CRLF worktree vs LF HEAD), bail out of JS pre-hashing so
+      // `hash-object -w --no-filters` hashes the worktree once instead of twice.
+      const PROBE_SIZE = 16
+      const probeMismatches = await streamHashSlice(streamMissIndices.slice(0, PROBE_SIZE))
+      if (probeMismatches >= 8) {
+        for (let k = PROBE_SIZE; k < streamMissIndices.length; k += 1) {
+          dirtyWriteIndices.push(streamMissIndices[k]!)
+        }
+      } else {
+        await streamHashSlice(streamMissIndices.slice(PROBE_SIZE))
+      }
+    } else if (streamMissIndices.length > 0) {
+      await streamHashSlice(streamMissIndices)
     }
 
     if (oidsToVerify.length > 0) {
@@ -900,7 +1020,9 @@ export async function captureTreeSnapshot(
       for (const item of oidsToVerify) {
         const entry = regularEntries[item.idx]!
         if (presentOids.has(item.oid)) {
-          preResolvedRecords.push(`${entry.mode} ${item.oid}\t${entry.path}`)
+          const treeMode = resolveTreeMode(entry.path, entry.mode, item.oid)
+          resolvedRegularByIndex.set(item.idx, { oid: item.oid, treeMode })
+          preResolvedRecords.push(`${treeMode} ${item.oid}\t${entry.path}`)
         } else {
           repoCache.delete(item.path)
           dirtyWriteIndices.push(item.idx)
@@ -948,6 +1070,23 @@ export async function captureTreeSnapshot(
       unchangedRegularCount + unchangedSymlinkCount + unchangedGitlinkCount ===
         headEntriesByPath.size
     ) {
+      if (usedFullRawScan && !options.ephemeralPreview) {
+        persistRawTreeBaseline({
+          scopeRoot,
+          treeOid: headSubtreeOid,
+          headCommitOid,
+          headSubtreeOid,
+          protectedDbKey,
+          previousBaseline: null,
+          regularEntries,
+          resolvedRegularByIndex,
+          symlinkEntries,
+          liveGitlinksByPath: headGitlinksByPath,
+          headGitlinksByPath,
+          headExecutableOidsByPath,
+          ttlMs: RAW_BLOB_CACHE_TTL_MS,
+        })
+      }
       return {
         treeOid: headSubtreeOid,
         headCommitOid,
@@ -986,19 +1125,14 @@ export async function captureTreeSnapshot(
 
   const splitIndexOffArgs = ['-c', 'core.splitIndex=false']
   try {
-    if (headSubtreeOid !== null) {
-      await workspaceGitBuffer(
-        [...splitIndexOffArgs, 'read-tree', headSubtreeOid],
-        topLevel,
-        signal,
-        {
-          env: indexEnv,
-          maxOutputBytes: 64 * 1024,
-        },
-      )
+    if (seedTreeOid !== null) {
+      await workspaceGitBuffer([...splitIndexOffArgs, 'read-tree', seedTreeOid], topLevel, signal, {
+        env: indexEnv,
+        maxOutputBytes: 64 * 1024,
+      })
     }
 
-    const removePaths = [...removePathsSet]
+    const removePaths = [...effectiveRemovePathsSet]
     if (removePaths.length > 0) {
       await workspaceGitBuffer(
         [...splitIndexOffArgs, 'update-index', '--force-remove', '-z', '--stdin'],
@@ -1032,22 +1166,7 @@ export async function captureTreeSnapshot(
           signal,
           repoPrefix,
         )
-        let scopeRedirectedDuringHash = false
-        if (scopeBeforeHash !== null) {
-          const [scopeRealAfter, scopeStatAfter] = await Promise.all([
-            realpath(scopeRoot).catch(() => null),
-            lstat(scopeRoot, { bigint: true }).catch(() => null),
-          ])
-          if (
-            scopeRealAfter !== scopeRoot ||
-            !scopeStatAfter ||
-            !scopeStatAfter.isDirectory() ||
-            scopeStatAfter.dev !== scopeBeforeHash.dev ||
-            scopeStatAfter.ino !== scopeBeforeHash.ino
-          ) {
-            scopeRedirectedDuringHash = true
-          }
-        }
+        const scopeRedirectedDuringHash = await verifyScopeNotRedirected(scopeRoot, scopeBeforeHash)
         const resolvedDirtyOids: Array<string | undefined> = Array.from({
           length: headDiffRegularWriteIndices.length,
         })
@@ -1090,14 +1209,17 @@ export async function captureTreeSnapshot(
           },
         )
         for (let missPos = 0; missPos < headDiffRegularWriteIndices.length; missPos += 1) {
-          const entry = regularEntries[headDiffRegularWriteIndices[missPos]!]!
+          const origIdx = headDiffRegularWriteIndices[missPos]!
+          const entry = regularEntries[origIdx]!
           const oid = resolvedDirtyOids[missPos]
           if (driftedDirty.has(missPos) || !oid) {
             driftedDuringHash = true
             skippedPaths.push(entry.path)
             continue
           }
-          indexInfoRecords.push(`${entry.mode} ${oid}\t${entry.path}`)
+          const treeMode = resolveTreeMode(entry.path, entry.mode, oid)
+          resolvedRegularByIndex.set(origIdx, { oid, treeMode })
+          indexInfoRecords.push(`${treeMode} ${oid}\t${entry.path}`)
         }
       }
     } else if (regularEntries.length > 0) {
@@ -1145,22 +1267,7 @@ export async function captureTreeSnapshot(
           signal,
           repoPrefix,
         )
-        let scopeRedirectedDuringHash = false
-        if (scopeBeforeHash !== null) {
-          const [scopeRealAfter, scopeStatAfter] = await Promise.all([
-            realpath(scopeRoot).catch(() => null),
-            lstat(scopeRoot, { bigint: true }).catch(() => null),
-          ])
-          if (
-            scopeRealAfter !== scopeRoot ||
-            !scopeStatAfter ||
-            !scopeStatAfter.isDirectory() ||
-            scopeStatAfter.dev !== scopeBeforeHash.dev ||
-            scopeStatAfter.ino !== scopeBeforeHash.ino
-          ) {
-            scopeRedirectedDuringHash = true
-          }
-        }
+        const scopeRedirectedDuringHash = await verifyScopeNotRedirected(scopeRoot, scopeBeforeHash)
         // Lightweight post-hash lstat verification: catch file swaps/edits during hashing without
         // duplicating large files through Node buffers.
         await runBoundedPool(
@@ -1209,7 +1316,9 @@ export async function captureTreeSnapshot(
           skippedPaths.push(entry.path)
           continue
         }
-        indexInfoRecords.push(`${entry.mode} ${oid}\t${entry.path}`)
+        const treeMode = resolveTreeMode(entry.path, entry.mode, oid)
+        resolvedRegularByIndex.set(i, { oid, treeMode })
+        indexInfoRecords.push(`${treeMode} ${oid}\t${entry.path}`)
       }
     }
 
@@ -1257,8 +1366,40 @@ export async function captureTreeSnapshot(
         maxOutputBytes: 4096,
       },
     )
+    const treeOid = gitOidSchema.parse(treeResult.stdout.toString('utf8').trim())
+    if (
+      usedFullRawScan &&
+      !options.ephemeralPreview &&
+      !driftedDuringHash &&
+      skippedPaths.length === 0 &&
+      (validBaseline !== null || headEntriesByPath !== null || headSubtreeOid === null)
+    ) {
+      persistRawTreeBaseline({
+        scopeRoot,
+        treeOid,
+        headCommitOid,
+        headSubtreeOid,
+        protectedDbKey,
+        previousBaseline: validBaseline,
+        regularEntries,
+        resolvedRegularByIndex,
+        symlinkEntries,
+        liveGitlinksByPath: collectFinalGitlinksForBaseline({
+          validBaseline,
+          liveGitlinkOidsByPath,
+          headGitlinksByPath,
+          effectiveRemovePathsSet,
+          regularEntries,
+          symlinkEntries,
+          gitlinkEntries,
+        }),
+        headGitlinksByPath,
+        headExecutableOidsByPath,
+        ttlMs: RAW_BLOB_CACHE_TTL_MS,
+      })
+    }
     return {
-      treeOid: gitOidSchema.parse(treeResult.stdout.toString('utf8').trim()),
+      treeOid,
       headCommitOid,
       headSubtreeOid,
       skippedPaths,

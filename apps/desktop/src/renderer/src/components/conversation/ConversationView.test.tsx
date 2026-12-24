@@ -6975,4 +6975,199 @@ describe('buildTurnFooterPlacements & transcriptRowSpacing foreign fanout bounda
     expect(missingRunPlacements[1]!.footerMessage).toBeUndefined()
     expect(missingRunPlacements[1]!.turnKey).toBeUndefined()
   })
+
+  it.each(['claude', 'codex', 'agy'] as const)(
+    'R01/R02/R03 (%s): preserves exact DOM identity of article, bubble, crest, live bar, and spinner SVG from preparing -> reasoning -> streaming and retires empty spinner on pure-text streaming',
+    (agentId) => {
+      const base = fixture()
+      const sessionId = base.session.id
+      const userMessageId = crypto.randomUUID()
+      const replyMessageId = crypto.randomUUID()
+      const runId = crypto.randomUUID()
+      const createdAt = '2026-12-24T12:00:00.000Z'
+
+      const makeBaseSnapshot = (
+        overrides: Partial<NonNullable<typeof base.snapshot>>,
+      ): NonNullable<typeof base.snapshot> => ({
+        ...base.snapshot!,
+        ...overrides,
+      })
+
+      const userMessage = {
+        id: userMessageId,
+        sessionId,
+        role: 'user' as const,
+        content: `Check zero remount for ${agentId}`,
+        contentRevision: 0,
+        state: 'complete' as const,
+        sequence: 1,
+        createdAt,
+        updatedAt: createdAt,
+      }
+      const preparingRun = {
+        contextMode: 'incremental_handoff' as const,
+        id: runId,
+        sessionId,
+        userMessageId,
+        agentId,
+        roleId: LEAD_ROLE_ID,
+        status: 'starting' as const,
+        preparing: true as const,
+        attemptCount: 1,
+        settingsRevision: 1,
+        model: null,
+        effort: null,
+        createdAt,
+        updatedAt: createdAt,
+      }
+      const sessionForAgent = {
+        ...base.session,
+        settings: {
+          ...base.session.settings,
+          lead: { ...base.session.settings.lead, agentId },
+        },
+      }
+
+      // Phase 1: started.patch (!message, preparing=true)
+      const view = render(
+        <ConversationView
+          {...base}
+          session={sessionForAgent}
+          snapshot={makeBaseSnapshot({
+            messages: [userMessage],
+            runs: [preparingRun],
+            activities: [],
+          })}
+        />,
+      )
+      const article1 = view.container.querySelector(`article[data-pact-speaker="${agentId}"]`)
+      const bubble1 = article1?.querySelector('[data-pact-message-bubble]')
+      const crest1 = bubble1?.querySelector('span')
+      const liveBar1 = article1?.querySelector('[data-pact-live-activity-bar]')
+      const spinnerSvg1 = liveBar1?.querySelector('svg.session-activity-spin')
+      expect(article1).not.toBeNull()
+      expect(bubble1).not.toBeNull()
+      expect(crest1).not.toBeNull()
+      expect(liveBar1).not.toBeNull()
+      expect(spinnerSvg1).not.toBeNull()
+      expect(liveBar1!.textContent).toContain('Preparing')
+      expect(
+        bubble1!.compareDocumentPosition(liveBar1!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy()
+
+      // Phase 2: reasoning activity arrives (!message, canExpand flips false -> true)
+      const reasoningActivity = {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId,
+        agentId,
+        nativeId: 'reason-1',
+        kind: 'reasoning' as const,
+        title: 'Reasoning',
+        detail: 'Inspecting reply shell',
+        detailRevision: 0,
+        status: 'running' as const,
+        sequence: 0,
+        segmentOrdinal: 0,
+        createdAt,
+        updatedAt: createdAt,
+      }
+      const runningRun = {
+        ...preparingRun,
+        status: 'running' as const,
+        preparing: undefined,
+        dispatchPhase: 'accepted' as const,
+      }
+      view.rerender(
+        <ConversationView
+          {...base}
+          session={sessionForAgent}
+          snapshot={makeBaseSnapshot({
+            messages: [userMessage],
+            runs: [runningRun],
+            activities: [reasoningActivity],
+          })}
+        />,
+      )
+      const article2 = view.container.querySelector(`article[data-pact-speaker="${agentId}"]`)
+      const bubble2 = article2?.querySelector('[data-pact-message-bubble]')
+      const crest2 = bubble2?.querySelector('span')
+      const liveBar2 = article2?.querySelector('[data-pact-live-activity-bar]')
+      const spinnerSvg2 = liveBar2?.querySelector('svg.session-activity-spin')
+      expect(article2).toBe(article1)
+      expect(bubble2).toBe(bubble1)
+      expect(crest2).toBe(crest1)
+      expect(liveBar2).toBe(liveBar1)
+      expect(spinnerSvg2).toBe(spinnerSvg1)
+
+      // Phase 3: first streaming text.delta mounts assistant message alongside active reasoning
+      const streamingMessage = {
+        id: replyMessageId,
+        sessionId,
+        runId,
+        replyToMessageId: userMessageId,
+        role: 'assistant' as const,
+        agentId,
+        roleId: LEAD_ROLE_ID,
+        content: 'Here is the streamed reply.',
+        contentRevision: 1,
+        state: 'streaming' as const,
+        sequence: 2,
+        createdAt,
+        updatedAt: createdAt,
+      }
+      view.rerender(
+        <ConversationView
+          {...base}
+          session={sessionForAgent}
+          snapshot={makeBaseSnapshot({
+            messages: [userMessage, streamingMessage],
+            runs: [{ ...runningRun, responseMessageId: replyMessageId }],
+            activities: [reasoningActivity],
+          })}
+        />,
+      )
+      const article3 = view.container.querySelector(`article[data-pact-speaker="${agentId}"]`)
+      const bubble3 = article3?.querySelector('[data-pact-message-bubble]')
+      const crest3 = bubble3?.querySelector('span')
+      const liveBar3 = article3?.querySelector('[data-pact-live-activity-bar]')
+      const spinnerSvg3 = liveBar3?.querySelector('svg.session-activity-spin')
+      expect(article3).toBe(article1)
+      expect(bubble3).toBe(bubble1)
+      expect(crest3).toBe(crest1)
+      expect(liveBar3).toBe(liveBar1)
+      expect(spinnerSvg3).toBe(spinnerSvg1)
+
+      // Phase 4: pure-text streaming (0 activities) retires empty "Working" spinner once visible
+      // prose is rendered, while keeping it visible when content only holds hidden protocol prefix.
+      view.rerender(
+        <ConversationView
+          {...base}
+          session={sessionForAgent}
+          snapshot={makeBaseSnapshot({
+            messages: [
+              userMessage,
+              { ...streamingMessage, content: '<pact_out', contentRevision: 2 },
+            ],
+            runs: [{ ...runningRun, responseMessageId: replyMessageId }],
+            activities: [],
+          })}
+        />,
+      )
+      expect(article3?.querySelector('[data-pact-live-activity-bar]')).not.toBeNull()
+
+      view.rerender(
+        <ConversationView
+          {...base}
+          session={sessionForAgent}
+          snapshot={makeBaseSnapshot({
+            messages: [userMessage, streamingMessage],
+            runs: [{ ...runningRun, responseMessageId: replyMessageId }],
+            activities: [],
+          })}
+        />,
+      )
+      expect(article3?.querySelector('[data-pact-live-activity-bar]')).toBeNull()
+    },
+  )
 })

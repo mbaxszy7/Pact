@@ -527,7 +527,12 @@ export function LiveActivityBar({
       aria-label={t('conversation.work_log.live_aria')}
       className="mt-1.5 flex flex-col gap-1.5"
     >
-      <div className="flex items-center">
+      <div className="relative flex items-center">
+        <LoaderCircle
+          aria-hidden="true"
+          className={`pointer-events-none relative z-10 session-activity-spin size-3.5 shrink-0 ${accentClass}`}
+          strokeWidth={1.9}
+        />
         {canExpand ? (
           <button
             type="button"
@@ -539,13 +544,8 @@ export function LiveActivityBar({
               if (next) setContentMounted(true)
               onToggleExpanded(next)
             }}
-            className="inline-flex min-h-7 max-w-full cursor-pointer items-center gap-2 rounded-control py-0.5 pr-2 text-left text-caption text-secondary transition-colors hover:bg-surface-muted/75 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+            className="-ms-3.5 inline-flex min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-control py-0.5 pe-2 ps-5.5 text-left text-caption text-secondary transition-colors hover:bg-surface-muted/75 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           >
-            <LoaderCircle
-              aria-hidden="true"
-              className={`session-activity-spin size-3.5 shrink-0 ${accentClass}`}
-              strokeWidth={1.9}
-            />
             <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
             {elapsed ? (
               <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary">
@@ -559,12 +559,7 @@ export function LiveActivityBar({
             />
           </button>
         ) : (
-          <output className="inline-flex min-h-7 max-w-full items-center gap-2 py-0.5 text-caption text-secondary">
-            <LoaderCircle
-              aria-hidden="true"
-              className={`session-activity-spin size-3.5 shrink-0 ${accentClass}`}
-              strokeWidth={1.9}
-            />
+          <output className="ms-2 inline-flex min-h-7 min-w-0 max-w-full items-center gap-2 py-0.5 text-caption text-secondary">
             <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
             {elapsed ? (
               <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary">

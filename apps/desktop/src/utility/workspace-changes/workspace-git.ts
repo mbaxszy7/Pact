@@ -763,8 +763,20 @@ export async function workspaceGitBuffer(
       ...args,
     ]
     const child = hasStdin
-      ? spawn(executable, gitArgs, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'] })
-      : spawn(executable, gitArgs, { cwd, env, shell: false, stdio: ['ignore', 'pipe', 'pipe'] })
+      ? spawn(executable, gitArgs, {
+          cwd,
+          env,
+          shell: false,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+      : spawn(executable, gitArgs, {
+          cwd,
+          env,
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
     spawned = true
     let childStarted = false
     let stdoutBytes = 0

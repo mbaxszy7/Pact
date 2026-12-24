@@ -1926,4 +1926,299 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
 
     await f.module.dispose()
   }, 30_000)
+
+  it('R06: reuses RawTreeBaseline with zero temp-index rebuild on unchanged CRLF worktrees and matches cold treeOid across edits, deletes, and file-to-dir swaps', async () => {
+    const f = await createFixture()
+    const { clearRawBlobCache, verifyGitWorktreeRoot } = await import('./git-checkpoint-store.js')
+
+    await writeFile(
+      join(f.projectRoot, '.gitattributes'),
+      '* text=auto\n*.sh text eol=lf\n',
+      'utf8',
+    )
+    await Promise.all(
+      Array.from({ length: 40 }, (_, i) =>
+        writeFile(
+          join(f.projectRoot, `f-${String(i).padStart(2, '0')}.txt`),
+          `line-a-${i}\nline-b-${i}\n`,
+          'utf8',
+        ),
+      ),
+    )
+    const scriptPath = join(f.projectRoot, 'run.sh')
+    await writeFile(scriptPath, '#!/bin/sh\necho ok\n', 'utf8')
+    if (process.platform !== 'win32') await chmod(scriptPath, 0o755)
+    execFileSync('git', ['add', '.'], { cwd: f.projectRoot })
+    execFileSync('git', ['update-index', '--chmod=+x', 'run.sh'], { cwd: f.projectRoot })
+    execFileSync('git', ['commit', '-m', 'seed 40 LF files and executable script'], {
+      cwd: f.projectRoot,
+    })
+
+    // Simulate a Windows core.autocrlf=true checkout where tracked text files have CRLF on disk
+    // while HEAD stores LF blob OIDs (100% raw-byte divergence from HEAD).
+    await Promise.all(
+      Array.from({ length: 40 }, (_, i) =>
+        writeFile(
+          join(f.projectRoot, `f-${String(i).padStart(2, '0')}.txt`),
+          `line-a-${i}\r\nline-b-${i}\r\n`,
+          'utf8',
+        ),
+      ),
+    )
+
+    const verified = await verifyGitWorktreeRoot(f.projectRoot, new AbortController().signal, {
+      allowSubdirectory: true,
+      requireCanonicalMatch: true,
+    })
+    const snapOpts = {
+      topLevel: verified.topLevel,
+      repoPrefix: verified.repoPrefix,
+      gitDir: verified.gitDir,
+      gitCommonDir: verified.gitCommonDir,
+      gitObjectsDir: verified.gitObjectsDir,
+    }
+    const indexDir = join(f.storageRoot, 'git-index')
+
+    // Turn 1: cold CRLF scan triggers probe bailout (single pass) and caches RawTreeBaseline.
+    clearRawBlobCache()
+    const turn1 = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    expect(turn1.treeOid).not.toBe(turn1.headSubtreeOid)
+    expect(
+      execFileSync('git', ['show', `${turn1.treeOid}:f-00.txt`], { cwd: f.projectRoot }).toString(
+        'utf8',
+      ),
+    ).toBe('line-a-0\r\nline-b-0\r\n')
+    expect(
+      execFileSync('git', ['ls-tree', turn1.treeOid, 'run.sh'], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      }).startsWith('100755 blob '),
+    ).toBe(true)
+    await turn1.cleanup()
+
+    // Turn 2: unchanged CRLF worktree MUST hit RawTreeBaseline with zero temp-index creation!
+    await rm(indexDir, { recursive: true, force: true })
+    const turn2 = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    expect(turn2.treeOid).toBe(turn1.treeOid)
+    expect(turn2.incomplete).toBe(false)
+    await expect(stat(indexDir)).rejects.toThrow(/ENOENT/u)
+    await turn2.cleanup()
+
+    // Turn 3: edit 1 file out of 40 -> incremental baseline tree MUST match cold uncached treeOid.
+    await writeFile(join(f.projectRoot, 'f-07.txt'), 'edited-7\r\nline-b-7\r\n', 'utf8')
+    const turn3Incremental = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    expect(turn3Incremental.treeOid).not.toBe(turn1.treeOid)
+    clearRawBlobCache()
+    const turn3Cold = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    expect(turn3Incremental.treeOid).toBe(turn3Cold.treeOid)
+    await turn3Incremental.cleanup()
+    await turn3Cold.cleanup()
+
+    // Turn 4: delete a file + replace another file with a directory -> incremental MUST match cold!
+    await rm(join(f.projectRoot, 'f-01.txt'))
+    await rm(join(f.projectRoot, 'f-02.txt'))
+    await mkdir(join(f.projectRoot, 'f-02.txt'), { recursive: true })
+    await writeFile(join(f.projectRoot, 'f-02.txt', 'nested.txt'), 'nested\r\n', 'utf8')
+    const turn4Incremental = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    clearRawBlobCache()
+    const turn4Cold = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    expect(turn4Incremental.treeOid).toBe(turn4Cold.treeOid)
+    await turn4Incremental.cleanup()
+    await turn4Cold.cleanup()
+
+    await f.module.dispose()
+  }, 30_000)
+
+  it('R06 (Review F1/F2 + Adv2b): preserves 160000 submodule gitlinks across file/symlink/plain-dir D/F swaps and keeps colocated protected DB zero-write fast path', async () => {
+    const f = await createFixture()
+    const { clearRawBlobCache, verifyGitWorktreeRoot } = await import('./git-checkpoint-store.js')
+
+    await writeFile(join(f.projectRoot, '.gitattributes'), '* text=auto\n', 'utf8')
+    await writeFile(join(f.projectRoot, 'tracked.txt'), 'a\nb\n', 'utf8')
+
+    // Seed a real nested git repo as a committed 160000 submodule (`sub`).
+    const subDir = join(f.projectRoot, 'sub')
+    await mkdir(subDir, { recursive: true })
+    execFileSync('git', ['init', '--quiet'], { cwd: subDir })
+    execFileSync('git', ['config', 'user.email', 'sub@pact.local'], { cwd: subDir })
+    execFileSync('git', ['config', 'user.name', 'Sub Test'], { cwd: subDir })
+    await writeFile(join(subDir, 'inner.txt'), 'sub-v1\n', 'utf8')
+    execFileSync('git', ['add', 'inner.txt'], { cwd: subDir })
+    execFileSync('git', ['commit', '--quiet', '-m', 'sub initial'], { cwd: subDir })
+    const subCommitOid = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: subDir,
+      encoding: 'utf8',
+    }).trim()
+
+    execFileSync('git', ['add', '.gitattributes', 'tracked.txt', 'sub'], { cwd: f.projectRoot })
+    execFileSync('git', ['commit', '--quiet', '-m', 'commit submodule'], { cwd: f.projectRoot })
+
+    // Colocate a protected live DB inside scopeRoot (like `.pact-data/dev/pact.sqlite`) + CRLF drift.
+    const liveDbDir = join(f.projectRoot, '.pact-data', 'dev')
+    await mkdir(liveDbDir, { recursive: true })
+    const liveDbPath = join(liveDbDir, 'pact.sqlite')
+    await writeFile(liveDbPath, 'sqlite-live-bytes', 'utf8')
+    const protectedDb = await resolveProtectedLiveDbPaths(liveDbPath)
+    await writeFile(join(f.projectRoot, 'tracked.txt'), 'a\r\nb\r\n', 'utf8')
+
+    const verified = await verifyGitWorktreeRoot(f.projectRoot, new AbortController().signal, {
+      allowSubdirectory: true,
+      requireCanonicalMatch: true,
+    })
+    const snapOpts = {
+      topLevel: verified.topLevel,
+      repoPrefix: verified.repoPrefix,
+      gitDir: verified.gitDir,
+      gitCommonDir: verified.gitCommonDir,
+      gitObjectsDir: verified.gitObjectsDir,
+      protectedLiveDbScope: protectedDb,
+    }
+    const backupSubDir = join(f.storageRoot, 'sub-backup')
+    await copyDirectory(subDir, backupSubDir, { recursive: true })
+
+    const assertMatchesCold = async (): Promise<string> => {
+      const incremental = await captureTreeSnapshot(
+        verified.scopeRoot,
+        f.storageRoot,
+        new AbortController().signal,
+        snapOpts,
+      )
+      clearRawBlobCache()
+      const cold = await captureTreeSnapshot(
+        verified.scopeRoot,
+        f.storageRoot,
+        new AbortController().signal,
+        snapOpts,
+      )
+      expect(incremental.treeOid).toBe(cold.treeOid)
+      await incremental.cleanup()
+      await cold.cleanup()
+      return incremental.treeOid
+    }
+
+    // Adv 2b: Turn 1 seeds baseline (excluding colocated protected DB), Turn 2 hits zero-index fast path!
+    clearRawBlobCache()
+    const seedSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    await seedSnap.cleanup()
+    const indexDir = join(f.storageRoot, 'git-index')
+    await rm(indexDir, { recursive: true, force: true })
+    const fastHit = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    expect(fastHit.treeOid).toBe(seedSnap.treeOid)
+    await expect(stat(indexDir)).rejects.toThrow(/ENOENT/u)
+    await fastHit.cleanup()
+
+    // F1: Replace submodule `sub` with a regular file -> capture -> restore submodule `sub` -> incremental MUST keep 160000!
+    await rm(subDir, { recursive: true, force: true })
+    await writeFile(subDir, 'plain-file-replacing-sub\n', 'utf8')
+    const fileSwapSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      snapOpts,
+    )
+    await fileSwapSnap.cleanup()
+
+    await rm(subDir, { force: true })
+    await copyDirectory(backupSubDir, subDir, { recursive: true })
+    const restoredAfterFileOid = await assertMatchesCold()
+    expect(
+      execFileSync('git', ['ls-tree', restoredAfterFileOid, 'sub'], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      }),
+    ).toContain(`160000 commit ${subCommitOid}\tsub`)
+
+    // F1 (symlink variant): Replace `sub` with a symlink -> restore `sub` -> incremental MUST keep 160000!
+    const verifySymlinkSubmoduleSwap = async (): Promise<boolean> => {
+      if (process.platform === 'win32') return true
+      await rm(subDir, { recursive: true, force: true })
+      await symlink('tracked.txt', subDir)
+      const symSwapSnap = await captureTreeSnapshot(
+        verified.scopeRoot,
+        f.storageRoot,
+        new AbortController().signal,
+        snapOpts,
+      )
+      await symSwapSnap.cleanup()
+
+      await rm(subDir, { force: true })
+      await copyDirectory(backupSubDir, subDir, { recursive: true })
+      const restoredAfterSymOid = await assertMatchesCold()
+      return execFileSync('git', ['ls-tree', restoredAfterSymOid, 'sub'], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      }).includes(`160000 commit ${subCommitOid}\tsub`)
+    }
+    expect(await verifySymlinkSubmoduleSwap()).toBe(true)
+
+    // F2: Replace submodule `sub` with plain directory + nested `sub/a.txt` (unindexed so `ls-files`
+    // emits `sub/a.txt` while `HEAD` still commits `160000 sub`) -> delete `sub/a.txt` -> restore `sub`!
+    await rm(subDir, { recursive: true, force: true })
+    execFileSync('git', ['rm', '--cached', '--quiet', 'sub'], { cwd: f.projectRoot })
+    await mkdir(subDir, { recursive: true })
+    await writeFile(join(subDir, 'a.txt'), 'nested-plain-file\n', 'utf8')
+    const plainDirOid = await assertMatchesCold()
+    expect(
+      execFileSync('git', ['ls-tree', '-r', plainDirOid, 'sub'], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      }),
+    ).toContain('sub/a.txt')
+
+    await rm(join(subDir, 'a.txt'))
+    await assertMatchesCold()
+
+    await rm(subDir, { recursive: true, force: true })
+    await copyDirectory(backupSubDir, subDir, { recursive: true })
+    execFileSync('git', ['reset', '--quiet', 'HEAD', '--', 'sub'], { cwd: f.projectRoot })
+    const restoredAfterPlainDirOid = await assertMatchesCold()
+    expect(
+      execFileSync('git', ['ls-tree', restoredAfterPlainDirOid, 'sub'], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      }),
+    ).toContain(`160000 commit ${subCommitOid}\tsub`)
+
+    await f.module.dispose()
+  }, 30_000)
 })

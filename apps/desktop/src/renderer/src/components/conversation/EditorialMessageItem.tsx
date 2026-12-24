@@ -722,69 +722,105 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
       },
       t,
     )
+    const placeholderSegmentOrdinal = placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0
+    const placeholderActivities =
+      activitiesBySegment.get(activitySegmentKey(placeholderRun.id, placeholderSegmentOrdinal)) ??
+      []
+    const placeholderProgressSteps = archivedLeadProgressSteps(placeholderRun, isSideChat)
+    const placeholderControlActions = (snapshot?.sessionControlActions ?? []).filter(
+      (action) => action.sourceRunId === placeholderRun.id,
+    )
     return (
       <article
         className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
         data-pact-speaker={placeholderRun.agentId}
       >
         <div className="min-w-0 w-full">
-          <div className="rounded-message px-0.5 py-0.5" data-pact-message-bubble>
-            {suppressLeadHeader ? null : (
-              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
-                <SpeakerCrest agentId={placeholderRun.agentId} label={placeholderRoleLabel} />
-                <RunConfiguration run={placeholderRun} />
-                {placeholderRun.resumeFromRunId && !placeholderRun.delegationId ? (
-                  <ResumedReviewBadge
-                    onNavigate={resolvePriorDirectResumeAction({
-                      run: placeholderRun,
-                      runsById,
-                      snapshot,
-                      onSelectSpecialistRun,
-                      onViewSavedResponse,
-                    })}
-                    t={t}
-                  />
-                ) : placeholderRun.contextMode === 'clean_brief' ? (
-                  <span
-                    data-pact-clean-brief-badge="assistant"
-                    className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
-                  >
-                    <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
-                    {t('conversation.context_mode.fresh_view_badge')}
-                  </span>
-                ) : null}
-              </div>
-            )}
-            <RunWorkLog
-              runId={placeholderRun.id}
-              segmentOrdinal={placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0}
-              summary={placeholderRun.steerSummary?.workLogSummary}
-              startedAt={
-                placeholderRun.steerSummary?.workLogSummary?.startedAt ?? placeholderRun.createdAt
-              }
-              agentId={placeholderRun.agentId}
-              activities={
-                activitiesBySegment.get(
-                  activitySegmentKey(
-                    placeholderRun.id,
-                    placeholderRun.steerSummary?.activeSegmentOrdinal ?? 0,
-                  ),
-                ) ?? []
-              }
-              active={runActive}
-              fallbackLabel={placeholderRun.preparing ? t('conversation.run.preparing') : undefined}
-              progressSteps={archivedLeadProgressSteps(placeholderRun, isSideChat)}
-              history={history}
-              onRead={onBeginDetailRead}
-            />
-            <SessionControlReceiptList
-              actions={(snapshot?.sessionControlActions ?? []).filter(
-                (action) => action.sourceRunId === placeholderRun.id,
+          <div className="group/message flex min-w-0 flex-col">
+            <div className="rounded-message px-0.5 py-0.5 text-primary" data-pact-message-bubble>
+              {suppressLeadHeader ? null : (
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
+                  <SpeakerCrest agentId={placeholderRun.agentId} label={placeholderRoleLabel} />
+                  <RunConfiguration run={placeholderRun} />
+                  {placeholderRun.resumeFromRunId && !placeholderRun.delegationId ? (
+                    <ResumedReviewBadge
+                      onNavigate={resolvePriorDirectResumeAction({
+                        run: placeholderRun,
+                        runsById,
+                        snapshot,
+                        onSelectSpecialistRun,
+                        onViewSavedResponse,
+                      })}
+                      t={t}
+                    />
+                  ) : placeholderRun.contextMode === 'clean_brief' ? (
+                    <span
+                      data-pact-clean-brief-badge="assistant"
+                      className="inline-flex items-center gap-1 rounded-pill border border-focus/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium leading-none text-focus"
+                    >
+                      <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.85} />
+                      {t('conversation.context_mode.fresh_view_badge')}
+                    </span>
+                  ) : null}
+                </div>
               )}
-              selectedActionId={selectedLinkedActionId}
-              onInspectWorktree={onInspectLinkedWorktree}
-              onOpenSession={onOpenSession}
-            />
+
+              {!runActive ? (
+                <RunWorkLog
+                  runId={placeholderRun.id}
+                  segmentOrdinal={placeholderSegmentOrdinal}
+                  summary={placeholderRun.steerSummary?.workLogSummary}
+                  startedAt={
+                    placeholderRun.steerSummary?.workLogSummary?.startedAt ??
+                    placeholderRun.createdAt
+                  }
+                  agentId={placeholderRun.agentId}
+                  activities={placeholderActivities}
+                  active={false}
+                  progressSteps={placeholderProgressSteps}
+                  history={history}
+                  onRead={onBeginDetailRead}
+                />
+              ) : null}
+
+              {placeholderControlActions.length > 0 ? (
+                <div className={suppressLeadHeader && runActive ? '' : 'mt-2'}>
+                  {null}
+                  {null}
+                  {null}
+                  {null}
+                  <SessionControlReceiptList
+                    actions={placeholderControlActions}
+                    selectedActionId={selectedLinkedActionId}
+                    onInspectWorktree={onInspectLinkedWorktree}
+                    onOpenSession={onOpenSession}
+                  />
+                </div>
+              ) : null}
+            </div>
+
+            {runActive ? (
+              <RunWorkLog
+                runId={placeholderRun.id}
+                segmentOrdinal={placeholderSegmentOrdinal}
+                summary={placeholderRun.steerSummary?.workLogSummary}
+                startedAt={
+                  placeholderRun.steerSummary?.workLogSummary?.startedAt ?? placeholderRun.createdAt
+                }
+                agentId={placeholderRun.agentId}
+                activities={placeholderActivities}
+                active
+                fallbackLabel={
+                  placeholderRun.preparing ? t('conversation.run.preparing') : undefined
+                }
+                progressSteps={placeholderProgressSteps}
+                history={history}
+                onRead={onBeginDetailRead}
+              />
+            ) : null}
+
+            {null}
+            {null}
           </div>
         </div>
         {placeholderRun.collaboration && !runActive ? (
@@ -1034,7 +1070,27 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     message.agentId !== pendingRoutedAgentId
       ? pendingRoutedAgentId
       : undefined
-  const hasLiveBottomRow = Boolean((!isUser && runActive && activityRunId) || pendingPeerAgentId)
+  const hasVisibleAssistantProse = Boolean(
+    !isUser &&
+    (visibleContent.trim().length > 0 ||
+      messageMeta?.oversized ||
+      (backgroundReport && message.state === 'incomplete')),
+  )
+  const activeSegmentKey = activityRunId
+    ? activitySegmentKey(activityRunId, segmentOrdinal)
+    : undefined
+  const hasLiveWorkLogDetail = Boolean(
+    segmentActivities.length > 0 ||
+    messageMeta?.workLogSummary ||
+    messageRun?.preparing ||
+    (activeSegmentKey &&
+      (history.loadingActivityKey === activeSegmentKey ||
+        history.window?.activitySegments[activeSegmentKey]?.manual)),
+  )
+  const showLiveWorkLog = Boolean(
+    !isUser && runActive && activityRunId && (!hasVisibleAssistantProse || hasLiveWorkLogDetail),
+  )
+  const hasLiveBottomRow = Boolean(showLiveWorkLog || pendingPeerAgentId)
   const showUserSideChatBadge = Boolean(
     !isSideChat && isUser && message.originSideChat && onOpenSideChat,
   )
@@ -1412,105 +1468,115 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
               />
             ) : null}
 
-            <div
-              className={
-                isUser || (isRepeatedLeadTurnHeader && !(activityRunId && !runActive)) ? '' : 'mt-2'
-              }
-            >
-              {isUser && message.terminalAttachments?.length ? (
-                <SentTerminalAttachmentCards
-                  attachments={message.terminalAttachments}
-                  hasBodyText={Boolean(visibleContent.trim() || messageMeta?.oversized)}
-                />
-              ) : null}
-              {backgroundReport && message.state === 'incomplete' ? (
-                <p className="text-caption text-secondary">
-                  {t('conversation.message.background_unsaved')}
-                </p>
-              ) : messageMeta?.oversized ? (
-                <LargeMessagePreview
-                  preview={
-                    message.role === 'assistant'
-                      ? projectAssistantDisplayText(messageMeta.oversized.preview, {
-                          phase: 'preview',
-                        })
-                      : messageMeta.oversized.preview
-                  }
-                />
-              ) : !commentOnly && !terminalOnly ? (
-                <MessageMarkdown
-                  content={visibleContent}
-                  skills={isUser ? (message.skills ?? []) : undefined}
-                  streaming={message.state === 'streaming'}
-                  onOpenProjectFile={onOpenProjectFile}
-                  messageId={message.id}
-                  onCreateComment={
-                    recoveryLocked || inputTakeover ? undefined : onCreateMessageComment
-                  }
-                  onAskInSideChat={
-                    !isSideChat &&
-                    !backgroundReport &&
-                    !messageMeta?.oversized &&
-                    message.state !== 'streaming' &&
-                    (isUser || message.role === 'assistant')
-                      ? onAskInSideChat
-                      : undefined
-                  }
-                  independentCheckRoleSlug={independentCheckRoleSlug}
-                  onIndependentCheck={
-                    !isSideChat &&
-                    !recoveryLocked &&
-                    !inputTakeover &&
-                    !backgroundReport &&
-                    !messageMeta?.oversized &&
-                    message.state !== 'streaming' &&
-                    (isUser || message.role === 'assistant')
-                      ? onIndependentCheck
-                      : undefined
-                  }
-                />
-              ) : null}
-              {message.images?.length ? (
-                <ConversationImages
-                  sessionId={session.id}
-                  images={message.images.map((image) => ({
-                    id: image.id,
-                    name: image.name,
-                    status: 'ready',
-                    image,
-                  }))}
-                  onOpen={(image) => onOpenGallery(message.images!, image.id)}
-                />
-              ) : null}
-              {messageMeta?.hasComments ? (
-                <SentComments
-                  comments={sentComments}
-                  loading={!commentsLoaded && !history.window?.commentError}
-                  error={commentsLoaded ? undefined : history.window?.commentError}
-                  commentOnly={Boolean(commentOnly)}
-                  onRetry={history.retryComments}
-                  onOpenComment={onOpenComment}
-                  hasMore={history.commentPages?.[message.id]?.hasMore ?? true}
-                  hasEarlier={history.commentPages?.[message.id]?.hasEarlier}
-                  paging={
-                    history.loadingCommentsFor === '*' || history.loadingCommentsFor === message.id
-                  }
-                  onNext={() => history.loadCommentPage?.(message.id)}
-                  onFirst={() => history.loadCommentPage?.(message.id, true)}
-                />
-              ) : null}
-              {runSessionControlActions.length > 0 ? (
-                <SessionControlReceiptList
-                  actions={runSessionControlActions}
-                  selectedActionId={selectedLinkedActionId}
-                  onInspectWorktree={onInspectLinkedWorktree}
-                  onOpenSession={onOpenSession}
-                />
-              ) : null}
-            </div>
+            {isUser ||
+            message.state !== 'streaming' ||
+            hasVisibleAssistantProse ||
+            Boolean(message.images?.length) ||
+            Boolean(messageMeta?.hasComments) ||
+            runSessionControlActions.length > 0 ? (
+              <div
+                className={
+                  isUser || (isRepeatedLeadTurnHeader && !(activityRunId && !runActive))
+                    ? ''
+                    : 'mt-2'
+                }
+              >
+                {isUser && message.terminalAttachments?.length ? (
+                  <SentTerminalAttachmentCards
+                    attachments={message.terminalAttachments}
+                    hasBodyText={Boolean(visibleContent.trim() || messageMeta?.oversized)}
+                  />
+                ) : null}
+                {backgroundReport && message.state === 'incomplete' ? (
+                  <p className="text-caption text-secondary">
+                    {t('conversation.message.background_unsaved')}
+                  </p>
+                ) : messageMeta?.oversized ? (
+                  <LargeMessagePreview
+                    preview={
+                      message.role === 'assistant'
+                        ? projectAssistantDisplayText(messageMeta.oversized.preview, {
+                            phase: 'preview',
+                          })
+                        : messageMeta.oversized.preview
+                    }
+                  />
+                ) : !commentOnly && !terminalOnly ? (
+                  <MessageMarkdown
+                    content={visibleContent}
+                    skills={isUser ? (message.skills ?? []) : undefined}
+                    streaming={message.state === 'streaming'}
+                    onOpenProjectFile={onOpenProjectFile}
+                    messageId={message.id}
+                    onCreateComment={
+                      recoveryLocked || inputTakeover ? undefined : onCreateMessageComment
+                    }
+                    onAskInSideChat={
+                      !isSideChat &&
+                      !backgroundReport &&
+                      !messageMeta?.oversized &&
+                      message.state !== 'streaming' &&
+                      (isUser || message.role === 'assistant')
+                        ? onAskInSideChat
+                        : undefined
+                    }
+                    independentCheckRoleSlug={independentCheckRoleSlug}
+                    onIndependentCheck={
+                      !isSideChat &&
+                      !recoveryLocked &&
+                      !inputTakeover &&
+                      !backgroundReport &&
+                      !messageMeta?.oversized &&
+                      message.state !== 'streaming' &&
+                      (isUser || message.role === 'assistant')
+                        ? onIndependentCheck
+                        : undefined
+                    }
+                  />
+                ) : null}
+                {message.images?.length ? (
+                  <ConversationImages
+                    sessionId={session.id}
+                    images={message.images.map((image) => ({
+                      id: image.id,
+                      name: image.name,
+                      status: 'ready',
+                      image,
+                    }))}
+                    onOpen={(image) => onOpenGallery(message.images!, image.id)}
+                  />
+                ) : null}
+                {messageMeta?.hasComments ? (
+                  <SentComments
+                    comments={sentComments}
+                    loading={!commentsLoaded && !history.window?.commentError}
+                    error={commentsLoaded ? undefined : history.window?.commentError}
+                    commentOnly={Boolean(commentOnly)}
+                    onRetry={history.retryComments}
+                    onOpenComment={onOpenComment}
+                    hasMore={history.commentPages?.[message.id]?.hasMore ?? true}
+                    hasEarlier={history.commentPages?.[message.id]?.hasEarlier}
+                    paging={
+                      history.loadingCommentsFor === '*' ||
+                      history.loadingCommentsFor === message.id
+                    }
+                    onNext={() => history.loadCommentPage?.(message.id)}
+                    onFirst={() => history.loadCommentPage?.(message.id, true)}
+                  />
+                ) : null}
+                {runSessionControlActions.length > 0 ? (
+                  <SessionControlReceiptList
+                    actions={runSessionControlActions}
+                    selectedActionId={selectedLinkedActionId}
+                    onInspectWorktree={onInspectLinkedWorktree}
+                    onOpenSession={onOpenSession}
+                  />
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
-          {!isUser && runActive && activityRunId ? (
+          {showLiveWorkLog && activityRunId ? (
             <RunWorkLog
               runId={activityRunId}
               segmentOrdinal={segmentOrdinal}
@@ -1523,6 +1589,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
               agentId={resolvedAgentId}
               activities={segmentActivities}
               active
+              fallbackLabel={messageRun?.preparing ? t('conversation.run.preparing') : undefined}
               history={history}
               onRead={onBeginDetailRead}
             />

@@ -533,3 +533,47 @@ it('handles UV_EMFILE null-stdio pre-spawn failure without unhandled error or sl
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+it('R06: passes windowsHide=true to both stdin and non-stdin hardened Git spawn calls', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'pact-workspace-git-winhide-')))
+  const seenOptions: Array<{ windowsHide: boolean | undefined; stdio: unknown }> = []
+  try {
+    spawnOverride.fn = (...args: unknown[]) => {
+      const options = (args[2] ?? {}) as { windowsHide?: boolean; stdio?: unknown }
+      seenOptions.push({ windowsHide: options.windowsHide, stdio: options.stdio })
+      const child = Object.assign(new EventEmitter(), {
+        pid: 42_001,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin:
+          options.stdio && Array.isArray(options.stdio) && options.stdio[0] === 'pipe'
+            ? new PassThrough()
+            : null,
+        kill: vi.fn<() => boolean>(() => true),
+      })
+      queueMicrotask(() => {
+        child.emit('spawn')
+        child.stdout.end('ok\n')
+        child.stderr.end()
+        child.exitCode = 0
+        child.emit('exit', 0, null)
+        child.emit('close', 0, null)
+      })
+      return child
+    }
+
+    await workspaceGitBuffer(['--version'], dir, new AbortController().signal)
+    await workspaceGitBuffer(['hash-object', '--stdin'], dir, new AbortController().signal, {
+      stdin: Buffer.from('hello\n', 'utf8'),
+    })
+
+    expect(seenOptions).toHaveLength(2)
+    expect(seenOptions[0]).toMatchObject({ windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    expect(seenOptions[1]).toMatchObject({ windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  } finally {
+    spawnOverride.fn = undefined
+    await rm(dir, { recursive: true, force: true })
+  }
+})

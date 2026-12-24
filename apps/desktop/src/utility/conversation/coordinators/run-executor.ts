@@ -1757,7 +1757,17 @@ export class RunExecutor {
               event.type === 'interaction.requested')
           ) {
             awaitingProgress = false
-            this.core.liveProjection.setRunPreparing(run.sessionId, run.id, false, 'dispatch')
+            const eventPublishesRunSynchronously =
+              !archiver.foregroundFrozen &&
+              stillOwned() &&
+              currentControl() &&
+              (event.type === 'turn.started' ||
+                event.type === 'tool.started' ||
+                event.type === 'interaction.requested' ||
+                event.type === 'reasoning.summary.completed')
+            this.core.liveProjection.setRunPreparing(run.sessionId, run.id, false, 'dispatch', {
+              publish: !eventPublishesRunSynchronously,
+            })
           }
           if (
             event.type === 'session.started' &&
