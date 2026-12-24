@@ -564,9 +564,7 @@ export function findVisibleReadingSource(
   }
   for (const message of messages ?? []) {
     const element = messageRefs.get(message.id)
-    if (element && element.dataset.pactOptimisticMessage !== 'true') {
-      consider({ messageId: message.id, element })
-    }
+    if (element) consider({ messageId: message.id, element })
   }
   for (const document of transcript.querySelectorAll<HTMLElement>('[data-pact-plan-run-id]')) {
     const plan = planSelectionSource(document)

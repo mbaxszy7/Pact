@@ -158,6 +158,7 @@ export interface RuntimeFixtureOptions {
   claude?: ProbeState
   codex?: ProbeState
   agy?: ProbeState
+  agyConversation?: 'complete'
   claudeConversation?:
     | 'complete'
     | 'failure_once'
@@ -396,13 +397,22 @@ async function writeCli(
   return executablePath
 }
 
-async function writeAgyCli(directory: string, state: ProbeState): Promise<string> {
+async function writeAgyCli(
+  directory: string,
+  state: ProbeState,
+  conversation?: RuntimeFixtureOptions['agyConversation'],
+): Promise<string> {
   const scriptPath = join(directory, 'agy-fixture-script.mjs')
   const versionText = state === 'unsupported_version' ? '1.5.8' : '1.5.11'
   const versionExit = state === 'startup_failed' ? 2 : 0
-  const scriptSource = `import { createInterface } from 'node:readline'
+  const scriptSource = `import { randomUUID } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
 
 const state = ${JSON.stringify(state)}
+const conversation = ${JSON.stringify(conversation ?? null)}
 const args = process.argv.slice(2)
 
 if (args[0] === '--version') {
@@ -431,6 +441,60 @@ if (args[0] === 'acp') {
     process.exit(1)
   }
   const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\\n')
+  const seedTrajectoryDb = (sid, stepCount) => {
+    if (conversation !== 'complete') return
+    const roots = [
+      process.env.HOME ? join(process.env.HOME, '.gemini', 'antigravity-cli') : null,
+      process.env.ANTIGRAVITY_GEMINI_DIR
+        ? join(process.env.ANTIGRAVITY_GEMINI_DIR, 'antigravity-cli')
+        : null,
+    ].filter(Boolean)
+    for (const root of new Set(roots)) {
+      const convDir = join(root, 'conversations')
+      mkdirSync(convDir, { recursive: true })
+      const db = new DatabaseSync(join(convDir, sid + '.db'))
+      try {
+        db.exec(
+          'CREATE TABLE IF NOT EXISTS "trajectory_meta" ("trajectory_id" TEXT PRIMARY KEY, "cascade_id" TEXT NOT NULL);' +
+            'CREATE TABLE IF NOT EXISTS "steps" ("idx" INTEGER PRIMARY KEY);',
+        )
+        db.prepare(
+          'INSERT OR IGNORE INTO "trajectory_meta" ("trajectory_id", "cascade_id") VALUES (?, ?)',
+        ).run('traj-' + sid, sid)
+        for (let i = 0; i < stepCount; i += 1) {
+          db.prepare('INSERT OR IGNORE INTO "steps" ("idx") VALUES (?)').run(i)
+        }
+      } finally {
+        db.close()
+      }
+    }
+  }
+  const sessionConfigOptions = [
+    {
+      id: 'model',
+      currentValue: 'gemini-4-carbon',
+      options: [{ value: 'gemini-4-carbon' }],
+    },
+    {
+      id: 'thought_level',
+      currentValue: 'high',
+      options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }],
+    },
+  ]
+  const sessionResult = (sid) => ({
+    sessionId: sid,
+    modes: {
+      currentModeId: 'default',
+      availableModes: ['default', 'accept-edits', 'auto', 'plan'],
+    },
+    models: {
+      currentModelId: 'gemini-4-carbon-high',
+      availableModels: [{ modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' }],
+    },
+    configOptions: conversation === 'complete' ? sessionConfigOptions : [],
+  })
+  let turnCount = 0
+  let activeSessionId = 'agy-fixture-probe-session'
   const rl = createInterface({ input: process.stdin })
   rl.on('line', (line) => {
     const trimmed = line.trim()
@@ -458,24 +522,77 @@ if (args[0] === 'acp') {
         })
         return
       }
+      const sid = conversation === 'complete' ? 'agy-fixture-session-' + randomUUID() : 'agy-fixture-probe-session'
+      activeSessionId = sid
+      seedTrajectoryDb(sid, 1)
       send({
         jsonrpc: '2.0',
         id: req.id,
-        result: {
-          sessionId: 'agy-fixture-probe-session',
-          modes: {
-            currentModeId: 'default',
-            availableModes: ['default', 'accept-edits', 'auto', 'plan'],
-          },
-          models: {
-            currentModelId: 'gemini-4-carbon-high',
-            availableModels: [
-              { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
-            ],
-          },
-          configOptions: [],
-        },
+        result: sessionResult(sid),
       })
+      return
+    }
+    if (req.method === 'session/load' && conversation === 'complete') {
+      const sid = req.params?.sessionId || activeSessionId
+      activeSessionId = sid
+      seedTrajectoryDb(sid, 2)
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: sessionResult(sid),
+        })
+      }, 500)
+      return
+    }
+    if (
+      conversation === 'complete' &&
+      (req.method === 'session/set_mode' ||
+        req.method === 'session/set_model' ||
+        req.method === 'session/set_config_option')
+    ) {
+      send({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: { configOptions: sessionConfigOptions },
+      })
+      return
+    }
+    if (req.method === 'session/prompt' && conversation === 'complete') {
+      turnCount += 1
+      const currentTurn = turnCount
+      const sid = req.params?.sessionId || activeSessionId
+      setTimeout(() => {
+        send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'agent_thought_chunk',
+              content: { type: 'text', text: 'Thinking on turn ' + currentTurn },
+            },
+          },
+        })
+        setTimeout(() => {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: 'Antigravity fixture reply turn ' + currentTurn + '.' },
+              },
+            },
+          })
+          send({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: { stopReason: 'end_turn' },
+          })
+        }, 200)
+      }, 200)
       return
     }
     if (req.method === 'session/close') {
@@ -575,7 +692,9 @@ export async function createRuntimeFixture(
   try {
     const mode =
       options.mode ??
-      (options.codexAppServer || options.claudeConversation ? 'deterministic' : 'ui')
+      (options.codexAppServer || options.claudeConversation || options.agyConversation
+        ? 'deterministic'
+        : 'ui')
     if (options.transportFault && mode !== 'real')
       throw new Error('A native traffic fault requires a real CLI fixture')
     if (
@@ -584,6 +703,7 @@ export async function createRuntimeFixture(
         options.codexModels ||
         options.codexSkills ||
         options.claudeConversation ||
+        options.agyConversation ||
         options.claude ||
         options.codex ||
         options.agy)
@@ -998,7 +1118,11 @@ export async function createRuntimeFixture(
         ;[claudePath, codexPath, agyPath] = await Promise.all([
           writeCli(directory, 'claude', options.claude ?? 'ready', undefined, claudeSdkPath),
           writeCli(directory, 'codex', options.codex ?? 'ready', codexAppServerPath),
-          writeAgyCli(directory, options.agy ?? 'authentication_required'),
+          writeAgyCli(
+            directory,
+            options.agy ?? (options.agyConversation ? 'ready' : 'authentication_required'),
+            options.agyConversation,
+          ),
         ])
       }
       if (options.skipDatabaseOpen !== true) {

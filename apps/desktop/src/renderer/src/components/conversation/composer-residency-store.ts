@@ -78,7 +78,6 @@ function isDismissibleSessionOperationErrorOnly(state: SessionOperationState): b
 export interface ComposerResidencySnapshot {
   readonly draftsBySession: Record<string, ConversationComposerDraft>
   readonly operationsBySession: Record<string, SessionOperationState>
-  readonly pendingSubmissionsBySession: Record<string, PendingSubmission>
   readonly restoringInput: boolean
 }
 
@@ -126,7 +125,6 @@ const DEFAULT_COMPOSER_TRANSPORT: ComposerResidencyTransport = {
 export class ComposerResidencyStore {
   private draftsBySession: Record<string, ConversationComposerDraft> = {}
   private operationsBySession: Record<string, SessionOperationState> = {}
-  private pendingSubmissionsBySession: Record<string, PendingSubmission> = {}
   private latestDraft: { sessionId: string; draft: ConversationComposerDraft } | undefined
   private activeSessionId: string | undefined
   private returnOperation: ReturnedInputRead | undefined
@@ -142,7 +140,6 @@ export class ComposerResidencyStore {
   private snapshot: ComposerResidencySnapshot = {
     draftsBySession: this.draftsBySession,
     operationsBySession: this.operationsBySession,
-    pendingSubmissionsBySession: this.pendingSubmissionsBySession,
     restoringInput: false,
   }
 
@@ -236,36 +233,13 @@ export class ComposerResidencyStore {
 
   setPendingSubmission(sessionId: string, submission: PendingSubmission): void {
     this.pendingBySession.set(sessionId, submission)
-    this.pendingSubmissionsBySession = {
-      ...this.pendingSubmissionsBySession,
-      [sessionId]: submission,
-    }
-    this.emit()
-  }
-
-  setPendingSubmissionError(sessionId: string, operationId: string, message: string): void {
-    const existing = this.pendingBySession.get(sessionId)
-    if (!existing || existing.operationId !== operationId) return
-    const updated: PendingSubmission = { ...existing, acknowledgementError: message }
-    this.pendingBySession.set(sessionId, updated)
-    this.pendingSubmissionsBySession = {
-      ...this.pendingSubmissionsBySession,
-      [sessionId]: updated,
-    }
-    this.emit()
   }
 
   deletePendingSubmission(sessionId: string): void {
     const pending = this.pendingBySession.get(sessionId)
     if (!pending) return
     this.pendingBySession.delete(sessionId)
-    if (sessionId in this.pendingSubmissionsBySession) {
-      const next = { ...this.pendingSubmissionsBySession }
-      delete next[sessionId]
-      this.pendingSubmissionsBySession = next
-    }
     this.releaseUnheldImages(sessionId, pending.imageIds)
-    this.emit()
   }
 
   pinSubmittedDraft(
@@ -1278,13 +1252,6 @@ export class ComposerResidencyStore {
     const pending = this.pendingBySession.get(ownerSessionId)
     if (!pending || pending.clientMessageId !== clientMessageId) return
     this.pendingBySession.delete(ownerSessionId)
-    let pendingChanged = false
-    if (ownerSessionId in this.pendingSubmissionsBySession) {
-      const nextPending = { ...this.pendingSubmissionsBySession }
-      delete nextPending[ownerSessionId]
-      this.pendingSubmissionsBySession = nextPending
-      pendingChanged = true
-    }
     const settleDraft = (
       draft: ConversationComposerDraft | undefined,
     ): ConversationComposerDraft | undefined => {
@@ -1419,7 +1386,7 @@ export class ComposerResidencyStore {
       this.commitSessionOperations(ownerSessionId, nextOp, false)
     }
     this.releaseUnheldImages(ownerSessionId, pending.imageIds)
-    if (opChanged || draftsChanged || pendingChanged) {
+    if (opChanged || draftsChanged) {
       this.emit()
     }
   }
@@ -1487,12 +1454,10 @@ export class ComposerResidencyStore {
       }
     }
     this.pendingBySession.clear()
-    this.pendingSubmissionsBySession = {}
     this.listeners.clear()
     this.snapshot = {
       draftsBySession: this.draftsBySession,
       operationsBySession: this.operationsBySession,
-      pendingSubmissionsBySession: this.pendingSubmissionsBySession,
       restoringInput: false,
     }
   }
@@ -1604,7 +1569,6 @@ export class ComposerResidencyStore {
     this.snapshot = {
       draftsBySession: this.draftsBySession,
       operationsBySession: this.operationsBySession,
-      pendingSubmissionsBySession: this.pendingSubmissionsBySession,
       restoringInput: Boolean(this.returnOperation),
     }
     for (const listener of this.listeners) listener()

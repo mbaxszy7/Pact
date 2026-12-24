@@ -6,7 +6,6 @@ import type {
   IncrementalTriage,
   RoleDelegationStatus,
   RoleDelegationSummary,
-  RuntimeAgentId,
 } from '@pact/contracts'
 
 import {
@@ -19,7 +18,6 @@ import {
   USER_SKIPPED_QUEUED_REASON,
 } from '@pact/contracts'
 
-import type { PendingSubmission } from './conversation-draft-helpers'
 import type { ConversationViewProjection, ConversationWindow } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
 import type { ParallelFanoutEntry } from './ParallelFanoutCard'
@@ -49,8 +47,6 @@ export interface ProjectConversationTranscriptRowsInput {
   readonly isSideChat: boolean
   readonly workflowRestartPaused: boolean
   readonly hasNewerHistory: boolean
-  readonly optimisticSubmission?: PendingSubmission | undefined
-  readonly leadAgentId?: RuntimeAgentId | undefined
 }
 
 function parseIsoMs(value: string | null | undefined): number | undefined {
@@ -228,8 +224,6 @@ export function projectConversationTranscriptRows(
     isSideChat,
     workflowRestartPaused,
     hasNewerHistory,
-    optimisticSubmission,
-    leadAgentId,
   } = input
 
   const hasArchivedLeadProgress = (run: AgentRun | undefined): boolean =>
@@ -943,78 +937,7 @@ export function projectConversationTranscriptRows(
     })
   }
 
-  const appendOptimisticRows = (rows: ConversationTranscriptRow[]): ConversationTranscriptRow[] => {
-    const opt = optimisticSubmission?.optimistic
-    if (!opt || hasNewerHistory) return rows
-    const clientMessageId = optimisticSubmission.clientMessageId
-    if (snapshot?.messages.some((message) => message.id === clientMessageId)) return rows
-    if (rows.some((row) => row.key === `message:${clientMessageId}`)) return rows
-    const sessionId = snapshot?.sessionId ?? '00000000-0000-4000-8000-000000000000'
-    const lastSequence = snapshot?.messages.at(-1)?.sequence ?? 0
-    const resolvedAgentId = opt.targetAgentId ?? leadAgentId
-    const optimisticRoute: ConversationMessage['route'] =
-      optimisticSubmission.route?.type === 'agent'
-        ? optimisticSubmission.route
-        : resolvedAgentId
-          ? { type: 'primary', agentId: resolvedAgentId }
-          : undefined
-    const syntheticUserMessage: ConversationMessage = {
-      id: clientMessageId,
-      sessionId,
-      role: 'user',
-      content: optimisticSubmission.content,
-      contentRevision: 0,
-      state: 'complete',
-      sequence: lastSequence + 1,
-      createdAt: opt.createdAt,
-      updatedAt: opt.createdAt,
-      ...(optimisticRoute ? { route: optimisticRoute } : {}),
-      ...(optimisticSubmission.skills?.length ? { skills: optimisticSubmission.skills } : {}),
-      ...(opt.images?.length ? { images: [...opt.images] } : {}),
-      ...(opt.terminalAttachments?.length
-        ? { terminalAttachments: [...opt.terminalAttachments] }
-        : {}),
-    }
-    rows.push({
-      key: `message:${clientMessageId}`,
-      message: syntheticUserMessage,
-      run: undefined,
-      optimistic: true,
-    })
-    if (
-      opt.showAgentPlaceholder &&
-      resolvedAgentId &&
-      !snapshot?.runs.some((run) => run.userMessageId === clientMessageId)
-    ) {
-      const syntheticRun: AgentRun = {
-        id: clientMessageId,
-        sessionId,
-        userMessageId: clientMessageId,
-        agentId: resolvedAgentId,
-        roleId: opt.targetRoleId ?? LEAD_ROLE_ID,
-        ...(opt.targetRoleSlug ? { roleSlug: opt.targetRoleSlug } : {}),
-        ...(opt.targetRoleDisplayName ? { roleDisplayName: opt.targetRoleDisplayName } : {}),
-        contextMode: 'incremental_handoff',
-        status: 'starting',
-        preparing: true,
-        attemptCount: 1,
-        settingsRevision: 1,
-        model: null,
-        effort: null,
-        createdAt: opt.createdAt,
-        updatedAt: opt.createdAt,
-      }
-      rows.push({
-        key: `reply:${clientMessageId}:${resolvedAgentId}:optimistic`,
-        message: undefined,
-        run: syntheticRun,
-        optimistic: true,
-      })
-    }
-    return rows
-  }
-
-  if (groupedFanoutBatches.size === 0) return appendOptimisticRows(result)
+  if (groupedFanoutBatches.size === 0) return result
 
   const collapsed: ConversationTranscriptRow[] = []
   const firstMemberAtTop = new Map<string, boolean>()
@@ -1154,5 +1077,5 @@ export function projectConversationTranscriptRows(
       }
     }
   }
-  return appendOptimisticRows(collapsed)
+  return collapsed
 }

@@ -224,9 +224,6 @@ export class AgyTurnSession {
     let stopStreamPump: (() => void) | undefined
     let drainBufferedPostCutoff: (() => void) | undefined
     let stopPrePromptDrain: ((drainRemaining?: boolean) => Promise<void>) | undefined
-    let trajectoryPrefetch:
-      | ReturnType<AgyAdapterRuntime['bootstrap']['startPrePromptTrajectoryPrefetch']>
-      | undefined
     let handoffOrderedStreamToBackground: ((onRetainedCleanup: () => void) => void) | undefined
     let cleanupForegroundResources:
       | ((opts?: { readonly keepForeignExecReservation?: boolean | undefined }) => void)
@@ -516,7 +513,6 @@ export class AgyTurnSession {
             runIsolated(() => settlePromptFromResponseRef?.(promptRpcResolvedResponseRef!))
           }
           promptRpcAbort.abort()
-          await trajectoryPrefetch?.cancelAndDrain()
           await stopPrePromptDrain?.(false).catch(() => undefined)
           runIsolated(() => stopStreamPump?.())
           if (!options.emergency && !emergencyCleanedUp) {
@@ -1151,19 +1147,6 @@ export class AgyTurnSession {
         }
       }
 
-      // Start trajectory identity prefetch right after prePromptDrainer & recovery guards
-      // so SQLite/worker reads overlap with prompt-block & attachment preparation while keeping
-      // Phase-1 control RPC error classification and prePromptDrainer close accounting intact.
-      if (mcpServer.hasTools && resolvedSessionId) {
-        trajectoryPrefetch = this.runtime.bootstrap.startPrePromptTrajectoryPrefetch({
-          resolvedSessionId,
-          cwd: lease.canonicalCwd,
-          observationSignal: observation.signal,
-          callerSignal: signal,
-          runSignal,
-        })
-      }
-
       // Prepare prompt content with Cutoff serialization & verified ACP images.
       const currentEnvelope =
         input.host?.lifecycle?.currentPromptEnvelope?.() ?? input.promptEnvelope
@@ -1307,19 +1290,13 @@ export class AgyTurnSession {
       this.runtime.activeRuns.set(input.runId, activeRun)
 
       if (mcpServer.hasTools) {
-        const hostTrajectory = trajectoryPrefetch
-          ? await trajectoryPrefetch.resolve()
-          : await this.runtime.bootstrap.loadHostTrajectoryIdentityBeforePrompt({
-              resolvedSessionId,
-              cwd: lease.canonicalCwd,
-              observationSignal: observation.signal,
-              callerSignal: signal,
-              loadSignal: AbortSignal.any([
-                runSignal,
-                observation.signal,
-                AbortSignal.timeout(2_500),
-              ]),
-            })
+        const hostTrajectory = await this.runtime.bootstrap.loadHostTrajectoryIdentityBeforePrompt({
+          resolvedSessionId,
+          cwd: lease.canonicalCwd,
+          observationSignal: observation.signal,
+          callerSignal: signal,
+          loadSignal: AbortSignal.any([runSignal, observation.signal, AbortSignal.timeout(2_500)]),
+        })
         this.runtime.bootstrap.applyPrePromptHostTrajectory({
           hostTrajectory,
           resumedSession: Boolean(input.nativeSessionId),

@@ -90,7 +90,6 @@ const CLIPBOARD_METADATA_BYTES = 64 * 1024
 export function ComposerEditor({
   value,
   disabled,
-  readOnly = false,
   allowPactCommands = true,
   placeholder,
   onChange,
@@ -109,7 +108,6 @@ export function ComposerEditor({
 }: {
   value: ComposerDocument
   disabled: boolean
-  readOnly?: boolean | undefined
   allowPactCommands?: boolean | undefined
   placeholder: string
   onChange: (value: ComposerDocument, cursor: number, composing: boolean) => boolean | void
@@ -132,7 +130,6 @@ export function ComposerEditor({
   // Attach OverlayScrollbars before child/parent layout effects so handoff focus/caret is preserved.
   usePactScrollbars({ hostRef: scrollHostRef, viewportRef: hostRef, axis: 'y' })
   const model = useRef(value)
-  const latestExternalValue = useRef(value)
   const callbacks = useRef({
     onChange,
     admitEdit,
@@ -143,7 +140,6 @@ export function ComposerEditor({
     onImages,
     onNotice,
     disabled,
-    readOnly,
     allowPactCommands,
     t,
   })
@@ -164,7 +160,6 @@ export function ComposerEditor({
   const atomNodes = useRef<Atom[]>([])
   const beforeRange = useRef<ComposerRange | undefined>(undefined)
   const composing = useRef(false)
-  const compositionBlocked = useRef(false)
   const compositionBefore = useRef<
     { document: ComposerDocument; range: ComposerRange } | undefined
   >(undefined)
@@ -181,7 +176,7 @@ export function ComposerEditor({
     const state = {
       ownerId,
       focused: Boolean(hostRef.current?.contains(document.activeElement)),
-      editable: !callbacks.current.disabled && !callbacks.current.readOnly,
+      editable: !callbacks.current.disabled,
       composing: composing.current,
       canUndo: historyIndex.current > 0,
       canRedo: historyIndex.current < history.current.length,
@@ -771,13 +766,8 @@ export function ComposerEditor({
   )
   useEffect(() => {
     // Availability changes, not each keystroke, are the native menu's disposable projection.
-    if (
-      historyRevision >= 0 &&
-      disabled === callbacks.current.disabled &&
-      readOnly === callbacks.current.readOnly
-    )
-      publishEditingState()
-  }, [historyRevision, disabled, readOnly, publishEditingState])
+    if (historyRevision >= 0 && disabled === callbacks.current.disabled) publishEditingState()
+  }, [historyRevision, disabled, publishEditingState])
   useEffect(() => {
     const host = hostRef.current
     if (!host) return undefined
@@ -789,7 +779,6 @@ export function ComposerEditor({
         command.ownerId === ownerId &&
         command.expiresAt >= Date.now() &&
         !callbacks.current.disabled &&
-        !callbacks.current.readOnly &&
         !composing.current
       if (focused && allowed) undo(command.action === 'redo')
       void window.pact
@@ -852,13 +841,11 @@ export function ComposerEditor({
       onImages,
       onNotice,
       disabled,
-      readOnly,
       allowPactCommands,
       t,
     }
   })
   useLayoutEffect(() => {
-    latestExternalValue.current = value
     if (!hostRef.current) return
     if (model.current.returnedInputOperationId !== value.returnedInputOperationId) {
       // Context settlement must reach an active composition without replacing its native DOM.
@@ -904,11 +891,10 @@ export function ComposerEditor({
     const atomOwner = ownedAtoms.current
     const markerOwner = ownedMarkers.current
     const rowOwner = ownedRows.current
-    const isInputBlocked = (): boolean => callbacks.current.disabled || callbacks.current.readOnly
     const structural = (
       command: 'break' | 'indent' | 'outdent' | 'backspace' | 'delete',
     ): boolean => {
-      if (isInputBlocked() || composing.current) return false
+      if (callbacks.current.disabled || composing.current) return false
       // A known capacity fallback is still a complete editable draft, without list commands.
       if (capacityNotice.current && !listIndex.current) return false
       try {
@@ -931,7 +917,7 @@ export function ComposerEditor({
     }
     const beforeInput = (event: InputEvent): void => {
       if (composing.current || event.isComposing) return
-      if (isInputBlocked()) {
+      if (callbacks.current.disabled) {
         event.preventDefault()
         return
       }
@@ -1001,22 +987,7 @@ export function ComposerEditor({
       }
     }
     const input = (): void => {
-      if (isInputBlocked()) {
-        if (composing.current) {
-          compositionBlocked.current = true
-        } else {
-          const externalValue = latestExternalValue.current
-          model.current = externalValue
-          published.current = externalValue
-          project(
-            externalValue,
-            document.activeElement === host
-              ? { start: externalValue.text.length, end: externalValue.text.length }
-              : undefined,
-          )
-        }
-        return
-      }
+      if (callbacks.current.disabled) return
       const formatting = pendingFormatting.current
       pendingFormatting.current = false
       try {
@@ -1075,7 +1046,6 @@ export function ComposerEditor({
     }
     const compositionStart = (): void => {
       pendingFormatting.current = false
-      compositionBlocked.current = isInputBlocked()
       compositionBefore.current = { document: model.current, range: selection() }
       composing.current = true
       publishEditingState()
@@ -1085,29 +1055,6 @@ export function ComposerEditor({
       publishEditingState()
       const before = compositionBefore.current
       compositionBefore.current = undefined
-      const externalValue = latestExternalValue.current
-      const blockedOrDiverged =
-        compositionBlocked.current ||
-        isInputBlocked() ||
-        (before ? !sameComposerDocument(externalValue, before.document) : false)
-      compositionBlocked.current = false
-      if (blockedOrDiverged) {
-        editFailureNotified.current = false
-        pendingFormatting.current = false
-        beforeRange.current = undefined
-        model.current = externalValue
-        history.current = []
-        historyIndex.current = 0
-        published.current = externalValue
-        project(
-          externalValue,
-          document.activeElement === host
-            ? { start: externalValue.text.length, end: externalValue.text.length }
-            : undefined,
-        )
-        setHistoryRevision((revision) => revision + 1)
-        return
-      }
       try {
         const next = readDom(before?.range, before?.document),
           range = selection()
@@ -1158,7 +1105,6 @@ export function ComposerEditor({
           (event.key === 'Backspace' || event.key === 'Delete')
         ) {
           event.preventDefault()
-          if (isInputBlocked()) return
           const isFile = 'kind' in current && current.kind === 'file'
           const eatSpace = isFile && model.current.text[current.end] === ' ' ? 1 : 0
           replace({ start: current.start, end: current.end + eatSpace }, '')
@@ -1167,12 +1113,12 @@ export function ComposerEditor({
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
         event.preventDefault()
-        if (!isInputBlocked()) undo(event.shiftKey)
+        undo(event.shiftKey)
         return
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'y') {
         event.preventDefault()
-        if (!isInputBlocked()) undo(true)
+        undo(true)
         return
       }
       if (event.key === 'Enter' && event.shiftKey) {
@@ -1238,13 +1184,10 @@ export function ComposerEditor({
       }
       event.clipboardData?.setData('text/plain', text)
       if (metadata) event.clipboardData?.setData(CLIPBOARD_V2_TYPE, metadata)
-      if (event.type === 'cut' && !isInputBlocked()) replace(range, '')
+      if (event.type === 'cut' && !callbacks.current.disabled) replace(range, '')
     }
     const paste = (event: ClipboardEvent): void => {
-      if (isInputBlocked()) {
-        event.preventDefault()
-        return
-      }
+      if (callbacks.current.disabled) return
       const files = [...(event.clipboardData?.files ?? [])]
       if (files.length && callbacks.current.onImages) {
         event.preventDefault()
@@ -1293,11 +1236,11 @@ export function ComposerEditor({
     }
     const drop = (event: DragEvent): void => {
       if (event.defaultPrevented) return
-      if (isInputBlocked()) {
-        event.preventDefault()
-        return
-      }
-      if (event.dataTransfer?.files.length && callbacks.current.onImages) {
+      if (
+        event.dataTransfer?.files.length &&
+        callbacks.current.onImages &&
+        !callbacks.current.disabled
+      ) {
         event.preventDefault()
         callbacks.current.onImages([...event.dataTransfer.files])
         return

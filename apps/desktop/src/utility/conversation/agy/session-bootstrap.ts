@@ -229,48 +229,6 @@ export class AgySessionBootstrapper {
     return latest
   }
 
-  startPrePromptTrajectoryPrefetch(params: {
-    resolvedSessionId: string
-    cwd: string
-    observationSignal: AbortSignal
-    callerSignal: AbortSignal
-    runSignal: AbortSignal
-  }): {
-    resolve: () => Promise<AgyTrajectoryIdentityClientResult>
-    cancelAndDrain: () => Promise<void>
-  } {
-    const controller = new AbortController()
-    let settled = false
-    const promise = this.loadHostTrajectoryIdentityBeforePrompt({
-      resolvedSessionId: params.resolvedSessionId,
-      cwd: params.cwd,
-      observationSignal: params.observationSignal,
-      callerSignal: params.callerSignal,
-      loadSignal: AbortSignal.any([
-        params.runSignal,
-        params.observationSignal,
-        controller.signal,
-        AbortSignal.timeout(2_500),
-      ]),
-    })
-    void promise.catch(() => undefined)
-    return {
-      resolve: async (): Promise<AgyTrajectoryIdentityClientResult> => {
-        try {
-          return await promise
-        } finally {
-          settled = true
-        }
-      },
-      cancelAndDrain: async (): Promise<void> => {
-        if (settled) return
-        controller.abort()
-        await promise.catch(() => undefined)
-        settled = true
-      },
-    }
-  }
-
   applyPrePromptHostTrajectory(params: {
     hostTrajectory: AgyTrajectoryIdentityClientResult
     resumedSession: boolean
