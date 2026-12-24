@@ -5506,4 +5506,245 @@ describe('Final Astra Audit Antigravity regressions (B-F1..B-F12)', () => {
       }
     }
   })
+
+  it('R09: overlaps trajectory prefetch with prompt preparation, aborts and awaits it on early prep failure, and keeps fresh-session missing fail-closed', async () => {
+    const { cwd, appDataDir } = await createEnv()
+
+    // 1. Prefetch starts before prompt-block preparation; if prompt preparation fails early,
+    //    cancelAndDrain aborts loadSignal and physically awaits settlement before adapter.run unwinds.
+    {
+      const harness = createAcpHarness()
+      const sid = randomUUID()
+      let prefetchStartedBeforeEnvelope = false
+      let prefetchAborted = false
+      let prefetchResolvedBeforeUnwind = false
+
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+        } else if (frame.method === 'session/new') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+          })
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option'
+        ) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/close') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: {} })
+        }
+      })
+
+      const adapter = new AgyAgentAdapter({ appDataDir, processFactory: () => harness.child })
+      const runtime = Reflect.get(adapter, 'runtime') as {
+        bootstrap: {
+          loadHostTrajectoryIdentityBeforePrompt: (params: {
+            loadSignal: AbortSignal
+          }) => Promise<unknown>
+        }
+      }
+      const prefetchSpy = vi
+        .spyOn(runtime.bootstrap, 'loadHostTrajectoryIdentityBeforePrompt')
+        .mockImplementation(async ({ loadSignal }) => {
+          await new Promise<void>((resolveWait) => {
+            if (loadSignal.aborted) {
+              prefetchAborted = true
+              resolveWait()
+              return
+            }
+            loadSignal.addEventListener(
+              'abort',
+              () => {
+                prefetchAborted = true
+                setTimeout(() => {
+                  prefetchResolvedBeforeUnwind = true
+                  resolveWait()
+                }, 20)
+              },
+              { once: true },
+            )
+          })
+          return { status: 'timeout', reason: 'aborted' }
+        })
+
+      try {
+        const sidRun1 = randomUUID()
+        await expect(
+          collectEvents(
+            adapter.run(
+              makeRunInput(cwd, {
+                sessionId: sidRun1,
+                promptEnvelope: {
+                  version: 'pact-agent-prompt-v1',
+                  sessionId: sidRun1,
+                  message: { id: randomUUID(), content: 'R09 abort prefetch' },
+                  comments: [],
+                  requestSessionTitle: true,
+                },
+                host: {
+                  lifecycle: {
+                    currentPromptEnvelope: () => {
+                      prefetchStartedBeforeEnvelope = prefetchSpy.mock.calls.length === 1
+                      throw new Error('Synthetic prompt preparation failure')
+                    },
+                  },
+                },
+              }),
+              new AbortController().signal,
+            ),
+          ),
+        ).rejects.toThrow(/Synthetic prompt preparation failure/iu)
+        expect(prefetchStartedBeforeEnvelope).toBe(true)
+        expect(prefetchSpy).toHaveBeenCalledTimes(1)
+        expect(prefetchAborted).toBe(true)
+        expect(prefetchResolvedBeforeUnwind).toBe(true)
+      } finally {
+        prefetchSpy.mockRestore()
+        await adapter.dispose()
+      }
+    }
+
+    // 2. Fresh session receiving `missing` still fails closed before session/prompt (S1-#11).
+    {
+      const harness = createAcpHarness()
+      const sid = randomUUID()
+      let calls = 0
+      let promptSent = false
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+        } else if (frame.method === 'session/new') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+          })
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option'
+        ) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/close') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: {} })
+        } else if (frame.method === 'session/prompt') {
+          promptSent = true
+        }
+      })
+
+      const adapter = new AgyAgentAdapter({
+        appDataDir,
+        processFactory: () => harness.child,
+        storageClient: {
+          async readTrajectoryIdentity() {
+            calls += 1
+            return { status: 'missing', reason: 'not present' }
+          },
+        },
+      })
+
+      try {
+        const sidRun2 = randomUUID()
+        await expect(
+          collectEvents(
+            adapter.run(
+              makeRunInput(cwd, {
+                sessionId: sidRun2,
+                promptEnvelope: {
+                  version: 'pact-agent-prompt-v1',
+                  sessionId: sidRun2,
+                  message: { id: randomUUID(), content: 'R09 fresh missing fail-closed' },
+                  comments: [],
+                  requestSessionTitle: true,
+                },
+              }),
+              new AbortController().signal,
+            ),
+          ),
+        ).rejects.toThrow(/not present|missing/iu)
+        expect(calls).toBe(1)
+        expect(promptSent).toBe(false)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+
+    // 3. Concurrent prefetch encountering transient_churn retries via loadHostTrajectoryIdentityBeforePrompt backoff and succeeds.
+    {
+      const harness = createAcpHarness()
+      const sid = randomUUID()
+      let calls = 0
+      harness.onClientFrame((frame) => {
+        if (frame.method === 'initialize') {
+          harness.sendToClient({ jsonrpc: '2.0', id: frame.id, result: { protocolVersion: 1 } })
+        } else if (frame.method === 'session/new') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { sessionId: sid, configOptions: defaultConfigOptions() },
+          })
+        } else if (
+          frame.method === 'session/set_mode' ||
+          frame.method === 'session/set_config_option'
+        ) {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { configOptions: defaultConfigOptions() },
+          })
+        } else if (frame.method === 'session/prompt') {
+          harness.sendToClient({
+            jsonrpc: '2.0',
+            id: frame.id,
+            result: { stopReason: 'end_turn' },
+          })
+        }
+      })
+
+      const adapter = new AgyAgentAdapter({
+        appDataDir,
+        processFactory: () => harness.child,
+        storageClient: {
+          async readTrajectoryIdentity() {
+            calls += 1
+            if (calls === 1) return { status: 'transient_churn', reason: 'initial WAL write churn' }
+            return { status: 'ok', trajectoryId: randomUUID(), stepCount: 0 }
+          },
+        },
+      })
+
+      try {
+        const sidRun3 = randomUUID()
+        const events = await collectEvents(
+          adapter.run(
+            makeRunInput(cwd, {
+              sessionId: sidRun3,
+              promptEnvelope: {
+                version: 'pact-agent-prompt-v1',
+                sessionId: sidRun3,
+                message: { id: randomUUID(), content: 'R09 retry transient_churn' },
+                comments: [],
+                requestSessionTitle: true,
+              },
+            }),
+            new AbortController().signal,
+          ),
+        )
+        expect(calls).toBe(2)
+        expect(events.some((e) => e.type === 'turn.completed')).toBe(true)
+      } finally {
+        await adapter.dispose()
+      }
+    }
+  })
 })

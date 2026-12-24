@@ -171,6 +171,7 @@ export interface ConversationHistoryControls {
   loadMoreActivityBody: LoadMoreActivityBody
   warmRefreshPending?: boolean | undefined
   warmUnverified?: boolean | undefined
+  pendingSubmission?: PendingSubmission | undefined
 }
 
 export interface ComposerTerminalAttachmentDraft extends TerminalAttachmentDraft {
@@ -1111,6 +1112,19 @@ export type CommentDraftSaveOutcome = boolean | string | { conflict: true }
 export const commentDraftSaveSucceeded = (value: CommentDraftSaveOutcome): value is true | string =>
   value === true || (typeof value === 'string' && value.length > 0)
 
+export interface OptimisticTurnPreview {
+  readonly createdAt: string
+  readonly targetAgentId?: RuntimeAgentId | undefined
+  readonly targetRoleId?: string | undefined
+  readonly targetRoleSlug?: string | undefined
+  readonly targetRoleDisplayName?: string | undefined
+  readonly showAgentPlaceholder: boolean
+  readonly images?: readonly import('@pact/contracts/images').ConversationImage[] | undefined
+  readonly terminalAttachments?:
+    | readonly import('@pact/contracts').TerminalAttachmentSnapshot[]
+    | undefined
+}
+
 export interface PendingSubmission {
   kind: 'message' | 'decision'
   standalone?: boolean | undefined
@@ -1141,6 +1155,7 @@ export interface PendingSubmission {
   commentIds: string[]
   expectedCommentsRevision: number
   route?: NonNullable<ConversationSendInput['route']> | undefined
+  optimistic?: OptimisticTurnPreview | undefined
 }
 
 export interface ReturnedInputRead {

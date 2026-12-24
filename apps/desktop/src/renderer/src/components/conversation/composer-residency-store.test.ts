@@ -483,4 +483,86 @@ describe('ComposerResidencyStore (pure TS cross-session owner)', () => {
     store.dispose()
     expect(store.pinSubmittedDraft('side-1', 'main-op-late', submittedDoc, [])).toBe(false)
   })
+
+  it('R10: exposes reactive pendingSubmissionsBySession snapshots, setPendingSubmissionError, and preserves draft images on error rollback', () => {
+    const releaseImage = vi.fn<(sessionId: string, imageId: string) => void>()
+    const store = new ComposerResidencyStore({
+      activeSessionId: 's-opt',
+      onNotice: () => undefined,
+      transport: {
+        uploadImage: async () => {
+          throw new Error('unused')
+        },
+        chooseImages: async () => ({ ok: true, value: [] }),
+        releaseImage,
+        releasePreparedInput: () => undefined,
+      },
+    })
+    const imgId = '33333333-3333-4333-8333-333333333333'
+    store.setComposerDocument('s-opt', { text: 'Check latency', skills: [] })
+    store.updateImages('s-opt', () => [
+      {
+        id: imgId,
+        name: 'trace.png',
+        status: 'ready',
+        image: {
+          id: imgId,
+          name: 'trace.png',
+          mediaType: 'image/png',
+          bytes: 1024,
+          width: 100,
+          height: 100,
+          sha256: 'a'.repeat(64),
+        },
+      },
+    ])
+
+    let notifications = 0
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1
+    })
+    try {
+      const clientMessageId = '44444444-4444-4444-8444-444444444444'
+      const submission = {
+        kind: 'message' as const,
+        operationId: 'op-opt-1',
+        clientMessageId,
+        content: 'Check latency',
+        composerSnapshot: 'Check latency',
+        sourceDocument: store.getDraft('s-opt')!,
+        imageIds: [imgId],
+        commentIds: [],
+        expectedCommentsRevision: 0,
+        composerRevision: store.getDraft('s-opt')?.revision ?? 0,
+        optimistic: {
+          createdAt: '2026-12-24T00:00:00.000Z',
+          targetAgentId: 'codex' as const,
+          showAgentPlaceholder: true,
+        },
+      }
+      store.setPendingSubmission('s-opt', submission)
+      expect(notifications).toBe(1)
+      expect(store.getSnapshot().pendingSubmissionsBySession['s-opt']?.clientMessageId).toBe(
+        clientMessageId,
+      )
+
+      // Marking acknowledgementError emits an immutable update so optimistic mask drops immediately.
+      store.setPendingSubmissionError('s-opt', 'op-opt-1', 'Request timed out.')
+      expect(notifications).toBe(2)
+      expect(store.getSnapshot().pendingSubmissionsBySession['s-opt']?.acknowledgementError).toBe(
+        'Request timed out.',
+      )
+
+      // Definite rejection deletes pending submission WITHOUT releasing the image still held by the draft!
+      store.deletePendingSubmission('s-opt')
+      expect(notifications).toBe(3)
+      expect(store.getSnapshot().pendingSubmissionsBySession['s-opt']).toBeUndefined()
+      expect(store.getDraft('s-opt')?.text).toBe('Check latency')
+      expect(store.getDraft('s-opt')?.images?.map((i) => i.id)).toEqual([imgId])
+      expect(releaseImage).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+      store.dispose()
+    }
+  })
 })

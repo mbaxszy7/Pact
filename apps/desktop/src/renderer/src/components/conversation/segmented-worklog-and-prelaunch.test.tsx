@@ -114,6 +114,86 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     ).toBeTruthy()
   })
 
+  it('R12: LiveActivityBar switches from completed tool to Thinking… or fallbackLabel/Working… without sticking on finished tools', () => {
+    const runId = crypto.randomUUID()
+    const onToggle = vi.fn<(next: boolean) => void>()
+
+    // 1. Completed tool followed by reasoning -> shows Thinking…, NOT the completed tool title.
+    const postToolThinking: AgentActivity[] = [
+      makeActivity({
+        runId,
+        kind: 'tool',
+        toolName: 'read_file',
+        title: 'Read git-checkpoint-store.ts',
+        status: 'completed',
+        sequence: 0,
+      }),
+      makeActivity({
+        runId,
+        kind: 'reasoning',
+        title: 'Reasoning',
+        detail: 'Analyzing raw-byte snapshot path.',
+        status: 'running',
+        sequence: 1,
+      }),
+    ]
+    const { rerender } = render(
+      <LocaleProvider>
+        <LiveActivityBar
+          activities={postToolThinking}
+          agentId="agy"
+          startedAt={now}
+          expanded={false}
+          onToggleExpanded={onToggle}
+        />
+      </LocaleProvider>,
+    )
+    expect(screen.getByText('Thinking…')).toBeTruthy()
+    expect(screen.queryByText(/Read git-checkpoint-store\.ts/u)).toBeNull()
+
+    // 2. Completed/failed tool with no newer activity -> falls back to fallbackLabel or Working… (never sticks on finished tool).
+    const completedToolOnly: AgentActivity[] = [
+      makeActivity({
+        runId,
+        kind: 'tool',
+        toolName: 'run_command',
+        title: 'Run pnpm test',
+        detail: 'exit 1',
+        status: 'failed',
+        sequence: 0,
+      }),
+    ]
+    rerender(
+      <LocaleProvider>
+        <LiveActivityBar
+          activities={completedToolOnly}
+          agentId="agy"
+          startedAt={now}
+          expanded={false}
+          fallbackLabel="Preparing…"
+          onToggleExpanded={onToggle}
+        />
+      </LocaleProvider>,
+    )
+    expect(screen.getByText('Preparing…')).toBeTruthy()
+    expect(screen.queryByText(/Run pnpm test/u)).toBeNull()
+
+    // 3. Expanding still exposes the completed/failed tool step inside the work log.
+    rerender(
+      <LocaleProvider>
+        <LiveActivityBar
+          activities={completedToolOnly}
+          agentId="agy"
+          startedAt={now}
+          expanded
+          onToggleExpanded={onToggle}
+        />
+      </LocaleProvider>,
+    )
+    expect(screen.getByText('Working')).toBeTruthy()
+    expect(screen.getByText(/Run pnpm test/u)).toBeTruthy()
+  })
+
   it('groups consecutive tools, highlights failed steps inline with zero red header badge, and omits 0 steps on pure thinking', () => {
     const runId = crypto.randomUUID()
     const activities: AgentActivity[] = [

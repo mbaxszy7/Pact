@@ -9,12 +9,15 @@ import type {
 import {
   SESSION_CHECKPOINT_RETENTION,
   sessionDiffPageSchema,
+  type AgentRun,
   type SessionCheckpointKind,
   type SessionDiffPage,
   type WorkspaceArchiveScope,
+  type WorkspaceChangeFilePreview,
   type WorkspaceChangeSet,
   type WorkspaceFileChange,
 } from '@pact/contracts'
+import { matchesPhysicalRoot } from '@pact/persistence'
 
 import type { GitLockPool } from './git-lock-pool'
 
@@ -23,6 +26,9 @@ import {
   deleteCheckpointRef,
   deleteCheckpointRefsBatch,
   listCheckpointRefsForSession,
+  readBlobPreview,
+  unavailableFilePreview,
+  validateRemoteScopedRelativePath,
   writeCheckpointRef,
   type SnapshotMetadata,
   type VerifiedGitRoot,
@@ -30,6 +36,55 @@ import {
 import { WorkspaceChangeError } from './workspace-restore-engine'
 
 const MAX_ORPHAN_REFS_PER_PRUNE = 16
+
+export interface ActiveRunRecording {
+  run: AgentRun
+  projectId: string
+  root: string
+  rootDevice: string
+  rootInode: string
+  verifiedRoot?: VerifiedGitRoot | undefined
+  preCheckpointId: string | null
+  preTreeOid: string
+  preSkippedPaths: string[]
+  preSkippedPathStats?: Record<string, string> | undefined
+  deferredOrphanPrune: boolean
+  effectsUncertain: boolean
+  overlappedConcurrentSession: boolean
+}
+
+export interface PendingTask<T> {
+  sessionId: string
+  projectId: string
+  canonicalRoot?: string
+  checkoutId?: string
+  recording?: boolean
+  verifiedRoot?: VerifiedGitRoot | undefined
+  rootVerificationError?: unknown
+  onVerifiedRootCallbacks?: Array<(root: VerifiedGitRoot) => void> | undefined
+  attempt: Promise<T>
+}
+
+export interface ActiveWriteOperation {
+  sessionId: string
+  projectId: string
+  canonicalRoot: string
+  checkoutId: string
+  controller: AbortController
+  phase: 'preflight' | 'applying'
+  done: Promise<void>
+}
+
+export interface SessionDiffContext {
+  verifiedRoot: VerifiedGitRoot
+  baseline: SessionCheckpointRecord
+  headCheckpointId: string | null
+  treeOid: string
+  skippedPaths: string[]
+  incomplete: boolean
+  objectEnv?: Record<string, string>
+  signal: AbortSignal
+}
 
 export interface StagedCheckpoint {
   readonly save: () => SessionCheckpointRecord
@@ -274,4 +329,99 @@ export function sameStringSet(a: readonly string[], b: readonly string[]): boole
   if (a.length === 0) return true
   const setA = new Set(a)
   return b.every((item) => setA.has(item))
+}
+
+export function assertRootIdentityMatches(
+  expectedRoot: string,
+  expectedDevice: string | null,
+  expectedInode: string | null,
+  verified: VerifiedGitRoot,
+): void {
+  if (
+    verified.scopeRoot !== expectedRoot ||
+    !matchesPhysicalRoot(expectedDevice, expectedInode, verified.rootDevice, verified.rootInode)
+  ) {
+    throw new WorkspaceChangeError(
+      'CONFLICT',
+      'The Project directory identity changed on disk. Reopen the Project before continuing.',
+    )
+  }
+}
+
+export function assertUndoEligible(record: {
+  state: WorkspaceChangeSet['state']
+  undoUnavailableReason: string | null
+}): void {
+  if (record.state === 'undone') {
+    throw new WorkspaceChangeError(
+      'WORKSPACE_UNDO_UNAVAILABLE',
+      'This round has already been undone.',
+    )
+  }
+  if (record.state !== 'ready' && record.state !== 'mixed') {
+    throw new WorkspaceChangeError('CONFLICT', 'This round cannot be undone safely.')
+  }
+  if (record.undoUnavailableReason !== null) {
+    throw new WorkspaceChangeError('CONFLICT', record.undoUnavailableReason)
+  }
+}
+
+export async function readDiffEntryPreview(input: {
+  cwd: string
+  scopeRoot?: string
+  repoPrefix?: string
+  changeSetId: string
+  sessionId: string
+  entry: PersistedWorkspaceFileChange
+  side: 'before' | 'after'
+  updatedAt: string
+  signal: AbortSignal
+  objectEnv?: Record<string, string>
+  remoteRestricted?: boolean | undefined
+}): Promise<WorkspaceChangeFilePreview> {
+  const {
+    cwd,
+    scopeRoot,
+    repoPrefix,
+    changeSetId,
+    sessionId,
+    entry,
+    side,
+    updatedAt,
+    signal,
+    objectEnv,
+    remoteRestricted,
+  } = input
+  if (remoteRestricted) {
+    const checkedPath = validateRemoteScopedRelativePath(entry.path, repoPrefix ?? '')
+    if (!checkedPath.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPath.reason)
+    if (side === 'before' && entry.previousPath) {
+      const checkedPrev = validateRemoteScopedRelativePath(entry.previousPath, repoPrefix ?? '')
+      if (!checkedPrev.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPrev.reason)
+    }
+  }
+  if (entry.reason !== null && !entry.reason.includes('Binary')) {
+    const reason = entry.reason.includes('64 MiB')
+      ? 'too_large'
+      : entry.reason.includes('no longer available')
+        ? 'blob_missing'
+        : 'not_recorded'
+    return unavailableFilePreview(changeSetId, sessionId, entry.path, side, reason)
+  }
+  return await readBlobPreview({
+    cwd,
+    ...(scopeRoot ? { scopeRoot } : {}),
+    changeSetId,
+    sessionId,
+    relativePath: entry.path,
+    side,
+    oid: side === 'before' ? entry.beforeBlobOid : entry.afterBlobOid,
+    allowMissingAsEmpty:
+      (side === 'before' && entry.kind === 'added') ||
+      (side === 'after' && entry.kind === 'deleted'),
+    knownBytes: side === 'before' ? entry.before.bytes : entry.after.bytes,
+    updatedAt,
+    signal,
+    ...(objectEnv ? { objectEnv } : {}),
+  })
 }

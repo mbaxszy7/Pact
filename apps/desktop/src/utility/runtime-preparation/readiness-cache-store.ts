@@ -717,6 +717,7 @@ export class BackgroundReadinessVerifier {
         signal: AbortSignal,
         deadlineAt: number,
       ) => Promise<unknown>
+      readonly needsEnvironmentPreparation?: () => boolean
       readonly prepareEnvironment: (signal: AbortSignal, deadlineAt: number) => Promise<void>
       readonly probeAgent: (
         agentId: RuntimeAgentId,
@@ -802,6 +803,13 @@ export class BackgroundReadinessVerifier {
       const task = (async () => {
         if (this.host.isDisposed() || controller.signal.aborted) return
         if (!this.host.isEnabled(agentId)) return
+        let environmentPrepared = false
+        if (this.host.needsEnvironmentPreparation?.()) {
+          await this.host.prepareEnvironment(controller.signal, bgDeadlineAt)
+          environmentPrepared = true
+          if (this.host.isDisposed() || controller.signal.aborted) return
+          if (!this.host.isEnabled(agentId)) return
+        }
         const selectedPath = this.host.readSelectedPath(agentId)
         if (this.host.readLiveObserved(agentId, selectedPath)) return
         const hit = await this.host.lookupReadyCache(
@@ -811,9 +819,11 @@ export class BackgroundReadinessVerifier {
           bgDeadlineAt,
         )
         if (hit || this.host.isDisposed() || controller.signal.aborted) return
-        await this.host.prepareEnvironment(controller.signal, bgDeadlineAt)
-        if (this.host.isDisposed() || controller.signal.aborted) return
-        if (!this.host.isEnabled(agentId)) return
+        if (!environmentPrepared) {
+          await this.host.prepareEnvironment(controller.signal, bgDeadlineAt)
+          if (this.host.isDisposed() || controller.signal.aborted) return
+          if (!this.host.isEnabled(agentId)) return
+        }
         await this.host.probeAgent(
           agentId,
           this.host.readSelectedPath(agentId),

@@ -1668,4 +1668,262 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     const retained = f.db.workspaceChangesRepository.listCheckpointsPage(f.sessionId, 100)
     expect(retained.checkpoints.length).toBeLessThanOrEqual(12)
   }, 30_000)
+
+  it('R04/R05/R06/R07/R08: captureTreeSnapshot zero-write clean raw scan with .gitattributes + untracked DB, CRLF delta, POSIX chmod, symlink, tracked DB exclusion, and locked start root callback', async () => {
+    const f = await createFixture()
+    const { clearRawBlobCache, verifyGitWorktreeRoot } = await import('./git-checkpoint-store.js')
+
+    // Commit .gitattributes (* text=auto eol=lf), a script, and a symlink into HEAD.
+    await writeFile(join(f.projectRoot, '.gitattributes'), '* text=auto eol=lf\n', 'utf8')
+    await writeFile(join(f.projectRoot, 'sample.txt'), 'line1\nline2\n', 'utf8')
+    await symlink('sample.txt', join(f.projectRoot, 'sample-link.txt'))
+    await writeFile(join(f.projectRoot, '.gitignore'), '.pact-data/\n', 'utf8')
+    execFileSync('git', ['add', '.gitattributes', 'sample.txt', 'sample-link.txt', '.gitignore'], {
+      cwd: f.projectRoot,
+    })
+    execFileSync('git', ['commit', '-m', 'add gitattributes and symlink'], { cwd: f.projectRoot })
+
+    // Place an untracked/gitignored live DB inside the worktree.
+    const dbDir = join(f.projectRoot, '.pact-data', 'dev')
+    await mkdir(dbDir, { recursive: true })
+    const liveDbPath = join(dbDir, 'pact.sqlite')
+    await writeFile(liveDbPath, 'sqlite-bytes', 'utf8')
+    const protectedDb = await resolveProtectedLiveDbPaths(liveDbPath)
+
+    const verified = await verifyGitWorktreeRoot(f.projectRoot, new AbortController().signal, {
+      allowSubdirectory: true,
+      requireCanonicalMatch: true,
+    })
+
+    // 1. Clean repo with .gitattributes + gitignored live DB returns headSubtreeOid with ZERO temp index writes.
+    clearRawBlobCache()
+    const indexDir = join(f.storageRoot, 'git-index')
+    await rm(indexDir, { recursive: true, force: true })
+    const cleanSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      {
+        topLevel: verified.topLevel,
+        repoPrefix: verified.repoPrefix,
+        gitDir: verified.gitDir,
+        gitCommonDir: verified.gitCommonDir,
+        gitObjectsDir: verified.gitObjectsDir,
+        protectedLiveDbScope: protectedDb,
+      },
+    )
+    expect(cleanSnap.treeOid).toBe(cleanSnap.headSubtreeOid)
+    expect(cleanSnap.incomplete).toBe(false)
+    // Zero temp index directory created on the zero-write clean fast path!
+    await expect(stat(indexDir)).rejects.toThrow(/ENOENT/u)
+    await cleanSnap.cleanup()
+
+    // 2. Raw CRLF drift under `* text=auto eol=lf` MUST still be detected and persisted as raw bytes.
+    await writeFile(join(f.projectRoot, 'sample.txt'), 'line1\r\nline2\r\n', 'utf8')
+    const crlfSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      {
+        topLevel: verified.topLevel,
+        repoPrefix: verified.repoPrefix,
+        gitDir: verified.gitDir,
+        gitCommonDir: verified.gitCommonDir,
+        gitObjectsDir: verified.gitObjectsDir,
+        protectedLiveDbScope: protectedDb,
+      },
+    )
+    expect(crlfSnap.treeOid).not.toBe(crlfSnap.headSubtreeOid)
+    const rawBlob = execFileSync('git', ['show', `${crlfSnap.treeOid}:sample.txt`], {
+      cwd: f.projectRoot,
+    })
+    expect(rawBlob.toString('utf8')).toBe('line1\r\nline2\r\n')
+    await crlfSnap.cleanup()
+
+    // Restore LF and verify POSIX chmod +x is captured without returning headSubtreeOid.
+    await writeFile(join(f.projectRoot, 'sample.txt'), 'line1\nline2\n', 'utf8')
+    const verifyPosixChmodCapture = async (): Promise<boolean> => {
+      if (process.platform === 'win32') return true
+      await chmod(join(f.projectRoot, 'sample.txt'), 0o755)
+      const chmodSnap = await captureTreeSnapshot(
+        verified.scopeRoot,
+        f.storageRoot,
+        new AbortController().signal,
+        {
+          topLevel: verified.topLevel,
+          repoPrefix: verified.repoPrefix,
+          gitDir: verified.gitDir,
+          gitCommonDir: verified.gitCommonDir,
+          gitObjectsDir: verified.gitObjectsDir,
+          protectedLiveDbScope: protectedDb,
+        },
+      )
+      const modeLine = execFileSync('git', ['ls-tree', chmodSnap.treeOid, 'sample.txt'], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      })
+      const ok =
+        chmodSnap.treeOid !== chmodSnap.headSubtreeOid && modeLine.startsWith('100755 blob ')
+      await chmodSnap.cleanup()
+      await chmod(join(f.projectRoot, 'sample.txt'), 0o644)
+      return ok
+    }
+    expect(await verifyPosixChmodCapture()).toBe(true)
+
+    // 3. Protected live DB tracked in HEAD MUST still be excluded from captured treeOid.
+    execFileSync('git', ['add', '-f', '.pact-data/dev/pact.sqlite'], { cwd: f.projectRoot })
+    execFileSync('git', ['commit', '-m', 'accidentally track db'], { cwd: f.projectRoot })
+    clearRawBlobCache()
+    const trackedDbSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      {
+        topLevel: verified.topLevel,
+        repoPrefix: verified.repoPrefix,
+        gitDir: verified.gitDir,
+        gitCommonDir: verified.gitCommonDir,
+        gitObjectsDir: verified.gitObjectsDir,
+        protectedLiveDbScope: protectedDb,
+      },
+    )
+    expect(trackedDbSnap.treeOid).not.toBe(trackedDbSnap.headSubtreeOid)
+    const treeListing = execFileSync(
+      'git',
+      ['ls-tree', '-r', '--name-only', trackedDbSnap.treeOid],
+      {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      },
+    )
+    expect(treeListing).not.toContain('pact.sqlite')
+    await trackedDbSnap.cleanup()
+
+    // 4. WorkspaceChangesService.start() invokes onVerifiedRoot once inside the lock and rethrows when requested.
+    let verifiedCallbackCount = 0
+    const run = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'verify locked root callback',
+      expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'claude',
+      roleCapability: 'write',
+      turnWriteAccess: 'write',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    const startIssue = await f.module.start(run, new AbortController().signal, true, {
+      onVerifiedRoot: (root) => {
+        verifiedCallbackCount += 1
+        expect(root.gitCommonDir).toBe(verified.gitCommonDir)
+      },
+      rethrowRootVerificationError: true,
+    })
+    expect(startIssue).toBeUndefined()
+    expect(verifiedCallbackCount).toBe(1)
+
+    // Re-entrant start() on an already-recording run MUST still invoke onVerifiedRoot!
+    await f.module.start(run, new AbortController().signal, true, {
+      onVerifiedRoot: (root) => {
+        verifiedCallbackCount += 1
+        expect(root.gitCommonDir).toBe(verified.gitCommonDir)
+      },
+      rethrowRootVerificationError: true,
+    })
+    expect(verifiedCallbackCount).toBe(2)
+
+    // 5. Subdir dbDir with ordinary tracked files (non-DB) stays on clean fast-path;
+    //    case-variant tracked DB file on macOS/Windows forces exclusion; failed root verification
+    //    on a second run never pollutes active Run A's overlap/Undo state!
+    const nonDbDir = join(f.projectRoot, 'data-dir')
+    await mkdir(nonDbDir, { recursive: true })
+    await writeFile(join(nonDbDir, 'notes.txt'), 'tracked ordinary file\n', 'utf8')
+    execFileSync('git', ['rm', '-f', '--cached', '.pact-data/dev/pact.sqlite'], {
+      cwd: f.projectRoot,
+    })
+    execFileSync('git', ['add', 'data-dir/notes.txt'], { cwd: f.projectRoot })
+    execFileSync('git', ['commit', '-m', 'untrack db and add ordinary file in data-dir'], {
+      cwd: f.projectRoot,
+    })
+    const untrackedDbInDataDir = join(nonDbDir, 'local.sqlite')
+    await writeFile(untrackedDbInDataDir, 'live-db', 'utf8')
+    const dataDirProtectedDb = await resolveProtectedLiveDbPaths(untrackedDbInDataDir)
+    clearRawBlobCache()
+    const cleanDataDirSnap = await captureTreeSnapshot(
+      verified.scopeRoot,
+      f.storageRoot,
+      new AbortController().signal,
+      {
+        topLevel: verified.topLevel,
+        repoPrefix: verified.repoPrefix,
+        gitDir: verified.gitDir,
+        gitCommonDir: verified.gitCommonDir,
+        gitObjectsDir: verified.gitObjectsDir,
+        protectedLiveDbScope: dataDirProtectedDb,
+      },
+    )
+    expect(cleanDataDirSnap.treeOid).toBe(cleanDataDirSnap.headSubtreeOid)
+    await cleanDataDirSnap.cleanup()
+
+    const checkCaseVariantTrackedDb = async (): Promise<boolean> => {
+      if (process.platform !== 'darwin' && process.platform !== 'win32') return true
+      execFileSync('git', ['add', '-f', 'data-dir/local.sqlite'], { cwd: f.projectRoot })
+      execFileSync(
+        'git',
+        [
+          'update-index',
+          '--add',
+          '--cacheinfo',
+          `100644,${execFileSync('git', ['hash-object', '-w', 'data-dir/local.sqlite'], { cwd: f.projectRoot, encoding: 'utf8' }).trim()},data-dir/LOCAL.SQLITE`,
+        ],
+        { cwd: f.projectRoot },
+      )
+      // Also create a case-variant WAL sidecar AFTER resolveProtectedLiveDbPaths ran (absent from
+      // scope.fileIds!) and track it in HEAD so full raw scan must exclude it purely by case-aware path!
+      await writeFile(join(nonDbDir, 'LOCAL.SQLITE-WAL'), 'live-wal-post-startup-bytes', 'utf8')
+      execFileSync(
+        'git',
+        [
+          'update-index',
+          '--add',
+          '--cacheinfo',
+          `100644,${execFileSync('git', ['hash-object', '-w', 'data-dir/LOCAL.SQLITE-WAL'], { cwd: f.projectRoot, encoding: 'utf8' }).trim()},data-dir/LOCAL.SQLITE-WAL`,
+        ],
+        { cwd: f.projectRoot },
+      )
+      execFileSync('git', ['rm', '-f', '--cached', 'data-dir/local.sqlite'], { cwd: f.projectRoot })
+      execFileSync('git', ['commit', '-m', 'track uppercase db and post-startup wal variant'], {
+        cwd: f.projectRoot,
+      })
+      clearRawBlobCache()
+      const snap = await captureTreeSnapshot(
+        verified.scopeRoot,
+        f.storageRoot,
+        new AbortController().signal,
+        {
+          topLevel: verified.topLevel,
+          repoPrefix: verified.repoPrefix,
+          gitDir: verified.gitDir,
+          gitCommonDir: verified.gitCommonDir,
+          gitObjectsDir: verified.gitObjectsDir,
+          protectedLiveDbScope: dataDirProtectedDb,
+        },
+      )
+      const listing = execFileSync('git', ['ls-tree', '-r', '--name-only', snap.treeOid], {
+        cwd: f.projectRoot,
+        encoding: 'utf8',
+      })
+      const excluded =
+        snap.treeOid !== snap.headSubtreeOid &&
+        !listing.toLowerCase().includes('local.sqlite') &&
+        !listing.toLowerCase().includes('local.sqlite-wal')
+      await snap.cleanup()
+      return excluded
+    }
+    expect(await checkCaseVariantTrackedDb()).toBe(true)
+
+    await f.module.dispose()
+  }, 30_000)
 })

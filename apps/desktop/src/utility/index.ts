@@ -318,6 +318,7 @@ async function bootstrap(
     discoverShellPath: true,
   })
   runtimePreparationOwner = runtimePreparation
+  void runtimePreparation.prepareEnvironment().catch(() => undefined)
   const providerUsage = new ProviderUsage(runtimePreparation, runtimeWorkspaceStorageRoot)
   providerUsageOwner = providerUsage
   const defaultSessionSettings = new DefaultSessionSettings(

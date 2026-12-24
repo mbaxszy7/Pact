@@ -293,6 +293,11 @@ export class MacOsShellPathGate {
     if (this.task) await this.task.catch(() => undefined)
   }
 
+  isSettled(): boolean {
+    this.reconcileActiveOwner()
+    return Boolean(this.task && !this.inFlight && !this.unconfirmedCloseError && !this.activeOwner)
+  }
+
   async prepare(
     signal?: AbortSignal,
     deadlineAt?: number,

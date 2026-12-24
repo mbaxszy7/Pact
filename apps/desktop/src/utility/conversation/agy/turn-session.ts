@@ -224,6 +224,9 @@ export class AgyTurnSession {
     let stopStreamPump: (() => void) | undefined
     let drainBufferedPostCutoff: (() => void) | undefined
     let stopPrePromptDrain: ((drainRemaining?: boolean) => Promise<void>) | undefined
+    let trajectoryPrefetch:
+      | ReturnType<AgyAdapterRuntime['bootstrap']['startPrePromptTrajectoryPrefetch']>
+      | undefined
     let handoffOrderedStreamToBackground: ((onRetainedCleanup: () => void) => void) | undefined
     let cleanupForegroundResources:
       | ((opts?: { readonly keepForeignExecReservation?: boolean | undefined }) => void)
@@ -264,14 +267,6 @@ export class AgyTurnSession {
 
     const loadHostTrajectoryIdentity = (loadSignal: AbortSignal) =>
       this.runtime.bootstrap.loadHostTrajectoryIdentity({
-        resolvedSessionId,
-        cwd: lease?.canonicalCwd ?? input.cwd,
-        observationSignal: observation.signal,
-        callerSignal: signal,
-        loadSignal,
-      })
-    const loadHostTrajectoryIdentityBeforePrompt = (loadSignal: AbortSignal) =>
-      this.runtime.bootstrap.loadHostTrajectoryIdentityBeforePrompt({
         resolvedSessionId,
         cwd: lease?.canonicalCwd ?? input.cwd,
         observationSignal: observation.signal,
@@ -521,6 +516,7 @@ export class AgyTurnSession {
             runIsolated(() => settlePromptFromResponseRef?.(promptRpcResolvedResponseRef!))
           }
           promptRpcAbort.abort()
+          await trajectoryPrefetch?.cancelAndDrain()
           await stopPrePromptDrain?.(false).catch(() => undefined)
           runIsolated(() => stopStreamPump?.())
           if (!options.emergency && !emergencyCleanedUp) {
@@ -1155,6 +1151,19 @@ export class AgyTurnSession {
         }
       }
 
+      // Start trajectory identity prefetch right after prePromptDrainer & recovery guards
+      // so SQLite/worker reads overlap with prompt-block & attachment preparation while keeping
+      // Phase-1 control RPC error classification and prePromptDrainer close accounting intact.
+      if (mcpServer.hasTools && resolvedSessionId) {
+        trajectoryPrefetch = this.runtime.bootstrap.startPrePromptTrajectoryPrefetch({
+          resolvedSessionId,
+          cwd: lease.canonicalCwd,
+          observationSignal: observation.signal,
+          callerSignal: signal,
+          runSignal,
+        })
+      }
+
       // Prepare prompt content with Cutoff serialization & verified ACP images.
       const currentEnvelope =
         input.host?.lifecycle?.currentPromptEnvelope?.() ?? input.promptEnvelope
@@ -1298,67 +1307,31 @@ export class AgyTurnSession {
       this.runtime.activeRuns.set(input.runId, activeRun)
 
       if (mcpServer.hasTools) {
-        const hostTrajectory = await loadHostTrajectoryIdentityBeforePrompt(
-          AbortSignal.any([runSignal, observation.signal, AbortSignal.timeout(2_500)]),
-        )
-        if (hostTrajectory.status === 'ok') {
-          mcpServer.pinHostTrajectoryId(hostTrajectory.trajectoryId, hostTrajectory.stepCount)
-          if (activeRun.rootStepIdx === undefined) {
-            activeRun.rootStepIdx = hostTrajectory.stepCount
-          }
-        } else if (hostTrajectory.status === 'invalid') {
-          recordHostBeforeRootStart()
-          // session/load already succeeded: invalid local trajectory metadata does NOT prove
-          // the native session disappeared. Preserve the binding and block prompt dispatch.
-          throw new AgentExecutionError(
-            'protocol_error',
-            hostTrajectory.reason ??
-              'Antigravity trajectory storage metadata is invalid or corrupted.',
-            false,
-          )
-        } else if (
-          hostTrajectory.status === 'budget_exceeded' ||
-          hostTrajectory.status === 'worker_error'
-        ) {
-          recordHostBeforeRootStart()
-          throw new AgentExecutionError(
-            'runtime_incompatible',
-            hostTrajectory.reason ??
-              (hostTrajectory.status === 'budget_exceeded'
-                ? 'Antigravity trajectory storage exceeded the bounded identity read budget.'
-                : 'Antigravity trajectory identity worker failed before prompt dispatch.'),
-            false,
-          )
-        } else if (
-          hostTrajectory.status === 'transient_churn' ||
-          hostTrajectory.status === 'timeout'
-        ) {
-          recordHostBeforeRootStart()
-          throw new AgentExecutionError(
-            'transient_transport',
-            hostTrajectory.reason ??
-              (hostTrajectory.status === 'timeout'
-                ? 'Antigravity trajectory identity inspection timed out before prompt dispatch.'
-                : 'Antigravity trajectory storage remained unstable before prompt dispatch.'),
-            true,
-          )
-        } else if (hostTrajectory.status === 'missing') {
-          if (activeRun.rootStepIdx === undefined) {
-            recordHostBeforeRootStart()
-            // session/load succeeded, so a local trajectory miss is contradictory rather than
-            // affirmative missing-session proof. Preserve the binding and refuse prompt dispatch.
-            throw new AgentExecutionError(
-              'protocol_error',
-              hostTrajectory.reason ??
-                (input.nativeSessionId
-                  ? 'Antigravity trajectory database for the resumed session is unavailable before prompt dispatch.'
-                  : 'Antigravity trajectory database for the new session is missing before prompt dispatch.'),
-              false,
-            )
-          }
-        } else if (hostTrajectory.status === 'no_storage_root') {
-          mcpServer.disallowLazyStorageDbPin()
-        }
+        const hostTrajectory = trajectoryPrefetch
+          ? await trajectoryPrefetch.resolve()
+          : await this.runtime.bootstrap.loadHostTrajectoryIdentityBeforePrompt({
+              resolvedSessionId,
+              cwd: lease.canonicalCwd,
+              observationSignal: observation.signal,
+              callerSignal: signal,
+              loadSignal: AbortSignal.any([
+                runSignal,
+                observation.signal,
+                AbortSignal.timeout(2_500),
+              ]),
+            })
+        this.runtime.bootstrap.applyPrePromptHostTrajectory({
+          hostTrajectory,
+          resumedSession: Boolean(input.nativeSessionId),
+          hasRootStepIdx: activeRun.rootStepIdx !== undefined,
+          pinHostTrajectoryId: (trajectoryId, stepCount) =>
+            mcpServer.pinHostTrajectoryId(trajectoryId, stepCount),
+          setRootStepIdx: (stepCount) => {
+            activeRun!.rootStepIdx = stepCount
+          },
+          disallowLazyStorageDbPin: () => mcpServer.disallowLazyStorageDbPin(),
+          recordHostBeforeRootStart,
+        })
       }
 
       await throwIfPrePromptStreamClosed()

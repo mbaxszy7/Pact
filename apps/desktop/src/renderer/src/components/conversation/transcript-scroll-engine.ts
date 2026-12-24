@@ -1,9 +1,10 @@
-import type { AgentRun, ConversationDisplayOrder } from '@pact/contracts'
+import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@pact/contracts'
 
 import type { ConversationWindow } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
 
 import { hasRecordingWarning, hasVisibleChanges } from './conversation-view-helpers'
+import { planSelectionSource } from './message-selection'
 
 export const TRANSCRIPT_HEIGHT_CACHE_CAPACITY = 512
 export const TRANSCRIPT_WIDTH_BUCKET_PX = 8
@@ -532,4 +533,46 @@ export function resolveTranscriptRowTimelineTarget(
     }
   }
   return { userMessageId, sequence }
+}
+
+export interface VisibleReadingSource {
+  readonly messageId: string
+  readonly element: HTMLElement
+  readonly plan?: MessageCommentAnchor['plan']
+}
+
+export function findVisibleReadingSource(
+  transcript: HTMLElement | null,
+  messages: ReadonlyArray<{ readonly id: string }> | undefined,
+  messageRefs: ReadonlyMap<string, HTMLElement>,
+): VisibleReadingSource | undefined {
+  if (!transcript) return undefined
+  const viewport = transcript.getBoundingClientRect()
+  const visibleElement = (element: HTMLElement): boolean => {
+    const rect = element.getBoundingClientRect()
+    return rect.bottom > viewport.top && rect.top < viewport.bottom
+  }
+  let first: VisibleReadingSource | undefined
+  const consider = (candidate: VisibleReadingSource): void => {
+    if (!visibleElement(candidate.element)) return
+    if (
+      !first ||
+      first.element.compareDocumentPosition(candidate.element) & Node.DOCUMENT_POSITION_PRECEDING
+    ) {
+      first = candidate
+    }
+  }
+  for (const message of messages ?? []) {
+    const element = messageRefs.get(message.id)
+    if (element && element.dataset.pactOptimisticMessage !== 'true') {
+      consider({ messageId: message.id, element })
+    }
+  }
+  for (const document of transcript.querySelectorAll<HTMLElement>('[data-pact-plan-run-id]')) {
+    const plan = planSelectionSource(document)
+    const messageId = document.dataset.pactPlanMessageId
+    const element = document.closest<HTMLElement>('.pact-review-card')
+    if (plan && messageId && element) consider({ messageId, element, plan })
+  }
+  return first
 }

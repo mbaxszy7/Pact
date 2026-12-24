@@ -70,7 +70,6 @@ import {
   diffTrees,
   GitObjectMissingError,
   GitRoundBudgetError,
-  readBlobPreview,
   resolveProtectedLiveDbPaths,
   unavailableFilePreview,
   validateRemoteScopedRelativePath,
@@ -87,6 +86,8 @@ import {
   readWorkingTreeDiffPage,
 } from './working-tree-diff'
 import {
+  assertRootIdentityMatches,
+  assertUndoEligible,
   createDeadlineController,
   directoryIdentity,
   emptySessionDiffPage,
@@ -94,9 +95,14 @@ import {
   matchesArchiveScope,
   pruneSessionCheckpoints,
   raceWithAbort,
+  readDiffEntryPreview,
   sameStringSet,
   stageSessionCheckpointRef,
   stripBlobOids,
+  type ActiveRunRecording,
+  type ActiveWriteOperation,
+  type PendingTask,
+  type SessionDiffContext,
   type StagedCheckpoint,
 } from './workspace-checkpoint-ops'
 import { isPathInsideRoot } from './workspace-git'
@@ -121,51 +127,6 @@ const RECOVERY_PAGE_LIMIT = 1024
 
 function fail(code: AppError['code'], message: string): never {
   throw new WorkspaceChangeError(code, message)
-}
-
-interface ActiveRunRecording {
-  run: AgentRun
-  projectId: string
-  root: string
-  rootDevice: string
-  rootInode: string
-  preCheckpointId: string | null
-  preTreeOid: string
-  preSkippedPaths: string[]
-  preSkippedPathStats?: Record<string, string> | undefined
-  deferredOrphanPrune: boolean
-  effectsUncertain: boolean
-  overlappedConcurrentSession: boolean
-}
-
-interface PendingTask<T> {
-  sessionId: string
-  projectId: string
-  canonicalRoot?: string
-  checkoutId?: string
-  recording?: boolean
-  attempt: Promise<T>
-}
-
-interface ActiveWriteOperation {
-  sessionId: string
-  projectId: string
-  canonicalRoot: string
-  checkoutId: string
-  controller: AbortController
-  phase: 'preflight' | 'applying'
-  done: Promise<void>
-}
-
-interface SessionDiffContext {
-  verifiedRoot: VerifiedGitRoot
-  baseline: SessionCheckpointRecord
-  headCheckpointId: string | null
-  treeOid: string
-  skippedPaths: string[]
-  incomplete: boolean
-  objectEnv?: Record<string, string>
-  signal: AbortSignal
 }
 
 /**
@@ -368,12 +329,38 @@ export class WorkspaceChanges {
 
   // Run lifecycle hooks (called by RunExecutor)
 
-  start(run: AgentRun, signal: AbortSignal, recording?: boolean): Promise<string | undefined> {
+  start(
+    run: AgentRun,
+    signal: AbortSignal,
+    recording?: boolean,
+    options?: {
+      readonly onVerifiedRoot?: (root: VerifiedGitRoot) => void
+      readonly rethrowRootVerificationError?: boolean
+    },
+  ): Promise<string | undefined> {
     if (run.turnWriteAccess === 'read_only' || run.roleCapability === 'read_only') {
       return Promise.resolve(undefined)
     }
     const previous = this.preparingRuns.get(run.id)
-    if (previous) return previous.attempt
+    if (previous) {
+      if (options?.onVerifiedRoot) {
+        if (previous.verifiedRoot) {
+          options.onVerifiedRoot(previous.verifiedRoot)
+        } else {
+          previous.onVerifiedRootCallbacks ??= []
+          previous.onVerifiedRootCallbacks.push(options.onVerifiedRoot)
+        }
+      }
+      if (options?.rethrowRootVerificationError) {
+        return previous.attempt.then((issue) => {
+          if (previous.rootVerificationError !== undefined) {
+            throw previous.rootVerificationError
+          }
+          return issue
+        })
+      }
+      return previous.attempt
+    }
     const session = this.sessions.find(run.sessionId)
     const project = session ? this.projects.find(session.projectId) : undefined
     const workspace =
@@ -382,7 +369,13 @@ export class WorkspaceChanges {
       ? canonicalizePathSync(workspace.effectiveCwd)
       : undefined
     if (initialCanonicalRoot) this.cancelPreflightWritesForScope(initialCanonicalRoot)
-    if (this.runs.has(run.id)) return Promise.resolve(undefined)
+    const existingRun = this.runs.get(run.id)
+    if (existingRun) {
+      if (options?.onVerifiedRoot && existingRun.verifiedRoot) {
+        options.onVerifiedRoot(existingRun.verifiedRoot)
+      }
+      return Promise.resolve(undefined)
+    }
     if (this.disposed) return Promise.resolve('Pact is closing.')
     if (!session || session.status === 'archived' || !project || project.archivedAt || !workspace) {
       return Promise.resolve('This Project is unavailable.')
@@ -393,6 +386,7 @@ export class WorkspaceChanges {
       sessionId: run.sessionId,
       projectId: project.id,
       canonicalRoot: initialCanonicalRoot!,
+      ...(options?.onVerifiedRoot ? { onVerifiedRootCallbacks: [options.onVerifiedRoot] } : {}),
       attempt: deferred.promise,
     }
     this.preparingRuns.set(run.id, preparation)
@@ -402,6 +396,7 @@ export class WorkspaceChanges {
       workspace.effectiveCwd,
       preparation,
       signal,
+      options,
     )
       .then(deferred.resolve, deferred.reject)
       .finally(() => {
@@ -419,6 +414,10 @@ export class WorkspaceChanges {
     directoryPath: string,
     preparation: PendingTask<string | undefined>,
     signal: AbortSignal,
+    options?: {
+      readonly onVerifiedRoot?: (root: VerifiedGitRoot) => void
+      readonly rethrowRootVerificationError?: boolean
+    },
   ): Promise<string | undefined> {
     const canonicalDir = await realpath(directoryPath).catch(() => resolve(directoryPath))
     preparation.canonicalRoot = canonicalDir
@@ -430,23 +429,24 @@ export class WorkspaceChanges {
     signal.throwIfAborted()
     if (this.disposed) return 'Pact is closing.'
 
-    // Register EVERY active native writer (same OR different session, overlapping root) before
-    // capacity/baseline branches so truly concurrent Runs cannot claim each other's diffs for Undo.
-    this.activeNativeRuns.set(run.id, {
-      projectId: project.id,
-      sessionId: run.sessionId,
-      canonicalRoot: canonicalDir,
-      ...(project.kind !== 'git' ? { directoryId: directoryIdentity(canonicalDir) } : {}),
-    })
-    this.markConcurrentRunsOverlapped(run.id, canonicalDir)
-
-    if (project.kind !== 'git') return NON_GIT_UNAVAILABLE_REASON
-    const occupiedRecordingIds = new Set([...this.runs.keys(), ...this.preparingRecorders()])
-    occupiedRecordingIds.delete(run.id)
-    if (occupiedRecordingIds.size >= RECORDING_RUNS) {
-      return 'File change recording is unavailable because its bounded recording slots are occupied. The native Agent can continue; these edits cannot be undone in Pact.'
+    if (project.kind !== 'git') {
+      this.activeNativeRuns.set(run.id, {
+        projectId: project.id,
+        sessionId: run.sessionId,
+        canonicalRoot: canonicalDir,
+        directoryId: directoryIdentity(canonicalDir),
+      })
+      this.markConcurrentRunsOverlapped(run.id, canonicalDir)
+      return NON_GIT_UNAVAILABLE_REASON
     }
-    return await this.prepareGitBaseline(run, project.id, directoryPath, signal)
+    return await this.prepareGitBaseline(
+      run,
+      project.id,
+      directoryPath,
+      preparation,
+      signal,
+      options,
+    )
   }
 
   private captureCheckpointTree(
@@ -468,12 +468,38 @@ export class WorkspaceChanges {
     run: AgentRun,
     projectId: string,
     directoryPath: string,
+    preparation: PendingTask<string | undefined>,
     parentSignal: AbortSignal,
+    options?: {
+      readonly onVerifiedRoot?: (root: VerifiedGitRoot) => void
+      readonly rethrowRootVerificationError?: boolean
+    },
   ): Promise<string | undefined> {
+    let rootVerified = false
     try {
       return await this.withLockedGitRoot(
         directoryPath,
         async ({ verifiedRoot, protectedDb, signal }) => {
+          preparation.verifiedRoot = verifiedRoot
+          const callbacks = preparation.onVerifiedRootCallbacks?.splice(0) ?? []
+          for (const cb of callbacks) cb(verifiedRoot)
+          rootVerified = true
+
+          // Register active native writer only AFTER locked root verification succeeds so a
+          // failed verification never pollutes overlapping active Runs' Undo state.
+          this.activeNativeRuns.set(run.id, {
+            projectId,
+            sessionId: run.sessionId,
+            canonicalRoot: verifiedRoot.scopeRoot,
+          })
+          this.markConcurrentRunsOverlapped(run.id, verifiedRoot.scopeRoot)
+
+          const occupiedRecordingIds = new Set([...this.runs.keys(), ...this.preparingRecorders()])
+          occupiedRecordingIds.delete(run.id)
+          if (occupiedRecordingIds.size >= RECORDING_RUNS) {
+            return 'File change recording is unavailable because its bounded recording slots are occupied. The native Agent can continue; these edits cannot be undone in Pact.'
+          }
+
           const snapshot = await this.captureCheckpointTree(verifiedRoot, protectedDb, signal)
           const latest = this.repository.findLatestCheckpoint(run.sessionId, {
             excludeProtective: true,
@@ -552,6 +578,19 @@ export class WorkspaceChanges {
         parentSignal,
       )
     } catch (error) {
+      if (!rootVerified) {
+        preparation.rootVerificationError = error
+        if (options?.rethrowRootVerificationError) {
+          throw error
+        }
+        const fallbackDir = preparation.canonicalRoot ?? resolve(directoryPath)
+        this.activeNativeRuns.set(run.id, {
+          projectId,
+          sessionId: run.sessionId,
+          canonicalRoot: fallbackDir,
+        })
+        this.markConcurrentRunsOverlapped(run.id, fallbackDir)
+      }
       return error instanceof GitRoundBudgetError
         ? 'File change recording skipped this round because changes exceed the 1 GiB snapshot budget. The native Agent can continue; these edits cannot be undone in Pact.'
         : 'File change recording could not verify this Git repository. The native Agent can continue; these edits cannot be undone in Pact.'
@@ -662,6 +701,7 @@ export class WorkspaceChanges {
     })
     return {
       ...baseline,
+      verifiedRoot: root,
       run,
       preSkippedPaths: snapshot.skippedPaths,
       preSkippedPathStats: snapshot.skippedPathStats,
@@ -2200,76 +2240,14 @@ export class WorkspaceChanges {
     return overlapped
   }
 
-  private async readDiffEntryPreview(input: {
-    cwd: string
-    scopeRoot?: string
-    repoPrefix?: string
-    changeSetId: string
-    sessionId: string
-    entry: PersistedWorkspaceFileChange
-    side: 'before' | 'after'
-    updatedAt: string
-    signal: AbortSignal
-    objectEnv?: Record<string, string>
-    remoteRestricted?: boolean | undefined
-  }): Promise<WorkspaceChangeFilePreview> {
-    const {
-      cwd,
-      scopeRoot,
-      repoPrefix,
-      changeSetId,
-      sessionId,
-      entry,
-      side,
-      updatedAt,
-      signal,
-      objectEnv,
-      remoteRestricted,
-    } = input
-    if (remoteRestricted) {
-      const checkedPath = validateRemoteScopedRelativePath(entry.path, repoPrefix ?? '')
-      if (!checkedPath.ok) fail('PERMISSION_DENIED', checkedPath.reason)
-      if (side === 'before' && entry.previousPath) {
-        const checkedPrev = validateRemoteScopedRelativePath(entry.previousPath, repoPrefix ?? '')
-        if (!checkedPrev.ok) fail('PERMISSION_DENIED', checkedPrev.reason)
-      }
-    }
-    if (entry.reason !== null && !entry.reason.includes('Binary')) {
-      const reason = entry.reason.includes('64 MiB')
-        ? 'too_large'
-        : entry.reason.includes('no longer available')
-          ? 'blob_missing'
-          : 'not_recorded'
-      return unavailableFilePreview(changeSetId, sessionId, entry.path, side, reason)
-    }
-    return await readBlobPreview({
-      cwd,
-      ...(scopeRoot ? { scopeRoot } : {}),
-      changeSetId,
-      sessionId,
-      relativePath: entry.path,
-      side,
-      oid: side === 'before' ? entry.beforeBlobOid : entry.afterBlobOid,
-      allowMissingAsEmpty:
-        (side === 'before' && entry.kind === 'added') ||
-        (side === 'after' && entry.kind === 'deleted'),
-      knownBytes: side === 'before' ? entry.before.bytes : entry.after.bytes,
-      updatedAt,
-      signal,
-      ...(objectEnv ? { objectEnv } : {}),
-    })
+  private readDiffEntryPreview(
+    input: Parameters<typeof readDiffEntryPreview>[0],
+  ): Promise<WorkspaceChangeFilePreview> {
+    return readDiffEntryPreview(input)
   }
 
-  private assertUndoEligible(record: {
-    state: WorkspaceChangeSet['state']
-    undoUnavailableReason: string | null
-  }): void {
-    if (record.state === 'undone')
-      fail('WORKSPACE_UNDO_UNAVAILABLE', 'This round has already been undone.')
-    if (record.state !== 'ready' && record.state !== 'mixed') {
-      fail('CONFLICT', 'This round cannot be undone safely.')
-    }
-    if (record.undoUnavailableReason !== null) fail('CONFLICT', record.undoUnavailableReason)
+  private assertUndoEligible(record: Parameters<typeof assertUndoEligible>[0]): void {
+    assertUndoEligible(record)
   }
 
   private assertArchiveAndBusyClear(
@@ -2340,15 +2318,7 @@ export class WorkspaceChanges {
     expectedInode: string | null,
     verified: VerifiedGitRoot,
   ): void {
-    if (
-      verified.scopeRoot !== expectedRoot ||
-      !matchesPhysicalRoot(expectedDevice, expectedInode, verified.rootDevice, verified.rootInode)
-    ) {
-      fail(
-        'CONFLICT',
-        'The Project directory identity changed on disk. Reopen the Project before continuing.',
-      )
-    }
+    assertRootIdentityMatches(expectedRoot, expectedDevice, expectedInode, verified)
   }
 
   private requireGitCheckpoint(

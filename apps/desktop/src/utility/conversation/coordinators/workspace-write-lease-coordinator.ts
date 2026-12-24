@@ -394,14 +394,19 @@ export class WorkspaceWriteLeaseCoordinator {
       this.hostBusy(identity)
     )
       throw new RunOperationConflictError('The reserved checkout changed before dispatch.')
-    if (owner.recording && this.core.workspaceChanges) {
-      const verified = await verifyGitWorktreeRoot(identity.canonicalRoot, signal, {
-        allowSubdirectory: true,
-        requireCanonicalMatch: true,
-      })
-      this.store.commonDir(run.id, verified.gitCommonDir)
-    }
-    const issue = await this.core.workspaceChanges?.start(run, signal, owner.recording)
+    const issue = await this.core.workspaceChanges?.start(
+      run,
+      signal,
+      owner.recording,
+      owner.recording
+        ? {
+            onVerifiedRoot: (verified) => {
+              this.store.commonDir(run.id, verified.gitCommonDir)
+            },
+            rethrowRootVerificationError: true,
+          }
+        : undefined,
+    )
     if (issue && owner.recording && (run.delegationId || (run.roleId ?? 'lead') !== 'lead'))
       throw new RunOperationConflictError(
         'A protected Undo baseline could not be established. No native input was sent.',

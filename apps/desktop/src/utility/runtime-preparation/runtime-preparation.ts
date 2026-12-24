@@ -216,6 +216,12 @@ export class RuntimePreparation {
         `${this.configurationGeneration}:${agentId}@${this.readinessGenerationOf(agentId)}`,
       lookupReadyCache: (agentId, selectedPath, signal, deadlineAt) =>
         this.lookupReadyCache(agentId, selectedPath, signal, deadlineAt),
+      needsEnvironmentPreparation: () =>
+        Boolean(
+          this.options.discoverShellPath &&
+          process.platform === 'darwin' &&
+          !this.shellPathGate.isSettled(),
+        ),
       prepareEnvironment: (signal, deadlineAt) => this.prepareEnvironment(signal, deadlineAt),
       probeAgent: (agentId, selectedPath, signal, deadlineAt) =>
         this.probeAgentCoalesced(agentId, selectedPath, signal, deadlineAt, undefined, false),

@@ -14,7 +14,12 @@ import {
   type WheelEvent,
 } from 'react'
 
-import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@pact/contracts'
+import type {
+  AgentRun,
+  ConversationDisplayOrder,
+  MessageCommentAnchor,
+  RuntimeAgentId,
+} from '@pact/contracts'
 
 import {
   compareConversationDisplayOrder,
@@ -23,6 +28,7 @@ import {
   conversationMessageOrder,
 } from '@pact/contracts'
 
+import type { PendingSubmission } from './conversation-draft-helpers'
 import type { ConversationViewProjection } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
 import type { ConversationHistoryControls } from './useConversation'
@@ -59,6 +65,7 @@ import {
   computeTranscriptPrefetchThreshold,
   cursorSignature,
   estimateTranscriptRowHeight,
+  findVisibleReadingSource,
   isEditableScrollKeyTarget,
   ProgrammaticScrollFence,
   resolveTranscriptAnchorElement,
@@ -71,6 +78,7 @@ import {
   UserScrollGestureTracker,
   type LiveReadingAnchor,
   type PendingSlideCompensation,
+  type VisibleReadingSource,
 } from './transcript-scroll-engine'
 
 const TIMELINE_JUMP_TOP_OFFSET_PX = 28
@@ -117,6 +125,8 @@ export interface UseConversationTranscriptVirtualizerOptions {
   readonly dismissCommentNavigation: () => void
   readonly isNavigationApplied: (navigation: ConversationMessageNavigation) => boolean
   readonly markNavigationApplied: (navigation: ConversationMessageNavigation) => void
+  readonly optimisticSubmission?: PendingSubmission | undefined
+  readonly leadAgentId?: RuntimeAgentId | undefined
 }
 
 /**
@@ -146,6 +156,8 @@ export function useConversationTranscriptVirtualizer(
     dismissCommentNavigation,
     isNavigationApplied,
     markNavigationApplied,
+    optimisticSubmission,
+    leadAgentId,
   } = options
 
   const [copyFeedback, setCopyFeedback] = useState<
@@ -276,7 +288,7 @@ export function useConversationTranscriptVirtualizer(
   }, [snapshot?.messages])
 
   const tailMessage = snapshot?.messages.at(-1)
-  const scrollVersion = `${tailMessage?.id ?? ''}:${tailMessage?.contentRevision ?? 0}:${tailMessage?.content.length ?? 0}:${snapshot?.messages.length ?? 0}:${snapshot?.activities.length ?? 0}:${snapshot?.runs.length ?? 0}:${loading}`
+  const scrollVersion = `${tailMessage?.id ?? ''}:${tailMessage?.contentRevision ?? 0}:${tailMessage?.content.length ?? 0}:${snapshot?.messages.length ?? 0}:${snapshot?.activities.length ?? 0}:${snapshot?.runs.length ?? 0}:${loading}:${optimisticSubmission?.clientMessageId ?? ''}`
   const residentMessages = snapshot?.messages
   const navigationMessage = messageNavigation
     ? residentMessages?.find((message) => message.id === messageNavigation.messageId)
@@ -354,43 +366,11 @@ export function useConversationTranscriptVirtualizer(
     [],
   )
 
-  const visibleReadingSource = useCallback(():
-    | {
-        messageId: string
-        element: HTMLElement
-        plan?: MessageCommentAnchor['plan']
-      }
-    | undefined => {
-    const transcript = transcriptRef.current
-    if (!transcript) return undefined
-    const viewport = transcript.getBoundingClientRect()
-    const visibleElement = (element: HTMLElement): boolean => {
-      const rect = element.getBoundingClientRect()
-      return rect.bottom > viewport.top && rect.top < viewport.bottom
-    }
-    let first:
-      | { messageId: string; element: HTMLElement; plan?: MessageCommentAnchor['plan'] }
-      | undefined
-    const consider = (candidate: NonNullable<typeof first>): void => {
-      if (!visibleElement(candidate.element)) return
-      if (
-        !first ||
-        first.element.compareDocumentPosition(candidate.element) & Node.DOCUMENT_POSITION_PRECEDING
-      )
-        first = candidate
-    }
-    for (const message of messagesRef.current ?? []) {
-      const element = messageRefs.current.get(message.id)
-      if (element) consider({ messageId: message.id, element })
-    }
-    for (const document of transcript.querySelectorAll<HTMLElement>('[data-pact-plan-run-id]')) {
-      const plan = planSelectionSource(document)
-      const messageId = document.dataset.pactPlanMessageId
-      const element = document.closest<HTMLElement>('.pact-review-card')
-      if (plan && messageId && element) consider({ messageId, element, plan })
-    }
-    return first
-  }, [])
+  const visibleReadingSource = useCallback(
+    (): VisibleReadingSource | undefined =>
+      findVisibleReadingSource(transcriptRef.current, messagesRef.current, messageRefs.current),
+    [],
+  )
 
   const readingPositionLost = history.readingPositionLost
   const hasProtectedSelection = useCallback((): boolean => {
@@ -464,6 +444,8 @@ export function useConversationTranscriptVirtualizer(
         isSideChat,
         workflowRestartPaused,
         hasNewerHistory,
+        optimisticSubmission,
+        leadAgentId,
       }),
     [
       snapshot,
@@ -476,6 +458,8 @@ export function useConversationTranscriptVirtualizer(
       isSideChat,
       workflowRestartPaused,
       hasNewerHistory,
+      optimisticSubmission,
+      leadAgentId,
     ],
   )
 

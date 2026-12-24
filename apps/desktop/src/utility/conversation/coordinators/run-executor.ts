@@ -377,7 +377,9 @@ export class RunExecutor {
       run,
       async (execution) => {
         try {
-          this.core.liveProjection.setRunPreparing(run.sessionId, run.id, true, 'dispatch')
+          if (!this.core.liveProjection.hasPreparingReason(run.id, 'dispatch')) {
+            this.core.liveProjection.setRunPreparing(run.sessionId, run.id, true, 'dispatch')
+          }
           await this.executeAttempts(
             execution,
             run,
