@@ -2286,17 +2286,18 @@ function WorkspaceContentWithTerminals({
   )
   const activeTerminalMaximized = Boolean(activeTerminalVisible && activeUi?.maximized)
   const mountedProjectIds = useMemo(() => {
-    const ids = new Set<string>()
-    for (const project of terminalProjects) {
-      if (
-        workspaceTerminals.uiByProject[project.id]?.open ||
-        (workspaceTerminals.terminalsByProject[project.id]?.length ?? 0) > 0
-      ) {
-        ids.add(project.id)
-      }
-    }
-    return [...ids]
-  }, [terminalProjects, workspaceTerminals.uiByProject, workspaceTerminals.terminalsByProject])
+    if (!activeProjectId) return []
+    if (!terminalProjects.some((project) => project.id === activeProjectId)) return []
+    const shouldMount =
+      Boolean(workspaceTerminals.uiByProject[activeProjectId]?.open) ||
+      (workspaceTerminals.terminalsByProject[activeProjectId]?.length ?? 0) > 0
+    return shouldMount ? [activeProjectId] : []
+  }, [
+    activeProjectId,
+    terminalProjects,
+    workspaceTerminals.uiByProject,
+    workspaceTerminals.terminalsByProject,
+  ])
 
   const activeTerminalOpenRef = useRef(activeTerminalVisible)
   useLayoutEffect(() => {
