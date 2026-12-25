@@ -459,6 +459,117 @@ export const delegationSettlementMetadataSchema = z.strictObject({
 })
 export type DelegationSettlementMetadata = z.infer<typeof delegationSettlementMetadataSchema>
 
+const scrollPxInt = z.number().int().min(-100_000_000).max(100_000_000)
+const scrollViewportInt = z.number().int().min(0).max(1_000_000)
+const scrollIndexInt = z.number().int().min(-1).max(1_000_000)
+const scrollCountInt = z.number().int().min(0).max(1_000_000)
+const scrollDeltaMsInt = z.number().int().min(-600_000).max(600_000)
+const scrollFlagsInt = z.number().int().min(0).max(1023)
+
+export const transcriptScrollAnomalyKindSchema = z.enum([
+  'unexplained_upward_scroll',
+  'anchor_visual_jump',
+  'virtual_index_leap',
+  'virtual_dom_desync',
+  'manual_dump',
+])
+export type TranscriptScrollAnomalyKind = z.infer<typeof transcriptScrollAnomalyKindSchema>
+
+export const transcriptScrollModeKindSchema = z.enum([
+  'follow_tail',
+  'reading',
+  'window_slide',
+  'prepend_older',
+  'gap_or_visibility',
+  'target_converge',
+])
+export type TranscriptScrollModeKind = z.infer<typeof transcriptScrollModeKindSchema>
+
+export const transcriptScrollDirectionSchema = z.enum(['older', 'newer'])
+export type TranscriptScrollDirection = z.infer<typeof transcriptScrollDirectionSchema>
+
+export const transcriptScrollTraceOpSchema = z.enum([
+  'session_init',
+  'settle_tail',
+  'wheel',
+  'key',
+  'pointer',
+  'scroll',
+  'item_resize',
+  'item_resize_skip',
+  'window_slide_render',
+  'window_commit',
+  'layout_commit',
+  'layout_clamp_reconcile',
+  'layout_window_slide',
+  'layout_prepend_older',
+  'layout_gap_restore',
+  'layout_follow_tail',
+  'container_resize',
+  'mode_change',
+  'page_req',
+  'visibility',
+])
+export type TranscriptScrollTraceOp = z.infer<typeof transcriptScrollTraceOpSchema>
+
+export const transcriptScrollTraceEntrySchema = z.strictObject({
+  dt: scrollDeltaMsInt,
+  op: transcriptScrollTraceOpSchema,
+  m: transcriptScrollModeKindSchema,
+  d: transcriptScrollDirectionSchema.optional(),
+  top: scrollPxInt,
+  vOff: scrollPxInt,
+  sh: scrollPxInt,
+  ch: scrollViewportInt,
+  r0: scrollIndexInt,
+  r1: scrollIndexInt,
+  idx: scrollIndexInt.optional(),
+  seq: scrollIndexInt.optional(),
+  aSeq: scrollIndexInt.optional(),
+  aOff: scrollPxInt.optional(),
+  oSz: scrollViewportInt.optional(),
+  nSz: scrollViewportInt.optional(),
+  dSz: scrollPxInt.optional(),
+  fl: scrollFlagsInt.optional(),
+})
+export type TranscriptScrollTraceEntry = z.infer<typeof transcriptScrollTraceEntrySchema>
+
+export const transcriptScrollDiagnosticPayloadSchema = z.strictObject({
+  kind: transcriptScrollAnomalyKindSchema,
+  mode: transcriptScrollModeKindSchema,
+  dir: transcriptScrollDirectionSchema.optional(),
+  top: scrollPxInt,
+  prevTop: scrollPxInt,
+  vOff: scrollPxInt,
+  sh: scrollPxInt,
+  prevSh: scrollPxInt,
+  ch: scrollViewportInt,
+  listOff: scrollViewportInt,
+  msgs: scrollCountInt,
+  rows: scrollCountInt,
+  oldSeq: scrollIndexInt,
+  newSeq: scrollIndexInt,
+  r0: scrollIndexInt,
+  r1: scrollIndexInt,
+  aIdx: scrollIndexInt,
+  aSeq: scrollIndexInt,
+  aExpOff: scrollPxInt.optional(),
+  aActOff: scrollPxInt.optional(),
+  unmeasAbove: scrollCountInt,
+  dropped: scrollCountInt,
+  trace: z.array(transcriptScrollTraceEntrySchema).min(1).max(12),
+})
+export type TranscriptScrollDiagnosticPayload = z.infer<
+  typeof transcriptScrollDiagnosticPayloadSchema
+>
+
+export const transcriptScrollDiagnosticInputSchema = transcriptScrollDiagnosticPayloadSchema
+  .extend({
+    sessionId: z.uuid().optional(),
+  })
+  .strict()
+export type TranscriptScrollDiagnosticInput = z.infer<typeof transcriptScrollDiagnosticInputSchema>
+
 export const diagnosticEventSchema = z.strictObject({
   sendTiming: z
     .strictObject({
@@ -835,6 +946,7 @@ export const diagnosticEventSchema = z.strictObject({
         .optional(),
     })
     .optional(),
+  scrollJump: transcriptScrollDiagnosticPayloadSchema.optional(),
   scope: z.enum(['request', 'run', 'process']).optional(),
   requestType: diagnosticRequestTypeSchema.optional(),
   nativeMethod: diagnosticNativeMethodSchema.optional(),
