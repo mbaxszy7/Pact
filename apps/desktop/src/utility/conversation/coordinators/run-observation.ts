@@ -330,6 +330,9 @@ export function createRunObservation(
     restorePreDispatchBinding(savedRun)
   }
 
+  let latestEffectsReportSeq = 0
+  let pendingDeferredEffects: (() => void) | undefined
+
   const release = (): void => {
     if (
       !stillOwned() ||
@@ -341,6 +344,12 @@ export function createRunObservation(
     if (archiver.archiveTail) {
       void archiver.archiveTail.then(release, release)
       return
+    }
+    if (pendingDeferredEffects) {
+      const flushEffects = pendingDeferredEffects
+      pendingDeferredEffects = undefined
+      flushEffects()
+      if (!stillOwned() || archiver.archiveTail) return
     }
     const terminal = core.conversations.findRun(run.id)
     if (terminal && ['starting', 'running', 'recovering'].includes(terminal.status)) {
@@ -693,149 +702,195 @@ export function createRunObservation(
           return
         }
         if (!stillOwned() || report.runId !== run.id || report.generation !== generation) return
-        if (
-          owner.handoffToRunId &&
-          core.conversations.findRun(run.id)?.nativeEffectsReason === 'background_handed_off'
-        ) {
-          if (report.reason !== 'background_handed_off') return
-          // The checkout transaction already settled this owner and journaled the transfer.
-          try {
-            core.publish(core.conversations.runPatch(run.id))
-          } finally {
-            release()
-            core.collaboration.schedulePendingRoutedContinuations()
-          }
-          return
-        }
-        // A-4: When `recordOutputFailure` failed to persist into SQLite (`failureRecordingError`),
-        // retry recording it before settling effects; if it still cannot persist, converge to `unknown`
-        // so SQLite never shows clean `settled` with zero persistence-failure evidence.
-        let effectiveState = report.state
-        let effectiveReason = report.reason
-        if (report.state === 'settled') {
-          if (owner.archiver.failureRecordingError !== undefined) {
+        const reportSeq = (latestEffectsReportSeq += 1)
+        pendingDeferredEffects = undefined
+        let committed = false
+        const commitEffectsReport = (): void => {
+          if (committed || reportSeq !== latestEffectsReportSeq) return
+          if (core.disposed) {
+            committed = true
+            if (pendingDeferredEffects === commitEffectsReport) pendingDeferredEffects = undefined
             try {
-              const failure =
-                owner.archiver.outputFailure ??
-                classifyAgentError(owner.archiver.failureRecordingError)
-              core.publish(core.conversations.recordOutputFailure(run.id, failure))
-              if (core.conversations.findRun(run.id)?.dispatchPhase === 'ended') {
-                core.publish(core.conversations.settleKnownNativeEnding(run.id, failure))
+              const shutdown = closingObservation()
+              if (
+                !shutdown ||
+                report.state !== 'settled' ||
+                report.reason !== 'native_work_drained'
+              ) {
+                return
               }
-              owner.archiver.clearFailureRecordingError()
-              if (owner.backgroundReportRecordingError === undefined) {
-                core.unrecordedArchiveFailures.delete(run.id)
+              shutdown.drained = true
+              if (shutdown.ended) {
+                core.conversations.recordNativeEffects(run.id, report.state, report.reason)
+                shutdown.complete()
               }
             } catch {
+              if (owner.shutdown) {
+                owner.shutdown.failed = true
+                owner.shutdown.complete()
+              }
+            }
+            return
+          }
+          if (!stillOwned()) {
+            if (pendingDeferredEffects === commitEffectsReport) pendingDeferredEffects = undefined
+            return
+          }
+          if (report.state === 'settled' && owner.archiver.archiveTail) {
+            pendingDeferredEffects = commitEffectsReport
+            void owner.archiver.archiveTail.then(commitEffectsReport, commitEffectsReport)
+            return
+          }
+          committed = true
+          if (pendingDeferredEffects === commitEffectsReport) pendingDeferredEffects = undefined
+          if (
+            owner.handoffToRunId &&
+            core.conversations.findRun(run.id)?.nativeEffectsReason === 'background_handed_off'
+          ) {
+            if (report.reason !== 'background_handed_off') return
+            // The checkout transaction already settled this owner and journaled the transfer.
+            try {
+              core.publish(core.conversations.runPatch(run.id))
+            } finally {
+              release()
+              core.collaboration.schedulePendingRoutedContinuations()
+            }
+            return
+          }
+          // A-4: When `recordOutputFailure` failed to persist into SQLite (`failureRecordingError`),
+          // retry recording it before settling effects; if it still cannot persist, converge to `unknown`
+          // so SQLite never shows clean `settled` with zero persistence-failure evidence.
+          let effectiveState = report.state
+          let effectiveReason = report.reason
+          if (report.state === 'settled') {
+            if (owner.archiver.failureRecordingError !== undefined) {
+              try {
+                const failure =
+                  owner.archiver.outputFailure ??
+                  classifyAgentError(owner.archiver.failureRecordingError)
+                core.publish(core.conversations.recordOutputFailure(run.id, failure))
+                if (core.conversations.findRun(run.id)?.dispatchPhase === 'ended') {
+                  core.publish(core.conversations.settleKnownNativeEnding(run.id, failure))
+                }
+                owner.archiver.clearFailureRecordingError()
+                if (owner.backgroundReportRecordingError === undefined) {
+                  core.unrecordedArchiveFailures.delete(run.id)
+                }
+              } catch {
+                effectiveState = 'unknown'
+                effectiveReason =
+                  owner.archiver.outputFailure?.message ??
+                  'Output archive failure could not be recorded before native effects settled.'
+              }
+            }
+            if (owner.backgroundReportRecordingError !== undefined) {
               effectiveState = 'unknown'
               effectiveReason =
-                owner.archiver.outputFailure?.message ??
-                'Output archive failure could not be recorded before native effects settled.'
+                'Background report failure could not be recorded before native effects settled.'
             }
           }
-          if (owner.backgroundReportRecordingError !== undefined) {
-            effectiveState = 'unknown'
-            effectiveReason =
-              'Background report failure could not be recorded before native effects settled.'
+          if (owner.backgroundStop && effectiveState !== 'pending') {
+            core.recovery.clearBackgroundStop(owner)
+            if (effectiveState === 'unknown') owner.backgroundStopUnconfirmed = true
           }
-        }
-        if (owner.backgroundStop && effectiveState !== 'pending') {
-          core.recovery.clearBackgroundStop(owner)
-          if (effectiveState === 'unknown') owner.backgroundStopUnconfirmed = true
-        }
-        const applyTerminalEffects = (
-          stateToCommit: 'settled' | 'unknown' | 'not_dispatched',
-          reasonToCommit?: string,
-        ): boolean => {
-          let committedState: 'settled' | 'unknown' | 'not_dispatched' | undefined
-          try {
-            core.publish(
-              core.conversations.recordNativeEffects(
-                run.id,
-                stateToCommit,
-                reasonToCommit,
-                owner.handoffToRunId,
-              ),
-            )
-            committedState = stateToCommit
-          } catch {
-            const dbState = core.conversations.findRun(run.id)?.nativeEffectsState
-            if (dbState === 'settled' || dbState === 'unknown' || dbState === 'not_dispatched') {
-              committedState = dbState
-            }
-          }
-          if (!committedState) return false
-          try {
-            if (committedState === 'unknown') {
-              for (const patch of applyUnknownNativeEffectsCleanup(core, run)) {
-                core.publish(patch)
-              }
-            }
-            const saved = core.conversations.findRun(run.id)
-            const confirmedUnsent =
-              Boolean(saved) &&
-              !saved!.nativeTurnId &&
-              !saved!.nativeOutcome &&
-              ['not_sent', 'rejected'].includes(saved!.dispatchPhase ?? '')
-            if (
-              committedState === 'settled' &&
-              (reasonToCommit === 'workflow_input_withheld' ||
-                reasonToCommit === 'native_turn_not_started' ||
-                reasonToCommit === 'inherited_background_released') &&
-              saved &&
-              confirmedUnsent &&
-              core.conversations.ownsNativeControl(run.id)
-            ) {
-              restorePreDispatchBinding(
-                saved,
-                reasonToCommit === 'workflow_input_withheld' ||
-                  reasonToCommit === 'inherited_background_released',
+          const applyTerminalEffects = (
+            stateToCommit: 'settled' | 'unknown' | 'not_dispatched',
+            reasonToCommit?: string,
+          ): boolean => {
+            let committedState: 'settled' | 'unknown' | 'not_dispatched' | undefined
+            try {
+              core.publish(
+                core.conversations.recordNativeEffects(
+                  run.id,
+                  stateToCommit,
+                  reasonToCommit,
+                  owner.handoffToRunId,
+                ),
               )
-            }
-            if (
-              committedState === 'settled' &&
-              reasonToCommit === 'inherited_background_released' &&
-              saved &&
-              confirmedUnsent
-            ) {
-              if (saved.runPurpose === 'delegation_synthesis') {
-                const reverted = core.conversations.revertUnstartedDelegationResumeLeadRun({
-                  sessionId: saved.sessionId,
-                  runId: saved.id,
-                  reason: saved.failureMessage ?? 'Lead synthesis failed before dispatch.',
-                })
-                if (reverted.reverted) core.publish(reverted.patch)
-              } else {
-                const returned = core.conversations.returnUnsentRunInput(saved.sessionId, saved.id)
-                if (returned) core.publish(returned)
+              committedState = stateToCommit
+            } catch {
+              const dbState = core.conversations.findRun(run.id)?.nativeEffectsState
+              if (dbState === 'settled' || dbState === 'unknown' || dbState === 'not_dispatched') {
+                committedState = dbState
               }
             }
-            if (committedState === 'settled' && saved) settleDelayedPreDispatchFailure(saved)
-            core.publish(core.conversations.reconcileCompletedCollaboration(run.id))
-          } finally {
-            release()
-            core.collaboration.schedulePendingRoutedContinuations()
+            if (!committedState) return false
+            try {
+              if (committedState === 'unknown') {
+                for (const patch of applyUnknownNativeEffectsCleanup(core, run)) {
+                  core.publish(patch)
+                }
+              }
+              const saved = core.conversations.findRun(run.id)
+              const confirmedUnsent =
+                Boolean(saved) &&
+                !saved!.nativeTurnId &&
+                !saved!.nativeOutcome &&
+                ['not_sent', 'rejected'].includes(saved!.dispatchPhase ?? '')
+              if (
+                committedState === 'settled' &&
+                (reasonToCommit === 'workflow_input_withheld' ||
+                  reasonToCommit === 'native_turn_not_started' ||
+                  reasonToCommit === 'inherited_background_released') &&
+                saved &&
+                confirmedUnsent &&
+                core.conversations.ownsNativeControl(run.id)
+              ) {
+                restorePreDispatchBinding(
+                  saved,
+                  reasonToCommit === 'workflow_input_withheld' ||
+                    reasonToCommit === 'inherited_background_released',
+                )
+              }
+              if (
+                committedState === 'settled' &&
+                reasonToCommit === 'inherited_background_released' &&
+                saved &&
+                confirmedUnsent
+              ) {
+                if (saved.runPurpose === 'delegation_synthesis') {
+                  const reverted = core.conversations.revertUnstartedDelegationResumeLeadRun({
+                    sessionId: saved.sessionId,
+                    runId: saved.id,
+                    reason: saved.failureMessage ?? 'Lead synthesis failed before dispatch.',
+                  })
+                  if (reverted.reverted) core.publish(reverted.patch)
+                } else {
+                  const returned = core.conversations.returnUnsentRunInput(
+                    saved.sessionId,
+                    saved.id,
+                  )
+                  if (returned) core.publish(returned)
+                }
+              }
+              if (committedState === 'settled' && saved) settleDelayedPreDispatchFailure(saved)
+              core.publish(core.conversations.reconcileCompletedCollaboration(run.id))
+            } finally {
+              release()
+              core.collaboration.schedulePendingRoutedContinuations()
+            }
+            return true
           }
-          return true
-        }
-        if (effectiveState === 'pending') {
-          core.publish(core.conversations.recordNativeEffects(run.id, 'pending', effectiveReason))
-          return
-        }
-        if (!applyTerminalEffects(effectiveState, effectiveReason)) {
-          // Persist failed before commit: revoke compound Stop and release the in-memory
-          // observation owner so the session is never permanently wedged in RAM.
-          try {
-            core.recovery.safeRevokeCompoundStop(
-              run.sessionId,
-              run.id,
-              'Background work could not be confirmed. Resume when ready, or edit or remove the queued message.',
-            )
-          } finally {
-            release()
-            core.collaboration.schedulePendingRoutedContinuations()
+          if (effectiveState === 'pending') {
+            core.publish(core.conversations.recordNativeEffects(run.id, 'pending', effectiveReason))
+            return
+          }
+          if (!applyTerminalEffects(effectiveState, effectiveReason)) {
+            // Persist failed before commit: revoke compound Stop and release the in-memory
+            // observation owner so the session is never permanently wedged in RAM.
+            try {
+              core.recovery.safeRevokeCompoundStop(
+                run.sessionId,
+                run.id,
+                'Background work could not be confirmed. Resume when ready, or edit or remove the queued message.',
+              )
+            } finally {
+              release()
+              core.collaboration.schedulePendingRoutedContinuations()
+            }
           }
         }
+        commitEffectsReport()
       },
     },
   })

@@ -1475,7 +1475,8 @@ export class NativeRecoveryCoordinator {
     // Also recover a confirmed completed native run whose >16 KiB output sealing was aborted
     // before settleKnownNativeEnding or crashed after terminal metadata commit.
     return (
-      (run.status === 'interrupted' || run.status === 'completed') &&
+      (run.status === 'interrupted' ||
+        (run.status === 'completed' && run.nativeEffectsState !== 'settled')) &&
       run.dispatchPhase === 'ended' &&
       run.nativeOutcome === 'completed' &&
       !isStopFailure(run.failureKind) &&
@@ -2167,6 +2168,33 @@ export class NativeRecoveryCoordinator {
               }),
             )
             return { ok: true, value: this.core.conversations.contextPatch(sessionId) }
+          }
+          const latestRun = this.core.conversations.findRun(run.id)
+          const latestContext = this.core.conversations.nativeContext(
+            sessionId,
+            agentId,
+            resolvedRoleId,
+          )
+          if (
+            silent &&
+            evidence.kind === 'no_evidence' &&
+            latestRun?.status === 'completed' &&
+            latestRun.dispatchPhase === 'ended' &&
+            latestRun.nativeOutcome === 'completed' &&
+            latestContext?.state === 'active' &&
+            latestContext.continuationState === 'ready' &&
+            !latestContext.recoveryReason &&
+            !latestContext.recoveryFailureKind &&
+            !latestContext.recoveryFailureMessage &&
+            (!latestContext.recoveryAction || latestContext.recoveryAction === 'none')
+          ) {
+            return {
+              ok: false,
+              error: {
+                code: 'NATIVE_CONTEXT_RECOVERY_REQUIRED',
+                message: 'The native check did not confirm the Turn. No task was reexecuted.',
+              },
+            }
           }
           this.core.publish(this.core.conversations.recordNativeEvidence(evidence, 'retry'))
           if (run && 'output' in evidence && evidence.output) {

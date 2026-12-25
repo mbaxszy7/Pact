@@ -51,6 +51,51 @@ jobs:
               core.info('No automatic retry: run is ineligible or has already been retried.');
               return;
             }
+            if (run.name === 'Pact CI') {
+              let list;
+              try {
+                ({ data: list } = await github.request(
+                  'GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs',
+                  {
+                    ...context.repo,
+                    workflow_id: 'ci-native.yml',
+                    event: run.event,
+                    ...(run.event === 'push' ? { branch: 'dev' } : {}),
+                    per_page: 100,
+                    request: { timeout: 30000 },
+                  }));
+              } catch {
+                core.setFailed('Automatic retry could not verify newer workflow runs; no retry was requested.');
+                return;
+              }
+              if (!Array.isArray(list?.workflow_runs)) {
+                core.setFailed('Automatic retry could not verify newer workflow runs; no retry was requested.');
+                return;
+              }
+              const runPrs = (run.pull_requests ?? [])
+                .map((pr) => pr?.number)
+                .filter(Number.isSafeInteger);
+              const superseded = list.workflow_runs.some((item) => {
+                if (!Number.isSafeInteger(item?.id) || item.id <= runId || item.event !== run.event)
+                  return false;
+                if (run.event === 'push') return item.head_branch === 'dev';
+                const itemPrs = (item.pull_requests ?? [])
+                  .map((pr) => pr?.number)
+                  .filter(Number.isSafeInteger);
+                if (runPrs.length > 0 || itemPrs.length > 0)
+                  return itemPrs.some((num) => runPrs.includes(num));
+                return Number.isSafeInteger(run.head_repository?.id) &&
+                  run.head_repository.id > 0 &&
+                  item.head_repository?.id === run.head_repository.id &&
+                  typeof run.head_branch === 'string' &&
+                  run.head_branch.length > 0 &&
+                  item.head_branch === run.head_branch;
+              });
+              if (superseded) {
+                core.info('No automatic retry: a newer workflow run already exists for this target.');
+                return;
+              }
+            }
             try {
               await github.request(
                 'POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs', args);

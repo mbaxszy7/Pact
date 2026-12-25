@@ -27,6 +27,13 @@ const fakeAdapterState = vi.hoisted(() => ({
   statusCheck: undefined as
     | ((input: AgentNativeProbeInput, signal: AbortSignal) => Promise<NativeProbeResult>)
     | undefined,
+  customRun: undefined as
+    | ((
+        agentId: RuntimeAgentId,
+        executorId: string,
+        input: AgentRunInput,
+      ) => AsyncIterable<NormalizedAgentEvent>)
+    | undefined,
 }))
 
 async function* scriptedRun(
@@ -74,6 +81,9 @@ function makeFakeAdapter(agentId: RuntimeAgentId) {
     readonly id = agentId
     readonly executorId = randomUUID()
     run(input: AgentRunInput) {
+      if (fakeAdapterState.customRun) {
+        return fakeAdapterState.customRun(agentId, this.executorId, input)
+      }
       return scriptedRun(agentId, this.executorId, input)
     }
     beginNativeStatusCheck(input: AgentNativeProbeInput, signal: AbortSignal) {
@@ -118,6 +128,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
   fakeAdapterState.statusChecks = []
   fakeAdapterState.statusCheck = undefined
+  fakeAdapterState.customRun = undefined
   for (const dir of cleanupDirs.splice(0)) {
     // oxlint-disable-next-line eslint/no-await-in-loop -- Remove temporary fixture directories cleanly.
     await rm(dir, { recursive: true, force: true })
@@ -836,4 +847,453 @@ describe('Module 3B: Bounded silent cold recovery, negative cache, preemption, a
       await f.dispose()
     }
   })
+
+  it('skips silent checks for settled 0-text completed persistent runs, preserves ready binding on silent no_evidence for unsettled completed runs, and still recovers unsettled output', async () => {
+    const f = await createModule3bFixture()
+    const seedPersistentCompletedLead = (options: {
+      sessionId: string
+      nativeSessionId: string
+      nativeTurnId: string
+      nativeEffectsState: 'settled' | 'pending' | 'unknown'
+      withDelegationHandoff?: boolean
+    }) => {
+      const ts = '2026-12-18T12:05:00.000Z'
+      const userMessageId = randomUUID()
+      const runId = randomUUID()
+      f.db.drizzle.run(sql`
+        INSERT INTO conversation_messages (
+          id, session_id, run_id, sequence, role, state, content, is_visible, created_at, updated_at
+        ) VALUES (
+          ${userMessageId}, ${options.sessionId}, ${runId}, 0, 'user', 'complete',
+          'Trigger completed turn', 1, ${ts}, ${ts}
+        )
+      `)
+      f.db.drizzle.run(sql`
+        INSERT INTO agent_runs (
+          id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+          role_persistence, turn_write_access, context_mode, status, attempt_count,
+          settings_revision, dispatch_phase, native_session_id, native_turn_id, native_outcome,
+          native_effects_state, control_disposition, created_at, updated_at
+        ) VALUES (
+          ${runId}, ${options.sessionId}, ${userMessageId}, 'claude', 'lead', 'lead', 'Lead',
+          'persistent', 'write', 'incremental_handoff',
+          ${options.withDelegationHandoff ? 'running' : 'completed'}, 1, 1,
+          ${options.withDelegationHandoff ? 'accepted' : 'ended'},
+          ${options.nativeSessionId}, ${options.nativeTurnId},
+          ${options.withDelegationHandoff ? null : 'completed'},
+          ${options.nativeEffectsState}, 'retained', ${ts}, ${ts}
+        )
+      `)
+      if (options.withDelegationHandoff) {
+        const advisorRole = f.db.sessionRepository
+          .find(options.sessionId)!
+          .settings.roles.find((r) => r.slug === 'advisor')!
+        const enq = f.repo.enqueueRoleDelegation({
+          sessionId: options.sessionId,
+          parentRunId: runId,
+          rootUserMessageId: userMessageId,
+          nativeCallId: `call-${runId}`,
+          roleSlug: 'advisor',
+          goal: 'Inspect change',
+          doneCriteria: 'Done',
+          expectedRole: advisorRole,
+        })
+        if (!enq.ok) throw new Error(`Expected delegation enqueue ok, got ${enq.code}`)
+        f.db.drizzle.run(sql`
+          UPDATE agent_runs
+          SET status = 'completed', dispatch_phase = 'ended', native_outcome = 'completed',
+              updated_at = ${ts}
+          WHERE id = ${runId}
+        `)
+        f.db.drizzle.run(sql`
+          UPDATE role_delegations
+          SET status = 'cancelled', decline_code = 'user_stopped', updated_at = ${ts}
+          WHERE id = ${enq.delegationId}
+        `)
+      }
+      f.db.drizzle.run(sql`
+        INSERT INTO native_agent_contexts (
+          session_id, agent_id, role_id, native_session_id, binding_generation,
+          state, continuation_state, last_run_id, updated_at
+        ) VALUES (
+          ${options.sessionId}, 'claude', 'lead', ${options.nativeSessionId}, 1,
+          'active', 'ready', ${runId}, ${ts}
+        )
+      `)
+      return runId
+    }
+
+    try {
+      const projectId = f.db.sessionRepository.find(f.sessionId)!.projectId
+      const now = '2026-12-18T12:00:00.000Z'
+      const createExtraSession = (title: string): string => {
+        const sid = randomUUID()
+        f.db.sessionRepository.create(
+          { id: sid, projectId, title, createdAt: now },
+          {
+            lead: { agentId: 'claude', model: null, effort: null },
+            roles: [defaultBuiltInAdvisorRole('codex')],
+          },
+        )
+        return sid
+      }
+
+      // 1. Settled 0-text completed persistent Lead run: zero silent checks, stays ready, projects empty_completed_reply.
+      seedPersistentCompletedLead({
+        sessionId: f.sessionId,
+        nativeSessionId: 'native-settled-empty',
+        nativeTurnId: 'turn-settled-empty',
+        nativeEffectsState: 'settled',
+      })
+      const loadedEmpty = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+      expect(loadedEmpty.ok).toBe(true)
+      expect(f.core.nativeChecks.size).toBe(0)
+      await new Promise((done) => setTimeout(done, 40))
+      expect(fakeAdapterState.statusChecks).toHaveLength(0)
+      expect(f.repo.nativeContext(f.sessionId, 'claude', 'lead')).toMatchObject({
+        state: 'active',
+        continuationState: 'ready',
+      })
+      if (!loadedEmpty.ok || loadedEmpty.value.scope !== 'messages') {
+        throw new Error('Expected messages page')
+      }
+      expect(loadedEmpty.value.header.sessionIssues?.agents).toMatchObject([
+        { titleKey: 'conversation.notice.empty_completed_reply' },
+      ])
+
+      // 2. Settled zero-prose delegating Lead run: zero silent checks, stays ready, zero false session issues.
+      const delegatingSessionId = createExtraSession('Zero Prose Delegating')
+      f.flow.setInterests([f.sessionId, delegatingSessionId])
+      seedPersistentCompletedLead({
+        sessionId: delegatingSessionId,
+        nativeSessionId: 'native-settled-del',
+        nativeTurnId: 'turn-settled-del',
+        nativeEffectsState: 'settled',
+        withDelegationHandoff: true,
+      })
+      const loadedDel = await f.flow.load({ scope: 'messages', sessionId: delegatingSessionId })
+      expect(loadedDel.ok).toBe(true)
+      expect(f.core.nativeChecks.size).toBe(0)
+      await new Promise((done) => setTimeout(done, 40))
+      expect(fakeAdapterState.statusChecks).toHaveLength(0)
+      if (!loadedDel.ok || loadedDel.value.scope !== 'messages') {
+        throw new Error('Expected messages page')
+      }
+      expect(loadedDel.value.header.sessionIssues?.agents ?? []).toHaveLength(0)
+
+      // 3. Unsettled (unknown) completed persistent run still triggers silent probe; silent no_evidence
+      //    preserves healthy ready binding while explicit check still records recovery_required.
+      const unsettledNoEvSessionId = createExtraSession('Unsettled Completed No Evidence')
+      f.flow.setInterests([unsettledNoEvSessionId])
+      const unsettledNoEvRunId = seedPersistentCompletedLead({
+        sessionId: unsettledNoEvSessionId,
+        nativeSessionId: 'native-unsettled-noev',
+        nativeTurnId: 'turn-unsettled-noev',
+        nativeEffectsState: 'unknown',
+      })
+      fakeAdapterState.statusCheck = async (input) => ({
+        kind: 'no_evidence',
+        reason: 'No transcript output found',
+        identity: {
+          sessionId: input.sessionId,
+          agentId: input.agentId,
+          requestId: input.requestId,
+          ...(input.runId ? { runId: input.runId } : {}),
+          nativeSessionId: input.nativeSessionId,
+          ...(input.nativeTurnId ? { nativeTurnId: input.nativeTurnId } : {}),
+          bindingGeneration: input.bindingGeneration,
+        },
+      })
+      expect((await f.flow.load({ scope: 'messages', sessionId: unsettledNoEvSessionId })).ok).toBe(
+        true,
+      )
+      await vi.waitFor(() => expect(fakeAdapterState.statusChecks).toHaveLength(1), {
+        timeout: 5_000,
+      })
+      await vi.waitFor(() => expect(f.core.nativeChecks.size).toBe(0), { timeout: 5_000 })
+      expect(f.repo.nativeContext(unsettledNoEvSessionId, 'claude', 'lead')).toMatchObject({
+        state: 'active',
+        continuationState: 'ready',
+      })
+
+      const explicitNoEv = await f.core.recovery.checkNativeBinding(
+        unsettledNoEvSessionId,
+        'claude',
+        unsettledNoEvRunId,
+        undefined,
+        'lead',
+      )
+      expect(explicitNoEv.ok).toBe(false)
+      expect(f.repo.nativeContext(unsettledNoEvSessionId, 'claude', 'lead')).toMatchObject({
+        state: 'active',
+        continuationState: 'recovery_required',
+      })
+
+      // 4. Unsettled (pending & unknown) completed persistent runs still recover complete output on session load.
+      for (const unsettledState of ['pending', 'unknown'] as const) {
+        const unsettledRecoverSessionId = createExtraSession(
+          `Unsettled Completed Recover (${unsettledState})`,
+        )
+        f.flow.setInterests([unsettledRecoverSessionId])
+        const unsettledRecoverRunId = seedPersistentCompletedLead({
+          sessionId: unsettledRecoverSessionId,
+          nativeSessionId: `native-unsettled-recover-${unsettledState}`,
+          nativeTurnId: `turn-unsettled-recover-${unsettledState}`,
+          nativeEffectsState: unsettledState,
+        })
+        fakeAdapterState.statusCheck = async (input) => ({
+          kind: 'ended',
+          source: 'stored_terminal',
+          outcome: 'completed',
+          identity: {
+            sessionId: input.sessionId,
+            agentId: input.agentId,
+            requestId: input.requestId,
+            ...(input.runId ? { runId: input.runId } : {}),
+            nativeSessionId: input.nativeSessionId,
+            nativeTurnId: `turn-unsettled-recover-${unsettledState}`,
+            bindingGeneration: input.bindingGeneration,
+          },
+          output: {
+            outputId: `out-${unsettledRecoverRunId}`,
+            completeness: 'complete',
+            text: `Recovered post-crash reply (${unsettledState})`,
+          },
+        })
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Verify both pending and unknown unsettled states sequentially.
+        const loadedRecover = await f.flow.load({
+          scope: 'messages',
+          sessionId: unsettledRecoverSessionId,
+        })
+        expect(loadedRecover.ok).toBe(true)
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for silent recovery completion per case.
+        await vi.waitFor(
+          () => expect(f.repo.hasCompleteResponse(unsettledRecoverRunId)).toBe(true),
+          { timeout: 5_000 },
+        )
+        const recoveredMessages = f.repo.read(unsettledRecoverSessionId).messages
+        expect(
+          recoveredMessages.some(
+            (m) =>
+              m.role === 'assistant' &&
+              m.content === `Recovered post-crash reply (${unsettledState})`,
+          ),
+        ).toBe(true)
+      }
+    } finally {
+      await f.dispose()
+    }
+  })
+
+  it('defers settled nativeEffectsState behind active >128 KiB archiveTail so crash recovery preserves silent output recovery', async () => {
+    const f = await createModule3bFixture()
+    const archiveEntered = Promise.withResolvers<void>()
+    const archiveRelease = Promise.withResolvers<void>()
+    const effectsReported = Promise.withResolvers<void>()
+    const largeText = 'A'.repeat(140_000)
+    const origCompleteAnswer = f.repo.completeAnswer.bind(f.repo)
+    let intercepted = false
+    vi.spyOn(f.repo, 'completeAnswer').mockImplementation(
+      async (runId, metadata, parts, signal, options) => {
+        if (!intercepted && options?.archive) {
+          intercepted = true
+          archiveEntered.resolve()
+          await archiveRelease.promise
+        }
+        return origCompleteAnswer(runId, metadata, parts, signal, options)
+      },
+    )
+
+    try {
+      vi.spyOn(f.core.runtimePreparation, 'prepareEnvironment').mockResolvedValue(undefined)
+      let liveRunId = ''
+      fakeAdapterState.customRun = async function* (agentId, executorId, input) {
+        try {
+          liveRunId = input.runId
+          const nativeSessionId = input.nativeSessionId ?? `native:${agentId}:large`
+          input.host?.lifecycle?.recordExecutor?.(executorId)
+          input.host?.lifecycle?.recordDispatch?.('possibly_sent', nativeSessionId, executorId)
+          yield { type: 'session.started', agentId, nativeSessionId }
+          input.host?.lifecycle?.recordDispatch?.('accepted', nativeSessionId, executorId)
+          input.host?.effects?.reportNativeEffects?.({
+            runId: input.runId,
+            generation: input.nativeGeneration!,
+            state: 'pending',
+          })
+          yield { type: 'turn.started', agentId, turnId: `turn:${input.runId}` }
+          f.core.nativeObservations.get(input.runId)?.archiver.flush()
+          const bindingGeneration =
+            f.repo.findRun(input.runId)?.bindingGeneration ?? input.bindingGeneration ?? 1
+          input.host?.lifecycle?.recordNativeEvidence?.({
+            kind: 'ended',
+            source: 'live_terminal',
+            outcome: 'completed',
+            identity: {
+              sessionId: input.sessionId,
+              agentId,
+              runId: input.runId,
+              requestId: input.runId,
+              nativeSessionId,
+              nativeTurnId: `turn:${input.runId}`,
+              bindingGeneration,
+              executorId,
+            },
+          })
+          input.host?.effects?.recordArchivedEvent?.({
+            type: 'text.completed',
+            agentId,
+            turnId: `turn:${input.runId}`,
+            outputId: 'answer',
+            text: largeText,
+          })
+          await archiveEntered.promise
+          // R2-1: Register release() on archiveTail BEFORE reportNativeEffects('settled') so
+          // release() holds the earlier Promise reaction slot; release() must drain deferred
+          // effects settlement before settleOrphanedPendingEffects so SQLite never flips to 'unknown'.
+          const liveObs = f.core.nativeObservations.get(input.runId)!
+          liveObs.foregroundExited = true
+          liveObs.release?.()
+          // Simulate adapter reporting settled while >128 KiB archiveTail is still sealing.
+          input.host?.effects?.reportNativeEffects?.({
+            runId: input.runId,
+            generation: input.nativeGeneration!,
+            state: 'settled',
+            reason: 'native_work_drained',
+          })
+          effectsReported.resolve()
+          input.host?.effects?.recordArchivedEvent?.({
+            type: 'turn.completed',
+            agentId,
+            turnId: `turn:${input.runId}`,
+            outcome: 'completed',
+          })
+        } catch (error) {
+          effectsReported.reject(error)
+          throw error
+        }
+      }
+
+      const sendRes = await f.flow.send({
+        sessionId: f.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Generate large answer',
+        expectedCommentsRevision: 0,
+        commentIds: [],
+        route: { type: 'agent', agentId: 'claude' },
+      })
+      expect(sendRes.ok).toBe(true)
+      await effectsReported.promise
+
+      // While archiveTail is paused, native_effects_state MUST remain 'pending' (never premature 'settled').
+      expect(f.core.nativeObservations.get(liveRunId)?.archiver.archiveTail).toBeDefined()
+      expect(f.repo.findRun(liveRunId)).toMatchObject({
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'pending',
+      })
+      expect(f.repo.hasCompleteResponse(liveRunId)).toBe(false)
+
+      // Once archiveTail finishes sealing, native_effects_state settles cleanly with the complete reply
+      // (never corrupted to 'unknown' / 'observer_ended_without_settlement') and observation releases.
+      archiveRelease.resolve()
+      await vi.waitFor(
+        () => {
+          expect(f.repo.findRun(liveRunId)?.nativeEffectsState).toBe('settled')
+          expect(f.repo.findRun(liveRunId)?.nativeEffectsReason).toBe('native_work_drained')
+          expect(f.core.nativeObservations.has(liveRunId)).toBe(false)
+          const archivedRow = f.db.drizzle.get<{ state: string; chars: number }>(sql`
+            SELECT state, length(content) AS chars
+            FROM conversation_messages
+            WHERE run_id = ${liveRunId} AND role = 'assistant'
+            LIMIT 1
+          `)
+          expect(archivedRow?.state).toBe('complete')
+          expect(archivedRow?.chars).toBe(largeText.length)
+        },
+        { timeout: 5_000 },
+      )
+
+      // Simulate crash while archiveTail held native_effects_state = 'pending' and status = 'running':
+      // recoverInterruptedRuns() flips pending -> unknown and session load silently recovers the >128 KiB reply.
+      const projectId = f.db.sessionRepository.find(f.sessionId)!.projectId
+      const crashedSessionId = randomUUID()
+      const ts = '2026-12-18T12:10:00.000Z'
+      f.db.sessionRepository.create(
+        { id: crashedSessionId, projectId, title: 'Crashed Mid-Archive', createdAt: ts },
+        {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+        },
+      )
+      const crashedUserMsg = randomUUID()
+      const crashedRunId = randomUUID()
+      f.db.drizzle.run(sql`
+        INSERT INTO conversation_messages (
+          id, session_id, run_id, sequence, role, state, content, is_visible, created_at, updated_at
+        ) VALUES (
+          ${crashedUserMsg}, ${crashedSessionId}, ${crashedRunId}, 0, 'user', 'complete',
+          'Trigger crashed archive', 1, ${ts}, ${ts}
+        )
+      `)
+      f.db.drizzle.run(sql`
+        INSERT INTO agent_runs (
+          id, session_id, user_message_id, agent_id, role_id, role_slug, role_display_name,
+          role_persistence, turn_write_access, context_mode, status, attempt_count,
+          settings_revision, dispatch_phase, native_session_id, native_turn_id, native_outcome,
+          binding_generation, native_effects_state, control_disposition, created_at, updated_at
+        ) VALUES (
+          ${crashedRunId}, ${crashedSessionId}, ${crashedUserMsg}, 'claude', 'lead', 'lead', 'Lead',
+          'persistent', 'write', 'incremental_handoff', 'running', 1, 1, 'ended',
+          'native-crashed-archive', 'turn-crashed-archive', 'completed',
+          1, 'pending', 'retained', ${ts}, ${ts}
+        )
+      `)
+      f.db.drizzle.run(sql`
+        INSERT INTO native_agent_contexts (
+          session_id, agent_id, role_id, native_session_id, binding_generation,
+          state, continuation_state, last_run_id, updated_at
+        ) VALUES (
+          ${crashedSessionId}, 'claude', 'lead', 'native-crashed-archive', 1,
+          'active', 'ready', ${crashedRunId}, ${ts}
+        )
+      `)
+
+      f.repo.recoverInterruptedRuns()
+      expect(f.repo.findRun(crashedRunId)).toMatchObject({
+        status: 'completed',
+        dispatchPhase: 'ended',
+        nativeOutcome: 'completed',
+        nativeEffectsState: 'unknown',
+        nativeEffectsReason: 'pact_restarted',
+      })
+
+      fakeAdapterState.statusCheck = async (input) => ({
+        kind: 'ended',
+        source: 'stored_terminal',
+        outcome: 'completed',
+        identity: {
+          sessionId: input.sessionId,
+          agentId: input.agentId,
+          requestId: input.requestId,
+          ...(input.runId ? { runId: input.runId } : {}),
+          nativeSessionId: input.nativeSessionId,
+          nativeTurnId: 'turn-crashed-archive',
+          bindingGeneration: input.bindingGeneration,
+        },
+        output: {
+          outputId: `out-${crashedRunId}`,
+          completeness: 'complete',
+          text: largeText,
+        },
+      })
+      f.flow.setInterests([crashedSessionId])
+      expect((await f.flow.load({ scope: 'messages', sessionId: crashedSessionId })).ok).toBe(true)
+      await vi.waitFor(() => expect(f.repo.hasCompleteResponse(crashedRunId)).toBe(true), {
+        timeout: 5_000,
+      })
+    } finally {
+      archiveRelease.resolve()
+      await f.dispose()
+    }
+  }, 15_000)
 })

@@ -28,7 +28,14 @@ const runRetry = new AsyncFunction('github', 'context', 'core', retryStep.with.s
 
 async function retryFixture(
   change = {},
-  { failRead = false, failWrite = false, context: replacement } = {},
+  {
+    failRead = false,
+    failList = false,
+    failWrite = false,
+    workflowRuns = [],
+    rawListResponse,
+    context: replacement,
+  } = {},
 ) {
   const context = replacement ?? {
     repo: { owner: 'mbaxszy7', repo: 'Pact' },
@@ -53,13 +60,21 @@ async function retryFixture(
       {
         request: async (route, args) => {
           calls.push({ route, args })
-          if (route.startsWith('GET ') && !failRead) return { data: run }
-          if (failRead || failWrite)
-            throw Object.assign(new Error('Synthetic private failure body'), {
-              request: { headers: { authorization: 'unregistered-fixture-secret' } },
-              response: { data: 'Synthetic private API response' },
-            })
-          return { status: 201 }
+          if (route === 'GET /repos/{owner}/{repo}/actions/runs/{run_id}' && !failRead)
+            return { data: run }
+          if (
+            route === 'GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs' &&
+            !failList
+          )
+            return {
+              data:
+                rawListResponse !== undefined ? rawListResponse : { workflow_runs: workflowRuns },
+            }
+          if (route.startsWith('POST ') && !failWrite) return { status: 201 }
+          throw Object.assign(new Error('Synthetic private failure body'), {
+            request: { headers: { authorization: 'unregistered-fixture-secret' } },
+            response: { data: 'Synthetic private API response' },
+          })
         },
       },
       context,
@@ -104,14 +119,31 @@ void test('initial CI and release failures request exactly one rerun of failed j
     // oxlint-disable-next-line eslint/no-await-in-loop -- No real Actions or provider work is requested by the fixture boundary.
     await fixture.execute()
     assert.deepEqual(fixture.failures, [])
+    const expectedRoutes =
+      change.name === 'Pact release'
+        ? [
+            'GET /repos/{owner}/{repo}/actions/runs/{run_id}',
+            'POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs',
+          ]
+        : [
+            'GET /repos/{owner}/{repo}/actions/runs/{run_id}',
+            'GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs',
+            'POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs',
+          ]
     assert.deepEqual(
       fixture.calls.map((call) => call.route),
-      [
-        'GET /repos/{owner}/{repo}/actions/runs/{run_id}',
-        'POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs',
-      ],
+      expectedRoutes,
     )
-    assert.deepEqual(fixture.calls[1].args, {
+    if (change.name !== 'Pact release') {
+      const listArgs = fixture.calls[1].args
+      assert.equal(listArgs.per_page, 100)
+      if (change.event === 'push') {
+        assert.equal(listArgs.branch, 'dev')
+      } else {
+        assert.equal('branch' in listArgs, false)
+      }
+    }
+    assert.deepEqual(fixture.calls.at(-1).args, {
       owner: 'mbaxszy7',
       repo: 'Pact',
       run_id: 123,
@@ -176,6 +208,195 @@ void test('an uncertain retry request is not repeated and invalid repository or 
     await assert.rejects(invalid.execute(), /Unexpected retry repository|Invalid retry run/u)
     assert.equal(invalid.calls.length, 0)
   }
+})
+
+void test('superseded Pact CI runs skip automatic retry while unrelated PRs, forks, and Pact release still retry', async () => {
+  for (const [change, workflowRuns] of [
+    [{ event: 'push', head_branch: 'dev' }, [{ id: 124, event: 'push', head_branch: 'dev' }]],
+    [
+      { event: 'pull_request', head_branch: 'dev', pull_requests: [{ number: 25 }] },
+      [{ id: 124, event: 'pull_request', head_branch: 'dev', pull_requests: [{ number: 25 }] }],
+    ],
+    [
+      {
+        event: 'pull_request',
+        head_branch: 'feature',
+        pull_requests: [],
+        head_repository: { id: 99 },
+      },
+      [
+        {
+          id: 124,
+          event: 'pull_request',
+          head_branch: 'feature',
+          pull_requests: [],
+          head_repository: { id: 99 },
+        },
+      ],
+    ],
+  ]) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Verify each concurrency-group superseding shape independently.
+    const fixture = await retryFixture(change, { workflowRuns })
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Fixture request handler is in-memory.
+    await fixture.execute()
+    assert.deepEqual(fixture.failures, [])
+    assert.deepEqual(
+      fixture.calls.map((call) => call.route),
+      [
+        'GET /repos/{owner}/{repo}/actions/runs/{run_id}',
+        'GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs',
+      ],
+    )
+  }
+
+  for (const [change, workflowRuns, expectListQuery] of [
+    [
+      { event: 'push', head_branch: 'dev' },
+      [
+        { id: 122, event: 'push', head_branch: 'dev' },
+        { id: 123, event: 'push', head_branch: 'dev' },
+      ],
+      true,
+    ],
+    [
+      { event: 'pull_request', head_branch: 'dev', pull_requests: [{ number: 25 }] },
+      [{ id: 124, event: 'pull_request', head_branch: 'dev', pull_requests: [{ number: 26 }] }],
+      true,
+    ],
+    [
+      {
+        event: 'pull_request',
+        head_branch: 'feature',
+        pull_requests: [],
+        head_repository: { id: 99 },
+      },
+      [
+        {
+          id: 124,
+          event: 'pull_request',
+          head_branch: 'feature',
+          pull_requests: [],
+          head_repository: { id: 100 },
+        },
+      ],
+      true,
+    ],
+    [
+      {
+        event: 'pull_request',
+        head_branch: 'dev',
+        pull_requests: [{ number: 25 }],
+        head_repository: { id: 1416403312 },
+      },
+      [
+        {
+          id: 124,
+          event: 'pull_request',
+          head_branch: 'dev',
+          pull_requests: [],
+          head_repository: { id: 99 },
+        },
+        {
+          id: 125,
+          event: 'pull_request',
+          head_branch: 'dev',
+          pull_requests: [],
+          head_repository: null,
+        },
+      ],
+      true,
+    ],
+    [
+      {
+        event: 'pull_request',
+        head_branch: null,
+        pull_requests: [],
+        head_repository: { id: 99 },
+      },
+      [
+        {
+          id: 124,
+          event: 'pull_request',
+          head_branch: null,
+          pull_requests: [],
+          head_repository: { id: 99 },
+        },
+      ],
+      true,
+    ],
+    [
+      {
+        event: 'pull_request',
+        head_branch: 'main',
+        pull_requests: [],
+        head_repository: null,
+      },
+      [
+        {
+          id: 124,
+          event: 'pull_request',
+          head_branch: 'main',
+          pull_requests: [],
+          head_repository: null,
+        },
+      ],
+      true,
+    ],
+    [
+      {
+        name: 'Pact release',
+        path: '.github/workflows/release-native.yml@refs/heads/main',
+        event: 'push',
+        head_branch: 'main',
+      },
+      [{ id: 124, event: 'push', head_branch: 'main' }],
+      false,
+    ],
+  ]) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Verify non-superseded runs still trigger their single rerun.
+    const fixture = await retryFixture(change, { workflowRuns })
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Fixture request handler is in-memory.
+    await fixture.execute()
+    assert.deepEqual(fixture.failures, [])
+    assert.deepEqual(
+      fixture.calls.map((call) => call.route),
+      expectListQuery
+        ? [
+            'GET /repos/{owner}/{repo}/actions/runs/{run_id}',
+            'GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs',
+            'POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs',
+          ]
+        : [
+            'GET /repos/{owner}/{repo}/actions/runs/{run_id}',
+            'POST /repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs',
+          ],
+    )
+  }
+
+  for (const rawListResponse of [null, {}, { workflow_runs: 'invalid' }]) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Verify malformed API payloads fail closed without retrying.
+    const malformed = await retryFixture({ event: 'pull_request' }, { rawListResponse })
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Fixture request handler is in-memory.
+    await malformed.execute()
+    assert.deepEqual(malformed.failures, [
+      'Automatic retry could not verify newer workflow runs; no retry was requested.',
+    ])
+    assert.equal(
+      malformed.calls.some((call) => call.route.startsWith('POST ')),
+      false,
+    )
+  }
+
+  const listFailed = await retryFixture({ event: 'push', head_branch: 'dev' }, { failList: true })
+  await listFailed.execute()
+  assert.deepEqual(listFailed.failures, [
+    'Automatic retry could not verify newer workflow runs; no retry was requested.',
+  ])
+  assert.equal(
+    listFailed.calls.some((call) => call.route.startsWith('POST ')),
+    false,
+  )
+  assert.equal(listFailed.failures.join('\n').includes('unregistered-fixture-secret'), false)
 })
 
 void test('shared Windows toolchain publishes native pnpm independently of optional CLI installation', () => {
