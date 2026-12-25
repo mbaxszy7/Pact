@@ -208,4 +208,9 @@ export {
   extractReviewFindingsSearchFields,
   truncateUtf8Bytes,
 } from './search-index-mutations.js'
+export {
+  buildConversationAttachmentSnapshot,
+  fitConversationSnapshotsJsonBudget,
+  searchConversationMentions,
+} from './conversation-mention-queries.js'
 export { readLocalTelemetrySessionState } from './local-telemetry-queries.js'

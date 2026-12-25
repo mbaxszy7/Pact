@@ -187,6 +187,8 @@ export const IPC_CHANNELS = {
   workspaceSearch: 'pact:workspace-search:query',
   workspaceSearchResolve: 'pact:workspace-search:resolve',
   workspaceSearchFiles: 'pact:workspace-search:files',
+  workspaceSearchConversations: 'pact:workspace-search:conversations',
+  workspacePreviewConversationMention: 'pact:workspace-search:conversation-preview',
   remoteControlGetStatus: 'pact:remote-control:get-status',
   remoteControlChanged: 'pact:remote-control:changed',
   remoteHostCatalogChanged: 'pact:remote-control:host-catalog-changed',

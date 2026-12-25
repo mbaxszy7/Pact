@@ -1,10 +1,20 @@
 import { expect, type ElectronApplication, type Page } from '@playwright/test'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
-import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
+import {
+  collaborationTaskSchema,
+  defaultBuiltInAdvisorRole,
+  type DefaultSessionSettings,
+} from '../../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../../packages/persistence/src/index.js'
-import { agentRuns } from '../../../packages/persistence/src/schema/index.js'
+import {
+  agentRuns,
+  collaborationTasks,
+  conversationBodyInputs,
+  conversationBodyParts,
+  conversationMessages,
+} from '../../../packages/persistence/src/schema/index.js'
 import { quitPact } from '../native-quit.js'
 import { createRuntimeFixture, test, type RuntimeFixture } from '../runtime-fixture.js'
 
@@ -417,6 +427,340 @@ test('enforces >5 active session Load more threshold across create/archive and i
     await expect(
       window.getByText(/retiring role.*background effects.*settle before replacing it/iu),
     ).toHaveCount(0)
+  } finally {
+    if (app) await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('references past conversations across projects via @ -> Conversations with keyboard navigation, preview, send, and jump', async () => {
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    claudeConversation: 'complete',
+  })
+  let app: ElectronApplication | undefined
+  try {
+    const pactDir = await fixture.createProjectDirectory('Pact-Mentions')
+    const billingDir = await fixture.createProjectDirectory('Billing-Mentions')
+
+    const pactProjectId = randomUUID()
+    const billingProjectId = randomUUID()
+    const activeSessionId = randomUUID()
+    const refAuthSessionId = randomUUID()
+    const refStripeSessionId = randomUUID()
+    const archivedSessionId = randomUUID()
+    let sideChatSessionId = ''
+
+    const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+    try {
+      const settings: DefaultSessionSettings = {
+        lead: {
+          agentId: 'claude',
+          model: 'claude-sonnet-4-6',
+          effort: 'medium',
+          capability: 'write',
+          speed: 'native',
+          instructions: '',
+        },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+        permissionMode: 'ask',
+      }
+      const nowIso = new Date().toISOString()
+      const earlierIso = new Date(Date.now() - 10 * 60_000).toISOString()
+      db.projectCatalogRepository.add({
+        id: pactProjectId,
+        name: 'Pact-Mentions',
+        directoryPath: pactDir,
+        kind: 'git',
+        createdAt: earlierIso,
+      })
+      db.projectCatalogRepository.add({
+        id: billingProjectId,
+        name: 'Billing-Mentions',
+        directoryPath: billingDir,
+        kind: 'git',
+        createdAt: earlierIso,
+      })
+      for (const [id, projectId, title, ts] of [
+        [activeSessionId, pactProjectId, 'Active Mention Session', nowIso],
+        [refAuthSessionId, pactProjectId, 'OAuth PKCE Refresh Flow', earlierIso],
+        [archivedSessionId, pactProjectId, 'Archived OAuth Session', earlierIso],
+        [refStripeSessionId, billingProjectId, 'Stripe Webhook Idempotency', earlierIso],
+      ] as const) {
+        db.sessionRepository.create(
+          { id, projectId, title, createdAt: ts },
+          settings,
+          null,
+          undefined,
+          undefined,
+          { titleSource: 'user' },
+        )
+      }
+
+      const seedMsgs = (
+        sessionId: string,
+        msgs: ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>,
+      ): string[] => {
+        const ids: string[] = []
+        msgs.forEach((item, index) => {
+          if (index === 0 && item.role === 'user') {
+            const begun = db.conversationRepository.beginRun({
+              sessionId,
+              clientMessageId: randomUUID(),
+              content: item.content,
+              agentId: 'claude',
+              route: { type: 'primary' },
+              expectedCommentsRevision: 0,
+              commentIds: [],
+              settingsRevision: 1,
+              model: 'claude-sonnet-4-6',
+              effort: 'medium',
+            })
+            ids.push(begun.run.userMessageId)
+            db.conversationRepository.applyEvent(sessionId, begun.run.id, {
+              type: 'turn.completed',
+              outcome: 'completed',
+              agentId: 'claude',
+              turnId: begun.run.id,
+            })
+            return
+          }
+          const id = randomUUID()
+          ids.push(id)
+          db.drizzle
+            .insert(conversationMessages)
+            .values({
+              id,
+              sessionId,
+              isVisible: true,
+              role: item.role,
+              agentId: item.role === 'assistant' ? 'claude' : null,
+              roleId: item.role === 'assistant' ? 'lead' : null,
+              roleDisplayName: item.role === 'assistant' ? 'Lead' : null,
+              content: item.content,
+              state: 'complete',
+              sequence: index + 10,
+              createdAt: earlierIso,
+              updatedAt: earlierIso,
+            })
+            .run()
+        })
+        return ids
+      }
+
+      const authMsgIds = seedMsgs(refAuthSessionId, [
+        { role: 'user', content: 'Review OAuth PKCE refresh lock strategy.' },
+        { role: 'assistant', content: 'Single-flight lock in Main with 90s preemptive window.' },
+      ])
+      seedMsgs(archivedSessionId, [{ role: 'user', content: 'Archived OAuth context.' }])
+      seedMsgs(refStripeSessionId, [
+        { role: 'user', content: 'Ensure Stripe webhook signature verification & idempotency.' },
+        { role: 'assistant', content: 'Added unique event.id index and 5-attempt retry queue.' },
+      ])
+
+      // Seed a Side-Chat with history to ensure it never appears in Conversations mentions.
+      const sideChatReceipt = db.conversationRepository.createSideChat({
+        origin: 'btw',
+        operationId: randomUUID(),
+        parentSessionId: activeSessionId,
+        initialTitleHint: 'Excluded Side-Chat Thread',
+      })
+      sideChatSessionId = sideChatReceipt.sideChat.id
+      seedMsgs(sideChatSessionId, [{ role: 'user', content: 'Side-chat scratchpad' }])
+
+      db.sessionRepository.archive(archivedSessionId)
+
+      // Seed Plan v2 on refAuthSessionId.
+      const planDocId = randomUUID()
+      const planRunId = randomUUID()
+      const planText = '## OAuth PKCE Plan\n1. Single-flight refresh lock.\n2. Verify state.'
+      const planBytes = Buffer.byteLength(planText, 'utf8')
+      const planSha = createHash('sha256').update(planText).digest('hex')
+      db.drizzle
+        .insert(conversationBodyInputs)
+        .values({
+          id: planDocId,
+          sessionId: refAuthSessionId,
+          clientMessageId: authMsgIds[1]!,
+          committedMessageId: authMsgIds[1]!,
+          ownerKey: 'plan-owner',
+          purpose: 'collaboration',
+          bytes: planBytes,
+          chars: planText.length,
+          parts: 1,
+          sealed: true,
+          hash: planSha,
+          createdAt: earlierIso,
+          updatedAt: earlierIso,
+        })
+        .run()
+      db.drizzle
+        .insert(conversationBodyParts)
+        .values({ inputId: planDocId, offset: 0, text: planText, endBytes: planBytes })
+        .run()
+      const planTask = collaborationTaskSchema.parse({
+        protocol: 'native-workflow-v1',
+        id: randomUUID(),
+        sessionId: refAuthSessionId,
+        kind: 'plan',
+        stage: 'plan',
+        status: 'complete',
+        task: 'OAuth PKCE plan',
+        taskMessageId: authMsgIds[1]!,
+        revision: 2,
+        inputSequence: 2,
+        handledInputSequence: 2,
+        owner: 'claude',
+        reviewer: 'codex',
+        actor: 'claude',
+        automation: 'paused',
+        runId: planRunId,
+        planVersion: 2,
+        planReference: {
+          version: 2,
+          sourceRunId: planRunId,
+          sourceMessageId: authMsgIds[1]!,
+          document: { id: planDocId, bytes: planBytes, chars: planText.length, sha256: planSha },
+        },
+        discussionRounds: 1,
+        reviewCycles: 1,
+        repairAttempts: 0,
+      })
+      db.drizzle
+        .insert(collaborationTasks)
+        .values({
+          id: planTask.id,
+          sessionId: refAuthSessionId,
+          stateJson: JSON.stringify(planTask),
+          ledgerRevision: 2,
+          inputSequence: 2,
+          processedWatermark: 2,
+          active: false,
+          updatedAt: earlierIso,
+        })
+        .run()
+
+      for (let i = 0; i < 10; i += 1) {
+        if (db.searchRepository.runBackfillBatch({ maxRows: 500 }).done) break
+      }
+    } finally {
+      db.close()
+    }
+
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const window = await app.firstWindow()
+    const nav = window.getByRole('navigation', { name: 'Projects and Sessions' })
+    await nav.getByRole('button', { name: 'Active Mention Session', exact: true }).click()
+    await expect(window.getByRole('heading', { name: 'Active Mention Session' })).toBeVisible()
+
+    const editor = window.locator('[contenteditable="true"]').first()
+    await editor.click()
+    await window.keyboard.type('@')
+
+    const conversationsCategory = window.locator('[data-mention-category="conversations"]')
+    await expect(conversationsCategory).toBeVisible()
+
+    // Navigate with keyboard to Conversations and enter Level-2 via Enter.
+    const selectConversationsByKeyboard = async (remaining: number): Promise<void> => {
+      if (remaining <= 0) return
+      if ((await conversationsCategory.getAttribute('aria-selected')) === 'true') return
+      await window.keyboard.press('ArrowDown')
+      await selectConversationsByKeyboard(remaining - 1)
+    }
+    await selectConversationsByKeyboard(6)
+    await expect(conversationsCategory).toHaveAttribute('aria-selected', 'true')
+    await window.keyboard.press('Enter')
+
+    const searchInput = window.locator('[data-pact-mention-conversations-input]')
+    await expect(searchInput).toBeFocused()
+    await expect(window.locator(`[data-mention-conversation="${refAuthSessionId}"]`)).toBeVisible()
+    await expect(
+      window.locator(`[data-mention-conversation="${refStripeSessionId}"]`),
+    ).toBeVisible()
+    // Self, archived session, and Side-Chat must never appear.
+    await expect(window.locator(`[data-mention-conversation="${activeSessionId}"]`)).toHaveCount(0)
+    await expect(window.locator(`[data-mention-conversation="${archivedSessionId}"]`)).toHaveCount(
+      0,
+    )
+    await expect(window.locator(`[data-mention-conversation="${sideChatSessionId}"]`)).toHaveCount(
+      0,
+    )
+
+    // Attach current-project session via Enter.
+    await window.keyboard.press('Enter')
+    await expect(
+      window.locator(`[data-pact-conversation-chip="${refAuthSessionId}"]`),
+    ).toBeVisible()
+
+    // Reopen @ -> Conversations, search "Stripe", and attach cross-project session.
+    await window.keyboard.type('@')
+    await expect(conversationsCategory).toBeVisible()
+    await conversationsCategory.click()
+    await expect(searchInput).toBeFocused()
+    await searchInput.fill('Stripe')
+    await expect(window.locator(`[data-mention-conversation="${refAuthSessionId}"]`)).toHaveCount(0)
+    await expect(
+      window.locator(`[data-mention-conversation="${refStripeSessionId}"]`),
+    ).toBeVisible()
+    await window.keyboard.press('Enter')
+    await expect(
+      window.locator(`[data-pact-conversation-chip="${refStripeSessionId}"]`),
+    ).toBeVisible()
+
+    // Open lazy preview popover for the current-project chip and verify Plan v2 + excerpt.
+    await window
+      .locator(`[data-pact-conversation-chip="${refAuthSessionId}"] button`)
+      .first()
+      .click()
+    const preview = window.locator('[data-pact-conversation-preview]')
+    await expect(preview).toBeVisible()
+    await expect(preview).toContainText('Plan v2')
+    await expect(preview).toContainText('OAuth PKCE Plan')
+    await window.keyboard.press('Escape')
+    await expect(preview).toHaveCount(0)
+
+    // Verify outside-click dismiss of Level-2 does NOT steal focus back to ComposerEditor (Finding 3).
+    await editor.click()
+    await window.keyboard.type('@')
+    await conversationsCategory.click()
+    await expect(searchInput).toBeFocused()
+    await window
+      .getByRole('button', { name: /Search/u })
+      .first()
+      .click()
+    await expect(searchInput).not.toBeVisible()
+    await expect(editor).not.toBeFocused()
+    await window.keyboard.press('Escape')
+
+    // Send a message with both referenced conversations and verify sent cards + cross-project jump.
+    await editor.click()
+    await window.keyboard.press(process.platform === 'darwin' ? 'Meta+a' : 'Control+a')
+    await window.keyboard.press('Backspace')
+    await window.keyboard.type('Compare both sessions for invariants.')
+    await window.getByRole('button', { name: 'Send message', exact: true }).click()
+
+    const sentCards = window.locator('[data-pact-sent-conversation-cards]')
+    await expect(sentCards).toBeVisible({ timeout: 15_000 })
+    const sentAuthCard = window.locator(`[data-pact-sent-conversation-card="${refAuthSessionId}"]`)
+    const sentStripeCard = window.locator(
+      `[data-pact-sent-conversation-card="${refStripeSessionId}"]`,
+    )
+    await expect(sentAuthCard).toBeVisible()
+    await expect(sentStripeCard).toBeVisible()
+
+    // Expand the sent card and verify frozen Plan v2 content.
+    await sentAuthCard.locator('button').first().click()
+    await expect(
+      window.locator(`[data-pact-sent-conversation-body="${refAuthSessionId}"]`),
+    ).toContainText('OAuth PKCE Plan')
+
+    // Click the cross-project jump button on the Billing-Mentions card and verify navigation succeeds.
+    await sentStripeCard
+      .getByRole('button', { name: /Open session: Stripe Webhook Idempotency/u })
+      .click()
+    await expect(window.getByRole('heading', { name: 'Stripe Webhook Idempotency' })).toBeVisible({
+      timeout: 15_000,
+    })
   } finally {
     if (app) await quitPact(app)
     await fixture.dispose()

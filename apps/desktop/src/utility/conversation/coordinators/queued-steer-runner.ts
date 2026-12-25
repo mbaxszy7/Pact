@@ -20,7 +20,11 @@ import { RunOperationConflictError } from '@pact/persistence'
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { ActiveExecution } from '../conversation-types'
 
-import { isSessionEffectivelyReadOnly } from '../collaboration-prompt'
+import {
+  collaborationReviewOrInputCommand,
+  isSessionEffectivelyReadOnly,
+} from '../collaboration-prompt'
+import { SessionControlToolBroker } from '../session-control-tools'
 
 export interface CrossSessionSteerRequest {
   readonly sessionId: string
@@ -251,6 +255,12 @@ export async function steerQueuedConversationMessage(
         envelope.terminalAttachments = queued.metadata.terminalAttachments
         envelope.sessionWorktreeBranch = steerSession?.worktree?.branchName ?? null
       }
+      if (run.contextMode) {
+        envelope.contextMode = run.contextMode
+      }
+      if (queued.metadata.conversationAttachments?.length) {
+        envelope.conversationAttachments = queued.metadata.conversationAttachments
+      }
       if (queued.inputBatchRef)
         envelope.inputBatchRef = {
           id: queued.inputBatchRef.id,
@@ -271,6 +281,23 @@ export async function steerQueuedConversationMessage(
       )
       envelope.requiredInputScopeRef =
         envelope.collaborationAuthorization?.sourceManifestRef ?? undefined
+      if (envelope.conversationAttachments?.length) {
+        const readAuthorized = SessionControlToolBroker.isReadAuthorized({
+          sessionId,
+          runId: run.id,
+          roleId: run.roleId ?? LEAD_ROLE_ID,
+          subagentDepth: run.delegationId ? 1 : 0,
+          isSideChat: steerIsSideChat,
+          delegationId: run.delegationId,
+          hasReviewTool: collaborationReviewOrInputCommand(
+            envelope.collaboration,
+            envelope.collaborationAuthorization,
+          ),
+          contextMode: run.contextMode,
+          isTurnActive: () => true,
+        })
+        envelope.allowCrossSessionRead = readAuthorized && execution.allowCrossSessionRead !== false
+      }
       const { steerCutoffs, steerInjectedCutoffs } = core.contextBroker.attachSteerCutoffSupplement(
         {
           sessionId,

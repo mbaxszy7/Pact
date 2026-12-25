@@ -25,6 +25,7 @@ import { ComposerResidencyStore } from './composer-residency-store'
 import {
   commentDraftSaveSucceeded,
   EMPTY_ACTIVITY_META,
+  EMPTY_COMPOSER_CONVERSATIONS,
   EMPTY_COMPOSER_IMAGES,
   EMPTY_COMPOSER_SKILLS,
   EMPTY_COMPOSER_TERMINALS,
@@ -32,6 +33,7 @@ import {
   sameDecision,
   shouldClearComposerAfterAck,
   type CommentDraftSaveOutcome,
+  type ComposerConversationAttachmentDraft,
   type ComposerTerminalAttachmentDraft,
   type ConversationComposerMention,
   type ConversationFlow,
@@ -52,6 +54,7 @@ export {
   sameDecision,
   shouldClearComposerAfterAck,
   type CommentDraftSaveOutcome,
+  type ComposerConversationAttachmentDraft,
   type ComposerTerminalAttachmentDraft,
   type ConversationComposerMention,
   type ConversationFlow,
@@ -390,6 +393,22 @@ export function useConversation(
       composerStore.removeComposerTerminalAttachment(targetSessionId ?? sessionId, terminalId),
     [composerStore, sessionId],
   )
+  const addComposerConversationAttachment = useCallback(
+    (
+      attachment: ComposerConversationAttachmentDraft,
+      targetSessionId?: string,
+    ): 'added' | 'updated' | 'limit' | 'locked' =>
+      composerStore.addComposerConversationAttachment(targetSessionId ?? sessionId, attachment),
+    [composerStore, sessionId],
+  )
+  const removeComposerConversationAttachment = useCallback(
+    (referencedSessionId: string, targetSessionId?: string): void =>
+      composerStore.removeComposerConversationAttachment(
+        targetSessionId ?? sessionId,
+        referencedSessionId,
+      ),
+    [composerStore, sessionId],
+  )
   const evictWarmWindows = useCallback(
     (scope?: {
       readonly sessionId?: string | undefined
@@ -507,6 +526,9 @@ export function useConversation(
     addComposerTerminalAttachment,
     updateComposerTerminalAttachment,
     removeComposerTerminalAttachment,
+    composerConversations: composerDraft?.conversationAttachments ?? EMPTY_COMPOSER_CONVERSATIONS,
+    addComposerConversationAttachment,
+    removeComposerConversationAttachment,
     setComposer,
     setComposerDocument: (document) => composerStore.setComposerDocument(sessionId, document),
     composerRoute: composerDraft?.route,
@@ -543,6 +565,9 @@ export function useConversation(
     stop,
     stopSpecialistRun,
     history: {
+      composerConversations: composerDraft?.conversationAttachments ?? EMPTY_COMPOSER_CONVERSATIONS,
+      addComposerConversationAttachment,
+      removeComposerConversationAttachment,
       decisionDraft: composerDraft?.decisionAnswers,
       setDecisionDraft: (draft) => composerStore.setDecisionDraft(sessionId, draft),
       clearDecisionDraft: (keepInMessage) =>

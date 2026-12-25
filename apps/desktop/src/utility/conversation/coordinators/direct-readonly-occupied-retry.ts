@@ -276,6 +276,10 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
   if (promptEnvelope.terminalAttachments?.length) {
     freshEnvelope.terminalAttachments = promptEnvelope.terminalAttachments
   }
+  if (promptEnvelope.conversationAttachments?.length) {
+    freshEnvelope.conversationAttachments = promptEnvelope.conversationAttachments
+    freshEnvelope.allowCrossSessionRead = promptEnvelope.allowCrossSessionRead
+  }
   if (promptEnvelope.sessionWorktreeBranch !== undefined) {
     freshEnvelope.sessionWorktreeBranch = promptEnvelope.sessionWorktreeBranch
   }

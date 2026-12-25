@@ -18,6 +18,9 @@ import { randomUUID } from 'node:crypto'
 
 import type {
   CollaborationSession,
+  ConversationMentionPreviewResult,
+  ConversationMentionSearchInput,
+  ConversationMentionSearchResult,
   DefaultSessionSettings,
   ListSessionsToolInput,
   ListSessionsToolResult,
@@ -87,6 +90,10 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import {
+  buildConversationAttachmentSnapshot,
+  searchConversationMentions,
+} from './conversation-mention-queries.js'
 import { revokeOrdinaryDeliveries } from './conversation-repository/result-delivery.js'
 import {
   readEffectiveDefaultPermissionModeTx,
@@ -1955,6 +1962,20 @@ export class SessionRepository {
     input: ReadParentSessionToolInput & { readonly sideChatSessionId: string },
   ): ReadParentSessionToolResult | undefined {
     return queryParentSessionIncrementalRead(this.database, input)
+  }
+
+  searchConversationMentions(
+    input: ConversationMentionSearchInput,
+  ): ConversationMentionSearchResult {
+    return searchConversationMentions(this.database, input)
+  }
+
+  buildConversationAttachmentSnapshot(input: {
+    readonly activeProjectId: string
+    readonly activeSessionId: string
+    readonly targetSessionId: string
+  }): ConversationMentionPreviewResult {
+    return buildConversationAttachmentSnapshot(this.database, input)
   }
 
   countAllChildSideChats(sessionId: string): number {

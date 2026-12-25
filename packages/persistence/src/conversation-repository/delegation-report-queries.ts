@@ -7,7 +7,9 @@ import {
   isConfirmedUnstartedRunFields,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
+  conversationAttachmentSnapshotsSchema,
   terminalAttachmentSnapshotsSchema,
+  type ConversationAttachmentSnapshot,
   type CollaborationDocument,
   type ConversationGetInput,
   type ConversationObservation,
@@ -636,6 +638,7 @@ export interface FailedDirectResumeSource {
   readonly skills: SkillSelection[]
   readonly imageIds: string[]
   readonly terminalAttachments: TerminalAttachmentSnapshot[]
+  readonly conversationAttachments: ConversationAttachmentSnapshot[]
   readonly userInformation?: UserInformationDeclaration | undefined
   readonly role: {
     readonly id: string
@@ -743,6 +746,7 @@ export function readFailedDirectResumeSource(
       content: conversationMessages.content,
       skillInvocationJson: conversationMessages.skillInvocationJson,
       terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
+      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
     })
     .from(conversationMessages)
     .where(
@@ -781,6 +785,19 @@ export function readFailedDirectResumeSource(
     }
   }
 
+  let conversationAttachments: ConversationAttachmentSnapshot[] = []
+  if (messageRow.conversationAttachmentsJson) {
+    try {
+      const parsed = conversationAttachmentSnapshotsSchema.safeParse(
+        JSON.parse(messageRow.conversationAttachmentsJson),
+      )
+      if (!parsed.success) return undefined
+      conversationAttachments = parsed.data
+    } catch {
+      return undefined
+    }
+  }
+
   const origBatchRef = repo.inputBatchForMessage(sessionId, messageRow.id)
   if (!origBatchRef) return undefined
   const origBatchRow = repo.database
@@ -810,6 +827,7 @@ export function readFailedDirectResumeSource(
     skills,
     imageIds: imageRows.map((row) => row.imageId),
     terminalAttachments,
+    conversationAttachments,
     ...(userInformation ? { userInformation } : {}),
     role: {
       id: activeRole.id,

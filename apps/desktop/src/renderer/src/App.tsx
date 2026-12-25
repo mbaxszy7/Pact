@@ -34,6 +34,7 @@ import type { ContextInspectorTab } from './components/workspace/ContextInspecto
 import type { SessionCatalogCache } from './components/workspace/session-catalog-cache'
 import type { SettingsPage } from './components/workspace/SettingsNavigation'
 
+import { openCrossSessionTarget } from './app/open-cross-session'
 import { requiredAgentsForSession } from './app/session-issues'
 import { SideChatDetailView } from './app/SideChatDetailView'
 import { useAppearanceSettings } from './app/useAppearanceSettings'
@@ -1041,25 +1042,28 @@ function App(): React.JSX.Element {
     onBackToWorkspace: backToWorkspace,
   })
 
-  const openCrossSession = (sessionId: string): void => {
-    const activeSessions = remoteControl.isRemoteActive
-      ? remoteControl.remoteCatalog?.sessions
-      : sessionWorkspace.catalog?.sessions
-    const existing = activeSessions?.find(
-      (session) => session.id === sessionId && session.status !== 'archived',
+  const openCrossSession = (sessionId: string, projectId?: string): void => {
+    openCrossSessionTarget(
+      {
+        isRemoteActive: remoteControl.isRemoteActive,
+        activeSessions: remoteControl.isRemoteActive
+          ? remoteControl.remoteCatalog?.sessions
+          : sessionWorkspace.catalog?.sessions,
+        selectSession,
+        openAttentionSession,
+        showWarning: notifications.showWarning,
+        unavailableMessage: t('app.notice.session_unavailable'),
+        captureNavigationGuard: () => {
+          const epoch = presence.userSelectionEpochRef.current
+          const hostKey = remoteControl.getActiveHostKey()
+          return () =>
+            presence.userSelectionEpochRef.current === epoch &&
+            remoteControl.getActiveHostKey() === hostKey
+        },
+      },
+      sessionId,
+      projectId,
     )
-    if (existing) {
-      selectSession(existing.id, {
-        projectId: existing.projectId,
-        ...(remoteControl.isRemoteActive ? { skipOpenedRecord: true } : {}),
-      })
-      return
-    }
-    if (remoteControl.isRemoteActive) {
-      notifications.showWarning(t('app.notice.session_unavailable'))
-      return
-    }
-    void openAttentionSession(sessionId)
   }
 
   const clearSelectedSessionState = (): void => {

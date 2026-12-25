@@ -10,6 +10,7 @@ import type {
   AgentSpeed,
   AnchoredComment,
   CollaborationTask,
+  ConversationAttachmentSnapshot,
   ConversationMessageRoute,
   ConversationPatch,
   ConversationSendInput,
@@ -288,6 +289,7 @@ export interface ActiveExecution {
   readonly strictFrozenResume?: boolean | undefined
   readonly workflowOrSideChatFrozenResume?: boolean | undefined
   readonly isSideChat?: boolean | undefined
+  allowCrossSessionRead?: boolean | undefined
   background?: boolean | undefined
   adapter?: AgentAdapter | undefined
   run: AgentRun
@@ -467,6 +469,7 @@ export function resolveResendFreshDirectInputOrThrow(
   readonly resendFreshFromRunId: string
   readonly resendSourceMessageId: string
   readonly terminalAttachments: TerminalAttachmentSnapshot[]
+  readonly conversationAttachments: ConversationAttachmentSnapshot[]
 } {
   if (!rawInput.resendFreshFromRunId) {
     throw new RunOperationConflictError('Missing failed run to resend.')
@@ -555,6 +558,7 @@ export function resolveResendFreshDirectInputOrThrow(
     resendFreshFromRunId: rawInput.resendFreshFromRunId,
     resendSourceMessageId: source.userMessageId,
     terminalAttachments: source.terminalAttachments,
+    conversationAttachments: source.conversationAttachments,
   }
 }
 
@@ -609,6 +613,7 @@ export function preparingSendMatchesInput(
     JSON.stringify(prior.imageIds ?? []) === JSON.stringify(input.imageIds ?? []) &&
     JSON.stringify(prior.skills ?? []) === JSON.stringify(input.skills ?? []) &&
     isDeepStrictEqual(prior.terminalAttachments ?? [], input.terminalAttachments ?? []) &&
+    isDeepStrictEqual(prior.conversationAttachments ?? [], input.conversationAttachments ?? []) &&
     JSON.stringify(prior.route) === JSON.stringify(input.route) &&
     prior.inputId === input.inputId &&
     prior.routeIntent === input.routeIntent &&
@@ -666,6 +671,9 @@ export function resolveConcurrentSendOwner(
     ...input,
     ...(options.resolvedTerminalAttachments?.length
       ? { terminalAttachmentSnapshots: options.resolvedTerminalAttachments }
+      : {}),
+    ...(options.resolvedConversationAttachments?.length
+      ? { conversationAttachmentSnapshots: options.resolvedConversationAttachments }
       : {}),
     ...(options.resendFreshFromRunId ? { resendFreshFromRunId: options.resendFreshFromRunId } : {}),
   })
@@ -940,6 +948,7 @@ export interface SendOptions {
   originCrossSession?: OriginCrossSession | undefined
   syncMainOperationId?: string | undefined
   resolvedTerminalAttachments?: TerminalAttachmentSnapshot[] | undefined
+  resolvedConversationAttachments?: ConversationAttachmentSnapshot[] | undefined
   resendFreshFromRunId?: string | undefined
   resendSourceMessageId?: string | undefined
 }

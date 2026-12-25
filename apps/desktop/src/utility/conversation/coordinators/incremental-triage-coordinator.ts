@@ -213,10 +213,11 @@ export class IncrementalTriageCoordinator {
       !content.trim() &&
       !input.imageIds?.length &&
       !input.terminalAttachments?.length &&
+      !input.conversationAttachments?.length &&
       !(drafts?.scope === 'drafts' && drafts.comments.length)
     )
       throw new RunOperationConflictError(
-        'Write a message, add a Comment, or attach an image or terminal before sending.',
+        'Write a message, add a Comment, or attach an image, terminal, or conversation before sending.',
       )
     const result = this.core.conversations.revertUnstartedDelegationResumeLeadRun({
       sessionId,

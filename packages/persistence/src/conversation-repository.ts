@@ -16,6 +16,7 @@ import type {
   CommentAnchor,
   CommentDraftRemoveInput,
   CommentDraftSaveInput,
+  ConversationAttachmentSnapshot,
   ConversationGetInput,
   ConversationMessage,
   ConversationMessageRoute,
@@ -290,6 +291,34 @@ export class ConversationRepository extends ConversationContextReader {
     if (options.queueReturnOperationId) {
       snapshots.push(
         ...queueAndSteerQueries.verifiedQueuedReturnTerminalAttachments(
+          this.host,
+          sessionId,
+          options.queueReturnOperationId,
+        ),
+      )
+    }
+    return snapshots
+  }
+
+  verifiedReturnedConversationAttachments(
+    sessionId: string,
+    options: {
+      returnedInputOperationId?: string | undefined
+      queueReturnOperationId?: string | undefined
+    },
+  ): ConversationAttachmentSnapshot[] {
+    const snapshots: ConversationAttachmentSnapshot[] = []
+    if (options.returnedInputOperationId) {
+      const verified = nativeRebuildQueries.verifyReturnedInput(
+        this.host,
+        options.returnedInputOperationId,
+        sessionId,
+      )
+      snapshots.push(...verified.conversationAttachments)
+    }
+    if (options.queueReturnOperationId) {
+      snapshots.push(
+        ...queueAndSteerQueries.verifiedQueuedReturnConversationAttachments(
           this.host,
           sessionId,
           options.queueReturnOperationId,
@@ -858,6 +887,7 @@ export class ConversationRepository extends ConversationContextReader {
       targetRoleId?: string
       targetRoleSlug?: string
       terminalAttachments?: TerminalAttachmentSnapshot[]
+      conversationAttachments?: ConversationAttachmentSnapshot[]
     },
   ): ConversationPatch {
     return queueAndSteerQueries.receiveQueuedInput(
@@ -1047,6 +1077,7 @@ export class ConversationRepository extends ConversationContextReader {
       | 'freezeDrafts'
       | 'imageIds'
       | 'terminalAttachments'
+      | 'conversationAttachments'
       | 'commentIds'
       | 'skills'
       | 'route'
@@ -1078,6 +1109,7 @@ export class ConversationRepository extends ConversationContextReader {
       targetRoleId?: string
       targetRoleSlug?: string
       terminalAttachments?: TerminalAttachmentSnapshot[]
+      conversationAttachments?: ConversationAttachmentSnapshot[]
     },
   ): ConversationPatch {
     return collaborationQueries.receiveCollaborationInput(

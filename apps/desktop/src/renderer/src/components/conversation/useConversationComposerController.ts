@@ -5,6 +5,7 @@ import type {
   AnchoredComment,
   CollaborationSession,
   CollaborationTask,
+  ConversationMentionHit,
   RuntimeAgentId,
   SideChatSyncMainReceipt,
   SkillSelection,
@@ -16,6 +17,7 @@ import {
   agentDisplayName,
   collaborationActor,
   isCollaborationOpenMode,
+  MAX_CONVERSATION_ATTACHMENTS_PER_MESSAGE,
   MAX_TERMINAL_ATTACHMENT_TAIL_BYTES,
   MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE,
   otherAgent,
@@ -30,6 +32,7 @@ import {
 
 import type { useI18n } from '../../i18n/LocaleProvider'
 import type { ComposerEditorHandle } from './ComposerEditor'
+import type { ComposerConversationAttachmentDraft } from './conversation-draft-helpers'
 import type { ConversationViewProjection } from './conversation-window'
 import type { DraftImage } from './image-client'
 import type { MessageTextSelection } from './MessageSelectionSurface'
@@ -88,6 +91,7 @@ export interface UseConversationComposerControllerOptions {
   composerRevision: number
   composerImages: readonly DraftImage[]
   composerTerminals: readonly ComposerTerminalAttachmentDraft[]
+  composerConversations?: readonly ComposerConversationAttachmentDraft[] | undefined
   draftComments: readonly AnchoredComment[]
   composerDisabled: boolean
   disabled: boolean
@@ -122,6 +126,13 @@ export interface UseConversationComposerControllerOptions {
   onUpdateComposerTerminalAttachment?:
     | ConversationFlow['updateComposerTerminalAttachment']
     | undefined
+  onAddComposerConversationAttachment?:
+    | ConversationFlow['addComposerConversationAttachment']
+    | undefined
+  onRemoveComposerConversationAttachment?:
+    | ConversationFlow['removeComposerConversationAttachment']
+    | undefined
+  onResetMentionMode?: (() => void) | undefined
   onClearSubmittedDraft?: ((expectedRevision: number) => void) | undefined
   onOpenBtwSideChat?: ((draft: ComposerDocument) => Promise<boolean>) | undefined
   onSyncToMain?: ConversationFlow['syncToMain'] | undefined
@@ -170,6 +181,8 @@ export function useScopedCleanBriefState(
   return { enabled, toggle, enableFor, reset }
 }
 
+const EMPTY_CONVERSATION_ATTACHMENTS: readonly ComposerConversationAttachmentDraft[] = []
+
 export function useConversationComposerController({
   session,
   snapshot,
@@ -189,6 +202,7 @@ export function useConversationComposerController({
   composerRevision,
   composerImages,
   composerTerminals,
+  composerConversations = EMPTY_CONVERSATION_ATTACHMENTS,
   draftComments,
   composerDisabled,
   disabled,
@@ -221,6 +235,9 @@ export function useConversationComposerController({
   onComposerMentionChange,
   onAddComposerTerminalAttachment,
   onUpdateComposerTerminalAttachment,
+  onAddComposerConversationAttachment,
+  onRemoveComposerConversationAttachment,
+  onResetMentionMode,
   onClearSubmittedDraft,
   onOpenBtwSideChat,
   onSyncToMain,
@@ -261,6 +278,7 @@ export function useConversationComposerController({
       composerReturnedInputOperationId,
       composerImages,
       composerTerminals,
+      composerConversations,
       snapshot?.commentsRevision,
     ],
   )
@@ -894,6 +912,7 @@ export function useConversationComposerController({
     dismissedMention.current = mentionQuery
       ? { sessionId: session.id, query: mentionQuery }
       : undefined
+    onResetMentionMode?.()
     setMentionQuery(undefined)
   }
 
@@ -1147,6 +1166,69 @@ export function useConversationComposerController({
     }
   }
 
+  const chooseConversationMention = (hit: ConversationMentionHit): void => {
+    if (!mentionQuery) return
+    const targetSessionId = session.id
+    const alreadyAttached = composerConversations.some((item) => item.sessionId === hit.sessionId)
+    if (alreadyAttached) {
+      onRemoveComposerConversationAttachment?.(hit.sessionId, targetSessionId)
+    } else {
+      if (!onAddComposerConversationAttachment) return
+      const outcome = onAddComposerConversationAttachment(
+        {
+          sessionId: hit.sessionId,
+          projectId: hit.projectId,
+          projectName: hit.projectName,
+          isCurrentProject: hit.isCurrentProject,
+          title: hit.title,
+          ...(hit.titlePlaceholderKind ? { titlePlaceholderKind: hit.titlePlaceholderKind } : {}),
+          leadAgentId: hit.leadAgentId,
+          updatedAt: hit.updatedAt,
+        },
+        targetSessionId,
+      )
+      if (outcome === 'limit') {
+        onNotice(
+          t('conversation.conversation_attachment.max_attached', {
+            max: MAX_CONVERSATION_ATTACHMENTS_PER_MESSAGE,
+          }),
+        )
+        dismissedMention.current = { sessionId: targetSessionId, query: mentionQuery }
+        onResetMentionMode?.()
+        setMentionQuery(undefined)
+        setActiveMentionIndex(0)
+        composerRef.current?.focus()
+        return
+      }
+      if (outcome === 'locked') {
+        onNotice(t('scripts.error.draft_locked'))
+        dismissedMention.current = { sessionId: targetSessionId, query: mentionQuery }
+        onResetMentionMode?.()
+        setMentionQuery(undefined)
+        setActiveMentionIndex(0)
+        composerRef.current?.focus()
+        return
+      }
+    }
+
+    const edits: ComposerEdit[] = [{ start: mentionQuery.start, end: mentionQuery.end, text: '' }]
+    try {
+      const nextDocument = documentAfterEdits(edits)
+      if (nextDocument) {
+        const cursor = mentionQuery.start
+        composerRef.current?.focus()
+        composerRef.current?.apply(nextDocument, { start: cursor, end: cursor }, edits)
+      } else {
+        composerRef.current?.focus()
+      }
+    } catch {
+      composerRef.current?.focus()
+    }
+    onResetMentionMode?.()
+    setMentionQuery(undefined)
+    setActiveMentionIndex(0)
+  }
+
   const { chooseFileMention, triggerMentionButton } = useComposerWorkspaceActions({
     sessionId: session.id,
     composerRef,
@@ -1241,7 +1323,12 @@ export function useConversationComposerController({
         onNotice(t('conversation.composer.btw_clear_saved'))
         return
       }
-      if (composerImages.length > 0 || composerTerminals.length > 0 || draftComments.length > 0) {
+      if (
+        composerImages.length > 0 ||
+        composerTerminals.length > 0 ||
+        composerConversations.length > 0 ||
+        draftComments.length > 0
+      ) {
         onNotice(t('conversation.composer.btw_remove_attachments'))
         return
       }
@@ -1265,7 +1352,7 @@ export function useConversationComposerController({
     }
     if (isSideChat && effectiveRoute.type === 'main') {
       if (mainSyncComposerBlocked || !onSyncToMain) return
-      if (composerTerminals.length > 0) {
+      if (composerTerminals.length > 0 || composerConversations.length > 0) {
         onNotice(t('conversation.composer.btw_remove_attachments'))
         return
       }
@@ -1316,6 +1403,7 @@ export function useConversationComposerController({
         draftComments.length === 0 &&
         composerImages.length === 0 &&
         composerTerminals.length === 0 &&
+        composerConversations.length === 0 &&
         !decisionAnswersReady) ||
       disabled
     )
@@ -1551,6 +1639,7 @@ export function useConversationComposerController({
     chooseSkill,
     chooseMention,
     chooseTerminalMention,
+    chooseConversationMention,
     chooseFileMention,
     triggerMentionButton,
     submitAnswers,

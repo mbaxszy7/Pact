@@ -45,6 +45,7 @@ export const conversationMessages = sqliteTable(
     originCrossSessionJson: text('origin_cross_session_json'),
     workspaceRestoreJson: text('workspace_restore_json'),
     terminalAttachmentsJson: text('terminal_attachments_json'),
+    conversationAttachmentsJson: text('conversation_attachments_json'),
     content: text('content').notNull(),
     finalSegmentOffset: integer('final_segment_offset'),
     contentRevision: integer('content_revision').notNull().default(0),

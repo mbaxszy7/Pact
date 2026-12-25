@@ -131,6 +131,8 @@ export function receivedInputReceipt(
       JSON.stringify(input.imageIds ?? []) !== JSON.stringify(meta.imageIds) ||
       JSON.stringify((input.terminalAttachments ?? []).map((item) => item.terminalId)) !==
         JSON.stringify((meta.terminalAttachments ?? []).map((item) => item.terminalId)) ||
+      JSON.stringify((input.conversationAttachments ?? []).map((item) => item.sessionId)) !==
+        JSON.stringify((meta.conversationAttachments ?? []).map((item) => item.sessionId)) ||
       JSON.stringify(input.skills ?? []) !== JSON.stringify(meta.skills) ||
       !routeMatches ||
       !isDeepStrictEqual(input.replyToDecision, meta.replyToDecision) ||

@@ -203,6 +203,7 @@ export function estimateTranscriptRowHeight(
     !meta?.hasComments &&
     !message.images?.length &&
     !message.terminalAttachments?.length &&
+    !message.conversationAttachments?.length &&
     !message.originSideChat
   ) {
     return 44
@@ -210,13 +211,14 @@ export function estimateTranscriptRowHeight(
 
   const imageBonus = (message.images?.length ?? 0) * 140
   const terminalBonus = (message.terminalAttachments?.length ?? 0) * 52
+  const conversationBonus = (message.conversationAttachments?.length ?? 0) * 52
   const workLogBonus = meta?.workLogSummary ? 36 : 0
   const changesBonus = run && (hasVisibleChanges(run) || hasRecordingWarning(run)) ? 56 : 0
   const commentBonus = meta?.hasComments ? 44 : 0
 
   if (meta?.oversized) {
     if (message.role === 'user') {
-      return Math.min(680, 224 + imageBonus + terminalBonus)
+      return Math.min(680, 224 + imageBonus + terminalBonus + conversationBonus)
     }
     return Math.min(1400, 248 + imageBonus + workLogBonus + changesBonus + commentBonus)
   }
@@ -239,7 +241,10 @@ export function estimateTranscriptRowHeight(
   if (message.role === 'user') {
     return Math.max(
       64,
-      Math.min(680, 44 + proseWrappedLines * 22 + codeHeightPx + imageBonus + terminalBonus),
+      Math.min(
+        680,
+        44 + proseWrappedLines * 22 + codeHeightPx + imageBonus + terminalBonus + conversationBonus,
+      ),
     )
   }
 

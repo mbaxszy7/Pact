@@ -129,6 +129,16 @@ import {
   type AppearanceSnapshot,
 } from './conversation-contracts.js'
 import {
+  conversationMentionPreviewInputSchema,
+  conversationMentionPreviewResultSchema,
+  conversationMentionSearchInputSchema,
+  conversationMentionSearchResultSchema,
+  type ConversationMentionPreviewInput,
+  type ConversationMentionPreviewResult,
+  type ConversationMentionSearchInput,
+  type ConversationMentionSearchResult,
+} from './conversation-mentions.js'
+import {
   externalEditorTargetRootInputSchema,
   externalEditorTargetRootResultSchema,
   persistableExternalEditorIdSchema,
@@ -1245,6 +1255,16 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: workspaceFileSearchInputSchema,
   }),
   z.strictObject({
+    type: z.literal('workspace-search.conversations.request'),
+    requestId: z.string().uuid(),
+    input: conversationMentionSearchInputSchema,
+  }),
+  z.strictObject({
+    type: z.literal('workspace-search.conversation-preview.request'),
+    requestId: z.string().uuid(),
+    input: conversationMentionPreviewInputSchema,
+  }),
+  z.strictObject({
     type: z.literal('conversation.usage.get.request'),
     requestId: z.string().uuid(),
     input: sessionUsageGetInputSchema,
@@ -1766,6 +1786,16 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(workspaceFileSearchResultSchema),
   }),
   z.strictObject({
+    type: z.literal('workspace-search.conversations.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(conversationMentionSearchResultSchema),
+  }),
+  z.strictObject({
+    type: z.literal('workspace-search.conversation-preview.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(conversationMentionPreviewResultSchema),
+  }),
+  z.strictObject({
     type: z.literal('conversation.usage.get.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionUsageSnapshotSchema),
@@ -2224,6 +2254,12 @@ export interface DesktopBridge {
   searchWorkspaceFiles?(
     input: WorkspaceFileSearchInput,
   ): Promise<RpcResult<WorkspaceFileSearchResult>>
+  searchConversationMentions?(
+    input: ConversationMentionSearchInput,
+  ): Promise<RpcResult<ConversationMentionSearchResult>>
+  readConversationMentionPreview?(
+    input: ConversationMentionPreviewInput,
+  ): Promise<RpcResult<ConversationMentionPreviewResult>>
   getSessionUsage?(input: SessionUsageGetInput): Promise<RpcResult<SessionUsageSnapshot>>
   respondLoopBreaker?(input: LoopBreakerActionInput): Promise<RpcResult<LoopBreakerActionResult>>
   readTerminalTail?(input: TerminalTailReadInput): Promise<RpcResult<TerminalTailReadResult>>

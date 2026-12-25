@@ -29,6 +29,10 @@ import {
   type ConversationImage,
   type ConversationInputState,
   type ConversationInputWrite,
+  type ConversationMentionPreviewInput,
+  type ConversationMentionPreviewResult,
+  type ConversationMentionSearchInput,
+  type ConversationMentionSearchResult,
   type ConversationPage,
   type ConversationPatch,
   type ConversationQueueActionInput,
@@ -633,6 +637,12 @@ export interface UtilityProcessClient {
   searchWorkspaceFiles?(
     input: WorkspaceFileSearchInput,
   ): Promise<RpcResult<WorkspaceFileSearchResult>>
+  searchConversationMentions?(
+    input: ConversationMentionSearchInput,
+  ): Promise<RpcResult<ConversationMentionSearchResult>>
+  readConversationMentionPreview?(
+    input: ConversationMentionPreviewInput,
+  ): Promise<RpcResult<ConversationMentionPreviewResult>>
   getLocalTelemetrySessionState?(
     input: LocalTelemetrySessionStateInput,
   ): Promise<RpcResult<LocalTelemetrySessionState>>
@@ -2189,6 +2199,26 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'workspace-search.files.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected workspace file search response.',
+    )
+  }
+  searchConversationMentions(
+    input: ConversationMentionSearchInput,
+  ): Promise<RpcResult<ConversationMentionSearchResult>> {
+    return this.transport.callResult(
+      { type: 'workspace-search.conversations.request', input },
+      'workspace-search.conversations.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected conversation mention search response.',
+    )
+  }
+  readConversationMentionPreview(
+    input: ConversationMentionPreviewInput,
+  ): Promise<RpcResult<ConversationMentionPreviewResult>> {
+    return this.transport.callResult(
+      { type: 'workspace-search.conversation-preview.request', input },
+      'workspace-search.conversation-preview.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected conversation preview response.',
     )
   }
 

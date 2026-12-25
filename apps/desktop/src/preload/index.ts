@@ -6,6 +6,10 @@ import {
   appearanceSnapshotSchema,
   updateStateSchema,
   updateNoticeResultSchema,
+  conversationMentionPreviewInputSchema,
+  conversationMentionPreviewResultSchema,
+  conversationMentionSearchInputSchema,
+  conversationMentionSearchResultSchema,
   conversationPatchSchema,
   diagnosticStatusSchema,
   composerEditCommandSchema,
@@ -975,6 +979,20 @@ const bridge: DesktopBridge = {
   searchWorkspaceFiles: async (input) =>
     rpcResultSchema(workspaceFileSearchResultSchema).parse(
       await invoke(IPC_CHANNELS.workspaceSearchFiles, workspaceFileSearchInputSchema.parse(input)),
+    ),
+  searchConversationMentions: async (input) =>
+    rpcResultSchema(conversationMentionSearchResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.workspaceSearchConversations,
+        conversationMentionSearchInputSchema.parse(input),
+      ),
+    ),
+  readConversationMentionPreview: async (input) =>
+    rpcResultSchema(conversationMentionPreviewResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.workspacePreviewConversationMention,
+        conversationMentionPreviewInputSchema.parse(input),
+      ),
     ),
   getRemoteControlStatus: async () =>
     rpcResultSchema(remoteControlStatusSchema).parse(

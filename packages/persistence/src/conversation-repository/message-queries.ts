@@ -18,6 +18,7 @@ import {
   conversationMessages,
 } from '../schema/index.js'
 import { liveOriginCrossSessionSources } from '../session-control-queries.js'
+import { toConversationAttachments } from './conversation-attachment-helpers.js'
 import { messageTail } from './fanout-delegation-queries.js'
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
 import {
@@ -71,6 +72,7 @@ export function pageMessageQuery(repo: ConversationRepositoryHost) {
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
       workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
       terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
+      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
       skillsJson: sql<
         string | null
       >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -117,6 +119,7 @@ export function message(
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
       workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
       terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
+      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
       skillsJson: sql<
         string | null
       >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -435,6 +438,7 @@ export function toMessage(
     | 'originCrossSessionJson'
     | 'workspaceRestoreJson'
     | 'terminalAttachmentsJson'
+    | 'conversationAttachmentsJson'
   > & {
     isVisible?: boolean
     skillInvocationJson?: string | null
@@ -442,6 +446,7 @@ export function toMessage(
     originCrossSessionJson?: string | null
     workspaceRestoreJson?: string | null
     terminalAttachmentsJson?: string | null
+    conversationAttachmentsJson?: string | null
     skillsJson?: string | null
   },
   liveSideChatTitles?: ReadonlyMap<string, ProjectedSessionTitle>,
@@ -490,6 +495,7 @@ export function toMessage(
       ? { systemKind: systemKindForMessage(row.role, row.content)! }
       : {}),
     ...toTerminalAttachments(row),
+    ...toConversationAttachments(row),
     ...(resolvedHandoffs.get(row.id) ? { workflowHandoff: resolvedHandoffs.get(row.id)! } : {}),
   }
 }

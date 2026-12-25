@@ -3077,6 +3077,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
       expect.stringContaining('@advisor'),
+      expect.stringContaining('Conversations'),
     ])
 
     // Insert "/btw @advisor quick question" and submit to verify side-chat draft handoff.

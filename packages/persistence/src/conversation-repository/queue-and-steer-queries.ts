@@ -18,6 +18,7 @@ import {
   type AnchoredComment,
   type BackgroundStopTarget,
   type CollaborationReceivedMetadata,
+  type ConversationAttachmentSnapshot,
   type ConversationGetInput,
   type ConversationMessageRoute,
   type ConversationPage,
@@ -259,6 +260,9 @@ export function queueState(
           ...(metadata?.terminalAttachments?.length
             ? { terminalCount: metadata.terminalAttachments.length }
             : {}),
+          ...(metadata?.conversationAttachments?.length
+            ? { conversationCount: metadata.conversationAttachments.length }
+            : {}),
         }
       : null,
     returnedInput: returned?.inputId
@@ -297,6 +301,7 @@ export function receiveQueuedInput(
     targetRoleId?: string
     targetRoleSlug?: string
     terminalAttachments?: TerminalAttachmentSnapshot[]
+    conversationAttachments?: ConversationAttachmentSnapshot[]
   },
 ): ConversationPatch {
   if (input.userInformation)
@@ -957,6 +962,35 @@ export function verifiedQueuedReturnTerminalAttachments(
     .get()
   if (!queued) return []
   return storedReceivedMetadata(queued.metadataJson).terminalAttachments ?? []
+}
+
+export function verifiedQueuedReturnConversationAttachments(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  operationId: string,
+): ConversationAttachmentSnapshot[] {
+  const op = repo.database
+    .select({ inputId: conversationQueueOperations.inputId })
+    .from(conversationQueueOperations)
+    .where(
+      and(
+        eq(conversationQueueOperations.id, operationId),
+        eq(conversationQueueOperations.sessionId, sessionId),
+        eq(conversationQueueOperations.kind, 'return'),
+        inArray(conversationQueueOperations.state, ['returned', 'installed']),
+      ),
+    )
+    .get()
+  if (!op?.inputId) return []
+  const queued = repo.database
+    .select({ metadataJson: collaborationInputs.metadataJson })
+    .from(collaborationInputs)
+    .where(
+      and(eq(collaborationInputs.id, op.inputId), eq(collaborationInputs.sessionId, sessionId)),
+    )
+    .get()
+  if (!queued) return []
+  return storedReceivedMetadata(queued.metadataJson).conversationAttachments ?? []
 }
 
 export function consumeQueuedReturn(
@@ -1760,6 +1794,9 @@ export function markQueuedSteerAccepted(
         terminalAttachmentsJson: received.metadata.terminalAttachments?.length
           ? JSON.stringify(received.metadata.terminalAttachments)
           : null,
+        conversationAttachmentsJson: received.metadata.conversationAttachments?.length
+          ? JSON.stringify(received.metadata.conversationAttachments)
+          : null,
         content: received.content,
         state: 'complete',
         sequence,
@@ -2052,6 +2089,9 @@ export function readQueuedInputSource(
           skills: meta.skills,
           ...(meta.terminalAttachments?.length
             ? { terminalAttachments: meta.terminalAttachments }
+            : {}),
+          ...(meta.conversationAttachments?.length
+            ? { conversationAttachments: meta.conversationAttachments }
             : {}),
         }
       : {}),

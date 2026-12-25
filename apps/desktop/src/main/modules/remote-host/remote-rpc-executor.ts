@@ -19,6 +19,8 @@ import {
   conversationGetInputSchema,
   conversationInputWriteSchema,
   conversationInterestsSchema,
+  conversationMentionPreviewInputSchema,
+  conversationMentionSearchInputSchema,
   conversationQueueActionInputSchema,
   conversationQueueEnabledInputSchema,
   conversationQueueReturnInputSchema,
@@ -1973,6 +1975,22 @@ export class RemoteRpcExecutor {
         return (
           this.utilityClient.searchWorkspaceFiles?.(parsed.data) ??
           unavailable('Workspace file search is unavailable.')
+        )
+      }
+      case 'workspace-search.conversations.request': {
+        const parsed = conversationMentionSearchInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid conversation mention search input.')
+        return (
+          this.utilityClient.searchConversationMentions?.(parsed.data) ??
+          unavailable('Conversation mention search is unavailable.')
+        )
+      }
+      case 'workspace-search.conversation-preview.request': {
+        const parsed = conversationMentionPreviewInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid conversation preview input.')
+        return (
+          this.utilityClient.readConversationMentionPreview?.(parsed.data) ??
+          unavailable('Conversation preview is unavailable.')
         )
       }
       case 'provider-usage.get.request': {

@@ -40,6 +40,11 @@ export const searchDocuments = sqliteTable(
       table.updatedAt,
       table.docId,
     ),
+    index('search_documents_archived_updated_idx').on(
+      table.isArchived,
+      table.updatedAt,
+      table.docId,
+    ),
     index('search_documents_project_updated_idx').on(table.projectId, table.updatedAt, table.docId),
     index('search_documents_project_kind_archived_updated_idx').on(
       table.projectId,

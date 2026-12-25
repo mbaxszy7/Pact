@@ -6,7 +6,10 @@ import type {
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
 
-import { MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE } from '@pact/contracts'
+import {
+  MAX_CONVERSATION_ATTACHMENTS_PER_MESSAGE,
+  MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE,
+} from '@pact/contracts'
 import { IMAGE_REFERENCE_ITEMS } from '@pact/contracts/images'
 
 import type { ComposerDocument } from './composer-document'
@@ -27,6 +30,7 @@ import {
   releasePreparedInput,
   sameDecision,
   shouldClearComposerAfterAck,
+  type ComposerConversationAttachmentDraft,
   type ComposerTerminalAttachmentDraft,
   type ConversationComposerDraft,
   type ConversationComposerMention,
@@ -519,6 +523,7 @@ export class ComposerResidencyStore {
             skills: value.skills,
             imageIds: value.imageIds,
             terminalAttachments: value.terminalAttachments,
+            conversationAttachments: value.conversationAttachments,
             route: value.route,
             routeIntent: value.routeIntent,
             composerRevision: value.composerRevision,
@@ -549,6 +554,7 @@ export class ComposerResidencyStore {
             skills: value.skills,
             images: value.images,
             terminalAttachments: value.terminalAttachments,
+            conversationAttachments: value.conversationAttachments,
             mention: value.mention,
             route: value.route,
             returnedInputOperationId: value.returnedInputOperationId,
@@ -573,6 +579,13 @@ export class ComposerResidencyStore {
         const serializedTerminals = JSON.stringify(terminalDrafts)
         bytes +=
           bodyTextEncoder.encode(serializedTerminals).byteLength + serializedTerminals.length * 2
+      }
+      const conversationDrafts = drafts[textCandidate.sessionId]?.conversationAttachments
+      if (conversationDrafts?.length) {
+        const serializedConversations = JSON.stringify(conversationDrafts)
+        bytes +=
+          bodyTextEncoder.encode(serializedConversations).byteLength +
+          serializedConversations.length * 2
       }
     }
     const imageIdentities = new Set(
@@ -809,7 +822,8 @@ export class ComposerResidencyStore {
         (existing.skills?.length ?? 0) > 0 ||
         Boolean(existing.mention) ||
         (existing.images?.length ?? 0) > 0 ||
-        (existing.terminalAttachments?.length ?? 0) > 0),
+        (existing.terminalAttachments?.length ?? 0) > 0 ||
+        (existing.conversationAttachments?.length ?? 0) > 0),
     )
     if (hasExistingContent && existing) {
       const existingSkills = existing.skills ?? []
@@ -826,9 +840,11 @@ export class ComposerResidencyStore {
       const sameRoute = JSON.stringify(existing.route ?? null) === JSON.stringify(nextRoute ?? null)
       const hasImages = (existing.images?.length ?? 0) > 0
       const hasTerminals = (existing.terminalAttachments?.length ?? 0) > 0
+      const hasConversations = (existing.conversationAttachments?.length ?? 0) > 0
       if (
         hasImages ||
         hasTerminals ||
+        hasConversations ||
         existing.text !== value.text ||
         !sameSkills ||
         !sameMention ||
@@ -1239,6 +1255,71 @@ export class ComposerResidencyStore {
     })
   }
 
+  addComposerConversationAttachment(
+    ownerSessionId: string | undefined,
+    attachment: ComposerConversationAttachmentDraft,
+  ): 'added' | 'updated' | 'limit' | 'locked' {
+    if (
+      !ownerSessionId ||
+      this.disposed ||
+      this.returnOperation?.sessionId === ownerSessionId ||
+      Boolean(this.operationsBySession[ownerSessionId]?.sendingOperationId)
+    ) {
+      return 'locked'
+    }
+    const previous = this.draftsBySession[ownerSessionId] ?? { text: '' }
+    const current = previous.conversationAttachments ?? []
+    const nextAttachmentId = attachment.attachmentId ?? this.randomUUID()
+    const existingIndex = current.findIndex((item) => item.sessionId === attachment.sessionId)
+    if (existingIndex >= 0) {
+      const replacement: ComposerConversationAttachmentDraft = {
+        ...attachment,
+        attachmentId: nextAttachmentId,
+      }
+      const nextList = current.map((item, idx) => (idx === existingIndex ? replacement : item))
+      return this.putDraft(ownerSessionId, {
+        ...previous,
+        conversationAttachments: nextList,
+        revision: undefined,
+      })
+        ? 'updated'
+        : 'locked'
+    }
+    if (current.length >= MAX_CONVERSATION_ATTACHMENTS_PER_MESSAGE) {
+      return 'limit'
+    }
+    return this.putDraft(ownerSessionId, {
+      ...previous,
+      conversationAttachments: [...current, { ...attachment, attachmentId: nextAttachmentId }],
+      revision: undefined,
+    })
+      ? 'added'
+      : 'locked'
+  }
+
+  removeComposerConversationAttachment(
+    ownerSessionId: string | undefined,
+    referencedSessionId: string,
+  ): void {
+    if (
+      !ownerSessionId ||
+      this.disposed ||
+      this.returnOperation?.sessionId === ownerSessionId ||
+      Boolean(this.operationsBySession[ownerSessionId]?.sendingOperationId)
+    ) {
+      return
+    }
+    const previous = this.draftsBySession[ownerSessionId]
+    const current = previous?.conversationAttachments
+    if (!previous || !current?.some((item) => item.sessionId === referencedSessionId)) return
+    const nextList = current.filter((item) => item.sessionId !== referencedSessionId)
+    this.putDraft(ownerSessionId, {
+      ...previous,
+      conversationAttachments: nextList.length > 0 ? nextList : undefined,
+      revision: undefined,
+    })
+  }
+
   updateSessionOperations(
     ownerSessionId: string,
     update: (current: SessionOperationState) => SessionOperationState,
@@ -1285,6 +1366,23 @@ export class ComposerResidencyStore {
         entry.attachmentId
           ? pendingAttachmentIds.has(entry.attachmentId)
           : pendingFallbackTerminalIds.has(entry.terminalId)
+      const pendingSourceConversations = pending.sourceDocument.conversationAttachments ?? []
+      const pendingConvAttachmentIds = new Set(
+        pendingSourceConversations
+          .map((item) => item.attachmentId)
+          .filter((id): id is string => Boolean(id)),
+      )
+      const pendingFallbackConvSessionIds = new Set(
+        pendingSourceConversations
+          .filter((item) => !item.attachmentId)
+          .map((item) => item.sessionId),
+      )
+      const hasConsumedConversationTargets =
+        pendingConvAttachmentIds.size > 0 || pendingFallbackConvSessionIds.size > 0
+      const isConsumedConversation = (entry: ComposerConversationAttachmentDraft): boolean =>
+        entry.attachmentId
+          ? pendingConvAttachmentIds.has(entry.attachmentId)
+          : pendingFallbackConvSessionIds.has(entry.sessionId)
       if (
         (draft?.revision ?? 0) === (pending.composerRevision ?? 0) &&
         shouldClearComposerAfterAck(draft?.text ?? '', pending)
@@ -1292,12 +1390,18 @@ export class ComposerResidencyStore {
         const remainingTerminals = draft?.terminalAttachments?.filter(
           (entry) => !isConsumedTerminal(entry),
         )
+        const remainingConversations = draft?.conversationAttachments?.filter(
+          (entry) => !isConsumedConversation(entry),
+        )
         return {
           text: '',
           images: draft?.images?.filter(
             (entry) => !entry.image || !pending.imageIds.includes(entry.image.id),
           ),
           ...(remainingTerminals?.length ? { terminalAttachments: remainingTerminals } : {}),
+          ...(remainingConversations?.length
+            ? { conversationAttachments: remainingConversations }
+            : {}),
           revision: this.nextRevision(draft?.revision),
         }
       }
@@ -1309,6 +1413,9 @@ export class ComposerResidencyStore {
         const remainingTerminals = kept.terminalAttachments?.filter(
           (entry) => !isConsumedTerminal(entry),
         )
+        const remainingConversations = kept.conversationAttachments?.filter(
+          (entry) => !isConsumedConversation(entry),
+        )
         // Fixed targets belong to that receipt. Keep the selected route kind in the newer
         // draft; the context change clears old Undo facts even when the text is unchanged.
         return {
@@ -1317,6 +1424,9 @@ export class ComposerResidencyStore {
             (entry) => !entry.image || !pending.imageIds.includes(entry.image.id),
           ),
           terminalAttachments: remainingTerminals?.length ? remainingTerminals : undefined,
+          conversationAttachments: remainingConversations?.length
+            ? remainingConversations
+            : undefined,
           route: releaseComposerRoute(kept.route),
           revision: this.nextRevision(kept.revision),
         }
@@ -1329,12 +1439,18 @@ export class ComposerResidencyStore {
         const remainingTerminals = kept.terminalAttachments?.filter(
           (entry) => !isConsumedTerminal(entry),
         )
+        const remainingConversations = kept.conversationAttachments?.filter(
+          (entry) => !isConsumedConversation(entry),
+        )
         return {
           ...kept,
           images: kept.images?.filter(
             (entry) => !entry.image || !pending.imageIds.includes(entry.image.id),
           ),
           terminalAttachments: remainingTerminals?.length ? remainingTerminals : undefined,
+          conversationAttachments: remainingConversations?.length
+            ? remainingConversations
+            : undefined,
           route: releaseComposerRoute(kept.route),
           revision: this.nextRevision(kept.revision),
         }
@@ -1342,10 +1458,15 @@ export class ComposerResidencyStore {
       if (
         draft?.images?.some((entry) => entry.image && pending.imageIds.includes(entry.image.id)) ||
         (hasConsumedTerminalTargets &&
-          draft?.terminalAttachments?.some((entry) => isConsumedTerminal(entry)))
+          draft?.terminalAttachments?.some((entry) => isConsumedTerminal(entry))) ||
+        (hasConsumedConversationTargets &&
+          draft?.conversationAttachments?.some((entry) => isConsumedConversation(entry)))
       ) {
         const remainingTerminals = draft.terminalAttachments?.filter(
           (entry) => !isConsumedTerminal(entry),
+        )
+        const remainingConversations = draft.conversationAttachments?.filter(
+          (entry) => !isConsumedConversation(entry),
         )
         return {
           ...draft,
@@ -1353,6 +1474,9 @@ export class ComposerResidencyStore {
             (entry) => !entry.image || !pending.imageIds.includes(entry.image.id),
           ),
           terminalAttachments: remainingTerminals?.length ? remainingTerminals : undefined,
+          conversationAttachments: remainingConversations?.length
+            ? remainingConversations
+            : undefined,
           revision: this.nextRevision(draft.revision),
         }
       }

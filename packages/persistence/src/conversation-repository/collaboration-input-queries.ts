@@ -13,6 +13,7 @@ import {
   collaborationReceivedMetadataSchema,
   collaborationTurnAuthorizationSchema,
   collaborationWorkflowInputBasis,
+  conversationAttachmentSnapshotsSchema,
   LEAD_ROLE_ID,
   MAX_COMMENTS_PER_MESSAGE,
   originCrossSessionSchema,
@@ -27,6 +28,7 @@ import {
   type CollaborationReplyIntentBasis,
   type CollaborationTask,
   type ComposerCommandPrefix,
+  type ConversationAttachmentSnapshot,
   type ConversationPatch,
   type OriginCrossSession,
   type OriginSideChat,
@@ -97,6 +99,7 @@ export function assertDecisionInput(
     | 'freezeDrafts'
     | 'imageIds'
     | 'terminalAttachments'
+    | 'conversationAttachments'
     | 'commentIds'
     | 'skills'
     | 'route'
@@ -147,6 +150,7 @@ export function assertDecisionInput(
     input.freezeDrafts !== false ||
     input.imageIds?.length ||
     input.terminalAttachments?.length ||
+    input.conversationAttachments?.length ||
     input.commentIds.length ||
     input.skills?.length ||
     input.returnedInputOperationId ||
@@ -401,6 +405,7 @@ export function receiveCollaborationInput(
     targetRoleId?: string
     targetRoleSlug?: string
     terminalAttachments?: TerminalAttachmentSnapshot[]
+    conversationAttachments?: ConversationAttachmentSnapshot[]
   },
 ): ConversationPatch {
   return repo.database.transaction(() => {
@@ -520,6 +525,7 @@ export function receiveCollaborationInput(
         input.commentIds.length ||
         input.imageIds?.length ||
         input.terminalAttachments?.length ||
+        input.conversationAttachments?.length ||
         input.skills?.length ||
         input.userInformation ||
         input.replyToDecision ||
@@ -650,9 +656,18 @@ export function receiveCollaborationInput(
     const terminalAttachments = options?.terminalAttachments?.length
       ? terminalAttachmentSnapshotsSchema.parse(options.terminalAttachments)
       : undefined
-    if (!commentCount && !images.length && !terminalAttachments?.length && !repo.bodyHasText(body))
+    const conversationAttachments = options?.conversationAttachments?.length
+      ? conversationAttachmentSnapshotsSchema.parse(options.conversationAttachments)
+      : undefined
+    if (
+      !commentCount &&
+      !images.length &&
+      !terminalAttachments?.length &&
+      !conversationAttachments?.length &&
+      !repo.bodyHasText(body)
+    )
       throw new RunOperationConflictError(
-        'Write a message, add a Comment, or attach an image or terminal before sending.',
+        'Write a message, add a Comment, or attach an image, terminal, or conversation before sending.',
       )
     const requestedRoute = input.route ?? prefix.route
     const intent =
@@ -852,6 +867,7 @@ export function receiveCollaborationInput(
         skills: input.skills ?? [],
         imageIds: images.map((v) => v.id),
         ...(terminalAttachments ? { terminalAttachments } : {}),
+        ...(conversationAttachments ? { conversationAttachments } : {}),
         commentIds: [],
         batchId: input.batchId ?? input.clientMessageId,
         freezeDrafts,

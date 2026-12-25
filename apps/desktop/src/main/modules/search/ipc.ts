@@ -1,6 +1,8 @@
 import { ipcMain } from 'electron'
 
 import {
+  conversationMentionPreviewInputSchema,
+  conversationMentionSearchInputSchema,
   IPC_CHANNELS,
   workspaceFileSearchInputSchema,
   workspaceSearchResolveInputSchema,
@@ -12,7 +14,13 @@ import type { UtilityProcessClient } from '../../utility-process/client'
 
 export function registerSearchIpcHandlers(
   trust: RendererTrust,
-  utilityClient: Pick<UtilityProcessClient, 'searchWorkspace' | 'searchWorkspaceFiles'>,
+  utilityClient: Pick<
+    UtilityProcessClient,
+    | 'searchWorkspace'
+    | 'searchWorkspaceFiles'
+    | 'searchConversationMentions'
+    | 'readConversationMentionPreview'
+  >,
   localClient?: Pick<UtilityProcessClient, 'resolveWorkspaceSearchHit'>,
   isRemoteActive?: () => boolean,
 ): () => void {
@@ -54,9 +62,35 @@ export function registerSearchIpcHandlers(
     return utilityClient.searchWorkspaceFiles(parsed.data)
   })
 
+  ipcMain.handle(IPC_CHANNELS.workspaceSearchConversations, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = conversationMentionSearchInputSchema.safeParse(raw)
+    if (!parsed.success || !utilityClient.searchConversationMentions) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid conversation mention search request.' },
+      }
+    }
+    return utilityClient.searchConversationMentions(parsed.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.workspacePreviewConversationMention, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const parsed = conversationMentionPreviewInputSchema.safeParse(raw)
+    if (!parsed.success || !utilityClient.readConversationMentionPreview) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid conversation preview request.' },
+      }
+    }
+    return utilityClient.readConversationMentionPreview(parsed.data)
+  })
+
   return () => {
     ipcMain.removeHandler(IPC_CHANNELS.workspaceSearch)
     if (localClient) ipcMain.removeHandler(IPC_CHANNELS.workspaceSearchResolve)
     ipcMain.removeHandler(IPC_CHANNELS.workspaceSearchFiles)
+    ipcMain.removeHandler(IPC_CHANNELS.workspaceSearchConversations)
+    ipcMain.removeHandler(IPC_CHANNELS.workspacePreviewConversationMention)
   }
 }

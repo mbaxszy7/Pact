@@ -794,6 +794,8 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   // Search, usage & read-only terminal inspection
   'workspace-search.query.request',
   'workspace-search.files.request',
+  'workspace-search.conversations.request',
+  'workspace-search.conversation-preview.request',
   'provider-usage.get.request',
   'provider-usage.refresh.request',
   'provider-usage.cancel.request',

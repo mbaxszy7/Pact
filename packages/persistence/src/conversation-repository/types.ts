@@ -13,6 +13,7 @@ import {
   type CollaborationTask,
   type CollaborationTurnAuthorization,
   type ConversationActivityChange,
+  type ConversationAttachmentSnapshot,
   type ConversationMessageChange,
   type ConversationMessageRoute,
   type ConversationPatch,
@@ -197,6 +198,7 @@ export interface HandoffBundle {
   comments: Array<Pick<AnchoredComment, 'id' | 'body' | 'anchor'>>
   images?: ConversationImage[]
   terminalAttachments?: TerminalAttachmentSnapshot[]
+  conversationAttachments?: ConversationAttachmentSnapshot[]
 }
 
 export interface HandoffSourceRef {
@@ -375,6 +377,7 @@ export interface BeginRunInput {
   imageIds?: string[] | undefined
   imageOwnerKey?: string | undefined
   terminalAttachmentSnapshots?: TerminalAttachmentSnapshot[] | undefined
+  conversationAttachmentSnapshots?: ConversationAttachmentSnapshot[] | undefined
   expectedCommentsRevision: number
   commentIds: string[]
   agentId: RuntimeAgentId
@@ -433,6 +436,8 @@ export type SubmittedRunReceiptInput = Pick<
 > & {
   terminalAttachments?: ReadonlyArray<{ readonly terminalId: string }> | undefined
   terminalAttachmentSnapshots?: ReadonlyArray<{ readonly terminalId: string }> | undefined
+  conversationAttachments?: ReadonlyArray<{ readonly sessionId: string }> | undefined
+  conversationAttachmentSnapshots?: ReadonlyArray<{ readonly sessionId: string }> | undefined
 }
 
 export interface BeginRoutedContinuationInput {

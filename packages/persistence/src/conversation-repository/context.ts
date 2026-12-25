@@ -15,6 +15,7 @@ import type {
   CollaborationTask,
   CollaborationTurnAuthorization,
   ConversationActivityChange,
+  ConversationAttachmentSnapshot,
   ConversationGetInput,
   ConversationMessage,
   ConversationMessageChange,
@@ -300,6 +301,7 @@ export interface ConversationRepositoryHost {
       | 'freezeDrafts'
       | 'imageIds'
       | 'terminalAttachments'
+      | 'conversationAttachments'
       | 'commentIds'
       | 'skills'
       | 'route'
@@ -328,6 +330,7 @@ export interface ConversationRepositoryHost {
       targetRoleId?: string
       targetRoleSlug?: string
       terminalAttachments?: TerminalAttachmentSnapshot[]
+      conversationAttachments?: ConversationAttachmentSnapshot[]
     },
   ): ConversationPatch
   readReceivedInput(

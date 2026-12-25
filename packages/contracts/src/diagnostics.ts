@@ -169,6 +169,8 @@ export const diagnosticRequestTypeSchema = z.enum([
   'workspace-search.query.request',
   'workspace-search.resolve.request',
   'workspace-search.files.request',
+  'workspace-search.conversations.request',
+  'workspace-search.conversation-preview.request',
   'local-telemetry.session-state.request',
 ])
 export const diagnosticNativeMethodSchema = z.enum([
@@ -271,6 +273,7 @@ export const sourceReadDiagnosticSchema = z
         'comment',
         'comments',
         'terminal',
+        'conversation',
         'image',
         'images',
         'message',

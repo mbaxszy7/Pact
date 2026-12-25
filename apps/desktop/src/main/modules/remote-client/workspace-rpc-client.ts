@@ -111,6 +111,8 @@ export type WorkspaceRpcClient = Pick<
   | 'runProjectScript'
   | 'searchWorkspace'
   | 'searchWorkspaceFiles'
+  | 'searchConversationMentions'
+  | 'readConversationMentionPreview'
   | 'listSessionCheckpoints'
   | 'previewSessionCheckpointRestore'
   | 'restoreSessionCheckpoint'

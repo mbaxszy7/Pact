@@ -1030,6 +1030,13 @@
       "when": 1798004856113,
       "tag": "0146_lead_instructions",
       "breakpoints": true
+    },
+    {
+      "idx": 147,
+      "version": "6",
+      "when": 1798172503153,
+      "tag": "0147_conversation_attachments",
+      "breakpoints": true
     }
   ]
 }

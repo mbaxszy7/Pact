@@ -1,6 +1,10 @@
 import { performance } from 'node:perf_hooks'
 
 import {
+  conversationMentionPreviewInputSchema,
+  conversationMentionPreviewResultSchema,
+  conversationMentionSearchInputSchema,
+  conversationMentionSearchResultSchema,
   WORKSPACE_FILE_MENTION_MAX_RESULTS,
   WORKSPACE_SEARCH_MAX_FILE_RESULTS,
   WORKSPACE_SEARCH_MAX_RESULTS,
@@ -8,6 +12,10 @@ import {
   WORKSPACE_SEARCH_WIRE_BUDGET_BYTES,
   workspaceFileSearchInputSchema,
   workspaceFileSearchResultSchema,
+  type ConversationMentionPreviewInput,
+  type ConversationMentionPreviewResult,
+  type ConversationMentionSearchInput,
+  type ConversationMentionSearchResult,
   type RpcResult,
   type WorkspaceFileSearchInput,
   type WorkspaceFileSearchResult,
@@ -232,6 +240,83 @@ export class WorkspaceSearchService {
       }
     } finally {
       clearTimeout(deadline)
+    }
+  }
+
+  searchConversationMentions(
+    input: ConversationMentionSearchInput,
+  ): RpcResult<ConversationMentionSearchResult> {
+    const parsed = conversationMentionSearchInputSchema.safeParse(input)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid conversation mention search request.' },
+      }
+    }
+    const project = this.options.projects.find(parsed.data.projectId)
+    if (!project) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Project does not exist.' },
+      }
+    }
+    if (project.archivedAt) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Archived Projects cannot be searched.' },
+      }
+    }
+    const activeSession = this.options.sessions.find(parsed.data.activeSessionId)
+    if (activeSession?.parentSessionId) {
+      return {
+        ok: true,
+        value: {
+          query: parsed.data.query,
+          currentProjectHits: [],
+          otherProjectHits: [],
+          truncated: false,
+        },
+      }
+    }
+    const result = this.options.sessions.searchConversationMentions(parsed.data)
+    return {
+      ok: true,
+      value: conversationMentionSearchResultSchema.parse(result),
+    }
+  }
+
+  readConversationMentionPreview(
+    input: ConversationMentionPreviewInput,
+  ): RpcResult<ConversationMentionPreviewResult> {
+    const parsed = conversationMentionPreviewInputSchema.safeParse(input)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid conversation preview request.' },
+      }
+    }
+    const project = this.options.projects.find(parsed.data.projectId)
+    if (!project || project.archivedAt) {
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'Project is unavailable.' },
+      }
+    }
+    const activeSession = this.options.sessions.find(parsed.data.activeSessionId)
+    if (activeSession?.parentSessionId) {
+      return {
+        ok: true,
+        value: { status: 'unavailable', reason: 'side_chat' },
+      }
+    }
+    const result = this.options.sessions.buildConversationAttachmentSnapshot({
+      activeProjectId: parsed.data.projectId,
+      activeSessionId: parsed.data.activeSessionId,
+      targetSessionId: parsed.data.targetSessionId,
+    })
+    return {
+      ok: true,
+      value: conversationMentionPreviewResultSchema.parse(result),
     }
   }
 

@@ -1098,6 +1098,16 @@ export function dispatchUtilityRpcRequest(
         workspaceSearch.searchFiles(request.input),
       )
       return
+    case 'workspace-search.conversations.request':
+      replySync('workspace-search.conversations.response', request.requestId, () =>
+        workspaceSearch.searchConversationMentions(request.input),
+      )
+      return
+    case 'workspace-search.conversation-preview.request':
+      replySync('workspace-search.conversation-preview.response', request.requestId, () =>
+        workspaceSearch.readConversationMentionPreview(request.input),
+      )
+      return
 
     // ── Local Telemetry Snapshot (strictly config-gated) ──────────────────
     case 'local-telemetry.session-state.request':

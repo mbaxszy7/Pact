@@ -245,7 +245,7 @@ export const handoffRowFields = {
   sequence: sql<number>`${conversationMessages.sequence}`,
   role: sql<HandoffRow['role']>`${conversationMessages.role}`,
   contentBytes: sql<number>`octet_length(${conversationMessages.content})`,
-  attachmentBytes: sql<number>`coalesce(octet_length(${conversationMessages.terminalAttachmentsJson}), 0)`,
+  attachmentBytes: sql<number>`coalesce(octet_length(${conversationMessages.terminalAttachmentsJson}), 0) + coalesce(octet_length(${conversationMessages.conversationAttachmentsJson}), 0)`,
   contentRevision: sql<number>`${conversationMessages.contentRevision}`,
   handledBy: sql<RuntimeAgentId>`coalesce(${agentRuns.agentId}, ${conversationMessages.agentId})`,
 }
