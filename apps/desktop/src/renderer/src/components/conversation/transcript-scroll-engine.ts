@@ -1,3 +1,8 @@
+import {
+  observeElementOffset as defaultObserveElementOffset,
+  type Virtualizer,
+} from '@tanstack/react-virtual'
+
 import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@pact/contracts'
 
 import type { ConversationWindow } from './conversation-window'
@@ -444,47 +449,175 @@ export interface PendingSlideCompensation {
   readonly passes?: number | undefined
 }
 
-export interface VirtualizerScrollSyncTarget {
-  scrollOffset: number | null
-  scrollAdjustments?: number
-}
+type VirtualOffsetObserverCallback = (offset: number, isScrolling: boolean) => void
 
 /**
- * Synchronizes TanStack Virtual's cached scroll offset to the authoritative live DOM `scrollTop`
- * and optionally clears stale internal `_clampedAdjustment`, `_intendedScrollOffset`, and
- * `scrollState` fields that could otherwise fire delayed jumps during streaming growth.
- * Pass `notify: true` from imperative DOM writes (`writeScrollTop`) so TanStack does not drop
- * range recalculation behind its 150ms duplicate-scroll guard.
+ * Public-API adapter bridging imperative DOM `scrollTop` writes and render-phase window-slide
+ * migrations with `@tanstack/react-virtual` (`Virtualizer`) without touching private fields.
+ *
+ * - Captures TanStack's public `observeElementOffset(instance, cb)` callback so imperative
+ *   writes invoke `cb(domScrollTop, false)` publicly (clearing pending intended offsets, resetting
+ *   `scrollAdjustments`, updating `scrollOffset`, and notifying subscribers immediately without
+ *   hitting TanStack's 150ms duplicate-scroll stall).
+ * - Translates index jumps via read-only `getOffsetForIndex` into `scrollToOffset` so TanStack
+ *   never creates a 5-second `scrollState.index` reconciliation loop.
  */
-export function syncVirtualizerToDomScrollTop(
-  virtualizer: VirtualizerScrollSyncTarget | null | undefined,
-  domScrollTop: number,
-  options?: {
-    readonly clearClampedAndScrollState?: boolean | undefined
-    readonly notify?: boolean | undefined
-  },
-): void {
-  if (!virtualizer || !Number.isFinite(domScrollTop)) return
-  virtualizer.scrollOffset = Math.max(0, domScrollTop)
-  if ('scrollAdjustments' in virtualizer) {
+export class TranscriptVirtualOffsetBridge<
+  TScrollElement extends HTMLElement = HTMLElement,
+  TItemElement extends Element = Element,
+> {
+  private notifyCallback: VirtualOffsetObserverCallback | undefined
+  private pendingInstantOffsetTarget: number | undefined
+  private pendingInstantOffsetRafId: number | undefined
+
+  readonly observeElementOffset = (
+    instance: Virtualizer<TScrollElement, TItemElement>,
+    cb: VirtualOffsetObserverCallback,
+  ): (() => void) | undefined => {
+    this.notifyCallback = cb
+    const cleanup = defaultObserveElementOffset(instance, cb)
+    return () => {
+      if (this.notifyCallback === cb) {
+        this.notifyCallback = undefined
+      }
+      if (this.pendingInstantOffsetRafId !== undefined) {
+        cancelAnimationFrame(this.pendingInstantOffsetRafId)
+        this.pendingInstantOffsetRafId = undefined
+      }
+      this.pendingInstantOffsetTarget = undefined
+      cleanup?.()
+    }
+  }
+
+  private scheduleInstantOffsetClear(): void {
+    if (this.pendingInstantOffsetRafId !== undefined) {
+      cancelAnimationFrame(this.pendingInstantOffsetRafId)
+      this.pendingInstantOffsetRafId = undefined
+    }
+    if (typeof requestAnimationFrame !== 'function') {
+      this.pendingInstantOffsetTarget = undefined
+      return
+    }
+    this.pendingInstantOffsetRafId = requestAnimationFrame(() => {
+      this.pendingInstantOffsetRafId = undefined
+      this.pendingInstantOffsetTarget = undefined
+    })
+  }
+
+  /**
+   * Synchronizes public `scrollOffset` and `scrollAdjustments` during render before
+   * `getVirtualItems()` without firing `onChange` / cascading React `setState`.
+   */
+  syncRenderOffset(
+    virtualizer: Virtualizer<TScrollElement, TItemElement> | null | undefined,
+    nextOffset: number,
+  ): void {
+    if (!virtualizer || !Number.isFinite(nextOffset)) return
+    virtualizer.scrollOffset = Math.max(0, nextOffset)
     virtualizer.scrollAdjustments = 0
   }
-  if (options?.clearClampedAndScrollState) {
-    if ('_clampedAdjustment' in virtualizer) {
-      Reflect.set(virtualizer, '_clampedAdjustment', null)
-    }
-    if ('_intendedScrollOffset' in virtualizer) {
-      Reflect.set(virtualizer, '_intendedScrollOffset', null)
-    }
-    if ('scrollState' in virtualizer) {
-      Reflect.set(virtualizer, 'scrollState', null)
-    }
+
+  /**
+   * Publishes an authoritative DOM `scrollTop` through TanStack's public offset observer
+   * callback (`isScrolling = false`), then ensures `scrollOffset` is pixel-exact.
+   */
+  notifyAuthoritativeOffset(
+    virtualizer: Virtualizer<TScrollElement, TItemElement> | null | undefined,
+    domScrollTop: number,
+  ): void {
+    if (!virtualizer || !Number.isFinite(domScrollTop)) return
+    const clamped = Math.max(0, domScrollTop)
+    this.notifyCallback?.(clamped, false)
+    this.syncRenderOffset(virtualizer, clamped)
   }
-  if (options?.notify) {
-    const maybeNotify: unknown = Reflect.get(virtualizer, 'maybeNotify')
-    if (typeof maybeNotify === 'function') {
-      Reflect.apply(maybeNotify, virtualizer, [])
+
+  /**
+   * Single imperative DOM `scrollTop` write entry point: clamps to live bounds, writes DOM
+   * `scrollTop`, publishes through the public observer callback, and marks the scroll fence.
+   */
+  writeScrollTop(
+    element: HTMLElement,
+    nextTop: number,
+    virtualizer: Virtualizer<TScrollElement, TItemElement> | null | undefined,
+    scrollFence: ProgrammaticScrollFence,
+  ): number {
+    const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+    const clamped = Math.max(0, Math.min(nextTop, maxScroll))
+    element.scrollTop = clamped
+    const actualTop = element.scrollTop
+    // If an instant scrollToOffset ran earlier in this same frame, align TanStack's pending
+    // lastTargetOffset to actualTop so its Frame-1 reconcileScroll clears scrollState immediately
+    // instead of polling for up to 5 seconds.
+    if (
+      this.pendingInstantOffsetTarget !== undefined &&
+      virtualizer &&
+      Math.abs(actualTop - this.pendingInstantOffsetTarget) > 0.5
+    ) {
+      this.pendingInstantOffsetTarget = actualTop
+      virtualizer.scrollToOffset(actualTop)
+      element.scrollTop = actualTop
+      this.scheduleInstantOffsetClear()
     }
+    this.notifyAuthoritativeOffset(virtualizer, actualTop)
+    scrollFence.mark(actualTop)
+    return actualTop
+  }
+
+  /**
+   * Fenced public `scrollToOffset` wrapper. Rounds instant targets to integer pixels matching DOM
+   * `scrollTop` and publishes immediately so TanStack clears `scrollState` on Frame 1.
+   */
+  scrollToOffset(
+    element: HTMLElement | null,
+    virtualizer: Virtualizer<TScrollElement, TItemElement>,
+    scrollFence: ProgrammaticScrollFence,
+    offset: number,
+    scrollOptions?: { readonly behavior?: 'auto' | 'smooth' },
+  ): number {
+    const maxScroll = element ? Math.max(0, element.scrollHeight - element.clientHeight) : offset
+    const rawClamped = Math.max(0, Math.min(offset, maxScroll))
+    const clamped = scrollOptions?.behavior === 'smooth' ? rawClamped : Math.round(rawClamped)
+    if (scrollOptions?.behavior === 'smooth' && element) {
+      scrollFence.markSmooth(element.scrollTop, clamped)
+    } else {
+      scrollFence.mark(clamped)
+    }
+    virtualizer.scrollToOffset(clamped, scrollOptions)
+    const actualTop = element ? element.scrollTop : clamped
+    if (scrollOptions?.behavior !== 'smooth') {
+      this.pendingInstantOffsetTarget = actualTop
+      this.notifyAuthoritativeOffset(virtualizer, actualTop)
+      this.scheduleInstantOffsetClear()
+    }
+    return actualTop
+  }
+
+  /**
+   * Resolves a row index to a pixel offset via public read-only `getOffsetForIndex` (falling back
+   * to `measurementsCache`) and writes DOM `scrollTop` directly, avoiding TanStack's
+   * `scrollState` / `reconcileScroll` lifecycle altogether.
+   */
+  scrollToIndex(
+    element: HTMLElement | null,
+    virtualizer: Virtualizer<TScrollElement, TItemElement>,
+    scrollFence: ProgrammaticScrollFence,
+    index: number,
+    rowCount: number,
+    scrollOptions?: { readonly align?: 'auto' | 'start' | 'center' | 'end' },
+  ): number | undefined {
+    if (rowCount <= 0) return undefined
+    const clampedIndex = Math.max(0, Math.min(index, rowCount - 1))
+    virtualizer.getTotalSize()
+    const estimated =
+      virtualizer.getOffsetForIndex(clampedIndex, scrollOptions?.align)?.[0] ??
+      virtualizer.measurementsCache[clampedIndex]?.start
+    if (estimated === undefined) return undefined
+    if (element) {
+      return this.writeScrollTop(element, estimated, virtualizer, scrollFence)
+    }
+    const clamped = Math.max(0, estimated)
+    this.syncRenderOffset(virtualizer, clamped)
+    return clamped
   }
 }
 

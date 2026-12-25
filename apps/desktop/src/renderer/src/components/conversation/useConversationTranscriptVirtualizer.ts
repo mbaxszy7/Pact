@@ -14,11 +14,10 @@ import {
   type WheelEvent,
 } from 'react'
 
-import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@pact/contracts'
+import type { AgentRun, MessageCommentAnchor } from '@pact/contracts'
 
 import {
   compareConversationDisplayOrder,
-  CONVERSATION_MARKDOWN_BYTES,
   CONVERSATION_WINDOW_MESSAGES,
   conversationMessageOrder,
 } from '@pact/contracts'
@@ -30,23 +29,12 @@ import type { ConversationMessageNavigation } from './useConversationPlanPreview
 
 import {
   buildTranscriptVirtualRange,
-  isDelegatedSpecialistMessage,
   OLDER_HISTORY_SCROLL_THRESHOLD,
   TRANSCRIPT_OVERSCAN,
   useTranscriptHandoff,
 } from './conversation-view-helpers'
 import { conversationWindowEndOrder, conversationWindowStartOrder } from './conversation-window'
-import {
-  captureTranscriptSelectionRestore,
-  clearMessagePulse,
-  clearProjectionHighlight,
-  focusProjectionRange,
-  isProjectionHighlightOwned,
-  planSelectionSource,
-  pulseMessageTarget,
-  reportSelectionSource,
-  reportSourceSelector,
-} from './message-selection'
+import { clearMessagePulse, isProjectionHighlightOwned } from './message-selection'
 import { projectConversationTranscriptRows } from './transcript-row-projection'
 import {
   areVirtualItemsLayoutSynced,
@@ -56,56 +44,49 @@ import {
   computeTranscriptWindowSlideMigration,
   cursorSignature,
   estimateTranscriptRowHeight,
-  findDelegatedSpecialistRowIndex,
   findVisibleReadingSource,
   isEditableScrollKeyTarget,
   isNestedScrollableConsumingWheel,
-  isSelectionOffscreenInTranscript,
   ProgrammaticScrollFence,
   readFirstVisibleLiveReadingAnchor,
-  resolveTranscriptAnchorElement,
-  resolveTranscriptRowTimelineTarget,
-  runRectTargetConvergence,
   shouldCompensateItemSizeChange,
-  syncVirtualizerToDomScrollTop,
   TRANSCRIPT_BOTTOM_STICK_EPSILON_PX,
   TRANSCRIPT_EDGE_SPINNER_DELAY_MS,
   TRANSCRIPT_EDGE_SPINNER_THRESHOLD_PX,
   TRANSCRIPT_SCROLL_AWAY_MIN_PX,
   TranscriptHeightCache,
+  TranscriptVirtualOffsetBridge,
   UserScrollGestureTracker,
   type LiveReadingAnchor,
-  type PendingSlideCompensation,
   type VisibleReadingSource,
 } from './transcript-scroll-engine'
+import {
+  activeGapRestore,
+  activeRequestedResponse,
+  captureGapVisibilityRestore,
+  createAnchorRestoreMode,
+  createFollowTailMode,
+  createReadingMode,
+  currentLiveAnchor,
+  executeGapVisibilityRestoreEffect,
+  executePrependOlderRestorePass,
+  executeWindowSlideRestorePass,
+  getItemSizeSuppressionFlags,
+  isFollowTailMode,
+  measureUnmeasuredListChildren,
+  stripGapRestoreSelection,
+  type PrependOlderAnchor,
+  type TranscriptScrollMode,
+} from './transcript-scroll-mode'
+import {
+  TIMELINE_JUMP_TOP_OFFSET_PX,
+  useTranscriptNavigationEffects,
+  useTranscriptSelection,
+  type ConversationTimelineAnchor,
+  type ConversationTimelineBindings,
+} from './useTranscriptSelectionAndNavigation'
 
-const TIMELINE_JUMP_TOP_OFFSET_PX = 28
-const TIMELINE_ANCHOR_PROBE_OFFSET_PX = TIMELINE_JUMP_TOP_OFFSET_PX + 12
-const TARGET_CONVERGE_MAX_FRAMES = 12
-const TARGET_CONVERGE_DEADLINE_MS = 400
-const GAP_RESTORE_MAX_ATTEMPTS = 8
-const GAP_RESTORE_DEADLINE_MS = 350
-
-export interface ConversationTimelineAnchor {
-  readonly userMessageId?: string | undefined
-  readonly sequence?: number | undefined
-  readonly atLatestTail: boolean
-}
-
-export interface ConversationTimelineBindings {
-  readonly isSideChat?: boolean | undefined
-  readonly visible: boolean
-  readonly snapshot: ConversationViewProjection | undefined
-  readonly history: Pick<
-    ConversationHistoryControls,
-    'window' | 'pageError' | 'removedMessageSequences' | 'removedMessagesVersion'
-  >
-  readonly hasNewerHistory: boolean
-  readonly activeAnchor: ConversationTimelineAnchor
-  readonly transcriptRef: RefObject<HTMLElement | null>
-  readonly transcriptContentRef: RefObject<HTMLElement | null>
-  readonly onJumpToTurn: (userMessageId: string) => void
-}
+export type { ConversationTimelineAnchor, ConversationTimelineBindings }
 
 export interface UseConversationTranscriptVirtualizerOptions {
   readonly visible: boolean
@@ -128,10 +109,9 @@ export interface UseConversationTranscriptVirtualizerOptions {
 }
 
 /**
- * Cohesive hook owning the virtualized transcript rows, width-bucketed height cache,
- * zero-jump bidirectional sliding-window compensation, programmatic scroll fence,
- * streaming follow/detach, pointer-drag selection protection, gap restoration,
- * multi-frame target convergence, and floating pill / edge-loading states.
+ * Cohesive viewport hook owning virtualized transcript rows, width-bucketed height cache,
+ * public TanStack offset bridge, explicit `TranscriptScrollMode` state machine, unified
+ * `AnchorRestoreTransaction` compensation, history paging, and DOM gesture handling.
  */
 export function useConversationTranscriptVirtualizer(
   options: UseConversationTranscriptVirtualizerOptions,
@@ -156,12 +136,6 @@ export function useConversationTranscriptVirtualizer(
     markNavigationApplied,
   } = options
 
-  const [copyFeedback, setCopyFeedback] = useState<
-    { messageId: string; result: 'copying' | 'copied' | 'failed' } | undefined
-  >(undefined)
-  const copyFeedbackTimerRef = useRef<number | undefined>(undefined)
-  const copyRequestGenerationRef = useRef(0)
-  const copyActiveRef = useRef(true)
   const transcriptRef = useRef<HTMLElement>(null)
   const transcriptContentRef = useRef<HTMLDivElement>(null)
   const messageListRef = useRef<HTMLOListElement>(null)
@@ -173,25 +147,10 @@ export function useConversationTranscriptVirtualizer(
   const [showEdgeLoadingPill, setShowEdgeLoadingPill] = useState<'top' | 'bottom' | undefined>(
     undefined,
   )
-  const [selectionMessageIds, setSelectionMessageIds] = useState<string[]>([])
-  const [selectionPlan, setSelectionPlan] = useState<MessageCommentAnchor['plan']>()
-  const [selectionReport, setSelectionReport] = useState<MessageCommentAnchor['report']>()
   const [restorationReport, setRestorationReport] = useState<MessageCommentAnchor['report']>()
   const [restorationPlan, setRestorationPlan] = useState<MessageCommentAnchor['plan']>()
   const [restorationMessageIds, setRestorationMessageIds] = useState<string[]>([])
-  const [requestedResponse, setRequestedResponse] = useState<
-    | {
-        readonly id: string
-        readonly generation: number
-        readonly pulse: boolean
-        readonly exitHistoricalSource?: boolean | undefined
-      }
-    | undefined
-  >()
-  const responseNavGenerationRef = useRef(0)
-  const [activeTimelineAnchor, setActiveTimelineAnchor] = useState<ConversationTimelineAnchor>({
-    atLatestTail: true,
-  })
+  const [, bumpScrollModeRevision] = useState(0)
   const [focusedRowKey, setFocusedRowKey] = useState<string>()
   const [initialTailSettledForSession, setInitialTailSettledForSession] = useState<string>()
   const initialTailSettledRef = useRef<string | undefined>(undefined)
@@ -200,10 +159,15 @@ export function useConversationTranscriptVirtualizer(
     sessionIdRef.current = snapshot?.sessionId
   }, [snapshot?.sessionId])
 
+  // Single authoritative scroll state machine + async IPC request state.
+  const scrollModeRef = useRef<TranscriptScrollMode>(createFollowTailMode())
+  const inFlightOlderRequestRef = useRef<PrependOlderAnchor | undefined>(undefined)
+  const responseNavGenerationRef = useRef(0)
+
   const heightCacheRef = useRef(new TranscriptHeightCache())
+  const offsetBridgeRef = useRef(new TranscriptVirtualOffsetBridge())
   const containerWidthRef = useRef(900)
   const scrollFenceRef = useRef(new ProgrammaticScrollFence())
-  const scrollKeyStartRef = useRef(false)
   const isPointerSelectingRef = useRef(false)
   const scrollGestureRef = useRef(new UserScrollGestureTracker())
   const olderRequestedRef = useRef(false)
@@ -211,8 +175,6 @@ export function useConversationTranscriptVirtualizer(
   const wasLoadingPageRef = useRef(false)
   const lastAttemptedNewerCursorRef = useRef<string | undefined>(undefined)
   const lastScrollTopRef = useRef(0)
-  const liveAnchorRef = useRef<LiveReadingAnchor | undefined>(undefined)
-  const pendingSlideRef = useRef<PendingSlideCompensation | undefined>(undefined)
   const prevRowKeysRef = useRef<readonly string[]>([])
   const prevRowsRef = useRef<readonly ConversationTranscriptRow[]>([])
   const prevMessageMetaRef = useRef(history.window?.messageMeta)
@@ -220,20 +182,6 @@ export function useConversationTranscriptVirtualizer(
   const historyLoadingPageRef = useRef(history.loadingPage)
   const historyWindowRef = useRef(history.window)
   const prevSessionForCacheRef = useRef<string | undefined>(snapshot?.sessionId)
-  const userCancelledTargetRef = useRef(false)
-  const targetConvergeRafRef = useRef<number | undefined>(undefined)
-  const targetConvergeSettledRef = useRef<(() => void) | undefined>(undefined)
-  const cancelTargetConvergence = useCallback((): void => {
-    userCancelledTargetRef.current = true
-    if (targetConvergeRafRef.current !== undefined) {
-      cancelAnimationFrame(targetConvergeRafRef.current)
-      targetConvergeRafRef.current = undefined
-    }
-    const onSettled = targetConvergeSettledRef.current
-    targetConvergeSettledRef.current = undefined
-    onSettled?.()
-  }, [])
-  useEffect(() => cancelTargetConvergence, [cancelTargetConvergence])
   const historyReadDirectionRef = useRef<
     | 'older'
     | 'newer'
@@ -242,54 +190,90 @@ export function useConversationTranscriptVirtualizer(
     | { readonly mode: 'gap_latest' }
     | { readonly mode: 'gap_around'; readonly messageId: string }
   >('older')
-  const prependAnchorRef = useRef<
-    | {
-        messageId: string
-        rowKey?: string | undefined
-        top: number
-        capturedAtScrollTop: number
-        beforeDisplay: ConversationDisplayOrder
-        passes?: number | undefined
-      }
-    | undefined
-  >(undefined)
   const focusAfterPageRef = useRef<'latest' | undefined>(undefined)
   const messageRefs = useRef(new Map<string, HTMLElement>())
   const messagesRef = useRef(snapshot?.messages)
   const appliedGapResyncRef = useRef(0)
-  const gapRestoreRef = useRef<
-    | {
-        messageId: string
-        top: number
-        startedAt?: number | undefined
-        attempts: number
-        plan?: MessageCommentAnchor['plan']
-        report?: MessageCommentAnchor['report']
-        selection?: {
-          messageId?: string
-          startOffset: number
-          endOffset: number
-          highlight?: boolean
-          plan?: MessageCommentAnchor['plan']
-          report?: MessageCommentAnchor['report']
-        }
-      }
-    | undefined
-  >(undefined)
-  const stickToBottomRef = useRef(true)
   const wasVisibleRef = useRef(visible)
 
   useLayoutEffect(() => {
     messagesRef.current = snapshot?.messages
   }, [snapshot?.messages])
 
+  const clearRestorationState = useCallback((): void => {
+    setRestorationMessageIds([])
+    setRestorationPlan(undefined)
+    setRestorationReport(undefined)
+  }, [])
+
+  const transitionScrollMode = useCallback(
+    (
+      next: TranscriptScrollMode,
+      transitionOptions?: { readonly notifyRender?: boolean | undefined },
+    ): void => {
+      const prev = scrollModeRef.current
+      if (prev.kind === 'target_converge' && prev.activeRafId !== undefined) {
+        cancelAnimationFrame(prev.activeRafId)
+      }
+      scrollModeRef.current = next
+      if (prev.kind === 'target_converge') {
+        if (
+          prev.onSettled &&
+          (next.kind !== 'target_converge' ||
+            next.generation !== prev.generation ||
+            next.onSettled !== prev.onSettled)
+        ) {
+          prev.onSettled()
+        }
+        if (
+          prev.requestedResponse &&
+          (next.kind !== 'target_converge' || next.generation !== prev.generation)
+        ) {
+          const staleId = prev.requestedResponse.id
+          setRestorationMessageIds((cur) => (cur.length === 1 && cur[0] === staleId ? [] : cur))
+        }
+      }
+      if (
+        prev.kind === 'anchor_restore' &&
+        prev.tx.kind === 'gap_or_visibility' &&
+        (next.kind !== 'anchor_restore' || next.tx.kind !== 'gap_or_visibility')
+      ) {
+        clearRestorationState()
+      } else if (
+        prev.kind === 'anchor_restore' &&
+        prev.tx.kind === 'prepend_older' &&
+        (next.kind !== 'anchor_restore' || next.tx.kind !== 'prepend_older')
+      ) {
+        setRestorationMessageIds([])
+      }
+      if (next.kind === 'follow_tail') {
+        if (inFlightOlderRequestRef.current) {
+          inFlightOlderRequestRef.current = undefined
+          setRestorationMessageIds([])
+        }
+        scrollGestureRef.current.onReachedBottom()
+        setScrolledAwayFromBottom(false)
+      }
+      if (transitionOptions?.notifyRender) {
+        bumpScrollModeRevision((rev) => rev + 1)
+      }
+    },
+    [clearRestorationState],
+  )
+
+  useEffect(
+    () => () => {
+      const current = scrollModeRef.current
+      if (current.kind === 'target_converge' && current.activeRafId !== undefined) {
+        cancelAnimationFrame(current.activeRafId)
+      }
+    },
+    [],
+  )
+
   const tailMessage = snapshot?.messages.at(-1)
   const scrollVersion = `${tailMessage?.id ?? ''}:${tailMessage?.contentRevision ?? 0}:${tailMessage?.content.length ?? 0}:${snapshot?.messages.length ?? 0}:${snapshot?.activities.length ?? 0}:${snapshot?.runs.length ?? 0}:${loading}`
   const residentMessages = snapshot?.messages
-  const navigationMessage = messageNavigation
-    ? residentMessages?.find((message) => message.id === messageNavigation.messageId)
-    : undefined
-
   const historyLoadingPage = history.loadingPage
   historyLoadingPageRef.current = historyLoadingPage
   historyWindowRef.current = history.window
@@ -303,7 +287,6 @@ export function useConversationTranscriptVirtualizer(
           -1,
         ) ?? -1)),
   )
-  const ensureMessage = history.ensureMessage
   const cancelNavigation = history.cancelNavigation
   const recoverFromGap = history.recoverFromGap
   const loadLatestForGap = history.recoverLatest ?? history.loadLatest
@@ -316,30 +299,24 @@ export function useConversationTranscriptVirtualizer(
   useLayoutEffect(() => {
     if (prevSessionForCacheRef.current === snapshot?.sessionId) return
     prevSessionForCacheRef.current = snapshot?.sessionId
-    cancelTargetConvergence()
+    responseNavGenerationRef.current += 1
+    inFlightOlderRequestRef.current = undefined
     heightCacheRef.current.clear()
-    liveAnchorRef.current = undefined
-    pendingSlideRef.current = undefined
-    prependAnchorRef.current = undefined
-    gapRestoreRef.current = undefined
     initialTailSettledRef.current = undefined
     lastAttemptedNewerCursorRef.current = undefined
     scrollGestureRef.current.clear()
-    scrollKeyStartRef.current = false
     isPointerSelectingRef.current = false
     prevRowKeysRef.current = []
     prevRowsRef.current = []
     prevMessageMetaRef.current = undefined
     prevRunsByIdRef.current = new Map()
-    stickToBottomRef.current = true
     scrollFenceRef.current.clear()
-    setScrolledAwayFromBottom(false)
+    clearMessagePulse()
+    clearRestorationState()
+    transitionScrollMode(createFollowTailMode(), { notifyRender: true })
     setNearLoadingEdge(undefined)
     setShowEdgeLoadingPill(undefined)
-    setRestorationMessageIds([])
-    setRestorationPlan(undefined)
-    setRestorationReport(undefined)
-  }, [snapshot?.sessionId, cancelTargetConvergence])
+  }, [snapshot?.sessionId, clearRestorationState, transitionScrollMode])
 
   // Clear A3 zero-progress guard whenever the bottom cursor advances or sourceMessageId releases.
   const currentEndCursorKey = cursorSignature(
@@ -374,53 +351,26 @@ export function useConversationTranscriptVirtualizer(
   )
 
   const readingPositionLost = history.readingPositionLost
-  const hasProtectedSelection = useCallback((): boolean => {
-    const selection = window.getSelection()
-    const anchor = selection?.anchorNode
-    const messageId = (
-      anchor instanceof HTMLElement ? anchor : anchor?.parentElement
-    )?.closest<HTMLElement>('[data-pact-message-id]')?.dataset.pactMessageId
-    return Boolean(
-      selection &&
-      !selection.isCollapsed &&
-      transcriptRef.current?.contains(selection.anchorNode) &&
-      messagesRef.current?.find((message) => message.id === messageId)?.state !== 'streaming' &&
-      !isProjectionHighlightOwned(),
-    )
-  }, [])
-
-  const clearOffscreenOrdinarySelection = useCallback((): void => {
-    if (isPointerSelectingRef.current) return
-    const selection = window.getSelection()
-    const transcript = transcriptRef.current
-    if (
-      !selection ||
-      selection.isCollapsed ||
-      !transcript?.contains(selection.anchorNode) ||
-      isProjectionHighlightOwned() ||
-      !isSelectionOffscreenInTranscript(
-        transcript,
-        selection,
-        selectionMessageIds,
-        selectionPlan?.runId,
-        messageRefs.current,
-      )
-    )
-      return
-    const restore = gapRestoreRef.current
-    if (restore?.selection) {
-      gapRestoreRef.current = {
-        messageId: restore.messageId,
-        top: restore.top,
-        startedAt: restore.startedAt,
-        attempts: restore.attempts,
-        ...(restore.plan ? { plan: restore.plan } : {}),
-      }
-      setRestorationMessageIds([restore.messageId])
-    }
-    selection.removeAllRanges()
-    setSelectionMessageIds([])
-  }, [selectionMessageIds, selectionPlan])
+  const onSelectionDetectedRef = useRef<(() => void) | undefined>(undefined)
+  const onStripGapRestoreSelectionRef = useRef<(() => void) | undefined>(undefined)
+  const {
+    copyFeedback,
+    copyMessage,
+    selectionMessageIds,
+    setSelectionMessageIds,
+    selectionPlan,
+    selectionReport,
+    hasProtectedSelection,
+    clearOffscreenOrdinarySelection,
+    clearTranscriptSelection,
+  } = useTranscriptSelection({
+    transcriptRef,
+    messageRefs,
+    messagesRef,
+    isPointerSelectingRef,
+    onSelectionDetectedRef,
+    onStripGapRestoreSelectionRef,
+  })
 
   const rows = useMemo<ConversationTranscriptRow[]>(
     () =>
@@ -503,6 +453,7 @@ export function useConversationTranscriptVirtualizer(
     visible,
     warmRefreshPending: Boolean(history.warmRefreshPending),
   })
+  const requestedResponse = activeRequestedResponse(scrollModeRef.current)
   const hasExplicitNavigation = Boolean(
     history.window?.sourceMessageId ||
     requestedResponse ||
@@ -539,6 +490,7 @@ export function useConversationTranscriptVirtualizer(
     getItemKey: getRowKey,
     overscan: TRANSCRIPT_OVERSCAN,
     useFlushSync: false,
+    observeElementOffset: offsetBridgeRef.current.observeElementOffset,
     measureElement: (element, entry, instance) => {
       instance?.getTotalSize?.()
       const height = entry?.borderBoxSize[0]?.blockSize ?? element.getBoundingClientRect().height
@@ -577,31 +529,38 @@ export function useConversationTranscriptVirtualizer(
   virtualizerRef.current = virtualizer
 
   const windowStartOrder = history.window ? conversationWindowStartOrder(history.window) : undefined
+  const activePrependAnchor =
+    inFlightOlderRequestRef.current ??
+    (scrollModeRef.current.kind === 'anchor_restore' &&
+    scrollModeRef.current.tx.kind === 'prepend_older'
+      ? scrollModeRef.current.tx.anchor
+      : undefined)
   const isPrependCommitting = Boolean(
-    prependAnchorRef.current &&
+    activePrependAnchor &&
     windowStartOrder &&
-    compareConversationDisplayOrder(windowStartOrder, prependAnchorRef.current.beforeDisplay) < 0,
+    compareConversationDisplayOrder(windowStartOrder, activePrependAnchor.beforeDisplay) < 0,
   )
 
-  // Migrate virtualizer.scrollOffset synchronously when rows shift above the reading anchor
-  // (head prepend on loadOlder or head eviction on loadNewer / live patch) so visible rows stay mounted.
+  // Synchronously migrate virtualizer.scrollOffset during render when rows shift above the reading
+  // anchor (head prepend on loadOlder or head eviction on loadNewer / live patch). Never calls setState.
   const prevRowKeys = prevRowKeysRef.current
   if (
     prevRowKeys.length > 0 &&
     rowKeys.length > 0 &&
     prevRowKeys !== rowKeys &&
-    !stickToBottomRef.current &&
+    !isFollowTailMode(scrollModeRef.current) &&
     !requestedResponse &&
-    !gapRestoreRef.current
+    !activeGapRestore(scrollModeRef.current)
   ) {
     const transcriptEl = transcriptRef.current
+    const liveAnchor = currentLiveAnchor(scrollModeRef.current)
     const migration = computeTranscriptWindowSlideMigration({
       prevRowKeys,
       rowKeys,
       prevRows: prevRowsRef.current,
       rows,
-      anchor: liveAnchorRef.current,
-      prependAnchor: prependAnchorRef.current,
+      anchor: liveAnchor,
+      prependAnchor: activePrependAnchor,
       isPrependCommitting,
       currentDomTop: transcriptEl?.scrollTop ?? virtualizer.scrollOffset ?? 0,
       viewportClientHeight: transcriptEl?.clientHeight || 600,
@@ -615,8 +574,13 @@ export function useConversationTranscriptVirtualizer(
       prevRunsById: prevRunsByIdRef.current,
     })
     if (migration) {
-      syncVirtualizerToDomScrollTop(virtualizer, migration.nextScrollOffset)
-      if (migration.pendingSlide) pendingSlideRef.current = migration.pendingSlide
+      offsetBridgeRef.current.syncRenderOffset(virtualizer, migration.nextScrollOffset)
+      if (migration.pendingSlide) {
+        scrollModeRef.current = createAnchorRestoreMode(
+          { kind: 'window_slide', pending: migration.pendingSlide },
+          liveAnchor,
+        )
+      }
     }
   }
   prevRowKeysRef.current = rowKeys
@@ -625,26 +589,34 @@ export function useConversationTranscriptVirtualizer(
   prevRunsByIdRef.current = runsById
 
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
-    const top = transcriptRef.current?.scrollTop ?? instance.scrollOffset ?? 0
+    const el = transcriptRef.current
+    const top = el?.scrollTop ?? instance.scrollOffset ?? 0
+    const suppression = getItemSizeSuppressionFlags(scrollModeRef.current, isPrependCommitting)
     const shouldAdjust = shouldCompensateItemSizeChange({
       itemStart: item.start,
       itemEnd: item.end,
       hasMeasuredOnce: instance.itemSizeCache.has(item.key),
       viewportTop: top,
       activeDirection: scrollGestureRef.current.activeDirection(),
-      stickToBottom: stickToBottomRef.current,
-      suppressForHomeKey: scrollKeyStartRef.current,
-      suppressForPendingSlide: Boolean(pendingSlideRef.current),
-      suppressForPrependCommit: isPrependCommitting,
-      suppressForGapRestore: Boolean(gapRestoreRef.current),
+      ...suppression,
     })
-    if (shouldAdjust) {
-      syncVirtualizerToDomScrollTop(instance, top)
-      const el = transcriptRef.current
-      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : top + delta
-      scrollFenceRef.current.mark(Math.max(0, Math.min(top + delta, maxScroll)))
+    if (!shouldAdjust) return false
+    offsetBridgeRef.current.syncRenderOffset(instance, top)
+    if (el) {
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
+      if (top + delta > maxScroll) {
+        // Normal-flow <ol> items update el.scrollHeight synchronously before ResizeObserver /
+        // measureElement runs; clamp directly and return false so TanStack never stores a
+        // deferred clamp retry that could fire later during live streaming growth.
+        el.scrollTop = maxScroll
+        offsetBridgeRef.current.syncRenderOffset(instance, el.scrollTop)
+        scrollFenceRef.current.mark(el.scrollTop)
+        lastScrollTopRef.current = el.scrollTop
+        return false
+      }
     }
-    return shouldAdjust
+    scrollFenceRef.current.mark(Math.max(0, top + delta))
+    return true
   }
   const virtualRows = virtualizer.getVirtualItems()
   const virtualRowsRef = useRef(virtualRows)
@@ -679,47 +651,46 @@ export function useConversationTranscriptVirtualizer(
       const liveTop =
         transcript.scrollTop > 0
           ? transcript.scrollTop
-          : stickToBottomRef.current
+          : isFollowTailMode(scrollModeRef.current)
             ? Math.max(0, transcript.scrollHeight - transcript.clientHeight)
             : 0
-      if (liveTop > 0) syncVirtualizerToDomScrollTop(v, liveTop)
+      if (liveTop > 0) offsetBridgeRef.current.syncRenderOffset(v, liveTop)
     }
     initialTailSettledRef.current = id
     setInitialTailSettledForSession((current) => (current === id ? current : id))
   }, [])
 
+  const readLiveReadingAnchor = useCallback(
+    (scrollElement: HTMLElement | null): LiveReadingAnchor | undefined =>
+      readFirstVisibleLiveReadingAnchor(scrollElement, messageListRef.current, rowsRef.current),
+    [],
+  )
+
   const clearGapRestore = useCallback((): void => {
-    if (!gapRestoreRef.current) return
-    gapRestoreRef.current = undefined
-    setRestorationMessageIds([])
-    setRestorationPlan(undefined)
-    setRestorationReport(undefined)
-  }, [])
+    if (!activeGapRestore(scrollModeRef.current)) return
+    transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcriptRef.current)))
+  }, [readLiveReadingAnchor, transitionScrollMode])
 
   const writeScrollTop = useCallback((element: HTMLElement, nextTop: number): void => {
-    const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
-    element.scrollTop = Math.max(0, Math.min(nextTop, maxScroll))
-    syncVirtualizerToDomScrollTop(virtualizerRef.current, element.scrollTop, {
-      clearClampedAndScrollState: true,
-      notify: true,
-    })
-    scrollFenceRef.current.mark(element.scrollTop)
-    lastScrollTopRef.current = element.scrollTop
+    lastScrollTopRef.current = offsetBridgeRef.current.writeScrollTop(
+      element,
+      nextTop,
+      virtualizerRef.current,
+      scrollFenceRef.current,
+    )
   }, [])
 
   const scrollToOffsetFenced = useCallback(
     (offset: number, scrollOptions?: { readonly behavior?: 'auto' | 'smooth' }): void => {
-      const el = transcriptRef.current
-      const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : offset
-      const clamped = Math.max(0, Math.min(offset, maxScroll))
-      if (scrollOptions?.behavior === 'smooth' && el) {
-        scrollFenceRef.current.markSmooth(el.scrollTop, clamped)
-      } else {
-        scrollFenceRef.current.mark(clamped)
-      }
-      virtualizerRef.current.scrollToOffset(clamped, scrollOptions)
-      if (el) {
-        lastScrollTopRef.current = el.scrollTop
+      const actualTop = offsetBridgeRef.current.scrollToOffset(
+        transcriptRef.current,
+        virtualizerRef.current,
+        scrollFenceRef.current,
+        offset,
+        scrollOptions,
+      )
+      if (transcriptRef.current) {
+        lastScrollTopRef.current = actualTop
       }
     },
     [],
@@ -730,17 +701,19 @@ export function useConversationTranscriptVirtualizer(
       index: number,
       scrollOptions?: { readonly align?: 'auto' | 'start' | 'center' | 'end' },
     ): void => {
-      const estimated = virtualizerRef.current.getOffsetForIndex(index, scrollOptions?.align)?.[0]
-      if (estimated !== undefined) {
-        scrollToOffsetFenced(estimated)
-        return
+      const actualTop = offsetBridgeRef.current.scrollToIndex(
+        transcriptRef.current,
+        virtualizerRef.current,
+        scrollFenceRef.current,
+        index,
+        rowsRef.current.length,
+        scrollOptions,
+      )
+      if (transcriptRef.current && actualTop !== undefined) {
+        lastScrollTopRef.current = actualTop
       }
-      const el = transcriptRef.current
-      if (el) scrollFenceRef.current.mark(el.scrollTop)
-      virtualizerRef.current.scrollToIndex(index, scrollOptions)
-      if (el) lastScrollTopRef.current = el.scrollTop
     },
-    [scrollToOffsetFenced],
+    [],
   )
 
   const isViewportCommitted = useCallback((transcript: HTMLElement): boolean => {
@@ -750,6 +723,7 @@ export function useConversationTranscriptVirtualizer(
       areVirtualItemsLayoutSynced(virtualRowsRef.current, v.getVirtualItems())
     )
   }, [])
+
   const mountedRowKeys = virtualRows.map((row) => row.key).join(':')
   const virtualLayoutSignature = virtualRows
     .map((row) => `${row.key}@${row.start}:${row.size}`)
@@ -782,109 +756,85 @@ export function useConversationTranscriptVirtualizer(
     pruneMeasurements()
   }, [pruneMeasurements])
 
-  const captureLiveReadingAnchor = useCallback((scrollElement: HTMLElement | null): void => {
-    const next = readFirstVisibleLiveReadingAnchor(
-      scrollElement,
-      messageListRef.current,
-      rowsRef.current,
-    )
-    if (next) liveAnchorRef.current = next
-  }, [])
-
-  const enterStickToBottom = useCallback(
+  const enterFollowTail = useCallback(
     (stickOptions?: { readonly keepNavigation?: boolean | undefined }): void => {
-      stickToBottomRef.current = true
-      liveAnchorRef.current = undefined
-      pendingSlideRef.current = undefined
-      clearGapRestore()
-      scrollGestureRef.current.onReachedBottom()
-      setScrolledAwayFromBottom(false)
+      transitionScrollMode(createFollowTailMode())
       if (!stickOptions?.keepNavigation) protectReading(undefined)
     },
-    [clearGapRestore, protectReading],
+    [protectReading, transitionScrollMode],
   )
 
-  const exitStickToBottomForReading = useCallback(
+  const enterReadingMode = useCallback(
     (exitOptions?: {
       readonly clearGesture?: boolean | undefined
       readonly clearGapRestore?: boolean | undefined
+      readonly preserveCompensations?: boolean | undefined
+      readonly suppressAboveFoldForHomeKey?: boolean | undefined
     }): void => {
       settleInitialTail()
-      if (exitOptions?.clearGapRestore ?? true) clearGapRestore()
-      stickToBottomRef.current = false
       if (exitOptions?.clearGesture) scrollGestureRef.current.clear()
-      captureLiveReadingAnchor(transcriptRef.current)
+      const current = scrollModeRef.current
+      if (
+        !(exitOptions?.clearGapRestore ?? true) &&
+        current.kind === 'anchor_restore' &&
+        current.tx.kind === 'gap_or_visibility'
+      ) {
+        return
+      }
+      if (
+        exitOptions?.preserveCompensations &&
+        current.kind === 'anchor_restore' &&
+        (current.tx.kind === 'window_slide' || current.tx.kind === 'prepend_older')
+      ) {
+        return
+      }
+      const nextAnchor = readLiveReadingAnchor(transcriptRef.current) ?? currentLiveAnchor(current)
+      transitionScrollMode(
+        createReadingMode(nextAnchor, exitOptions?.suppressAboveFoldForHomeKey ?? false),
+        { notifyRender: Boolean(activeRequestedResponse(current)) },
+      )
     },
-    [captureLiveReadingAnchor, clearGapRestore, settleInitialTail],
+    [readLiveReadingAnchor, settleInitialTail, transitionScrollMode],
   )
 
-  // Pre-paint synchronous measurement + exact scrollTop compensation on head eviction / window slide.
-  useLayoutEffect(() => {
-    const list = messageListRef.current
-    const transcript = transcriptRef.current
-    if (!list || !transcript) return
-    const v = virtualizerRef.current
-    for (const child of list.children) {
-      if (!(child instanceof HTMLLIElement) || !child.dataset.pactRowKey) continue
-      const rowKey = child.dataset.pactRowKey
-      if (!v.itemSizeCache.has(rowKey)) {
-        const measured =
-          v.options.measureElement?.(child, undefined, v) ?? child.getBoundingClientRect().height
-        if (measured > 0) {
-          heightCacheRef.current.set(rowKey, measured)
-          const idx = Number(child.dataset.index)
-          if (Number.isFinite(idx) && idx >= 0 && idx < rows.length) {
-            v.getTotalSize?.()
-            v.resizeItem(idx, measured)
-          }
-        }
-      }
-    }
-    const pending = pendingSlideRef.current
-    if (pending && !stickToBottomRef.current) {
-      v.getTotalSize()
-      const layoutSynced = areVirtualItemsLayoutSynced(virtualRowsRef.current, v.getVirtualItems())
-      const anchorEl =
-        pending.rowKey || pending.messageId
-          ? resolveTranscriptAnchorElement(
-              messageRefs.current,
-              list,
-              pending.messageId,
-              pending.rowKey,
-            )
-          : undefined
-      if (anchorEl) {
-        const delta = anchorEl.getBoundingClientRect().top - pending.expectedClientTop
-        if (Math.abs(delta) > 0.5) writeScrollTop(transcript, transcript.scrollTop + delta)
-        const nextPasses = (pending.passes ?? 0) + 1
-        if (layoutSynced || nextPasses >= 3) {
-          pendingSlideRef.current = undefined
-        } else {
-          const nextPending = { ...pending, passes: nextPasses }
-          pendingSlideRef.current = nextPending
-          requestAnimationFrame(() => {
-            if (pendingSlideRef.current === nextPending) pendingSlideRef.current = undefined
-          })
-        }
+  onSelectionDetectedRef.current = () => {
+    // Programmatic projection highlights (focusProjectionRange) and passive non-pointer
+    // selectionchange events must only detach follow_tail and never kill target_converge or
+    // in-flight anchor restorations.
+    if (isProjectionHighlightOwned() || !isPointerSelectingRef.current) {
+      if (isFollowTailMode(scrollModeRef.current)) {
+        enterReadingMode({ clearGesture: true, clearGapRestore: false })
       } else {
-        pendingSlideRef.current = undefined
-        if (
-          pending.fallbackTargetScrollTop !== undefined &&
-          Math.abs(pending.fallbackTargetScrollTop - transcript.scrollTop) > 0.5
-        ) {
-          writeScrollTop(transcript, pending.fallbackTargetScrollTop)
-        }
+        scrollGestureRef.current.clear()
       }
+      return
     }
-    if (!stickToBottomRef.current && !isPrependCommitting && !pendingSlideRef.current) {
-      captureLiveReadingAnchor(transcript)
-    }
-  }, [rows, virtualLayoutSignature, isPrependCommitting, captureLiveReadingAnchor, writeScrollTop])
+    enterReadingMode({ clearGesture: true, clearGapRestore: true })
+  }
+  onStripGapRestoreSelectionRef.current = () => {
+    const stripped = stripGapRestoreSelection(scrollModeRef.current)
+    if (!stripped) return
+    scrollModeRef.current = stripped.nextMode
+    setRestorationMessageIds([stripped.restoreMessageId])
+  }
 
   const cancelPrepend = useCallback(() => {
-    if (!prependAnchorRef.current) return
-    prependAnchorRef.current = undefined
-    setRestorationMessageIds([])
+    const hadInFlight = Boolean(inFlightOlderRequestRef.current)
+    inFlightOlderRequestRef.current = undefined
+    const current = scrollModeRef.current
+    if (current.kind === 'anchor_restore' && current.tx.kind === 'prepend_older') {
+      transitionScrollMode(createReadingMode(current.liveAnchor))
+    } else if (hadInFlight) {
+      setRestorationMessageIds([])
+    }
+  }, [transitionScrollMode])
+
+  const clearScrollGesture = useCallback(() => {
+    scrollGestureRef.current.clear()
+  }, [])
+
+  const setHistoryReadAround = useCallback((messageId: string, historicalSource: boolean) => {
+    historyReadDirectionRef.current = { mode: 'around', messageId, historicalSource }
   }, [])
 
   // Pointer-drag selection & scrollbar/touch gesture release listeners.
@@ -924,71 +874,27 @@ export function useConversationTranscriptVirtualizer(
   }, [historyLoadingPage, nearLoadingEdge])
 
   useEffect(() => {
-    const protectSelection = (): void => {
-      const selection = window.getSelection()
-      const transcript = transcriptRef.current
-      const ids: string[] = []
-      let plan: MessageCommentAnchor['plan']
-      let report: MessageCommentAnchor['report']
-      if (selection && !selection.isCollapsed && selection.rangeCount === 1 && transcript) {
-        const range = selection.getRangeAt(0)
-        if (transcript.contains(range.commonAncestorContainer)) {
-          const node = range.commonAncestorContainer
-          const host = (
-            node instanceof HTMLElement ? node : node.parentElement
-          )?.closest<HTMLElement>('[data-pact-message-content]')
-          if (host) {
-            plan = planSelectionSource(host)
-            report = reportSelectionSource(host)
-          }
-          for (const [id, row] of messageRefs.current) {
-            if (
-              messagesRef.current?.find((message) => message.id === id)?.state !== 'streaming' &&
-              range.intersectsNode(row)
-            )
-              if (!ids.includes(id)) ids.push(id)
-          }
-        }
-      }
-      setSelectionMessageIds((previous) =>
-        previous.length === ids.length && previous.every((id, index) => id === ids[index])
-          ? previous
-          : ids,
-      )
-      setSelectionPlan((previous) =>
-        previous?.runId === plan?.runId && previous?.version === plan?.version ? previous : plan,
-      )
-      if (ids.length > 0) {
-        exitStickToBottomForReading({
-          clearGesture: true,
-          clearGapRestore: isPointerSelectingRef.current,
-        })
-      }
-      setSelectionReport((previous) =>
-        JSON.stringify(previous) === JSON.stringify(report) ? previous : report,
-      )
-    }
-    document.addEventListener('selectionchange', protectSelection)
-    return () => document.removeEventListener('selectionchange', protectSelection)
-  }, [exitStickToBottomForReading])
-
-  useEffect(() => {
     if (historyResyncToken === 0) {
       appliedGapResyncRef.current = 0
-      gapRestoreRef.current = undefined
       historyReadDirectionRef.current = 'older'
-      setRestorationPlan(undefined)
-      setRestorationReport(undefined)
+      if (activeGapRestore(scrollModeRef.current)) {
+        transitionScrollMode(createReadingMode(currentLiveAnchor(scrollModeRef.current)))
+      } else {
+        setRestorationPlan(undefined)
+        setRestorationReport(undefined)
+      }
     }
-  }, [historyResyncToken])
+  }, [historyResyncToken, transitionScrollMode])
 
+  // Follow-tail live streaming / content growth pin.
   useLayoutEffect(() => {
     const element = transcriptRef.current
-    if (visible && scrollVersion && element && stickToBottomRef.current) {
+    if (visible && scrollVersion && element && isFollowTailMode(scrollModeRef.current)) {
       writeScrollTop(element, element.scrollHeight)
     }
   }, [scrollVersion, visible, mountedRowKeys, writeScrollTop])
 
+  // Capture anchor + selection before view hides (Settings / minimization).
   useLayoutEffect(() => {
     if (wasVisibleRef.current === visible) return
     wasVisibleRef.current = visible
@@ -996,296 +902,225 @@ export function useConversationTranscriptVirtualizer(
     cancelPrepend()
     scrollGestureRef.current.clear()
     responseNavGenerationRef.current += 1
-    setRequestedResponse(undefined)
     clearMessagePulse()
     cancelNavigation?.()
-    const transcript = transcriptRef.current
-    const selected = captureTranscriptSelectionRestore(
-      snapshot?.messages,
-      CONVERSATION_MARKDOWN_BYTES,
-      { container: transcript, useAnchorNode: true },
-    )
-    const anchor = visibleReadingSource()
-    const row = anchor?.element
-    if (!anchor || !row || (stickToBottomRef.current && !selected)) {
+    const captured = captureGapVisibilityRestore({
+      anchor: visibleReadingSource(),
+      messages: snapshot?.messages,
+      transcript: transcriptRef.current,
+      useAnchorNode: true,
+      skipWhenFollowTailWithoutSelection: true,
+      isFollowTail: isFollowTailMode(scrollModeRef.current),
+    })
+    if (!captured) {
       protectReading(undefined)
+      if (scrollModeRef.current.kind === 'target_converge') {
+        transitionScrollMode(createReadingMode(undefined), {
+          notifyRender: Boolean(activeRequestedResponse(scrollModeRef.current)),
+        })
+      }
       return
     }
-    gapRestoreRef.current = {
-      messageId: anchor.messageId,
-      top: row.getBoundingClientRect().top,
-      attempts: 0,
-      ...(anchor.plan ? { plan: anchor.plan } : {}),
-      ...(selected ? { selection: selected } : {}),
-    }
-    setRestorationMessageIds([anchor.messageId, ...(selected ? [selected.messageId] : [])])
-    setRestorationPlan(anchor.plan ?? selected?.plan)
-    setRestorationReport(selected?.report)
-    protectReading(anchor.messageId)
-    stickToBottomRef.current = false
+    transitionScrollMode(
+      createAnchorRestoreMode(
+        { kind: 'gap_or_visibility', restore: captured.restore },
+        currentLiveAnchor(scrollModeRef.current),
+      ),
+      { notifyRender: Boolean(activeRequestedResponse(scrollModeRef.current)) },
+    )
+    setRestorationMessageIds(captured.restorationMessageIds)
+    setRestorationPlan(captured.restorationPlan)
+    setRestorationReport(captured.restorationReport)
+    protectReading(captured.restore.messageId)
   }, [
     cancelNavigation,
+    cancelPrepend,
     protectReading,
     snapshot?.messages,
+    transitionScrollMode,
     visible,
-    cancelPrepend,
     visibleReadingSource,
   ])
 
-  // Prepend anchor stabilization after loadOlder inserts older messages at the head.
-  // Compensates once using the latest pre-commit anchor position and clears immediately
-  // so ongoing wheel momentum or keyboard scrolling is never yanked back (F3).
+  // Unified pre-paint measurement & AnchorRestoreTransaction executor (window_slide | prepend_older | gap_or_visibility).
   useLayoutEffect(() => {
-    if (!residentMessages) return
-    const anchor = prependAnchorRef.current
-    if (!anchor) return
-    const oldest = history.window ? conversationWindowStartOrder(history.window) : undefined
-    if (!oldest || compareConversationDisplayOrder(oldest, anchor.beforeDisplay) >= 0) return
+    const list = messageListRef.current
     const transcript = transcriptRef.current
-    if (!transcript) {
-      prependAnchorRef.current = undefined
-      setRestorationMessageIds([])
-      return
-    }
     const v = virtualizerRef.current
-    v.getTotalSize()
-    const layoutSynced = areVirtualItemsLayoutSynced(virtualRowsRef.current, v.getVirtualItems())
-    const isInitialPass = (anchor.passes ?? 0) === 0
-    const latestAnchor = isInitialPass ? liveAnchorRef.current : undefined
-    const latestElement = latestAnchor
-      ? resolveTranscriptAnchorElement(
-          messageRefs.current,
-          messageListRef.current,
-          latestAnchor.messageId,
-          latestAnchor.rowKey,
-        )
-      : undefined
-    const lockedElement = resolveTranscriptAnchorElement(
-      messageRefs.current,
-      messageListRef.current,
-      anchor.messageId,
-      anchor.rowKey,
-    )
-    const targetElement = latestElement ?? lockedElement
-    const expectedTop =
-      latestElement && latestAnchor
-        ? latestAnchor.clientTop - (transcript.scrollTop - latestAnchor.capturedAtScrollTop)
-        : isInitialPass
-          ? anchor.top - (transcript.scrollTop - anchor.capturedAtScrollTop)
-          : anchor.top
-    if (!targetElement) {
-      const index = rows.findIndex(
-        (row) =>
-          (latestAnchor?.rowKey != null && row.key === latestAnchor.rowKey) ||
-          (anchor.rowKey != null && row.key === anchor.rowKey) ||
-          row.message?.id === anchor.messageId,
-      )
-      if (index >= 0) scrollToIndexFenced(index, { align: 'start' })
-      prependAnchorRef.current = undefined
-      setRestorationMessageIds([])
-      return
+    if (list && transcript) {
+      measureUnmeasuredListChildren(list, v, heightCacheRef.current, rows.length)
     }
-    const delta = targetElement.getBoundingClientRect().top - expectedTop
-    if (Math.abs(delta) > 0.5) writeScrollTop(transcript, transcript.scrollTop + delta)
-    const nextPasses = (anchor.passes ?? 0) + 1
-    if (layoutSynced || nextPasses >= 3) {
-      prependAnchorRef.current = undefined
-      setRestorationMessageIds([])
-      captureLiveReadingAnchor(transcript)
-    } else {
-      const nextAnchor = {
-        ...anchor,
-        messageId:
-          latestElement && latestAnchor?.messageId ? latestAnchor.messageId : anchor.messageId,
-        rowKey: latestElement && latestAnchor?.rowKey ? latestAnchor.rowKey : anchor.rowKey,
-        top: expectedTop,
-        passes: nextPasses,
+
+    // Promote an in-flight loadOlder request once the older window has committed, only if we are
+    // still in reading / window_slide mode (never hijack follow_tail, gap_or_visibility, or target_converge).
+    const inFlight = inFlightOlderRequestRef.current
+    if (
+      inFlight &&
+      residentMessages &&
+      windowStartOrder &&
+      compareConversationDisplayOrder(windowStartOrder, inFlight.beforeDisplay) < 0
+    ) {
+      inFlightOlderRequestRef.current = undefined
+      const current = scrollModeRef.current
+      if (
+        current.kind === 'reading' ||
+        (current.kind === 'anchor_restore' && current.tx.kind === 'window_slide')
+      ) {
+        scrollModeRef.current = createAnchorRestoreMode(
+          { kind: 'prepend_older', anchor: inFlight },
+          currentLiveAnchor(current),
+        )
+      } else if (current.kind === 'follow_tail') {
+        setRestorationMessageIds([])
       }
-      prependAnchorRef.current = nextAnchor
-      requestAnimationFrame(() => {
-        if (prependAnchorRef.current === nextAnchor) {
-          prependAnchorRef.current = undefined
-          setRestorationMessageIds([])
+    }
+
+    const mode = scrollModeRef.current
+    if (mode.kind === 'anchor_restore') {
+      if (mode.tx.kind === 'window_slide') {
+        if (list && transcript) {
+          const pending = mode.tx.pending
+          executeWindowSlideRestorePass({
+            pending,
+            list,
+            transcript,
+            virtualizer: v,
+            renderedVirtualRows: virtualRowsRef.current,
+            messageRefs: messageRefs.current,
+            writeScrollTop,
+            onContinuePass: (nextPending) => {
+              scrollModeRef.current = createAnchorRestoreMode(
+                { kind: 'window_slide', pending: nextPending },
+                mode.liveAnchor,
+              )
+            },
+            onFinish: () => {
+              transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcript)))
+            },
+            isCurrentPending: (candidate) =>
+              scrollModeRef.current.kind === 'anchor_restore' &&
+              scrollModeRef.current.tx.kind === 'window_slide' &&
+              scrollModeRef.current.tx.pending === candidate,
+          })
         }
+        return undefined
+      }
+      if (mode.tx.kind === 'prepend_older') {
+        if (!residentMessages) return undefined
+        const anchor = mode.tx.anchor
+        executePrependOlderRestorePass({
+          anchor,
+          latestLiveAnchor: mode.liveAnchor,
+          list,
+          transcript,
+          rows,
+          virtualizer: v,
+          renderedVirtualRows: virtualRowsRef.current,
+          messageRefs: messageRefs.current,
+          writeScrollTop,
+          scrollToIndexFenced,
+          onContinuePass: (nextAnchor) => {
+            scrollModeRef.current = createAnchorRestoreMode(
+              { kind: 'prepend_older', anchor: nextAnchor },
+              mode.liveAnchor,
+            )
+          },
+          onFinish: (captureFreshAnchor) => {
+            transitionScrollMode(
+              createReadingMode(
+                captureFreshAnchor && transcript
+                  ? readLiveReadingAnchor(transcript)
+                  : mode.liveAnchor,
+              ),
+            )
+          },
+          isCurrentAnchor: (candidate) =>
+            scrollModeRef.current.kind === 'anchor_restore' &&
+            scrollModeRef.current.tx.kind === 'prepend_older' &&
+            scrollModeRef.current.tx.anchor === candidate,
+        })
+        return undefined
+      }
+      if (mode.tx.kind !== 'gap_or_visibility') return undefined
+    }
+
+    const gapRestoreTarget = activeGapRestore(mode)
+    if (
+      (gapRestoreTarget || readingPositionLost) &&
+      visible &&
+      !loading &&
+      snapshot?.messages &&
+      transcript &&
+      !historyLoading &&
+      !gapRecoveryPending
+    ) {
+      return executeGapVisibilityRestoreEffect({
+        restore: gapRestoreTarget,
+        readingPositionLost,
+        transcript,
+        rows,
+        messageRefs: messageRefs.current,
+        isFollowTail: () => isFollowTailMode(scrollModeRef.current),
+        isStillActive: (candidate) =>
+          activeGapRestore(scrollModeRef.current) === candidate && wasVisibleRef.current,
+        isViewportCommitted,
+        clearScrollGesture,
+        clearGapRestore,
+        onStripSelection: () => {
+          const stripped = stripGapRestoreSelection(scrollModeRef.current)
+          if (stripped) {
+            scrollModeRef.current = stripped.nextMode
+            setRestorationMessageIds([stripped.restoreMessageId])
+          }
+          setSelectionMessageIds([])
+        },
+        onFallbackToLatest: (shouldLoadLatest) => {
+          historyReadDirectionRef.current = { mode: 'gap_latest' }
+          protectReading(undefined)
+          transitionScrollMode(createFollowTailMode())
+          writeScrollTop(transcript, transcript.scrollHeight)
+          if (shouldLoadLatest) void loadLatestForGap()
+        },
+        onSelectionRestored: (messageId) => {
+          setSelectionMessageIds([messageId])
+        },
+        scrollToIndexFenced,
+        writeScrollTop,
       })
     }
-  }, [
-    residentMessages,
-    history.window,
-    rows,
-    virtualLayoutSignature,
-    scrollToIndexFenced,
-    writeScrollTop,
-    captureLiveReadingAnchor,
-  ])
 
-  useLayoutEffect(() => {
-    const restore = gapRestoreRef.current
-    const transcript = transcriptRef.current
-    if (
-      !visible ||
-      loading ||
-      !snapshot?.messages ||
-      !transcript ||
-      historyLoading ||
-      gapRecoveryPending
-    )
-      return undefined
-    if (!restore && !readingPositionLost) return undefined
-    if (restore) {
-      const startedAt = (restore.startedAt ??= performance.now())
-      if (
-        stickToBottomRef.current ||
-        restore.attempts >= GAP_RESTORE_MAX_ATTEMPTS ||
-        performance.now() - startedAt > GAP_RESTORE_DEADLINE_MS
-      ) {
-        clearGapRestore()
-        return undefined
-      }
+    if (mode.kind === 'reading' && transcript && !isPrependCommitting) {
+      const next = readLiveReadingAnchor(transcript)
+      if (next) scrollModeRef.current = { ...mode, liveAnchor: next }
     }
-    scrollGestureRef.current.clear()
-    const message = restore?.plan
-      ? transcript
-          .querySelector<HTMLElement>(`[data-pact-plan-run-id="${restore.plan.runId}"]`)
-          ?.closest<HTMLElement>('.pact-review-card')
-      : restore
-        ? messageRefs.current.get(restore.messageId)
-        : undefined
-    if (restore?.plan && !message && !readingPositionLost) return undefined
-    if (restore && !message && !readingPositionLost) {
-      const index = rows.findIndex((row) => row.message?.id === restore.messageId)
-      if (index >= 0) {
-        scrollToIndexFenced(index, { align: 'start' })
-        return undefined
-      }
-    }
-    if (!message || readingPositionLost) {
-      gapRestoreRef.current = undefined
-      setRestorationMessageIds([])
-      historyReadDirectionRef.current = { mode: 'gap_latest' }
-      setRestorationPlan(undefined)
-      setRestorationReport(undefined)
-      protectReading(undefined)
-      stickToBottomRef.current = true
-      writeScrollTop(transcript, transcript.scrollHeight)
-      if (!readingPositionLost) void loadLatestForGap()
-      return undefined
-    }
-    if (!restore) return undefined
-    const selectionMessage = restore.selection?.messageId
-      ? messageRefs.current.get(restore.selection.messageId)
-      : message
-    if (
-      restore.selection?.messageId &&
-      !selectionMessage &&
-      !restore.selection.plan &&
-      !restore.selection.report
-    ) {
-      const index = rows.findIndex((row) => row.message?.id === restore.selection!.messageId)
-      if (index >= 0) {
-        scrollToIndexFenced(index, { align: 'start' })
-        return undefined
-      }
-      gapRestoreRef.current = {
-        messageId: restore.messageId,
-        top: restore.top,
-        startedAt: restore.startedAt,
-        attempts: restore.attempts,
-        ...(restore.plan ? { plan: restore.plan } : {}),
-      }
-      setRestorationMessageIds([restore.messageId])
-      setSelectionMessageIds([])
-      const currentSelection = window.getSelection()
-      if (transcript.contains(currentSelection?.anchorNode ?? null))
-        currentSelection?.removeAllRanges()
-      return undefined
-    }
-    scrollToOffsetFenced(transcript.scrollTop + message.getBoundingClientRect().top - restore.top)
-    const content = restore.selection?.plan
-      ? transcript.querySelector<HTMLElement>(
-          `[data-pact-plan-run-id="${restore.selection.plan.runId}"] [data-pact-message-content]`,
-        )
-      : restore.selection?.report
-        ? transcript.querySelector<HTMLElement>(
-            `${reportSourceSelector(restore.selection.report)} [data-pact-message-content]`,
-          )
-        : selectionMessage?.querySelector<HTMLElement>('[data-pact-message-content]')
-    let frame: number | undefined
-    const retryOrExpire = (realign: boolean): void => {
-      restore.attempts += 1
-      const startedAt = (restore.startedAt ??= performance.now())
-      if (
-        restore.attempts >= GAP_RESTORE_MAX_ATTEMPTS ||
-        performance.now() - startedAt > GAP_RESTORE_DEADLINE_MS
-      ) {
-        clearGapRestore()
-        return
-      }
-      if (realign && message.isConnected) {
-        scrollToOffsetFenced(
-          transcript.scrollTop + message.getBoundingClientRect().top - restore.top,
-        )
-      }
-      frame = requestAnimationFrame(verify)
-    }
-    const verify = (): void => {
-      frame = undefined
-      if (gapRestoreRef.current !== restore || !wasVisibleRef.current) return
-      if (stickToBottomRef.current) {
-        clearGapRestore()
-        return
-      }
-      if (
-        !message.isConnected ||
-        !isViewportCommitted(transcript) ||
-        Math.abs(message.getBoundingClientRect().top - restore.top) > 2
-      ) {
-        retryOrExpire(true)
-        return
-      }
-      if (restore.selection) {
-        if (
-          !content?.isConnected ||
-          !focusProjectionRange(
-            content,
-            restore.selection.startOffset,
-            restore.selection.endOffset,
-            {
-              scroll: false,
-              highlight: restore.selection.highlight ?? false,
-            },
-          )
-        ) {
-          retryOrExpire(false)
-          return
-        }
-        setSelectionMessageIds([restore.selection.messageId ?? restore.messageId])
-      }
-      clearGapRestore()
-    }
-    frame = requestAnimationFrame(verify)
-    return () => {
-      if (frame !== undefined) cancelAnimationFrame(frame)
-    }
+    return undefined
   }, [
-    visible,
-    loading,
-    snapshot?.messages,
-    historyLoading,
-    gapRecoveryPending,
-    protectReading,
-    readingPositionLost,
-    loadLatestForGap,
-    rows,
-    virtualRows,
-    isViewportCommitted,
-    messageNavigation,
     clearGapRestore,
+    clearScrollGesture,
+    gapRecoveryPending,
+    historyLoading,
+    isPrependCommitting,
+    isViewportCommitted,
+    loadLatestForGap,
+    loading,
+    messageNavigation,
+    protectReading,
+    readLiveReadingAnchor,
+    readingPositionLost,
+    residentMessages,
+    rows,
     scrollToIndexFenced,
-    scrollToOffsetFenced,
+    setSelectionMessageIds,
+    snapshot?.messages,
+    transitionScrollMode,
+    virtualLayoutSignature,
+    virtualRows,
+    visible,
+    windowStartOrder,
     writeScrollTop,
   ])
 
+  // Initiate gap recovery when visibility/reconnect signals a history resync gap.
   useEffect(() => {
     const token = historyResyncToken
     if (
@@ -1302,55 +1137,59 @@ export function useConversationTranscriptVirtualizer(
     cancelPrepend()
     scrollGestureRef.current.clear()
     const transcript = transcriptRef.current
-    const firstVisible = visibleReadingSource()
-    const selected = captureTranscriptSelectionRestore(
-      snapshot?.messages,
-      CONVERSATION_MARKDOWN_BYTES,
-    )
+    const captured = captureGapVisibilityRestore({
+      anchor: visibleReadingSource(),
+      messages: snapshot?.messages,
+      transcript,
+      useAnchorNode: false,
+      skipWhenFollowTailWithoutSelection: false,
+      isFollowTail: isFollowTailMode(scrollModeRef.current),
+    })
     const preserveLatestTail =
-      stickToBottomRef.current && !hasNewerHistory && !history.window?.sourceMessageId && !selected
-    if (!firstVisible || !transcript || preserveLatestTail) {
+      isFollowTailMode(scrollModeRef.current) &&
+      !hasNewerHistory &&
+      !history.window?.sourceMessageId &&
+      !captured?.restore.selection
+    if (!captured || !transcript || preserveLatestTail) {
       historyReadDirectionRef.current = { mode: 'gap_latest' }
-      gapRestoreRef.current = undefined
-      setRestorationPlan(undefined)
-      setRestorationReport(undefined)
       protectReading(undefined)
-      stickToBottomRef.current = true
+      clearRestorationState()
+      transitionScrollMode(createFollowTailMode())
       if (transcript) writeScrollTop(transcript, transcript.scrollHeight)
       void loadLatestForGap()
       return
     }
-    const row = firstVisible.element
-    if (!row) return
-    gapRestoreRef.current = {
-      messageId: firstVisible.messageId,
-      top: row.getBoundingClientRect().top,
-      attempts: 0,
-      ...(firstVisible.plan ? { plan: firstVisible.plan } : {}),
-      ...(selected ? { selection: selected } : {}),
-    }
-    setRestorationMessageIds([firstVisible.messageId, ...(selected ? [selected.messageId] : [])])
-    setRestorationPlan(firstVisible.plan ?? selected?.plan)
-    setRestorationReport(selected?.report)
-    historyReadDirectionRef.current = { mode: 'gap_around', messageId: firstVisible.messageId }
+    responseNavGenerationRef.current += 1
+    historyReadDirectionRef.current = { mode: 'gap_around', messageId: captured.restore.messageId }
     settleInitialTail()
-    stickToBottomRef.current = false
-    void recoverFromGap(firstVisible.messageId)
+    transitionScrollMode(
+      createAnchorRestoreMode(
+        { kind: 'gap_or_visibility', restore: captured.restore },
+        currentLiveAnchor(scrollModeRef.current),
+      ),
+      { notifyRender: Boolean(activeRequestedResponse(scrollModeRef.current)) },
+    )
+    setRestorationMessageIds(captured.restorationMessageIds)
+    setRestorationPlan(captured.restorationPlan)
+    setRestorationReport(captured.restorationReport)
+    void recoverFromGap(captured.restore.messageId)
   }, [
-    historyResyncToken,
-    visible,
-    historyLoading,
-    history.warmRefreshPending,
-    history.window?.sourceMessageId,
+    cancelPrepend,
+    clearRestorationState,
     gapRecoveryPending,
     hasNewerHistory,
-    recoverFromGap,
+    history.warmRefreshPending,
+    history.window?.sourceMessageId,
+    historyLoading,
+    historyResyncToken,
     loadLatestForGap,
     protectReading,
-    snapshot?.messages,
-    visibleReadingSource,
-    cancelPrepend,
+    recoverFromGap,
     settleInitialTail,
+    snapshot?.messages,
+    transitionScrollMode,
+    visible,
+    visibleReadingSource,
     writeScrollTop,
   ])
 
@@ -1364,7 +1203,7 @@ export function useConversationTranscriptVirtualizer(
     }
   }, [historyLoadingPage, hasNewerHistory, residentMessages])
 
-  // Track container width bucket changes, rounded listOffset, and stick-to-bottom pin on resize.
+  // Track container width bucket changes, rounded listOffset, and follow-tail pin on resize.
   useLayoutEffect(() => {
     const content = transcriptContentRef.current
     if (!content || typeof ResizeObserver === 'undefined') return undefined
@@ -1386,7 +1225,7 @@ export function useConversationTranscriptVirtualizer(
         )
         setListOffset((prev) => (Math.abs(nextOffset - prev) >= 1 ? nextOffset : prev))
       }
-      if (transcript && !document.hidden && stickToBottomRef.current) {
+      if (transcript && !document.hidden && isFollowTailMode(scrollModeRef.current)) {
         writeScrollTop(transcript, transcript.scrollHeight)
         if (transcript.scrollHeight <= transcript.clientHeight + 1) settleInitialTail()
       }
@@ -1395,322 +1234,65 @@ export function useConversationTranscriptVirtualizer(
     return () => observer.disconnect()
   }, [settleInitialTail, writeScrollTop])
 
-  // Multi-frame convergence for Turn Timeline, comment quotes, and saved-response jumps owned by
-  // targetConvergeRafRef (cancelled immediately by user scroll/wheel/key/session switch).
-  const startRectTargetConvergence = useCallback(
-    (
-      getTargetRect: () => DOMRect | undefined,
-      targetGen: number,
-      align: 'start' | 'center',
-      onSettled?: () => void,
-    ): void => {
-      cancelTargetConvergence()
-      userCancelledTargetRef.current = false
-      const transcript = transcriptRef.current
-      if (!transcript) {
-        onSettled?.()
-        return
+  const currentGapRestore = activeGapRestore(scrollModeRef.current)
+  const gapRestoreReveal = currentGapRestore
+    ? {
+        messageId: currentGapRestore.messageId,
+        selectionStartOffset: currentGapRestore.selection?.startOffset,
       }
-      targetConvergeSettledRef.current = onSettled
-      runRectTargetConvergence({
-        transcript,
-        getTargetRect,
-        align,
-        topOffsetPx: TIMELINE_JUMP_TOP_OFFSET_PX,
-        maxFrames: TARGET_CONVERGE_MAX_FRAMES,
-        deadlineMs: TARGET_CONVERGE_DEADLINE_MS,
-        isStaleGeneration: () => responseNavGenerationRef.current !== targetGen,
-        isCancelled: () => userCancelledTargetRef.current,
-        setFrameId: (id) => {
-          targetConvergeRafRef.current = id
-        },
-        writeScrollTop,
-        onStale: () => {
-          targetConvergeSettledRef.current = undefined
-        },
-        onFinish: () => {
-          const cb = targetConvergeSettledRef.current
-          targetConvergeSettledRef.current = undefined
-          cb?.()
-        },
-      })
-    },
-    [cancelTargetConvergence, writeScrollTop],
-  )
+    : undefined
 
-  const startTargetConvergence = useCallback(
-    (
-      targetId: string,
-      targetGen: number,
-      align: 'start' | 'center',
-      onSettled?: () => void,
-    ): void => {
-      startRectTargetConvergence(
-        () => {
-          const el = messageRefs.current.get(targetId)
-          return el?.isConnected ? el.getBoundingClientRect() : undefined
-        },
-        targetGen,
-        align,
-        onSettled,
-      )
-    },
-    [startRectTargetConvergence],
-  )
-
-  useEffect(() => {
-    if (!visible || !messageNavigation || dismissedNavigation === messageNavigation)
-      return undefined
-    if (isNavigationApplied(messageNavigation)) return undefined
-    if (messageNavigation.plan) return undefined
-    if (history.warmRefreshPending) return undefined
-    settleInitialTail()
-    cancelPrepend()
-    responseNavGenerationRef.current += 1
-    setRequestedResponse(undefined)
-    clearMessagePulse()
-    stickToBottomRef.current = false
-    scrollGestureRef.current.clear()
-    gapRestoreRef.current = undefined
-    setRestorationMessageIds([])
-    setRestorationPlan(undefined)
-    setRestorationReport(undefined)
-    if (
-      messageNavigation.queuedOperationId &&
-      queuedInputId === messageNavigation.queuedOperationId
-    ) {
-      const dock = queueDockRef.current
-      if (!dock) return undefined
-      const focusDock = (): void => {
-        dock.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        pulseMessageTarget(dock)
-        markNavigationApplied(messageNavigation)
-      }
-      const frame = requestAnimationFrame(focusDock)
-      return () => cancelAnimationFrame(frame)
-    }
-    historyReadDirectionRef.current = {
-      mode: 'around',
-      messageId: messageNavigation.messageId,
-      historicalSource: true,
-    }
-    void ensureMessage(messageNavigation.messageId)
-    if (history.window?.sourceMessageId !== messageNavigation.messageId) return undefined
-    if (messageNavigation.plan || messageNavigation.report) return undefined
-    if (
-      navigationMessage &&
-      isDelegatedSpecialistMessage(
-        navigationMessage,
-        navigationMessage.runId ? runsById.get(navigationMessage.runId) : undefined,
-      )
-    ) {
-      const mounted = messageRefs.current.get(messageNavigation.messageId)
-      if (mounted) {
-        markNavigationApplied(messageNavigation)
-      } else {
-        const index = findDelegatedSpecialistRowIndex(
-          rows,
-          messageNavigation.messageId,
-          navigationMessage.runId,
-        )
-        if (index >= 0) {
-          scrollToIndexFenced(index, { align: 'center' })
-          markNavigationApplied(messageNavigation)
-        }
-      }
-      return undefined
-    }
-    const message = navigationMessage
-      ? messageRefs.current.get(messageNavigation.messageId)
-      : undefined
-    if (!message && navigationMessage) {
-      const index = rows.findIndex((row) => row.message?.id === messageNavigation.messageId)
-      if (index >= 0) scrollToIndexFenced(index, { align: 'center' })
-      return undefined
-    }
-    if (message) {
-      stickToBottomRef.current = false
-      const focus = (): boolean => {
-        if (hasProtectedSelection()) return false
-        if (
-          focusProjectionRange(
-            message,
-            messageNavigation.startOffset,
-            messageNavigation.endOffset,
-            { scroll: false },
-          )
-        ) {
-          const transcript = transcriptRef.current
-          const range = window.getSelection()?.getRangeAt(0).getBoundingClientRect()
-          if (transcript && range) {
-            scrollToOffsetFenced(
-              transcript.scrollTop +
-                range.top -
-                transcript.getBoundingClientRect().top -
-                transcript.clientHeight / 2 +
-                range.height / 2,
-            )
-            const navGen = ++responseNavGenerationRef.current
-            startRectTargetConvergence(
-              () => {
-                const selection = window.getSelection()
-                if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
-                  return selection.getRangeAt(0).getBoundingClientRect()
-                }
-                return message.isConnected ? message.getBoundingClientRect() : undefined
-              },
-              navGen,
-              'center',
-            )
-          }
-          markNavigationApplied(messageNavigation)
-          return true
-        }
-        if (
-          messageNavigation.endOffset <= messageNavigation.startOffset ||
-          messageNavigation.textBasis === 'plain-visible-v1'
-        ) {
-          const transcript = transcriptRef.current
-          const rect = message.getBoundingClientRect()
-          if (transcript && rect.height > 0) {
-            scrollToOffsetFenced(
-              transcript.scrollTop +
-                rect.top -
-                transcript.getBoundingClientRect().top -
-                transcript.clientHeight / 2 +
-                rect.height / 2,
-            )
-            const navGen = ++responseNavGenerationRef.current
-            startRectTargetConvergence(
-              () => (message.isConnected ? message.getBoundingClientRect() : undefined),
-              navGen,
-              'center',
-            )
-          }
-          pulseMessageTarget(message)
-          markNavigationApplied(messageNavigation)
-          return true
-        }
-        return false
-      }
-      const frame = focus()
-        ? undefined
-        : requestAnimationFrame(() => {
-            if (!focus() && !hasProtectedSelection()) markNavigationApplied(messageNavigation)
-          })
-      return () => {
-        if (frame !== undefined) cancelAnimationFrame(frame)
-      }
-    }
-    return undefined
-  }, [
-    ensureMessage,
-    dismissedNavigation,
-    hasProtectedSelection,
-    messageNavigation,
+  const {
+    handlePlanReady,
+    revealReport,
+    revealReportRequestId,
+    revealReportOffset,
+    viewSavedResponse,
+    jumpToTimelineTurn,
+    syncActiveTimelineAnchor,
+    timelineBindings,
+  } = useTranscriptNavigationEffects({
+    isSideChat,
+    visible,
+    loading,
+    history,
+    hasNewerHistory,
+    snapshot,
+    rows,
+    virtualRows,
+    mountedRowKeys,
+    runsById,
     queuedInputId,
     queueDockRef,
-    history.warmRefreshPending,
-    history.window?.sourceMessageId,
-    visible,
-    navigationMessage,
-    mountedRowKeys,
-    rows,
-    runsById,
-    cancelPrepend,
-    settleInitialTail,
+    transcriptRef,
+    transcriptContentRef,
+    messageRefs,
+    virtualizerRef,
+    scrollModeRef,
+    requestedResponse,
+    gapRestoreReveal,
+    responseNavGenerationRef,
+    transitionScrollMode,
+    readLiveReadingAnchor,
+    messageNavigation,
+    dismissedNavigation,
+    dismissCommentNavigation,
     isNavigationApplied,
     markNavigationApplied,
+    hasProtectedSelection,
+    clearTranscriptSelection,
+    isViewportCommitted,
+    writeScrollTop,
     scrollToIndexFenced,
     scrollToOffsetFenced,
-    startRectTargetConvergence,
-  ])
-
-  useEffect(() => clearProjectionHighlight, [messageNavigation, dismissedNavigation])
-
-  useEffect(() => {
-    responseNavGenerationRef.current += 1
-    setRequestedResponse(undefined)
-    setRestorationMessageIds([])
-    clearMessagePulse()
-  }, [snapshot?.sessionId])
-
-  useEffect(() => {
-    if (!requestedResponse || history.loadingPage || !history.pageError) return
-    if (
-      !requestedResponse.exitHistoricalSource &&
-      rows.some((row) => row.message?.id === requestedResponse.id)
-    ) {
-      return
-    }
-    responseNavGenerationRef.current += 1
-    setRequestedResponse(undefined)
-    setRestorationMessageIds([])
-    protectReading(undefined)
-    clearMessagePulse()
-  }, [history.loadingPage, history.pageError, protectReading, requestedResponse, rows])
-
-  useLayoutEffect(() => {
-    if (!requestedResponse || !visible) return
-    if (requestedResponse.generation !== responseNavGenerationRef.current) {
-      setRequestedResponse(undefined)
-      return
-    }
-    if (requestedResponse.exitHistoricalSource && history.window?.sourceMessageId) return
-    const index = rows.findIndex((row) => row.message?.id === requestedResponse.id)
-    if (index < 0) return
-    const align = requestedResponse.pulse ? 'start' : 'center'
-    scrollToIndexFenced(index, { align })
-    const element = messageRefs.current.get(requestedResponse.id)
-    if (!element) return
-    if (requestedResponse.pulse) {
-      pulseMessageTarget(element)
-    }
-    element.focus({ preventScroll: true })
-    const targetId = requestedResponse.id
-    const targetGen = requestedResponse.generation
-    setRequestedResponse(undefined)
-    startTargetConvergence(targetId, targetGen, align, () => {
-      if (responseNavGenerationRef.current === targetGen) {
-        setRestorationMessageIds((cur) => (cur.length === 1 && cur[0] === targetId ? [] : cur))
-      }
-    })
-  }, [
-    history.window?.sourceMessageId,
-    requestedResponse,
-    visible,
-    rows,
-    mountedRowKeys,
-    scrollToIndexFenced,
-    startTargetConvergence,
-  ])
-
-  useEffect(() => {
-    copyActiveRef.current = true
-    return () => {
-      copyActiveRef.current = false
-      copyRequestGenerationRef.current += 1
-      if (copyFeedbackTimerRef.current !== undefined) clearTimeout(copyFeedbackTimerRef.current)
-    }
-  }, [])
-
-  const copyMessage = useCallback(async (messageId: string, content: string): Promise<void> => {
-    const generation = ++copyRequestGenerationRef.current
-    if (copyFeedbackTimerRef.current !== undefined) clearTimeout(copyFeedbackTimerRef.current)
-    setCopyFeedback({ messageId, result: 'copying' })
-    let result: 'copied' | 'failed' = 'copied'
-    try {
-      await navigator.clipboard.writeText(content)
-    } catch {
-      result = 'failed'
-    }
-    if (!copyActiveRef.current || generation !== copyRequestGenerationRef.current) return
-    setCopyFeedback({ messageId, result })
-    copyFeedbackTimerRef.current = window.setTimeout(() => {
-      copyFeedbackTimerRef.current = undefined
-      setCopyFeedback(undefined)
-    }, 2_000)
-  }, [])
+    settleInitialTail,
+    cancelPrepend,
+    clearScrollGesture,
+    setHistoryReadAround,
+    setRestorationMessageIds,
+    clearRestorationState,
+    restorationReport,
+  })
 
   const loadOlder = useCallback(async (): Promise<void> => {
     if (
@@ -1736,62 +1318,68 @@ export function useConversationTranscriptVirtualizer(
     const startOrder = history.window ? conversationWindowStartOrder(history.window) : undefined
     if (!startOrder) return
     olderRequestedRef.current = true
-    clearGapRestore()
     settleInitialTail()
     responseNavGenerationRef.current += 1
-    setRequestedResponse(undefined)
     historyReadDirectionRef.current = 'older'
-    stickToBottomRef.current = false
+    const current = scrollModeRef.current
+    transitionScrollMode(
+      createReadingMode(
+        readLiveReadingAnchor(transcript) ?? currentLiveAnchor(current),
+        current.kind === 'reading' ? current.suppressAboveFoldForHomeKey : false,
+      ),
+      { notifyRender: Boolean(activeRequestedResponse(current)) },
+    )
     const matchingRow = rowsRef.current.find((row) => row.message?.id === firstVisible.id)
-    const anchorToken = {
+    const anchorToken: PrependOlderAnchor = {
       messageId: firstVisible.id,
       rowKey: matchingRow?.key,
       top: element.getBoundingClientRect().top,
       capturedAtScrollTop: transcript?.scrollTop ?? 0,
       beforeDisplay: startOrder,
     }
-    prependAnchorRef.current = anchorToken
+    inFlightOlderRequestRef.current = anchorToken
     setRestorationMessageIds([firstVisible.id])
     try {
       await history.loadOlder()
     } catch {
-      if (prependAnchorRef.current === anchorToken) {
-        prependAnchorRef.current = undefined
+      if (inFlightOlderRequestRef.current === anchorToken) {
+        inFlightOlderRequestRef.current = undefined
         setRestorationMessageIds([])
       }
     } finally {
       olderRequestedRef.current = false
       queueMicrotask(() => {
-        if (prependAnchorRef.current !== anchorToken || historyLoadingPageRef.current) return
+        if (inFlightOlderRequestRef.current !== anchorToken || historyLoadingPageRef.current) return
         const oldest = historyWindowRef.current
           ? conversationWindowStartOrder(historyWindowRef.current)
           : undefined
         if (!oldest || compareConversationDisplayOrder(oldest, anchorToken.beforeDisplay) >= 0) {
-          prependAnchorRef.current = undefined
+          inFlightOlderRequestRef.current = undefined
           setRestorationMessageIds([])
         }
       })
     }
   }, [
-    snapshot,
-    history,
-    hasProtectedSelection,
     hasOlderHistory,
-    clearGapRestore,
+    hasProtectedSelection,
+    history,
+    readLiveReadingAnchor,
     settleInitialTail,
+    snapshot,
+    transitionScrollMode,
   ])
 
-  // Clear prependAnchorRef if an older page fetch finishes with an error or zero progress (F3).
+  // Clear in-flight older request if an older page fetch finishes with error or zero progress (F3).
   useEffect(() => {
     const wasLoading = wasLoadingPageRef.current
     wasLoadingPageRef.current = historyLoadingPage
-    if (historyLoadingPage || !prependAnchorRef.current) return
-    const anchor = prependAnchorRef.current
+    if (historyLoadingPage || !inFlightOlderRequestRef.current) return
+    const anchor = inFlightOlderRequestRef.current
     const oldest = history.window ? conversationWindowStartOrder(history.window) : undefined
     const didNotAdvance =
       !oldest || compareConversationDisplayOrder(oldest, anchor.beforeDisplay) >= 0
     if (history.pageError || (wasLoading && didNotAdvance)) {
-      prependAnchorRef.current = undefined
+      inFlightOlderRequestRef.current = undefined
       setRestorationMessageIds([])
     }
   }, [historyLoadingPage, history.pageError, history.window])
@@ -1821,63 +1409,63 @@ export function useConversationTranscriptVirtualizer(
     }
     newerRequestedRef.current = true
     lastAttemptedNewerCursorRef.current = cursorKey
-    clearGapRestore()
-    captureLiveReadingAnchor(transcriptRef.current)
     settleInitialTail()
     responseNavGenerationRef.current += 1
-    setRequestedResponse(undefined)
     historyReadDirectionRef.current = 'newer'
+    if (!isFollowTailMode(scrollModeRef.current)) {
+      const current = scrollModeRef.current
+      transitionScrollMode(
+        createReadingMode(
+          readLiveReadingAnchor(transcriptRef.current) ?? currentLiveAnchor(current),
+        ),
+        { notifyRender: Boolean(activeRequestedResponse(current)) },
+      )
+    }
     try {
       await history.loadNewer()
     } finally {
       newerRequestedRef.current = false
     }
   }, [
-    captureLiveReadingAnchor,
-    clearGapRestore,
     hasNewerHistory,
     hasProtectedSelection,
     history,
+    readLiveReadingAnchor,
     settleInitialTail,
     snapshot,
+    transitionScrollMode,
   ])
 
   const retireNavigationForLatest = useCallback((): void => {
-    cancelTargetConvergence()
+    const hadRequested = Boolean(activeRequestedResponse(scrollModeRef.current))
     responseNavGenerationRef.current += 1
-    setRequestedResponse(undefined)
     clearMessagePulse()
     lastAttemptedNewerCursorRef.current = undefined
-    cancelPrepend()
-    setRestorationMessageIds([])
+    inFlightOlderRequestRef.current = undefined
+    clearRestorationState()
     dismissCommentNavigation()
     focusAfterPageRef.current = undefined
     scrollGestureRef.current.clear()
-    enterStickToBottom()
-  }, [cancelPrepend, cancelTargetConvergence, dismissCommentNavigation, enterStickToBottom])
+    transitionScrollMode(createFollowTailMode(), { notifyRender: hadRequested })
+    protectReading(undefined)
+  }, [clearRestorationState, dismissCommentNavigation, protectReading, transitionScrollMode])
 
   const loadLatest = useCallback(async (): Promise<void> => {
     retireNavigationForLatest()
     appliedGapResyncRef.current = historyResyncToken
-    const currentSelection = window.getSelection()
-    if (transcriptRef.current?.contains(currentSelection?.anchorNode ?? null))
-      currentSelection?.removeAllRanges()
-    setSelectionMessageIds([])
+    clearTranscriptSelection()
     historyReadDirectionRef.current = 'latest'
     focusAfterPageRef.current = 'latest'
     await history.loadLatest()
-  }, [history, historyResyncToken, retireNavigationForLatest])
+  }, [clearTranscriptSelection, history, historyResyncToken, retireNavigationForLatest])
 
   const scrollToBottom = useCallback((): void => {
     const transcript = transcriptRef.current
     if (!transcript) return
-    cancelTargetConvergence()
     settleInitialTail()
     scrollGestureRef.current.clear()
-    enterStickToBottom()
-    syncVirtualizerToDomScrollTop(virtualizerRef.current, transcript.scrollTop, {
-      clearClampedAndScrollState: true,
-    })
+    enterFollowTail()
+    offsetBridgeRef.current.notifyAuthoritativeOffset(virtualizerRef.current, transcript.scrollTop)
     const targetTop = Math.max(0, transcript.scrollHeight - transcript.clientHeight)
     if (typeof transcript.scrollTo === 'function') {
       try {
@@ -1889,7 +1477,7 @@ export function useConversationTranscriptVirtualizer(
       }
     }
     writeScrollTop(transcript, targetTop)
-  }, [cancelTargetConvergence, enterStickToBottom, settleInitialTail, writeScrollTop])
+  }, [enterFollowTail, settleInitialTail, writeScrollTop])
 
   const maybePrefetchHistory = useCallback(
     (element: HTMLElement, direction: 'older' | 'newer' | 'either'): void => {
@@ -1940,248 +1528,17 @@ export function useConversationTranscriptVirtualizer(
   useLayoutEffect(() => {
     const transcript = transcriptRef.current
     const dir = scrollGestureRef.current.activeDirection()
-    if (!transcript || !dir || stickToBottomRef.current) return
+    if (!transcript || !dir || isFollowTailMode(scrollModeRef.current)) return
     maybePrefetchHistory(transcript, dir)
   }, [virtualRows, historyLoadingPage, maybePrefetchHistory])
 
-  const handlePlanReady = useCallback(
-    (host: HTMLElement, onApplied?: () => void): (() => void) | undefined => {
-      if (!visible || gapRecoveryPending || historyLoading || loading) return undefined
-      const reveal = (): boolean => {
-        const restore = gapRestoreRef.current
-        const content = host.querySelector<HTMLElement>('[data-pact-message-content]')
-        if (!content?.isConnected) return false
-        const matches = (source: {
-          plan?: MessageCommentAnchor['plan']
-          report?: MessageCommentAnchor['report']
-        }): boolean => {
-          if (source.plan) return source.plan.runId === host.dataset.pactPlanRunId
-          if (source.report) {
-            const actual = reportSelectionSource(host)
-            return actual?.runId === source.report.runId
-          }
-          return false
-        }
-        if (restore?.selection && matches(restore.selection)) {
-          const transcript = transcriptRef.current
-          const row =
-            restore.plan || restore.report
-              ? host.closest<HTMLElement>('.pact-review-card')
-              : messageRefs.current.get(restore.messageId)
-          if (
-            !transcript ||
-            !row ||
-            !isViewportCommitted(transcript) ||
-            Math.abs(row.getBoundingClientRect().top - restore.top) > 2
-          )
-            return false
-          if (
-            !focusProjectionRange(
-              content,
-              restore.selection.startOffset,
-              restore.selection.endOffset,
-              { scroll: false, highlight: restore.selection.highlight ?? false },
-            )
-          )
-            return false
-          gapRestoreRef.current = undefined
-          setRestorationMessageIds([])
-          setRestorationPlan(undefined)
-          setRestorationReport(undefined)
-          return true
-        }
-        if (
-          (!messageNavigation?.plan && !messageNavigation?.report) ||
-          dismissedNavigation === messageNavigation ||
-          isNavigationApplied(messageNavigation)
-        )
-          return true
-        if (
-          !matches(messageNavigation) ||
-          history.window?.sourceMessageId !== messageNavigation.messageId ||
-          hasProtectedSelection()
-        )
-          return false
-        if (
-          !focusProjectionRange(
-            content,
-            messageNavigation.startOffset,
-            messageNavigation.endOffset,
-            { scroll: false },
-          )
-        )
-          return false
-        const transcript = transcriptRef.current
-        const range = window.getSelection()?.getRangeAt(0).getBoundingClientRect()
-        if (transcript && range) {
-          scrollToOffsetFenced(
-            transcript.scrollTop +
-              range.top -
-              transcript.getBoundingClientRect().top -
-              transcript.clientHeight / 2 +
-              range.height / 2,
-          )
-          const navGen = ++responseNavGenerationRef.current
-          startRectTargetConvergence(
-            () => {
-              const selection = window.getSelection()
-              if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
-                return selection.getRangeAt(0).getBoundingClientRect()
-              }
-              return content.isConnected ? content.getBoundingClientRect() : undefined
-            },
-            navGen,
-            'center',
-          )
-        }
-        markNavigationApplied(messageNavigation)
-        return true
-      }
-      const frame = requestAnimationFrame(() => {
-        if (reveal()) onApplied?.()
-      })
-      return () => {
-        cancelAnimationFrame(frame)
-      }
-    },
-    [
-      visible,
-      gapRecoveryPending,
-      historyLoading,
-      loading,
-      messageNavigation,
-      dismissedNavigation,
-      history.window?.sourceMessageId,
-      hasProtectedSelection,
-      isViewportCommitted,
-      isNavigationApplied,
-      markNavigationApplied,
-      scrollToOffsetFenced,
-      startRectTargetConvergence,
-    ],
-  )
-
-  const revealReport =
-    messageNavigation && dismissedNavigation !== messageNavigation
-      ? messageNavigation.report
-      : restorationReport
-  const revealReportRequestId =
-    messageNavigation && dismissedNavigation !== messageNavigation
-      ? messageNavigation.navigationId
-      : `restore:${gapRecoveryPending ?? ''}:${gapRestoreRef.current?.messageId ?? ''}`
-  const revealReportOffset =
-    gapRestoreRef.current?.selection?.startOffset ?? messageNavigation?.startOffset
-
   const beginDetailRead = useCallback((): void => {
-    exitStickToBottomForReading({ clearGesture: true })
-  }, [exitStickToBottomForReading])
-
-  const viewSavedResponse = useCallback(
-    (messageId: string): void => {
-      settleInitialTail()
-      cancelPrepend()
-      clearMessagePulse()
-      stickToBottomRef.current = false
-      scrollGestureRef.current.clear()
-      historyReadDirectionRef.current = { mode: 'around', messageId, historicalSource: true }
-      setRequestedResponse({
-        id: messageId,
-        generation: ++responseNavGenerationRef.current,
-        pulse: false,
-      })
-      setRestorationMessageIds([messageId])
-      void history.ensureMessage(messageId)
-    },
-    [cancelPrepend, history, settleInitialTail],
-  )
-
-  const syncActiveTimelineAnchor = useCallback(
-    (scrollElement: HTMLElement | null): void => {
-      if (!scrollElement || rows.length === 0) {
-        const next: ConversationTimelineAnchor = { atLatestTail: !hasNewerHistory }
-        setActiveTimelineAnchor((prev) =>
-          prev.atLatestTail === next.atLatestTail &&
-          prev.userMessageId === undefined &&
-          prev.sequence === undefined
-            ? prev
-            : next,
-        )
-        return
-      }
-      const atBottom =
-        !hasNewerHistory &&
-        (stickToBottomRef.current ||
-          scrollElement.scrollHeight - scrollElement.scrollTop - scrollElement.clientHeight < 36)
-      if (atBottom) {
-        setActiveTimelineAnchor((prev) =>
-          prev.atLatestTail && prev.userMessageId === undefined && prev.sequence === undefined
-            ? prev
-            : { atLatestTail: true },
-        )
-        return
-      }
-      const items = virtualizerRef.current.getVirtualItems()
-      const anchorItem =
-        items.find(
-          (item) => item.end > scrollElement.scrollTop + TIMELINE_ANCHOR_PROBE_OFFSET_PX,
-        ) ?? items[0]
-      if (!anchorItem) return
-      const target = resolveTranscriptRowTimelineTarget(rows, anchorItem.index)
-      if (!target) return
-      const { userMessageId, sequence } = target
-      setActiveTimelineAnchor((prev) =>
-        !prev.atLatestTail && prev.userMessageId === userMessageId && prev.sequence === sequence
-          ? prev
-          : { userMessageId, sequence, atLatestTail: false },
-      )
-    },
-    [hasNewerHistory, rows],
-  )
-
-  useLayoutEffect(() => {
-    if (!visible) return
-    syncActiveTimelineAnchor(transcriptRef.current)
-  }, [visible, virtualRows, syncActiveTimelineAnchor])
-
-  const jumpToTimelineTurn = useCallback(
-    (userMessageId: string): void => {
-      if (!snapshot) return
-      settleInitialTail()
-      cancelPrepend()
-      dismissCommentNavigation()
-      gapRestoreRef.current = undefined
-      setRestorationPlan(undefined)
-      setRestorationReport(undefined)
-      if (!isProjectionHighlightOwned()) {
-        const currentSelection = window.getSelection()
-        if (transcriptRef.current?.contains(currentSelection?.anchorNode ?? null)) {
-          currentSelection?.removeAllRanges()
-        }
-        setSelectionMessageIds([])
-      }
-      stickToBottomRef.current = false
-      scrollGestureRef.current.clear()
-      historyReadDirectionRef.current = {
-        mode: 'around',
-        messageId: userMessageId,
-        historicalSource: false,
-      }
-      protectReading(userMessageId)
-      setRequestedResponse({
-        id: userMessageId,
-        generation: ++responseNavGenerationRef.current,
-        pulse: true,
-        exitHistoricalSource: Boolean(history.window?.sourceMessageId),
-      })
-      setRestorationMessageIds([userMessageId])
-      void history.ensureMessage(userMessageId, { historicalSource: false })
-    },
-    [cancelPrepend, dismissCommentNavigation, history, protectReading, settleInitialTail, snapshot],
-  )
+    enterReadingMode({ clearGesture: true })
+  }, [enterReadingMode])
 
   const handleInputHeightDelta = useCallback(
     (delta: number): void => {
-      if (!visible || !stickToBottomRef.current || hasProtectedSelection()) return
+      if (!visible || !isFollowTailMode(scrollModeRef.current) || hasProtectedSelection()) return
       const selection = window.getSelection()
       if (
         selection &&
@@ -2227,8 +1584,10 @@ export function useConversationTranscriptVirtualizer(
   const handleTranscriptPointerDown = useCallback(
     (event: PointerEvent<HTMLElement>): void => {
       settleInitialTail()
-      cancelTargetConvergence()
-      scrollKeyStartRef.current = false
+      const current = scrollModeRef.current
+      if (current.kind === 'reading' && current.suppressAboveFoldForHomeKey) {
+        scrollModeRef.current = { ...current, suppressAboveFoldForHomeKey: false }
+      }
       const scrollbar =
         event.target instanceof Element ? event.target.closest('.os-scrollbar') : null
       const isOwnScrollbar = scrollbar !== null && scrollbar.parentElement === event.currentTarget
@@ -2245,15 +1604,31 @@ export function useConversationTranscriptVirtualizer(
       } else if (event.button === 1) {
         scrollGestureRef.current.beginMiddleClickAutoscroll()
       } else {
+        // Plain left-click on transcript text only cancels active rAF convergence, keeping any
+        // in-flight requestedResponse navigation (e.g. Turn Timeline IPC) alive.
+        if (current.kind === 'target_converge' && !current.requestedResponse) {
+          transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcriptRef.current)))
+        }
         scrollGestureRef.current.clear()
         if (event.button === 0) isPointerSelectingRef.current = true
         return
+      }
+      if (current.kind === 'target_converge') {
+        transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcriptRef.current)), {
+          notifyRender: Boolean(current.requestedResponse),
+        })
       }
       cancelPrepend()
       clearGapRestore()
       scrollFenceRef.current.clear()
     },
-    [cancelPrepend, cancelTargetConvergence, clearGapRestore, settleInitialTail],
+    [
+      cancelPrepend,
+      clearGapRestore,
+      readLiveReadingAnchor,
+      settleInitialTail,
+      transitionScrollMode,
+    ],
   )
 
   const handleTranscriptWheel = useCallback(
@@ -2266,26 +1641,23 @@ export function useConversationTranscriptVirtualizer(
         return
       }
       settleInitialTail()
-      cancelTargetConvergence()
-      clearGapRestore()
-      scrollKeyStartRef.current = false
       scrollFenceRef.current.clear()
       if (event.deltaY < 0) {
-        exitStickToBottomForReading()
+        enterReadingMode({ preserveCompensations: true })
         scrollGestureRef.current.recordWheel('older')
         maybePrefetchHistory(transcript, 'older')
       } else if (event.deltaY > 0) {
+        const current = scrollModeRef.current
+        if (current.kind === 'target_converge' || activeGapRestore(current)) {
+          enterReadingMode()
+        } else if (current.kind === 'reading' && current.suppressAboveFoldForHomeKey) {
+          scrollModeRef.current = { ...current, suppressAboveFoldForHomeKey: false }
+        }
         scrollGestureRef.current.recordWheel('newer')
         maybePrefetchHistory(transcript, 'newer')
       }
     },
-    [
-      cancelTargetConvergence,
-      clearGapRestore,
-      exitStickToBottomForReading,
-      maybePrefetchHistory,
-      settleInitialTail,
-    ],
+    [enterReadingMode, maybePrefetchHistory, settleInitialTail],
   )
 
   const handleTranscriptKeyDown = useCallback(
@@ -2294,29 +1666,31 @@ export function useConversationTranscriptVirtualizer(
       const keyDir = classifyTranscriptScrollKey(event.key, event.shiftKey)
       if (!keyDir) return
       settleInitialTail()
-      cancelTargetConvergence()
-      clearGapRestore()
       scrollFenceRef.current.clear()
-      scrollKeyStartRef.current = event.key === 'Home'
       const transcript = transcriptRef.current ?? event.currentTarget
       if (event.key === 'End' && hasNewerHistory) {
         event.preventDefault()
         void loadLatest()
         return
       }
-      if (keyDir === 'older') exitStickToBottomForReading()
+      if (keyDir === 'older') {
+        enterReadingMode(
+          event.key === 'Home'
+            ? { suppressAboveFoldForHomeKey: true }
+            : { preserveCompensations: true },
+        )
+      } else {
+        const current = scrollModeRef.current
+        if (current.kind === 'target_converge' || activeGapRestore(current)) {
+          enterReadingMode()
+        } else if (current.kind === 'reading' && current.suppressAboveFoldForHomeKey) {
+          scrollModeRef.current = { ...current, suppressAboveFoldForHomeKey: false }
+        }
+      }
       scrollGestureRef.current.recordKey(keyDir)
       maybePrefetchHistory(transcript, keyDir)
     },
-    [
-      cancelTargetConvergence,
-      clearGapRestore,
-      exitStickToBottomForReading,
-      hasNewerHistory,
-      loadLatest,
-      maybePrefetchHistory,
-      settleInitialTail,
-    ],
+    [enterReadingMode, hasNewerHistory, loadLatest, maybePrefetchHistory, settleInitialTail],
   )
 
   const handleTranscriptScroll = useCallback(
@@ -2337,18 +1711,30 @@ export function useConversationTranscriptVirtualizer(
 
       if (!isProgrammatic) {
         if (scrollingUp && scrollGestureRef.current.admitScroll('older')) {
-          exitStickToBottomForReading()
+          enterReadingMode({
+            preserveCompensations: true,
+            suppressAboveFoldForHomeKey:
+              scrollModeRef.current.kind === 'reading'
+                ? scrollModeRef.current.suppressAboveFoldForHomeKey
+                : false,
+          })
           maybePrefetchHistory(element, 'older')
         } else if (scrollingDown && scrollGestureRef.current.admitScroll('newer')) {
-          scrollKeyStartRef.current = false
           if (!hasNewerHistory && distanceFromBottom <= TRANSCRIPT_BOTTOM_STICK_EPSILON_PX) {
-            enterStickToBottom()
+            enterFollowTail()
+          } else {
+            const current = scrollModeRef.current
+            if (current.kind === 'target_converge') {
+              enterReadingMode()
+            } else if (current.kind === 'reading' && current.suppressAboveFoldForHomeKey) {
+              scrollModeRef.current = { ...current, suppressAboveFoldForHomeKey: false }
+            }
           }
           maybePrefetchHistory(element, 'newer')
         }
       }
 
-      if (stickToBottomRef.current && !hasProtectedSelection()) {
+      if (isFollowTailMode(scrollModeRef.current) && !hasProtectedSelection()) {
         protectReading(undefined)
       }
 
@@ -2357,7 +1743,9 @@ export function useConversationTranscriptVirtualizer(
         (element.clientHeight || 600) * 0.85,
       )
       const nextScrolledAway =
-        !hasNewerHistory && !stickToBottomRef.current && distanceFromBottom > scrollAwayThreshold
+        !hasNewerHistory &&
+        !isFollowTailMode(scrollModeRef.current) &&
+        distanceFromBottom > scrollAwayThreshold
       setScrolledAwayFromBottom((prev) => (prev === nextScrolledAway ? prev : nextScrolledAway))
 
       const nextEdge: 'top' | 'bottom' | undefined =
@@ -2368,25 +1756,23 @@ export function useConversationTranscriptVirtualizer(
             : undefined
       setNearLoadingEdge((prev) => (prev === nextEdge ? prev : nextEdge))
 
-      if (
-        !stickToBottomRef.current &&
-        !pendingSlideRef.current &&
-        !prependAnchorRef.current?.passes
-      ) {
-        captureLiveReadingAnchor(element)
+      const mode = scrollModeRef.current
+      if (mode.kind === 'reading') {
+        const nextAnchor = readLiveReadingAnchor(element)
+        if (nextAnchor) scrollModeRef.current = { ...mode, liveAnchor: nextAnchor }
       }
       syncActiveTimelineAnchor(element)
     },
     [
-      captureLiveReadingAnchor,
       clearOffscreenOrdinarySelection,
-      enterStickToBottom,
-      exitStickToBottomForReading,
+      enterFollowTail,
+      enterReadingMode,
       hasNewerHistory,
       hasOlderHistory,
       hasProtectedSelection,
       maybePrefetchHistory,
       protectReading,
+      readLiveReadingAnchor,
       syncActiveTimelineAnchor,
     ],
   )
@@ -2418,29 +1804,6 @@ export function useConversationTranscriptVirtualizer(
     loadOlder,
     viewSavedResponse,
   ])
-
-  const timelineBindings = useMemo<ConversationTimelineBindings>(
-    () => ({
-      isSideChat,
-      visible,
-      snapshot,
-      history,
-      hasNewerHistory,
-      activeAnchor: activeTimelineAnchor,
-      transcriptRef,
-      transcriptContentRef,
-      onJumpToTurn: jumpToTimelineTurn,
-    }),
-    [
-      activeTimelineAnchor,
-      hasNewerHistory,
-      history,
-      isSideChat,
-      jumpToTimelineTurn,
-      snapshot,
-      visible,
-    ],
-  )
 
   return {
     transcriptRef,
