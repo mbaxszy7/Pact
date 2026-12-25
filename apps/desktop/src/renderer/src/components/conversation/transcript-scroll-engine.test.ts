@@ -21,11 +21,24 @@ import {
   isNestedScrollableConsumingWheel,
   ProgrammaticScrollFence,
   shouldCompensateItemSizeChange,
-  syncVirtualizerToDomScrollTop,
   TranscriptHeightCache,
+  TranscriptVirtualOffsetBridge,
   transcriptWidthBucket,
   UserScrollGestureTracker,
 } from './transcript-scroll-engine'
+import {
+  activeGapRestore,
+  activeRequestedResponse,
+  createAnchorRestoreMode,
+  createFollowTailMode,
+  createReadingMode,
+  createTargetConvergeMode,
+  currentLiveAnchor,
+  executeWindowSlideRestorePass,
+  getItemSizeSuppressionFlags,
+  isFollowTailMode,
+  stripGapRestoreSelection,
+} from './transcript-scroll-mode'
 
 const sessionId = crypto.randomUUID()
 const now = '2026-12-23T08:00:00.000Z'
@@ -323,27 +336,7 @@ describe('transcript-scroll-engine', () => {
     ).toBe(false)
   })
 
-  it('syncs virtualizer offset to live DOM scrollTop and clears stale _clampedAdjustment/scrollState', () => {
-    const fakeVirtualizer = {
-      scrollOffset: 0 as number | null,
-      scrollAdjustments: -320,
-      _clampedAdjustment: { target: 9000, maxAtWrite: 8000 } as unknown,
-      _intendedScrollOffset: 9000 as number | null,
-      scrollState: { behavior: 'smooth' } as unknown,
-    }
-    syncVirtualizerToDomScrollTop(fakeVirtualizer, 4200)
-    expect(fakeVirtualizer.scrollOffset).toBe(4200)
-    expect(fakeVirtualizer.scrollAdjustments).toBe(0)
-    expect(Reflect.get(fakeVirtualizer, '_clampedAdjustment')).not.toBeNull()
-
-    syncVirtualizerToDomScrollTop(fakeVirtualizer, 6100, { clearClampedAndScrollState: true })
-    expect(fakeVirtualizer.scrollOffset).toBe(6100)
-    expect(Reflect.get(fakeVirtualizer, '_clampedAdjustment')).toBeNull()
-    expect(Reflect.get(fakeVirtualizer, '_intendedScrollOffset')).toBeNull()
-    expect(fakeVirtualizer.scrollState).toBeNull()
-  })
-
-  it('notifies a real @tanstack/virtual-core Virtualizer immediately on writeScrollTop-style sync without 150ms stall under 50ms repeated writes', () => {
+  it('syncs render offset and notifies a real @tanstack/virtual-core Virtualizer via TranscriptVirtualOffsetBridge without 150ms stall, private field hacks, or scrollState.index loops', () => {
     vi.useFakeTimers()
     try {
       const scroller = document.createElement('div')
@@ -351,6 +344,8 @@ describe('transcript-scroll-engine', () => {
         scrollHeight: { configurable: true, value: 10_000 },
         clientHeight: { configurable: true, value: 600 },
       })
+      const bridge = new TranscriptVirtualOffsetBridge<HTMLElement, HTMLElement>()
+      const fence = new ProgrammaticScrollFence()
       const onChangeCalls: number[] = []
       const virtualizer = new Virtualizer<HTMLElement, HTMLElement>({
         count: 100,
@@ -361,45 +356,84 @@ describe('transcript-scroll-engine', () => {
           cb({ width: 800, height: 600 })
           return () => undefined
         },
-        observeElementOffset: (inst, cb) => {
-          const el = inst.scrollElement
-          if (!el) return () => undefined
-          const onScroll = () => cb(el.scrollTop, true)
-          cb(el.scrollTop, false)
-          el.addEventListener('scroll', onScroll)
-          return () => el.removeEventListener('scroll', onScroll)
+        observeElementOffset: bridge.observeElementOffset,
+        scrollToFn: (offset, { adjustments }, instance) => {
+          if (!instance.scrollElement) return
+          instance.scrollElement.scrollTop = offset + (adjustments ?? 0)
         },
-        scrollToFn: () => undefined,
         onChange: (inst) => {
           onChangeCalls.push(inst.getVirtualItems()[0]?.index ?? -1)
         },
       })
       const didMount: unknown = Reflect.get(virtualizer, '_didMount')
       const willUpdate: unknown = Reflect.get(virtualizer, '_willUpdate')
-      const cleanup: unknown =
+      const unmountVirtualizer: unknown =
         typeof didMount === 'function' ? Reflect.apply(didMount, virtualizer, []) : undefined
       if (typeof willUpdate === 'function') Reflect.apply(willUpdate, virtualizer, [])
       expect(virtualizer.getVirtualItems()[0]?.index).toBe(0)
 
-      // Repeated imperative writes spaced 50ms apart (< 150ms debounce) must immediately update
-      // rendered range via notify: true instead of starving behind observeElementOffset's guard.
+      // Render-phase offset sync updates public scrollOffset / scrollAdjustments without onChange.
+      const beforeRenderSync = onChangeCalls.length
+      virtualizer.scrollAdjustments = -120
+      bridge.syncRenderOffset(virtualizer, 1200)
+      expect(virtualizer.scrollOffset).toBe(1200)
+      expect(virtualizer.scrollAdjustments).toBe(0)
+      expect(onChangeCalls.length).toBe(beforeRenderSync)
+
+      // Repeated imperative writeScrollTop calls spaced 50ms apart (< 150ms debounce) must
+      // immediately update rendered range via the public observeElementOffset callback.
       for (const [targetTop, expectedMinIndex] of [
         [2500, 20],
         [5200, 48],
         [8600, 80],
       ] as const) {
         const prevCalls = onChangeCalls.length
-        scroller.scrollTop = targetTop
-        syncVirtualizerToDomScrollTop(virtualizer, scroller.scrollTop, {
-          clearClampedAndScrollState: true,
-          notify: true,
-        })
+        const written = bridge.writeScrollTop(scroller, targetTop, virtualizer, fence)
+        expect(written).toBe(targetTop)
         scroller.dispatchEvent(new Event('scroll'))
         expect(onChangeCalls.length).toBeGreaterThan(prevCalls)
         expect(virtualizer.getVirtualItems()[0]?.index).toBeGreaterThanOrEqual(expectedMinIndex)
+        expect(Reflect.get(virtualizer, '_intendedScrollOffset')).toBeNull()
         vi.advanceTimersByTime(50)
       }
-      if (typeof cleanup === 'function') Reflect.apply(cleanup, undefined, [])
+
+      // scrollToIndex writes DOM scrollTop directly so scrollState remains null with zero reconcile rAFs.
+      bridge.scrollToIndex(scroller, virtualizer, fence, 40, 100, { align: 'start' })
+      expect(scroller.scrollTop).toBe(4000)
+      expect(virtualizer.scrollOffset).toBe(4000)
+      expect(Reflect.get(virtualizer, 'scrollState')).toBeNull()
+      bridge.writeScrollTop(scroller, 4300, virtualizer, fence)
+      expect(scroller.scrollTop).toBe(4300)
+      expect(Reflect.get(virtualizer, 'scrollState')).toBeNull()
+
+      // Instant scrollToOffset followed synchronously by writeScrollTop aligns lastTargetOffset
+      // so Frame-1 reconcileScroll clears scrollState = null instead of polling for 5000ms.
+      bridge.scrollToOffset(scroller, virtualizer, fence, 3000.6)
+      bridge.writeScrollTop(scroller, 3400, virtualizer, fence)
+      vi.advanceTimersByTime(32)
+      expect(scroller.scrollTop).toBe(3400)
+      expect(Reflect.get(virtualizer, 'scrollState')).toBeNull()
+
+      // Clamped item-size adjustment handled by returning false never populates _clampedAdjustment.
+      scroller.scrollTop = 9350
+      bridge.notifyAuthoritativeOffset(virtualizer, 9350)
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (_item, delta, instance) => {
+        bridge.syncRenderOffset(instance, scroller.scrollTop)
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+        if (scroller.scrollTop + delta > maxScroll) {
+          scroller.scrollTop = maxScroll
+          bridge.syncRenderOffset(instance, scroller.scrollTop)
+          return false
+        }
+        return true
+      }
+      virtualizer.resizeItem(90, 260)
+      expect(scroller.scrollTop).toBe(9400)
+      expect(Reflect.get(virtualizer, '_clampedAdjustment')).toBeNull()
+
+      if (typeof unmountVirtualizer === 'function') {
+        Reflect.apply(unmountVirtualizer, undefined, [])
+      }
     } finally {
       vi.useRealTimers()
     }
@@ -516,6 +550,109 @@ describe('transcript-scroll-engine', () => {
     expect(stale?.nextScrollOffset).toBe(4800)
     expect(stale?.pendingSlide?.rowKey).toBe('')
     expect(stale?.pendingSlide?.fallbackTargetScrollTop).toBe(4800)
+  })
+
+  it('enforces mutually exclusive TranscriptScrollMode invariants, item-size suppression flags, and selection stripping', () => {
+    const follow = createFollowTailMode()
+    expect(isFollowTailMode(follow)).toBe(true)
+    expect(getItemSizeSuppressionFlags(follow, false)).toEqual({
+      stickToBottom: true,
+      suppressForHomeKey: false,
+      suppressForPendingSlide: false,
+      suppressForPrependCommit: false,
+      suppressForGapRestore: false,
+    })
+
+    const anchor = {
+      rowKey: 'message:5',
+      messageId: 'm5',
+      rowIndex: 5,
+      offsetFromViewportTop: 32,
+      clientTop: 132,
+      capturedAtScrollTop: 500,
+    }
+    const homeReading = createReadingMode(anchor, true)
+    expect(isFollowTailMode(homeReading)).toBe(false)
+    expect(currentLiveAnchor(homeReading)).toEqual(anchor)
+    expect(getItemSizeSuppressionFlags(homeReading, false).suppressForHomeKey).toBe(true)
+    expect(getItemSizeSuppressionFlags(homeReading, true).suppressForPrependCommit).toBe(true)
+
+    const gapMode = createAnchorRestoreMode(
+      {
+        kind: 'gap_or_visibility',
+        restore: {
+          messageId: 'm5',
+          top: 132,
+          attempts: 1,
+          selection: { messageId: 'm5', startOffset: 2, endOffset: 10 },
+        },
+      },
+      anchor,
+    )
+    expect(getItemSizeSuppressionFlags(gapMode, false).suppressForGapRestore).toBe(true)
+    expect(activeGapRestore(gapMode)?.selection?.endOffset).toBe(10)
+
+    const stripped = stripGapRestoreSelection(gapMode)
+    expect(stripped?.restoreMessageId).toBe('m5')
+    expect(activeGapRestore(stripped!.nextMode)?.selection).toBeUndefined()
+    expect(activeGapRestore(stripped!.nextMode)?.top).toBe(132)
+    expect(currentLiveAnchor(stripped!.nextMode)).toEqual(anchor)
+
+    const converge = createTargetConvergeMode(7, {
+      requestedResponse: { id: 'm9', generation: 7, pulse: true },
+    })
+    expect(activeRequestedResponse(converge)).toEqual({ id: 'm9', generation: 7, pulse: true })
+    expect(activeGapRestore(converge)).toBeUndefined()
+    expect(isFollowTailMode(converge)).toBe(false)
+  })
+
+  it('executes window_slide AnchorRestoreTransaction fallback cleanly when anchor is unmounted', () => {
+    const scroller = document.createElement('div')
+    const list = document.createElement('ol')
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 4000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+    scroller.scrollTop = 1200
+    const bridge = new TranscriptVirtualOffsetBridge()
+    const virtualizer = new Virtualizer<HTMLElement, Element>({
+      count: 10,
+      getScrollElement: () => scroller,
+      estimateSize: () => 100,
+      observeElementRect: (_inst, cb) => {
+        cb({ width: 800, height: 600 })
+        return () => undefined
+      },
+      observeElementOffset: bridge.observeElementOffset,
+      scrollToFn: () => undefined,
+    })
+    const written: number[] = []
+    let finished = false
+    executeWindowSlideRestorePass({
+      pending: {
+        rowKey: '',
+        expectedClientTop: 0,
+        expectedOffsetFromViewportTop: 0,
+        fallbackTargetScrollTop: 1450,
+      },
+      list,
+      transcript: scroller,
+      virtualizer,
+      renderedVirtualRows: [],
+      messageRefs: new Map(),
+      writeScrollTop: (_el, nextTop) => {
+        written.push(nextTop)
+      },
+      onContinuePass: () => {
+        throw new Error('Fallback window slide should finish in one pass.')
+      },
+      onFinish: () => {
+        finished = true
+      },
+      isCurrentPending: () => false,
+    })
+    expect(finished).toBe(true)
+    expect(written).toEqual([1450])
   })
 })
 

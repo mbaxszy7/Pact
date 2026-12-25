@@ -1,0 +1,907 @@
+import { expect, type ElectronApplication, type Page } from '@playwright/test'
+import { createHash, randomUUID } from 'node:crypto'
+import { resolve } from 'node:path'
+
+import {
+  defaultBuiltInAdvisorRole,
+  type DesktopBridge,
+} from '../../../packages/contracts/src/index.js'
+import { PactDatabase } from '../../../packages/persistence/src/index.js'
+import {
+  agentRunActivities,
+  agentRuns,
+  anchoredComments,
+  conversationMessages,
+} from '../../../packages/persistence/src/schema/index.js'
+import { quitPact } from '../native-quit.js'
+import { createRuntimeFixture, test, type RuntimeFixture } from '../runtime-fixture.js'
+
+const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
+const createdAt = '2026-09-26T00:00:00.000Z'
+
+async function setContentSize(
+  electronApp: ElectronApplication,
+  window: Page,
+  width: number,
+  height: number,
+): Promise<void> {
+  await electronApp.evaluate(
+    ({ BrowserWindow }, size) => {
+      const mainWindow = BrowserWindow.getAllWindows().at(0)
+      if (!mainWindow) throw new Error('Main Electron window was not available.')
+      mainWindow.setContentSize(size.width, size.height)
+    },
+    { width, height },
+  )
+  await expect
+    .poll(() => window.evaluate(() => [globalThis.innerWidth, globalThis.innerHeight]))
+    .toEqual([width, height])
+}
+
+async function waitFrames(window: Page, count = 2): Promise<void> {
+  await window.evaluate(
+    (frames) =>
+      new Promise<void>((resolveFrames) => {
+        let remaining = frames
+        const step = () => {
+          remaining -= 1
+          if (remaining <= 0) resolveFrames()
+          else requestAnimationFrame(step)
+        }
+        requestAnimationFrame(step)
+      }),
+    count,
+  )
+}
+
+async function readScrollMetrics(window: Page): Promise<{
+  scrollTop: number
+  scrollHeight: number
+  clientHeight: number
+  distanceFromBottom: number
+}> {
+  return window.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+    return {
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      distanceFromBottom: Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight),
+    }
+  })
+}
+
+async function seedMessagesSession(
+  fixture: RuntimeFixture,
+  options: {
+    readonly projectName: string
+    readonly projectDirName: string
+    readonly sessions: ReadonlyArray<{
+      readonly title: string
+      readonly count: number
+      readonly contentFor: (sequence: number) => string
+      readonly commentOnSequence?: number | undefined
+      readonly workLogSequence?: number | undefined
+    }>
+  },
+): Promise<{
+  readonly sessions: ReadonlyArray<{
+    readonly sessionId: string
+    readonly title: string
+    readonly messageIds: readonly string[]
+  }>
+}> {
+  const database = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+  const projectId = randomUUID()
+  const directoryPath = await fixture.createProjectDirectory(options.projectDirName)
+  const seededSessions: Array<{
+    readonly sessionId: string
+    readonly title: string
+    readonly messageIds: readonly string[]
+  }> = []
+  try {
+    database.projectCatalogRepository.add({
+      id: projectId,
+      name: options.projectName,
+      directoryPath,
+      kind: 'git',
+      createdAt,
+    })
+    for (const spec of options.sessions) {
+      const sessionId = randomUUID()
+      database.sessionRepository.create(
+        { id: sessionId, projectId, title: spec.title, createdAt },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      const messageIds = Array.from({ length: spec.count }, () => randomUUID())
+      const workLogRunId = spec.workLogSequence !== undefined ? randomUUID() : undefined
+      if (workLogRunId && spec.workLogSequence !== undefined) {
+        const userIdx = Math.max(0, spec.workLogSequence - 1)
+        database.drizzle
+          .insert(agentRuns)
+          .values({
+            id: workLogRunId,
+            sessionId,
+            userMessageId: messageIds[userIdx]!,
+            agentId: 'codex',
+            contextMode: 'incremental_handoff',
+            status: 'completed',
+            attemptCount: 1,
+            settingsRevision: 1,
+            model: 'gpt-5.6-sol',
+            effort: 'high',
+            createdAt,
+            updatedAt: createdAt,
+          })
+          .run()
+      }
+      const rows = messageIds.map((id, sequence) => {
+        const role = sequence % 2 === 0 ? ('user' as const) : ('assistant' as const)
+        const attachWorkLog =
+          workLogRunId !== undefined &&
+          spec.workLogSequence !== undefined &&
+          (sequence === spec.workLogSequence || sequence === Math.max(0, spec.workLogSequence - 1))
+        return {
+          id,
+          sessionId,
+          ...(attachWorkLog ? { runId: workLogRunId } : {}),
+          role,
+          ...(role === 'assistant' ? { agentId: 'codex' as const } : {}),
+          content: spec.contentFor(sequence),
+          contentRevision: 0,
+          state: 'complete' as const,
+          sequence,
+          createdAt,
+          updatedAt: createdAt,
+        }
+      })
+      database.drizzle.transaction((tx) => {
+        for (let offset = 0; offset < rows.length; offset += 50) {
+          tx.insert(conversationMessages)
+            .values(rows.slice(offset, offset + 50))
+            .run()
+        }
+      })
+      if (workLogRunId) {
+        database.drizzle
+          .insert(agentRunActivities)
+          .values(
+            Array.from({ length: 50 }, (_, sequence) => ({
+              id: randomUUID(),
+              sessionId,
+              runId: workLogRunId,
+              agentId: 'codex' as const,
+              nativeId: `extreme-step-${sequence}`,
+              kind: 'reasoning' as const,
+              title: `Step ${sequence + 1}`,
+              detail: `Expanded reasoning detail for step ${sequence + 1}.\n`.repeat(3),
+              detailRevision: 0,
+              status: 'completed' as const,
+              sequence,
+              createdAt,
+              updatedAt: createdAt,
+            })),
+          )
+          .run()
+      }
+      if (spec.commentOnSequence !== undefined) {
+        const sourceId = messageIds[spec.commentOnSequence]!
+        const sourceContent = rows[spec.commentOnSequence]!.content
+        const sentWithId = messageIds[spec.count - 2]!
+        database.drizzle
+          .insert(anchoredComments)
+          .values({
+            id: randomUUID(),
+            sessionId,
+            body: `Comment on ${spec.commentOnSequence}`,
+            anchorJson: JSON.stringify({
+              type: 'message',
+              messageId: sourceId,
+              contentHash: createHash('sha256').update(sourceContent).digest('hex'),
+              textBasis: 'markdown-visible-v2',
+              startOffset: 0,
+              endOffset: sourceContent.length,
+              quote: sourceContent,
+            }),
+            createdAt,
+            updatedAt: createdAt,
+            sentWithMessageId: sentWithId,
+            position: 0,
+          })
+          .run()
+      }
+      seededSessions.push({ sessionId, title: spec.title, messageIds })
+    }
+  } finally {
+    database.close()
+  }
+  return { sessions: seededSessions }
+}
+
+test('E1 + E7: Turn Timeline cross-page convergence, mid-convergence wheel cancellation, pinned Comment A3 guard, and submit from deep history', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'retry_progress',
+  })
+  const seeded = await seedMessagesSession(fixture, {
+    projectName: 'Timeline Extreme Project',
+    projectDirName: 'timeline-extreme-project',
+    sessions: [
+      {
+        title: 'Timeline & Deep History Session',
+        count: 300,
+        commentOnSequence: 50,
+        contentFor: (seq) => {
+          if (seq === 50) return 'History message 50'
+          if (seq % 2 === 0) return `Timeline turn prompt ${seq / 2}`
+          if (seq >= 153 && seq <= 167 && seq % 2 === 1) {
+            return `[Overestimated summary ${seq}](https://example.com/${'segment/'.repeat(450)})`
+          }
+          return `Assistant answer for turn ${(seq - 1) / 2}`
+        },
+      },
+    ],
+  })
+  const app = await fixture.launch()
+  try {
+    const window = await app.firstWindow()
+    await setContentSize(app, window, 1440, 920)
+    await window.getByRole('button', { name: seeded.sessions[0]!.title, exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    const timeline = window.locator('[data-pact-turn-timeline]')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+    await expect(timeline).toHaveAttribute('data-fits', 'true')
+
+    // Jump to pinned historical Comment source at seq 50.
+    await window
+      .getByRole('button', { name: '“History message 50” Comment on 50', exact: true })
+      .click()
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '50')
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toBeVisible()
+
+    // E7: Clear selection and scroll to bottom of the pinned source window; A3 guard prevents runaway loadNewer loops.
+    await window.evaluate(() => globalThis.getSelection()?.removeAllRanges())
+    const readsBefore = await window.evaluate(async () => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const res = await bridge.getRuntimeHealth()
+      return res.ok && res.value.conversation ? res.value.conversation.completeReads : 0
+    })
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: 600, bubbles: true }))
+      el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    await window.waitForTimeout(450)
+    await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    const readsAfter = await window.evaluate(async () => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const res = await bridge.getRuntimeHealth()
+      return res.ok && res.value.conversation ? res.value.conversation.completeReads : 0
+    })
+    expect(readsAfter - readsBefore).toBeLessThanOrEqual(2)
+
+    // E1: Click Turn Timeline dot for turn 80 (seq 160, surrounded by overestimated unmeasured rows).
+    const targetMessageId = seeded.sessions[0]!.messageIds[160]!
+    const targetDot = window.getByRole('button', { name: /Timeline turn prompt 80/u })
+    await expect(targetDot).toBeVisible()
+    await targetDot.click()
+
+    const targetRow = window.locator(`[data-pact-message-id="${targetMessageId}"]`)
+    await expect(targetRow).toHaveCount(1)
+    await expect(targetRow).toHaveAttribute('data-pact-comment-pulse', 'true')
+    await expect
+      .poll(() =>
+        window.evaluate((id) => {
+          const vp = document.querySelector<HTMLElement>('[data-pact-transcript]')
+          const el = document.querySelector<HTMLElement>(`[data-pact-message-id="${id}"]`)
+          if (!vp || !el) return Number.POSITIVE_INFINITY
+          return Math.abs(el.getBoundingClientRect().top - vp.getBoundingClientRect().top - 28)
+        }, targetMessageId),
+      )
+      .toBeLessThanOrEqual(6)
+    await expect(targetDot).toHaveAttribute('data-active', 'true')
+
+    // E1: Mid-convergence user wheel immediately cancels target convergence (does not yank back).
+    const earlierDot = window.getByRole('button', { name: /Timeline turn prompt 75/u })
+    await earlierDot.click()
+    await waitFrames(window, 1)
+    const userTargetTop = await transcript.evaluate((el) => {
+      const next = Math.min(Math.max(0, el.scrollHeight - el.clientHeight), el.scrollTop + 420)
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: 420, bubbles: true }))
+      el.scrollTop = next
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      return el.scrollTop
+    })
+    await waitFrames(window, 6)
+    const afterWheelMetrics = await readScrollMetrics(window)
+    expect(Math.abs(afterWheelMetrics.scrollTop - userTargetTop)).toBeLessThanOrEqual(80)
+
+    // E7: Submitting a prompt directly from a deep historical window retires history and lands at live tail.
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toBeVisible()
+    const composer = window.getByRole('combobox', { name: 'Message', exact: true })
+    await composer.fill('Submit from deep history.')
+    await composer.press('Enter')
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toHaveCount(0)
+    await expect(window.getByText('Submit from deep history.', { exact: true })).toBeVisible({
+      timeout: 10_000,
+    })
+    await expect(window.getByText('Bounded lifecycle response.', { exact: true })).toBeVisible({
+      timeout: 15_000,
+    })
+    const finalMetrics = await readScrollMetrics(window)
+    expect(finalMetrics.distanceFromBottom).toBeLessThan(400)
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('E2 + E6: Active pointer-drag offscreen selection pinning, 100-message protected-selection eviction lock, and rapid Session A <-> Session B switching during live streaming', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'background_stream',
+  })
+  const seeded = await seedMessagesSession(fixture, {
+    projectName: 'Selection & Switch Project',
+    projectDirName: 'selection-switch-project',
+    sessions: [
+      {
+        title: 'Session A History',
+        count: 150,
+        contentFor: (seq) => `Session A record ${seq} selectable body text`,
+      },
+      {
+        title: 'Session B Live',
+        count: 120,
+        contentFor: (seq) => `Session B record ${seq} baseline text`,
+      },
+    ],
+  })
+  const app = await fixture.launch()
+  try {
+    const window = await app.firstWindow()
+    await window.getByRole('button', { name: 'Session A History', exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+
+    // Load 4 older pages in Session A so resident window is 25..124 (100 messages).
+    for (let page = 0; page < 4; page += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait sequentially for each bounded page commit.
+      await transcript.evaluate((el) => {
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+        el.scrollTop = 0
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Confirm oldest sequence shifted by 25.
+      await expect(virtualTranscript).toHaveAttribute(
+        'data-pact-oldest-sequence',
+        String(150 - 25 * (page + 2)),
+      )
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Confirm page settled before next request.
+      await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    }
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '100')
+
+    // Park near seq 45 and start an active pointer-drag selection (pointerdown without pointerup).
+    await transcript.evaluate((el) => {
+      el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) * 0.2)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await waitFrames(window, 2)
+    const selected = await window.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      const vp = scroller.getBoundingClientRect()
+      const row = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')].find(
+        (candidate) => {
+          const rect = candidate.getBoundingClientRect()
+          return rect.top >= vp.top && rect.bottom <= vp.bottom
+        },
+      )!
+      const content = row.querySelector<HTMLElement>('[data-pact-message-content]')!
+      content.dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }))
+      const range = document.createRange()
+      range.selectNodeContents(content)
+      const selection = globalThis.getSelection()!
+      selection.removeAllRanges()
+      selection.addRange(range)
+      document.dispatchEvent(new Event('selectionchange'))
+      return {
+        id: row.dataset.pactMessageId!,
+        quote: selection.toString(),
+        startTop: scroller.scrollTop,
+      }
+    })
+    expect(selected.quote.length).toBeGreaterThan(5)
+    await waitFrames(window, 2)
+
+    // E2: Scroll downward 2.5x viewport WHILE pointer is still down -> row stays pinned and selection intact!
+    await transcript.evaluate((el) => {
+      const delta = Math.max(1500, Math.ceil(el.clientHeight * 2.5))
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: delta, bubbles: true }))
+      el.scrollTop = Math.min(Math.max(0, el.scrollHeight - el.clientHeight), el.scrollTop + delta)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await waitFrames(window, 2)
+    await expect(window.locator(`[data-pact-message-id="${selected.id}"]`)).toHaveCount(1)
+    expect(await window.evaluate(() => globalThis.getSelection()?.toString())).toBe(selected.quote)
+
+    // Scroll near the top of the 25..124 window, release pointer, then select a top visible row
+    // (which remains visible in viewport at scrollTop = 0) and verify 100-message protected selection
+    // blocks loadOlder eviction while visible!
+    await transcript.evaluate((el) => {
+      globalThis.dispatchEvent(new PointerEvent('pointerup', { button: 0, bubbles: true }))
+      el.scrollTop = 120
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await waitFrames(window, 2)
+    const topSelected = await window.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      const vp = scroller.getBoundingClientRect()
+      const row = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')].find(
+        (candidate) => {
+          const rect = candidate.getBoundingClientRect()
+          return rect.top >= vp.top && rect.bottom <= vp.top + Math.min(360, vp.height * 0.5)
+        },
+      )!
+      const content = row.querySelector<HTMLElement>('[data-pact-message-content]')!
+      const range = document.createRange()
+      range.selectNodeContents(content)
+      const selection = globalThis.getSelection()!
+      selection.removeAllRanges()
+      selection.addRange(range)
+      document.dispatchEvent(new Event('selectionchange'))
+      return { id: row.dataset.pactMessageId!, quote: selection.toString() }
+    })
+    expect(topSelected.quote.length).toBeGreaterThan(5)
+    await waitFrames(window, 2)
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await window.waitForTimeout(350)
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '25')
+    expect(await window.evaluate(() => globalThis.getSelection()?.toString())).toBe(
+      topSelected.quote,
+    )
+
+    // After pointerup, scrolling the ordinary selection completely offscreen disposes it cleanly.
+    await transcript.evaluate((el) => {
+      const delta = Math.max(1800, Math.ceil(el.clientHeight * 3))
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: delta, bubbles: true }))
+      el.scrollTop = Math.min(Math.max(0, el.scrollHeight - el.clientHeight), el.scrollTop + delta)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect.poll(() => window.evaluate(() => globalThis.getSelection()?.toString())).toBe('')
+
+    // E6: Session A stays in older history; switch to Session B, start live stream, rapidly bounce A <-> B.
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toBeVisible()
+    await window.getByRole('button', { name: 'Session B Live', exact: true }).click()
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+    await expect
+      .poll(async () => (await readScrollMetrics(window)).distanceFromBottom)
+      .toBeLessThanOrEqual(48)
+
+    const composer = window.getByRole('combobox', { name: 'Message', exact: true })
+    await composer.fill('Stream in Session B.')
+    await composer.press('Enter')
+    await expect(window.locator('[data-pact-live-activity-toggle]')).toBeVisible({
+      timeout: 10_000,
+    })
+
+    // Rapid bounce Session B -> Session A -> Session B while streaming continues.
+    const sessionAButton = window.locator(
+      `[data-session-menu="${seeded.sessions[0]!.sessionId}"] button[data-nav-primary]`,
+    )
+    const sessionBButton = window.locator(
+      `[data-session-menu="${seeded.sessions[1]!.sessionId}"] button[data-nav-primary]`,
+    )
+    await sessionAButton.click()
+    await waitFrames(window, 2)
+    await sessionBButton.click()
+    await expect(window.getByText('Background result complete.', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+    await expect(window.getByRole('button', { name: 'Jump to latest', exact: true })).toHaveCount(0)
+    await expect(window.getByRole('button', { name: 'Scroll to bottom', exact: true })).toHaveCount(
+      0,
+    )
+    const sessionBMetrics = await readScrollMetrics(window)
+    expect(sessionBMetrics.distanceFromBottom).toBeLessThanOrEqual(48)
+    expect(seeded.sessions[1]!.sessionId).toBeTruthy()
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('E3 + E4 + E5: Nested <pre> wheel isolation during streaming, width resize + Composer growth + Work Log non-overlap, and scrollbar track-click / Home / button Space isolation', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'background_stream',
+  })
+  const wideCodeBlock = [
+    '```ts',
+    ...Array.from(
+      { length: 45 },
+      (_, idx) =>
+        `export const line_${idx} = "${'wide_nested_scrollable_segment_'.repeat(8)}${idx}"`,
+    ),
+    '```',
+  ].join('\n')
+  const seeded = await seedMessagesSession(fixture, {
+    projectName: 'Nested Resize Input Project',
+    projectDirName: 'nested-resize-input-project',
+    sessions: [
+      {
+        title: 'Nested & Resize Session',
+        count: 40,
+        workLogSequence: 25,
+        contentFor: (seq) => {
+          if (seq <= 2) {
+            return `[Top overestimated link ${seq}](https://example.com/${'segment/'.repeat(450)})`
+          }
+          if (seq === 39) return `Inspect this code block:\n\n${wideCodeBlock}`
+          return `Resize fixture message ${seq}\n\n${'Paragraph detail line.\n\n'.repeat((seq % 3) + 1)}`
+        },
+      },
+    ],
+  })
+  const app = await fixture.launch()
+  try {
+    const window = await app.firstWindow()
+    await setContentSize(app, window, 1440, 900)
+    await window.getByRole('button', { name: seeded.sessions[0]!.title, exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+    await expect
+      .poll(async () => (await readScrollMetrics(window)).distanceFromBottom)
+      .toBeLessThanOrEqual(28)
+
+    // E4 (follow_tail): Multi-line Composer growth + dynamic window width resize keep bottom pinned.
+    const composer = window.getByRole('combobox', { name: 'Message', exact: true })
+    await composer.click()
+    for (let line = 0; line < 6; line += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Type multi-line draft sequentially to grow Composer height.
+      await window.keyboard.type(`Draft growth line ${line}`)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Insert newline without submitting.
+      await window.keyboard.press('Shift+Enter')
+    }
+    await setContentSize(app, window, 940, 900)
+    await waitFrames(window, 3)
+    expect((await readScrollMetrics(window)).distanceFromBottom).toBeLessThanOrEqual(28)
+    await setContentSize(app, window, 1280, 900)
+    await waitFrames(window, 3)
+    expect((await readScrollMetrics(window)).distanceFromBottom).toBeLessThanOrEqual(28)
+    await composer.fill('')
+
+    // E3: Nested scrollable <pre> consumes internal vertical & horizontal wheel during live streaming without detaching follow_tail.
+    await composer.fill('Stream below code block.')
+    await composer.press('Enter')
+    await expect(window.locator('[data-pact-live-activity-toggle]')).toBeVisible({
+      timeout: 10_000,
+    })
+
+    const nestedHandled = await window.evaluate(() => {
+      const pre = document.querySelector<HTMLElement>('[data-pact-transcript] pre')
+      const code = pre?.querySelector<HTMLElement>('code') ?? pre
+      if (!pre || !code) return false
+      pre.style.maxHeight = '160px'
+      pre.style.overflowY = 'auto'
+      pre.style.overflowX = 'auto'
+      pre.scrollTop = 80
+      pre.scrollLeft = 0
+      code.dispatchEvent(new WheelEvent('wheel', { deltaY: -30, bubbles: true }))
+      code.dispatchEvent(new WheelEvent('wheel', { deltaX: 60, deltaY: -2, bubbles: true }))
+      return pre.scrollHeight > pre.clientHeight && pre.scrollWidth > pre.clientWidth
+    })
+    expect(nestedHandled).toBe(true)
+    await waitFrames(window, 3)
+    await expect(window.getByRole('button', { name: 'Scroll to bottom', exact: true })).toHaveCount(
+      0,
+    )
+
+    // At <pre> top boundary (scrollTop === 0), upward wheel bubbles and detaches cleanly.
+    await window.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      const pre = scroller.querySelector<HTMLElement>('pre')!
+      const code = pre.querySelector<HTMLElement>('code') ?? pre
+      pre.scrollTop = 0
+      code.dispatchEvent(new WheelEvent('wheel', { deltaY: -180, bubbles: true }))
+      scroller.scrollTop = Math.max(0, scroller.scrollTop - Math.max(850, scroller.clientHeight))
+      scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    const scrollToBottom = window.getByRole('button', { name: 'Scroll to bottom', exact: true })
+    await expect(scrollToBottom).toBeVisible()
+    await scrollToBottom.click()
+    await expect(window.getByText('Background result complete.', { exact: true })).toBeVisible({
+      timeout: 30_000,
+    })
+
+    // E5: OverlayScrollbars track click (pointerdown + immediate pointerup) detaches and stays detached.
+    const beforeTrackTop = (await readScrollMetrics(window)).scrollTop
+    const trackClickPoint = await window.evaluate(() => {
+      const host = document.querySelector<HTMLElement>(
+        '[data-pact-transcript-scroll]',
+      )!.parentElement!
+      const bar = host.querySelector<HTMLElement>(':scope > .os-scrollbar-vertical')!
+      const track = bar.querySelector<HTMLElement>('.os-scrollbar-track')!
+      const handle = bar.querySelector<HTMLElement>('.os-scrollbar-handle')!
+      const trackRect = track.getBoundingClientRect()
+      const handleRect = handle.getBoundingClientRect()
+      return {
+        x: trackRect.left + trackRect.width / 2,
+        y: Math.max(trackRect.top + 12, handleRect.top - 140),
+      }
+    })
+    await window.mouse.click(trackClickPoint.x, trackClickPoint.y)
+    await window.waitForTimeout(350)
+    expect((await readScrollMetrics(window)).scrollTop).toBeLessThan(beforeTrackTop - 80)
+
+    // Load the first page so seq 0..2 (overestimated links) are resident, then press Home.
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '0')
+    await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+
+    // Scroll partway down, then press Home -> must settle at scrollTop <= 4 even across overestimated top rows.
+    await transcript.evaluate((el) => {
+      el.scrollTop = Math.floor((el.scrollHeight - el.clientHeight) * 0.5)
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await waitFrames(window, 2)
+    await transcript.focus()
+    await transcript.press('Home')
+    await expect
+      .poll(async () => (await readScrollMetrics(window)).scrollTop)
+      .toBeLessThanOrEqual(4)
+
+    // E5: Focusing a <button> inside the transcript and pressing Space must not page-scroll the transcript.
+    await transcript.evaluate((el) => {
+      el.scrollTop = 400
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await waitFrames(window, 2)
+    const buttonTopBefore = await window.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      const vp = scroller.getBoundingClientRect()
+      const btn = [...scroller.querySelectorAll<HTMLButtonElement>('article button')].find(
+        (candidate) => {
+          const rect = candidate.getBoundingClientRect()
+          return rect.height > 0 && rect.top >= vp.top + 80 && rect.bottom <= vp.bottom - 80
+        },
+      )
+      if (!btn) throw new Error('Expected centered visible button inside mounted transcript row.')
+      btn.focus({ preventScroll: true })
+      return scroller.scrollTop
+    })
+    await window.keyboard.press('Space')
+    await waitFrames(window, 2)
+    expect(
+      Math.abs((await readScrollMetrics(window)).scrollTop - buttonTopBefore),
+    ).toBeLessThanOrEqual(16)
+
+    // E4 (reading): Expand 50-step Work Log at seq 25 + narrow window width -> zero sibling row overlap.
+    const workLogMessageId = seeded.sessions[0]!.messageIds[25]!
+    const workLogRow = window.locator(`[data-pact-message-id="${workLogMessageId}"]`)
+    for (let step = 0; step < 20; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Scroll until workLogRow mounts.
+      if ((await workLogRow.count()) > 0) break
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Step downward to mount seq 25.
+      await transcript.evaluate((el) => {
+        el.scrollTop = Math.min(Math.max(0, el.scrollHeight - el.clientHeight), el.scrollTop + 420)
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for virtualizer mount.
+      await waitFrames(window, 2)
+    }
+    await expect(workLogRow).toHaveCount(1)
+    const workLogToggle = workLogRow.locator('[data-pact-work-log-segment="0"] > button')
+    await workLogToggle.scrollIntoViewIfNeeded()
+    await workLogToggle.click()
+    await expect(workLogToggle).toHaveAttribute('aria-expanded', 'true')
+    await setContentSize(app, window, 920, 900)
+    await waitFrames(window, 3)
+
+    const overlapCheck = await window.evaluate(() => {
+      const items = [
+        ...document.querySelectorAll<HTMLElement>(
+          '[data-pact-virtual-transcript] > li[data-pact-row-key]',
+        ),
+      ]
+      let maxOverlap = 0
+      for (let i = 1; i < items.length; i += 1) {
+        const prev = items[i - 1]!.getBoundingClientRect()
+        const curr = items[i]!.getBoundingClientRect()
+        if (prev.height > 0 && curr.height > 0) {
+          maxOverlap = Math.max(maxOverlap, prev.bottom - curr.top)
+        }
+      }
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      return { mounted: items.length, maxOverlap, scrollTop: scroller.scrollTop }
+    })
+    expect(overlapCheck.mounted).toBeGreaterThan(2)
+    expect(overlapCheck.maxOverlap).toBeLessThanOrEqual(1)
+    expect(overlapCheck.scrollTop).toBeGreaterThan(100)
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('E8: >1.6s Settings visit during active background stream restores pixel + selection, and tall-head eviction near bottom never double-subtracts clamp', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'background_stream',
+  })
+  const seeded = await seedMessagesSession(fixture, {
+    projectName: 'Long Settings & Clamp Project',
+    projectDirName: 'long-settings-clamp-project',
+    sessions: [
+      {
+        title: 'Long Settings & Eviction Session',
+        count: 110,
+        contentFor: (seq) => {
+          if (seq < 10) {
+            return `Tall head message ${seq}\n\n${'Tall historical paragraph content for eviction clamp.\n\n'.repeat(18)}`
+          }
+          if (seq === 40)
+            return 'Anchor message 40 keeps its selected phrase intact across Settings.'
+          return `Short body message ${seq}`
+        },
+      },
+    ],
+  })
+  const app = await fixture.launch()
+  try {
+    const window = await app.firstWindow()
+    await window.getByRole('button', { name: seeded.sessions[0]!.title, exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+
+    // Load 4 older pages so 0..99 (100 resident, with tall 0..9 and hasNewer = true) are loaded.
+    for (let page = 0; page < 4; page += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait sequentially for each bounded page commit.
+      await transcript.evaluate((el) => {
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+        el.scrollTop = 0
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for busy to clear.
+      await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    }
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '0')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '100')
+
+    // Scroll to seq 40, select text, spend >1.6s in Settings, and return -> must restore within <= 2px.
+    const msg40Id = seeded.sessions[0]!.messageIds[40]!
+    const msg40 = window.locator(`[data-pact-message-id="${msg40Id}"]`)
+    for (let step = 0; step < 30; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Step downward until seq 40 mounts.
+      if ((await msg40.count()) > 0) break
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Advance downward into middle of 0..99.
+      await transcript.evaluate((el) => {
+        el.scrollTop = Math.min(Math.max(0, el.scrollHeight - el.clientHeight), el.scrollTop + 600)
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Allow virtualizer mount.
+      await waitFrames(window, 2)
+    }
+    await expect(msg40).toHaveCount(1)
+    await msg40.scrollIntoViewIfNeeded()
+    await waitFrames(window, 2)
+    const beforeSettings = await window.evaluate((id) => {
+      const row = document.querySelector<HTMLElement>(`[data-pact-message-id="${id}"]`)!
+      const content = row.querySelector<HTMLElement>('[data-pact-message-content]')!
+      const range = document.createRange()
+      range.selectNodeContents(content)
+      const selection = globalThis.getSelection()!
+      selection.removeAllRanges()
+      selection.addRange(range)
+      document.dispatchEvent(new Event('selectionchange'))
+      return { top: row.getBoundingClientRect().top, quote: selection.toString() }
+    }, msg40Id)
+    expect(beforeSettings.quote).toContain('selected phrase intact')
+
+    await window.getByRole('button', { name: /^Settings(?:\b|$)/u }).click()
+    await expect(window.getByRole('heading', { name: 'Default session settings' })).toBeVisible()
+    // Stay in Settings well beyond the 350ms active restoration deadline!
+    await window.waitForTimeout(1_650)
+    await window.getByRole('button', { name: 'Back to app', exact: true }).click()
+
+    await expect
+      .poll(() =>
+        window.evaluate(
+          ({ id, top }) => {
+            const row = document.querySelector<HTMLElement>(`[data-pact-message-id="${id}"]`)
+            return row ? Math.abs(row.getBoundingClientRect().top - top) : Number.POSITIVE_INFINITY
+          },
+          { id: msg40Id, top: beforeSettings.top },
+        ),
+      )
+      .toBeLessThanOrEqual(2)
+    await expect
+      .poll(() => window.evaluate(() => globalThis.getSelection()?.toString()))
+      .toBe(beforeSettings.quote)
+
+    // Clear selection and scroll to bottom of 0..99 so loadNewer evicts tall 0..9 while appending short 100..109
+    // (shrinking scrollHeight and clamping scrollTop) -> anchor must NOT double-subtract backward!
+    await window.evaluate(() => globalThis.getSelection()?.removeAllRanges())
+    await waitFrames(window, 2)
+    const seqById: Record<string, number> = {}
+    for (let i = 0; i < seeded.sessions[0]!.messageIds.length; i += 1) {
+      seqById[seeded.sessions[0]!.messageIds[i]!] = i
+    }
+    let preEvictionFirstSeq = 40
+    for (let step = 0; step < 35; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Check whether tall head 0..9 already evicted.
+      const oldest = Number(await virtualTranscript.getAttribute('data-pact-oldest-sequence'))
+      if (oldest > 0) break
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Step downward toward bottom prefetch zone.
+      const visibleSeq = await window.evaluate((map) => {
+        const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+        scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 500, bubbles: true }))
+        scroller.scrollTop = Math.min(
+          Math.max(0, scroller.scrollHeight - scroller.clientHeight),
+          scroller.scrollTop + 500,
+        )
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }))
+        const bounds = scroller.getBoundingClientRect()
+        const seqs = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')]
+          .filter((row) => {
+            const rect = row.getBoundingClientRect()
+            return rect.bottom > bounds.top + 1 && rect.top < bounds.bottom - 1
+          })
+          .map((row) => map[row.dataset.pactMessageId ?? ''])
+          .filter((seq): seq is number => typeof seq === 'number')
+        return seqs.length ? Math.min(...seqs) : null
+      }, seqById)
+      if (visibleSeq !== null) preEvictionFirstSeq = Math.max(preEvictionFirstSeq, visibleSeq)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Allow measurement between steps.
+      await waitFrames(window, 2)
+    }
+
+    await expect
+      .poll(async () => Number(await virtualTranscript.getAttribute('data-pact-oldest-sequence')))
+      .toBeGreaterThan(0)
+    await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    await waitFrames(window, 2)
+
+    const postEvictionFirstSeq = await window.evaluate((map) => {
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      const bounds = scroller.getBoundingClientRect()
+      const seqs = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')]
+        .filter((row) => {
+          const rect = row.getBoundingClientRect()
+          return rect.bottom > bounds.top + 1 && rect.top < bounds.bottom - 1
+        })
+        .map((row) => map[row.dataset.pactMessageId ?? ''])
+        .filter((seq): seq is number => typeof seq === 'number')
+      return seqs.length ? Math.min(...seqs) : null
+    }, seqById)
+    expect(postEvictionFirstSeq).not.toBeNull()
+    expect(postEvictionFirstSeq!).toBeGreaterThanOrEqual(preEvictionFirstSeq - 1)
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})

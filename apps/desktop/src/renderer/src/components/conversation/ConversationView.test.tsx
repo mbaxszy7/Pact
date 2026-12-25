@@ -69,8 +69,10 @@ vi.mock('@tanstack/react-virtual', async (importOriginal) => {
         observeElementOffset: (owner, callback) => {
           if (virtualState.interactive && owner.scrollElement) {
             const element = owner.scrollElement
-            const observe = () => callback(element.scrollTop, true)
+            const stopObserving = options.observeElementOffset?.(owner, callback)
             callback(element.scrollTop, false)
+            if (stopObserving) return stopObserving
+            const observe = () => callback(element.scrollTop, true)
             element.addEventListener('scroll', observe)
             return () => element.removeEventListener('scroll', observe)
           }
@@ -7316,4 +7318,202 @@ describe('buildTurnFooterPlacements & transcriptRowSpacing foreign fanout bounda
       expect(article3?.querySelector('[data-pact-live-activity-bar]')).toBeNull()
     },
   )
+})
+
+describe('virtual scroll state machine review regression guards (F1/F3)', () => {
+  it('F1: async selectionchange from focusProjectionRange does not cancel comment navigation target_converge', async () => {
+    virtualState.interactive = true
+    window.getSelection()?.removeAllRanges()
+    const props = fixture()
+    const targetMessage = {
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: 'assistant' as const,
+      agentId: 'claude' as const,
+      content: 'Anchored quote paragraph for target convergence verification.',
+      contentRevision: 0,
+      state: 'complete' as const,
+      sequence: 5,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }
+    props.snapshot!.messages = [
+      ...Array.from({ length: 5 }, (_, sequence) => ({
+        id: crypto.randomUUID(),
+        sessionId: props.session.id,
+        role: sequence % 2 === 0 ? ('user' as const) : ('assistant' as const),
+        content: `Lead-in message ${sequence}`,
+        contentRevision: 0,
+        state: 'complete' as const,
+        sequence,
+        createdAt: props.session.createdAt,
+        updatedAt: props.session.updatedAt,
+      })),
+      targetMessage,
+    ]
+    props.history.window = {
+      ...props.history.window!,
+      view: { ...props.snapshot!, messages: props.snapshot!.messages },
+      hasOlder: false,
+      hasNewer: false,
+      sourceMessageId: targetMessage.id,
+    }
+
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      frames.push(cb)
+      return frames.length
+    })
+    const cancelRaf = vi.fn<(id: number) => void>()
+    vi.stubGlobal('cancelAnimationFrame', cancelRaf)
+
+    const view = render(<ConversationView {...props} />)
+    const transcript = view.container.querySelector<HTMLElement>('[data-pact-transcript]')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 3000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+    vi.spyOn(transcript, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600))
+    const rangeRectSpy = vi
+      .spyOn(Range.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(0, 460, 220, 24))
+    try {
+      view.rerender(
+        <ConversationView
+          {...props}
+          messageNavigation={{
+            navigationId: 'f1-comment-converge',
+            messageId: targetMessage.id,
+            startOffset: 0,
+            endOffset: 14,
+            textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+          }}
+        />,
+      )
+      // Simulate the browser's async selectionchange queued by focusProjectionRange().
+      const cancelsBeforeSelectionChange = cancelRaf.mock.calls.length
+      await act(async () => {
+        document.dispatchEvent(new Event('selectionchange'))
+      })
+      expect(cancelRaf.mock.calls.length).toBe(cancelsBeforeSelectionChange)
+      expect(frames.length).toBeGreaterThan(0)
+      const topBeforeConverge = transcript.scrollTop
+      // Simulate a 140px layout shift before Frame 1 so converge() must write a corrected scrollTop.
+      rangeRectSpy.mockReturnValue(new DOMRect(0, 440, 220, 24))
+      await act(async () => {
+        const pending = frames.splice(0, frames.length)
+        for (const cb of pending) cb(performance.now())
+      })
+      expect(transcript.scrollTop).toBeGreaterThan(topBeforeConverge + 100)
+    } finally {
+      rangeRectSpy.mockRestore()
+      window.getSelection()?.removeAllRanges()
+    }
+  })
+
+  it('F3: resolving a delayed loadOlder after entering follow_tail never hijacks viewport back to older history', async () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const initialMessages = Array.from({ length: 15 }, (_, idx) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: 'system' as const,
+      content: `Resident message ${idx + 10}`,
+      contentRevision: 0,
+      state: 'complete' as const,
+      sequence: idx + 10,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }))
+    let resolveLoadOlder!: () => void
+    const loadOlder = vi.fn<() => Promise<void>>(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveLoadOlder = resolve
+        }),
+    )
+    props.snapshot!.messages = initialMessages
+    props.history = {
+      ...props.history,
+      loadOlder,
+      window: {
+        ...props.history.window!,
+        view: { ...props.snapshot!, messages: initialMessages },
+        hasOlder: true,
+        hasNewer: false,
+      },
+    }
+
+    const view = render(<ConversationView {...props} />)
+    const transcript = view.container.querySelector<HTMLElement>('[data-pact-transcript]')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, writable: true, value: 3000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+    vi.spyOn(transcript, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600))
+
+    // 1. User wheels up to top so row 0 mounts, then triggers delayed loadOlder.
+    await act(async () => {
+      fireEvent.wheel(transcript, { deltaY: -120 })
+      transcript.scrollTop = 0
+      fireEvent.scroll(transcript)
+    })
+    const firstRow = view.container.querySelector<HTMLElement>(
+      `[data-pact-message-id="${initialMessages[0]!.id}"]`,
+    )!
+    expect(firstRow).toBeTruthy()
+    vi.spyOn(firstRow, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 20, 900, 100))
+    await act(async () => {
+      fireEvent.wheel(transcript, { deltaY: -120 })
+    })
+    expect(loadOlder).toHaveBeenCalledOnce()
+
+    // 2. Before loadOlder resolves, user wheels down back to bottom (re-entering follow_tail).
+    await act(async () => {
+      fireEvent.wheel(transcript, { deltaY: 2400 })
+      transcript.scrollTop = 2400
+      fireEvent.scroll(transcript)
+    })
+    expect(transcript.scrollTop).toBe(2400)
+
+    // 3. Delayed loadOlder commits 5 older messages at head -> viewport stays pinned at bottom!
+    const olderMessages = Array.from({ length: 5 }, (_, idx) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: 'system' as const,
+      content: `Older prepended message ${idx + 5}`,
+      contentRevision: 0,
+      state: 'complete' as const,
+      sequence: idx + 5,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }))
+    const mergedMessages = [...olderMessages, ...initialMessages]
+    Object.defineProperty(transcript, 'scrollHeight', {
+      configurable: true,
+      writable: true,
+      value: 3500,
+    })
+    await act(async () => {
+      resolveLoadOlder()
+      await Promise.resolve()
+      view.rerender(
+        <ConversationView
+          {...props}
+          snapshot={{ ...props.snapshot!, messages: mergedMessages }}
+          history={{
+            ...props.history,
+            loadingPage: false,
+            window: {
+              ...props.history.window!,
+              view: { ...props.snapshot!, messages: mergedMessages },
+              hasOlder: true,
+              hasNewer: false,
+            },
+          }}
+        />,
+      )
+    })
+    expect(transcript.scrollTop).toBeGreaterThanOrEqual(2900)
+  })
 })
