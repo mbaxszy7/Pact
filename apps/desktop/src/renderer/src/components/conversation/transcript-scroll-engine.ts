@@ -472,6 +472,14 @@ export class UserScrollGestureTracker {
     return undefined
   }
 
+  hasActivePointerGesture(): boolean {
+    const t = this.now()
+    if (this.middleClickActive && t > this.anyDirExpiresAt) {
+      this.middleClickActive = false
+    }
+    return this.anyDirHeld || this.middleClickActive || t <= this.anyDirExpiresAt
+  }
+
   onReachedBottom(): void {
     this.directionalDir = undefined
     this.directionalExpiresAt = 0

@@ -1,6 +1,10 @@
 import { z } from 'zod'
 
-import type { DiagnosticStatus, RendererFault } from './diagnostics.js'
+import type {
+  DiagnosticStatus,
+  RendererFault,
+  TranscriptScrollDiagnosticInput,
+} from './diagnostics.js'
 import type {
   RemoteControlActivateHostInput,
   RemoteControlDeviceIdInput,
@@ -1976,6 +1980,7 @@ export interface DesktopBridge {
   getDiagnosticStatus?(): Promise<DiagnosticStatus>
   onDiagnosticStatusChanged?(listener: (status: DiagnosticStatus) => void): () => void
   reportRendererFault?(fault: RendererFault): void
+  reportTranscriptScrollDiagnostic?(input: TranscriptScrollDiagnosticInput): void
   forkSession(input: SessionForkInput): Promise<RpcResult<SessionForkResult>>
   saveSessionPermission(input: SessionPermissionSaveInput): Promise<RpcResult<SessionCatalogChange>>
   saveSessionSpeed(input: SessionSpeedSaveInput): Promise<RpcResult<SessionCatalogChange>>

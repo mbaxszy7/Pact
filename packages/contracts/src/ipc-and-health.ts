@@ -28,6 +28,7 @@ export const IPC_CHANNELS = {
   diagnosticStatus: 'pact:diagnostics:status',
   diagnosticChanged: 'pact:diagnostics:changed',
   rendererFault: 'pact:diagnostics:renderer-fault',
+  transcriptScrollDiagnostic: 'pact:diagnostics:transcript-scroll',
   updatesGet: 'pact:updates:get',
   updatesCheck: 'pact:updates:check',
   updatesPreferences: 'pact:updates:preferences',

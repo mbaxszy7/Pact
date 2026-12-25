@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest'
 
 import {
   diagnosticEventSchema,
+  diagnosticRecordSchema,
   diagnosticRequestTypeSchema,
   LOG_RECORD_BYTES,
   sourceReadDiagnosticSchema,
   sourceReadCallIdentity,
+  transcriptScrollDiagnosticInputSchema,
 } from './diagnostics.js'
 import { utilityRequestSchema } from './index.js'
 
@@ -498,6 +500,99 @@ it('enforces redacted settlement metadata and fanoutTelemetry partial+blocked <=
         scope: 'run',
         phase: 'completed',
         sendTiming: invalidSendTiming,
+      }).success,
+    ).toBe(false)
+  }
+
+  // Transcript scroll jump diagnostics: worst-case 12-entry record must strictly fit within LOG_RECORD_BYTES and reject free text.
+  const worstCaseTraceEntry = {
+    dt: -600_000,
+    op: 'layout_clamp_reconcile',
+    m: 'gap_or_visibility',
+    d: 'older',
+    top: -100_000_000,
+    vOff: -100_000_000,
+    sh: -100_000_000,
+    ch: 1_000_000,
+    r0: 1_000_000,
+    r1: 1_000_000,
+    idx: 1_000_000,
+    seq: 1_000_000,
+    aSeq: 1_000_000,
+    aOff: -100_000_000,
+    oSz: 1_000_000,
+    nSz: 1_000_000,
+    dSz: -100_000_000,
+    fl: 1023,
+  } as const
+  const worstCaseScrollJump = {
+    kind: 'unexplained_upward_scroll',
+    mode: 'gap_or_visibility',
+    dir: 'older',
+    top: -100_000_000,
+    prevTop: -100_000_000,
+    vOff: -100_000_000,
+    sh: -100_000_000,
+    prevSh: -100_000_000,
+    ch: 1_000_000,
+    listOff: 1_000_000,
+    msgs: 1_000_000,
+    rows: 1_000_000,
+    oldSeq: 1_000_000,
+    newSeq: 1_000_000,
+    r0: 1_000_000,
+    r1: 1_000_000,
+    aIdx: 1_000_000,
+    aSeq: 1_000_000,
+    aExpOff: -100_000_000,
+    aActOff: -100_000_000,
+    unmeasAbove: 1_000_000,
+    dropped: 1_000_000,
+    trace: Array.from({ length: 12 }, () => ({ ...worstCaseTraceEntry })),
+  } as const
+  const parsedInput = transcriptScrollDiagnosticInputSchema.parse({
+    sessionId: randomUUID(),
+    ...worstCaseScrollJump,
+  })
+  expect(parsedInput.trace).toHaveLength(12)
+  const worstCaseRecord = diagnosticRecordSchema.parse({
+    operation: 'renderer',
+    phase: 'completed',
+    level: 'warn',
+    code: 'STARTUP_FAILURE_DISPLAY_FAILED',
+    sessionId: randomUUID(),
+    timestamp: '2026-12-25T17:35:26.123Z',
+    identity: {
+      launchId: randomUUID(),
+      appVersion: '99999.99999.99999',
+      process: 'renderer',
+      pid: 2_147_483_647,
+    },
+    scrollJump: worstCaseScrollJump,
+  })
+  expect(
+    new TextEncoder().encode(JSON.stringify(worstCaseRecord)).byteLength + 1,
+  ).toBeLessThanOrEqual(LOG_RECORD_BYTES)
+  expect(
+    transcriptScrollDiagnosticInputSchema.safeParse({
+      ...worstCaseScrollJump,
+      trace: Array.from({ length: 13 }, () => ({ ...worstCaseTraceEntry })),
+    }).success,
+  ).toBe(false)
+  for (const extra of [
+    { content: 'secret' },
+    { message: 'secret' },
+    { rowKey: 'msg:1' },
+    { path: '/private' },
+    { quote: 'secret' },
+  ]) {
+    expect(
+      transcriptScrollDiagnosticInputSchema.safeParse({ ...worstCaseScrollJump, ...extra }).success,
+    ).toBe(false)
+    expect(
+      transcriptScrollDiagnosticInputSchema.safeParse({
+        ...worstCaseScrollJump,
+        trace: [{ ...worstCaseTraceEntry, ...extra }],
       }).success,
     ).toBe(false)
   }

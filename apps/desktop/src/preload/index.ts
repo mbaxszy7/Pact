@@ -24,6 +24,7 @@ import {
   rpcResultSchema,
   runtimeHealthSchema,
   rendererFaultSchema,
+  transcriptScrollDiagnosticInputSchema,
   monacoIpcObservationSchema,
   projectContextSchema,
   projectImageReadInputSchema,
@@ -501,6 +502,22 @@ const bridge: DesktopBridge = {
     } catch {
       traffic?.invalidate('transport_error')
       // Fault diagnostics are best effort and must not create another Renderer error.
+    }
+  },
+  reportTranscriptScrollDiagnostic: (input) => {
+    let parsed: ReturnType<typeof transcriptScrollDiagnosticInputSchema.safeParse>
+    try {
+      parsed = transcriptScrollDiagnosticInputSchema.safeParse(input)
+    } catch {
+      return
+    }
+    if (!parsed.success) return
+    try {
+      ipcRenderer.send(IPC_CHANNELS.transcriptScrollDiagnostic, parsed.data)
+      traffic?.record('renderer-main.send', 'control', [parsed.data])
+    } catch {
+      traffic?.invalidate('transport_error')
+      // Scroll diagnostics are best effort and must never disrupt Renderer scrolling.
     }
   },
   onDiagnosticStatusChanged,

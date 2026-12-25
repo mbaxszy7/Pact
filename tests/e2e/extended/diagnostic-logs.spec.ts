@@ -117,6 +117,75 @@ test('native Debug controls produce named bounded file logs without model work',
     expect(
       (await readRecords()).filter((record) => record.requestType === 'runtime.health.request'),
     ).toHaveLength(2)
+
+    // Transcript scroll jump warn records must persist with sessionId even when 30m Debug is OFF,
+    // and Main must rate-limit burst calls within < 1000ms to a single persisted record.
+    const scrollSessionId = '11111111-1111-4111-8111-111111111111'
+    await page.evaluate((sessionId) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const payload = {
+        sessionId,
+        kind: 'unexplained_upward_scroll' as const,
+        mode: 'reading' as const,
+        dir: 'older' as const,
+        top: 3200,
+        prevTop: 4100,
+        vOff: 3200,
+        sh: 10_000,
+        prevSh: 10_000,
+        ch: 800,
+        listOff: 28,
+        msgs: 100,
+        rows: 100,
+        oldSeq: 0,
+        newSeq: 99,
+        r0: 14,
+        r1: 24,
+        aIdx: 16,
+        aSeq: 16,
+        unmeasAbove: 3,
+        dropped: 0,
+        trace: [
+          {
+            dt: 0,
+            op: 'scroll' as const,
+            m: 'reading' as const,
+            d: 'older' as const,
+            top: 3200,
+            vOff: 3200,
+            sh: 10_000,
+            ch: 800,
+            r0: 14,
+            r1: 24,
+            dSz: -900,
+          },
+        ],
+      }
+      bridge.reportTranscriptScrollDiagnostic?.(payload)
+      bridge.reportTranscriptScrollDiagnostic?.({ ...payload, top: 2800, prevTop: 3200 })
+    }, scrollSessionId)
+    // Round-trip IPC barrier guarantees Main has processed both send() calls before reading disk.
+    await page.evaluate(async () => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      await bridge.getDiagnosticStatus?.()
+    })
+    await expect
+      .poll(
+        async () =>
+          (await readRecords()).filter(
+            (record) => record.scrollJump?.kind === 'unexplained_upward_scroll',
+          ).length,
+      )
+      .toBe(1)
+    const scrollRecords = (await readRecords()).filter(
+      (record) => record.scrollJump?.kind === 'unexplained_upward_scroll',
+    )
+    expect(scrollRecords).toHaveLength(1)
+    expect(scrollRecords[0]?.level).toBe('warn')
+    expect(scrollRecords[0]?.operation).toBe('renderer')
+    expect(scrollRecords[0]?.sessionId).toBe(scrollSessionId)
+    expect(scrollRecords[0]?.scrollJump?.prevTop).toBe(4100)
+    expect(scrollRecords[0]?.scrollJump?.top).toBe(3200)
   } finally {
     await quitPact(app)
     await fixture.dispose()

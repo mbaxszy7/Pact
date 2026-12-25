@@ -520,4 +520,78 @@ describe('Side-chat DesktopBridge Zod validation at named seams', () => {
       forceRefresh: true,
     })
   })
+
+  it('meters valid reportTranscriptScrollDiagnostic sends and silently drops invalid inputs without invalidating bridge traffic', async () => {
+    const { bridge } = await load(true)
+    const validPayload = {
+      sessionId: randomUUID(),
+      kind: 'unexplained_upward_scroll' as const,
+      mode: 'reading' as const,
+      dir: 'older' as const,
+      top: 3200,
+      prevTop: 4100,
+      vOff: 3200,
+      sh: 10_000,
+      prevSh: 10_000,
+      ch: 800,
+      listOff: 28,
+      msgs: 100,
+      rows: 100,
+      oldSeq: 0,
+      newSeq: 99,
+      r0: 14,
+      r1: 24,
+      aIdx: 16,
+      aSeq: 16,
+      unmeasAbove: 3,
+      dropped: 0,
+      trace: [
+        {
+          dt: 0,
+          op: 'scroll' as const,
+          m: 'reading' as const,
+          d: 'older' as const,
+          top: 3200,
+          vOff: 3200,
+          sh: 10_000,
+          ch: 800,
+          r0: 14,
+          r1: 24,
+          dSz: -900,
+        },
+      ],
+    }
+
+    // Invalid input is rejected locally before ipcRenderer.send and must NOT invalidate renderer-bridge traffic.
+    const invalidPayload: Record<string, unknown> = {
+      ...validPayload,
+      content: 'forbidden-free-text',
+    }
+    Reflect.apply(
+      (input: Parameters<NonNullable<DesktopBridge['reportTranscriptScrollDiagnostic']>>[0]) =>
+        bridge.reportTranscriptScrollDiagnostic?.(input),
+      undefined,
+      [invalidPayload],
+    )
+    expect(harness.send).not.toHaveBeenCalled()
+
+    // Valid input sends once and is metered under renderer-main.send control traffic.
+    bridge.reportTranscriptScrollDiagnostic?.(validPayload)
+    expect(harness.send).toHaveBeenCalledTimes(1)
+    expect(harness.send).toHaveBeenCalledWith(IPC_CHANNELS.transcriptScrollDiagnostic, validPayload)
+
+    const result = await bridge.getRuntimeHealth()
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error('Expected runtime health snapshot.')
+    const rendererBridge = result.value.ipcTraffic?.owners.find(
+      (owner) => owner.owner === 'renderer-bridge',
+    )
+    expect(rendererBridge?.complete).toBe(true)
+    expect(rendererBridge?.issues).toEqual([])
+    const sendRow = rendererBridge?.counters.find(
+      (counter) => counter.category === 'renderer-main.send',
+    )
+    expect(sendRow?.control.messages).toBe(1)
+    expect(sendRow?.control.totalBytes).toBeGreaterThan(0)
+  })
 })
