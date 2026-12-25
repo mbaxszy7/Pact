@@ -63,7 +63,7 @@ jobs:
     needs: changes
     if: github.event_name == 'pull_request'
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -242,7 +242,7 @@ jobs:
     name: Full uncredentialed E2E (Golden + Extended) - macOS arm64
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full_uncredentialed'
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

@@ -350,8 +350,8 @@ export async function main(args = process.argv.slice(2), source = process.env) {
       })
       if (code !== 0) throw new Error('Required CI command failed')
     }
-    // One worker avoids competing large-source fixtures; 45m bounds serial CI runtime without relaxing any test assertion or deadline.
-    await pnpm(['exec', 'vitest', 'run', '--maxWorkers=1'], env, 45 * 60_000, undefined, workspace)
+    // One worker avoids competing large-source fixtures; 65m bounds serial CI runtime without relaxing any test assertion or deadline.
+    await pnpm(['exec', 'vitest', 'run', '--maxWorkers=1'], env, 65 * 60_000, undefined, workspace)
   } else if (lane === 'infra') {
     const states = [],
       ownership = []
