@@ -195,6 +195,276 @@ it('does not reclaim Comment focus after the user moves to the Composer before i
   expect(screen.getByRole('option', { name: /@advisor/u })).toBeDefined()
 })
 
+function dispatchBeforeToggle(el: HTMLElement, newState: 'open' | 'closed'): void {
+  const toggleEvent = new Event('beforetoggle', { bubbles: false })
+  Object.defineProperty(toggleEvent, 'newState', { value: newState })
+  el.dispatchEvent(toggleEvent)
+}
+
+function typeInActiveComposer(text: string): void {
+  const input = new InputEvent('beforeinput', {
+    inputType: 'insertText',
+    data: text,
+    bubbles: true,
+    cancelable: true,
+  })
+  Object.defineProperty(input, 'getTargetRanges', { value: () => [] })
+  fireEvent(document.activeElement!, input)
+}
+
+it('restores Composer focus and caret synchronously on mention subview exit and Escape without rAF, respects hidePopover order and light-dismiss, and discards stale focus on hide/disable/session switch', () => {
+  const frames = new Map<number, FrameRequestCallback>()
+  let frameId = 0
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    const id = ++frameId
+    frames.set(id, callback)
+    return id
+  })
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id))
+
+  const events: string[] = []
+  Object.defineProperty(HTMLElement.prototype, 'showPopover', {
+    configurable: true,
+    value: vi.fn<(this: HTMLElement) => void>(function (this: HTMLElement) {
+      dispatchBeforeToggle(this, 'open')
+      this.style.display = 'block'
+    }),
+  })
+  Object.defineProperty(HTMLElement.prototype, 'hidePopover', {
+    configurable: true,
+    value: vi.fn<(this: HTMLElement) => void>(function (this: HTMLElement) {
+      if (this.classList.contains('pact-mention-menu')) {
+        events.push('hidePopover')
+      }
+      dispatchBeforeToggle(this, 'closed')
+      this.style.display = ''
+    }),
+  })
+
+  const { props, run } = recordingFixture()
+  delete run.workspaceChanges
+  props.snapshot!.nativeContexts = []
+  function View({
+    visible = true,
+    session = props.session,
+  }: {
+    visible?: boolean
+    session?: typeof props.session
+  }) {
+    const [composer, setComposer] = useState('')
+    return (
+      <>
+        <button type="button" data-test-outside-focus>
+          Outside
+        </button>
+        <ConversationView
+          {...props}
+          session={session}
+          visible={visible}
+          composer={composer}
+          onComposerChange={setComposer}
+        />
+      </>
+    )
+  }
+  const mounted = render(<View />)
+  const composer = screen.getByRole('combobox', { name: 'Message' })
+  const outsideButton = mounted.container.querySelector<HTMLButtonElement>(
+    '[data-test-outside-focus]',
+  )!
+  composer.addEventListener('focus', () => {
+    events.push('composerFocus')
+  })
+
+  const collapseSelectionToZero = (): void => {
+    // Reproduce Chromium's behavior where focusing a subview <input> detaches ComposerEditor's
+    // selection (or resets it to offset 0 on unfocused host.focus() without select(caret, caret)).
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    const range = document.createRange()
+    range.setStart(composer, 0)
+    range.collapse(true)
+    selection?.addRange(range)
+  }
+
+  const assertCaretAt = (expectedOffset: number): void => {
+    const selection = window.getSelection()
+    expect(selection?.rangeCount).toBe(1)
+    expect(composer.contains(selection!.anchorNode)).toBe(true)
+    expect(selection!.anchorOffset).toBe(expectedOffset)
+    expect(selection!.focusOffset).toBe(expectedOffset)
+  }
+
+  const selectCategory = (category: 'files' | 'conversations'): HTMLElement => {
+    const button = mounted.container.querySelector<HTMLElement>(
+      `[data-mention-category="${category}"]`,
+    )
+    expect(button).not.toBeNull()
+    for (let step = 0; step < 8 && button!.getAttribute('aria-selected') !== 'true'; step += 1) {
+      fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' })
+    }
+    expect(button!.getAttribute('aria-selected')).toBe('true')
+    return button!
+  }
+
+  // Prefixed draft ("hello @", caret = 7) verifies caret restoration prevents keyup onCursor(0).
+  act(() => {
+    composer.focus()
+  })
+  typeInActiveComposer('hello @')
+  expect(composer.textContent).toBe('hello @')
+
+  // R01: Enter @ -> Files, zero out Composer selection, exit via Backspace with rAF stalled.
+  selectCategory('files')
+  fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+  const firstFilesInput = mounted.container.querySelector<HTMLInputElement>(
+    '[data-pact-mention-files-input]',
+  )
+  expect(firstFilesInput).not.toBeNull()
+  expect(document.activeElement).toBe(firstFilesInput)
+
+  collapseSelectionToZero()
+  fireEvent.keyDown(document.activeElement!, { key: 'Backspace' })
+  fireEvent.keyUp(document.activeElement!, { key: 'Backspace' })
+  expect(mounted.container.querySelector('[data-pact-mention-files-input]')).toBeNull()
+  expect(document.activeElement).toBe(composer)
+  assertCaretAt(7)
+  expect(
+    mounted.container
+      .querySelector('[data-mention-category="files"]')
+      ?.getAttribute('aria-selected'),
+  ).toBe('true')
+
+  // Immediately re-enter Files via Enter with 0 rAF frames flushed.
+  fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+  const reopenedFilesInput = mounted.container.querySelector<HTMLInputElement>(
+    '[data-pact-mention-files-input]',
+  )
+  expect(reopenedFilesInput).not.toBeNull()
+  expect(document.activeElement).toBe(reopenedFilesInput)
+
+  // R02: Return to Level-1, enter @ -> Conversations, verify Backspace + caret + immediate Enter.
+  collapseSelectionToZero()
+  fireEvent.keyDown(document.activeElement!, { key: 'Backspace' })
+  fireEvent.keyUp(document.activeElement!, { key: 'Backspace' })
+  expect(document.activeElement).toBe(composer)
+  assertCaretAt(7)
+
+  selectCategory('conversations')
+  fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+  const firstConversationsInput = mounted.container.querySelector<HTMLInputElement>(
+    '[data-pact-mention-conversations-input]',
+  )
+  expect(firstConversationsInput).not.toBeNull()
+  expect(document.activeElement).toBe(firstConversationsInput)
+
+  collapseSelectionToZero()
+  fireEvent.keyDown(document.activeElement!, { key: 'Backspace' })
+  fireEvent.keyUp(document.activeElement!, { key: 'Backspace' })
+  expect(mounted.container.querySelector('[data-pact-mention-conversations-input]')).toBeNull()
+  expect(document.activeElement).toBe(composer)
+  assertCaretAt(7)
+  expect(
+    mounted.container
+      .querySelector('[data-mention-category="conversations"]')
+      ?.getAttribute('aria-selected'),
+  ).toBe('true')
+
+  fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+  const reopenedConversationsInput = mounted.container.querySelector<HTMLInputElement>(
+    '[data-pact-mention-conversations-input]',
+  )
+  expect(reopenedConversationsInput).not.toBeNull()
+  expect(document.activeElement).toBe(reopenedConversationsInput)
+
+  // R03: Escape closes popover via hidePopover() BEFORE restoring composer focus and caret.
+  events.length = 0
+  collapseSelectionToZero()
+  fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+  fireEvent.keyUp(document.activeElement!, { key: 'Escape' })
+  expect(mounted.container.querySelector('[data-pact-mention-conversations-input]')).toBeNull()
+  expect(mounted.container.querySelector('.pact-mention-menu')?.getAttribute('data-open')).toBe(
+    'false',
+  )
+  expect(document.activeElement).toBe(composer)
+  assertCaretAt(7)
+  expect(events.indexOf('hidePopover')).toBeGreaterThanOrEqual(0)
+  expect(events.indexOf('composerFocus')).toBeGreaterThan(events.indexOf('hidePopover'))
+
+  // R04: Outside-click light-dismiss (beforetoggle closed -> restoreFocus: false) must NOT steal focus.
+  typeInActiveComposer(' @')
+  selectCategory('conversations')
+  fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+  expect(document.activeElement).toBe(
+    mounted.container.querySelector('[data-pact-mention-conversations-input]'),
+  )
+  const mentionMenu = mounted.container.querySelector<HTMLElement>('.pact-mention-menu')!
+  act(() => {
+    outsideButton.focus()
+    dispatchBeforeToggle(mentionMenu, 'closed')
+  })
+  expect(mounted.container.querySelector('[data-pact-mention-conversations-input]')).toBeNull()
+  expect(mentionMenu.getAttribute('data-open')).toBe('false')
+  expect(document.activeElement).toBe(outsideButton)
+
+  // R05: Inactivation (visible=false) during exit discards pending focus and never steals focus later.
+  act(() => {
+    composer.focus()
+  })
+  typeInActiveComposer(' @')
+  selectCategory('files')
+  fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+  expect(document.activeElement).toBe(
+    mounted.container.querySelector('[data-pact-mention-files-input]'),
+  )
+  act(() => {
+    outsideButton.focus()
+    fireEvent.click(mounted.container.querySelector('[data-pact-mention-files-back]')!)
+    mounted.rerender(<View visible={false} />)
+  })
+  expect(document.activeElement).toBe(outsideButton)
+  act(() => {
+    mounted.rerender(<View visible={true} />)
+  })
+  expect(document.activeElement).toBe(outsideButton)
+
+  // R05: Archived session during exit also discards pending focus cleanly and never fires on restore.
+  act(() => {
+    composer.focus()
+  })
+  typeInActiveComposer(' @')
+  selectCategory('files')
+  fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+  const archivedSession = { ...props.session, status: 'archived' as const }
+  act(() => {
+    outsideButton.focus()
+    fireEvent.click(mounted.container.querySelector('[data-pact-mention-files-back]')!)
+    mounted.rerender(<View session={archivedSession} />)
+  })
+  expect(document.activeElement).toBe(outsideButton)
+  act(() => {
+    mounted.rerender(<View session={props.session} />)
+  })
+  expect(document.activeElement).toBe(outsideButton)
+
+  // R05: Session switch during exit also discards pending focus cleanly.
+  const restoredComposer = screen.getByRole('combobox', { name: 'Message' })
+  act(() => {
+    restoredComposer.focus()
+  })
+  typeInActiveComposer(' @')
+  selectCategory('files')
+  fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+  expect(mounted.container.querySelector('[data-pact-mention-files-back]')).not.toBeNull()
+  const nextSession = { ...props.session, id: 'session-other-focus-guard' }
+  act(() => {
+    outsideButton.focus()
+    fireEvent.click(mounted.container.querySelector('[data-pact-mention-files-back]')!)
+    mounted.rerender(<View session={nextSession} />)
+  })
+  expect(document.activeElement).toBe(outsideButton)
+})
+
 it.each(['opening', 'focus-return', 'window-blur', 'close', 'visible-return'] as const)(
   'owns the pending Comment focus request through %s and preserves an existing selection',
   async (mode) => {

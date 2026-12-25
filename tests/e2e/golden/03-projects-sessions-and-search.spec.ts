@@ -708,6 +708,7 @@ test('references past conversations across projects via @ -> Conversations with 
 
     // Backspace on empty Files search input returns to Level-1 with Files selected.
     await window.keyboard.press('Backspace')
+    expect(await editor.evaluate((element) => document.activeElement === element)).toBe(true)
     await expect(filesInput).toBeHidden()
     await expect(filesCategory).toBeVisible()
     await expect(filesCategory).toHaveAttribute('aria-selected', 'true')

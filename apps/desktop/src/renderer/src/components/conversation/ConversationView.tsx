@@ -1056,8 +1056,37 @@ export function ConversationView({
               ? `${mentionListId}-terminal-${clampedMentionIndex - terminalStart}`
               : `${mentionListId}-file-${clampedMentionIndex - fileStart}`
       : undefined
+  const pendingComposerFocusRef = useRef<
+    { readonly sessionId: string; readonly caret: number | undefined } | undefined
+  >(undefined)
+  const scheduleComposerFocusRestore = useCallback(
+    (caret: number | undefined): void => {
+      pendingComposerFocusRef.current = { sessionId: session.id, caret }
+    },
+    [session.id],
+  )
+  useLayoutEffect(() => {
+    const pending = pendingComposerFocusRef.current
+    if (!pending) return
+    pendingComposerFocusRef.current = undefined
+    if (
+      mentionMode !== 'root' ||
+      pending.sessionId !== session.id ||
+      archived ||
+      composerDisabled ||
+      inputTakeover ||
+      !visible
+    ) {
+      return
+    }
+    composerRef.current?.focus()
+    if (pending.caret !== undefined) {
+      composerRef.current?.select(pending.caret, pending.caret)
+    }
+  }, [archived, composerDisabled, inputTakeover, mentionMode, session.id, visible])
   const enterFilesMode = useCallback((): void => {
     if (!showFilesEntry || !mentionQuery) return
+    pendingComposerFocusRef.current = undefined
     setMentionState((current) => ({
       sessionId: session.id,
       query: current.sessionId === session.id ? current.query : mentionQuery,
@@ -1068,6 +1097,8 @@ export function ConversationView({
     }))
   }, [filesEntryOffset, mentionQuery, session.id, showFilesEntry])
   const exitFilesMode = useCallback((): void => {
+    if (mentionMode !== 'files') return
+    scheduleComposerFocusRestore(mentionQuery?.end)
     setMentionState((current) => ({
       sessionId: session.id,
       query: current.sessionId === session.id ? current.query : undefined,
@@ -1076,14 +1107,10 @@ export function ConversationView({
       subviewQuery: '',
       activeSubviewIndex: 0,
     }))
-    const caret = mentionQuery?.end
-    window.requestAnimationFrame(() => {
-      composerRef.current?.focus()
-      if (caret !== undefined) composerRef.current?.select(caret, caret)
-    })
-  }, [filesEntryOffset, mentionQuery?.end, session.id])
+  }, [filesEntryOffset, mentionMode, mentionQuery?.end, scheduleComposerFocusRestore, session.id])
   const enterConversationsMode = useCallback((): void => {
     if (!showConversationsEntry || !mentionQuery) return
+    pendingComposerFocusRef.current = undefined
     setMentionState((current) => ({
       sessionId: session.id,
       query: current.sessionId === session.id ? current.query : mentionQuery,
@@ -1094,6 +1121,8 @@ export function ConversationView({
     }))
   }, [conversationEntryOffset, mentionQuery, session.id, showConversationsEntry])
   const exitConversationsMode = useCallback((): void => {
+    if (mentionMode !== 'conversations') return
+    scheduleComposerFocusRestore(mentionQuery?.end)
     setMentionState((current) => ({
       sessionId: session.id,
       query: current.sessionId === session.id ? current.query : undefined,
@@ -1102,12 +1131,13 @@ export function ConversationView({
       subviewQuery: '',
       activeSubviewIndex: 0,
     }))
-    const caret = mentionQuery?.end
-    window.requestAnimationFrame(() => {
-      composerRef.current?.focus()
-      if (caret !== undefined) composerRef.current?.select(caret, caret)
-    })
-  }, [conversationEntryOffset, mentionQuery?.end, session.id])
+  }, [
+    conversationEntryOffset,
+    mentionMode,
+    mentionQuery?.end,
+    scheduleComposerFocusRestore,
+    session.id,
+  ])
 
   useLayoutEffect(() => {
     messageInteractionRef.current = {
@@ -1921,9 +1951,12 @@ export function ConversationView({
           onRetryConversationSearch={conversationMentionSearch.retry}
           onDismissMentionMenu={(options) => {
             const wasSubview = mentionMode !== 'root'
+            const caret = mentionQuery?.end
             dismissMentionMenu()
             if (options?.restoreFocus === true && wasSubview) {
-              window.requestAnimationFrame(() => composerRef.current?.focus())
+              scheduleComposerFocusRestore(caret)
+            } else {
+              pendingComposerFocusRef.current = undefined
             }
           }}
           onClearMentionQuery={() => setMentionQuery(undefined)}
