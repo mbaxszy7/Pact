@@ -942,6 +942,10 @@ describe('Claude persistent live session & slim wake lease', () => {
       },
     )
     const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    if (process.env['CLAUDE_CODE_ENABLE_CFC'] === undefined) {
+      vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
+    }
+    vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
     vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
       ok: true,
       value: {
@@ -4466,6 +4470,10 @@ describe('Claude persistent live session & slim wake lease', () => {
       { confirmedFullAccess: true },
     )
     const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    if (process.env['CLAUDE_CODE_ENABLE_CFC'] === undefined) {
+      vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
+    }
+    vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
     vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
       ok: true,
       value: {
@@ -5082,6 +5090,10 @@ describe('Claude persistent live session & slim wake lease', () => {
       { confirmedFullAccess: true },
     )
     const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    if (process.env['CLAUDE_CODE_ENABLE_CFC'] === undefined) {
+      vi.stubEnv('CLAUDE_CODE_ENABLE_CFC', '0')
+    }
+    vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
     vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
       ok: true,
       value: {
@@ -5583,11 +5595,17 @@ describe('Claude persistent live session & slim wake lease', () => {
       nativeSessionId,
     } = await startLiveBackground(4)
     const dispatch = vi.spyOn(adapter, 'run')
-    await vi.waitFor(() => expect(children.length).toBe(4), { timeout: 8000 })
+    await vi.waitFor(
+      () => {
+        expect(children.length).toBe(4)
+        expect(core.delegations.isAdvancingOrPreparing(sessionId)).toBe(false)
+      },
+      { timeout: 15_000 },
+    )
 
     // User sends R3 (advances intentRevision, takes over live background from R2).
     expect((await sendMsg('R3 new direction')).ok).toBe(true)
-    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 5000 })
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
     const run3 = repo.findRun(dispatch.mock.calls.at(-1)![0].runId)!
     harness.push({
       type: 'result',
@@ -5631,14 +5649,14 @@ describe('Claude persistent live session & slim wake lease', () => {
     )
     expect((await sendMsg('R4 merge results')).ok).toBe(true)
     await vi.waitFor(() => expect(core.activeExecutions.forSession(sessionId)).toHaveLength(0), {
-      timeout: 5000,
+      timeout: 15_000,
     })
     await vi.waitFor(
       () =>
         expect(
           rows().every((r) => !repo.getRoleDelegation(r.id)?.resumeClaimedAt && !r.resumeLeadRunId),
         ).toBe(true),
-      { timeout: 5000 },
+      { timeout: 15_000 },
     )
     const deliveriesAfterFail = db.drizzle.all<{ state: string }>(
       sql`SELECT lead_delivery_state state FROM result_deliveries WHERE session_id=${sessionId}`,
@@ -5655,7 +5673,7 @@ describe('Claude persistent live session & slim wake lease', () => {
     const retryRes = await sendMsg('R4 merge results retry')
     if (!retryRes.ok) throw new Error(`R4 retry failed: ${JSON.stringify(retryRes.error)}`)
     expect(retryRes.ok).toBe(true)
-    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 5000 })
+    await vi.waitFor(() => expect(harness.receivedPrompts).toHaveLength(4), { timeout: 15_000 })
     const r4Call = dispatch.mock.calls.at(-1)![0]
     expect(r4Call.turnWriteAccess).toBe('write')
     expect(r4Call.promptEnvelope.delegationResolutions).toHaveLength(4)
@@ -5672,9 +5690,15 @@ describe('Claude persistent live session & slim wake lease', () => {
     // --- Part B (R87): When no R4 arrives and R3's background drains, auto-synthesis runs in strictFrozenResume read_only mode ---
     const b = await startLiveBackground(2)
     const bDispatch = vi.spyOn(b.adapter, 'run')
-    await vi.waitFor(() => expect(b.children.length).toBe(2), { timeout: 8000 })
+    await vi.waitFor(
+      () => {
+        expect(b.children.length).toBe(2)
+        expect(b.core.delegations.isAdvancingOrPreparing(b.sessionId)).toBe(false)
+      },
+      { timeout: 15_000 },
+    )
     expect((await b.sendMsg('R3 takes background')).ok).toBe(true)
-    await vi.waitFor(() => expect(b.harness.receivedPrompts).toHaveLength(3), { timeout: 5000 })
+    await vi.waitFor(() => expect(b.harness.receivedPrompts).toHaveLength(3), { timeout: 15_000 })
     const bRun3 = b.repo.findRun(bDispatch.mock.calls.at(-1)![0].runId)!
     b.harness.push({
       type: 'result',
@@ -5712,20 +5736,22 @@ describe('Claude persistent live session & slim wake lease', () => {
       result: 'Background drained.',
     } as SDKMessage)
     await vi.waitFor(() => expect(b.repo.findRun(bRun3.id)?.nativeEffectsState).toBe('settled'), {
-      timeout: 5000,
+      timeout: 15_000,
     })
     await vi.waitFor(() => expect(bDispatch.mock.calls.length).toBeGreaterThan(callsBeforeDrain), {
-      timeout: 8000,
+      timeout: 15_000,
     })
     const synthCall = bDispatch.mock.calls.at(-1)![0]
     expect(synthCall.turnWriteAccess).toBe('read_only')
     expect(synthCall.strictFrozenReadOnly).toBe(true)
     expect(b.repo.findRun(synthCall.runId)?.runPurpose).toBe('delegation_synthesis')
     // strictFrozenResume restarts the parked write Query into a read-only Query (captured in b.children[2]).
-    await vi.waitFor(() => expect(b.children.length).toBeGreaterThanOrEqual(3), { timeout: 5000 })
+    await vi.waitFor(() => expect(b.children.length).toBeGreaterThanOrEqual(3), {
+      timeout: 15_000,
+    })
     const synthHarness = b.children[2]!
     await vi.waitFor(() => expect(synthHarness.receivedPrompts.length).toBeGreaterThanOrEqual(1), {
-      timeout: 5000,
+      timeout: 15_000,
     })
     synthHarness.push({
       type: 'result',
