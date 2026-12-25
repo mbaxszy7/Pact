@@ -609,4 +609,228 @@ describe('TerminalManager direct MessagePort data plane & backpressure', () => {
 
     await fx.manager.dispose()
   })
+
+  it('awaits workerReadyPromise in readSnapshot and readRemoteView before querying worker during startup', async () => {
+    const fx = await createTerminalManagerHarness()
+    let resolveReady!: () => void
+    const workerReadyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve
+    })
+    fx.entry.workerCreated = false
+    Reflect.set(fx.entry, 'workerReadyPromise', workerReadyPromise)
+
+    const origPostMessage = fx.worker.postMessage.bind(fx.worker)
+    fx.worker.postMessage = (packet: { id: number; type: string }) => {
+      if (packet.type === 'snapshot' || packet.type === 'remote-view') {
+        fx.worker.posted.push(packet)
+        queueMicrotask(() => {
+          if (!fx.entry.workerCreated) {
+            fx.worker.emit('message', {
+              type: 'reply',
+              id: packet.id,
+              ok: false,
+              error: 'Terminal instance not found.',
+            })
+            return
+          }
+          fx.worker.emit('message', {
+            type: 'reply',
+            id: packet.id,
+            ok: true,
+            value:
+              packet.type === 'snapshot'
+                ? {
+                    kind: 'delta',
+                    fromSeq: 0,
+                    toSeq: 0,
+                    chunks: [],
+                    inputModes: { bracketedPaste: false, applicationCursor: false },
+                  }
+                : {
+                    kind: 'unchanged',
+                    seq: 0,
+                    cols: 80,
+                    rows: 24,
+                    inputModes: { bracketedPaste: false, applicationCursor: false },
+                  },
+          })
+        })
+        return
+      }
+      origPostMessage(packet)
+    }
+
+    const postedBefore = fx.worker.posted.length
+    const snapPromise = fx.manager.readSnapshot({ terminalId: fx.terminalId, fromSeq: 0 })
+    const remotePromise = fx.manager.readRemoteView({
+      projectId: fx.projectId,
+      terminalId: fx.terminalId,
+      fromSeq: 0,
+    })
+
+    // Neither call may hit the worker before workerCreated is true.
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(fx.worker.posted.slice(postedBefore)).toHaveLength(0)
+
+    fx.entry.workerCreated = true
+    resolveReady()
+
+    const [snapRes, remoteRes] = await Promise.all([snapPromise, remotePromise])
+    expect(snapRes).toMatchObject({ ok: true, value: { kind: 'delta', fromSeq: 0, toSeq: 0 } })
+    expect(remoteRes).toMatchObject({ ok: true, value: { kind: 'unchanged', seq: 0 } })
+
+    // If startup aborts before workerCreated becomes true, early snapshot/remote reads
+    // unblock cleanly with CONTEXT_UNAVAILABLE without messaging the worker.
+    let resolveAborted!: () => void
+    fx.entry.workerCreated = false
+    Reflect.set(
+      fx.entry,
+      'workerReadyPromise',
+      new Promise<void>((resolve) => {
+        resolveAborted = resolve
+      }),
+    )
+    const postedBeforeAbort = fx.worker.posted.length
+    const abortSnapPromise = fx.manager.readSnapshot({ terminalId: fx.terminalId, fromSeq: 0 })
+    const abortRemotePromise = fx.manager.readRemoteView({
+      projectId: fx.projectId,
+      terminalId: fx.terminalId,
+    })
+    resolveAborted()
+    const [abortSnap, abortRemote] = await Promise.all([abortSnapPromise, abortRemotePromise])
+    expect(abortSnap).toMatchObject({ ok: false, error: { code: 'CONTEXT_UNAVAILABLE' } })
+    expect(abortRemote).toMatchObject({ ok: false, error: { code: 'CONTEXT_UNAVAILABLE' } })
+    expect(fx.worker.posted.slice(postedBeforeAbort)).toHaveLength(0)
+
+    await fx.manager.dispose()
+  })
+
+  it('create() assigns workerReadyPromise before synchronous starting upsert so early readSnapshot returns CONTEXT_UNAVAILABLE on startup failure instead of worker INTERNAL error', async () => {
+    const projectId = randomUUID()
+    const missingDir = `/nonexistent-pact-terminal-test-${randomUUID()}`
+    let earlySnapshotPromise: ReturnType<TerminalManager['readSnapshot']> | undefined
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal repository stub for startup-barrier test.
+    const projectCatalog = {
+      find: (id: string) =>
+        id === projectId
+          ? {
+              id: projectId,
+              name: 'MissingRepo',
+              directoryPath: missingDir,
+              kind: 'git' as const,
+              createdAt: '2026-12-10T00:00:00.000Z',
+            }
+          : undefined,
+    } as unknown as ProjectCatalogRepository
+
+    const manager = new TerminalManager({
+      projectCatalog,
+      onOutputEvent: () => undefined,
+      onStateEvent: (evt) => {
+        if (evt.kind === 'upsert' && evt.terminal.state === 'starting' && !earlySnapshotPromise) {
+          earlySnapshotPromise = manager.readSnapshot({
+            terminalId: evt.terminal.id,
+            fromSeq: 0,
+          })
+        }
+      },
+      isQuitSealed: () => false,
+    })
+
+    const createRes = await manager.create({ projectId, requestId: randomUUID() })
+    expect(createRes.ok).toBe(false)
+    expect(earlySnapshotPromise).toBeDefined()
+    const earlySnap = await earlySnapshotPromise
+    expect(earlySnap).toMatchObject({ ok: false, error: { code: 'CONTEXT_UNAVAILABLE' } })
+    await manager.dispose()
+  })
+
+  it('rejects awaiting readSnapshot/readRemoteView with CONTEXT_UNAVAILABLE when admission fails while worker create is in flight (finding-3)', async () => {
+    const validDir = await realpath(process.cwd())
+    const projectId = randomUUID()
+    let quitSealed = false
+    let releaseWorkerCreate!: () => void
+    let startedTerminalId: string | undefined
+    let earlySnapPromise: ReturnType<TerminalManager['readSnapshot']> | undefined
+    let earlyRemotePromise: ReturnType<TerminalManager['readRemoteView']> | undefined
+    const workerPackets: Array<{ id: number; type: string }> = []
+
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal repository stub for admission-race test.
+    const projectCatalog = {
+      find: (id: string) =>
+        id === projectId
+          ? {
+              id: projectId,
+              name: 'Repo',
+              directoryPath: validDir,
+              kind: 'git' as const,
+              createdAt: '2026-12-10T00:00:00.000Z',
+            }
+          : undefined,
+    } as unknown as ProjectCatalogRepository
+
+    const manager = new TerminalManager({
+      projectCatalog,
+      onOutputEvent: () => undefined,
+      onStateEvent: (evt) => {
+        if (evt.kind === 'upsert' && evt.terminal.state === 'starting' && !startedTerminalId) {
+          startedTerminalId = evt.terminal.id
+          earlySnapPromise = manager.readSnapshot({ terminalId: evt.terminal.id, fromSeq: 0 })
+          earlyRemotePromise = manager.readRemoteView({
+            projectId,
+            terminalId: evt.terminal.id,
+            fromSeq: 0,
+          })
+        }
+      },
+      isQuitSealed: () => quitSealed,
+    })
+
+    // Pre-initialize FakeWorker so we can pause its 'create' reply right before checkStillAdmitted().
+    const ensureWorkerRaw: unknown = Reflect.get(manager, 'ensureWorker')
+    if (typeof ensureWorkerRaw !== 'function') throw new Error('Expected ensureWorker method')
+    await Promise.resolve(Reflect.apply(ensureWorkerRaw, manager, []))
+    const worker = workerHarness.getLatestWorker()
+    if (!worker) throw new Error('Expected FakeWorker')
+
+    const origPostMessage = worker.postMessage.bind(worker)
+    worker.postMessage = (packet: { id: number; type: string }) => {
+      workerPackets.push(packet)
+      if (packet.type === 'create') {
+        releaseWorkerCreate = () => {
+          worker.emit('message', {
+            type: 'reply',
+            id: packet.id,
+            ok: true,
+            value: { seq: 0, inputModes: { bracketedPaste: false, applicationCursor: false } },
+          })
+        }
+        return
+      }
+      origPostMessage(packet)
+    }
+
+    const createPromise = manager.create({ projectId, requestId: randomUUID() })
+    await vi.waitFor(() => {
+      expect(workerPackets.some((p) => p.type === 'create')).toBe(true)
+    })
+
+    // Seal quit while worker 'create' is in flight so checkStillAdmitted() throws right after create returns.
+    quitSealed = true
+    releaseWorkerCreate()
+
+    const createRes = await createPromise
+    expect(createRes.ok).toBe(false)
+    expect(earlySnapPromise).toBeDefined()
+    expect(earlyRemotePromise).toBeDefined()
+    const [earlySnap, earlyRemote] = await Promise.all([earlySnapPromise!, earlyRemotePromise!])
+    expect(earlySnap).toMatchObject({ ok: false, error: { code: 'CONTEXT_UNAVAILABLE' } })
+    expect(earlyRemote).toMatchObject({ ok: false, error: { code: 'CONTEXT_UNAVAILABLE' } })
+    expect(
+      workerPackets.filter((p) => p.type === 'snapshot' || p.type === 'remote-view'),
+    ).toHaveLength(0)
+
+    await manager.dispose()
+  })
 })

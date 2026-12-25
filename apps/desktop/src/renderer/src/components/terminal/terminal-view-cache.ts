@@ -1348,8 +1348,30 @@ async function createAndAttachView(
       remoteInputEpoch: summary.inputEpoch,
     }
 
-    installKeyHandler(cached, latestDesired.platform ?? platform)
-    term.open(hostElement)
+    const mountTarget = desiredAttachments.get(summary.id)
+    if (!mountTarget || !mountTarget.slot.isConnected) {
+      for (const dispose of cached.activeDisposables) dispose()
+      term.dispose()
+      return undefined
+    }
+    for (const other of views.values()) {
+      if (other.terminalId !== summary.id && other.attached) {
+        detachTerminalView(other.terminalId)
+      }
+    }
+    // Mount hostElement into the connected DOM slot BEFORE term.open() so xterm's
+    // DomRenderer WidthCache measures connected glyph widths instead of 0.
+    mountTarget.slot.replaceChildren(hostElement)
+
+    try {
+      installKeyHandler(cached, mountTarget.platform ?? platform)
+      term.open(hostElement)
+    } catch (error) {
+      for (const dispose of cached.activeDisposables) dispose()
+      term.dispose()
+      hostElement.remove()
+      throw error
+    }
 
     const onDataSub = term.onData((data) => {
       if (data) {
@@ -1555,6 +1577,9 @@ export function updateCachedTerminalSummary(summary: TerminalSummary): void {
       applyRemoteGeometry(view, summary.cols, summary.rows)
       return
     }
+    if (view.attached && summary.state === 'running' && !view.inputReady && !view.syncingPromise) {
+      void startSubscribedSync(view, !view.subscriptionId)
+    }
     if (
       view.attached &&
       summary.state === 'running' &&
@@ -1632,6 +1657,8 @@ export function fitAndResizeTerminalView(terminalId: string): void {
           view.lastRows = view.summary.rows
         }
       })
+  } else if (rows > 0) {
+    view.term.refresh(0, rows - 1)
   }
 }
 

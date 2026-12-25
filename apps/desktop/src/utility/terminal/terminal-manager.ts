@@ -131,6 +131,8 @@ interface ManagedTerminalEntry {
   controllerGeneration: number
   helper: TerminalHelperClient
   startupPromise?: Promise<void> | undefined
+  workerReadyPromise?: Promise<void> | undefined
+  resolveWorkerReady?: (() => void) | undefined
   startupAbort?: AbortController | undefined
   closingPromise?: Promise<boolean> | undefined
   visible: boolean
@@ -609,11 +611,17 @@ export class TerminalManager {
     })
 
     const startupAbort = new AbortController()
+    let resolveWorkerReady!: () => void
+    const workerReadyPromise = new Promise<void>((resolve) => {
+      resolveWorkerReady = resolve
+    })
     const entry: ManagedTerminalEntry = {
       summary,
       controllerOwnerKey: initialController,
       controllerGeneration: 1,
       helper,
+      workerReadyPromise,
+      resolveWorkerReady,
       startupAbort,
       visible: false,
       legacyVisible: false,
@@ -645,7 +653,6 @@ export class TerminalManager {
     // Reserve instance & capacity synchronously BEFORE any await.
     this.terminals.set(terminalId, entry)
     this.activeByProject.set(input.projectId, terminalId)
-    this.emitStateUpsert(entry.summary)
 
     let creationOutcomeError: AppErrorPayload | undefined
     const startupWork = (async () => {
@@ -738,10 +745,11 @@ export class TerminalManager {
         visible: workerVisible,
         rendererRetained: workerRetained,
       })
+      checkStillAdmitted()
       entry.workerCreated = true
+      resolveWorkerReady()
       entry.lastWorkerVisible = workerVisible
       entry.lastWorkerRetained = workerRetained
-      checkStillAdmitted()
       this.syncWorkerVisibilityIfNeeded(entry)
 
       if (entry.summary.cols !== workerCols || entry.summary.rows !== workerRows) {
@@ -769,6 +777,7 @@ export class TerminalManager {
       }
       recordDiagnostic({ operation: 'process', phase: 'started' })
     })().catch((error: unknown) => {
+      resolveWorkerReady()
       creationOutcomeError = {
         code: this.isProjectArchiveLocked(input.projectId)
           ? 'WORKSPACE_BUSY'
@@ -779,6 +788,7 @@ export class TerminalManager {
     })
 
     entry.startupPromise = startupWork.catch(() => undefined)
+    this.emitStateUpsert(entry.summary)
 
     return startupWork.then(
       () => ({ ok: true, value: entry.summary }),
@@ -1343,6 +1353,21 @@ export class TerminalManager {
         error: { code: 'CONTEXT_UNAVAILABLE', message: 'Terminal session was not found.' },
       }
     }
+    if (!entry.workerCreated && entry.workerReadyPromise) {
+      await entry.workerReadyPromise
+    }
+    if (
+      this.disposed ||
+      this.terminals.get(input.terminalId) !== entry ||
+      !entry.workerCreated ||
+      entry.closingPromise ||
+      entry.summary.state === 'closing'
+    ) {
+      return {
+        ok: false,
+        error: { code: 'CONTEXT_UNAVAILABLE', message: 'Terminal session was not found.' },
+      }
+    }
     try {
       const rawReply = await this.requestWorker('snapshot', {
         type: 'snapshot',
@@ -1377,6 +1402,22 @@ export class TerminalManager {
   ): Promise<RpcResult<TerminalRemoteViewResult>> {
     const entry = this.terminals.get(input.terminalId)
     if (!entry || entry.summary.projectId !== input.projectId) {
+      return {
+        ok: false,
+        error: { code: 'CONTEXT_UNAVAILABLE', message: 'Terminal session was not found.' },
+      }
+    }
+    if (!entry.workerCreated && entry.workerReadyPromise) {
+      await entry.workerReadyPromise
+    }
+    if (
+      this.disposed ||
+      this.terminals.get(input.terminalId) !== entry ||
+      entry.summary.projectId !== input.projectId ||
+      !entry.workerCreated ||
+      entry.closingPromise ||
+      entry.summary.state === 'closing'
+    ) {
       return {
         ok: false,
         error: { code: 'CONTEXT_UNAVAILABLE', message: 'Terminal session was not found.' },
@@ -1860,6 +1901,7 @@ export class TerminalManager {
       }
       this.emitStateUpsert(entry.summary)
       entry.startupAbort?.abort()
+      entry.resolveWorkerReady?.()
       if (entry.startupPromise) {
         await Promise.race([
           entry.startupPromise,
@@ -2113,6 +2155,7 @@ export class TerminalManager {
 
   private handleUnexpectedWorkerExit(): void {
     const affected = [...this.terminals.values()]
+    const willRunRecovery = !this.workerRecoveryPromise
     for (const entry of affected) {
       entry.workerFaulted = true
       entry.workerCreated = false
@@ -2133,6 +2176,13 @@ export class TerminalManager {
       }
       entry.legacyBackpressurePaused = false
       this.recomputeEntryVisibilityAndPressure(entry)
+      if (willRunRecovery) {
+        let resolveRecoveryReady!: () => void
+        entry.workerReadyPromise = new Promise<void>((resolve) => {
+          resolveRecoveryReady = resolve
+        })
+        entry.resolveWorkerReady = resolveRecoveryReady
+      }
       entry.summary = {
         ...entry.summary,
         inputEpoch: entry.summary.inputEpoch + 1,
@@ -2141,12 +2191,12 @@ export class TerminalManager {
       this.emitStateUpsert(entry.summary)
     }
 
-    if (this.workerRecoveryPromise) return
+    if (!willRunRecovery) return
     this.workerRecoveryPromise = (async () => {
       await Promise.all(
         affected.map(async (entry) => {
-          if (this.disposed || entry.summary.state === 'closing') return
           try {
+            if (this.disposed || entry.summary.state === 'closing') return
             const recoveryCols = entry.summary.cols
             const recoveryRows = entry.summary.rows
             const recoveryVisible = entry.visible
@@ -2169,6 +2219,7 @@ export class TerminalManager {
               })
             }
             entry.workerCreated = true
+            entry.resolveWorkerReady?.()
             entry.lastWorkerVisible = recoveryVisible
             entry.lastWorkerRetained = recoveryRetained
             entry.workerFaulted = false
@@ -2180,6 +2231,8 @@ export class TerminalManager {
               state: 'error',
               errorMessage: 'Terminal buffer worker crashed; reopen or close this tab.',
             }
+          } finally {
+            entry.resolveWorkerReady?.()
           }
           this.emitStateUpsert(entry.summary)
         }),

@@ -28,6 +28,7 @@ test('built-in Terminal opens, executes a real shell command, closes cleanly wit
   let app: ElectronApplication | undefined
   try {
     const projectDir = await fixture.createProjectDirectory('terminal-scripts-e2e', true)
+    const otherProjectDir = await fixture.createProjectDirectory('terminal-other-project', true)
     await writeFile(
       join(projectDir, 'package.json'),
       JSON.stringify({
@@ -38,7 +39,9 @@ test('built-in Terminal opens, executes a real shell command, closes cleanly wit
     )
     const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
     const projectId = randomUUID()
+    const otherProjectId = randomUUID()
     const sessionId = randomUUID()
+    const otherSessionId = randomUUID()
     const now = new Date().toISOString()
     try {
       db.projectCatalogRepository.add({
@@ -48,8 +51,22 @@ test('built-in Terminal opens, executes a real shell command, closes cleanly wit
         kind: 'git',
         createdAt: now,
       })
+      db.projectCatalogRepository.add({
+        id: otherProjectId,
+        name: 'Other Project',
+        directoryPath: otherProjectDir,
+        kind: 'git',
+        createdAt: now,
+      })
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Terminal Session', createdAt: now },
+        {
+          lead: { agentId: 'codex', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('claude')],
+        },
+      )
+      db.sessionRepository.create(
+        { id: otherSessionId, projectId: otherProjectId, title: 'Other Session', createdAt: now },
         {
           lead: { agentId: 'codex', model: null, effort: null },
           roles: [defaultBuiltInAdvisorRole('claude')],
@@ -63,14 +80,21 @@ test('built-in Terminal opens, executes a real shell command, closes cleanly wit
     let page = await app.firstWindow()
     await page.getByRole('button', { name: 'Terminal Session', exact: true }).click()
 
-    // 1. Open Project Terminal panel via top header toggle button.
+    // 1a. Rapid double-toggle mid-open animation (R01): panel must collapse cleanly to hidden, never stuck visible + inert.
     const terminalToggle = page.getByRole('button', { name: 'Terminal', exact: true })
     await expect(terminalToggle).toBeVisible()
     await terminalToggle.click()
+    await page.waitForTimeout(40)
+    await terminalToggle.click()
     const terminalPanel = page.getByRole('region', { name: 'Project Terminal', exact: true })
-    await expect(terminalPanel).toBeVisible({ timeout: 20_000 })
+    await expect(terminalPanel).toBeHidden({ timeout: 5_000 })
 
-    // Wait for the real PTY shell to start and write a marker file via real terminal input.
+    // 1b. Re-open Project Terminal panel and verify live DOM xterm mount (connected open, normal letterSpacing, non-inert).
+    await terminalToggle.click()
+    await expect(terminalPanel).toBeVisible({ timeout: 20_000 })
+    await expect(terminalPanel).not.toHaveAttribute('inert', '')
+
+    // Wait for the real PTY shell to start and render xterm rows in live DOM.
     const markerFile = join(projectDir, 'terminal-proof.txt')
     let terminalInfo: { id: string; inputEpoch: number } | undefined
     await expect
@@ -99,28 +123,43 @@ test('built-in Terminal opens, executes a real shell command, closes cleanly wit
       .toBe(true)
     if (!terminalInfo) throw new Error('Built-in terminal did not reach running state')
 
-    const writeRes = await page.evaluate(
-      async ({ id, expectedEpoch, cmd }) => {
-        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-        return bridge.writeTerminal({
-          terminalId: id,
-          streamId: crypto.randomUUID(),
-          chunkSeq: 0,
-          expectedEpoch,
-          data: cmd,
-        })
-      },
-      {
-        id: terminalInfo.id,
-        expectedEpoch: terminalInfo.inputEpoch,
-        cmd: 'echo PACT_TERM_LIVE_OK > terminal-proof.txt\r',
-      },
-    )
-    expect(writeRes.ok).toBe(true)
+    const xtermRows = terminalPanel.locator('.xterm-rows')
+    await expect(xtermRows).toBeVisible({ timeout: 20_000 })
+    const letterSpacingPx = await xtermRows.evaluate((el) => {
+      const raw = getComputedStyle(el).letterSpacing
+      return raw === 'normal' ? 0 : Number.parseFloat(raw)
+    })
+    expect(Math.abs(letterSpacingPx)).toBeLessThan(3)
+
+    // Focus the live xterm viewport and type a real keyboard command into the PTY shell (R06).
+    await terminalPanel.locator('.xterm-screen').click()
+    await page.keyboard.type('echo PACT_TERM_LIVE_OK > terminal-proof.txt')
+    await page.keyboard.press('Enter')
 
     await expect
       .poll(async () => readProofText(markerFile), { timeout: 20_000 })
       .toContain('PACT_TERM_LIVE_OK')
+
+    // Warm rapid double-toggle on an already-mounted running TerminalPanel (R01 mounted collapse path).
+    await terminalToggle.click()
+    await expect(terminalPanel).toBeHidden({ timeout: 5_000 })
+    await terminalToggle.click()
+    await page.waitForTimeout(40)
+    await terminalToggle.click()
+    await expect(terminalPanel).toBeHidden({ timeout: 5_000 })
+    await terminalToggle.click()
+    await expect(terminalPanel).toBeVisible({ timeout: 10_000 })
+    await expect(terminalPanel).not.toHaveAttribute('inert', '')
+
+    // 1c. Switching to another Project's session must immediately remove Project A's terminal panel (R03),
+    // and switching back must restore Project A's open terminal cleanly.
+    await page.getByRole('button', { name: 'Other Session', exact: true }).click()
+    await expect(terminalPanel).toHaveCount(0, { timeout: 5_000 })
+
+    await page.getByRole('button', { name: 'Terminal Session', exact: true }).click()
+    await expect(terminalPanel).toBeVisible({ timeout: 10_000 })
+    await expect(terminalPanel).not.toHaveAttribute('inert', '')
+    await expect(terminalPanel.locator('.xterm-rows')).toBeVisible({ timeout: 10_000 })
 
     // 2. Save a Project Script through the real Project commands UI modal and execute it from the toolbar.
     await page.locator('[data-project-scripts-empty]').click()

@@ -177,25 +177,33 @@ export function TerminalPanel({
 
   const visible = active && uiState.open
   const [keepMountedForCollapse, setKeepMountedForCollapse] = useState(false)
-  const [prevVisible, setPrevVisible] = useState(visible)
-  if (visible !== prevVisible) {
-    setPrevVisible(visible)
-    setKeepMountedForCollapse(!visible)
+  const [prevVisibility, setPrevVisibility] = useState({ visible, active })
+  if (prevVisibility.visible !== visible || prevVisibility.active !== active) {
+    const shouldAnimateCollapse = prevVisibility.visible && !visible && active
+    setPrevVisibility({ visible, active })
+    setKeepMountedForCollapse(shouldAnimateCollapse)
   }
   const isShown = visible || keepMountedForCollapse
 
   const activeTerminal =
     terminals.find((item) => item.id === uiState.activeTerminalId) ?? terminals[0]
   const activeTerminalId = activeTerminal?.id
+  const clampedHeight = clampTerminalHeight(
+    uiState.height || DEFAULT_TERMINAL_HEIGHT,
+    containerHeight,
+  )
 
   const visibleRef = useRef(visible)
   const activeTerminalIdRef = useRef(activeTerminalId)
   const activeSummaryRef = useRef(activeTerminal)
+  const clampedHeightRef = useRef(clampedHeight)
+  const containerHeightRef = useRef(containerHeight)
   const onInputErrorRef = useRef(onInputError)
   const tRef = useRef(t)
   const onManualInputRef = useRef(onManualInput)
   const onRemoteSummaryUpdatedRef = useRef(onRemoteSummaryUpdated)
   const onRemotePermissionDeniedRef = useRef(onRemotePermissionDenied)
+  const exitCleanupRef = useRef<(() => void) | null>(null)
   const prevSnapshotRef = useRef<{
     visible: boolean
     maximized: boolean
@@ -213,6 +221,8 @@ export function TerminalPanel({
     visibleRef.current = visible
     activeTerminalIdRef.current = activeTerminalId
     activeSummaryRef.current = activeTerminal
+    clampedHeightRef.current = clampedHeight
+    containerHeightRef.current = containerHeight
     onInputErrorRef.current = onInputError
     tRef.current = t
     onManualInputRef.current = onManualInput
@@ -222,6 +232,8 @@ export function TerminalPanel({
     visible,
     activeTerminalId,
     activeTerminal,
+    clampedHeight,
+    containerHeight,
     onInputError,
     t,
     onManualInput,
@@ -229,15 +241,28 @@ export function TerminalPanel({
     onRemotePermissionDenied,
   ])
 
+  useEffect(
+    () => () => {
+      exitCleanupRef.current?.()
+      panelRef.current?.getAnimations?.().forEach((a) => a.cancel())
+      sheetFrameRef.current?.getAnimations?.().forEach((a) => a.cancel())
+    },
+    [],
+  )
+
+  // Clear lingering fill:'forwards' collapse animations ONLY after React commits hidden={true},
+  // preventing a 1-frame post-fade flash before the hidden attribute takes effect.
+  useLayoutEffect(() => {
+    if (isShown) return
+    panelRef.current?.getAnimations?.().forEach((a) => a.cancel())
+    sheetFrameRef.current?.getAnimations?.().forEach((a) => a.cancel())
+    panelRef.current?.setAttribute('data-animating', 'false')
+  }, [isShown])
+
   const popoversSuspended = !visible || nativePresentationSuspended
   useEffect(() => {
     if (popoversSuspended) hidePopoverSafely(createMenuRef.current)
   }, [popoversSuspended])
-
-  const clampedHeight = clampTerminalHeight(
-    uiState.height || DEFAULT_TERMINAL_HEIGHT,
-    containerHeight,
-  )
 
   // Attach cached xterm view DOM cleanly into slot and subscribe ONLY while visible + active.
   useLayoutEffect(() => {
@@ -250,6 +275,7 @@ export function TerminalPanel({
       {
         onInputReady: () => {
           if (visibleRef.current && activeTerminalIdRef.current === activeTerminalId) {
+            onInputErrorRef.current(activeTerminalId, undefined)
             const live = activeSummaryRef.current
             const interactiveHere = remoteScopeKey
               ? !readOnly && live?.controlRole === 'controller'
@@ -292,6 +318,13 @@ export function TerminalPanel({
     }
   }, [visible, activeTerminalId, platform, readOnly, remoteScopeKey])
 
+  // Fit and focus when the active terminal changes while the panel is already visible.
+  useLayoutEffect(() => {
+    if (!visible || !activeTerminalId) return
+    fitAndResizeTerminalView(activeTerminalId)
+    focusTerminalView(activeTerminalId)
+  }, [visible, activeTerminalId])
+
   // Smooth height + opacity Open/Collapse and FLIP maximize transitions with zero post-fade flash.
   useLayoutEffect(() => {
     const el = panelRef.current
@@ -299,81 +332,151 @@ export function TerminalPanel({
     const prev = prevSnapshotRef.current
     const reduced = prefersReducedMotion()
 
-    if (!el) {
-      prevSnapshotRef.current = {
-        visible,
-        maximized: uiState.maximized,
-        rect: null,
-        sheetRect: null,
-      }
-      return undefined
-    }
-
-    const closedNow = prev.visible && !visible
-    if (closedNow) {
-      const startHeight = Math.max(
-        0,
-        Math.round(
-          prev.rect?.height ??
-            (prev.maximized ? containerHeight : clampedHeight + TERMINAL_SEPARATOR_GAP),
-        ),
-      )
-      const innerStartHeight = Math.max(
-        0,
-        Math.round(
-          prev.sheetRect?.height ??
-            (prev.maximized ? startHeight : Math.max(0, startHeight - TERMINAL_SEPARATOR_GAP)),
-        ),
-      )
-      el.getAnimations().forEach((a) => a.cancel())
-      sheetEl?.getAnimations().forEach((a) => a.cancel())
-      el.setAttribute('data-animating', 'true')
-      if (sheetEl && innerStartHeight > 0) {
-        sheetEl.animate(
-          [
-            { height: `${innerStartHeight}px`, flex: '0 0 auto' },
-            { height: `${innerStartHeight}px`, flex: '0 0 auto' },
-          ],
-          { duration: reduced ? 100 : 220, fill: 'forwards' },
-        )
-      }
-      const exitAnim = el.animate(
-        reduced
-          ? [{ opacity: 1 }, { opacity: 0 }]
-          : [
-              { height: `${startHeight}px`, opacity: 1 },
-              { height: '0px', opacity: 0 },
-            ],
-        {
-          duration: reduced ? 100 : 220,
-          easing: reduced ? 'ease-in' : 'cubic-bezier(0.22, 1, 0.36, 1)',
-          fill: 'forwards',
-        },
-      )
-      const finishCollapse = (): void => {
-        if (!visibleRef.current) {
+    const clearCollapseKeepMounted = (): void => {
+      queueMicrotask(() => {
+        if (!visibleRef.current && !exitCleanupRef.current) {
           setKeepMountedForCollapse(false)
         }
-      }
-      exitAnim.addEventListener('finish', finishCollapse, { once: true })
-      exitAnim.addEventListener('cancel', finishCollapse, { once: true })
+      })
+    }
+
+    if (!el) {
+      exitCleanupRef.current?.()
       prevSnapshotRef.current = {
         visible: false,
         maximized: uiState.maximized,
         rect: null,
         sheetRect: null,
       }
-      return () => {
-        exitAnim.removeEventListener('finish', finishCollapse)
-        exitAnim.removeEventListener('cancel', finishCollapse)
+      if (!visible) {
+        clearCollapseKeepMounted()
       }
+      return undefined
+    }
+
+    if (!active) {
+      exitCleanupRef.current?.()
+      el.getAnimations?.().forEach((a) => a.cancel())
+      sheetEl?.getAnimations?.().forEach((a) => a.cancel())
+      el.setAttribute('data-animating', 'false')
+      prevSnapshotRef.current = {
+        visible: false,
+        maximized: uiState.maximized,
+        rect: null,
+        sheetRect: null,
+      }
+      return undefined
     }
 
     if (!visible) {
-      if (!keepMountedForCollapse) {
-        el.getAnimations().forEach((a) => a.cancel())
-        sheetEl?.getAnimations().forEach((a) => a.cancel())
+      const closedNow = prev.visible
+      if (closedNow) {
+        exitCleanupRef.current?.()
+        const liveHeight = Math.round(el.getBoundingClientRect().height)
+        const fallbackHeight = Math.round(
+          prev.rect?.height ??
+            (prev.maximized
+              ? containerHeightRef.current
+              : clampedHeightRef.current + TERMINAL_SEPARATOR_GAP),
+        )
+        const startHeight = Math.max(0, liveHeight > 0 ? liveHeight : fallbackHeight)
+        const liveSheetHeight = Math.round(sheetEl?.getBoundingClientRect().height ?? 0)
+        const fallbackSheetHeight = Math.round(
+          prev.sheetRect?.height ??
+            (prev.maximized ? startHeight : Math.max(0, startHeight - TERMINAL_SEPARATOR_GAP)),
+        )
+        const innerStartHeight = Math.max(
+          0,
+          liveSheetHeight > 0 ? liveSheetHeight : fallbackSheetHeight,
+        )
+        prevSnapshotRef.current = {
+          visible: false,
+          maximized: uiState.maximized,
+          rect: null,
+          sheetRect: null,
+        }
+        el.getAnimations?.().forEach((a) => a.cancel())
+        sheetEl?.getAnimations?.().forEach((a) => a.cancel())
+        if (typeof el.animate !== 'function' || startHeight <= 0) {
+          el.setAttribute('data-animating', 'false')
+          clearCollapseKeepMounted()
+          return undefined
+        }
+
+        const duration = reduced ? 100 : 220
+        el.setAttribute('data-animating', 'true')
+        const sheetAnim =
+          sheetEl && innerStartHeight > 0 && typeof sheetEl.animate === 'function'
+            ? sheetEl.animate(
+                [
+                  { height: `${innerStartHeight}px`, flex: '0 0 auto' },
+                  { height: `${innerStartHeight}px`, flex: '0 0 auto' },
+                ],
+                { duration, fill: 'forwards' },
+              )
+            : undefined
+        const exitAnim = el.animate(
+          reduced
+            ? [{ opacity: 1 }, { opacity: 0 }]
+            : [
+                { height: `${startHeight}px`, opacity: 1 },
+                { height: '0px', opacity: 0 },
+              ],
+          {
+            duration,
+            easing: reduced ? 'ease-in' : 'cubic-bezier(0.22, 1, 0.36, 1)',
+            fill: 'forwards',
+          },
+        )
+        let finished = false
+        let fallbackTimer: number | undefined
+        const cleanupListeners = (): void => {
+          if (fallbackTimer !== undefined) {
+            window.clearTimeout(fallbackTimer)
+            fallbackTimer = undefined
+          }
+          exitAnim.removeEventListener('finish', finishCollapse)
+          exitAnim.removeEventListener('cancel', finishCollapse)
+        }
+        const finishCollapse = (): void => {
+          if (finished) return
+          finished = true
+          cleanupListeners()
+          if (exitCleanupRef.current === cancelCollapse) {
+            exitCleanupRef.current = null
+          }
+          if (!visibleRef.current) {
+            // Keep fill:'forwards' holding height:0/opacity:0 until React commits hidden={true};
+            // the [isShown] layout effect cancels the finished animation right after hidden commits.
+            setKeepMountedForCollapse(false)
+          } else {
+            exitAnim.cancel()
+            sheetAnim?.cancel()
+            panelRef.current?.setAttribute('data-animating', 'false')
+          }
+        }
+        const cancelCollapse = (): void => {
+          if (finished) return
+          finished = true
+          cleanupListeners()
+          if (exitCleanupRef.current === cancelCollapse) {
+            exitCleanupRef.current = null
+          }
+          exitAnim.cancel()
+          sheetAnim?.cancel()
+        }
+        exitCleanupRef.current = cancelCollapse
+        exitAnim.addEventListener('finish', finishCollapse, { once: true })
+        exitAnim.addEventListener('cancel', finishCollapse, { once: true })
+        fallbackTimer = window.setTimeout(finishCollapse, duration + 60)
+        return undefined
+      }
+
+      if (!exitCleanupRef.current) {
+        el.getAnimations?.().forEach((a) => a.cancel())
+        sheetEl?.getAnimations?.().forEach((a) => a.cancel())
         el.setAttribute('data-animating', 'false')
+        clearCollapseKeepMounted()
       }
       prevSnapshotRef.current = {
         visible: false,
@@ -384,57 +487,71 @@ export function TerminalPanel({
       return undefined
     }
 
-    const openedNow = !prev.visible && visible
+    const fromHeight = el.hidden ? 0 : Math.round(el.getBoundingClientRect().height)
+    const fromOpacity = el.hidden ? 0 : Number.parseFloat(getComputedStyle(el).opacity || '0')
+    exitCleanupRef.current?.()
+
+    const openedNow = !prev.visible
     const flippedLayout = prev.visible && prev.maximized !== uiState.maximized && prev.rect
 
+    // Commit visible state synchronously so an immediate collapse during the open animation
+    // always transitions through the collapse branch instead of stranding keepMountedForCollapse.
+    prevSnapshotRef.current = {
+      visible: true,
+      maximized: uiState.maximized,
+      rect: prev.rect,
+      sheetRect: prev.sheetRect,
+    }
+
     let anim: Animation | undefined
+    let animDuration = 0
     if (openedNow) {
-      const fromHeight = el.hidden ? 0 : Math.round(el.getBoundingClientRect().height)
-      const fromOpacity = el.hidden ? 0 : Number.parseFloat(getComputedStyle(el).opacity || '0')
-      const resolvedContainerHeight = workspaceContainerRef.current?.clientHeight || containerHeight
+      const resolvedContainerHeight =
+        workspaceContainerRef.current?.clientHeight || containerHeightRef.current
       const targetHeight = uiState.maximized
         ? resolvedContainerHeight
-        : clampedHeight + TERMINAL_SEPARATOR_GAP
-      const targetSheetHeight = uiState.maximized ? resolvedContainerHeight : clampedHeight
+        : clampedHeightRef.current + TERMINAL_SEPARATOR_GAP
+      const targetSheetHeight = uiState.maximized
+        ? resolvedContainerHeight
+        : clampedHeightRef.current
 
-      el.getAnimations().forEach((a) => a.cancel())
-      sheetEl?.getAnimations().forEach((a) => a.cancel())
-      el.setAttribute('data-animating', 'true')
-      if (sheetEl && targetSheetHeight > 0) {
-        sheetEl.animate(
-          [
-            { height: `${targetSheetHeight}px`, flex: '0 0 auto' },
-            { height: `${targetSheetHeight}px`, flex: '0 0 auto' },
-          ],
-          { duration: reduced ? 100 : 220 },
+      el.getAnimations?.().forEach((a) => a.cancel())
+      sheetEl?.getAnimations?.().forEach((a) => a.cancel())
+      if (typeof el.animate === 'function') {
+        animDuration = reduced ? 100 : 220
+        el.setAttribute('data-animating', 'true')
+        if (sheetEl && targetSheetHeight > 0 && typeof sheetEl.animate === 'function') {
+          sheetEl.animate(
+            [
+              { height: `${targetSheetHeight}px`, flex: '0 0 auto' },
+              { height: `${targetSheetHeight}px`, flex: '0 0 auto' },
+            ],
+            { duration: animDuration },
+          )
+        }
+        anim = el.animate(
+          reduced
+            ? [{ opacity: 0 }, { opacity: 1 }]
+            : [
+                { height: `${fromHeight}px`, opacity: fromHeight > 0 ? fromOpacity : 0 },
+                { height: `${targetHeight}px`, opacity: 1 },
+              ],
+          {
+            duration: animDuration,
+            easing: reduced ? 'ease-out' : 'cubic-bezier(0.22, 1, 0.36, 1)',
+          },
         )
       }
-      // Focus immediately on open (<= 100 ms once ready), without waiting for the 220 ms animation.
-      if (activeTerminalId) {
-        fitAndResizeTerminalView(activeTerminalId)
-        focusTerminalView(activeTerminalId)
-      }
-      anim = el.animate(
-        reduced
-          ? [{ opacity: 0 }, { opacity: 1 }]
-          : [
-              { height: `${fromHeight}px`, opacity: fromHeight > 0 ? fromOpacity : 0 },
-              { height: `${targetHeight}px`, opacity: 1 },
-            ],
-        {
-          duration: reduced ? 100 : 220,
-          easing: reduced ? 'ease-out' : 'cubic-bezier(0.22, 1, 0.36, 1)',
-        },
-      )
-    } else if (flippedLayout && prev.rect) {
+    } else if (flippedLayout && prev.rect && typeof (sheetEl ?? el).animate === 'function') {
+      el.getAnimations?.().forEach((a) => a.cancel())
+      sheetEl?.getAnimations?.().forEach((a) => a.cancel())
       const targetEl = sheetEl ?? el
       const prevFlipRect = prev.sheetRect ?? prev.rect
       const afterRect = targetEl.getBoundingClientRect()
       if (afterRect.height > 0 && prevFlipRect.height > 0) {
         const dy = prevFlipRect.top - afterRect.top
         const sy = Math.max(0.2, Math.min(4, prevFlipRect.height / afterRect.height))
-        el.getAnimations().forEach((a) => a.cancel())
-        sheetEl?.getAnimations().forEach((a) => a.cancel())
+        animDuration = reduced ? 100 : 240
         anim = targetEl.animate(
           reduced
             ? [{ opacity: 0.72 }, { opacity: 1 }]
@@ -446,7 +563,7 @@ export function TerminalPanel({
                 { transformOrigin: 'top center', transform: 'translate3d(0, 0, 0) scaleY(1)' },
               ],
           {
-            duration: reduced ? 100 : 240,
+            duration: animDuration,
             easing: reduced ? 'ease-out' : 'cubic-bezier(0.22, 1, 0.36, 1)',
           },
         )
@@ -454,45 +571,51 @@ export function TerminalPanel({
     }
 
     let settled = false
+    let settleTimer: number | undefined
     const commitFit = (): void => {
       if (settled) return
       settled = true
+      if (settleTimer !== undefined) {
+        window.clearTimeout(settleTimer)
+        settleTimer = undefined
+      }
+      panelRef.current?.getAnimations?.().forEach((a) => a.cancel())
+      sheetFrameRef.current?.getAnimations?.().forEach((a) => a.cancel())
       if (panelRef.current) {
         panelRef.current.setAttribute('data-animating', 'false')
       }
-      sheetFrameRef.current?.getAnimations().forEach((a) => a.cancel())
-      prevSnapshotRef.current = {
-        visible,
-        maximized: uiState.maximized,
-        rect: panelRef.current?.getBoundingClientRect() ?? null,
-        sheetRect: sheetFrameRef.current?.getBoundingClientRect() ?? null,
-      }
-      if (activeTerminalId && visibleRef.current) {
-        fitAndResizeTerminalView(activeTerminalId)
+      if (visibleRef.current) {
+        prevSnapshotRef.current = {
+          visible: true,
+          maximized: uiState.maximized,
+          rect: panelRef.current?.getBoundingClientRect() ?? null,
+          sheetRect: sheetFrameRef.current?.getBoundingClientRect() ?? null,
+        }
+        const liveTerminalId = activeTerminalIdRef.current
+        if (liveTerminalId) {
+          fitAndResizeTerminalView(liveTerminalId)
+        }
       }
     }
 
     if (anim) {
       anim.addEventListener('finish', commitFit, { once: true })
       anim.addEventListener('cancel', commitFit, { once: true })
+      settleTimer = window.setTimeout(commitFit, animDuration + 60)
     } else {
       commitFit()
     }
     return () => {
+      if (settleTimer !== undefined) {
+        window.clearTimeout(settleTimer)
+        settleTimer = undefined
+      }
       if (anim) {
         anim.removeEventListener('finish', commitFit)
         anim.removeEventListener('cancel', commitFit)
       }
     }
-  }, [
-    visible,
-    keepMountedForCollapse,
-    uiState.maximized,
-    activeTerminalId,
-    clampedHeight,
-    containerHeight,
-    workspaceContainerRef,
-  ])
+  }, [visible, active, uiState.maximized, workspaceContainerRef])
 
   // Track slot resize after separator drag or window resizing via rAF coalescing.
   useEffect(() => {

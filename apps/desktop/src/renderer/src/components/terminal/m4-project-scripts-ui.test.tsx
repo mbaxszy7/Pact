@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react'
-import { useLayoutEffect } from 'react'
+import { StrictMode, useLayoutEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
@@ -1034,5 +1034,233 @@ describe('M4-3 Project Quick Scripts UI', () => {
     if (fixBtn instanceof HTMLButtonElement) fireEvent.click(fixBtn)
     expect(onFixError).toHaveBeenCalledWith(failedRemoteTerm, undefined)
     view.unmount()
+  })
+
+  it('completes collapse cleanly when toggled closed mid-open animation, during dependency churn, or when deactivated, without post-fade flash or orphan animations (R01, R02, R04, R07)', () => {
+    interface ControlledAnimation {
+      readonly el: Element
+      readonly keyframes: Keyframe[]
+      readonly api: Animation
+      finish(): void
+      cancel(): void
+      cancelled: boolean
+      finished: boolean
+    }
+    const createdAnims: ControlledAnimation[] = []
+    const getAnimationsSpy = vi
+      .spyOn(Element.prototype, 'getAnimations')
+      .mockImplementation(function (this: Element) {
+        return createdAnims.filter((a) => a.el === this && !a.cancelled).map((a) => a.api)
+      })
+    const animateSpy = vi.spyOn(Element.prototype, 'animate').mockImplementation(function (
+      this: Element,
+      keyframes: Keyframe[] | PropertyIndexedKeyframes | null,
+    ) {
+      const listeners = new Map<string, Set<() => void>>()
+      const normalized = Array.isArray(keyframes) ? keyframes : []
+      const fire = (type: string) => {
+        const set = listeners.get(type)
+        if (!set) return
+        listeners.delete(type)
+        for (const fn of set) {
+          fn()
+        }
+      }
+      const handle: ControlledAnimation = {
+        el: this,
+        keyframes: normalized,
+        cancelled: false,
+        finished: false,
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Controlled Web Animations stub for collapse state machine tests.
+        api: {
+          addEventListener(type: string, fn: () => void) {
+            let set = listeners.get(type)
+            if (!set) {
+              set = new Set()
+              listeners.set(type, set)
+            }
+            set.add(fn)
+          },
+          removeEventListener(type: string, fn: () => void) {
+            listeners.get(type)?.delete(fn)
+          },
+          cancel() {
+            handle.cancel()
+          },
+        } as unknown as Animation,
+        finish() {
+          if (handle.cancelled || handle.finished) return
+          handle.finished = true
+          fire('finish')
+        },
+        cancel() {
+          if (handle.cancelled) return
+          handle.cancelled = true
+          fire('cancel')
+        },
+      }
+      createdAnims.push(handle)
+      return handle.api
+    })
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      width: 800,
+      height: 256,
+      top: 0,
+      left: 0,
+      right: 800,
+      bottom: 256,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+
+    const term1 = makeTerminal({ id: '11111111-1111-4111-8111-111111111111' })
+    const term2 = makeTerminal({ id: '22222222-2222-4222-8222-222222222222', index: 2 })
+    const containerRef = { current: document.createElement('div') }
+    const baseProps = {
+      projectId: term1.projectId,
+      workspaceContainerRef: containerRef,
+      terminals: [term1, term2],
+      busy: false,
+      onSelectTab: vi.fn<(id: string) => void>(),
+      onCreateTab: vi.fn<() => void>(),
+      onRequestCloseTab: vi.fn<(id: string) => void>(),
+      onConfirmCloseTab: vi.fn<() => void>(),
+      onCancelCloseTab: vi.fn<() => void>(),
+      onToggleMaximize: vi.fn<() => void>(),
+      onCollapse: vi.fn<() => void>(),
+      onHeightChange: vi.fn<(h: number) => void>(),
+      onInputError: vi.fn<(id: string, m: string | undefined) => void>(),
+    }
+
+    try {
+      // R01: Open panel, do NOT finish the open animation, immediately toggle open -> false.
+      const view = render(
+        withLocale(
+          <TerminalPanel
+            {...baseProps}
+            active
+            uiState={{ open: true, maximized: false, height: 248, activeTerminalId: term1.id }}
+          />,
+        ),
+      )
+      const section = view.container.querySelector('section.pact-terminal-dock')
+      if (!(section instanceof HTMLElement)) throw new Error('Expected terminal section')
+      expect(section.hidden).toBe(false)
+      expect(section.hasAttribute('inert')).toBe(false)
+
+      const countBeforeClose = createdAnims.length
+      view.rerender(
+        withLocale(
+          <TerminalPanel
+            {...baseProps}
+            active
+            uiState={{ open: false, maximized: false, height: 248, activeTerminalId: term1.id }}
+          />,
+        ),
+      )
+
+      const exitAnim = createdAnims
+        .slice(countBeforeClose)
+        .find((a) => a.el === section && a.keyframes.some((frame) => frame.height === '0px'))
+      expect(exitAnim).toBeDefined()
+
+      // R02: Mutate activeTerminalId and height while collapse animation is still running.
+      view.rerender(
+        withLocale(
+          <TerminalPanel
+            {...baseProps}
+            active
+            uiState={{ open: false, maximized: false, height: 310, activeTerminalId: term2.id }}
+          />,
+        ),
+      )
+      expect(section.hidden).toBe(false)
+
+      // Finding-2 guard: exitAnim stays uncanceled while finishCollapse queues hidden=true
+      // (zero post-fade flash), then gets canceled right after React commits hidden=true.
+      let cancelledDuringFinishCallback: boolean | undefined
+      exitAnim!.api.addEventListener('finish', () => {
+        cancelledDuringFinishCallback = exitAnim!.cancelled
+      })
+      act(() => {
+        exitAnim!.finish()
+      })
+      expect(cancelledDuringFinishCallback).toBe(false)
+      expect(section.hidden).toBe(true)
+      expect(exitAnim!.cancelled).toBe(true)
+
+      // Finding-1 guard (mid-open maximize): Re-open without finishing open animation,
+      // then toggle maximized=true -> running open animation MUST be canceled immediately.
+      const countBeforeReopen = createdAnims.length
+      view.rerender(
+        withLocale(
+          <TerminalPanel
+            {...baseProps}
+            active
+            uiState={{ open: true, maximized: false, height: 310, activeTerminalId: term2.id }}
+          />,
+        ),
+      )
+      expect(section.hidden).toBe(false)
+      expect(section.hasAttribute('inert')).toBe(false)
+      const openAnim = createdAnims
+        .slice(countBeforeReopen)
+        .find((a) => a.el === section && !a.cancelled)
+      expect(openAnim).toBeDefined()
+
+      view.rerender(
+        withLocale(
+          <TerminalPanel
+            {...baseProps}
+            active
+            uiState={{ open: true, maximized: true, height: 310, activeTerminalId: term2.id }}
+          />,
+        ),
+      )
+      expect(openAnim!.cancelled).toBe(true)
+      expect(section.getAttribute('data-animating')).toBe('false')
+
+      // R04: Deactivating (active -> false, e.g., Settings or native modal) hides immediately without waiting for animation.
+      view.rerender(
+        withLocale(
+          <TerminalPanel
+            {...baseProps}
+            active={false}
+            uiState={{ open: true, maximized: true, height: 310, activeTerminalId: term2.id }}
+          />,
+        ),
+      )
+      expect(section.hidden).toBe(true)
+      view.unmount()
+
+      // Finding-1 guard (StrictMode initial mount): no orphan animation left running after data-animating="false".
+      const countBeforeStrict = createdAnims.length
+      const strictView = render(
+        <StrictMode>
+          {withLocale(
+            <TerminalPanel
+              {...baseProps}
+              active
+              uiState={{ open: true, maximized: false, height: 248, activeTerminalId: term1.id }}
+            />,
+          )}
+        </StrictMode>,
+      )
+      const strictSection = strictView.container.querySelector('section.pact-terminal-dock')
+      if (!(strictSection instanceof HTMLElement))
+        throw new Error('Expected strict terminal section')
+      const liveStrictAnims = createdAnims
+        .slice(countBeforeStrict)
+        .filter((a) => a.el === strictSection && !a.cancelled && !a.finished)
+      expect(strictSection.getAttribute('data-animating')).toBe('false')
+      expect(liveStrictAnims).toHaveLength(0)
+      strictView.unmount()
+    } finally {
+      getAnimationsSpy.mockRestore()
+      animateSpy.mockRestore()
+      rectSpy.mockRestore()
+    }
   })
 })
