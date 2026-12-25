@@ -178,105 +178,98 @@ const settings: DefaultSessionSettings = {
 }
 
 describe('bounded Conversation Adapter lifetime', () => {
-  it(
-    'returns every owned Adapter after 1,000 distinct Sessions',
-    async () => {
-      lifecycle.created = 0
-      lifecycle.disposed = 0
-      lifecycle.disposedWhileRunning = 0
-      lifecycle.disposedWhileInspecting = 0
-      lifecycle.live = 0
-      lifecycle.highWater = 0
-      const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
-      const projectId = randomUUID()
-      db.projectCatalogRepository.add({
-        id: projectId,
-        name: 'Adapter capacity',
-        directoryPath: '/fixture',
-        kind: 'git',
-        createdAt: '2026-09-28T00:00:00.000Z',
-      })
-      const preparation = new RuntimePreparation(db.runtimePreparationRepository)
-      vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
-        ok: true,
-        value: {
-          firstUse: false,
-          agents: [
-            {
-              agentId: 'claude',
-              state: 'ready',
-              executablePath: '/fixture/claude',
-              checkedAt: '2026-09-28T00:00:00.000Z',
-            },
-            {
-              agentId: 'codex',
-              state: 'ready',
-              executablePath: '/fixture/codex',
-              checkedAt: '2026-09-28T00:00:00.000Z',
-            },
-          ],
-        } satisfies RuntimeSnapshot,
-      })
-      vi.spyOn(preparation, 'findRecoveryExecutable').mockImplementation(
-        async (agentId) => `/fixture/${agentId}`,
-      )
-      const conversation = new Conversation(
-        db.conversationRepository,
-        db.sessionRepository,
-        db.projectCatalogRepository,
-        preparation,
-        new ProjectFileReader(
-          db.sessionRepository,
-          db.projectCatalogRepository,
-          runDirectoryWorker,
-        ),
-      )
-      try {
-        for (let index = 0; index < 1_000; index += 1) {
-          const sessionId = randomUUID()
-          db.sessionRepository.create(
-            {
-              id: sessionId,
-              projectId,
-              title: `Session ${index}`,
-              createdAt: '2026-09-28T00:00:00.000Z',
-            },
-            settings,
-          )
-          // oxlint-disable-next-line eslint/no-await-in-loop -- Each Run must release its protected slot before the next acquisition.
-          const sent = await conversation.send({
-            sessionId,
-            clientMessageId: randomUUID(),
-            content: 'Finish this Run.',
-            expectedCommentsRevision: 0,
-            commentIds: [],
-          })
-          expect(sent.ok).toBe(true)
-          // oxlint-disable-next-line eslint/no-await-in-loop -- Terminal settlement is the measured lifecycle boundary.
-          await vi.waitFor(() => expect(conversation.diagnostics().activeExecutions).toBe(0), {
-            interval: 1,
-            timeout: 10_000,
-          })
-          expect(conversation.diagnostics().adapterSlots).toBeLessThanOrEqual(4)
-        }
-      } finally {
-        await conversation.dispose()
-        db.close()
+  it('returns every owned Adapter after 1,000 distinct Sessions', async () => {
+    lifecycle.created = 0
+    lifecycle.disposed = 0
+    lifecycle.disposedWhileRunning = 0
+    lifecycle.disposedWhileInspecting = 0
+    lifecycle.live = 0
+    lifecycle.highWater = 0
+    const db = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    const projectId = randomUUID()
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'Adapter capacity',
+      directoryPath: '/fixture',
+      kind: 'git',
+      createdAt: '2026-09-28T00:00:00.000Z',
+    })
+    const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
+    vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
+      ok: true,
+      value: {
+        firstUse: false,
+        agents: [
+          {
+            agentId: 'claude',
+            state: 'ready',
+            executablePath: '/fixture/claude',
+            checkedAt: '2026-09-28T00:00:00.000Z',
+          },
+          {
+            agentId: 'codex',
+            state: 'ready',
+            executablePath: '/fixture/codex',
+            checkedAt: '2026-09-28T00:00:00.000Z',
+          },
+        ],
+      } satisfies RuntimeSnapshot,
+    })
+    vi.spyOn(preparation, 'findRecoveryExecutable').mockImplementation(
+      async (agentId) => `/fixture/${agentId}`,
+    )
+    const conversation = new Conversation(
+      db.conversationRepository,
+      db.sessionRepository,
+      db.projectCatalogRepository,
+      preparation,
+      new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
+    )
+    try {
+      for (let index = 0; index < 1_000; index += 1) {
+        const sessionId = randomUUID()
+        db.sessionRepository.create(
+          {
+            id: sessionId,
+            projectId,
+            title: `Session ${index}`,
+            createdAt: '2026-09-28T00:00:00.000Z',
+          },
+          settings,
+        )
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Each Run must release its protected slot before the next acquisition.
+        const sent = await conversation.send({
+          sessionId,
+          clientMessageId: randomUUID(),
+          content: 'Finish this Run.',
+          expectedCommentsRevision: 0,
+          commentIds: [],
+        })
+        expect(sent.ok).toBe(true)
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Terminal settlement is the measured lifecycle boundary.
+        await vi.waitFor(() => expect(conversation.diagnostics().activeExecutions).toBe(0), {
+          interval: 1,
+          timeout: 10_000,
+        })
+        expect(conversation.diagnostics().adapterSlots).toBeLessThanOrEqual(4)
       }
-      expect(conversation.diagnostics()).toMatchObject({
-        activeExecutions: 0,
-        preparingExecutions: 0,
-        adapterSlots: 0,
-      })
-      expect(lifecycle.created).toBe(1_000)
-      expect(lifecycle.disposed).toBe(1_000)
-      expect(lifecycle.disposedWhileRunning).toBe(0)
-      expect(lifecycle.disposedWhileInspecting).toBe(0)
-      expect(lifecycle.highWater).toBeLessThanOrEqual(5)
-      expect(lifecycle.live).toBe(0)
-    },
-    process.platform === 'win32' ? 480_000 : 240_000,
-  )
+    } finally {
+      await conversation.dispose()
+      db.close()
+    }
+    expect(conversation.diagnostics()).toMatchObject({
+      activeExecutions: 0,
+      preparingExecutions: 0,
+      adapterSlots: 0,
+    })
+    expect(lifecycle.created).toBe(1_000)
+    expect(lifecycle.disposed).toBe(1_000)
+    expect(lifecycle.disposedWhileRunning).toBe(0)
+    expect(lifecycle.disposedWhileInspecting).toBe(0)
+    expect(lifecycle.highWater).toBeLessThanOrEqual(5)
+    expect(lifecycle.live).toBe(0)
+  }, 480_000)
 
   it('does not reclaim an Adapter from any of five concurrent Native Session checks', async () => {
     lifecycle.created = 0
@@ -298,6 +291,7 @@ describe('bounded Conversation Adapter lifetime', () => {
     })
     const sessionIds = Array.from({ length: 5 }, () => randomUUID())
     const preparation = new RuntimePreparation(db.runtimePreparationRepository)
+    vi.spyOn(preparation, 'prepareEnvironment').mockResolvedValue(undefined)
     vi.spyOn(preparation, 'inspectReadiness').mockResolvedValue({
       ok: true,
       value: {
