@@ -12,8 +12,16 @@ import { isPathInsideRoot, WorkspaceGitCommandError, workspaceGitBuffer } from '
 export const METADATA_OUTPUT_BYTES = 4 * 1024 * 1024
 export const HASH_CONCURRENCY = 4
 export const RAW_TREE_BASELINE_MAX_REPOS = 8
-export const RAW_TREE_BASELINE_MAX_ENTRIES = 20_000
+export const RAW_TREE_BASELINE_MAX_ENTRIES = 100_000
+export const RAW_TREE_BASELINE_MAX_TOTAL_ENTRIES = 160_000
+export const RAW_TREE_BASELINE_MAX_BYTES = 48 * 1024 * 1024
 export const RAW_TREE_BASELINE_TTL_MS = 15 * 60_000
+export const RAW_BLOB_CACHE_MAX_REPOS = 8
+export const RAW_BLOB_CACHE_MAX_ENTRIES = 100_000
+export const RAW_BLOB_CACHE_MAX_TOTAL_ENTRIES = 160_000
+export const RAW_BLOB_CACHE_MAX_BYTES = 48 * 1024 * 1024
+export const RAW_BLOB_CACHE_TTL_MS = 15 * 60_000
+const RAW_BLOB_CACHE_SWEEP_COOLDOWN_MS = 10_000
 const STREAM_HASH_CHUNK_BYTES = 64 * 1024
 
 export interface CachedRawRegularEntry {
@@ -33,11 +41,58 @@ export interface RawTreeBaseline {
   readonly gitlinksByPath: ReadonlyMap<string, string>
   readonly headGitlinksByPath: ReadonlyMap<string, string>
   readonly headExecutableOidsByPath: ReadonlyMap<string, string>
+  readonly entryCount: number
+  readonly estimatedBytes: number
   readonly expiresAt: number
 }
 
+export interface RawBlobCacheEntry {
+  readonly sig: string
+  readonly oid: string
+  readonly expiresAt: number
+  readonly bytes: number
+}
+
+interface RepoRawBlobCacheBucket {
+  readonly entries: Map<string, RawBlobCacheEntry>
+  estimatedBytes: number
+  earliestExpiresAt: number
+  nextSweepAllowedAt: number
+}
+
 const rawTreeBaselineByRepo = new Map<string, RawTreeBaseline>()
+const rawBlobCacheByRepo = new Map<string, RepoRawBlobCacheBucket>()
 let rawTreeBaselineEpoch = 0
+
+export function estimateRawTreeBaselineBytes(input: {
+  readonly regularByPath: ReadonlyMap<string, CachedRawRegularEntry>
+  readonly symlinksByPath: ReadonlyMap<string, string>
+  readonly gitlinksByPath: ReadonlyMap<string, string>
+  readonly headGitlinksByPath: ReadonlyMap<string, string>
+  readonly headExecutableOidsByPath: ReadonlyMap<string, string>
+}): number {
+  let bytes = 512
+  for (const [path, entry] of input.regularByPath) {
+    bytes += (path.length + entry.sig.length + entry.oid.length) * 2 + 96
+  }
+  for (const [path, target] of input.symlinksByPath) {
+    bytes += (path.length + target.length) * 2 + 64
+  }
+  for (const [path, oid] of input.gitlinksByPath) {
+    bytes += (path.length + oid.length) * 2 + 64
+  }
+  for (const [path, oid] of input.headGitlinksByPath) {
+    bytes += (path.length + oid.length) * 2 + 64
+  }
+  for (const [path, oid] of input.headExecutableOidsByPath) {
+    bytes += (path.length + oid.length) * 2 + 64
+  }
+  return bytes
+}
+
+function estimateRawBlobCacheEntryBytes(relPath: string, sig: string, oid: string): number {
+  return (relPath.length + sig.length + oid.length) * 2 + 64
+}
 
 export function getRawTreeBaselineEpoch(): number {
   return rawTreeBaselineEpoch
@@ -56,15 +111,45 @@ export function getRawTreeBaseline(scopeRoot: string, nowMs: number): RawTreeBas
   return existing
 }
 
-export function setRawTreeBaseline(scopeRoot: string, baseline: RawTreeBaseline): void {
-  if (baseline.regularByPath.size > RAW_TREE_BASELINE_MAX_ENTRIES) return
+export function setRawTreeBaseline(
+  scopeRoot: string,
+  baseline: RawTreeBaseline,
+  nowMs = performance.now(),
+): void {
   const key = resolve(scopeRoot)
-  if (rawTreeBaselineByRepo.has(key)) rawTreeBaselineByRepo.delete(key)
-  else {
-    while (rawTreeBaselineByRepo.size >= RAW_TREE_BASELINE_MAX_REPOS) {
-      const oldestKey = rawTreeBaselineByRepo.keys().next().value
-      if (oldestKey === undefined) break
-      rawTreeBaselineByRepo.delete(oldestKey)
+  for (const [cachedKey, cached] of rawTreeBaselineByRepo) {
+    if (nowMs >= cached.expiresAt) rawTreeBaselineByRepo.delete(cachedKey)
+  }
+  const { entryCount, estimatedBytes } = baseline
+  if (
+    nowMs >= baseline.expiresAt ||
+    baseline.regularByPath.size > RAW_TREE_BASELINE_MAX_ENTRIES ||
+    entryCount > RAW_TREE_BASELINE_MAX_TOTAL_ENTRIES ||
+    estimatedBytes > RAW_TREE_BASELINE_MAX_BYTES
+  ) {
+    rawTreeBaselineByRepo.delete(key)
+    return
+  }
+  rawTreeBaselineByRepo.delete(key)
+  let totalEntries = 0
+  let totalBytes = 0
+  for (const cached of rawTreeBaselineByRepo.values()) {
+    totalEntries += cached.entryCount
+    totalBytes += cached.estimatedBytes
+  }
+  while (
+    rawTreeBaselineByRepo.size > 0 &&
+    (rawTreeBaselineByRepo.size >= RAW_TREE_BASELINE_MAX_REPOS ||
+      totalEntries + entryCount > RAW_TREE_BASELINE_MAX_TOTAL_ENTRIES ||
+      totalBytes + estimatedBytes > RAW_TREE_BASELINE_MAX_BYTES)
+  ) {
+    const oldestKey = rawTreeBaselineByRepo.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = rawTreeBaselineByRepo.get(oldestKey)
+    rawTreeBaselineByRepo.delete(oldestKey)
+    if (oldest) {
+      totalEntries -= oldest.entryCount
+      totalBytes -= oldest.estimatedBytes
     }
   }
   rawTreeBaselineByRepo.set(key, baseline)
@@ -85,6 +170,254 @@ export function clearRawTreeBaseline(cwd?: string): void {
     ) {
       rawTreeBaselineByRepo.delete(cachedRoot)
     }
+  }
+}
+
+function sweepExpiredRawBlobBucket(bucket: RepoRawBlobCacheBucket, nowMs: number): void {
+  if (bucket.earliestExpiresAt > nowMs || nowMs < bucket.nextSweepAllowedAt) return
+  let nextEarliest = Number.POSITIVE_INFINITY
+  for (const [path, entry] of bucket.entries) {
+    if (entry.expiresAt <= nowMs) {
+      bucket.entries.delete(path)
+      bucket.estimatedBytes -= entry.bytes
+    } else if (entry.expiresAt < nextEarliest) {
+      nextEarliest = entry.expiresAt
+    }
+  }
+  if (bucket.entries.size === 0) {
+    bucket.estimatedBytes = 0
+    bucket.earliestExpiresAt = Number.POSITIVE_INFINITY
+    bucket.nextSweepAllowedAt = 0
+  } else {
+    bucket.estimatedBytes = Math.max(0, bucket.estimatedBytes)
+    bucket.earliestExpiresAt = nextEarliest
+    bucket.nextSweepAllowedAt = nowMs + RAW_BLOB_CACHE_SWEEP_COOLDOWN_MS
+  }
+}
+
+function sumRawBlobCachePool(): { totalEntries: number; totalBytes: number } {
+  let totalEntries = 0
+  let totalBytes = 0
+  for (const bucket of rawBlobCacheByRepo.values()) {
+    totalEntries += bucket.entries.size
+    totalBytes += bucket.estimatedBytes
+  }
+  return { totalEntries, totalBytes }
+}
+
+function evictOtherRawBlobReposForBudget(
+  activeKey: string,
+  extraEntries: number,
+  extraBytes: number,
+  nowMs: number,
+): boolean {
+  let { totalEntries, totalBytes } = sumRawBlobCachePool()
+  if (
+    totalEntries + extraEntries <= RAW_BLOB_CACHE_MAX_TOTAL_ENTRIES &&
+    totalBytes + extraBytes <= RAW_BLOB_CACHE_MAX_BYTES
+  ) {
+    return true
+  }
+  const activeBucket = rawBlobCacheByRepo.get(activeKey)
+  if (activeBucket && activeBucket.earliestExpiresAt <= nowMs) {
+    sweepExpiredRawBlobBucket(activeBucket, nowMs)
+    ;({ totalEntries, totalBytes } = sumRawBlobCachePool())
+    if (
+      totalEntries + extraEntries <= RAW_BLOB_CACHE_MAX_TOTAL_ENTRIES &&
+      totalBytes + extraBytes <= RAW_BLOB_CACHE_MAX_BYTES
+    ) {
+      return true
+    }
+  }
+  for (const [repoKey, bucket] of rawBlobCacheByRepo) {
+    if (repoKey === activeKey) continue
+    if (bucket.earliestExpiresAt <= nowMs) {
+      sweepExpiredRawBlobBucket(bucket, nowMs)
+      if (bucket.entries.size === 0) rawBlobCacheByRepo.delete(repoKey)
+    }
+  }
+  ;({ totalEntries, totalBytes } = sumRawBlobCachePool())
+  for (const [repoKey, bucket] of rawBlobCacheByRepo) {
+    if (
+      totalEntries + extraEntries <= RAW_BLOB_CACHE_MAX_TOTAL_ENTRIES &&
+      totalBytes + extraBytes <= RAW_BLOB_CACHE_MAX_BYTES
+    ) {
+      return true
+    }
+    if (repoKey === activeKey) continue
+    rawBlobCacheByRepo.delete(repoKey)
+    totalEntries -= bucket.entries.size
+    totalBytes -= bucket.estimatedBytes
+  }
+  return (
+    totalEntries + extraEntries <= RAW_BLOB_CACHE_MAX_TOTAL_ENTRIES &&
+    totalBytes + extraBytes <= RAW_BLOB_CACHE_MAX_BYTES
+  )
+}
+
+export function getOrCreateRepoRawBlobCacheKey(cwd: string, mutate: boolean): string | null {
+  const key = resolve(cwd)
+  const existing = rawBlobCacheByRepo.get(key)
+  if (existing) {
+    if (mutate) {
+      rawBlobCacheByRepo.delete(key)
+      rawBlobCacheByRepo.set(key, existing)
+    }
+    return key
+  }
+  if (!mutate) return null
+  while (rawBlobCacheByRepo.size >= RAW_BLOB_CACHE_MAX_REPOS) {
+    const oldestKey = rawBlobCacheByRepo.keys().next().value
+    if (oldestKey === undefined) break
+    rawBlobCacheByRepo.delete(oldestKey)
+  }
+  rawBlobCacheByRepo.set(key, {
+    entries: new Map(),
+    estimatedBytes: 0,
+    earliestExpiresAt: Number.POSITIVE_INFINITY,
+    nextSweepAllowedAt: 0,
+  })
+  return key
+}
+
+export function getRawBlobCacheEntry(
+  cacheKey: string | null,
+  relPath: string,
+): RawBlobCacheEntry | undefined {
+  if (cacheKey === null) return undefined
+  return rawBlobCacheByRepo.get(resolve(cacheKey))?.entries.get(relPath)
+}
+
+export function deleteRawBlobCacheEntry(cacheKey: string | null, relPath: string): void {
+  if (cacheKey === null) return
+  const key = resolve(cacheKey)
+  const bucket = rawBlobCacheByRepo.get(key)
+  if (!bucket) return
+  const existing = bucket.entries.get(relPath)
+  if (!existing) return
+  bucket.entries.delete(relPath)
+  bucket.estimatedBytes = Math.max(0, bucket.estimatedBytes - existing.bytes)
+  if (bucket.entries.size === 0) {
+    bucket.estimatedBytes = 0
+    bucket.earliestExpiresAt = Number.POSITIVE_INFINITY
+    bucket.nextSweepAllowedAt = 0
+  }
+}
+
+export function setRawBlobCacheEntry(
+  cacheKey: string | null,
+  relPath: string,
+  input: { readonly sig: string; readonly oid: string; readonly expiresAt: number },
+  nowMs = performance.now(),
+): boolean {
+  if (cacheKey === null || input.expiresAt <= nowMs) return false
+  const key = resolve(cacheKey)
+  let bucket = rawBlobCacheByRepo.get(key)
+  if (!bucket) {
+    const createdKey = getOrCreateRepoRawBlobCacheKey(key, true)
+    bucket = createdKey ? rawBlobCacheByRepo.get(createdKey) : undefined
+    if (!bucket) return false
+  }
+  const bytes = estimateRawBlobCacheEntryBytes(relPath, input.sig, input.oid)
+  let existing = bucket.entries.get(relPath)
+  if (existing && existing.expiresAt <= nowMs) {
+    deleteRawBlobCacheEntry(key, relPath)
+    existing = undefined
+  }
+  if (existing) {
+    const deltaBytes = bytes - existing.bytes
+    if (deltaBytes > 0) {
+      if (bucket.estimatedBytes + deltaBytes > RAW_BLOB_CACHE_MAX_BYTES) {
+        sweepExpiredRawBlobBucket(bucket, nowMs)
+      }
+      const currentExisting = bucket.entries.get(relPath)
+      const effectiveDeltaBytes = currentExisting ? bytes - currentExisting.bytes : bytes
+      const effectiveDeltaEntries = currentExisting ? 0 : 1
+      if (
+        bucket.entries.size + effectiveDeltaEntries > RAW_BLOB_CACHE_MAX_ENTRIES ||
+        bucket.estimatedBytes + effectiveDeltaBytes > RAW_BLOB_CACHE_MAX_BYTES ||
+        !evictOtherRawBlobReposForBudget(key, effectiveDeltaEntries, effectiveDeltaBytes, nowMs)
+      ) {
+        if (currentExisting) deleteRawBlobCacheEntry(key, relPath)
+        return false
+      }
+      bucket.entries.set(relPath, { ...input, bytes })
+      bucket.estimatedBytes = Math.max(0, bucket.estimatedBytes + effectiveDeltaBytes)
+    } else {
+      bucket.entries.set(relPath, { ...input, bytes })
+      bucket.estimatedBytes = Math.max(0, bucket.estimatedBytes + deltaBytes)
+    }
+    if (input.expiresAt < bucket.earliestExpiresAt) bucket.earliestExpiresAt = input.expiresAt
+    return true
+  }
+
+  // Pin existing live entries once per-repo capacity is full so sequential `git ls-files` scans
+  // retain a stable working prefix instead of cyclic FIFO eviction thrashing.
+  if (
+    bucket.entries.size >= RAW_BLOB_CACHE_MAX_ENTRIES ||
+    bucket.estimatedBytes + bytes > RAW_BLOB_CACHE_MAX_BYTES
+  ) {
+    sweepExpiredRawBlobBucket(bucket, nowMs)
+    if (
+      bucket.entries.size >= RAW_BLOB_CACHE_MAX_ENTRIES ||
+      bucket.estimatedBytes + bytes > RAW_BLOB_CACHE_MAX_BYTES
+    ) {
+      return false
+    }
+  }
+  if (!evictOtherRawBlobReposForBudget(key, 1, bytes, nowMs)) {
+    return false
+  }
+  bucket.entries.set(relPath, { ...input, bytes })
+  bucket.estimatedBytes += bytes
+  if (input.expiresAt < bucket.earliestExpiresAt) bucket.earliestExpiresAt = input.expiresAt
+  return true
+}
+
+export function clearRawBlobCacheEntries(cwd?: string): void {
+  if (cwd === undefined) {
+    rawBlobCacheByRepo.clear()
+    return
+  }
+  const resolved = resolve(cwd)
+  for (const cachedRoot of rawBlobCacheByRepo.keys()) {
+    if (
+      cachedRoot === resolved ||
+      isPathInsideRoot(cachedRoot, resolved) ||
+      isPathInsideRoot(resolved, cachedRoot)
+    ) {
+      rawBlobCacheByRepo.delete(cachedRoot)
+    }
+  }
+}
+
+export function inspectRawSnapshotCacheStats(cwd?: string): {
+  readonly baselineRepos: number
+  readonly baselineTotalEntries: number
+  readonly baselineTotalBytes: number
+  readonly blobRepos: number
+  readonly blobTotalEntries: number
+  readonly blobTotalBytes: number
+  readonly scopeBaselineEntries: number
+  readonly scopeBlobEntries: number
+} {
+  let baselineTotalEntries = 0
+  let baselineTotalBytes = 0
+  for (const baseline of rawTreeBaselineByRepo.values()) {
+    baselineTotalEntries += baseline.entryCount
+    baselineTotalBytes += baseline.estimatedBytes
+  }
+  const { totalEntries: blobTotalEntries, totalBytes: blobTotalBytes } = sumRawBlobCachePool()
+  const key = cwd ? resolve(cwd) : undefined
+  return {
+    baselineRepos: rawTreeBaselineByRepo.size,
+    baselineTotalEntries,
+    baselineTotalBytes,
+    blobRepos: rawBlobCacheByRepo.size,
+    blobTotalEntries,
+    blobTotalBytes,
+    scopeBaselineEntries: key ? (rawTreeBaselineByRepo.get(key)?.regularByPath.size ?? 0) : 0,
+    scopeBlobEntries: key ? (rawBlobCacheByRepo.get(key)?.entries.size ?? 0) : 0,
   }
 }
 
@@ -373,6 +706,19 @@ export function buildRawTreeBaselineSnapshot(input: {
   for (const entry of input.symlinkEntries) {
     symlinksByPath.set(entry.path, entry.target)
   }
+  const gitlinksByPath = new Map(input.liveGitlinksByPath)
+  const headGitlinksByPath = new Map(input.headGitlinksByPath)
+  const headExecutableOidsByPath = new Map(input.headExecutableOidsByPath)
+  const entryCount = regularByPath.size + symlinksByPath.size + gitlinksByPath.size
+  if (entryCount > RAW_TREE_BASELINE_MAX_TOTAL_ENTRIES) return null
+  const estimatedBytes = estimateRawTreeBaselineBytes({
+    regularByPath,
+    symlinksByPath,
+    gitlinksByPath,
+    headGitlinksByPath,
+    headExecutableOidsByPath,
+  })
+  if (estimatedBytes > RAW_TREE_BASELINE_MAX_BYTES) return null
   return {
     treeOid: input.treeOid,
     headCommitOid: input.headCommitOid,
@@ -380,9 +726,11 @@ export function buildRawTreeBaselineSnapshot(input: {
     protectedDbKey: input.protectedDbKey,
     regularByPath,
     symlinksByPath,
-    gitlinksByPath: new Map(input.liveGitlinksByPath),
-    headGitlinksByPath: new Map(input.headGitlinksByPath),
-    headExecutableOidsByPath: new Map(input.headExecutableOidsByPath),
+    gitlinksByPath,
+    headGitlinksByPath,
+    headExecutableOidsByPath,
+    entryCount,
+    estimatedBytes,
     expiresAt: input.expiresAt,
   }
 }

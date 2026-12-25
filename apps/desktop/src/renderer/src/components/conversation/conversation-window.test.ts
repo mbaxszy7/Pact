@@ -143,11 +143,77 @@ it('projects no-body artifacts when the root ends before background recording, a
     },
   ]
   const warning = mergeConversationPatch(ended, unavailable).window
-  expect(warning.runArtifacts).toEqual(ended.runArtifacts)
-  expect(warning.view.runs[0]?.workspaceChanges).toBeUndefined()
-  expect(warning.view.runs[0]?.workspaceRecordingUnavailableReason).toBe(
-    'The saved change recording is unavailable.',
-  )
+  expect(warning.runArtifacts ?? []).toEqual([])
+  expect(warning.view.runs).toEqual([])
+
+  // Abandoned attempts without workspaceChanges must still remain visible artifacts.
+  const abandoned = patch(5)
+  abandoned.runs = [
+    {
+      ...terminal.runs[0]!,
+      workspaceChanges: undefined,
+      controlDisposition: 'abandoned',
+    },
+  ]
+  const abandonedWindow = mergeConversationPatch(warning, abandoned).window
+  expect(abandonedWindow.runArtifacts).toEqual([
+    { userMessageId: user.id, agentId: 'codex', latestRunId: run.id, totalCount: 1 },
+  ])
+
+  // F4a: Expanded artifactHistory prunes earlier runs that turn non-artifact.
+  const earlierRun: AgentRun = {
+    ...terminal.runs[0]!,
+    id: crypto.randomUUID(),
+    createdAt: '2026-09-25T23:59:00.000Z',
+    updatedAt: '2026-09-25T23:59:00.000Z',
+  }
+  const latestRun: AgentRun = {
+    ...terminal.runs[0]!,
+    id: crypto.randomUUID(),
+    createdAt: '2026-09-26T00:01:00.000Z',
+    updatedAt: '2026-09-26T00:01:00.000Z',
+  }
+  const withTwoArtifacts: typeof ended = {
+    ...ended,
+    view: {
+      ...ended.view,
+      observation: { incarnation, sequence: 10 },
+      runs: [earlierRun, latestRun],
+    },
+    runArtifacts: [
+      { userMessageId: user.id, agentId: 'codex', latestRunId: latestRun.id, totalCount: 2 },
+    ],
+    artifactHistory: {
+      userMessageId: user.id,
+      agentId: 'codex',
+      runIds: [earlierRun.id],
+    },
+  }
+  const demoteEarlier = patch(11)
+  demoteEarlier.runs = [
+    {
+      ...earlierRun,
+      workspaceChanges: undefined,
+      workspaceRecordingUnavailableReason: 'Unavailable.',
+    },
+  ]
+  const afterDemote = mergeConversationPatch(withTwoArtifacts, demoteEarlier).window
+  expect(afterDemote.runArtifacts).toEqual([
+    { userMessageId: user.id, agentId: 'codex', latestRunId: latestRun.id, totalCount: 1 },
+  ])
+  expect(afterDemote.artifactHistory).toBeUndefined()
+
+  // F4b: Authoritative 'around' resync with empty runArtifacts clears stale groups and old workspaceChanges runs.
+  const resyncPage: MessagePage = {
+    ...page([user]),
+    observation: { incarnation, sequence: 12 },
+    runs: [],
+    runArtifacts: [],
+  }
+  const resynced = mergeMessagePage(withTwoArtifacts, resyncPage, 'around')
+  expect(resynced.runArtifacts).toEqual([])
+  expect(resynced.artifactHistory).toBeUndefined()
+  expect(resynced.view.runs).toEqual([])
 })
 
 type MessagePage = Extract<ConversationPage, { scope: 'messages' }>

@@ -169,15 +169,6 @@ export const enConversationCatalog = {
   },
   'conversation.run.loading_earlier': 'Loading earlier attempts…',
   'conversation.run.load_earlier': 'Load earlier attempts',
-  'conversation.run.recording.non_git_unavailable':
-    'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.',
-  'conversation.run.recording.legacy_unavailable': 'Recorded before upgrading to Git Checkpoints.',
-  'conversation.run.recording.git_verify_unavailable':
-    'Couldn’t record file changes for this turn (Git verification failed). The Agent can continue, but these edits can’t be undone in Pact.',
-  'conversation.run.recording.round_budget_unavailable':
-    'Skipped file change recording for this turn because changes exceed the 1 GiB snapshot budget. The Agent can continue, but these edits can’t be undone in Pact.',
-  'conversation.run.recording.slots_busy_unavailable':
-    'File change recording is temporarily unavailable because recording slots are busy. The Agent can continue, but these edits can’t be undone in Pact.',
   'conversation.context_mode.clean_on': 'No prior chat',
   'conversation.context_mode.clean_off': 'With prior chat',
   'conversation.context_mode.clean_on_note':

@@ -24,7 +24,6 @@ import type { ParallelFanoutEntry } from './ParallelFanoutCard'
 
 import {
   findStandaloneSpecialistInsertIndex,
-  hasRecordingWarning,
   hasVisibleChanges,
   needsStandaloneSpecialistPlaceholderRow,
   rowBelongsToTurnBeforeDelegation,
@@ -701,7 +700,7 @@ export function projectConversationTranscriptRows(
   const artifactGroups = runArtifacts ?? []
   const latestArtifactIds = new Set(artifactGroups.map((group) => group.latestRunId))
   for (const run of snapshot?.runs ?? []) {
-    if (!hasVisibleChanges(run) && !hasRecordingWarning(run)) continue
+    if (!hasVisibleChanges(run)) continue
     const isDelegatedSpecialistRun =
       Boolean(run.delegationId) && (run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
     const exactRunRowIndex = result.findLastIndex(

@@ -508,10 +508,6 @@ export function hasVisibleChanges(run: AgentRun | undefined): boolean {
   )
 }
 
-export function hasRecordingWarning(run: AgentRun | undefined): boolean {
-  return Boolean(run?.dispatchPhase === 'ended' && run.workspaceRecordingUnavailableReason)
-}
-
 export interface MentionQuery {
   start: number
   end: number

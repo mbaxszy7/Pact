@@ -1707,22 +1707,35 @@ it.each([
   expect(onView).toHaveBeenCalledExactlyOnceWith(changeSet.id)
 })
 
-it('shows an unavailable recording warning without inventing a zero-file card or a native rebuild problem', async () => {
-  const { props, run } = recordingFixture()
-  run.workspaceChanges = undefined
-  run.workspaceRecordingUnavailableReason =
-    'Saved changes could not be recorded. Native work and your response are unchanged.'
-  const nativeState = structuredClone(props.snapshot!.nativeContexts)
-  render(<ConversationView {...props} />)
-  expect(await screen.findByText(run.workspaceRecordingUnavailableReason)).toBeDefined()
-  expect(screen.queryByRole('region', { name: 'Changes from this response' })).toBeNull()
-  expect(screen.queryByText(/Edited 0 files/u)).toBeNull()
-  expect(screen.queryByRole('button', { name: 'Rebuild' })).toBeNull()
-  expect(screen.queryByRole('button', { name: 'Retry check' })).toBeNull()
-  expect(props.snapshot!.nativeContexts).toEqual(nativeState)
+it('suppresses passive recording-unavailable warnings across all 6 reasons without inventing zero-file cards or native rebuild problems', async () => {
+  const reasons = [
+    'This round was interrupted before its closing Git checkpoint could be captured. Use a Session Checkpoint to inspect or restore workspace files.',
+    'Checkpoints, Diff, and Undo require a Git repository. Initialize Git in this Project (and re-add it if needed) to enable them.',
+    'File change recording could not verify this Git repository. The native Agent can continue; these edits cannot be undone in Pact.',
+    'File change recording skipped this round because changes exceed the 1 GiB snapshot budget. The native Agent can continue; these edits cannot be undone in Pact.',
+    'File change recording is unavailable because its bounded recording slots are occupied. The native Agent can continue; these edits cannot be undone in Pact.',
+    'Recorded before upgrading to Git Checkpoints.',
+  ]
+  for (const reason of reasons) {
+    const { props, run } = recordingFixture()
+    run.workspaceChanges = undefined
+    run.workspaceRecordingUnavailableReason = reason
+    const nativeState = structuredClone(props.snapshot!.nativeContexts)
+    const view = render(<ConversationView {...props} />)
+    expect(view.getByText('Edit and start the development server.')).toBeDefined()
+    expect(view.container.querySelector('[data-pact-workspace-warning]')).toBeNull()
+    expect(view.queryByText(reason)).toBeNull()
+    expect(view.queryByRole('region', { name: 'Changes from this response' })).toBeNull()
+    expect(view.queryByText(/Edited 0 files/u)).toBeNull()
+    expect(view.queryByRole('button', { name: /Previous \d+ attempt/u })).toBeNull()
+    expect(view.queryByRole('button', { name: 'Rebuild' })).toBeNull()
+    expect(view.queryByRole('button', { name: 'Retry check' })).toBeNull()
+    expect(props.snapshot!.nativeContexts).toEqual(nativeState)
+    view.unmount()
+  }
 })
 
-it('localizes known non-Git recording warning sentinel in zh-Hans locale', async () => {
+it('suppresses non-Git recording warnings in zh-Hans locale as well', async () => {
   const { props, run } = recordingFixture()
   run.workspaceChanges = undefined
   run.workspaceRecordingUnavailableReason =
@@ -1749,16 +1762,14 @@ it('localizes known non-Git recording warning sentinel in zh-Hans locale', async
     })),
     onLocaleChanged: vi.fn<() => () => void>(() => () => undefined),
   })
-  render(
+  const view = render(
     <LocaleProvider>
       <ConversationView {...props} />
     </LocaleProvider>,
   )
-  expect(
-    await screen.findByText(
-      '检查点、差异对比和撤销需要 Git 仓库。请在此项目中初始化 Git（如有需要请重新添加该项目）以启用这些功能。',
-    ),
-  ).toBeDefined()
+  await screen.findByLabelText('对选中文本添加评论')
+  expect(view.container.querySelector('[data-pact-workspace-warning]')).toBeNull()
+  expect(view.queryByText(/检查点、差异对比和撤销需要 Git 仓库/u)).toBeNull()
 })
 
 it('reuses the same recorded revision, but reloads a newer revision from its first page while keeping expansion', async () => {
@@ -5180,10 +5191,8 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
 
     const view = render(<ConversationView {...base} />)
     const warning = view.container.querySelector(`[data-pact-workspace-warning="${runId}"]`)
-    expect(warning).not.toBeNull()
-    expect(warning?.textContent).toContain(
-      'Couldn’t record file changes for this turn (Git verification failed).',
-    )
+    expect(warning).toBeNull()
+    expect(view.queryByText(/Git verification failed/u)).toBeNull()
     // Duplicate "Lead · date · Completed" metadata line is suppressed when directly attached to the completed reply.
     expect(view.queryByText(/Completed/u)).toBeNull()
   })

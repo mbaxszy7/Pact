@@ -19,13 +19,17 @@ import { compareUtf8Path, type PersistedWorkspaceFileChange } from '@pact/persis
 
 import {
   batchCheckObjectSizes,
+  clearRawBlobCacheEntries,
   clearRawTreeBaseline,
   collectFinalGitlinksForBaseline,
   collectOccupiedAncestorAndExactPaths,
   computeStreamingRawFileBlobOid,
+  deleteRawBlobCacheEntry,
   diffWorktreeAgainstRawBaseline,
   emptyProtectedLiveDbScope,
   extractHeadTreeSpecialMaps,
+  getOrCreateRepoRawBlobCacheKey,
+  getRawBlobCacheEntry,
   getRawTreeBaseline,
   getRawTreeBaselineEpoch,
   gitModeToPosix,
@@ -45,9 +49,12 @@ import {
   parseNullDelimitedStrings,
   parseStatusZEntries,
   persistRawTreeBaseline,
+  RAW_BLOB_CACHE_TTL_MS,
+  RAW_TREE_BASELINE_TTL_MS,
   readEffectiveScopedConfigValue,
   resolveVerifiedRawTreeBaseline,
   runBoundedPool,
+  setRawBlobCacheEntry,
   verifyGitTreeObjectExists,
   verifyLiveBlobOids,
   verifyScopeNotRedirected,
@@ -70,62 +77,21 @@ export {
 } from './git-raw-snapshot-helpers'
 
 const STAT_CONCURRENCY = 16
-const MAX_CACHED_REPOS = 8
-const MAX_RAW_BLOB_CACHE_ENTRIES = 20_000
-const RAW_BLOB_CACHE_TTL_MS = 15 * 60_000
 const ZERO_OID_PATTERN = /^0+$/u
 const POSITIVE_INT_PATTERN = /^[1-9]\d*$/u
+const BLOB_CACHE_EXPIRY_QUANTUM_MS = 10_000
 
-interface RawBlobCacheEntry {
-  sig: string
-  oid: string
-  expiresAt: number
-}
-
-const rawBlobCacheByRepo = new Map<string, Map<string, RawBlobCacheEntry>>()
-
-function getRepoRawBlobCache(cwd: string): Map<string, RawBlobCacheEntry> {
-  const existing = rawBlobCacheByRepo.get(cwd)
-  if (existing) {
-    // Refresh repo LRU order.
-    rawBlobCacheByRepo.delete(cwd)
-    rawBlobCacheByRepo.set(cwd, existing)
-    return existing
-  }
-  while (rawBlobCacheByRepo.size >= MAX_CACHED_REPOS) {
-    const oldestKey = rawBlobCacheByRepo.keys().next().value
-    if (oldestKey === undefined) break
-    rawBlobCacheByRepo.delete(oldestKey)
-  }
-  const created = new Map<string, RawBlobCacheEntry>()
-  rawBlobCacheByRepo.set(cwd, created)
-  return created
-}
-
-function setRepoRawBlobCacheEntry(
-  cache: Map<string, RawBlobCacheEntry>,
-  relPath: string,
-  entry: RawBlobCacheEntry,
-): void {
-  if (cache.has(relPath)) cache.delete(relPath)
-  else if (cache.size >= MAX_RAW_BLOB_CACHE_ENTRIES) {
-    const oldestPath = cache.keys().next().value
-    if (oldestPath !== undefined) cache.delete(oldestPath)
-  }
-  cache.set(relPath, entry)
+function quantizedRawBlobExpiresAt(nowMs = performance.now()): number {
+  return (
+    Math.ceil((nowMs + RAW_BLOB_CACHE_TTL_MS) / BLOB_CACHE_EXPIRY_QUANTUM_MS) *
+    BLOB_CACHE_EXPIRY_QUANTUM_MS
+  )
 }
 
 /** Clears bounded in-process stat→rawBlobOid and raw-tree baseline caches (all repos or entries overlapping `cwd`). */
 export function clearRawBlobCache(cwd?: string): void {
   clearRawTreeBaseline(cwd)
-  if (cwd === undefined) rawBlobCacheByRepo.clear()
-  else {
-    for (const cachedRoot of rawBlobCacheByRepo.keys()) {
-      if (isPathInsideRoot(cachedRoot, cwd) || isPathInsideRoot(cwd, cachedRoot)) {
-        rawBlobCacheByRepo.delete(cachedRoot)
-      }
-    }
-  }
+  clearRawBlobCacheEntries(cwd)
 }
 const DURABLE_GIT_WRITE_ARGS = [
   '-c',
@@ -1016,10 +982,9 @@ export async function captureTreeSnapshot(
       !options.ephemeralPreview &&
       (options.baselineWarmEpoch === undefined ||
         getRawTreeBaselineEpoch() === options.baselineWarmEpoch)
-    const repoCache = canMutateCache()
-      ? getRepoRawBlobCache(scopeRoot)
-      : (rawBlobCacheByRepo.get(scopeRoot) ?? new Map<string, RawBlobCacheEntry>())
+    const repoCacheKey = getOrCreateRepoRawBlobCacheKey(scopeRoot, canMutateCache())
     const nowMs = performance.now()
+    const scanBlobExpiresAt = quantizedRawBlobExpiresAt(nowMs)
     const preResolvedRecords: string[] = []
     const dirtyWriteIndices: number[] = []
     const oidsToVerify: Array<{ idx: number; path: string; oid: string; isModeOnly: boolean }> = []
@@ -1067,11 +1032,16 @@ export async function captureTreeSnapshot(
         return
       }
       if (fromStream && canMutateCache()) {
-        setRepoRawBlobCacheEntry(repoCache, entry.path, {
-          sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
-          oid: rawOid,
-          expiresAt: performance.now() + RAW_BLOB_CACHE_TTL_MS,
-        })
+        setRawBlobCacheEntry(
+          repoCacheKey,
+          entry.path,
+          {
+            sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+            oid: rawOid,
+            expiresAt: scanBlobExpiresAt,
+          },
+          nowMs,
+        )
       }
       if (modeMatches) {
         unchangedRegularCount += 1
@@ -1088,7 +1058,7 @@ export async function captureTreeSnapshot(
       const entry = regularEntries[i]!
       const compEntry = comparisonEntriesByPath.get(entry.path)
       const sig = `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`
-      const cached = repoCache.get(entry.path)
+      const cached = getRawBlobCacheEntry(repoCacheKey, entry.path)
       if (cached && cached.sig === sig && cached.expiresAt > nowMs) {
         if (
           compEntry?.type === 'blob' &&
@@ -1100,7 +1070,7 @@ export async function captureTreeSnapshot(
           oidsToVerify.push({ idx: i, path: entry.path, oid: cached.oid, isModeOnly: false })
         }
       } else {
-        if (cached) repoCache.delete(entry.path)
+        if (cached && canMutateCache()) deleteRawBlobCacheEntry(repoCacheKey, entry.path)
         if (compEntry?.type !== 'blob' || compEntry.mode === '120000') {
           dirtyWriteIndices.push(i)
         } else {
@@ -1211,22 +1181,27 @@ export async function captureTreeSnapshot(
           resolvedRegularByIndex.set(item.idx, { oid: item.oid, treeMode })
           preResolvedRecords.push(`${treeMode} ${item.oid}\t${entry.path}`)
         } else {
-          repoCache.delete(item.path)
+          if (canMutateCache()) deleteRawBlobCacheEntry(repoCacheKey, item.path)
           dirtyWriteIndices.push(item.idx)
         }
       }
       for (const item of seedMatchesToVerify) {
         if (!presentOids.has(item.oid)) {
-          repoCache.delete(item.path)
+          if (canMutateCache()) deleteRawBlobCacheEntry(repoCacheKey, item.path)
           dirtyWriteIndices.push(item.idx)
           continue
         }
         if (item.fromStream && canMutateCache()) {
-          setRepoRawBlobCacheEntry(repoCache, item.path, {
-            sig: item.sig,
-            oid: item.oid,
-            expiresAt: performance.now() + RAW_BLOB_CACHE_TTL_MS,
-          })
+          setRawBlobCacheEntry(
+            repoCacheKey,
+            item.path,
+            {
+              sig: item.sig,
+              oid: item.oid,
+              expiresAt: scanBlobExpiresAt,
+            },
+            nowMs,
+          )
         }
         if (item.compMode === item.expectedMode) {
           unchangedRegularCount += 1
@@ -1293,7 +1268,7 @@ export async function captureTreeSnapshot(
           liveGitlinksByPath: resolvedLiveGitlinksByPath ?? headGitlinksByPath,
           headGitlinksByPath,
           headExecutableOidsByPath,
-          ttlMs: RAW_BLOB_CACHE_TTL_MS,
+          ttlMs: RAW_TREE_BASELINE_TTL_MS,
         })
       }
       return {
@@ -1376,7 +1351,9 @@ export async function captureTreeSnapshot(
     const durableArgs = options.ephemeralPreview ? [] : [...DURABLE_GIT_WRITE_ARGS]
     if (headDiffRegularWriteIndices !== null) {
       if (headDiffRegularWriteIndices.length > 0) {
-        const repoCache = getRepoRawBlobCache(scopeRoot)
+        const repoCacheKey = getOrCreateRepoRawBlobCacheKey(scopeRoot, !options.ephemeralPreview)
+        const dirtyWriteNowMs = performance.now()
+        const dirtyWriteExpiresAt = quantizedRawBlobExpiresAt(dirtyWriteNowMs)
         const missEntries = headDiffRegularWriteIndices.map((idx) => regularEntries[idx]!)
         const scopeBeforeHash = repoPrefix !== '' ? await lstat(scopeRoot, { bigint: true }) : null
         const hashedOids = await hashRegularWorktreeFiles(
@@ -1421,11 +1398,16 @@ export async function captureTreeSnapshot(
             }
             resolvedDirtyOids[missPos] = oid
             if (!options.ephemeralPreview) {
-              setRepoRawBlobCacheEntry(repoCache, entry.path, {
-                sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
-                oid,
-                expiresAt: performance.now() + RAW_BLOB_CACHE_TTL_MS,
-              })
+              setRawBlobCacheEntry(
+                repoCacheKey,
+                entry.path,
+                {
+                  sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+                  oid,
+                  expiresAt: dirtyWriteExpiresAt,
+                },
+                dirtyWriteNowMs,
+              )
             }
           },
         )
@@ -1458,19 +1440,20 @@ export async function captureTreeSnapshot(
         }
       }
     } else if (regularEntries.length > 0) {
-      const repoCache = getRepoRawBlobCache(scopeRoot)
+      const repoCacheKey = getOrCreateRepoRawBlobCacheKey(scopeRoot, !options.ephemeralPreview)
       const nowMs = performance.now()
+      const fallbackExpiresAt = quantizedRawBlobExpiresAt(nowMs)
       const resolvedOids: Array<string | undefined> = Array.from({ length: regularEntries.length })
       const candidateCacheHits: Array<{ idx: number; path: string; oid: string }> = []
       const missIndices: number[] = []
       for (let i = 0; i < regularEntries.length; i += 1) {
         const entry = regularEntries[i]!
         const sig = `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`
-        const cached = repoCache.get(entry.path)
+        const cached = getRawBlobCacheEntry(repoCacheKey, entry.path)
         if (cached && cached.sig === sig && cached.expiresAt > nowMs) {
           candidateCacheHits.push({ idx: i, path: entry.path, oid: cached.oid })
         } else {
-          if (cached) repoCache.delete(entry.path)
+          if (cached && !options.ephemeralPreview) deleteRawBlobCacheEntry(repoCacheKey, entry.path)
           missIndices.push(i)
         }
       }
@@ -1485,7 +1468,7 @@ export async function captureTreeSnapshot(
           if (presentOids.has(hit.oid)) {
             resolvedOids[hit.idx] = hit.oid
           } else {
-            repoCache.delete(hit.path)
+            if (!options.ephemeralPreview) deleteRawBlobCacheEntry(repoCacheKey, hit.path)
             missIndices.push(hit.idx)
           }
         }
@@ -1534,11 +1517,16 @@ export async function captureTreeSnapshot(
             }
             resolvedOids[origIdx] = oid
             if (!options.ephemeralPreview) {
-              setRepoRawBlobCacheEntry(repoCache, entry.path, {
-                sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
-                oid,
-                expiresAt: performance.now() + RAW_BLOB_CACHE_TTL_MS,
-              })
+              setRawBlobCacheEntry(
+                repoCacheKey,
+                entry.path,
+                {
+                  sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
+                  oid,
+                  expiresAt: fallbackExpiresAt,
+                },
+                nowMs,
+              )
             }
           },
         )
@@ -1634,7 +1622,7 @@ export async function captureTreeSnapshot(
         liveGitlinksByPath: liveGitlinksForBaseline,
         headGitlinksByPath,
         headExecutableOidsByPath,
-        ttlMs: RAW_BLOB_CACHE_TTL_MS,
+        ttlMs: RAW_TREE_BASELINE_TTL_MS,
       })
     }
     return {

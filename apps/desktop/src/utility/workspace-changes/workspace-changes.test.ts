@@ -2581,4 +2581,214 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
 
     await f.module.dispose()
   }, 60_000)
+
+  it('retains >20,000-file monorepo raw baselines, enforces pooled cross-repo item/byte LRU eviction, and prevents cyclic FIFO thrashing on raw blob cache overflow', async () => {
+    const {
+      buildRawTreeBaselineSnapshot,
+      clearRawBlobCacheEntries,
+      clearRawTreeBaseline,
+      getOrCreateRepoRawBlobCacheKey,
+      getRawBlobCacheEntry,
+      getRawTreeBaseline,
+      inspectRawSnapshotCacheStats,
+      RAW_BLOB_CACHE_MAX_ENTRIES,
+      RAW_BLOB_CACHE_MAX_TOTAL_ENTRIES,
+      RAW_TREE_BASELINE_MAX_BYTES,
+      RAW_TREE_BASELINE_MAX_ENTRIES,
+      RAW_TREE_BASELINE_MAX_TOTAL_ENTRIES,
+      setRawBlobCacheEntry,
+      setRawTreeBaseline,
+    } = await import('./git-raw-snapshot-helpers.js')
+
+    clearRawTreeBaseline()
+    clearRawBlobCacheEntries()
+    try {
+      const now = performance.now()
+      const makeBaseline = (
+        count: number,
+        pathPrefix = 'apps/options/src/f-',
+      ): ReturnType<typeof buildRawTreeBaselineSnapshot> => {
+        const regularEntries: Array<{
+          path: string
+          mode: '100644' | '100755'
+          bytes: number
+          dev: bigint
+          ino: bigint
+          mtimeNs: bigint
+        }> = []
+        const resolved = new Map<number, { oid: string; treeMode: '100644' | '100755' }>()
+        const oid = 'a'.repeat(40)
+        for (let i = 0; i < count; i += 1) {
+          regularEntries.push({
+            path: `${pathPrefix}${String(i).padStart(6, '0')}.ts`,
+            mode: '100644',
+            bytes: 128,
+            dev: 1n,
+            ino: BigInt(i + 1),
+            mtimeNs: 1000n,
+          })
+          resolved.set(i, { oid, treeMode: '100644' })
+        }
+        return buildRawTreeBaselineSnapshot({
+          treeOid: 'b'.repeat(40),
+          headCommitOid: 'c'.repeat(40),
+          headSubtreeOid: 'd'.repeat(40),
+          protectedDbKey: '',
+          previousBaseline: null,
+          regularEntries,
+          resolvedRegularByIndex: resolved,
+          symlinkEntries: [],
+          liveGitlinksByPath: new Map(),
+          headGitlinksByPath: new Map(),
+          headExecutableOidsByPath: new Map(),
+          expiresAt: now + 600_000,
+        })
+      }
+
+      // 1. A 25,000-file monorepo (above the old 20,000 cliff) must build & cache a valid RawTreeBaseline.
+      expect(RAW_TREE_BASELINE_MAX_ENTRIES).toBeGreaterThanOrEqual(100_000)
+      const largeBaseline = makeBaseline(25_000)
+      expect(largeBaseline).not.toBeNull()
+      setRawTreeBaseline('/virtual/ei-web-main', largeBaseline!, now)
+      expect(getRawTreeBaseline('/virtual/ei-web-main', now)?.regularByPath.size).toBe(25_000)
+
+      // 2. Pooled cross-repo item cap evicts oldest inactive repos before rejecting a new active repo.
+      const b1 = makeBaseline(60_000)
+      const b2 = makeBaseline(60_000)
+      const b3 = makeBaseline(60_000)
+      expect(b1 && b2 && b3).toBeTruthy()
+      setRawTreeBaseline('/virtual/repo-1', b1!, now)
+      setRawTreeBaseline('/virtual/repo-2', b2!, now)
+      setRawTreeBaseline('/virtual/repo-3', b3!, now)
+      const baselineStats = inspectRawSnapshotCacheStats('/virtual/repo-3')
+      expect(baselineStats.baselineTotalEntries).toBeLessThanOrEqual(
+        RAW_TREE_BASELINE_MAX_TOTAL_ENTRIES,
+      )
+      expect(baselineStats.baselineTotalBytes).toBeLessThanOrEqual(RAW_TREE_BASELINE_MAX_BYTES)
+      expect(getRawTreeBaseline('/virtual/repo-3', now)?.regularByPath.size).toBe(60_000)
+      expect(getRawTreeBaseline('/virtual/ei-web-main', now)).toBeUndefined()
+
+      // 3. Oversized pathological paths exceeding byte budget are rejected cleanly.
+      const hugePathBaseline = makeBaseline(25_000, `${'x'.repeat(1_200)}/`)
+      expect(hugePathBaseline).toBeNull()
+
+      // 4. Raw blob cache pins its working prefix when a single repo exceeds RAW_BLOB_CACHE_MAX_ENTRIES
+      // instead of cyclic FIFO thrashing on sequential `git ls-files` scans.
+      const repoKey = getOrCreateRepoRawBlobCacheKey('/virtual/giant-repo', true)
+      const oid = 'e'.repeat(40)
+      for (let i = 0; i < RAW_BLOB_CACHE_MAX_ENTRIES + 500; i += 1) {
+        const accepted = setRawBlobCacheEntry(
+          repoKey,
+          `f-${String(i).padStart(6, '0')}.ts`,
+          { sig: `1:${i}:10:100`, oid, expiresAt: now + 600_000 },
+          now,
+        )
+        expect(accepted).toBe(i < RAW_BLOB_CACHE_MAX_ENTRIES)
+      }
+      // First entry MUST remain pinned (not evicted by overflow tail), preventing 0%-hit cyclic thrashing.
+      expect(getRawBlobCacheEntry(repoKey, 'f-000000.ts')?.oid).toBe(oid)
+      expect(
+        getRawBlobCacheEntry(
+          repoKey,
+          `f-${String(RAW_BLOB_CACHE_MAX_ENTRIES).padStart(6, '0')}.ts`,
+        ),
+      ).toBeUndefined()
+
+      // 5. Cross-repo pooled cap on rawBlobCache evicts older inactive repo so a new 70k repo fits.
+      const secondKey = getOrCreateRepoRawBlobCacheKey('/virtual/second-monorepo', true)
+      for (let i = 0; i < 70_000; i += 1) {
+        expect(
+          setRawBlobCacheEntry(
+            secondKey,
+            `s-${String(i).padStart(6, '0')}.ts`,
+            { sig: `2:${i}:10:100`, oid, expiresAt: now + 600_000 },
+            now,
+          ),
+        ).toBe(true)
+      }
+      const blobStats = inspectRawSnapshotCacheStats('/virtual/second-monorepo')
+      expect(blobStats.blobTotalEntries).toBeLessThanOrEqual(RAW_BLOB_CACHE_MAX_TOTAL_ENTRIES)
+      expect(blobStats.scopeBlobEntries).toBe(70_000)
+      expect(getRawBlobCacheEntry(repoKey, 'f-000000.ts')).toBeUndefined()
+
+      // 6. F5: Non-normalized paths (trailing slash) share canonical keys and never self-evict on budget pressure.
+      const slashPath = '/virtual/second-monorepo/'
+      expect(
+        setRawBlobCacheEntry(
+          slashPath,
+          's-000000.ts',
+          { sig: '2:0:11:200', oid, expiresAt: now + 600_000 },
+          now,
+        ),
+      ).toBe(true)
+      expect(getRawBlobCacheEntry(slashPath, 's-000000.ts')?.sig).toBe('2:0:11:200')
+      expect(getRawBlobCacheEntry('/virtual/second-monorepo', 's-000000.ts')?.sig).toBe(
+        '2:0:11:200',
+      )
+
+      // 7. F2: Updating an expired entry whose byte size grows at the 48 MiB boundary never drifts
+      // estimatedBytes or exceeds RAW_BLOB_CACHE_MAX_BYTES.
+      clearRawBlobCacheEntries()
+      const { RAW_BLOB_CACHE_MAX_BYTES } = await import('./git-raw-snapshot-helpers.js')
+      const byteKey = getOrCreateRepoRawBlobCacheKey('/virtual/byte-boundary', true)
+      const bigSig = 's'.repeat(400)
+      // Fill close to RAW_BLOB_CACHE_MAX_BYTES with unexpired entries + 1 expired entry
+      const expiredPath = 'expired-grow.ts'
+      expect(
+        setRawBlobCacheEntry(
+          byteKey,
+          expiredPath,
+          { sig: 'short', oid, expiresAt: now - 1 },
+          now - 10,
+        ),
+      ).toBe(true)
+      let idx = 0
+      while (
+        inspectRawSnapshotCacheStats('/virtual/byte-boundary').blobTotalBytes + 2000 <
+        RAW_BLOB_CACHE_MAX_BYTES
+      ) {
+        setRawBlobCacheEntry(
+          byteKey,
+          `pad-${String(idx).padStart(6, '0')}-${'p'.repeat(400)}.ts`,
+          { sig: bigSig, oid, expiresAt: now + 600_000 },
+          now,
+        )
+        idx += 1
+      }
+      // Attempt to grow the expired entry beyond the remaining headroom: must stay <= RAW_BLOB_CACHE_MAX_BYTES.
+      setRawBlobCacheEntry(
+        byteKey,
+        expiredPath,
+        { sig: 'g'.repeat(4000), oid, expiresAt: now + 600_000 },
+        now,
+      )
+      const afterGrowStats = inspectRawSnapshotCacheStats('/virtual/byte-boundary')
+      expect(afterGrowStats.blobTotalBytes).toBeLessThanOrEqual(RAW_BLOB_CACHE_MAX_BYTES)
+
+      // 8. F3: Staggered per-ms expiries across 100k entries must stay bounded (sweep cooldown avoids O(N^2)).
+      clearRawBlobCacheEntries()
+      const sweepKey = getOrCreateRepoRawBlobCacheKey('/virtual/staggered-expiry', true)
+      for (let i = 0; i < RAW_BLOB_CACHE_MAX_ENTRIES; i += 1) {
+        setRawBlobCacheEntry(
+          sweepKey,
+          `st-${String(i).padStart(6, '0')}.ts`,
+          { sig: `1:${i}:10:100`, oid, expiresAt: now + 1000 + i },
+          now,
+        )
+      }
+      const sweepStart = performance.now()
+      for (let i = 0; i < 5_000; i += 1) {
+        setRawBlobCacheEntry(
+          sweepKey,
+          `extra-${String(i).padStart(6, '0')}.ts`,
+          { sig: `2:${i}:10:100`, oid, expiresAt: now + 600_000 },
+          now + 1001 + i,
+        )
+      }
+      expect(performance.now() - sweepStart).toBeLessThan(2_000)
+    } finally {
+      clearRawTreeBaseline()
+      clearRawBlobCacheEntries()
+    }
+  }, 30_000)
 })

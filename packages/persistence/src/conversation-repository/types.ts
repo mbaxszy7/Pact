@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, or, sql } from 'drizzle-orm'
+import { and, eq, isNotNull, or, sql } from 'drizzle-orm'
 
 import type { ConversationImage } from '@pact/contracts/images'
 
@@ -155,18 +155,12 @@ export class CommentLimitError extends Error {
   }
 }
 
-export const visibleWorkspaceArtifact = or(
-  and(
-    isNotNull(agentRuns.workspaceChangesJson),
-    sql`json_extract(${agentRuns.workspaceChangesJson}, '$.fileCount') > 0`,
-    or(
-      sql`json_extract(${agentRuns.workspaceChangesJson}, '$.finalizedAt') IS NOT NULL`,
-      eq(agentRuns.dispatchPhase, 'ended'),
-    ),
-  ),
-  and(
-    isNotNull(agentRuns.workspaceRecordingUnavailableReason),
-    inArray(agentRuns.status, ['completed', 'failed', 'interrupted']),
+export const visibleWorkspaceArtifact = and(
+  isNotNull(agentRuns.workspaceChangesJson),
+  sql`json_extract(${agentRuns.workspaceChangesJson}, '$.fileCount') > 0`,
+  or(
+    sql`json_extract(${agentRuns.workspaceChangesJson}, '$.finalizedAt') IS NOT NULL`,
+    eq(agentRuns.dispatchPhase, 'ended'),
   ),
 )
 

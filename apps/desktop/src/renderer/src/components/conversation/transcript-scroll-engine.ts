@@ -14,11 +14,7 @@ import type { ConversationWindow } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
-import {
-  hasRecordingWarning,
-  hasVisibleChanges,
-  isDelegatedSpecialistMessage,
-} from './conversation-view-helpers'
+import { hasVisibleChanges, isDelegatedSpecialistMessage } from './conversation-view-helpers'
 import { activitySegmentKey } from './conversation-window'
 import { planSelectionSource } from './message-selection'
 
@@ -213,7 +209,7 @@ export function estimateTranscriptRowHeight(
   const terminalBonus = (message.terminalAttachments?.length ?? 0) * 52
   const conversationBonus = (message.conversationAttachments?.length ?? 0) * 52
   const workLogBonus = meta?.workLogSummary ? 36 : 0
-  const changesBonus = run && (hasVisibleChanges(run) || hasRecordingWarning(run)) ? 56 : 0
+  const changesBonus = run && hasVisibleChanges(run) ? 56 : 0
   const commentBonus = meta?.hasComments ? 44 : 0
 
   if (meta?.oversized) {

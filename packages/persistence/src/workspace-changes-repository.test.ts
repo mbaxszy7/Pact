@@ -206,6 +206,20 @@ describe('WorkspaceChangesRepository (Git-ref Session Checkpoints)', () => {
         .where(eq(agentEventJournal.eventType, 'workspace.recording_unavailable'))
         .all()
       expect(unavailableFacts).toHaveLength(1)
+      // 0-file runs with only workspaceRecordingUnavailableReason are kept in DB/journal for backend
+      // handoff recordingGap checks, but must NOT surface as visible UI run-artifacts.
+      const windowPage = db.conversationRepository.readPage({
+        scope: 'messages',
+        sessionId: f.sessionId,
+      })
+      if (windowPage.scope !== 'messages') throw new Error('expected messages page')
+      expect(windowPage.runArtifacts).toEqual([])
+      const planRows = db.drizzle.all<{ detail: string }>(
+        `EXPLAIN QUERY PLAN SELECT id FROM agent_runs WHERE user_message_id = '${f.run.userMessageId}' AND agent_id = 'codex' AND (control_disposition = 'abandoned' OR (workspace_changes_json IS NOT NULL AND json_extract(workspace_changes_json, '$.fileCount') > 0)) ORDER BY created_at DESC, id DESC LIMIT 1`,
+      )
+      const planDetail = planRows.map((row) => row.detail).join(' | ')
+      expect(planDetail).toContain('SEARCH agent_runs USING INDEX')
+      expect(planDetail).not.toContain('TEMP B-TREE')
     } finally {
       db?.close()
       await rm(directory, { recursive: true, force: true })
