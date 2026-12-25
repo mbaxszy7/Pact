@@ -3692,4 +3692,275 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       await relay.close()
     }
   })
+
+  it('routes workspace-search RPCs over E2EE transport and rejects malformed responses via RESPONSE_VALIDATORS', async () => {
+    const relay = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'workspace-search-validator-token',
+    })
+    const hostDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const NOW = '2026-12-25T10:00:00.000Z'
+    const PROJECT_ID = '00000000-0000-4000-8000-000000000901'
+    const ACTIVE_SESSION_ID = '00000000-0000-4000-8000-000000000902'
+    const TARGET_SESSION_ID = '00000000-0000-4000-8000-000000000903'
+    let corruptResponses = false
+
+    const hostUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+      searchWorkspace: async () =>
+        corruptResponses
+          ? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Deliberately return an invalid wire payload to test RemoteClientTransport RESPONSE_VALIDATORS.
+            ({ ok: true, value: { invalidShape: true } } as never)
+          : {
+              ok: true,
+              value: {
+                query: 'oauth',
+                hits: [],
+                truncated: false,
+              },
+            },
+      searchWorkspaceFiles: async () =>
+        corruptResponses
+          ? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Deliberately return an invalid wire payload to test RemoteClientTransport RESPONSE_VALIDATORS.
+            ({ ok: true, value: { invalidShape: true } } as never)
+          : {
+              ok: true,
+              value: {
+                query: 'auth',
+                hits: [
+                  {
+                    path: 'src/auth.ts',
+                    name: 'auth.ts',
+                    parentDir: 'src',
+                    gitStatus: 'M',
+                  },
+                ],
+                truncated: false,
+              },
+            },
+      searchConversationMentions: async () =>
+        corruptResponses
+          ? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Deliberately return an invalid wire payload to test RemoteClientTransport RESPONSE_VALIDATORS.
+            ({ ok: true, value: { invalidShape: true } } as never)
+          : {
+              ok: true,
+              value: {
+                query: '',
+                currentProjectHits: [
+                  {
+                    sessionId: TARGET_SESSION_ID,
+                    projectId: PROJECT_ID,
+                    projectName: 'Remote-Repo',
+                    isCurrentProject: true,
+                    title: 'OAuth PKCE',
+                    leadAgentId: 'claude',
+                    messageCount: 2,
+                    updatedAt: NOW,
+                  },
+                ],
+                otherProjectHits: [],
+                truncated: false,
+              },
+            },
+      readConversationMentionPreview: async () =>
+        corruptResponses
+          ? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Deliberately return an invalid wire payload to test RemoteClientTransport RESPONSE_VALIDATORS.
+            ({ ok: true, value: { invalidShape: true } } as never)
+          : {
+              ok: true,
+              value: {
+                status: 'unavailable',
+                reason: 'empty',
+              },
+            },
+    })
+    const clientUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+    })
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: hostUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'HostSearch',
+      hostPlatform: 'win32',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: clientUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'ClientMac',
+      hostPlatform: 'darwin',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    const router = new ActiveHostRouter(clientUtility, clientService)
+
+    try {
+      await hostService.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'workspace-search-validator-token',
+      })
+      hostService.setHostEnabled(true)
+      await clientService.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'workspace-search-validator-token',
+      })
+      expect(await waitFor(() => hostService.getStatus().relayConnected)).toBe(true)
+
+      const hostSnap = hostService.store.getSnapshot()
+      const clientSnap = clientService.store.getSnapshot()
+      const hostId = hostSnap.identity.deviceId
+      hostService.store.upsertAuthorizedClient({
+        deviceId: clientSnap.identity.deviceId,
+        name: 'ClientMac',
+        platform: 'darwin',
+        ed25519PublicKey: clientSnap.identity.ed25519PublicKey,
+        x25519PublicKey: clientSnap.identity.x25519PublicKey,
+        pairedAt: NOW,
+      })
+      clientService.store.upsertAddedHost({
+        hostId,
+        name: 'HostSearch',
+        platform: 'win32',
+        ed25519PublicKey: hostSnap.identity.ed25519PublicKey,
+        x25519PublicKey: hostSnap.identity.x25519PublicKey,
+        pairedAt: NOW,
+      })
+
+      expect(await router.activateHost(hostId)).toBe(true)
+      const routed = router.createRoutedWorkspaceClient()
+
+      const wsRes = await routed.searchWorkspace({ projectId: PROJECT_ID, query: 'oauth' })
+      expect(wsRes).toEqual({
+        ok: true,
+        value: { query: 'oauth', hits: [], truncated: false },
+      })
+
+      const filesRes = await routed.searchWorkspaceFiles?.({
+        projectId: PROJECT_ID,
+        activeSessionId: ACTIVE_SESSION_ID,
+        query: 'auth',
+        limit: 20,
+      })
+      expect(filesRes).toEqual({
+        ok: true,
+        value: {
+          query: 'auth',
+          hits: [
+            {
+              path: 'src/auth.ts',
+              name: 'auth.ts',
+              parentDir: 'src',
+              gitStatus: 'M',
+            },
+          ],
+          truncated: false,
+        },
+      })
+
+      const convRes = await routed.searchConversationMentions?.({
+        projectId: PROJECT_ID,
+        activeSessionId: ACTIVE_SESSION_ID,
+        query: '',
+        limit: 20,
+      })
+      expect(convRes).toEqual({
+        ok: true,
+        value: {
+          query: '',
+          currentProjectHits: [
+            {
+              sessionId: TARGET_SESSION_ID,
+              projectId: PROJECT_ID,
+              projectName: 'Remote-Repo',
+              isCurrentProject: true,
+              title: 'OAuth PKCE',
+              leadAgentId: 'claude',
+              messageCount: 2,
+              updatedAt: NOW,
+            },
+          ],
+          otherProjectHits: [],
+          truncated: false,
+        },
+      })
+
+      const previewRes = await routed.readConversationMentionPreview?.({
+        projectId: PROJECT_ID,
+        activeSessionId: ACTIVE_SESSION_ID,
+        targetSessionId: TARGET_SESSION_ID,
+      })
+      expect(previewRes).toEqual({
+        ok: true,
+        value: { status: 'unavailable', reason: 'empty' },
+      })
+
+      // Now simulate a buggy/compromised host returning malformed payloads -> RESPONSE_VALIDATORS MUST reject.
+      corruptResponses = true
+      const badWs = await routed.searchWorkspace({ projectId: PROJECT_ID, query: 'oauth' })
+      expect(badWs).toEqual({
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: expect.stringMatching(/invalid response for workspace-search\.query\.request/u),
+        },
+      })
+
+      const badFiles = await routed.searchWorkspaceFiles?.({
+        projectId: PROJECT_ID,
+        activeSessionId: ACTIVE_SESSION_ID,
+        query: 'auth',
+        limit: 20,
+      })
+      expect(badFiles).toEqual({
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: expect.stringMatching(/invalid response for workspace-search\.files\.request/u),
+        },
+      })
+
+      const badConv = await routed.searchConversationMentions?.({
+        projectId: PROJECT_ID,
+        activeSessionId: ACTIVE_SESSION_ID,
+        query: '',
+        limit: 20,
+      })
+      expect(badConv).toEqual({
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: expect.stringMatching(
+            /invalid response for workspace-search\.conversations\.request/u,
+          ),
+        },
+      })
+
+      const badPreview = await routed.readConversationMentionPreview?.({
+        projectId: PROJECT_ID,
+        activeSessionId: ACTIVE_SESSION_ID,
+        targetSessionId: TARGET_SESSION_ID,
+      })
+      expect(badPreview).toEqual({
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: expect.stringMatching(
+            /invalid response for workspace-search\.conversation-preview\.request/u,
+          ),
+        },
+      })
+    } finally {
+      router.dispose()
+      clientService.dispose()
+      hostService.dispose()
+      await relay.close()
+    }
+  })
 })

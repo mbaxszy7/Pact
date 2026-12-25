@@ -20,6 +20,8 @@ import type {
 
 import {
   appErrorSchema,
+  conversationMentionPreviewResultSchema,
+  conversationMentionSearchResultSchema,
   conversationPageSchema,
   conversationPatchSchema,
   defaultSessionSettingsEditorStateSchema,
@@ -66,6 +68,8 @@ import {
   validateRemoteRelayUrl,
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
+  workspaceFileSearchResultSchema,
+  workspaceSearchResultSchema,
 } from '@pact/contracts'
 import { diagnosticRequestTypeSchema } from '@pact/contracts/diagnostics'
 import {
@@ -331,6 +335,10 @@ const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValida
   'terminal.tail.request': terminalTailReadResultSchema,
   'project-scripts.list.request': projectScriptsListResultSchema,
   'project-scripts.run.request': projectScriptRunResultSchema,
+  'workspace-search.query.request': workspaceSearchResultSchema,
+  'workspace-search.files.request': workspaceFileSearchResultSchema,
+  'workspace-search.conversations.request': conversationMentionSearchResultSchema,
+  'workspace-search.conversation-preview.request': conversationMentionPreviewResultSchema,
   ...Object.fromEntries(
     REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST.map((method) => [method, conversationPatchSchema]),
   ),

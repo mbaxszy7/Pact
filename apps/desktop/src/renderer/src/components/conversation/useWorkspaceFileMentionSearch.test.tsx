@@ -3,6 +3,8 @@ import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  REMOTE_RPC_TIMEOUT_MS,
+  WORKSPACE_FILE_MENTION_MAX_RESULTS,
   workspaceFileSearchInputSchema,
   type DesktopBridge,
   type WorkspaceFileSearchHit,
@@ -11,6 +13,8 @@ import {
 } from '@pact/contracts'
 
 import {
+  clearWorkspaceFileMentionCache,
+  matchesFilesCategoryQuery,
   recordWorkspaceRecentFile,
   useWorkspaceFileMentionSearch,
 } from './useWorkspaceFileMentionSearch'
@@ -33,6 +37,7 @@ async function flushMicrotasks(): Promise<void> {
 
 describe('useWorkspaceFileMentionSearch', () => {
   beforeEach(() => {
+    clearWorkspaceFileMentionCache()
     vi.useFakeTimers()
   })
 
@@ -68,7 +73,14 @@ describe('useWorkspaceFileMentionSearch', () => {
     )
 
     expect(searchWorkspaceFiles).not.toHaveBeenCalled()
-    expect(result.current).toEqual({ hits: [], loading: false, stale: false, settled: false })
+    expect(result.current).toEqual({
+      hits: [],
+      loading: false,
+      stale: false,
+      settled: false,
+      failed: false,
+      retry: expect.any(Function),
+    })
 
     // Opening with an empty query fetches immediately (0ms debounce).
     rerender({ open: true, query: '' })
@@ -115,7 +127,7 @@ describe('useWorkspaceFileMentionSearch', () => {
       projectId: PROJECT_ID,
       activeSessionId: SESSION_ID,
       query: 'tok',
-      limit: 12,
+      limit: WORKSPACE_FILE_MENTION_MAX_RESULTS,
     })
   })
 
@@ -171,7 +183,14 @@ describe('useWorkspaceFileMentionSearch', () => {
       vi.advanceTimersByTime(3_000)
       await flushMicrotasks()
     })
-    expect(result.current).toEqual({ hits: [], loading: false, stale: false, settled: true })
+    expect(result.current).toEqual({
+      hits: [],
+      loading: false,
+      stale: false,
+      settled: true,
+      failed: true,
+      retry: expect.any(Function),
+    })
   })
 
   it('ranks git-changed files ahead of session MRU and clean workspace files on zero query', async () => {
@@ -218,5 +237,177 @@ describe('useWorkspaceFileMentionSearch', () => {
       'src/recent-older.ts',
       'src/clean-a.ts',
     ])
+  })
+
+  it('surfaces errors, retries immediately, and clears failed state on reopen', async () => {
+    let attempt = 0
+    const searchWorkspaceFiles = vi.fn<SearchWorkspaceFilesFn>(async () => {
+      attempt += 1
+      if (attempt === 1) {
+        return {
+          ok: false as const,
+          error: { code: 'RUNTIME_UNAVAILABLE' as const, message: 'boom' },
+        }
+      }
+      if (attempt === 2) {
+        return {
+          ok: true as const,
+          value: { query: 'auth', hits: [hit('src/auth.ts')], truncated: false },
+        }
+      }
+      return {
+        ok: false as const,
+        error: { code: 'RUNTIME_UNAVAILABLE' as const, message: 'second failure' },
+      }
+    })
+    vi.stubGlobal('pact', { searchWorkspaceFiles })
+
+    const { result, rerender } = renderHook(
+      (props: { open: boolean; query: string }) =>
+        useWorkspaceFileMentionSearch({
+          open: props.open,
+          projectId: PROJECT_ID,
+          sessionId: SESSION_ID,
+          query: props.query,
+        }),
+      { initialProps: { open: true, query: 'auth' } },
+    )
+
+    await act(async () => {
+      vi.advanceTimersByTime(120)
+      await flushMicrotasks()
+    })
+    expect(result.current.settled).toBe(true)
+    expect(result.current.failed).toBe(true)
+    expect(result.current.hits).toEqual([])
+
+    // retry() re-fetches immediately (0ms debounce) without waiting 120ms.
+    await act(async () => {
+      result.current.retry()
+      await flushMicrotasks()
+    })
+    expect(searchWorkspaceFiles).toHaveBeenCalledTimes(2)
+    expect(result.current.failed).toBe(false)
+    expect(result.current.hits.map((item) => item.path)).toEqual(['src/auth.ts'])
+
+    // Trigger another failure, close popover, and reopen -> must reset failed to loading immediately.
+    await act(async () => {
+      result.current.retry()
+      await flushMicrotasks()
+    })
+    expect(result.current.failed).toBe(true)
+
+    let resolveReopen!: (value: { ok: true; value: WorkspaceFileSearchResult }) => void
+    searchWorkspaceFiles.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReopen = resolve
+        }),
+    )
+
+    rerender({ open: false, query: '' })
+    rerender({ open: true, query: '' })
+    expect(result.current.failed).toBe(false)
+    expect(result.current.loading).toBe(true)
+
+    await act(async () => {
+      resolveReopen({
+        ok: true,
+        value: { query: '', hits: [hit('README.md')], truncated: false },
+      })
+      await flushMicrotasks()
+    })
+    expect(result.current.failed).toBe(false)
+    expect(result.current.hits.map((item) => item.path)).toEqual(['README.md'])
+  })
+
+  it('ignores trailing-space query edits, applies remote 18s timeout, isolates MRU by hostKey, and matches Files keywords', async () => {
+    const resolvers: Array<(value: { ok: true; value: WorkspaceFileSearchResult }) => void> = []
+    const searchWorkspaceFiles = vi.fn<SearchWorkspaceFilesFn>(
+      () =>
+        new Promise<{ ok: true; value: WorkspaceFileSearchResult }>((resolve) => {
+          resolvers.push(resolve)
+        }),
+    )
+    vi.stubGlobal('pact', { searchWorkspaceFiles })
+
+    const { result, rerender } = renderHook(
+      (props: { hostKey: string; query: string }) =>
+        useWorkspaceFileMentionSearch({
+          open: true,
+          hostKey: props.hostKey,
+          projectId: PROJECT_ID,
+          sessionId: SESSION_ID,
+          query: props.query,
+        }),
+      { initialProps: { hostKey: 'remote:host-1', query: 'foo' } },
+    )
+
+    await act(async () => {
+      vi.advanceTimersByTime(120)
+      await flushMicrotasks()
+    })
+    expect(searchWorkspaceFiles).toHaveBeenCalledTimes(1)
+
+    // Appending trailing whitespace keeps trimmed query identical -> no redundant IPC.
+    rerender({ hostKey: 'remote:host-1', query: 'foo ' })
+    await act(async () => {
+      vi.advanceTimersByTime(200)
+      await flushMicrotasks()
+    })
+    expect(searchWorkspaceFiles).toHaveBeenCalledTimes(1)
+
+    // Remote host stays loading past 3s local timeout and fails only at REMOTE_RPC_TIMEOUT_MS.read (18s).
+    await act(async () => {
+      vi.advanceTimersByTime(3_500)
+      await flushMicrotasks()
+    })
+    expect(result.current.loading).toBe(true)
+    expect(result.current.failed).toBe(false)
+
+    await act(async () => {
+      vi.advanceTimersByTime(REMOTE_RPC_TIMEOUT_MS.read - 3_500)
+      await flushMicrotasks()
+    })
+    expect(result.current.loading).toBe(false)
+    expect(result.current.failed).toBe(true)
+
+    // MRU is isolated per hostKey.
+    recordWorkspaceRecentFile(SESSION_ID, 'src/remote-only.ts', 'remote:host-1')
+    searchWorkspaceFiles.mockImplementation(async () => ({
+      ok: true as const,
+      value: {
+        query: '',
+        hits: [hit('src/a-clean.ts'), hit('src/remote-only.ts')],
+        truncated: false,
+      },
+    }))
+
+    rerender({ hostKey: 'local', query: '' })
+    await act(async () => {
+      await flushMicrotasks()
+    })
+    expect(result.current.hits.map((item) => item.path)).toEqual([
+      'src/a-clean.ts',
+      'src/remote-only.ts',
+    ])
+
+    rerender({ hostKey: 'remote:host-1', query: '' })
+    await act(async () => {
+      await flushMicrotasks()
+    })
+    expect(result.current.hits.map((item) => item.path)).toEqual([
+      'src/remote-only.ts',
+      'src/a-clean.ts',
+    ])
+
+    // matchesFilesCategoryQuery matches empty, English, and Chinese keywords.
+    expect(matchesFilesCategoryQuery('')).toBe(true)
+    expect(matchesFilesCategoryQuery('f')).toBe(true)
+    expect(matchesFilesCategoryQuery('files')).toBe(true)
+    expect(matchesFilesCategoryQuery('path')).toBe(true)
+    expect(matchesFilesCategoryQuery('文件')).toBe(true)
+    expect(matchesFilesCategoryQuery('路径')).toBe(true)
+    expect(matchesFilesCategoryQuery('oauth')).toBe(false)
   })
 })

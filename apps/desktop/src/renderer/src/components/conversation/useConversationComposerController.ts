@@ -73,6 +73,7 @@ import { resolveTerminalCommandLabel, resolveTerminalDisplayTitle } from './Term
 import { useComposerWorkspaceActions } from './useWorkspaceFileMentionSearch'
 
 export interface UseConversationComposerControllerOptions {
+  hostKey?: string | undefined
   session: CollaborationSession
   snapshot?: ConversationViewProjection | undefined
   history: ConversationHistoryControls
@@ -184,6 +185,7 @@ export function useScopedCleanBriefState(
 const EMPTY_CONVERSATION_ATTACHMENTS: readonly ComposerConversationAttachmentDraft[] = []
 
 export function useConversationComposerController({
+  hostKey = 'local',
   session,
   snapshot,
   history,
@@ -1230,6 +1232,7 @@ export function useConversationComposerController({
   }
 
   const { chooseFileMention, triggerMentionButton } = useComposerWorkspaceActions({
+    hostKey,
     sessionId: session.id,
     composerRef,
     editorValue,

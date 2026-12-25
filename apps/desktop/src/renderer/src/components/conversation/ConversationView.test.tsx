@@ -2879,6 +2879,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(options.map((option) => option.textContent)).toEqual([
       expect.stringContaining('@advisor'),
       expect.stringContaining('@Main'),
+      expect.stringContaining('Files'),
     ])
 
     // Choosing @Main switches Send button to "Send to main".
@@ -3077,6 +3078,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     const options = within(listbox).getAllByRole('option')
     expect(options.map((option) => option.textContent)).toEqual([
       expect.stringContaining('@advisor'),
+      expect.stringContaining('Files'),
       expect.stringContaining('Conversations'),
     ])
 
