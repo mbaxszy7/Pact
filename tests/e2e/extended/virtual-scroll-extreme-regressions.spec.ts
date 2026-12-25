@@ -905,3 +905,231 @@ test('E8: >1.6s Settings visit during active background stream restores pixel + 
     await fixture.dispose()
   }
 })
+
+test('E9: switching to a super-long session and scrolling up slightly near the bottom never double-subtracts or jumps across earlier messages', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'retry_progress',
+  })
+  const seeded = await seedMessagesSession(fixture, {
+    projectName: 'Session Switch Upward Scroll Project',
+    projectDirName: 'session-switch-upward-scroll-project',
+    sessions: [
+      {
+        title: 'Short Switch Origin',
+        count: 4,
+        contentFor: (seq) => `[SEQ:${seq}] Short origin message ${seq}`,
+      },
+      {
+        title: 'Super Long Upward Scroll Session',
+        count: 180,
+        contentFor: (seq) => {
+          if (seq % 2 === 0) return `[SEQ:${seq}] User question for turn ${seq}`
+          if (seq >= 168) {
+            return `[SEQ:${seq}] Confirmed turn ${seq}.\nAll invariants hold.`
+          }
+          if (seq % 4 === 3) {
+            return `[SEQ:${seq}] [Overestimated summary ${seq}](https://example.com/${'segment/'.repeat(450)})`
+          }
+          return (
+            `[SEQ:${seq}] Config dump:\n\`\`\`json\n` +
+            Array.from(
+              { length: 10 },
+              (_, i) =>
+                `  "entry_${seq}_${i}": "${'https://api.internal.example.org/v2/workspaces/projects/sessions/events/'.repeat(2)}${i}",`,
+            ).join('\n') +
+            `\n\`\`\``
+          )
+        },
+      },
+    ],
+  })
+
+  const app = await fixture.launch()
+  try {
+    const window = await app.firstWindow()
+    await setContentSize(app, window, 1440, 900)
+
+    const shortSession = seeded.sessions[0]!
+    const longSession = seeded.sessions[1]!
+
+    const readRowsSnapshot = async () =>
+      window.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+        const list = document.querySelector<HTMLElement>('[data-pact-virtual-transcript]')!
+        const vp = scroller.getBoundingClientRect()
+        const mounted: Array<{ seq: number; relTop: number; relBottom: number }> = []
+        const visible: Array<{ seq: number; relTop: number; relBottom: number }> = []
+        for (const li of list.querySelectorAll<HTMLElement>('li[data-index]')) {
+          const rect = li.getBoundingClientRect()
+          const match = /\[SEQ:(\d+)\]/u.exec(li.textContent ?? '')
+          if (!match) continue
+          const entry = {
+            seq: Number(match[1]),
+            relTop: Math.round(rect.top - vp.top),
+            relBottom: Math.round(rect.bottom - vp.top),
+          }
+          mounted.push(entry)
+          if (rect.bottom > vp.top + 1 && rect.top < vp.bottom - 1) {
+            visible.push(entry)
+          }
+        }
+        return {
+          scrollTop: Math.round(scroller.scrollTop),
+          scrollHeight: Math.round(scroller.scrollHeight),
+          clientHeight: Math.round(scroller.clientHeight),
+          distanceFromBottom: Math.round(
+            Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight),
+          ),
+          residentCount: Number(list.getAttribute('data-pact-resident-message-count') ?? 0),
+          oldestSeq: Number(list.getAttribute('data-pact-oldest-sequence') ?? -1),
+          topVisible: visible[0] ?? null,
+          mountedBySeq: Object.fromEntries(mounted.map((item) => [item.seq, item.relTop])),
+        }
+      })
+
+    const clickSession = async (sessionId: string): Promise<void> => {
+      await window.locator(`[data-session-menu="${sessionId}"] button[data-nav-primary]`).click()
+    }
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+
+    // Start on short session, then cold-switch to the super-long session.
+    await clickSession(shortSession.sessionId)
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '4')
+    await waitFrames(window, 2)
+
+    await clickSession(longSession.sessionId)
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-oldest-sequence', '155')
+    await waitFrames(window, 3)
+
+    const initialMetrics = await readScrollMetrics(window)
+    expect(initialMetrics.distanceFromBottom).toBeLessThanOrEqual(2)
+
+    const box = await transcript.boundingBox()
+    expect(box).not.toBeNull()
+    await window.mouse.move(box!.x + 40, box!.y + 120)
+
+    let prev = await readRowsSnapshot()
+    expect(prev.topVisible).not.toBeNull()
+
+    for (let step = 1; step <= 12; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Inspect frame-by-frame smooth upward wheel travel.
+      await window.mouse.wheel(0, -120)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for layout/measurement commit.
+      await waitFrames(window, 3)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Read DOM geometry after each wheel tick.
+      const cur = await readRowsSnapshot()
+      expect(cur.topVisible).not.toBeNull()
+
+      const seqDelta = prev.topVisible!.seq - cur.topVisible!.seq
+      expect(
+        seqDelta,
+        `Cold switch tick ${step}: jumped from seq ${prev.topVisible!.seq} to ${cur.topVisible!.seq} (scrollTop ${prev.scrollTop}->${cur.scrollTop}, resident ${cur.residentCount})`,
+      ).toBeGreaterThanOrEqual(0)
+      expect(
+        seqDelta,
+        `Cold switch tick ${step}: jumped ${seqDelta} messages backward (${prev.topVisible!.seq} -> ${cur.topVisible!.seq})`,
+      ).toBeLessThanOrEqual(3)
+
+      const trackedRelTopAfter = cur.mountedBySeq[prev.topVisible!.seq]
+      expect(
+        trackedRelTopAfter,
+        `Cold switch tick ${step}: prev top seq ${prev.topVisible!.seq} unexpectedly unmounted`,
+      ).toBeDefined()
+      const visualTravel = trackedRelTopAfter! - prev.topVisible!.relTop
+      expect(
+        visualTravel,
+        `Cold switch tick ${step}: prev top seq ${prev.topVisible!.seq} moved ${visualTravel}px (expected ~120px)`,
+      ).toBeGreaterThanOrEqual(92)
+      expect(
+        visualTravel,
+        `Cold switch tick ${step}: prev top seq ${prev.topVisible!.seq} moved ${visualTravel}px (expected ~120px)`,
+      ).toBeLessThanOrEqual(148)
+
+      if (step <= 3) {
+        expect(cur.residentCount).toBe(25)
+      }
+      prev = cur
+    }
+
+    // Load older pages until residentCount >= 50, return to bottom, switch away and warm-switch back.
+    for (let i = 0; i < 20; i += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Advance upward until older page commits.
+      const snap = await readRowsSnapshot()
+      if (snap.residentCount >= 50) break
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Scroll upward to trigger loadOlder.
+      await window.mouse.wheel(0, -700)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Allow IPC and layout commit.
+      await waitFrames(window, 4)
+    }
+    await expect
+      .poll(async () => (await readRowsSnapshot()).residentCount)
+      .toBeGreaterThanOrEqual(50)
+
+    await transcript.evaluate((el) => {
+      el.scrollTop = el.scrollHeight
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await window.mouse.wheel(0, 120)
+    await waitFrames(window, 3)
+
+    await clickSession(shortSession.sessionId)
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '4')
+    await waitFrames(window, 2)
+
+    // Warm-switch back to the super-long session and scroll up slightly near the bottom.
+    await clickSession(longSession.sessionId)
+    await expect(virtualTranscript).toBeVisible()
+    await waitFrames(window, 3)
+    await expect
+      .poll(async () => (await readScrollMetrics(window)).distanceFromBottom)
+      .toBeLessThanOrEqual(2)
+
+    await window.mouse.move(box!.x + 40, box!.y + 120)
+    prev = await readRowsSnapshot()
+    expect(prev.topVisible).not.toBeNull()
+
+    for (let step = 1; step <= 8; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Inspect each warm-switch upward wheel step.
+      await window.mouse.wheel(0, -120)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for layout/measurement commit.
+      await waitFrames(window, 3)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Read DOM geometry after tick.
+      const cur = await readRowsSnapshot()
+      expect(cur.topVisible).not.toBeNull()
+
+      const seqDelta = prev.topVisible!.seq - cur.topVisible!.seq
+      expect(
+        seqDelta,
+        `Warm switch tick ${step}: jumped from seq ${prev.topVisible!.seq} to ${cur.topVisible!.seq}`,
+      ).toBeGreaterThanOrEqual(0)
+      expect(
+        seqDelta,
+        `Warm switch tick ${step}: jumped ${seqDelta} messages backward (${prev.topVisible!.seq} -> ${cur.topVisible!.seq})`,
+      ).toBeLessThanOrEqual(3)
+
+      const trackedRelTopAfter = cur.mountedBySeq[prev.topVisible!.seq]
+      expect(
+        trackedRelTopAfter,
+        `Warm switch tick ${step}: prev top seq ${prev.topVisible!.seq} unexpectedly unmounted`,
+      ).toBeDefined()
+      const visualTravel = trackedRelTopAfter! - prev.topVisible!.relTop
+      expect(
+        visualTravel,
+        `Warm switch tick ${step}: prev top seq ${prev.topVisible!.seq} moved ${visualTravel}px (expected ~120px)`,
+      ).toBeGreaterThanOrEqual(92)
+      expect(
+        visualTravel,
+        `Warm switch tick ${step}: prev top seq ${prev.topVisible!.seq} moved ${visualTravel}px (expected ~120px)`,
+      ).toBeLessThanOrEqual(148)
+      prev = cur
+    }
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})

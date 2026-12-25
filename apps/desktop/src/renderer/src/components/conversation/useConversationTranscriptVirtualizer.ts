@@ -540,6 +540,8 @@ export function useConversationTranscriptVirtualizer(
     windowStartOrder &&
     compareConversationDisplayOrder(windowStartOrder, activePrependAnchor.beforeDisplay) < 0,
   )
+  const isPrependCommittingRef = useRef(isPrependCommitting)
+  isPrependCommittingRef.current = isPrependCommitting
 
   // Synchronously migrate virtualizer.scrollOffset during render when rows shift above the reading
   // anchor (head prepend on loadOlder or head eviction on loadNewer / live patch). Never calls setState.
@@ -590,32 +592,47 @@ export function useConversationTranscriptVirtualizer(
 
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
     const el = transcriptRef.current
-    const top = el?.scrollTop ?? instance.scrollOffset ?? 0
+    const virtualTop = (instance.scrollOffset ?? el?.scrollTop ?? 0) + instance.scrollAdjustments
     const suppression = getItemSizeSuppressionFlags(scrollModeRef.current, isPrependCommitting)
     const shouldAdjust = shouldCompensateItemSizeChange({
       itemStart: item.start,
       itemEnd: item.end,
       hasMeasuredOnce: instance.itemSizeCache.has(item.key),
-      viewportTop: top,
+      viewportTop: virtualTop,
       activeDirection: scrollGestureRef.current.activeDirection(),
       ...suppression,
     })
     if (!shouldAdjust) return false
-    offsetBridgeRef.current.syncRenderOffset(instance, top)
+    const maxScroll = el
+      ? Math.max(0, el.scrollHeight - el.clientHeight)
+      : Math.max(0, virtualTop + delta)
+    const nextVirtualTop = Math.max(0, virtualTop + delta)
+    const expectedDomTop = Math.min(nextVirtualTop, maxScroll)
     if (el) {
-      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight)
-      if (top + delta > maxScroll) {
-        // Normal-flow <ol> items update el.scrollHeight synchronously before ResizeObserver /
-        // measureElement runs; clamp directly and return false so TanStack never stores a
-        // deferred clamp retry that could fire later during live streaming growth.
-        el.scrollTop = maxScroll
-        offsetBridgeRef.current.syncRenderOffset(instance, el.scrollTop)
-        scrollFenceRef.current.mark(el.scrollTop)
-        lastScrollTopRef.current = el.scrollTop
-        return false
-      }
+      offsetBridgeRef.current.noteItemSizeAdjustment(nextVirtualTop, maxScroll, () => {
+        const liveTranscript = transcriptRef.current
+        const liveVirtualizer = virtualizerRef.current
+        if (
+          !liveTranscript ||
+          !liveVirtualizer ||
+          isPrependCommittingRef.current ||
+          scrollModeRef.current.kind !== 'reading'
+        ) {
+          offsetBridgeRef.current.cancelPendingClampReconcile()
+          return
+        }
+        const reconciledTop = offsetBridgeRef.current.reconcilePostBatchMaxScroll(
+          liveTranscript,
+          liveVirtualizer,
+          scrollFenceRef.current,
+        )
+        if (reconciledTop !== undefined) {
+          lastScrollTopRef.current = reconciledTop
+        }
+      })
     }
-    scrollFenceRef.current.mark(Math.max(0, top + delta))
+    scrollFenceRef.current.mark(expectedDomTop)
+    lastScrollTopRef.current = expectedDomTop
     return true
   }
   const virtualRows = virtualizer.getVirtualItems()
@@ -949,6 +966,18 @@ export function useConversationTranscriptVirtualizer(
     const v = virtualizerRef.current
     if (list && transcript) {
       measureUnmeasuredListChildren(list, v, heightCacheRef.current, rows.length)
+      if (!isPrependCommitting && scrollModeRef.current.kind === 'reading') {
+        const reconciledTop = offsetBridgeRef.current.reconcilePostBatchMaxScroll(
+          transcript,
+          v,
+          scrollFenceRef.current,
+        )
+        if (reconciledTop !== undefined) {
+          lastScrollTopRef.current = reconciledTop
+        }
+      } else {
+        offsetBridgeRef.current.cancelPendingClampReconcile()
+      }
     }
 
     // Promote an in-flight loadOlder request once the older window has committed, only if we are

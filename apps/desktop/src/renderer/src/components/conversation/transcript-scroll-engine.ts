@@ -3,13 +3,22 @@ import {
   type Virtualizer,
 } from '@tanstack/react-virtual'
 
-import type { AgentRun, ConversationDisplayOrder, MessageCommentAnchor } from '@pact/contracts'
+import {
+  projectAssistantDisplayText,
+  type AgentRun,
+  type ConversationDisplayOrder,
+  type MessageCommentAnchor,
+} from '@pact/contracts'
 
 import type { ConversationWindow } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
-import { hasRecordingWarning, hasVisibleChanges } from './conversation-view-helpers'
+import {
+  hasRecordingWarning,
+  hasVisibleChanges,
+  isDelegatedSpecialistMessage,
+} from './conversation-view-helpers'
 import { activitySegmentKey } from './conversation-window'
 import { planSelectionSource } from './message-selection'
 
@@ -81,9 +90,86 @@ export class TranscriptHeightCache {
   }
 }
 
+function parseFenceOpening(
+  line: string,
+): { readonly char: '`' | '~'; readonly length: number } | undefined {
+  let indent = 0
+  while (indent < line.length && line[indent] === ' ') indent += 1
+  if (indent > 3 || indent >= line.length) return undefined
+  const char = line[indent]
+  if (char !== '`' && char !== '~') return undefined
+  let end = indent
+  while (end < line.length && line[end] === char) end += 1
+  const length = end - indent
+  if (length < 3) return undefined
+  // CommonMark: backtick fence info strings cannot contain backticks (prevents inline ```code``` prose).
+  if (char === '`' && line.indexOf('`', end) !== -1) return undefined
+  return { char, length }
+}
+
+function isFenceClosing(line: string, char: '`' | '~', minLength: number): boolean {
+  let indent = 0
+  while (indent < line.length && line[indent] === ' ') indent += 1
+  if (indent > 3 || indent >= line.length || line[indent] !== char) return false
+  let end = indent
+  while (end < line.length && line[end] === char) end += 1
+  if (end - indent < minLength) return false
+  for (let i = end; i < line.length; i += 1) {
+    if (line[i] !== ' ' && line[i] !== '\t' && line[i] !== '\r') return false
+  }
+  return true
+}
+
+function measureMarkdownProseAndCode(
+  text: string,
+  charsPerLine: number,
+): { readonly proseWrappedLines: number; readonly codeHeightPx: number } {
+  if (!text) return { proseWrappedLines: 1, codeHeightPx: 0 }
+  let fenceChar: '`' | '~' | undefined
+  let fenceLength = 0
+  let proseChars = 0
+  let proseLines = 0
+  let codeBlocks = 0
+  let codeLines = 0
+  const lines = text.split('\n')
+  for (const line of lines) {
+    if (fenceChar) {
+      if (isFenceClosing(line, fenceChar, fenceLength)) {
+        fenceChar = undefined
+        fenceLength = 0
+      } else {
+        codeLines += 1
+      }
+      continue
+    }
+    const opening = parseFenceOpening(line)
+    if (opening) {
+      fenceChar = opening.char
+      fenceLength = opening.length
+      codeBlocks += 1
+      continue
+    }
+    proseChars += line.length
+    proseLines += 1
+  }
+  const proseLineBreaks = Math.max(0, proseLines - 1)
+  const rawProseWrapped =
+    proseChars === 0 && proseLines === 0
+      ? 0
+      : Math.max(
+          proseLines > 0 ? 1 : 0,
+          Math.ceil(proseChars / charsPerLine) + Math.floor(proseLineBreaks * 0.65),
+        )
+  return {
+    proseWrappedLines: codeBlocks === 0 && rawProseWrapped === 0 ? 1 : rawProseWrapped,
+    codeHeightPx: codeBlocks * 32 + codeLines * 21,
+  }
+}
+
 /**
- * O(1) content-aware height estimator minimizing virtualizer estimate-to-measured error
- * before rows mount in the DOM.
+ * O(n) content-aware height estimator aligning compact row modes (`DelegatedExpertRow`,
+ * `WorkflowHandoffRow`, collapsed `LargeMessagePreview`) and non-wrapping `<pre>` code blocks
+ * with `EditorialMessageItem` to minimize estimate-to-measured error before DOM mount.
  */
 export function estimateTranscriptRowHeight(
   row: ConversationTranscriptRow | undefined,
@@ -108,35 +194,63 @@ export function estimateTranscriptRowHeight(
   if (message.role === 'system') return 56
 
   const meta = messageMeta?.[message.id]
-  const usableWidth = Math.max(320, Math.min(760, (containerWidth || 900) - 96))
-  const charsPerLine = Math.max(36, Math.floor(usableWidth / 8.2))
-  const text = meta?.oversized ? meta.oversized.preview : message.content
-  const lineBreaks = text ? text.split('\n').length - 1 : 0
-  const wrappedLines = Math.max(
-    1,
-    Math.ceil((text?.length ?? 0) / charsPerLine) + Math.floor(lineBreaks * 0.65),
-  )
-  const fenceMatches = text ? (text.match(/```/g)?.length ?? 0) : 0
-  const codeBlockBonus = Math.floor(fenceMatches / 2) * 32
-  const imageBonus = (message.images?.length ?? 0) * 140
-  const terminalBonus = (message.terminalAttachments?.length ?? 0) * 52
-
-  if (message.role === 'user') {
-    return Math.max(64, Math.min(680, 44 + wrappedLines * 22 + imageBonus + terminalBonus))
+  const run = message.runId ? runsById.get(message.runId) : undefined
+  if (isDelegatedSpecialistMessage(message, run)) return 60
+  if (
+    message.role === 'user' &&
+    message.workflowHandoff &&
+    !meta?.oversized &&
+    !meta?.hasComments &&
+    !message.images?.length &&
+    !message.terminalAttachments?.length &&
+    !message.originSideChat
+  ) {
+    return 44
   }
 
-  const run = message.runId ? runsById.get(message.runId) : undefined
-  const headerAndFooter = 58
+  const imageBonus = (message.images?.length ?? 0) * 140
+  const terminalBonus = (message.terminalAttachments?.length ?? 0) * 52
   const workLogBonus = meta?.workLogSummary ? 36 : 0
   const changesBonus = run && (hasVisibleChanges(run) || hasRecordingWarning(run)) ? 56 : 0
   const commentBonus = meta?.hasComments ? 44 : 0
+
+  if (meta?.oversized) {
+    if (message.role === 'user') {
+      return Math.min(680, 224 + imageBonus + terminalBonus)
+    }
+    return Math.min(1400, 248 + imageBonus + workLogBonus + changesBonus + commentBonus)
+  }
+
+  const usableWidth = Math.max(320, Math.min(760, (containerWidth || 900) - 96))
+  const charsPerLine = Math.max(36, Math.floor(usableWidth / 8.2))
+  const text =
+    message.role === 'assistant'
+      ? projectAssistantDisplayText(message.content, {
+          phase:
+            message.state === 'streaming'
+              ? 'streaming'
+              : message.state === 'incomplete'
+                ? 'incomplete'
+                : 'complete',
+        })
+      : message.content
+  const { proseWrappedLines, codeHeightPx } = measureMarkdownProseAndCode(text, charsPerLine)
+
+  if (message.role === 'user') {
+    return Math.max(
+      64,
+      Math.min(680, 44 + proseWrappedLines * 22 + codeHeightPx + imageBonus + terminalBonus),
+    )
+  }
+
+  const headerAndFooter = 58
   return Math.max(
     84,
     Math.min(
       1400,
       headerAndFooter +
-        wrappedLines * 23 +
-        codeBlockBonus +
+        proseWrappedLines * 23 +
+        codeHeightPx +
         imageBonus +
         workLogBonus +
         changesBonus +
@@ -469,6 +583,8 @@ export class TranscriptVirtualOffsetBridge<
   private notifyCallback: VirtualOffsetObserverCallback | undefined
   private pendingInstantOffsetTarget: number | undefined
   private pendingInstantOffsetRafId: number | undefined
+  private pendingClampReconcile = false
+  private clampReconcileToken = 0
 
   readonly observeElementOffset = (
     instance: Virtualizer<TScrollElement, TItemElement>,
@@ -485,8 +601,37 @@ export class TranscriptVirtualOffsetBridge<
         this.pendingInstantOffsetRafId = undefined
       }
       this.pendingInstantOffsetTarget = undefined
+      this.cancelPendingClampReconcile()
       cleanup?.()
     }
+  }
+
+  cancelPendingClampReconcile(): void {
+    this.pendingClampReconcile = false
+    this.clampReconcileToken += 1
+  }
+
+  /**
+   * Tracks whether the latest item-size adjustment in a synchronous commit or ResizeObserver batch
+   * exceeded `maxScroll + 0.5`. Schedules a deduplicated microtask checkpoint so async
+   * ResizeObserver batches clear any deferred clamp retry strictly before native `scroll` events
+   * or the next React commit while preserving exact algebraic accumulation across multi-row batches.
+   */
+  noteItemSizeAdjustment(
+    virtualTarget: number,
+    maxScroll: number,
+    onMicrotaskReconcile: () => void,
+  ): void {
+    if (virtualTarget > maxScroll + 0.5) {
+      this.pendingClampReconcile = true
+      const token = ++this.clampReconcileToken
+      queueMicrotask(() => {
+        if (this.clampReconcileToken !== token || !this.pendingClampReconcile) return
+        onMicrotaskReconcile()
+      })
+      return
+    }
+    this.cancelPendingClampReconcile()
   }
 
   private scheduleInstantOffsetClear(): void {
@@ -589,6 +734,35 @@ export class TranscriptVirtualOffsetBridge<
       this.notifyAuthoritativeOffset(virtualizer, actualTop)
       this.scheduleInstantOffsetClear()
     }
+    return actualTop
+  }
+
+  /**
+   * Reconciles `virtualizer.scrollOffset` after a full normal-flow DOM measurement batch when
+   * the post-batch virtual offset still exceeds live `maxScroll` (for example, when rows below
+   * the fold shrank by more than `distanceFromBottom`) or when a clamped adjustment was armed
+   * earlier in the batch. Uses a >=4px public observer nudge before settling at `actualTop` so
+   * TanStack clears any pending deferred clamp retry across all `maxScroll >= 0` and HiDPI bounds
+   * without touching private fields.
+   */
+  reconcilePostBatchMaxScroll(
+    element: HTMLElement,
+    virtualizer: Virtualizer<TScrollElement, TItemElement>,
+    scrollFence: ProgrammaticScrollFence,
+  ): number | undefined {
+    const wasPending = this.pendingClampReconcile
+    this.cancelPendingClampReconcile()
+    const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+    const virtualTop = (virtualizer.scrollOffset ?? 0) + virtualizer.scrollAdjustments
+    if (!wasPending && virtualTop <= maxScroll + 0.5) return undefined
+    if (virtualTop > maxScroll + 0.5 || element.scrollTop > maxScroll + 0.5) {
+      element.scrollTop = maxScroll
+    }
+    const actualTop = element.scrollTop
+    const nudgeOffset = actualTop >= 4 ? actualTop - 4 : actualTop + 4
+    this.notifyCallback?.(nudgeOffset, false)
+    this.notifyAuthoritativeOffset(virtualizer, actualTop)
+    scrollFence.mark(actualTop)
     return actualTop
   }
 
