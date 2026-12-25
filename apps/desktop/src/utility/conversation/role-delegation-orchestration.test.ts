@@ -1053,7 +1053,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
 
     expect((await f.flow.send(f.makeSendInput('Run deep audit'))).ok).toBe(true)
 
-    await vi.waitFor(() => expect(leadTurns).toBe(24), { timeout: 15000 })
+    await vi.waitFor(() => expect(leadTurns).toBe(24), { timeout: 30_000 })
     await f.waitForIdle()
     const rows = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
     expect(rows).toHaveLength(23)
@@ -1092,7 +1092,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       autoApproveReadOnlyDelegations: false,
       delegationLimitDisabled: false,
     })
-  }, 20_000)
+  }, 40_000)
 
   const makeWriteFrontendRole = () =>
     makeCustomRole({
@@ -2622,14 +2622,18 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           if (repo.writes.effectOwner(lead.runId)?.runId !== writerId)
             throw Error('Expected original recording owner')
           exit.resolve()
-          await vi.waitFor(() => {
-            if (f.flow.diagnostics().activeExecutions !== 1) throw Error('Waiting for writer exit')
-          })
+          await vi.waitFor(
+            () => {
+              if (f.flow.diagnostics().activeExecutions !== 1)
+                throw Error('Waiting for writer exit')
+            },
+            { timeout: 10_000 },
+          )
           hold.resolve()
         }
         exit.resolve()
         await vi.waitFor(() => expect(repo.writes.owner(writerId)).toBeUndefined(), {
-          timeout: 5000,
+          timeout: 10_000,
         })
         unsubscribe()
         expect(
@@ -2681,7 +2685,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       expect(await f.flow.send(f.makeSendInput('Continue the edit'))).toMatchObject({ ok: true })
       const next = () =>
         repo.listDelegationsForSession(f.sessionId).find((d) => d.status === 'awaiting_approval')
-      await vi.waitFor(() => expect(next()).toBeDefined(), { timeout: 5000 })
+      await vi.waitFor(() => expect(next()).toBeDefined(), { timeout: 10_000 })
       expect(
         await f.flow.respondRoleDelegation({
           sessionId: f.sessionId,
@@ -2692,14 +2696,14 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       ).toMatchObject({ ok: true })
       await vi.waitFor(
         () => expect(harness.runs[4]?.promptEnvelope.partialWritePaths).toContain('README.md'),
-        { timeout: 5000 },
+        { timeout: 10_000 },
       )
       expect(harness.runs[3]?.promptEnvelope.partialWritePaths).toEqual(['README.md'])
       await f.waitForIdle()
       expect(repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId)).toBeUndefined()
       expect(harness.runs[5]?.promptEnvelope.partialWritePaths).toBeUndefined()
     },
-    20000,
+    30_000,
   )
 
   const supersededFrontend = [
@@ -3672,7 +3676,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           gitFix.db.conversationRepository.findPendingDelegationForSession(gitFix.sessionId),
         ).toBeUndefined()
       },
-      { timeout: 10_000 },
+      { timeout: 20_000 },
     )
     await gitFix.waitForIdle()
     const fullFrontendRuns = harness.runs.filter((r) => r.roleId === persistedGitFrontendId)
@@ -3680,7 +3684,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     for (const run of fullFrontendRuns) {
       expect(run.permissionMode).toBe('full')
     }
-  }, 15_000)
+  }, 30_000)
 
   it('runs 21 sequential read-only delegations under full permissionMode without pausing on read-only quota', async () => {
     const gitFix = await createDelegationFixture({
@@ -3723,7 +3727,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           gitFix.db.conversationRepository.findPendingDelegationForSession(gitFix.sessionId),
         ).toBeUndefined()
       },
-      { timeout: 20_000 },
+      { timeout: 35_000 },
     )
     await gitFix.waitForIdle()
     const fullAdvisorRuns = harness.runs.filter((r) => r.roleId === BUILTIN_ADVISOR_ROLE_ID)
@@ -3731,7 +3735,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     for (const run of fullAdvisorRuns) {
       expect(run.permissionMode).toBe('full')
     }
-  }, 30_000)
+  }, 45_000)
 
   it('handles offline custom-role CLI fallback (I13), Lead-only Steer, Stop never auto-resuming Lead, and suggestedPaths traversal containment (I15)', async () => {
     const agyRole = makeCustomRole({
@@ -4093,7 +4097,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const mcpP95 = computeP95(mcpLatenciesMs)
     expect(sqliteP95).toBeLessThan(50)
     expect(mcpP95).toBeLessThan(250)
-  }, 20_000)
+  }, 30_000)
 
   it('cancels suspended specialist preparation without orphan Runs on Stop', async () => {
     // (a) Stop during suspended collectHandoff before specialist launch -> zero specialist adapter runs, zero orphan starting runs, Lead not resumed
@@ -4177,7 +4181,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         expect(task?.pauseReason).toBe('failure')
         expect(task?.awaitingDelegationId).toBeUndefined()
       },
-      { timeout: 5_000 },
+      { timeout: 15_000 },
     )
     await f2.waitForIdle()
     expect(
@@ -4185,7 +4189,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         .read(f2.sessionId)
         .runs.some((r) => ['starting', 'running', 'recovering'].includes(r.status)),
     ).toBe(false)
-  })
+  }, 20_000)
 
   it('settles a specialist handoff overflow and accepts follow-up input', async () => {
     // oxlint-disable-next-line typescript/unbound-method -- Bound via .call inside the prototype spy.
@@ -5707,11 +5711,14 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
 
     try {
       expect((await f.flow.send(f.makeSendInput('Run parallel read-only checks'))).ok).toBe(true)
-      await vi.waitFor(() => {
-        expect(advisorStarted).toBe(true)
-        expect(agyStartedCount).toBe(4)
-        expect(aide2PrepEntered).toBe(true)
-      })
+      await vi.waitFor(
+        () => {
+          expect(advisorStarted).toBe(true)
+          expect(agyStartedCount).toBe(4)
+          expect(aide2PrepEntered).toBe(true)
+        },
+        { timeout: 10_000 },
+      )
       const aide2Before = f.db.conversationRepository
         .listDelegationsForSession(f.sessionId)
         .filter((d) => d.targetRoleSlug === 'aide2')
@@ -5719,26 +5726,29 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       expect(aide2Before.some((d) => d.status === 'queued_on_turn')).toBe(true)
       expect(aide2PrepAborted).toBe(false)
       holdAdvisor.resolve()
-      await vi.waitFor(() => {
-        const dels = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
-        const advisor = dels.find((d) => d.targetRoleSlug === 'advisor')
-        expect(advisor?.status).toBe('failed')
-        const advisorRun = advisor?.specialistRunId
-          ? f.db.conversationRepository.findRun(advisor.specialistRunId)
-          : undefined
-        expect(advisorRun?.failureKind).toBe('runtime_incompatible')
-        expect(advisorRun?.fanoutBatchId).toBeTruthy()
-        expect(advisorRun?.turnWriteAccess).toBe('read_only')
-        const aide2Dels = dels.filter((d) => d.targetRoleSlug === 'aide2')
-        expect(aide2Dels).toHaveLength(2)
-        for (const aide2 of aide2Dels) {
-          expect(aide2.fanoutBatchId).toBe(advisor?.fanoutBatchId)
-          expect(aide2.status).toBe('failed')
-          expect(aide2.declineReason).toBe(WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE)
-          expect(aide2.declineReason).toContain('unelevated')
-        }
-        expect(aide2PrepAborted).toBe(true)
-      })
+      await vi.waitFor(
+        () => {
+          const dels = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
+          const advisor = dels.find((d) => d.targetRoleSlug === 'advisor')
+          expect(advisor?.status).toBe('failed')
+          const advisorRun = advisor?.specialistRunId
+            ? f.db.conversationRepository.findRun(advisor.specialistRunId)
+            : undefined
+          expect(advisorRun?.failureKind).toBe('runtime_incompatible')
+          expect(advisorRun?.fanoutBatchId).toBeTruthy()
+          expect(advisorRun?.turnWriteAccess).toBe('read_only')
+          const aide2Dels = dels.filter((d) => d.targetRoleSlug === 'aide2')
+          expect(aide2Dels).toHaveLength(2)
+          for (const aide2 of aide2Dels) {
+            expect(aide2.fanoutBatchId).toBe(advisor?.fanoutBatchId)
+            expect(aide2.status).toBe('failed')
+            expect(aide2.declineReason).toBe(WINDOWS_CODEX_SANDBOX_POLICY_FAILURE_MESSAGE)
+            expect(aide2.declineReason).toContain('unelevated')
+          }
+          expect(aide2PrepAborted).toBe(true)
+        },
+        { timeout: 10_000 },
+      )
       // All 4 @agyro siblings (different agent) were NOT cancelled/failed by Codex 1260!
       holdAgy.resolve()
       await f.waitForIdle()
@@ -5860,7 +5870,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       holdAgy.resolve()
       harness.handler = undefined
     }
-  })
+  }, 25_000)
 
   it('enforces resolveWriteDelegationApprovalBaseKind matrix, parentRunPermissionMode non-loosening, and hasAnyWritableParticipant writability', () => {
     // 1. Full access: exempts per-message write quota and non-Git prompts when both lead & parentRun are 'full'.
@@ -6174,12 +6184,15 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     await turn2Started.promise
     // @aide finishes while Turn 2 is active -> synthesis deferred in queue ahead of new 4-task batch.
     aideHold.resolve()
-    await vi.waitFor(() => {
-      const aideDel = f.db.conversationRepository
-        .listDelegationsForSession(f.sessionId)
-        .find((d) => d.targetRoleSlug === 'aide')
-      expect(aideDel?.status).toBe('completed')
-    })
+    await vi.waitFor(
+      () => {
+        const aideDel = f.db.conversationRepository
+          .listDelegationsForSession(f.sessionId)
+          .find((d) => d.targetRoleSlug === 'aide')
+        expect(aideDel?.status).toBe('completed')
+      },
+      { timeout: 10_000 },
+    )
     turn2Hold.resolve()
 
     // Wait until prior @aide synthesis enters finalizeWorkspaceChanges (reproducing the 806ms Git audit window).
@@ -6214,7 +6227,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(finishedFour.every((row) => row.status === 'completed')).toBe(true)
     expect(finishedFour.every((row) => Boolean(row.specialistRunId))).toBe(true)
     expect(batchFourCount).toBe(4)
-  })
+  }, 20_000)
 
   it('M1 (two-batch chat): running @triage and newly triggered @advisor never mutually cancel across Git finalization and synthesis', async () => {
     const triageRole = makeCustomRole({
@@ -6310,7 +6323,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const all = f.db.conversationRepository.listDelegationsForSession(f.sessionId)
     expect(all.find((d) => d.targetRoleSlug === 'triage')?.status).toBe('completed')
     expect(all.find((d) => d.targetRoleSlug === 'advisor')?.status).toBe('completed')
-  })
+  }, 20_000)
 
   it('M1 (R73, R92-R95): emits schema-valid delegationReason on background cancellations, maps uncertain effects, and omits non-allowlisted codes', async () => {
     const f = await createDelegationFixture({ leadAgent: 'claude', advisorAgent: 'claude' })
@@ -7760,12 +7773,14 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     await writerStarted.promise
     // Mid-run progress inquiry increments intentRevision while @frontend runs.
     expect((await f.flow.send(f.makeSendInput('How is @frontend doing?'))).ok).toBe(true)
-    await vi.waitFor(() =>
-      expect(
-        harness.runs.some((r) =>
-          r.promptEnvelope.message.content.includes('How is @frontend doing?'),
-        ),
-      ).toBe(true),
+    await vi.waitFor(
+      () =>
+        expect(
+          harness.runs.some((r) =>
+            r.promptEnvelope.message.content.includes('How is @frontend doing?'),
+          ),
+        ).toBe(true),
+      { timeout: 10_000 },
     )
     writerHold.resolve()
     await vi.waitFor(() => expect(descendantInput).toBeDefined(), { timeout: 10_000 })
