@@ -151,15 +151,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   },
   'conversation.run.loading_earlier': '正在加载较早的尝试…',
   'conversation.run.load_earlier': '加载较早的尝试',
-  'conversation.run.recording.non_git_unavailable':
-    '检查点、差异对比和撤销需要 Git 仓库。请在此项目中初始化 Git（如有需要请重新添加该项目）以启用这些功能。',
-  'conversation.run.recording.legacy_unavailable': '此记录生成于升级至 Git 检查点之前。',
-  'conversation.run.recording.git_verify_unavailable':
-    '未能记录本轮文件变更（Git 仓库校验失败），可继续对话，但本轮修改无法在 Pact 内撤销。',
-  'conversation.run.recording.round_budget_unavailable':
-    '本轮变更超出 1 GiB 快照上限，已跳过文件变更记录。可继续对话，但本轮修改无法在 Pact 内撤销。',
-  'conversation.run.recording.slots_busy_unavailable':
-    '当前文件变更记录槽位已满，暂无法记录本轮变更。可继续对话，但本轮修改无法在 Pact 内撤销。',
   'conversation.context_mode.clean_on': '不带前文',
   'conversation.context_mode.clean_off': '带前文',
   'conversation.context_mode.clean_on_note': '仅发本条消息，不把前面聊偏的记录灌给 @{role}',

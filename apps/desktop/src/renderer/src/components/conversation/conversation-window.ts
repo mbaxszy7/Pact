@@ -460,7 +460,6 @@ function artifactRun(run: ConversationSnapshot['runs'][number]): boolean {
   return Boolean(
     (run.workspaceChanges?.fileCount &&
       (run.workspaceChanges.finalizedAt || run.dispatchPhase === 'ended')) ||
-    (run.dispatchPhase === 'ended' && run.workspaceRecordingUnavailableReason) ||
     run.controlDisposition === 'abandoned',
   )
 }
@@ -958,12 +957,31 @@ export function mergeMessagePage(
       return ids
     }),
   )
+  const authoritativePageArtifacts = !keepCurrentValues && page.runArtifacts !== undefined
   const artifactGroups = new Map(
-    (sameIncarnation ? (current.runArtifacts ?? []) : []).map((group) => [
+    (sameIncarnation && !(replacing && authoritativePageArtifacts)
+      ? (current.runArtifacts ?? [])
+      : []
+    ).map((group) => [
       `${group.userMessageId}:${group.roleId ?? LEAD_ROLE_ID}:${group.agentId}`,
       group,
     ]),
   )
+  if (authoritativePageArtifacts && !replacing) {
+    const coveredPageUsers = new Set(
+      page.messages.flatMap((item) => {
+        const ids = [item.message.replyToMessageId ?? item.message.id]
+        const runUserId = item.message.runId
+          ? runPool.get(item.message.runId)?.userMessageId
+          : undefined
+        if (runUserId) ids.push(runUserId)
+        return ids
+      }),
+    )
+    for (const [key, group] of artifactGroups) {
+      if (coveredPageUsers.has(group.userMessageId)) artifactGroups.delete(key)
+    }
+  }
   for (const group of page.runArtifacts ?? []) {
     const key = `${group.userMessageId}:${group.roleId ?? LEAD_ROLE_ID}:${group.agentId}`
     if (!keepCurrentValues || !artifactGroups.has(key)) artifactGroups.set(key, group)
@@ -971,12 +989,26 @@ export function mergeMessagePage(
   const runArtifacts = [...artifactGroups.values()].filter((group) =>
     retainedUsers.has(group.userMessageId),
   )
-  const artifactHistory =
-    sameIncarnation &&
-    current.artifactHistory &&
-    retainedUsers.has(current.artifactHistory.userMessageId)
+  const artifactHistory = (() => {
+    if (
+      !sameIncarnation ||
+      !current.artifactHistory ||
+      !retainedUsers.has(current.artifactHistory.userMessageId)
+    ) {
+      return undefined
+    }
+    const historyKey = `${current.artifactHistory.userMessageId}:${current.artifactHistory.roleId ?? LEAD_ROLE_ID}:${current.artifactHistory.agentId}`
+    const group = artifactGroups.get(historyKey)
+    if (!group || group.totalCount <= 1) return undefined
+    const filteredIds = current.artifactHistory.runIds.filter((id) => {
+      const candidate = runPool.get(id)
+      return !candidate || artifactRun(candidate)
+    })
+    if (filteredIds.length === 0) return undefined
+    return filteredIds.length === current.artifactHistory.runIds.length
       ? current.artifactHistory
-      : undefined
+      : { ...current.artifactHistory, runIds: filteredIds }
+  })()
   const anchorRunIds = new Set(
     retained.flatMap((message) => (message.runId ? [message.runId] : [])),
   )
@@ -1795,36 +1827,75 @@ export function mergeConversationPatch(
       group,
     ]),
   )
-  for (const run of patch.runs) {
-    if (!artifactRun(run)) continue
-    const key = `${run.userMessageId}:${run.roleId ?? LEAD_ROLE_ID}:${run.agentId}`
+  const seenPatchRunIds = new Set<string>()
+  const invalidatedLatestGroups = new Set<string>()
+  const removedArtifactRunIds = new Set<string>()
+  for (let i = patch.runs.length - 1; i >= 0; i -= 1) {
+    const run = patch.runs[i]!
+    if (seenPatchRunIds.has(run.id)) continue
+    seenPatchRunIds.add(run.id)
+    const effectiveRun = runs.get(run.id) ?? run
+    const key = `${effectiveRun.userMessageId}:${effectiveRun.roleId ?? LEAD_ROLE_ID}:${effectiveRun.agentId}`
+    if (!artifactRun(effectiveRun)) {
+      removedArtifactRunIds.add(effectiveRun.id)
+      const previous = artifactGroups.get(key)
+      if (previous?.latestRunId === effectiveRun.id) {
+        if (previous.totalCount <= 1) artifactGroups.delete(key)
+        else {
+          invalidatedLatestGroups.add(key)
+          resyncMessages = true
+        }
+      } else if (
+        previous &&
+        !invalidatedLatestGroups.has(key) &&
+        current.view.runs.some((known) => known.id === effectiveRun.id && artifactRun(known))
+      ) {
+        artifactGroups.set(key, { ...previous, totalCount: Math.max(1, previous.totalCount - 1) })
+      }
+      continue
+    }
     const previous = artifactGroups.get(key)
     const previousRun = previous ? runs.get(previous.latestRunId) : undefined
     if (
       previousRun &&
-      (previousRun.createdAt > run.createdAt ||
-        (previousRun.createdAt === run.createdAt && previousRun.id > run.id))
+      !invalidatedLatestGroups.has(key) &&
+      (previousRun.createdAt > effectiveRun.createdAt ||
+        (previousRun.createdAt === effectiveRun.createdAt && previousRun.id > effectiveRun.id))
     ) {
       // A late historical result changes the fold count, not the latest card.
       // Read authoritative group metadata instead of repeatedly guessing a count.
-      if (!current.view.runs.some((known) => known.id === run.id && artifactRun(known)))
+      if (!current.view.runs.some((known) => known.id === effectiveRun.id && artifactRun(known)))
         resyncMessages = true
       continue
     }
+    invalidatedLatestGroups.delete(key)
     artifactGroups.set(key, {
-      userMessageId: run.userMessageId,
-      agentId: run.agentId,
-      ...(run.roleId ? { roleId: run.roleId } : {}),
-      latestRunId: run.id,
+      userMessageId: effectiveRun.userMessageId,
+      agentId: effectiveRun.agentId,
+      ...(effectiveRun.roleId ? { roleId: effectiveRun.roleId } : {}),
+      latestRunId: effectiveRun.id,
       totalCount: previous
         ? previous.totalCount +
-          (previous.latestRunId !== run.id &&
-          !current.view.runs.some((known) => known.id === run.id && artifactRun(known))
+          (previous.latestRunId !== effectiveRun.id &&
+          !current.view.runs.some((known) => known.id === effectiveRun.id && artifactRun(known))
             ? 1
             : 0)
         : 1,
     })
   }
+  const nextArtifactHistory = (() => {
+    if (!current.artifactHistory) return undefined
+    const historyKey = `${current.artifactHistory.userMessageId}:${current.artifactHistory.roleId ?? LEAD_ROLE_ID}:${current.artifactHistory.agentId}`
+    const group = artifactGroups.get(historyKey)
+    if (!group || group.totalCount <= 1) return undefined
+    const filteredIds = current.artifactHistory.runIds.filter(
+      (id) => !removedArtifactRunIds.has(id),
+    )
+    if (filteredIds.length === 0) return undefined
+    return filteredIds.length === current.artifactHistory.runIds.length
+      ? current.artifactHistory
+      : { ...current.artifactHistory, runIds: filteredIds }
+  })()
   const latestRun = patch.latestRunId
     ? runs.get(patch.latestRunId)
     : current.latestRun
@@ -2091,7 +2162,7 @@ export function mergeConversationPatch(
   const retainedRunIds = new Set(anchorRunIds)
   for (const run of patch.runs) retainedRunIds.add(run.id)
   for (const group of artifactGroups.values()) retainedRunIds.add(group.latestRunId)
-  for (const id of current.artifactHistory?.runIds ?? []) retainedRunIds.add(id)
+  for (const id of nextArtifactHistory?.runIds ?? []) retainedRunIds.add(id)
   if (latestRun) retainedRunIds.add(latestRun.id)
   for (const id of collectRetainedDelegatedWorkerRunIds(
     [...runs.values()],
@@ -2240,6 +2311,9 @@ export function mergeConversationPatch(
     hasNewer: current.hasNewer || deferredAnswer,
     latestRun,
     runArtifacts: [...artifactGroups.values()],
+    ...(nextArtifactHistory
+      ? { artifactHistory: nextArtifactHistory }
+      : { artifactHistory: undefined }),
     latestCompleteAssistantSequence: retainedMessages.reduce(
       (latest, message) =>
         message.role === 'assistant' && message.state === 'complete'

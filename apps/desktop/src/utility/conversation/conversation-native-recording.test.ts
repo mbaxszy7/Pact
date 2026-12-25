@@ -901,7 +901,7 @@ it.each(['codex', 'claude'] as const)(
         f.db.conversationRepository.nativeContext(f.sessionId, agentId)?.continuationState,
       ).toBe('ready')
       const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
-      expect(page).toMatchObject({ ok: true, value: { runArtifacts: [{ latestRunId: runId }] } })
+      expect(page).toMatchObject({ ok: true, value: { runArtifacts: [] } })
       f.endBackground(runId)
       expect(native.actors).toBe(1)
     } finally {

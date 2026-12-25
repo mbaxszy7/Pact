@@ -920,3 +920,91 @@ test('restores checkpoint files and forks a new session at the turn cut boundary
     }
   }
 })
+
+test('suppresses passive recording-unavailable banners under completed turns while preserving real change cards', async () => {
+  const fixture = await createRuntimeFixture()
+  let app: ElectronApplication | undefined
+  try {
+    const seeded = await seedMainGitSessionWithCheckpoints(fixture)
+    const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
+    let qaRunId = ''
+    try {
+      const rootStat = await stat(seeded.directoryPath, { bigint: true })
+      const latestCp = db.workspaceChangesRepository.findLatestCheckpoint(seeded.sessionId)
+      if (!latestCp) throw new Error('Expected seeded checkpoint.')
+      const sessionRow = db.drizzle
+        .select({ id: sessions.id, commentsRevision: sessions.commentsRevision })
+        .from(sessions)
+        .all()
+        .find((row) => row.id === seeded.sessionId)
+      const qaTurn = db.conversationRepository.beginRun({
+        sessionId: seeded.sessionId,
+        clientMessageId: randomUUID(),
+        content: 'Summarize the layout delta for Jira.',
+        expectedCommentsRevision: sessionRow?.commentsRevision ?? 0,
+        commentIds: [],
+        agentId: 'claude',
+        settingsRevision: 1,
+        model: 'opus',
+        effort: 'high',
+      })
+      qaRunId = qaTurn.run.id
+      const nativeSessionId = randomUUID()
+      const qaTurnId = randomUUID()
+      db.conversationRepository.recordDispatch(qaRunId, 'accepted', nativeSessionId)
+      db.conversationRepository.applyEvent(seeded.sessionId, qaRunId, {
+        agentId: 'claude',
+        type: 'turn.started',
+        turnId: qaTurnId,
+      })
+      db.conversationRepository.applyEvent(seeded.sessionId, qaRunId, {
+        agentId: 'claude',
+        type: 'text.completed',
+        turnId: qaTurnId,
+        outputId: 'qa-out',
+        text: 'Layout verified with zero repository edits.',
+      })
+      db.conversationRepository.applyEvent(seeded.sessionId, qaRunId, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: qaTurnId,
+        outcome: 'completed',
+      })
+      db.workspaceChangesRepository.begin({
+        runId: qaRunId,
+        sessionId: seeded.sessionId,
+        projectId: seeded.projectId,
+        agentId: 'claude',
+        root: seeded.directoryPath,
+        rootDevice: String(rootStat.dev),
+        rootInode: String(rootStat.ino),
+        preCheckpointId: latestCp.id,
+        preTreeOid: latestCp.treeOid,
+      })
+      const recovered = db.workspaceChangesRepository.recoverInterruptedRecording(qaRunId)
+      db.conversationRepository.recordWorkspaceRecordingUnavailable(
+        qaRunId,
+        recovered.undoUnavailableReason!,
+      )
+    } finally {
+      db.close()
+    }
+
+    app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
+    const window = await app.firstWindow()
+    await ensureWideWindow(app)
+    await window.getByText(seeded.sessionTitle).first().click()
+    await expect(window.getByText('Layout verified with zero repository edits.')).toBeVisible()
+    await expect(window.locator('[data-pact-workspace-warning]')).toHaveCount(0)
+    await expect(window.getByText(/closing Git checkpoint/u)).toHaveCount(0)
+    await expect(
+      window.locator(`[data-pact-workspace-changes="${seeded.turn1RunId}"]`),
+    ).toBeVisible()
+  } finally {
+    try {
+      if (app) await quitPact(app)
+    } finally {
+      await fixture.dispose()
+    }
+  }
+})
