@@ -1670,4 +1670,448 @@ describe('projectConversationTranscriptRows eb4d6138 Stage 3 row guards', () => 
     expect(lateDirectTailRows.some((r) => r.key === `fanout:${lateDb}`)).toBe(false)
     expect(lateDirectTailRows.map((r) => r.key)).toEqual([`message:${turnBMsg.id}`])
   })
+
+  it('prevents double-subtraction on normal-flow pre-clamping across single-row and mixed multi-row batches and clears deferred clamp retries via reconcilePostBatchMaxScroll', async () => {
+    let domScrollHeight = 8873
+    let domScrollTop = 0
+    const scroller = document.createElement('div')
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, value: 648 },
+      scrollHeight: {
+        configurable: true,
+        get: () => domScrollHeight,
+      },
+      scrollTop: {
+        configurable: true,
+        get: () => domScrollTop,
+        set: (value: number) => {
+          const maxScroll = Math.max(0, domScrollHeight - 648)
+          domScrollTop = Math.max(0, Math.min(value, maxScroll))
+        },
+      },
+    })
+    const shrinkDomHeight = (nextHeight: number) => {
+      domScrollHeight = nextHeight
+      const maxScroll = Math.max(0, domScrollHeight - 648)
+      if (domScrollTop > maxScroll) domScrollTop = maxScroll
+    }
+
+    const bridge = new TranscriptVirtualOffsetBridge<HTMLElement, HTMLElement>()
+    const fence = new ProgrammaticScrollFence()
+    const estimates = Array.from({ length: 25 }, (_, i) => (i === 12 ? 1157 : 350))
+    const virtualizer = new Virtualizer<HTMLElement, HTMLElement>({
+      count: 25,
+      getScrollElement: () => scroller,
+      estimateSize: (index) => estimates[index] ?? 350,
+      overscan: 2,
+      observeElementRect: (_inst, cb) => {
+        cb({ width: 900, height: 648 })
+        return () => undefined
+      },
+      observeElementOffset: bridge.observeElementOffset,
+      scrollToFn: (offset, { adjustments }, instance) => {
+        if (!instance.scrollElement) return
+        instance.scrollElement.scrollTop = offset + (adjustments ?? 0)
+      },
+      onChange: () => undefined,
+    })
+    const didMount: unknown = Reflect.get(virtualizer, '_didMount')
+    const willUpdate: unknown = Reflect.get(virtualizer, '_willUpdate')
+    const unmount: unknown =
+      typeof didMount === 'function' ? Reflect.apply(didMount, virtualizer, []) : undefined
+    if (typeof willUpdate === 'function') Reflect.apply(willUpdate, virtualizer, [])
+
+    try {
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
+        const virtualTop =
+          (instance.scrollOffset ?? scroller.scrollTop) + instance.scrollAdjustments
+        const shouldAdjust = shouldCompensateItemSizeChange({
+          itemStart: item.start,
+          itemEnd: item.end,
+          hasMeasuredOnce: instance.itemSizeCache.has(item.key),
+          viewportTop: virtualTop,
+          activeDirection: 'older',
+          stickToBottom: false,
+          suppressForHomeKey: false,
+          suppressForPendingSlide: false,
+          suppressForPrependCommit: false,
+          suppressForGapRestore: false,
+        })
+        if (!shouldAdjust) return false
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+        fence.mark(Math.max(0, Math.min(virtualTop + delta, maxScroll)))
+        return true
+      }
+
+      // Case 1: Single-row normal-flow shrink near bottom pre-clamps el.scrollTop (7985 -> 7186)
+      // before resizeItem(-1039) runs. Must land at 7985 - 1039 = 6946, NOT 7186 - 1039 = 6147.
+      bridge.writeScrollTop(scroller, 7985, virtualizer, fence)
+      expect(scroller.scrollTop).toBe(7985)
+      expect(virtualizer.scrollOffset).toBe(7985)
+      shrinkDomHeight(8873 - 1039) // newMaxScroll = 7186 -> Chromium pre-clamps scrollTop to 7186
+      expect(scroller.scrollTop).toBe(7186)
+      virtualizer.resizeItem(12, 118) // delta = 118 - 1157 = -1039
+      expect(virtualizer.scrollOffset).toBe(6946)
+      expect(scroller.scrollTop).toBe(6946)
+      expect(bridge.reconcilePostBatchMaxScroll(scroller, virtualizer, fence)).toBeUndefined()
+
+      // Case 2: Mixed multi-row commit (+400 on row 10, -900 on row 11) where net DOM height shrinks
+      // by -500 before either resizeItem runs. Must accumulate algebraically (8000 + 400 - 900 = 7500),
+      // NOT prematurely clamp row 10 to maxScroll and double-subtract on row 11.
+      const mixedEstimates = Array.from({ length: 25 }, (_, i) =>
+        i === 10 ? 350 : i === 11 ? 1000 : 350,
+      )
+      const mixedBridge = new TranscriptVirtualOffsetBridge<HTMLElement, HTMLElement>()
+      const mixedVirtualizer = new Virtualizer<HTMLElement, HTMLElement>({
+        count: 25,
+        getScrollElement: () => scroller,
+        estimateSize: (index) => mixedEstimates[index] ?? 350,
+        overscan: 2,
+        observeElementRect: (_inst, cb) => {
+          cb({ width: 900, height: 648 })
+          return () => undefined
+        },
+        observeElementOffset: mixedBridge.observeElementOffset,
+        scrollToFn: (offset, { adjustments }, instance) => {
+          if (!instance.scrollElement) return
+          instance.scrollElement.scrollTop = offset + (adjustments ?? 0)
+        },
+        onChange: () => undefined,
+      })
+      const mixedDidMount: unknown = Reflect.get(mixedVirtualizer, '_didMount')
+      const mixedWillUpdate: unknown = Reflect.get(mixedVirtualizer, '_willUpdate')
+      const mixedUnmount: unknown =
+        typeof mixedDidMount === 'function'
+          ? Reflect.apply(mixedDidMount, mixedVirtualizer, [])
+          : undefined
+      if (typeof mixedWillUpdate === 'function')
+        Reflect.apply(mixedWillUpdate, mixedVirtualizer, [])
+      try {
+        mixedVirtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
+          const virtualTop =
+            (instance.scrollOffset ?? scroller.scrollTop) + instance.scrollAdjustments
+          const shouldAdjust = shouldCompensateItemSizeChange({
+            itemStart: item.start,
+            itemEnd: item.end,
+            hasMeasuredOnce: instance.itemSizeCache.has(item.key),
+            viewportTop: virtualTop,
+            activeDirection: 'older',
+            stickToBottom: false,
+            suppressForHomeKey: false,
+            suppressForPendingSlide: false,
+            suppressForPrependCommit: false,
+            suppressForGapRestore: false,
+          })
+          if (!shouldAdjust) return false
+          fence.mark(
+            Math.max(
+              0,
+              Math.min(
+                virtualTop + delta,
+                Math.max(0, scroller.scrollHeight - scroller.clientHeight),
+              ),
+            ),
+          )
+          return true
+        }
+        domScrollHeight = 8848 // maxScroll = 8200
+        mixedBridge.writeScrollTop(scroller, 8000, mixedVirtualizer, fence)
+        shrinkDomHeight(8848 - 500) // +400 - 900 = -500 -> newMaxScroll = 7700, pre-clamped scrollTop = 7700
+        expect(scroller.scrollTop).toBe(7700)
+        mixedVirtualizer.resizeItem(10, 750) // delta = +400 -> virtualOffset = 8400
+        mixedVirtualizer.resizeItem(11, 100) // delta = -900 -> virtualOffset = 7500 <= 7700
+        expect(mixedVirtualizer.scrollOffset).toBe(7500)
+        expect(scroller.scrollTop).toBe(7500)
+
+        // Case 3: Post-batch reconcilePostBatchMaxScroll clears deferred clamp retry when above-fold
+        // growth exceeds maxScroll (e.g. below-fold simultaneously shrank), so subsequent streaming
+        // growth never jumps scrollTop upward.
+        domScrollHeight = 8448 // maxScroll = 7800
+        mixedBridge.writeScrollTop(scroller, 7600, mixedVirtualizer, fence)
+        shrinkDomHeight(8148) // below-fold shrank -> maxScroll = 7500
+        mixedVirtualizer.resizeItem(9, 850) // delta = +500 -> virtualOffset = 8100 > maxScroll 7500
+        const reconciled = mixedBridge.reconcilePostBatchMaxScroll(
+          scroller,
+          mixedVirtualizer,
+          fence,
+        )
+        expect(reconciled).toBe(7500)
+        expect(mixedVirtualizer.scrollOffset).toBe(7500)
+        expect(scroller.scrollTop).toBe(7500)
+
+        // Subsequent live-stream scrollHeight growth must NOT trigger a deferred clamp jump.
+        domScrollHeight = 9148
+        if (typeof mixedWillUpdate === 'function')
+          Reflect.apply(mixedWillUpdate, mixedVirtualizer, [])
+        expect(scroller.scrollTop).toBe(7500)
+        expect(mixedVirtualizer.scrollOffset).toBe(7500)
+
+        // Case 4 (F2): Async ResizeObserver over-clamp clears via microtask even if a native scroll
+        // event wrote scrollOffset back to maxScroll before reconcilePostBatchMaxScroll runs.
+        domScrollHeight = 8448 // maxScroll = 7800
+        mixedBridge.writeScrollTop(scroller, 7600, mixedVirtualizer, fence)
+        shrinkDomHeight(8148) // maxScroll = 7500
+        mixedBridge.noteItemSizeAdjustment(8100, 7500, () => {
+          mixedBridge.reconcilePostBatchMaxScroll(scroller, mixedVirtualizer, fence)
+        })
+        mixedVirtualizer.resizeItem(8, 850) // delta = +500 -> arms _clampedAdjustment at maxAtWrite = 7500
+        // Simulate native scroll event clamping scrollOffset back to 7500 (|7500 - 7500| < 1.5 leaves _clampedAdjustment armed).
+        scroller.dispatchEvent(new Event('scroll'))
+        expect(mixedVirtualizer.scrollOffset).toBe(7500)
+        // Reconcile even when scrollOffset === maxScroll because pendingClampReconcile is set.
+        const reconciledAfterScroll = mixedBridge.reconcilePostBatchMaxScroll(
+          scroller,
+          mixedVirtualizer,
+          fence,
+        )
+        expect(reconciledAfterScroll).toBe(7500)
+        domScrollHeight = 9148
+        if (typeof mixedWillUpdate === 'function')
+          Reflect.apply(mixedWillUpdate, mixedVirtualizer, [])
+        expect(scroller.scrollTop).toBe(7500)
+        expect(mixedVirtualizer.scrollOffset).toBe(7500)
+
+        // Case 5 (F3): actualTop = 0 (maxScroll = 0) with target = 1.2 (> 0.5) must clear _clampedAdjustment
+        // via >=4px nudge without being pulled back by _intendedScrollOffset = 1.2.
+        domScrollHeight = 648 // maxScroll = 0
+        mixedBridge.writeScrollTop(scroller, 0, mixedVirtualizer, fence)
+        mixedBridge.syncRenderOffset(mixedVirtualizer, 0.2)
+        mixedVirtualizer.resizeItem(0, 351) // item.start (0) < 0.2, delta = +1 -> target = 1.2, maxAtWrite = 0
+        expect(Reflect.get(mixedVirtualizer, '_clampedAdjustment')).not.toBeNull()
+        expect(mixedBridge.reconcilePostBatchMaxScroll(scroller, mixedVirtualizer, fence)).toBe(0)
+        expect(Reflect.get(mixedVirtualizer, '_clampedAdjustment')).toBeNull()
+        domScrollHeight = 1648 // subsequent streaming growth must NOT jump to 1.2
+        if (typeof mixedWillUpdate === 'function')
+          Reflect.apply(mixedWillUpdate, mixedVirtualizer, [])
+        expect(scroller.scrollTop).toBe(0)
+        expect(mixedVirtualizer.scrollOffset).toBe(0)
+
+        // Case 6 (F1): cancelPendingClampReconcile drops any queued microtask so prepend_older / anchor_restore
+        // never has its pre-restore DOM scrollTop overwritten before executePrependOlderRestorePass.
+        let microtaskRan = false
+        mixedBridge.noteItemSizeAdjustment(9000, 1000, () => {
+          microtaskRan = true
+        })
+        mixedBridge.cancelPendingClampReconcile()
+        await Promise.resolve()
+        expect(microtaskRan).toBe(false)
+      } finally {
+        if (typeof mixedUnmount === 'function') mixedUnmount()
+      }
+    } finally {
+      if (typeof unmount === 'function') unmount()
+    }
+  })
+
+  it('executes async ResizeObserver microtask reconcile before subsequent _willUpdate streaming growth', async () => {
+    let domScrollHeight = 8448
+    let domScrollTop = 0
+    const scroller = document.createElement('div')
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, value: 648 },
+      scrollHeight: { configurable: true, get: () => domScrollHeight },
+      scrollTop: {
+        configurable: true,
+        get: () => domScrollTop,
+        set: (value: number) => {
+          const maxScroll = Math.max(0, domScrollHeight - 648)
+          domScrollTop = Math.max(0, Math.min(value, maxScroll))
+        },
+      },
+    })
+    const bridge = new TranscriptVirtualOffsetBridge<HTMLElement, HTMLElement>()
+    const fence = new ProgrammaticScrollFence()
+    const virtualizer = new Virtualizer<HTMLElement, HTMLElement>({
+      count: 25,
+      getScrollElement: () => scroller,
+      estimateSize: () => 350,
+      overscan: 2,
+      observeElementRect: (_inst, cb) => {
+        cb({ width: 900, height: 648 })
+        return () => undefined
+      },
+      observeElementOffset: bridge.observeElementOffset,
+      scrollToFn: (offset, { adjustments }, instance) => {
+        if (!instance.scrollElement) return
+        instance.scrollElement.scrollTop = offset + (adjustments ?? 0)
+      },
+      onChange: () => undefined,
+    })
+    const didMount: unknown = Reflect.get(virtualizer, '_didMount')
+    const willUpdate: unknown = Reflect.get(virtualizer, '_willUpdate')
+    const unmount: unknown =
+      typeof didMount === 'function' ? Reflect.apply(didMount, virtualizer, []) : undefined
+    if (typeof willUpdate === 'function') Reflect.apply(willUpdate, virtualizer, [])
+    try {
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
+        const virtualTop =
+          (instance.scrollOffset ?? scroller.scrollTop) + instance.scrollAdjustments
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+        const nextVirtualTop = Math.max(0, virtualTop + delta)
+        bridge.noteItemSizeAdjustment(nextVirtualTop, maxScroll, () => {
+          bridge.reconcilePostBatchMaxScroll(scroller, virtualizer, fence)
+        })
+        return item.end <= virtualTop
+      }
+      bridge.writeScrollTop(scroller, 7600, virtualizer, fence)
+      domScrollHeight = 8148 // maxScroll = 7500
+      if (domScrollTop > 7500) domScrollTop = 7500
+      virtualizer.resizeItem(5, 850) // delta = +500 -> arms _clampedAdjustment { target: 8100, maxAtWrite: 7500 }
+      // Flush microtask checkpoint (runs strictly before next macrotask scroll / React commit).
+      await Promise.resolve()
+      expect(virtualizer.scrollOffset).toBe(7500)
+      expect(scroller.scrollTop).toBe(7500)
+      domScrollHeight = 9148
+      if (typeof willUpdate === 'function') Reflect.apply(willUpdate, virtualizer, [])
+      expect(scroller.scrollTop).toBe(7500)
+      expect(virtualizer.scrollOffset).toBe(7500)
+    } finally {
+      if (typeof unmount === 'function') unmount()
+    }
+  })
+
+  it('aligns estimateTranscriptRowHeight for compact specialist/handoff/oversized rows and non-wrapping code blocks while keeping link overestimation stress coverage', () => {
+    const emptyRuns = new Map<string, AgentRun>()
+    const delegatedRun = makeRun(crypto.randomUUID(), crypto.randomUUID(), {
+      delegationId: crypto.randomUUID(),
+      roleId: 'role-reviewer',
+    })
+    const delegatedRow: ConversationTranscriptRow = {
+      key: 'message:delegated',
+      message: makeMessage(1, {
+        role: 'assistant',
+        agentId: 'claude',
+        runId: delegatedRun.id,
+        delegationId: delegatedRun.delegationId,
+        roleId: 'role-reviewer',
+        content: 'Detailed specialist report line.\n'.repeat(120),
+      }),
+      run: delegatedRun,
+    }
+    expect(
+      estimateTranscriptRowHeight(
+        delegatedRow,
+        undefined,
+        new Map([[delegatedRun.id, delegatedRun]]),
+        900,
+      ),
+    ).toBe(60)
+
+    const handoffRow: ConversationTranscriptRow = {
+      key: 'message:handoff',
+      message: makeMessage(2, {
+        role: 'user',
+        content: 'Long handoff prompt.\n'.repeat(40),
+        workflowHandoff: {
+          fromAgentId: 'codex',
+          fromLabel: 'Codex',
+        },
+      }),
+      run: undefined,
+    }
+    expect(estimateTranscriptRowHeight(handoffRow, undefined, emptyRuns, 900)).toBe(44)
+
+    const oversizedMsg = makeMessage(3, { role: 'assistant', agentId: 'codex', content: '' })
+    const oversizedRow: ConversationTranscriptRow = {
+      key: 'message:oversized',
+      message: oversizedMsg,
+      run: undefined,
+    }
+    expect(
+      estimateTranscriptRowHeight(
+        oversizedRow,
+        {
+          [oversizedMsg.id]: {
+            hasComments: false,
+            oversized: {
+              kind: 'oversized',
+              message: oversizedMsg,
+              contentBytes: 120_000,
+              preview: 'x'.repeat(2048),
+              previewChars: 2048,
+              hasComments: false,
+            },
+          },
+        },
+        emptyRuns,
+        900,
+      ),
+    ).toBeLessThanOrEqual(300)
+
+    const wideCodeRow: ConversationTranscriptRow = {
+      key: 'message:wide-code',
+      message: makeMessage(4, {
+        role: 'assistant',
+        agentId: 'codex',
+        content:
+          'Config dump:\n```json\n' +
+          Array.from({ length: 8 }, (_, i) => `  "k_${i}": "${'a'.repeat(220)}",`).join('\n') +
+          '\n```',
+      }),
+      run: undefined,
+    }
+    const wideCodeEstimate = estimateTranscriptRowHeight(wideCodeRow, undefined, emptyRuns, 900)
+    expect(wideCodeEstimate).toBeGreaterThanOrEqual(240)
+    expect(wideCodeEstimate).toBeLessThanOrEqual(360)
+
+    const syntheticLinkRow: ConversationTranscriptRow = {
+      key: 'message:synthetic-link',
+      message: makeMessage(5, {
+        role: 'assistant',
+        agentId: 'codex',
+        content: `[Overestimated summary](https://example.com/${'segment/'.repeat(450)})`,
+      }),
+      run: undefined,
+    }
+    expect(
+      estimateTranscriptRowHeight(syntheticLinkRow, undefined, emptyRuns, 900),
+    ).toBeGreaterThan(900)
+
+    // CommonMark fence rules: ~~~ fences and nested ```` fences stay in code mode; inline ```code``` prose does not flip fence state.
+    const tildeFenceRow: ConversationTranscriptRow = {
+      key: 'message:tilde-fence',
+      message: makeMessage(6, {
+        role: 'assistant',
+        agentId: 'codex',
+        content:
+          'Example:\n~~~\n' +
+          Array.from({ length: 8 }, (_, i) => `row_${i}: ${'v'.repeat(220)}`).join('\n') +
+          '\n~~~',
+      }),
+      run: undefined,
+    }
+    const tildeEstimate = estimateTranscriptRowHeight(tildeFenceRow, undefined, emptyRuns, 900)
+    expect(tildeEstimate).toBeGreaterThanOrEqual(240)
+    expect(tildeEstimate).toBeLessThanOrEqual(360)
+
+    const nestedFenceRow: ConversationTranscriptRow = {
+      key: 'message:nested-fence',
+      message: makeMessage(7, {
+        role: 'assistant',
+        agentId: 'codex',
+        content:
+          'Nested:\n````markdown\n```ts\n' +
+          Array.from({ length: 6 }, (_, i) => `const x_${i} = "${'z'.repeat(220)}"`).join('\n') +
+          '\n```\n````',
+      }),
+      run: undefined,
+    }
+    const nestedEstimate = estimateTranscriptRowHeight(nestedFenceRow, undefined, emptyRuns, 900)
+    expect(nestedEstimate).toBeGreaterThanOrEqual(240)
+    expect(nestedEstimate).toBeLessThanOrEqual(380)
+
+    const inlineBacktickProseRow: ConversationTranscriptRow = {
+      key: 'message:inline-backticks',
+      message: makeMessage(8, {
+        role: 'assistant',
+        agentId: 'codex',
+        content:
+          '```inline code``` followed by prose.\n' + 'Long wrapped prose paragraph. '.repeat(25),
+      }),
+      run: undefined,
+    }
+    expect(
+      estimateTranscriptRowHeight(inlineBacktickProseRow, undefined, emptyRuns, 900),
+    ).toBeGreaterThan(220)
+  })
 })
