@@ -31,6 +31,7 @@ import {
   nativePermissionRequestSchema,
   rebuildReturnedInputRecordSchema,
   type AgentRun,
+  type ConversationAttachmentSnapshot,
   type ConversationMessageRoute,
   type ConversationPage,
   type ConversationPatch,
@@ -73,6 +74,10 @@ import {
   preserveMessagesBeforeCutoffMutation,
 } from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
+import {
+  formatRebuildConversationAttachmentsSuffix,
+  toConversationAttachments,
+} from './conversation-attachment-helpers.js'
 import { toMessageRoute, toTerminalAttachments, truncateUtf16Safe } from './helpers.js'
 import {
   bindingHasUnsettledWork,
@@ -731,6 +736,13 @@ function freezeReturnedInput(repo: ConversationRepositoryHost, run: AgentRun): s
             .digest('hex'),
         }
       : {}),
+    ...(message.conversationAttachmentsJson !== null
+      ? {
+          conversationAttachmentsSha256: createHash('sha256')
+            .update(message.conversationAttachmentsJson)
+            .digest('hex'),
+        }
+      : {}),
     route: toMessageRoute(message)?.route ?? {
       type: 'agent',
       agentId: run.agentId,
@@ -854,6 +866,7 @@ export function verifyReturnedInput(
   batch: typeof conversationInputBatches.$inferSelect
   images: ConversationImage[]
   terminalAttachments: TerminalAttachmentSnapshot[]
+  conversationAttachments: ConversationAttachmentSnapshot[]
 } {
   const row = repo.database
     .select({
@@ -918,6 +931,13 @@ export function verifyReturnedInput(
   if (actualTerminalAttachmentsSha256 !== record.terminalAttachmentsSha256)
     throw new RunOperationConflictError('The original returned terminal attachments changed.')
   const terminalAttachments = toTerminalAttachments(message).terminalAttachments ?? []
+  const actualConversationAttachmentsSha256 =
+    message.conversationAttachmentsJson !== null
+      ? createHash('sha256').update(message.conversationAttachmentsJson).digest('hex')
+      : undefined
+  if (actualConversationAttachmentsSha256 !== record.conversationAttachmentsSha256)
+    throw new RunOperationConflictError('The original returned conversation attachments changed.')
+  const conversationAttachments = toConversationAttachments(message).conversationAttachments ?? []
   const originalRun = repo.findRun(record.runId)
   if (
     !originalRun ||
@@ -989,6 +1009,7 @@ export function verifyReturnedInput(
     batch,
     images,
     terminalAttachments,
+    conversationAttachments,
   }
 }
 
@@ -1043,6 +1064,9 @@ export function readReturnedInput(
       terminalAttachmentsJson: sql<
         string | null
       >`CASE WHEN ${offset} = 0 THEN ${conversationMessages.terminalAttachmentsJson} ELSE NULL END`,
+      conversationAttachmentsJson: sql<
+        string | null
+      >`CASE WHEN ${offset} = 0 THEN ${conversationMessages.conversationAttachmentsJson} ELSE NULL END`,
     })
     .from(conversationMessages)
     .where(
@@ -1077,6 +1101,7 @@ export function readReturnedInput(
       ? { skills: frozenSkillInvocationSchema.parse(JSON.parse(message.skills)).selections }
       : {}),
     ...(offset === 0 ? toTerminalAttachments(message) : {}),
+    ...(offset === 0 ? toConversationAttachments(message) : {}),
   }
 }
 
@@ -2204,6 +2229,7 @@ export async function* nativeContextRebuildSource(
         contentRevision: conversationMessages.contentRevision,
         contentChars: sql<number>`length(${conversationMessages.content})`,
         terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
+        conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
       })
       .from(conversationMessages)
       .where(
@@ -2249,6 +2275,12 @@ export async function* nativeContextRebuildSource(
         }).terminalAttachments
         if (terminalAttachments?.length) {
           userSuffixParts.push(formatRebuildTerminalAttachmentsSuffix(terminalAttachments))
+        }
+        const conversationAttachments = toConversationAttachments({
+          conversationAttachmentsJson: row.conversationAttachmentsJson,
+        }).conversationAttachments
+        if (conversationAttachments?.length) {
+          userSuffixParts.push(formatRebuildConversationAttachmentsSuffix(conversationAttachments))
         }
         if (batch) {
           userSuffixParts.push(

@@ -100,6 +100,7 @@ function resolvePromptCopy(turn: ConversationTimelineTurn, t: I18nRuntime['t']):
   if (turn.promptPreview) return turn.promptPreview
   if (turn.promptKind === 'image') return t('conversation.timeline.prompt_image')
   if (turn.promptKind === 'terminal') return t('conversation.timeline.prompt_terminal')
+  if (turn.promptKind === 'conversation') return t('conversation.timeline.prompt_conversation')
   if (turn.promptKind === 'comment') return t('conversation.timeline.prompt_comment')
   return t('conversation.timeline.prompt_empty')
 }
@@ -173,6 +174,7 @@ function deriveResidentUserKind(
   if (promptPreview.length > 0) return 'text'
   if (message.images?.length) return 'image'
   if (message.terminalAttachments?.length) return 'terminal'
+  if (message.conversationAttachments?.length) return 'conversation'
   return 'empty'
 }
 

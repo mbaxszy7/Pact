@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto'
 
 import {
   COLLABORATION_PAGE_ITEMS,
+  MAX_CONVERSATION_ATTACHMENTS_JSON_BYTES,
   MAX_TERMINAL_ATTACHMENTS_JSON_BYTES,
-  collaborationDocumentSchema,
+  conversationAttachmentSnapshotsSchema,
   projectAssistantDisplayText,
   storedCommentAnchor,
   terminalAttachmentSnapshotsSchema,
@@ -16,6 +17,7 @@ import type { ConversationRepositoryHost } from './context.js'
 
 import { acceptedHistoryMessage, historyAllowed } from '../live-predicates.js'
 import { sliceValidUtf8Window, trimToSurrogateSafePrefix } from '../side-chat-cutoff-storage.js'
+import { readFrozenJsonAttachmentPart } from './conversation-attachment-helpers.js'
 
 /** Captured by the host, never parsed from tool arguments. */
 export interface SessionHistoryScope {
@@ -34,6 +36,7 @@ interface CatalogRow {
   preview: string
   hasComments: number
   terminalCount: number | null
+  conversationCount: number | null
   imageCount: number
   cutoffId: string | null
 }
@@ -44,36 +47,26 @@ function terminalText(
   request: CollaborationSourceAnyRead,
   revision: number,
 ) {
-  const row = repo.database.get<{
-    snapshot: string | null
-    document: string | null
-    absent: number
-  }>(sql`
-    SELECT m.terminal_attachments_json IS NULL AS absent, CASE WHEN length(CAST(m.terminal_attachments_json AS BLOB)) <= ${MAX_TERMINAL_ATTACHMENTS_JSON_BYTES}
-             THEN m.terminal_attachments_json END AS snapshot,
-      (SELECT json_extract(j.value, '$.source') FROM conversation_run_source_refs r, json_each(r.documents_json) j
-       WHERE r.run_id = ${request.runId} AND r.source_message_id = m.id AND r.source_revision = ${revision}
-         AND json_extract(j.value, '$.key') = 'terminal_attachments' LIMIT 1) AS document
-    FROM conversation_messages m WHERE m.id = ${request.messageId} AND m.session_id = ${sessionId}`)
-  if (!row || (row.absent && !row.document)) throw Error('source_missing')
-  let snapshots
-  try {
-    let text = row.snapshot
-    if (row.document) {
-      const ref = collaborationDocumentSchema.parse(JSON.parse(row.document))
-      if (ref.bytes > MAX_TERMINAL_ATTACHMENTS_JSON_BYTES || ref.chars > ref.bytes) throw Error()
-      text = repo.collaborationRawRange(sessionId, ref, 0, ref.chars)
-      if (createHash('sha256').update(text).digest('hex') !== ref.sha256) throw Error()
-    }
-    if (!text) throw Error()
-    snapshots = terminalAttachmentSnapshotsSchema.parse(JSON.parse(text))
-    if (request.ordinal === undefined) return text
-  } catch {
-    throw Error('source_corrupt')
-  }
-  const value = snapshots[request.ordinal]
-  if (!value) throw Error('source_missing')
-  return JSON.stringify(value)
+  return readFrozenJsonAttachmentPart(repo, sessionId, request, revision, {
+    column: 'terminal_attachments_json',
+    documentKey: 'terminal_attachments',
+    maxBytes: MAX_TERMINAL_ATTACHMENTS_JSON_BYTES,
+    parseSnapshots: (parsed) => terminalAttachmentSnapshotsSchema.parse(parsed),
+  })
+}
+
+function conversationText(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  request: CollaborationSourceAnyRead,
+  revision: number,
+) {
+  return readFrozenJsonAttachmentPart(repo, sessionId, request, revision, {
+    column: 'conversation_attachments_json',
+    documentKey: 'conversation_attachments',
+    maxBytes: MAX_CONVERSATION_ATTACHMENTS_JSON_BYTES,
+    parseSnapshots: (parsed) => conversationAttachmentSnapshotsSchema.parse(parsed),
+  })
 }
 
 function textWindow(bytes: Buffer, total: number, offset: number, revision: number) {
@@ -144,6 +137,10 @@ export function readSessionHistory(
           WHEN length(CAST(m.terminal_attachments_json AS BLOB)) > ${MAX_TERMINAL_ATTACHMENTS_JSON_BYTES} THEN NULL
           WHEN json_valid(m.terminal_attachments_json) THEN CASE WHEN json_type(m.terminal_attachments_json)='array'
             THEN json_array_length(m.terminal_attachments_json) END END AS terminalCount,
+        CASE WHEN m.conversation_attachments_json IS NULL THEN 0
+          WHEN length(CAST(m.conversation_attachments_json AS BLOB)) > ${MAX_CONVERSATION_ATTACHMENTS_JSON_BYTES} THEN NULL
+          WHEN json_valid(m.conversation_attachments_json) THEN CASE WHEN json_type(m.conversation_attachments_json)='array'
+            THEN json_array_length(m.conversation_attachments_json) END END AS conversationCount,
         (SELECT count(*) FROM conversation_message_images i JOIN conversation_image_assets a ON a.id = i.image_id
           WHERE i.message_id = m.id AND a.committed = 1 AND a.ready = 1) AS imageCount,
         ${workflowScope ? sql`NULL` : origin} AS cutoffId
@@ -256,6 +253,8 @@ export function readSessionHistory(
     }
   } else if (part === 'terminal') {
     text = terminalText(repo, sessionId, request, target.revision)
+  } else if (part === 'conversation') {
+    text = conversationText(repo, sessionId, request, target.revision)
   } else throw Error('invalid_selection')
   const bytes = Buffer.from(text)
   return textWindow(bytes.subarray(offset, offset + 32768), bytes.length, offset, target.revision)

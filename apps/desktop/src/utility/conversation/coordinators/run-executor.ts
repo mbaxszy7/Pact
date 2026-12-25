@@ -1638,6 +1638,14 @@ export class RunExecutor {
         }),
       }
 
+      const allowCrossSessionRead = Boolean(
+        host.sessionControl && !host.sessionControl.canReadParentSession,
+      )
+      execution.allowCrossSessionRead = allowCrossSessionRead
+      if (promptEnvelope.conversationAttachments?.length) {
+        promptEnvelope.allowCrossSessionRead = allowCrossSessionRead
+      }
+
       const runInput: AgentRunInput = {
         runPurpose: run.runPurpose,
         requireBlockingReadOnlyHook:

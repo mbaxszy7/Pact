@@ -34,6 +34,7 @@ interface TimelineSqlRow {
   readonly prompt_raw: string | null
   readonly has_images: number | null
   readonly has_terminal: number | null
+  readonly has_conversation: number | null
   readonly has_comments: number | null
   readonly next_user_sequence: number | null
   readonly has_later_same_run_user: number | null
@@ -62,11 +63,12 @@ function normalizeTimelinePreview(raw: string | null | undefined, maxChars: numb
 
 function derivePromptKind(
   promptPreview: string,
-  row: Pick<TimelineSqlRow, 'has_images' | 'has_terminal' | 'has_comments'>,
+  row: Pick<TimelineSqlRow, 'has_images' | 'has_terminal' | 'has_conversation' | 'has_comments'>,
 ): ConversationTimelineTurn['promptKind'] {
   if (promptPreview.length > 0) return 'text'
   if (row.has_images) return 'image'
   if (row.has_terminal) return 'terminal'
+  if (row.has_conversation) return 'conversation'
   if (row.has_comments) return 'comment'
   return 'empty'
 }
@@ -170,32 +172,14 @@ export function readConversationTimelinePage(
   const rows = repo.database.all<TimelineSqlRow>(sql`
     WITH candidate_users AS MATERIALIZED (
       SELECT
-        m.id,
-        m.session_id,
-        m.run_id,
-        m.is_visible,
-        m.sequence,
-        m.created_at,
-        CASE
-          WHEN m.is_visible = 1
-            AND m.terminal_attachments_json IS NOT NULL
-            AND m.terminal_attachments_json <> '[]'
-          THEN 1 ELSE 0
-        END AS has_terminal,
-        CASE
-          WHEN m.is_visible = 1
-            AND m.run_id IS NOT NULL
-            AND m.origin_side_chat_json IS NULL
-            AND m.origin_cross_session_json IS NULL
-            AND m.skill_invocation_json IS NULL
-            AND m.terminal_attachments_json IS NULL
-            AND length(CAST(m.content AS BLOB)) <= ${INLINE_CONTENT_BYTES}
-          THEN 1 ELSE 0
-        END AS maybe_handoff,
-        CASE
-          WHEN m.is_visible = 1 THEN substr(m.content, 1, ${TIMELINE_PROMPT_SQL_CHARS})
-          ELSE NULL
-        END AS prompt_raw
+        m.id, m.session_id, m.run_id, m.is_visible, m.sequence, m.created_at,
+        (m.is_visible = 1 AND COALESCE(m.terminal_attachments_json, '[]') <> '[]') AS has_terminal,
+        (m.is_visible = 1 AND COALESCE(m.conversation_attachments_json, '[]') <> '[]') AS has_conversation,
+        (m.is_visible = 1 AND m.run_id IS NOT NULL AND m.origin_side_chat_json IS NULL
+          AND m.origin_cross_session_json IS NULL AND m.skill_invocation_json IS NULL
+          AND m.terminal_attachments_json IS NULL AND m.conversation_attachments_json IS NULL
+          AND length(CAST(m.content AS BLOB)) <= ${INLINE_CONTENT_BYTES}) AS maybe_handoff,
+        CASE WHEN m.is_visible = 1 THEN substr(m.content, 1, ${TIMELINE_PROMPT_SQL_CHARS}) ELSE NULL END AS prompt_raw
       FROM conversation_messages m INDEXED BY conversation_messages_session_role_state_sequence_idx
       WHERE m.session_id = ${input.sessionId}
         AND m.role = 'user'
@@ -209,7 +193,7 @@ export function readConversationTimelinePage(
     ),
     recent_users AS MATERIALIZED (
       SELECT
-        m.id, m.session_id, m.run_id, m.sequence, m.created_at, m.prompt_raw, m.has_terminal,
+        m.id, m.session_id, m.run_id, m.sequence, m.created_at, m.prompt_raw, m.has_terminal, m.has_conversation,
         EXISTS (
           SELECT 1 FROM conversation_message_images img WHERE img.message_id = m.id
         ) AS has_images,
@@ -336,27 +320,17 @@ export function readConversationTimelinePage(
       FROM windowed_users u
     )
     SELECT
-      t.id AS user_message_id,
-      t.sequence,
-      t.created_at,
-      t.prompt_raw,
-      t.has_images,
-      t.has_terminal,
-      t.has_comments,
-      t.next_user_sequence,
-      t.has_later_same_run_user,
-      cm.candidate_exhausted,
-      t.reply_message_id,
-      substr(reply.content, 1, ${TIMELINE_REPLY_SQL_CHARS}) AS reply_raw,
+      t.id AS user_message_id, t.sequence, t.created_at, t.prompt_raw,
+      t.has_images, t.has_terminal, t.has_conversation, t.has_comments,
+      t.next_user_sequence, t.has_later_same_run_user, cm.candidate_exhausted,
+      t.reply_message_id, substr(reply.content, 1, ${TIMELINE_REPLY_SQL_CHARS}) AS reply_raw,
       reply.state AS reply_message_state,
       COALESCE(reply.agent_id, pr.agent_id) AS agent_id,
       COALESCE(reply.role_id, pr.role_id) AS role_id,
       COALESCE(reply.role_slug, pr.role_slug) AS role_slug,
       COALESCE(reply.role_display_name, pr.role_display_name) AS role_display_name,
-      pr.status AS run_status,
-      pr.control_disposition AS run_disposition,
-      pr.failure_kind AS run_failure_kind,
-      pr.native_outcome AS run_native_outcome
+      pr.status AS run_status, pr.control_disposition AS run_disposition,
+      pr.failure_kind AS run_failure_kind, pr.native_outcome AS run_native_outcome
     FROM candidate_meta cm
     LEFT JOIN resolved_turns t ON 1 = 1
     LEFT JOIN conversation_messages reply ON reply.id = t.reply_message_id

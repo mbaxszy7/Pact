@@ -687,7 +687,13 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
       } else if (request.source === 'cutoff') {
         const cutoffId = request.cutoffId!
         const part = request.part
-        if (!part || part === 'terminal' || part === 'images' || part === 'image')
+        if (
+          !part ||
+          part === 'terminal' ||
+          part === 'conversation' ||
+          part === 'images' ||
+          part === 'image'
+        )
           throw Error('invalid_selection')
         const project = (index: {
           offset: number
@@ -1031,6 +1037,9 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
               ...(row.terminalCount !== 0
                 ? { terminalRead: navigate({ ...target, part: 'terminal' }) }
                 : {}),
+              ...(row.conversationCount !== 0
+                ? { conversationRead: navigate({ ...target, part: 'conversation' }) }
+                : {}),
               ...(cutoffId
                 ? {
                     cutoffRead: navigate({
@@ -1049,8 +1058,8 @@ export class FrozenSourceReader implements AgentCollaborationSourceReader {
       const hits = search.hits.flatMap((hit) => {
         const item = byId.get(hit.messageId)
         if (!item) return []
-        const { messageRead, commentsRead, terminalRead, imagesRead } = item
-        return [{ ...hit, messageRead, commentsRead, terminalRead, imagesRead }]
+        const { messageRead, commentsRead, terminalRead, conversationRead, imagesRead } = item
+        return [{ ...hit, messageRead, commentsRead, terminalRead, conversationRead, imagesRead }]
       })
       for (;;) {
         const candidate = page(

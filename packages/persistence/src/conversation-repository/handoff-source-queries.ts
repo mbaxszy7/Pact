@@ -67,6 +67,7 @@ import {
   canReadPreviousReport,
 } from './delegation-report-queries.js'
 export { handoffRange }
+import { toConversationAttachments } from './conversation-attachment-helpers.js'
 import {
   storedDocuments,
   storedReceivedMetadata,
@@ -474,7 +475,7 @@ export async function readCollaborationSource(
       sequence: conversationMessages.sequence,
       role: conversationMessages.role,
       contentBytes: sql<number>`length(CAST(${conversationMessages.content} AS BLOB))`,
-      attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0)`,
+      attachmentBytes: sql<number>`coalesce(length(CAST(${conversationMessages.terminalAttachmentsJson} AS BLOB)), 0) + coalesce(length(CAST(${conversationMessages.conversationAttachmentsJson} AS BLOB)), 0)`,
       contentRevision: conversationMessages.contentRevision,
       handledBy: agentRuns.agentId,
     })
@@ -1238,6 +1239,7 @@ export function quotedSource(
       contentRevision: conversationMessages.contentRevision,
       state: conversationMessages.state,
       terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
+      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
     })
     .from(conversationMessages)
     .where(
@@ -1333,6 +1335,18 @@ export function quotedSource(
     )
     repo.collaborationDocumentRow(sessionId, terminalDoc)
     documents.push({ key: 'terminal_attachments', source: terminalDoc })
+  }
+  if (
+    message.role === 'user' &&
+    message.conversationAttachmentsJson &&
+    toConversationAttachments(message).conversationAttachments?.length
+  ) {
+    const conversationDoc = repo.saveCollaborationDocument(
+      message.runId,
+      message.conversationAttachmentsJson,
+    )
+    repo.collaborationDocumentRow(sessionId, conversationDoc)
+    documents.push({ key: 'conversation_attachments', source: conversationDoc })
   }
   const turn = repo.database
     .select()
@@ -2053,6 +2067,7 @@ function hydrateHandoffRows(
       runId: conversationMessages.runId,
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
       terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
+      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
     })
     .from(conversationMessages)
     .where(
@@ -2113,6 +2128,12 @@ function hydrateHandoffRows(
             terminalAttachmentsJson: body.terminalAttachmentsJson,
           }).terminalAttachments
         : undefined
+    const conversationAttachments =
+      row.role === 'user'
+        ? toConversationAttachments({
+            conversationAttachmentsJson: body.conversationAttachmentsJson,
+          }).conversationAttachments
+        : undefined
     const speaker =
       row.role === 'user'
         ? originCrossSession
@@ -2140,6 +2161,7 @@ function hydrateHandoffRows(
       comments: commentsByMessage.get(row.id) ?? [],
       ...(imagesByMessage.get(row.id)?.length ? { images: imagesByMessage.get(row.id)! } : {}),
       ...(terminalAttachments?.length ? { terminalAttachments } : {}),
+      ...(conversationAttachments?.length ? { conversationAttachments } : {}),
     }
     const resumableDirect = row.role === 'assistant' ? resumableHints?.get(row.id) : undefined
     return {

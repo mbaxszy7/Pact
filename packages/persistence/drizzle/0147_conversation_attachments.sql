@@ -1,0 +1,4 @@
+ALTER TABLE `conversation_messages` ADD `conversation_attachments_json` text;--> statement-breakpoint
+CREATE INDEX `sessions_project_live_root_updated_idx` ON `sessions` (`project_id`,`updated_at`,`id`) WHERE "sessions"."parent_session_id" IS NULL AND "sessions"."archived_at" IS NULL AND "sessions"."status" <> 'archived';--> statement-breakpoint
+CREATE INDEX `sessions_live_root_updated_idx` ON `sessions` (`updated_at`,`id`) WHERE "sessions"."parent_session_id" IS NULL AND "sessions"."archived_at" IS NULL AND "sessions"."status" <> 'archived';--> statement-breakpoint
+CREATE INDEX `search_documents_archived_updated_idx` ON `search_documents` (`is_archived`,`updated_at`,`doc_id`);

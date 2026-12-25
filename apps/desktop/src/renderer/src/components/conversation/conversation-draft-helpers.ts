@@ -3,6 +3,7 @@ import type {
   AppError,
   CollaborationDecisionQuestions,
   CollaborationSession,
+  ConversationAttachmentDraft,
   ConversationGetInput,
   ConversationPage,
   ConversationPatch,
@@ -17,6 +18,7 @@ import type {
   SessionRoleDelegationRespondInput,
   SkillSelection,
   TerminalAttachmentDraft,
+  TitlePlaceholderKind,
 } from '@pact/contracts'
 
 import {
@@ -171,6 +173,34 @@ export interface ConversationHistoryControls {
   loadMoreActivityBody: LoadMoreActivityBody
   warmRefreshPending?: boolean | undefined
   warmUnverified?: boolean | undefined
+  composerConversations?: readonly ComposerConversationAttachmentDraft[] | undefined
+  addComposerConversationAttachment?:
+    | ((
+        attachment: ComposerConversationAttachmentDraft,
+        targetSessionId?: string,
+      ) => 'added' | 'updated' | 'limit' | 'locked')
+    | undefined
+  removeComposerConversationAttachment?:
+    | ((referencedSessionId: string, targetSessionId?: string) => void)
+    | undefined
+}
+
+export interface ComposerConversationAttachmentDraft {
+  attachmentId?: string | undefined
+  sessionId: string
+  projectId: string
+  projectName: string
+  isCurrentProject: boolean
+  title: string
+  titlePlaceholderKind?: TitlePlaceholderKind | undefined
+  leadAgentId: RuntimeAgentId
+  updatedAt: string
+}
+
+export function toWireConversationAttachmentDraft(
+  draft: ComposerConversationAttachmentDraft,
+): ConversationAttachmentDraft {
+  return { sessionId: draft.sessionId }
 }
 
 export interface ComposerTerminalAttachmentDraft extends TerminalAttachmentDraft {
@@ -189,6 +219,7 @@ export const EMPTY_ACTIVITY_META: ConversationWindow['activityMeta'] = {}
 export const EMPTY_COMPOSER_IMAGES: readonly DraftImage[] = []
 export const EMPTY_COMPOSER_SKILLS: SkillSelection[] = []
 export const EMPTY_COMPOSER_TERMINALS: readonly ComposerTerminalAttachmentDraft[] = []
+export const EMPTY_COMPOSER_CONVERSATIONS: readonly ComposerConversationAttachmentDraft[] = []
 export const bodyTextEncoder = new TextEncoder()
 const MAX_SENT_COMMENTS = CONVERSATION_PAGE_ITEMS * 3
 const MAX_SENT_COMMENT_PAGES = Math.ceil(MAX_SENT_COMMENTS / CONVERSATION_PAGE_ITEMS)
@@ -974,6 +1005,17 @@ export interface ConversationFlow {
     expectedAttachmentId?: string,
   ): void
   removeComposerTerminalAttachment(this: void, terminalId: string, targetSessionId?: string): void
+  composerConversations: readonly ComposerConversationAttachmentDraft[]
+  addComposerConversationAttachment(
+    this: void,
+    attachment: ComposerConversationAttachmentDraft,
+    targetSessionId?: string,
+  ): 'added' | 'updated' | 'limit' | 'locked'
+  removeComposerConversationAttachment(
+    this: void,
+    referencedSessionId: string,
+    targetSessionId?: string,
+  ): void
   setComposer(value: string): void
   setComposerDocument(value: import('./composer-document').ComposerDocument): boolean
   composerRoute: import('./composer-document').ComposerDocument['route']
@@ -1082,6 +1124,7 @@ export interface ConversationComposerDraft {
   text: string
   images?: DraftImage[] | undefined
   terminalAttachments?: ComposerTerminalAttachmentDraft[] | undefined
+  conversationAttachments?: ComposerConversationAttachmentDraft[] | undefined
   revision?: number | undefined
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
@@ -1126,6 +1169,7 @@ export interface PendingSubmission {
   sourceDocument: ConversationComposerDraft
   imageIds: string[]
   terminalAttachments?: TerminalAttachmentDraft[] | undefined
+  conversationAttachments?: ConversationAttachmentDraft[] | undefined
   inputId?: string | undefined
   inputPreparation?: AbortController | undefined
   composerRevision?: number
@@ -1156,6 +1200,7 @@ export function emptyComposerDraft(value: ConversationComposerDraft): boolean {
     !hasDecisionAnswers(value.decisionAnswers) &&
     !value.images?.length &&
     !value.terminalAttachments?.length &&
+    !value.conversationAttachments?.length &&
     !value.text &&
     !value.skills?.length &&
     !value.mention &&

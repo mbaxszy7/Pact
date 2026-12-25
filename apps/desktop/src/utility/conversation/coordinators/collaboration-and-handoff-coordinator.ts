@@ -72,6 +72,9 @@ export async function loadCollaborationBasis(
       ...(source.terminalAttachments?.length
         ? { terminalAttachments: source.terminalAttachments }
         : {}),
+      ...(source.conversationAttachments?.length
+        ? { conversationAttachments: source.conversationAttachments }
+        : {}),
     }
   }
   const original = await read(task.taskMessageId)
@@ -1274,6 +1277,13 @@ export class CollaborationAndHandoffCoordinator {
               })),
             }
           : {}),
+        ...(input.metadata.conversationAttachments?.length
+          ? {
+              conversationAttachments: input.metadata.conversationAttachments.map((snapshot) => ({
+                sessionId: snapshot.sessionId,
+              })),
+            }
+          : {}),
       },
       {
         ...(next
@@ -1314,6 +1324,9 @@ export class CollaborationAndHandoffCoordinator {
           : {}),
         ...(input.metadata.terminalAttachments?.length
           ? { resolvedTerminalAttachments: input.metadata.terminalAttachments }
+          : {}),
+        ...(input.metadata.conversationAttachments?.length
+          ? { resolvedConversationAttachments: input.metadata.conversationAttachments }
           : {}),
       },
     )

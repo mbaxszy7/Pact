@@ -209,6 +209,9 @@ export function QueueMessageBar({
                   ? t('conversation.queue.state.waiting')
                   : t('conversation.queue.state.queued')
   const attachments = [
+    entry.conversationCount
+      ? t('conversation.queue.attachments.conversations', { count: entry.conversationCount })
+      : '',
     entry.terminalCount
       ? t('conversation.queue.attachments.terminals', { count: entry.terminalCount })
       : '',

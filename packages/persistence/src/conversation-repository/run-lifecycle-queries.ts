@@ -13,6 +13,7 @@ import {
   collaborationNextStage,
   collaborationRebindClearsRetiredReviewerDecision,
   collaborationTaskSchema,
+  conversationAttachmentSnapshotsSchema,
   CONVERSATION_PATCH_TEXT_BYTES,
   counterpartAgent,
   crossSessionReadOnlyEscalation,
@@ -118,6 +119,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       input.skills?.length ||
       input.imageIds?.length ||
       input.terminalAttachmentSnapshots?.length ||
+      input.conversationAttachmentSnapshots?.length ||
       input.returnedInputOperationId ||
       input.queueReturnOperationId ||
       input.replyToDecision ||
@@ -144,6 +146,11 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
     ? terminalAttachmentSnapshotsSchema.parse(input.terminalAttachmentSnapshots)
     : receivedMeta?.terminalAttachments?.length
       ? terminalAttachmentSnapshotsSchema.parse(receivedMeta.terminalAttachments)
+      : undefined
+  const effectiveConversationAttachments = input.conversationAttachmentSnapshots?.length
+    ? conversationAttachmentSnapshotsSchema.parse(input.conversationAttachmentSnapshots)
+    : receivedMeta?.conversationAttachments?.length
+      ? conversationAttachmentSnapshotsSchema.parse(receivedMeta.conversationAttachments)
       : undefined
   const independentReview = input.independentReview ?? receivedMeta?.independentReview
   if (input.receivedInputId && input.independentReview && !receivedMeta?.independentReview)
@@ -407,10 +414,11 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
       !input.content.trim() &&
       !images.length &&
       !effectiveTerminalAttachments?.length &&
+      !effectiveConversationAttachments?.length &&
       (!draftCount || !freezeDrafts)
     )
       throw new RunOperationConflictError(
-        'Write a message, add a Comment, or attach an image or terminal before sending.',
+        'Write a message, add a Comment, or attach an image, terminal, or conversation before sending.',
       )
     const queueReturn = input.queueReturnOperationId
       ? transaction
@@ -878,6 +886,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
           : null,
         terminalAttachmentsJson: effectiveTerminalAttachments?.length
           ? JSON.stringify(effectiveTerminalAttachments)
+          : null,
+        conversationAttachmentsJson: effectiveConversationAttachments?.length
+          ? JSON.stringify(effectiveConversationAttachments)
           : null,
         contextMode: independentReview ? 'clean_brief' : null,
         content: input.content,

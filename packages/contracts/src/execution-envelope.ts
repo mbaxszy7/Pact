@@ -6,6 +6,7 @@ import {
   collaborationInputBatchReferenceSchema,
 } from './collaboration-documents.js'
 import { collaborationTaskSchema, collaborationTurnAuthorizationSchema } from './collaboration.js'
+import { conversationAttachmentSnapshotsSchema } from './conversation-mentions.js'
 import { conversationImagesSchema } from './images.js'
 import { userClarificationSchema } from './prepared-input.js'
 import { originCrossSessionSchema, SESSION_CONTROL_MAX_HOP_DEPTH } from './session-control.js'
@@ -38,6 +39,7 @@ const basisMessage = textMessage.extend({
   document: collaborationDocumentSchema.optional(),
   inputBatchRef: collaborationInputBatchReferenceSchema.optional(),
   terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
+  conversationAttachments: conversationAttachmentSnapshotsSchema.optional(),
   comments,
 })
 
@@ -67,6 +69,7 @@ export const frozenExecutionEnvelopeSchema = z
     comments,
     originCrossSession: originCrossSessionSchema.optional(),
     terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
+    conversationAttachments: conversationAttachmentSnapshotsSchema.optional(),
     sessionWorktreeBranch: z.string().nullable().optional(),
     handoffContext: z
       .array(
@@ -79,6 +82,7 @@ export const frozenExecutionEnvelopeSchema = z
           content: z.string(),
           images: conversationImagesSchema.optional(),
           terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
+          conversationAttachments: conversationAttachmentSnapshotsSchema.optional(),
           comments,
         }),
       )
@@ -152,6 +156,7 @@ export const frozenExecutionEnvelopeSchema = z
           message: textMessage.extend({
             role: z.enum(['user', 'assistant', 'system']),
             terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
+            conversationAttachments: conversationAttachmentSnapshotsSchema.optional(),
             originCrossSession: handoffCrossSessionOriginSchema.optional(),
           }),
           comments,

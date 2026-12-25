@@ -69,6 +69,7 @@ import {
   speakerForegroundClass,
 } from './conversation-view-helpers'
 import { activitySegmentKey } from './conversation-window'
+import { SentConversationAttachmentCards } from './ConversationAttachments'
 import { ConversationImages } from './ConversationImages'
 import {
   DelegatedExpertRow,
@@ -1024,12 +1025,16 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
   const sentComments = history.window?.sentCommentsByMessage[message.id]
   const commentsLoaded = Boolean(history.window?.loadedCommentMessageIds[message.id])
   const commentOnly =
-    isUser && !message.content && !message.terminalAttachments?.length && messageMeta?.hasComments
-  const terminalOnly =
+    isUser &&
+    !message.content &&
+    !message.terminalAttachments?.length &&
+    !message.conversationAttachments?.length &&
+    messageMeta?.hasComments
+  const attachmentOnly =
     isUser &&
     !message.content.trim() &&
     !messageMeta?.oversized &&
-    Boolean(message.terminalAttachments?.length)
+    Boolean(message.terminalAttachments?.length || message.conversationAttachments?.length)
   const isLastAssistantInRun =
     !isUser && (!message.runId || activityOwnerMessageByRun.get(message.runId) === message.id)
   const ownsRunActivity = Boolean(
@@ -1139,6 +1144,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     !messageMeta?.hasComments &&
     !message.images?.length &&
     !message.terminalAttachments?.length &&
+    !message.conversationAttachments?.length &&
     !message.originSideChat
       ? message.workflowHandoff
       : undefined
@@ -1481,6 +1487,17 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                     : 'mt-2'
                 }
               >
+                {isUser && message.conversationAttachments?.length ? (
+                  <SentConversationAttachmentCards
+                    attachments={message.conversationAttachments}
+                    hasBodyText={Boolean(
+                      visibleContent.trim() ||
+                      messageMeta?.oversized ||
+                      message.terminalAttachments?.length,
+                    )}
+                    onOpenSession={onOpenSession}
+                  />
+                ) : null}
                 {isUser && message.terminalAttachments?.length ? (
                   <SentTerminalAttachmentCards
                     attachments={message.terminalAttachments}
@@ -1501,7 +1518,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                         : messageMeta.oversized.preview
                     }
                   />
-                ) : !commentOnly && !terminalOnly ? (
+                ) : !commentOnly && !attachmentOnly ? (
                   <MessageMarkdown
                     content={visibleContent}
                     skills={isUser ? (message.skills ?? []) : undefined}

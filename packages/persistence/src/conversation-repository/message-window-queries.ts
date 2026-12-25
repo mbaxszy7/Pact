@@ -91,6 +91,7 @@ import {
   hasUnreadSessionMessage,
   projectSessionTitle,
 } from '../session-projection.js'
+import { toConversationAttachments } from './conversation-attachment-helpers.js'
 import { readResumableReadOnlyThreadsPage } from './delegation-report-queries.js'
 import { latestActiveOrEligibleRun, readPendingQuestion } from './fanout-delegation-queries.js'
 import { liveWorkflowHandoffs } from './handoff-workflow-queries.js'
@@ -1278,6 +1279,7 @@ export function readPage(
           ? { systemKind: systemKindForMessage(row.role, row.content)! }
           : {}),
         ...toTerminalAttachments(row),
+        ...toConversationAttachments(row),
         ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
       }
       const workLogSummary =
@@ -1910,6 +1912,7 @@ export function messageChange(
       originCrossSessionJson: conversationMessages.originCrossSessionJson,
       workspaceRestoreJson: conversationMessages.workspaceRestoreJson,
       terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
+      conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
       skillsJson: sql<
         string | null
       >`json_extract(${conversationMessages.skillInvocationJson}, '$.selections')`,
@@ -1990,6 +1993,7 @@ export function messageChange(
         ? { systemKind: row.systemKindMarker }
         : {}),
       ...toTerminalAttachments(row),
+      ...toConversationAttachments(row),
       ...(liveHandoffs.get(row.id) ? { workflowHandoff: liveHandoffs.get(row.id)! } : {}),
     },
     mode,
@@ -2302,6 +2306,14 @@ export function submittedRunReceipt(
     const inputTermIds = (input.terminalAttachmentSnapshots ?? input.terminalAttachments ?? []).map(
       (a) => a.terminalId,
     )
+    const savedConvIds = (
+      toConversationAttachments(existingMessage).conversationAttachments ?? []
+    ).map((a) => a.sessionId)
+    const inputConvIds = (
+      input.conversationAttachmentSnapshots ??
+      input.conversationAttachments ??
+      []
+    ).map((a) => a.sessionId)
     const savedSkills = existingMessage.skillInvocationJson
       ? frozenSkillInvocationSchema.parse(JSON.parse(existingMessage.skillInvocationJson))
           .selections
@@ -2314,6 +2326,7 @@ export function submittedRunReceipt(
         input.imageIds ?? [],
       ) ||
       !isDeepStrictEqual(savedTermIds, inputTermIds) ||
+      !isDeepStrictEqual(savedConvIds, inputConvIds) ||
       !isDeepStrictEqual(savedSkills, input.skills ?? [])
     )
       throw new RunOperationConflictError(

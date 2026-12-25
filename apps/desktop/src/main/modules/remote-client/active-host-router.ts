@@ -236,6 +236,11 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   runProjectScript: { rpc: 'project-scripts.run.request', wrapInput: true },
   searchWorkspace: { rpc: 'workspace-search.query.request', wrapInput: true },
   searchWorkspaceFiles: { rpc: 'workspace-search.files.request', wrapInput: true },
+  searchConversationMentions: { rpc: 'workspace-search.conversations.request', wrapInput: true },
+  readConversationMentionPreview: {
+    rpc: 'workspace-search.conversation-preview.request',
+    wrapInput: true,
+  },
   listSessionCheckpoints: { rpc: 'session-checkpoints.list.request', wrapInput: true },
   previewSessionCheckpointRestore: {
     rpc: 'session-checkpoints.preview-restore.request',

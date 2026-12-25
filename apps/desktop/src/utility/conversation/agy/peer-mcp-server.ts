@@ -457,10 +457,10 @@ export class AgyRunMcpServer {
     const prefix = `mcp_${this.serverName}_`
     if (this.allowedToolNames.has('read_collaboration_source')) {
       const legacyForm =
-        '{ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, ordinal?: integer, part?: "catalog"|"message"|"comments"|"terminal"|"images"|"image"|"comment", messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
+        '{ runId: uuid, grant: uuid, source: "document"|"batch"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, ordinal?: integer, part?: "catalog"|"message"|"comments"|"terminal"|"conversation"|"images"|"image"|"comment", messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
       const sourceRefForm = '{ sourceReference: string, offset: integer }'
       const nativeRootForm =
-        '{ context: "native-root-v1", source: "document"|"batch"|"root_batch"|"root_document"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, part?: "body"|"user_information"|"clarification_answer"|"comment"|"catalog"|"message"|"comments"|"terminal"|"images"|"image", ordinal?: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
+        '{ context: "native-root-v1", source: "document"|"batch"|"root_batch"|"root_document"|"inputs"|"handoff_sources"|"cutoff"|"search"|"session_history", offset: integer, part?: "body"|"user_information"|"clarification_answer"|"comment"|"catalog"|"message"|"comments"|"terminal"|"conversation"|"images"|"image", ordinal?: integer, document?: object, batchId?: uuid, cutoffId?: uuid, originMessageId?: uuid, imageId?: uuid, revision?: integer, messageId?: uuid, commentId?: uuid, query?: string, limit?: integer }'
       const supportedForms: string[] = []
       if (this.sourceCapability.sourceReference) supportedForms.push(sourceRefForm)
       if (this.sourceCapability.nativeRoot) supportedForms.push(nativeRootForm)

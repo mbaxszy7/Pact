@@ -80,6 +80,7 @@ import {
   noteLocalTelemetryDirectFanoutPreExecFailure,
 } from '../local-telemetry-tracker'
 import { loadCollaborationBasis } from './collaboration-and-handoff-coordinator'
+import { resolveConversationAttachments } from './conversation-attachment-resolver'
 import {
   canLiveSteerSession as canLiveSteerSessionImpl,
   steerCrossSessionQueuedTarget as steerCrossSessionQueuedTargetImpl,
@@ -232,6 +233,7 @@ export class SendAndSteerCoordinator {
         ...(resolvedResend
           ? {
               terminalAttachmentSnapshots: resolvedResend.terminalAttachments,
+              conversationAttachmentSnapshots: resolvedResend.conversationAttachments,
               resendFreshFromRunId: resolvedResend.resendFreshFromRunId,
             }
           : {}),
@@ -285,6 +287,7 @@ export class SendAndSteerCoordinator {
           input.skills?.length ||
           input.imageIds?.length ||
           input.terminalAttachments?.length ||
+          input.conversationAttachments?.length ||
           input.route?.type === 'all')
       )
         throw new RunOperationConflictError(
@@ -317,6 +320,10 @@ export class SendAndSteerCoordinator {
       const targetSession = this.core.sessions.find(input.sessionId)
       if (targetSession?.parentSessionId && prefix.pact)
         throw new RunOperationConflictError('Side chats cannot run /plan or /review commands.')
+      if (targetSession?.parentSessionId && input.conversationAttachments?.length)
+        throw new RunOperationConflictError(
+          'Referenced conversations are only supported in Main Sessions.',
+        )
       if (
         input.askOnly &&
         (!task ||
@@ -409,6 +416,19 @@ export class SendAndSteerCoordinator {
               },
             )
           : undefined
+      const resolvedConversationAttachments = resolvedResend?.conversationAttachments.length
+        ? resolvedResend.conversationAttachments
+        : input.conversationAttachments?.length
+          ? resolveConversationAttachments(
+              this.core,
+              input.sessionId,
+              input.conversationAttachments,
+              {
+                returnedInputOperationId: input.returnedInputOperationId,
+                queueReturnOperationId: input.queueReturnOperationId,
+              },
+            )
+          : undefined
       const currentBackgroundOwner = this.core.gate.activeBackgroundOwner(input.sessionId, {
         includeEndingForeground: true,
       })
@@ -494,6 +514,7 @@ export class SendAndSteerCoordinator {
           ? { syncMainOperationId: syncOptions.syncMainOperationId }
           : {}),
         ...(resolvedTerminalAttachments?.length ? { resolvedTerminalAttachments } : {}),
+        ...(resolvedConversationAttachments?.length ? { resolvedConversationAttachments } : {}),
         ...(resolvedResend
           ? {
               resendFreshFromRunId: resolvedResend.resendFreshFromRunId,
@@ -743,6 +764,9 @@ export class SendAndSteerCoordinator {
             ...(queuedTargetRoleSlug ? { targetRoleSlug: queuedTargetRoleSlug } : {}),
             ...(resolvedTerminalAttachments?.length
               ? { terminalAttachments: resolvedTerminalAttachments }
+              : {}),
+            ...(resolvedConversationAttachments?.length
+              ? { conversationAttachments: resolvedConversationAttachments }
               : {}),
           },
         )
@@ -1497,6 +1521,19 @@ export class SendAndSteerCoordinator {
               },
             )
           : undefined
+      const effectiveConversationAttachments = options.resolvedConversationAttachments?.length
+        ? options.resolvedConversationAttachments
+        : input.conversationAttachments?.length
+          ? resolveConversationAttachments(
+              this.core,
+              input.sessionId,
+              input.conversationAttachments,
+              {
+                returnedInputOperationId: input.returnedInputOperationId,
+                queueReturnOperationId: input.queueReturnOperationId,
+              },
+            )
+          : undefined
       let prompt = this.core.contextBroker.buildPromptEnvelope({
         sessionId: input.sessionId,
         message: { id: input.clientMessageId, content: input.content },
@@ -1515,6 +1552,9 @@ export class SendAndSteerCoordinator {
       if (effectiveTerminalAttachments?.length) {
         prompt.terminalAttachments = effectiveTerminalAttachments
         prompt.sessionWorktreeBranch = context.value.session.worktree?.branchName ?? null
+      }
+      if (effectiveConversationAttachments?.length) {
+        prompt.conversationAttachments = effectiveConversationAttachments
       }
       let collaboration = options.collaboration
       if (!collaboration && commandPrefix.pact) {
@@ -1877,6 +1917,9 @@ export class SendAndSteerCoordinator {
         ...(options.imageOwnerKey ? { imageOwnerKey: options.imageOwnerKey } : {}),
         ...(effectiveTerminalAttachments?.length
           ? { terminalAttachmentSnapshots: effectiveTerminalAttachments }
+          : {}),
+        ...(effectiveConversationAttachments?.length
+          ? { conversationAttachmentSnapshots: effectiveConversationAttachments }
           : {}),
         ...(input.skills ? { skills: input.skills } : {}),
         ...(input.returnedInputOperationId

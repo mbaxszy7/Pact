@@ -275,6 +275,16 @@ export const sessions = sqliteTable(
     index('sessions_project_created_id_active_idx')
       .on(table.projectId, table.createdAt, table.id)
       .where(sql`${table.status} <> 'archived'`),
+    index('sessions_project_live_root_updated_idx')
+      .on(table.projectId, table.updatedAt, table.id)
+      .where(
+        sql`${table.parentSessionId} IS NULL AND ${table.archivedAt} IS NULL AND ${table.status} <> 'archived'`,
+      ),
+    index('sessions_live_root_updated_idx')
+      .on(table.updatedAt, table.id)
+      .where(
+        sql`${table.parentSessionId} IS NULL AND ${table.archivedAt} IS NULL AND ${table.status} <> 'archived'`,
+      ),
     index('sessions_parent_created_id_idx').on(table.parentSessionId, table.createdAt, table.id),
     uniqueIndex('sessions_active_worktree_unique')
       .on(table.worktreeId)

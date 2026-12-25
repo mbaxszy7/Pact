@@ -3,6 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   IPC_CHANNELS,
+  type ConversationMentionPreviewInput,
+  type ConversationMentionPreviewResult,
+  type ConversationMentionSearchInput,
+  type ConversationMentionSearchResult,
   type WorkspaceFileSearchInput,
   type WorkspaceFileSearchResult,
   type WorkspaceSearchInput,
@@ -63,14 +67,39 @@ describe('registerSearchIpcHandlers', () => {
       ],
       truncated: false,
     }
+    const sampleConvSearchResult: ConversationMentionSearchResult = {
+      query: 'auth',
+      currentProjectHits: [],
+      otherProjectHits: [],
+      truncated: false,
+    }
+    const sampleConvPreviewResult: ConversationMentionPreviewResult = {
+      status: 'unavailable',
+      reason: 'empty',
+    }
     const searchWorkspace = vi.fn<
       (input: WorkspaceSearchInput) => Promise<{ ok: true; value: WorkspaceSearchResult }>
     >(async () => ({ ok: true, value: sampleResult }))
     const searchWorkspaceFiles = vi.fn<
       (input: WorkspaceFileSearchInput) => Promise<{ ok: true; value: WorkspaceFileSearchResult }>
     >(async () => ({ ok: true, value: sampleFileResult }))
+    const searchConversationMentions = vi.fn<
+      (
+        input: ConversationMentionSearchInput,
+      ) => Promise<{ ok: true; value: ConversationMentionSearchResult }>
+    >(async () => ({ ok: true, value: sampleConvSearchResult }))
+    const readConversationMentionPreview = vi.fn<
+      (
+        input: ConversationMentionPreviewInput,
+      ) => Promise<{ ok: true; value: ConversationMentionPreviewResult }>
+    >(async () => ({ ok: true, value: sampleConvPreviewResult }))
 
-    const dispose = registerSearchIpcHandlers(trust, { searchWorkspace, searchWorkspaceFiles })
+    const dispose = registerSearchIpcHandlers(trust, {
+      searchWorkspace,
+      searchWorkspaceFiles,
+      searchConversationMentions,
+      readConversationMentionPreview,
+    })
 
     try {
       const handler = harness.handlers.get(IPC_CHANNELS.workspaceSearch)
@@ -121,11 +150,57 @@ describe('registerSearchIpcHandlers', () => {
       const validFiles = await filesHandler!(trustedEvent, { projectId, query: 'diff', limit: 12 })
       expect(validFiles).toEqual({ ok: true, value: sampleFileResult })
       expect(searchWorkspaceFiles).toHaveBeenCalledWith({ projectId, query: 'diff', limit: 12 })
+
+      const activeSessionId = randomUUID()
+      const targetSessionId = randomUUID()
+      const convHandler = harness.handlers.get(IPC_CHANNELS.workspaceSearchConversations)
+      expect(convHandler).toBeTypeOf('function')
+      expect(() => convHandler!(untrustedEvent, {})).toThrow(/untrusted|origin|frame|renderer/iu)
+      const invalidConv = await convHandler!(trustedEvent, { projectId: 'bad', query: 'auth' })
+      expect(invalidConv).toEqual({
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid conversation mention search request.' },
+      })
+      expect(searchConversationMentions).not.toHaveBeenCalled()
+      const validConv = await convHandler!(trustedEvent, {
+        projectId,
+        activeSessionId,
+        query: 'auth',
+      })
+      expect(validConv).toEqual({ ok: true, value: sampleConvSearchResult })
+      expect(searchConversationMentions).toHaveBeenCalledWith({
+        projectId,
+        activeSessionId,
+        query: 'auth',
+      })
+
+      const previewHandler = harness.handlers.get(IPC_CHANNELS.workspacePreviewConversationMention)
+      expect(previewHandler).toBeTypeOf('function')
+      expect(() => previewHandler!(untrustedEvent, {})).toThrow(/untrusted|origin|frame|renderer/iu)
+      const invalidPreview = await previewHandler!(trustedEvent, { projectId: 'bad' })
+      expect(invalidPreview).toEqual({
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid conversation preview request.' },
+      })
+      expect(readConversationMentionPreview).not.toHaveBeenCalled()
+      const validPreview = await previewHandler!(trustedEvent, {
+        projectId,
+        activeSessionId,
+        targetSessionId,
+      })
+      expect(validPreview).toEqual({ ok: true, value: sampleConvPreviewResult })
+      expect(readConversationMentionPreview).toHaveBeenCalledWith({
+        projectId,
+        activeSessionId,
+        targetSessionId,
+      })
     } finally {
       dispose()
     }
 
     expect(harness.handlers.has(IPC_CHANNELS.workspaceSearch)).toBe(false)
     expect(harness.handlers.has(IPC_CHANNELS.workspaceSearchFiles)).toBe(false)
+    expect(harness.handlers.has(IPC_CHANNELS.workspaceSearchConversations)).toBe(false)
+    expect(harness.handlers.has(IPC_CHANNELS.workspacePreviewConversationMention)).toBe(false)
   })
 })

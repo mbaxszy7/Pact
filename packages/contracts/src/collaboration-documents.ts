@@ -47,6 +47,7 @@ const sourceKind = z.enum([
 const sourcePart = z.enum([
   ...collaborationSourceCutoffPartSchema.options,
   'terminal',
+  'conversation',
   'images',
   'image',
 ])
@@ -167,6 +168,7 @@ export function validSourceSelection(
     if (!messageId || (part === 'comment') !== !!commentId) return false
     return (
       part === 'terminal' ||
+      part === 'conversation' ||
       (ordinal === undefined &&
         (part === 'message' ||
           part === 'comments' ||
@@ -263,6 +265,7 @@ export const collaborationSourceIndexNavigationSchema = z.strictObject({
         commentsRead: codexCollaborationSourceWireReadSchema.optional(),
         commentRead: codexCollaborationSourceWireReadSchema.optional(),
         terminalRead: codexCollaborationSourceWireReadSchema.optional(),
+        conversationRead: codexCollaborationSourceWireReadSchema.optional(),
         imagesRead: codexCollaborationSourceWireReadSchema.optional(),
         imageRead: codexCollaborationSourceWireReadSchema.optional(),
         cutoffRead: codexCollaborationSourceWireReadSchema.optional(),
@@ -292,7 +295,13 @@ export function collaborationSourceIndexNavigation(
   if (source === 'document' || source === 'search') return {}
   const object = z.record(z.string(), z.unknown())
   if (source === 'cutoff' || source === 'session_history') {
-    if (part === 'message' || part === 'comment' || part === 'terminal' || part === 'image')
+    if (
+      part === 'message' ||
+      part === 'comment' ||
+      part === 'terminal' ||
+      part === 'conversation' ||
+      part === 'image'
+    )
       return {}
     let parsed: unknown
     try {
@@ -310,6 +319,8 @@ export function collaborationSourceIndexNavigation(
         if (item['commentsRead'] !== undefined) value['commentsRead'] = item['commentsRead']
         if (item['commentRead'] !== undefined) value['commentRead'] = item['commentRead']
         if (item['terminalRead'] !== undefined) value['terminalRead'] = item['terminalRead']
+        if (item['conversationRead'] !== undefined)
+          value['conversationRead'] = item['conversationRead']
         if (item['imagesRead'] !== undefined) value['imagesRead'] = item['imagesRead']
         if (item['imageRead'] !== undefined) value['imageRead'] = item['imageRead']
         if (item['cutoffRead'] !== undefined) value['cutoffRead'] = item['cutoffRead']

@@ -161,12 +161,14 @@ export function ComposerTerminalChips({
   attachments,
   projectTerminals,
   disabled,
+  embedded = false,
   onRemove,
   onFocusTerminal,
 }: {
   attachments: readonly ComposerTerminalAttachmentDraft[]
   projectTerminals: readonly TerminalSummary[]
   disabled: boolean
+  embedded?: boolean | undefined
   onRemove: (terminalId: string) => void
   onFocusTerminal?: ((terminalId: string) => void) | undefined
 }): React.JSX.Element | null {
@@ -232,7 +234,7 @@ export function ComposerTerminalChips({
     : ''
 
   return (
-    <div ref={containerRef} className="relative w-full">
+    <div ref={containerRef} className={embedded ? 'relative contents' : 'relative w-full'}>
       {previewItem ? (
         <section
           aria-label={t('conversation.terminal.preview_aria', { title: previewTitle })}
@@ -310,7 +312,7 @@ export function ComposerTerminalChips({
       ) : null}
 
       <div
-        className="flex w-full flex-wrap items-center gap-1.5 px-2 pt-1"
+        className={embedded ? 'contents' : 'flex w-full flex-wrap items-center gap-1.5 px-2 pt-1'}
         aria-label={t('conversation.terminal.chips_aria')}
         data-pact-terminal-chips
       >

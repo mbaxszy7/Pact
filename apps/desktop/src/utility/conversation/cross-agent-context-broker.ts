@@ -15,6 +15,7 @@ import type {
   RoleInvocation,
   AnchoredComment,
   ContextMode,
+  ConversationAttachmentSnapshot,
   ConversationSnapshot,
   RolePersistence,
   RuntimeAgentId,
@@ -161,6 +162,13 @@ function summarizeTerminalAttachmentsForSpine(
     .join(' ')
 }
 
+function summarizeConversationAttachmentsForSpine(
+  attachments: ReadonlyArray<ConversationAttachmentSnapshot> | undefined,
+): string {
+  if (!attachments?.length) return ''
+  return attachments.map((attachment) => `[Referenced conversation: ${attachment.title}]`).join(' ')
+}
+
 function handoffText(speaker: HandoffBundle['speaker'], content: string): string {
   return speaker === 'user' || speaker === 'cross_session_peer'
     ? content
@@ -201,7 +209,10 @@ function inlineHistoryBundle(bundle: HandoffBundle): InlineBundle {
 
 function toSpineEntry(bundle: HandoffBundle, includeResumableHints = false): HandoffSpineEntry {
   const terminalPrefix = summarizeTerminalAttachmentsForSpine(bundle.terminalAttachments)
-  const baseText = [terminalPrefix, handoffText(bundle.speaker, bundle.content)]
+  const conversationPrefix = summarizeConversationAttachmentsForSpine(
+    bundle.conversationAttachments,
+  )
+  const baseText = [terminalPrefix, conversationPrefix, handoffText(bundle.speaker, bundle.content)]
     .filter(Boolean)
     .join(' ')
   const previewSource =
@@ -677,6 +688,7 @@ export class CrossAgentContextBroker {
                 comments: sent,
                 images,
                 terminalAttachments,
+                conversationAttachments,
               }) => {
                 const entry: NonNullable<AgentPromptEnvelope['handoffContext']>[number] = {
                   messageId,
@@ -690,6 +702,7 @@ export class CrossAgentContextBroker {
                   content: handoffText(speaker, content),
                   comments: sent,
                   ...(terminalAttachments?.length ? { terminalAttachments } : {}),
+                  ...(conversationAttachments?.length ? { conversationAttachments } : {}),
                 }
                 if (images?.length) {
                   entry.images = images.map((image) => {
@@ -1014,7 +1027,14 @@ export class CrossAgentContextBroker {
         ]
       }
       const terminalPrefix = summarizeTerminalAttachmentsForSpine(folded.terminalAttachments)
-      const baseText = [terminalPrefix, handoffText(folded.speaker, folded.content)]
+      const conversationPrefix = summarizeConversationAttachmentsForSpine(
+        folded.conversationAttachments,
+      )
+      const baseText = [
+        terminalPrefix,
+        conversationPrefix,
+        handoffText(folded.speaker, folded.content),
+      ]
         .filter(Boolean)
         .join(' ')
       const previewSource =
