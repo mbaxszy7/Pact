@@ -504,7 +504,7 @@ it('enforces redacted settlement metadata and fanoutTelemetry partial+blocked <=
     ).toBe(false)
   }
 
-  // Transcript scroll jump diagnostics: worst-case 12-entry record must strictly fit within LOG_RECORD_BYTES and reject free text.
+  // Transcript scroll jump diagnostics: worst-case 10-entry record must strictly fit within LOG_RECORD_BYTES and reject free text.
   const worstCaseTraceEntry = {
     dt: -600_000,
     op: 'layout_clamp_reconcile',
@@ -548,13 +548,13 @@ it('enforces redacted settlement metadata and fanoutTelemetry partial+blocked <=
     aActOff: -100_000_000,
     unmeasAbove: 1_000_000,
     dropped: 1_000_000,
-    trace: Array.from({ length: 12 }, () => ({ ...worstCaseTraceEntry })),
+    trace: Array.from({ length: 10 }, () => ({ ...worstCaseTraceEntry })),
   } as const
   const parsedInput = transcriptScrollDiagnosticInputSchema.parse({
     sessionId: randomUUID(),
     ...worstCaseScrollJump,
   })
-  expect(parsedInput.trace).toHaveLength(12)
+  expect(parsedInput.trace).toHaveLength(10)
   const worstCaseRecord = diagnosticRecordSchema.parse({
     operation: 'renderer',
     phase: 'completed',
@@ -576,7 +576,7 @@ it('enforces redacted settlement metadata and fanoutTelemetry partial+blocked <=
   expect(
     transcriptScrollDiagnosticInputSchema.safeParse({
       ...worstCaseScrollJump,
-      trace: Array.from({ length: 13 }, () => ({ ...worstCaseTraceEntry })),
+      trace: Array.from({ length: 11 }, () => ({ ...worstCaseTraceEntry })),
     }).success,
   ).toBe(false)
   for (const extra of [

@@ -557,7 +557,7 @@ export const transcriptScrollDiagnosticPayloadSchema = z.strictObject({
   aActOff: scrollPxInt.optional(),
   unmeasAbove: scrollCountInt,
   dropped: scrollCountInt,
-  trace: z.array(transcriptScrollTraceEntrySchema).min(1).max(12),
+  trace: z.array(transcriptScrollTraceEntrySchema).min(1).max(10),
 })
 export type TranscriptScrollDiagnosticPayload = z.infer<
   typeof transcriptScrollDiagnosticPayloadSchema

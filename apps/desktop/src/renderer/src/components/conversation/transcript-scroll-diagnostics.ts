@@ -11,7 +11,7 @@ import type { LiveReadingAnchor, VirtualItemGeometry } from './transcript-scroll
 import type { TranscriptScrollMode } from './transcript-scroll-mode'
 
 const RING_CAPACITY = 64
-const IPC_TRACE_MAX = 12
+const IPC_TRACE_MAX = 10
 const IPC_TRACE_POST_BUDGET = 3
 const COALESCE_WINDOW_MS = 32
 const TRAILING_FLUSH_MS = 120
