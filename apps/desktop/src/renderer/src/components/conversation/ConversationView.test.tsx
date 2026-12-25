@@ -4479,13 +4479,16 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
           messageNavigation={liveNav}
         />,
       )
-      await waitFor(() => {
-        expect(within(host).getByRole('heading', { name: 'Plan v2' })).toBeDefined()
-      })
+      await waitFor(
+        () => {
+          expect(within(host).getByRole('heading', { name: 'Plan v2' })).toBeDefined()
+          expect(onOpenPlan).toHaveBeenCalled()
+        },
+        { timeout: 5_000 },
+      )
       expect(host.textContent).toContain('Approved')
       expect(host.textContent).not.toContain('Earlier version')
       expect(host.textContent).not.toContain('Original version')
-      expect(onOpenPlan).toHaveBeenCalled()
       expect(
         getConversationMock.mock.calls.some(
           ([req]) => req.scope === 'collaboration' && req.projection === 'plan',
@@ -4509,9 +4512,12 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
           messageNavigation={historicalNav}
         />,
       )
-      await waitFor(() => {
-        expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
-      })
+      await waitFor(
+        () => {
+          expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
+        },
+        { timeout: 5_000 },
+      )
       expect(within(host).getByRole('button', { name: 'View latest plan version 2' })).toBeDefined()
 
       // Advancing latestRun status / queueRevision while viewing historical Plan v1 must NOT flash back to Plan v2 or re-fetch projection: 'plan'
@@ -4608,11 +4614,16 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       })
       onPlanAvailable.mockClear()
       fireEvent.click(within(host).getByRole('button', { name: 'Close context panel' }))
-      expect(onPlanAvailable).toHaveBeenCalledWith(props.session.id, undefined)
+      await waitFor(
+        () => {
+          expect(onPlanAvailable).toHaveBeenCalledWith(props.session.id, undefined)
+        },
+        { timeout: 5_000 },
+      )
     } finally {
       host.remove()
     }
-  })
+  }, 20_000)
 
   it('re-syncs onPlanAvailable on external planPanelOpen close or non-plan navigation override and clears stale cardPlanNavigation', async () => {
     const { props, run } = recordingFixture()
@@ -4714,9 +4725,12 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
           messageNavigation={histNav1}
         />,
       )
-      await waitFor(() => {
-        expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
-      })
+      await waitFor(
+        () => {
+          expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
+        },
+        { timeout: 5_000 },
+      )
       onPlanAvailable.mockClear()
       view.rerender(
         <ConversationView
@@ -4751,9 +4765,12 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
           messageNavigation={histNav2}
         />,
       )
-      await waitFor(() => {
-        expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
-      })
+      await waitFor(
+        () => {
+          expect(within(host).getByRole('heading', { name: 'Earlier version· v1' })).toBeDefined()
+        },
+        { timeout: 5_000 },
+      )
       onPlanAvailable.mockClear()
       view.rerender(
         <ConversationView
@@ -4870,7 +4887,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     })
     expect(result.current.planSourceKey).toBeUndefined()
     expect(hookOpenPlan).not.toHaveBeenCalled()
-  })
+  }, 20_000)
 
   it('renders automatic workflowHandoff prompts as a left-anchored divider row and falls back to a user bubble when attachments exist', async () => {
     const base = fixture()

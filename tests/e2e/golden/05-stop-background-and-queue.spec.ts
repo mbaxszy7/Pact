@@ -1,4 +1,4 @@
-import { expect, type ElectronApplication } from '@playwright/test'
+import { expect, type ElectronApplication, type Locator, type Page } from '@playwright/test'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -28,6 +28,13 @@ async function initGitCommit(directory: string): Promise<void> {
     cwd: directory,
     env: gitEnv,
   })
+}
+
+async function submitSessionMessage(page: Page, composer: Locator, text: string): Promise<void> {
+  await composer.fill(text)
+  await expect.poll(async () => (await composer.textContent())?.trim()).toBe(text)
+  await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled()
+  await composer.press('Enter')
 }
 
 test('Controlled Stop preserves partial text, draft, and unsaved Comment before exactly one continuation across restart', async () => {
@@ -62,9 +69,9 @@ test('Controlled Stop preserves partial text, draft, and unsaved Comment before 
     let page = await app.firstWindow()
     observer = ReadonlyFixtureDatabase.open(fixture)
     await page.getByRole('button', { name: 'Controlled Stop', exact: true }).last().click()
+    await expect(page.getByRole('heading', { name: 'Controlled Stop', exact: true })).toBeVisible()
     const composer = page.getByRole('combobox', { name: 'Message', exact: true })
-    await composer.fill('STOP_SOURCE controlled request')
-    await composer.press('Enter')
+    await submitSessionMessage(page, composer, 'STOP_SOURCE controlled request')
     await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
 
     const live = observer.conversationRepository.read(sessionId)
@@ -190,9 +197,11 @@ test('active foreground turn queues a follow-up durably, while active background
 
     // Part A: Foreground turn running -> sending enters durable single-slot queue bar, can be removed cleanly.
     await page.getByRole('button', { name: 'Foreground Queue Session', exact: true }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Foreground Queue Session', exact: true }),
+    ).toBeVisible()
     const composer = page.getByRole('combobox', { name: 'Message', exact: true })
-    await composer.fill('Start long foreground turn')
-    await composer.press('Enter')
+    await submitSessionMessage(page, composer, 'Start long foreground turn')
     await expect(page.getByText('Controlled partial response remains visible.')).toBeVisible()
 
     await composer.fill('Queued follow-up message')
@@ -209,8 +218,10 @@ test('active foreground turn queues a follow-up durably, while active background
 
     // Part B: Claude persistent session with live background task -> Composer stays unlocked for direct follow-up AND Stop background stops independently.
     await page.getByRole('button', { name: 'Background Task Session', exact: true }).click()
-    await composer.fill('Start background audit')
-    await composer.press('Enter')
+    await expect(
+      page.getByRole('heading', { name: 'Background Task Session', exact: true }),
+    ).toBeVisible()
+    await submitSessionMessage(page, composer, 'Start background audit')
     await expect(page.getByText('Started background audit job.', { exact: true })).toBeVisible({
       timeout: 30_000,
     })
@@ -308,11 +319,13 @@ test('Full access Claude Lead stays continuously writable across multi-turn live
     observer = ReadonlyFixtureDatabase.open(fixture)
 
     await page.getByRole('button', { name: 'Full Access Handoff Session', exact: true }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Full Access Handoff Session', exact: true }),
+    ).toBeVisible()
     const composer = page.getByRole('combobox', { name: 'Message', exact: true })
 
     // Turn 1: starts live background job in Full access + write mode.
-    await composer.fill('Trigger CI monitor background job')
-    await composer.press('Enter')
+    await submitSessionMessage(page, composer, 'Trigger CI monitor background job')
     await expect(page.getByText('Started background audit job.', { exact: true })).toBeVisible({
       timeout: 30_000,
     })

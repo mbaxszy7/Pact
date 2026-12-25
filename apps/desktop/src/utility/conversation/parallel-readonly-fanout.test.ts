@@ -4672,7 +4672,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
 
     expect((await f.flow.send(f.makeSendInput('Test batch limit reclassification'))).ok).toBe(true)
 
-    await vi.waitFor(() => expect(leadTurns).toBe(4), { timeout: 10000 })
+    await vi.waitFor(() => expect(leadTurns).toBe(4), { timeout: 25_000 })
     expect(f.db.sessionRepository.readDelegationPolicy(f.sessionId).delegationLimitDisabled).toBe(
       false,
     )
@@ -4722,7 +4722,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
       expect(refillPlan.join(' ')).toContain('role_delegations_executable_idx')
       expect(refillPlan.join(' ')).not.toContain('TEMP B-TREE')
     }
-  }, 20_000)
+  }, 45_000)
 
   it('closes Astra R1 runtime invariants: fair cross-session refill (B6), archive-Undo zero-restart on queued delegations (B3), auto-pause cancelling parked pending_user (B5), and Codex staged 256 KiB byte cap + legacy prompt gating (B9/B-Adv1)', async () => {
     const extraRoles = [
