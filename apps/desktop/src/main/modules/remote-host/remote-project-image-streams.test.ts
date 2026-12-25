@@ -182,7 +182,7 @@ describe('RemoteProjectImageStreamHost & RemoteRpcExecutor streaming lifecycle',
       )
       await new Promise((r) => setTimeout(r, 10))
       // Peer disconnects while readProjectImage is awaiting Utility
-      await executor.cleanupConnection(connOwnerKey)
+      await executor.releaseWorkspaceLeases(connOwnerKey, { disconnect: true })
       // Utility finishes late with streamGrantMeta
       resolveRead({
         ok: true,

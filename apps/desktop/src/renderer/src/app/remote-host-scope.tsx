@@ -6,6 +6,8 @@ import { clearConversationImageCaches } from '../components/conversation/image-c
 import { clearWorkspaceImageCache } from '../components/conversation/rich-media/WorkspaceImageEmbed'
 import { disposeAllTerminalViews } from '../components/terminal/terminal-view-cache'
 import {
+  appearanceQueryKeys,
+  defaultSessionSettingsQueryKeys,
   foundationQueryKeys,
   projectCatalogQueryKeys,
   sessionWorkspaceQueryKeys,
@@ -23,20 +25,24 @@ export function useIsRemoteHost(): boolean {
  * terminal surfaces can leak across host boundaries.
  *
  * Local project & session catalog sidebar queries (`projectCatalogQueryKeys`,
- * `sessionWorkspaceQueryKeys`), `appInfo`, and the local `runtimePreparation` snapshot
- * (2-element key) are intentionally preserved so local projects remain navigable and
- * switching hosts never flashes the first-use CLI preparation gate.
+ * `sessionWorkspaceQueryKeys`), local window appearance (`appearanceQueryKeys`),
+ * local default session settings (`defaultSessionSettingsQueryKeys`), `appInfo`,
+ * and the local `runtimePreparation` snapshot (2-element key) are intentionally
+ * preserved so local projects remain navigable and switching hosts never flashes
+ * window material/theme or the first-use CLI preparation gate.
  */
 export function clearRendererHostCaches(queryClient: QueryClient): void {
   void queryClient.cancelQueries({ queryKey: foundationQueryKeys.runtimePreparation })
-  const preserveLocalSidebar = new Set<string>([
+  const preserveLocalRoots = new Set<string>([
     projectCatalogQueryKeys.catalog[0],
     sessionWorkspaceQueryKeys.catalog[0],
+    appearanceQueryKeys.settings[0],
+    defaultSessionSettingsQueryKeys.editor[0],
   ])
   queryClient.removeQueries({
     predicate: (query) => {
       const [root, scope] = query.queryKey
-      if (typeof root === 'string' && preserveLocalSidebar.has(root)) {
+      if (typeof root === 'string' && preserveLocalRoots.has(root)) {
         return false
       }
       if (

@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   BUILTIN_ADVISOR_ROLE_ID,
@@ -21,6 +21,7 @@ import {
   type ConversationPatch,
   type RemoteHostCatalogEvent,
   type RemoteImageWriteInput,
+  type RuntimePreparationInvalidatedEvent,
   type SessionCatalogPushEvent,
 } from '@pact/contracts'
 import { diagnosticEventSchema, type DiagnosticEvent } from '@pact/contracts/diagnostics'
@@ -446,7 +447,6 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       powerSave: { start: () => 1, stop: () => undefined },
     })
 
-    let routerRef: ActiveHostRouter | undefined
     let interestsResyncCount = 0
     const clientService = new RemoteHostService({
       userDataDir: clientDir,
@@ -454,13 +454,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       secretStorage: memStorage,
       hostDeviceName: 'MacBook Air',
       powerSave: { start: () => 1, stop: () => undefined },
-      onActiveHostChangeRequested: (hostId) =>
-        routerRef ? routerRef.activateHost(hostId) : Promise.resolve(false),
-      onHostDisconnectRequested: (hostId) => {
-        routerRef?.disconnectHost(hostId)
-      },
     })
-    routerRef = new ActiveHostRouter(clientUtility, clientService, {
+    const routerRef = new ActiveHostRouter(clientUtility, clientService, {
       onInterestsResyncNeeded: () => {
         interestsResyncCount += 1
       },
@@ -984,16 +979,13 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       secretStorage: memStorage,
       powerSave: { start: () => 1, stop: () => undefined },
     })
-    let routerRef: ActiveHostRouter | undefined
     const clientService = new RemoteHostService({
       userDataDir: clientDir,
       utilityClient: clientUtility,
       secretStorage: memStorage,
       powerSave: { start: () => 1, stop: () => undefined },
-      onActiveHostChangeRequested: (hostId) =>
-        routerRef ? routerRef.activateHost(hostId) : Promise.resolve(false),
     })
-    routerRef = new ActiveHostRouter(clientUtility, clientService)
+    const routerRef = new ActiveHostRouter(clientUtility, clientService)
 
     try {
       await hostService.saveRelaySettings({ relayUrl: relay.url, relayToken: 'bp3-4003-token' })
@@ -1267,20 +1259,14 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       powerSave: { start: () => 1, stop: () => undefined },
     })
 
-    let routerRef: ActiveHostRouter | undefined
     const clientService = new RemoteHostService({
       userDataDir: clientDir,
       utilityClient: clientUtility,
       secretStorage: memStorage,
       hostDeviceName: 'MacBook',
       powerSave: { start: () => 1, stop: () => undefined },
-      onActiveHostChangeRequested: (hostId) =>
-        routerRef ? routerRef.activateHost(hostId) : Promise.resolve(false),
-      onHostDisconnectRequested: (hostId) => {
-        routerRef?.disconnectHost(hostId)
-      },
     })
-    routerRef = new ActiveHostRouter(clientUtility, clientService)
+    const routerRef = new ActiveHostRouter(clientUtility, clientService)
 
     try {
       await hostService.saveRelaySettings({
@@ -1981,20 +1967,14 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       powerSave: { start: () => 1, stop: () => undefined },
     })
 
-    let routerRef: ActiveHostRouter | undefined
     const clientService = new RemoteHostService({
       userDataDir: clientDir,
       utilityClient: clientUtility,
       secretStorage: memStorage,
       hostDeviceName: 'MacBook',
       powerSave: { start: () => 1, stop: () => undefined },
-      onActiveHostChangeRequested: (hostId) =>
-        routerRef ? routerRef.activateHost(hostId) : Promise.resolve(false),
-      onHostDisconnectRequested: (hostId) => {
-        routerRef?.disconnectHost(hostId)
-      },
     })
-    routerRef = new ActiveHostRouter(clientUtility, clientService)
+    const routerRef = new ActiveHostRouter(clientUtility, clientService)
 
     const clientCatalogEvents: RemoteHostCatalogEvent[] = []
     const unsubRemoteCatalog = routerRef.subscribeRemoteHostCatalog((event) => {
@@ -3194,6 +3174,522 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       router.dispose()
       clientService.dispose()
       await Promise.all([pre4002Relay.close(), post4002Relay.close(), switchableRelay.close()])
+    }
+  })
+
+  it('R01/R02/R05/R06/R08/R09/R11/R12/R13: retains warm standby transport on Local switch, releases Host leases, streams live sidebar updates, and reuses transport in 0ms', async () => {
+    const relayA = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'warm-standby-token-a',
+    })
+    const relayB = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'warm-standby-token-b',
+    })
+    const hostDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
+    const SESSION_ID = '22222222-2222-4222-8222-222222222222'
+    const TERMINAL_ID = '33333333-3333-4333-8333-333333333333'
+    const NOW = '2026-12-24T12:00:00.000Z'
+
+    let hostPatchListener: ((patch: ConversationPatch, progress: boolean) => void) | undefined
+    let hostPrepListener: ((event: { agentId?: 'claude' | 'codex' | 'agy' }) => void) | undefined
+    let terminalController = 'local'
+    let releaseSend: (() => void) | undefined
+    let pinnedRemoteSession = false
+    let mediaRevocations = 0
+    const remoteInterestsHistory: string[][] = []
+
+    const hostUtility = stubUtility({
+      subscribeConversation: (listener) => {
+        hostPatchListener = listener
+        return () => {
+          hostPatchListener = undefined
+        }
+      },
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: (listener) => {
+        hostPrepListener = listener
+        return () => {
+          hostPrepListener = undefined
+        }
+      },
+      claimTerminalControl: async (_input, ownerKey) => {
+        terminalController = ownerKey ?? 'remote'
+        return {
+          ok: true,
+          value: {
+            claimed: true,
+            terminal: {
+              id: TERMINAL_ID,
+              projectId: PROJECT_ID,
+              index: 1,
+              title: 'Shell',
+              cwd: '.',
+              shell: 'zsh',
+              cols: 80,
+              rows: 24,
+              state: 'running',
+              hasActiveChild: false,
+              childCount: 0,
+              exitCode: null,
+              seq: 1,
+              inputEpoch: 1,
+              inputModes: { bracketedPaste: false, applicationCursor: false },
+              controlRole: 'controller',
+            },
+          },
+        }
+      },
+      releaseRemoteTerminalControl: async () => {
+        terminalController = 'local'
+        return { ok: true, value: { released: 1 } }
+      },
+      sendConversationMessage: async () => {
+        await new Promise<void>((resolve) => {
+          releaseSend = resolve
+        })
+        return {
+          ok: true,
+          value: {
+            version: 'conversation-patch-v1',
+            sessionId: SESSION_ID,
+            observation: { incarnation: PROJECT_ID, sequence: 1 },
+            session: {
+              id: SESSION_ID,
+              title: 'Warm Session',
+              titleSource: 'user',
+              status: 'discussing',
+              activity: { state: 'agent_working', agentId: 'claude' },
+              hasUnread: false,
+              updatedAt: NOW,
+            },
+            messages: [],
+            runs: [],
+            activities: [],
+            activityStates: [],
+          },
+        }
+      },
+      setSessionPinned: async (input) => {
+        pinnedRemoteSession = input.pinned
+        return {
+          ok: true,
+          value: {
+            kind: 'change',
+            revision: 2,
+            session: {
+              id: SESSION_ID,
+              projectId: PROJECT_ID,
+              title: 'Warm Session Done',
+              titleSource: 'user',
+              status: 'idle',
+              activity: { state: 'idle' },
+              hasUnread: false,
+              pinnedAt: input.pinned ? NOW : undefined,
+              createdAt: NOW,
+              updatedAt: NOW,
+              settingsRevision: 1,
+              settings: {
+                lead: { agentId: 'claude', model: null, effort: null },
+                roles: [defaultBuiltInSessionAdvisorRole('codex')],
+              },
+            },
+          },
+        }
+      },
+    })
+
+    const clientUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+    })
+
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: hostUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'SHGWF268',
+      hostPlatform: 'win32',
+      powerSave: { start: () => 1, stop: () => undefined },
+      onRemoteInterestsChanged: async (ids) => {
+        remoteInterestsHistory.push(ids)
+        return { ok: true, value: { ready: true } }
+      },
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: clientUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'MacBook',
+      hostPlatform: 'darwin',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    const router = new ActiveHostRouter(clientUtility, clientService, {
+      onRemoteMediaInvalidated: () => {
+        mediaRevocations += 1
+      },
+    })
+
+    try {
+      await hostService.saveRelaySettings({
+        relayUrl: relayA.url,
+        relayToken: 'warm-standby-token-a',
+      })
+      hostService.setHostEnabled(true)
+      hostService.setTerminalAccess('interactive')
+      await clientService.saveRelaySettings({
+        relayUrl: relayA.url,
+        relayToken: 'warm-standby-token-a',
+      })
+      expect(await waitFor(() => hostService.getStatus().relayConnected)).toBe(true)
+
+      const hostSnap = hostService.store.getSnapshot()
+      const clientSnap = clientService.store.getSnapshot()
+      const hostId = hostSnap.identity.deviceId
+      hostService.store.upsertAuthorizedClient({
+        deviceId: clientSnap.identity.deviceId,
+        name: 'MacBook',
+        platform: 'darwin',
+        ed25519PublicKey: clientSnap.identity.ed25519PublicKey,
+        x25519PublicKey: clientSnap.identity.x25519PublicKey,
+        pairedAt: NOW,
+      })
+      clientService.store.upsertAddedHost({
+        hostId,
+        name: 'SHGWF268',
+        platform: 'win32',
+        ed25519PublicKey: hostSnap.identity.ed25519PublicKey,
+        x25519PublicKey: hostSnap.identity.x25519PublicKey,
+        pairedAt: NOW,
+      })
+
+      const routed = router.createRoutedWorkspaceClient()
+      const catalogEvents: RemoteHostCatalogEvent[] = []
+      const localConversationPatches: ConversationPatch[] = []
+      const readinessEvents: RuntimePreparationInvalidatedEvent[] = []
+      const unsubCat = router.subscribeRemoteHostCatalog((e) => catalogEvents.push(e))
+      const unsubConv = routed.subscribeConversation((p) => localConversationPatches.push(p))
+      const unsubPrep = routed.subscribeRuntimePreparationInvalidated?.((e) =>
+        readinessEvents.push(e),
+      )
+
+      // Activate Host A -> claim terminal control + set interests + seed image cache + start in-flight send
+      expect(await router.activateHost(hostId)).toBe(true)
+      const rawTransport: unknown = Reflect.get(router, 'activeTransport')
+      if (!(rawTransport instanceof RemoteClientTransport)) {
+        throw new Error('expected active RemoteClientTransport')
+      }
+      const originalTransport = rawTransport
+
+      expect((await routed.setConversationInterests([SESSION_ID])).ok).toBe(true)
+      expect((await routed.claimTerminalControl!({ terminalId: TERMINAL_ID })).ok).toBe(true)
+      expect(terminalController).not.toBe('local')
+
+      originalTransport.imageCache.admitFirstPart(hostId, SESSION_ID, 'original', {
+        imageId: '99999999-9999-4999-8999-999999999999',
+        offset: 0,
+        nextOffset: 1024,
+        totalBytes: 1024,
+        mediaType: 'image/png',
+        data: Buffer.alloc(1024, 1).toString('base64'),
+        hasMore: false,
+      })
+      expect(originalTransport.imageCache.getStats().items).toBe(1)
+
+      const inFlightSend = routed.sendConversationMessage(
+        {
+          sessionId: SESSION_ID,
+          clientMessageId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          content: 'Keep going while I switch to local',
+          expectedCommentsRevision: 0,
+          commentIds: [],
+        },
+        'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      )
+      expect(await waitFor(() => releaseSend !== undefined)).toBe(true)
+
+      const revocationsBeforeDeactivate = mediaRevocations
+
+      // R01/R02/R05/R06: Switch to Local -> transport stays warm & connected, Host leases released, send finishes ok
+      expect(await router.activateHost(null)).toBe(true)
+      expect(router.getActiveHostId()).toBeNull()
+      expect(router.hasActiveTransport()).toBe(true)
+      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+      expect(clientService.getStatus().activeHost.kind).toBe('local')
+      expect(clientService.getStatus().addedHosts[0]?.connectionState).toBe('connected')
+      expect(originalTransport.imageCache.getStats().items).toBe(0)
+      expect(mediaRevocations).toBeGreaterThan(revocationsBeforeDeactivate)
+
+      expect(await waitFor(() => terminalController === 'local')).toBe(true)
+      expect(await waitFor(() => (remoteInterestsHistory.at(-1)?.length ?? 1) === 0)).toBe(true)
+
+      releaseSend?.()
+      const sendResult = await inFlightSend
+      expect(sendResult.ok).toBe(true)
+
+      // R01/R11: While on Local, remote session transitions working -> waiting_for_user -> idle+unread arrive live
+      hostPatchListener?.(
+        {
+          version: 'conversation-patch-v1',
+          sessionId: SESSION_ID,
+          observation: { incarnation: PROJECT_ID, sequence: 2 },
+          session: {
+            id: SESSION_ID,
+            title: 'Warm Session',
+            titleSource: 'user',
+            status: 'waiting_for_user',
+            activity: { state: 'waiting_for_user', agentId: 'claude' },
+            hasUnread: false,
+            updatedAt: '2026-12-24T12:00:05.000Z',
+          },
+          messages: [],
+          runs: [],
+          activities: [],
+          activityStates: [],
+        },
+        false,
+      )
+      hostPatchListener?.(
+        {
+          version: 'conversation-patch-v1',
+          sessionId: SESSION_ID,
+          observation: { incarnation: PROJECT_ID, sequence: 3 },
+          session: {
+            id: SESSION_ID,
+            title: 'Warm Session Done',
+            titleSource: 'agent',
+            status: 'idle',
+            activity: { state: 'idle' },
+            hasUnread: true,
+            updatedAt: '2026-12-24T12:00:10.000Z',
+          },
+          messages: [],
+          runs: [],
+          activities: [],
+          activityStates: [],
+        },
+        false,
+      )
+      expect(
+        await waitFor(() =>
+          catalogEvents.some(
+            (e) =>
+              e.kind === 'session-patch' &&
+              e.session.id === SESSION_ID &&
+              e.session.activity.state === 'waiting_for_user',
+          ),
+        ),
+      ).toBe(true)
+      expect(
+        await waitFor(() =>
+          catalogEvents.some(
+            (e) =>
+              e.kind === 'session-patch' &&
+              e.session.id === SESSION_ID &&
+              e.session.activity.state === 'idle' &&
+              e.session.hasUnread &&
+              e.session.title === 'Warm Session Done',
+          ),
+        ),
+      ).toBe(true)
+      expect(localConversationPatches).toHaveLength(0)
+
+      // R13: Sidebar targetHostKey action reuses warm standby transport without stealing local workspace focus
+      const pinRes = await routed.setSessionPinned({
+        sessionId: SESSION_ID,
+        pinned: true,
+        targetHostKey: `remote:${hostId}`,
+      })
+      expect(pinRes.ok).toBe(true)
+      expect(pinnedRemoteSession).toBe(true)
+      expect(router.getActiveHostId()).toBeNull()
+      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+
+      // R12: Readiness invalidation received during Warm Standby flushes when reactivating Host A
+      hostPrepListener?.({ agentId: 'claude' })
+      expect(
+        await waitFor(
+          () => Reflect.get(router, 'pendingStandbyReadinessInvalidation') === 'claude',
+        ),
+      ).toBe(true)
+
+      // R01: Reactivating Host A reuses exact same RemoteClientTransport instance with zero new handshake
+      expect(await router.activateHost(hostId)).toBe(true)
+      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+      expect(await waitFor(() => readinessEvents.some((e) => e.agentId === 'claude'))).toBe(true)
+
+      // Return to Warm Standby, verify identical relay re-save keeps transport warm, changed relay tears it down (R08)
+      expect(await router.activateHost(null)).toBe(true)
+      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+      expect(
+        (
+          await clientService.saveRelaySettings({
+            relayUrl: relayA.url,
+            relayToken: 'warm-standby-token-a',
+          })
+        ).ok,
+      ).toBe(true)
+      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+
+      expect(
+        (
+          await clientService.saveRelaySettings({
+            relayUrl: relayB.url,
+            relayToken: 'warm-standby-token-b',
+          })
+        ).ok,
+      ).toBe(true)
+      expect(router.hasActiveTransport()).toBe(false)
+      expect(clientService.getStatus().addedHosts[0]?.connectionState).toBe('disconnected')
+
+      // R09: Standby 4003 explicit kick cleans up dead activeTransport immediately
+      expect(
+        (
+          await clientService.saveRelaySettings({
+            relayUrl: relayA.url,
+            relayToken: 'warm-standby-token-a',
+          })
+        ).ok,
+      ).toBe(true)
+      expect(await router.activateHost(hostId)).toBe(true)
+      expect(await router.activateHost(null)).toBe(true)
+      expect(router.hasActiveTransport()).toBe(true)
+      hostService.disconnectClient(clientSnap.identity.deviceId)
+      expect(await waitFor(() => !router.hasActiveTransport())).toBe(true)
+      expect(clientService.getStatus().addedHosts[0]?.connectionState).toBe('disconnected')
+
+      unsubCat()
+      unsubConv()
+      unsubPrep?.()
+    } finally {
+      router.dispose()
+      clientService.dispose()
+      hostService.dispose()
+      await Promise.all([relayA.close(), relayB.close()])
+    }
+  })
+
+  it('Review F4b: replaces dirty transport with a fresh connection if workspace.deactivate.request fails after fast Remote A -> Local -> Remote A reactivation', async () => {
+    const relay = await createRemoteRelayServer({
+      host: '127.0.0.1',
+      port: 0,
+      relayToken: 'deactivate-fail-reopen-token',
+    })
+    const hostDir = await makeTempDir()
+    const clientDir = await makeTempDir()
+    const NOW = '2026-12-24T13:00:00.000Z'
+
+    const hostUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+    })
+    const clientUtility = stubUtility({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+    })
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: hostUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'HostDirtyReset',
+      hostPlatform: 'win32',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    const clientService = new RemoteHostService({
+      userDataDir: clientDir,
+      utilityClient: clientUtility,
+      secretStorage: memStorage,
+      hostDeviceName: 'ClientMac',
+      hostPlatform: 'darwin',
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    const router = new ActiveHostRouter(clientUtility, clientService)
+
+    try {
+      await hostService.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'deactivate-fail-reopen-token',
+      })
+      hostService.setHostEnabled(true)
+      await clientService.saveRelaySettings({
+        relayUrl: relay.url,
+        relayToken: 'deactivate-fail-reopen-token',
+      })
+      expect(await waitFor(() => hostService.getStatus().relayConnected)).toBe(true)
+
+      const hostSnap = hostService.store.getSnapshot()
+      const clientSnap = clientService.store.getSnapshot()
+      const hostId = hostSnap.identity.deviceId
+      hostService.store.upsertAuthorizedClient({
+        deviceId: clientSnap.identity.deviceId,
+        name: 'ClientMac',
+        platform: 'darwin',
+        ed25519PublicKey: clientSnap.identity.ed25519PublicKey,
+        x25519PublicKey: clientSnap.identity.x25519PublicKey,
+        pairedAt: NOW,
+      })
+      clientService.store.upsertAddedHost({
+        hostId,
+        name: 'HostDirtyReset',
+        platform: 'win32',
+        ed25519PublicKey: hostSnap.identity.ed25519PublicKey,
+        x25519PublicKey: hostSnap.identity.x25519PublicKey,
+        pairedAt: NOW,
+      })
+
+      expect(await router.activateHost(hostId)).toBe(true)
+      const dirtyTransport: unknown = Reflect.get(router, 'activeTransport')
+      if (!(dirtyTransport instanceof RemoteClientTransport)) {
+        throw new Error('expected initial RemoteClientTransport')
+      }
+
+      let failDeactivate!: () => void
+      const origCall = dirtyTransport.call.bind(dirtyTransport)
+      vi.spyOn(dirtyTransport, 'call').mockImplementation((method, payload, timeoutMs, signal) => {
+        if (method === 'workspace.deactivate.request') {
+          return new Promise((resolve) => {
+            failDeactivate = () =>
+              resolve({
+                ok: false,
+                error: { code: 'TIMEOUT', message: 'Deactivation timed out.' },
+              })
+          })
+        }
+        return origCall(method, payload, timeoutMs, signal)
+      })
+
+      // Switch Remote A -> Local (sends workspace.deactivate.request), then rapidly reactivate Remote A before it settles
+      expect(await router.activateHost(null)).toBe(true)
+      expect(await router.activateHost(hostId)).toBe(true)
+      expect(Reflect.get(router, 'activeTransport')).toBe(dirtyTransport)
+      expect(router.getActiveHostId()).toBe(hostId)
+
+      // Now workspace.deactivate.request fails -> dirty transport MUST be disposed and replaced with a fresh connection
+      failDeactivate()
+      expect(
+        await waitFor(() => {
+          const current: unknown = Reflect.get(router, 'activeTransport')
+          return (
+            current instanceof RemoteClientTransport &&
+            current !== dirtyTransport &&
+            current.getState() === 'connected'
+          )
+        }),
+      ).toBe(true)
+      expect(dirtyTransport.getState()).toBe('disconnected')
+      expect(router.getActiveHostId()).toBe(hostId)
+    } finally {
+      router.dispose()
+      clientService.dispose()
+      hostService.dispose()
+      await relay.close()
     }
   })
 })

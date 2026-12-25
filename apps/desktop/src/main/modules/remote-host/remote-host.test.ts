@@ -51,11 +51,17 @@ import {
 } from './remote-host-service'
 import { RemotePatchCoalescer } from './remote-patch-coalescer'
 import { RemoteHostRoomRateLimiter, RemotePeerFrameWriter } from './remote-peer-frame-writer'
-import { createRemoteConnectionQuotaState, RemoteRpcExecutor } from './remote-rpc-executor'
+import {
+  createRemoteConnectionQuotaState,
+  projectUninterestedConversationPatchForRemoteWire,
+  RemoteRpcExecutor,
+  resetRemoteConnectionWorkspaceQuota,
+} from './remote-rpc-executor'
 
 const UUID_SESSION = '11111111-1111-4111-8111-111111111111'
 const UUID_MSG = '33333333-3333-4333-8333-333333333333'
 const UUID_OWNER = '44444444-4444-4444-8444-444444444444'
+const reqUuid = (n: number): string => `aaaa0000-0000-4000-8000-${String(n).padStart(12, '0')}`
 
 const tempDirs: string[] = []
 
@@ -1042,7 +1048,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
       { sessionId: UUID_SESSION, path: 'src/two.ts' },
       quota2,
     )
-    await executor.cleanupConnection(quota2.connOwnerKey)
+    await executor.releaseWorkspaceLeases(quota2.connOwnerKey, { disconnect: true })
     releaseFirstFileRead?.()
     await pFirst
     const queuedRes = await pQueued
@@ -2670,5 +2676,817 @@ describe('B-P2 RemoteHost regression invariants', () => {
     expect((await firstFg).ok).toBe(true)
     expect((await queuedD).ok).toBe(true)
     expect(startedPaths).toEqual(['src/first.html', 'src/admitted-d.html'])
+  })
+
+  it('R02/R03/R04/R11: resets workspace quota safely across cycles, serializes deactivation ahead of re-claim, cancels queued previews, and projects uninterested patches', async () => {
+    // 1. R03: Repeated staged uploads >16 images / >64 MiB reset cleanly without negative pendingBytes
+    let releaseSlowBegin: (() => void) | undefined
+    let beginCount = 0
+    const releaseInputsOwners: string[] = []
+    const releaseUsageOwners: string[] = []
+    const releaseTerminalOwners: Array<string | undefined> = []
+    const interestUpdates: Array<{ owner: string; ids: string[] }> = []
+    const quotaUtility = stubUtilityClient({
+      writeConversationImage: async (input) => {
+        if (input.type === 'begin') {
+          beginCount += 1
+          if (beginCount === 1) {
+            await new Promise<void>((resolve) => {
+              releaseSlowBegin = resolve
+            })
+          }
+          return {
+            ok: true,
+            value: {
+              imageId: `55555555-5555-4555-8555-${String(beginCount).padStart(12, '0')}`,
+              offset: 0,
+              ready: false,
+            },
+          }
+        }
+        return {
+          ok: true,
+          value: { imageId: input.imageId, offset: 4, ready: false },
+        }
+      },
+      writeConversationInput: async (input) => {
+        if (input.type === 'begin') {
+          return {
+            ok: true,
+            value: {
+              inputId: '66666666-6666-4666-8666-666666666661',
+              offset: 0,
+              sealed: false,
+              bytes: 0,
+              chars: 0,
+            },
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            inputId: input.inputId,
+            offset: 1024,
+            sealed: false,
+            bytes: 1024,
+            chars: 1024,
+          },
+        }
+      },
+      releaseConversationInputs: async (ownerKey) => {
+        releaseInputsOwners.push(ownerKey)
+        return { ok: true, value: { ready: true } }
+      },
+      releaseProviderUsageOwner: async (ownerKey) => {
+        releaseUsageOwners.push(ownerKey)
+        return { ok: true, value: { ready: true } }
+      },
+      releaseRemoteTerminalControl: async (input) => {
+        releaseTerminalOwners.push(input.ownerKey)
+        return { ok: true, value: { released: 1 } }
+      },
+    })
+
+    const executor = new RemoteRpcExecutor(quotaUtility, {
+      onRemoteInterestsUpdated: async (owner, ids) => {
+        interestUpdates.push({ owner, ids })
+        return { ok: true, value: { ready: true } }
+      },
+    })
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    // In-flight image begin overlaps with workspace quota reset -> never re-adds stale entry or drives pendingBytes < 0
+    const slowBeginPromise = executor.execute(
+      'conversation.image.write.request',
+      {
+        input: {
+          type: 'begin',
+          sessionId: UUID_SESSION,
+          clientImageId: '66666666-6666-4666-8666-000000000099',
+          name: 'slow.png',
+        },
+      },
+      quota,
+    )
+    expect(quota.activeClientImages.size).toBe(1)
+    resetRemoteConnectionWorkspaceQuota(quota)
+    expect(quota.uploadedBytes).toBe(0)
+    expect(quota.activeClientImages.size).toBe(0)
+    expect(quota.resetEpoch).toBe(1)
+    releaseSlowBegin?.()
+    await slowBeginPromise
+    expect(quota.activeClientImages.size).toBe(0)
+    expect(quota.pendingBytes).toBe(0)
+
+    // Repeated cycles exceeding 16 images total succeed because each deactivation resets the ledger
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      for (let i = 0; i < 10; i += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- Sequential quota cycle verification.
+        const begun = await executor.execute(
+          'conversation.image.write.request',
+          {
+            input: {
+              type: 'begin',
+              sessionId: UUID_SESSION,
+              clientImageId: `66666666-6666-4666-8666-${String(cycle * 100 + i + 1).padStart(12, '0')}`,
+              name: `img-${i}.png`,
+            },
+          },
+          quota,
+        )
+        expect(begun.ok).toBe(true)
+      }
+      resetRemoteConnectionWorkspaceQuota(quota)
+      expect(quota.activeClientImages.size).toBe(0)
+      expect(quota.uploadedBytes).toBe(0)
+    }
+
+    // 2. R02: releaseWorkspaceLeases({ disconnect: false }) releases all Utility leases
+    await executor.releaseWorkspaceLeases(UUID_OWNER, { disconnect: false })
+    expect(releaseInputsOwners).toContain(UUID_OWNER)
+    expect(releaseUsageOwners).toContain(UUID_OWNER)
+    expect(releaseTerminalOwners).toContain(UUID_OWNER)
+    expect(interestUpdates.at(-1)).toEqual({ owner: UUID_OWNER, ids: [] })
+
+    // 3. R02: RemotePeerFrameWriter.cancelAllCancellable replaces queued preview responses without breaking AEAD stream
+    const shared = Buffer.alloc(32, 0x33)
+    const transcript = createHash('sha256').update('cancel-all-cancellable').digest()
+    const hostKeys = deriveSessionKeys(shared, transcript)
+    const hostChannel = new RemoteAeadChannel('host', hostKeys)
+    const clientChannel = new RemoteAeadChannel('client', hostKeys)
+    const sentFrames: string[] = []
+    const limiter = new RemoteHostRoomRateLimiter({
+      rateBytesPerSec: 1_000_000,
+      burstBytes: 1_000_000,
+    })
+    let buffered = 10 * 1024 * 1024
+    const writer = new RemotePeerFrameWriter({
+      channel: hostChannel,
+      getBufferedBytes: () => buffered,
+      isOpen: () => true,
+      sendFrame: (frame) => {
+        sentFrames.push(frame)
+        return true
+      },
+      onProtocolFailure: () => undefined,
+      roomRateLimiter: limiter,
+      multiFramePacingMs: 0,
+    })
+    const cancelReqId = '22222222-2222-4222-8222-222222222299'
+    const cancelKey = `preview:${cancelReqId}`
+    writer.registerCancellable(cancelKey)
+    expect(
+      writer.enqueue(
+        {
+          kind: 'rpc.response',
+          requestId: cancelReqId,
+          ok: true,
+          value: { content: 'x'.repeat(20_000) },
+        },
+        { cancelKey },
+      ),
+    ).toBe(true)
+    writer.cancelAllCancellable()
+    buffered = 0
+    await vi.waitFor(() => expect(sentFrames.length).toBeGreaterThan(0))
+    const reassembler = new RemoteMessageReassembler()
+    let decoded: RemoteEncryptedAppMessage | undefined
+    for (const b64 of sentFrames) {
+      const dec = clientChannel.decryptFrame(Buffer.from(b64, 'base64'))
+      const msg = reassembler.admit(dec)
+      if (msg) decoded = remoteEncryptedAppMessageSchema.parse(JSON.parse(msg.toString('utf8')))
+    }
+    expect(decoded).toMatchObject({
+      kind: 'rpc.response',
+      requestId: cancelReqId,
+      ok: false,
+      error: { code: 'TIMEOUT' },
+    })
+    writer.dispose()
+
+    // 4. R11: projectUninterestedConversationPatchForRemoteWire strips assistant body & activities while preserving sidebar metadata & hard-failed runs
+    const fullPatch: ConversationPatch = {
+      version: 'conversation-patch-v1',
+      sessionId: UUID_SESSION,
+      observation: { incarnation: UUID_OWNER, sequence: 42 },
+      session: {
+        id: UUID_SESSION,
+        title: 'Remote Working Session',
+        titleSource: 'agent',
+        status: 'idle',
+        activity: { state: 'idle' },
+        hasUnread: true,
+        updatedAt: '2026-12-24T10:00:00.000Z',
+      },
+      messages: [
+        {
+          mode: 'replace',
+          message: {
+            id: UUID_MSG,
+            sessionId: UUID_SESSION,
+            sequence: 1,
+            role: 'user',
+            state: 'complete',
+            contentRevision: 1,
+            createdAt: '2026-12-24T09:59:00.000Z',
+            updatedAt: '2026-12-24T09:59:00.000Z',
+          },
+          text: 'User prompt body that should be omitted from metadata ACK',
+          hasComments: false,
+        },
+        {
+          mode: 'replace',
+          message: {
+            id: '33333333-3333-4333-8333-333333333334',
+            sessionId: UUID_SESSION,
+            sequence: 2,
+            role: 'assistant',
+            state: 'complete',
+            contentRevision: 1,
+            createdAt: '2026-12-24T10:00:00.000Z',
+            updatedAt: '2026-12-24T10:00:00.000Z',
+          },
+          text: 'Huge assistant reply body that must never cross standby wire',
+          hasComments: false,
+        },
+      ],
+      runs: [
+        {
+          id: '77777777-7777-4777-8777-777777777777',
+          sessionId: UUID_SESSION,
+          userMessageId: UUID_MSG,
+          agentId: 'claude',
+          roleId: BUILTIN_ADVISOR_ROLE_ID,
+          roleSlug: 'reviewer',
+          contextMode: 'incremental_handoff',
+          settingsRevision: 1,
+          model: null,
+          effort: null,
+          status: 'failed',
+          failureKind: 'authentication_required',
+          failureMessage: 'Private local diagnostic detail',
+          attemptCount: 1,
+          createdAt: '2026-12-24T10:00:00.000Z',
+          updatedAt: '2026-12-24T10:00:00.000Z',
+        },
+      ],
+      activities: [
+        {
+          mode: 'replace',
+          activity: {
+            id: '88888888-8888-4888-8888-888888888888',
+            sessionId: UUID_SESSION,
+            runId: '77777777-7777-4777-8777-777777777777',
+            agentId: 'claude',
+            nativeId: 'tool-1',
+            sequence: 1,
+            kind: 'tool',
+            title: 'Read file',
+            detailRevision: 1,
+            status: 'completed',
+            createdAt: '2026-12-24T10:00:00.000Z',
+            updatedAt: '2026-12-24T10:00:00.000Z',
+          },
+          detail: 'Large tool output omitted',
+        },
+      ],
+      activityStates: [{ runId: '77777777-7777-4777-8777-777777777777', status: 'failed' }],
+    }
+    const projected = projectUninterestedConversationPatchForRemoteWire(fullPatch)
+    expect(conversationPatchSchema.safeParse(projected).success).toBe(true)
+    expect(projected.session).toEqual(fullPatch.session)
+    expect(projected.observation).toEqual(fullPatch.observation)
+    expect(projected.messages).toHaveLength(1)
+    expect(projected.messages[0]?.mode).toBe('metadata')
+    expect(projected.messages[0]?.text).toBeUndefined()
+    expect(projected.activities).toEqual([])
+    expect(projected.activityStates).toEqual([])
+    expect(projected.runs).toHaveLength(1)
+    expect(projected.runs[0]?.failureKind).toBe('authentication_required')
+    expect(projected.runs[0]?.failureMessage).toBeUndefined()
+    expect(projected.resync?.messages).toBe(true)
+
+    // 5. R04: Causal barrier on RemoteHostService guarantees workspace.deactivate.request completes before subsequent claim/interests
+    const events: string[] = []
+    let finishTerminalRelease: (() => void) | undefined
+    const barrierDir = await makeTempDir()
+    const barrierUtility = stubUtilityClient({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      releaseRemoteTerminalControl: async () => {
+        events.push('release-terminal:start')
+        await new Promise<void>((resolve) => {
+          finishTerminalRelease = resolve
+        })
+        events.push('release-terminal:end')
+        return { ok: true, value: { released: 1 } }
+      },
+      claimTerminalControl: async () => {
+        events.push('claim-terminal')
+        return {
+          ok: true,
+          value: {
+            claimed: true,
+            terminal: {
+              id: '99999999-9999-4999-8999-999999999999',
+              projectId: UUID_SESSION,
+              index: 1,
+              title: 'Shell',
+              cwd: '.',
+              shell: 'zsh',
+              cols: 80,
+              rows: 24,
+              state: 'running',
+              hasActiveChild: false,
+              childCount: 0,
+              exitCode: null,
+              seq: 1,
+              inputEpoch: 1,
+              inputModes: { bracketedPaste: false, applicationCursor: false },
+              controlRole: 'controller',
+            },
+          },
+        }
+      },
+    })
+    const barrierService = new RemoteHostService({
+      userDataDir: barrierDir,
+      utilityClient: barrierUtility,
+      secretStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (t) => Buffer.from(t, 'utf8'),
+        decryptString: (b) => b.toString('utf8'),
+      },
+      powerSave: { start: () => 1, stop: () => undefined },
+      onRemoteInterestsChanged: async (ids) => {
+        events.push(`interests:${ids.join(',')}`)
+        return { ok: true, value: { ready: true } }
+      },
+    })
+    try {
+      barrierService.setTerminalAccess('interactive')
+      const peerId = 'peer-causal'
+      const fakeChannel = new RemoteAeadChannel('host', hostKeys)
+      const fakePeer = {
+        peerId,
+        clientId: 'a'.repeat(32),
+        connOwnerKey: UUID_OWNER,
+        channel: fakeChannel,
+        frameWriter: new RemotePeerFrameWriter({
+          channel: fakeChannel,
+          getBufferedBytes: () => 0,
+          isOpen: () => false,
+          sendFrame: () => true,
+          onProtocolFailure: () => undefined,
+        }),
+        reassembler: new RemoteMessageReassembler(),
+        quota: createRemoteConnectionQuotaState(UUID_OWNER),
+        coalescer: new RemotePatchCoalescer({
+          getBufferedBytes: () => 0,
+          onEmitMessage: () => true,
+        }),
+        interestedSessionIds: new Set<string>([UUID_SESSION]),
+        activeImagePrefetches: new Set<string>(),
+        workspaceEpoch: 0,
+        confirmed: true,
+        inFlightRpcs: 0,
+      }
+      const rawPeers: unknown = Reflect.get(barrierService, 'peers')
+      if (!(rawPeers instanceof Map)) throw new Error('expected peers map')
+      rawPeers.set(peerId, fakePeer)
+      const rawHandleRpc: unknown = Reflect.get(barrierService, 'handleEncryptedRpcRequest')
+      if (typeof rawHandleRpc !== 'function') throw new Error('expected handleEncryptedRpcRequest')
+      const invokeRpc = (
+        requestId: string,
+        method: string,
+        payload: Record<string, unknown>,
+      ): Promise<void> =>
+        Promise.resolve(
+          Reflect.apply(rawHandleRpc, barrierService, [fakePeer, requestId, method, payload]),
+        )
+
+      const pDeactivate = invokeRpc('req-1', 'workspace.deactivate.request', {})
+      const pInterests = invokeRpc('req-2', 'conversation.interests.request', {
+        input: { sessionIds: [UUID_SESSION] },
+      })
+      const pClaim = invokeRpc('req-3', 'terminal.claim-control.request', {
+        input: { terminalId: '99999999-9999-4999-8999-999999999999' },
+      })
+
+      await vi.waitFor(() => expect(events).toContain('release-terminal:start'))
+      expect(events).not.toContain('claim-terminal')
+      expect(events).not.toContain(`interests:${UUID_SESSION}`)
+
+      finishTerminalRelease?.()
+      await Promise.all([pDeactivate, pInterests, pClaim])
+
+      const releaseEndIdx = events.indexOf('release-terminal:end')
+      const claimIdx = events.indexOf('claim-terminal')
+      const reInterestsIdx = events.indexOf(`interests:${UUID_SESSION}`)
+      expect(releaseEndIdx).toBeGreaterThanOrEqual(0)
+      expect(claimIdx).toBeGreaterThan(releaseEndIdx)
+      expect(reInterestsIdx).toBeGreaterThan(releaseEndIdx)
+      expect(fakePeer.interestedSessionIds.has(UUID_SESSION)).toBe(true)
+    } finally {
+      barrierService.dispose()
+    }
+  })
+
+  it('Review F1-F4a: targeted orphan release preserves epoch-1 drafts, chained deactivation rejects stale #2 lease RPCs, in-flight original image read suppresses post-deactivate prefetch, and deactivate bypasses 32-RPC cap', async () => {
+    // 1. Finding 1: Late epoch-0 image/input begin resolutions only release their own IDs and never wipe epoch-1 drafts via releaseConversationInputs(connOwnerKey).
+    let releaseEpoch0ImgBegin: (() => void) | undefined
+    let releaseEpoch0InputBegin: (() => void) | undefined
+    const releasedImageIds: string[] = []
+    const releasedInputIds: string[] = []
+    let releaseAllInputsCalls = 0
+    let imgSeq = 0
+    let inputSeq = 0
+    const epoch0ImgId = '55555555-5555-4555-8555-000000000001'
+    const epoch1ImgId = '55555555-5555-4555-8555-000000000002'
+    const epoch0InputId = '66666666-6666-4666-8666-000000000001'
+    const epoch1InputId = '66666666-6666-4666-8666-000000000002'
+
+    const f1Utility = stubUtilityClient({
+      writeConversationImage: async (input) => {
+        if (input.type === 'release') {
+          releasedImageIds.push(input.imageId)
+          return { ok: true, value: { imageId: input.imageId, offset: 0, ready: false } }
+        }
+        if (input.type === 'begin') {
+          imgSeq += 1
+          const current = imgSeq
+          if (current === 1) {
+            await new Promise<void>((resolve) => {
+              releaseEpoch0ImgBegin = resolve
+            })
+            return { ok: true, value: { imageId: epoch0ImgId, offset: 0, ready: false } }
+          }
+          return { ok: true, value: { imageId: epoch1ImgId, offset: 0, ready: false } }
+        }
+        return { ok: true, value: { imageId: input.imageId, offset: 4, ready: false } }
+      },
+      writeConversationInput: async (input) => {
+        if (input.type === 'release') {
+          releasedInputIds.push(input.inputId)
+          return {
+            ok: true,
+            value: { inputId: input.inputId, offset: 0, sealed: false, bytes: 0, chars: 0 },
+          }
+        }
+        if (input.type === 'begin') {
+          inputSeq += 1
+          const current = inputSeq
+          if (current === 1) {
+            await new Promise<void>((resolve) => {
+              releaseEpoch0InputBegin = resolve
+            })
+            return {
+              ok: true,
+              value: { inputId: epoch0InputId, offset: 0, sealed: false, bytes: 0, chars: 0 },
+            }
+          }
+          return {
+            ok: true,
+            value: { inputId: epoch1InputId, offset: 0, sealed: false, bytes: 0, chars: 0 },
+          }
+        }
+        return {
+          ok: true,
+          value: { inputId: input.inputId, offset: 4, sealed: false, bytes: 4, chars: 4 },
+        }
+      },
+      releaseConversationInputs: async () => {
+        releaseAllInputsCalls += 1
+        return { ok: true, value: { ready: true } }
+      },
+    })
+
+    const f1Executor = new RemoteRpcExecutor(f1Utility)
+    const f1Quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    const pEpoch0Img = f1Executor.execute(
+      'conversation.image.write.request',
+      {
+        input: {
+          type: 'begin',
+          sessionId: UUID_SESSION,
+          clientImageId: '77777777-7777-4777-8777-000000000001',
+          name: 'old.png',
+        },
+      },
+      f1Quota,
+    )
+    const pEpoch0Input = f1Executor.execute(
+      'conversation.input.request',
+      {
+        input: {
+          type: 'begin',
+          sessionId: UUID_SESSION,
+          clientMessageId: '88888888-8888-4888-8888-000000000001',
+        },
+      },
+      f1Quota,
+    )
+    await vi.waitFor(() =>
+      expect(releaseEpoch0ImgBegin !== undefined && releaseEpoch0InputBegin !== undefined).toBe(
+        true,
+      ),
+    )
+
+    resetRemoteConnectionWorkspaceQuota(f1Quota)
+    await f1Executor.releaseWorkspaceLeases(UUID_OWNER, { disconnect: false })
+    expect(releaseAllInputsCalls).toBe(1)
+
+    const epoch1ClientImgId = '77777777-7777-4777-8777-000000000002'
+    const epoch1ImgRes = await f1Executor.execute(
+      'conversation.image.write.request',
+      {
+        input: {
+          type: 'begin',
+          sessionId: UUID_SESSION,
+          clientImageId: epoch1ClientImgId,
+          name: 'new.png',
+        },
+      },
+      f1Quota,
+    )
+    const epoch1InputRes = await f1Executor.execute(
+      'conversation.input.request',
+      {
+        input: {
+          type: 'begin',
+          sessionId: UUID_SESSION,
+          clientMessageId: '88888888-8888-4888-8888-000000000002',
+        },
+      },
+      f1Quota,
+    )
+    expect(epoch1ImgRes.ok).toBe(true)
+    expect(epoch1InputRes.ok).toBe(true)
+
+    releaseEpoch0ImgBegin?.()
+    releaseEpoch0InputBegin?.()
+    await Promise.all([pEpoch0Img, pEpoch0Input])
+    await vi.waitFor(() => {
+      expect(releasedImageIds).toEqual([epoch0ImgId])
+      expect(releasedInputIds).toEqual([epoch0InputId])
+    })
+    expect(releaseAllInputsCalls).toBe(1)
+    expect(f1Quota.activeClientImages.get(epoch1ClientImgId)?.serverImageId).toBe(epoch1ImgId)
+    expect(f1Quota.activeBodyInputs.has(epoch1InputId)).toBe(true)
+
+    // 2. Findings 2, 3, and 4a on RemoteHostService
+    const shared = Buffer.alloc(32, 0x44)
+    const transcript = createHash('sha256').update('review-f2-f3-f4a').digest()
+    const hostKeys = deriveSessionKeys(shared, transcript)
+    const sentMessages: RemoteEncryptedAppMessage[] = []
+    let releaseDeactivate1: (() => void) | undefined
+    let releaseImageRead0: (() => void) | undefined
+    let releaseSlowRpcGate: (() => void) | undefined
+    let deactivateReleaseCalls = 0
+    let terminalController = 'local'
+    let claimedCount = 0
+    const imageReadOffsets: number[] = []
+    const mergedInterestsHistory: string[][] = []
+
+    const hostDir = await makeTempDir()
+    const hostUtility = stubUtilityClient({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      releaseRemoteTerminalControl: async () => {
+        deactivateReleaseCalls += 1
+        if (deactivateReleaseCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseDeactivate1 = resolve
+          })
+        }
+        terminalController = 'local'
+        return { ok: true, value: { released: 1 } }
+      },
+      claimTerminalControl: async (_input, ownerKey) => {
+        claimedCount += 1
+        terminalController = ownerKey ?? 'remote'
+        return {
+          ok: true,
+          value: {
+            claimed: true,
+            terminal: {
+              id: '99999999-9999-4999-8999-999999999999',
+              projectId: UUID_SESSION,
+              index: 1,
+              title: 'Shell',
+              cwd: '.',
+              shell: 'zsh',
+              cols: 80,
+              rows: 24,
+              state: 'running',
+              hasActiveChild: false,
+              childCount: 0,
+              exitCode: null,
+              seq: 1,
+              inputEpoch: 1,
+              inputModes: { bracketedPaste: false, applicationCursor: false },
+              controlRole: 'controller',
+            },
+          },
+        }
+      },
+      writeConversationImage: async () => ({
+        ok: true,
+        value: { imageId: epoch1ImgId, offset: 0, ready: false },
+      }),
+      readConversationImage: async (input) => {
+        imageReadOffsets.push(input.offset)
+        if (input.offset === 0) {
+          await new Promise<void>((resolve) => {
+            releaseImageRead0 = resolve
+          })
+        }
+        return {
+          ok: true,
+          value: {
+            imageId: input.imageId,
+            mediaType: 'image/png',
+            offset: input.offset,
+            nextOffset: input.offset + 64,
+            totalBytes: 256,
+            hasMore: input.offset + 64 < 256,
+            data: Buffer.alloc(64, 0xaa).toString('base64'),
+          },
+        }
+      },
+      getProjectCatalog: async () => {
+        await new Promise<void>((resolve) => {
+          const prev = releaseSlowRpcGate
+          releaseSlowRpcGate = () => {
+            prev?.()
+            resolve()
+          }
+        })
+        return { ok: true, value: { projects: [], recentDirectoryPath: undefined } }
+      },
+    })
+
+    const hostService = new RemoteHostService({
+      userDataDir: hostDir,
+      utilityClient: hostUtility,
+      secretStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (t) => Buffer.from(t, 'utf8'),
+        decryptString: (b) => b.toString('utf8'),
+      },
+      powerSave: { start: () => 1, stop: () => undefined },
+      onRemoteInterestsChanged: async (ids) => {
+        mergedInterestsHistory.push(ids)
+        return { ok: true, value: { ready: true } }
+      },
+    })
+    try {
+      hostService.setTerminalAccess('interactive')
+      const peerId = 'peer-review-f2-f3-f4a'
+      const fakeChannel = new RemoteAeadChannel('host', hostKeys)
+      const clientChannel = new RemoteAeadChannel('client', hostKeys)
+      const clientReassembler = new RemoteMessageReassembler()
+      const fakePeer = {
+        peerId,
+        clientId: 'b'.repeat(32),
+        connOwnerKey: UUID_OWNER,
+        channel: fakeChannel,
+        frameWriter: new RemotePeerFrameWriter({
+          channel: fakeChannel,
+          getBufferedBytes: () => 0,
+          isOpen: () => true,
+          sendFrame: (frameB64) => {
+            const dec = clientChannel.decryptFrame(Buffer.from(frameB64, 'base64'))
+            const logical = clientReassembler.admit(dec)
+            if (logical) {
+              sentMessages.push(
+                remoteEncryptedAppMessageSchema.parse(JSON.parse(logical.toString('utf8'))),
+              )
+            }
+            return true
+          },
+          onProtocolFailure: () => undefined,
+        }),
+        reassembler: new RemoteMessageReassembler(),
+        quota: createRemoteConnectionQuotaState(UUID_OWNER),
+        coalescer: new RemotePatchCoalescer({
+          getBufferedBytes: () => 0,
+          onEmitMessage: () => true,
+        }),
+        interestedSessionIds: new Set<string>([UUID_SESSION]),
+        activeImagePrefetches: new Set<string>(),
+        workspaceEpoch: 0,
+        confirmed: true,
+        inFlightRpcs: 0,
+      }
+      Reflect.set(hostService, 'hostWs', { readyState: WebSocket.OPEN })
+      const rawPeers: unknown = Reflect.get(hostService, 'peers')
+      if (!(rawPeers instanceof Map)) throw new Error('expected peers map')
+      rawPeers.set(peerId, fakePeer)
+      const rawHandleRpc: unknown = Reflect.get(hostService, 'handleEncryptedRpcRequest')
+      if (typeof rawHandleRpc !== 'function') throw new Error('expected handleEncryptedRpcRequest')
+      const invokeRpc = (
+        requestId: string,
+        method: string,
+        payload: Record<string, unknown>,
+      ): Promise<void> =>
+        Promise.resolve(
+          Reflect.apply(rawHandleRpc, hostService, [fakePeer, requestId, method, payload]),
+        )
+
+      // 2a. Finding 2: deactivate #1 (blocked) -> queued #2 lease RPCs -> deactivate #3 -> release #1
+      const reqInt2 = reqUuid(2)
+      const reqClaim2 = reqUuid(3)
+      const reqImg2 = reqUuid(4)
+      const pDeact1 = invokeRpc(reqUuid(1), 'workspace.deactivate.request', {})
+      await vi.waitFor(() => expect(releaseDeactivate1).toBeDefined())
+      const pInterests2 = invokeRpc(reqInt2, 'conversation.interests.request', {
+        input: { sessionIds: [UUID_SESSION] },
+      })
+      const pClaim2 = invokeRpc(reqClaim2, 'terminal.claim-control.request', {
+        input: { terminalId: '99999999-9999-4999-8999-999999999999' },
+      })
+      const pImg2 = invokeRpc(reqImg2, 'conversation.image.write.request', {
+        input: {
+          type: 'begin',
+          sessionId: UUID_SESSION,
+          clientImageId: '99999999-9999-4999-8999-000000000002',
+          name: 'stale.png',
+        },
+      })
+      const pDeact3 = invokeRpc(reqUuid(5), 'workspace.deactivate.request', {})
+
+      releaseDeactivate1?.()
+      await Promise.all([pDeact1, pInterests2, pClaim2, pImg2, pDeact3])
+
+      expect(fakePeer.interestedSessionIds.size).toBe(0)
+      expect(mergedInterestsHistory.at(-1)).toEqual([])
+      expect(claimedCount).toBe(0)
+      expect(terminalController).toBe('local')
+      expect(fakePeer.quota.activeClientImages.size).toBe(0)
+      for (const reqId of [reqInt2, reqClaim2, reqImg2]) {
+        expect(
+          sentMessages.find((m) => m.kind === 'rpc.response' && m.requestId === reqId),
+        ).toMatchObject({
+          kind: 'rpc.response',
+          requestId: reqId,
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE' },
+        })
+      }
+
+      // 2b. Finding 3: In-flight original image read(offset: 0, hasMore: true) overlapping deactivate does NOT trigger prefetch
+      sentMessages.length = 0
+      const pImgRead0 = invokeRpc(reqUuid(10), 'conversation.image.read.request', {
+        input: {
+          sessionId: UUID_SESSION,
+          imageId: epoch0ImgId,
+          offset: 0,
+          variant: 'original',
+        },
+      })
+      await vi.waitFor(() => expect(releaseImageRead0).toBeDefined())
+      await invokeRpc(reqUuid(11), 'workspace.deactivate.request', {})
+      releaseImageRead0?.()
+      await pImgRead0
+      await new Promise((r) => setTimeout(r, 30))
+      expect(imageReadOffsets).toEqual([0])
+      expect(sentMessages.some((m) => m.kind === 'push.image_prefetch_chunk')).toBe(false)
+
+      // 2c. Finding 4a: With 32 slow RPCs in flight, 33rd normal RPC is rejected while workspace.deactivate.request is admitted
+      sentMessages.length = 0
+      const slowRpcs: Promise<void>[] = []
+      for (let i = 0; i < 32; i += 1) {
+        slowRpcs.push(invokeRpc(reqUuid(100 + i), 'project-catalog.get.request', {}))
+      }
+      expect(fakePeer.inFlightRpcs).toBe(32)
+      const reqOverflow33 = reqUuid(200)
+      const reqDeactUnderCap = reqUuid(201)
+      await invokeRpc(reqOverflow33, 'project-catalog.get.request', {})
+      expect(
+        sentMessages.find((m) => m.kind === 'rpc.response' && m.requestId === reqOverflow33),
+      ).toMatchObject({
+        kind: 'rpc.response',
+        requestId: reqOverflow33,
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE' },
+      })
+      const releasesBefore = deactivateReleaseCalls
+      await invokeRpc(reqDeactUnderCap, 'workspace.deactivate.request', {})
+      expect(deactivateReleaseCalls).toBe(releasesBefore + 1)
+      expect(
+        sentMessages.find((m) => m.kind === 'rpc.response' && m.requestId === reqDeactUnderCap),
+      ).toMatchObject({
+        kind: 'rpc.response',
+        requestId: reqDeactUnderCap,
+        ok: true,
+        value: { ready: true },
+      })
+      releaseSlowRpcGate?.()
+      await Promise.all(slowRpcs)
+    } finally {
+      hostService.dispose()
+    }
   })
 })

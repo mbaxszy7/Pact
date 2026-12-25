@@ -402,10 +402,15 @@ interface InspectorSyncSignals {
 export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const { t } = useI18n()
   const remoteActive = Boolean(props.remoteControl?.isRemoteActive)
-  const remoteCatalogProjects = props.remoteControl?.remoteCatalog?.projects
-  const visibleSessions = remoteActive
-    ? (props.remoteControl?.remoteCatalog?.sessions ?? [])
-    : props.sessions
+  const activeRemoteHostId = remoteActive ? props.remoteControl?.activeHost?.hostId : undefined
+  const matchingRemoteCatalog =
+    remoteActive &&
+    activeRemoteHostId &&
+    props.remoteControl?.remoteCatalog?.hostId === activeRemoteHostId
+      ? props.remoteControl.remoteCatalog
+      : undefined
+  const remoteCatalogProjects = matchingRemoteCatalog?.projects
+  const visibleSessions = remoteActive ? (matchingRemoteCatalog?.sessions ?? []) : props.sessions
   const visibleProjects = remoteActive ? (remoteCatalogProjects ?? []) : props.projects
   const selectedSession =
     props.archivedSession ??
@@ -417,9 +422,11 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   )
   const creatingProject = visibleProjects.find((project) => project.id === props.creatingProjectId)
   const activeProject =
-    visibleProjects.find((project) => project.id === props.selectedProjectId) ??
+    visibleProjects.find(
+      (project) => project.id === props.selectedProjectId && !project.archivedAt,
+    ) ??
     selectedProject ??
-    (remoteActive ? undefined : props.projects.at(0))
+    visibleProjects.find((project) => !project.archivedAt)
 
   const [planPane, setPlanPane] = useState<{
     sessionId: string
@@ -941,21 +948,12 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     handlePermissionDenied: handleRemoteTerminalPermissionDenied,
   } = remoteTerminalAccess
 
-  const localScopedProjectId = remoteActive || props.archivedSession ? undefined : activeProject?.id
-  const terminalScopedProjectId = props.archivedSession
-    ? undefined
-    : remoteActive
-      ? remoteTerminalCanView
-        ? activeProject?.id
-        : undefined
-      : activeProject?.id
-  const scriptsScopedProjectId = props.archivedSession
-    ? undefined
-    : remoteActive
-      ? remoteTerminalCanRunSavedScripts
-        ? activeProject?.id
-        : undefined
-      : activeProject?.id
+  const scopedActiveProjectId = props.archivedSession ? undefined : activeProject?.id
+  const localScopedProjectId = remoteActive ? undefined : scopedActiveProjectId
+  const terminalScopedProjectId =
+    remoteActive && !remoteTerminalCanView ? undefined : scopedActiveProjectId
+  const scriptsScopedProjectId =
+    remoteActive && !remoteTerminalCanRunSavedScripts ? undefined : scopedActiveProjectId
   const workspaceTerminals = useWorkspaceTerminals(
     terminalScopedProjectId,
     restoreFocusAfterTerminalCollapse,

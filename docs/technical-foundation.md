@@ -122,7 +122,7 @@ Later revisions are immutable. Running work retains settings and role revisions.
 
 Send freezes body, images, route, workspace mentions, Skills, Comment revision and client ID. Direct sends freeze settings and role revisions immediately, queued sends at dispatch. Queue acceptance preserves all sources without creating a Run. Same-ID retries return receipts, changed inputs conflict and late ACKs preserve newer drafts and IME. Sealing never dispatches. Failed preparation retains input.
 
-Lead is the default. `@<role_slug>` selects an active role for one turn. Unknown or retired routes (`@all`, `/build`) and mismatched Skills fail before Message/Run creation. Remote peers enforce `REMOTE_PROTOCOL_VERSION = 3` over `RELAY_WIRE_VERSION = 2`.
+Lead is the default. `@<role_slug>` selects an active role for one turn. Unknown or retired routes (`@all`, `/build`) and mismatched Skills fail before Message/Run creation. Remote peers enforce `REMOTE_PROTOCOL_VERSION = 4` over `RELAY_WIRE_VERSION = 2`.
 
 Only the host routes `delegate_role`, which accepts no `contextMode`. Adapters consume the [policy](product/requirements.md#role-delegation-delegate_role-and-handoff) from `resolveRoleExecutionPolicy`. Lead and direct writers use persistent `incremental_handoff`, delegated writers persistent `brief_on_demand`. Only accepted incremental turns advance the chat cursor, including occupied recovery. Workspace and cutoff receipts are independent.
 

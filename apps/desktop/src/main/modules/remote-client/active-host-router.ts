@@ -5,12 +5,10 @@ import type {
   ImageWriteState,
   ProjectFileReadInput,
   ProjectImageReadInput,
-  RemoteActiveHostContext,
   RemoteAddedHost,
   RemoteAllowedRpcMethod,
   RemoteHostCatalogEvent,
   RemoteHostCatalogSnapshot,
-  RemoteHostConnectionState,
   RemoteProjectImageChunkInput,
   RemoteProjectImageChunkResult,
   RpcResult,
@@ -41,7 +39,7 @@ import {
 import { imageWriteInputSchema, REMOTE_IMAGE_UPLOAD_BATCH_MAX_CHUNKS } from '@pact/contracts/images'
 
 import type { UtilityProcessClient } from '../../utility-process/client'
-import type { RemoteHostService } from '../remote-host/remote-host-service'
+import type { RemoteClientController, RemoteHostService } from '../remote-host/remote-host-service'
 import type { WorkspaceRpcClient } from './workspace-rpc-client'
 
 import { RemoteClientTransport } from './remote-client-transport'
@@ -268,6 +266,15 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   readTerminalTail: { rpc: 'terminal.tail.request', wrapInput: true },
 }
 
+const WORKSPACE_TRANSIENT_RPC_KEYS = new Set<string>([
+  'writeConversationInput',
+  'claimTerminalControl',
+  'readSkillDocument',
+  'refreshProviderUsage',
+])
+
+const WORKSPACE_DEACTIVATE_TIMEOUT_MS = 5_000
+
 const MAX_REMOTE_SESSION_SIGNATURES = 256
 
 function remoteSessionMetadataSignature(session: ConversationPatch['session']): string {
@@ -300,21 +307,23 @@ export interface ActiveHostRouterOptions {
 }
 
 /**
- * Coordinates the V1 single active remote connection and routes workspace-scoped RPCs cleanly
- * between `localUtilityClient` and the active `RemoteClientTransport`.
+ * Coordinates the V1 single remote peer transport and routes workspace-scoped RPCs cleanly
+ * between `localUtilityClient` and `activeTransport`.
  *
  * Key invariants:
- * - At most 1 remote host transport is connected at any time; connecting to another host tears down
- *   the previous one immediately.
- * - Browsing a remote host tree via `readRemoteHostCatalog` connects/reuses the single transport
- *   WITHOUT hijacking an active local workspace (`activeHostId` stays `null` until user explicitly
- *   opens or creates a remote session via `activateHost`).
+ * - Orthogonal ownership: `activeHostId` owns workspace focus (`null` = local, `hostId` = remote),
+ *   while `activeTransport` owns the single V1 peer connection (Active Workspace OR Warm Standby).
+ * - Returning to local (`activateHost(null)`) deactivates the remote workspace via
+ *   `workspace.deactivate.request` while keeping a healthy transport in Warm Standby for live
+ *   sidebar catalog updates and 0ms re-activation.
+ * - Connecting to another remote host, explicit `disconnectHost` / `disconnectAll`, or Relay
+ *   reconfiguration tears down the previous transport immediately.
  * - Monotonic `activationEpoch` prevents slow connects from overwriting a later switch back to local.
  * - Remote disconnects NEVER trigger `localUtilityClient.recoverSessionOrganization()`.
  * - Transport connect/reconnect & host switches trigger `onInterestsResyncNeeded` so `conversation.interests`
  *   are immediately restored on the remote Host or local Utility.
  */
-export class ActiveHostRouter {
+export class ActiveHostRouter implements RemoteClientController {
   private readonly localUtility: UtilityProcessClient
   private readonly hostService: RemoteHostService
   private readonly onInterestsResyncNeeded: (() => void) | undefined
@@ -326,6 +335,7 @@ export class ActiveHostRouter {
   private activationEpoch = 0
   /** Monotonic epoch incremented ONLY on actual active-workspace host switches (never on sidebar preview connects). */
   private workspaceActivationEpoch = 0
+  private workspaceAbortController = new AbortController()
   private readonly conversationListeners = new Set<
     (patch: ConversationPatch, progress: boolean) => void
   >()
@@ -340,6 +350,10 @@ export class ActiveHostRouter {
   >()
   private remoteReadinessInvalidationTimer: ReturnType<typeof setTimeout> | undefined
   private pendingRemoteReadinessAgent:
+    | RuntimePreparationInvalidatedEvent['agentId']
+    | 'all'
+    | undefined
+  private pendingStandbyReadinessInvalidation:
     | RuntimePreparationInvalidatedEvent['agentId']
     | 'all'
     | undefined
@@ -359,6 +373,7 @@ export class ActiveHostRouter {
     this.onInterestsResyncNeeded = options?.onInterestsResyncNeeded
     this.onRemoteMediaInvalidated = options?.onRemoteMediaInvalidated
     this.recordDiagnostic = options?.recordDiagnostic
+    this.hostService.attachClientController(this)
 
     this.unsubscribeLocalConversation = this.localUtility.subscribeConversation(
       (patch, progress) => {
@@ -448,13 +463,12 @@ export class ActiveHostRouter {
 
   /**
    * Unconditionally tears down any transport connected to `hostId` — whether it is the active
-   * remote workspace OR a sidebar-browsing preview transport opened while on local workspace.
+   * remote workspace OR a warm-standby / sidebar-browsing transport opened while on local workspace.
    */
   disconnectHost(hostId: string): void {
     if (this.disposed) return
     if (this.activeHostId === hostId) {
-      this.activationEpoch += 1
-      this.resetToLocalSync()
+      this.disconnectAll()
       return
     }
     if (this.activeTransport?.host.hostId === hostId) {
@@ -464,8 +478,19 @@ export class ActiveHostRouter {
   }
 
   /**
+   * Unconditionally returns workspace focus to local and disposes any active or warm-standby
+   * remote transport (used on Relay reconfiguration/clear and explicit teardown).
+   */
+  disconnectAll(): void {
+    if (this.disposed) return
+    this.activationEpoch += 1
+    this.disconnectAllSync()
+  }
+
+  /**
    * Switches the active workspace target (`null` = local computer, `hostId` = remote host).
-   * Enforces V1 single active remote connection by disposing any prior transport on switch.
+   * Returning to local keeps a healthy transport in Warm Standby while releasing workspace leases;
+   * switching to a different remote host disposes the previous transport first.
    * Returns `true` ONLY when activation completed for `hostId` without being superseded.
    */
   async activateHost(hostId: string | null): Promise<boolean> {
@@ -473,15 +498,23 @@ export class ActiveHostRouter {
     const epoch = ++this.activationEpoch
 
     if (hostId === null) {
-      this.resetToLocalSync()
+      this.deactivateWorkspaceToLocalSync()
       return true
     }
 
     const unlocked = this.hostService.store.ensureSecretsUnlocked()
     const snap = this.hostService.store.getSnapshot()
+    if (!unlocked || !snap.relayUrl) {
+      this.disconnectAllSync()
+      return false
+    }
     const target = snap.addedHosts.find((h) => h.hostId === hostId)
-    if (!unlocked || !target || !snap.relayUrl) {
-      this.resetToLocalSync()
+    if (!target) {
+      if (this.activeTransport?.host.hostId === hostId) {
+        this.disconnectAllSync()
+      } else {
+        this.deactivateWorkspaceToLocalSync()
+      }
       return false
     }
 
@@ -491,24 +524,30 @@ export class ActiveHostRouter {
       this.isTransportReusable(this.activeTransport)
     ) {
       if (this.activeHostId !== hostId) {
+        this.resetWorkspaceClientState()
         this.workspaceActivationEpoch += 1
-        this.onRemoteMediaInvalidated?.()
       }
       this.activeHostId = hostId
-      this.pushRemoteContext(
-        target,
-        this.activeTransport.getState(),
-        this.activeTransport.getLatencyMs(),
-      )
+      this.hostService.setActiveWorkspaceHostId(hostId)
+      if (this.pendingStandbyReadinessInvalidation !== undefined) {
+        const pending = this.pendingStandbyReadinessInvalidation
+        this.pendingStandbyReadinessInvalidation = undefined
+        this.scheduleRemoteReadinessInvalidation(
+          this.activeTransport,
+          hostId,
+          pending === 'all' ? {} : { agentId: pending },
+        )
+      }
       this.onInterestsResyncNeeded?.()
       return true
     }
 
     if (this.activeHostId !== hostId) {
+      this.resetWorkspaceClientState()
       this.workspaceActivationEpoch += 1
     }
     this.activeHostId = hostId
-    this.pushRemoteContext(target, 'connecting', undefined)
+    this.hostService.setActiveWorkspaceHostId(hostId, { suppressEmit: true })
     const transport = this.openSingleTransport(
       target,
       snap.relayUrl,
@@ -516,10 +555,14 @@ export class ActiveHostRouter {
       snap.identity,
     )
     await transport.waitUntilConnected(8_000)
-    if (epoch !== this.activationEpoch || this.disposed || this.activeTransport !== transport) {
+    if (
+      epoch !== this.activationEpoch ||
+      this.disposed ||
+      this.activeTransport !== transport ||
+      this.activeHostId !== hostId
+    ) {
       return false
     }
-    this.pushRemoteContext(target, transport.getState(), transport.getLatencyMs())
     return true
   }
 
@@ -540,10 +583,10 @@ export class ActiveHostRouter {
     if (!unlocked) return unavailable('Remote credentials could not be unlocked.')
 
     // V1 single active remote connection: if currently viewing Host A and user expands Host B,
-    // cleanly reset active workspace back to local before swapping the single WSS transport to B.
+    // cleanly reset active workspace back to local and dispose Host A before opening B.
     if (this.activeHostId !== null && this.activeHostId !== hostId) {
       this.activationEpoch += 1
-      this.resetToLocalSync()
+      this.disconnectAllSync()
     }
 
     let transport = this.activeTransport
@@ -995,7 +1038,7 @@ export class ActiveHostRouter {
           }
         }
         this.activationEpoch += 1
-        this.resetToLocalSync()
+        this.disconnectAllSync()
       }
       const epoch = ++this.activationEpoch
       transport = this.openSingleTransport(target, snap.relayUrl, snap.relayToken, snap.identity)
@@ -1294,10 +1337,13 @@ export class ActiveHostRouter {
                 },
               })
             }
+            const workspaceSignal = WORKSPACE_TRANSIENT_RPC_KEYS.has(key)
+              ? this.workspaceAbortController.signal
+              : undefined
             if (!mapped.wrapInput || firstArg === undefined) {
-              return transport.call(mapped.rpc)
+              return transport.call(mapped.rpc, undefined, undefined, workspaceSignal)
             }
-            return transport.call(mapped.rpc, { input: firstArg })
+            return transport.call(mapped.rpc, { input: firstArg }, undefined, workspaceSignal)
           }
         }
 
@@ -1356,7 +1402,12 @@ export class ActiveHostRouter {
 
         if (key === 'setConversationInterests') {
           return (sessionIds: string[], timeoutMs?: number) =>
-            transport.call('conversation.interests.request', { input: { sessionIds } }, timeoutMs)
+            transport.call(
+              'conversation.interests.request',
+              { input: { sessionIds } },
+              timeoutMs,
+              this.workspaceAbortController.signal,
+            )
         }
 
         if (key === 'readConversationImage') {
@@ -1367,10 +1418,16 @@ export class ActiveHostRouter {
         if (key === 'chooseConversationImages') {
           return (sessionId: string, filePaths: string[]) => {
             const epoch = this.transportConnectionEpoch
+            const wsEpoch = this.workspaceActivationEpoch
+            const expectedHostId = this.activeHostId
+            const signal = this.workspaceAbortController.signal
             const isEpochAlive = (): boolean =>
               !this.disposed &&
+              expectedHostId !== null &&
               this.activeTransport === transport &&
-              this.transportConnectionEpoch === epoch
+              this.transportConnectionEpoch === epoch &&
+              this.activeHostId === expectedHostId &&
+              this.workspaceActivationEpoch === wsEpoch
             return uploadLocalImageFiles(
               transport,
               sessionId,
@@ -1378,12 +1435,13 @@ export class ActiveHostRouter {
               isEpochAlive,
               (imageId) => {
                 if (isEpochAlive()) {
-                  this.recordSealedRemoteImage(sessionId, imageId, transport, epoch)
+                  this.recordSealedRemoteImage(sessionId, imageId, transport, epoch, wsEpoch)
                 }
               },
               (imageId) => {
                 this.deleteRemoteImageSession(`${sessionId}:${imageId}`)
               },
+              signal,
             )
           }
         }
@@ -1442,8 +1500,11 @@ export class ActiveHostRouter {
     this.disposed = true
     this.activationEpoch += 1
     this.workspaceActivationEpoch += 1
+    this.workspaceAbortController.abort()
     this.activeHostId = null
     this.pendingLocalReadinessInvalidation = false
+    this.pendingStandbyReadinessInvalidation = undefined
+    this.hostService.attachClientController(undefined)
     this.disposeTransport()
     this.unsubscribeLocalConversation()
     this.unsubscribeLocalCatalogPush()
@@ -1460,28 +1521,133 @@ export class ActiveHostRouter {
     return state === 'connected' || state === 'connecting' || state === 'reconnecting'
   }
 
-  private resetToLocalSync(): void {
-    const wasRemote = this.activeHostId !== null
+  private resetWorkspaceClientState(): void {
+    this.workspaceAbortController.abort()
+    this.workspaceAbortController = new AbortController()
+    for (const controller of this.activeRemotePreviewAborts.values()) {
+      controller.abort()
+    }
+    this.activeRemotePreviewAborts.clear()
+    this.clearAllRemoteImageSessions()
+    if (this.remoteReadinessInvalidationTimer) {
+      clearTimeout(this.remoteReadinessInvalidationTimer)
+      this.remoteReadinessInvalidationTimer = undefined
+    }
+    this.pendingRemoteReadinessAgent = undefined
+    this.activeTransport?.clearWorkspaceBuffers()
+  }
+
+  private recordStandbyReadinessInvalidation(
+    agentId?: RuntimePreparationInvalidatedEvent['agentId'] | 'all',
+  ): void {
+    const incoming: RuntimePreparationInvalidatedEvent['agentId'] | 'all' = agentId ?? 'all'
+    if (this.pendingStandbyReadinessInvalidation === undefined) {
+      this.pendingStandbyReadinessInvalidation = incoming
+    } else if (this.pendingStandbyReadinessInvalidation !== incoming) {
+      this.pendingStandbyReadinessInvalidation = 'all'
+    }
+  }
+
+  private flushLocalWorkspaceReactivation(): void {
+    this.onInterestsResyncNeeded?.()
+    if (this.pendingLocalReadinessInvalidation) {
+      this.pendingLocalReadinessInvalidation = false
+      for (const listener of this.runtimePreparationInvalidatedListeners) {
+        listener({})
+      }
+    }
+  }
+
+  private deactivateWorkspaceToLocalSync(): void {
+    const previousHostId = this.activeHostId
+    const wasRemote = previousHostId !== null
+    const transport = this.activeTransport
+    const prevConnEpoch = this.transportConnectionEpoch
+
+    this.resetWorkspaceClientState()
     if (wasRemote) {
       this.workspaceActivationEpoch += 1
     }
     this.activeHostId = null
-    this.disposeTransport()
+
+    const unlocked = this.hostService.store.ensureSecretsUnlocked()
     const snap = this.hostService.store.getSnapshot()
-    this.hostService.setActiveHostContext({
-      hostKey: 'local',
-      kind: 'local',
-      hostPlatform: snap.hostPlatform,
-      connectionState: 'connected',
-    })
-    if (wasRemote) {
-      this.onInterestsResyncNeeded?.()
-      if (this.pendingLocalReadinessInvalidation) {
-        this.pendingLocalReadinessInvalidation = false
-        for (const listener of this.runtimePreparationInvalidatedListeners) {
-          listener({})
-        }
+    const canKeepStandby = Boolean(
+      transport &&
+      unlocked &&
+      snap.relayUrl &&
+      this.isTransportReusable(transport) &&
+      snap.addedHosts.some((host) => host.hostId === transport.host.hostId),
+    )
+
+    if (!canKeepStandby) {
+      this.disposeTransport(true)
+      this.hostService.setActiveWorkspaceHostId(null)
+    } else {
+      this.hostService.setActiveWorkspaceHostId(null)
+      if (
+        wasRemote &&
+        transport &&
+        previousHostId === transport.host.hostId &&
+        transport.getState() === 'connected'
+      ) {
+        void transport
+          .call('workspace.deactivate.request', undefined, WORKSPACE_DEACTIVATE_TIMEOUT_MS)
+          .catch((): RpcResult<never> => ({
+            ok: false,
+            error: { code: 'RUNTIME_UNAVAILABLE', message: 'Workspace deactivation failed.' },
+          }))
+          .then((res) => {
+            if (
+              !res.ok &&
+              !this.disposed &&
+              this.activeTransport === transport &&
+              this.transportConnectionEpoch === prevConnEpoch &&
+              transport.getState() === 'connected'
+            ) {
+              if (this.activeHostId === null) {
+                this.disposeTransport()
+              } else if (this.activeHostId === previousHostId) {
+                const reUnlocked = this.hostService.store.ensureSecretsUnlocked()
+                const reSnap = this.hostService.store.getSnapshot()
+                const reTarget = reSnap.addedHosts.find((h) => h.hostId === previousHostId)
+                if (!reUnlocked || !reSnap.relayUrl || !reTarget) {
+                  this.disconnectAll()
+                } else {
+                  this.activationEpoch += 1
+                  this.resetWorkspaceClientState()
+                  this.workspaceActivationEpoch += 1
+                  this.openSingleTransport(
+                    reTarget,
+                    reSnap.relayUrl,
+                    reSnap.relayToken,
+                    reSnap.identity,
+                  )
+                }
+              }
+            }
+            return undefined
+          })
       }
+    }
+
+    if (wasRemote) {
+      this.flushLocalWorkspaceReactivation()
+    }
+  }
+
+  private disconnectAllSync(): void {
+    const wasRemote = this.activeHostId !== null
+    this.resetWorkspaceClientState()
+    if (wasRemote) {
+      this.workspaceActivationEpoch += 1
+    }
+    this.activeHostId = null
+    this.disposeTransport(true)
+    this.hostService.setActiveWorkspaceHostId(null, { suppressEmit: true })
+    this.hostService.setTransportStatus(undefined)
+    if (wasRemote) {
+      this.flushLocalWorkspaceReactivation()
     }
   }
 
@@ -1491,8 +1657,9 @@ export class ActiveHostRouter {
     relayToken: string | undefined,
     clientIdentity: ReturnType<RemoteHostService['store']['getSnapshot']>['identity'],
   ): RemoteClientTransport {
-    this.disposeTransport()
+    this.disposeTransport(true)
     const configRevision = this.hostService.getConfigRevision()
+    let hasConnectedOnce = false
     const transport = new RemoteClientTransport({
       host: target,
       relayUrl,
@@ -1517,20 +1684,25 @@ export class ActiveHostRouter {
           this.transportConnectionEpoch += 1
           this.clearAllRemoteImageSessions()
         }
+        if (this.activeHostId === null && state === 'disconnected') {
+          this.disposeTransport()
+          return
+        }
         this.hostService.setTransportStatus({
           hostId: target.hostId,
           connectionState: state,
           ...(latencyMs !== undefined ? { latencyMs } : {}),
         })
-        if (this.activeHostId === target.hostId) {
-          this.pushRemoteContext(target, state, latencyMs)
-        }
       },
       onConnected: () => {
         if (this.activeTransport !== transport) return
+        const isReconnect = hasConnectedOnce
+        hasConnectedOnce = true
         if (this.activeHostId === target.hostId) {
           this.onInterestsResyncNeeded?.()
           this.scheduleRemoteReadinessInvalidation(transport, target.hostId, {})
+        } else if (isReconnect) {
+          this.recordStandbyReadinessInvalidation('all')
         }
       },
       onConversationPatch: (patch, progress) => {
@@ -1551,8 +1723,6 @@ export class ActiveHostRouter {
           }
           for (const listener of this.remoteHostCatalogListeners) listener(catalogEvent)
         }
-        if (this.activeHostId !== target.hostId) return
-        for (const listener of this.conversationListeners) listener(patch, progress)
         const hardFailedRun = patch.runs.find(
           (run) =>
             run.status === 'failed' &&
@@ -1560,6 +1730,13 @@ export class ActiveHostRouter {
               run.failureKind === 'runtime_incompatible' ||
               run.failureKind === 'agent_process_crash'),
         )
+        if (this.activeHostId !== target.hostId) {
+          if (hardFailedRun) {
+            this.recordStandbyReadinessInvalidation(hardFailedRun.agentId)
+          }
+          return
+        }
+        for (const listener of this.conversationListeners) listener(patch, progress)
         if (hardFailedRun) {
           this.scheduleRemoteReadinessInvalidation(transport, target.hostId, {
             agentId: hardFailedRun.agentId,
@@ -1581,7 +1758,12 @@ export class ActiveHostRouter {
         for (const listener of this.remoteHostCatalogListeners) listener(catalogEvent)
       },
       onRuntimePreparationInvalidated: (event) => {
-        this.scheduleRemoteReadinessInvalidation(transport, target.hostId, event)
+        if (this.disposed || this.activeTransport !== transport) return
+        if (this.activeHostId === target.hostId) {
+          this.scheduleRemoteReadinessInvalidation(transport, target.hostId, event)
+        } else {
+          this.recordStandbyReadinessInvalidation(event.agentId ?? 'all')
+        }
       },
     })
     this.activeTransport = transport
@@ -1645,7 +1827,9 @@ export class ActiveHostRouter {
     if (
       this.disposed ||
       this.activeTransport !== session.transport ||
-      this.transportConnectionEpoch !== session.connectionEpoch
+      this.transportConnectionEpoch !== session.connectionEpoch ||
+      this.workspaceActivationEpoch !== session.workspaceEpoch ||
+      this.activeHostId === null
     ) {
       return
     }
@@ -1654,6 +1838,7 @@ export class ActiveHostRouter {
         'conversation.image.write.request',
         { input: { type: 'release', sessionId: session.sessionId, imageId: session.imageId } },
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+        this.workspaceAbortController.signal,
       )
       .catch(() => undefined)
   }
@@ -1690,6 +1875,7 @@ export class ActiveHostRouter {
     imageId: string,
     transport: RemoteClientTransport,
     connectionEpoch: number,
+    workspaceEpoch: number,
   ): void {
     const key = `${sessionId}:${imageId}`
     this.deleteRemoteImageSession(key)
@@ -1697,6 +1883,7 @@ export class ActiveHostRouter {
     this.remoteImageSessions.set(key, {
       transport,
       connectionEpoch,
+      workspaceEpoch,
       sessionId,
       imageId,
       phase: 'sealed',
@@ -1719,10 +1906,16 @@ export class ActiveHostRouter {
     }
     const data = parsed.data
     const epoch = this.transportConnectionEpoch
+    const wsEpoch = this.workspaceActivationEpoch
+    const expectedHostId = this.activeHostId
+    const signal = this.workspaceAbortController.signal
     const isEpochAlive = (): boolean =>
       !this.disposed &&
+      expectedHostId !== null &&
       this.activeTransport === transport &&
-      this.transportConnectionEpoch === epoch
+      this.transportConnectionEpoch === epoch &&
+      this.activeHostId === expectedHostId &&
+      this.workspaceActivationEpoch === wsEpoch
 
     if (!isEpochAlive()) {
       return {
@@ -1736,6 +1929,7 @@ export class ActiveHostRouter {
         'conversation.image.write.request',
         { input: data },
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+        signal,
       )
       const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
       if (!checked.ok) return checked
@@ -1751,6 +1945,7 @@ export class ActiveHostRouter {
       const session: RemoteImageSession = {
         transport,
         connectionEpoch: epoch,
+        workspaceEpoch: wsEpoch,
         sessionId: data.sessionId,
         imageId: checked.value.imageId,
         phase: 'uploading',
@@ -1766,7 +1961,10 @@ export class ActiveHostRouter {
     const bufferKey = `${data.sessionId}:${data.imageId}`
     const session = this.remoteImageSessions.get(bufferKey)
     const sessionMatchesEpoch = Boolean(
-      session && session.transport === transport && session.connectionEpoch === epoch,
+      session &&
+      session.transport === transport &&
+      session.connectionEpoch === epoch &&
+      session.workspaceEpoch === wsEpoch,
     )
 
     if (data.type === 'release') {
@@ -1778,6 +1976,7 @@ export class ActiveHostRouter {
         'conversation.image.write.request',
         { input: data },
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+        signal,
       )
       const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
       if (checked.ok || !isEpochAlive()) {
@@ -1811,6 +2010,7 @@ export class ActiveHostRouter {
         startOffset,
         chunks,
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+        signal,
       )
       if (!flushed.ok) {
         this.markRemoteImageSessionFailed(session, bufferKey)
@@ -1840,6 +2040,7 @@ export class ActiveHostRouter {
         'conversation.image.write.request',
         { input: data },
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
+        signal,
       )
       const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
       if (!checked.ok || !checked.value.ready) {
@@ -1923,12 +2124,14 @@ export class ActiveHostRouter {
     const transport = this.activeTransport
     if (!transport) return unavailable('Remote host is not connected.')
     const controller = this.trackRemotePreviewAbort(input.requestId)
+    const wsSignal = this.workspaceAbortController.signal
+    const signal = controller ? AbortSignal.any([controller.signal, wsSignal]) : wsSignal
     try {
       return await transport.call(
         'project-file.read.request',
         { input },
         REMOTE_RPC_TIMEOUT_MS.media,
-        controller?.signal,
+        signal,
       )
     } finally {
       if (
@@ -1945,12 +2148,14 @@ export class ActiveHostRouter {
     const transport = this.activeTransport
     if (!transport) return unavailable('Remote host is not connected.')
     const controller = this.trackRemotePreviewAbort(input.requestId)
+    const wsSignal = this.workspaceAbortController.signal
+    const signal = controller ? AbortSignal.any([controller.signal, wsSignal]) : wsSignal
     try {
       return await transport.call(
         'project-image.read.request',
         { input },
         REMOTE_RPC_TIMEOUT_MS.media,
-        controller?.signal,
+        signal,
       )
     } finally {
       if (
@@ -1963,7 +2168,7 @@ export class ActiveHostRouter {
     }
   }
 
-  private disposeTransport(): void {
+  private disposeTransport(suppressEmit = false): void {
     this.transportConnectionEpoch += 1
     for (const controller of this.activeRemotePreviewAborts.values()) {
       controller.abort()
@@ -1975,29 +2180,13 @@ export class ActiveHostRouter {
       this.remoteReadinessInvalidationTimer = undefined
     }
     this.pendingRemoteReadinessAgent = undefined
+    this.pendingStandbyReadinessInvalidation = undefined
     this.emittedRemoteSessionSignatures.clear()
     const existing = this.activeTransport
     this.activeTransport = undefined
     existing?.dispose()
     if (existing) {
-      this.hostService.setTransportStatus(undefined)
+      this.hostService.setTransportStatus(undefined, { suppressEmit })
     }
-  }
-
-  private pushRemoteContext(
-    host: RemoteAddedHost,
-    connectionState: RemoteHostConnectionState,
-    latencyMs: number | undefined,
-  ): void {
-    const next: RemoteActiveHostContext = {
-      hostKey: `remote:${host.hostId}`,
-      kind: 'remote',
-      hostId: host.hostId,
-      hostName: host.name,
-      hostPlatform: host.platform,
-      connectionState,
-      ...(latencyMs !== undefined ? { latencyMs } : {}),
-    }
-    this.hostService.setActiveHostContext(next)
   }
 }

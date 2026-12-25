@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import type { SecretStorageAdapter } from '../../../apps/desktop/src/main/modules/remote-host/remote-control-store.js'
 import type { UtilityProcessClient } from '../../../apps/desktop/src/main/utility-process/client.js'
 import type {
+  ConversationPatch,
   DesktopBridge,
   ProviderUsageSnapshot,
   RpcResult,
@@ -85,7 +86,7 @@ for await (const line of rl) {
   return codexPath
 }
 
-test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Usage host scope without cache bleed, avoids 3-CLI check screen on remote switch, and reflects disconnect cleanly', async () => {
+test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Usage host scope without cache bleed, retains warm standby transport, and reflects disconnect cleanly', async () => {
   test.skip(process.platform === 'win32', 'Uses POSIX executable node scripts')
   test.setTimeout(120_000)
 
@@ -192,6 +193,7 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
   let remoteTerminalController: string = 'local'
   let remoteTerminalSeq = 2
   let remoteTerminalOutput = 'REMOTE_TERMINAL_E2EE_OUTPUT_OK\r\n'
+  let peerPatchListener: ((patch: ConversationPatch, progress: boolean) => void) | undefined
   const buildRemoteTerminalSummary = (ownerKey?: string) => ({
     id: remoteTerminalId,
     projectId: remoteProjectId,
@@ -219,8 +221,17 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Loopback peer host test double implements the UtilityProcessClient RPC surface backed by a real PactDatabase.
   const fakeRemoteUtility = new Proxy(
     {
-      subscribeConversation: () => () => undefined,
+      subscribeConversation: (listener: (patch: ConversationPatch, progress: boolean) => void) => {
+        peerPatchListener = listener
+        return () => {
+          peerPatchListener = undefined
+        }
+      },
       subscribeSessionCatalogPush: () => () => undefined,
+      setConversationInterests: async () => ({
+        ok: true as const,
+        value: { ready: true as const },
+      }),
       setConversationInterest: async () => ({ ok: true as const, value: { ready: true as const } }),
       releaseConversationInputs: async (): Promise<RpcResult<{ ready: true }>> => ({
         ok: true,
@@ -538,13 +549,238 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
     await expect(page.locator('[data-terminal-readonly-badge]')).toHaveCount(0, { timeout: 15_000 })
     await expect(remoteTerminalBtn).toHaveCount(0, { timeout: 15_000 })
 
-    // 4. Switch back to Local Work Session -> Usage immediately returns to "This computer" (18% left), zero remote 72% bleed.
+    // 4. Switch back to Local Work Session while interactive terminal control is held:
+    //    - Remote host stays Online in Warm Standby (ZERO disconnect churn)
+    //    - Host terminal control lease is released immediately back to 'local' via workspace.deactivate.request
+    //    - Usage immediately returns to "This computer" (18% left), zero remote 72% bleed.
+    expect(peerHost.setTerminalAccess('interactive').ok).toBe(true)
+    await expect(remoteTerminalBtn).toBeVisible({ timeout: 15_000 })
+    const reclaimRes = await page.evaluate(async (tid) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      return bridge.claimTerminalControl!({ terminalId: tid })
+    }, remoteTerminalId)
+    expect(reclaimRes.ok).toBe(true)
+    expect(remoteTerminalController).not.toBe('local')
+
+    const remotePeerRow = page.locator('[data-remote-host-id]').first()
     await page.getByRole('button', { name: 'Local Work Session', exact: true }).click()
+    await expect(
+      page.getByRole('button', { name: 'Local Work Session', exact: true }),
+    ).toHaveAttribute('aria-current', 'page')
+    await expect(remotePeerRow).toHaveAttribute('data-remote-connection-state', 'connected')
+    await expect.poll(() => remoteTerminalController, { timeout: 10_000 }).toBe('local')
+
     await usageTrigger.click()
     await expect(usagePopover.locator('[data-provider-usage-host="local"]')).toContainText('Local')
     await expect(usagePopover).toContainText('18% left', { timeout: 15_000 })
     await expect(usagePopover).not.toContainText('72% left')
     await page.keyboard.press('Escape')
+
+    // 4.2. While active workspace stays on Local Work Session, live remote session transitions
+    //      (idle -> agent_working -> waiting_for_user -> idle + hasUnread) update sidebar in real time.
+    const remoteSessionBtn = page.getByRole('button', { name: 'Remote Audit Session', exact: true })
+    const workingAt = new Date(Date.now() + 2_000).toISOString()
+    peerPatchListener?.(
+      {
+        version: 'conversation-patch-v1',
+        sessionId: remoteSessionId,
+        observation: { incarnation: remoteProjectId, sequence: 10 },
+        session: {
+          id: remoteSessionId,
+          title: 'Remote Audit Session',
+          titleSource: 'user',
+          status: 'discussing',
+          activity: { state: 'agent_working', agentId: 'claude' },
+          hasUnread: false,
+          updatedAt: workingAt,
+        },
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      },
+      false,
+    )
+    await expect(remoteSessionBtn.locator('output[aria-label*="working" i]')).toBeVisible({
+      timeout: 10_000,
+    })
+    await page.screenshot({ path: test.info().outputPath('e2e-warm-en-local-remote-working.png') })
+
+    const waitingAt = new Date(Date.now() + 4_000).toISOString()
+    peerPatchListener?.(
+      {
+        version: 'conversation-patch-v1',
+        sessionId: remoteSessionId,
+        observation: { incarnation: remoteProjectId, sequence: 11 },
+        session: {
+          id: remoteSessionId,
+          title: 'Remote Audit Session',
+          titleSource: 'user',
+          status: 'waiting_for_user',
+          activity: { state: 'waiting_for_user', agentId: 'claude' },
+          hasUnread: false,
+          updatedAt: waitingAt,
+        },
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      },
+      false,
+    )
+    await expect(remoteSessionBtn.locator('output[aria-label*="Waiting" i]')).toBeVisible({
+      timeout: 10_000,
+    })
+
+    const unreadAt = new Date(Date.now() + 6_000).toISOString()
+    peerPatchListener?.(
+      {
+        version: 'conversation-patch-v1',
+        sessionId: remoteSessionId,
+        observation: { incarnation: remoteProjectId, sequence: 12 },
+        session: {
+          id: remoteSessionId,
+          title: 'Remote Audit Session',
+          titleSource: 'user',
+          status: 'idle',
+          activity: { state: 'idle' },
+          hasUnread: true,
+          updatedAt: unreadAt,
+        },
+        messages: [],
+        runs: [],
+        activities: [],
+        activityStates: [],
+      },
+      false,
+    )
+    await expect(remoteSessionBtn.locator('output[aria-label*="New reply" i]')).toBeVisible({
+      timeout: 10_000,
+    })
+    await expect(
+      page.getByRole('button', { name: 'Local Work Session', exact: true }),
+    ).toHaveAttribute('aria-current', 'page')
+    await expect(remotePeerRow).toHaveAttribute('data-remote-connection-state', 'connected')
+
+    // 4.5. Warm 0ms AND explicit-disconnect cold-reconnect Local → Remote → Local switching in both
+    //      en and zh-Hans MUST NEVER flash "Start with a project" / "从项目开始" AND MUST NEVER
+    //      flicker <html> appearance attributes (data-material, data-theme, data-text-size,
+    //      data-conversation-width, style).
+    await page.evaluate(async () => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const current = await bridge.getAppearanceSettings()
+      if (current.ok) {
+        await bridge.updateAppearanceSettings({
+          theme: 'dark',
+          windowMaterial: 'translucent',
+          textSize: 'large',
+          conversationWidth: 'wide',
+          expectedRevision: current.value.requested.revision,
+        })
+      }
+    })
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+    await expect(page.locator('html')).toHaveAttribute('data-text-size', 'large')
+    await expect(page.locator('html')).toHaveAttribute('data-conversation-width', 'wide')
+
+    await page.evaluate(() => {
+      Reflect.set(globalThis, 'pactEmptyStateFlashes', 0)
+      Reflect.set(globalThis, 'pactAppearanceMutations', [])
+      const observer = new MutationObserver(() => {
+        const text = document.body.textContent ?? ''
+        if (text.includes('Start with a project') || text.includes('从项目开始')) {
+          const prev = Number(Reflect.get(globalThis, 'pactEmptyStateFlashes') ?? 0)
+          Reflect.set(globalThis, 'pactEmptyStateFlashes', prev + 1)
+        }
+      })
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+      Reflect.set(globalThis, 'pactEmptyObserver', observer)
+
+      const rootObserver = new MutationObserver((records) => {
+        const list = Reflect.get(globalThis, 'pactAppearanceMutations')
+        if (!Array.isArray(list)) return
+        for (const rec of records) {
+          if (rec.attributeName) {
+            list.push(
+              `${rec.attributeName}=${document.documentElement.getAttribute(rec.attributeName) ?? ''}`,
+            )
+          }
+        }
+      })
+      rootObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: [
+          'data-material',
+          'data-theme',
+          'data-text-size',
+          'data-conversation-width',
+          'style',
+        ],
+      })
+      Reflect.set(globalThis, 'pactRootAppearanceObserver', rootObserver)
+    })
+
+    // en: Warm 0ms Local -> Remote -> Local (SHGWF268 stays connected throughout)
+    await remoteSessionBtn.click()
+    await expect(
+      page.getByText('Remote peer session message hydrated over E2EE.', { exact: true }),
+    ).toBeVisible({ timeout: 20_000 })
+    await expect(remoteSessionBtn).toHaveAttribute('aria-current', 'page')
+    await expect(remotePeerRow).toHaveAttribute('data-remote-connection-state', 'connected')
+    await page.screenshot({ path: test.info().outputPath('e2e-warm-en-remote.png') })
+
+    await page.getByRole('button', { name: 'Local Work Session', exact: true }).click()
+    await expect(
+      page.getByRole('button', { name: 'Local Work Session', exact: true }),
+    ).toHaveAttribute('aria-current', 'page')
+    await expect(remotePeerRow).toHaveAttribute('data-remote-connection-state', 'connected')
+
+    // zh-Hans: Explicit disconnect -> cold E2EE reconnect Local -> Remote -> Local (remains warm on return)
+    const remoteHostId = peerHost.getStatus().hostDeviceId
+    if (!remoteHostId) throw new Error('Expected remote peer hostDeviceId')
+    await page.evaluate(async (hostId) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      await bridge.disconnectRemoteHost!({ deviceId: hostId })
+      await bridge.updateLocaleSettings({ preference: 'zh-Hans' })
+    }, remoteHostId)
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hans')
+    await expect(remotePeerRow).toHaveAttribute('data-remote-connection-state', 'disconnected')
+
+    await remoteSessionBtn.click()
+    await expect(
+      page.getByText('Remote peer session message hydrated over E2EE.', { exact: true }),
+    ).toBeVisible({ timeout: 20_000 })
+    await expect(remoteSessionBtn).toHaveAttribute('aria-current', 'page')
+    await expect(remotePeerRow).toHaveAttribute('data-remote-connection-state', 'connected')
+    await page.screenshot({ path: test.info().outputPath('e2e-warm-zh-remote.png') })
+
+    await page.getByRole('button', { name: 'Local Work Session', exact: true }).click()
+    await expect(
+      page.getByRole('button', { name: 'Local Work Session', exact: true }),
+    ).toHaveAttribute('aria-current', 'page')
+    await expect(remotePeerRow).toHaveAttribute('data-remote-connection-state', 'connected')
+    await page.screenshot({ path: test.info().outputPath('e2e-warm-zh-local.png') })
+
+    const { emptyStateFlashes, appearanceMutations } = await page.evaluate(() => {
+      const observer = Reflect.get(globalThis, 'pactEmptyObserver')
+      if (observer instanceof MutationObserver) observer.disconnect()
+      const rootObserver = Reflect.get(globalThis, 'pactRootAppearanceObserver')
+      if (rootObserver instanceof MutationObserver) rootObserver.disconnect()
+      const rawMutations = Reflect.get(globalThis, 'pactAppearanceMutations')
+      return {
+        emptyStateFlashes: Number(Reflect.get(globalThis, 'pactEmptyStateFlashes') ?? 0),
+        appearanceMutations: Array.isArray(rawMutations) ? rawMutations.map(String) : [],
+      }
+    })
+    expect(emptyStateFlashes).toBe(0)
+    expect(appearanceMutations).toEqual([])
+
+    // Restore en locale before step 5 assertions.
+    await page.evaluate(async () => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      await bridge.updateLocaleSettings({ preference: 'en' })
+    })
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en')
 
     // 5. Disconnecting remote peer updates status cleanly without crashing.
     peerHost.setHostEnabled(false)

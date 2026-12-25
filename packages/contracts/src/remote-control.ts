@@ -19,7 +19,7 @@ import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 /** Relay control-plane wire version (`relay.challenge` / `relay.host_register`), kept in parity with `@pact/remote-relay`. */
 export const REMOTE_RELAY_WIRE_VERSION = 2 as const
 /** End-to-end peer protocol version (`pair.*`, `session.*`, AEAD framing, and RPC/push contracts). */
-export const REMOTE_PROTOCOL_VERSION = 3 as const
+export const REMOTE_PROTOCOL_VERSION = 4 as const
 
 /** Only classify a failed Relay control-plane handshake (`relay.challenge`). */
 export function remoteRelayVersionMismatch(value: unknown): boolean {
@@ -730,6 +730,7 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'session-lead-model.save.request',
   'session.fork.request',
   // Conversation streaming, messaging, collaboration, delegations & native approvals
+  'workspace.deactivate.request',
   'conversation.interests.request',
   'conversation.get.request',
   'conversation.send.request',
@@ -1172,6 +1173,9 @@ export function auditRemoteRpcRequest(
       code: 'FORBIDDEN',
       message: `Remote RPC method "${method}" is not permitted.`,
     }
+  }
+  if (method === 'workspace.deactivate.request') {
+    return { ok: true, payload: {} }
   }
   const basePayload: Record<string, unknown> = rawPayload ? { ...rawPayload } : {}
 

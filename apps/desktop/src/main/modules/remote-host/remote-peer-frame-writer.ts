@@ -380,6 +380,18 @@ export class RemotePeerFrameWriter {
     this.inFlightCancellable.delete(cancelKey)
   }
 
+  /** Cancels every unencrypted queued and in-flight cancellable preview response without closing the AEAD stream. */
+  cancelAllCancellable(): void {
+    if (this.disposed) return
+    const keys = new Set<string>(this.inFlightCancellable.keys())
+    for (const entry of this.queue) {
+      if (entry.cancelKey) keys.add(entry.cancelKey)
+    }
+    for (const key of keys) {
+      this.cancelQueued(key)
+    }
+  }
+
   /**
    * Cancels an unencrypted queued preview response by replacing its multi-megabyte payload with a
    * tiny terminal `TIMEOUT` RPC response (immediately reclaiming queued bytes while allowing older

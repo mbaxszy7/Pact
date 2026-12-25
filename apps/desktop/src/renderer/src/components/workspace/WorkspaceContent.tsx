@@ -332,7 +332,24 @@ function WorkspaceContent({
       </div>
     )
   }
-  if (props.loading && props.projects.length === 0) {
+  const remoteActive = Boolean(props.remoteControl?.isRemoteActive)
+  const activeRemoteHostId = remoteActive ? props.remoteControl?.activeHost?.hostId : undefined
+  const matchingRemoteCatalog =
+    remoteActive &&
+    activeRemoteHostId &&
+    props.remoteControl?.remoteCatalog?.hostId === activeRemoteHostId
+      ? props.remoteControl.remoteCatalog
+      : undefined
+  const catalogLoading = remoteActive
+    ? Boolean(props.remoteControl?.remoteCatalogLoading) ||
+      !matchingRemoteCatalog ||
+      props.remoteControl?.activeHost?.connectionState === 'connecting' ||
+      props.remoteControl?.activeHost?.connectionState === 'reconnecting'
+    : props.loading
+  const hasVisibleProjects = remoteActive
+    ? Boolean(matchingRemoteCatalog?.projects.some((project) => !project.archivedAt))
+    : props.projects.length > 0
+  if (catalogLoading && !hasVisibleProjects) {
     return (
       <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
         <main
@@ -363,6 +380,20 @@ function WorkspaceContent({
           onCreate={() => props.onStartSession(activeProject.id)}
           onRetry={props.onRetrySessions}
         />
+      </ScrollArea>
+    )
+  }
+  if (remoteActive) {
+    return (
+      <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+        <main className="flex min-h-full items-center justify-center px-section">
+          <div className="w-full max-w-[46rem]">
+            <RemoteComposerConnectionNotice
+              activeHost={props.remoteControl?.activeHost}
+              onReconnect={(hostId) => void props.remoteControl?.reconnectHost(hostId)}
+            />
+          </div>
+        </main>
       </ScrollArea>
     )
   }

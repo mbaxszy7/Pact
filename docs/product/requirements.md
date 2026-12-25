@@ -79,7 +79,7 @@ Avoid using `completed`, `accepted`, `ready`, `responded` and `resolved` interch
 
 ## Current capability boundary
 
-Remote control separates relay control-plane framing (`RELAY_WIRE_VERSION = 2`) from peer-to-peer E2EE endpoints (`REMOTE_PROTOCOL_VERSION = 3`). Handshakes reject incompatible versions before a remote request or conversation update can be delivered.
+Remote control separates relay control-plane framing (`RELAY_WIRE_VERSION = 2`) from peer-to-peer E2EE endpoints (`REMOTE_PROTOCOL_VERSION = 4`). Handshakes reject incompatible versions before a remote request or conversation update can be delivered.
 
 The code includes runtime preparation, App and per-Project Session Defaults (with one-click direct creation), Project/Session management (groups and pinning), optional Git worktrees & offline delivery, 1 Lead + Custom Roles & `delegate_role`, streaming, `@file` mentions, Skills, images, Comments, native interactions, recovery/Rebuild, Changes/Undo & uncommitted Git working-tree Diff, external editor launcher, Lead native Fork, side chats (`/btw`, `@Main`), `/plan`/`/review` (with read-only historical `/build` viewing), global FTS5 `Cmd+K` search, integrated `MessagePort` terminals & quick verification scripts, session context/role usage observability, loop circuit breaker, sandboxed rich media & local workspace image preview, `en`/`zh-Hans` localization, and bounded diagnostics.
 

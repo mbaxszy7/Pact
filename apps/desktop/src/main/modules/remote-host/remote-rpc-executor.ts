@@ -3,6 +3,7 @@ import { isAbsolute, relative } from 'node:path'
 
 import type {
   AgentModelCatalog,
+  ConversationPatch,
   RemoteTerminalAccessMode,
   RpcResult,
   RuntimePreparation,
@@ -130,6 +131,8 @@ const BODY_INPUT_IDLE_TTL_MS = 10 * 60_000
 
 export interface RemoteConnectionQuotaState {
   readonly connOwnerKey: string
+  /** Monotonic epoch incremented on workspace deactivation so late in-flight upload completions cannot re-charge quota. */
+  resetEpoch: number
   uploadedBytes: number
   pendingBytes: number
   /** Single authoritative ledger for active/in-flight client images (`clientImageId -> serverImageId? & stagedBytes`). */
@@ -148,6 +151,7 @@ export interface RemoteConnectionQuotaState {
 export function createRemoteConnectionQuotaState(connOwnerKey: string): RemoteConnectionQuotaState {
   return {
     connOwnerKey,
+    resetEpoch: 0,
     uploadedBytes: 0,
     pendingBytes: 0,
     activeClientImages: new Map(),
@@ -155,6 +159,39 @@ export function createRemoteConnectionQuotaState(connOwnerKey: string): RemoteCo
     pendingBodyBegins: new Set(),
     imageOpChains: new Map(),
   }
+}
+
+/**
+ * Resets staged workspace upload ledgers without disturbing in-flight `pendingBytes` / `pendingBodyBegins`
+ * reservations (which are owned and released by each executing RPC's `finally` block).
+ */
+export function resetRemoteConnectionWorkspaceQuota(quota: RemoteConnectionQuotaState): void {
+  quota.resetEpoch += 1
+  quota.uploadedBytes = 0
+  for (const entry of quota.activeClientImages.values()) {
+    entry.released = true
+  }
+  quota.activeClientImages.clear()
+  quota.activeBodyInputs.clear()
+}
+
+const REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS = new Set<string>([
+  'conversation.interests.request',
+  'conversation.image.write.request',
+  'conversation.input.request',
+  'conversation.image.read.request',
+  'project-file.read.request',
+  'project-image.read.request',
+  'project-image.chunk.request',
+  'skill-document.read.request',
+  'provider-usage.refresh.request',
+  'project-scripts.run.request',
+])
+
+export function isRemoteWorkspaceLeaseOrTransientRpc(method: string): boolean {
+  return (
+    method.startsWith('terminal.') || REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS.has(method)
+  )
 }
 
 function enqueueImageOp<T>(
@@ -422,6 +459,99 @@ export function sanitizeConversationPatchTerminalAttachmentsForRemoteWire<T>(pat
   return { ...patch, messages: nextMessages }
 }
 
+const REMOTE_UNINTERESTED_KEEP_FAILURE_KINDS = new Set([
+  'context_limit',
+  'authentication_required',
+  'runtime_incompatible',
+  'agent_process_crash',
+])
+
+/**
+ * Projects a committed `ConversationPatch` for a peer that is NOT currently subscribed to
+ * `patch.sessionId` (including Warm Standby peers viewing a local workspace).
+ * Preserves full `session` sidebar metadata (activity, status, hasUnread, title, worktree),
+ * sequence monotonicity, durable user-send ACKs, and hard-failure run headers while stripping
+ * assistant message bodies and heavy activity payloads before relay transmission.
+ */
+export function projectUninterestedConversationPatchForRemoteWire(
+  patch: ConversationPatch,
+): ConversationPatch {
+  const strippedProjection =
+    Boolean(patch.sessionControlActions?.length) ||
+    patch.queue !== undefined ||
+    Boolean(patch.delegations?.length) ||
+    patch.fanoutBatch !== undefined ||
+    Boolean(patch.terminalPreStartDelegations?.length) ||
+    patch.activities.length > 0 ||
+    patch.activityStates.length > 0 ||
+    patch.comments !== undefined ||
+    patch.nativeContexts !== undefined ||
+    patch.rebuildOperations !== undefined ||
+    Boolean(patch.removedMessageIds?.length) ||
+    patch.rebuildInputRecovery !== undefined ||
+    patch.sessionIssues !== undefined ||
+    patch.collaborationNotification !== undefined ||
+    patch.messages.some((change) => change.message.role !== 'user' || change.mode !== 'metadata') ||
+    patch.runs.some(
+      (run) =>
+        !(
+          run.status === 'failed' &&
+          run.failureKind !== undefined &&
+          REMOTE_UNINTERESTED_KEEP_FAILURE_KINDS.has(run.failureKind)
+        ),
+    )
+
+  const filteredResync = strippedProjection
+    ? {
+        messages: true,
+        drafts: patch.resync?.drafts ?? false,
+        activityRunIds: patch.resync?.activityRunIds ?? [],
+      }
+    : patch.resync
+
+  return {
+    ...(patch.documentProjection ? { documentProjection: patch.documentProjection } : {}),
+    version: patch.version,
+    sessionId: patch.sessionId,
+    observation: patch.observation,
+    session: patch.session,
+    ...(patch.receivedInputIds ? { receivedInputIds: patch.receivedInputIds } : {}),
+    ...(patch.queuedInputIds ? { queuedInputIds: patch.queuedInputIds } : {}),
+    messages: patch.messages
+      .filter((change) => change.message.role === 'user')
+      .map((change) => ({
+        mode: 'metadata' as const,
+        message: change.message,
+        hasComments: change.hasComments,
+      })),
+    runs: patch.runs
+      .filter(
+        (run) =>
+          run.status === 'failed' &&
+          run.failureKind !== undefined &&
+          REMOTE_UNINTERESTED_KEEP_FAILURE_KINDS.has(run.failureKind),
+      )
+      .map(
+        ({
+          failureMessage: _failureMessage,
+          progressSteps: _progressSteps,
+          workspaceChanges: _workspaceChanges,
+          ...run
+        }) => run,
+      ),
+    activities: [],
+    activityStates: [],
+    ...(patch.forkOperation ? { forkOperation: patch.forkOperation } : {}),
+    ...(patch.forkBlocked !== undefined ? { forkBlocked: patch.forkBlocked } : {}),
+    ...(patch.forkOperation && patch.pendingNativeInteractions
+      ? { pendingNativeInteractions: patch.pendingNativeInteractions }
+      : {}),
+    ...(patch.latestRunId ? { latestRunId: patch.latestRunId } : {}),
+    ...(patch.loopBreaker ? { loopBreaker: patch.loopBreaker } : {}),
+    ...(filteredResync ? { resync: filteredResync } : {}),
+  }
+}
+
 export function sanitizeConversationPageTerminalAttachmentsForRemoteWire(value: unknown): unknown {
   if (!value || typeof value !== 'object') return value
   const scope = Reflect.get(value, 'scope')
@@ -642,12 +772,20 @@ export class RemoteRpcExecutor {
     this.remoteImageStreams.dispose()
   }
 
-  async cleanupConnection(connOwnerKey: string): Promise<void> {
-    this.activeTerminalReadsByOwner.delete(connOwnerKey)
+  async releaseWorkspaceLeases(
+    connOwnerKey: string,
+    options?: { readonly disconnect?: boolean | undefined },
+  ): Promise<void> {
+    const disconnect = options?.disconnect === true
+    if (disconnect) {
+      this.activeTerminalReadsByOwner.delete(connOwnerKey)
+    }
     this.remoteImageStreams.revokeForConnection(connOwnerKey)
     this.cancelQueuedProjectFileReads(
       (entry) => entry.connOwnerKey === connOwnerKey,
-      'Remote connection closed before file preview started.',
+      disconnect
+        ? 'Remote connection closed before file preview started.'
+        : 'Remote workspace deactivated before file preview started.',
     )
     for (const entry of this.inFlightProjectImageReads) {
       if (entry.connOwnerKey === connOwnerKey) {
@@ -1081,9 +1219,21 @@ export class RemoteRpcExecutor {
             reservedBeginKey = beginKey
           }
         }
+        const startResetEpoch = quota.resetEpoch
         quota.pendingBytes += chunkBytes
         try {
           const res = await this.utilityClient.writeConversationInput(data, quota.connOwnerKey)
+          if (quota.resetEpoch !== startResetEpoch) {
+            if (res.ok && data.type === 'begin') {
+              void this.utilityClient
+                .writeConversationInput(
+                  { type: 'release', sessionId: data.sessionId, inputId: res.value.inputId },
+                  quota.connOwnerKey,
+                )
+                .catch(() => undefined)
+            }
+            return res
+          }
           if (res.ok) {
             const nowMs = Date.now()
             if (data.type === 'begin') {
@@ -1142,6 +1292,7 @@ export class RemoteRpcExecutor {
         if (!parsed.success) return invalid('Invalid conversation image write input.')
         const data = parsed.data
         if (data.type === 'begin') {
+          const startResetEpoch = quota.resetEpoch
           const isNewImageBegin = !quota.activeClientImages.has(data.clientImageId)
           if (isNewImageBegin && quota.activeClientImages.size >= REMOTE_HOST_MAX_UPLOAD_IMAGES) {
             return forbidden('Remote connection image count quota (16) exceeded.')
@@ -1151,6 +1302,17 @@ export class RemoteRpcExecutor {
           }
           try {
             const res = await this.utilityClient.writeConversationImage(data, quota.connOwnerKey)
+            if (quota.resetEpoch !== startResetEpoch) {
+              if (res.ok) {
+                void this.utilityClient
+                  .writeConversationImage(
+                    { type: 'release', sessionId: data.sessionId, imageId: res.value.imageId },
+                    quota.connOwnerKey,
+                  )
+                  .catch(() => undefined)
+              }
+              return res
+            }
             if (res.ok) {
               const existing = quota.activeClientImages.get(data.clientImageId)
               quota.activeClientImages.set(data.clientImageId, {
@@ -1162,12 +1324,15 @@ export class RemoteRpcExecutor {
             }
             return res
           } catch (error) {
-            if (isNewImageBegin) quota.activeClientImages.delete(data.clientImageId)
+            if (isNewImageBegin && quota.resetEpoch === startResetEpoch) {
+              quota.activeClientImages.delete(data.clientImageId)
+            }
             throw error
           }
         }
 
         return enqueueImageOp(quota, data.imageId, async () => {
+          const startResetEpoch = quota.resetEpoch
           const chunkBytes =
             data.type === 'append'
               ? decodedBase64Bytes(data.data)
@@ -1204,6 +1369,10 @@ export class RemoteRpcExecutor {
                 error: { code: 'VALIDATION', message: 'Empty image upload batch.' },
               }
               for (const chunk of data.chunks) {
+                if (quota.resetEpoch !== startResetEpoch) {
+                  lastResult = unavailable('Remote workspace was deactivated.')
+                  break
+                }
                 const stepBytes = decodedBase64Bytes(chunk)
                 // oxlint-disable-next-line no-await-in-loop -- Sequentially commits 32 KiB chunks locally so offset invariants stay strict.
                 const stepRes = await this.utilityClient.writeConversationImage(

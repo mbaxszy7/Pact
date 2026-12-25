@@ -17,8 +17,10 @@ import type {
 import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 
 import {
+  appearanceQueryKeys,
   conversationQueryKeys,
   createRendererQueryClient,
+  defaultSessionSettingsQueryKeys,
   foundationQueryKeys,
   projectCatalogQueryKeys,
   sessionWorkspaceQueryKeys,
@@ -45,7 +47,7 @@ afterEach(() => {
 })
 
 describe('remote host cache isolation and zero-flash switching', () => {
-  it('preserves local sidebar, appInfo, and exact local runtimePreparation while purging remote and host-bound queries', () => {
+  it('preserves local sidebar, appearance, default session settings, appInfo, and exact local runtimePreparation while purging remote and host-bound queries', () => {
     const queryClient = createRendererQueryClient()
     const localPrep = makePreparation(false)
     const remotePrep = makePreparation(false)
@@ -56,9 +58,24 @@ describe('remote host cache isolation and zero-flash switching', () => {
       arch: 'arm64',
       packaged: false,
     }
+    const appearance = {
+      requested: {
+        theme: 'dark',
+        windowMaterial: 'translucent',
+        materialOpacity: 72,
+        textSize: 'large',
+        conversationWidth: 'wide',
+        revision: 2,
+      },
+      effective: { theme: 'dark', windowMaterial: 'translucent', revision: 2 },
+      projectionVersion: 2,
+    }
+    const defaultEditor = { current: { updatedAt: timestamp } }
 
     queryClient.setQueryData(projectCatalogQueryKeys.catalog, { projects: [] })
     queryClient.setQueryData(sessionWorkspaceQueryKeys.catalog, { sessions: [] })
+    queryClient.setQueryData(appearanceQueryKeys.settings, appearance)
+    queryClient.setQueryData(defaultSessionSettingsQueryKeys.editor, defaultEditor)
     queryClient.setQueryData(foundationQueryKeys.appInfo, appInfo)
     queryClient.setQueryData(foundationQueryKeys.runtimePreparation, localPrep)
     queryClient.setQueryData(
@@ -71,6 +88,8 @@ describe('remote host cache isolation and zero-flash switching', () => {
 
     expect(queryClient.getQueryData(projectCatalogQueryKeys.catalog)).toEqual({ projects: [] })
     expect(queryClient.getQueryData(sessionWorkspaceQueryKeys.catalog)).toEqual({ sessions: [] })
+    expect(queryClient.getQueryData(appearanceQueryKeys.settings)).toEqual(appearance)
+    expect(queryClient.getQueryData(defaultSessionSettingsQueryKeys.editor)).toEqual(defaultEditor)
     expect(queryClient.getQueryData(foundationQueryKeys.appInfo)).toEqual(appInfo)
     expect(queryClient.getQueryData(foundationQueryKeys.runtimePreparation)).toEqual(localPrep)
     expect(
@@ -520,5 +539,139 @@ describe('remote host cache isolation and zero-flash switching', () => {
       })
     })
     expect(result.current.remoteCatalog?.sessions.map((s) => s.id)).toEqual([sessionId])
+  })
+
+  it('R12: refreshes remoteCatalog once when a warm-standby host recovers from reconnecting or offline to connected without double-fetching initial expand', async () => {
+    const queryClient = createRendererQueryClient()
+    const hostId = 'b'.repeat(32)
+    const projectId = '33333333-3333-4333-8333-333333333333'
+    const sessionId = '44444444-4444-4444-8444-444444444444'
+    let statusCb: ((status: RemoteControlStatus) => void) | undefined
+
+    const makeStatus = (
+      connectionState: 'connected' | 'reconnecting' | 'offline' | 'disconnected',
+    ): RemoteControlStatus => ({
+      relayConfigured: true,
+      relayUrl: 'wss://relay.example.com/v1',
+      hasRelayToken: false,
+      relayConnected: true,
+      hostEnabled: false,
+      terminalAccess: 'readonly',
+      hostDeviceId: 'a'.repeat(32),
+      hostDeviceName: 'MacBook',
+      hostPlatform: 'darwin',
+      authorizedClients: [],
+      addedHosts: [
+        {
+          hostId,
+          name: 'SHGWF268',
+          platform: 'win32',
+          ed25519PublicKey: 'A'.repeat(43),
+          x25519PublicKey: 'B'.repeat(43),
+          pairedAt: timestamp,
+          connectionState,
+        },
+      ],
+      activeHost: {
+        hostKey: 'local',
+        kind: 'local',
+        hostPlatform: 'darwin',
+        connectionState: 'connected',
+      },
+      sidebarPeerOrder: [],
+    })
+
+    const snapshot: RemoteHostCatalogSnapshot = {
+      hostId,
+      hostName: 'SHGWF268',
+      hostPlatform: 'win32',
+      connectionState: 'connected',
+      projects: [
+        {
+          id: projectId,
+          name: 'RemoteRepo',
+          directoryPath: 'C:\\Work\\RemoteRepo',
+          kind: 'git',
+          createdAt: timestamp,
+        },
+      ],
+      sessions: [
+        {
+          id: sessionId,
+          projectId,
+          title: 'Standby Session',
+          titleSource: 'user',
+          status: 'idle',
+          activity: { state: 'idle' },
+          hasUnread: false,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          settingsRevision: 1,
+          settings: {
+            lead: { agentId: 'claude', model: null, effort: null },
+            roles: [
+              {
+                ...defaultBuiltInAdvisorRole('codex'),
+                definitionRevision: 1,
+              },
+            ],
+          },
+        },
+      ],
+    }
+
+    const readRemoteHostCatalog = vi.fn<NonNullable<DesktopBridge['readRemoteHostCatalog']>>(
+      async () => ({ ok: true, value: snapshot }),
+    )
+    vi.stubGlobal('pact', {
+      getRemoteControlStatus: vi.fn<NonNullable<DesktopBridge['getRemoteControlStatus']>>(
+        async () => ({ ok: true, value: makeStatus('disconnected') }),
+      ),
+      onRemoteControlChanged: vi.fn<NonNullable<DesktopBridge['onRemoteControlChanged']>>((cb) => {
+        statusCb = cb
+        return () => {
+          statusCb = undefined
+        }
+      }),
+      onRemoteHostCatalogChanged: vi.fn<NonNullable<DesktopBridge['onRemoteHostCatalogChanged']>>(
+        () => () => undefined,
+      ),
+      readRemoteHostCatalog,
+    })
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+    const { result } = renderHook(() => useRemoteControl(), { wrapper })
+    await waitFor(() => expect(result.current.hostResolved).toBe(true))
+
+    // Expanding triggers initial load; disconnected -> connected must NOT trigger a duplicate fetch.
+    await act(async () => {
+      await result.current.toggleRemoteHost(hostId)
+    })
+    expect(readRemoteHostCatalog).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      statusCb?.(makeStatus('connected'))
+    })
+    expect(readRemoteHostCatalog).toHaveBeenCalledTimes(1)
+
+    // Warm standby WAN drop (connected -> reconnecting -> connected) refreshes catalog once.
+    act(() => {
+      statusCb?.(makeStatus('reconnecting'))
+    })
+    act(() => {
+      statusCb?.(makeStatus('connected'))
+    })
+    await waitFor(() => expect(readRemoteHostCatalog).toHaveBeenCalledTimes(2))
+
+    // Offline recovery (offline -> connected) also refreshes catalog once.
+    act(() => {
+      statusCb?.(makeStatus('offline'))
+    })
+    act(() => {
+      statusCb?.(makeStatus('connected'))
+    })
+    await waitFor(() => expect(readRemoteHostCatalog).toHaveBeenCalledTimes(3))
   })
 })

@@ -9,6 +9,7 @@ import type {
   RemoteControlStatus,
   RemoteHostCatalogEvent,
   RemoteHostCatalogSnapshot,
+  RemoteHostConnectionState,
   RemoteRelaySettingsInput,
   RemoteTerminalAccessMode,
   RpcResult,
@@ -480,14 +481,21 @@ export interface RemoteControlFlow {
 export function useRemoteControl(options?: {
   readonly onRemoteSessionDeleted?: (hostId: string, sessionId: string, projectId: string) => void
   readonly onRemoteSessionChanged?: (hostId: string, session: CollaborationSession) => void
+  readonly onActiveHostChanged?: (nextHostKey: string, prevHostKey: string) => void
 }): RemoteControlFlow {
   const queryClient = useQueryClient()
   const onRemoteSessionDeletedRef = useRef(options?.onRemoteSessionDeleted)
   const onRemoteSessionChangedRef = useRef(options?.onRemoteSessionChanged)
+  const onActiveHostChangedRef = useRef(options?.onActiveHostChanged)
   useLayoutEffect(() => {
     onRemoteSessionDeletedRef.current = options?.onRemoteSessionDeleted
     onRemoteSessionChangedRef.current = options?.onRemoteSessionChanged
-  }, [options?.onRemoteSessionDeleted, options?.onRemoteSessionChanged])
+    onActiveHostChangedRef.current = options?.onActiveHostChanged
+  }, [
+    options?.onActiveHostChanged,
+    options?.onRemoteSessionChanged,
+    options?.onRemoteSessionDeleted,
+  ])
   const [status, setStatus] = useState<RemoteControlStatus | undefined>(undefined)
   const [hostResolved, setHostResolved] = useState(
     () => typeof window.pact?.getRemoteControlStatus !== 'function',
@@ -555,10 +563,20 @@ export function useRemoteControl(options?: {
   useLayoutEffect(() => {
     activeHostKeyRef.current = activeHostKey
   }, [activeHostKey])
-  const applyStatus = useCallback((next: RemoteControlStatus): void => {
-    activeHostKeyRef.current = next.activeHost.hostKey
-    setStatus(next)
-  }, [])
+  const applyStatus = useCallback(
+    (next: RemoteControlStatus): void => {
+      const nextKey = next.activeHost.hostKey
+      activeHostKeyRef.current = nextKey
+      setStatus(next)
+      if (lastHostKeyRef.current !== nextKey) {
+        const prevKey = lastHostKeyRef.current
+        lastHostKeyRef.current = nextKey
+        clearRendererHostCaches(queryClient)
+        onActiveHostChangedRef.current?.(nextKey, prevKey)
+      }
+    },
+    [queryClient],
+  )
   const getActiveHostKey = useCallback((): string => activeHostKeyRef.current, [])
 
   const reloadRemoteGroupScope = useCallback(
@@ -624,13 +642,6 @@ export function useRemoteControl(options?: {
     },
     [],
   )
-
-  useEffect(() => {
-    if (lastHostKeyRef.current !== activeHostKey) {
-      lastHostKeyRef.current = activeHostKey
-      clearRendererHostCaches(queryClient)
-    }
-  }, [activeHostKey, queryClient])
 
   useEffect(() => {
     let active = true
@@ -841,6 +852,32 @@ export function useRemoteControl(options?: {
       return undefined
     }
   }, [])
+
+  const standbyConnStateRef = useRef<
+    { hostId: string; state: RemoteHostConnectionState | undefined } | undefined
+  >(undefined)
+
+  useEffect(() => {
+    const watchedHostId = expandedRemoteHostId ?? remoteCatalog?.hostId
+    if (!status || !watchedHostId) {
+      standbyConnStateRef.current = undefined
+      return
+    }
+    const nextState = status.addedHosts.find(
+      (host) => host.hostId === watchedHostId,
+    )?.connectionState
+    const prev = standbyConnStateRef.current
+    standbyConnStateRef.current = { hostId: watchedHostId, state: nextState }
+    if (
+      status.activeHost.kind === 'local' &&
+      prev?.hostId === watchedHostId &&
+      (prev.state === 'reconnecting' || prev.state === 'offline') &&
+      nextState === 'connected' &&
+      activeLoadRef.current?.hostId !== watchedHostId
+    ) {
+      void refreshRemoteHostCatalog(watchedHostId)
+    }
+  }, [expandedRemoteHostId, refreshRemoteHostCatalog, remoteCatalog?.hostId, status])
 
   const toggleRemoteHost = useCallback(
     async (hostId: string): Promise<void> => {

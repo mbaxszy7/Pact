@@ -62,7 +62,6 @@ export function registerDesktopModules(
   const externalEditors = createExternalEditorLauncher(utilityClient, {
     launchSlot: nativeLaunchSlot,
   })
-  let activeHostRouter: ActiveHostRouter | undefined
   let conversationRef: ReturnType<typeof registerConversationIpcHandlers> | undefined
   const remoteHostService = userDataDir
     ? new RemoteHostService({
@@ -72,14 +71,9 @@ export function registerDesktopModules(
         onRemoteInterestsChanged: (sessionIds) =>
           conversationRef?.setRemoteInterests(sessionIds) ??
           Promise.resolve({ ok: true, value: { ready: true } }),
-        onActiveHostChangeRequested: (hostId) =>
-          activeHostRouter ? activeHostRouter.activateHost(hostId) : Promise.resolve(false),
-        onHostDisconnectRequested: (hostId) => {
-          activeHostRouter?.disconnectHost(hostId)
-        },
       })
     : undefined
-  activeHostRouter = remoteHostService
+  const activeHostRouter = remoteHostService
     ? new ActiveHostRouter(utilityClient, remoteHostService, {
         onInterestsResyncNeeded: () => {
           void conversationRef?.resyncInterests()
