@@ -94,7 +94,8 @@ describe('pairing code formatting & parsing', () => {
 describe('remote protocol version separation & error codes', () => {
   it('separates relay wire version checks from peer E2EE protocol version checks', () => {
     expect(REMOTE_RELAY_WIRE_VERSION).toBe(2)
-    expect(REMOTE_PROTOCOL_VERSION).toBe(3)
+    expect(REMOTE_PROTOCOL_VERSION).toBe(4)
+    expect(remoteVersionMismatch({ version: 3 })).toBe(true)
     expect(
       remoteRelayVersionMismatch({ type: 'relay.challenge', version: REMOTE_RELAY_WIRE_VERSION }),
     ).toBe(false)
@@ -164,6 +165,7 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     }
 
     const allowedSidebarParity = [
+      'workspace.deactivate.request',
       'session.delete.prepare.request',
       'session.delete.confirm.request',
       'project-session-defaults.get.request',
@@ -180,6 +182,14 @@ describe('auditRemoteRpcRequest & path security guards', () => {
     for (const method of allowedSidebarParity) {
       expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(true)
     }
+
+    expect(
+      auditRemoteRpcRequest(
+        'workspace.deactivate.request',
+        { ownerKey: spoofedOwnerKey, ownerId: spoofedOwnerKey, input: { injected: true } },
+        connOwnerKey,
+      ),
+    ).toEqual({ ok: true, payload: {} })
 
     expect(targetHostKeySchema.safeParse('local').success).toBe(true)
     expect(targetHostKeySchema.safeParse('remote:0123456789abcdef0123456789abcdef').success).toBe(

@@ -23,6 +23,7 @@ export const MAX_REMOTE_IMAGE_SESSIONS = 64
 export interface RemoteImageSession {
   readonly transport: RemoteClientTransport
   readonly connectionEpoch: number
+  readonly workspaceEpoch: number
   readonly sessionId: string
   readonly imageId: string
   phase: 'uploading' | 'failed' | 'sealed'
@@ -57,6 +58,7 @@ export async function flushImageChunks(
   startOffset: number,
   chunks: readonly string[],
   stepTimeoutMs: number | (() => number),
+  signal?: AbortSignal,
 ): Promise<RpcResult<ImageWriteState>> {
   if (chunks.length === 0) {
     return { ok: false, error: { code: 'VALIDATION', message: 'Empty image upload batch.' } }
@@ -74,11 +76,13 @@ export async function flushImageChunks(
           'conversation.image.write.request',
           { input: { type: 'append', sessionId, imageId, offset: startOffset, data: chunks[0]! } },
           timeoutMs,
+          signal,
         )
       : await transport.call(
           'conversation.image.write.request',
           { input: { type: 'append_batch', sessionId, imageId, offset: startOffset, chunks } },
           timeoutMs,
+          signal,
         )
   const checked = parseImageWriteStateReply(res, 'Couldn’t finish uploading this image.')
   if (!checked.ok) return checked
@@ -98,6 +102,7 @@ async function uploadSingleLocalImage(
   filePath: string,
   isEpochAlive: () => boolean,
   onSealedImage: (imageId: string) => void,
+  signal?: AbortSignal,
 ): Promise<RpcResult<ConversationImage>> {
   const ext = extname(filePath).toLowerCase()
   if (!ALLOWED_IMAGE_EXTENSIONS.has(ext)) {
@@ -214,6 +219,7 @@ async function uploadSingleLocalImage(
         },
       },
       beginTimeout,
+      signal,
     )
     const begun = parseImageWriteStateReply(beginRes, 'Couldn’t start adding this image.')
     if (!begun.ok) return begun
@@ -302,6 +308,7 @@ async function uploadSingleLocalImage(
         offset,
         chunks,
         nextStepTimeout,
+        signal,
       )
       if (!appendRes.ok) return appendRes
       if (appendRes.value.offset !== nextOffset || appendRes.value.ready) {
@@ -336,6 +343,7 @@ async function uploadSingleLocalImage(
       'conversation.image.write.request',
       { input: { type: 'seal', sessionId, imageId } },
       sealTimeout,
+      signal,
     )
     const sealed = parseImageWriteStateReply(sealRes, 'Couldn’t attach this image.')
     if (!sealed.ok) {
@@ -381,6 +389,7 @@ export async function uploadLocalImageFiles(
   isEpochAlive: () => boolean,
   onSealedImage: (imageId: string) => void,
   onReleasedImage: (imageId: string) => void,
+  signal?: AbortSignal,
 ): Promise<RpcResult<ConversationImage[]>> {
   if (filePaths.length === 0) return { ok: true, value: [] }
   if (filePaths.length > REMOTE_HOST_MAX_UPLOAD_IMAGES) {
@@ -401,6 +410,7 @@ export async function uploadLocalImageFiles(
       filePaths[index]!,
       isEpochAlive,
       onSealedImage,
+      signal,
     )
     if (!res.ok) {
       if (isEpochAlive()) {

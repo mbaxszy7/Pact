@@ -265,7 +265,6 @@ describe('B-P4 Weak-network (~200ms RTT + injected WAN drops), cross-OS & deploy
       powerSave: { start: () => 1, stop: () => undefined },
     })
 
-    let routerRef: ActiveHostRouter | undefined
     let routedRef: UtilityProcessClient | undefined
     let resyncCount = 0
     const clientService = new RemoteHostService({
@@ -275,16 +274,11 @@ describe('B-P4 Weak-network (~200ms RTT + injected WAN drops), cross-OS & deploy
       hostDeviceName: 'MacBook Air',
       hostPlatform: 'darwin',
       powerSave: { start: () => 1, stop: () => undefined },
-      onActiveHostChangeRequested: (hostId) =>
-        routerRef ? routerRef.activateHost(hostId) : Promise.resolve(),
-      onHostDisconnectRequested: (hostId) => {
-        routerRef?.disconnectHost(hostId)
-      },
     })
-    routerRef = new ActiveHostRouter(clientUtility, clientService, {
+    const routerRef = new ActiveHostRouter(clientUtility, clientService, {
       onInterestsResyncNeeded: () => {
         resyncCount += 1
-        if (routerRef?.isRemoteActive()) {
+        if (routerRef.isRemoteActive()) {
           void routedRef?.setConversationInterests([SESSION_ID]).catch(() => undefined)
         }
       },

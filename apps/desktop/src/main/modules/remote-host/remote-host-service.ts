@@ -23,6 +23,7 @@ import type {
 import type { Spake2ClientSession } from '@pact/remote-relay/crypto'
 
 import {
+  auditRemoteRpcRequest,
   imageReadInputSchema,
   imageReadPartSchema,
   parsePairingCode,
@@ -86,7 +87,10 @@ import {
 } from './remote-peer-frame-writer'
 import {
   createRemoteConnectionQuotaState,
+  isRemoteWorkspaceLeaseOrTransientRpc,
+  projectUninterestedConversationPatchForRemoteWire,
   RemoteRpcExecutor,
+  resetRemoteConnectionWorkspaceQuota,
   sanitizeConversationPageTerminalAttachmentsForRemoteWire,
   sanitizeConversationPatchTerminalAttachmentsForRemoteWire,
   type RemoteConnectionQuotaState,
@@ -196,6 +200,8 @@ interface ActivePeerSession {
   readonly coalescer: RemotePatchCoalescer
   readonly interestedSessionIds: Set<string>
   readonly activeImagePrefetches: Set<string>
+  workspaceEpoch: number
+  pendingDeactivation?: Promise<void> | undefined
   confirmed: boolean
   unconfirmedTimer?: ReturnType<typeof setTimeout> | undefined
   pendingReadinessInvalidation?: RuntimePreparationInvalidatedEvent['agentId'] | 'all' | undefined
@@ -203,6 +209,12 @@ interface ActivePeerSession {
   readinessRetryAttempts?: number | undefined
   inFlightRpcs: number
   latencyMs?: number | undefined
+}
+
+export interface RemoteClientController {
+  activateHost(hostId: string | null): Promise<boolean>
+  disconnectHost(hostId: string): void
+  disconnectAll(): void
 }
 
 export interface RemoteHostServiceOptions {
@@ -216,10 +228,6 @@ export interface RemoteHostServiceOptions {
   readonly onRemoteInterestsChanged?:
     | ((sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>)
     | undefined
-  readonly onActiveHostChangeRequested?:
-    | ((hostId: string | null) => Promise<boolean | void>)
-    | undefined
-  readonly onHostDisconnectRequested?: ((hostId: string) => void) | undefined
 }
 
 /**
@@ -235,10 +243,7 @@ export class RemoteHostService {
   private readonly onRemoteInterestsChanged?:
     | ((sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>)
     | undefined
-  private readonly onActiveHostChangeRequested?:
-    | ((hostId: string | null) => Promise<boolean | void>)
-    | undefined
-  private readonly onHostDisconnectRequested?: ((hostId: string) => void) | undefined
+  private clientController: RemoteClientController | undefined
 
   private readonly listeners = new Set<(status: RemoteControlStatus) => void>()
   private readonly peers = new Map<string, ActivePeerSession>()
@@ -271,7 +276,7 @@ export class RemoteHostService {
   private clientPairing: RemoteClientPairingState | undefined
   private clientPairingWs: WebSocket | undefined
 
-  private activeHostContext: RemoteActiveHostContext
+  private activeWorkspaceHostId: string | null = null
   private unsubscribeConversation: (() => void) | undefined
   private unsubscribeCatalogPush: (() => void) | undefined
   private unsubscribeRuntimePrepInvalidated: (() => void) | undefined
@@ -288,16 +293,8 @@ export class RemoteHostService {
     this.utilityClient = options.utilityClient
     this.powerSave = options.powerSave ?? defaultPowerSave
     this.onRemoteInterestsChanged = options.onRemoteInterestsChanged
-    this.onActiveHostChangeRequested = options.onActiveHostChangeRequested
-    this.onHostDisconnectRequested = options.onHostDisconnectRequested
 
     const snap = this.store.getSnapshot()
-    this.activeHostContext = {
-      hostKey: 'local',
-      kind: 'local',
-      hostPlatform: snap.hostPlatform,
-      connectionState: 'connected',
-    }
 
     this.rpcExecutor = new RemoteRpcExecutor(this.utilityClient, {
       getTerminalAccess: () => this.store.getSnapshot().terminalAccess,
@@ -344,13 +341,22 @@ export class RemoteHostService {
     }
   }
 
+  attachClientController(controller: RemoteClientController | undefined): void {
+    this.clientController = controller
+  }
+
   getConfigRevision(): number {
     return this.configRevision
   }
 
-  setActiveHostContext(next: RemoteActiveHostContext): void {
-    this.activeHostContext = next
-    this.emitStatus()
+  setActiveWorkspaceHostId(
+    hostId: string | null,
+    options?: { readonly suppressEmit?: boolean | undefined },
+  ): void {
+    this.activeWorkspaceHostId = hostId
+    if (!options?.suppressEmit) {
+      this.emitStatus()
+    }
   }
 
   setTransportStatus(
@@ -363,6 +369,7 @@ export class RemoteHostService {
           readonly configRevision?: number | undefined
         }
       | undefined,
+    options?: { readonly suppressEmit?: boolean | undefined },
   ): void {
     this.transportStatus = next
       ? {
@@ -379,7 +386,9 @@ export class RemoteHostService {
       this.clientRelayErrorCode =
         next.relayControlError === 'incompatible_version' ? 'incompatible_version' : undefined
     }
-    this.emitStatus()
+    if (!options?.suppressEmit) {
+      this.emitStatus()
+    }
   }
 
   getStatus(): RemoteControlStatus {
@@ -399,22 +408,35 @@ export class RemoteHostService {
     })
 
     const addedHosts: RemoteAddedHost[] = snap.addedHosts.map((host) => {
-      const isActive =
-        this.activeHostContext.kind === 'remote' && this.activeHostContext.hostId === host.hostId
-      const preview =
-        !isActive && this.transportStatus?.hostId === host.hostId ? this.transportStatus : undefined
-      const connectionState = isActive
-        ? this.activeHostContext.connectionState
-        : preview
-          ? preview.connectionState
-          : 'disconnected'
-      const latencyMs = isActive ? this.activeHostContext.latencyMs : preview?.latencyMs
+      const transport =
+        this.transportStatus?.hostId === host.hostId ? this.transportStatus : undefined
       return {
         ...host,
-        connectionState,
-        ...(latencyMs !== undefined ? { latencyMs } : {}),
+        connectionState: transport ? transport.connectionState : 'disconnected',
+        ...(transport?.latencyMs !== undefined ? { latencyMs: transport.latencyMs } : {}),
       }
     })
+
+    const activeTarget =
+      this.activeWorkspaceHostId !== null
+        ? addedHosts.find((host) => host.hostId === this.activeWorkspaceHostId)
+        : undefined
+    const activeHost: RemoteActiveHostContext = activeTarget
+      ? {
+          hostKey: `remote:${activeTarget.hostId}`,
+          kind: 'remote',
+          hostId: activeTarget.hostId,
+          hostName: activeTarget.name,
+          hostPlatform: activeTarget.platform,
+          connectionState: activeTarget.connectionState ?? 'disconnected',
+          ...(activeTarget.latencyMs !== undefined ? { latencyMs: activeTarget.latencyMs } : {}),
+        }
+      : {
+          hostKey: 'local',
+          kind: 'local',
+          hostPlatform: snap.hostPlatform,
+          connectionState: 'connected',
+        }
 
     const activePairing: RemotePairingSessionState | undefined = this.activePairing
       ? {
@@ -455,7 +477,7 @@ export class RemoteHostService {
       ...(this.clientPairing ? { clientPairing: this.clientPairing } : {}),
       authorizedClients,
       addedHosts,
-      activeHost: this.activeHostContext,
+      activeHost,
       sidebarPeerOrder: [...snap.sidebarPeerOrder],
     }
   }
@@ -523,7 +545,7 @@ export class RemoteHostService {
     this.invalidateActivePairingOnDisconnect('relay_disconnected')
     this.cancelClientPairingInternal()
     this.disconnectHostRelay(true)
-    await this.onActiveHostChangeRequested?.(null)
+    this.clientController?.disconnectAll()
     if (
       this.disposed ||
       probeSeq !== this.saveProbeSeq ||
@@ -564,7 +586,7 @@ export class RemoteHostService {
     this.cancelPairingInternal(false)
     this.cancelClientPairingInternal()
     this.disconnectHostRelay(true)
-    void this.onActiveHostChangeRequested?.(null)
+    this.clientController?.disconnectAll()
     this.hostRelayErrorCode = undefined
     this.clientRelayErrorCode = undefined
     this.haltReconnect = false
@@ -1206,27 +1228,13 @@ export class RemoteHostService {
   }
 
   async disconnectHost(hostId: string): Promise<RpcResult<RemoteControlStatus>> {
-    if (this.onHostDisconnectRequested) {
-      this.onHostDisconnectRequested(hostId)
-    } else if (
-      this.activeHostContext.kind === 'remote' &&
-      this.activeHostContext.hostId === hostId
-    ) {
-      await this.onActiveHostChangeRequested?.(null)
-    }
+    this.clientController?.disconnectHost(hostId)
     this.emitStatus()
     return { ok: true, value: this.getStatus() }
   }
 
   async removeHost(hostId: string): Promise<RpcResult<RemoteControlStatus>> {
-    if (this.onHostDisconnectRequested) {
-      this.onHostDisconnectRequested(hostId)
-    } else if (
-      this.activeHostContext.kind === 'remote' &&
-      this.activeHostContext.hostId === hostId
-    ) {
-      await this.onActiveHostChangeRequested?.(null)
-    }
+    this.clientController?.disconnectHost(hostId)
     const outcome = this.store.removeAddedHost(hostId)
     this.emitStatus()
     if (!outcome.persisted) {
@@ -1242,9 +1250,11 @@ export class RemoteHostService {
   }
 
   async activateHost(hostId: string | null): Promise<RpcResult<RemoteControlStatus>> {
-    const outcome = await this.onActiveHostChangeRequested?.(hostId)
+    const outcome = this.clientController
+      ? await this.clientController.activateHost(hostId)
+      : hostId === null
     this.emitStatus()
-    if (outcome === false) {
+    if (!outcome) {
       return {
         ok: false,
         error: { code: 'CONFLICT', message: 'Host switch was superseded or host is unavailable.' },
@@ -1955,6 +1965,7 @@ export class RemoteHostService {
       }),
       interestedSessionIds: new Set<string>(),
       activeImagePrefetches: new Set<string>(),
+      workspaceEpoch: 0,
       confirmed: false,
       inFlightRpcs: 0,
     }
@@ -2054,7 +2065,8 @@ export class RemoteHostService {
     // Reject immediately if a preceding readiness flush or teardown already detached this peer
     // so a torn-down connection owner can never re-admit new RPCs or Usage/input resources.
     if (this.peers.get(peer.peerId) !== peer || !peer.confirmed) return
-    if (peer.inFlightRpcs >= MAX_CONCURRENT_PEER_RPCS) {
+    const isDeactivate = method === 'workspace.deactivate.request'
+    if (!isDeactivate && peer.inFlightRpcs >= MAX_CONCURRENT_PEER_RPCS) {
       this.sendEncryptedToPeer(peer.peerId, {
         kind: 'rpc.response',
         requestId,
@@ -2066,13 +2078,54 @@ export class RemoteHostService {
       })
       return
     }
-    const { cancelKeyToAbort, responseCancelKey } = resolvePreviewCancelAction(method, payload)
-    if (cancelKeyToAbort) peer.frameWriter.cancelQueued(cancelKeyToAbort)
-    if (responseCancelKey) peer.frameWriter.registerCancellable(responseCancelKey)
     peer.inFlightRpcs += 1
+    let responseCancelKey: string | undefined
+    let execWorkspaceEpoch = peer.workspaceEpoch
     let result: RpcResult<unknown>
     try {
-      result = await this.rpcExecutor.execute(method, payload, peer.quota)
+      if (isDeactivate) {
+        const audited = auditRemoteRpcRequest(method, payload, peer.quota.connOwnerKey)
+        if (!audited.ok) {
+          result = {
+            ok: false,
+            error: {
+              code: audited.code === 'FORBIDDEN' ? 'PERMISSION_DENIED' : 'VALIDATION',
+              message: audited.message,
+            },
+          }
+        } else {
+          await this.releasePeerWorkspace(peer, { disconnect: false })
+          result = { ok: true, value: { ready: true } }
+        }
+      } else {
+        const arrivalWorkspaceEpoch = peer.workspaceEpoch
+        while (peer.pendingDeactivation) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Causal barrier drains chained workspace deactivations.
+          await peer.pendingDeactivation
+          if (this.peers.get(peer.peerId) !== peer || !peer.confirmed) return
+        }
+        if (
+          peer.workspaceEpoch !== arrivalWorkspaceEpoch &&
+          isRemoteWorkspaceLeaseOrTransientRpc(method)
+        ) {
+          result = {
+            ok: false,
+            error: {
+              code: 'RUNTIME_UNAVAILABLE',
+              message: 'Remote workspace was deactivated.',
+            },
+          }
+        } else {
+          const cancelAction = resolvePreviewCancelAction(method, payload)
+          if (cancelAction.cancelKeyToAbort) {
+            peer.frameWriter.cancelQueued(cancelAction.cancelKeyToAbort)
+          }
+          responseCancelKey = cancelAction.responseCancelKey
+          if (responseCancelKey) peer.frameWriter.registerCancellable(responseCancelKey)
+          execWorkspaceEpoch = peer.workspaceEpoch
+          result = await this.rpcExecutor.execute(method, payload, peer.quota)
+        }
+      }
     } finally {
       peer.inFlightRpcs -= 1
     }
@@ -2084,7 +2137,10 @@ export class RemoteHostService {
         { kind: 'rpc.response', requestId, ok: true, value: responseValue },
         responseCancelKey,
       )
-      if (method === 'conversation.image.read.request') {
+      if (
+        method === 'conversation.image.read.request' &&
+        peer.workspaceEpoch === execWorkspaceEpoch
+      ) {
         const rawImageInput =
           payload && payload['input'] !== undefined
             ? payload['input']
@@ -2140,10 +2196,17 @@ export class RemoteHostService {
   private broadcastConversationPatch(patch: ConversationPatch, progress: boolean): void {
     if (this.peers.size === 0) return
     const wirePatch = sanitizeConversationPatchForRemoteWire(patch)
+    let projectedUninterested: ConversationPatch | undefined
     for (const peer of this.peers.values()) {
       if (!peer.confirmed) continue
-      if (progress && !peer.interestedSessionIds.has(patch.sessionId)) continue
-      peer.coalescer.enqueue(wirePatch, progress)
+      const interested = peer.interestedSessionIds.has(patch.sessionId)
+      if (progress && !interested) continue
+      if (interested) {
+        peer.coalescer.enqueue(wirePatch, progress)
+      } else {
+        projectedUninterested ??= projectUninterestedConversationPatchForRemoteWire(wirePatch)
+        peer.coalescer.enqueue(projectedUninterested, false)
+      }
     }
   }
 
@@ -2247,6 +2310,7 @@ export class RemoteHostService {
     const key = `${sessionId}:${firstPart.imageId}`
     if (peer.activeImagePrefetches.has(key) || peer.activeImagePrefetches.size >= 2) return
     peer.activeImagePrefetches.add(key)
+    const startWorkspaceEpoch = peer.workspaceEpoch
 
     try {
       let nextOffset = firstPart.nextOffset
@@ -2278,6 +2342,7 @@ export class RemoteHostService {
       while (
         !this.disposed &&
         this.peers.get(peer.peerId) === peer &&
+        peer.workspaceEpoch === startWorkspaceEpoch &&
         nextOffset < firstPart.totalBytes
       ) {
         if ((this.hostWs?.bufferedAmount ?? 0) > REMOTE_OUTBOUND_BUFFER_MAX_BYTES) {
@@ -2287,6 +2352,7 @@ export class RemoteHostService {
           if (
             this.disposed ||
             this.peers.get(peer.peerId) !== peer ||
+            peer.workspaceEpoch !== startWorkspaceEpoch ||
             (this.hostWs?.bufferedAmount ?? 0) > REMOTE_OUTBOUND_BUFFER_MAX_BYTES
           ) {
             return
@@ -2303,7 +2369,13 @@ export class RemoteHostService {
           },
           peer.connOwnerKey,
         )
-        if (this.disposed || this.peers.get(peer.peerId) !== peer) return
+        if (
+          this.disposed ||
+          this.peers.get(peer.peerId) !== peer ||
+          peer.workspaceEpoch !== startWorkspaceEpoch
+        ) {
+          return
+        }
         if (!partResult.ok) return
 
         const bytes = Buffer.from(partResult.value.data, 'base64')
@@ -2332,6 +2404,35 @@ export class RemoteHostService {
     }
   }
 
+  private releasePeerWorkspace(
+    peer: ActivePeerSession,
+    options: { readonly disconnect: boolean },
+  ): Promise<void> {
+    peer.workspaceEpoch += 1
+    peer.interestedSessionIds.clear()
+    this.remoteInterestsByOwner.delete(peer.connOwnerKey)
+    resetRemoteConnectionWorkspaceQuota(peer.quota)
+    if (!options.disconnect) {
+      peer.frameWriter.cancelAllCancellable()
+    }
+    const prev = peer.pendingDeactivation ?? Promise.resolve()
+    const run = prev
+      .catch(() => undefined)
+      .then(() =>
+        this.rpcExecutor.releaseWorkspaceLeases(peer.connOwnerKey, {
+          disconnect: options.disconnect,
+        }),
+      )
+      .catch(() => undefined)
+    const tracked = run.finally(() => {
+      if (peer.pendingDeactivation === tracked) {
+        peer.pendingDeactivation = undefined
+      }
+    })
+    peer.pendingDeactivation = tracked
+    return tracked
+  }
+
   private teardownPeer(peerId: string): void {
     const peer = this.peers.get(peerId)
     if (!peer) return
@@ -2345,8 +2446,7 @@ export class RemoteHostService {
     peer.coalescer.dispose()
     peer.frameWriter?.dispose()
     peer.reassembler.clear()
-    this.remoteInterestsByOwner.delete(peer.connOwnerKey)
-    void this.rpcExecutor.cleanupConnection(peer.connOwnerKey)
+    void this.releasePeerWorkspace(peer, { disconnect: true })
     this.updatePowerSaveState()
   }
 

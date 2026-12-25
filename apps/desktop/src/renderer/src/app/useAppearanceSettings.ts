@@ -94,36 +94,39 @@ export function useAppearanceSettings(): AppearanceSettingsFlow {
       }
     : undefined
 
+  const theme = settings?.theme
   useEffect(() => {
-    const theme = settings?.theme ?? 'system'
+    if (!theme) return
     if (theme === 'system') delete document.documentElement.dataset.theme
     else document.documentElement.dataset.theme = theme
-  }, [settings?.theme])
+  }, [theme])
 
+  const textSize = settings?.textSize
+  const conversationWidth = settings?.conversationWidth
   useEffect(() => {
+    if (!textSize || !conversationWidth) return
     const root = document.documentElement
-    const textSize = settings?.textSize ?? 'default'
     if (textSize === 'default') delete root.dataset.textSize
     else root.dataset.textSize = textSize
-    const conversationWidth = settings?.conversationWidth ?? 'standard'
     if (conversationWidth === 'standard') delete root.dataset.conversationWidth
     else root.dataset.conversationWidth = conversationWidth
-  }, [settings?.textSize, settings?.conversationWidth])
+  }, [textSize, conversationWidth])
 
+  const effectiveMaterial = snapshot?.effective.windowMaterial
+  const effectiveOpacity = settings?.materialOpacity
   useEffect(() => {
+    if (!effectiveMaterial || effectiveOpacity === undefined) return
     const root = document.documentElement
-    const material = snapshot?.effective.windowMaterial ?? 'solid'
-    root.dataset.material = material
-    const opacity = settings?.materialOpacity ?? 85
+    root.dataset.material = effectiveMaterial
     const coverage =
-      (opacity - MATERIAL_OPACITY_MIN) / (MATERIAL_OPACITY_MAX - MATERIAL_OPACITY_MIN)
+      (effectiveOpacity - MATERIAL_OPACITY_MIN) / (MATERIAL_OPACITY_MAX - MATERIAL_OPACITY_MIN)
     const alpha = (minimum: number, maximum: number): string =>
       `${Math.round((minimum + coverage * (maximum - minimum)) * 1000) / 1000}`
     root.style.setProperty('--pact-material-navigation-alpha', alpha(0.55, 0.9))
     root.style.setProperty('--pact-material-chat-alpha', alpha(0.72, 0.97))
     root.style.setProperty('--pact-material-code-alpha', alpha(0.94, 0.99))
     root.style.setProperty('--pact-material-message-alpha', alpha(0.86, 0.96))
-  }, [settings?.materialOpacity, snapshot?.effective.windowMaterial])
+  }, [effectiveMaterial, effectiveOpacity])
 
   const acceptSnapshot = (next: AppearanceSnapshot): void => {
     queryClient.setQueryData<AppearanceSnapshot>(appearanceQueryKeys.settings, (previous) =>

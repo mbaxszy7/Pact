@@ -312,6 +312,7 @@ const READY_ACK_VALIDATOR: ResponseValidator = {
 
 const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
   'native-input.read.request': nativeInteractionDetailsSchema,
+  'workspace.deactivate.request': READY_ACK_VALIDATOR,
   'conversation.interests.request': READY_ACK_VALIDATOR,
   'conversation.image.read.request': imageReadPartSchema,
   'project-image.read.request': remoteProjectImageWireSchema,
@@ -742,6 +743,15 @@ export class RemoteClientTransport {
       })
       signal?.addEventListener('abort', onAbort, { once: true })
     })
+  }
+
+  /**
+   * Releases transient workspace buffers (queued upload pacing waiters and prefetched original
+   * image RAM) when returning to a local workspace while keeping the E2EE transport warm.
+   */
+  clearWorkspaceBuffers(): void {
+    this.cancelUploadPacing()
+    this.imageCache.clear()
   }
 
   dispose(): void {
