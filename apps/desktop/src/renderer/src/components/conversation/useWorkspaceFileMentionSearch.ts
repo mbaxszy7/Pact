@@ -1,7 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 
-import type { WorkspaceFileSearchHit } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
+
+import {
+  REMOTE_RPC_TIMEOUT_MS,
+  WORKSPACE_FILE_MENTION_MAX_RESULTS,
+  type WorkspaceFileSearchHit,
+} from '@pact/contracts'
 
 import type { ComposerEditorHandle } from './ComposerEditor'
 import type { MentionQuery } from './conversation-view-helpers'
@@ -17,25 +22,48 @@ import {
 
 const FILE_MENTION_DEBOUNCE_MS = 120
 const FILE_MENTION_TIMEOUT_MS = 3_000
-const FILE_MENTION_MAX_RESULTS = 12
+export const INLINE_FILE_MENTION_MAX_RESULTS = 6
 const MAX_MRU_SESSIONS = 16
 const MAX_MRU_FILES_PER_SESSION = 20
 const EMPTY_FILE_HITS: readonly WorkspaceFileSearchHit[] = []
 
+const FILES_CATEGORY_KEYWORDS = ['file', 'files', 'path', 'paths', '文件', '路径'] as const
+
+export function matchesFilesCategoryQuery(rawQuery: string): boolean {
+  const query = rawQuery.trim().toLowerCase()
+  if (!query) return true
+  return FILES_CATEGORY_KEYWORDS.some(
+    (keyword) => keyword.startsWith(query) || (query.length >= 2 && keyword.includes(query)),
+  )
+}
+
 const recentFilesBySession = new Map<string, string[]>()
 
+export function clearWorkspaceFileMentionCache(): void {
+  recentFilesBySession.clear()
+}
+
+function mruSessionKey(hostKey: string, sessionId: string): string {
+  return `${hostKey}:${sessionId}`
+}
+
 /** Records a recently viewed or cited relative path for zero-query `@` prioritization. */
-export function recordWorkspaceRecentFile(sessionId: string | undefined, rawPath: string): void {
+export function recordWorkspaceRecentFile(
+  sessionId: string | undefined,
+  rawPath: string,
+  hostKey = 'local',
+): void {
   if (!sessionId) return
   const normalized = rawPath.replaceAll('\\', '/').replace(/^\.\//u, '').trim()
   if (!normalized) return
-  const existing = recentFilesBySession.get(sessionId) ?? []
+  const key = mruSessionKey(hostKey, sessionId)
+  const existing = recentFilesBySession.get(key) ?? []
   const next = [normalized, ...existing.filter((item) => item !== normalized)].slice(
     0,
     MAX_MRU_FILES_PER_SESSION,
   )
-  recentFilesBySession.delete(sessionId)
-  recentFilesBySession.set(sessionId, next)
+  recentFilesBySession.delete(key)
+  recentFilesBySession.set(key, next)
   while (recentFilesBySession.size > MAX_MRU_SESSIONS) {
     const oldest = recentFilesBySession.keys().next().value
     if (oldest === undefined) break
@@ -43,9 +71,12 @@ export function recordWorkspaceRecentFile(sessionId: string | undefined, rawPath
   }
 }
 
-function getWorkspaceRecentFiles(sessionId: string | undefined): readonly string[] {
+function getWorkspaceRecentFiles(
+  hostKey: string,
+  sessionId: string | undefined,
+): readonly string[] {
   if (!sessionId) return []
-  return recentFilesBySession.get(sessionId) ?? []
+  return recentFilesBySession.get(mruSessionKey(hostKey, sessionId)) ?? []
 }
 
 export interface WorkspaceFileMentionSearchState {
@@ -54,46 +85,82 @@ export interface WorkspaceFileMentionSearchState {
   /** True while debouncing or fetching a newer query: retains prior hits dimmed to prevent flicker. */
   readonly stale: boolean
   readonly settled: boolean
+  readonly failed: boolean
+  readonly retry: () => void
 }
 
 /**
  * Anti-flicker workspace file search state machine for the Composer `@` popover:
  * - Zero subscriptions and zero IPC while closed.
- * - Immediate fetch on empty query (`@`), 120ms debounce while typing.
+ * - Immediate fetch on empty query, 120ms debounce while typing.
  * - Retains last settled hits while debouncing/loading (`stale = true`) to prevent layout jump.
- * - Enforces a 3s timeout and monotonic sequence fence so stale responses never overwrite state.
+ * - Host-scoped MRU & timeout (3s local / 18s remote) + explicit retryable failure state.
  */
 export function useWorkspaceFileMentionSearch(input: {
   readonly open: boolean
+  readonly hostKey?: string | undefined
   readonly projectId: string | undefined
   readonly sessionId: string | undefined
   readonly query: string
+  readonly limit?: number | undefined
 }): WorkspaceFileMentionSearchState {
-  const { open, projectId, sessionId, query } = input
+  const { open, hostKey = 'local', projectId, sessionId, query, limit } = input
+  const timeoutMs = hostKey.startsWith('remote:')
+    ? REMOTE_RPC_TIMEOUT_MS.read
+    : FILE_MENTION_TIMEOUT_MS
+  const maxResults = Math.min(
+    WORKSPACE_FILE_MENTION_MAX_RESULTS,
+    Math.max(1, limit ?? WORKSPACE_FILE_MENTION_MAX_RESULTS),
+  )
+  const [openCycle, setOpenCycle] = useState(0)
+  const [prevOpen, setPrevOpen] = useState(open)
+  if (prevOpen !== open) {
+    setPrevOpen(open)
+    if (open) setOpenCycle((value) => value + 1)
+  }
+  const [retryNonce, setRetryNonce] = useState(0)
+  const retryImmediateRef = useRef(false)
   const [state, setState] = useState<{
     readonly scopeKey: string
     readonly settledQuery: string | undefined
     readonly hits: readonly WorkspaceFileSearchHit[]
     readonly loading: boolean
+    readonly failed: boolean
   }>({
     scopeKey: '',
     settledQuery: undefined,
     hits: [],
     loading: false,
+    failed: false,
   })
   const requestSeqRef = useRef(0)
-  const scopeKey = `${projectId ?? ''}:${sessionId ?? ''}`
+  const trimmed = query.trim()
+  const scopeKey = `${hostKey}:${projectId ?? ''}:${sessionId ?? ''}:${maxResults}:${openCycle}`
   const bridgeAvailable =
     typeof window !== 'undefined' && typeof window.pact?.searchWorkspaceFiles === 'function'
+
+  const retry = useCallback((): void => {
+    retryImmediateRef.current = true
+    setState((current) => ({
+      scopeKey,
+      settledQuery: current.scopeKey === scopeKey ? current.settledQuery : undefined,
+      hits: [],
+      loading: true,
+      failed: false,
+    }))
+    setRetryNonce((value) => value + 1)
+  }, [scopeKey])
 
   useEffect(() => {
     if (!open || !projectId || !bridgeAvailable) {
       requestSeqRef.current += 1
+      retryImmediateRef.current = false
       return undefined
     }
     let cancelled = false
-    const trimmed = query.trim()
-    const delayMs = trimmed.length === 0 ? 0 : FILE_MENTION_DEBOUNCE_MS
+    const immediate = trimmed.length === 0 || (retryNonce > 0 && retryImmediateRef.current)
+    retryImmediateRef.current = false
+    const delayMs = immediate ? 0 : FILE_MENTION_DEBOUNCE_MS
     let timeoutId: number | undefined
 
     const run = async (): Promise<void> => {
@@ -103,6 +170,7 @@ export function useWorkspaceFileMentionSearch(input: {
         settledQuery: current.scopeKey === scopeKey ? current.settledQuery : undefined,
         hits: current.scopeKey === scopeKey ? current.hits : [],
         loading: true,
+        failed: false,
       }))
       timeoutId = window.setTimeout(() => {
         if (cancelled || requestSeqRef.current !== seq) return
@@ -112,15 +180,16 @@ export function useWorkspaceFileMentionSearch(input: {
           settledQuery: trimmed,
           hits: [],
           loading: false,
+          failed: true,
         })
-      }, FILE_MENTION_TIMEOUT_MS)
+      }, timeoutMs)
 
       try {
         const result = await window.pact.searchWorkspaceFiles?.({
           projectId,
           ...(sessionId ? { activeSessionId: sessionId } : {}),
           query: trimmed,
-          limit: FILE_MENTION_MAX_RESULTS,
+          limit: maxResults,
         })
         if (cancelled || requestSeqRef.current !== seq) return
         if (result?.ok) {
@@ -129,6 +198,7 @@ export function useWorkspaceFileMentionSearch(input: {
             settledQuery: trimmed,
             hits: result.value.hits,
             loading: false,
+            failed: false,
           })
         } else {
           setState({
@@ -136,6 +206,7 @@ export function useWorkspaceFileMentionSearch(input: {
             settledQuery: trimmed,
             hits: [],
             loading: false,
+            failed: true,
           })
         }
       } catch {
@@ -145,6 +216,7 @@ export function useWorkspaceFileMentionSearch(input: {
           settledQuery: trimmed,
           hits: [],
           loading: false,
+          failed: true,
         })
       } finally {
         if (timeoutId !== undefined) window.clearTimeout(timeoutId)
@@ -169,9 +241,18 @@ export function useWorkspaceFileMentionSearch(input: {
       window.clearTimeout(debounceId)
       if (timeoutId !== undefined) window.clearTimeout(timeoutId)
     }
-  }, [open, projectId, sessionId, query, scopeKey, bridgeAvailable])
+  }, [
+    open,
+    projectId,
+    sessionId,
+    trimmed,
+    scopeKey,
+    bridgeAvailable,
+    maxResults,
+    timeoutMs,
+    retryNonce,
+  ])
 
-  const trimmed = query.trim()
   const aligned = open && Boolean(projectId) && bridgeAvailable && state.scopeKey === scopeKey
   const settled = aligned && state.settledQuery === trimmed && !state.loading
   const loading =
@@ -179,11 +260,12 @@ export function useWorkspaceFileMentionSearch(input: {
     Boolean(projectId) &&
     bridgeAvailable &&
     (!aligned || state.loading || state.settledQuery !== trimmed)
+  const failed = settled && state.failed
   const rawHits = aligned ? state.hits : EMPTY_FILE_HITS
 
   const hits = useMemo(() => {
     if (!aligned || trimmed.length > 0 || rawHits.length === 0) return rawHits
-    const recent = getWorkspaceRecentFiles(sessionId)
+    const recent = getWorkspaceRecentFiles(hostKey, sessionId)
     if (recent.length === 0) return rawHits
     const recentRank = new Map(recent.map((path, index) => [path, index]))
     return [...rawHits].toSorted((a, b) => {
@@ -195,17 +277,20 @@ export function useWorkspaceFileMentionSearch(input: {
       if (aMru !== bMru) return aMru - bMru
       return 0
     })
-  }, [aligned, trimmed, rawHits, sessionId])
+  }, [aligned, trimmed, rawHits, hostKey, sessionId])
 
   return {
     hits,
     loading,
     stale: loading && hits.length > 0,
     settled,
+    failed,
+    retry,
   }
 }
 
 export function useComposerWorkspaceActions(input: {
+  readonly hostKey?: string | undefined
   readonly sessionId: string
   readonly composerRef: RefObject<ComposerEditorHandle | null>
   readonly editorValue: ComposerDocument
@@ -222,6 +307,7 @@ export function useComposerWorkspaceActions(input: {
   readonly triggerMentionButton: () => void
 } {
   const {
+    hostKey = 'local',
     sessionId,
     composerRef,
     editorValue,
@@ -245,7 +331,8 @@ export function useComposerWorkspaceActions(input: {
       existing.length >= MAX_COMPOSER_FILE_MENTIONS
     ) {
       onNotice(t('conversation.mention.limit_reached', { max: MAX_COMPOSER_FILE_MENTIONS }))
-      clearMentionMenu()
+      dismissMentionMenu()
+      composerRef.current?.focus()
       return
     }
     const suffix = current.text.slice(mentionQuery.end)
@@ -259,7 +346,7 @@ export function useComposerWorkspaceActions(input: {
       const cursor = mentionQuery.start + insertion.length
       composerRef.current?.focus()
       composerRef.current?.apply(next, { start: cursor, end: cursor }, edits)
-      recordWorkspaceRecentFile(sessionId, normalized)
+      recordWorkspaceRecentFile(sessionId, normalized, hostKey)
     } catch (editError) {
       composerRef.current?.refuseEdit(
         editError instanceof Error ? editError.message : t('conversation.composer.mention_failed'),

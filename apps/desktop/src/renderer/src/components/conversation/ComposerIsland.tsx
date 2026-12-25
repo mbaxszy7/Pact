@@ -201,6 +201,7 @@ export interface ComposerIslandProps {
   activeSkillId?: string | undefined
   mentionQuery?: MentionQuery | undefined
   mentionMode?: ComposerMentionMode | undefined
+  showFilesEntry?: boolean | undefined
   showConversationsEntry?: boolean | undefined
   filteredMentionOptions: readonly MentionOption[]
   filteredTerminalMentions?: readonly TerminalSummary[] | undefined
@@ -208,12 +209,17 @@ export interface ComposerIslandProps {
   fileMentionsLoading?: boolean | undefined
   fileMentionsStale?: boolean | undefined
   fileMentionsSettled?: boolean | undefined
+  fileMentionsFailed?: boolean | undefined
+  fileSearchQuery?: string | undefined
+  activeFileIndex?: number | undefined
+  mentionedFilePaths?: ReadonlySet<string> | undefined
   conversationSearchQuery?: string | undefined
   conversationCurrentProjectHits?: readonly ConversationMentionHit[] | undefined
   conversationOtherProjectHits?: readonly ConversationMentionHit[] | undefined
   conversationSearchLoading?: boolean | undefined
   conversationSearchStale?: boolean | undefined
   conversationSearchSettled?: boolean | undefined
+  conversationSearchFailed?: boolean | undefined
   activeConversationIndex?: number | undefined
   mentionListOpen: boolean
   mentionListId: string
@@ -255,12 +261,18 @@ export interface ComposerIslandProps {
   onFocusTerminal?: ((terminalId: string) => void) | undefined
   onChooseFileMention?: ((hit: WorkspaceFileSearchHit) => void) | undefined
   onTriggerMention?: (() => void) | undefined
+  onEnterFilesMode?: (() => void) | undefined
+  onExitFilesMode?: (() => void) | undefined
+  onFileSearchQueryChange?: ((value: string) => void) | undefined
+  onActiveFileIndexChange?: ((updater: number | ((index: number) => number)) => void) | undefined
+  onRetryFileSearch?: (() => void) | undefined
   onEnterConversationsMode?: (() => void) | undefined
   onExitConversationsMode?: (() => void) | undefined
   onConversationSearchQueryChange?: ((value: string) => void) | undefined
   onActiveConversationIndexChange?:
     | ((updater: number | ((index: number) => number)) => void)
     | undefined
+  onRetryConversationSearch?: (() => void) | undefined
   onDismissMentionMenu: (options?: { readonly restoreFocus?: boolean }) => void
   onClearMentionQuery: () => void
   onActiveMentionIndexChange: (updater: number | ((index: number) => number)) => void
@@ -325,6 +337,7 @@ export interface ComposerIslandProps {
 }
 
 const EMPTY_FILE_MENTION_HITS: readonly WorkspaceFileSearchHit[] = []
+const EMPTY_MENTIONED_FILE_PATHS: ReadonlySet<string> = new Set()
 const EMPTY_TERMINAL_ATTACHMENTS: readonly ComposerTerminalAttachmentDraft[] = []
 const EMPTY_CONVERSATION_ATTACHMENTS: readonly ComposerConversationAttachmentDraft[] = []
 const EMPTY_CONVERSATION_HITS: readonly ConversationMentionHit[] = []
@@ -466,6 +479,7 @@ function InteractiveComposerIsland({
   activeSkillId,
   mentionQuery,
   mentionMode = 'root',
+  showFilesEntry = false,
   showConversationsEntry = false,
   filteredMentionOptions,
   filteredTerminalMentions = EMPTY_PROJECT_TERMINALS,
@@ -473,12 +487,17 @@ function InteractiveComposerIsland({
   fileMentionsLoading = false,
   fileMentionsStale = false,
   fileMentionsSettled = false,
+  fileMentionsFailed = false,
+  fileSearchQuery = '',
+  activeFileIndex = 0,
+  mentionedFilePaths = EMPTY_MENTIONED_FILE_PATHS,
   conversationSearchQuery = '',
   conversationCurrentProjectHits = EMPTY_CONVERSATION_HITS,
   conversationOtherProjectHits = EMPTY_CONVERSATION_HITS,
   conversationSearchLoading = false,
   conversationSearchStale = false,
   conversationSearchSettled = false,
+  conversationSearchFailed = false,
   activeConversationIndex = 0,
   mentionListOpen,
   mentionListId,
@@ -514,10 +533,16 @@ function InteractiveComposerIsland({
   onFocusTerminal,
   onChooseFileMention,
   onTriggerMention,
+  onEnterFilesMode,
+  onExitFilesMode,
+  onFileSearchQueryChange,
+  onActiveFileIndexChange,
+  onRetryFileSearch,
   onEnterConversationsMode,
   onExitConversationsMode,
   onConversationSearchQueryChange,
   onActiveConversationIndexChange,
+  onRetryConversationSearch,
   onDismissMentionMenu,
   onClearMentionQuery,
   onActiveMentionIndexChange,
@@ -1578,25 +1603,36 @@ function InteractiveComposerIsland({
                           return
                         }
                       }
-                      const conversationEntryOffset = filteredMentionOptions.length
+                      const inlineQueryNonEmpty = Boolean(mentionQuery?.query.trim())
+                      const inlineFileHits = inlineQueryNonEmpty
+                        ? fileMentionHits
+                        : EMPTY_FILE_MENTION_HITS
+                      const filesEntryOffset = filteredMentionOptions.length
+                      const conversationEntryOffset = filesEntryOffset + (showFilesEntry ? 1 : 0)
                       const terminalStart =
                         conversationEntryOffset + (showConversationsEntry ? 1 : 0)
                       const fileStart = terminalStart + filteredTerminalMentions.length
-                      const totalMentionItems = fileStart + fileMentionHits.length
+                      const totalMentionItems = fileStart + inlineFileHits.length
                       if (mentionQuery && mentionListOpen && mentionMode === 'root') {
                         if (event.key === 'Escape') {
                           event.preventDefault()
                           onDismissMentionMenu()
                           return
                         }
-                        if (
-                          event.key === 'ArrowRight' &&
-                          showConversationsEntry &&
-                          activeMentionIndex === conversationEntryOffset
-                        ) {
-                          event.preventDefault()
-                          onEnterConversationsMode?.()
-                          return
+                        if (event.key === 'ArrowRight') {
+                          if (showFilesEntry && activeMentionIndex === filesEntryOffset) {
+                            event.preventDefault()
+                            onEnterFilesMode?.()
+                            return
+                          }
+                          if (
+                            showConversationsEntry &&
+                            activeMentionIndex === conversationEntryOffset
+                          ) {
+                            event.preventDefault()
+                            onEnterConversationsMode?.()
+                            return
+                          }
                         }
                         if (
                           (event.key === 'ArrowDown' || event.key === 'ArrowUp') &&
@@ -1605,7 +1641,8 @@ function InteractiveComposerIsland({
                           event.preventDefault()
                           const direction = event.key === 'ArrowDown' ? 1 : -1
                           onActiveMentionIndexChange((index) => {
-                            const next = (index + direction + totalMentionItems) % totalMentionItems
+                            const base = Math.min(index, totalMentionItems - 1)
+                            const next = (base + direction + totalMentionItems) % totalMentionItems
                             window.requestAnimationFrame(() => {
                               const el = mentionMenuRef.current?.querySelector<HTMLElement>(
                                 `[data-mention-index="${next}"]`,
@@ -1622,9 +1659,11 @@ function InteractiveComposerIsland({
                           totalMentionItems > 0
                         ) {
                           event.preventDefault()
-                          if (activeMentionIndex < conversationEntryOffset) {
+                          if (activeMentionIndex < filesEntryOffset) {
                             const option = filteredMentionOptions[activeMentionIndex]
                             if (option) onChooseMention(option)
+                          } else if (showFilesEntry && activeMentionIndex === filesEntryOffset) {
+                            onEnterFilesMode?.()
                           } else if (
                             showConversationsEntry &&
                             activeMentionIndex === conversationEntryOffset
@@ -1635,7 +1674,7 @@ function InteractiveComposerIsland({
                               filteredTerminalMentions[activeMentionIndex - terminalStart]
                             if (terminalOption) onChooseTerminalMention?.(terminalOption)
                           } else if (!fileMentionsStale) {
-                            const fileHit = fileMentionHits[activeMentionIndex - fileStart]
+                            const fileHit = inlineFileHits[activeMentionIndex - fileStart]
                             if (fileHit) onChooseFileMention?.(fileHit)
                           }
                           return
@@ -1845,12 +1884,17 @@ function InteractiveComposerIsland({
                     mentionMode={mentionMode}
                     mentionQuery={mentionQuery}
                     filteredMentionOptions={filteredMentionOptions}
+                    showFilesEntry={showFilesEntry}
                     showConversationsEntry={showConversationsEntry}
                     filteredTerminalMentions={filteredTerminalMentions}
                     fileMentionHits={fileMentionHits}
                     fileMentionsLoading={fileMentionsLoading}
                     fileMentionsStale={fileMentionsStale}
                     fileMentionsSettled={fileMentionsSettled}
+                    fileMentionsFailed={fileMentionsFailed}
+                    fileSearchQuery={fileSearchQuery}
+                    activeFileIndex={activeFileIndex}
+                    mentionedFilePaths={mentionedFilePaths}
                     activeMentionIndex={activeMentionIndex}
                     composerTerminals={composerTerminals}
                     composerConversations={composerConversations}
@@ -1860,16 +1904,23 @@ function InteractiveComposerIsland({
                     conversationSearchLoading={conversationSearchLoading}
                     conversationSearchStale={conversationSearchStale}
                     conversationSearchSettled={conversationSearchSettled}
+                    conversationSearchFailed={conversationSearchFailed}
                     activeConversationIndex={activeConversationIndex}
                     onActiveMentionIndexChange={onActiveMentionIndexChange}
+                    onActiveFileIndexChange={onActiveFileIndexChange ?? (() => undefined)}
+                    onFileSearchQueryChange={onFileSearchQueryChange ?? (() => undefined)}
                     onActiveConversationIndexChange={
                       onActiveConversationIndexChange ?? (() => undefined)
                     }
                     onConversationSearchQueryChange={
                       onConversationSearchQueryChange ?? (() => undefined)
                     }
+                    onEnterFilesMode={onEnterFilesMode ?? (() => undefined)}
+                    onExitFilesMode={onExitFilesMode ?? (() => undefined)}
                     onEnterConversationsMode={onEnterConversationsMode ?? (() => undefined)}
                     onExitConversationsMode={onExitConversationsMode ?? (() => undefined)}
+                    onRetryFileSearch={onRetryFileSearch ?? (() => undefined)}
+                    onRetryConversationSearch={onRetryConversationSearch ?? (() => undefined)}
                     onDismissMentionMenu={onDismissMentionMenu}
                     onChooseMention={onChooseMention}
                     onChooseTerminalMention={onChooseTerminalMention}

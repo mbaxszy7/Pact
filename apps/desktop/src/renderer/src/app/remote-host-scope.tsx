@@ -4,6 +4,8 @@ import { createContext, useContext, type ReactNode } from 'react'
 
 import { clearConversationImageCaches } from '../components/conversation/image-client'
 import { clearWorkspaceImageCache } from '../components/conversation/rich-media/WorkspaceImageEmbed'
+import { clearConversationMentionSearchCache } from '../components/conversation/useConversationMentionSearch'
+import { clearWorkspaceFileMentionCache } from '../components/conversation/useWorkspaceFileMentionSearch'
 import { disposeAllTerminalViews } from '../components/terminal/terminal-view-cache'
 import {
   appearanceQueryKeys,
@@ -14,6 +16,10 @@ import {
 } from '../query-client'
 
 const WorkspaceHostKeyContext = createContext<string>('local')
+
+export function useWorkspaceHostKey(): string {
+  return useContext(WorkspaceHostKeyContext)
+}
 
 export function useIsRemoteHost(): boolean {
   return useContext(WorkspaceHostKeyContext).startsWith('remote:')
@@ -57,6 +63,8 @@ export function clearRendererHostCaches(queryClient: QueryClient): void {
   })
   clearConversationImageCaches()
   clearWorkspaceImageCache()
+  clearConversationMentionSearchCache()
+  clearWorkspaceFileMentionCache()
   disposeAllTerminalViews()
 }
 

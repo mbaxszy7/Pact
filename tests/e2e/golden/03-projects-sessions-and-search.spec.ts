@@ -1,6 +1,9 @@
 import { expect, type ElectronApplication, type Page } from '@playwright/test'
+import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { resolve } from 'node:path'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 
 import {
   collaborationTaskSchema,
@@ -19,6 +22,7 @@ import { quitPact } from '../native-quit.js'
 import { createRuntimeFixture, test, type RuntimeFixture } from '../runtime-fixture.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
+const execFileAsync = promisify(execFile)
 
 async function addProjectViaDialog(
   fixture: RuntimeFixture,
@@ -443,6 +447,24 @@ test('references past conversations across projects via @ -> Conversations with 
     const pactDir = await fixture.createProjectDirectory('Pact-Mentions')
     const billingDir = await fixture.createProjectDirectory('Billing-Mentions')
 
+    // Seed workspace files (one modified tracked file `M` and one untracked added file `A`)
+    // to exercise the @ -> Files Level-2 submenu and inline @query quick-hits.
+    await mkdir(join(pactDir, 'src'), { recursive: true })
+    await writeFile(join(pactDir, 'src', 'oauth-pkce.ts'), 'export const oauth = 1\n', 'utf8')
+    await execFileAsync('git', ['add', '.'], { cwd: pactDir })
+    await execFileAsync('git', ['commit', '-m', 'seed'], {
+      cwd: pactDir,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Pact Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Pact Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    })
+    await writeFile(join(pactDir, 'src', 'oauth-pkce.ts'), 'export const oauth = 2\n', 'utf8')
+    await writeFile(join(pactDir, 'src', 'stripe-webhook.ts'), 'export const stripe = 1\n', 'utf8')
+
     const pactProjectId = randomUUID()
     const billingProjectId = randomUUID()
     const activeSessionId = randomUUID()
@@ -657,17 +679,63 @@ test('references past conversations across projects via @ -> Conversations with 
     await editor.click()
     await window.keyboard.type('@')
 
+    const filesCategory = window.locator('[data-mention-category="files"]')
     const conversationsCategory = window.locator('[data-mention-category="conversations"]')
+    await expect(filesCategory).toBeVisible()
+    await expect(conversationsCategory).toBeVisible()
+    // Bare `@` must NOT render a flat list of workspace files.
+    await expect(window.locator('[data-mention-file]')).toHaveCount(0)
+
+    // Navigate with keyboard to Files and enter Level-2 via Enter.
+    const selectCategoryByKeyboard = async (
+      category: ReturnType<Page['locator']>,
+      remaining: number,
+    ): Promise<void> => {
+      if (remaining <= 0) return
+      if ((await category.getAttribute('aria-selected')) === 'true') return
+      await window.keyboard.press('ArrowDown')
+      await selectCategoryByKeyboard(category, remaining - 1)
+    }
+    await selectCategoryByKeyboard(filesCategory, 6)
+    await expect(filesCategory).toHaveAttribute('aria-selected', 'true')
+    await window.keyboard.press('Enter')
+
+    const filesInput = window.locator('[data-pact-mention-files-input]')
+    await expect(filesInput).toBeFocused()
+    await expect(window.locator('[data-pact-mention-files-count]')).toHaveText('0/12')
+    await expect(window.locator('[data-mention-file="src/oauth-pkce.ts"]')).toBeVisible()
+    await expect(window.locator('[data-mention-file="src/stripe-webhook.ts"]')).toBeVisible()
+
+    // Backspace on empty Files search input returns to Level-1 with Files selected.
+    await window.keyboard.press('Backspace')
+    await expect(filesInput).toBeHidden()
+    await expect(filesCategory).toBeVisible()
+    await expect(filesCategory).toHaveAttribute('aria-selected', 'true')
+
+    // Re-enter Files Level-2, filter by "oauth", and insert @src/oauth-pkce.ts.
+    await window.keyboard.press('Enter')
+    await expect(filesInput).toBeFocused()
+    await filesInput.fill('oauth')
+    await expect(window.locator('[data-mention-file="src/stripe-webhook.ts"]')).toHaveCount(0)
+    await expect(window.locator('[data-mention-file="src/oauth-pkce.ts"]')).toBeVisible()
+    await window.keyboard.press('Enter')
+    await expect(editor).toContainText('@oauth-pkce.ts')
+
+    // Reopen bare `@` to verify 1/12 badge on Files, then type inline `@stripe` quick-hit.
+    await window.keyboard.type('@')
+    await expect(filesCategory).toContainText('1/12')
+    await window.keyboard.type('stripe')
+    await expect(window.locator('[data-mention-file="src/stripe-webhook.ts"]')).toBeVisible()
+
+    // Reset editor cleanly before testing @ -> Conversations.
+    await editor.click()
+    await window.keyboard.press(process.platform === 'darwin' ? 'Meta+a' : 'Control+a')
+    await window.keyboard.press('Backspace')
+    await window.keyboard.type('@')
     await expect(conversationsCategory).toBeVisible()
 
     // Navigate with keyboard to Conversations and enter Level-2 via Enter.
-    const selectConversationsByKeyboard = async (remaining: number): Promise<void> => {
-      if (remaining <= 0) return
-      if ((await conversationsCategory.getAttribute('aria-selected')) === 'true') return
-      await window.keyboard.press('ArrowDown')
-      await selectConversationsByKeyboard(remaining - 1)
-    }
-    await selectConversationsByKeyboard(6)
+    await selectCategoryByKeyboard(conversationsCategory, 6)
     await expect(conversationsCategory).toHaveAttribute('aria-selected', 'true')
     await window.keyboard.press('Enter')
 

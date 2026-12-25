@@ -24,6 +24,7 @@ import {
   parseComposerCommandPrefix,
   resolveActiveRoles,
   resolveAdvisorRole,
+  WORKSPACE_FILE_MENTION_MAX_RESULTS,
 } from '@pact/contracts'
 
 import type { ComposerEditorHandle } from './ComposerEditor'
@@ -42,11 +43,13 @@ import type {
   DecisionReplyContext,
 } from './useConversation'
 
-import { useIsRemoteHost } from '../../app/remote-host-scope'
+import { useIsRemoteHost, useWorkspaceHostKey } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { CollaborationActionBar, PlanRecoveryTakeoverCard } from './CollaborationActionBar'
 import {
   composerHasContent,
+  extractComposerFileMentions,
+  normalizeWorkspaceFilePath,
   resolveComposerRoute,
   type ComposerDocument,
 } from './composer-document'
@@ -102,6 +105,8 @@ import {
 } from './useConversationWorkspaceChanges'
 import { useSkillComposer } from './useSkillComposer'
 import {
+  INLINE_FILE_MENTION_MAX_RESULTS,
+  matchesFilesCategoryQuery,
   recordWorkspaceRecentFile,
   useWorkspaceFileMentionSearch,
 } from './useWorkspaceFileMentionSearch'
@@ -109,6 +114,7 @@ import {
 const EMPTY_TERMINAL_DRAFTS: readonly ComposerTerminalAttachmentDraft[] = []
 const EMPTY_CONVERSATION_DRAFTS: readonly ComposerConversationAttachmentDraft[] = []
 const EMPTY_PROJECT_TERMINALS: readonly TerminalSummary[] = []
+const EMPTY_FILE_MENTION_HITS: readonly import('@pact/contracts').WorkspaceFileSearchHit[] = []
 const REMOTE_INVALID_RESPONSE_PATTERN = /^Remote host returned an invalid response for /i
 
 function isRemoteSchemaMismatchError(
@@ -368,6 +374,7 @@ export function ConversationView({
   runtimeRecoveryBar,
 }: ConversationViewProps): React.JSX.Element {
   const { t } = useI18n()
+  const hostKey = useWorkspaceHostKey()
   const isRemoteHost = useIsRemoteHost()
   const isRemoteSchemaMismatch = isRemoteSchemaMismatchError(history.readError, isRemoteHost)
   const [prevSessionId, setPrevSessionId] = useState(session.id)
@@ -401,15 +408,15 @@ export function ConversationView({
     query: MentionQuery | undefined
     activeIndex: number
     mode: ComposerMentionMode
-    conversationQuery: string
-    activeConversationIndex: number
+    subviewQuery: string
+    activeSubviewIndex: number
   }>({
     sessionId: session.id,
     query: undefined,
     activeIndex: 0,
     mode: 'root',
-    conversationQuery: '',
-    activeConversationIndex: 0,
+    subviewQuery: '',
+    activeSubviewIndex: 0,
   })
   if (prevSessionId !== session.id) {
     setPrevSessionId(session.id)
@@ -419,16 +426,16 @@ export function ConversationView({
       mentionState.query !== undefined ||
       mentionState.activeIndex !== 0 ||
       mentionState.mode !== 'root' ||
-      mentionState.conversationQuery !== '' ||
-      mentionState.activeConversationIndex !== 0
+      mentionState.subviewQuery !== '' ||
+      mentionState.activeSubviewIndex !== 0
     ) {
       setMentionState({
         sessionId: session.id,
         query: undefined,
         activeIndex: 0,
         mode: 'root',
-        conversationQuery: '',
-        activeConversationIndex: 0,
+        subviewQuery: '',
+        activeSubviewIndex: 0,
       })
     }
   }
@@ -436,14 +443,16 @@ export function ConversationView({
   const activeMentionIndex = mentionState.sessionId === session.id ? mentionState.activeIndex : 0
   const mentionMode: ComposerMentionMode =
     mentionState.sessionId === session.id && mentionQuery ? mentionState.mode : 'root'
-  const conversationSearchQuery =
-    mentionState.sessionId === session.id && mentionMode === 'conversations'
-      ? mentionState.conversationQuery
-      : ''
-  const activeConversationIndex =
-    mentionState.sessionId === session.id && mentionMode === 'conversations'
-      ? mentionState.activeConversationIndex
+  const subviewSearchQuery =
+    mentionState.sessionId === session.id && mentionMode !== 'root' ? mentionState.subviewQuery : ''
+  const activeSubviewIndex =
+    mentionState.sessionId === session.id && mentionMode !== 'root'
+      ? mentionState.activeSubviewIndex
       : 0
+  const fileSearchQuery = mentionMode === 'files' ? subviewSearchQuery : ''
+  const activeFileIndex = mentionMode === 'files' ? activeSubviewIndex : 0
+  const conversationSearchQuery = mentionMode === 'conversations' ? subviewSearchQuery : ''
+  const activeConversationIndex = mentionMode === 'conversations' ? activeSubviewIndex : 0
   const setMentionQuery = useCallback<
     React.Dispatch<React.SetStateAction<MentionQuery | undefined>>
   >(
@@ -459,8 +468,8 @@ export function ConversationView({
             query: undefined,
             activeIndex: prevIndex,
             mode: 'root',
-            conversationQuery: '',
-            activeConversationIndex: 0,
+            subviewQuery: '',
+            activeSubviewIndex: 0,
           }
         }
         return {
@@ -468,8 +477,8 @@ export function ConversationView({
           query: resolved,
           activeIndex: prevIndex,
           mode: same ? current.mode : 'root',
-          conversationQuery: same ? current.conversationQuery : '',
-          activeConversationIndex: same ? current.activeConversationIndex : 0,
+          subviewQuery: same ? current.subviewQuery : '',
+          activeSubviewIndex: same ? current.activeSubviewIndex : 0,
         }
       })
     },
@@ -486,8 +495,8 @@ export function ConversationView({
           query: same ? current.query : undefined,
           activeIndex: resolved,
           mode: same ? current.mode : 'root',
-          conversationQuery: same ? current.conversationQuery : '',
-          activeConversationIndex: same ? current.activeConversationIndex : 0,
+          subviewQuery: same ? current.subviewQuery : '',
+          activeSubviewIndex: same ? current.activeSubviewIndex : 0,
         }
       })
     },
@@ -499,8 +508,8 @@ export function ConversationView({
       if (
         same &&
         current.mode === 'root' &&
-        current.conversationQuery === '' &&
-        current.activeConversationIndex === 0
+        current.subviewQuery === '' &&
+        current.activeSubviewIndex === 0
       ) {
         return current
       }
@@ -509,12 +518,12 @@ export function ConversationView({
         query: same ? current.query : undefined,
         activeIndex: same ? current.activeIndex : 0,
         mode: 'root',
-        conversationQuery: '',
-        activeConversationIndex: 0,
+        subviewQuery: '',
+        activeSubviewIndex: 0,
       }
     })
   }, [session.id])
-  const setConversationSearchQuery = useCallback(
+  const setSubviewSearchQuery = useCallback(
     (value: string): void => {
       setMentionState((current) => {
         const same = current.sessionId === session.id
@@ -523,26 +532,26 @@ export function ConversationView({
           query: same ? current.query : undefined,
           activeIndex: same ? current.activeIndex : 0,
           mode: same ? current.mode : 'root',
-          conversationQuery: value,
-          activeConversationIndex: same ? current.activeConversationIndex : 0,
+          subviewQuery: value,
+          activeSubviewIndex: same ? current.activeSubviewIndex : 0,
         }
       })
     },
     [session.id],
   )
-  const setActiveConversationIndex = useCallback<React.Dispatch<React.SetStateAction<number>>>(
+  const setActiveSubviewIndex = useCallback<React.Dispatch<React.SetStateAction<number>>>(
     (next) => {
       setMentionState((current) => {
         const same = current.sessionId === session.id
-        const prevIndex = same ? current.activeConversationIndex : 0
+        const prevIndex = same ? current.activeSubviewIndex : 0
         const resolved = typeof next === 'function' ? next(prevIndex) : next
         return {
           sessionId: session.id,
           query: same ? current.query : undefined,
           activeIndex: same ? current.activeIndex : 0,
           mode: same ? current.mode : 'root',
-          conversationQuery: same ? current.conversationQuery : '',
-          activeConversationIndex: resolved,
+          subviewQuery: same ? current.subviewQuery : '',
+          activeSubviewIndex: resolved,
         }
       })
     },
@@ -949,10 +958,11 @@ export function ConversationView({
       option.label.toLowerCase().includes(queryText)
     )
   })
+  const inlineMentionQueryText = (mentionQuery?.query ?? '').trim()
+  const showFilesEntry =
+    !composerDisabled && !inputTakeover && matchesFilesCategoryQuery(inlineMentionQueryText)
   const showConversationsEntry =
-    !isSideChat &&
-    agentActionsEnabled &&
-    matchesConversationCategoryQuery(mentionQuery?.query ?? '')
+    !isSideChat && agentActionsEnabled && matchesConversationCategoryQuery(inlineMentionQueryText)
   const filteredTerminalMentions = useMemo(
     () =>
       isSideChat || !agentActionsEnabled
@@ -960,14 +970,46 @@ export function ConversationView({
         : filterProjectTerminalsForMention(projectTerminals, mentionQuery?.query ?? '', t),
     [agentActionsEnabled, isSideChat, mentionQuery?.query, projectTerminals, t],
   )
+  const mentionedFilePaths = useMemo(
+    () =>
+      new Set(
+        extractComposerFileMentions(composer, { requireTrailingSpace: false }).map((entry) =>
+          normalizeWorkspaceFilePath(entry.path),
+        ),
+      ),
+    [composer],
+  )
+  const fileSearchOpen = Boolean(
+    mentionQuery &&
+    visible &&
+    !composerDisabled &&
+    !inputTakeover &&
+    (mentionMode === 'files' || (mentionMode === 'root' && inlineMentionQueryText.length > 0)),
+  )
   const fileMentionSearch = useWorkspaceFileMentionSearch({
-    open: Boolean(
-      mentionQuery && mentionMode === 'root' && visible && !composerDisabled && !inputTakeover,
-    ),
+    open: fileSearchOpen,
+    hostKey,
     projectId: session.projectId,
     sessionId: session.id,
-    query: mentionQuery?.query ?? '',
+    query: mentionMode === 'files' ? fileSearchQuery : (mentionQuery?.query ?? ''),
+    limit:
+      mentionMode === 'files'
+        ? WORKSPACE_FILE_MENTION_MAX_RESULTS
+        : INLINE_FILE_MENTION_MAX_RESULTS,
   })
+  const visibleFileMentionHits =
+    mentionMode === 'files' || (mentionMode === 'root' && inlineMentionQueryText.length > 0)
+      ? fileMentionSearch.hits
+      : EMPTY_FILE_MENTION_HITS
+  const visibleFileMentionsLoading =
+    (mentionMode === 'files' || (mentionMode === 'root' && inlineMentionQueryText.length > 0)) &&
+    fileMentionSearch.loading
+  const visibleFileMentionsSettled =
+    (mentionMode === 'files' || (mentionMode === 'root' && inlineMentionQueryText.length > 0)) &&
+    fileMentionSearch.settled
+  const visibleFileMentionsFailed =
+    (mentionMode === 'files' || (mentionMode === 'root' && inlineMentionQueryText.length > 0)) &&
+    fileMentionSearch.failed
   const conversationMentionSearch = useConversationMentionSearch({
     open: Boolean(
       mentionQuery &&
@@ -977,14 +1019,18 @@ export function ConversationView({
       !inputTakeover &&
       !isSideChat,
     ),
+    hostKey,
     projectId: session.projectId,
     sessionId: session.id,
     query: conversationSearchQuery,
   })
-  const conversationEntryOffset = filteredMentionOptions.length
+  const filesEntryOffset = filteredMentionOptions.length
+  const conversationEntryOffset = filesEntryOffset + (showFilesEntry ? 1 : 0)
   const terminalStart = conversationEntryOffset + (showConversationsEntry ? 1 : 0)
   const fileStart = terminalStart + filteredTerminalMentions.length
-  const totalMentionItems = fileStart + fileMentionSearch.hits.length
+  const rootInlineFileCount =
+    mentionMode === 'root' && inlineMentionQueryText.length > 0 ? visibleFileMentionHits.length : 0
+  const totalMentionItems = fileStart + rootInlineFileCount
   const clampedMentionIndex =
     totalMentionItems > 0 ? Math.min(activeMentionIndex, totalMentionItems - 1) : 0
   const mentionListOpen = Boolean(
@@ -992,22 +1038,50 @@ export function ConversationView({
     visible &&
     !composerDisabled &&
     !inputTakeover &&
-    (mentionMode === 'conversations' ||
+    (mentionMode !== 'root' ||
       totalMentionItems > 0 ||
-      fileMentionSearch.loading ||
-      (fileMentionSearch.settled && Boolean(mentionQuery.query))),
+      visibleFileMentionsLoading ||
+      (visibleFileMentionsSettled && inlineMentionQueryText.length > 0)),
   )
   const mentionListId = `message-recipients-${session.id}`
   const activeMentionId =
-    mentionListOpen && mentionMode === 'root'
-      ? clampedMentionIndex < conversationEntryOffset
+    mentionListOpen && mentionMode === 'root' && totalMentionItems > 0
+      ? clampedMentionIndex < filesEntryOffset
         ? `${mentionListId}-${filteredMentionOptions[clampedMentionIndex]?.token.slice(1) ?? 'none'}`
-        : showConversationsEntry && clampedMentionIndex === conversationEntryOffset
-          ? `${mentionListId}-category-conversations`
-          : clampedMentionIndex < fileStart
-            ? `${mentionListId}-terminal-${clampedMentionIndex - terminalStart}`
-            : `${mentionListId}-file-${clampedMentionIndex - fileStart}`
+        : showFilesEntry && clampedMentionIndex === filesEntryOffset
+          ? `${mentionListId}-category-files`
+          : showConversationsEntry && clampedMentionIndex === conversationEntryOffset
+            ? `${mentionListId}-category-conversations`
+            : clampedMentionIndex < fileStart
+              ? `${mentionListId}-terminal-${clampedMentionIndex - terminalStart}`
+              : `${mentionListId}-file-${clampedMentionIndex - fileStart}`
       : undefined
+  const enterFilesMode = useCallback((): void => {
+    if (!showFilesEntry || !mentionQuery) return
+    setMentionState((current) => ({
+      sessionId: session.id,
+      query: current.sessionId === session.id ? current.query : mentionQuery,
+      activeIndex: filesEntryOffset,
+      mode: 'files',
+      subviewQuery: '',
+      activeSubviewIndex: 0,
+    }))
+  }, [filesEntryOffset, mentionQuery, session.id, showFilesEntry])
+  const exitFilesMode = useCallback((): void => {
+    setMentionState((current) => ({
+      sessionId: session.id,
+      query: current.sessionId === session.id ? current.query : undefined,
+      activeIndex: filesEntryOffset,
+      mode: 'root',
+      subviewQuery: '',
+      activeSubviewIndex: 0,
+    }))
+    const caret = mentionQuery?.end
+    window.requestAnimationFrame(() => {
+      composerRef.current?.focus()
+      if (caret !== undefined) composerRef.current?.select(caret, caret)
+    })
+  }, [filesEntryOffset, mentionQuery?.end, session.id])
   const enterConversationsMode = useCallback((): void => {
     if (!showConversationsEntry || !mentionQuery) return
     setMentionState((current) => ({
@@ -1015,8 +1089,8 @@ export function ConversationView({
       query: current.sessionId === session.id ? current.query : mentionQuery,
       activeIndex: conversationEntryOffset,
       mode: 'conversations',
-      conversationQuery: '',
-      activeConversationIndex: 0,
+      subviewQuery: '',
+      activeSubviewIndex: 0,
     }))
   }, [conversationEntryOffset, mentionQuery, session.id, showConversationsEntry])
   const exitConversationsMode = useCallback((): void => {
@@ -1025,8 +1099,8 @@ export function ConversationView({
       query: current.sessionId === session.id ? current.query : undefined,
       activeIndex: conversationEntryOffset,
       mode: 'root',
-      conversationQuery: '',
-      activeConversationIndex: 0,
+      subviewQuery: '',
+      activeSubviewIndex: 0,
     }))
     const caret = mentionQuery?.end
     window.requestAnimationFrame(() => {
@@ -1047,10 +1121,10 @@ export function ConversationView({
   const openProjectFile = useCallback(
     (target: ProjectFileTarget): void => {
       if (archived) return
-      recordWorkspaceRecentFile(session.id, target.path)
+      recordWorkspaceRecentFile(session.id, target.path, hostKey)
       messageInteractionRef.current.onOpenProjectFile(target)
     },
-    [archived, session.id],
+    [archived, hostKey, session.id],
   )
 
   const { renderWorkspaceChanges: internalRenderWorkspaceChanges } =
@@ -1259,6 +1333,7 @@ export function ConversationView({
     confirmReplacement,
     returnQueueMessageToComposer,
   } = useConversationComposerController({
+    hostKey,
     session,
     snapshot,
     history,
@@ -1778,19 +1853,25 @@ export function ConversationView({
           activeSkillId={activeSkillId}
           mentionQuery={mentionQuery}
           mentionMode={mentionMode}
+          showFilesEntry={showFilesEntry}
           showConversationsEntry={showConversationsEntry}
           filteredMentionOptions={filteredMentionOptions}
           filteredTerminalMentions={filteredTerminalMentions}
-          fileMentionHits={fileMentionSearch.hits}
-          fileMentionsLoading={fileMentionSearch.loading}
+          fileMentionHits={visibleFileMentionHits}
+          fileMentionsLoading={visibleFileMentionsLoading}
           fileMentionsStale={fileMentionSearch.stale}
-          fileMentionsSettled={fileMentionSearch.settled}
+          fileMentionsSettled={visibleFileMentionsSettled}
+          fileMentionsFailed={visibleFileMentionsFailed}
+          fileSearchQuery={fileSearchQuery}
+          activeFileIndex={activeFileIndex}
+          mentionedFilePaths={mentionedFilePaths}
           conversationSearchQuery={conversationSearchQuery}
           conversationCurrentProjectHits={conversationMentionSearch.currentProjectHits}
           conversationOtherProjectHits={conversationMentionSearch.otherProjectHits}
           conversationSearchLoading={conversationMentionSearch.loading}
           conversationSearchStale={conversationMentionSearch.stale}
           conversationSearchSettled={conversationMentionSearch.settled}
+          conversationSearchFailed={conversationMentionSearch.failed}
           activeConversationIndex={activeConversationIndex}
           mentionListOpen={mentionListOpen}
           mentionListId={mentionListId}
@@ -1828,14 +1909,20 @@ export function ConversationView({
           onFocusTerminal={onFocusTerminal}
           onChooseFileMention={chooseFileMention}
           onTriggerMention={triggerMentionButton}
+          onEnterFilesMode={enterFilesMode}
+          onExitFilesMode={exitFilesMode}
+          onFileSearchQueryChange={setSubviewSearchQuery}
+          onActiveFileIndexChange={setActiveSubviewIndex}
+          onRetryFileSearch={fileMentionSearch.retry}
           onEnterConversationsMode={enterConversationsMode}
           onExitConversationsMode={exitConversationsMode}
-          onConversationSearchQueryChange={setConversationSearchQuery}
-          onActiveConversationIndexChange={setActiveConversationIndex}
+          onConversationSearchQueryChange={setSubviewSearchQuery}
+          onActiveConversationIndexChange={setActiveSubviewIndex}
+          onRetryConversationSearch={conversationMentionSearch.retry}
           onDismissMentionMenu={(options) => {
-            const wasConversations = mentionMode === 'conversations'
+            const wasSubview = mentionMode !== 'root'
             dismissMentionMenu()
-            if (options?.restoreFocus === true && wasConversations) {
+            if (options?.restoreFocus === true && wasSubview) {
               window.requestAnimationFrame(() => composerRef.current?.focus())
             }
           }}
