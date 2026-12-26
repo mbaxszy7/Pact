@@ -1776,6 +1776,78 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
       'file-editing roles disabled during planning',
     )
 
+    const restrictedTurnRoster = buildLeadCompactRosterPrompt(
+      [
+        defaultBuiltInAdvisorRole('claude', { model: 'claude-opus-4-6[1m]' }),
+        {
+          slug: 'coder',
+          displayName: 'Core Coder',
+          specialty: 'Implements backend fixes',
+          capability: 'write',
+          writeScope: ['src/**'],
+        },
+      ],
+      { readOnlyOnly: true, readOnlyOnlyReason: 'restricted_turn' },
+    )
+    expect(restrictedTurnRoster).toContain('@advisor')
+    expect(restrictedTurnRoster).toContain('restricted turn')
+    expect(restrictedTurnRoster).toContain('file-editing roles disabled on this turn')
+    expect(restrictedTurnRoster).not.toContain('for planning')
+    expect(restrictedTurnRoster).not.toContain('@coder')
+    expect(buildDelegateRoleToolDescription(restrictedTurnRoster)).toContain(
+      'file-editing roles disabled on this turn',
+    )
+    expect(buildDelegateRoleToolDescription(restrictedTurnRoster)).not.toContain(
+      'disabled during planning',
+    )
+    expect(
+      measureLeadCompactRosterBytes([defaultBuiltInAdvisorRole('claude')]),
+    ).toBeGreaterThanOrEqual(
+      utf8ByteLength(
+        buildLeadCompactRosterPrompt([defaultBuiltInAdvisorRole('claude')], {
+          readOnlyOnly: true,
+          readOnlyOnlyReason: 'restricted_turn',
+        }),
+      ),
+    )
+
+    expect(
+      diagnosticEventSchema.parse({
+        operation: 'send',
+        scope: 'run',
+        phase: 'dispatched',
+        sessionId: uuid(901),
+        runId: uuid(902),
+        agentId: 'claude',
+        runAccess: {
+          purpose: 'delegation_synthesis',
+          writeAccess: 'write',
+          readOnlyTier: 'none',
+          reason: 'writable',
+          intentChanged: true,
+        },
+      }).runAccess,
+    ).toEqual({
+      purpose: 'delegation_synthesis',
+      writeAccess: 'write',
+      readOnlyTier: 'none',
+      reason: 'writable',
+      intentChanged: true,
+    })
+    expect(
+      diagnosticEventSchema.safeParse({
+        operation: 'send',
+        scope: 'run',
+        phase: 'dispatched',
+        runAccess: {
+          purpose: 'delegation_synthesis',
+          writeAccess: 'read_only',
+          readOnlyTier: 'strict_frozen',
+          reason: 'unknown_reason',
+        },
+      }).success,
+    ).toBe(false)
+
     // Adaptive compaction: a team whose full metadata exceeds 6 KiB drops metadata cleanly to fit <= 6 KiB.
     const adaptiveTeam = [
       defaultBuiltInAdvisorRole('claude', {

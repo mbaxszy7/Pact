@@ -95,25 +95,37 @@ export const COMPACT_ROSTER_PLANNING_STAGE_RULES = [
   COMPACT_ROSTER_PLANNING_RULES,
 ].join('\n')
 
+export const COMPACT_ROSTER_RESTRICTED_TURN_RULES = [
+  'Restricted turn delegation guidelines (read-only specialists only):',
+  'File-editing roles are paused for this turn; use read-only specialists if verification is needed, and defer file-editing delegations until the next user turn.',
+  COMPACT_ROSTER_PLANNING_RULES,
+].join('\n')
+
 export function buildLeadCompactRosterPrompt(
   roles: readonly CompactRosterEntry[],
   options?: {
     readonly leadReadOnly?: boolean | undefined
     readonly readOnlyOnly?: boolean | undefined
+    readonly readOnlyOnlyReason?: 'planning' | 'restricted_turn' | undefined
   },
 ): string {
   const effectiveRoles = options?.readOnlyOnly
     ? roles.filter((role) => role.capability === 'read_only')
     : roles
   if (effectiveRoles.length === 0) return ''
-  const rules = options?.readOnlyOnly
-    ? COMPACT_ROSTER_PLANNING_STAGE_RULES
-    : options?.leadReadOnly
-      ? COMPACT_ROSTER_READ_ONLY_LEAD_RULES
-      : COMPACT_ROSTER_PLANNING_RULES
-  const header = options?.readOnlyOnly
-    ? `Available read-only roles for planning (delegate_role: up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only per turn; file-editing roles disabled until implementation):`
-    : `Available session roles (delegate_role: up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only per turn, or 1 write per turn):`
+  const restricted = options?.readOnlyOnly && options.readOnlyOnlyReason === 'restricted_turn'
+  const rules = restricted
+    ? COMPACT_ROSTER_RESTRICTED_TURN_RULES
+    : options?.readOnlyOnly
+      ? COMPACT_ROSTER_PLANNING_STAGE_RULES
+      : options?.leadReadOnly
+        ? COMPACT_ROSTER_READ_ONLY_LEAD_RULES
+        : COMPACT_ROSTER_PLANNING_RULES
+  const header = restricted
+    ? `Available read-only roles for this restricted turn (delegate_role: up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only per turn; file-editing roles disabled on this turn):`
+    : options?.readOnlyOnly
+      ? `Available read-only roles for planning (delegate_role: up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only per turn; file-editing roles disabled until implementation):`
+      : `Available session roles (delegate_role: up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} read-only per turn, or 1 write per turn):`
   const fullRoster = serializeCompactRoster(effectiveRoles, { includeMetadata: true })
   const fullPrompt = `${header}\n${fullRoster}\n\n${rules}`
   if (utf8ByteLength(fullPrompt) <= MAX_COMPACT_ROSTER_BYTES) {
@@ -129,13 +141,14 @@ export function buildLeadCompactRosterPrompt(
  * extracted from the frozen compact roster so all 3 CLIs see concrete delegation targets in tool schema.
  */
 export function buildDelegateRoleToolDescription(compactRoster?: string): string {
-  const planningReadOnlyOnly = Boolean(compactRoster?.includes('file-editing roles disabled'))
   const base = [
     'Choose a role and specify its goal and completion criteria.',
     `Submit up to ${MAX_READ_ONLY_DELEGATIONS_PER_TURN} independent read-only calls per turn (${MAX_DELEGATED_READ_ONLY_CONCURRENCY} run concurrently and extra calls queue automatically; same role allowed for distinct scopes)`,
-    planningReadOnlyOnly
-      ? 'with file-editing roles disabled during planning.'
-      : 'or 1 exclusive write role per turn.',
+    compactRoster?.includes('file-editing roles disabled on this turn')
+      ? 'with file-editing roles disabled on this turn.'
+      : compactRoster?.includes('file-editing roles disabled')
+        ? 'with file-editing roles disabled during planning.'
+        : 'or 1 exclusive write role per turn.',
     'Give each call one narrow, self-contained scope. Specify requirements, constraints and acceptance tests in goal, doneCriteria and brief (16 KiB max). Cite suggestedPaths.',
     'Writers retain their thread and get your brief and workspace updates. They read chat on demand. Read-only calls start fresh. Pass resumeDelegationId only to continue a completed read-only delegationId or direct resume_id. Workflow calls receive frozen evidence. End the turn after submitting.',
     'On ordinary main-session read-only calls, set deliveryMode: "on_result" for decisions that gate other work. Leave independent peers at "with_batch" (default). Pact can resume you early while peers continue, then deliver remaining results together. Single tasks resume immediately.',
@@ -564,6 +577,12 @@ export function measureLeadCompactRosterBytes(roles: readonly CompactRosterEntry
     utf8ByteLength(buildLeadCompactRosterPrompt(roles)),
     utf8ByteLength(buildLeadCompactRosterPrompt(roles, { leadReadOnly: true })),
     utf8ByteLength(buildLeadCompactRosterPrompt(roles, { readOnlyOnly: true })),
+    utf8ByteLength(
+      buildLeadCompactRosterPrompt(roles, {
+        readOnlyOnly: true,
+        readOnlyOnlyReason: 'restricted_turn',
+      }),
+    ),
   )
 }
 

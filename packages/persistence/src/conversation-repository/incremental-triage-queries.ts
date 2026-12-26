@@ -1,4 +1,4 @@
-import { and, eq, sql, asc, isNull, inArray } from 'drizzle-orm'
+import { and, eq, sql, asc, isNull, inArray, type SQL } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
@@ -33,6 +33,7 @@ import {
 import { collaboration } from './collaboration-document-queries.js'
 import { handoffRange } from './context-engine-queries.js'
 import { freezeReportRef } from './delegation-report-queries.js'
+import { delegationResumeFacts, strictFrozenResumeSql } from './native-control-queries.js'
 import {
   claimResultDeliveries,
   undeliveredCancellations,
@@ -51,6 +52,19 @@ import {
 type Attempt = typeof attempts.$inferSelect
 type DB = ConversationRepositoryHost['database']
 type Row = typeof tasks.$inferSelect
+
+function hasAnyVisibleUserMessageAfterRootSql(
+  sessionId: string | SQL,
+  rootUserMessageId: string | SQL,
+) {
+  return sql`EXISTS (
+    SELECT 1 FROM conversation_messages root
+    JOIN conversation_messages m ON m.session_id=root.session_id AND m.sequence>root.sequence
+    WHERE root.id=${rootUserMessageId} AND root.session_id=${sessionId}
+      AND m.role='user' AND m.is_visible=1
+  )`
+}
+
 function members(db: DB, sessionId: string, batchId: string) {
   return db
     .select()
@@ -153,9 +167,16 @@ export class IncrementalTriageQueries {
   hasPendingEscalation(sessionId: string, batchId?: string) {
     return !!this.db.get(
       sql`SELECT 1 FROM incremental_triages t JOIN sessions s ON s.id=t.session_id
+        JOIN agent_runs p ON p.id=t.origin_run_id AND p.session_id=t.session_id
         WHERE t.session_id=${sessionId} ${batchId ? sql`AND t.batch_id=${batchId}` : sql``} AND t.phase='escalated' AND t.lead_run_id IS NULL
           AND s.intent_revision=t.intent_revision AND s.settings_revision=t.settings_revision
           AND EXISTS(SELECT 1 FROM role_delegations d WHERE d.session_id=t.session_id AND d.fanout_batch_id=t.batch_id
+            AND (p.run_purpose<>'delegation_synthesis' OR (
+              NOT ${hasAnyVisibleUserMessageAfterRootSql(sql`t.session_id`, sql`d.root_user_message_id`)}
+              AND coalesce((SELECT ${strictFrozenResumeSql} FROM agent_event_journal j
+                WHERE j.run_id=p.id AND j.session_id=p.session_id
+                  AND j.event_type='delegation.lead_resumed' LIMIT 1),1)=0
+            ))
             AND d.parent_run_id=t.origin_run_id AND d.resume_claimed_at IS NULL AND d.status IN ('queued_on_turn','approved','running') AND d.clarification_json IS NULL)
           AND NOT EXISTS(SELECT 1 FROM json_each(t.observed_json) o WHERE NOT EXISTS(
             SELECT 1 FROM result_deliveries r JOIN role_delegations d ON d.id=r.task_id
@@ -293,6 +314,7 @@ export class IncrementalTriageQueries {
       )
       if (
         !state?.current ||
+        !state.triageDeliveries.length ||
         !row ||
         !state.running ||
         !state.unsettled ||
@@ -403,12 +425,14 @@ export class IncrementalTriageQueries {
     )
       return undefined
     const origin = this.db.get<{
+      parentPurpose: string
       intent: number
       settings: number
       goal: string
       agentId: Row['targetAgentId']
     }>(sql`
-    SELECT s.intent_revision intent,s.settings_revision settings,substr(m.content,1,2049) goal,p.agent_id agentId
+    SELECT s.intent_revision intent,s.settings_revision settings,substr(m.content,1,2049) goal,p.agent_id agentId,
+      p.run_purpose AS parentPurpose
     FROM agent_runs p JOIN sessions s ON s.id=p.session_id JOIN conversation_messages m ON m.id=p.user_message_id AND m.session_id=s.id
     JOIN session_settings_revisions cfg ON cfg.session_id=s.id AND cfg.revision=s.settings_revision
     WHERE p.id=${first.parentRunId} AND s.id=${sessionId} AND s.archived_at IS NULL AND s.parent_session_id IS NULL
@@ -417,6 +441,13 @@ export class IncrementalTriageQueries {
     AND cfg.lead_agent_id=p.agent_id AND NOT EXISTS(SELECT 1 FROM workflow_turns WHERE run_id=p.id)
     AND NOT EXISTS(SELECT 1 FROM native_agent_contexts n WHERE n.session_id=s.id AND n.role_id='lead' AND (n.binding_generation<>p.binding_generation OR n.agent_id<>p.agent_id))`)
     if (!origin || this.host.hasCommittedUserStop(first.parentRunId)) return undefined
+    const staleSynthesisGoal =
+      origin.parentPurpose === 'delegation_synthesis' &&
+      (!this.db.get(sql`SELECT 1 FROM agent_event_journal j
+        WHERE j.run_id=${first.parentRunId} AND j.session_id=${sessionId}
+          AND j.event_type='delegation.lead_resumed'
+          AND NOT ${hasAnyVisibleUserMessageAfterRootSql(sessionId, first.rootUserMessageId)} LIMIT 1`) ||
+        delegationResumeFacts(this.host, first.parentRunId).strictFrozenResume)
     const workflow = collaboration(this.host, sessionId)
     if (workflow && workflow.status !== 'complete') return undefined
     if (
@@ -461,28 +492,30 @@ export class IncrementalTriageQueries {
       agentId: origin.agentId,
       members: membersData,
       deliveries,
-      triageDeliveries: deliveries.filter(
-        (d) =>
-          d.intentRevision === origin.intent &&
-          d.originRunId === first.parentRunId &&
-          d.leadDeliveryState === 'pending' &&
-          !d.deliveryRunId &&
-          !d.revokedAt &&
-          rows.some(
-            (r) =>
-              r.id === d.taskId &&
-              r.deliveryMode === 'with_batch' &&
-              !r.resumeClaimedAt &&
-              !r.resumeLeadRunId &&
-              isDelegationResult(r),
+      triageDeliveries: staleSynthesisGoal
+        ? []
+        : deliveries.filter(
+            (d) =>
+              d.intentRevision === origin.intent &&
+              d.originRunId === first.parentRunId &&
+              d.leadDeliveryState === 'pending' &&
+              !d.deliveryRunId &&
+              !d.revokedAt &&
+              rows.some(
+                (r) =>
+                  r.id === d.taskId &&
+                  r.deliveryMode === 'with_batch' &&
+                  !r.resumeClaimedAt &&
+                  !r.resumeLeadRunId &&
+                  isDelegationResult(r),
+              ),
           ),
-      ),
       attempts: history(this.db, sessionId, batchId),
       unsettled: rows.some(unsettled),
       running: rows.some(
         (r) => ['running', 'queued_on_turn', 'approved'].includes(r.status) && !r.clarificationJson,
       ),
-      current: rows.every((r) => r.intentRevision === origin.intent),
+      current: !staleSynthesisGoal && rows.every((r) => r.intentRevision === origin.intent),
       rows,
     }
   }

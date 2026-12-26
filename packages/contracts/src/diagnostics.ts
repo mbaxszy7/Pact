@@ -572,6 +572,31 @@ export const transcriptScrollDiagnosticInputSchema = transcriptScrollDiagnosticP
 export type TranscriptScrollDiagnosticInput = z.infer<typeof transcriptScrollDiagnosticInputSchema>
 
 export const diagnosticEventSchema = z.strictObject({
+  runAccess: z
+    .strictObject({
+      purpose: z.enum([
+        'ordinary',
+        'delegation_synthesis',
+        'delegated_specialist',
+        'delegation_clarification',
+        'incremental_triage',
+      ]),
+      writeAccess: z.enum(['write', 'read_only']),
+      readOnlyTier: z.enum(['none', 'role_read_only', 'strict_frozen']),
+      reason: z.enum([
+        'writable',
+        'role_configured_readonly',
+        'parent_readonly',
+        'workflow_or_side_chat',
+        'live_background_handoff',
+        'write_lease_unavailable',
+        'freshness_narrowed',
+        'unhandled_user_input',
+        'pending_write_delegation',
+      ]),
+      intentChanged: z.boolean().optional(),
+    })
+    .optional(),
   sendTiming: z
     .strictObject({
       freshnessMs: boundedCount.optional(),

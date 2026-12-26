@@ -3040,131 +3040,195 @@ describe('Delegation decision and delivery boundaries', () => {
     return { db, repo, sessionId, lead, request, delegationId: result.delegationId, next, queue }
   }
 
-  it.each(['new turn', 'steer'] as const)(
-    'preserves original intent through a second read-only delegation after a %s',
-    async (change) => {
-      const { db, repo, sessionId, delegationId, queue } = await pendingWriter()
-      // Establish a real session grant before the first read without advancing the user intent.
-      const prompt = repo.prepareDelegationApproval(delegationId, true)!.delegation.approvalPrompt!
-      repo.recordDelegationDecision({
-        sessionId,
-        delegationId,
-        decision: 'allow_session',
-        expectedPromptId: prompt.promptId,
-        isGitRepo: true,
+  it('restores writable synthesis across a clean intervening Lead turn and revokes a later unstarted writer on Turn 3', async () => {
+    const { db, repo, sessionId, delegationId } = await pendingWriter()
+    const prompt = repo.prepareDelegationApproval(delegationId, true)!.delegation.approvalPrompt!
+    repo.recordDelegationDecision({
+      sessionId,
+      delegationId,
+      decision: 'allow_session',
+      expectedPromptId: prompt.promptId,
+      isGitRepo: true,
+    })
+    const finishSpecialist = (id: string, mode: 'user_approved' | 'auto') => {
+      const started = repo.beginDelegatedSpecialistRun({
+        delegationId: id,
+        authorization: { mode, isGitRepo: true },
       })
-      const finishSpecialist = (id: string, mode: 'user_approved' | 'auto') => {
-        const started = repo.beginDelegatedSpecialistRun({
-          delegationId: id,
-          authorization: { mode, isGitRepo: true },
-        })
-        if (!started.ok) throw Error(started.reason)
-        completeRun(db, sessionId, started.run.id, 'codex')
-        repo.settleDelegatedSpecialistRun({
-          delegationId: id,
-          expectedSpecialistRunId: started.run.id,
-          status: 'completed',
-          outcomeKind: 'done',
-          resultSummary: 'Done',
-        })
-      }
-      finishSpecialist(delegationId, 'user_approved')
-      const first = repo.beginDelegationResumeLeadRun({ delegationId })!.run
-      const delegate = (parent: typeof first, roleSlug: string) =>
-        repo.enqueueRoleDelegation({
-          sessionId,
-          rootUserMessageId: parent.userMessageId,
-          parentRunId: parent.id,
-          nativeCallId: randomUUID(),
-          roleSlug,
-          goal: 'Check the implementation',
-          doneCriteria: 'Report',
-        })
-      const review = delegate(first, 'advisor')
-      if (!review.ok) throw Error(review.code)
-      expect(hasSupersedingUserInputTx(db.drizzle, sessionId, first.id)).toBe(false)
-      if (change === 'steer') {
-        const nativeSessionId = repo.nativeContext(
-          sessionId,
-          'claude',
-          LEAD_ROLE_ID,
-        )!.nativeSessionId!
-        const nativeTurnId = randomUUID(),
-          executorId = randomUUID()
-        repo.recordExecutor(first.id, executorId)
-        repo.recordDispatch(first.id, 'accepted', nativeSessionId, executorId)
-        repo.applyEvent(sessionId, first.id, {
-          agentId: 'claude',
-          type: 'session.started',
-          nativeSessionId,
-        })
-        repo.applyEvent(sessionId, first.id, {
-          agentId: 'claude',
-          type: 'turn.started',
-          turnId: nativeTurnId,
-        })
-        repo.recordNativeEffects(first.id, 'pending')
-        queue(first.id)
-        const state = repo.queueState(sessionId)
-        const target = {
-          runId: first.id,
-          bindingGeneration: first.bindingGeneration!,
-          nativeTurnId,
-          executorId,
-        }
-        const request = {
-          sessionId,
-          inputId: state.input!.id,
-          expectedRevision: state.revision,
-          operationId: randomUUID(),
-        }
-        repo.prepareQueuedSteer(request, target)
-        repo.markQueuedSteerPossiblySent(request.operationId)
-        repo.recordQueuedSteerConsumption(
-          { ...target, sessionId, nativeSessionId },
-          request.inputId,
-        )
-        repo.applyEvent(sessionId, first.id, {
-          agentId: 'claude',
-          type: 'text.completed',
-          turnId: nativeTurnId,
-          outputId: 'answer',
-          text: 'Checking',
-        })
-        repo.applyEvent(sessionId, first.id, {
-          agentId: 'claude',
-          type: 'turn.completed',
-          turnId: nativeTurnId,
-          outcome: 'completed',
-        })
-        repo.recordNativeEffects(first.id, 'settled')
-      } else {
-        completeRun(db, sessionId, first.id, 'claude')
-        const newer = beginLeadRun(db, sessionId, 'Change the scope', {
-          expectedCommentsRevision: repo.read(sessionId).commentsRevision,
-        })
-        completeRun(db, sessionId, newer.id, 'claude')
-      }
-      expect(repo.queueState(sessionId).input).toBeNull()
-      expect(hasSupersedingUserInputTx(db.drizzle, sessionId, first.id)).toBe(true)
-      finishSpecialist(review.delegationId, 'auto')
-      const synthesis = repo.beginDelegationResumeLeadRun({ delegationId: review.delegationId })!
-      expect(synthesis.intentChanged).toBe(true)
-      const followup = delegate(synthesis.run, 'advisor')
-      if (!followup.ok) throw Error(followup.code)
-      completeRun(db, sessionId, synthesis.run.id, 'claude')
-      finishSpecialist(followup.delegationId, 'auto')
-      expect(repo.getResultDelivery(followup.delegationId)?.intentRevision).toBe(1)
-      const second = repo.beginDelegationResumeLeadRun({ delegationId: followup.delegationId })!
-      expect(second.intentChanged).toBe(true)
-      expect(second.run.turnWriteAccess).toBe('read_only')
-      expect(
-        db.sessionRepository.readDelegationPolicy(sessionId).autoApproveWriteGrants,
-      ).toHaveLength(1)
-      expect(delegate(second.run, 'coder')).toMatchObject({ ok: false, code: 'turn_superseded' })
-      expect(repo.listDelegationsForParentRun(second.run.id)).toHaveLength(0)
-    },
-  )
+      if (!started.ok) throw Error(started.reason)
+      completeRun(db, sessionId, started.run.id, 'codex')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: id,
+        expectedSpecialistRunId: started.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Done',
+      })
+    }
+    finishSpecialist(delegationId, 'user_approved')
+    const first = repo.beginDelegationResumeLeadRun({ delegationId })!.run
+    const delegate = (parent: typeof first, roleSlug: string) =>
+      repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: parent.userMessageId,
+        parentRunId: parent.id,
+        nativeCallId: randomUUID(),
+        roleSlug,
+        goal: 'Check the implementation',
+        doneCriteria: 'Report',
+      })
+    const review = delegate(first, 'advisor')
+    if (!review.ok) throw Error(review.code)
+    expect(hasSupersedingUserInputTx(db.drizzle, sessionId, first.id)).toBe(false)
+    completeRun(db, sessionId, first.id, 'claude')
+    const newer = beginLeadRun(db, sessionId, 'Change the scope', {
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    })
+    completeRun(db, sessionId, newer.id, 'claude')
+    expect(repo.queueState(sessionId).input).toBeNull()
+    expect(hasSupersedingUserInputTx(db.drizzle, sessionId, first.id)).toBe(true)
+    finishSpecialist(review.delegationId, 'auto')
+    const synthesis = repo.beginDelegationResumeLeadRun({ delegationId: review.delegationId })!
+    expect(synthesis.intentChanged).toBe(true)
+    expect(synthesis.strictFrozenResume).toBe(false)
+    expect(synthesis.run.turnWriteAccess).toBe('write')
+    const followup = delegate(synthesis.run, 'advisor')
+    if (!followup.ok) throw Error(followup.code)
+    completeRun(db, sessionId, synthesis.run.id, 'claude')
+    finishSpecialist(followup.delegationId, 'auto')
+    expect(repo.getResultDelivery(followup.delegationId)?.intentRevision).toBe(2)
+    const second = repo.beginDelegationResumeLeadRun({ delegationId: followup.delegationId })!
+    expect(second.intentChanged).toBe(false)
+    expect(second.strictFrozenResume).toBe(false)
+    expect(second.run.turnWriteAccess).toBe('write')
+    expect(
+      db.sessionRepository.readDelegationPolicy(sessionId).autoApproveWriteGrants,
+    ).toHaveLength(1)
+    const writeFollowup = delegate(second.run, 'coder')
+    expect(writeFollowup).toMatchObject({ ok: true })
+    completeRun(db, sessionId, second.run.id, 'claude')
+    const turn3 = beginLeadRun(db, sessionId, 'Stop the edit', {
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    })
+    expect(hasSupersedingUserInputTx(db.drizzle, sessionId, second.run.id)).toBe(true)
+    expect(
+      repo.getRoleDelegation(writeFollowup.ok ? writeFollowup.delegationId : ''),
+    ).toMatchObject({
+      status: 'cancelled',
+    })
+    completeRun(db, sessionId, turn3.id, 'claude')
+  })
+
+  it('preserves original intent through a second read-only delegation after a synthesis steer', async () => {
+    const { db, repo, sessionId, delegationId, queue } = await pendingWriter()
+    const prompt = repo.prepareDelegationApproval(delegationId, true)!.delegation.approvalPrompt!
+    repo.recordDelegationDecision({
+      sessionId,
+      delegationId,
+      decision: 'allow_session',
+      expectedPromptId: prompt.promptId,
+      isGitRepo: true,
+    })
+    const finishSpecialist = (id: string, mode: 'user_approved' | 'auto') => {
+      const started = repo.beginDelegatedSpecialistRun({
+        delegationId: id,
+        authorization: { mode, isGitRepo: true },
+      })
+      if (!started.ok) throw Error(started.reason)
+      completeRun(db, sessionId, started.run.id, 'codex')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: id,
+        expectedSpecialistRunId: started.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Done',
+      })
+    }
+    finishSpecialist(delegationId, 'user_approved')
+    const first = repo.beginDelegationResumeLeadRun({ delegationId })!.run
+    const delegate = (parent: typeof first, roleSlug: string) =>
+      repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: parent.userMessageId,
+        parentRunId: parent.id,
+        nativeCallId: randomUUID(),
+        roleSlug,
+        goal: 'Check the implementation',
+        doneCriteria: 'Report',
+      })
+    const review = delegate(first, 'advisor')
+    if (!review.ok) throw Error(review.code)
+    expect(hasSupersedingUserInputTx(db.drizzle, sessionId, first.id)).toBe(false)
+    const nativeSessionId = repo.nativeContext(sessionId, 'claude', LEAD_ROLE_ID)!.nativeSessionId!
+    const nativeTurnId = randomUUID(),
+      executorId = randomUUID()
+    repo.recordExecutor(first.id, executorId)
+    repo.recordDispatch(first.id, 'accepted', nativeSessionId, executorId)
+    repo.applyEvent(sessionId, first.id, {
+      agentId: 'claude',
+      type: 'session.started',
+      nativeSessionId,
+    })
+    repo.applyEvent(sessionId, first.id, {
+      agentId: 'claude',
+      type: 'turn.started',
+      turnId: nativeTurnId,
+    })
+    repo.recordNativeEffects(first.id, 'pending')
+    queue(first.id)
+    const state = repo.queueState(sessionId)
+    const target = {
+      runId: first.id,
+      bindingGeneration: first.bindingGeneration!,
+      nativeTurnId,
+      executorId,
+    }
+    const request = {
+      sessionId,
+      inputId: state.input!.id,
+      expectedRevision: state.revision,
+      operationId: randomUUID(),
+    }
+    repo.prepareQueuedSteer(request, target)
+    repo.markQueuedSteerPossiblySent(request.operationId)
+    repo.recordQueuedSteerConsumption({ ...target, sessionId, nativeSessionId }, request.inputId)
+    repo.applyEvent(sessionId, first.id, {
+      agentId: 'claude',
+      type: 'text.completed',
+      turnId: nativeTurnId,
+      outputId: 'answer',
+      text: 'Checking',
+    })
+    repo.applyEvent(sessionId, first.id, {
+      agentId: 'claude',
+      type: 'turn.completed',
+      turnId: nativeTurnId,
+      outcome: 'completed',
+    })
+    repo.recordNativeEffects(first.id, 'settled')
+    expect(repo.queueState(sessionId).input).toBeNull()
+    expect(hasSupersedingUserInputTx(db.drizzle, sessionId, first.id)).toBe(true)
+    finishSpecialist(review.delegationId, 'auto')
+    const synthesis = repo.beginDelegationResumeLeadRun({ delegationId: review.delegationId })!
+    expect(synthesis.intentChanged).toBe(true)
+    expect(synthesis.strictFrozenResume).toBe(true)
+    expect(synthesis.freezeReason).toBe('unhandled_user_input')
+    expect(synthesis.run.turnWriteAccess).toBe('read_only')
+    const followup = delegate(synthesis.run, 'advisor')
+    if (!followup.ok) throw Error(followup.code)
+    completeRun(db, sessionId, synthesis.run.id, 'claude')
+    finishSpecialist(followup.delegationId, 'auto')
+    expect(repo.getResultDelivery(followup.delegationId)?.intentRevision).toBe(1)
+    const second = repo.beginDelegationResumeLeadRun({ delegationId: followup.delegationId })!
+    expect(second.intentChanged).toBe(true)
+    expect(second.strictFrozenResume).toBe(true)
+    expect(second.run.turnWriteAccess).toBe('read_only')
+    expect(
+      db.sessionRepository.readDelegationPolicy(sessionId).autoApproveWriteGrants,
+    ).toHaveLength(1)
+    expect(delegate(second.run, 'coder')).toMatchObject({ ok: false, code: 'turn_superseded' })
+    expect(repo.listDelegationsForParentRun(second.run.id)).toHaveLength(0)
+  })
 
   it('admits the writer and Lead past unrelated cold history but rechecks pending work on each claim', async () => {
     const coldId = randomUUID()
@@ -3992,7 +4056,9 @@ describe('Delegation decision and delivery boundaries', () => {
     )
     const resumed = repo.beginDelegationResumeLeadRun({ delegationId, expectedResultRevision: 1 })!
     expect(resumed.intentChanged).toBe(true)
-    expect(resumed.run.turnWriteAccess).toBe('read_only')
+    expect(resumed.strictFrozenResume).toBe(false)
+    expect(resumed.freezeReason).toBeUndefined()
+    expect(resumed.run.turnWriteAccess).toBe('write')
     expect(resumed.batchDelegations?.every((d) => d.reportRef !== undefined)).toBe(true)
     for (const id of [delegationId, siblingId!])
       expect(repo.getResultDelivery(id)).toMatchObject({
@@ -8332,4 +8398,1438 @@ describe('Lead Read-only Mode: contracts, migration 0117, persistence guards & s
     }
     expect(s1FoundRunIds.has(soloSpec.run.id)).toBe(true)
   }, 30_000)
+
+  it('R02: freezes synthesis when intervening user input is failed, direct non-Lead, or pending/paused', async () => {
+    const setupActiveAdvisor = async () => {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        extraRoles: [makeCoderRole()],
+      })
+      const repo = db.conversationRepository
+      const t1 = beginLeadRun(db, sessionId, 'Turn 1 delegate advisor')
+      const enq = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: t1.userMessageId,
+        parentRunId: t1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Review code',
+        doneCriteria: 'Report',
+      })
+      if (!enq.ok) throw new Error(enq.code)
+      completeRun(db, sessionId, t1.id, 'claude', 'Delegated')
+      const spec = repo.beginDelegatedSpecialistRun({
+        delegationId: enq.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!spec.ok) throw new Error(spec.reason)
+      return { db, repo, sessionId, t1, delegationId: enq.delegationId, specRunId: spec.run.id }
+    }
+
+    // (a) Completed Turn 2 followed by a failed Turn 3 -> strictFrozenResume with freezeReason='unhandled_user_input'.
+    const fFailed = await setupActiveAdvisor()
+    const t2Ok = beginLeadRun(fFailed.db, fFailed.sessionId, 'Turn 2 ok', {
+      expectedCommentsRevision: fFailed.repo.read(fFailed.sessionId).commentsRevision,
+    })
+    completeRun(fFailed.db, fFailed.sessionId, t2Ok.id, 'claude', 'Handled Turn 2')
+    const t3Fail = beginLeadRun(fFailed.db, fFailed.sessionId, 'Turn 3 failed', {
+      expectedCommentsRevision: fFailed.repo.read(fFailed.sessionId).commentsRevision,
+    })
+    fFailed.repo.failRun(t3Fail.id, 'agent_process_crash', 'Turn 3 crashed', false)
+    completeRun(fFailed.db, fFailed.sessionId, fFailed.specRunId, 'codex', 'Report ready')
+    fFailed.repo.settleDelegatedSpecialistRun({
+      delegationId: fFailed.delegationId,
+      expectedSpecialistRunId: fFailed.specRunId,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Report ready',
+    })
+    const resFailed = fFailed.repo.beginDelegationResumeLeadRun({
+      delegationId: fFailed.delegationId,
+    })!
+    expect(resFailed.intentChanged).toBe(true)
+    expect(resFailed.strictFrozenResume).toBe(true)
+    expect(resFailed.freezeReason).toBe('unhandled_user_input')
+    expect(resFailed.run.turnWriteAccess).toBe('read_only')
+    expect(
+      fFailed.repo.enqueueRoleDelegation({
+        sessionId: fFailed.sessionId,
+        rootUserMessageId: resFailed.run.userMessageId,
+        parentRunId: resFailed.run.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'coder',
+        goal: 'Blocked edit',
+        doneCriteria: 'Blocked',
+      }),
+    ).toMatchObject({ ok: false, code: 'turn_superseded' })
+
+    // (b) Direct non-Lead Turn 2 (@advisor) -> Lead never saw Turn 2 -> strictFrozenResume ('unhandled_user_input').
+    const fDirect = await setupActiveAdvisor()
+    completeRun(fDirect.db, fDirect.sessionId, fDirect.specRunId, 'codex', 'Report ready')
+    fDirect.repo.settleDelegatedSpecialistRun({
+      delegationId: fDirect.delegationId,
+      expectedSpecialistRunId: fDirect.specRunId,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Report ready',
+    })
+    const sessionDirect = fDirect.db.sessionRepository.find(fDirect.sessionId)!
+    const advisorRole = sessionDirect.settings.roles.find((r) => r.slug === 'advisor')!
+    const directRun = fDirect.repo.beginRun({
+      sessionId: fDirect.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Direct question to advisor',
+      agentId: advisorRole.agentId,
+      roleId: advisorRole.id,
+      roleSlug: advisorRole.slug,
+      roleDisplayName: advisorRole.displayName,
+      roleCapability: 'read_only',
+      rolePersistence: 'ephemeral_cold',
+      turnWriteAccess: 'read_only',
+      settingsRevision: sessionDirect.settingsRevision,
+      expectedCommentsRevision: fDirect.repo.read(fDirect.sessionId).commentsRevision,
+      commentIds: [],
+      model: null,
+      effort: null,
+      route: { type: 'agent', agentId: advisorRole.agentId },
+    }).run
+    completeRun(fDirect.db, fDirect.sessionId, directRun.id, 'codex', 'Direct answer')
+    const resDirect = fDirect.repo.beginDelegationResumeLeadRun({
+      delegationId: fDirect.delegationId,
+    })!
+    expect(resDirect.intentChanged).toBe(true)
+    expect(resDirect.strictFrozenResume).toBe(true)
+    expect(resDirect.freezeReason).toBe('unhandled_user_input')
+    expect(resDirect.run.turnWriteAccess).toBe('read_only')
+
+    // (c) Queued/paused collaboration_inputs row -> strictFrozenResume ('pending_input') even without intentChanged.
+    const fPending = await setupActiveAdvisor()
+    const pendingClientId = randomUUID()
+    const { inputId: pendingInputId } = fPending.repo.writeConversationInput(
+      { type: 'begin', sessionId: fPending.sessionId, clientMessageId: pendingClientId },
+      'sender',
+    )
+    fPending.repo.writeConversationInput(
+      {
+        type: 'append',
+        sessionId: fPending.sessionId,
+        inputId: pendingInputId,
+        offset: 0,
+        text: 'Paused message',
+      },
+      'sender',
+    )
+    fPending.repo.writeConversationInput(
+      { type: 'seal', sessionId: fPending.sessionId, inputId: pendingInputId },
+      'sender',
+    )
+    fPending.repo.receiveQueuedInput(
+      {
+        sessionId: fPending.sessionId,
+        clientMessageId: pendingClientId,
+        inputId: pendingInputId,
+        content: 'Paused message',
+        expectedCommentsRevision: fPending.repo.read(fPending.sessionId).commentsRevision,
+        commentIds: [],
+        route: { type: 'primary' },
+      },
+      pendingInputId,
+      'claude',
+      'sender',
+      fPending.t1.id,
+      true,
+      { initialQueueState: 'paused', initialQueueReason: 'Paused for test' },
+    )
+    completeRun(fPending.db, fPending.sessionId, fPending.specRunId, 'codex', 'Report ready')
+    fPending.repo.settleDelegatedSpecialistRun({
+      delegationId: fPending.delegationId,
+      expectedSpecialistRunId: fPending.specRunId,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Report ready',
+    })
+    const resPending = fPending.repo.beginDelegationResumeLeadRun({
+      delegationId: fPending.delegationId,
+    })!
+    expect(resPending.strictFrozenResume).toBe(true)
+    expect(resPending.freezeReason).toBe('pending_input')
+    expect(resPending.run.turnWriteAccess).toBe('read_only')
+  })
+
+  it('R03: freezes Turn 1 synthesis with pending_writer while protecting Turn 2 awaiting_approval/approved write delegation from false cancellation', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+      extraRoles: [makeCoderRole()],
+    })
+    const repo = db.conversationRepository
+    // Turn 1 delegates @advisor
+    const t1 = beginLeadRun(db, sessionId, 'Turn 1 start advisor')
+    const advEnq = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: t1.userMessageId,
+      parentRunId: t1.id,
+      nativeCallId: randomUUID(),
+      roleSlug: 'advisor',
+      goal: 'Inspect architecture',
+      doneCriteria: 'Report',
+    })
+    if (!advEnq.ok) throw new Error(advEnq.code)
+    completeRun(db, sessionId, t1.id, 'claude', 'Advisor running')
+    const advSpec = repo.beginDelegatedSpecialistRun({
+      delegationId: advEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!advSpec.ok) throw new Error(advSpec.reason)
+
+    // Turn 2 delegates @coder -> awaiting_approval
+    const t2 = beginLeadRun(db, sessionId, 'Turn 2 implement fix', {
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    })
+    const writeEnq = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: t2.userMessageId,
+      parentRunId: t2.id,
+      nativeCallId: randomUUID(),
+      roleSlug: 'coder',
+      goal: 'Implement fix',
+      doneCriteria: 'Tests pass',
+    })
+    if (!writeEnq.ok) throw new Error(writeEnq.code)
+    completeRun(db, sessionId, t2.id, 'claude', 'Waiting approval for @coder')
+    const prompt = repo.prepareDelegationApproval(writeEnq.delegationId, true)!.delegation
+      .approvalPrompt!
+
+    // Turn 1 @advisor completes while Turn 2 @coder is awaiting_approval -> synthesis freezes with pending_writer.
+    completeRun(db, sessionId, advSpec.run.id, 'codex', 'Advisor done')
+    repo.settleDelegatedSpecialistRun({
+      delegationId: advEnq.delegationId,
+      expectedSpecialistRunId: advSpec.run.id,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Advisor done',
+    })
+    const synth = repo.beginDelegationResumeLeadRun({ delegationId: advEnq.delegationId })!
+    expect(synth.strictFrozenResume).toBe(true)
+    expect(synth.freezeReason).toBe('pending_writer')
+    expect(synth.run.turnWriteAccess).toBe('read_only')
+    expect(repo.delegationResumeFacts(synth.run.id)).toMatchObject({
+      strictFrozenResume: true,
+      freezeReason: 'pending_writer',
+    })
+    completeRun(db, sessionId, synth.run.id, 'claude', 'Noted advisor report')
+
+    // Approving and starting Turn 2 @coder MUST succeed (not falsely cancelled by older Turn 1 synthesis!).
+    repo.recordDelegationDecision({
+      sessionId,
+      delegationId: writeEnq.delegationId,
+      decision: 'allow_once',
+      expectedPromptId: prompt.promptId,
+      isGitRepo: true,
+    })
+    const startedCoder = repo.beginDelegatedSpecialistRun({
+      delegationId: writeEnq.delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: true },
+    })
+    expect(startedCoder.ok).toBe(true)
+    expect(repo.getRoleDelegation(writeEnq.delegationId)?.status).toBe('running')
+  })
+
+  it('R04: authorized writable synthesis can delegate @coder without Turn 2 superseding it, while post-synthesis Turn 3 revokes unstarted @coder', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+      extraRoles: [makeCoderRole()],
+    })
+    const repo = db.conversationRepository
+    const t1 = beginLeadRun(db, sessionId, 'Turn 1 delegate advisor')
+    const advEnq = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: t1.userMessageId,
+      parentRunId: t1.id,
+      nativeCallId: randomUUID(),
+      roleSlug: 'advisor',
+      goal: 'Audit',
+      doneCriteria: 'Report',
+    })
+    if (!advEnq.ok) throw new Error(advEnq.code)
+    completeRun(db, sessionId, t1.id, 'claude', 'Advisor running')
+    const advSpec = repo.beginDelegatedSpecialistRun({
+      delegationId: advEnq.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!advSpec.ok) throw new Error(advSpec.reason)
+
+    // Intervening Turn 2 completes cleanly on Lead.
+    const t2 = beginLeadRun(db, sessionId, 'Turn 2 quick question', {
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    })
+    completeRun(db, sessionId, t2.id, 'claude', 'Answered cleanly')
+
+    completeRun(db, sessionId, advSpec.run.id, 'codex', 'Found issue')
+    repo.settleDelegatedSpecialistRun({
+      delegationId: advEnq.delegationId,
+      expectedSpecialistRunId: advSpec.run.id,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Found issue',
+    })
+
+    // Authorized writable synthesis delegates @coder.
+    const synth = repo.beginDelegationResumeLeadRun({ delegationId: advEnq.delegationId })!
+    expect(synth.strictFrozenResume).toBe(false)
+    expect(synth.run.turnWriteAccess).toBe('write')
+    expect(synth.run.userMessageId).toBe(t1.userMessageId)
+    const writeEnq = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: synth.run.userMessageId,
+      parentRunId: synth.run.id,
+      nativeCallId: randomUUID(),
+      roleSlug: 'coder',
+      goal: 'Fix audited issue',
+      doneCriteria: 'Fixed',
+    })
+    if (!writeEnq.ok) throw new Error(writeEnq.code)
+    completeRun(db, sessionId, synth.run.id, 'claude', 'Delegated @coder')
+
+    // Turn 2 happened BEFORE synthesis -> MUST NOT supersede synth's @coder!
+    expect(hasSupersedingUserInputTx(db.drizzle, sessionId, synth.run.id)).toBe(false)
+    const prompt = repo.prepareDelegationApproval(writeEnq.delegationId, true)!.delegation
+      .approvalPrompt!
+    repo.recordDelegationDecision({
+      sessionId,
+      delegationId: writeEnq.delegationId,
+      decision: 'allow_once',
+      expectedPromptId: prompt.promptId,
+      isGitRepo: true,
+    })
+    const startedCoder = repo.beginDelegatedSpecialistRun({
+      delegationId: writeEnq.delegationId,
+      authorization: { mode: 'user_approved', isGitRepo: true },
+    })
+    expect(startedCoder.ok).toBe(true)
+
+    // Verify a post-synthesis queued input DOES mark synth as superseded for a fresh unstarted writer.
+    completeRun(db, sessionId, startedCoder.ok ? startedCoder.run.id : '', 'codex', 'Fixed')
+    repo.settleDelegatedSpecialistRun({
+      delegationId: writeEnq.delegationId,
+      expectedSpecialistRunId: startedCoder.ok ? startedCoder.run.id : '',
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Fixed',
+    })
+    const synth2 = repo.beginDelegationResumeLeadRun({ delegationId: writeEnq.delegationId })!
+    const writeEnq2 = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: synth2.run.userMessageId,
+      parentRunId: synth2.run.id,
+      nativeCallId: randomUUID(),
+      roleSlug: 'coder',
+      goal: 'Second fix',
+      doneCriteria: 'Fixed',
+    })
+    if (!writeEnq2.ok) throw new Error(writeEnq2.code)
+    completeRun(db, sessionId, synth2.run.id, 'claude', 'Delegated second @coder')
+    const queuedClientId = randomUUID()
+    const { inputId: queuedInputId } = repo.writeConversationInput(
+      { type: 'begin', sessionId, clientMessageId: queuedClientId },
+      'sender',
+    )
+    repo.writeConversationInput(
+      { type: 'append', sessionId, inputId: queuedInputId, offset: 0, text: 'Hold on' },
+      'sender',
+    )
+    repo.writeConversationInput({ type: 'seal', sessionId, inputId: queuedInputId }, 'sender')
+    repo.receiveQueuedInput(
+      {
+        sessionId,
+        clientMessageId: queuedClientId,
+        inputId: queuedInputId,
+        content: 'Hold on',
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+        commentIds: [],
+        route: { type: 'primary' },
+      },
+      queuedInputId,
+      'claude',
+      'sender',
+      synth2.run.id,
+      true,
+      { initialQueueState: 'paused', initialQueueReason: 'Paused for test' },
+    )
+    expect(hasSupersedingUserInputTx(db.drizzle, sessionId, synth2.run.id)).toBe(true)
+  })
+
+  it('R05 & R09: disables silent incremental_triage on cross-intent synthesis child batches while preserving claimReady, fails closed on legacy journal rows, and keeps hot queries indexed', async () => {
+    const { db, sessionId } = await openMemoryDb({
+      leadAgentId: 'claude',
+      advisorAgentId: 'codex',
+    })
+    const repo = db.conversationRepository
+    const t1 = beginLeadRun(db, sessionId, 'Turn 1 old goal')
+    const d1 = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: t1.userMessageId,
+      parentRunId: t1.id,
+      nativeCallId: randomUUID(),
+      roleSlug: 'advisor',
+      goal: 'Initial scan',
+      doneCriteria: 'Done',
+    })
+    if (!d1.ok) throw new Error(d1.code)
+    completeRun(db, sessionId, t1.id, 'claude', 'Started')
+    const s1 = repo.beginDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!s1.ok) throw new Error(s1.reason)
+
+    // Intervening Turn 2 completes cleanly -> advances intentRevision to 2.
+    const t2 = beginLeadRun(db, sessionId, 'Turn 2 new goal', {
+      expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+    })
+    completeRun(db, sessionId, t2.id, 'claude', 'Done')
+
+    completeRun(db, sessionId, s1.run.id, 'codex', 'Scan done')
+    repo.settleDelegatedSpecialistRun({
+      delegationId: d1.delegationId,
+      expectedSpecialistRunId: s1.run.id,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'Scan done',
+    })
+    const synth = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+    expect(synth.intentChanged).toBe(true)
+    expect(synth.strictFrozenResume).toBe(false)
+
+    // Cross-intent synthesis delegates 2 parallel @advisor checks.
+    const childA = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: synth.run.userMessageId,
+      parentRunId: synth.run.id,
+      nativeCallId: randomUUID(),
+      roleSlug: 'advisor',
+      goal: 'Check A',
+      doneCriteria: 'Done',
+    })
+    const childB = repo.enqueueRoleDelegation({
+      sessionId,
+      rootUserMessageId: synth.run.userMessageId,
+      parentRunId: synth.run.id,
+      nativeCallId: randomUUID(),
+      roleSlug: 'advisor',
+      goal: 'Check B',
+      doneCriteria: 'Done',
+    })
+    if (!childA.ok || !childB.ok) throw new Error('Expected child fanout enqueue ok')
+    completeRun(db, sessionId, synth.run.id, 'claude', 'Dispatched 2 follow-ups')
+
+    const batchId = repo.getRoleDelegation(childA.delegationId)!.fanoutBatchId!
+    const runA = repo.beginDelegatedSpecialistRun({
+      delegationId: childA.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    const runB = repo.beginDelegatedSpecialistRun({
+      delegationId: childB.delegationId,
+      authorization: { mode: 'auto', isGitRepo: true },
+    })
+    if (!runA.ok || !runB.ok) throw new Error('Expected child specialists to start')
+    completeRun(db, sessionId, runA.run.id, 'codex', 'A done')
+    repo.settleDelegatedSpecialistRun({
+      delegationId: childA.delegationId,
+      expectedSpecialistRunId: runA.run.id,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'A done',
+    })
+
+    // R05: snapshot() remains non-null so claimReady() works, but triageDeliveries is empty and current is false.
+    const snap = repo.triage.snapshot(sessionId, batchId)
+    expect(snap).toBeDefined()
+    expect(snap?.triageDeliveries).toEqual([])
+    expect(snap?.current).toBe(false)
+    expect(repo.triage.hasPendingEscalation(sessionId, batchId)).toBe(false)
+
+    // Completing childB still lets normal batch synthesis claim cleanly.
+    completeRun(db, sessionId, runB.run.id, 'codex', 'B done')
+    repo.settleDelegatedSpecialistRun({
+      delegationId: childB.delegationId,
+      expectedSpecialistRunId: runB.run.id,
+      status: 'completed',
+      outcomeKind: 'done',
+      resultSummary: 'B done',
+    })
+    const finalSynth = repo.beginDelegationResumeLeadRun({ delegationId: childA.delegationId })
+    expect(finalSynth?.run.roleId).toBe(LEAD_ROLE_ID)
+
+    // R09: Legacy journal rows fail closed in delegationResumeFacts().
+    db.drizzle.run(sql`
+      UPDATE agent_event_journal
+      SET payload = json_set(
+        json_remove(payload, '$.freezeReason'),
+        '$.intentChanged', json('true'),
+        '$.strictFrozenResume', json('true'),
+        '$.workflowOrSideChatFrozenResume', json('false')
+      )
+      WHERE run_id = ${synth.run.id} AND event_type = 'delegation.lead_resumed'
+    `)
+    expect(repo.delegationResumeFacts(synth.run.id)).toMatchObject({
+      strictFrozenResume: true,
+      workflowOrSideChatFrozenResume: false,
+      intentChanged: true,
+    })
+
+    db.drizzle.run(sql`
+      UPDATE agent_event_journal
+      SET payload = json_remove(payload, '$.strictFrozenResume', '$.workflowOrSideChatFrozenResume')
+      WHERE run_id = ${synth.run.id} AND event_type = 'delegation.lead_resumed'
+    `)
+    expect(repo.delegationResumeFacts(synth.run.id)).toMatchObject({
+      strictFrozenResume: true,
+      workflowOrSideChatFrozenResume: true,
+      intentChanged: true,
+    })
+
+    // Verify indexed EXPLAIN QUERY PLAN for hot intervening-input scan (no full table scan).
+    const plan = db.drizzle
+      .all<{ detail: string }>(
+        sql`EXPLAIN QUERY PLAN
+          SELECT m.id FROM conversation_messages m
+          WHERE m.session_id=${sessionId} AND m.role='user' AND m.sequence>0
+          ORDER BY m.sequence ASC LIMIT 65`,
+      )
+      .map((r) => r.detail)
+      .join(' | ')
+    expect(plan).not.toContain('SCAN m')
+    expect(plan).toContain('SEARCH m USING INDEX')
+  })
+
+  it('Review R1 F1-F5: propagates freeze across S1->D2->S2, restores multi-hop writable synthesis, freezes @all and standalone /review, and skips triage after consumed steer', async () => {
+    const finishAdvisor = (db: PactDatabase, sessionId: string, delegationId: string) => {
+      const repo = db.conversationRepository
+      const started = repo.beginDelegatedSpecialistRun({
+        delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!started.ok) throw new Error(started.reason)
+      completeRun(db, sessionId, started.run.id, 'codex', 'Advisor done')
+      repo.settleDelegatedSpecialistRun({
+        delegationId,
+        expectedSpecialistRunId: started.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Advisor done',
+      })
+    }
+
+    // F1: S1 frozen by paused input -> delegates D2 -> user removes paused input -> S2 MUST stay strictFrozenResume=true & block @coder.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        extraRoles: [makeCoderRole()],
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'First check',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Delegated D1')
+      finishAdvisor(db, sessionId, d1.delegationId)
+      const qClient = randomUUID()
+      const { inputId } = repo.writeConversationInput(
+        { type: 'begin', sessionId, clientMessageId: qClient },
+        'sender',
+      )
+      repo.writeConversationInput(
+        { type: 'append', sessionId, inputId, offset: 0, text: 'Wait' },
+        'sender',
+      )
+      repo.writeConversationInput({ type: 'seal', sessionId, inputId }, 'sender')
+      repo.receiveQueuedInput(
+        {
+          sessionId,
+          clientMessageId: qClient,
+          inputId,
+          content: 'Wait',
+          expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+          commentIds: [],
+          route: { type: 'primary' },
+        },
+        inputId,
+        'claude',
+        'sender',
+        r1.id,
+        true,
+        { initialQueueState: 'paused', initialQueueReason: 'Paused' },
+      )
+      const s1 = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      expect(s1.strictFrozenResume).toBe(true)
+      expect(s1.freezeReason).toBe('pending_input')
+      const d2 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: s1.run.userMessageId,
+        parentRunId: s1.run.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Second check',
+        doneCriteria: 'Done',
+      })
+      if (!d2.ok) throw new Error(d2.code)
+      completeRun(db, sessionId, s1.run.id, 'claude', 'Delegated D2')
+      // User removes queued input before D2 settles.
+      const qs = repo.queueState(sessionId)
+      repo.removeQueuedConversationMessage({
+        sessionId,
+        inputId: qs.input!.id,
+        expectedRevision: qs.revision,
+        operationId: randomUUID(),
+      })
+      finishAdvisor(db, sessionId, d2.delegationId)
+      const s2 = repo.beginDelegationResumeLeadRun({ delegationId: d2.delegationId })!
+      expect(s2.strictFrozenResume).toBe(true)
+      expect(s2.freezeReason).toBe('pending_input')
+      expect(s2.run.turnWriteAccess).toBe('read_only')
+      expect(
+        repo.enqueueRoleDelegation({
+          sessionId,
+          rootUserMessageId: s2.run.userMessageId,
+          parentRunId: s2.run.id,
+          nativeCallId: randomUUID(),
+          roleSlug: 'coder',
+          goal: 'Blocked write',
+          doneCriteria: 'Blocked',
+        }),
+      ).toMatchObject({ ok: false, code: 'turn_superseded' })
+    }
+
+    // F2: Multi-hop writable synthesis R1 -> D1 -> M2(Lead) -> S1(writable) -> D2 -> M3(Lead) -> S2(writable).
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Check 1',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Started D1')
+      const r2 = beginLeadRun(db, sessionId, 'Turn 2', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      completeRun(db, sessionId, r2.id, 'claude', 'Handled Turn 2')
+      finishAdvisor(db, sessionId, d1.delegationId)
+      const s1 = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      expect(s1.strictFrozenResume).toBe(false)
+      expect(s1.run.turnWriteAccess).toBe('write')
+      const d2 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: s1.run.userMessageId,
+        parentRunId: s1.run.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Check 2',
+        doneCriteria: 'Done',
+      })
+      if (!d2.ok) throw new Error(d2.code)
+      completeRun(db, sessionId, s1.run.id, 'claude', 'Started D2')
+      const r3 = beginLeadRun(db, sessionId, 'Turn 3', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      completeRun(db, sessionId, r3.id, 'claude', 'Handled Turn 3')
+      finishAdvisor(db, sessionId, d2.delegationId)
+      const s2 = repo.beginDelegationResumeLeadRun({ delegationId: d2.delegationId })!
+      expect(s2.intentChanged).toBe(true)
+      expect(s2.strictFrozenResume).toBe(false)
+      expect(s2.run.turnWriteAccess).toBe('write')
+    }
+
+    // F3: @all intervening turn (route_kind='all') stays frozen as unhandled_user_input even after Lead leg finishes.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Check',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Started')
+      finishAdvisor(db, sessionId, d1.delegationId)
+      const rAll = beginLeadRun(db, sessionId, 'Compare approaches across agents', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+        route: { type: 'all' },
+      })
+      completeRun(db, sessionId, rAll.id, 'claude', 'Claude leg done')
+      const synth = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      expect(synth.intentChanged).toBe(true)
+      expect(synth.strictFrozenResume).toBe(true)
+      expect(synth.freezeReason).toBe('unhandled_user_input')
+      expect(synth.run.turnWriteAccess).toBe('read_only')
+    }
+
+    // F4: Standalone /review (collaboration_stage='code_review' starting a task on m.id) is NOT skipped after a clean Lead Turn 2.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Check',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Started')
+      const r2 = beginLeadRun(db, sessionId, 'Turn 2 clean chat', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      completeRun(db, sessionId, r2.id, 'claude', 'Clean reply')
+      finishAdvisor(db, sessionId, d1.delegationId)
+      const taskId = randomUUID()
+      const reviewClientId = randomUUID()
+      const reviewRun = repo.beginRun({
+        sessionId,
+        clientMessageId: reviewClientId,
+        content: '/review check changes',
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+        commentIds: [],
+        agentId: 'codex',
+        roleId: BUILTIN_ADVISOR_ROLE_ID,
+        roleSlug: 'advisor',
+        roleDisplayName: 'Advisor',
+        roleCapability: 'read_only',
+        rolePersistence: 'ephemeral_cold',
+        turnWriteAccess: 'read_only',
+        settingsRevision: db.sessionRepository.find(sessionId)!.settingsRevision,
+        model: null,
+        effort: null,
+        route: { type: 'agent', agentId: 'codex' },
+        collaboration: {
+          protocol: COLLABORATION_PROTOCOL,
+          id: taskId,
+          sessionId,
+          kind: 'review',
+          revision: 0,
+          owner: 'claude',
+          reviewer: 'codex',
+          reviewerRoleId: BUILTIN_ADVISOR_ROLE_ID,
+          reviewerRoleSlug: 'advisor',
+          reviewerRoleDisplayName: 'Chief Advisor',
+          task: 'check changes',
+          taskMessageId: reviewClientId,
+          stage: 'code_review',
+          actor: 'codex',
+          status: 'running',
+          automation: 'active',
+          openMode: true,
+          runId: reviewClientId,
+          inputSequence: 0,
+          handledInputSequence: 0,
+          planVersion: 0,
+          discussionRounds: 0,
+          reviewCycles: 0,
+          repairAttempts: 0,
+        },
+      }).run
+      repo.writes.save({
+        runId: reviewRun.id,
+        checkoutId: 'fixture',
+        formal: true,
+        verified: true,
+        completion: '{}',
+      })
+      repo.recordWorkflowReview(reviewRun.id, { verdict: 'accepted' })
+      completeRun(db, sessionId, reviewRun.id, 'codex', 'Review complete')
+      repo.finishCollaboration(reviewRun.id, true)
+      const synth = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      expect(synth.intentChanged).toBe(true)
+      expect(synth.strictFrozenResume).toBe(true)
+      expect(synth.freezeReason).toBe('unhandled_user_input')
+      expect(synth.run.turnWriteAccess).toBe('read_only')
+    }
+
+    // F5: Consumed steer on R1 -> writable S1 delegates parallel [D2a, D2b] -> triage disabled (triageDeliveries=[], current=false) while snapshot stays non-null.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1 old goal')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Initial scan',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      const nativeSessionId = `native-lead-${sessionId.slice(0, 8)}`
+      const nativeTurnId = randomUUID()
+      const executorId = randomUUID()
+      repo.recordExecutor(r1.id, executorId)
+      repo.recordDispatch(r1.id, 'accepted', nativeSessionId, executorId)
+      repo.applyEvent(sessionId, r1.id, {
+        agentId: 'claude',
+        type: 'session.started',
+        nativeSessionId,
+      })
+      repo.applyEvent(sessionId, r1.id, {
+        agentId: 'claude',
+        type: 'turn.started',
+        turnId: nativeTurnId,
+      })
+      repo.recordNativeEffects(r1.id, 'pending')
+      const sClient = randomUUID()
+      const { inputId } = repo.writeConversationInput(
+        { type: 'begin', sessionId, clientMessageId: sClient },
+        'sender',
+      )
+      repo.writeConversationInput(
+        { type: 'append', sessionId, inputId, offset: 0, text: 'Steer: narrow scope' },
+        'sender',
+      )
+      repo.writeConversationInput({ type: 'seal', sessionId, inputId }, 'sender')
+      repo.receiveQueuedInput(
+        {
+          sessionId,
+          clientMessageId: sClient,
+          inputId,
+          content: 'Steer: narrow scope',
+          expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+          commentIds: [],
+          route: { type: 'primary' },
+        },
+        inputId,
+        'claude',
+        'sender',
+        r1.id,
+      )
+      const qs = repo.queueState(sessionId)
+      const target = {
+        runId: r1.id,
+        bindingGeneration: r1.bindingGeneration!,
+        nativeTurnId,
+        executorId,
+      }
+      const steerReq = {
+        sessionId,
+        inputId: qs.input!.id,
+        expectedRevision: qs.revision,
+        operationId: randomUUID(),
+      }
+      repo.prepareQueuedSteer(steerReq, target)
+      repo.markQueuedSteerPossiblySent(steerReq.operationId)
+      repo.recordQueuedSteerConsumption({ ...target, sessionId, nativeSessionId }, steerReq.inputId)
+      repo.applyEvent(sessionId, r1.id, {
+        agentId: 'claude',
+        type: 'text.completed',
+        turnId: nativeTurnId,
+        outputId: 'ans',
+        text: 'Acknowledged steer',
+      })
+      repo.applyEvent(sessionId, r1.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: nativeTurnId,
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(r1.id, 'settled')
+      finishAdvisor(db, sessionId, d1.delegationId)
+      const s1 = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      expect(s1.intentChanged).toBe(true)
+      expect(s1.strictFrozenResume).toBe(false)
+      const childA = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: s1.run.userMessageId,
+        parentRunId: s1.run.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Follow-up A',
+        doneCriteria: 'Done',
+      })
+      const childB = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: s1.run.userMessageId,
+        parentRunId: s1.run.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Follow-up B',
+        doneCriteria: 'Done',
+      })
+      if (!childA.ok || !childB.ok) throw new Error('Expected child enqueue ok')
+      completeRun(db, sessionId, s1.run.id, 'claude', 'Dispatched follow-ups')
+      const batchId = repo.getRoleDelegation(childA.delegationId)!.fanoutBatchId!
+      finishAdvisor(db, sessionId, childA.delegationId)
+      const snap = repo.triage.snapshot(sessionId, batchId)
+      expect(snap).toBeDefined()
+      expect(snap?.triageDeliveries).toEqual([])
+      expect(snap?.current).toBe(false)
+      expect(repo.triage.hasPendingEscalation(sessionId, batchId)).toBe(false)
+    }
+  })
+
+  it('Astra XHigh R1 F1-F5: blocks triage escalation under frozen synthesis, keeps cross-intent writer synthesis frozen, rejects output-unavailable Turn 2, and protects awaiting write delegation from silent clarification', async () => {
+    const finishAdvisor = (db: PactDatabase, sessionId: string, delegationId: string) => {
+      const repo = db.conversationRepository
+      const started = repo.beginDelegatedSpecialistRun({
+        delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!started.ok) throw new Error(started.reason)
+      completeRun(db, sessionId, started.run.id, 'codex', 'Advisor done')
+      repo.settleDelegatedSpecialistRun({
+        delegationId,
+        expectedSpecialistRunId: started.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Advisor done',
+      })
+    }
+
+    // F1: Frozen S1 (paused input, unchanged intentRevision) delegates [D2a, D2b]; after paused input removed and D2a completes, triage is disabled (triageDeliveries=[], current=false) while final S2 still converges strictly frozen.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Initial check',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Started D1')
+      finishAdvisor(db, sessionId, d1.delegationId)
+      const qClient = randomUUID()
+      const { inputId } = repo.writeConversationInput(
+        { type: 'begin', sessionId, clientMessageId: qClient },
+        'sender',
+      )
+      repo.writeConversationInput(
+        { type: 'append', sessionId, inputId, offset: 0, text: 'Hold' },
+        'sender',
+      )
+      repo.writeConversationInput({ type: 'seal', sessionId, inputId }, 'sender')
+      repo.receiveQueuedInput(
+        {
+          sessionId,
+          clientMessageId: qClient,
+          inputId,
+          content: 'Hold',
+          expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+          commentIds: [],
+          route: { type: 'primary' },
+        },
+        inputId,
+        'claude',
+        'sender',
+        r1.id,
+        true,
+        { initialQueueState: 'paused', initialQueueReason: 'Paused' },
+      )
+      const s1 = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      expect(s1.strictFrozenResume).toBe(true)
+      const d2a = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: s1.run.userMessageId,
+        parentRunId: s1.run.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Child A',
+        doneCriteria: 'Done',
+      })
+      const d2b = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: s1.run.userMessageId,
+        parentRunId: s1.run.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Child B',
+        doneCriteria: 'Done',
+      })
+      if (!d2a.ok || !d2b.ok) throw new Error('Expected child enqueue ok')
+      completeRun(db, sessionId, s1.run.id, 'claude', 'Dispatched D2a/D2b')
+      const qs = repo.queueState(sessionId)
+      repo.removeQueuedConversationMessage({
+        sessionId,
+        inputId: qs.input!.id,
+        expectedRevision: qs.revision,
+        operationId: randomUUID(),
+      })
+      const batchId = repo.getRoleDelegation(d2a.delegationId)!.fanoutBatchId!
+      finishAdvisor(db, sessionId, d2a.delegationId)
+      const snap = repo.triage.snapshot(sessionId, batchId)
+      expect(snap).toBeDefined()
+      expect(snap?.triageDeliveries).toEqual([])
+      expect(snap?.current).toBe(false)
+      expect(repo.triage.hasPendingEscalation(sessionId, batchId)).toBe(false)
+      finishAdvisor(db, sessionId, d2b.delegationId)
+      const s2 = repo.beginDelegationResumeLeadRun({ delegationId: d2a.delegationId })!
+      expect(s2.strictFrozenResume).toBe(true)
+      expect(s2.run.turnWriteAccess).toBe('read_only')
+    }
+
+    // F2: Cross-intent write delegation (@coder) stays frozen even after a clean intervening Turn 2 on Lead.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        extraRoles: [makeCoderRole()],
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1 edit via coder')
+      const w1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'coder',
+        goal: 'Edit file',
+        doneCriteria: 'Done',
+      })
+      if (!w1.ok) throw new Error(w1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Dispatched coder')
+      const prompt = repo.prepareDelegationApproval(w1.delegationId, true)!.delegation
+        .approvalPrompt!
+      repo.recordDelegationDecision({
+        sessionId,
+        delegationId: w1.delegationId,
+        decision: 'allow_once',
+        expectedPromptId: prompt.promptId,
+        isGitRepo: true,
+      })
+      const started = repo.beginDelegatedSpecialistRun({
+        delegationId: w1.delegationId,
+        authorization: { mode: 'user_approved', isGitRepo: true },
+      })
+      if (!started.ok) throw new Error(started.reason)
+      completeRun(db, sessionId, started.run.id, 'codex', 'Edited')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: w1.delegationId,
+        expectedSpecialistRunId: started.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Edited',
+      })
+      const r2 = beginLeadRun(db, sessionId, 'Turn 2 clean chat', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      completeRun(db, sessionId, r2.id, 'claude', 'Replied')
+      const synth = repo.beginDelegationResumeLeadRun({ delegationId: w1.delegationId })!
+      expect(synth.intentChanged).toBe(true)
+      expect(synth.strictFrozenResume).toBe(true)
+      expect(synth.freezeReason).toBe('unhandled_user_input')
+      expect(synth.run.turnWriteAccess).toBe('read_only')
+    }
+
+    // F3: Intervening Turn 2 with status='completed' & settled effects but missing complete output (pact.output_unavailable) keeps synthesis frozen.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Check',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Delegated')
+      finishAdvisor(db, sessionId, d1.delegationId)
+      const r2 = beginLeadRun(db, sessionId, 'Turn 2 output unavailable', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      const nativeSessionId = repo.nativeContext(
+        sessionId,
+        'claude',
+        LEAD_ROLE_ID,
+      )!.nativeSessionId!
+      repo.applyEvent(sessionId, r2.id, {
+        agentId: 'claude',
+        type: 'session.started',
+        nativeSessionId,
+      })
+      repo.applyEvent(sessionId, r2.id, {
+        agentId: 'claude',
+        type: 'turn.started',
+        turnId: `turn-${r2.id.slice(0, 8)}`,
+      })
+      repo.applyEvent(sessionId, r2.id, {
+        agentId: 'claude',
+        type: 'turn.completed',
+        turnId: `turn-${r2.id.slice(0, 8)}`,
+        outcome: 'completed',
+      })
+      repo.recordNativeEffects(r2.id, 'settled')
+      const synth = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      expect(synth.intentChanged).toBe(true)
+      expect(synth.strictFrozenResume).toBe(true)
+      expect(synth.freezeReason).toBe('unhandled_user_input')
+      expect(synth.run.turnWriteAccess).toBe('read_only')
+    }
+
+    // F5: Silent Lead clarification for T1's @advisor does NOT falsely supersede T2's awaiting_approval @coder.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        extraRoles: [makeCoderRole()],
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1 advisor')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Check',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Started advisor')
+      const advSpec = repo.beginDelegatedSpecialistRun({
+        delegationId: d1.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!advSpec.ok) throw new Error(advSpec.reason)
+      const r2 = beginLeadRun(db, sessionId, 'Turn 2 coder', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      const w2 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r2.userMessageId,
+        parentRunId: r2.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'coder',
+        goal: 'Implement fix',
+        doneCriteria: 'Done',
+      })
+      if (!w2.ok) throw new Error(w2.code)
+      completeRun(db, sessionId, r2.id, 'claude', 'Waiting approval')
+      const prompt = repo.prepareDelegationApproval(w2.delegationId, true)!.delegation
+        .approvalPrompt!
+      // T1's @advisor completes attempt #1 with a question -> silent Lead clarification creates & completes an ephemeral delegation_clarification Lead run.
+      completeRun(db, sessionId, advSpec.run.id, 'codex', 'Need directory clarification')
+      repo.recordDelegationClarification({
+        delegationId: d1.delegationId,
+        expectedSpecialistRunId: advSpec.run.id,
+        status: 'pending_lead',
+        question: 'Which directory?',
+      })
+      const clarRun = repo.beginFanoutClarificationLeadRun({
+        delegationId: d1.delegationId,
+      })!.run
+      completeRun(db, sessionId, clarRun.id, 'claude', 'Use packages/persistence')
+      repo.resolveDelegationClarification({
+        sessionId,
+        delegationId: d1.delegationId,
+        answer: 'Use packages/persistence',
+        resolvedBy: 'lead',
+      })
+      // Complete T1's advisor attempt #2 so T2's coder can start cleanly.
+      const advSpec2 = repo.beginDelegatedSpecialistRun({
+        delegationId: d1.delegationId,
+        authorization: { mode: 'user_approved', isGitRepo: true },
+      })
+      if (!advSpec2.ok) throw new Error(advSpec2.reason)
+      completeRun(db, sessionId, advSpec2.run.id, 'codex', 'Advisor done')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: d1.delegationId,
+        expectedSpecialistRunId: advSpec2.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Advisor done',
+      })
+      // User approves and starts T2's @coder -> MUST succeed (NOT turn_superseded by silent clarification!).
+      repo.recordDelegationDecision({
+        sessionId,
+        delegationId: w2.delegationId,
+        decision: 'allow_once',
+        expectedPromptId: prompt.promptId,
+        isGitRepo: true,
+      })
+      const startedCoder = repo.beginDelegatedSpecialistRun({
+        delegationId: w2.delegationId,
+        authorization: { mode: 'user_approved', isGitRepo: true },
+      })
+      expect(startedCoder.ok).toBe(true)
+      expect(repo.getRoleDelegation(w2.delegationId)?.status).toBe('running')
+    }
+  })
+
+  it('Astra XHigh R2 F1-F2: restores write after zero-text declined/failed delegation synthesis succeeds, stays frozen without clean synthesis output, and defers strict-frozen read-only Lead handoff pre-claim', async () => {
+    const setupZeroTextDeclinedT2 = async (
+      t2SynthMode: 'none' | 'clean_output' | 'output_unavailable',
+    ) => {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        extraRoles: [makeCoderRole()],
+      })
+      const repo = db.conversationRepository
+      const r1 = beginLeadRun(db, sessionId, 'Turn 1 advisor')
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Inspect repo',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Delegated advisor')
+      const advSpec = repo.beginDelegatedSpecialistRun({
+        delegationId: d1.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+      })
+      if (!advSpec.ok) throw new Error(advSpec.reason)
+      // T1's @advisor pauses on clarification (exact R2-F1 scenario), freeing the execution slot.
+      completeRun(db, sessionId, advSpec.run.id, 'codex', 'Need clarification')
+      repo.recordDelegationClarification({
+        delegationId: d1.delegationId,
+        expectedSpecialistRunId: advSpec.run.id,
+        status: 'pending_user',
+        question: 'Confirm scope?',
+      })
+
+      // Turn 2: zero-text Lead delegates @coder; user declines @coder.
+      const r2 = beginLeadRun(db, sessionId, 'Turn 2 zero-text delegate', {
+        expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+      })
+      const w2 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r2.userMessageId,
+        parentRunId: r2.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'coder',
+        goal: 'Apply patch',
+        doneCriteria: 'Done',
+      })
+      if (!w2.ok) throw new Error(w2.code)
+      const completeZeroTextRun = (runId: string) => {
+        const nativeSessionId = `native-lead-${sessionId.slice(0, 8)}`
+        repo.applyEvent(sessionId, runId, {
+          type: 'session.started',
+          agentId: 'claude',
+          nativeSessionId,
+        })
+        repo.applyEvent(sessionId, runId, {
+          type: 'turn.started',
+          agentId: 'claude',
+          turnId: `turn-${runId.slice(0, 8)}`,
+        })
+        repo.applyEvent(sessionId, runId, {
+          type: 'turn.completed',
+          agentId: 'claude',
+          turnId: `turn-${runId.slice(0, 8)}`,
+          outcome: 'completed',
+        })
+        repo.recordNativeEffects(runId, 'settled')
+      }
+      // Complete Turn 2 with ZERO visible assistant text (only delegation handoff).
+      completeZeroTextRun(r2.id)
+      const prompt = repo.prepareDelegationApproval(w2.delegationId, true)!.delegation
+        .approvalPrompt!
+      repo.recordDelegationDecision({
+        sessionId,
+        delegationId: w2.delegationId,
+        decision: 'decline',
+        expectedPromptId: prompt.promptId,
+        isGitRepo: true,
+      })
+
+      if (t2SynthMode !== 'none') {
+        const s2 = repo.beginDelegationResumeLeadRun({ delegationId: w2.delegationId })!
+        if (t2SynthMode === 'clean_output') {
+          completeRun(db, sessionId, s2.run.id, 'claude', 'Understood, skipped @coder.')
+        } else {
+          completeZeroTextRun(s2.run.id)
+          repo.recordOutputFailure(s2.run.id, {
+            kind: 'runtime_incompatible',
+            message: 'empty stream',
+          })
+        }
+      }
+
+      // Resolve T1's clarification, finish attempt #2, and resume Lead for T1.
+      repo.resolveDelegationClarification({
+        sessionId,
+        delegationId: d1.delegationId,
+        answer: 'Full repo scope',
+        resolvedBy: 'user',
+      })
+      const advSpec2 = repo.beginDelegatedSpecialistRun({
+        delegationId: d1.delegationId,
+        authorization: { mode: 'user_approved', isGitRepo: true },
+      })
+      if (!advSpec2.ok) throw new Error(advSpec2.reason)
+      completeRun(db, sessionId, advSpec2.run.id, 'codex', 'Advisor done')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: d1.delegationId,
+        expectedSpecialistRunId: advSpec2.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Advisor done',
+      })
+      const s1 = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      return s1
+    }
+
+    // R2-F1a: Unresumed declined delegation on zero-text T2 stays fail-closed (frozen).
+    const s1NoSynth = await setupZeroTextDeclinedT2('none')
+    expect(s1NoSynth.strictFrozenResume).toBe(true)
+    expect(s1NoSynth.freezeReason).toBe('unhandled_user_input')
+    expect(s1NoSynth.run.turnWriteAccess).toBe('read_only')
+
+    // R2-F1b: Once T2's synthesis completes cleanly with output, T1's synthesis restores write!
+    const s1CleanSynth = await setupZeroTextDeclinedT2('clean_output')
+    expect(s1CleanSynth.strictFrozenResume).toBe(false)
+    expect(s1CleanSynth.freezeReason).toBeUndefined()
+    expect(s1CleanSynth.run.turnWriteAccess).toBe('write')
+
+    // R2-F1c: If T2's synthesis suffered pact.output_unavailable, T1's synthesis stays frozen.
+    const s1FailedSynth = await setupZeroTextDeclinedT2('output_unavailable')
+    expect(s1FailedSynth.strictFrozenResume).toBe(true)
+    expect(s1FailedSynth.freezeReason).toBe('unhandled_user_input')
+    expect(s1FailedSynth.run.turnWriteAccess).toBe('read_only')
+
+    // R2-F2: Configured read_only Lead + expectedHandoff + paused main input defers pre-claim without claiming or burning retry.
+    {
+      const { db, sessionId } = await openMemoryDb({
+        leadAgentId: 'claude',
+        advisorAgentId: 'codex',
+        leadCapability: 'read_only',
+      })
+      const repo = db.conversationRepository
+      const executorId = randomUUID()
+      const r1 = beginLeadRun(db, sessionId, 'Read-only Lead starts advisor')
+      repo.recordExecutor(r1.id, executorId)
+      const d1 = repo.enqueueRoleDelegation({
+        sessionId,
+        rootUserMessageId: r1.userMessageId,
+        parentRunId: r1.id,
+        nativeCallId: randomUUID(),
+        roleSlug: 'advisor',
+        goal: 'Inspect files',
+        doneCriteria: 'Done',
+      })
+      if (!d1.ok) throw new Error(d1.code)
+      completeRun(db, sessionId, r1.id, 'claude', 'Started advisor', 'pending')
+      const expectedHandoff = {
+        runId: r1.id,
+        executorId,
+        nativeSessionId: repo.findRun(r1.id)!.nativeSessionId!,
+        bindingGeneration: 1,
+      }
+      const advSpec = repo.beginDelegatedSpecialistRun({
+        delegationId: d1.delegationId,
+        authorization: { mode: 'auto', isGitRepo: true },
+        expectedBackground: expectedHandoff,
+      })
+      if (!advSpec.ok) throw new Error(advSpec.reason)
+      completeRun(db, sessionId, advSpec.run.id, 'codex', 'Advisor done')
+      repo.settleDelegatedSpecialistRun({
+        delegationId: d1.delegationId,
+        expectedSpecialistRunId: advSpec.run.id,
+        status: 'completed',
+        outcomeKind: 'done',
+        resultSummary: 'Advisor done',
+      })
+      // Park a paused main input so strictFrozenResume becomes true.
+      const qClient = randomUUID()
+      const { inputId } = repo.writeConversationInput(
+        { type: 'begin', sessionId, clientMessageId: qClient },
+        'sender',
+      )
+      repo.writeConversationInput(
+        { type: 'append', sessionId, inputId, offset: 0, text: 'Paused follow-up' },
+        'sender',
+      )
+      repo.writeConversationInput({ type: 'seal', sessionId, inputId }, 'sender')
+      repo.receiveQueuedInput(
+        {
+          sessionId,
+          clientMessageId: qClient,
+          inputId,
+          content: 'Paused follow-up',
+          expectedCommentsRevision: repo.read(sessionId).commentsRevision,
+          commentIds: [],
+          route: { type: 'primary' },
+        },
+        inputId,
+        'claude',
+        'sender',
+        r1.id,
+        true,
+        { initialQueueState: 'paused', initialQueueReason: 'Paused' },
+      )
+      expect(() =>
+        repo.beginDelegationResumeLeadRun({
+          delegationId: d1.delegationId,
+          expectedHandoff,
+        }),
+      ).toThrow(/wait for background work to drain/u)
+      // Must NOT have claimed or marked failed!
+      const unclaimed = repo.getRoleDelegation(d1.delegationId)!
+      expect(unclaimed.resumeClaimedAt).toBeNull()
+      expect(unclaimed.resumeLeadRunId).toBeNull()
+      expect(unclaimed.resumeFailedAt).toBeNull()
+
+      // Once background drains (settled, no expectedHandoff), synthesis claims cleanly.
+      repo.recordNativeEffects(r1.id, 'settled')
+      const drained = repo.beginDelegationResumeLeadRun({ delegationId: d1.delegationId })!
+      expect(drained.strictFrozenResume).toBe(true)
+      expect(drained.freezeReason).toBe('pending_input')
+      expect(drained.run.roleCapability).toBe('read_only')
+      expect(drained.run.turnWriteAccess).toBe('read_only')
+    }
+  })
 })

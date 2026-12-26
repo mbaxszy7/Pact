@@ -6895,7 +6895,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     }
   }, 30_000)
 
-  it('M4 (R103-R110, R124-R126): preserves Full access on intentChanged synthesis and its read-only descendants while enforcing strictFrozenReadOnly and monotonic Ask', async () => {
+  it('M4 (R103-R110, R124-R126): restores writable Full access on handled intentChanged synthesis, enforces strictFrozenReadOnly on unhandled Turn 2 and its descendants, emits runAccess logs, and preserves monotonic Ask', async () => {
     const f = await createDelegationFixture({
       leadAgent: 'claude',
       advisorAgent: 'claude',
@@ -6911,18 +6911,138 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       expectedRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
       confirmedFullAccess: true,
     })
+    const emitted: Parameters<typeof utilityLog.recordDiagnostic>[0][] = []
+    const diagSpy = vi.spyOn(utilityLog, 'recordDiagnostic').mockImplementation((event) => {
+      emitted.push(event)
+    })
     const permSpy = vi.spyOn(core.interactions, 'requestNativePermission')
     const advisor1Hold = Promise.withResolvers<void>()
     const advisor1Started = Promise.withResolvers<void>()
-    let synthDelegated = false
-    let writeDelegationResult: unknown
-    let resumeDelegationResult: unknown
-    let synthesisInput: AgentRunInput | undefined
-    let descendantInput: AgentRunInput | undefined
+    let synthHandledInput: AgentRunInput | undefined
+    let handledWriteDelegationResult: unknown
+    let handledFrontendRan = false
 
-    harness.handler = (input) => {
-      if (input.roleId === LEAD_ROLE_ID && (!input.runPurpose || input.runPurpose === 'ordinary')) {
-        if (input.promptEnvelope.message.content.includes('Start review')) {
+    try {
+      harness.handler = (input) => {
+        if (
+          input.roleId === LEAD_ROLE_ID &&
+          (!input.runPurpose || input.runPurpose === 'ordinary')
+        ) {
+          if (input.promptEnvelope.message.content.includes('Start review')) {
+            return {
+              delegate: {
+                roleSlug: 'advisor',
+                goal: 'Initial review',
+                doneCriteria: 'Report',
+              },
+              answer: 'Delegated initial review.',
+            }
+          }
+          return { answer: 'Second user turn completed cleanly.' }
+        }
+        if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+          if (!synthHandledInput) {
+            synthHandledInput = input
+            return {
+              onRun: () => {
+                handledWriteDelegationResult = input.host?.workflow?.enqueueDelegation?.({
+                  nativeCallId: 'synth-allowed-write',
+                  roleSlug: 'frontend',
+                  goal: 'Apply review follow-up edit',
+                  doneCriteria: 'Updated',
+                })
+              },
+              answer: 'Synthesized with restored write access and delegated @frontend.',
+            }
+          }
+          return { answer: 'Final synthesis done.' }
+        }
+        if (input.roleSlug === 'advisor') {
+          return {
+            hold: advisor1Hold.promise,
+            onRun: () => advisor1Started.resolve(),
+            answer: 'Initial findings.\n<pact_outcome status="done" />',
+          }
+        }
+        if (input.roleSlug === 'frontend') {
+          handledFrontendRan = true
+          return { answer: 'Applied edit.\n<pact_outcome status="done" />' }
+        }
+        return { answer: 'Done.' }
+      }
+
+      // Part 1: Handled Turn 2 completes cleanly on Lead -> synthesis restores write access + Full permission!
+      expect((await f.flow.send(f.makeSendInput('Start review'))).ok).toBe(true)
+      await advisor1Started.promise
+      expect((await f.flow.send(f.makeSendInput('Quick clarification mid-review'))).ok).toBe(true)
+      await vi.waitFor(
+        () =>
+          expect(
+            harness.runs.some((r) =>
+              r.promptEnvelope.message.content.includes('Quick clarification mid-review'),
+            ),
+          ).toBe(true),
+        { timeout: 10_000 },
+      )
+      advisor1Hold.resolve()
+      await vi.waitFor(() => expect(synthHandledInput).toBeDefined(), { timeout: 10_000 })
+      await f.waitForIdle()
+
+      expect(synthHandledInput?.permissionMode).toBe('full')
+      expect(synthHandledInput?.turnWriteAccess).toBe('write')
+      expect(synthHandledInput?.strictFrozenReadOnly).toBe(false)
+      expect(repo.findRun(synthHandledInput!.runId)?.permissionMode).toBe('full')
+      expect(handledWriteDelegationResult).toMatchObject({ ok: true })
+      expect(
+        handledFrontendRan ||
+          repo.listDelegationsForParentRun(synthHandledInput!.runId).length === 1,
+      ).toBe(true)
+      const writableRunAccess = emitted.find(
+        (ev) => ev.runId === synthHandledInput!.runId && ev.runAccess,
+      )?.runAccess
+      expect(writableRunAccess).toEqual({
+        purpose: 'delegation_synthesis',
+        writeAccess: 'write',
+        readOnlyTier: 'none',
+        reason: 'writable',
+        intentChanged: true,
+      })
+      await f.flow.dispose()
+
+      // Part 2 (R103-R105): Unhandled/failed Turn 2 preserves Full access + enforces strictFrozenReadOnly and blocks write/resume delegations.
+      const fFrozen = await createDelegationFixture({
+        leadAgent: 'claude',
+        advisorAgent: 'claude',
+        extraRoles: [makeWriteFrontendRole()],
+        gitRepo: true,
+      })
+      const frozenRepo = fFrozen.db.conversationRepository
+      const frozenCore: ConversationRuntimeCore = Reflect.get(fFrozen.flow, 'core')
+      fFrozen.db.sessionRepository.savePermission({
+        sessionId: fFrozen.sessionId,
+        agentId: 'claude',
+        mode: 'full',
+        expectedRevision: fFrozen.db.sessionRepository.find(fFrozen.sessionId)!.settingsRevision,
+        confirmedFullAccess: true,
+      })
+      const frozenPermSpy = vi.spyOn(frozenCore.interactions, 'requestNativePermission')
+      const frozenHold = Promise.withResolvers<void>()
+      const frozenStarted = Promise.withResolvers<void>()
+      let synthDelegated = false
+      let writeDelegationResult: unknown
+      let resumeDelegationResult: unknown
+      let synthesisInput: AgentRunInput | undefined
+      let descendantInput: AgentRunInput | undefined
+
+      harness.handler = (input) => {
+        if (input.sessionId !== fFrozen.sessionId) return { answer: 'Done.' }
+        if (
+          input.roleId === LEAD_ROLE_ID &&
+          (!input.runPurpose || input.runPurpose === 'ordinary')
+        ) {
+          if (input.promptEnvelope.message.content.includes('Failed Turn 2')) {
+            return { throwError: new Error('Turn 2 crashed') }
+          }
           return {
             delegate: {
               roleSlug: 'advisor',
@@ -6932,92 +7052,139 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
             answer: 'Delegated initial review.',
           }
         }
-        return { answer: 'Second user turn completed.' }
-      }
-      if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
-        if (!synthDelegated) {
-          synthDelegated = true
-          synthesisInput = input
-          return {
-            onRun: () => {
-              // R105 + Finding #5: write delegation and resumeDelegationId from strictFrozenResume synthesis must be rejected at enqueue time!
-              writeDelegationResult = input.host?.workflow?.enqueueDelegation?.({
-                nativeCallId: 'synth-forbidden-write',
-                roleSlug: 'frontend',
-                goal: 'Try editing during frozen synthesis',
-                doneCriteria: 'Blocked',
-              })
-              const priorId = repo.listDelegationsForSession(f.sessionId)[0]!.id
-              resumeDelegationResult = repo.enqueueRoleDelegation({
-                sessionId: f.sessionId,
-                parentRunId: input.runId,
-                rootUserMessageId: repo.findRun(input.runId)!.userMessageId,
-                nativeCallId: 'synth-forbidden-resume',
+        if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+          if (!synthDelegated) {
+            synthDelegated = true
+            synthesisInput = input
+            return {
+              onRun: () => {
+                // R105 + Finding #5: write delegation and resumeDelegationId from strictFrozenResume synthesis must be rejected at enqueue time!
+                writeDelegationResult = input.host?.workflow?.enqueueDelegation?.({
+                  nativeCallId: 'synth-forbidden-write',
+                  roleSlug: 'frontend',
+                  goal: 'Try editing during frozen synthesis',
+                  doneCriteria: 'Blocked',
+                })
+                const priorId = frozenRepo.listDelegationsForSession(fFrozen.sessionId)[0]!.id
+                resumeDelegationResult = frozenRepo.enqueueRoleDelegation({
+                  sessionId: fFrozen.sessionId,
+                  parentRunId: input.runId,
+                  rootUserMessageId: frozenRepo.findRun(input.runId)!.userMessageId,
+                  nativeCallId: 'synth-forbidden-resume',
+                  roleSlug: 'advisor',
+                  goal: 'Try resuming prior thread under strictFrozenResume',
+                  doneCriteria: 'Blocked',
+                  resumeDelegationId: priorId,
+                })
+              },
+              // R104: read-only descendant specialist is allowed and must inherit full + strictFrozenReadOnly.
+              delegate: {
+                nativeCallId: 'synth-allowed-read',
                 roleSlug: 'advisor',
-                goal: 'Try resuming prior thread under strictFrozenResume',
-                doneCriteria: 'Blocked',
-                resumeDelegationId: priorId,
-              })
-            },
-            // R104: read-only descendant specialist is allowed and must inherit full + strictFrozenReadOnly.
-            delegate: {
-              nativeCallId: 'synth-allowed-read',
-              roleSlug: 'advisor',
-              goal: 'Follow-up read-only check',
-              doneCriteria: 'Verified',
-            },
-            answer: 'Delegated read-only follow-up from frozen synthesis.',
+                goal: 'Follow-up read-only check',
+                doneCriteria: 'Verified',
+              },
+              answer: 'Delegated read-only follow-up from frozen synthesis.',
+            }
           }
+          return { answer: 'Final synthesis done.' }
         }
-        return { answer: 'Final synthesis done.' }
-      }
-      if (input.roleSlug === 'advisor') {
-        if (!synthDelegated) {
-          return {
-            hold: advisor1Hold.promise,
-            onRun: () => advisor1Started.resolve(),
-            answer: 'Initial findings.\n<pact_outcome status="done" />',
+        if (input.roleSlug === 'advisor') {
+          if (!synthDelegated) {
+            return {
+              hold: frozenHold.promise,
+              onRun: () => frozenStarted.resolve(),
+              answer: 'Initial findings.\n<pact_outcome status="done" />',
+            }
           }
+          descendantInput = input
+          return { answer: 'Descendant findings.\n<pact_outcome status="done" />' }
         }
-        descendantInput = input
-        return { answer: 'Descendant findings.\n<pact_outcome status="done" />' }
+        return { answer: 'Done.' }
       }
-      return { answer: 'Done.' }
+
+      expect((await fFrozen.flow.send(fFrozen.makeSendInput('Start frozen review'))).ok).toBe(true)
+      await frozenStarted.promise
+      // Send Turn 2 through the live flow and let it fail/interrupt so synthesis must freeze with unhandled_user_input.
+      expect((await fFrozen.flow.send(fFrozen.makeSendInput('Failed Turn 2'))).ok).toBe(true)
+      let failedRunId = ''
+      // Wait for Failed Turn 2 to finish exiting activeExecutions before settling and releasing @advisor.
+      await vi.waitFor(
+        () => {
+          const failedRun = frozenRepo
+            .read(fFrozen.sessionId)
+            .runs.find((r) => r.status === 'failed' || r.status === 'interrupted')
+          expect(failedRun).toBeDefined()
+          expect(fFrozen.flow.diagnostics().activeExecutions).toBe(1)
+          failedRunId = failedRun!.id
+        },
+        { timeout: 10_000 },
+      )
+      expect(failedRunId).toBeTruthy()
+      frozenCore.nativeObservations.delete(failedRunId)
+      frozenRepo.recordNativeEffects(failedRunId, 'settled')
+      const firstDelegationId = frozenRepo.listDelegationsForSession(fFrozen.sessionId)[0]!.id
+      emitted.length = 0
+      frozenHold.resolve()
+      await vi.waitFor(
+        () =>
+          expect(
+            Boolean(synthesisInput) ||
+              Boolean(frozenRepo.getRoleDelegation(firstDelegationId)?.resumeFailedAt),
+          ).toBe(true),
+        { timeout: 10_000 },
+      )
+      let retryOutcome: { ok: boolean } = { ok: true }
+      if (!synthesisInput) {
+        emitted.length = 0
+        retryOutcome = await fFrozen.flow.respondRoleDelegation({
+          sessionId: fFrozen.sessionId,
+          delegationId: firstDelegationId,
+          decision: 'retry_resume',
+        })
+      }
+      expect(retryOutcome).toMatchObject({ ok: true })
+      await vi.waitFor(() => expect(descendantInput).toBeDefined(), { timeout: 10_000 })
+      await fFrozen.waitForIdle()
+
+      expect(synthesisInput).toBeDefined()
+      expect(synthesisInput?.permissionMode).toBe('full')
+      expect(synthesisInput?.turnWriteAccess).toBe('read_only')
+      expect(synthesisInput?.strictFrozenReadOnly).toBe(true)
+      expect(synthesisInput?.host?.interactions?.requestPermission).toBeUndefined()
+      expect(frozenRepo.findRun(synthesisInput!.runId)?.permissionMode).toBe('full')
+      expect(writeDelegationResult).toMatchObject({ ok: false })
+      expect(resumeDelegationResult).toMatchObject({ ok: false, code: 'invalid_arguments' })
+      expect(
+        emitted.find((ev) => ev.runId === synthesisInput!.runId && ev.runAccess)?.runAccess,
+      ).toEqual({
+        purpose: 'delegation_synthesis',
+        writeAccess: 'read_only',
+        readOnlyTier: 'strict_frozen',
+        reason: 'unhandled_user_input',
+        intentChanged: true,
+      })
+
+      // R104 + F6: descendant read-only specialist inherits permissionMode='full' AND strictFrozenReadOnly=true, with zero approval callback and runAccess.reason='parent_readonly'!
+      expect(descendantInput?.permissionMode).toBe('full')
+      expect(descendantInput?.turnWriteAccess).toBe('read_only')
+      expect(descendantInput?.strictFrozenReadOnly).toBe(true)
+      expect(descendantInput?.host?.interactions?.requestPermission).toBeUndefined()
+      expect(frozenRepo.findRun(descendantInput!.runId)?.permissionMode).toBe('full')
+      expect(
+        emitted.find((ev) => ev.runId === descendantInput!.runId && ev.runAccess)?.runAccess,
+      ).toEqual({
+        purpose: 'delegated_specialist',
+        writeAccess: 'read_only',
+        readOnlyTier: 'strict_frozen',
+        reason: 'parent_readonly',
+      })
+      expect(permSpy).not.toHaveBeenCalled()
+      expect(frozenPermSpy).not.toHaveBeenCalled()
+      await fFrozen.flow.dispose()
+    } finally {
+      diagSpy.mockRestore()
     }
-
-    // Turn 1 delegates @advisor; while @advisor runs, user sends Turn 2 to bump intentRevision (intentChanged = true).
-    expect((await f.flow.send(f.makeSendInput('Start review'))).ok).toBe(true)
-    await advisor1Started.promise
-    expect((await f.flow.send(f.makeSendInput('Change user intent'))).ok).toBe(true)
-    await vi.waitFor(
-      () =>
-        expect(
-          harness.runs.some((r) => r.promptEnvelope.message.content.includes('Change user intent')),
-        ).toBe(true),
-      { timeout: 10_000 },
-    )
-    advisor1Hold.resolve()
-    await vi.waitFor(() => expect(descendantInput).toBeDefined(), { timeout: 10_000 })
-    await f.waitForIdle()
-
-    // R103: ordinary main-chat intentChanged synthesis preserves permissionMode='full', turnWriteAccess='read_only', strictFrozenReadOnly=true, and omits requestPermission!
-    expect(synthesisInput).toBeDefined()
-    expect(synthesisInput?.permissionMode).toBe('full')
-    expect(synthesisInput?.turnWriteAccess).toBe('read_only')
-    expect(synthesisInput?.strictFrozenReadOnly).toBe(true)
-    expect(synthesisInput?.host?.interactions?.requestPermission).toBeUndefined()
-    expect(repo.findRun(synthesisInput!.runId)?.permissionMode).toBe('full')
-    // R105 + Finding #5: write delegation and resumeDelegationId from strictFrozenResume synthesis are forbidden at SQLite enqueue time.
-    expect(writeDelegationResult).toMatchObject({ ok: false })
-    expect(resumeDelegationResult).toMatchObject({ ok: false, code: 'invalid_arguments' })
-
-    // R104: descendant read-only specialist inherits permissionMode='full' AND strictFrozenReadOnly=true, with zero approval callback!
-    expect(descendantInput?.permissionMode).toBe('full')
-    expect(descendantInput?.turnWriteAccess).toBe('read_only')
-    expect(descendantInput?.strictFrozenReadOnly).toBe(true)
-    expect(descendantInput?.host?.interactions?.requestPermission).toBeUndefined()
-    expect(repo.findRun(descendantInput!.runId)?.permissionMode).toBe('full')
-    expect(permSpy).not.toHaveBeenCalled()
 
     // R108 & R109: monotonic Ask preservation (historical Ask parent & downgraded Ask session stay 'ask').
     const askFixture = await createDelegationFixture({
@@ -7755,14 +7922,351 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     }
   }, 25_000)
 
-  it('2537c664 regression: read-only Lead intentChanged synthesis keeps strictFrozenReadOnly + Full access while restoring session_history for read_session, keeps descendants frozen, and fails closed on legacy journal rows', async () => {
+  it('2537c664 regression: read-only Lead handled synthesis runs as roleReadOnly with session_history, while pending-input frozen synthesis keeps strictFrozenReadOnly + Full access + read_session, keeps descendants frozen, and fails closed on legacy journal rows', async () => {
+    const setupReadOnlyLead = async () => {
+      const f = await createDelegationFixture({
+        leadAgent: 'claude',
+        advisorAgent: 'claude',
+        extraRoles: [makeWriteFrontendRole()],
+        gitRepo: true,
+      })
+      const initialSession = f.db.sessionRepository.find(f.sessionId)!
+      f.db.sessionRepository.saveSettings(
+        f.sessionId,
+        {
+          ...initialSession.settings,
+          lead: { ...initialSession.settings.lead, capability: 'read_only' },
+        },
+        initialSession.settingsRevision,
+      )
+      const afterCap = f.db.sessionRepository.find(f.sessionId)!
+      f.db.sessionRepository.savePermission({
+        sessionId: f.sessionId,
+        agentId: 'claude',
+        mode: 'full',
+        expectedRevision: afterCap.settingsRevision,
+        confirmedFullAccess: true,
+      })
+      return f
+    }
+
+    // Part A: Handled Turn 2 on configured read-only Lead with read-only @advisor -> roleReadOnly (strictFrozenReadOnly=false), session_history preserved, runAccess.reason='role_configured_readonly'.
+    const emitted: Parameters<typeof utilityLog.recordDiagnostic>[0][] = []
+    const diagSpy = vi.spyOn(utilityLog, 'recordDiagnostic').mockImplementation((event) => {
+      emitted.push(event)
+    })
+    try {
+      const fHandled = await setupReadOnlyLead()
+      const advisorStartedA = Promise.withResolvers<void>()
+      const advisorHoldA = Promise.withResolvers<void>()
+      let handledSynthInput: AgentRunInput | undefined
+      let handledReadSessionPromise: Promise<unknown> | undefined
+      harness.handler = (input) => {
+        if (
+          input.roleId === LEAD_ROLE_ID &&
+          (!input.runPurpose || input.runPurpose === 'ordinary')
+        ) {
+          if (input.promptEnvelope.message.content.includes('Start advisor')) {
+            return {
+              delegate: { roleSlug: 'advisor', goal: 'Audit feature', doneCriteria: 'Done' },
+              answer: 'Dispatched @advisor.',
+            }
+          }
+          return { answer: '@advisor is still running.' }
+        }
+        if (input.roleSlug === 'advisor') {
+          return {
+            hold: advisorHoldA.promise,
+            onRun: () => advisorStartedA.resolve(),
+            answer: 'Audited feature.\n<pact_outcome status="done" />',
+          }
+        }
+        if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+          handledSynthInput = input
+          return {
+            onRun: () => {
+              handledReadSessionPromise = Promise.resolve(
+                input.host?.sessionControl?.readSession({ sessionId: fHandled.sessionId }),
+              )
+            },
+            answer: 'Synthesized @advisor cleanly.',
+          }
+        }
+        return { answer: 'ok' }
+      }
+      expect((await fHandled.flow.send(fHandled.makeSendInput('Start advisor'))).ok).toBe(true)
+      await advisorStartedA.promise
+      expect((await fHandled.flow.send(fHandled.makeSendInput('How is @advisor doing?'))).ok).toBe(
+        true,
+      )
+      await vi.waitFor(
+        () =>
+          expect(
+            harness.runs.some((r) =>
+              r.promptEnvelope.message.content.includes('How is @advisor doing?'),
+            ),
+          ).toBe(true),
+        { timeout: 10_000 },
+      )
+      advisorHoldA.resolve()
+      await vi.waitFor(() => expect(handledSynthInput).toBeDefined(), { timeout: 10_000 })
+      await fHandled.waitForIdle()
+
+      expect(handledSynthInput?.strictFrozenReadOnly).toBe(false)
+      expect(handledSynthInput?.turnWriteAccess).toBe('read_only')
+      expect(handledSynthInput?.permissionMode).toBe('full')
+      expect(handledSynthInput?.promptEnvelope.hasSessionHistory).toBe(true)
+      expect(await handledReadSessionPromise).toMatchObject({ ok: true })
+      expect(
+        emitted.find((ev) => ev.runId === handledSynthInput!.runId && ev.runAccess)?.runAccess,
+      ).toEqual({
+        purpose: 'delegation_synthesis',
+        writeAccess: 'read_only',
+        readOnlyTier: 'role_read_only',
+        reason: 'role_configured_readonly',
+        intentChanged: true,
+      })
+      await fHandled.flow.dispose()
+
+      // Part B: Pending paused user input on configured read-only Lead -> strictFrozenReadOnly=true while restoring session_history for read_session, blocking write delegation, keeping descendants frozen, and failing closed on legacy journal rows.
+      const f = await setupReadOnlyLead()
+      const repo = f.db.conversationRepository
+      const writerStarted = Promise.withResolvers<void>()
+      const writerHold = Promise.withResolvers<void>()
+      let synthInput: AgentRunInput | undefined
+      let synthReadSessionPromise: Promise<unknown> | undefined
+      let synthWriteDelegationResult: unknown
+      let descendantInput: AgentRunInput | undefined
+      let synthSeen = false
+
+      harness.handler = (input) => {
+        if (
+          input.roleId === LEAD_ROLE_ID &&
+          (!input.runPurpose || input.runPurpose === 'ordinary')
+        ) {
+          return {
+            delegate: { roleSlug: 'frontend', goal: 'Build feature', doneCriteria: 'Done' },
+            answer: 'Dispatched @frontend.',
+          }
+        }
+        if (input.roleSlug === 'frontend') {
+          return {
+            hold: writerHold.promise,
+            onRun: () => writerStarted.resolve(),
+            answer: 'Implemented feature.\n<pact_outcome status="done" />',
+          }
+        }
+        if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+          if (!synthSeen) {
+            synthSeen = true
+            synthInput = input
+            return {
+              onRun: () => {
+                synthReadSessionPromise = Promise.resolve(
+                  input.host?.sessionControl?.readSession({
+                    sessionId: f.sessionId,
+                  }),
+                )
+                synthWriteDelegationResult = input.host?.workflow?.enqueueDelegation?.({
+                  nativeCallId: 'synth-write-blocked',
+                  roleSlug: 'frontend',
+                  goal: 'Blocked write follow-up',
+                  doneCriteria: 'Blocked',
+                })
+              },
+              delegate: {
+                nativeCallId: 'synth-ro-descendant',
+                roleSlug: 'advisor',
+                goal: 'Verify diff',
+                doneCriteria: 'Verified',
+              },
+              answer: 'Synthesized @frontend and dispatched @advisor.',
+            }
+          }
+          return { answer: 'Final summary ready.' }
+        }
+        if (input.roleSlug === 'advisor') {
+          descendantInput = input
+          return { answer: 'Looks good.\n<pact_outcome status="done" />' }
+        }
+        return { answer: 'ok' }
+      }
+
+      expect((await f.flow.send(f.makeSendInput('Start writer frozen'))).ok).toBe(true)
+      await writerStarted.promise
+      const pausedClientId = randomUUID()
+      const { inputId: pausedInputId } = repo.writeConversationInput(
+        { type: 'begin', sessionId: f.sessionId, clientMessageId: pausedClientId },
+        'sender',
+      )
+      repo.writeConversationInput(
+        {
+          type: 'append',
+          sessionId: f.sessionId,
+          inputId: pausedInputId,
+          offset: 0,
+          text: 'Paused user note',
+        },
+        'sender',
+      )
+      repo.writeConversationInput(
+        { type: 'seal', sessionId: f.sessionId, inputId: pausedInputId },
+        'sender',
+      )
+      const anchorRunId = repo.read(f.sessionId).runs[0]!.id
+      repo.receiveQueuedInput(
+        {
+          sessionId: f.sessionId,
+          clientMessageId: pausedClientId,
+          inputId: pausedInputId,
+          content: 'Paused user note',
+          expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+          commentIds: [],
+          route: { type: 'primary' },
+        },
+        pausedInputId,
+        'claude',
+        'sender',
+        anchorRunId,
+        true,
+        { initialQueueState: 'paused', initialQueueReason: 'Paused for test' },
+      )
+      writerHold.resolve()
+      await vi.waitFor(() => expect(descendantInput).toBeDefined(), { timeout: 10_000 })
+      await f.waitForIdle()
+
+      expect(synthInput).toBeDefined()
+      expect(synthInput?.strictFrozenReadOnly).toBe(true)
+      expect(synthInput?.turnWriteAccess).toBe('read_only')
+      expect(synthInput?.permissionMode).toBe('full')
+      expect(synthInput?.host?.interactions?.requestPermission).toBeUndefined()
+      expect(synthInput?.promptEnvelope.hasSessionHistory).toBe(true)
+      expect(await synthReadSessionPromise).toMatchObject({ ok: true })
+      expect(synthWriteDelegationResult).toMatchObject({ ok: false })
+
+      // Descendant read-only specialist remains strictly isolated (no current-session history grant).
+      expect(descendantInput?.strictFrozenReadOnly).toBe(true)
+      expect(descendantInput?.promptEnvelope.hasSessionHistory).toBe(false)
+
+      // Persisted facts distinguish strictFrozenResume=true from workflowOrSideChatFrozenResume=false.
+      expect(repo.delegationResumeFacts(synthInput!.runId)).toMatchObject({
+        strictFrozenResume: true,
+        workflowOrSideChatFrozenResume: false,
+        freezeReason: 'pending_input',
+      })
+
+      // Legacy journal row lacking $.workflowOrSideChatFrozenResume fails closed to true.
+      f.db.drizzle.run(sql`
+        UPDATE agent_event_journal
+        SET payload = json_remove(payload, '$.workflowOrSideChatFrozenResume')
+        WHERE run_id = ${synthInput!.runId} AND event_type = 'delegation.lead_resumed'
+      `)
+      expect(repo.delegationResumeFacts(synthInput!.runId)).toMatchObject({
+        strictFrozenResume: true,
+        workflowOrSideChatFrozenResume: true,
+      })
+    } finally {
+      diagSpy.mockRestore()
+    }
+  }, 30_000)
+
+  it('R06: narrows writable synthesis to strictFrozenReadOnly with freshness_narrowed runAccess when real workspace files change during @advisor run', async () => {
     const f = await createDelegationFixture({
       leadAgent: 'claude',
       advisorAgent: 'claude',
-      extraRoles: [makeWriteFrontendRole()],
       gitRepo: true,
     })
-    const repo = f.db.conversationRepository
+    f.db.sessionRepository.savePermission({
+      sessionId: f.sessionId,
+      agentId: 'claude',
+      mode: 'full',
+      expectedRevision: f.db.sessionRepository.find(f.sessionId)!.settingsRevision,
+      confirmedFullAccess: true,
+    })
+    const emitted: Parameters<typeof utilityLog.recordDiagnostic>[0][] = []
+    const diagSpy = vi.spyOn(utilityLog, 'recordDiagnostic').mockImplementation((event) => {
+      emitted.push(event)
+    })
+    const advisorStarted = Promise.withResolvers<void>()
+    const advisorHold = Promise.withResolvers<void>()
+    let synthInput: AgentRunInput | undefined
+
+    try {
+      harness.handler = (input) => {
+        if (
+          input.roleId === LEAD_ROLE_ID &&
+          (!input.runPurpose || input.runPurpose === 'ordinary')
+        ) {
+          if (input.promptEnvelope.message.content.includes('Start freshness check')) {
+            return {
+              delegate: {
+                roleSlug: 'advisor',
+                goal: 'Inspect README.md',
+                doneCriteria: 'Report',
+              },
+              answer: 'Delegated @advisor.',
+            }
+          }
+          return { answer: 'Intervening chat reply.' }
+        }
+        if (input.roleSlug === 'advisor') {
+          return {
+            hold: advisorHold.promise,
+            onRun: () => advisorStarted.resolve(),
+            answer: 'README findings.\n<pact_outcome status="done" />',
+          }
+        }
+        if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
+          synthInput = input
+          return { answer: 'Synthesized with freshness warning.' }
+        }
+        return { answer: 'ok' }
+      }
+
+      expect((await f.flow.send(f.makeSendInput('Start freshness check'))).ok).toBe(true)
+      await advisorStarted.promise
+      // Clean intervening chat bumps intentRevision; meanwhile a real file changes on disk!
+      expect((await f.flow.send(f.makeSendInput('Quick question during review'))).ok).toBe(true)
+      await vi.waitFor(
+        () =>
+          expect(
+            harness.runs.some((r) =>
+              r.promptEnvelope.message.content.includes('Quick question during review'),
+            ),
+          ).toBe(true),
+        { timeout: 10_000 },
+      )
+      await writeFile(join(f.directory, 'README.md'), '# Modified during advisor review\n', 'utf8')
+      emitted.length = 0
+      advisorHold.resolve()
+      await vi.waitFor(() => expect(synthInput).toBeDefined(), { timeout: 10_000 })
+      await f.waitForIdle()
+
+      expect(synthInput?.turnWriteAccess).toBe('read_only')
+      expect(synthInput?.strictFrozenReadOnly).toBe(true)
+      expect(synthInput?.promptEnvelope.workspaceFreshness?.paths.map((p) => p.path)).toContain(
+        'README.md',
+      )
+      expect(
+        emitted.find((ev) => ev.runId === synthInput!.runId && ev.runAccess)?.runAccess,
+      ).toEqual({
+        purpose: 'delegation_synthesis',
+        writeAccess: 'read_only',
+        readOnlyTier: 'strict_frozen',
+        reason: 'freshness_narrowed',
+        intentChanged: true,
+      })
+    } finally {
+      diagSpy.mockRestore()
+    }
+  }, 30_000)
+
+  it('Astra XHigh R2-F2: read-only Lead strict-frozen synthesis defers pre-claim while expectedHandoff is active and delivers cleanly after background drains', async () => {
+    const f = await createDelegationFixture({
+      leadAgent: 'claude',
+      advisorAgent: 'codex',
+      gitRepo: true,
+    })
     const initialSession = f.db.sessionRepository.find(f.sessionId)!
     f.db.sessionRepository.saveSettings(
       f.sessionId,
@@ -7772,120 +8276,110 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       },
       initialSession.settingsRevision,
     )
-    const afterCap = f.db.sessionRepository.find(f.sessionId)!
-    f.db.sessionRepository.savePermission({
-      sessionId: f.sessionId,
-      agentId: 'claude',
-      mode: 'full',
-      expectedRevision: afterCap.settingsRevision,
-      confirmedFullAccess: true,
-    })
-    const writerStarted = Promise.withResolvers<void>()
-    const writerHold = Promise.withResolvers<void>()
+    const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
+    const repo = f.db.conversationRepository
+    const advisorStarted = Promise.withResolvers<void>()
+    const advisorHold = Promise.withResolvers<void>()
     let synthInput: AgentRunInput | undefined
-    let synthReadSessionPromise: Promise<unknown> | undefined
-    let synthWriteDelegationResult: unknown
-    let descendantInput: AgentRunInput | undefined
-    let synthSeen = false
 
     harness.handler = (input) => {
       if (input.roleId === LEAD_ROLE_ID && (!input.runPurpose || input.runPurpose === 'ordinary')) {
-        if (input.promptEnvelope.message.content.includes('Start writer')) {
-          return {
-            delegate: { roleSlug: 'frontend', goal: 'Build feature', doneCriteria: 'Done' },
-            answer: 'Dispatched @frontend.',
-          }
-        }
-        return { answer: '@frontend is still running.' }
-      }
-      if (input.roleSlug === 'frontend') {
         return {
-          hold: writerHold.promise,
-          onRun: () => writerStarted.resolve(),
-          answer: 'Implemented feature.\n<pact_outcome status="done" />',
+          delegate: {
+            roleSlug: 'advisor',
+            goal: 'Inspect repo',
+            doneCriteria: 'Done',
+          },
+          answer: 'Started advisor.',
+        }
+      }
+      if (input.roleSlug === 'advisor') {
+        return {
+          hold: advisorHold.promise,
+          onRun: () => advisorStarted.resolve(),
+          answer: 'Advisor finished.\n<pact_outcome status="done" />',
         }
       }
       if (input.roleId === LEAD_ROLE_ID && input.runPurpose === 'delegation_synthesis') {
-        if (!synthSeen) {
-          synthSeen = true
-          synthInput = input
-          return {
-            onRun: () => {
-              synthReadSessionPromise = Promise.resolve(
-                input.host?.sessionControl?.readSession({
-                  sessionId: f.sessionId,
-                }),
-              )
-              synthWriteDelegationResult = input.host?.workflow?.enqueueDelegation?.({
-                nativeCallId: 'synth-write-blocked',
-                roleSlug: 'frontend',
-                goal: 'Blocked write follow-up',
-                doneCriteria: 'Blocked',
-              })
-            },
-            delegate: {
-              nativeCallId: 'synth-ro-descendant',
-              roleSlug: 'advisor',
-              goal: 'Verify diff',
-              doneCriteria: 'Verified',
-            },
-            answer: 'Synthesized @frontend and dispatched @advisor.',
-          }
-        }
-        return { answer: 'Final summary ready.' }
-      }
-      if (input.roleSlug === 'advisor') {
-        descendantInput = input
-        return { answer: 'Looks good.\n<pact_outcome status="done" />' }
+        synthInput = input
+        return { answer: 'Frozen synthesis after drain.' }
       }
       return { answer: 'ok' }
     }
 
-    expect((await f.flow.send(f.makeSendInput('Start writer'))).ok).toBe(true)
-    await writerStarted.promise
-    // Mid-run progress inquiry increments intentRevision while @frontend runs.
-    expect((await f.flow.send(f.makeSendInput('How is @frontend doing?'))).ok).toBe(true)
-    await vi.waitFor(
-      () =>
-        expect(
-          harness.runs.some((r) =>
-            r.promptEnvelope.message.content.includes('How is @frontend doing?'),
-          ),
-        ).toBe(true),
-      { timeout: 10_000 },
+    expect((await f.flow.send(f.makeSendInput('Start read-only advisor'))).ok).toBe(true)
+    await advisorStarted.promise
+    const d1 = repo.listDelegationsForSession(f.sessionId)[0]!
+    const leadRun = repo.findRun(d1.parentRunId)!
+    // Park a paused main input so strictFrozenResume is true on synthesis.
+    const qClient = randomUUID()
+    const { inputId } = repo.writeConversationInput(
+      { type: 'begin', sessionId: f.sessionId, clientMessageId: qClient },
+      'sender',
     )
-    writerHold.resolve()
-    await vi.waitFor(() => expect(descendantInput).toBeDefined(), { timeout: 10_000 })
-    await f.waitForIdle()
+    repo.writeConversationInput(
+      { type: 'append', sessionId: f.sessionId, inputId, offset: 0, text: 'Paused follow-up' },
+      'sender',
+    )
+    repo.writeConversationInput({ type: 'seal', sessionId: f.sessionId, inputId }, 'sender')
+    repo.receiveQueuedInput(
+      {
+        sessionId: f.sessionId,
+        clientMessageId: qClient,
+        inputId,
+        content: 'Paused follow-up',
+        expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+        commentIds: [],
+        route: { type: 'primary' },
+      },
+      inputId,
+      'claude',
+      'sender',
+      leadRun.id,
+      true,
+      { initialQueueState: 'paused', initialQueueReason: 'Paused' },
+    )
+    // Simulate active Claude background handoff on the read-only Lead while advisor settles.
+    const handoffTarget = {
+      runId: leadRun.id,
+      executorId: randomUUID(),
+      nativeSessionId: leadRun.nativeSessionId ?? 'lead-thread-ro',
+      bindingGeneration: leadRun.bindingGeneration ?? 1,
+    }
+    let backgroundActive = true
+    const admissionSpy = vi
+      .spyOn(core.gate, 'delegationBackgroundAdmission')
+      .mockImplementation(() =>
+        backgroundActive ? { kind: 'handoff', target: handoffTarget } : { kind: 'clear' },
+      )
+    try {
+      advisorHold.resolve()
+      await vi.waitFor(() => expect(repo.getRoleDelegation(d1.id)?.status).toBe('completed'), {
+        timeout: 10_000,
+      })
+      // Trigger resume while background handoff is active -> must defer pre-claim with zero failure!
+      const execution: {
+        resumeLeadAfterDelegation: (delegationId: string) => Promise<boolean>
+      } = Reflect.get(core.delegations, 'execution')
+      const resumedDuringHandoff = await execution.resumeLeadAfterDelegation(d1.id)
+      expect(resumedDuringHandoff).toBe(false)
+      const deferred = repo.getRoleDelegation(d1.id)!
+      expect(deferred.resumeClaimedAt).toBeNull()
+      expect(deferred.resumeLeadRunId).toBeNull()
+      expect(deferred.resumeFailedAt).toBeNull()
 
-    expect(synthInput).toBeDefined()
-    expect(synthInput?.strictFrozenReadOnly).toBe(true)
-    expect(synthInput?.turnWriteAccess).toBe('read_only')
-    expect(synthInput?.permissionMode).toBe('full')
-    expect(synthInput?.host?.interactions?.requestPermission).toBeUndefined()
-    expect(synthInput?.promptEnvelope.hasSessionHistory).toBe(true)
-    expect(await synthReadSessionPromise).toMatchObject({ ok: true })
-    expect(synthWriteDelegationResult).toMatchObject({ ok: false })
-
-    // Descendant read-only specialist remains strictly isolated (no current-session history grant).
-    expect(descendantInput?.strictFrozenReadOnly).toBe(true)
-    expect(descendantInput?.promptEnvelope.hasSessionHistory).toBe(false)
-
-    // Persisted facts distinguish strictFrozenResume=true from workflowOrSideChatFrozenResume=false.
-    expect(repo.delegationResumeFacts(synthInput!.runId)).toMatchObject({
-      strictFrozenResume: true,
-      workflowOrSideChatFrozenResume: false,
-    })
-
-    // Legacy journal row lacking $.workflowOrSideChatFrozenResume fails closed to true.
-    f.db.drizzle.run(sql`
-      UPDATE agent_event_journal
-      SET payload = json_remove(payload, '$.workflowOrSideChatFrozenResume')
-      WHERE run_id = ${synthInput!.runId} AND event_type = 'delegation.lead_resumed'
-    `)
-    expect(repo.delegationResumeFacts(synthInput!.runId)).toMatchObject({
-      strictFrozenResume: true,
-      workflowOrSideChatFrozenResume: true,
-    })
+      // Background drains -> reconciliation delivers frozen synthesis cleanly once.
+      backgroundActive = false
+      const resumedAfterDrain = await execution.resumeLeadAfterDelegation(d1.id)
+      expect(resumedAfterDrain).toBe(true)
+      await vi.waitFor(() => expect(synthInput).toBeDefined(), { timeout: 10_000 })
+      await f.waitForIdle()
+      expect(synthInput?.roleCapability).toBe('read_only')
+      expect(synthInput?.turnWriteAccess).toBe('read_only')
+      expect(synthInput?.strictFrozenReadOnly).toBe(true)
+      expect(repo.getRoleDelegation(d1.id)?.resumeFailedAt).toBeNull()
+    } finally {
+      admissionSpy.mockRestore()
+    }
   }, 30_000)
 })

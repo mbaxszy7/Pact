@@ -9711,4 +9711,114 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('R08: disallows PowerShell in strict Claude read-only toolsets only, and injects ephemeral strict synthesis notice in promptMessages without altering session reuse config', async () => {
+    const { CLAUDE_READ_ONLY_DISALLOWED_TOOLS, buildClaudeReadOnlySubagentDefinitions } =
+      await import('./collaboration-prompt.js')
+    const { promptMessages } = await import('./claude/permissions-and-settings.js')
+
+    expect(CLAUDE_READ_ONLY_DISALLOWED_TOOLS).toContain('PowerShell')
+    expect(CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS).not.toContain('PowerShell')
+    const subagents = buildClaudeReadOnlySubagentDefinitions()
+    for (const def of Object.values(subagents)) {
+      expect(def.disallowedTools).toContain('PowerShell')
+    }
+
+    const collectPromptText = async (
+      overrides: Partial<Parameters<typeof promptMessages>[0]>,
+      freshness?: Parameters<typeof promptMessages>[0]['promptEnvelope']['workspaceFreshness'],
+    ) => {
+      const sessionId = randomUUID()
+      const input: Parameters<typeof promptMessages>[0] = {
+        runId: randomUUID(),
+        sessionId,
+        roleId: LEAD_ROLE_ID,
+        roleCapability: 'write',
+        turnWriteAccess: 'read_only',
+        strictFrozenReadOnly: true,
+        runPurpose: 'delegation_synthesis',
+        permissionMode: 'full',
+        cwd: process.cwd(),
+        model: null,
+        effort: null,
+        promptEnvelope: {
+          version: 'pact-agent-prompt-v1',
+          sessionId,
+          message: { id: randomUUID(), content: 'Synthesize advisor result' },
+          comments: [],
+          ...(freshness ? { workspaceFreshness: freshness } : {}),
+        },
+        ...overrides,
+      }
+      const chunks: string[] = []
+      for await (const msg of promptMessages(input, 'claude-sess-1', () => true)) {
+        const content = msg.message.content
+        if (typeof content === 'string') {
+          chunks.push(content)
+        } else if (Array.isArray(content)) {
+          for (const part of content) {
+            if (part && typeof part === 'object' && 'text' in part && typeof part.text === 'string')
+              chunks.push(part.text)
+          }
+        }
+      }
+      return chunks.join('\n')
+    }
+
+    // 1. Freshness-narrowed strict synthesis (write roles still in compactRoster) -> omits file-editing delegation restriction wording.
+    const freshnessNotice = await collectPromptText(
+      {},
+      {
+        provenance: 'untrusted_workspace',
+        coverage: 'complete',
+        paths: [{ path: 'src/app.ts', source: 'external_or_unknown' }],
+        reports: [],
+        writerActive: false,
+        diff: '',
+      },
+    )
+    expect(freshnessNotice).toContain('Bash, PowerShell, and direct file-editing tools')
+    expect(freshnessNotice).not.toContain('and file-editing delegations')
+    expect(freshnessNotice).toContain('workspace files changed')
+
+    // 1b. Restricted-turn compactRoster (write roles disabled) -> mentions file-editing delegations unavailable too.
+    const restrictedDelegationNotice = await collectPromptText({
+      promptEnvelope: {
+        version: 'pact-agent-prompt-v1',
+        sessionId: randomUUID(),
+        message: { id: randomUUID(), content: 'Synthesize frozen result' },
+        comments: [],
+        compactRoster:
+          'Available read-only roles for this restricted turn (file-editing roles disabled on this turn):',
+      },
+    })
+    expect(restrictedDelegationNotice).toContain(
+      'Bash, PowerShell, direct file-editing tools, and file-editing delegations',
+    )
+
+    // 2. Writer-active strict synthesis -> explains workspace file-edit lock.
+    const writerNotice = await collectPromptText(
+      {},
+      {
+        provenance: 'untrusted_workspace',
+        coverage: 'complete',
+        paths: [],
+        reports: [],
+        writerActive: true,
+        diff: '',
+      },
+    )
+    expect(writerNotice).toContain('holds the file-edit lock for this workspace')
+
+    // 3. Default paused strict synthesis -> explains normal permissions resume on next user message.
+    const defaultNotice = await collectPromptText({})
+    expect(defaultNotice).toContain('normal permissions resume on the user’s next message')
+
+    // 4. Writable or non-strict synthesis -> NO strict synthesis notice injected.
+    const writableText = await collectPromptText({
+      turnWriteAccess: 'write',
+      strictFrozenReadOnly: false,
+    })
+    expect(writableText).not.toContain('This synthesis turn is restricted to read-only inspection')
+  })
 })

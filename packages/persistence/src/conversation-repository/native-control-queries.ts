@@ -268,14 +268,33 @@ export const synthesisBatchSql = sql`(SELECT d.fanout_batch_id FROM agent_event_
     AND agent_runs.collaboration_stage IS NULL AND agent_runs.fork_source_run_id IS NULL
     LIMIT 1)`
 
+// Legacy receipts used intentChanged itself as a freeze. New receipts record the decision.
+export const strictFrozenResumeSql = sql`CASE
+  WHEN json_type(j.payload,'$.workflowOrSideChatFrozenResume') IS NULL
+    OR json_type(j.payload,'$.strictFrozenResume') IS NULL
+    THEN (json_extract(j.payload,'$.strictFrozenResume') IS 1
+      OR json_extract(j.payload,'$.intentChanged') IS 1
+      OR json_extract(j.payload,'$.workflowOrSideChatFrozenResume') IS 1)
+  ELSE (json_extract(j.payload,'$.strictFrozenResume') IS 1
+    OR json_extract(j.payload,'$.workflowOrSideChatFrozenResume') IS 1)
+END`
+
 export function delegationResumeFacts(repo: ConversationRepositoryHost, runId: string) {
-  const row = repo.database.get<{ frozen: number; wfFrozen: number; batchId: string | null }>(sql`
-    SELECT (json_extract(j.payload,'$.strictFrozenResume') IS 1 OR json_extract(j.payload,'$.intentChanged') IS 1) frozen,
+  const row = repo.database.get<{
+    frozen: number
+    wfFrozen: number
+    intentChanged: number
+    freezeReason: unknown
+    batchId: string | null
+  }>(sql`
+    SELECT ${strictFrozenResumeSql} frozen,
       CASE
         WHEN json_type(j.payload,'$.workflowOrSideChatFrozenResume') IS NULL
           THEN (json_extract(j.payload,'$.strictFrozenResume') IS 1 OR json_extract(j.payload,'$.intentChanged') IS 1)
         ELSE (json_extract(j.payload,'$.workflowOrSideChatFrozenResume') IS 1)
       END wfFrozen,
+      (json_extract(j.payload,'$.intentChanged') IS 1) intentChanged,
+      json_extract(j.payload,'$.freezeReason') freezeReason,
       ${synthesisBatchSql} batchId
     FROM agent_runs JOIN agent_event_journal j ON j.run_id=agent_runs.id AND j.session_id=agent_runs.session_id
     WHERE agent_runs.id=${runId} AND agent_runs.run_purpose='delegation_synthesis'
@@ -284,6 +303,8 @@ export function delegationResumeFacts(repo: ConversationRepositoryHost, runId: s
   return {
     strictFrozenResume: Boolean(row.frozen),
     workflowOrSideChatFrozenResume: Boolean(row.wfFrozen),
+    intentChanged: Boolean(row.intentChanged),
+    ...(typeof row.freezeReason === 'string' ? { freezeReason: row.freezeReason } : {}),
     synthesisFanoutBatchId: row.batchId ?? undefined,
   }
 }

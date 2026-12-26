@@ -1240,9 +1240,12 @@ export class RunExecutor {
       const effectiveEffort = run.effort ?? resolvedRoleConfig.effort
       const effectiveSpeed = run.speed ?? resolvedRoleConfig.speed
 
+      const configuredLeadWrite =
+        effectiveRoleId === LEAD_ROLE_ID && (settings.lead.capability ?? 'write') === 'write'
       const downgradedLead =
         effectiveRoleId === LEAD_ROLE_ID &&
-        effectiveRoleCapability === 'write' &&
+        (effectiveRoleCapability === 'write' ||
+          (run.runPurpose === 'delegation_synthesis' && configuredLeadWrite)) &&
         effectiveTurnWriteAccess === 'read_only'
       const delegatedParentRun =
         run.delegationId && effectiveRoleId !== LEAD_ROLE_ID
@@ -1254,34 +1257,74 @@ export class RunExecutor {
       const delegatedParentStrictFrozen =
         delegatedParentRun?.runPurpose === 'delegation_synthesis' &&
         this.core.conversations.delegationResumeFacts(delegatedParentRun.id).strictFrozenResume
+      const frozenWorkflowOrSideChat =
+        (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
+        isDirectFrozenWorkflow ||
+        Boolean(
+          delegatedWorkflow &&
+          !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
+        )
       const frozenByScope =
+        delegatedParentStrictFrozen ||
         execution.strictFrozenResume ||
-        delegatedParentStrictFrozen ||
-        (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
-        isDirectFrozenWorkflow ||
-        Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID) ||
-        Boolean(
-          delegatedWorkflow &&
-          !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
-        )
+        frozenWorkflowOrSideChat ||
+        Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID)
       const historyFrozenByScope =
-        Boolean(execution.workflowOrSideChatFrozenResume) ||
         delegatedParentStrictFrozen ||
-        (isSideChat && effectiveTurnWriteAccess === 'read_only') ||
-        isDirectFrozenWorkflow ||
-        Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID) ||
-        Boolean(
-          delegatedWorkflow &&
-          !['implement', 'repair', 'collaborate'].includes(delegatedWorkflow.stage),
-        )
-      // A writer lease or main-chat intentChanged limits execution, while only freshness narrowing or a frozen workflow/side-chat scope limits history.
+        Boolean(execution.workflowOrSideChatFrozenResume) ||
+        frozenWorkflowOrSideChat ||
+        Boolean(run.delegationId && effectiveRoleId === LEAD_ROLE_ID)
+      // A write lease or pending input limits execution without narrowing main-chat history.
       // Live Claude background handoffs and synthesis downgrades must keep strictFrozenReadOnly + blocking hooks because the resident Query may be startupWriteCapable.
       // Ordinary foreground Lead turns downgraded solely by a checkout write lease run as roleReadOnly so Bash/MCP remain available while direct file edits are paused.
       const liveHandoffOrSynthesisDowngrade =
         downgradedLead &&
         (Boolean(expectedBackgroundHandoff) || run.runPurpose === 'delegation_synthesis')
       const strictFrozenReadOnly = frozenByScope || liveHandoffOrSynthesisDowngrade
-      const freshnessNarrowedSynthesis = writableSynthesis && run.turnWriteAccess === 'read_only'
+      const freshnessNarrowedSynthesis =
+        writableSynthesis && effectiveTurnWriteAccess === 'read_only'
+      const runAccessReason = (): NonNullable<DiagnosticEvent['runAccess']>['reason'] => {
+        if (effectiveTurnWriteAccess === 'write') return 'writable'
+        if (frozenWorkflowOrSideChat || execution.workflowOrSideChatFrozenResume)
+          return 'workflow_or_side_chat'
+        if (delegatedParentStrictFrozen) return 'parent_readonly'
+        if (execution.freezeReason === 'pending_writer') return 'pending_write_delegation'
+        if (
+          execution.freezeReason === 'pending_input' ||
+          execution.freezeReason === 'unhandled_user_input'
+        )
+          return 'unhandled_user_input'
+        if (expectedBackgroundHandoff && downgradedLead) return 'live_background_handoff'
+        if (freshnessNarrowedSynthesis) return 'freshness_narrowed'
+        if (
+          effectiveRoleCapability === 'read_only' &&
+          !(run.runPurpose === 'delegation_synthesis' && configuredLeadWrite)
+        )
+          return 'role_configured_readonly'
+        if (run.runPurpose === 'delegation_synthesis') {
+          const id = promptEnvelope.delegationResolution?.delegationId
+          const delegation = id ? this.core.conversations.getRoleDelegation(id) : undefined
+          return delegation &&
+            this.core.conversations.findRun(delegation.parentRunId)?.turnWriteAccess === 'read_only'
+            ? 'parent_readonly'
+            : 'write_lease_unavailable'
+        }
+        return downgradedLead ? 'write_lease_unavailable' : 'parent_readonly'
+      }
+      const runAccess: DiagnosticEvent['runAccess'] = {
+        purpose: run.runPurpose ?? 'ordinary',
+        writeAccess: effectiveTurnWriteAccess,
+        readOnlyTier:
+          effectiveTurnWriteAccess === 'write'
+            ? 'none'
+            : strictFrozenReadOnly
+              ? 'strict_frozen'
+              : 'role_read_only',
+        reason: runAccessReason(),
+        ...(execution.intentChanged !== undefined
+          ? { intentChanged: execution.intentChanged }
+          : {}),
+      }
       const strictFrozenHistoryScope = historyFrozenByScope || freshnessNarrowedSynthesis
       const access = broker.historyAccess(
         run,
@@ -1758,6 +1801,15 @@ export class RunExecutor {
         const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
         if (previous?.adapter === adapter) previous.handoffToRunId = run.id
       }
+      recordDiagnostic({
+        operation: 'send',
+        scope: 'run',
+        phase: 'dispatched',
+        sessionId: run.sessionId,
+        runId: run.id,
+        agentId: run.agentId,
+        runAccess,
+      })
       dispatch.enteredNativeAdapter = true
       execution.enteredNativeAdapter = true
 

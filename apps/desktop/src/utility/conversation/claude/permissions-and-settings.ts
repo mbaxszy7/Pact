@@ -1109,6 +1109,25 @@ export function shouldInjectClaudeTemporaryCheckoutLockNotice(input: AgentRunInp
   )
 }
 
+function buildClaudeStrictSynthesisReadOnlyNotice(input: AgentRunInput): string | undefined {
+  const unavailable = input.promptEnvelope.compactRoster?.includes('file-editing roles disabled')
+    ? 'Bash, PowerShell, direct file-editing tools, and file-editing delegations'
+    : 'Bash, PowerShell, and direct file-editing tools'
+  const notice = `This synthesis turn is restricted to read-only inspection. ${unavailable} are unavailable for this turn. Use Read, Grep, Glob, and authorized Pact tools; do not retry unavailable shell or edit tools.`
+  const freshness = input.promptEnvelope.workspaceFreshness
+  const reason = input.expectedBackgroundHandoff
+    ? 'Reason: earlier background work on this session is still active. Briefly mention this if edits are deferred.'
+    : freshness?.writerActive
+      ? 'Reason: another active task currently holds the file-edit lock for this workspace. Briefly let the user know edits will resume once the workspace is free and they reply.'
+      : freshness?.paths.length
+        ? 'Reason: workspace files changed while the delegated task was running, so findings must be checked against current files before editing. Briefly explain this to the user and resume edits on their next reply.'
+        : freshness &&
+            (freshness.coverage !== 'complete' || freshness.reports.some((r) => !r.verified))
+          ? 'Reason: workspace freshness could not be completely verified automatically before resuming. Briefly explain this if edits are deferred until the user’s next reply.'
+          : 'Reason: automatic file editing is paused for this summary turn (for example due to another active write task or pending user input); normal permissions resume on the user’s next message. Briefly explain this if relevant.'
+  return `${notice} ${reason}`
+}
+
 export async function* promptMessages(
   input: AgentRunInput,
   sessionId: string,
@@ -1126,11 +1145,21 @@ export async function* promptMessages(
   if (permissionInput && !(await permissionInput)) return
   if (skillInput && !(await skillInput)) return
   if (signal?.aborted) return
-  const handoffNotice = shouldInjectClaudeTemporaryHandoffReadOnlyNotice(input)
-    ? CLAUDE_LIVE_HANDOFF_READ_ONLY_TURN_NOTICE
-    : shouldInjectClaudeTemporaryCheckoutLockNotice(input)
-      ? CLAUDE_TEMPORARY_CHECKOUT_LOCK_NOTICE
-      : undefined
+  const strictSynthesis =
+    input.runPurpose === 'delegation_synthesis' &&
+    input.strictFrozenReadOnly === true &&
+    (input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+    !input.isSideChat &&
+    !input.delegationId &&
+    (input.subagentDepth ?? 0) === 0 &&
+    !input.promptEnvelope.collaboration
+  const handoffNotice = strictSynthesis
+    ? buildClaudeStrictSynthesisReadOnlyNotice(input)
+    : shouldInjectClaudeTemporaryHandoffReadOnlyNotice(input)
+      ? CLAUDE_LIVE_HANDOFF_READ_ONLY_TURN_NOTICE
+      : shouldInjectClaudeTemporaryCheckoutLockNotice(input)
+        ? CLAUDE_TEMPORARY_CHECKOUT_LOCK_NOTICE
+        : undefined
   const messagePrefix = [handoffNotice, steering?.prefix]
     .filter((part): part is string => Boolean(part))
     .join('\n\n')
