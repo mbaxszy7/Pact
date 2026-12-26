@@ -142,7 +142,7 @@ interface TranscriptVirtualRowItemProps extends EditorialMessageItemProps {
   readonly rowKey: string
   readonly turnKey?: string | undefined
   readonly paddingClass: string
-  readonly measureRow: (element: HTMLLIElement | null) => void
+  readonly measureRow: (element: HTMLLIElement | null) => void | (() => void)
   readonly onTurnPointerEnter: (turnKey: string) => void
   readonly onTurnPointerLeave: (turnKey: string) => void
   readonly onTurnFocusCapture: (turnKey: string, event: FocusEvent<HTMLElement>) => void
@@ -412,6 +412,14 @@ export function ConversationTranscriptList({
 
   const showFloatingJumpLatest = hasNewerHistory
   const showFloatingScrollBottom = !hasNewerHistory && scrolledAwayFromBottom && rows.length > 0
+  const totalVirtualSize = virtualizer.getTotalSize()
+  const firstVirtualRow = virtualRows[0]
+  const lastVirtualRow = virtualRows.at(-1)
+  const topSpacerHeight = Math.max(0, (firstVirtualRow?.start ?? listOffset) - listOffset)
+  const bottomSpacerHeight = Math.max(
+    0,
+    totalVirtualSize - ((lastVirtualRow?.end ?? listOffset) - listOffset),
+  )
 
   return (
     <>
@@ -486,6 +494,7 @@ export function ConversationTranscriptList({
                 ref={messageListRef}
                 data-pact-virtual-transcript
                 className={transcriptHandoff.listArriveClass}
+                style={{ minHeight: totalVirtualSize }}
                 aria-busy={history.loadingPage}
                 data-pact-resident-message-count={snapshot?.messages.length ?? 0}
                 data-pact-oldest-sequence={
@@ -494,6 +503,11 @@ export function ConversationTranscriptList({
                     : undefined
                 }
               >
+                <li
+                  key="__pact-top-spacer"
+                  aria-hidden="true"
+                  style={{ height: topSpacerHeight }}
+                />
                 {virtualRows.map((virtualRow, position) => {
                   const row: ConversationTranscriptRow = rows[virtualRow.index]!
                   const nextRow = rows[virtualRow.index + 1]
@@ -503,7 +517,10 @@ export function ConversationTranscriptList({
                   const turnActionsVisible = Boolean(
                     turnKey && (hoveredTurnKey === turnKey || focusedTurnKey === turnKey),
                   )
-                  const previousEnd = position === 0 ? listOffset : virtualRows[position - 1]!.end
+                  const gapHeight =
+                    position > 0
+                      ? Math.max(0, virtualRow.start - virtualRows[position - 1]!.end)
+                      : 0
                   const rowCopyFeedback =
                     copyFeedback &&
                     (row.message?.id === copyFeedback.messageId ||
@@ -512,11 +529,11 @@ export function ConversationTranscriptList({
                       : undefined
                   return (
                     <Fragment key={virtualRow.key}>
-                      <li
-                        aria-hidden="true"
-                        style={{ height: Math.max(0, virtualRow.start - previousEnd) }}
-                      />
+                      {gapHeight > 0 ? (
+                        <li key="gap" aria-hidden="true" style={{ height: gapHeight }} />
+                      ) : null}
                       <TranscriptVirtualRowItem
+                        key="row"
                         index={virtualRow.index}
                         rowKey={String(virtualRow.key)}
                         turnKey={turnKey}
@@ -605,14 +622,9 @@ export function ConversationTranscriptList({
                   )
                 })}
                 <li
+                  key="__pact-bottom-spacer"
                   aria-hidden="true"
-                  style={{
-                    height: Math.max(
-                      0,
-                      virtualizer.getTotalSize() -
-                        ((virtualRows.at(-1)?.end ?? listOffset) - listOffset),
-                    ),
-                  }}
+                  style={{ height: bottomSpacerHeight }}
                 />
               </ol>
             ) : (

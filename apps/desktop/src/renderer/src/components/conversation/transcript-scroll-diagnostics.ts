@@ -190,7 +190,9 @@ function createEmptySlot(): ScrollTraceSlot {
 }
 
 export function modeToScrollDiagKind(mode: TranscriptScrollMode): TranscriptScrollModeKind {
-  return mode.kind === 'anchor_restore' ? mode.tx.kind : mode.kind
+  if (mode.kind !== 'anchor_restore') return mode.kind
+  if (mode.tx.kind === 'gap_or_visibility') return 'gap_or_visibility'
+  return mode.tx.restore.origin === 'prepend_older' ? 'prepend_older' : 'window_slide'
 }
 
 export function computeContextFlags(flags: {

@@ -147,7 +147,9 @@ export interface ConversationHistoryControls {
     messageId: string,
     options?: { readonly historicalSource?: boolean },
   ) => Promise<void>
-  cancelNavigation?: ((options?: { readonly clearReading?: boolean }) => void) | undefined
+  explicitAroundTargetId?: string | undefined
+  failedExplicitAroundTargetId?: string | undefined
+  cancelNavigation?: ((options?: CancelNavigationOptions) => void) | undefined
   loadActivities: (runId: string, segmentOrdinal?: number, automatic?: boolean) => Promise<void>
   setActivityReading?:
     | ((runId: string, reading: boolean, segmentOrdinal?: number) => void)
@@ -1420,17 +1422,44 @@ export function canReuseActiveLatestRead(
   )
 }
 
+export interface CancelNavigationOptions {
+  readonly clearReading?: boolean | undefined
+  readonly expectedGeneration?: number | undefined
+  readonly targetMessageId?: string | undefined
+}
+
+export function currentExplicitAroundTargetId(
+  active: ActivePageRead | undefined,
+  pending: PendingPageNavigation | undefined,
+  navigationGeneration: number,
+): string | undefined {
+  if (pending?.explicit && pending.messageId) return pending.messageId
+  if (
+    active?.navigationGeneration === navigationGeneration &&
+    active.direction === 'around' &&
+    active.explicit &&
+    active.messageId
+  ) {
+    return active.messageId
+  }
+  return undefined
+}
+
 export function hasExplicitAroundNavigation(
   active: ActivePageRead | undefined,
   pending: PendingPageNavigation | undefined,
   navigationGeneration: number,
+  targetMessageId?: string,
 ): boolean {
-  return Boolean(
-    (active?.navigationGeneration === navigationGeneration &&
-      active.direction === 'around' &&
-      active.explicit) ||
-    (pending?.explicit && pending.messageId),
-  )
+  const activeMatches =
+    active?.navigationGeneration === navigationGeneration &&
+    active.direction === 'around' &&
+    active.explicit &&
+    (targetMessageId === undefined || active.messageId === targetMessageId)
+  const pendingMatches =
+    Boolean(pending?.explicit && pending.messageId) &&
+    (targetMessageId === undefined || pending?.messageId === targetMessageId)
+  return activeMatches || pendingMatches
 }
 
 export function applyPatchRemovedMessageSequences(
@@ -1718,6 +1747,8 @@ export interface ConversationProjectionSnapshot {
   readonly warmRefreshPending: boolean
   readonly warmUnverified: boolean
   readonly loadingPage: boolean
+  readonly explicitAroundTargetId: string | undefined
+  readonly failedExplicitAroundTargetId?: string | undefined
   readonly loadingActivityKey: string | undefined
   readonly draftLimitExceeded: boolean
   readonly draftPageAfter: number | undefined

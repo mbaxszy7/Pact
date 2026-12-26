@@ -12,11 +12,14 @@ import type {
 import type { ConversationViewProjection } from './conversation-window'
 import type { ConversationTranscriptRow } from './EditorialMessageItem'
 
+import { buildTranscriptVirtualRange } from './conversation-view-helpers'
 import { projectConversationTranscriptRows } from './transcript-row-projection'
 import {
   areVirtualItemsLayoutSynced,
-  computeTranscriptWindowSlideMigration,
+  computeAbsoluteAnchorScrollTarget,
   estimateTranscriptRowHeight,
+  findSurvivingAnchor,
+  hasCommittedLayoutStructureChanged,
   isEditableScrollKeyTarget,
   isNestedScrollableConsumingWheel,
   ProgrammaticScrollFence,
@@ -28,16 +31,26 @@ import {
 } from './transcript-scroll-engine'
 import {
   activeGapRestore,
+  activeLayoutRestore,
   activeRequestedResponse,
+  canAutoCompensateItemSize,
   createAnchorRestoreMode,
   createFollowTailMode,
+  createLayoutAnchorRestore,
   createReadingMode,
   createTargetConvergeMode,
   currentLiveAnchor,
-  executeWindowSlideRestorePass,
+  executeGapVisibilityRestoreEffect,
+  executeLayoutAnchorRestorePass,
+  finishActiveLayoutRestore,
+  GAP_RESTORE_DEADLINE_MS,
   getItemSizeSuppressionFlags,
   isFollowTailMode,
+  LAYOUT_RESTORE_DEADLINE_MS,
   stripGapRestoreSelection,
+  syncMountedListChildrenMeasurements,
+  syncObservedRowElementsMeasurements,
+  withActiveLayoutRestore,
 } from './transcript-scroll-mode'
 
 const sessionId = crypto.randomUUID()
@@ -131,20 +144,22 @@ describe('transcript-scroll-engine', () => {
     expect(fanoutHeight).toBeGreaterThan(200)
   })
 
-  it('evicts oldest LRU entries at capacity, refreshes recency on get, and invalidates on 8px width bucket change', () => {
+  it('evicts oldest LRU entries at capacity, preserves floating-point heights, supports pure peek(), refreshes recency on get, and invalidates on 8px width bucket change', () => {
     const cache = new TranscriptHeightCache(3)
-    cache.set('k1', 100)
-    cache.set('k2', 200)
-    cache.set('k3', 300)
+    cache.set('k1', 100.25)
+    cache.set('k2', 200.5)
+    cache.set('k3', 300.75)
     expect(cache.size).toBe(3)
-    // Access k1 so k2 becomes least-recently used.
-    expect(cache.get('k1')).toBe(100)
-    cache.set('k4', 400)
+    // Pure peek() does NOT mutate LRU order (safe during React render).
+    expect(cache.peek('k1')).toBe(100.25)
+    // Explicit get() refreshes k1 recency so k2 becomes least-recently used.
+    expect(cache.get('k1')).toBe(100.25)
+    cache.set('k4', 400.125)
     expect(cache.size).toBe(3)
-    expect(cache.get('k2')).toBeUndefined()
-    expect(cache.get('k1')).toBe(100)
-    expect(cache.get('k3')).toBe(300)
-    expect(cache.get('k4')).toBe(400)
+    expect(cache.peek('k2')).toBeUndefined()
+    expect(cache.peek('k1')).toBe(100.25)
+    expect(cache.peek('k3')).toBe(300.75)
+    expect(cache.peek('k4')).toBe(400.125)
 
     // Sub-bucket width jitter stays cached.
     expect(cache.syncWidth(901)).toBe(false)
@@ -475,92 +490,105 @@ describe('transcript-scroll-engine', () => {
     }
   })
 
-  it('preserves in-flight scroll drift during window slide and falls back to deltaPx when anchor is stale', () => {
-    const makeRows = (start: number, count: number): ConversationTranscriptRow[] =>
-      Array.from({ length: count }, (_, i) => {
-        const message = makeMessage(start + i)
-        return { key: `message:${start + i}`, message, run: undefined }
+  it('resolves surviving primary or neighbor anchors across mid-list insertions, replacements, and anchor deletion via absolute virtual geometry (R07)', () => {
+    const makeRows = (ids: readonly number[]): ConversationTranscriptRow[] =>
+      ids.map((seq) => {
+        const message = makeMessage(seq)
+        return { key: `message:${seq}`, message, run: undefined }
       })
-    const prevRows = makeRows(0, 10)
-    const nextRows = makeRows(2, 10)
-    const heightCache = new TranscriptHeightCache()
-    for (const r of prevRows) heightCache.set(r.key, 100)
-    for (const r of nextRows) heightCache.set(r.key, 100)
+    const prevRows = makeRows([0, 1, 2, 3, 4, 5, 6, 7])
+    // Mid-list insertion (changes:x) and same-index replacement before anchor message:5.
+    const insertedRows: ConversationTranscriptRow[] = [
+      ...prevRows.slice(0, 2),
+      { key: 'changes:run-1', message: undefined, run: makeRun('run-1', prevRows[1]!.message!.id) },
+      ...prevRows.slice(2),
+    ]
+    const anchor = {
+      rowKey: 'message:5',
+      messageId: prevRows[5]!.message!.id,
+      rowIndex: 5,
+      offsetFromViewportTop: 40,
+      clientTop: 140,
+      capturedAtScrollTop: 500,
+    }
+    const neighbor = {
+      rowKey: 'message:6',
+      messageId: prevRows[6]!.message!.id,
+      rowIndex: 6,
+      offsetFromViewportTop: 140,
+      clientTop: 240,
+      capturedAtScrollTop: 500,
+    }
+    expect(
+      hasCommittedLayoutStructureChanged(
+        {
+          scopeKey: 's1:inc1',
+          rowKeys: prevRows.map((r) => r.key),
+          listOffset: 28,
+          widthBucket: 113,
+          totalSize: 800,
+          anchor,
+          neighbors: [anchor, neighbor],
+          scrollTop: 500,
+          viewportHeight: 600,
+        },
+        's1:inc1',
+        insertedRows.map((r) => r.key),
+        28,
+        113,
+      ),
+    ).toBe(true)
+    const survived = findSurvivingAnchor(
+      insertedRows,
+      insertedRows.map((r) => r.key),
+      anchor,
+      [anchor, neighbor],
+    )
+    expect(survived?.index).toBe(6)
+    expect(survived?.anchor.rowKey).toBe('message:5')
 
-    // Fresh anchor with +260px in-flight downward scroll: expectedClientTop shifts by -260px.
-    const fresh = computeTranscriptWindowSlideMigration({
-      prevRowKeys: prevRows.map((r) => r.key),
-      rowKeys: nextRows.map((r) => r.key),
-      prevRows,
-      rows: nextRows,
-      anchor: {
-        rowKey: 'message:5',
-        messageId: prevRows[5]!.message!.id,
-        rowIndex: 5,
-        offsetFromViewportTop: 40,
-        clientTop: 140,
-        capturedAtScrollTop: 500,
-      },
-      prependAnchor: undefined,
-      isPrependCommitting: false,
-      currentDomTop: 760,
-      viewportClientHeight: 600,
-      containerWidth: 900,
-      heightCache,
-      measurementsCache: [],
-      itemSizeCache: new Map(),
-      messageMeta: undefined,
-      prevMessageMeta: undefined,
-      runsById: new Map(),
-      prevRunsById: new Map(),
-    })
-    expect(fresh?.nextScrollOffset).toBe(560)
-    expect(fresh?.pendingSlide?.rowKey).toBe('message:5')
-    expect(fresh?.pendingSlide?.expectedClientTop).toBe(140 - 260)
-    expect(fresh?.pendingSlide?.fallbackTargetScrollTop).toBe(560)
+    // Anchor row deleted -> falls back to surviving neighbor row cleanly.
+    const deletedAnchorRows = insertedRows.filter((row) => row.key !== 'message:5')
+    const neighborSurvived = findSurvivingAnchor(
+      deletedAnchorRows,
+      deletedAnchorRows.map((r) => r.key),
+      anchor,
+      [anchor, neighbor],
+    )
+    expect(neighborSurvived?.anchor.rowKey).toBe('message:6')
+    expect(neighborSurvived?.index).toBe(6)
 
-    // Stale anchor far away from live DOM scrollTop: emits pre-commit absolute target with empty
-    // rowKey so browser scrollTop clamping during DOM commit is never double-subtracted.
-    const stale = computeTranscriptWindowSlideMigration({
-      prevRowKeys: prevRows.map((r) => r.key),
-      rowKeys: nextRows.map((r) => r.key),
-      prevRows,
-      rows: nextRows,
-      anchor: {
-        rowKey: 'message:5',
-        messageId: prevRows[5]!.message!.id,
-        rowIndex: 5,
-        offsetFromViewportTop: 40,
-        clientTop: 140,
-        capturedAtScrollTop: 500,
+    // Absolute geometry target computes item.start - expectedOffset directly from TanStack.
+    const scroller = document.createElement('div')
+    const bridge = new TranscriptVirtualOffsetBridge()
+    const virtualizer = new Virtualizer<HTMLElement, Element>({
+      count: insertedRows.length,
+      getScrollElement: () => scroller,
+      estimateSize: (idx) => (insertedRows[idx]?.key === 'changes:run-1' ? 80 : 100),
+      scrollMargin: 28,
+      observeElementRect: (_inst, cb) => {
+        cb({ width: 800, height: 600 })
+        return () => undefined
       },
-      prependAnchor: undefined,
-      isPrependCommitting: false,
-      currentDomTop: 5000,
-      viewportClientHeight: 600,
-      containerWidth: 900,
-      heightCache,
-      measurementsCache: [],
-      itemSizeCache: new Map(),
-      messageMeta: undefined,
-      prevMessageMeta: undefined,
-      runsById: new Map(),
-      prevRunsById: new Map(),
+      observeElementOffset: bridge.observeElementOffset,
+      scrollToFn: () => undefined,
     })
-    expect(stale?.nextScrollOffset).toBe(4800)
-    expect(stale?.pendingSlide?.rowKey).toBe('')
-    expect(stale?.pendingSlide?.fallbackTargetScrollTop).toBe(4800)
+    // item[6].start = 28 + 100 + 100 + 80 + 100 + 100 + 100 = 608; target = 608 - 40 = 568.
+    expect(computeAbsoluteAnchorScrollTarget(virtualizer, 6, 40, 2000)).toBe(568)
   })
 
-  it('enforces mutually exclusive TranscriptScrollMode invariants, item-size suppression flags, and selection stripping', () => {
+  it('enforces mutually exclusive TranscriptScrollMode ownership, item-size suppression flags, and selection stripping', () => {
     const follow = createFollowTailMode()
     expect(isFollowTailMode(follow)).toBe(true)
+    expect(canAutoCompensateItemSize(follow, false)).toBe(false)
     expect(getItemSizeSuppressionFlags(follow, false)).toEqual({
+      allowAutomaticCompensation: false,
       stickToBottom: true,
       suppressForHomeKey: false,
       suppressForPendingSlide: false,
       suppressForPrependCommit: false,
       suppressForGapRestore: false,
+      suppressForTargetConverge: false,
     })
 
     const anchor = {
@@ -571,9 +599,12 @@ describe('transcript-scroll-engine', () => {
       clientTop: 132,
       capturedAtScrollTop: 500,
     }
+    const reading = createReadingMode(anchor, false)
+    expect(canAutoCompensateItemSize(reading, false)).toBe(true)
     const homeReading = createReadingMode(anchor, true)
     expect(isFollowTailMode(homeReading)).toBe(false)
     expect(currentLiveAnchor(homeReading)).toEqual(anchor)
+    expect(canAutoCompensateItemSize(homeReading, false)).toBe(false)
     expect(getItemSizeSuppressionFlags(homeReading, false).suppressForHomeKey).toBe(true)
     expect(getItemSizeSuppressionFlags(homeReading, true).suppressForPrependCommit).toBe(true)
 
@@ -581,14 +612,18 @@ describe('transcript-scroll-engine', () => {
       {
         kind: 'gap_or_visibility',
         restore: {
+          transactionId: 1,
+          phase: 'aligning',
           messageId: 'm5',
           top: 132,
+          offsetFromViewportTop: 32,
           attempts: 1,
           selection: { messageId: 'm5', startOffset: 2, endOffset: 10 },
         },
       },
       anchor,
     )
+    expect(canAutoCompensateItemSize(gapMode, false)).toBe(false)
     expect(getItemSizeSuppressionFlags(gapMode, false).suppressForGapRestore).toBe(true)
     expect(activeGapRestore(gapMode)?.selection?.endOffset).toBe(10)
 
@@ -596,17 +631,29 @@ describe('transcript-scroll-engine', () => {
     expect(stripped?.restoreMessageId).toBe('m5')
     expect(activeGapRestore(stripped!.nextMode)?.selection).toBeUndefined()
     expect(activeGapRestore(stripped!.nextMode)?.top).toBe(132)
+    expect(activeGapRestore(stripped!.nextMode)?.transactionId).toBe(1)
     expect(currentLiveAnchor(stripped!.nextMode)).toEqual(anchor)
 
-    const converge = createTargetConvergeMode(7, {
+    const waitingConverge = createTargetConvergeMode(7, {
+      phase: 'waiting',
       requestedResponse: { id: 'm9', generation: 7, pulse: true },
     })
-    expect(activeRequestedResponse(converge)).toEqual({ id: 'm9', generation: 7, pulse: true })
-    expect(activeGapRestore(converge)).toBeUndefined()
-    expect(isFollowTailMode(converge)).toBe(false)
+    expect(activeRequestedResponse(waitingConverge)).toEqual({
+      id: 'm9',
+      generation: 7,
+      pulse: true,
+    })
+    expect(canAutoCompensateItemSize(waitingConverge, false)).toBe(true)
+    const aligningConverge = createTargetConvergeMode(7, { phase: 'aligning' })
+    expect(canAutoCompensateItemSize(aligningConverge, false)).toBe(false)
+    expect(getItemSizeSuppressionFlags(aligningConverge, false).suppressForTargetConverge).toBe(
+      true,
+    )
+    expect(activeGapRestore(waitingConverge)).toBeUndefined()
+    expect(isFollowTailMode(waitingConverge)).toBe(false)
   })
 
-  it('executes window_slide AnchorRestoreTransaction fallback cleanly when anchor is unmounted', () => {
+  it('executes layout anchor restore fallback BEFORE finishing so reading anchor is never captured at stale scrollTop', () => {
     const scroller = document.createElement('div')
     const list = document.createElement('ol')
     Object.defineProperties(scroller, {
@@ -614,11 +661,18 @@ describe('transcript-scroll-engine', () => {
       clientHeight: { configurable: true, value: 600 },
     })
     scroller.scrollTop = 1200
+    const rows: ConversationTranscriptRow[] = Array.from({ length: 20 }, (_, i) => ({
+      key: `message:${i}`,
+      message: makeMessage(i),
+      run: undefined,
+    }))
+    const rowKeys = rows.map((row) => row.key)
     const bridge = new TranscriptVirtualOffsetBridge()
     const virtualizer = new Virtualizer<HTMLElement, Element>({
-      count: 10,
+      count: rows.length,
       getScrollElement: () => scroller,
       estimateSize: () => 100,
+      getItemKey: (idx) => rowKeys[idx]!,
       observeElementRect: (_inst, cb) => {
         cb({ width: 800, height: 600 })
         return () => undefined
@@ -626,33 +680,585 @@ describe('transcript-scroll-engine', () => {
       observeElementOffset: bridge.observeElementOffset,
       scrollToFn: () => undefined,
     })
-    const written: number[] = []
-    let finished = false
-    executeWindowSlideRestorePass({
-      pending: {
-        rowKey: '',
-        expectedClientTop: 0,
-        expectedOffsetFromViewportTop: 0,
-        fallbackTargetScrollTop: 1450,
+    const events: string[] = []
+    executeLayoutAnchorRestorePass({
+      restore: {
+        ...createLayoutAnchorRestore({
+          origin: 'window_slide',
+          anchor: {
+            rowKey: 'message:15',
+            messageId: rows[15]!.message!.id,
+            rowIndex: 15,
+            offsetFromViewportTop: 50,
+            clientTop: 50,
+            capturedAtScrollTop: 1200,
+          },
+          expectedOffsetFromViewportTop: 50,
+        }),
+        passes: 3, // final pass when unmounted -> writes fallback BEFORE onFinish
       },
       list,
       transcript: scroller,
+      rows,
+      rowKeys,
       virtualizer,
       renderedVirtualRows: [],
+      committedTotalSize: 2000,
       messageRefs: new Map(),
       writeScrollTop: (_el, nextTop) => {
-        written.push(nextTop)
+        events.push(`write:${nextTop}`)
       },
       onContinuePass: () => {
-        throw new Error('Fallback window slide should finish in one pass.')
+        events.push('continue')
       },
       onFinish: () => {
-        finished = true
+        events.push('finish')
       },
-      isCurrentPending: () => false,
+      isCurrentRestore: () => false,
     })
-    expect(finished).toBe(true)
-    expect(written).toEqual([1450])
+    expect(events).toEqual(['write:1450', 'finish'])
+  })
+
+  it('R01/R02/R04/R05: refreshes virtual geometry per row in multi-row batch (275 not 305), re-measures stale cached rows (139->262), and rejects zero-height or key-mismatched nodes', () => {
+    const scroller = document.createElement('div')
+    const list = document.createElement('ol')
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 4000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+    const heights = new Map<string, number>([
+      ['k0', 200], // grows +100 (completely above viewportTop = 175)
+      ['k1', 130], // grows +30 (spans viewportTop: [100,200] -> pushed to [200,330], must NOT compensate!)
+      ['k2', 262], // stale cached 139 -> 262
+    ])
+    const keys = ['k0', 'k1', 'k2', 'k3']
+    const bridge = new TranscriptVirtualOffsetBridge()
+    const fence = new ProgrammaticScrollFence()
+    const cache = new TranscriptHeightCache()
+    const virtualizer = new Virtualizer<HTMLElement, Element>({
+      count: keys.length,
+      getScrollElement: () => scroller,
+      estimateSize: (i) => (i === 2 ? 139 : 100),
+      getItemKey: (i) => keys[i]!,
+      observeElementRect: (_inst, cb) => {
+        cb({ width: 800, height: 600 })
+        return () => undefined
+      },
+      observeElementOffset: bridge.observeElementOffset,
+      measureElement: (el) => {
+        const key = el instanceof HTMLElement ? el.dataset.pactRowKey : undefined
+        return key ? (heights.get(key) ?? 0) : 0
+      },
+      scrollToFn: (offset, { adjustments }, instance) => {
+        if (!instance.scrollElement) return
+        instance.scrollElement.scrollTop = offset + (adjustments ?? 0)
+      },
+    })
+    const didMount: unknown = Reflect.get(virtualizer, '_didMount')
+    const willUpdate: unknown = Reflect.get(virtualizer, '_willUpdate')
+    const unmount: unknown =
+      typeof didMount === 'function' ? Reflect.apply(didMount, virtualizer, []) : undefined
+    if (typeof willUpdate === 'function') Reflect.apply(willUpdate, virtualizer, [])
+    try {
+      virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+        const virtualTop =
+          (instance.scrollOffset ?? scroller.scrollTop) + instance.scrollAdjustments
+        return shouldCompensateItemSizeChange({
+          itemStart: item.start,
+          itemEnd: item.end,
+          hasMeasuredOnce: true,
+          viewportTop: virtualTop,
+          activeDirection: 'older',
+        })
+      }
+      // Pre-populate stale cache 139 for k2 so itemSizeCache.has('k2') === true.
+      virtualizer.itemSizeCache.set('k2', 139)
+      bridge.writeScrollTop(scroller, 175, virtualizer, fence)
+
+      // Mount li[0] (k0 -> 200), li[1] (k1 -> 130), li[2] (k2 -> 262), plus:
+      // - mismatched key node at index 3 (claims 'k-stale' instead of 'k3'),
+      // - hidden zero-height node (k3 -> 0).
+      for (const [idx, key] of [
+        [0, 'k0'],
+        [1, 'k1'],
+        [2, 'k2'],
+        [3, 'k-stale'],
+      ] as const) {
+        const li = document.createElement('li')
+        li.dataset.index = String(idx)
+        li.dataset.pactRowKey = key
+        list.append(li)
+      }
+      document.body.append(list)
+      try {
+        const updated = syncMountedListChildrenMeasurements(list, virtualizer, cache, keys.length, {
+          visible: true,
+        })
+        expect(updated).toBe(3)
+        // Row 0 (+100) compensated 175 -> 275; Row 1 (+30) saw refreshed start=200/end=300 spanning 275 -> NOT compensated!
+        expect(scroller.scrollTop).toBe(275)
+        expect(virtualizer.scrollOffset).toBe(275)
+        // Stale cached k2 (139) synchronously updated to 262 before paint.
+        expect(virtualizer.itemSizeCache.get('k2')).toBe(262)
+        expect(cache.peek('k2')).toBe(262)
+        // Mismatched key was rejected and never written to k3.
+        expect(virtualizer.itemSizeCache.has('k3')).toBe(false)
+
+        // Zero-height hidden observation via ResizeObserver entry must NEVER overwrite k2 to 0.
+        heights.set('k2', 0)
+        const k2El = list.children[2]
+        expect(k2El instanceof HTMLElement).toBe(true)
+        if (!(k2El instanceof HTMLElement)) throw new Error('Expected HTMLElement for k2')
+        expect(
+          syncObservedRowElementsMeasurements(
+            [{ element: k2El }],
+            virtualizer,
+            cache,
+            keys.length,
+            { visible: true },
+          ),
+        ).toBe(0)
+        expect(virtualizer.itemSizeCache.get('k2')).toBe(262)
+
+        // visible: false skips all measurements.
+        heights.set('k2', 500)
+        expect(
+          syncMountedListChildrenMeasurements(list, virtualizer, cache, keys.length, {
+            visible: false,
+          }),
+        ).toBe(0)
+        expect(virtualizer.itemSizeCache.get('k2')).toBe(262)
+      } finally {
+        list.remove()
+      }
+    } finally {
+      if (typeof unmount === 'function') Reflect.apply(unmount, undefined, [])
+    }
+  })
+
+  it('R09: gap_or_visibility self-expires via deadline timer in aligning phase when target plan never mounts', () => {
+    vi.useFakeTimers()
+    try {
+      const scroller = document.createElement('div')
+      let cleared = false
+      const restore = {
+        transactionId: 42,
+        phase: 'aligning' as const,
+        messageId: 'missing-plan-msg',
+        top: 120,
+        offsetFromViewportTop: 120,
+        attempts: 0,
+        plan: { runId: 'run-missing', version: 1 },
+      }
+      const cleanup = executeGapVisibilityRestoreEffect({
+        restore,
+        readingPositionLost: false,
+        transcript: scroller,
+        rows: [],
+        messageRefs: new Map(),
+        isFollowTail: () => false,
+        isStillActive: (txId) => txId === 42 && !cleared,
+        isViewportCommitted: () => true,
+        clearScrollGesture: () => undefined,
+        clearGapRestore: () => {
+          cleared = true
+        },
+        onStripSelection: () => undefined,
+        onFallbackToLatest: () => undefined,
+        onSelectionRestored: () => undefined,
+        scrollToIndexFenced: () => undefined,
+        writeScrollTop: () => undefined,
+      })
+      expect(cleared).toBe(false)
+      vi.advanceTimersByTime(GAP_RESTORE_DEADLINE_MS + 20)
+      expect(cleared).toBe(true)
+      cleanup?.()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('R01/R13: buildTranscriptVirtualRange preserves core viewport rows over overscan and blur/pointer-start clear stale gesture direction', () => {
+    // Core viewport rows [45..52] and pinned [2, 95] are always retained under maxItems=12.
+    const range = buildTranscriptVirtualRange(
+      100,
+      [41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56],
+      [2, 95],
+      12,
+      false,
+      { startIndex: 45, endIndex: 52 },
+    )
+    expect(range.length).toBe(12)
+    for (const idx of [2, 45, 46, 47, 48, 49, 50, 51, 52, 95]) {
+      expect(range).toContain(idx)
+    }
+
+    // Gesture tracker: starting scrollbar drag clears prior upward wheel direction; blur clears all.
+    let clock = 1000
+    const tracker = new UserScrollGestureTracker(() => clock)
+    tracker.recordWheel('older')
+    expect(tracker.activeDirection()).toBe('older')
+    tracker.beginScrollbar()
+    expect(tracker.activeDirection()).toBeUndefined()
+    tracker.onPointerRelease('blur')
+    expect(tracker.hasActivePointerGesture()).toBe(false)
+    expect(tracker.admitScroll('newer')).toBe(false)
+    expect(tracker.admitScroll('older')).toBe(false)
+  })
+
+  it('F1/F4/F7/A2: handles boundary sign correctly, runs self-terminating rAF with live user drift, skips expired writes, and enforces widthInitialized + target_converge phase gating', () => {
+    // A2: First syncWidth on a fresh empty cache initializes bucket without reporting a width change.
+    const freshCache = new TranscriptHeightCache(4)
+    expect(freshCache.syncWidth(400)).toBe(false)
+    expect(freshCache.currentWidthBucket).toBe(transcriptWidthBucket(400))
+    freshCache.set('a', 120.5)
+    expect(freshCache.syncWidth(402)).toBe(false)
+    expect(freshCache.peek('a')).toBe(120.5)
+    expect(freshCache.syncWidth(640)).toBe(true)
+    expect(freshCache.size).toBe(0)
+
+    // F7: waiting target_converge admits item-size compensation, aligning suppresses it.
+    expect(
+      canAutoCompensateItemSize(createTargetConvergeMode(1, { phase: 'waiting' }), false),
+    ).toBe(true)
+    expect(
+      canAutoCompensateItemSize(createTargetConvergeMode(1, { phase: 'aligning' }), false),
+    ).toBe(false)
+
+    const scroller = document.createElement('div')
+    const list = document.createElement('ol')
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 2000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+    const rows: ConversationTranscriptRow[] = Array.from({ length: 10 }, (_, i) => ({
+      key: `message:${i}`,
+      message: makeMessage(i),
+      run: undefined,
+    }))
+    const rowKeys = rows.map((r) => r.key)
+    const targetMsgId = rows[4]!.message!.id
+    const anchorEl = document.createElement('li')
+    anchorEl.dataset.index = '4'
+    anchorEl.dataset.pactRowKey = 'message:4'
+    list.append(anchorEl)
+    document.body.append(list)
+    let anchorTop = 220
+    vi.spyOn(anchorEl, 'getBoundingClientRect').mockImplementation(() => ({
+      top: anchorTop,
+      bottom: anchorTop + 100,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 100,
+      x: 0,
+      y: anchorTop,
+      toJSON: () => ({}),
+    }))
+    const bridge = new TranscriptVirtualOffsetBridge()
+    const fence = new ProgrammaticScrollFence()
+    const virtualizer = new Virtualizer<HTMLElement, Element>({
+      count: rows.length,
+      getScrollElement: () => scroller,
+      estimateSize: () => 200,
+      getItemKey: (idx) => rowKeys[idx]!,
+      observeElementRect: (_inst, cb) => {
+        cb({ width: 800, height: 600 })
+        return () => undefined
+      },
+      observeElementOffset: bridge.observeElementOffset,
+      scrollToFn: () => undefined,
+    })
+    const didMount: unknown = Reflect.get(virtualizer, '_didMount')
+    const willUpdate: unknown = Reflect.get(virtualizer, '_willUpdate')
+    const unmount: unknown =
+      typeof didMount === 'function' ? Reflect.apply(didMount, virtualizer, []) : undefined
+    if (typeof willUpdate === 'function') Reflect.apply(willUpdate, virtualizer, [])
+
+    const rafQueue: FrameRequestCallback[] = []
+    const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    })
+    const cafSpy = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(() => undefined)
+    try {
+      const messageRefs = new Map<string, HTMLElement>([[targetMsgId, anchorEl]])
+      const renderedRows = virtualizer.getVirtualItems()
+      const totalSize = virtualizer.getTotalSize()
+
+      // F1 (top boundary): scrollTop=0 with negative residual (-120, blocked above 0) settles immediately with 0 writes.
+      bridge.writeScrollTop(scroller, 0, virtualizer, fence)
+      anchorTop = -20 // expectedOffset = 100 -> residual = -120
+      const writesTopNeg: number[] = []
+      let finishedTopNeg = false
+      executeLayoutAnchorRestorePass({
+        restore: createLayoutAnchorRestore({
+          origin: 'window_slide',
+          anchor: {
+            rowKey: 'message:4',
+            messageId: targetMsgId,
+            rowIndex: 4,
+            offsetFromViewportTop: 100,
+            clientTop: 100,
+            capturedAtScrollTop: 0,
+          },
+          expectedOffsetFromViewportTop: 100,
+        }),
+        list,
+        transcript: scroller,
+        rows,
+        rowKeys,
+        virtualizer,
+        renderedVirtualRows: virtualizer.getVirtualItems(),
+        committedTotalSize: totalSize,
+        messageRefs,
+        writeScrollTop: (_el, nextTop) => {
+          writesTopNeg.push(nextTop)
+        },
+        onContinuePass: () => undefined,
+        onFinish: () => {
+          finishedTopNeg = true
+        },
+        isCurrentRestore: () => true,
+      })
+      expect(writesTopNeg).toEqual([])
+      expect(finishedTopNeg).toBe(true)
+
+      // F1 (top boundary): scrollTop=0 with positive residual (+120) MUST write +120 (not treated as blocked).
+      bridge.writeScrollTop(scroller, 0, virtualizer, fence)
+      anchorTop = 220 // expectedOffset = 100 -> residual = +120
+      const writesTopPos: number[] = []
+      let finishedTopPos = false
+      executeLayoutAnchorRestorePass({
+        restore: createLayoutAnchorRestore({
+          origin: 'window_slide',
+          anchor: {
+            rowKey: 'message:4',
+            messageId: targetMsgId,
+            rowIndex: 4,
+            offsetFromViewportTop: 100,
+            clientTop: 100,
+            capturedAtScrollTop: 0,
+          },
+          expectedOffsetFromViewportTop: 100,
+        }),
+        list,
+        transcript: scroller,
+        rows,
+        rowKeys,
+        virtualizer,
+        renderedVirtualRows: renderedRows,
+        committedTotalSize: totalSize,
+        messageRefs,
+        writeScrollTop: (_el, nextTop) => {
+          writesTopPos.push(nextTop)
+          bridge.writeScrollTop(scroller, nextTop, virtualizer, fence)
+          anchorTop = 100
+        },
+        onContinuePass: () => undefined,
+        onFinish: () => {
+          finishedTopPos = true
+        },
+        isCurrentRestore: () => true,
+      })
+      expect(writesTopPos).toEqual([120])
+      while (rafQueue.length > 0) rafQueue.shift()!(1000)
+      expect(finishedTopPos).toBe(true)
+
+      // F1 (bottom boundary): scrollTop=maxScroll (1400) with positive residual (+120, blocked below maxScroll) settles with 0 writes.
+      bridge.writeScrollTop(scroller, 1400, virtualizer, fence)
+      anchorTop = 220 // expectedOffset = 100 -> residual = +120
+      const writesBottomPos: number[] = []
+      let finishedBottomPos = false
+      executeLayoutAnchorRestorePass({
+        restore: createLayoutAnchorRestore({
+          origin: 'window_slide',
+          anchor: {
+            rowKey: 'message:4',
+            messageId: targetMsgId,
+            rowIndex: 4,
+            offsetFromViewportTop: 100,
+            clientTop: 100,
+            capturedAtScrollTop: 1400,
+          },
+          expectedOffsetFromViewportTop: 100,
+        }),
+        list,
+        transcript: scroller,
+        rows,
+        rowKeys,
+        virtualizer,
+        renderedVirtualRows: virtualizer.getVirtualItems(),
+        committedTotalSize: totalSize,
+        messageRefs,
+        writeScrollTop: (_el, nextTop) => {
+          writesBottomPos.push(nextTop)
+        },
+        onContinuePass: () => undefined,
+        onFinish: () => {
+          finishedBottomPos = true
+        },
+        isCurrentRestore: () => true,
+      })
+      expect(writesBottomPos).toEqual([])
+      expect(finishedBottomPos).toBe(true)
+
+      // F1 (bottom boundary): scrollTop=maxScroll (1400) with negative residual (-120) MUST write 1280.
+      bridge.writeScrollTop(scroller, 1400, virtualizer, fence)
+      anchorTop = -20 // expectedOffset = 100 -> residual = -120
+      const writesBottomNeg: number[] = []
+      let finishedBottomNeg = false
+      executeLayoutAnchorRestorePass({
+        restore: createLayoutAnchorRestore({
+          origin: 'window_slide',
+          anchor: {
+            rowKey: 'message:4',
+            messageId: targetMsgId,
+            rowIndex: 4,
+            offsetFromViewportTop: 100,
+            clientTop: 100,
+            capturedAtScrollTop: 1400,
+          },
+          expectedOffsetFromViewportTop: 100,
+        }),
+        list,
+        transcript: scroller,
+        rows,
+        rowKeys,
+        virtualizer,
+        renderedVirtualRows: renderedRows,
+        committedTotalSize: totalSize,
+        messageRefs,
+        writeScrollTop: (_el, nextTop) => {
+          writesBottomNeg.push(nextTop)
+          bridge.writeScrollTop(scroller, nextTop, virtualizer, fence)
+          anchorTop = 100
+        },
+        onContinuePass: () => undefined,
+        onFinish: () => {
+          finishedBottomNeg = true
+        },
+        isCurrentRestore: () => true,
+      })
+      expect(writesBottomNeg).toEqual([1280])
+      while (rafQueue.length > 0) rafQueue.shift()!(1000)
+      expect(finishedBottomNeg).toBe(true)
+
+      // F1 + F4: self-terminating multi-frame rAF reads updated expectedOffsetFromViewportTop from getCurrentRestore
+      // and retires cleanly on deadline WITHOUT writing scrollTop after deadline expires.
+      let clock = 1000
+      bridge.writeScrollTop(scroller, 500, virtualizer, fence)
+      anchorTop = 150
+      let liveRestore = createLayoutAnchorRestore({
+        origin: 'width_change',
+        anchor: {
+          rowKey: 'message:4',
+          messageId: targetMsgId,
+          rowIndex: 4,
+          offsetFromViewportTop: 100,
+          clientTop: 100,
+          capturedAtScrollTop: 500,
+        },
+        expectedOffsetFromViewportTop: 100,
+      })
+      const rAFWrites: number[] = []
+      let rAFFinished = false
+      const cleanup = executeLayoutAnchorRestorePass({
+        restore: liveRestore,
+        list,
+        transcript: scroller,
+        rows,
+        rowKeys,
+        virtualizer,
+        renderedVirtualRows: [], // forces continuation into self-terminating rAF loop
+        committedTotalSize: totalSize,
+        messageRefs,
+        writeScrollTop: (_el, nextTop) => {
+          rAFWrites.push(nextTop)
+          bridge.writeScrollTop(scroller, nextTop, virtualizer, fence)
+        },
+        onContinuePass: (next) => {
+          liveRestore = next
+        },
+        onFinish: () => {
+          rAFFinished = true
+        },
+        isCurrentRestore: (id) => id === liveRestore.transactionId && !rAFFinished,
+        getCurrentRestore: () => liveRestore,
+        now: () => clock,
+      })
+      expect(rAFWrites).toEqual([550])
+      expect(rAFFinished).toBe(false)
+      expect(rafQueue.length).toBe(1)
+
+      // User scrolls -40px before rAF tick -> expectedOffsetFromViewportTop becomes 140 (residual = 150 - 140 = +10).
+      liveRestore = { ...liveRestore, expectedOffsetFromViewportTop: 140 }
+      clock += 20
+      rafQueue.shift()!(clock)
+      expect(rAFWrites).toEqual([550, 560])
+      // Still off by 10 (anchorTop didn't move in mock), so another rAF is chained automatically.
+      expect(rafQueue.length).toBe(1)
+      expect(rAFFinished).toBe(false)
+
+      // Advance past LAYOUT_RESTORE_DEADLINE_MS: must finish WITHOUT writing scrollTop!
+      clock += LAYOUT_RESTORE_DEADLINE_MS
+      rafQueue.shift()!(clock)
+      expect(rAFFinished).toBe(true)
+      expect(rAFWrites).toEqual([550, 560])
+      cleanup?.()
+
+      // Astra XHigh F4: target_converge(waiting) participates in layout restore without losing pending target.
+      const baseAnchor = {
+        rowKey: 'message:4',
+        messageId: targetMsgId,
+        rowIndex: 4,
+        offsetFromViewportTop: 100,
+        clientTop: 100,
+        capturedAtScrollTop: 500,
+      }
+      const waitingTarget = createTargetConvergeMode(7, {
+        phase: 'waiting',
+        liveAnchor: baseAnchor,
+        protectOnAlignMessageId: 'turn-target',
+        requestedResponse: {
+          id: 'turn-target',
+          generation: 7,
+          pulse: true,
+          historicalSource: false,
+        },
+      })
+      expect(currentLiveAnchor(waitingTarget)).toEqual(baseAnchor)
+      expect(canAutoCompensateItemSize(waitingTarget, false)).toBe(true)
+      const widthRestore = createLayoutAnchorRestore({
+        origin: 'width_change',
+        anchor: baseAnchor,
+        expectedOffsetFromViewportTop: 100,
+      })
+      const restoringWhileWaiting = withActiveLayoutRestore(waitingTarget, widthRestore, baseAnchor)
+      expect(activeRequestedResponse(restoringWhileWaiting)?.id).toBe('turn-target')
+      expect(activeLayoutRestore(restoringWhileWaiting)?.origin).toBe('width_change')
+      expect(canAutoCompensateItemSize(restoringWhileWaiting, false)).toBe(false)
+      const restoredWhileWaiting = finishActiveLayoutRestore(restoringWhileWaiting, baseAnchor)
+      expect(activeRequestedResponse(restoredWhileWaiting)?.id).toBe('turn-target')
+      expect(activeLayoutRestore(restoredWhileWaiting)).toBeUndefined()
+      expect(canAutoCompensateItemSize(restoredWhileWaiting, false)).toBe(true)
+    } finally {
+      rafSpy.mockRestore()
+      cafSpy.mockRestore()
+      list.remove()
+      if (typeof unmount === 'function') Reflect.apply(unmount, undefined, [])
+    }
   })
 })
 

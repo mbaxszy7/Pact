@@ -26,6 +26,7 @@ import {
   clearCompletedManualActivitySegments,
   clearReachedFloor,
   collectActiveActivityTargets,
+  currentExplicitAroundTargetId,
   enqueuePendingActivityLoad,
   evaluateConversationPageRecovery,
   hasExplicitAroundNavigation,
@@ -51,6 +52,7 @@ import {
   updatePendingHydrationOnReadingChange,
   type ActiveInitialReadOwner,
   type ActivePageRead,
+  type CancelNavigationOptions,
   type ConversationProjectionCallbacks,
   type ConversationProjectionControllerOptions,
   type ConversationProjectionSnapshot,
@@ -86,6 +88,7 @@ import {
 } from './conversation-window'
 
 export type {
+  CancelNavigationOptions,
   ConversationProjectionCallbacks,
   ConversationProjectionControllerOptions,
   ConversationProjectionSnapshot,
@@ -142,6 +145,9 @@ export class ConversationProjectionController {
   private removedMessageSequences: ReadonlyMap<string, number> = EMPTY_REMOVED_MESSAGES
   private removedMessagesVersion = 0
   private activePageRead: ActivePageRead | undefined
+  private failedExplicitAround:
+    | { readonly messageId: string; readonly navigationGeneration: number }
+    | undefined
   private afterDisplayUnsupportedScopeKey: string | undefined
   private callbacks: ConversationProjectionCallbacks
 
@@ -436,6 +442,7 @@ export class ConversationProjectionController {
     this.removedMessageSequences = EMPTY_REMOVED_MESSAGES
     this.removedMessagesVersion = 0
     this.activePageRead = undefined
+    this.failedExplicitAround = undefined
     this.afterDisplayUnsupportedScopeKey = undefined
     this.clearNativeInputDraftsInternal()
     this.loadingPage = false
@@ -484,6 +491,7 @@ export class ConversationProjectionController {
     this.bodyRequestGeneration += 1
     if (this.expandedActivityBody?.loading) this.expandedActivityBody = undefined
     this.activePageRead = undefined
+    this.failedExplicitAround = undefined
     this.afterDisplayUnsupportedScopeKey = undefined
     this.pageInFlight = false
     this.gapRecoveryActive = false
@@ -1436,12 +1444,20 @@ export class ConversationProjectionController {
     if (!this.visible || !targetSessionId || !current) return
     if (direction === 'latest') this.readingMessageId = undefined
     if (this.pageInFlight) {
+      const prevPending = this.pendingAroundMessage
+      const prevFailed = this.currentFailedExplicitAroundTargetId()
       this.pendingAroundMessage = queuePendingPageNavigation(
         this.pendingAroundMessage,
         this.activePageRead,
         this.navigationGeneration,
         { direction, messageId, historicalSource, exactTarget, explicit },
       )
+      if (this.pendingAroundMessage !== prevPending) {
+        this.failedExplicitAround = undefined
+        this.emit()
+      } else if (prevFailed !== this.currentFailedExplicitAroundTargetId()) {
+        this.emit()
+      }
       return
     }
     const isDirectional = direction === 'older' || direction === 'newer'
@@ -1471,6 +1487,7 @@ export class ConversationProjectionController {
     this.gapRecoveryBudget = nextStored
     if (isGapRecoveryRun) this.gapRecoveryActive = true
     this.pendingAroundMessage = undefined
+    this.failedExplicitAround = undefined
     this.activePageRead = {
       direction,
       navigationGeneration: startedNavigationGeneration,
@@ -1731,6 +1748,12 @@ export class ConversationProjectionController {
         generation === this.requestGeneration &&
         startedNavigationGeneration === this.navigationGeneration
       ) {
+        if (direction === 'around' && explicit && messageId) {
+          this.failedExplicitAround = {
+            messageId,
+            navigationGeneration: startedNavigationGeneration,
+          }
+        }
         this.pageError =
           error instanceof Error ? error.message : 'Conversation history could not load.'
         this.pageErrorKey = error instanceof RpcError ? error.messageKey : undefined
@@ -1779,8 +1802,10 @@ export class ConversationProjectionController {
       return Promise.resolve()
     }
     this.navigationGeneration += 1
+    this.failedExplicitAround = undefined
     if (this.pageInFlight) {
       this.pendingAroundMessage = { direction: 'latest', historicalSource: false, explicit: true }
+      this.emit()
       return Promise.resolve()
     }
     this.pendingAroundMessage = undefined
@@ -1791,28 +1816,40 @@ export class ConversationProjectionController {
     return this.loadHistory('latest')
   }
 
-  cancelNavigation(options?: { readonly clearReading?: boolean }): void {
-    if (options?.clearReading) this.readingMessageId = undefined
+  cancelNavigation(options?: CancelNavigationOptions): void {
+    if (
+      options?.expectedGeneration !== undefined &&
+      this.navigationGeneration !== options.expectedGeneration
+    ) {
+      return
+    }
+    if (options?.targetMessageId === undefined && options?.clearReading) {
+      this.readingMessageId = undefined
+    }
     if (
       !hasExplicitAroundNavigation(
         this.activePageRead,
         this.pendingAroundMessage,
         this.navigationGeneration,
+        options?.targetMessageId,
       )
     ) {
       return
     }
+    if (options?.targetMessageId !== undefined && options?.clearReading) {
+      this.readingMessageId = undefined
+    }
     this.navigationGeneration += 1
     this.pendingAroundMessage = undefined
+    this.failedExplicitAround = undefined
     if (this.gapRecoveryPending && !options?.clearReading) {
       this.gapRecoveryExhausted = false
       this.gapRecoveryBudget = undefined
       this.historyResyncToken += 1
-      this.emit()
     } else if (this.pageError && !this.gapRecoveryPending) {
       this.pageError = undefined
-      this.emit()
     }
+    this.emit()
   }
 
   async ensureMessage(
@@ -1830,21 +1867,38 @@ export class ConversationProjectionController {
       !current.messageMeta[messageId]?.bodyResync &&
       (historicalSource || !current.sourceMessageId)
     ) {
+      const prevExplicitTarget = currentExplicitAroundTargetId(
+        this.activePageRead,
+        this.pendingAroundMessage,
+        this.navigationGeneration,
+      )
+      const prevFailedTarget = this.currentFailedExplicitAroundTargetId()
       const activeValid = this.activePageRead?.navigationGeneration === this.navigationGeneration
       if ((activeValid && !this.gapRecoveryActive) || this.pendingAroundMessage) {
         this.navigationGeneration += 1
         this.pendingAroundMessage = undefined
       }
+      this.failedExplicitAround = undefined
       const hadError = Boolean(this.pageError)
       if (hadError) this.pageError = undefined
+      const nextExplicitTarget = currentExplicitAroundTargetId(
+        this.activePageRead,
+        this.pendingAroundMessage,
+        this.navigationGeneration,
+      )
       if (historicalSource && current.sourceMessageId !== messageId) {
         this.commitWindow({ ...current, sourceMessageId: messageId })
-      } else if (hadError) {
+      } else if (
+        hadError ||
+        prevExplicitTarget !== nextExplicitTarget ||
+        prevFailedTarget !== undefined
+      ) {
         this.emit()
       }
       return
     }
     this.navigationGeneration += 1
+    this.failedExplicitAround = undefined
     await this.loadHistory('around', messageId, historicalSource, false, true, true)
   }
 
@@ -1996,6 +2050,7 @@ export class ConversationProjectionController {
     this.lastAppliedInitialPage = undefined
     this.lastActivityRestoreKey = undefined
     this.activePageRead = undefined
+    this.failedExplicitAround = undefined
     this.afterDisplayUnsupportedScopeKey = undefined
     this.pageInFlight = false
     this.gapRecoveryActive = false
@@ -2445,6 +2500,12 @@ export class ConversationProjectionController {
     }, nextExpiryMs)
   }
 
+  private currentFailedExplicitAroundTargetId(): string | undefined {
+    return this.failedExplicitAround?.navigationGeneration === this.navigationGeneration
+      ? this.failedExplicitAround.messageId
+      : undefined
+  }
+
   private buildSnapshot(): ConversationProjectionSnapshot {
     return {
       scopeKey: this.scopeKey,
@@ -2454,6 +2515,12 @@ export class ConversationProjectionController {
       warmRefreshPending: this.windowRestoredFromWarm,
       warmUnverified: !this.warmWindowVerified,
       loadingPage: this.loadingPage,
+      explicitAroundTargetId: currentExplicitAroundTargetId(
+        this.activePageRead,
+        this.pendingAroundMessage,
+        this.navigationGeneration,
+      ),
+      failedExplicitAroundTargetId: this.currentFailedExplicitAroundTargetId(),
       loadingActivityKey: this.loadingActivityKey,
       draftLimitExceeded: this.draftLimitExceeded,
       draftPageAfter: this.draftPageAfter,
