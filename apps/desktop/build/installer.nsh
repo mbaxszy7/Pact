@@ -9,9 +9,9 @@
   !define MUI_FINISHPAGE_TEXT "Pact and its shortcuts have been removed.$\r$\n$\r$\nYour projects, conversation data and agent configuration have been kept.$\r$\n$\r$\nClick Finish to close Setup."
 !else
   !define MUI_WELCOMEPAGE_TITLE "Welcome to ${PRODUCT_NAME}"
-  !define MUI_WELCOMEPAGE_TEXT "A local workspace where Claude Code and Codex collaborate.$\r$\n$\r$\nPlan, build and review together. Your conversation history is stored locally on your computer.$\r$\n$\r$\nChoose where to install Pact and how you open it. Your existing projects and agent settings are kept."
-  !define MUI_FINISHPAGE_TITLE "${PRODUCT_NAME} is installed"
-  !define MUI_FINISHPAGE_TEXT "You're ready to open Pact.$\r$\n$\r$\nConnect your existing Claude Code and Codex tools, then choose your default session settings.$\r$\n$\r$\nClick Finish to close Setup."
+  !define MUI_WELCOMEPAGE_TEXT "One local desk for all your coding CLIs. No more copy-pasting between terminals.$\r$\n$\r$\nPut a Lead in charge, call in specialists, and keep every thread on your machine.$\r$\n$\r$\nYour projects and existing CLI setups stay right where they are."
+  !define MUI_FINISHPAGE_TITLE "${PRODUCT_NAME} is ready"
+  !define MUI_FINISHPAGE_TEXT "Your workspace is set.$\r$\n$\r$\nLaunch Pact to auto-detect your installed coding CLIs (one is all you need to start), then pick your default team.$\r$\n$\r$\nClick Finish to close Setup."
   !define MUI_FINISHPAGE_RUN_TEXT "Open ${PRODUCT_NAME}"
   !define MUI_FINISHPAGE_RUN_NOTCHECKED
 !endif

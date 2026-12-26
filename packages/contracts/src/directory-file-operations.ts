@@ -1,34 +1,41 @@
 import { z } from 'zod'
 
-const component = z
+import { projectImageMimeTypeSchema } from './local-image-path.js'
+
+export const PROJECT_FILE_PREVIEW_BYTES = 1024 * 1024
+export const PROJECT_HTML_FILE_PREVIEW_BYTES = 4 * 1024 * 1024
+export const PROJECT_HTML_FILE_PREVIEW_JSON_BYTES = 5 * 1024 * 1024
+export const PROJECT_IMAGE_PREVIEW_BYTES = 4 * 1024 * 1024
+export const PROJECT_IMAGE_STREAM_BYTES = 32 * 1024 * 1024
+export const PROJECT_IMAGE_INSPECT_HEADER_BYTES = 256 * 1024
+export const PROJECT_IMAGE_PREVIEW_BASE64_BYTES = Math.ceil(PROJECT_IMAGE_PREVIEW_BYTES / 3) * 4
+export const PROJECT_FILE_PREVIEW_TIMEOUT_MS = 5_000
+export const MAX_DIRECTORY_DEPTH = 128
+export const MAX_DIRECTORY_REQUEST_BYTES = 64 * 1024
+
+const previewComponent = z
   .string()
   .min(1)
   .max(255)
   .refine(
-    (value) =>
-      value !== '.' &&
-      value !== '..' &&
-      !value.includes('/') &&
-      !value.includes('\\') &&
-      value.split('').every((character) => character.charCodeAt(0) >= 32),
-    'Invalid file-name component.',
+    (value) => value !== '.' && value !== '..' && !value.includes('/') && !value.includes('\0'),
+    'Invalid preview file-name component.',
   )
 export const directoryFileOperationInputSchema = z.strictObject({
-  operation: z.enum(['capture', 'stash', 'install', 'absent']),
+  operation: z.enum(['preview', 'imagePreview', 'imageInspect']),
   rootPath: z.string().min(1).max(4096),
   rootDevice: z.string().regex(/^\d{1,40}$/u),
   rootInode: z.string().regex(/^\d{1,40}$/u),
-  directories: z.array(component).max(128),
-  name: component,
-  auxiliaryPath: z.string().min(1).max(4096).optional(),
-  /** Only a durable Pact intent may identify this private installation candidate. */
-  linkedCandidatePath: z.string().min(1).max(4096).optional(),
-  maximumBytes: z
-    .number()
-    .int()
-    .positive()
-    .max(64 * 1024 * 1024)
-    .optional(),
+  directories: z.array(previewComponent).max(MAX_DIRECTORY_DEPTH),
+  name: previewComponent,
+  deadlineAt: z.number().int().positive(),
+  maxBytes: z.number().int().positive().max(PROJECT_IMAGE_STREAM_BYTES).optional(),
+  forbidSymlinks: z.boolean().optional(),
+  allowBinaryFallback: z.boolean().optional(),
+  fallbackToInspect: z.boolean().optional(),
+  externalTargetPath: z.string().min(1).max(4096).optional(),
+  blockedExternalRoots: z.array(z.string().min(1).max(4096)).max(16).optional(),
+  remoteRestricted: z.boolean().optional(),
 })
 export type DirectoryFileOperationInput = z.infer<typeof directoryFileOperationInputSchema>
 
@@ -50,10 +57,66 @@ export const directoryFileOperationResultSchema = z.discriminatedUnion('ok', [
       .string()
       .regex(/^\d{1,40}$/u)
       .optional(),
+    resolvedPath: z.string().min(1).max(4096).optional(),
+    preview: z
+      .strictObject({
+        content: z.string().max(PROJECT_HTML_FILE_PREVIEW_BYTES),
+        updatedAt: z.string().datetime(),
+        htmlDocument: z.boolean().optional(),
+      })
+      .refine(
+        (value) =>
+          value.content.length <=
+          (value.htmlDocument ? PROJECT_HTML_FILE_PREVIEW_BYTES : PROJECT_FILE_PREVIEW_BYTES),
+        { message: 'Preview content exceeds the allowed size limit.', path: ['content'] },
+      )
+      .optional(),
+    binary: z
+      .strictObject({
+        byteLength: z.number().int().nonnegative(),
+        extension: z.string().max(32),
+        updatedAt: z.string().datetime(),
+      })
+      .optional(),
+    imagePreview: z
+      .strictObject({
+        relativePath: z.string().min(1).max(4096),
+        mimeType: projectImageMimeTypeSchema,
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+        dataBase64: z.string().min(1).max(PROJECT_IMAGE_PREVIEW_BASE64_BYTES),
+        mtimeNs: z
+          .string()
+          .regex(/^\d{1,40}$/u)
+          .optional(),
+        ctimeNs: z
+          .string()
+          .regex(/^\d{1,40}$/u)
+          .optional(),
+      })
+      .optional(),
+    imageInspect: z
+      .strictObject({
+        relativePath: z.string().min(1).max(4096),
+        canonicalPath: z.string().min(1).max(4096),
+        mimeType: projectImageMimeTypeSchema,
+        width: z.number().int().positive(),
+        height: z.number().int().positive(),
+        mtimeNs: z.string().regex(/^\d{1,40}$/u),
+        ctimeNs: z.string().regex(/^\d{1,40}$/u),
+      })
+      .optional(),
   }),
   z.strictObject({
     ok: z.literal(false),
-    code: z.enum(['PATH_CHANGED', 'UNSUPPORTED', 'TOO_LARGE', 'IO', 'CANCELLED']),
+    code: z.enum([
+      'PATH_CHANGED',
+      'UNSUPPORTED',
+      'TOO_LARGE',
+      'IO',
+      'CANCELLED',
+      'PERMISSION_DENIED',
+    ]),
     message: z.string().max(1024),
   }),
 ])

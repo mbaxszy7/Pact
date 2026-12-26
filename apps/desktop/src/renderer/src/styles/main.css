@@ -1,8 +1,12 @@
 @import 'tailwindcss';
+@import 'overlayscrollbars/styles/overlayscrollbars.css' layer(base);
+@import './fonts.css';
 @import './tokens.css';
 @import './theme-light.css';
 @import './theme-dark.css';
 @import './base.css';
+@import './scrollbar.css';
+@import './terminal.css';
 @import '../components/workspace/archive-confirmation.css';
 @import '../components/workspace/archive-notice.css';
 @import '../components/native-presence/native-presence.css';

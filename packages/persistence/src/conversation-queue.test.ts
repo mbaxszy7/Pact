@@ -1,4 +1,4 @@
-import { eq, sql } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,9 +6,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
+  parseComposerCommandPrefix,
   skillArguments,
-  collaborationEnvelopeSchema,
-  type CollaborationResult,
   type ConversationPageMessage,
   type FrozenSkillInvocation,
 } from '@pact/contracts'
@@ -20,10 +19,8 @@ import {
 } from './conversation-queue.test-helper.js'
 import {
   anchoredComments,
-  collaborationInputs,
-  conversationBodyInputs,
-  conversationInputBatches,
   conversationInputBatchMembers,
+  conversationMessages,
   conversationQueueOperations,
 } from './schema/index.js'
 
@@ -67,23 +64,77 @@ function completeMessage(item: ConversationPageMessage | undefined) {
   return item.message
 }
 
+it.each(['pending', 'unknown'] as const)(
+  'keeps an unsent queue paused when its exact anchor effects remain %s',
+  async (state) => {
+    const f = await fixture(true),
+      root = f.root()
+    const request = f.queue(root, 'Preserve this queued source')
+    f.finish(root)
+    f.repo.recordNativeEffects(root.id, state)
+    f.repo.pauseConversationQueue(f.sessionId, 'Check the original work')
+    await f.reopen()
+    const before = f.repo.queueState(f.sessionId)
+    const source = f.repo.readReceivedInput(f.sessionId)!
+    const resume = { ...request, expectedRevision: before.revision, operationId: randomUUID() }
+    expect(() => f.repo.resumeConversationQueue(resume)).toThrow(/Edit message or Remove/)
+    expect(operation(f, resume.operationId)).toBeUndefined()
+    expect(f.repo.queueState(f.sessionId)).toEqual(before)
+    expect(f.repo.readReceivedInput(f.sessionId)).toEqual(source)
+    expect(f.repo.findRun(root.id)?.nativeEffectsState).toBe(state)
+  },
+)
+
+it('resumes settled work and replays the same Resume receipt without clearing a later pause', async () => {
+  const f = await fixture(),
+    root = f.root(),
+    request = f.queue(root, 'Original queued source')
+  f.finish(root)
+  f.repo.recordNativeEffects(root.id, 'settled')
+  f.repo.pauseConversationQueue(f.sessionId, 'Paused')
+  const resume = { ...request, expectedRevision: f.repo.queueState(f.sessionId).revision }
+  f.repo.resumeConversationQueue(resume)
+  expect(f.repo.queueState(f.sessionId).input?.state).toBe('queued')
+  f.repo.recordNativeEffects(root.id, 'unknown')
+  f.repo.pauseConversationQueue(f.sessionId, 'Observation was lost')
+  const paused = f.repo.queueState(f.sessionId)
+  f.repo.resumeConversationQueue(resume)
+  expect(f.repo.queueState(f.sessionId)).toEqual(paused)
+  expect(
+    f.db.drizzle
+      .select()
+      .from(conversationQueueOperations)
+      .all()
+      .filter((row) => row.kind === 'resume'),
+  ).toHaveLength(1)
+})
+
 describe('queued workflow classification through the sealed body', () => {
   it.each([
     '/review inspect',
-    '@codex /review inspect',
-    '@claude /build implement',
-    ' '.repeat(32) + '@codex /plan inspect',
+    '@advisor /review inspect',
+    '@advisor /plan implement',
+    ' '.repeat(32) + '@advisor /plan inspect',
   ])('keeps %j independent from the existing collaboration Task', async (content) => {
     const value = await fixture(),
       root = value.root(true),
       task = value.repo.collaboration(value.sessionId)!,
-      request = value.queue(root, content),
+      route = parseComposerCommandPrefix(content).route ?? {
+        type: 'agent' as const,
+        agentId: 'codex' as const,
+      }
+    expect(() => value.queue(root, content, { route })).toThrow(/Confirm replacing/u)
+    expect(value.repo.queueState(value.sessionId).input).toBeNull()
+    expect(value.repo.collaboration(value.sessionId)).toEqual(task)
+    const replaceTask = { taskId: task.id, revision: task.revision }
+    const request = value.queue(root, content, { route, replaceTask }),
       received = value.repo.readReceivedInput(value.sessionId)!
     expect(received.content).toBe(content)
     expect(received.metadata.workflowCommand).toBe(true)
     expect(received.taskId).toBeNull()
+    expect(received.metadata.replaceTask).toEqual(replaceTask)
     expect(value.repo.queueState(value.sessionId).input?.workflowCommand).toBe(true)
-    expect(() => value.prepare(root, request)).toThrow(/cannot be steered/)
+    expect(() => value.prepare(root, request)).toThrow(/answered in the next Turn/)
     expect(value.repo.collaboration(value.sessionId)).toEqual(task)
     expect(value.repo.queueState(value.sessionId).input?.state).toBe('queued')
   })
@@ -91,20 +142,20 @@ describe('queued workflow classification through the sealed body', () => {
   it('freezes ordinary feedback to the current Task and preserves a native chip named review', async () => {
     const value = await fixture(),
       root = value.root(true),
-      content = '@codex /review check the implementation',
+      content = '@advisor /review check the implementation',
       selection = {
         id: 'a'.repeat(64),
         agentId: 'codex' as const,
         name: 'review',
-        start: 7,
-        end: 14,
+        start: 9,
+        end: 16,
       }
     const request = value.queue(root, content, { skills: [selection] })
     const received = value.repo.readReceivedInput(value.sessionId)!
     expect(received.metadata.workflowCommand).toBe(false)
     expect(received.metadata.skills).toEqual([selection])
     expect(received.taskId).toBe(root.collaboration?.taskId)
-    expect(value.prepare(root, request).created).toBe(true)
+    expect(() => value.prepare(root, request)).toThrow(/answered in the next Turn/)
   })
 
   it('rejects malformed mixed commands before reserving the queue or freezing Comments', async () => {
@@ -112,7 +163,7 @@ describe('queued workflow classification through the sealed body', () => {
       root = value.root(true)
     value.comment(root, 'Keep this draft')
     const before = value.drafts()
-    expect(() => value.queue(root, '@codex /review /format inspect')).toThrow(
+    expect(() => value.queue(root, '@advisor /review /format inspect')).toThrow(
       /Pact Skill or native Skills/,
     )
     expect(value.repo.queueState(value.sessionId).input).toBeNull()
@@ -230,138 +281,21 @@ describe('queued Return claims and durable Comment ownership', () => {
 })
 
 describe('Steer receipts against the original native execution', () => {
-  it.each([
-    { phase: 'possibly_sent', legacyAlias: false },
-    { phase: 'unknown', legacyAlias: false },
-    { phase: 'unknown', legacyAlias: true },
-  ] as const)(
-    'accepts independent final nonce proof for $phase delivery (legacy root UUID alias: $legacyAlias)',
-    async ({ phase, legacyAlias }) => {
-      const value = await fixture(),
-        root = value.root(true)
-      value.comment(root, 'Preserve this frozen observation')
-      let request = value.queue(root, 'Apply this supplemental requirement')
-      const grant = value.prepare(root, request)
-      value.repo.markQueuedSteerPossiblySent(request.operationId)
-      if (phase === 'unknown') value.repo.markQueuedSteerUnknown(request.operationId)
-      const received = value.repo.readReceivedInput(value.sessionId)!,
-        bodyBefore = value.db.drizzle
-          .select()
-          .from(conversationBodyInputs)
-          .where(eq(conversationBodyInputs.id, received.inputId))
-          .get()!,
-        frozen = frozenComments(value)
-      if (legacyAlias) {
-        // Reproduce only the durable identity mapping of a pre-guard legacy intent.
-        // Its sealed bytes, digest, Batch/member identities, nonce and Run stay intact.
-        value.db.drizzle.transaction((transaction) => {
-          transaction.run(sql`PRAGMA defer_foreign_keys = ON`)
-          transaction
-            .update(collaborationInputs)
-            .set({ id: root.id })
-            .where(eq(collaborationInputs.id, request.inputId))
-            .run()
-          transaction
-            .update(conversationQueueOperations)
-            .set({ inputId: root.id })
-            .where(eq(conversationQueueOperations.id, request.operationId))
-            .run()
-          transaction
-            .update(conversationInputBatches)
-            .set({ clientMessageId: root.id })
-            .where(eq(conversationInputBatches.clientMessageId, request.inputId))
-            .run()
-          transaction
-            .update(conversationBodyInputs)
-            .set({ clientMessageId: root.id, pendingReceiptId: root.id })
-            .where(eq(conversationBodyInputs.id, received.inputId))
-            .run()
-          transaction
-            .update(anchoredComments)
-            .set({ pendingReceiptId: root.id })
-            .where(eq(anchoredComments.pendingReceiptId, request.inputId))
-            .run()
-        })
-        request = { ...request, inputId: root.id }
-        value.repo.recordQueuedSteerConsumption(value.proof(root), request.inputId)
-      }
-      const auth = value.repo.collaborationTurnAuthorization(root.id)!,
-        inputResponses: CollaborationResult['inputResponses'] = []
-      let offset = 0
-      for (;;) {
-        const page = value.repo.readRequiredInputMembers(root.id, offset, grant.inputRevision)
-        inputResponses.push(
-          ...page.items.map((item) => ({
-            batchId: item.batchId,
-            memberId: item.memberId,
-            disposition: 'resolved' as const,
-            reason: 'Applied the complete frozen requirement to the submitted plan.',
-            todoId: null,
-          })),
-        )
-        if (page.nextOffset === null) break
-        offset = page.nextOffset
-      }
-      const result: CollaborationResult = {
-        submission: auth.duty,
-        outcome: 'complete',
-        summary: 'The plan includes the supplemental requirement and frozen observation.',
-        plan: 'Scope and acceptance include the complete supplemental requirement.',
-        todoDeltas: [],
-        inputRevision: grant.inputRevision,
-        resultNonce: grant.resultNonce,
-        inputResponses,
-      }
-      const carrier = collaborationEnvelopeSchema.parse({
-        version: 'pact-collaboration-envelope-v5',
-        answer: 'Full final response.',
-        result,
-      })
-      expect(inputResponses).toHaveLength(3)
-      expect(operation(value, request.operationId).state).toBe(phase)
-      value.repo.recordCollaborationCarrierText(root.id, JSON.stringify(carrier))
-      const proofPatch = value.repo.recordCollaborationCarrier(root.id, carrier)
-      expect(proofPatch?.resync).toMatchObject({ messages: true, drafts: true })
-      expect(operation(value, request.operationId).state).toBe('consumed')
-      value.repo.recordCollaborationResult(root.id, carrier.result)
-      value.finish(root)
-      value.repo.recordNativeEffects(root.id, 'settled')
-      expect(value.repo.queueState(value.sessionId).input).toBeNull()
-      expect(value.repo.unresolvedSteerInputs(root.id)).toEqual([])
-      expect(value.repo.collaboration(value.sessionId)).toMatchObject({
-        id: root.collaboration!.taskId,
-        runId: root.id,
-        status: 'waiting',
-        planVersion: 1,
-      })
-      expect(value.repo.collaborationReportSource(value.sessionId, root.id)).toMatchObject(result)
-      expect(
-        value.repo
-          .readRequiredInputMembers(root.id, 0, grant.inputRevision)
-          .items.every((member) => member.state === 'resolved'),
-      ).toBe(true)
-      expect(value.repo.message(request.inputId, value.sessionId)?.content).toBe(received.content)
-      expect(
-        value.db.drizzle
-          .select()
-          .from(conversationBodyInputs)
-          .where(eq(conversationBodyInputs.id, received.inputId))
-          .get(),
-      ).toMatchObject({
-        hash: bodyBefore.hash,
-        chars: bodyBefore.chars,
-        bytes: bodyBefore.bytes,
-        sealed: true,
-      })
-      expect(
-        frozenComments(value).members.map(({ bodySha256, anchorJson }) => ({
-          bodySha256,
-          anchorJson,
-        })),
-      ).toEqual(frozen.members.map(({ bodySha256, anchorJson }) => ({ bodySha256, anchorJson })))
-      expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(true)
-    },
-  )
+  it('keeps workflow feedback queued for the next reply instead of native Steer', async () => {
+    const value = await fixture(),
+      root = value.root(true)
+    value.comment(root, 'Preserve this observation')
+    const request = value.queue(root, 'Use the complete supplemental requirement')
+    const frozen = frozenComments(value)
+    expect(() => value.prepare(root, request)).toThrow(/answered in the next Turn/)
+    expect(value.repo.queueState(value.sessionId).input?.state).toBe('queued')
+    expect(value.repo.readReceivedInput(value.sessionId)?.content).toBe(
+      'Use the complete supplemental requirement',
+    )
+    expect(frozen.members).toHaveLength(1)
+    expect(value.repo.unresolvedSteerInputs(root.id)).toEqual([])
+    expect(value.page().messages.some(({ message }) => message.id === request.inputId)).toBe(false)
+  })
 
   it('recovers an undispatched reservation as paused without materializing or retrying it', async () => {
     const value = await fixture(true),
@@ -416,7 +350,7 @@ describe('Steer receipts against the original native execution', () => {
     value.finish(root)
     value.repo.recordNativeEffects(root.id, 'settled')
     expect(operation(value, request.operationId).state).toBe('accepted')
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary?.settled).toBe(false)
     expect(value.repo.unresolvedSteerInputs(root.id).map((item) => item.inputId)).toEqual([
       request.inputId,
     ])
@@ -426,7 +360,7 @@ describe('Steer receipts against the original native execution', () => {
     value.repo.recordQueuedSteerConsumption(value.proof(root), request.inputId)
     expect(operation(value, request.operationId).state).toBe('consumed')
     expect(value.repo.unresolvedSteerInputs(root.id)).toEqual([])
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(true)
+    expect(value.repo.findRun(root.id)?.steerSummary?.settled).toBe(true)
   })
 
   it('makes event-before-ACK consumption and duplicate recovery idempotent', async () => {
@@ -463,7 +397,7 @@ describe('Steer receipts against the original native execution', () => {
       expect(operation(value, request.operationId).state).toBe(
         phase === 'accepted' ? 'accepted' : 'unknown',
       )
-      expect(value.repo.findRun(root.id)?.outputSnapshots?.settled ?? false).toBe(false)
+      expect(value.repo.findRun(root.id)?.steerSummary?.settled ?? false).toBe(false)
       const newer = value.root(),
         newerBefore = value.repo.findRun(newer.id)
       expect(() =>
@@ -489,9 +423,9 @@ describe('Steer receipts against the original native execution', () => {
     async (opaque) => {
       const value = await fixture(true),
         root = value.root(),
-        content = '@codex /format Use exact output',
+        content = '/format Use exact output',
         selections = opaque
-          ? [{ id: 'a'.repeat(64), agentId: 'codex' as const, name: 'format', start: 7, end: 14 }]
+          ? [{ id: 'a'.repeat(64), agentId: 'codex' as const, name: 'format', start: 0, end: 7 }]
           : [],
         request = value.queue(root, content, { skills: selections })
       const invocation: FrozenSkillInvocation = {
@@ -543,98 +477,163 @@ describe('Steer receipts against the original native execution', () => {
   })
 })
 
-describe('settled snapshot projection and independent live preservation', () => {
-  it('reopens frozen sources when a late native effects observation becomes unknown', async () => {
+describe('segmented steer projection and permanent pre-steer visibility', () => {
+  it('keeps pre-steer segment visible in place and tracks steerSummary.settled across native effect transitions', async () => {
     const value = await fixture(),
       root = value.root()
     value.consume(root)
     value.finish(root)
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary?.settled).toBe(false)
     value.repo.recordNativeEffects(root.id, 'settled')
-    expect(value.repo.findRun(root.id)?.outputSnapshots?.settled).toBe(true)
-    const expanded = value.page({ snapshotView: { runId: root.id, mode: 'expanded' } }),
-      source = completeMessage(
-        expanded.messages.find(({ message }) => message.outputSnapshot?.canonical === false),
-      ),
-      hash = queueBodyHash(source.content)
-    expect(value.page().messages.some(({ message }) => message.id === source.id)).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary).toMatchObject({
+      settled: true,
+      activeSegmentOrdinal: 1,
+      hasActiveSegmentBody: true,
+    })
+    const segments = value
+      .page()
+      .messages.filter(({ message }) => message.runId === root.id && message.role === 'assistant')
+      .map((entry) => completeMessage(entry))
+    expect(segments).toHaveLength(2)
+    expect(segments[0]).toMatchObject({
+      content: 'Initial response.',
+      state: 'complete',
+      segmentOrdinal: 0,
+      segmentFrozen: true,
+    })
+    expect(segments[1]).toMatchObject({
+      content: 'Full final response.',
+      state: 'complete',
+      segmentOrdinal: 1,
+    })
+    const hash = queueBodyHash(segments[0]!.content)
     const reversal = value.repo.recordNativeEffects(root.id, 'unknown')
-    expect(reversal.runs?.find((run) => run.id === root.id)?.outputSnapshots?.settled).toBe(false)
-    const recovered = completeMessage(
-      value.page().messages.find(({ message }) => message.id === source.id),
+    expect(reversal.runs?.find((run) => run.id === root.id)?.steerSummary?.settled).toBe(false)
+    const afterReversal = completeMessage(
+      value.page().messages.find(({ message }) => message.id === segments[0]!.id),
     )
-    expect(queueBodyHash(recovered.content)).toBe(hash)
-    expect(recovered.outputSnapshot?.canonical).toBe(false)
+    expect(queueBodyHash(afterReversal.content)).toBe(hash)
+    expect(afterReversal.segmentFrozen).toBe(true)
     value.repo.recordNativeEffects(root.id, 'settled')
-    expect(value.page().messages.some(({ message }) => message.id === source.id)).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary?.settled).toBe(true)
+    expect(value.page().messages.some(({ message }) => message.id === segments[0]!.id)).toBe(true)
   })
 
-  it('keeps historical Run A expanded independently of live preserved Run B', async () => {
+  it('keeps segments from multiple steered Runs independently visible in chronological order', async () => {
     const value = await fixture(),
       a = value.root()
     value.consume(a, 'A supplement')
-    value.finish(a)
+    value.finish(a, 'Run A post-steer reply.')
     value.repo.recordNativeEffects(a.id, 'settled')
-    const aSource = completeMessage(
-      value
-        .page({ snapshotView: { runId: a.id, mode: 'expanded' } })
-        .messages.find(({ message }) => message.outputSnapshot?.canonical === false),
-    )
     const b = value.root()
     value.consume(b, 'B supplement')
-    value.finish(b)
+    value.finish(b, 'Run B post-steer reply.')
     value.repo.recordNativeEffects(b.id, 'settled')
-    const both = value.page({
-      snapshotView: { runId: a.id, mode: 'expanded' },
-      preserveRunId: b.id,
-    })
-    expect(both.messages.some(({ message }) => message.id === aSource.id)).toBe(true)
-    expect(
-      both.messages.some(
-        ({ message }) => message.runId === b.id && message.outputSnapshot?.canonical === false,
-      ),
-    ).toBe(true)
-    expect(both.preserveRunId).toBe(b.id)
-    const foldedB = value.page({ snapshotView: { runId: a.id, mode: 'expanded' } })
-    expect(foldedB.messages.some(({ message }) => message.id === aSource.id)).toBe(true)
-    expect(
-      foldedB.messages.some(
-        ({ message }) => message.runId === b.id && message.outputSnapshot?.canonical === false,
-      ),
-    ).toBe(false)
-    expect(
-      queueBodyHash(
-        completeMessage(foldedB.messages.find(({ message }) => message.id === aSource.id)).content,
-      ),
-    ).toBe(queueBodyHash(aSource.content))
-    expect(
-      value.page().messages.some(({ message }) => message.outputSnapshot?.canonical === false),
-    ).toBe(false)
+
+    const visible = value.page().messages.map((entry) => completeMessage(entry))
+    const aSegments = visible.filter((m) => m.runId === a.id && m.role === 'assistant')
+    const bSegments = visible.filter((m) => m.runId === b.id && m.role === 'assistant')
+    expect(aSegments.map((m) => [m.segmentOrdinal, m.content])).toEqual([
+      [0, 'Initial response.'],
+      [1, 'Run A post-steer reply.'],
+    ])
+    expect(bSegments.map((m) => [m.segmentOrdinal, m.content])).toEqual([
+      [0, 'Initial response.'],
+      [1, 'Run B post-steer reply.'],
+    ])
+    expect(visible.every((m) => m.state === 'complete')).toBe(true)
   })
 
-  it('does not allow a preserved Run to expose a source owned by another Session', async () => {
-    const owner = await fixture(),
-      root = owner.root()
-    owner.consume(root)
-    const sessionId = randomUUID()
-    owner.db.sessionRepository.create(
-      {
-        id: sessionId,
-        projectId: owner.db.sessionRepository.find(owner.sessionId)!.projectId,
-        title: 'Another Session in the same database',
-        createdAt: new Date().toISOString(),
-      },
-      owner.db.sessionRepository.findSettingsRevision(owner.sessionId, 1)!,
-    )
-    expect(() =>
-      owner.repo.readPage({ scope: 'messages', sessionId, preserveRunId: root.id }),
-    ).toThrow(/unavailable in this Session/)
-    expect(() =>
-      owner.repo.readPage({
-        scope: 'messages',
-        sessionId,
-        snapshotView: { runId: root.id, mode: 'expanded' },
-      }),
-    ).toThrow(/unavailable/)
+  it('seals pre-steer segments in place as complete and strips cumulative prefix without duplication across multiple steers', async () => {
+    const value = await fixture(),
+      root = value.root()
+
+    // First steer freezes the initial streaming segment in place as complete.
+    value.consume(root, 'First steer')
+    value.repo.applyEvent(value.sessionId, root.id, {
+      type: 'text.delta',
+      agentId: 'codex',
+      turnId: root.nativeTurnId,
+      outputId: 'answer',
+      text: '\n\nAfter first steer.',
+    })
+
+    const rowsAfterFirstSteer = value.db.drizzle
+      .select({
+        id: conversationMessages.id,
+        isVisible: conversationMessages.isVisible,
+        state: conversationMessages.state,
+        content: conversationMessages.content,
+        sequence: conversationMessages.sequence,
+      })
+      .from(conversationMessages)
+      .where(
+        and(eq(conversationMessages.runId, root.id), eq(conversationMessages.role, 'assistant')),
+      )
+      .all()
+      .toSorted((a, b) => a.sequence - b.sequence)
+
+    expect(rowsAfterFirstSteer).toHaveLength(2)
+    expect(rowsAfterFirstSteer[0]).toMatchObject({
+      isVisible: true,
+      state: 'complete',
+      content: 'Initial response.',
+    })
+    expect(rowsAfterFirstSteer[1]).toMatchObject({
+      isVisible: true,
+      state: 'streaming',
+      content: 'After first steer.',
+    })
+
+    // Second steer freezes the second segment in place and opens segment 2.
+    value.consume(root, 'Second steer')
+    value.repo.applyEvent(value.sessionId, root.id, {
+      type: 'text.delta',
+      agentId: 'codex',
+      turnId: root.nativeTurnId,
+      outputId: 'answer',
+      text: '\n\nAfter second steer.',
+    })
+
+    value.finish(root, 'After second steer.')
+    value.repo.recordNativeEffects(root.id, 'settled')
+
+    const rowsAfterCompletion = value.db.drizzle
+      .select({
+        id: conversationMessages.id,
+        isVisible: conversationMessages.isVisible,
+        state: conversationMessages.state,
+        content: conversationMessages.content,
+        sequence: conversationMessages.sequence,
+      })
+      .from(conversationMessages)
+      .where(
+        and(eq(conversationMessages.runId, root.id), eq(conversationMessages.role, 'assistant')),
+      )
+      .all()
+      .toSorted((a, b) => a.sequence - b.sequence)
+
+    expect(rowsAfterCompletion).toHaveLength(3)
+    expect(rowsAfterCompletion[0]).toMatchObject({
+      isVisible: true,
+      state: 'complete',
+      content: 'Initial response.',
+    })
+    expect(rowsAfterCompletion[1]).toMatchObject({
+      isVisible: true,
+      state: 'complete',
+      content: 'After first steer.',
+    })
+    expect(rowsAfterCompletion[2]).toMatchObject({
+      isVisible: true,
+      state: 'complete',
+      content: 'After second steer.',
+    })
+    expect(rowsAfterCompletion.some((row) => row.state === 'streaming')).toBe(false)
+    expect(value.repo.findRun(root.id)?.steerSummary).toMatchObject({
+      settled: true,
+      activeSegmentOrdinal: 2,
+      hasActiveSegmentBody: true,
+    })
   })
 })

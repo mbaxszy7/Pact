@@ -1,89 +1,172 @@
 <p align="center">
-  <img src="apps/desktop/resources/icon.svg" width="88" height="88" alt="Pact logo">
+  <img src="apps/desktop/resources/icon.svg" width="92" height="92" alt="Pact logo">
 </p>
 
 <h1 align="center">Pact</h1>
 
-<p align="center"><strong>Two agents. One shared intent.</strong></p>
-
 <p align="center">
-  A local-first collaborative workspace for Claude Code and Codex.<br>
-  Your native tools and configuration. One conversation. You in control.
+  <strong>One workspace. Your CLIs. Your specialist team.</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/mbaxszy7/Pact/actions/workflows/ci-native.yml?query=branch%3Adev"><img src="https://img.shields.io/github/actions/workflow/status/mbaxszy7/Pact/ci-native.yml?branch=dev&amp;style=flat-square&amp;label=CI%20%C2%B7%20dev" alt="Live development CI status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-a9dfc3?style=flat-square&amp;labelColor=26333f" alt="MIT license"></a>
-  <a href="#get-started"><img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows-ebf5ff?style=flat-square&amp;labelColor=26333f" alt="Targets: macOS and Windows"></a>
+  A local-first desktop workspace that unites your native coding CLIs — starting with <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong>, with more on the way —<br>
+  into one shared desk, keeping your native tools, credentials, and control on your machine.
 </p>
 
 <p align="center">
+  <a href="#contributing"><img height="20" src="https://img.shields.io/badge/license-MIT-a9dfc3?style=flat-square&amp;labelColor=26333f" alt="MIT license"></a>&nbsp;
+  <a href="#get-started"><img height="20" src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows-ebf5ff?style=flat-square&amp;labelColor=26333f" alt="macOS and Windows"></a>&nbsp;
+  <a href="#crafted-for-focus"><img height="20" src="https://img.shields.io/badge/i18n-English%20%C2%B7%20zh--Hans-d8e6f6?style=flat-square&amp;labelColor=26333f" alt="English and zh-Hans"></a>
+</p>
+
+<p align="center">
+  <a href="#tour">Tour</a> ·
   <a href="#why-pact">Why Pact</a> ·
-  <a href="#a-shared-workspace">Features</a> ·
+  <a href="#crafted-for-focus">Craft</a> ·
+  <a href="#remote-control">Remote control</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="#get-started">Get started</a> ·
-  <a href="#cli-compatibility">CLI compatibility</a> ·
+  <a href="#supported-clis">CLIs</a> ·
   <a href="#contributing">Contribute</a>
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workspace-dark.png">
-    <img src="docs/assets/workspace-light.png" alt="Pact on macOS: Claude Code and Codex discussing a reading flow in one shared workspace, with project navigation and independent agent controls." width="100%">
-  </picture>
+  <img src="docs/assets/workspace-dark.png" alt="Pact desktop workspace showing color-coded session groups, pinned sessions, sandboxed interactive HTML preview, declarative SVG bar chart, multi-agent role strip, and live context meter." width="100%">
 </p>
 
-<p align="center"><sub>Actual macOS app capture with staged demo conversation content. Window chrome cropped; no UI mockup.</sub></p>
+<p align="center">
+  <sub>Actual macOS desktop capture in Midnight Slate (dark) with staged demo content. Zero UI mockups.</sub>
+</p>
+
+<details>
+<summary><strong>Preview Warm Porcelain (light theme)</strong></summary>
+
+<p align="center">
+  <img src="docs/assets/workspace-light.png" alt="Pact desktop workspace in Warm Porcelain light theme showing Mermaid diagram, interactive sandboxed HTML preview, color-coded session groups, and live context meter." width="100%">
+</p>
+
+</details>
+
+---
+
+## Tour
+
+<p align="center">
+  <img src="docs/assets/pact-highlights.gif" alt="Animated highlights of Pact: color-coded session groups, multi-agent role roster popover, interactive sandboxed HTML previews, and the live context usage popover." width="94%">
+</p>
+
+<p align="center">
+  <sub>14-second visual highlight loop — color-coded groups &amp; pinning, live <code>Lead → @coder</code> write-approval delegation, sandboxed interactive previews, and context &amp; cache telemetry.</sub>
+</p>
+
+<!-- Tip: Drag pact-launch-video-2min.mp4 into a GitHub issue/PR comment to obtain a hosted https://github.com/user-attachments/assets/... URL and embed the full 2-minute 60fps launch film directly above. -->
+
+---
 
 ## Why Pact
 
-Good ideas should travel between agents without you carrying them from terminal to terminal.
+Stop playing courier between coding CLI terminals.
 
-Pact brings **Claude Code, Codex and you** into one local coding workspace. Ask either agent,
-bring in a second perspective, and move from a plan to implementation and review in the same
-conversation. You choose who acts and when.
+Pact brings your installed coding CLIs — and **you** — onto one local desktop desk. Put a **Lead** in charge of the thread, call in specialist roles (`@advisor`, `@coder`, `@security`, `@perf`) across any mix of your CLIs, and move from plan to code, preview, and review without copy-pasting context around.
 
-- **Keep your native setup.** Each agent retains its own authentication, models, project instructions,
-  Skills, MCP servers, Plugins, Hooks and tools. Pact coordinates the installed CLIs.
-- **Give the work a shared home.** Conversations, plans, comments, review findings and recorded file
-  changes stay connected to the local project that produced them.
-- **Keep control of the next step.** Explicit routing, native permissions and user-approved handoffs
-  make collaboration deliberate. Pact's orchestrator does not add a third model.
+- **Keep your native setup.** Every CLI keeps its own login, models, quotas, Skills, MCP servers, Plugins, Hooks, and local tools. Pact runs your installed executables directly — no cloud proxy, no wrapper keys, no telemetry.
+- **Give every project its own team.** Save **Project Session Defaults** (Lead, specialist roster, default write permissions), organize threads into **color-coded groups**, **pin** active sessions, and start ready-to-run sessions in one click.
+- **Parallel work, calm control.** Dispatch up to 16 read-only specialists in parallel while still chatting with Lead, steer mid-flight without losing earlier output, and keep edits predictable with `/plan` gates, single-writer checkout queuing, a loop circuit breaker, and live context &amp; quota telemetry.
 
 ### Local data. Native connections.
 
-Projects, Pact session records, managed images and diagnostics are stored locally. Claude Code and
-Codex keep separate native contexts and credentials; Pact shares relevant conversation sources
-without merging their private histories or configuration.
+Projects, SQLite WAL + FTS5 journals, managed images, and diagnostics live on your machine. Each CLI keeps its own native history and credentials; Pact brokers bounded conversation sources across roles without merging private configs.
 
-**Local storage does not mean offline inference.** Agent requests and native tools can send prompts,
-project content, attachments and tool results to your configured providers and services. Your existing
-accounts, model access, usage limits and provider fees still apply.
+**Local storage does not mean offline inference.** Agent requests and native tools send prompts, files, attachments, and tool results to your configured providers under your existing accounts, limits, and pricing.
 
-## A shared workspace
+---
 
-| From intent to result     | What you can do                                                                                                        |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| **Two perspectives**      | Route to Claude, Codex or `@all`. Bring relevant conversation history across when changing agents.                     |
-| **Plan, build, review**   | Use `/plan`, `/build` and `/review` with versioned plans, shared Todos, review findings and explicit decisions.        |
-| **Point to what matters** | Send images and comments anchored to messages, plans or file selections alongside your prompt.                         |
-| **See what changed**      | Inspect recorded file changes and undo an eligible Changes card after conflict checks.                                 |
-| **Continue with context** | Continue native agent histories, fork a conversation at a completed answer, or explicitly recover a disrupted session. |
-| **Make room for focus**   | Switch between light and dark themes, close the contextual pane, and choose optional platform-dependent translucency.  |
+## Crafted for focus
 
-`@all` asks Primary, then Secondary; Secondary does not see Primary's answer from that round.
-Both agents still work against the same project files. A conversation fork branches native histories,
-not the filesystem; Undo applies to eligible recorded changes, not a full workspace snapshot.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/feat-role-popover.png" alt="Multi-agent Composer Role Strip with 3-column aligned roster popover showing Lead, @advisor, @coder, @security, and @perf across installed CLIs." width="100%">
+      <br><br>
+      <strong>Concurrent Specialist Team</strong><br>
+      A quiet team bar above the composer expands into your role roster across any mix of installed CLIs. Run up to 16 read-only specialists in parallel (while you keep chatting with Lead), delegate scoped edits with explicit write approval, and continue prior review threads bidirectionally.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/feat-rich-preview.png" alt="Sandboxed interactive HTML preview expanded into the right preview workbench alongside a declarative SVG bar chart and synced side chat badge." width="100%">
+      <br><br>
+      <strong>Multi-Tab Preview Workbench &amp; Side Chats</strong><br>
+      Inspect sandboxed HTML mockups (zero network, up to 4 MiB files), Mermaid diagrams, declarative SVG charts, KaTeX math, Markdown, images, and diffs inline or in a multi-tab right-side workbench — with on-demand native vision for agents. Spin off tangents via <code>/btw</code> or text selection without cluttering Lead.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/feat-changes-terminal.png" alt="Live Uncommitted Changes diff inspector with Open in VS Code split button above an integrated MessagePort terminal displaying a TypeScript error and one-click Fix error button." width="100%">
+      <br><br>
+      <strong>Tight Local Code Loop</strong><br>
+      Mention workspace files with <code>@</code> and pull live terminal output straight into chat with <code>@terminal</code>. Inspect uncommitted diffs side-by-side, jump into Cursor / VS Code / Zed / Antigravity / JetBrains, and run one-click Project Quick Scripts in the integrated terminal — with instant <strong>Fix error</strong> handoff.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/feat-usage-popover.png" alt="Context and usage popover displaying 148k / 200k 74% hairline progress bar with 80% threshold marker, 176k session total, multi-role proportional color bar, and cache hit percentages." width="100%">
+      <br><br>
+      <strong>Context, Quotas &amp; Git Safeguards</strong><br>
+      Track Lead context headroom, per-role cache hits, and each provider's <code>5h</code>/<code>7d</code> remaining quota at a glance. Isolate parallel sessions in <strong>Git worktrees</strong> (including monorepo subdirectories) with Commit, Squash Merge, Undo Merge, hidden checkpoints, <code>⌘K</code> FTS5 search, and a turn timeline rail.
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><strong>Complete feature breakdown</strong></summary>
+
+| Area                               | Capabilities                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Workspace organization**         | Color-coded collapsible session groups, session pinning (`📌`) returning to original group on unpin, per-project session defaults, 1-click session creation, fast cached CLI cold start, and **Agent CLIs** toggles.                                                                                                                                                                                                                                                 |
+| **Multi-agent collaboration**      | Mix any installed CLIs across 1 Lead + custom specialist roles (`@advisor` + read-only or file-editing roles); up to 16 parallel read-only consultations per turn while chatting with Lead; bidirectional review-thread resume; Lead live progress checklist; permanent segmented Steer &amp; Calm Work Log; cross-session orchestration; `/plan` &amp; `/review` with explicit **Implement plan** approval, Plan inspector, Review Findings, and Anchored Comments. |
+| **Multi-tab preview &amp; vision** | Multi-tab right-side preview workbench (local &amp; remote) for sandboxed HTML (up to 4 MiB files, zero network, theme sync), Markdown, SVG, Mermaid diagrams, declarative SVG charts, KaTeX math, colored `diff`, GitHub Alerts, and local images — plus on-demand MCP native vision for agents.                                                                                                                                                                    |
+| **Side chats**                     | Selection-anchored, `/btw`, or blank `+` side threads backed by immutable conversation cutoffs, with explicit `@Main` sync-back pills.                                                                                                                                                                                                                                                                                                                               |
+| **Local engineering loop**         | `@` fuzzy file mentions with Git badges, `@terminal` context attachments, live Uncommitted Changes diff + Undo, Open-in-Editor split button (Cursor, VS Code, Zed, Windsurf, Antigravity, IntelliJ IDEA, WebStorm, Finder/Explorer), MessagePort integrated terminal, and Project Quick Scripts with `Fix error` handoff.                                                                                                                                            |
+| **Git worktrees &amp; safeguards** | Isolated per-session Git worktrees (including monorepo subdirectories with cone sparse checkout), offline `Commit` / `Squash merge` / `Undo merge` / `Archive & clean`, automatic hidden Git checkpoints, single-writer checkout queuing, session context &amp; provider `5h`/`7d` quota popovers, and a loop circuit breaker.                                                                                                                                       |
+| **Remote control**                 | Desktop-to-Desktop end-to-end encrypted control over your own self-hosted relay: full remote sidebar parity, multi-tab previews, diffs, approvals, and 3-tier remote terminal sharing (`Off` / `Read-only` / `Interactive`).                                                                                                                                                                                                                                         |
+| **Navigation, themes &amp; i18n**  | Instant `⌘K` SQLite FTS5 global search (including read-only archived sessions &amp; worktree restore), turn timeline rail for jumping across long threads, configurable text size &amp; conversation width, **English** &amp; **Simplified Chinese** (`zh-Hans`), and **Midnight Slate** / **Warm Porcelain** themes.                                                                                                                                                |
+
+</details>
+
+---
+
+## Remote control
+
+Leave your heavy workstation humming at home or the office, and drive it from your laptop — no repo syncing, no moving CLI logins, and no cloud service reading your code.
+
+Pact links two desktop instances through **your own self-hosted relay** with **end-to-end encryption** between devices. The relay only forwards sealed traffic and never sees your prompts, files, diffs, or images. Once paired, your remote machine shows up right in the sidebar as **`Remote control - <Name>`** — ready for chat, multi-tab previews, diffs, edit approvals, and optional terminal sharing (**Off**, **Read-only**, or **Interactive**).
+
+### How to use it
+
+1. **Start your relay** — Run the included lightweight relay in [`packages/remote-relay`](packages/remote-relay/README.md) (Docker Compose with automatic HTTPS, or Tailscale on your private network).
+2. **Connect both computers** — On each computer, open **Settings → Remote control**, enter your **Relay URL** and **Access token**, and click **Test &amp; save**.
+3. **Turn on hosting on your workstation** — Enable **Allow remote connections to this computer**, pick your **Remote terminal access** level (**Off**, **Read-only**, or **Interactive**), and click **Show pairing code**.
+4. **Pair from your other computer** — Click **Add remote device**, enter the one-time code, and confirm the matching 6-digit number on the host. Your workstation appears in the sidebar immediately — switch hosting off or quit Pact anytime to disconnect on the spot.
+
+---
+
+## Architecture
+
+<p align="center">
+  <img src="docs/assets/architecture-dark.svg" alt="Pact multi-process Electron architecture: browser-only Renderer communicating via typed DesktopBridge Preload and Main control plane (including optional E2EE remote routing) to an isolated Utility Process owning SQLite WAL, FTS5, multi-agent scheduling, MCP context/vision bridge, Git worktrees, and native coding CLIs." width="100%">
+</p>
+
+- **Renderer** is strictly browser-only (React 19, virtualized stream, `pact-sandbox://` multi-tab zero-network previews, `@pact/i18n`) with zero Node or filesystem access.
+- **Preload &amp; Main** expose only named, contract-validated `DesktopBridge` operations (`@pact/contracts`) and direct `MessagePort` PTY streams — and transparently route requests between your local Utility Process and paired E2EE remote hosts without exposing keys or sockets to the Renderer.
+- **Utility Process** owns durable SQLite WAL + FTS5 storage, foreground-reserved concurrent multi-agent scheduling, checkout-scoped single-writer queuing, a host-authenticated local MCP context &amp; vision bridge, Git worktrees &amp; hidden checkpoints, loop protection, and `shell: false` native CLI supervision.
+- **Isolated Workers &amp; Native Helpers** keep image transcoding/tiling, directory previews, PTY shells, and OS process-group ownership in bounded helper processes so heavy I/O never stalls streaming or leaks privileges. See [docs/technical-foundation.md](docs/technical-foundation.md) for module owners, trust boundaries, and resource budgets.
+
+---
 
 ## Get started
 
-Pact is under active development. Supported desktop targets are **macOS Apple silicon**,
-**Windows x64** and **Windows arm64**.
+Supported desktop targets are **macOS Apple silicon**, **Windows x64**, and **Windows arm64**.
 
 ### Run from source
 
-You will need Node.js **24.18.1**, Corepack, pnpm **12.11.2**, and both CLIs installed and authenticated
-separately. On Windows, also install Python 3 and Visual Studio Build Tools with
-**Desktop development with C++** for Electron's native dependencies.
+Prerequisites: Node.js **24.18.1**, Corepack, pnpm **12.11.2**, and at least one supported CLI installed and signed in locally. On Windows, install Python 3 and Visual Studio Build Tools with **Desktop development with C++** for native dependencies.
 
 ```sh
 git clone https://github.com/mbaxszy7/Pact.git
@@ -93,79 +176,69 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-On first launch, Pact checks both CLIs and asks you to save default session settings. Then add a local
-project, create a session, and choose the agent for your first message. Returning users can read
-existing content while a CLI is unavailable.
+On first launch, Pact detects your installed CLIs (any single ready CLI unlocks setup) and helps you save default session settings; returning launches start straight from cached readiness checks. Add a local Git repository (or monorepo subdirectory), optionally tailor its **Project defaults**, and start a session in one click. Existing session history remains readable even while a CLI is offline.
 
-Development packages are delivered as **Pact Dev** through
-[GitHub Actions](https://github.com/mbaxszy7/Pact/actions/workflows/ci-native.yml).
-Published Stable packages, when available, are listed under
-[Releases](https://github.com/mbaxszy7/Pact/releases) as **Pact**.
-Signed distribution, automatic updates and full checkpoint restore are not complete.
+Development builds are published as **Pact Dev** via [GitHub Actions](https://github.com/mbaxszy7/Pact/actions/workflows/ci-native.yml); stable builds appear under [Releases](https://github.com/mbaxszy7/Pact/releases).
 
-### CLI compatibility
+### Supported CLIs
 
-Start with the exact CLI versions pinned in Pact's CI:
+Pact is built for a growing lineup of native coding CLIs. Start with these CI-verified baselines:
 
-| CLI         | CI-pinned version | Check your installation |
-| ----------- | ----------------- | ----------------------- |
-| Claude Code | **2.1.272**       | `claude --version`      |
-| Codex       | **0.159.2**       | `codex --version`       |
+| CLI             | Protocol            | CI-pinned version | Check your installation |
+| --------------- | ------------------- | ----------------- | ----------------------- |
+| **Claude Code** | Agent SDK           | **2.1.272**       | `claude --version`      |
+| **Codex**       | App-Server JSON-RPC | **0.163.0**       | `codex --version`       |
+| **Antigravity** | ACP (`agy acp`)     | **1.5.11**        | `agy --version`         |
 
-These are the repository's reproducible compatibility baselines, **not a declared minimum-version
-range or a guarantee that every newer release works**. Pact checks each executable, native
-authentication and startup readiness independently; native features also depend on the installed
-CLI's capabilities. Codex per-turn Standard/Fast speed overrides require **0.159.2 or later**;
-older or unrecognized versions retain their native speed configuration.
+Only **one** ready CLI is needed to get started — enable or disable individual CLIs anytime in **Settings → Agent CLIs**. These versions are reproducible CI baselines, not a guarantee across arbitrary future CLI releases. Pact probes each executable, authentication status, and model catalog independently and explains clearly if a native feature (such as per-turn speed or reasoning effort) is unavailable on your installed version.
 
-Pact does not install or authenticate the CLIs for you. Keep provider configuration in the native
-tools. Pact checks readiness and discovers available models during setup, and explains when a native
-capability is unavailable.
+Pact never installs or logs into CLIs on your behalf — keep provider credentials and configuration in the native tools. See [docs/product/requirements.md](docs/product/requirements.md) and [docs/technical-foundation.md](docs/technical-foundation.md) for detailed boundaries and resource budgets.
+
+---
 
 ## Quality you can inspect
 
-The live CI badge links to the actual **dev** workflow. It reports workflow status, rather than a
-self-assigned quality score. The validation pipeline includes:
+<p>
+  <a href="https://github.com/mbaxszy7/Pact/actions/workflows/ci-native.yml?query=branch%3Adev"><img height="20" src="https://img.shields.io/github/actions/workflow/status/mbaxszy7/Pact/ci-native.yml?branch=dev&amp;style=flat-square&amp;label=CI%20%C2%B7%20dev" alt="Live development CI status"></a>
+</p>
 
-| Layer                  | Evidence                                                                                                      |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------- |
-| **Source quality**     | Publication checks, Oxfmt, Oxlint, TypeScript, migration checks and unit tests.                               |
-| **Native integration** | CLI protocol checks with isolated providers; real-provider checks on trusted source.                          |
-| **Desktop delivery**   | Separate native protocol, packaging, real-core E2E and installed-package jobs for all three target platforms. |
-| **Integrity**          | Secret scanning, immutable E2E assertion obligations and a required aggregate result gate.                    |
+The live CI badge links directly to the **dev** workflow:
 
-Real-provider checks need private configuration and can incur model fees; external pull requests do
-not receive provider credentials. The workflow run is the authority for what passed, failed or was
-skipped.
+| Layer                      | Coverage                                                                                                                                                                            |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Static &amp; contracts** | Publication allowlist (`pnpm docs:check`), architecture budgets (`pnpm arch:check`), i18n parity (`pnpm i18n:check`), Oxfmt, Oxlint, TypeScript, SQLite migrations, and unit tests. |
+| **Native integration**     | Protocol and deterministic load fixtures across all supported CLIs; manual maintainer real-CLI verification on trusted builds.                                                      |
+| **Desktop delivery**       | Separate quality, Golden Electron E2E, native protocol, packaging, and installed-package verification across macOS arm64, Windows x64, and Windows arm64.                           |
+| **Integrity**              | Secret scanning, strict no-credential and real E2E verdict gates, and exact artifact-digest verification.                                                                           |
 
 <details>
 <summary><strong>Build and verification commands</strong></summary>
 
 ```sh
-pnpm check                  # Docs, formatting, lint, migrations, types and unit tests
-pnpm build                  # Production output
-pnpm start                  # Run production output with development Electron
-pnpm test:e2e:ui            # No provider credentials
-pnpm test:e2e:deterministic # Protocol and fixed-load fixtures
-pnpm verify:package --manifest MANIFEST # Exact distribution; --unpacked for dir builds
+pnpm check                  # Docs, arch budgets, i18n, formatting, lint, migrations, types, and unit tests
+pnpm build                  # Production Electron + Renderer + Utility bundle
+pnpm start                  # Launch production bundle with development Electron
+pnpm test:e2e:golden         # Fast Golden Electron E2E suite (no provider credentials)
+pnpm test:e2e:extended       # Extended stress, performance & native-shell E2E (no credentials)
+pnpm test:e2e:uncredentialed # Golden + Extended Electron E2E in a single build
+pnpm verify:package --manifest MANIFEST # Exact distribution verification
 pnpm dist:mac               # Build macOS installers on macOS
-pnpm dist:win               # Build the Windows installer on Windows
+pnpm dist:win               # Build Windows installer on Windows
 ```
 
-Windows E2E also needs PowerShell 7 (`pwsh.exe`) and the Windows .NET Framework C# compiler.
-Current signing and notarization settings produce development artifacts, not signed public releases.
+Windows E2E additionally requires PowerShell 7 (`pwsh.exe`) and the Windows .NET Framework C# compiler. Current signing settings produce development artifacts rather than notarized public releases.
 
 </details>
 
+---
+
 ## Contributing
 
-Bug reports, thoughtful feature proposals and focused contributions are welcome. Include reproduction
-steps, your operating system and both CLI versions when reporting an issue. Keep credentials and
-private conversation content out of public reports.
+Bug reports, thoughtful proposals, and focused PRs are welcome. Please include reproduction steps, your OS, and your installed CLI versions, and keep credentials or private transcripts out of public reports. See [CONTRIBUTING.md](CONTRIBUTING.md) for repository checks and conventions.
 
 ---
 
 <p align="center">
-  <strong>Two agents. One shared intent.</strong><br>
+  <strong>One workspace. Your CLIs. Your specialist team.</strong><br>
   Open source under the <a href="LICENSE">MIT License</a>. Bundled dependencies retain their own licenses.
 </p>

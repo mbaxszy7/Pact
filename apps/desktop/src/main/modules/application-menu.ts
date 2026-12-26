@@ -16,15 +16,24 @@ import {
   composerEditReceiptSchema,
   IPC_CHANNELS,
   type ComposerEditingState,
+  type SupportedUiLocale,
 } from '@pact/contracts'
+import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { RendererTrust } from '../renderer-trust'
+
+type DiagnosticMenuFactory = (
+  locale: SupportedUiLocale,
+) => MenuItem | { item: MenuItem; release: () => void }
 
 /** One application-menu owner; native input targets keep native roles and Composer owns its history. */
 export class ApplicationMenu {
   private readonly previous = Menu.getApplicationMenu()
-  private readonly nativeMenu: Menu
-  private readonly composerMenu: Menu
+  private readonly base: Menu
+  private nativeMenu!: Menu
+  private composerMenu!: Menu
+  private locale: SupportedUiLocale
+  private releaseDiagnosticItems: (() => void)[] = []
   private readonly windows = new Map<WebContents, () => void>()
   private owner: { sender: WebContents; state: ComposerEditingState } | undefined
   private pending:
@@ -41,61 +50,19 @@ export class ApplicationMenu {
 
   constructor(
     private readonly trust: RendererTrust,
-    diagnostics: () => MenuItem,
-    checkForUpdates: () => void = () => undefined,
+    private readonly diagnostics: DiagnosticMenuFactory,
+    private readonly checkForUpdates: () => void = () => undefined,
+    initialLocale: SupportedUiLocale = 'en',
   ) {
-    const base =
+    this.locale = initialLocale
+    this.base =
       this.previous ??
       Menu.buildFromTemplate(
         process.platform === 'darwin'
           ? [{ role: 'appMenu' }, { role: 'editMenu' }, { role: 'windowMenu' }]
           : [{ role: 'fileMenu' }, { role: 'editMenu' }],
       )
-    const clone = (item: MenuItem, composer: boolean): MenuItemConstructorOptions => {
-      if (composer && (item.role === 'undo' || item.role === 'redo')) {
-        const action = item.role
-        return {
-          id: `pact-composer-${action}`,
-          label: action === 'undo' ? 'Undo' : 'Redo',
-          accelerator: action === 'undo' ? 'CommandOrControl+Z' : 'CommandOrControl+Shift+Z',
-          click: () => this.dispatch(action),
-        }
-      }
-      return {
-        label: item.label,
-        ...(item.role ? { role: item.role } : {}),
-        type: item.type,
-        enabled: item.enabled,
-        visible: item.visible,
-        checked: item.checked,
-        ...(item.accelerator ? { accelerator: item.accelerator } : {}),
-        id: item.id,
-        ...(item.submenu
-          ? { submenu: item.submenu.items.map((child) => clone(child, composer)) }
-          : {}),
-        click: (clicked, window, event) => item.click(clicked, window, event),
-      }
-    }
-    const updateItem: MenuItemConstructorOptions = {
-      label: 'Check for Updates…',
-      click: checkForUpdates,
-    }
-    const withUpdates = (composer: boolean): MenuItemConstructorOptions[] => {
-      const template = base.items.map((item) => clone(item, composer))
-      if (process.platform === 'darwin') {
-        const application = template.find((item) => String(item.role).toLowerCase() === 'appmenu')
-        if (application && Array.isArray(application.submenu))
-          application.submenu.splice(1, 0, updateItem, { type: 'separator' })
-        else
-          template.unshift({
-            label: app.getName(),
-            submenu: [{ role: 'about' }, updateItem, { type: 'separator' }, { role: 'quit' }],
-          })
-      } else template.push({ role: 'help', submenu: [updateItem] })
-      return template
-    }
-    this.nativeMenu = Menu.buildFromTemplate([...withUpdates(false), diagnostics()])
-    this.composerMenu = Menu.buildFromTemplate([...withUpdates(true), diagnostics()])
+    this.rebuildMenus(initialLocale)
     ipcMain.handle(IPC_CHANNELS.composerEditingState, (event, raw: unknown) => {
       trust.assertTrustedMainFrame(event)
       const input = composerEditingStateSchema.safeParse(raw)
@@ -152,6 +119,72 @@ export class ApplicationMenu {
     app.on('browser-window-focus', this.focusChanged)
     app.on('browser-window-blur', this.focusChanged)
     this.refresh()
+  }
+
+  setLocale(locale: SupportedUiLocale): void {
+    if (this.locale === locale) return
+    this.locale = locale
+    this.rebuildMenus(locale)
+    this.selected = undefined
+    this.refresh()
+  }
+
+  private rebuildMenus(locale: SupportedUiLocale): void {
+    for (const release of this.releaseDiagnosticItems.splice(0)) release()
+    const { t } = createNativeTranslator(locale)
+    const clone = (item: MenuItem, composer: boolean): MenuItemConstructorOptions => {
+      if (composer && (item.role === 'undo' || item.role === 'redo')) {
+        const action = item.role
+        return {
+          id: `pact-composer-${action}`,
+          label: action === 'undo' ? t('native.menu.undo') : t('native.menu.redo'),
+          accelerator: action === 'undo' ? 'CommandOrControl+Z' : 'CommandOrControl+Shift+Z',
+          click: () => this.dispatch(action),
+        }
+      }
+      return {
+        label: item.label,
+        ...(item.role ? { role: item.role } : {}),
+        type: item.type,
+        enabled: item.enabled,
+        visible: item.visible,
+        checked: item.checked,
+        ...(item.accelerator ? { accelerator: item.accelerator } : {}),
+        id: item.id,
+        ...(item.submenu
+          ? { submenu: item.submenu.items.map((child) => clone(child, composer)) }
+          : {}),
+        click: (clicked, window, event) => item.click(clicked, window, event),
+      }
+    }
+    const updateItem: MenuItemConstructorOptions = {
+      label: t('native.menu.check_for_updates'),
+      click: this.checkForUpdates,
+    }
+    const withUpdates = (composer: boolean): MenuItemConstructorOptions[] => {
+      const template = this.base.items.map((item) => clone(item, composer))
+      if (process.platform === 'darwin') {
+        const application = template.find((item) => String(item.role).toLowerCase() === 'appmenu')
+        if (application && Array.isArray(application.submenu))
+          application.submenu.splice(1, 0, updateItem, { type: 'separator' })
+        else
+          template.unshift({
+            label: app.getName(),
+            submenu: [{ role: 'about' }, updateItem, { type: 'separator' }, { role: 'quit' }],
+          })
+      } else template.push({ role: 'help', submenu: [updateItem] })
+      return template
+    }
+    const createDiagnosticEntry = (): MenuItem => {
+      const created = this.diagnostics(locale)
+      if ('item' in created && 'release' in created) {
+        this.releaseDiagnosticItems.push(created.release)
+        return created.item
+      }
+      return created
+    }
+    this.nativeMenu = Menu.buildFromTemplate([...withUpdates(false), createDiagnosticEntry()])
+    this.composerMenu = Menu.buildFromTemplate([...withUpdates(true), createDiagnosticEntry()])
   }
 
   attachWindow(window: BrowserWindow): void {
@@ -259,6 +292,7 @@ export class ApplicationMenu {
   dispose(): void {
     this.clearPending()
     this.owner = undefined
+    for (const release of this.releaseDiagnosticItems.splice(0)) release()
     for (const release of this.windows.values()) release()
     app.removeListener('browser-window-focus', this.focusChanged)
     app.removeListener('browser-window-blur', this.focusChanged)

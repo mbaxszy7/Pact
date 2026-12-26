@@ -25,6 +25,7 @@ const harness = vi.hoisted(() => {
   return { Child, children: [] as Child[] }
 })
 vi.mock('electron', () => ({
+  app: { isPackaged: false },
   utilityProcess: {
     fork: () => {
       const child = new harness.Child()
@@ -99,7 +100,7 @@ describe('Main request diagnostic names', () => {
       const sessionId = randomUUID(),
         runId = randomUUID()
       const pending = client.request(
-        { type: 'conversation.retry.request', input: { sessionId, runId, intent: 'inspect' } },
+        { type: 'conversation.stop.request', input: { sessionId, runId } },
         'conversation.patch.response',
         20,
       )
@@ -109,7 +110,7 @@ describe('Main request diagnostic names', () => {
         error: { code: 'TIMEOUT' },
       })
       expect(events.at(-1)).toMatchObject({
-        requestType: 'conversation.retry.request',
+        requestType: 'conversation.stop.request',
         phase: 'unknown_delivery',
         code: 'TIMEOUT',
         sessionId,

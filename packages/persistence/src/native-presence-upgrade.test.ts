@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { expect, it } from 'vitest'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
+
 import { PactDatabase } from './pact-database.js'
 import { conversationImageAssets, conversationMessageImages } from './schema/index.js'
 
@@ -73,12 +75,8 @@ it('upgrades the real 0060 schema through archive and native presence without lo
     database.sessionRepository.create(
       { id: sessionId, projectId, title: 'Existing conversation', createdAt },
       {
-        primaryAgentId: 'codex',
-        agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-        maxDiscussionRounds: 3,
-        runningMessagePolicy: 'next_round',
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
     const run = database.conversationRepository.beginRun({
@@ -133,30 +131,33 @@ it('upgrades the real 0060 schema through archive and native presence without lo
       projectId,
       agentId: 'codex',
       root: join(root, 'project'),
-      rootDevice: '1',
-      rootInode: '2',
-      stagingRoot: join(root, 'staging'),
+      preCheckpointId: null,
+      preTreeOid: createHash('sha1').update('pre-tree').digest('hex'),
     })
-    changes.recordBlob(beforeVersion.hash, before.byteLength)
-    changes.recordBlob(afterVersion.hash, after.byteLength)
-    changes.recordFiles(run.id, [
-      {
-        path: 'existing.txt',
-        previousPath: null,
-        kind: 'modified',
-        before: beforeVersion,
-        after: afterVersion,
-        beforeAvailable: true,
-        afterAvailable: true,
-        modeKnown: true,
-        undoStrategy: 'three_way',
-        additions: 1,
-        deletions: 1,
-        hidden: false,
-        reason: null,
-      },
-    ])
-    changes.finalize(run.id)
+    changes.settle({
+      id: run.id,
+      postCheckpointId: null,
+      postTreeOid: createHash('sha1').update('post-tree').digest('hex'),
+      files: [
+        {
+          path: 'existing.txt',
+          previousPath: null,
+          kind: 'modified',
+          before: beforeVersion,
+          after: afterVersion,
+          beforeBlobOid: beforeVersion.hash,
+          afterBlobOid: afterVersion.hash,
+          beforeAvailable: true,
+          afterAvailable: true,
+          modeKnown: true,
+          undoStrategy: 'three_way',
+          additions: 1,
+          deletions: 1,
+          hidden: false,
+          reason: null,
+        },
+      ],
+    })
     const blobPaths = [join(root, beforeVersion.hash), join(root, afterVersion.hash)]
     await Promise.all([writeFile(blobPaths[0]!, before), writeFile(blobPaths[1]!, after)])
     database.close()
@@ -164,6 +165,12 @@ it('upgrades the real 0060 schema through archive and native presence without lo
 
     // Build a genuine legacy database from the production migration prefix. Copy
     // fixture facts only through columns that existed then; never rewind a new schema.
+    const retiredLegacyTables = new Set([
+      'workspace_blobs',
+      'workspace_change_intents',
+      'workspace_change_sets',
+      'workspace_file_changes',
+    ])
     const source = new Database(join(root, 'seed.sqlite'), { readonly: true })
     legacy = new Database(filePath)
     const tables = names(
@@ -173,12 +180,61 @@ it('upgrades the real 0060 schema through archive and native presence without lo
         )
         .all(),
     )
+    const sourceTables = new Set(
+      names(
+        source
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '__drizzle_migrations'",
+          )
+          .all(),
+      ),
+    )
     const facts = new Map<string, { columns: string[]; rows: unknown[] }>()
     try {
       legacy.pragma('foreign_keys = OFF')
       legacy.transaction(() => {
         for (const table of tables) {
-          const columns = names(legacy!.prepare(`PRAGMA table_info("${table}")`).all())
+          if (!sourceTables.has(table) || retiredLegacyTables.has(table)) continue
+          const sourceColumns = new Set(
+            names(source.prepare(`PRAGMA table_info("${table}")`).all()),
+          )
+          const legacyCols = names(legacy!.prepare(`PRAGMA table_info("${table}")`).all())
+          if (
+            (table === 'session_settings_revisions' || table === 'default_session_settings') &&
+            !sourceColumns.has('primary_agent_id') &&
+            legacyCols.includes('primary_agent_id')
+          ) {
+            const rawRows = source
+              .prepare(`SELECT * FROM "${table}" ORDER BY rowid`)
+              .all()
+              .map(record)
+            legacy!.exec(`DELETE FROM "${table}"`)
+            const insert = legacy!.prepare(
+              `INSERT INTO "${table}" (${legacyCols.map((c) => `"${c}"`).join(', ')}) VALUES (${legacyCols.map(() => '?').join(', ')})`,
+            )
+            for (const row of rawRows) {
+              const leadAgent =
+                typeof row['lead_agent_id'] === 'string' ? row['lead_agent_id'] : 'codex'
+              const synthesized: Record<string, unknown> = {
+                ...row,
+                primary_agent_id: leadAgent,
+                claude_model: leadAgent === 'claude' ? (row['lead_model'] ?? null) : null,
+                claude_effort: leadAgent === 'claude' ? (row['lead_effort'] ?? null) : null,
+                codex_model: leadAgent === 'codex' ? (row['lead_model'] ?? null) : null,
+                codex_effort: leadAgent === 'codex' ? (row['lead_effort'] ?? null) : null,
+                claude_permission_mode: 'ask',
+                codex_permission_mode: 'native',
+                agy_permission_mode: 'ask',
+                max_discussion_rounds: 6,
+                running_message_policy: 'immediate_safe_point',
+                max_review_cycles: 3,
+                max_repair_attempts: 3,
+              }
+              insert.run(...legacyCols.map((c) => synthesized[c] ?? null))
+            }
+            continue
+          }
+          const columns = legacyCols.filter((name) => sourceColumns.has(name))
           const projection = columns.map((name) => `"${name}"`).join(', ')
           const rows = source
             .prepare(`SELECT ${projection} FROM "${table}" ORDER BY rowid`)
@@ -227,9 +283,6 @@ it('upgrades the real 0060 schema through archive and native presence without lo
     expect(database.conversationRepository.read(sessionId).messages[0]?.content).toBe(
       'Existing message with image',
     )
-    expect(
-      database.workspaceChangesRepository.readPage({ changeSetId: run.id }).files[0],
-    ).toMatchObject({ path: 'existing.txt', before: beforeVersion, after: afterVersion })
     expect(await readFile(imagePath)).toEqual(image)
     expect(await readFile(blobPaths[0]!)).toEqual(before)
     expect(await readFile(blobPaths[1]!)).toEqual(after)

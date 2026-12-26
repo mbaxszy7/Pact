@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, test } from 'vitest'
 
-import { SESSION_CATALOG_PAGE_BYTES } from '@pact/contracts'
+import {
+  defaultBuiltInAdvisorRole,
+  SESSION_CATALOG_PAGE_BYTES,
+  type DefaultSessionSettings,
+} from '@pact/contracts'
 
 import { copyLegacyDatabase } from './legacy-database.test-support.js'
 import { PactDatabase } from './pact-database.js'
@@ -20,6 +24,10 @@ import { OversizedCatalogSessionError, StaleCatalogCursorError } from './session
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const createdAt = '2026-09-24T00:00:00.000Z'
+const defaultSettings: DefaultSessionSettings = {
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
+}
 
 describe('SessionRepository Catalog projection', () => {
   it('rebuilds lookup indexes when an existing database receives the migrations', async () => {
@@ -58,15 +66,11 @@ describe('SessionRepository Catalog projection', () => {
         .values({
           sessionId,
           revision: 1,
-          primaryAgentId: 'codex',
-          claudeModel: null,
-          claudeEffort: null,
-          codexModel: null,
-          codexEffort: null,
-          maxDiscussionRounds: 6,
-          runningMessagePolicy: 'immediate_safe_point',
-          maxReviewCycles: 3,
-          maxRepairAttempts: 3,
+          leadAgentId: 'codex',
+          leadModel: null,
+          leadEffort: null,
+          leadSpeed: 'native',
+          leadPermissionMode: 'native',
           createdAt,
         })
         .run()
@@ -138,15 +142,11 @@ describe('SessionRepository Catalog projection', () => {
           .values({
             sessionId: id,
             revision: 1,
-            primaryAgentId: 'codex',
-            claudeModel: null,
-            claudeEffort: null,
-            codexModel: null,
-            codexEffort: null,
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            leadAgentId: 'codex',
+            leadModel: null,
+            leadEffort: null,
+            leadSpeed: 'native',
+            leadPermissionMode: 'native',
             createdAt,
           })
           .run()
@@ -158,6 +158,7 @@ describe('SessionRepository Catalog projection', () => {
         database.drizzle
           .insert(agentRuns)
           .values({
+            contextMode: 'incremental_handoff' as const,
             id: randomUUID(),
             sessionId: activeId,
             userMessageId: randomUUID(),
@@ -265,17 +266,7 @@ describe('SessionRepository Catalog projection', () => {
             title: `Session ${index}`,
             createdAt: new Date(Date.parse(createdAt) + Math.min(index, 6)).toISOString(),
           },
-          {
-            primaryAgentId: 'codex',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
-          },
+          defaultSettings,
         )
       }
       database.sessionRepository.archive(ids[2]!)
@@ -344,21 +335,11 @@ describe('SessionRepository Catalog projection', () => {
             title: `Session ${index}`,
             createdAt: new Date(Date.parse(createdAt) + index).toISOString(),
           },
-          {
-            primaryAgentId: 'codex',
-            agents: {
-              claude: { model: null, effort: null },
-              codex: { model: null, effort: null },
-            },
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
-          },
+          defaultSettings,
         )
         database.drizzle
           .update(sessionSettingsRevisions)
-          .set({ codexModel: 'x'.repeat(300_000) })
+          .set({ leadModel: 'x'.repeat(300_000) })
           .where(eq(sessionSettingsRevisions.sessionId, id))
           .run()
       }
@@ -373,12 +354,108 @@ describe('SessionRepository Catalog projection', () => {
       ).toHaveLength(2)
       database.drizzle
         .update(sessionSettingsRevisions)
-        .set({ codexModel: 'x'.repeat(1_100_000) })
+        .set({ leadModel: 'x'.repeat(1_100_000) })
         .where(eq(sessionSettingsRevisions.sessionId, ids[4]!))
         .run()
       expect(() => database.sessionRepository.readPage(projectId)).toThrow(
         OversizedCatalogSessionError,
       )
+    } finally {
+      database.close()
+    }
+  })
+
+  it('computes pagination-independent activeCount and attentionCount in listSideChatsPage with liveProjection without mutating persisted attention', async () => {
+    const database = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    try {
+      const projectId = randomUUID()
+      const parentId = randomUUID()
+      const sideChatCreatedAt = '2026-12-14T00:00:00.000Z'
+      database.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Side Chat Active Count Repo',
+        directoryPath: '/tmp/side-chat-active-count',
+        kind: 'directory',
+        createdAt: sideChatCreatedAt,
+      })
+      database.sessionRepository.create(
+        { id: parentId, projectId, title: 'Parent Session', createdAt: sideChatCreatedAt },
+        defaultSettings,
+      )
+
+      const sideChatIds: string[] = []
+      for (let i = 0; i < 7; i += 1) {
+        const sc = database.conversationRepository.createSideChat({
+          operationId: randomUUID(),
+          parentSessionId: parentId,
+          origin: 'btw',
+        }).sideChat
+        // Fix deterministic strictly-increasing createdAt timestamps so pagination order is guaranteed.
+        const ts = new Date(Date.parse(sideChatCreatedAt) + (i + 1) * 1_000).toISOString()
+        database.drizzle
+          .update(sessions)
+          .set({ createdAt: ts, updatedAt: ts })
+          .where(eq(sessions.id, sc.id))
+          .run()
+        sideChatIds.push(sc.id)
+      }
+
+      // sideChatIds[0] (oldest -> page 2): persisted needsAttention=true (background_check) cleared by live background projection.
+      // sideChatIds[6] (newest -> page 1): persisted needsAttention=true with an independent issue (NOT cleared) + also in liveBackgroundIds.
+      database.drizzle
+        .update(sessions)
+        .set({ needsAttention: true })
+        .where(eq(sessions.id, sideChatIds[0]!))
+        .run()
+      database.drizzle
+        .update(sessions)
+        .set({ needsAttention: true })
+        .where(eq(sessions.id, sideChatIds[6]!))
+        .run()
+
+      const liveProjection = {
+        liveBackgroundIds: new Set<string>([sideChatIds[0]!, sideChatIds[6]!]),
+        clearBackgroundAttentionIds: new Set<string>([sideChatIds[0]!]),
+      }
+
+      const page1 = database.sessionRepository.listSideChatsPage(
+        { parentSessionId: parentId, direction: 'older', limit: 5 },
+        liveProjection,
+      )
+      expect(page1.items).toHaveLength(5)
+      expect(page1.nextCursor).toBeDefined()
+      // Exact totals across ALL pages:
+      // activeCount = 2 (sideChatIds[0] running on page 2 + sideChatIds[6] attention on page 1, zero double-count)
+      // attentionCount = 1 (only sideChatIds[6]; sideChatIds[0]'s background_check is projected as Running)
+      expect(page1.activeCount).toBe(2)
+      expect(page1.attentionCount).toBe(1)
+      const attentionItem = page1.items.find((item) => item.id === sideChatIds[6])
+      expect(attentionItem?.needsAttention).toBe(true)
+      expect(attentionItem?.isRunning).toBe(false)
+
+      const page2 = database.sessionRepository.listSideChatsPage(
+        {
+          parentSessionId: parentId,
+          direction: 'older',
+          limit: 5,
+          cursor: page1.nextCursor ?? undefined,
+        },
+        liveProjection,
+      )
+      expect(page2.items).toHaveLength(2)
+      expect(page2.activeCount).toBe(2)
+      expect(page2.attentionCount).toBe(1)
+      const bgItem = page2.items.find((item) => item.id === sideChatIds[0])
+      expect(bgItem?.needsAttention).toBe(false)
+      expect(bgItem?.isRunning).toBe(true)
+
+      // Persisted SQLite needsAttention recovery evidence remains untouched!
+      const rawRow = database.drizzle
+        .select({ needsAttention: sessions.needsAttention })
+        .from(sessions)
+        .where(eq(sessions.id, sideChatIds[0]!))
+        .get()
+      expect(rawRow?.needsAttention).toBe(true)
     } finally {
       database.close()
     }
@@ -525,15 +602,11 @@ async function seedCatalogBenchmark(
           .values({
             sessionId,
             revision: 1,
-            primaryAgentId: 'codex',
-            claudeModel: null,
-            claudeEffort: null,
-            codexModel: null,
-            codexEffort: null,
-            maxDiscussionRounds: 6,
-            runningMessagePolicy: 'immediate_safe_point',
-            maxReviewCycles: 3,
-            maxRepairAttempts: 3,
+            leadAgentId: 'codex',
+            leadModel: null,
+            leadEffort: null,
+            leadSpeed: 'native',
+            leadPermissionMode: 'native',
             createdAt,
           })
           .run()
@@ -542,6 +615,7 @@ async function seedCatalogBenchmark(
           transaction
             .insert(agentRuns)
             .values({
+              contextMode: 'incremental_handoff' as const,
               id: randomUUID(),
               sessionId,
               userMessageId: randomUUID(),

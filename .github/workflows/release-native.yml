@@ -49,15 +49,12 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.applicable == 'true'
     uses: ./.github/workflows/distributions.yml
-    secrets:
-      PACT_CLAUDE_SETTINGS_JSON: ${{ secrets.PACT_CLAUDE_SETTINGS_JSON }}
-      PACT_CODEX_CONFIG_TOML: ${{ secrets.PACT_CODEX_CONFIG_TOML }}
-      PACT_CODEX_AUTH_JSON: ${{ secrets.PACT_CODEX_AUTH_JSON }}
-      PACT_CODEX_PROVIDER_ENV_JSON: ${{ secrets.PACT_CODEX_PROVIDER_ENV_JSON }}
     with:
       source_sha: ${{ needs.resolve.outputs.source_sha }}
       channel: stable
-      real_allowed: ${{ github.repository_id == '1416403312' }}
+      acceptance_profile: deterministic_packages
+      real_scope: core
+      real_allowed: false
 
   publish:
     name: Publish Stable

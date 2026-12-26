@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, linkSync, readdirSync } from 'node:fs'
 import {
   mkdir,
   mkdtemp,
@@ -13,11 +13,12 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises'
-import { createServer, type Socket } from 'node:net'
+import { createConnection, createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { createInterface, type Interface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
-import { afterAll, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 
 import { OwnedProcessGroup } from '../../apps/desktop/src/utility/owned-process-group.js'
 import {
@@ -31,12 +32,86 @@ import { writeNativeTransportFault } from './native-transport-fault.js'
 import {
   disposeWindowsLauncherImage,
   windowsLauncherImageDiagnostic,
+  WindowsProcessTreeError,
   writeWindowsNodeLauncher,
   writeWindowsObservedLauncher,
 } from './windows-cli-launcher.js'
 
-afterAll(() => {
+await import('../native/windows-process-owner-setup.js')
+
+let customLauncherRoot: string | undefined
+let faultLauncherExe: string | undefined
+
+const FAULT_TEST_ENV_KEY = 'PACT_TEST_LAUNCHER_FAULT'
+
+function compileCustomJobLauncher(root: string, name: string): string {
+  const csPath = join(root, `${name}.cs`)
+  const exePath = join(root, `${name}.exe`)
+  execFileSync(
+    join(
+      process.env.SystemRoot ?? 'C:\\Windows',
+      'Microsoft.NET',
+      process.arch === 'ia32' ? 'Framework' : 'Framework64',
+      'v4.0.30319/csc.exe',
+    ),
+    [
+      '/nologo',
+      '/target:exe',
+      '/reference:System.Web.Extensions.dll',
+      `/out:${exePath}`,
+      csPath,
+      resolve('tests/e2e/windows-cli-launcher.cs'),
+    ],
+    { timeout: 10000, maxBuffer: 16384, shell: false, windowsHide: true },
+  )
+  return exePath
+}
+
+beforeAll(async () => {
   if (process.platform !== 'win32') return
+  customLauncherRoot = await mkdtemp(join(tmpdir(), 'pact-job-custom-bins-'))
+  const source = await readFile(resolve('scripts/windows-e2e-job.cs'), 'utf8')
+
+  const exBoundary = 'var clock = Stopwatch.StartNew(); long exitedAt = -1'
+  if (!source.includes(exBoundary)) {
+    throw new Error('Expected exception boundary missing in scripts/windows-e2e-job.cs')
+  }
+  const withException = source.replace(
+    exBoundary,
+    `if (Environment.GetEnvironmentVariable("${FAULT_TEST_ENV_KEY}") == "post-start-exception" && process.Pid > 0) throw new IOException("owned post-start fixture failure"); ` +
+      exBoundary,
+  )
+
+  const delayBoundary = 'if (stoppedAt < 0 && reason != null) {'
+  if (withException.split(delayBoundary).length !== 2) {
+    throw new Error('Expected delay boundary mismatch in scripts/windows-e2e-job.cs')
+  }
+  await writeFile(
+    join(customLauncherRoot, 'fault-launcher.cs'),
+    withException.replace(
+      delayBoundary,
+      delayBoundary +
+        `\nif (Environment.GetEnvironmentVariable("${FAULT_TEST_ENV_KEY}") == "delayed-cancel" && generation != null && reason == "control-closed") Thread.Sleep(150);`,
+    ),
+  )
+  faultLauncherExe = compileCustomJobLauncher(customLauncherRoot, 'fault-launcher')
+
+  // Compilation is setup work; prepare the shared seed image here without launching any .exe.
+  const seedScript = join(customLauncherRoot, 'seed-entry.mjs')
+  await writeFile(seedScript, 'process.exit(0)\n', { mode: 0o600 })
+  const seedExe = await writeWindowsNodeLauncher(customLauncherRoot, 'seed-image', [seedScript])
+  await unlink(seedExe)
+  await rm(join(customLauncherRoot, 'seed-image.json'), { force: true })
+  await rm(seedScript, { force: true })
+}, 30_000)
+
+afterAll(async () => {
+  if (process.platform !== 'win32') return
+  if (customLauncherRoot) {
+    await rm(customLauncherRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 250 })
+    customLauncherRoot = undefined
+    faultLauncherExe = undefined
+  }
   disposeWindowsLauncherImage()
   if (windowsLauncherImageDiagnostic().privateLinks !== 0)
     throw new Error('Windows fixture private image cleanup unconfirmed')
@@ -47,47 +122,22 @@ it.skipIf(process.platform !== 'win32')(
   async () => {
     const root = await mkdtemp(join(tmpdir(), 'pact-job-exception-test-'))
     const owner = await writeWindowsObservedLauncher(root, process.execPath, 10000)
+    let child: ReturnType<typeof spawn> | undefined
+    let closed: Promise<unknown> | undefined
     try {
-      const source = await readFile(resolve('scripts/windows-e2e-job.cs'), 'utf8')
-      const boundary = 'var clock = Stopwatch.StartNew(); long exitedAt = -1'
-      expect(source.includes(boundary)).toBe(true)
-      const injected = join(root, 'job.cs')
-      await writeFile(
-        injected,
-        source.replace(
-          boundary,
-          'if (process.Pid > 0) throw new IOException("owned post-start fixture failure"); ' +
-            boundary,
-        ),
-      )
-      // Detach this owned image from the immutable shared seed before compiling.
+      // Detach this owned image from the immutable shared seed and link the unexecuted test-fault image.
       await unlink(owner.executablePath)
-      execFileSync(
-        join(
-          process.env.SystemRoot ?? 'C:\\Windows',
-          'Microsoft.NET',
-          process.arch === 'ia32' ? 'Framework' : 'Framework64',
-          'v4.0.30319/csc.exe',
-        ),
-        [
-          '/nologo',
-          '/target:exe',
-          '/reference:System.Web.Extensions.dll',
-          `/out:${owner.executablePath}`,
-          injected,
-          resolve('tests/e2e/windows-cli-launcher.cs'),
-        ],
-        { timeout: 10000, maxBuffer: 16384, shell: false, windowsHide: true },
-      )
+      linkSync(faultLauncherExe!, owner.executablePath)
       owner.armStartup(performance.now() + 10000)
-      const child = spawn(owner.executablePath, ['-e', 'setInterval(()=>{},1000)'], {
+      child = spawn(owner.executablePath, ['-e', 'setInterval(()=>{},1000)'], {
         shell: false,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
+        env: { ...process.env, [FAULT_TEST_ENV_KEY]: 'post-start-exception' },
       })
-      const closed = once(child, 'close')
-      child.stdout.resume()
-      child.stderr.resume()
+      closed = once(child, 'close')
+      child.stdout?.resume()
+      child.stderr?.resume()
       await owner.started
       await expect(owner.rootExit).rejects.toThrow('root exit is unavailable')
       expect(await owner.empty).toMatchObject({ active: 0, exitCode: 1 })
@@ -98,6 +148,8 @@ it.skipIf(process.platform !== 'win32')(
     } finally {
       owner.cancel()
       await owner.disposeControl()
+      if (child && child.exitCode === null && child.signalCode === null) child.kill()
+      await closed
       await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 250 })
     }
   },
@@ -113,40 +165,14 @@ it.skipIf(process.platform !== 'win32')(
     let closed: Promise<unknown> | undefined
     let targetPid: number | undefined
     try {
-      const source = await readFile(resolve('scripts/windows-e2e-job.cs'), 'utf8')
-      const boundary = 'if (stoppedAt < 0 && reason != null) {'
-      expect(source.split(boundary)).toHaveLength(2)
-      const delayed = join(root, 'job.cs')
-      await writeFile(
-        delayed,
-        source.replace(
-          boundary,
-          boundary + '\nif (generation != null && reason == "control-closed") Thread.Sleep(150);',
-        ),
-      )
       await unlink(owner.executablePath)
-      execFileSync(
-        join(
-          process.env.SystemRoot ?? 'C:\\Windows',
-          'Microsoft.NET',
-          process.arch === 'ia32' ? 'Framework' : 'Framework64',
-          'v4.0.30319/csc.exe',
-        ),
-        [
-          '/nologo',
-          '/target:exe',
-          '/reference:System.Web.Extensions.dll',
-          `/out:${owner.executablePath}`,
-          delayed,
-          resolve('tests/e2e/windows-cli-launcher.cs'),
-        ],
-        { timeout: 10000, maxBuffer: 16384, shell: false, windowsHide: true },
-      )
+      linkSync(faultLauncherExe!, owner.executablePath)
       owner.armStartup(performance.now() + 10000)
       child = spawn(owner.executablePath, ['-e', 'setInterval(()=>{},1000)'], {
         shell: false,
         windowsHide: true,
         stdio: ['pipe', 'ignore', 'ignore'],
+        env: { ...process.env, [FAULT_TEST_ENV_KEY]: 'delayed-cancel' },
       })
       closed = once(child, 'close')
       targetPid = (await owner.started).pid
@@ -378,18 +404,72 @@ it.skipIf(process.platform !== 'win32').each(['cancelled', 'disposed', 'already-
   },
 )
 
+it.skipIf(process.platform !== 'win32').each([30_000, 30_001])(
+  'checks the startup deadline at a fractional clock without extending its bound: %s',
+  async (duration) => {
+    const root = await mkdtemp(join(tmpdir(), 'pact-fractional-startup-test-'))
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(15_001.3)
+    let owner: Awaited<ReturnType<typeof writeWindowsObservedLauncher>> | undefined
+    try {
+      owner = await writeWindowsObservedLauncher(root, process.execPath, 10_000)
+      let failure: unknown
+      try {
+        owner.armStartup(performance.now() + duration)
+      } catch (error) {
+        failure = error
+      }
+      expect(failure instanceof Error ? failure.message : failure).toBe(
+        duration === 30_000
+          ? undefined
+          : 'Windows Job startup requires one live bounded caller deadline',
+      )
+      expect(owner.diagnostic().stages.armed).toBe(duration === 30_000 ? 0 : undefined)
+      expect(owner.diagnostic().startupDeadlineMs).toBe(duration === 30_000 ? 30_000 : undefined)
+    } finally {
+      clock.mockRestore()
+      await owner?.disposeControl()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
 it.skipIf(process.platform !== 'win32')(
-  'uses the caller startup deadline when the genuine Job host connects after eleven seconds',
+  'refuses startup authorization after expired-preparation',
   async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pact-expired-preparation-test-'))
+    const owner = await writeWindowsObservedLauncher(root, process.execPath, 10_000)
+    // Move beyond the prepared lease without delivering its timer callback.
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 15_001)
+    try {
+      expect(() => owner.armStartup(performance.now() + 30_000)).toThrow(
+        'one live bounded caller deadline',
+      )
+      expect(owner.diagnostic().stages.armed).toBeUndefined()
+      await expect(owner.started).rejects.toThrow('preparation expired')
+      await expect(owner.empty).rejects.toThrow('preparation expired')
+    } finally {
+      clock.mockRestore()
+      await owner.disposeControl()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+it.skipIf(process.platform !== 'win32').each([
+  { delay: 11_000, lifetime: 15_000, label: 'after eleven seconds' },
+  { delay: 11_000, lifetime: 5_000, label: 'after the prepared owner lease expires' },
+])(
+  'uses the caller startup deadline when the genuine Job host connects $label',
+  async ({ delay, lifetime }) => {
     const root = await mkdtemp(join(tmpdir(), 'pact-delayed-job-test-'))
-    const owner = await writeWindowsObservedLauncher(root, process.execPath, 15_000)
+    const owner = await writeWindowsObservedLauncher(root, process.execPath, lifetime)
     let child: ReturnType<typeof spawn> | undefined
     let closed: Promise<unknown> | undefined
     try {
       const delayedEntry = join(root, 'delayed-main.cs')
       await writeFile(
         delayedEntry,
-        'public static class DelayedMain { public static int Main(string[] args) { System.Threading.Thread.Sleep(11000); return PactFixtureLauncher.Main(args); } }',
+        `public static class DelayedMain { public static int Main(string[] args) { System.Threading.Thread.Sleep(${delay}); return PactFixtureLauncher.Main(args); } }`,
       )
       // This fixture intentionally replaces Main; detach it from the shared immutable image.
       await unlink(owner.executablePath)
@@ -425,7 +505,7 @@ it.skipIf(process.platform !== 'win32')(
       child.stdout?.resume()
       child.stderr?.resume()
       const started = await owner.started
-      expect(performance.now() - armedAt).toBeGreaterThanOrEqual(11_000)
+      expect(performance.now() - armedAt).toBeGreaterThanOrEqual(delay)
       expect(await owner.empty).toEqual({ generation: owner.generation, active: 0, exitCode: 0 })
       await closed
       expect(Number(await readFile(marker, 'utf8'))).toBe(started.pid)
@@ -1205,4 +1285,130 @@ it.skipIf(process.platform !== 'win32')(
     }
   },
   20000,
+)
+
+it.skipIf(process.platform !== 'win32').each<{
+  name: string
+  root: [number, number, string]
+  descendants: Array<[number, number, string]>
+  valid?: true
+}>([
+  { name: 'negative parent', root: [2, -1, '100'], descendants: [] },
+  { name: 'zero birth', root: [2, 0, '0'], descendants: [] },
+  { name: 'missing ancestor', root: [2, 0, '100'], descendants: [[3, 7, '110']] },
+  {
+    name: 'ancestry cycle',
+    root: [2, 0, '100'],
+    descendants: [
+      [3, 4, '110'],
+      [4, 3, '110'],
+    ],
+  },
+  {
+    name: 'four ancestry links',
+    root: [2, 0, '100'],
+    descendants: [
+      [3, 2, '110'],
+      [4, 3, '120'],
+      [5, 4, '130'],
+      [6, 5, '140'],
+    ],
+  },
+  { name: 'child predates parent', root: [2, 0, '100'], descendants: [[3, 2, '90']] },
+  {
+    name: 'coalesced valid frames',
+    root: [2, 0, '100'],
+    descendants: [[3, 2, '110']],
+    valid: true,
+  },
+])(
+  'validates Job tree transport facts on the authenticated control channel: $name',
+  async (row) => {
+    const root = await mkdtemp(join(tmpdir(), 'pact-observed-transport-'))
+    const owner = await writeWindowsObservedLauncher(root, process.execPath, 10_000)
+    let peer: Socket | undefined
+    let lines: Interface | undefined
+    try {
+      const descriptor: { pipe: string; token: string; generation: string } = JSON.parse(
+        await readFile(join(owner.directory, 'owned-launch.json'), 'utf8'),
+      )
+      owner.armStartup(performance.now() + 10_000)
+      peer = createConnection(`\\\\.\\pipe\\${descriptor.pipe}`)
+      await within(once(peer, 'connect'), 5_000, 'Job control peer did not connect')
+      lines = createInterface({ input: peer })
+      const iterator = lines[Symbol.asyncIterator]()
+      const nextLine = (): Promise<string> =>
+        within(
+          iterator.next().then((step) => {
+            if (step.done) throw new Error('Job control peer closed')
+            return step.value
+          }),
+          5_000,
+          'Job control command receipt exceeded its deadline',
+        )
+      peer.write(
+        JSON.stringify({
+          kind: 'hello',
+          token: descriptor.token,
+          generation: descriptor.generation,
+        }) + '\n',
+      )
+      expect(await nextLine()).toBe('go')
+      peer.write(
+        JSON.stringify({
+          kind: 'started',
+          generation: descriptor.generation,
+          pid: 2,
+          active: 1,
+        }) + '\n',
+      )
+      await expect(owner.started).resolves.toMatchObject({
+        generation: descriptor.generation,
+        pid: 2,
+      })
+      const request = owner.observeProcessTree(2, performance.now() + 2_000)
+      expect(await nextLine()).toMatch(/^observe-v1 1 2 \d+$/u)
+      const treeFrame =
+        JSON.stringify({
+          kind: 'tree',
+          version: 1,
+          generation: descriptor.generation,
+          requestId: 1,
+          root: row.root,
+          descendants: row.descendants,
+        }) + '\n'
+      /* oxlint-disable vitest/no-conditional-expect -- Each transport row asserts its distinct valid or malformed receipt contract. */
+      if (row.valid === true) {
+        const countsFrame =
+          JSON.stringify({ kind: 'counts', generation: descriptor.generation, active: 1 }) + '\n'
+        const write = countsFrame.repeat(90) + treeFrame
+        expect(Buffer.byteLength(countsFrame)).toBeLessThanOrEqual(4096)
+        expect(Buffer.byteLength(treeFrame)).toBeLessThanOrEqual(4096)
+        expect(Buffer.byteLength(write)).toBeGreaterThan(4096)
+        peer.write(write)
+        await expect(request).resolves.toEqual({
+          root: { pid: 2, parentPid: 0, started: '100' },
+          descendants: [{ pid: 3, parentPid: 2, started: '110' }],
+        })
+      } else {
+        // oxlint-disable-next-line vitest/valid-expect -- The rejection is attached before the malformed frame is written and awaited below.
+        const requestFailure = expect(request).rejects.toMatchObject({ reason: 'query' })
+        // oxlint-disable-next-line vitest/valid-expect -- The rejection is attached before the malformed frame is written and awaited below.
+        const requestType = expect(request).rejects.toThrow(WindowsProcessTreeError)
+        // oxlint-disable-next-line vitest/valid-expect -- The rejection is attached before the malformed frame is written and awaited below.
+        const emptyFailure = expect(owner.empty).rejects.toThrow('control validation failed')
+        peer.write(treeFrame)
+        await requestFailure
+        await requestType
+        await emptyFailure
+      }
+      /* oxlint-enable vitest/no-conditional-expect */
+    } finally {
+      lines?.close()
+      peer?.destroy()
+      await owner.disposeControl()
+      await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 250 })
+    }
+  },
+  10_000,
 )

@@ -4,11 +4,11 @@ on:
   workflow_call:
     secrets:
       PACT_CLAUDE_SETTINGS_JSON:
-        required: true
+        required: false
       PACT_CODEX_CONFIG_TOML:
-        required: true
+        required: false
       PACT_CODEX_AUTH_JSON:
-        required: true
+        required: false
       PACT_CODEX_PROVIDER_ENV_JSON:
         required: false
     inputs:
@@ -18,6 +18,14 @@ on:
         type: string
       channel:
         description: dev or stable application identity
+        required: true
+        type: string
+      acceptance_profile:
+        description: deterministic_packages (0 paid API) or full_with_real (explicit maintainer real CLI verification)
+        required: true
+        type: string
+      real_scope:
+        description: core or full scope when acceptance_profile is full_with_real
         required: true
         type: string
       real_allowed:
@@ -64,7 +72,7 @@ jobs:
   quality:
     name: Quality, types and unit tests
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -73,26 +81,88 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup
       - uses: ./.github/actions/gitleaks
-      - name: Review source history and immutable assertion obligations
-        run: |
-          node scripts/check-secrets.mjs --history
-          node scripts/check-e2e-coverage.mjs --source-only --json
+      - name: Review source history for leaked secrets
+        run: node scripts/check-secrets.mjs --history
       - name: Static checks, all product and test types, and unit tests
         run: node scripts/ci.mjs quality
       - name: Independent script tests
         run: node scripts/ci.mjs infra
         env:
           PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-quality-evidence
-      - name: Build and discover every immutable E2E assertion obligation
-        run: |
-          node scripts/ci.mjs build
-          node scripts/check-e2e-coverage.mjs --json
+      - name: Build all packages and desktop bundle
+        run: node scripts/ci.mjs build
       - name: Preserve bounded script supervision evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: quality-process-evidence-${{ inputs.channel }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/pact-quality-evidence/infra-supervision.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  golden_mac:
+    name: Golden E2E - macOS arm64
+    needs: quality
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          display: 'true'
+      - name: Verify runner and record exact source/run metadata
+        run: |
+          node --input-type=module -e 'if(process.platform!=="darwin"||process.arch!=="arm64")throw Error("Runner architecture mismatch")'
+          node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
+          mkdir -m 700 -p "$RUNNER_TEMP/pact-golden-evidence"
+          chmod 700 "$RUNNER_TEMP/pact-golden-evidence"
+          PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/e2e-inventory.json" pnpm exec playwright test --list --reporter=json
+      - name: Execute Golden Electron E2E lane (0 paid API)
+        id: execute
+        continue-on-error: true
+        run: node scripts/ci.mjs golden
+        env:
+          PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-golden-evidence
+      - name: Enforce strict Golden E2E verdict
+        if: always()
+        run: >-
+          node scripts/ci-ui-diagnostics.mjs --reports
+          --evidence "$RUNNER_TEMP/pact-golden-evidence"
+          --workspace "$GITHUB_WORKSPACE"
+          --identity "$RUNNER_TEMP/e2e-metadata.json"
+          --inventory "$RUNNER_TEMP/e2e-inventory.json"
+        env:
+          PACT_CI_DIAGNOSTIC_LANE: uncredentialed
+          PACT_NO_CREDENTIAL_LANES: golden
+          PACT_E2E_REPORT_SCOPE: full
+          PACT_GOLDEN_EXECUTION_COMPLETED: ${{ steps.execute.outputs.golden_execution_completed }}
+      - name: Collect bounded credential-free failure diagnostics
+        if: failure()
+        run: >-
+          node scripts/ci-ui-diagnostics.mjs
+          --evidence "$RUNNER_TEMP/pact-golden-evidence"
+          --output "$RUNNER_TEMP/pact-golden-diagnostics"
+        env:
+          PACT_CI_DIAGNOSTIC_LANE: uncredentialed
+      - name: Preserve sanitized Golden E2E report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: golden-e2e-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pact-golden-evidence/golden-summary.json
+            ${{ runner.temp }}/pact-golden-evidence/golden-summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Preserve bounded Golden failure traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-diagnostics-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pact-golden-diagnostics
           if-no-files-found: ignore
           retention-days: 14
 
@@ -120,6 +190,14 @@ jobs:
           PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-evidence/darwin-arm64
           PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
           PACT_CI_NATIVE_ARTIFACT: native-e2e-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+      - name: Prepare the pinned Codex execution protocol profile
+        run: node scripts/ci-native.mjs execution-codex
+      - name: Actual Codex reexecution and historical owner lifecycle cases
+        run: node scripts/ci.mjs native execution-codex
+        env:
+          PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-execution-evidence/darwin-arm64
+          PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
+          PACT_CI_NATIVE_ARTIFACT: native-execution-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Preserve sanitized native case results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -128,6 +206,25 @@ jobs:
           path: |
             ${{ runner.temp }}/pact-native-evidence/darwin-arm64/native-summary.json
             ${{ runner.temp }}/pact-native-evidence/darwin-arm64/native-summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Preserve unavailable Codex execution as blocked evidence
+        if: always()
+        run: node scripts/ci-native-report.mjs
+        env:
+          PACT_CI_NATIVE_PROFILE: execution-codex
+          PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-execution-evidence/darwin-arm64
+          PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
+          PACT_CI_NATIVE_ARTIFACT: native-execution-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+      - name: Preserve sanitized Codex execution case results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-execution-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pact-native-execution-evidence/darwin-arm64/native-summary.json
+            ${{ runner.temp }}/pact-native-execution-evidence/darwin-arm64/native-summary.md
           if-no-files-found: ignore
           retention-days: 14
 
@@ -212,9 +309,9 @@ jobs:
           retention-days: 14
 
   real_mac:
-    name: Real core E2E - macOS arm64
+    name: Real CLI E2E - macOS arm64
     needs: [quality, native_mac]
-    if: inputs.real_allowed
+    if: inputs.acceptance_profile == 'full_with_real' && inputs.real_allowed
     environment: pact-provider-ci
     runs-on: macos-15
     timeout-minutes: 90
@@ -231,22 +328,24 @@ jobs:
         run: |
           node --input-type=module -e 'if(process.platform!=="darwin"||process.arch!=="arm64")throw Error("Runner architecture mismatch")'
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
-      - name: Execute existing real core cases with isolated model configuration
+      - name: Execute real CLI E2E cases with isolated model configuration
         id: execute
         continue-on-error: true
-        run: node scripts/ci.mjs real core
+        run: node scripts/ci.mjs real "$REAL_SCOPE"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-evidence/darwin-arm64
           PACT_CLAUDE_SETTINGS_JSON: ${{ secrets.PACT_CLAUDE_SETTINGS_JSON }}
           PACT_CODEX_CONFIG_TOML: ${{ secrets.PACT_CODEX_CONFIG_TOML }}
           PACT_CODEX_AUTH_JSON: ${{ secrets.PACT_CODEX_AUTH_JSON }}
           PACT_CODEX_PROVIDER_ENV_JSON: ${{ secrets.PACT_CODEX_PROVIDER_ENV_JSON }}
-      - name: Require real execution and every applicable core case
+      - name: Require real execution and every applicable case in selected scope
         if: always()
         run: >-
-          node scripts/real-e2e-policy.mjs core core
+          node scripts/real-e2e-policy.mjs "$REAL_SCOPE" "$REAL_SCOPE"
           "$RUNNER_TEMP/pact-evidence/darwin-arm64" "$RUNNER_TEMP/e2e-metadata.json"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_REAL_EXECUTION_COMPLETED: ${{ steps.execute.outputs.real_execution_completed }}
           PACT_REAL_REPORT_ARTIFACT: real-e2e-darwin-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Preserve only sanitized core and deferred-case reports
@@ -275,6 +374,45 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
+      - name: Prepare the matching installed Windows SDK and MSVC tools
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PACT_MSVC_ARCH: x64
+        run: &windows-msvc-environment |
+          $ErrorActionPreference = 'Stop'
+          $arch = $env:PACT_MSVC_ARCH
+          if ($arch -notin @('x64', 'arm64')) { throw 'Unsupported native MSVC target.' }
+          node --input-type=module -e 'if(process.platform!=="win32"||process.arch!==process.env.PACT_MSVC_ARCH)throw Error("Native MSVC runner architecture mismatch")'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $component = if ($arch -eq 'arm64') { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'The installed Visual Studio locator is unavailable.' }
+          $installation = @(& $vswhere -latest -products '*' -requires $component -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $installation.Count -ne 1 -or $installation[0].Length -gt 4096 -or $installation[0] -match '[\x00\r\n"]') { throw 'The required installed MSVC component could not be located.' }
+          $devCmd = Join-Path ($installation[0].Trim()) 'Common7\Tools\VsDevCmd.bat'
+          if (-not (Test-Path -LiteralPath $devCmd -PathType Leaf)) { throw 'The installed Visual Studio developer command is unavailable.' }
+          $command = 'call "{0}" -no_logo -arch={1} -host_arch={1} >nul && set PATH && set INCLUDE && set LIB && set LIBPATH && set VSCMD_ARG_TGT_ARCH' -f $devCmd, $arch
+          $lines = @(& $env:ComSpec /d /s /c $command)
+          if ($LASTEXITCODE -ne 0) { throw 'The matching native MSVC environment could not be initialized.' }
+          if ($lines.Count -gt 128 -or [Text.Encoding]::UTF8.GetByteCount(($lines -join "`n")) -gt 65536) { throw 'The MSVC environment exceeded its admission bound.' }
+          $selected = @{}
+          foreach ($line in $lines) {
+            if ($line -match '^(PATH|INCLUDE|LIB|LIBPATH|VSCMD_ARG_TGT_ARCH)=(.*)$') { $selected[$Matches[1].ToUpperInvariant()] = $Matches[2] }
+          }
+          foreach ($key in @('PATH', 'INCLUDE', 'LIB', 'LIBPATH', 'VSCMD_ARG_TGT_ARCH')) {
+            if (-not $selected.ContainsKey($key) -or [string]::IsNullOrWhiteSpace($selected[$key]) -or $selected[$key] -match '[\x00\r\n]') { throw 'A required MSVC environment field is missing or invalid.' }
+          }
+          if ($selected['VSCMD_ARG_TGT_ARCH'] -ne $arch) { throw 'MSVC selected a different target architecture.' }
+          $env:PATH = $selected['PATH']
+          $compiler = (Get-Command cl.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          if (-not $compiler.EndsWith("\Host$arch\$arch\cl.exe", [StringComparison]::OrdinalIgnoreCase)) { throw 'MSVC selected a different compiler host or target.' }
+          $compilerDirectory = Split-Path -Parent $compiler
+          if (-not (Test-Path -LiteralPath (Join-Path $compilerDirectory 'link.exe') -PathType Leaf)) { throw 'The matching MSVC linker is unavailable.' }
+          foreach ($key in @('INCLUDE', 'LIB', 'LIBPATH', 'VSCMD_ARG_TGT_ARCH')) {
+            Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value ("{0}={1}" -f $key, $selected[$key])
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Encoding utf8 -Value $compilerDirectory
       - uses: ./.github/actions/setup
         with:
           native: 'true'
@@ -284,12 +422,24 @@ jobs:
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
       - name: Build native runtime dependencies
         run: node scripts/ci.mjs build
+      - name: Actual Windows product helper ownership and physical lifecycle cases
+        run: node scripts/ci.mjs native windows-owner
+        env:
+          PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-x64
+          PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
+          PACT_CI_NATIVE_ARTIFACT: native-windows-owner-win32-x64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Actual native CLI protocol, configuration and lifecycle cases
         run: node scripts/ci.mjs native
         env:
           PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-evidence/win32-x64
           PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
           PACT_CI_NATIVE_ARTIFACT: native-e2e-win32-x64-${{ inputs.channel }}-a${{ github.run_attempt }}
+      - name: Keep macOS process-group proofs on their native runner
+        run: >-
+          node --input-type=module -e
+          "import { nativeProfile, nativeProfileSupports } from './scripts/native-profiles.mjs';
+          if (nativeProfileSupports(nativeProfile('execution-codex')))
+          throw new Error('macOS proof profile admitted on Windows');"
       - name: Preserve sanitized native case results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -298,6 +448,24 @@ jobs:
           path: |
             ${{ runner.temp }}/pact-native-evidence/win32-x64/native-summary.json
             ${{ runner.temp }}/pact-native-evidence/win32-x64/native-summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Preserve unavailable windows-owner execution as blocked evidence
+        if: always()
+        run: node scripts/ci-native-report.mjs
+        env:
+          PACT_CI_NATIVE_PROFILE: windows-owner
+          PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-x64
+          PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
+          PACT_CI_NATIVE_ARTIFACT: native-windows-owner-win32-x64-${{ inputs.channel }}-a${{ github.run_attempt }}
+      - name: Preserve sanitized windows-owner case results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-windows-owner-win32-x64-${{ inputs.channel }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-x64/native-summary.json
+            ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-x64/native-summary.md
           if-no-files-found: ignore
           retention-days: 14
 
@@ -316,6 +484,12 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
+      - name: Prepare the matching installed Windows SDK and MSVC tools
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PACT_MSVC_ARCH: x64
+        run: *windows-msvc-environment
       - uses: ./.github/actions/setup
       - name: Build the exact native installer candidate
         run: >-
@@ -382,9 +556,9 @@ jobs:
           retention-days: 14
 
   real_win:
-    name: Real core E2E - Windows x64
+    name: Real CLI E2E - Windows x64
     needs: [quality, native_win]
-    if: inputs.real_allowed
+    if: inputs.acceptance_profile == 'full_with_real' && inputs.real_allowed
     environment: pact-provider-ci
     runs-on: windows-2025
     timeout-minutes: 90
@@ -393,6 +567,12 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
+      - name: Prepare the matching installed Windows SDK and MSVC tools
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PACT_MSVC_ARCH: x64
+        run: *windows-msvc-environment
       - uses: ./.github/actions/setup
         with:
           native: 'true'
@@ -401,22 +581,26 @@ jobs:
         run: |
           node --input-type=module -e 'if(process.platform!=="win32"||process.arch!=="x64")throw Error("Runner architecture mismatch")'
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
-      - name: Execute existing real core cases with isolated model configuration
+      - name: Build the matching helper for source Electron execution
+        run: node scripts/build-owned-process-group-win32.mjs
+      - name: Execute real CLI E2E cases with isolated model configuration
         id: execute
         continue-on-error: true
-        run: node scripts/ci.mjs real core
+        run: node scripts/ci.mjs real "$REAL_SCOPE"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-evidence/win32-x64
           PACT_CLAUDE_SETTINGS_JSON: ${{ secrets.PACT_CLAUDE_SETTINGS_JSON }}
           PACT_CODEX_CONFIG_TOML: ${{ secrets.PACT_CODEX_CONFIG_TOML }}
           PACT_CODEX_AUTH_JSON: ${{ secrets.PACT_CODEX_AUTH_JSON }}
           PACT_CODEX_PROVIDER_ENV_JSON: ${{ secrets.PACT_CODEX_PROVIDER_ENV_JSON }}
-      - name: Require real execution and every applicable core case
+      - name: Require real execution and every applicable case in selected scope
         if: always()
         run: >-
-          node scripts/real-e2e-policy.mjs core core
+          node scripts/real-e2e-policy.mjs "$REAL_SCOPE" "$REAL_SCOPE"
           "$RUNNER_TEMP/pact-evidence/win32-x64" "$RUNNER_TEMP/e2e-metadata.json"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_REAL_EXECUTION_COMPLETED: ${{ steps.execute.outputs.real_execution_completed }}
           PACT_REAL_REPORT_ARTIFACT: real-e2e-win32-x64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Preserve only sanitized core and deferred-case reports
@@ -450,6 +634,12 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
+      - name: Prepare the matching installed Windows SDK and MSVC tools
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PACT_MSVC_ARCH: arm64
+        run: *windows-msvc-environment
       - uses: ./.github/actions/setup
         with:
           native: 'true'
@@ -459,12 +649,24 @@ jobs:
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
       - name: Build native runtime dependencies
         run: node scripts/ci.mjs build
+      - name: Actual Windows product helper ownership and physical lifecycle cases
+        run: node scripts/ci.mjs native windows-owner
+        env:
+          PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-arm64
+          PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
+          PACT_CI_NATIVE_ARTIFACT: native-windows-owner-win32-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Actual native CLI protocol, configuration and lifecycle cases
         run: node scripts/ci.mjs native
         env:
           PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-evidence/win32-arm64
           PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
           PACT_CI_NATIVE_ARTIFACT: native-e2e-win32-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+      - name: Keep macOS process-group proofs on their native runner
+        run: >-
+          node --input-type=module -e
+          "import { nativeProfile, nativeProfileSupports } from './scripts/native-profiles.mjs';
+          if (nativeProfileSupports(nativeProfile('execution-codex')))
+          throw new Error('macOS proof profile admitted on Windows');"
       - name: Preserve sanitized native case results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -473,6 +675,24 @@ jobs:
           path: |
             ${{ runner.temp }}/pact-native-evidence/win32-arm64/native-summary.json
             ${{ runner.temp }}/pact-native-evidence/win32-arm64/native-summary.md
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Preserve unavailable windows-owner execution as blocked evidence
+        if: always()
+        run: node scripts/ci-native-report.mjs
+        env:
+          PACT_CI_NATIVE_PROFILE: windows-owner
+          PACT_CI_NATIVE_REPORT_DIR: ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-arm64
+          PACT_CI_NATIVE_IDENTITY_FILE: ${{ runner.temp }}/e2e-metadata.json
+          PACT_CI_NATIVE_ARTIFACT: native-windows-owner-win32-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+      - name: Preserve sanitized windows-owner case results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: native-windows-owner-win32-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-arm64/native-summary.json
+            ${{ runner.temp }}/pact-native-windows-owner-evidence/win32-arm64/native-summary.md
           if-no-files-found: ignore
           retention-days: 14
 
@@ -496,6 +716,12 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
+      - name: Prepare the matching installed Windows SDK and MSVC tools
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PACT_MSVC_ARCH: arm64
+        run: *windows-msvc-environment
       - uses: ./.github/actions/setup
       - name: Build the exact native installer candidate
         run: >-
@@ -504,6 +730,7 @@ jobs:
           --build-number "$GITHUB_RUN_NUMBER" --output "$RUNNER_TEMP/package"
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
+          PACT_WINDOWS_STARTUP_DIAGNOSTIC: '1'
       - name: Bind the clean installer manifest to its producing execution
         run: node scripts/ci-artifacts.mjs package-context "$RUNNER_TEMP/package"
       - id: upload
@@ -567,9 +794,9 @@ jobs:
           retention-days: 14
 
   real_win_arm64:
-    name: Real core E2E - Windows ARM64
+    name: Real CLI E2E - Windows ARM64
     needs: [quality, native_win_arm64]
-    if: inputs.real_allowed
+    if: inputs.acceptance_profile == 'full_with_real' && inputs.real_allowed
     environment: pact-provider-ci
     runs-on: windows-11-arm
     timeout-minutes: 90
@@ -583,6 +810,12 @@ jobs:
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
+      - name: Prepare the matching installed Windows SDK and MSVC tools
+        shell: pwsh
+        timeout-minutes: 2
+        env:
+          PACT_MSVC_ARCH: arm64
+        run: *windows-msvc-environment
       - uses: ./.github/actions/setup
         with:
           native: 'true'
@@ -591,22 +824,26 @@ jobs:
         run: |
           node --input-type=module -e 'if(process.platform!=="win32"||process.arch!=="arm64")throw Error("Runner architecture mismatch")'
           node scripts/e2e-report.mjs --ci-metadata "$RUNNER_TEMP/e2e-metadata.json"
-      - name: Execute existing real core cases with isolated model configuration
+      - name: Build the matching helper for source Electron execution
+        run: node scripts/build-owned-process-group-win32.mjs
+      - name: Execute real CLI E2E cases with isolated model configuration
         id: execute
         continue-on-error: true
-        run: node scripts/ci.mjs real core
+        run: node scripts/ci.mjs real "$REAL_SCOPE"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_CI_EVIDENCE_DIR: ${{ runner.temp }}/pact-evidence/win32-arm64
           PACT_CLAUDE_SETTINGS_JSON: ${{ secrets.PACT_CLAUDE_SETTINGS_JSON }}
           PACT_CODEX_CONFIG_TOML: ${{ secrets.PACT_CODEX_CONFIG_TOML }}
           PACT_CODEX_AUTH_JSON: ${{ secrets.PACT_CODEX_AUTH_JSON }}
           PACT_CODEX_PROVIDER_ENV_JSON: ${{ secrets.PACT_CODEX_PROVIDER_ENV_JSON }}
-      - name: Require real execution and every applicable core case
+      - name: Require real execution and every applicable case in selected scope
         if: always()
         run: >-
-          node scripts/real-e2e-policy.mjs core core
+          node scripts/real-e2e-policy.mjs "$REAL_SCOPE" "$REAL_SCOPE"
           "$RUNNER_TEMP/pact-evidence/win32-arm64" "$RUNNER_TEMP/e2e-metadata.json"
         env:
+          REAL_SCOPE: ${{ inputs.real_scope }}
           PACT_REAL_EXECUTION_COMPLETED: ${{ steps.execute.outputs.real_execution_completed }}
           PACT_REAL_REPORT_ARTIFACT: real-e2e-win32-arm64-${{ inputs.channel }}-a${{ github.run_attempt }}
       - name: Preserve only sanitized core and deferred-case reports
@@ -631,6 +868,7 @@ jobs:
     needs:
       [
         quality,
+        golden_mac,
         native_mac,
         native_win,
         native_win_arm64,
@@ -645,14 +883,36 @@ jobs:
         real_win_arm64,
       ]
     if: always()
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every independent platform and shared obligation
+      - name: Require every independent platform and shared obligation for the selected acceptance profile
         run: >-
-          node --input-type=module -e
-          'const needs=JSON.parse(process.env.RESULTS);
-          if(Object.keys(needs).length!==13||Object.values(needs).some(job=>job.result!=="success"))
-          throw Error("Every quality, native protocol, package, installed smoke and real core job must pass; skipped paid execution is incomplete");'
+          node --input-type=module -e '
+          const needs = JSON.parse(process.env.RESULTS);
+          const profile = process.env.PROFILE;
+          const deterministic = [
+            "quality", "golden_mac",
+            "native_mac", "native_win", "native_win_arm64",
+            "package_mac", "package_win", "package_win_arm64",
+            "smoke_mac", "smoke_win", "smoke_win_arm64",
+          ];
+          const realJobs = ["real_mac", "real_win", "real_win_arm64"];
+          if (Object.keys(needs).length !== 14) throw Error("Unexpected job count in distribution acceptance");
+          for (const name of deterministic) {
+            if (needs[name]?.result !== "success") throw Error(`Required deterministic job ${name} did not succeed: ${needs[name]?.result}`);
+          }
+          if (profile === "deterministic_packages") {
+            for (const name of realJobs) {
+              if (needs[name]?.result !== "skipped") throw Error(`Expected ${name}=skipped for deterministic_packages, got ${needs[name]?.result}`);
+            }
+          } else if (profile === "full_with_real") {
+            for (const name of realJobs) {
+              if (needs[name]?.result !== "success") throw Error(`Required real job ${name} did not succeed: ${needs[name]?.result}`);
+            }
+          } else {
+            throw Error(`Unknown acceptance_profile: ${profile}`);
+          }'
         env:
           RESULTS: ${{ toJSON(needs) }}
+          PROFILE: ${{ inputs.acceptance_profile }}

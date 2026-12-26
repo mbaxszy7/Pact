@@ -10,25 +10,37 @@
   --spacing-section: var(--pact-space-section);
   --spacing-spacious: var(--pact-space-spacious);
 
-  --text-caption: 0.75rem;
-  --text-caption--line-height: 1rem;
-  --text-body: 0.875rem;
-  --text-body--line-height: 1.25rem;
-  --text-code: 0.8125rem;
-  --text-code--line-height: 1.25rem;
-  --text-subtitle: 1.125rem;
-  --text-subtitle--line-height: 1.5rem;
-  --text-title: 2rem;
-  --text-title--line-height: 2.25rem;
-  --text-display: 2.8125rem;
+  --text-caption: var(--pact-text-caption);
+  --text-caption--line-height: var(--pact-leading-caption);
+  --text-ui: var(--pact-text-ui);
+  --text-ui--line-height: var(--pact-leading-ui);
+  --text-session: var(--pact-text-session);
+  --text-body: var(--pact-text-body);
+  --text-body--line-height: var(--pact-leading-body);
+  --text-composer: var(--pact-text-composer);
+  --text-code: var(--pact-text-code);
+  --text-code--line-height: var(--pact-leading-code);
+  --text-heading: var(--pact-text-heading);
+  --text-heading--line-height: var(--pact-leading-heading);
+  --text-subtitle: var(--pact-text-subtitle);
+  --text-subtitle--line-height: var(--pact-leading-subtitle);
+  --text-title: 1.75rem;
+  --text-title--line-height: 2.125rem;
+  --text-display: 2.75rem;
   --text-display--line-height: 3rem;
 
   --color-canvas: var(--pact-canvas);
   --color-surface: var(--pact-surface);
   --color-surface-muted: var(--pact-surface-muted);
   --color-surface-raised: var(--pact-surface-raised);
+  --color-code-surface: var(--pact-code-surface);
+  --color-code-block-surface: var(--pact-code-block-surface);
+  --color-code-foreground: var(--pact-code-foreground);
+  --color-code-border: var(--pact-code-border);
   --color-menu-surface: var(--pact-menu-surface);
   --color-surface-inverse: var(--pact-surface-inverse);
+  --color-row-hover: var(--pact-row-hover);
+  --color-accent-soft: var(--pact-accent-soft);
   --color-primary: var(--pact-text-primary);
   --color-secondary: var(--pact-text-secondary);
   --color-tertiary: var(--pact-text-tertiary);
@@ -54,22 +66,39 @@
   --color-danger-muted: var(--pact-danger-muted);
   --color-speaker-user: var(--pact-speaker-user);
   --color-speaker-claude: var(--pact-speaker-claude);
+  --color-speaker-claude-foreground: var(--pact-speaker-claude-fg);
+  --color-speaker-claude-line: var(--pact-speaker-claude-line);
   --color-speaker-codex: var(--pact-speaker-codex);
+  --color-speaker-codex-foreground: var(--pact-speaker-codex-fg);
+  --color-speaker-codex-line: var(--pact-speaker-codex-line);
+  --color-speaker-agy: var(--pact-speaker-agy);
+  --color-speaker-agy-foreground: var(--pact-speaker-agy-fg);
+  --color-speaker-agy-line: var(--pact-speaker-agy-line);
+  --color-xmsg-bg: var(--pact-xmsg-bg);
+  --color-xmsg-border: var(--pact-xmsg-border);
+  --color-xmsg-chip-fg: var(--pact-xmsg-chip-fg);
   --color-diff-added: var(--pact-diff-added);
+  --color-diff-added-gutter: var(--pact-diff-added-gutter);
   --color-diff-added-foreground: var(--pact-diff-added-foreground);
   --color-diff-removed: var(--pact-diff-removed);
+  --color-diff-removed-gutter: var(--pact-diff-removed-gutter);
   --color-diff-removed-foreground: var(--pact-diff-removed-foreground);
 
   --radius-control: 0.5rem;
   --radius-message: 0.75rem;
   --radius-card: 0.75rem;
   --radius-panel: 0.875rem;
+  --radius-sheet: 0.875rem;
   --radius-pill: 9999px;
 
+  --shadow-sheet: var(--pact-shadow-sheet);
+  --shadow-island: var(--pact-shadow-island);
   --shadow-popover: var(--pact-shadow-popover);
   --shadow-dialog: var(--pact-shadow-dialog);
 
-  --ease-out-pact: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-silk-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-silk-in-out: cubic-bezier(0.42, 0, 0.18, 1);
+  --ease-out-pact: var(--ease-silk-out);
 }
 
 :root {
@@ -78,8 +107,85 @@
   --pact-space-panel: 1.125rem;
   --pact-space-section: 1.5rem;
   --pact-space-spacious: 2.25rem;
-  --pact-material-navigation-alpha: 0.725;
-  --pact-material-chat-alpha: 0.845;
+  --pact-sheet-gap: 8px;
+  --pact-sheet-radius: 14px;
+  --ease-silk-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-silk-in-out: cubic-bezier(0.42, 0, 0.18, 1);
+  --ease-out-pact: var(--ease-silk-out);
+  --pact-material-navigation-alpha: 0.74;
+  --pact-material-chat-alpha: 0.88;
   --pact-material-code-alpha: 0.965;
-  --pact-material-message-alpha: 0.91;
+  --pact-material-message-alpha: 0.92;
+
+  /* Default reading typography ramp (15px standard) */
+  --pact-text-caption: 0.75rem;
+  --pact-leading-caption: 1.0625rem;
+  --pact-text-ui: 0.84375rem;
+  --pact-leading-ui: 1.25rem;
+  --pact-text-session: 0.8125rem;
+  --pact-text-body: 0.9375rem;
+  --pact-leading-body: 1.5rem;
+  --pact-text-composer: 0.90625rem;
+  --pact-text-code: 0.8125rem;
+  --pact-leading-code: 1.25rem;
+  --pact-text-heading: 1.03125rem;
+  --pact-leading-heading: 1.4375rem;
+  --pact-text-subtitle: 1.1875rem;
+  --pact-leading-subtitle: 1.625rem;
+  --pact-conversation-max-width: clamp(44rem, 82cqw, 52rem);
+}
+
+:root[data-text-size='small'] {
+  --pact-text-caption: 0.71875rem;
+  --pact-leading-caption: 1.03125rem;
+  --pact-text-ui: 0.8125rem;
+  --pact-leading-ui: 1.1875rem;
+  --pact-text-session: 0.78125rem;
+  --pact-text-body: 0.875rem;
+  --pact-leading-body: 1.4375rem;
+  --pact-text-composer: 0.84375rem;
+  --pact-text-code: 0.75rem;
+  --pact-leading-code: 1.1875rem;
+  --pact-text-heading: 0.96875rem;
+  --pact-leading-heading: 1.375rem;
+  --pact-text-subtitle: 1.125rem;
+  --pact-leading-subtitle: 1.5rem;
+}
+
+:root[data-text-size='large'] {
+  --pact-text-caption: 0.78125rem;
+  --pact-leading-caption: 1.125rem;
+  --pact-text-ui: 0.875rem;
+  --pact-leading-ui: 1.3125rem;
+  --pact-text-session: 0.84375rem;
+  --pact-text-body: 1rem;
+  --pact-leading-body: 1.625rem;
+  --pact-text-composer: 0.96875rem;
+  --pact-text-code: 0.875rem;
+  --pact-leading-code: 1.375rem;
+  --pact-text-heading: 1.09375rem;
+  --pact-leading-heading: 1.5625rem;
+  --pact-text-subtitle: 1.28125rem;
+  --pact-leading-subtitle: 1.75rem;
+}
+
+:root[data-text-size='xl'] {
+  --pact-text-caption: 0.8125rem;
+  --pact-leading-caption: 1.1875rem;
+  --pact-text-ui: 0.90625rem;
+  --pact-leading-ui: 1.375rem;
+  --pact-text-session: 0.875rem;
+  --pact-text-body: 1.0625rem;
+  --pact-leading-body: 1.75rem;
+  --pact-text-composer: 1rem;
+  --pact-text-code: 0.9375rem;
+  --pact-leading-code: 1.4375rem;
+  --pact-text-heading: 1.15625rem;
+  --pact-leading-heading: 1.625rem;
+  --pact-text-subtitle: 1.375rem;
+  --pact-leading-subtitle: 1.875rem;
+}
+
+:root[data-conversation-width='wide'] {
+  --pact-conversation-max-width: clamp(52rem, 94cqw, 76rem);
 }

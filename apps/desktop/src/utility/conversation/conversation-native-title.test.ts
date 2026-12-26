@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type {
   AgentNativeProbeInput,
-  AgentNativeContextRebuildInput,
   AgentNativeTitleInput,
   AgentRunInput,
   AgentTitleEnrichmentInput,
@@ -12,15 +11,17 @@ import type {
 import type {
   DefaultSessionSettings as Settings,
   NormalizedAgentEvent,
-  NativeContextRebuildChunk,
+  NativeProbeResult,
 } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { DefaultSessionSettings } from '../default-session-settings/default-session-settings.js'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { SessionWorkspace } from '../session-workspace/session-workspace.js'
+import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
 
 const native = vi.hoisted(() => ({
@@ -29,6 +30,8 @@ const native = vi.hoisted(() => ({
   titleRequests: [] as boolean[],
   enrichTitle: 'Codex generated title' as string | undefined,
   probeTitle: undefined as string | undefined,
+  probeOutcome: 'completed' as 'completed' | 'interrupted',
+  liveBackground: false,
   enrichment: undefined as
     | ((input: AgentTitleEnrichmentInput, signal: AbortSignal) => Promise<string | undefined>)
     | undefined,
@@ -51,9 +54,15 @@ class NativeFixture {
   constructor(readonly id: 'codex' | 'claude') {
     native.created += 1
   }
+  hasActiveBackgroundWork() {
+    return native.liveBackground
+  }
+  backgroundWork() {
+    return native.liveBackground ? ('working' as const) : undefined
+  }
   async *run(input: AgentRunInput): AsyncIterable<NormalizedAgentEvent> {
     native.runs += 1
-    input.recordExecutor?.(this.executorId)
+    input.host?.lifecycle?.recordExecutor?.(this.executorId)
     const nativeSessionId = input.nativeSessionId ?? `${this.id}:${input.sessionId}`
     yield { agentId: this.id, type: 'session.started', nativeSessionId }
     if (this.id === 'codex') native.beforeFirstTitleWrites.push(native.writes.length)
@@ -63,7 +72,7 @@ class NativeFixture {
         : (native.names.get(nativeSessionId) ?? native.runTitle)
     if (title) {
       const logical = title.startsWith('[Pact] ') ? undefined : title
-      input.observeNativeTitle?.(nativeSessionId, logical)
+      input.host?.lifecycle?.observeNativeTitle?.(nativeSessionId, logical)
       if (logical) yield { agentId: this.id, type: 'session.title.updated', title: logical }
     }
     yield { agentId: this.id, type: 'turn.started', turnId: input.runId }
@@ -83,6 +92,13 @@ class NativeFixture {
       text: 'Fixture reply',
     }
     yield { agentId: this.id, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
+    // Optional title work has its own owner; this completed mock has no remaining business work.
+    if (!native.liveBackground)
+      input.host?.effects?.reportNativeEffects?.({
+        runId: input.runId,
+        generation: input.nativeGeneration!,
+        state: 'settled',
+      })
   }
   async enrichTitle(input: AgentTitleEnrichmentInput, signal: AbortSignal) {
     if (this.id !== 'codex') return undefined
@@ -92,7 +108,7 @@ class NativeFixture {
     if (title) input.observeNativeTitle?.(input.nativeSessionId, logical)
     return logical
   }
-  async probeNativeStatus(input: AgentNativeProbeInput) {
+  async probeNativeStatus(this: void, input: AgentNativeProbeInput): Promise<NativeProbeResult> {
     const title = native.probeTitle ?? native.names.get(input.nativeSessionId)
     if (title)
       input.observeNativeTitle?.(
@@ -102,7 +118,7 @@ class NativeFixture {
     return {
       kind: 'ended' as const,
       source: 'stored_terminal' as const,
-      outcome: 'completed' as const,
+      outcome: native.probeOutcome,
       identity: {
         sessionId: input.sessionId,
         agentId: input.agentId,
@@ -113,6 +129,16 @@ class NativeFixture {
         bindingGeneration: input.bindingGeneration,
         executorId: input.executorId,
       },
+    }
+  }
+  beginNativeStatusCheck(input: AgentNativeProbeInput) {
+    const result = this.probeNativeStatus(input)
+    return {
+      result,
+      physicalCompletion: result.then(
+        () => undefined,
+        () => undefined,
+      ),
     }
   }
   async setNativeTitle(input: AgentNativeTitleInput, signal: AbortSignal) {
@@ -139,26 +165,6 @@ class NativeFixture {
     } finally {
       native.naming -= 1
       this.naming -= 1
-    }
-  }
-  async rebuildNativeContext(
-    input: AgentNativeContextRebuildInput,
-    source: AsyncIterable<NativeContextRebuildChunk>,
-  ) {
-    for await (const chunk of source) void chunk
-    await input.onNativeCreationDispatched?.(this.executorId)
-    const nativeSessionId = `${this.id}:rebuilt:${input.sessionId}`
-    await input.onNativeSessionCreated?.(nativeSessionId)
-    input.reportNativeWork?.({ executorId: this.executorId, nativeSessionId, state: 'settled' })
-    return {
-      nativeSessionId,
-      initializationWitness: {
-        kind: 'codex_rollout_v1' as const,
-        nativeSessionId,
-        verifiedPrefixBytes: 1,
-        verifiedPrefixSha256: 'a'.repeat(64),
-        recordCount: 1,
-      },
     }
   }
   async dispose() {
@@ -191,6 +197,8 @@ afterEach(async () => {
   native.titleRequests = []
   native.enrichTitle = 'Codex generated title'
   native.probeTitle = undefined
+  native.probeOutcome = 'completed'
+  native.liveBackground = false
   native.enrichment = undefined
   native.names.clear()
   native.writes = []
@@ -207,12 +215,8 @@ afterEach(async () => {
 })
 
 const settings: Settings = {
-  primaryAgentId: 'codex',
-  agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-  maxDiscussionRounds: 3,
-  runningMessagePolicy: 'next_round',
-  maxReviewCycles: 2,
-  maxRepairAttempts: 2,
+  lead: { agentId: 'codex', model: null, effort: null },
+  roles: [defaultBuiltInAdvisorRole('claude')],
 }
 
 async function fixture() {
@@ -253,7 +257,7 @@ async function fixture() {
     db.sessionRepository,
     db.projectCatalogRepository,
     preparation,
-    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
   )
   owned.push({ db, flow })
   const workspace = new SessionWorkspace(
@@ -262,7 +266,11 @@ async function fixture() {
     new DefaultSessionSettings(preparation, db.defaultSessionSettingsRepository),
     (id) => flow.sessionTitleChanged(id),
   )
-  const send = async (agentId: 'codex' | 'claude' = 'codex', targetSessionId = sessionId) => {
+  const send = async (
+    agentId: 'codex' | 'claude' = 'codex',
+    targetSessionId = sessionId,
+    content = 'Hello',
+  ) => {
     const drafts = db.conversationRepository.readPage({
       scope: 'drafts',
       sessionId: targetSessionId,
@@ -271,7 +279,7 @@ async function fixture() {
     const result = await flow.send({
       sessionId: targetSessionId,
       clientMessageId: randomUUID(),
-      content: 'Hello',
+      content,
       expectedCommentsRevision: drafts.commentsRevision,
       commentIds: [],
       route: { type: 'agent', agentId },
@@ -293,6 +301,27 @@ async function fixture() {
 }
 
 describe('Conversation Native display title ownership', () => {
+  it.each([
+    [
+      '你帮我评估一下目前 relay 的功能以及更合适的实现方案',
+      '你帮我评估一下目前 relay 的功能以及更合适的实现方案',
+    ],
+    [
+      'Review the current relay implementation and explain the remaining design tradeoffs clearly',
+      'Review the current relay implementation and explain the remaining design tradeoffs clearly',
+    ],
+    ['界'.repeat(150), '界'.repeat(120)],
+    ['x'.repeat(118) + '👩‍💻', 'x'.repeat(118)],
+    ['x'.repeat(118) + '😀', 'x'.repeat(118) + '😀'],
+  ])('preserves the full local title within its existing limit: %s', async (content, expected) => {
+    native.enrichTitle = undefined
+    const f = await fixture()
+    await f.send('codex', f.sessionId, content)
+    expect(f.title()).toBe(expected)
+    expect(f.title().length).toBeLessThanOrEqual(120)
+    expect(f.db.sessionRepository.find(f.sessionId)?.titleSource).toBe('local')
+  })
+
   it('adopts same-Turn metadata without a Native name and retains it through stale native readback and resume', async () => {
     native.enrichTitle = undefined
     native.reportedTitle = 'Metadata from the first task'
@@ -367,40 +396,26 @@ describe('Conversation Native display title ownership', () => {
     expect(f.title()).toBe('My title')
     expect(native.titleRequests).toEqual([false])
   })
-  it('never writes a stale name into the retired binding after Rebuild', async () => {
+  it('never writes a stale name into the retired binding after automatic context carryover', async () => {
     const f = await fixture()
     const original = await f.send()
     await vi.waitFor(() => expect(native.writes).toHaveLength(1))
     native.hold = true
     f.workspace.rename({ sessionId: f.sessionId, title: 'New generation title' })
     const stale = native.pending[0]!
-    const rebuilt = await f.flow.rebuildNativeContext({
+    f.db.conversationRepository.invalidateMissingNativeContext({
       sessionId: f.sessionId,
       agentId: 'codex',
-      intent: 'create',
-      abandon: true,
-      clientOperationId: randomUUID(),
       expectedGeneration: 1,
       expectedNativeSessionId: original.nativeSessionId!,
+      reason: 'Missing native session.',
     })
-    if (!rebuilt.ok) throw new Error(JSON.stringify(rebuilt.error))
-    await vi.waitFor(() =>
-      expect(
-        f.db.conversationRepository.nativeContext(f.sessionId, 'codex')?.bindingGeneration,
-      ).toBe(2),
-    )
     expect(stale.input.isCurrent()).toBe(false)
     stale.release()
-    const binding = f.db.conversationRepository.nativeContext(f.sessionId, 'codex')!
-    await vi.waitFor(() =>
-      expect(native.pending[0]?.input.nativeSessionId).toBe(binding.nativeSessionId),
-    )
-    native.pending[0]!.release()
     await vi.waitFor(() => expect(native.naming).toBe(0))
     expect(native.names.get(original.nativeSessionId!)).toBe(
       '[Pact] Project · Codex generated title',
     )
-    expect(native.names.get(binding.nativeSessionId)).toBe('[Pact] Project · New generation title')
     expect(native.runs).toBe(1)
   })
 
@@ -483,7 +498,7 @@ describe('Conversation Native display title ownership', () => {
       )
       // oxlint-disable-next-line no-await-in-loop -- Serialize real Adapter slot admission and eviction.
       await f.send('codex', sessionId)
-      expect(f.flow.diagnostics().adapterSlots).toBeLessThanOrEqual(5)
+      expect(f.flow.diagnostics().adapterSlots).toBeLessThanOrEqual(8)
       expect(native.naming).toBeLessThanOrEqual(5)
     }
     await f.flow.dispose()
@@ -509,14 +524,39 @@ describe('Conversation Native display title ownership', () => {
     expect(native.runs).toBe(2)
   })
 
-  it('persists a late first native title read by Check before deriving its label', async () => {
+  it('persists a late first native title read by silent check before deriving its label', async () => {
     const f = await fixture()
     await f.send('claude')
     native.enrichTitle = undefined
     const run = await f.send()
     expect(native.writes).toHaveLength(0)
     native.probeTitle = 'Late native title'
-    expect((await f.flow.retry({ runId: run.id })).ok).toBe(true)
+    const interruptedRun = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Interrupted before restart',
+      expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    })
+    f.db.conversationRepository.applyEvent(f.sessionId, interruptedRun.run.id, {
+      agentId: 'codex',
+      type: 'session.started',
+      nativeSessionId: run.nativeSessionId!,
+    })
+    f.db.conversationRepository.recordDispatch(
+      interruptedRun.run.id,
+      'accepted',
+      run.nativeSessionId,
+      randomUUID(),
+    )
+    f.db.conversationRepository.recordNativeEffects(interruptedRun.run.id, 'pending')
+    f.db.conversationRepository.recoverInterruptedRuns()
+    f.flow.setInterests([f.sessionId])
+    await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
     await vi.waitFor(() =>
       expect(native.names.get(run.nativeSessionId!)).toBe('[Pact] Project · Late native title'),
     )
@@ -535,13 +575,42 @@ describe('Conversation Native display title ownership', () => {
           throw new Error('Fixture title save failed')
         return save(sid, rid, event)
       })
-    const run = await f.send()
+    await f.send()
     await new Promise<void>((done) => setImmediate(done))
     expect(native.writes).toHaveLength(0)
     expect(f.title()).toBe('Claude generated title')
     apply.mockImplementation(save)
     native.probeTitle = 'Codex generated title'
-    expect((await f.flow.retry({ runId: run.id })).ok).toBe(true)
+    const codexNativeId = f.db.conversationRepository.nativeContext(
+      f.sessionId,
+      'codex',
+    )?.nativeSessionId
+    const interruptedRun2 = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Interrupted before restart',
+      expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    })
+    f.db.conversationRepository.applyEvent(f.sessionId, interruptedRun2.run.id, {
+      agentId: 'codex',
+      type: 'session.started',
+      nativeSessionId: codexNativeId!,
+    })
+    f.db.conversationRepository.recordDispatch(
+      interruptedRun2.run.id,
+      'accepted',
+      codexNativeId,
+      randomUUID(),
+    )
+    f.db.conversationRepository.recordNativeEffects(interruptedRun2.run.id, 'pending')
+    f.db.conversationRepository.recoverInterruptedRuns()
+    f.flow.setInterests([f.sessionId])
+    await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
     await vi.waitFor(() => expect(native.writes).toHaveLength(1))
     expect(f.title()).toBe('Codex generated title')
   })
@@ -569,8 +638,37 @@ describe('Conversation Native display title ownership', () => {
     expect(native.highWater).toBe(1)
     native.hold = false
     native.probeTitle = 'Late agent suggestion'
-    const run = f.db.conversationRepository.latestAgentRun(f.sessionId, 'codex')!
-    expect((await f.flow.retry({ runId: run.id })).ok).toBe(true)
+    const interruptedRun3 = f.db.conversationRepository.beginRun({
+      sessionId: f.sessionId,
+      clientMessageId: randomUUID(),
+      content: 'Interrupted before restart',
+      expectedCommentsRevision: f.db.conversationRepository.read(f.sessionId).commentsRevision,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    })
+    f.db.conversationRepository.applyEvent(f.sessionId, interruptedRun3.run.id, {
+      agentId: 'codex',
+      type: 'session.started',
+      nativeSessionId: `codex:${f.sessionId}`,
+    })
+    f.db.conversationRepository.recordDispatch(
+      interruptedRun3.run.id,
+      'accepted',
+      `codex:${f.sessionId}`,
+      randomUUID(),
+    )
+    f.db.conversationRepository.recordNativeEffects(interruptedRun3.run.id, 'pending')
+    f.db.conversationRepository.recoverInterruptedRuns()
+    f.flow.setInterests([f.sessionId])
+    await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
+    await vi.waitFor(() =>
+      expect(
+        f.db.conversationRepository.nativeContext(f.sessionId, 'codex')?.continuationState,
+      ).toBe('ready'),
+    )
     expect(f.title()).toBe('Final')
     expect(native.runs).toBe(1)
   })

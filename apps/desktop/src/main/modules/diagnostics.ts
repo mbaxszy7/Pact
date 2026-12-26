@@ -7,6 +7,7 @@ import {
   diagnosticPacketSchema,
   diagnosticStatusSchema,
   rendererFaultSchema,
+  transcriptScrollDiagnosticInputSchema,
   IPC_CHANNELS,
   LOG_CLOSE_MS,
   LOG_DEBUG_MS,
@@ -16,12 +17,19 @@ import {
   type DiagnosticIdentity,
   type DiagnosticPacket,
   type DiagnosticStatus,
+  type SupportedUiLocale,
 } from '@pact/contracts'
+import { createNativeTranslator } from '@pact/i18n/native'
 
 import type { RendererTrust } from '../renderer-trust'
 
 import { DiagnosticProducer } from '../../diagnostics/producer'
 import { LogicalIpcTrafficCollector, observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
+
+const SCROLL_DIAG_MAX_RENDERERS = 8
+const SCROLL_DIAG_MIN_INTERVAL_MS = 1000
+const SCROLL_DIAG_WINDOW_MS = 60_000
+const SCROLL_DIAG_MAX_PER_WINDOW = 12
 
 /** One owner for admission, filesystem isolation, status, Debug and native menu cleanup. */
 export class DiagnosticLogs {
@@ -44,6 +52,17 @@ export class DiagnosticLogs {
   private dead = false
   private readonly debugItems = new Set<MenuItem>()
   private lastFaultAt = 0
+  private readonly rendererScrollProducers = new Map<
+    number,
+    {
+      pid: number
+      producer: DiagnosticProducer
+      detach: () => void
+      lastAcceptedAt: number
+      windowStartedAt: number
+      acceptedInWindow: number
+    }
+  >()
   private readonly utilityTargets = new Set<UtilityProcess>()
   private readonly monitor = (_error: unknown, origin: string): void =>
     this.record({
@@ -58,6 +77,7 @@ export class DiagnosticLogs {
     private readonly trust: RendererTrust,
     private readonly utilityTraffic?: LogicalIpcTrafficCollector,
     workerTraffic?: LogicalIpcTrafficCollector,
+    options?: { exclusiveDirectory?: boolean },
   ) {
     const version = app.getVersion().match(/^\d+\.\d+\.\d+/u)?.[0] ?? '0.0.0'
     this.identity = {
@@ -67,11 +87,14 @@ export class DiagnosticLogs {
       pid: process.pid,
     }
     try {
+      const workerData = options?.exclusiveDirectory
+        ? { directory, pid: process.pid, exclusiveDirectory: true }
+        : { directory, pid: process.pid }
       this.worker = new Worker(join(__dirname, 'diagnostics/log-worker.js'), {
-        workerData: { directory, pid: process.pid },
+        workerData,
         resourceLimits: { maxOldGenerationSizeMb: 16, maxYoungGenerationSizeMb: 4 },
       })
-      workerTraffic?.record('main-diagnostic-log.init', 'control', { directory, pid: process.pid })
+      workerTraffic?.record('main-diagnostic-log.init', 'control', workerData)
       observeWorkerTraffic(
         this.worker,
         workerTraffic,
@@ -107,20 +130,26 @@ export class DiagnosticLogs {
       return this.status()
     })
     ipcMain.on(IPC_CHANNELS.rendererFault, this.rendererFault)
+    ipcMain.on(IPC_CHANNELS.transcriptScrollDiagnostic, this.transcriptScrollDiagnostic)
     this.record({ operation: 'app', phase: 'started' })
   }
 
-  createMenuItem(): MenuItem {
+  createMenuItem(
+    locale: SupportedUiLocale = 'en',
+    extraItems?: readonly MenuItem[],
+  ): { item: MenuItem; release: () => void } {
     if (this.debugItems.size >= 2) throw new Error('Diagnostics menu capacity exceeded.')
+    const { t } = createNativeTranslator(locale)
     const debugItem = new MenuItem({
-      label: 'Debug logging (30 minutes)',
+      label: t('native.menu.debug_logging_30m'),
       type: 'checkbox',
+      checked: Boolean(this.debugUntil),
       click: (item) => this.setDebug(item.checked),
     })
     const submenu = new Menu()
     submenu.append(
       new MenuItem({
-        label: 'Open log folder',
+        label: t('native.menu.open_logs_folder'),
         click: () => {
           void shell
             .openPath(this.directory)
@@ -133,8 +162,18 @@ export class DiagnosticLogs {
       }),
     )
     submenu.append(debugItem)
+    if (extraItems) {
+      for (const extraItem of extraItems) {
+        submenu.append(extraItem)
+      }
+    }
     this.debugItems.add(debugItem)
-    return new MenuItem({ label: 'Diagnostics', submenu })
+    return {
+      item: new MenuItem({ label: t('native.menu.diagnostics'), submenu }),
+      release: () => {
+        this.debugItems.delete(debugItem)
+      },
+    }
   }
 
   record(event: DiagnosticEvent): void {
@@ -186,9 +225,16 @@ export class DiagnosticLogs {
   }
 
   status(): DiagnosticStatus {
+    let rendererDropped = 0
+    for (const entry of this.rendererScrollProducers.values()) {
+      rendererDropped += entry.producer.diagnostics().dropped
+    }
     return diagnosticStatusSchema.parse({
       state: this.state,
-      dropped: Math.min(Number.MAX_SAFE_INTEGER, this.lost + this.producer.diagnostics().dropped),
+      dropped: Math.min(
+        Number.MAX_SAFE_INTEGER,
+        this.lost + this.producer.diagnostics().dropped + rendererDropped,
+      ),
       debugUntil: this.debugUntil,
     })
   }
@@ -202,6 +248,16 @@ export class DiagnosticLogs {
     process.removeListener('uncaughtExceptionMonitor', this.monitor)
     ipcMain.removeHandler(IPC_CHANNELS.diagnosticStatus)
     ipcMain.removeListener(IPC_CHANNELS.rendererFault, this.rendererFault)
+    ipcMain.removeListener(IPC_CHANNELS.transcriptScrollDiagnostic, this.transcriptScrollDiagnostic)
+    for (const entry of this.rendererScrollProducers.values()) {
+      entry.detach()
+      this.lost = Math.min(
+        Number.MAX_SAFE_INTEGER,
+        this.lost + entry.producer.diagnostics().dropped,
+      )
+      entry.producer.dispose()
+    }
+    this.rendererScrollProducers.clear()
     this.debugItems.clear()
     this.utilityTargets.clear()
     let timeout: ReturnType<typeof setTimeout> | undefined
@@ -342,6 +398,100 @@ export class DiagnosticLogs {
           : fault.data === 'rejection'
             ? 'UNHANDLED_REJECTION'
             : 'UNHANDLED_ERROR',
+    })
+  }
+
+  private readonly transcriptScrollDiagnostic = (
+    event: Electron.IpcMainEvent,
+    input: unknown,
+  ): void => {
+    if (this.closing || this.dead) return
+    try {
+      this.trust.assertTrustedMainFrame(event)
+    } catch {
+      return
+    }
+    const parsed = transcriptScrollDiagnosticInputSchema.safeParse(input)
+    if (!parsed.success) return
+    const sender = event.sender
+    if (sender.isDestroyed()) return
+    const pid = sender.getOSProcessId()
+    if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return
+    const senderId = sender.id
+    const createRendererProducer = (osPid: number): DiagnosticProducer => {
+      const producer = new DiagnosticProducer(
+        {
+          ...this.identity,
+          process: 'renderer',
+          pid: osPid,
+        },
+        (packet) => {
+          if (packet.type === 'diagnostic.record')
+            this.submit(packet, (written) => producer.settle(packet.id, written))
+        },
+      )
+      return producer
+    }
+    let entry = this.rendererScrollProducers.get(senderId)
+    if (!entry) {
+      if (this.rendererScrollProducers.size >= SCROLL_DIAG_MAX_RENDERERS) return
+      const created: {
+        pid: number
+        producer: DiagnosticProducer
+        detach: () => void
+        lastAcceptedAt: number
+        windowStartedAt: number
+        acceptedInWindow: number
+      } = {
+        pid,
+        producer: createRendererProducer(pid),
+        detach: () => undefined,
+        lastAcceptedAt: 0,
+        windowStartedAt: 0,
+        acceptedInWindow: 0,
+      }
+      const onDestroyed = (): void => {
+        const active = this.rendererScrollProducers.get(senderId)
+        if (active === created) {
+          this.lost = Math.min(
+            Number.MAX_SAFE_INTEGER,
+            this.lost + active.producer.diagnostics().dropped,
+          )
+          active.producer.dispose()
+          this.rendererScrollProducers.delete(senderId)
+        }
+      }
+      created.detach = () => {
+        sender.removeListener('destroyed', onDestroyed)
+      }
+      this.rendererScrollProducers.set(senderId, created)
+      sender.once('destroyed', onDestroyed)
+      entry = created
+    } else if (entry.pid !== pid) {
+      this.lost = Math.min(
+        Number.MAX_SAFE_INTEGER,
+        this.lost + entry.producer.diagnostics().dropped,
+      )
+      entry.producer.dispose()
+      entry.pid = pid
+      entry.producer = createRendererProducer(pid)
+    }
+    const now = Date.now()
+    if (entry.lastAcceptedAt > 0 && now - entry.lastAcceptedAt < SCROLL_DIAG_MIN_INTERVAL_MS) return
+    if (entry.windowStartedAt === 0 || now - entry.windowStartedAt >= SCROLL_DIAG_WINDOW_MS) {
+      entry.windowStartedAt = now
+      entry.acceptedInWindow = 0
+    }
+    if (entry.acceptedInWindow >= SCROLL_DIAG_MAX_PER_WINDOW) return
+    entry.lastAcceptedAt = now
+    entry.acceptedInWindow += 1
+    const { sessionId, ...scrollJump } = parsed.data
+    entry.producer.record({
+      operation: 'renderer',
+      phase: 'completed',
+      level: 'warn',
+      ...(sessionId ? { sessionId } : {}),
+      scrollJump,
     })
   }
 }

@@ -1,9 +1,18 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 
-import type { DefaultSessionSettings, DefaultSessionSettingsEditorState } from '@pact/contracts'
+import {
+  resolveConfiguredAgents,
+  type AppError,
+  type DefaultSessionSettings,
+  type DefaultSessionSettingsEditorState,
+  type RequestedAgentsInput,
+} from '@pact/contracts'
 
+import { useI18n } from '../../../i18n/LocaleProvider'
 import { defaultSessionSettingsQueryKeys, unwrapRpcResult } from '../../../query-client'
+import { localizeAppError } from '../../runtime-preparation/runtime-cli-format'
+import { isUnloadedPairCatalog } from './SessionSettingsFields'
 
 interface DefaultSessionSettingsFlow {
   editorState: DefaultSessionSettingsEditorState | undefined
@@ -12,38 +21,73 @@ interface DefaultSessionSettingsFlow {
   loadError: string | undefined
   saveError: string | undefined
   retry(): void
-  save(settings: DefaultSessionSettings): Promise<boolean>
+  save(
+    settings: DefaultSessionSettings,
+    options?: { confirmedFullAccess?: boolean | undefined },
+  ): Promise<boolean>
 }
 
-export function useDefaultSessionSettings(enabled: boolean): DefaultSessionSettingsFlow {
+export function useDefaultSessionSettings(
+  enabled: boolean,
+  initialRequestedAgents?: RequestedAgentsInput,
+): DefaultSessionSettingsFlow {
+  const { t, tKey } = useI18n()
   const queryClient = useQueryClient()
   const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState<string | undefined>()
+  const [saveError, setSaveError] = useState<AppError | string | undefined>()
   const editorStateQuery = useQuery({
     queryKey: defaultSessionSettingsQueryKeys.editor,
-    queryFn: async () => unwrapRpcResult(await window.pact.getDefaultSessionSettingsEditorState()),
+    queryFn: async () =>
+      unwrapRpcResult(
+        await window.pact.getDefaultSessionSettingsEditorState(
+          initialRequestedAgents && initialRequestedAgents.length > 0
+            ? initialRequestedAgents
+            : undefined,
+        ),
+      ),
     enabled,
     retry: 0,
     staleTime: 0,
   })
 
-  const save = async (settings: DefaultSessionSettings): Promise<boolean> => {
+  const save = async (
+    settings: DefaultSessionSettings,
+    options?: { confirmedFullAccess?: boolean | undefined },
+  ): Promise<boolean> => {
     if (saving) return false
     setSaving(true)
     setSaveError(undefined)
     try {
-      const result = await window.pact.saveDefaultSessionSettings({ settings })
+      const result = await window.pact.saveDefaultSessionSettings({
+        settings,
+        ...(options?.confirmedFullAccess ? { confirmedFullAccess: true } : {}),
+      })
       if (!result.ok) {
-        setSaveError(result.error.message)
+        setSaveError(result.error)
         return false
       }
+      let shouldRefetchCatalogs = false
       queryClient.setQueryData<DefaultSessionSettingsEditorState>(
         defaultSessionSettingsQueryKeys.editor,
-        (current) => (current ? { ...current, current: result.value } : current),
+        (current) => {
+          if (!current) return current
+          const configuredAgents = resolveConfiguredAgents(result.value.settings)
+          shouldRefetchCatalogs = configuredAgents.some((agentId) =>
+            isUnloadedPairCatalog(current.modelCatalogs[agentId]),
+          )
+          return { ...current, current: result.value }
+        },
       )
+      if (shouldRefetchCatalogs) {
+        void queryClient.invalidateQueries({ queryKey: defaultSessionSettingsQueryKeys.editor })
+      }
       return true
     } catch {
-      setSaveError('Couldn’t save the default settings. Try again.')
+      setSaveError({
+        code: 'INTERNAL',
+        message: 'Couldn’t save the default settings. Try again.',
+        messageKey: 'agent_clis.err.action_failed',
+      })
       return false
     } finally {
       setSaving(false)
@@ -54,8 +98,8 @@ export function useDefaultSessionSettings(enabled: boolean): DefaultSessionSetti
     editorState: editorStateQuery.data,
     loading: editorStateQuery.isFetching,
     saving,
-    loadError: editorStateQuery.error?.message,
-    saveError,
+    loadError: localizeAppError(editorStateQuery.error ?? undefined, tKey, t),
+    saveError: localizeAppError(saveError, tKey, t),
     retry: () => void editorStateQuery.refetch(),
     save,
   }

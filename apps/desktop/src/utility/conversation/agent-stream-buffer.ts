@@ -15,13 +15,17 @@ type StreamDeltaEvent = Extract<
 export const DURABLE_STREAM_INTERVAL_MS = 250
 export const VISIBLE_STREAM_INTERVAL_MS = 75
 
+export interface StreamCommitClock {
+  lastCommitAtMs: number | undefined
+}
+
 interface PendingDelta {
   event: StreamDeltaEvent
   bytes: number
   metadataBytes: number
 }
 
-export class StreamBufferLimitError extends Error {}
+class StreamBufferLimitError extends Error {}
 
 /** One Run's committed-only stream, with independent checkpoint/publication clocks. */
 export class AgentStreamBuffer {
@@ -36,12 +40,18 @@ export class AgentStreamBuffer {
   private periodicCommits = 0
   private capacityCommits = 0
   private forcedCommits = 0
+  private readonly commitClock: StreamCommitClock
+  private readonly leadingEdge: boolean
 
   constructor(
     private readonly commit: (events: readonly StreamDeltaEvent[]) => ConversationPatch,
     private readonly publish: (patch: ConversationPatch) => void,
     private readonly onError: (error: unknown) => void,
-  ) {}
+    options?: { leadingEdge?: boolean; commitClock?: StreamCommitClock },
+  ) {
+    this.commitClock = options?.commitClock ?? { lastCommitAtMs: undefined }
+    this.leadingEdge = options?.leadingEdge === true
+  }
 
   push(event: StreamDeltaEvent): void {
     if (this.closed || this.failed) return
@@ -102,11 +112,36 @@ export class AgentStreamBuffer {
       bytes: combinedBytes,
       metadataBytes,
     })
-    // Never extend a checkpoint indefinitely when more Deltas arrive.
-    this.durableTimer ??= setTimeout(() => {
-      this.durableTimer = undefined
-      this.checkpoint('periodic')
-    }, DURABLE_STREAM_INTERVAL_MS)
+    const remaining = this.leadingEdge ? this.remainingCooldown() : 0
+    if (this.leadingEdge && event.text.length > 0 && remaining <= 0) {
+      // checkpoint also cancels any trailing timer armed by an empty Delta.
+      if (this.checkpoint('periodic')) this.publishPending()
+      return
+    }
+    if (this.durableTimer === undefined) {
+      this.scheduleCheckpoint(remaining > 0 ? remaining : DURABLE_STREAM_INTERVAL_MS)
+    }
+  }
+
+  private remainingCooldown(): number {
+    const last = this.commitClock.lastCommitAtMs
+    return last === undefined ? 0 : DURABLE_STREAM_INTERVAL_MS - (performance.now() - last)
+  }
+
+  private scheduleCheckpoint(delayMs: number): void {
+    this.durableTimer = setTimeout(
+      () => {
+        this.durableTimer = undefined
+        // A timer can wake early, or the other lane may have committed while we waited.
+        const remaining = this.remainingCooldown()
+        if (remaining > 0) {
+          this.scheduleCheckpoint(remaining)
+          return
+        }
+        this.checkpoint('periodic')
+      },
+      Math.max(1, Math.ceil(delayMs)),
+    )
   }
 
   flush(): boolean {
@@ -115,18 +150,32 @@ export class AgentStreamBuffer {
     return !this.failed
   }
 
+  peekNextCommittedSequence(): number | undefined {
+    return this.committed[0]?.patch.observation.sequence
+  }
+
+  publishNextCommitted(): boolean {
+    const entry = this.committed.shift()
+    if (!entry) return false
+    this.committedBytes -= entry.bytes
+    if (this.committed.length === 0) {
+      clearTimeout(this.visibleTimer)
+      this.visibleTimer = undefined
+    }
+    try {
+      this.publish(entry.patch)
+    } catch (error) {
+      this.fail(error)
+      return false
+    }
+    return true
+  }
+
   publishPending(): void {
     clearTimeout(this.visibleTimer)
     this.visibleTimer = undefined
     while (this.committed.length) {
-      const entry = this.committed.shift()!
-      this.committedBytes -= entry.bytes
-      try {
-        this.publish(entry.patch)
-      } catch (error) {
-        this.fail(error)
-        return
-      }
+      if (!this.publishNextCommitted()) return
     }
   }
 
@@ -169,6 +218,7 @@ export class AgentStreamBuffer {
     try {
       const patch = this.commit([...this.pending.values()].map((entry) => entry.event))
       // The callback returns only after its real transaction has committed.
+      this.commitClock.lastCommitAtMs = performance.now()
       const bytes = Buffer.byteLength(JSON.stringify(patch), 'utf8')
       this.pending.clear()
       this.pendingBytes = 0

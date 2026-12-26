@@ -6,7 +6,14 @@ import { handleAppearanceRequest } from './handler.js'
 
 function repository(): PactDatabase['appearanceSettingsRepository'] {
   return {
-    read: () => ({ theme: 'system', windowMaterial: 'system', materialOpacity: 85, revision: 0 }),
+    read: () => ({
+      theme: 'system',
+      windowMaterial: 'system',
+      materialOpacity: 85,
+      textSize: 'default',
+      conversationWidth: 'standard',
+      revision: 0,
+    }),
     update: () => ({
       status: 'conflict',
       currentRevision: 4,
@@ -42,7 +49,7 @@ describe('Appearance utility handler', () => {
       ok: false,
       error: {
         code: 'CONFLICT',
-        message: 'Appearance settings changed at revision 4; refresh before retrying.',
+        message: 'Appearance settings changed elsewhere (revision 4). Try again.',
       },
     })
   })

@@ -7,16 +7,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentRunInput } from '@pact/agent-runtime'
 import type { ConversationSendInput, NormalizedAgentEvent, RuntimeAgentId } from '@pact/contracts'
 
+import { defaultBuiltInAdvisorRole } from '@pact/contracts'
 import { PactDatabase } from '@pact/persistence'
 
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
+import { overlaps, workspaceIdentity } from '../session-workspace/workspace-identity'
+import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'
 import { Conversation } from './conversation.js'
 import { nativeSkillCatalog } from './native-skill-catalog.js'
 
 type Record = Parameters<typeof nativeSkillCatalog>[3][number]
 const native = vi.hoisted(() => ({
-  records: { codex: [] as Record[], claude: [] as Record[] },
+  records: { codex: [] as Record[], claude: [] as Record[], agy: [] as Record[] },
   inputs: [] as AgentRunInput[],
   discoveries: [] as AbortSignal[],
   blocked: undefined as Promise<void> | undefined,
@@ -60,6 +63,11 @@ function adapter(id: RuntimeAgentId) {
         text: 'Owned answer',
       }
       yield { agentId: id, type: 'turn.completed', turnId: input.runId, outcome: 'completed' }
+      input.host?.effects?.reportNativeEffects?.({
+        runId: input.runId,
+        generation: input.nativeGeneration!,
+        state: 'settled',
+      })
     }
     async dispose() {}
   }
@@ -90,7 +98,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function fixture() {
+async function fixture(staleWriter = false) {
   if (owned.length !== 0) throw new Error('Each admission test owns one fixture')
   const directory = await mkdtemp(join(tmpdir(), 'pact-skill-admission-'))
   const owner: (typeof owned)[number] = { directory }
@@ -124,12 +132,8 @@ async function fixture() {
   db.sessionRepository.create(
     { id: sessionId, projectId, title: 'Owned Skills', createdAt },
     {
-      primaryAgentId: 'codex',
-      agents: { codex: { model: null, effort: null }, claude: { model: null, effort: null } },
-      maxDiscussionRounds: 3,
-      runningMessagePolicy: 'next_round',
-      maxReviewCycles: 3,
-      maxRepairAttempts: 3,
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
     },
   )
   const preparation = new RuntimePreparation(db.runtimePreparationRepository)
@@ -154,12 +158,43 @@ async function fixture() {
       ],
     },
   })
+  const siblingId = randomUUID()
+  if (staleWriter) {
+    db.sessionRepository.create(
+      { id: siblingId, projectId, title: 'Claude', createdAt },
+      {
+        lead: { agentId: 'claude', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('codex')],
+      },
+    )
+    const repo = db.conversationRepository
+    const prior = repo.beginRun({
+      sessionId,
+      clientMessageId: randomUUID(),
+      content: 'interrupted edit',
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+      commentIds: [],
+      expectedCommentsRevision: 0,
+    }).run
+    repo.recordNativeEffects(prior.id, 'pending')
+    const lease = repo.writes.acquire(
+      { ...workspaceIdentity(directory), sessionId, recording: false },
+      overlaps,
+      5,
+      () => false,
+    )
+    if (lease.kind !== 'acquired') throw Error('Expected a stale lease')
+    repo.writes.bind(lease.token, sessionId, prior.id)
+  }
   const conversation = new Conversation(
     db.conversationRepository,
     db.sessionRepository,
     db.projectCatalogRepository,
     preparation,
-    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository),
+    new ProjectFileReader(db.sessionRepository, db.projectCatalogRepository, runDirectoryWorker),
   )
   owner.conversation = conversation
   const input = (content: string): ConversationSendInput => ({
@@ -185,10 +220,42 @@ async function fixture() {
     if (!result.ok) throw new Error(result.error.message)
     return result.value
   }
-  return { db, conversation, directory, sessionId, input, catalog }
+  return { db, conversation, directory, sessionId, siblingId, input, catalog }
 }
 
 describe('Skill admission through Conversation', () => {
+  it('admits both same-checkout Leads including Claude Skill after recovering a stale writer', async () => {
+    const f = await fixture(true)
+    const repo = f.db.conversationRepository
+    const prior = repo.latestAgentRun(f.sessionId, 'codex')!
+    expect(prior.nativeEffectsState).toBe('unknown')
+    expect(repo.writes.owners()).toHaveLength(0)
+    expect((await f.conversation.send({ ...f.input('/x audit'), sessionId: f.siblingId })).ok).toBe(
+      true,
+    )
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
+    await vi.waitFor(() => expect(f.conversation.diagnostics().activeExecutions).toBe(0))
+    expect(native.inputs[0]).toMatchObject({
+      turnWriteAccess: 'write',
+      strictFrozenReadOnly: false,
+      promptEnvelope: {
+        skillInvocation: { arguments: 'audit', bindings: [{ agentId: 'claude' }] },
+      },
+    })
+    expect(
+      await f.conversation.send({
+        ...f.input('Continue'),
+        expectedCommentsRevision: repo.read(f.sessionId).commentsRevision,
+      }),
+    ).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
+    expect(native.inputs[1]).toMatchObject({
+      turnWriteAccess: 'write',
+      strictFrozenReadOnly: false,
+    })
+    expect(repo.findRun(prior.id)?.nativeEffectsState).toBe('unknown')
+  })
+
   it('rejects a later stale repeated selection before persisting or dispatching input', async () => {
     const f = await fixture(),
       page = await f.catalog()
@@ -205,32 +272,28 @@ describe('Skill admission through Conversation', () => {
     expect(f.db.conversationRepository.latestAgentRun(f.sessionId, 'codex')).toBeUndefined()
   })
 
-  it('freezes one shared task and independent native definitions for both @all targets', async () => {
+  it('rejects retired @all Skill sends before creating any User input', async () => {
     const f = await fixture()
     const result = await f.conversation.send(f.input('/x @all task\nnext line'))
+    expect(result).toMatchObject({ ok: false })
+    expect(native.inputs).toHaveLength(0)
+    expect(f.db.conversationRepository.read(f.sessionId).messages).toHaveLength(0)
+  })
+
+  it('freezes native skill invocation definition for an explicit target role', async () => {
+    const f = await fixture()
+    const result = await f.conversation.send(f.input('/x @advisor task\nnext line'))
     expect(result.ok).toBe(true)
-    await vi.waitFor(() => expect(native.inputs).toHaveLength(2))
+    await vi.waitFor(() => expect(native.inputs).toHaveLength(1))
     const invocation = native.inputs[0]!.promptEnvelope.skillInvocation!
     expect(invocation.arguments).toBe('task\nnext line')
     expect(invocation.bindings.map((entry) => [entry.agentId, entry.description])).toEqual([
-      ['codex', 'codex definition'],
       ['claude', 'claude definition'],
     ])
-    expect(invocation.bindings[0]?.id).not.toBe(invocation.bindings[1]?.id)
-    expect(native.inputs[1]!.promptEnvelope.skillInvocation).toEqual(invocation)
-    expect(native.inputs[1]!.promptEnvelope.handoffContext).toBeUndefined()
     const message = f.db.conversationRepository
       .read(f.sessionId)
       .messages.find((entry) => entry.role === 'user')!
     expect(f.db.conversationRepository.skillInvocation(message.id)).toEqual(invocation)
-  })
-
-  it('blocks an incomplete @all Skill before creating a User input', async () => {
-    const f = await fixture()
-    native.records.claude = []
-    expect(await f.conversation.send(f.input('/x @all task'))).toMatchObject({ ok: false })
-    expect(native.inputs).toHaveLength(0)
-    expect(f.db.conversationRepository.read(f.sessionId).messages).toHaveLength(0)
   })
 
   it('preserves an unchanged catalog generation on a refresh but fences changed definitions', async () => {
@@ -280,6 +343,32 @@ describe('Skill admission through Conversation', () => {
     expect(native.inputs).toHaveLength(0)
   })
 
+  it('requires a background reservation before an independent reader can outlive its Send', async () => {
+    const f = await fixture()
+    const core: import('./conversation-runtime-core').ConversationRuntimeCore = Reflect.get(
+      f.conversation,
+      'core',
+    )
+    const blocked = Promise.withResolvers<void>(),
+      controller = new AbortController()
+    native.blocked = blocked.promise
+    const send = core.skills.skillBindings(f.sessionId, 'codex', controller.signal, false, true)
+    await vi.waitFor(() => expect(native.discoveries).toHaveLength(1))
+    const owner = [...core.skillDiscoveries.values()][0]!
+    vi.spyOn(core.gate, 'backgroundOperationCount').mockReturnValueOnce(8)
+    await expect(core.skills.skillBindings(f.sessionId, 'codex')).rejects.toThrow(/busy/)
+    expect(owner.independent).toBe(false)
+    const joined = core.skills.skillBindings(f.sessionId, 'codex')
+    expect(core.gate.backgroundOperationCount()).toBe(1)
+    controller.abort()
+    await expect(send).rejects.toThrow(/cancelled/)
+    expect(core.gate.backgroundOperationCount()).toBe(1)
+    const wake = vi.spyOn(core.collaboration, 'schedulePendingRoutedContinuations')
+    blocked.resolve()
+    await joined
+    expect(core.gate.backgroundOperationCount()).toBe(0)
+    expect(wake).toHaveBeenCalled()
+  })
   it('cancels discovery, releases its signal, and permits a fresh metadata read', async () => {
     const f = await fixture(),
       blocked = Promise.withResolvers<void>()
@@ -292,6 +381,12 @@ describe('Skill admission through Conversation', () => {
       refresh: false,
     })
     await vi.waitFor(() => expect(native.discoveries).toHaveLength(1))
+    const core: import('./conversation-runtime-core').ConversationRuntimeCore = Reflect.get(
+      f.conversation,
+      'core',
+    )
+    const wake = vi.spyOn(core.collaboration, 'schedulePendingRoutedContinuations')
+    expect([...core.skillDiscoveries.values()][0]?.independent).toBe(true)
     f.conversation.cancelSkillCatalog(f.sessionId)
     expect((await read).ok).toBe(false)
     expect(native.discoveries[0]?.aborted).toBe(true)
@@ -299,6 +394,7 @@ describe('Skill admission through Conversation', () => {
     native.blocked = undefined
     // Logical cancellation precedes physical actor settlement. Let its Promise cleanup finish.
     await new Promise<void>((done) => setImmediate(done))
+    expect(wake).toHaveBeenCalled()
     expect((await f.catalog()).skills.map((entry) => entry.name)).toEqual(['x'])
     expect(native.inputs).toHaveLength(0)
   })

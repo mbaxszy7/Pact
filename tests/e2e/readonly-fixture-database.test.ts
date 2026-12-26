@@ -7,6 +7,7 @@ import { expect, test } from 'vitest'
 
 import type { PactDrizzleDatabase } from '../../packages/persistence/src/drizzle-database.js'
 
+import { defaultBuiltInAdvisorRole } from '../../packages/contracts/src/index.js'
 import { PactDatabase } from '../../packages/persistence/src/pact-database.js'
 import {
   conversationBodyInputs,
@@ -58,12 +59,8 @@ test('a live readonly native observer sees commits, rejects writes and preserves
     writer.sessionRepository.create(
       { id: sessionId, projectId, title: 'Observer seam', createdAt },
       {
-        primaryAgentId: 'codex',
-        agents: { claude: { model: null, effort: null }, codex: { model: null, effort: null } },
-        maxDiscussionRounds: 3,
-        runningMessagePolicy: 'next_round',
-        maxReviewCycles: 3,
-        maxRepairAttempts: 3,
+        lead: { agentId: 'codex', model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
       },
     )
     const pendingInputId = randomUUID()

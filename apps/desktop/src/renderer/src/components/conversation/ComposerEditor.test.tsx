@@ -32,7 +32,8 @@ function mount(value: ComposerDocument = { text: 'kept', skills: [] }) {
   const onNotice = vi.fn<(message: string) => void>(),
     onChange = vi.fn<(document: ComposerDocument, cursor: number, composing: boolean) => void>(),
     onCursor = vi.fn<(cursor: number) => void>(),
-    onSkillOpen = vi.fn<(skill: ComposerDocument['skills'][number]) => void>()
+    onSkillOpen = vi.fn<(skill: ComposerDocument['skills'][number]) => void>(),
+    onFileMentionOpen = vi.fn<(path: string) => void>()
   const onKeyDown = vi.fn<(event: KeyboardEvent) => void>((event) => {
     if (event.key.startsWith('Arrow')) event.preventDefault()
   })
@@ -46,6 +47,7 @@ function mount(value: ComposerDocument = { text: 'kept', skills: [] }) {
       onCursor={onCursor}
       onKeyDown={onKeyDown}
       onSkillOpen={onSkillOpen}
+      onFileMentionOpen={onFileMentionOpen}
       expanded={false}
       editorRef={ref}
     />,
@@ -68,6 +70,7 @@ function mount(value: ComposerDocument = { text: 'kept', skills: [] }) {
     onChange,
     onCursor,
     onSkillOpen,
+    onFileMentionOpen,
   }
 }
 
@@ -84,6 +87,81 @@ function beforeInput(
 }
 
 describe('native Composer editing boundary', () => {
+  it.each(['plan', 'review'])(
+    'projects pact:%s while preserving typing, original clipboard text and atom deletion',
+    (name) => {
+      const original = `/${name} `
+      const value = mount({ text: original, skills: [] })
+      expect(value.editor.querySelector(`[data-pact-command="${name}"]`)?.textContent).toBe(
+        `pact:${name}`,
+      )
+      expect(value.ref.current!.document()).toEqual({ text: original, skills: [] })
+      expect(screen.queryByRole('button', { name: /Open .* Skill/ })).toBeNull()
+
+      value.select(original.length)
+      beforeInput(value.editor, 'insertText', true, '中文 task')
+      expect(value.ref.current!.document().text).toBe(original + '中文 task')
+      expect(value.ref.current!.document().skills).toEqual([])
+      expect(value.ref.current!.selection()).toEqual({
+        start: original.length + 7,
+        end: original.length + 7,
+      })
+
+      value.select(0, original.length + 7)
+      const setData = vi.fn<(type: string, text: string) => void>()
+      fireEvent.copy(value.editor, { clipboardData: { setData } })
+      expect(setData.mock.calls).toEqual([['text/plain', original + '中文 task']])
+      value.select(0, original.length + 7)
+      beforeInput(value.editor, 'deleteContentForward')
+      value.paste(original + '中文 task')
+      expect(value.editor.querySelector(`[data-pact-command="${name}"]`)).not.toBeNull()
+      expect(value.ref.current!.document().skills).toEqual([])
+
+      value.select(name.length + 1)
+      beforeInput(value.editor, 'deleteContentBackward')
+      expect(value.ref.current!.document().text).toBe(' 中文 task')
+      expect(value.editor.querySelector('[data-pact-command]')).toBeNull()
+      fireEvent.keyDown(value.editor, { key: 'z', ctrlKey: true })
+      expect(value.ref.current!.document().text).toBe(original + '中文 task')
+      expect(value.editor.querySelector(`[data-pact-command="${name}"]`)).not.toBeNull()
+      fireEvent.keyDown(value.editor, { key: 'z', ctrlKey: true, shiftKey: true })
+      expect(value.ref.current!.document().text).toBe(' 中文 task')
+      expect(value.onNotice).not.toHaveBeenCalled()
+    },
+  )
+
+  it('leaves partial command input editable and projects it only after the delimiter is typed', () => {
+    const value = mount({ text: '/pla', skills: [] })
+    value.select(4)
+    beforeInput(value.editor, 'insertText', true, 'n')
+    expect(value.editor.textContent).toBe('/plan')
+    expect(value.editor.querySelector('[data-pact-command]')).toBeNull()
+    beforeInput(value.editor, 'insertText', true, ' ')
+    expect(value.editor.querySelector('[data-pact-command="plan"]')).not.toBeNull()
+    expect(value.ref.current!.document().text).toBe('/plan ')
+  })
+
+  it('reconstructs a Pact atom from native DOM edits without creating native Skill selections', () => {
+    const value = mount({ text: '/plan ', skills: [] })
+    value.select(6)
+    beforeInput(value.editor, 'insertText', false, 'body')
+    value.editor.appendChild(window.document.createTextNode('body'))
+    fireEvent.input(value.editor)
+    expect(value.ref.current!.document().text).toBe('/plan body')
+    expect(value.ref.current!.document().skills).toEqual([])
+    expect(value.editor.querySelector('[data-pact-command="plan"]')).not.toBeNull()
+  })
+
+  it('keeps an explicitly selected native plan Skill distinct from the Pact badge', () => {
+    const skill = { id: 'a'.repeat(64), agentId: 'codex' as const, name: 'plan', start: 0, end: 5 }
+    const value = mount({ text: '/plan task', skills: [skill] })
+    const button = screen.getByRole('button', { name: 'Open Codex Skill plan' })
+    expect(value.editor.querySelector('[data-pact-command]')).toBeNull()
+    fireEvent.click(button)
+    expect(value.onSkillOpen).toHaveBeenCalledWith(skill)
+    expect(value.ref.current!.document().skills).toEqual([skill])
+  })
+
   it('publishes an empty draft after native Delete leaves BR with an empty Text sibling', () => {
     const value = mount()
     value.select(0, 4)
@@ -266,5 +344,48 @@ describe('native Composer editing boundary', () => {
     fireEvent.compositionEnd(value.editor)
     expect(value.ref.current!.document().text).toBe('kept')
     expect(value.onNotice).not.toHaveBeenCalled()
+  })
+
+  it('preserves file mention pills through CJK IME composition and opens on click', () => {
+    const value = mount({ text: '@apps/desktop/src/index.ts ', skills: [] })
+    const pill = value.editor.querySelector<HTMLButtonElement>(
+      '[data-pact-file-mention="apps/desktop/src/index.ts"]',
+    )
+    expect(pill).not.toBeNull()
+    fireEvent.click(pill!)
+    expect(value.onFileMentionOpen).toHaveBeenCalledExactlyOnceWith('apps/desktop/src/index.ts')
+
+    value.select('@apps/desktop/src/index.ts '.length)
+    fireEvent.compositionStart(value.editor)
+    value.editor.appendChild(window.document.createTextNode('检查这里'))
+    fireEvent.input(value.editor)
+    fireEvent.compositionEnd(value.editor)
+
+    expect(value.ref.current!.document().text).toBe('@apps/desktop/src/index.ts 检查这里')
+    expect(value.ref.current!.document().skills).toEqual([])
+    expect(
+      value.editor.querySelector('[data-pact-file-mention="apps/desktop/src/index.ts"]'),
+    ).not.toBeNull()
+    expect(value.onNotice).not.toHaveBeenCalled()
+  })
+
+  it('deletes a focused file mention pill with its trailing space on Backspace and restores it on Undo', () => {
+    const value = mount({ text: '@apps/desktop/src/index.ts check', skills: [] })
+    const pill = value.editor.querySelector<HTMLButtonElement>(
+      '[data-pact-file-mention="apps/desktop/src/index.ts"]',
+    )
+    expect(pill).not.toBeNull()
+
+    fireEvent.keyDown(pill!, { key: 'Backspace' })
+    expect(value.ref.current!.document().text).toBe('check')
+    expect(
+      value.editor.querySelector('[data-pact-file-mention="apps/desktop/src/index.ts"]'),
+    ).toBeNull()
+
+    fireEvent.keyDown(value.editor, { key: 'z', ctrlKey: true })
+    expect(value.ref.current!.document().text).toBe('@apps/desktop/src/index.ts check')
+    expect(
+      value.editor.querySelector('[data-pact-file-mention="apps/desktop/src/index.ts"]'),
+    ).not.toBeNull()
   })
 })

@@ -7,12 +7,14 @@ import {
   CONVERSATION_STREAM_BATCH_BYTES,
   CONVERSATION_STREAM_BATCH_ITEMS,
   conversationPatchSchema,
+  conversationStreamTraceSchema,
 } from '@pact/contracts'
 
 import {
   AgentStreamBuffer,
   DURABLE_STREAM_INTERVAL_MS,
   VISIBLE_STREAM_INTERVAL_MS,
+  type StreamCommitClock,
 } from './agent-stream-buffer'
 
 type TextDelta = Extract<NormalizedAgentEvent, { type: 'text.delta' }>
@@ -157,7 +159,6 @@ describe('AgentStreamBuffer', () => {
         value.messages = Array.from({ length: 4 }, (_, sequence) => ({
           mode: 'replace',
           text: 'a'.repeat(15 * 1024),
-          hasActivities: false,
           hasComments: false,
           message: {
             id: randomUUID(),
@@ -291,6 +292,214 @@ describe('AgentStreamBuffer', () => {
     expect(onError).toHaveBeenCalledExactlyOnceWith(failure)
     expect(publish).not.toHaveBeenCalled()
     expect(buffer.dispose()).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe('AgentStreamBuffer leading-edge & shared clock (R06, R13)', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('commits and publishes the first non-empty delta immediately with strict diagnostics schema and zero extra fields', () => {
+    vi.useFakeTimers()
+    const commit = vi.fn<(events: readonly NormalizedAgentEvent[]) => ConversationPatch>(() =>
+      patch(),
+    )
+    const publish = vi.fn<(value: ConversationPatch) => void>()
+    const onError = vi.fn<(error: unknown) => void>()
+    const buffer = new AgentStreamBuffer(commit, publish, onError, { leadingEdge: true })
+
+    buffer.push(delta('First token'))
+    expect(commit).toHaveBeenCalledExactlyOnceWith([delta('First token')])
+    expect(publish).toHaveBeenCalledOnce()
+    expect(onError).not.toHaveBeenCalled()
+    expect(
+      conversationStreamTraceSchema.shape.foregroundBuffer.unwrap().parse(buffer.diagnostics()),
+    ).toEqual({
+      pendingItems: 0,
+      pendingBytes: 0,
+      publicationItems: 0,
+      publicationBytes: 0,
+      timers: 0,
+      periodicCommits: 1,
+      capacityCommits: 0,
+      forcedCommits: 0,
+    })
+
+    // Immediate dispose / Stop right after first token produces zero duplicate commit/publish & zero timers.
+    expect(buffer.dispose()).toBe(true)
+    expect(commit).toHaveBeenCalledTimes(1)
+    expect(publish).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('allows the first non-empty delta to take over a timer armed solely by a preceding empty delta', () => {
+    vi.useFakeTimers()
+    const commit = vi.fn<(events: readonly NormalizedAgentEvent[]) => ConversationPatch>(() =>
+      patch(),
+    )
+    const publish = vi.fn<(value: ConversationPatch) => void>()
+    const buffer = new AgentStreamBuffer(commit, publish, vi.fn<() => void>(), {
+      leadingEdge: true,
+    })
+
+    buffer.push(delta(''))
+    expect(commit).not.toHaveBeenCalled()
+    expect(publish).not.toHaveBeenCalled()
+    expect(buffer.diagnostics().timers).toBe(1)
+
+    vi.advanceTimersByTime(30)
+    buffer.push(delta('Hello'))
+    expect(commit).toHaveBeenCalledExactlyOnceWith([delta('Hello')])
+    expect(publish).toHaveBeenCalledOnce()
+    expect(buffer.diagnostics().timers).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+    buffer.dispose()
+  })
+
+  it('enforces <= 4 periodic commits in every rolling [t, t + 1000ms) window (240 in [0, 60000), 241 at 60000ms inclusive)', () => {
+    vi.useFakeTimers()
+    const commitTimes: number[] = []
+    const commit = vi.fn<() => ConversationPatch>(() => {
+      commitTimes.push(performance.now())
+      return patch()
+    })
+    const buffer = new AgentStreamBuffer(commit, vi.fn<() => void>(), vi.fn<() => void>(), {
+      leadingEdge: true,
+    })
+
+    for (let index = 0; index < 6_000; index++) {
+      buffer.push(delta('a'))
+      vi.advanceTimersByTime(10)
+    }
+
+    // Half-open [0, 60000) has 240 periodic commits; inclusive [0, 60000] has 241.
+    expect(commitTimes.filter((ts) => ts < 60_000)).toHaveLength(240)
+    expect(commitTimes).toHaveLength(241)
+    expect(buffer.diagnostics().periodicCommits).toBe(241)
+
+    // Verify adjacent spacing >= 250ms and every half-open [t, t + 1000ms) has <= 4 periodic commits.
+    for (let i = 1; i < commitTimes.length; i += 1) {
+      expect(commitTimes[i]! - commitTimes[i - 1]!).toBeGreaterThanOrEqual(
+        DURABLE_STREAM_INTERVAL_MS,
+      )
+    }
+    for (const start of commitTimes) {
+      const inWindow = commitTimes.filter((ts) => ts >= start && ts < start + 1_000).length
+      expect(inWindow).toBeLessThanOrEqual(4)
+    }
+    buffer.dispose()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('shares one monotonic commit clock across foreground (leading) and archive (trailing) lanes so combined periodic commits stay <= 4/s', () => {
+    vi.useFakeTimers()
+    const clock: StreamCommitClock = { lastCommitAtMs: undefined }
+    const combinedCommitTimes: number[] = []
+    const fg = new AgentStreamBuffer(
+      () => {
+        combinedCommitTimes.push(performance.now())
+        return patch()
+      },
+      vi.fn<() => void>(),
+      vi.fn<() => void>(),
+      { leadingEdge: true, commitClock: clock },
+    )
+    const archive = new AgentStreamBuffer(
+      () => {
+        combinedCommitTimes.push(performance.now())
+        return patch()
+      },
+      vi.fn<() => void>(),
+      vi.fn<() => void>(),
+      { leadingEdge: false, commitClock: clock },
+    )
+
+    for (let step = 0; step < 300; step += 1) {
+      fg.push(delta('f'))
+      archive.push(delta('a'))
+      vi.advanceTimersByTime(10)
+    }
+
+    expect(combinedCommitTimes.length).toBeGreaterThanOrEqual(8)
+    for (let i = 1; i < combinedCommitTimes.length; i += 1) {
+      expect(combinedCommitTimes[i]! - combinedCommitTimes[i - 1]!).toBeGreaterThanOrEqual(
+        DURABLE_STREAM_INTERVAL_MS,
+      )
+    }
+    for (const start of combinedCommitTimes) {
+      const inWindow = combinedCommitTimes.filter((ts) => ts >= start && ts < start + 1_000).length
+      expect(inWindow).toBeLessThanOrEqual(4)
+    }
+    fg.dispose()
+    archive.dispose()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('handles sync commit failure, sync publish failure, and post-first-token tail discard cleanly with zero escaped throws or leaked timers', () => {
+    vi.useFakeTimers()
+
+    // 1. Sync commit failure on leading-edge push does not escape push().
+    const commitErr = new Error('SQLite busy')
+    const onCommitErr = vi.fn<(error: unknown) => void>()
+    const publishAfterCommitErr = vi.fn<() => void>()
+    const failCommitBuf = new AgentStreamBuffer(
+      () => {
+        throw commitErr
+      },
+      publishAfterCommitErr,
+      onCommitErr,
+      { leadingEdge: true },
+    )
+    expect(() => failCommitBuf.push(delta('boom'))).not.toThrow()
+    expect(onCommitErr).toHaveBeenCalledExactlyOnceWith(commitErr)
+    expect(publishAfterCommitErr).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(failCommitBuf.dispose()).toBe(false)
+
+    // 2. Sync publish failure on leading-edge push does not escape push().
+    const publishErr = new Error('IPC closed')
+    const onPublishErr = vi.fn<(error: unknown) => void>()
+    const failPublishBuf = new AgentStreamBuffer(
+      () => patch(),
+      () => {
+        throw publishErr
+      },
+      onPublishErr,
+      { leadingEdge: true },
+    )
+    expect(() => failPublishBuf.push(delta('hello'))).not.toThrow()
+    expect(onPublishErr).toHaveBeenCalledExactlyOnceWith(publishErr)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(failPublishBuf.dispose()).toBe(false)
+
+    // 3. Published leading-edge prefix followed by uncommitted tail discarded cleanly.
+    const committedTexts: string[] = []
+    const publishedCount = vi.fn<() => void>()
+    const discardBuf = new AgentStreamBuffer(
+      (events) => {
+        committedTexts.push(events.map((e) => e.text).join(''))
+        return patch()
+      },
+      publishedCount,
+      vi.fn<() => void>(),
+      { leadingEdge: true },
+    )
+    discardBuf.push(delta('committed-first'))
+    expect(committedTexts).toEqual(['committed-first'])
+    expect(publishedCount).toHaveBeenCalledTimes(1)
+
+    // Within 250ms cooldown, tail is buffered; discard() drops it without committing or publishing.
+    vi.advanceTimersByTime(50)
+    discardBuf.push(delta('uncommitted-tail'))
+    discardBuf.discard()
+    vi.advanceTimersByTime(DURABLE_STREAM_INTERVAL_MS + VISIBLE_STREAM_INTERVAL_MS)
+    expect(committedTexts).toEqual(['committed-first'])
+    expect(publishedCount).toHaveBeenCalledTimes(1)
+    expect(discardBuf.diagnostics()).toMatchObject({
+      pendingItems: 0,
+      publicationItems: 0,
+      timers: 0,
+    })
     expect(vi.getTimerCount()).toBe(0)
   })
 })

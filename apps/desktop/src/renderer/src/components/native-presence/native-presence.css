@@ -20,7 +20,7 @@
     padding: 0;
     border: 0;
     border-radius: var(--radius-panel, 14px);
-    overflow: auto;
+    overflow: hidden;
     overscroll-behavior: contain;
   }
   .pact-native-quit::backdrop {
@@ -50,12 +50,14 @@
     background: transparent;
   }
   .pact-native-quit-content {
+    min-height: 0;
+    flex: 1 1 auto;
+    padding: var(--pact-space-panel) var(--pact-space-section) var(--pact-space-section);
+  }
+  .pact-native-quit-content-body {
     display: flex;
     flex-direction: column;
     gap: var(--pact-space-group);
-    min-height: 0;
-    padding: var(--pact-space-panel) var(--pact-space-section) var(--pact-space-section);
-    overflow: auto;
   }
   .pact-native-quit-content p {
     margin: 0;
@@ -107,7 +109,6 @@
     min-height: 0;
     margin-inline: auto;
     padding: var(--pact-space-section) var(--pact-space-spacious);
-    overflow: auto;
   }
   .pact-native-attention-back {
     display: inline-flex;

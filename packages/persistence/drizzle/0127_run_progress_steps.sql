@@ -1,0 +1,1 @@
+ALTER TABLE `agent_runs` ADD `progress_steps_json` text;

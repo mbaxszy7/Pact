@@ -6,6 +6,7 @@ import {
   parseComposerCommandPrefix,
   skillArguments,
   SKILL_CATALOG_ITEMS,
+  validateSideChatMainSyncContent,
   type SkillSelection,
 } from './skills.js'
 
@@ -18,17 +19,90 @@ const selected = (name: string, start: number): SkillSelection => ({
 })
 
 describe('Composer command boundary', () => {
-  it.each(['/first @claude /second', '@claude /first /second'])(
-    'routes %s and shares the exact trailing task across all Skills',
-    (commands) => {
+  it.each([
+    ['/first @advisor /second', 'advisor'],
+    ['@advisor /first /second', 'advisor'],
+    ['/first @security /second', 'security'],
+    ['@security /first /second', 'security'],
+  ] as const)(
+    'routes %s to role %s and shares the exact trailing task across all Skills',
+    (commands, roleSlug) => {
       const content = `${commands} --flag 中文\nnext line`
       const prefix = parseComposerCommandPrefix(content)
       expect(prefix.error).toBeUndefined()
-      expect(prefix.route).toEqual({ type: 'agent', agentId: 'claude' })
+      expect(prefix.roleSlug).toBe(roleSlug)
       expect(prefix.skills.map((entry) => entry.name)).toEqual(['first', 'second'])
       expect(skillArguments(content, [])).toBe('--flag 中文\nnext line')
     },
   )
+
+  it('supports /btw with @role and explicitly rejects retired @claude, @codex, @agy, and @gemini mentions', () => {
+    const btwAdvisor = parseComposerCommandPrefix('@advisor /btw quick question')
+    expect(btwAdvisor.error).toBeUndefined()
+    expect(btwAdvisor.btw).toEqual({ start: 9, end: 13 })
+    expect(btwAdvisor.roleSlug).toBe('advisor')
+
+    const btwAfter = parseComposerCommandPrefix('/btw @security quick question')
+    expect(btwAfter.error).toBeUndefined()
+    expect(btwAfter.btw).toEqual({ start: 0, end: 4 })
+    expect(btwAfter.roleSlug).toBe('security')
+
+    for (const invalid of [
+      '@claude explain this',
+      '@codex explain this',
+      '@agy explain this',
+      '@gemini explain this',
+      '/first @gemini check',
+      '@agy /btw',
+      '/btw @codex',
+    ]) {
+      const parsed = parseComposerCommandPrefix(invalid)
+      expect(parsed.error).toContain('@claude, @codex, and @agy have been retired')
+    }
+
+    expect(
+      parseComposerCommandPrefix('install @gemini/genai in package.json').error,
+    ).toBeUndefined()
+    expect(parseComposerCommandPrefix('@gemini/sdk explain package').error).toBeUndefined()
+
+    const retiredBuild = parseComposerCommandPrefix('/build ship settings')
+    expect(retiredBuild.error).toContain('/build has been retired')
+    expect(retiredBuild.skills).toEqual([])
+    expect(retiredBuild.pact).toBeUndefined()
+
+    const retiredBuildUpper = parseComposerCommandPrefix('/BUILD ship settings')
+    expect(retiredBuildUpper.error).toContain('/build has been retired')
+    expect(retiredBuildUpper.skills).toEqual([])
+
+    const retiredAll = parseComposerCommandPrefix('@all review this')
+    expect(retiredAll.error).toContain('@all has been retired')
+    expect(retiredAll.route).toBeUndefined()
+
+    const retiredAllBare = parseComposerCommandPrefix('@all')
+    expect(retiredAllBare.error).toContain('@all has been retired')
+
+    const retiredBtwAll = parseComposerCommandPrefix('/btw @all compare options')
+    expect(retiredBtwAll.error).toContain('@all has been retired')
+
+    expect(validateSideChatMainSyncContent('@all sync both')).toMatchObject({
+      ok: false,
+      message: expect.stringContaining('@all has been retired'),
+    })
+
+    expect(validateSideChatMainSyncContent('@advisor sync back')).toMatchObject({
+      ok: false,
+      message: expect.stringContaining('@role'),
+    })
+    expect(validateSideChatMainSyncContent('@agy sync back')).toMatchObject({
+      ok: false,
+      message: expect.stringContaining('retired'),
+    })
+    expect(validateSideChatMainSyncContent('@gemini sync back')).toMatchObject({
+      ok: false,
+      message: expect.stringContaining('retired'),
+    })
+    expect(validateSideChatMainSyncContent('Plain conclusion summary')).toEqual({ ok: true })
+  })
 
   it('keeps body references and code text out of explicit command syntax', () => {
     const content = '请解释 /check 和 @claude，代码：`/other`'
@@ -57,12 +131,14 @@ describe('Composer command boundary', () => {
   })
 
   it('rejects conflicting targets and corrupted/overlapping selected ranges', () => {
-    expect(parseComposerCommandPrefix('/check @codex @claude task').error).toContain('one target')
+    expect(parseComposerCommandPrefix('/check @advisor @security task').error).toContain(
+      'one target',
+    )
     const selection = selected('check', 0)
     for (const selections of [[selection, selection], [{ ...selection, end: 5 }]]) {
       expect(parseComposerCommandPrefix('/check task', selections).error).toBeDefined()
       expect(() => skillArguments('/check task', selections)).toThrow(
-        'selected Skill token changed',
+        'selected skill command changed',
       )
     }
   })

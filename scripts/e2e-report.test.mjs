@@ -35,14 +35,14 @@ await test('report pairs survive outside Playwright cleanup, never overwrite and
   const summary = join(root, 'actions-summary.md')
   const write = (directory) =>
     writeE2EReport(
-      { lane: 'ui', cases: [{ status: 'failed' }] },
+      { lane: 'golden', cases: [{ status: 'failed' }] },
       {
         directory,
-        basename: 'ui-summary',
+        basename: 'golden-summary',
         workspace: root,
         summary,
         artifactName: 'e2e-darwin-arm64',
-        markdown: (report) => `# UI failure\n${report.reportFiles.localDirectory}\n`,
+        markdown: (report) => `# Golden failure\n${report.reportFiles.localDirectory}\n`,
       },
     )
   const first = await write(join(root, 'test-results'))
@@ -50,12 +50,12 @@ await test('report pairs survive outside Playwright cleanup, never overwrite and
   const second = await write(join(root, 'test-results'))
   assert.notEqual(first.directory, second.directory)
   assert.deepEqual(
-    JSON.parse(await readFile(join(first.directory, 'ui-summary.json'), 'utf8')).cases,
+    JSON.parse(await readFile(join(first.directory, 'golden-summary.json'), 'utf8')).cases,
     [{ status: 'failed' }],
   )
-  const original = await readFile(join(second.directory, 'ui-summary.json'), 'utf8')
+  const original = await readFile(join(second.directory, 'golden-summary.json'), 'utf8')
   await assert.rejects(write(join(root, 'test-results')), { code: 'EEXIST' })
-  assert.equal(await readFile(join(second.directory, 'ui-summary.json'), 'utf8'), original)
+  assert.equal(await readFile(join(second.directory, 'golden-summary.json'), 'utf8'), original)
   assert.equal((await readdir(join(root, '.pact-data/e2e-reports'))).length, 2)
   assert((await readFile(summary, 'utf8')).includes(first.report.reportFiles.localDirectory))
   assert.equal(first.report.reportFiles.artifactRetentionDays, 14)

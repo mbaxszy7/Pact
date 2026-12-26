@@ -1,5 +1,11 @@
+import { projectAssistantDisplayText } from '@pact/contracts'
+
 import { AgentExecutionError } from './agent-execution-error'
-import { NativeWorkingMemory } from './native-working-memory'
+import {
+  NativeWorkingMemory,
+  type NativeMemoryAllocator,
+  type NativeMemoryReservation,
+} from './native-working-memory'
 
 const MAX_ANSWER_ITEMS = 128
 const MAX_ANSWER_ITEM_ID_BYTES = 512
@@ -8,6 +14,12 @@ const ENCODED_SEPARATOR_BYTES = Buffer.byteLength(JSON.stringify('\n\n'), 'utf8'
 interface AnswerItem {
   text: string
   encodedBytes: number
+  completed: boolean
+}
+
+export interface AnswerSnapshot {
+  readonly text: string
+  readonly finalSegmentOffset?: number | undefined
 }
 
 /** Merges bounded provider-native assistant items into Pact's one logical visible answer. */
@@ -18,15 +30,19 @@ export class AgentAnswerAssembler {
   private encodedTextBytes = 0
   private nonemptyItems = 0
   private chars = 0
-  private readonly working = new NativeWorkingMemory().reserve(0)
-  private lastSnapshot: string | undefined
+  private readonly working: NativeMemoryReservation
+  private lastSnapshot: AnswerSnapshot | undefined
 
-  constructor(runId: string) {
+  constructor(runId: string, memory: NativeMemoryAllocator = new NativeWorkingMemory()) {
     this.outputId = `${runId}:assistant`
+    this.working = memory.reserve(0)
   }
 
   append(itemId: string, text: string): string {
     const previous = this.items.get(itemId)
+    // An owned background observer can receive authoritative completion before
+    // the foreground drains older deltas from the same native FIFO.
+    if (previous?.completed) return ''
     if (!previous && text.length === 0) return ''
     if (!previous) this.assertNewItem(itemId)
     const previousText = previous?.text ?? ''
@@ -47,14 +63,15 @@ export class AgentAnswerAssembler {
     const nextText = `${previousText}${text}`
     this.assertTotal(previous, nextText, nextBytes)
     if (!previous) this.itemOrder.push(itemId)
-    this.items.set(itemId, { text: nextText, encodedBytes: nextBytes })
+    this.items.set(itemId, { text: nextText, encodedBytes: nextBytes, completed: false })
     const separator = !previousText && text && this.hasEarlierText(itemId) ? '\n\n' : ''
     return `${separator}${text}`
   }
 
-  complete(itemId: string, text: string): string | undefined {
+  /** Retain authoritative bytes without claiming the foreground displayed them. */
+  capture(itemId: string, text: string): void {
     const previous = this.items.get(itemId)
-    if (!previous && text.length === 0) return undefined
+    if (!previous && text.length === 0) return
     if (!previous) this.assertNewItem(itemId)
     const nextBytes = AgentAnswerAssembler.encodedBytes(text)
     this.admit(
@@ -63,31 +80,44 @@ export class AgentAnswerAssembler {
     )
     this.assertTotal(previous, text, nextBytes)
     if (!previous) this.itemOrder.push(itemId)
-    this.items.set(itemId, { text, encodedBytes: nextBytes })
-    const snapshot = this.text
-    if (snapshot === this.lastSnapshot) return undefined
+    this.items.set(itemId, { text, encodedBytes: nextBytes, completed: true })
+  }
+
+  complete(itemId: string, text: string): AnswerSnapshot | undefined {
+    if (!this.items.has(itemId) && text.length === 0) return undefined
+    this.capture(itemId, text)
+    return this.publishSnapshot()
+  }
+
+  finalize(): AnswerSnapshot | undefined {
+    return this.nonemptyItems ? this.publishSnapshot() : undefined
+  }
+
+  private publishSnapshot(): AnswerSnapshot | undefined {
+    const snapshot = this.snapshot
+    if (
+      snapshot.text === this.lastSnapshot?.text &&
+      snapshot.finalSegmentOffset === this.lastSnapshot.finalSegmentOffset
+    )
+      return undefined
     this.lastSnapshot = snapshot
     return snapshot
   }
 
-  finalize(): string | undefined {
-    const snapshot = this.text
-    if (!snapshot || snapshot === this.lastSnapshot) return undefined
-    this.lastSnapshot = snapshot
-    return snapshot
-  }
-
-  /** A formal final answer supersedes interim assistant commentary. */
-  replace(text: string): string {
-    this.admit(text.length, AgentAnswerAssembler.encodedBytes(text))
-    this.items.clear()
-    this.itemOrder.length = 0
-    this.encodedTextBytes = 0
-    this.nonemptyItems = 0
-    this.chars = 0
-    this.lastSnapshot = undefined
-    this.complete(this.outputId, text)
-    return text
+  get snapshot(): AnswerSnapshot {
+    const text = this.text
+    // Walk native items, since a blank line can also occur inside a single item.
+    let end = text.length
+    for (let i = this.itemOrder.length - 1; i >= 0; i--) {
+      const item = this.items.get(this.itemOrder[i]!)!.text
+      if (!item) continue
+      const start = end - item.length
+      if (projectAssistantDisplayText(item.trim(), { audience: 'delegated' }).trim()) {
+        return Object.freeze({ text, finalSegmentOffset: start })
+      }
+      end = start - 2
+    }
+    return Object.freeze({ text })
   }
 
   get text(): string {

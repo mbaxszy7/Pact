@@ -3,10 +3,17 @@ import { randomUUID } from 'node:crypto'
 import { lstat, open, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import type { ConversationSnapshot, DesktopBridge } from '../../packages/contracts/src/index.js'
+import type {
+  AgentModelCatalog,
+  AgentModelOption,
+  ConversationSnapshot,
+  DesktopBridge,
+  RuntimeAgentId,
+} from '../../packages/contracts/src/index.js'
 
 import { diagnosticRecordSchema } from '../../packages/contracts/src/diagnostics.js'
 import { quitPact, recordQuitFailure } from './native-quit.js'
+import { DEFAULT_REAL_AGY_MODEL } from './provider-environment.js'
 import { ReadonlyFixtureDatabase } from './readonly-fixture-database.js'
 import { resolveRealConfiguredModel } from './real-model-selection.js'
 import {
@@ -62,12 +69,16 @@ export interface RealWorkspace {
   projectId: string
   projectDirectory: string
   sessionId: string
+  activePair?: readonly [RuntimeAgentId, RuntimeAgentId]
+  readyAgents?: readonly RuntimeAgentId[]
+  strictInitialReadiness?: boolean
 }
 
-/** Observe the same readiness state that actually gates the Composer; allow one explicit UI Retry. */
+/** Observe the same readiness state that actually gates the Composer; allow one explicit UI Retry unless strict. */
 export async function waitForWindowsRuntimeReady(
   page: Page,
   fixture: RuntimeFixture,
+  options: { strictInitialReadiness?: boolean } = {},
 ): Promise<void> {
   const deadline = Date.now() + 30_000
   const remaining = (): number => Math.max(1, deadline - Date.now())
@@ -76,6 +87,9 @@ export async function waitForWindowsRuntimeReady(
   await enabled.or(notice).first().waitFor({ state: 'visible', timeout: remaining() })
   if (!(await enabled.count())) {
     const original = fixture.redactDiagnostic(await notice.innerText())
+    if (options.strictInitialReadiness) {
+      throw new Error(`Runtime preparation remained unavailable on strict startup: ${original}`)
+    }
     const path = test.info().outputPath('windows-initial-readiness.json')
     await writeFile(path, JSON.stringify({ initialNotice: original }))
     await test.info().attach('windows-initial-readiness', { path, contentType: 'application/json' })
@@ -91,34 +105,66 @@ export async function waitForWindowsRuntimeReady(
   await expect(notice).toHaveCount(0, { timeout: remaining() })
 }
 
+async function waitForAgentsReady(page: Page, agents: readonly RuntimeAgentId[]): Promise<void> {
+  await expect
+    .poll(
+      async () =>
+        page.evaluate(async (expected) => {
+          const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+          const state = await bridge.getRuntimePreparation()
+          return state.ok
+            ? expected.map(
+                (id) => state.value.agents.find((agent) => agent.agentId === id)?.state ?? null,
+              )
+            : []
+        }, agents),
+      { timeout: 30_000 },
+    )
+    .toEqual(agents.map(() => 'ready'))
+}
+
 export async function launchRealWorkspace(
   name: string,
-  options: Pick<RuntimeFixtureOptions, 'transportFault'> = {},
+  options: Pick<
+    RuntimeFixtureOptions,
+    'transportFault' | 'activePair' | 'providerProfile' | 'configuration'
+  > & {
+    readyAgents?: readonly RuntimeAgentId[]
+    strictInitialReadiness?: boolean
+  } = {},
 ): Promise<RealWorkspace> {
-  const fixture = await createRuntimeFixture({ mode: 'real', ...options })
+  const { strictInitialReadiness, readyAgents, ...fixtureOptions } = options
+  const expectedPair: readonly [RuntimeAgentId, RuntimeAgentId] = options.activePair ?? [
+    'claude',
+    'codex',
+  ]
+  const expectedReadyAgents: readonly RuntimeAgentId[] = readyAgents ?? expectedPair
+  const inferredProfile =
+    fixtureOptions.providerProfile ??
+    (expectedReadyAgents.includes('agy') && expectedReadyAgents.includes('claude')
+      ? 'all'
+      : undefined)
+  const fixture = await createRuntimeFixture({
+    mode: 'real',
+    ...fixtureOptions,
+    ...(inferredProfile ? { providerProfile: inferredProfile } : {}),
+  })
   try {
     const projectDirectory = await fixture.createProjectDirectory(name)
     const app = await fixture.launch()
     const page = await app.firstWindow()
-    if (process.platform === 'win32') await waitForWindowsRuntimeReady(page, fixture)
-    else
-      await expect
-        .poll(
-          async () =>
-            page.evaluate(async () => {
-              const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
-              const state = await bridge.getRuntimePreparation()
-              return state.ok ? state.value.agents.map((agent) => agent.state) : []
-            }),
-          { timeout: 30_000 },
-        )
-        .toEqual(['ready', 'ready'])
+    await waitForWindowsRuntimeReady(
+      page,
+      fixture,
+      strictInitialReadiness ? { strictInitialReadiness: true } : {},
+    )
+    await waitForAgentsReady(page, expectedReadyAgents)
     await app.evaluate(({ dialog }, path) => {
       Reflect.set(dialog, 'showOpenDialog', async () => ({ canceled: false, filePaths: [path] }))
     }, projectDirectory)
     await page.getByRole('button', { name: 'Add project', exact: true }).click()
     await expect(
-      page.getByRole('button', { name: `Rename Project ${name}`, exact: true }),
+      page.getByRole('button', { name: `Collapse Project ${name}`, exact: true }),
     ).toBeVisible()
     const projectId = await page.evaluate(async (selectedPath) => {
       const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
@@ -161,7 +207,17 @@ export async function launchRealWorkspace(
       return catalog.value.sessions[0]!.id
     }, projectId)
     await expect(page.getByRole('combobox', { name: 'Message' })).toBeEnabled({ timeout: 15_000 })
-    return { fixture, app, page, projectId, projectDirectory, sessionId }
+    return {
+      fixture,
+      app,
+      page,
+      projectId,
+      projectDirectory,
+      sessionId,
+      activePair: expectedPair,
+      readyAgents: expectedReadyAgents,
+      ...(strictInitialReadiness ? { strictInitialReadiness: true } : {}),
+    }
   } catch (error) {
     try {
       await fixture.dispose()
@@ -228,8 +284,11 @@ export async function selectRealSession(context: RealWorkspace, id: string): Pro
     if (++moves > 128 || Date.now() > deadline)
       throw new Error('Owned Session is unavailable in the paginated Catalog')
     const more = context.page
-      .locator(`[data-project-menu="${context.projectId}"]`)
-      .getByRole('button', { name: /^Load more Sessions in /u })
+      .locator(`[data-drop-project="${context.projectId}"][data-drop-group=""]`)
+      .getByRole('button', {
+        name: /^(?:Load more Sessions in |Refresh Sessions$|Load newer Sessions$)/u,
+      })
+      .first()
     // oxlint-disable-next-line no-await-in-loop -- Each real UI page must settle before the next Catalog action.
     if (await more.isVisible()) await more.click()
     else {
@@ -250,53 +309,174 @@ export async function selectRealSession(context: RealWorkspace, id: string): Pro
 export async function sendRealMessage(
   context: RealWorkspace,
   content: string,
-  route: 'primary' | 'all' | 'claude' | 'codex' = 'primary',
+  route: 'primary' | 'claude' | 'codex' | 'agy' | { roleSlug: string } = 'primary',
 ): Promise<void> {
   if (content.length > 100_000) throw new Error('Real message exceeds the product input bound')
   const composer = context.page.getByRole('combobox', { name: 'Message' })
   await expect(composer).toBeEnabled({ timeout: 20_000 })
-  if (route === 'primary') await composer.fill(content)
-  else {
-    await composer.fill('@' + route)
+  let targetSlug: string | undefined
+  if (typeof route === 'object') {
+    targetSlug = route.roleSlug
+  } else if (route !== 'primary') {
+    const selected = context.page.locator('[data-session-menu]:has(button[data-selected="true"])')
+    const activeSessionId =
+      (await selected.count()) === 1
+        ? ((await selected.getAttribute('data-session-menu')) ?? context.sessionId)
+        : context.sessionId
+    const resolved = await context.page.evaluate(
+      async ({ sessionId, wanted }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        const state = await bridge.getSessionSettings(sessionId)
+        if (!state.ok) return { kind: 'error' as const, message: state.error.message }
+        const settings = state.value.session.settings
+        if (settings.lead.agentId === wanted) return { kind: 'lead' as const }
+        const activeRoles = settings.roles.filter((role) => !role.retiredAt)
+        const role =
+          activeRoles.find((entry) => entry.agentId === wanted && entry.capability === 'write') ??
+          activeRoles.find((entry) => entry.agentId === wanted)
+        return role
+          ? { kind: 'role' as const, slug: role.slug }
+          : { kind: 'missing' as const, message: `No active role configured for ${wanted}` }
+      },
+      { sessionId: activeSessionId, wanted: route },
+    )
+    if (resolved.kind === 'error' || resolved.kind === 'missing') {
+      throw new Error(resolved.message)
+    }
+    if (resolved.kind === 'role') targetSlug = resolved.slug
+  }
+  if (!targetSlug) {
+    await composer.fill(content)
+  } else {
+    await composer.fill('@' + targetSlug)
     await context.page
       .getByRole('option', {
-        name: route === 'all' ? /^All/u : route === 'claude' ? /^Claude Code/u : /^Codex/u,
+        name: new RegExp(`@${targetSlug}(?:\\b|\\s|$)`, 'u'),
       })
+      .first()
       .click()
-    await expect.poll(() => composer.textContent()).toBe('@' + route + ' ')
+    await expect.poll(() => composer.textContent()).toBe('@' + targetSlug + ' ')
     await context.page.evaluate(
       () => new Promise<void>((done) => requestAnimationFrame(() => done())),
     )
     await composer.press('End')
-    if (process.platform === 'win32' && /[\r\n]/u.test(content))
-      await context.page.keyboard.insertText(content)
+    if (/[\r\n]/u.test(content)) await context.page.keyboard.insertText(content)
     else await composer.pressSequentially(content)
   }
   await composer.press('Enter')
 }
 
+export async function ensureRealWritableRole(
+  ctx: RealWorkspace,
+  agentId: RuntimeAgentId,
+  slug = 'worker',
+  displayName = 'Worker',
+): Promise<void> {
+  const selected = ctx.page.locator('[data-session-menu]:has(button[data-selected="true"])')
+  const activeSessionId =
+    (await selected.count()) === 1
+      ? ((await selected.getAttribute('data-session-menu')) ?? ctx.sessionId)
+      : ctx.sessionId
+  const alreadyPresent = await ctx.page.evaluate(
+    async ({ sessionId, wantedAgentId, wantedSlug }) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const state = await bridge.getSessionSettings(sessionId)
+      if (!state.ok) return false
+      return state.value.session.settings.roles.some(
+        (role) =>
+          !role.retiredAt &&
+          role.slug === wantedSlug &&
+          role.agentId === wantedAgentId &&
+          role.capability === 'write',
+      )
+    },
+    { sessionId: activeSessionId, wantedAgentId: agentId, wantedSlug: slug },
+  )
+  if (alreadyPresent) return
+  const closeButton = ctx.page.getByRole('button', { name: 'Close Session settings', exact: true })
+  if ((await closeButton.count()) === 0) {
+    await ctx.page.getByRole('button', { name: 'Session settings', exact: true }).click()
+  }
+  const addRoleButton = ctx.page.getByRole('button', { name: 'Add role', exact: true })
+  await expect(addRoleButton).toBeVisible({ timeout: 30_000 })
+  await expect(addRoleButton).toBeEnabled({ timeout: 30_000 })
+  await addRoleButton.click()
+  await ctx.page.getByLabel('Display name').fill(displayName)
+  await ctx.page.getByLabel('@slug').fill(slug)
+  await ctx.page.getByLabel('Specialty').fill(`Persistent ${agentId} worker role`)
+  await ctx.page.getByRole('button', { name: 'Can edit files', exact: true }).click()
+  await ctx.page.getByLabel('Role Agent CLI').selectOption(agentId)
+  await ctx.page.getByRole('button', { name: 'Save role', exact: true }).click()
+  const saveChanges = ctx.page.getByRole('button', { name: 'Save changes', exact: true })
+  await expect(saveChanges).toBeEnabled({ timeout: 30_000 })
+  await saveChanges.click()
+  await expect(ctx.page.getByText('Up to date', { exact: true })).toBeVisible({ timeout: 30_000 })
+  await closeButton.click()
+  await expect(closeButton).toHaveCount(0)
+}
+
 /** Choose through the UI so Send observes the same committed Session revision. */
 export async function selectRealAskPermission(
   context: RealWorkspace,
-  agentId: 'claude' | 'codex',
+  agentId: RuntimeAgentId,
 ): Promise<void> {
-  const label = agentId === 'claude' ? 'Claude' : 'Codex'
-  const selected = context.page.getByRole('button', {
-    name: `${label} · Ask for approval`,
-    exact: true,
-  })
-  if (!(await selected.isVisible())) {
-    await context.page.getByRole('button', { name: new RegExp(`^${label} · `, 'u') }).click()
-    const menu = context.page.locator(`#permissions-${context.sessionId}-${agentId}`)
+  const selected = context.page.locator('[data-session-menu]:has(button[data-selected="true"])')
+  const activeSessionId =
+    (await selected.count()) === 1
+      ? ((await selected.getAttribute('data-session-menu')) ?? context.sessionId)
+      : context.sessionId
+  const trigger = context.page.locator(
+    `button[popovertarget="permissions-${activeSessionId}-${agentId}"]`,
+  )
+  await expect(trigger).toBeVisible()
+  const expectedAria = 'Lead permissions for the next task: Ask for approval'
+  if ((await trigger.getAttribute('aria-label')) !== expectedAria) {
+    await trigger.click()
+    const menu = context.page.locator(`#permissions-${activeSessionId}-${agentId}`)
     await menu.getByRole('button', { name: /^Ask for approval/u }).click()
     await expect(menu).toBeHidden()
   }
-  await expect(selected).toBeVisible()
+  await expect(trigger).toHaveAttribute('aria-label', expectedAria)
+}
+
+const PREFERRED_UNCONFIGURED_MODELS: Record<RuntimeAgentId, (entry: AgentModelOption) => boolean> =
+  {
+    codex: (entry) => entry.id === 'gpt-6-luna' || entry.resolvedModel === 'gpt-6-luna',
+    claude: (entry) =>
+      entry.id === 'claude-haiku-5-5' ||
+      Boolean(entry.resolvedModel?.startsWith('claude-haiku-5-5')),
+    agy: (entry) => entry.id === DEFAULT_REAL_AGY_MODEL,
+  }
+
+/** Resolve the configured model (or preferred cheap default when unconfigured) and low effort. */
+export function resolveRealModelAndEffortTarget(
+  agentId: RuntimeAgentId,
+  catalog: AgentModelCatalog,
+  configuredModel: string | null,
+  currentModel: string | null,
+): { model: AgentModelOption; effort: string | null } {
+  const model = configuredModel
+    ? resolveRealConfiguredModel(catalog, configuredModel, currentModel)
+    : (() => {
+        if (catalog.status !== 'available' || catalog.models.length === 0) {
+          throw new Error(`Available CLI catalog is required for ${agentId}`)
+        }
+        return (
+          catalog.models.find(PREFERRED_UNCONFIGURED_MODELS[agentId]) ??
+          catalog.models.find((entry) => entry.id === currentModel) ??
+          catalog.models[0]!
+        )
+      })()
+  const effort = model.supportedEfforts.includes('low')
+    ? 'low'
+    : (model.supportedEfforts[0] ?? null)
+  return { model, effort }
 }
 
 export async function selectRealConfiguredEffort(
   ctx: RealWorkspace,
-  agentIds: readonly ('claude' | 'codex')[] = ['claude', 'codex'],
+  agentIds: readonly RuntimeAgentId[] = ['claude', 'codex'],
+  primaryAgentId?: RuntimeAgentId,
 ): Promise<void> {
   if (agentIds.length < 1 || agentIds.length > 2 || new Set(agentIds).size !== agentIds.length)
     throw new Error('Real effort selection requires one or two unique Agents')
@@ -307,19 +487,31 @@ export async function selectRealConfiguredEffort(
   }, ctx.sessionId)
   if (!state.ok) throw new Error('Actual Session settings are unavailable')
   const previous = state.value.session.settings,
-    agents = { ...previous.agents },
     models = ctx.fixture.readConfigurationModels()
+  const nextLeadAgentId = primaryAgentId ?? previous.lead.agentId
+  const counterpartAgentId =
+    primaryAgentId && agentIds.length === 2
+      ? agentIds.find((candidate) => candidate !== nextLeadAgentId)
+      : undefined
+  const selections = new Map<RuntimeAgentId, { model: string; effort: string | null }>()
   for (const agent of agentIds) {
-    const model = resolveRealConfiguredModel(
-      state.value.modelCatalogs[agent],
-      models[agent],
-      agents[agent].model,
+    const catalog = state.value.modelCatalogs[agent]
+    if (!catalog) throw new Error(`Missing model catalog for ${agent}`)
+    const configuredModel =
+      agent === 'claude' ? models.claude : agent === 'codex' ? models.codex : (models.agy ?? null)
+    const currentModel =
+      previous.lead.agentId === agent
+        ? previous.lead.model
+        : (previous.roles.find((role) => role.agentId === agent)?.model ?? null)
+    const { model, effort } = resolveRealModelAndEffortTarget(
+      agent,
+      catalog,
+      configuredModel,
+      currentModel,
     )
-    agents[agent] = {
-      model: model.id,
-      effort: model.supportedEfforts.includes('low') ? 'low' : (model.supportedEfforts[0] ?? null),
-    }
+    selections.set(agent, { model: model.id, effort })
   }
+  const leadSelection = selections.get(nextLeadAgentId)
   const saved = await ctx.page.evaluate(
     async ({ sessionId, settings }) => {
       const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
@@ -331,12 +523,50 @@ export async function selectRealConfiguredEffort(
     {
       sessionId: ctx.sessionId,
       settings: {
-        primaryAgentId: previous.primaryAgentId,
-        agents,
-        maxDiscussionRounds: previous.maxDiscussionRounds,
-        runningMessagePolicy: previous.runningMessagePolicy,
-        maxReviewCycles: previous.maxReviewCycles,
-        maxRepairAttempts: previous.maxRepairAttempts,
+        lead: {
+          ...previous.lead,
+          agentId: nextLeadAgentId,
+          ...(leadSelection ? { model: leadSelection.model, effort: leadSelection.effort } : {}),
+        },
+        roles: previous.roles
+          .filter((role) => !role.retiredAt)
+          .map((role) => {
+            const nextRoleAgentId =
+              role.isBuiltin && counterpartAgentId ? counterpartAgentId : role.agentId
+            const roleSelection = selections.get(nextRoleAgentId)
+            const next: {
+              id: string
+              slug: string
+              isBuiltin: boolean
+              displayName: string
+              specialty: string
+              capability: typeof role.capability
+              writeScope?: typeof role.writeScope
+              agentId: typeof role.agentId
+              model: string | null
+              effort: string | null
+              speed?: typeof role.speed
+              instructions: string
+              position: number
+              definitionRevision: number
+            } = {
+              id: role.id,
+              slug: role.slug,
+              isBuiltin: role.isBuiltin,
+              displayName: role.displayName,
+              specialty: role.specialty,
+              capability: role.capability,
+              agentId: nextRoleAgentId,
+              model: roleSelection ? roleSelection.model : role.model,
+              effort: roleSelection ? roleSelection.effort : role.effort,
+              instructions: role.instructions,
+              position: role.position,
+              definitionRevision: role.definitionRevision,
+            }
+            if (role.writeScope !== undefined) next.writeScope = role.writeScope
+            if (role.speed !== undefined) next.speed = role.speed
+            return next
+          }),
       },
     },
   )
@@ -462,6 +692,15 @@ export async function restartRealWorkspace(context: RealWorkspace): Promise<void
   await quitPact(context.app)
   context.app = await context.fixture.launch()
   context.page = await context.app.firstWindow()
+  await waitForWindowsRuntimeReady(
+    context.page,
+    context.fixture,
+    context.strictInitialReadiness ? { strictInitialReadiness: true } : {},
+  )
+  await waitForAgentsReady(
+    context.page,
+    context.readyAgents ?? context.activePair ?? ['codex', 'claude'],
+  )
   await selectRealSession(context, context.sessionId)
 }
 
