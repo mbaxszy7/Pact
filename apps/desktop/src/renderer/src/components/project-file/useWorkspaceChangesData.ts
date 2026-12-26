@@ -269,7 +269,10 @@ export function useChangedFilesList({
   sessionId,
   changeSetId,
   revision,
-}: Pick<WorkspaceChangesPanelState, 'sessionId' | 'changeSetId' | 'revision'>): {
+  workspaceGeneration,
+}: Pick<WorkspaceChangesPanelState, 'sessionId' | 'changeSetId' | 'revision'> & {
+  workspaceGeneration?: number | undefined
+}): {
   changeSet?: WorkspaceChangeSet | undefined
   loadedRevision?: number | undefined
   files: WorkspaceFileChange[]
@@ -303,7 +306,13 @@ export function useChangedFilesList({
   const loadMoreRequestSeqRef = useRef(0)
   const activeLoadMoreRef = useRef<ActiveLoadMoreRequest | undefined>(undefined)
   const pendingRetryRef = useRef<string | undefined>(undefined)
-  const listKey = JSON.stringify([sessionId, changeSetId, revision ?? 0, refreshCount])
+  const listKey = JSON.stringify([
+    sessionId,
+    changeSetId,
+    revision ?? 0,
+    workspaceGeneration ?? 0,
+    refreshCount,
+  ])
   const listKeyRef = useRef(listKey)
 
   useEffect(() => {

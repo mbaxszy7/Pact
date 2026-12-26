@@ -43,7 +43,7 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
-import { liveSessions } from '../live-predicates.js'
+import { liveSessions, workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentEventJournal,
   agentRuns,
@@ -1097,6 +1097,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         collaborationKind: input.collaboration?.kind,
         collaborationStage: input.collaboration?.stage,
         sessionId: input.sessionId,
+        workspaceGeneration: workspaceGenerationFor(input.sessionId),
         userMessageId,
         agentId: input.agentId,
         roleId: runRoleId,
@@ -1635,6 +1636,7 @@ export function beginRoutedContinuation(
       .values({
         id: runId,
         sessionId: input.sessionId,
+        workspaceGeneration: workspaceGenerationFor(input.sessionId),
         userMessageId: input.userMessageId,
         agentId: input.agentId,
         roleId: continuationRoleId,
@@ -1914,6 +1916,8 @@ export function recordWorkspaceChanges(
     if (!stored) throw new Error('Workspace changes do not exist.')
     const authoritative = buildWorkspaceChangeSetSummary(transaction, stored)
     const expected: Record<string, unknown> = { ...authoritative }
+    if (parsed.workspaceGeneration === undefined && stored.workspaceGeneration === 0)
+      delete expected['workspaceGeneration']
     if (parsed.countsAvailable === undefined) delete expected['countsAvailable']
     if (parsed.undoableFileCount === undefined) delete expected['undoableFileCount']
     if (parsed.preCheckpointId === undefined) delete expected['preCheckpointId']

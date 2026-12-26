@@ -450,6 +450,8 @@ export const enConversationCatalog = {
   'conversation.changes_card.recover_first': 'Recover files before Undo.',
   'conversation.changes_card.wait_current_op': 'Wait for the current operation to finish.',
   'conversation.changes_card.undo_unavailable_desc': 'Undo is unavailable for these changes.',
+  'conversation.changes_card.earlier_workspace_readonly':
+    'Changes from an earlier workspace are read-only.',
   'conversation.changes_card.undo_unavailable_aria': 'Undo unavailable',
   'conversation.changes_card.undoing': 'Undoing',
   'conversation.changes_card.undo_partial': 'Undo ({undoable}/{total})',
@@ -845,6 +847,11 @@ export const enConversationCatalog = {
   'conversation.project_menu.base_prefix': 'Base: {base}',
   'conversation.project_menu.session_workspace': 'Session workspace',
   'conversation.project_menu.editable_until_first': 'Editable until 1st message',
+  'conversation.project_menu.context_carries_over': 'Context carries over',
+  'conversation.project_menu.blocked_active_work':
+    'Finish active work before switching to an isolated worktree.',
+  'conversation.project_menu.blocked_collaboration_task':
+    'Finish or cancel the active Plan/Review task before switching to an isolated worktree.',
   'conversation.project_menu.new_worktree': 'New isolated worktree',
   'conversation.project_menu.base_branch_aria': 'Worktree base branch',
   'conversation.project_menu.base_head': 'Base: HEAD',
@@ -869,6 +876,37 @@ export const enConversationCatalog = {
   'conversation.project_menu.current_branch': 'Current branch',
   'conversation.project_menu.no_branch': 'No branch is checked out.',
   'conversation.project_menu.refreshing': 'Refreshing…',
+
+  // WorktreePromoteDirtyModal
+  'conversation.promote_dirty.title': 'Main directory has uncommitted changes',
+  'conversation.promote_dirty.subtitle': 'Detected {summary} in the current project directory.',
+  'conversation.promote_dirty.count_staged': '{count} staged',
+  'conversation.promote_dirty.count_unstaged': '{count} modified',
+  'conversation.promote_dirty.count_untracked': '{count} untracked',
+  'conversation.promote_dirty.count_total': {
+    one: '{count} changed file',
+    other: '{count} changed files',
+  },
+  'conversation.promote_dirty.recommended': 'Recommended',
+  'conversation.promote_dirty.option_copy_title': 'Bring current changes over',
+  'conversation.promote_dirty.option_copy_desc':
+    'Copies your current staged, unstaged, and untracked changes into the new worktree while keeping the main directory untouched.',
+  'conversation.promote_dirty.option_clean_title': 'Start clean from HEAD',
+  'conversation.promote_dirty.option_clean_desc':
+    'Leaves current changes in the main directory untouched and starts the worktree clean.',
+  'conversation.promote_dirty.blocked_different_base':
+    'Unavailable because the target base branch differs from the main directory HEAD.',
+  'conversation.promote_dirty.blocked_unmerged':
+    'Unavailable while the main directory has unresolved merge conflicts.',
+  'conversation.promote_dirty.blocked_submodule':
+    'Unavailable while a Git submodule in the main directory has uncommitted changes.',
+  'conversation.promote_dirty.blocked_reuse_dirty':
+    'Unavailable because the preserved worktree already has uncommitted changes.',
+  'conversation.promote_dirty.blocked_unborn':
+    'Unavailable before the repository has an initial commit.',
+  'conversation.promote_dirty.confirm': 'Switch to worktree',
+  'conversation.promote_dirty.inspect_failed':
+    'Couldn’t check uncommitted changes in the main directory. Try again.',
 
   // CollaborationActionBar & CollaborationReview
   'conversation.collab.action_internal_error':
@@ -1531,6 +1569,14 @@ export const enConversationCatalog = {
   'conversation.session_control.verb.send': 'Sent to',
   'conversation.session_control.verb.create': 'Created session',
   'conversation.session_control.verb.organize': 'Organized',
+  'conversation.session_control.verb.enter_worktree': 'Switched to worktree',
+  'conversation.session_control.enter_worktree_base': 'from {base}',
+  'conversation.session_control.enter_worktree_copied': {
+    one: '{count} change carried over',
+    other: '{count} changes carried over',
+  },
+  'conversation.session_control.detail.enter_worktree_context':
+    'Conversation context carries over automatically.',
   'conversation.session_control.status.paused': 'Waiting for review',
   'conversation.session_control.worktree_branch': 'Worktree · {branch}',
   'conversation.session_control.worktree_attached': 'Worktree',
@@ -1687,6 +1733,10 @@ export const enConversationCatalog = {
     'Background task stopped. Resume when ready, or edit or remove this message.',
   'conversation.queue.paused_execution_incomplete':
     'The previous run did not complete normally. Resume when ready, or edit or remove this message.',
+  'conversation.queue.paused_worktree_switch_failed':
+    'Worktree switch failed. Check the workspace before resuming, or edit or remove this message.',
+  'conversation.queue.paused_worktree_switch_cancelled':
+    'The scheduled worktree switch was cancelled. Check the workspace before resuming, or edit or remove this message.',
   'conversation.queue.waiting_after_background':
     'Queued · sends automatically after background work finishes',
   'conversation.queue.stopping_background_to_send': 'Stopping background work…',

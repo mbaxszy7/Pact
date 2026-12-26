@@ -64,6 +64,7 @@ import {
   collaborationReviewMode,
   collaborationSourceToolDescription,
 } from './collaboration-prompt'
+import { codexWorktreeCatalog, invokeEnterWorktree } from './enter-worktree-mcp'
 import {
   reportSourceFailure,
   sourceFailureFacts,
@@ -1253,7 +1254,7 @@ export class PactPeerToolServer {
           turn.requireNativeTurnRoot &&
           turn.sessionControl?.canProposeLeadHandoff === true,
         )
-        const allowCreateOrMessageListing = Boolean(
+        const writePort =
           isMainLeadEndpoint &&
           turn &&
           turn.serverTier === PACT_MCP_SERVER_NAMES.lead &&
@@ -1261,20 +1262,11 @@ export class PactPeerToolServer {
           turn.roleId === LEAD_ROLE_ID &&
           turn.subagentDepth === 0 &&
           !turn.delegationId &&
-          turn.requireNativeTurnRoot &&
-          turn.sessionControl?.canCreateOrMessage === true,
-        )
-        const allowOrganizeListing = Boolean(
-          isMainLeadEndpoint &&
-          turn &&
-          turn.serverTier === PACT_MCP_SERVER_NAMES.lead &&
-          !turn.sideChat &&
-          turn.roleId === LEAD_ROLE_ID &&
-          turn.subagentDepth === 0 &&
-          !turn.delegationId &&
-          turn.requireNativeTurnRoot &&
-          turn.sessionControl?.canOrganize === true,
-        )
+          turn.requireNativeTurnRoot
+            ? turn.sessionControl
+            : undefined
+        const allowCreateOrMessageListing = writePort?.canCreateOrMessage === true
+        const allowOrganizeListing = writePort?.canOrganize === true
         const allowInputResultListing = Boolean(
           (isMainLeadEndpoint || isReviewEndpoint) &&
           this.collaboration &&
@@ -1478,6 +1470,7 @@ export class PactPeerToolServer {
                 },
               ]
             : []),
+          ...codexWorktreeCatalog(allowSessionControlWriteCatalog, writePort),
           ...(allowSessionControlWriteCatalog
             ? [
                 {
@@ -2245,6 +2238,7 @@ export class PactPeerToolServer {
         }
         if (
           (typeof name === 'string' && isTaskTool(name)) ||
+          name === 'enter_worktree' ||
           name === 'create_session' ||
           name === 'send_session_message' ||
           name === 'organize_session'
@@ -2308,6 +2302,17 @@ export class PactPeerToolServer {
           const nativeCallId = canonicalizeSessionControlCallId(
             `codex:${turn.nativeRoot?.turnId ?? turn.receipt}:${rawMetaCallId.trim()}`,
           )
+          if (name === 'enter_worktree')
+            return {
+              jsonrpc: '2.0',
+              id: request.id,
+              result: await invokeEnterWorktree(
+                turn.sessionControl,
+                args,
+                nativeCallId,
+                requestSignal,
+              ),
+            }
           if (isTaskTool(name))
             return {
               jsonrpc: '2.0',

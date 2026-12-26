@@ -1079,4 +1079,157 @@ describe('Wave 4 performance & lifecycle invariants (Shard 1)', () => {
       await scopedReader.dispose()
     }
   })
+
+  it('denies ancestor-Project relative preview of another project managed worktree for both files and images', async () => {
+    // Simulate a Project opened at an ancestor directory (e.g. %USERPROFILE%) containing pact-wt/p/w<8hex>
+    const managedRoot = join(workspaceDir, 'pact-wt', 'p')
+    const ownWtDir = join(managedRoot, 'waaaa1111')
+    const otherWtDir = join(managedRoot, 'wbbbb2222')
+    await fs.mkdir(ownWtDir, { recursive: true })
+    await fs.mkdir(otherWtDir, { recursive: true })
+
+    await fs.writeFile(join(workspaceDir, 'normal.txt'), 'home readme\n')
+    await fs.writeFile(join(ownWtDir, 'own.ts'), 'export const own = 1\n')
+    await fs.writeFile(join(otherWtDir, 'other-secret.ts'), 'export const secret = 2\n')
+    await fs.writeFile(join(otherWtDir, 'other-secret.png'), ONE_PIXEL_PNG)
+    await fs.writeFile(join(ownWtDir, 'own.png'), ONE_PIXEL_PNG)
+
+    const canonicalManagedRoot = await fs.realpath(managedRoot)
+    const canonicalOwnWtDir = await fs.realpath(ownWtDir)
+    const resolveRoot = () => ({
+      projectId,
+      projectRoot: workspaceDir,
+      effectiveCwd: workspaceDir,
+      worktreeId: null,
+      worktreeBranch: null,
+      isIsolatedWorktree: false,
+    })
+    const opts = {
+      listProjectWorktreePaths: () => [canonicalOwnWtDir],
+      listProjectWorktrees: () => [
+        { id: 'wt-own', canonicalPath: canonicalOwnWtDir, branchName: 'feat/own' },
+      ],
+      internalBlockedRoots: [internalPactDir, canonicalManagedRoot],
+      isManagedWorktreePath: (candidate: string) =>
+        resolve(candidate) === canonicalManagedRoot ||
+        resolve(candidate).startsWith(`${canonicalManagedRoot}/`) ||
+        resolve(candidate).startsWith(`${canonicalManagedRoot}\\`),
+    }
+    const ancestorFileReader = new ProjectFileReader(
+      database.sessionRepository,
+      database.projectCatalogRepository,
+      runDirectoryWorker,
+      resolveRoot,
+      opts,
+    )
+    const ancestorImageReader = new ProjectImageReader(
+      database.sessionRepository,
+      database.projectCatalogRepository,
+      runDirectoryWorker,
+      resolveRoot,
+      opts,
+    )
+    try {
+      // Normal ancestor file -> allowed
+      const normal = await ancestorFileReader.read({ sessionId, path: 'normal.txt' })
+      expect(normal.ok).toBe(true)
+
+      // Another project's managed worktree reached via relative path -> DENIED (both file & image)
+      const blockedFile = await ancestorFileReader.read({
+        sessionId,
+        path: 'pact-wt/p/wbbbb2222/other-secret.ts',
+      })
+      expect(blockedFile).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+      const blockedImg = await ancestorImageReader.read({
+        sessionId,
+        path: 'pact-wt/p/wbbbb2222/other-secret.png',
+      })
+      expect(blockedImg).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+      // Same-project registered worktree -> allowed (both file & image)
+      const ownFile = await ancestorFileReader.read({
+        sessionId,
+        path: 'pact-wt/p/waaaa1111/own.ts',
+      })
+      expect(ownFile.ok).toBe(true)
+
+      const ownImg = await ancestorImageReader.read({
+        sessionId,
+        path: 'pact-wt/p/waaaa1111/own.png',
+      })
+      expect(ownImg.ok).toBe(true)
+
+      // Ancestor Project with BOTH isManagedWorktreePath AND internalBlockedRoots wired MUST still deny
+      // Pact internal storage (workspace-versions, backups, pact.sqlite) locally & remotely (text + image)
+      const internalStorageDir = join(workspaceDir, 'AppData', 'Roaming', 'Pact')
+      const internalImagesDir = join(internalStorageDir, 'workspace-versions', 'images')
+      const internalBackupsDir = join(internalStorageDir, 'backups')
+      await fs.mkdir(internalImagesDir, { recursive: true })
+      await fs.mkdir(internalBackupsDir, { recursive: true })
+      await fs.writeFile(join(internalStorageDir, 'pact.sqlite'), 'sqlite-bytes')
+      await fs.writeFile(join(internalBackupsDir, 'backup.json'), '{"secret":true}')
+      await fs.writeFile(join(internalImagesDir, 'conv.png'), ONE_PIXEL_PNG)
+      const symlinkToInternal = join(workspaceDir, 'sneaky-link.json')
+      await fs.symlink(join(internalBackupsDir, 'backup.json'), symlinkToInternal)
+
+      const fullOpts = {
+        ...opts,
+        internalBlockedRoots: [
+          internalPactDir,
+          join(internalStorageDir, 'workspace-versions'),
+          internalBackupsDir,
+          canonicalManagedRoot,
+        ],
+      }
+      const fullFileReader = new ProjectFileReader(
+        database.sessionRepository,
+        database.projectCatalogRepository,
+        runDirectoryWorker,
+        resolveRoot,
+        fullOpts,
+      )
+      const fullImageReader = new ProjectImageReader(
+        database.sessionRepository,
+        database.projectCatalogRepository,
+        runDirectoryWorker,
+        resolveRoot,
+        fullOpts,
+      )
+      try {
+        expect(
+          await fullFileReader.read({
+            sessionId,
+            path: 'AppData/Roaming/Pact/pact.sqlite',
+          }),
+        ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+        expect(
+          await fullFileReader.read({
+            sessionId,
+            path: 'AppData/Roaming/Pact/backups/backup.json',
+            workspaceOnly: true,
+          }),
+        ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+        expect(
+          await fullFileReader.read({
+            sessionId,
+            path: symlinkToInternal,
+            workspaceOnly: false,
+          }),
+        ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+        expect(
+          await fullImageReader.read(
+            { sessionId, path: 'AppData/Roaming/Pact/workspace-versions/images/conv.png' },
+            { remoteRestricted: true },
+          ),
+        ).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+      } finally {
+        await fullFileReader.dispose()
+        await fullImageReader.dispose()
+      }
+    } finally {
+      await ancestorFileReader.dispose()
+      await ancestorImageReader.dispose()
+    }
+  })
 })

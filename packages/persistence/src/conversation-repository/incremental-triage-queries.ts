@@ -21,6 +21,7 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
   sessionSettingsRevisions,
@@ -337,6 +338,7 @@ export class IncrementalTriageQueries {
         .values({
           id,
           sessionId,
+          workspaceGeneration: workspaceGenerationFor(sessionId),
           userMessageId: parent.userMessageId,
           agentId: cfg.leadAgentId,
           roleId: 'lead',
@@ -578,6 +580,7 @@ export class IncrementalTriageQueries {
       .values({
         id: row.id,
         sessionId: row.sessionId,
+        workspaceGeneration: workspaceGenerationFor(row.sessionId),
         userMessageId: parent.userMessageId,
         agentId: parent.agentId,
         roleId: 'lead',

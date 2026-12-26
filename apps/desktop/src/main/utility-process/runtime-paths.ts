@@ -21,6 +21,7 @@ export interface RuntimePaths {
   migrationsFolder: string
   workspaceStorageRoot: string
   worktreesRoot?: string
+  worktreesRootCandidates?: string[]
   simulateAppearanceWriteFailure?: boolean
 }
 
@@ -68,14 +69,23 @@ function canonicalizeWithExistingAncestor(targetPath: string): string {
   }
 }
 
-function isValidWindowsLocalAppData(raw: string | undefined): string | undefined {
+function validatedWindowsDirectory(raw: string | undefined): string | undefined {
   const trimmed = raw?.trim()
-  if (!trimmed || !WINDOWS_LOCAL_DRIVE_PATH_RE.test(trimmed)) return undefined
+  if (!trimmed || raw !== trimmed || !WINDOWS_LOCAL_DRIVE_PATH_RE.test(trimmed)) return undefined
   for (let i = 0; i < trimmed.length; i += 1) {
     if (trimmed.charCodeAt(i) < 32) return undefined
   }
   const segments = trimmed.split(/[\\/]+/u)
-  if (segments.includes('..')) return undefined
+  if (
+    segments
+      .slice(1)
+      .some(
+        (part) =>
+          /[<>:"|?*]|[. ]$/u.test(part) ||
+          /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part),
+      )
+  )
+    return undefined
   const resolved = win32.resolve(trimmed)
   if (!WINDOWS_LOCAL_DRIVE_PATH_RE.test(resolved)) return undefined
   if (win32.parse(resolved).root.toLowerCase() === resolved.toLowerCase()) return undefined
@@ -94,6 +104,8 @@ function windowsPathsOverlap(left: string, right: string): boolean {
 export interface ResolveWindowsWorktreesRootOptions {
   readonly platform?: NodeJS.Platform
   readonly appData: string
+  readonly homeDir?: string | undefined
+  readonly identityKind?: ApplicationIdentity['kind'] | undefined
   readonly localAppDataEnv?: string | undefined
   readonly userData?: string | undefined
   readonly repositoryRootPath?: string | undefined
@@ -101,56 +113,69 @@ export interface ResolveWindowsWorktreesRootOptions {
   readonly isPackaged: boolean
 }
 
-/**
- * Computes a short Windows managed worktrees root (`<localBase>/pact-wt/<instanceTag>`) to avoid
- * `MAX_PATH` (260-char) failures in deep `node_modules` toolchains (`oxlint-tsgolint`, `pnpm`,
- * `esbuild`) while keeping `workspaceStorageRoot` untouched for historical objects/images.
- */
+// Main validates launch paths. Utility probes the ordered candidates before creating checkouts.
+export function resolveWindowsWorktreesRootCandidates(
+  options: ResolveWindowsWorktreesRootOptions,
+): string[] {
+  if ((options.platform ?? process.platform) !== 'win32') return []
+  const api = pathApiFor(options.appData)
+  const appData = api.resolve(options.appData)
+  const roaming = api.basename(appData).toLowerCase() === 'roaming'
+  const bases = roaming
+    ? [
+        validatedWindowsDirectory(options.homeDir),
+        validatedWindowsDirectory(options.localAppDataEnv),
+      ]
+    : [appData]
+
+  let tag: string
+  if (options.isPackaged) {
+    if (!options.userData || !options.executableDir) return []
+    const profile = canonicalizeWithExistingAncestor(options.userData).toLowerCase()
+    const standard = api.join(appData, 'Pact')
+    tag =
+      roaming &&
+      options.identityKind === 'production-ci' &&
+      pathApiFor(options.userData).resolve(options.userData).toLowerCase() ===
+        standard.toLowerCase() &&
+      profile === api.join(canonicalizeWithExistingAncestor(appData), 'Pact').toLowerCase()
+        ? 'p'
+        : `p-${createHash('sha256').update(profile).digest('hex').slice(0, 8)}`
+  } else {
+    const repo = canonicalizeWithExistingAncestor(options.repositoryRootPath ?? repositoryRoot)
+    tag = `d-${createHash('sha256').update(repo.toLowerCase()).digest('hex').slice(0, 8)}`
+  }
+  const candidates: string[] = []
+  for (const base of bases) {
+    if (!base) continue
+    const candidate = pathApiFor(base).join(base, 'pact-wt', tag)
+    const canonical = canonicalizeWithExistingAncestor(candidate)
+    if (candidate.length > 4096 || (roaming && !validatedWindowsDirectory(canonical))) continue
+    if (!roaming) {
+      const rel = api.relative(canonicalizeWithExistingAncestor(appData), canonical)
+      if (!rel || rel === '..' || rel.startsWith(`..${api.sep}`) || api.isAbsolute(rel)) continue
+    }
+    const exe = options.executableDir
+    if (
+      exe &&
+      [exe, canonicalizeWithExistingAncestor(exe)].some(
+        (dir) => windowsPathsOverlap(candidate, dir) || windowsPathsOverlap(canonical, dir),
+      )
+    )
+      continue
+    if (!candidates.some((path) => path.toLowerCase() === candidate.toLowerCase()))
+      candidates.push(candidate)
+  }
+  return candidates
+}
+
 export function resolveWindowsWorktreesRoot(
   options: ResolveWindowsWorktreesRootOptions,
 ): string | undefined {
-  if ((options.platform ?? process.platform) !== 'win32') return undefined
-  const appDataPathApi = pathApiFor(options.appData)
-  const resolvedAppData = appDataPathApi.resolve(options.appData)
-  let localBase: string
-  if (appDataPathApi.basename(resolvedAppData).toLowerCase() === 'roaming') {
-    const validatedLocal = isValidWindowsLocalAppData(options.localAppDataEnv)
-    if (!validatedLocal) return undefined
-    localBase = validatedLocal
-  } else {
-    localBase = resolvedAppData
-  }
-
-  let instanceTag: string
-  if (options.isPackaged) {
-    if (!options.userData || !options.executableDir) return undefined
-    const userDataKey = pathApiFor(options.userData).resolve(options.userData).toLowerCase()
-    const hash = createHash('sha256').update(userDataKey).digest('hex').slice(0, 8)
-    instanceTag = `p-${hash}`
-  } else {
-    const repoKey = canonicalizeWithExistingAncestor(
-      options.repositoryRootPath ?? repositoryRoot,
-    ).toLowerCase()
-    const hash = createHash('sha256').update(repoKey).digest('hex').slice(0, 8)
-    instanceTag = `d-${hash}`
-  }
-
-  const candidate = pathApiFor(localBase).join(localBase, 'pact-wt', instanceTag)
-  if (options.isPackaged && options.executableDir) {
-    const canonicalCandidate = canonicalizeWithExistingAncestor(candidate)
-    const canonicalExeDir = canonicalizeWithExistingAncestor(options.executableDir)
-    if (
-      windowsPathsOverlap(candidate, options.executableDir) ||
-      windowsPathsOverlap(canonicalCandidate, canonicalExeDir) ||
-      windowsPathsOverlap(canonicalCandidate, options.executableDir) ||
-      windowsPathsOverlap(candidate, canonicalExeDir)
-    ) {
-      return undefined
-    }
-  }
-  return candidate
+  return resolveWindowsWorktreesRootCandidates(options)[0]
 }
 
+let configuredIdentityKind: ApplicationIdentity['kind'] | undefined
 let configuredDefaultPaths: ReturnType<typeof defaultProductPaths> | undefined
 
 /** Sole browser-profile owner; local durable paths remain repository compatible. */
@@ -161,6 +186,7 @@ export function configureApplicationProfile(identity: ApplicationIdentity): void
     mkdirSync(appData, { recursive: true, mode: 0o700 })
     app.setPath('appData', appData)
   }
+  configuredIdentityKind = identity.kind
   const paths = defaultProductPaths(readProductIdentity(identity), repositoryIdentity)
   mkdirSync(paths.sessionData, { recursive: true, mode: 0o700 })
   app.setPath('userData', paths.userData)
@@ -253,8 +279,10 @@ export function resolveRuntimePaths(): RuntimePaths {
     } catch {
       executableDir = undefined
     }
-    const worktreesRoot = resolveWindowsWorktreesRoot({
+    const worktreesRootCandidates = resolveWindowsWorktreesRootCandidates({
       appData: app.getPath('appData'),
+      homeDir: process.platform === 'win32' ? app.getPath('home') : undefined,
+      identityKind: configuredIdentityKind,
       localAppDataEnv: process.env.LOCALAPPDATA,
       userData: app.getPath('userData'),
       executableDir,
@@ -263,13 +291,17 @@ export function resolveRuntimePaths(): RuntimePaths {
     return {
       databaseFile: join(app.getPath('userData'), 'pact.sqlite'),
       workspaceStorageRoot: join(app.getPath('userData'), 'workspace-versions'),
-      ...(worktreesRoot ? { worktreesRoot } : {}),
+      ...(worktreesRootCandidates[0]
+        ? { worktreesRoot: worktreesRootCandidates[0], worktreesRootCandidates }
+        : {}),
       migrationsFolder: join(process.resourcesPath, 'persistence-migrations'),
     }
   }
 
-  const worktreesRoot = resolveWindowsWorktreesRoot({
+  const worktreesRootCandidates = resolveWindowsWorktreesRootCandidates({
     appData: app.getPath('appData'),
+    homeDir: process.platform === 'win32' ? app.getPath('home') : undefined,
+    identityKind: configuredIdentityKind,
     localAppDataEnv: process.env.LOCALAPPDATA,
     repositoryRootPath: repositoryRoot,
     isPackaged: false,
@@ -283,7 +315,9 @@ export function resolveRuntimePaths(): RuntimePaths {
       'workspace-versions-development',
       repositoryIdentity,
     ),
-    ...(worktreesRoot ? { worktreesRoot } : {}),
+    ...(worktreesRootCandidates[0]
+      ? { worktreesRoot: worktreesRootCandidates[0], worktreesRootCandidates }
+      : {}),
     migrationsFolder: join(repositoryRoot, 'packages/persistence/drizzle'),
   }
 }

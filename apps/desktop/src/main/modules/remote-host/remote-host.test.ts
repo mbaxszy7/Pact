@@ -12,6 +12,7 @@ import type { ConversationPatch, RemoteEncryptedAppMessage, RpcResult } from '@p
 import {
   BUILTIN_ADVISOR_ROLE_ID,
   conversationPatchSchema,
+  defaultBuiltInAdvisorRole,
   imageWriteStateSchema,
   providerUsageSnapshotSchema,
   REMOTE_PROTOCOL_VERSION,
@@ -3487,6 +3488,160 @@ describe('B-P2 RemoteHost regression invariants', () => {
       await Promise.all(slowRpcs)
     } finally {
       hostService.dispose()
+    }
+  })
+
+  it('redacts copiedEnvFiles and skippedEnvSymlinks filenames from remote worktree RPC responses', async () => {
+    const projectId = '11111111-1111-4111-8111-111111111111'
+    const sessionId = '22222222-2222-4222-8222-222222222222'
+    const worktreeId = '33333333-3333-4333-8333-333333333333'
+    const now = '2026-12-26T00:00:00.000Z'
+    const fakeChange = {
+      kind: 'change' as const,
+      revision: 1,
+      session: {
+        id: sessionId,
+        projectId,
+        title: 'Remote WT',
+        titleSource: 'user' as const,
+        status: 'idle' as const,
+        activity: { state: 'idle' as const },
+        hasUnread: false,
+        settings: {
+          lead: { agentId: 'codex' as const, model: null, effort: null },
+          roles: [{ ...defaultBuiltInAdvisorRole('claude'), definitionRevision: 1 }],
+        },
+        settingsRevision: 1,
+        worktree: {
+          id: worktreeId,
+          branchName: 'feat/remote-wt',
+          baseRef: 'dev',
+          canonicalPath: '/tmp/wt',
+          status: 'active' as const,
+        },
+        createdAt: now,
+        updatedAt: now,
+      },
+      copiedEnvFiles: ['.env.local', '.env.prod.local'],
+      skippedEnvSymlinks: ['.env.symlink.local'],
+    }
+    const fakeMutation = {
+      change: fakeChange,
+      copiedEnvFiles: ['.env.local', '.env.prod.local'],
+      skippedEnvSymlinks: ['.env.symlink.local'],
+    }
+    const fakeUtility = stubUtilityClient({
+      createSession: async () => ({ ok: true, value: fakeChange }),
+      bindSessionWorktree: async () => ({ ok: true, value: fakeMutation }),
+      recreateSessionWorktree: async () => ({ ok: true, value: fakeMutation }),
+    })
+    const executor = new RemoteRpcExecutor(fakeUtility)
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    const createRes = await executor.execute(
+      'session.create.request',
+      {
+        input: {
+          projectId,
+          sessionId,
+          useProjectDefaults: true,
+        },
+      },
+      quota,
+    )
+    expect(createRes.ok).toBe(true)
+    expect(JSON.stringify(createRes)).not.toContain('.env.local')
+    expect(JSON.stringify(createRes)).not.toContain('.env.symlink.local')
+
+    const bindRes = await executor.execute(
+      'session-worktree.bind.request',
+      { input: { sessionId, target: { mode: 'new', baseRef: 'dev' } } },
+      quota,
+    )
+    expect(bindRes.ok).toBe(true)
+    expect(JSON.stringify(bindRes)).not.toContain('.env.local')
+    expect(JSON.stringify(bindRes)).not.toContain('.env.symlink.local')
+
+    const recreateRes = await executor.execute(
+      'session-worktree.recreate.request',
+      { input: { sessionId } },
+      quota,
+    )
+    expect(recreateRes.ok).toBe(true)
+    expect(JSON.stringify(recreateRes)).not.toContain('.env.local')
+    expect(JSON.stringify(recreateRes)).not.toContain('.env.symlink.local')
+
+    // Also verify push.session_catalog broadcast strips copiedEnvFiles / skippedEnvSymlinks
+    let emitCatalog:
+      | ((event: { kind: 'session-change'; change: typeof fakeChange }) => void)
+      | undefined
+    const pushDir = await makeTempDir()
+    const pushUtility = stubUtilityClient({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: (listener) => {
+        emitCatalog = listener
+        return () => undefined
+      },
+    })
+    const pushService = new RemoteHostService({
+      userDataDir: pushDir,
+      utilityClient: pushUtility,
+      secretStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (t) => Buffer.from(t, 'utf8'),
+        decryptString: (b) => b.toString('utf8'),
+      },
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    try {
+      const sentPush: RemoteEncryptedAppMessage[] = []
+      const keys = deriveSessionKeys(Buffer.alloc(32, 0x33), Buffer.from('catalog-env-redact'))
+      const hChan = new RemoteAeadChannel('host', keys)
+      const cChan = new RemoteAeadChannel('client', keys)
+      const cReasm = new RemoteMessageReassembler()
+      Reflect.set(pushService, 'hostWs', { readyState: WebSocket.OPEN })
+      const peersMap: unknown = Reflect.get(pushService, 'peers')
+      if (!(peersMap instanceof Map)) throw new Error('expected peers map')
+      peersMap.set('peer-cat-redact', {
+        peerId: 'peer-cat-redact',
+        clientId: 'c'.repeat(32),
+        connOwnerKey: UUID_OWNER,
+        channel: hChan,
+        frameWriter: new RemotePeerFrameWriter({
+          channel: hChan,
+          getBufferedBytes: () => 0,
+          isOpen: () => true,
+          sendFrame: (frameB64) => {
+            const dec = cChan.decryptFrame(Buffer.from(frameB64, 'base64'))
+            const logical = cReasm.admit(dec)
+            if (logical) {
+              sentPush.push(
+                remoteEncryptedAppMessageSchema.parse(JSON.parse(logical.toString('utf8'))),
+              )
+            }
+            return true
+          },
+          onProtocolFailure: () => undefined,
+        }),
+        reassembler: new RemoteMessageReassembler(),
+        quota: createRemoteConnectionQuotaState(UUID_OWNER),
+        coalescer: new RemotePatchCoalescer({
+          getBufferedBytes: () => 0,
+          onEmitMessage: () => true,
+        }),
+        interestedSessionIds: new Set<string>(),
+        activeImagePrefetches: new Set<string>(),
+        workspaceEpoch: 0,
+        confirmed: true,
+        inFlightRpcs: 0,
+      })
+      emitCatalog?.({ kind: 'session-change', change: fakeChange })
+      expect(sentPush).toHaveLength(1)
+      expect(sentPush[0]?.kind).toBe('push.session_catalog')
+      expect(JSON.stringify(sentPush[0])).not.toContain('.env.local')
+      expect(JSON.stringify(sentPush[0])).not.toContain('.env.symlink.local')
+    } finally {
+      pushService.dispose()
     }
   })
 })

@@ -24,6 +24,7 @@ import {
   collaborationPlanRetentionInputSchema,
   collaborationPublishPlanInputSchema,
   collaborationReviewObservationSchema,
+  enterWorktreeToolInputSchema,
   createSessionToolInputSchema,
   delegateRoleInputSchema,
   listSessionsToolInputSchema,
@@ -68,7 +69,7 @@ import {
 } from '../collaboration-prompt'
 import { enqueueDelegationAndSettle } from '../conversation-types'
 import { workspaceRelativePath } from '../native-file-changes'
-import { isRequestUuid } from './permissions-and-settings'
+import { denyUnmanagedWorktree, isRequestUuid } from './permissions-and-settings'
 
 export interface ClaudePlanCaptureHost {
   readonly runtime: ClaudeAdapterRuntime
@@ -91,6 +92,7 @@ export interface ClaudePlanCaptureHost {
   readonly delegateRoleAllowed: boolean
   readonly sessionControlReadAllowed?: boolean | undefined
   readonly sessionControlReadParentAllowed?: boolean | undefined
+  readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
   readonly sessionControlOrganizeAllowed?: boolean | undefined
   readonly sessionControlProposeLeadHandoffAllowed?: boolean | undefined
@@ -191,6 +193,8 @@ function normalizeSessionControlArgs(toolName: string, raw: unknown): unknown {
     const parsed = readTerminalToolInputSchema.safeParse(candidate)
     return parsed.success ? parsed.data : candidate
   }
+  if (toolName === 'enter_worktree')
+    return enterWorktreeToolInputSchema.safeParse(candidate).data ?? candidate
   if (toolName === 'create_session') {
     const parsed = createSessionToolInputSchema.safeParse(candidate)
     return parsed.success ? parsed.data : candidate
@@ -1743,6 +1747,7 @@ export class ClaudePlanCaptureCoordinator {
         delegateRoleAllowed ||
         sessionControlReadAllowed ||
         sessionControlReadParentAllowed ||
+        this.host.sessionControlEnterWorktreeAllowed ||
         sessionControlCreateOrMessageAllowed ||
         sessionControlOrganizeAllowed ||
         sessionControlProposeLeadHandoffAllowed)
@@ -1770,6 +1775,8 @@ export class ClaudePlanCaptureCoordinator {
                 this.host.onPostTerminalControlCallback?.()
               }
               try {
+                const denied = denyUnmanagedWorktree(hook.tool_name, hook.tool_input)
+                if (denied) return denied
                 // Invariant I5: strictly deny subagent or unauthorized delegate_role invocations even in full mode.
                 const isDelegateRoleTool =
                   hook.tool_name === `mcp__${peerServerName}__delegate_role` ||
@@ -1848,7 +1855,7 @@ export class ClaudePlanCaptureCoordinator {
                   }
                 }
                 const sessionControlMatch =
-                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|list_task_results|read_task_result|cancel_task|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|list_task_results|read_task_result|cancel_task|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|enter_worktree|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
                     hook.tool_name,
                   )
                 if (sessionControlMatch) {
@@ -1857,6 +1864,7 @@ export class ClaudePlanCaptureCoordinator {
                   const taskTool = isTaskTool(matchedTool)
                   const isWriteTool =
                     taskTool ||
+                    matchedTool === 'enter_worktree' ||
                     matchedTool === 'create_session' ||
                     matchedTool === 'send_session_message' ||
                     matchedTool === 'organize_session'
@@ -1882,7 +1890,9 @@ export class ClaudePlanCaptureCoordinator {
                           ? Boolean(sessionControlProposeLeadHandoffAllowed)
                           : matchedTool === 'organize_session'
                             ? Boolean(sessionControlOrganizeAllowed)
-                            : Boolean(sessionControlCreateOrMessageAllowed)
+                            : matchedTool === 'enter_worktree'
+                              ? Boolean(this.host.sessionControlEnterWorktreeAllowed)
+                              : Boolean(sessionControlCreateOrMessageAllowed)
                   const tierMatches = isWriteTool
                     ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
                       matchedServer === PACT_MCP_SERVER_NAMES.lead

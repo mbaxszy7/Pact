@@ -1,7 +1,25 @@
+import type {
+  WorkspaceArchiveScope,
+  SessionControlActionSummary,
+  SessionWorktreeBindInput,
+} from '@pact/contracts'
+
 import type { SessionWorktreeManagerOptions } from './session-worktree-manager'
 
-import { canonicalizePathSync } from '../session-workspace/session-workspace-root'
+import { canonicalizePathSync, pathsOverlap } from '../session-workspace/session-workspace-root'
 import { rootsOverlap } from '../session-workspace/workspace-identity'
+import { SessionWorktreeError } from './worktree-path-inspection'
+
+// Utility-only options. The public RPC accepts only SessionWorktreeBindInput.
+export interface WorktreeBindingOptions {
+  remoteRestricted?: boolean
+  promotionSource?: 'user' | 'agent'
+  allowBranchCollisionSuffix?: boolean
+  queued?: { id: string; queueRevision: number }
+  inspectionFingerprint?: string
+  assertCurrent?: () => void
+  onPromotedInTx?: (branch: string) => void
+}
 
 interface ActiveExternalWorktreeOp {
   readonly rootSessionId: string
@@ -18,14 +36,200 @@ export class WorktreeOperations {
   constructor(
     private readonly options: Pick<
       SessionWorktreeManagerOptions,
-      'projects' | 'sessions' | 'worktrees'
+      | 'projects'
+      | 'sessions'
+      | 'worktrees'
+      | 'workspaceChanges'
+      | 'assertSessionIdleForWorkspaceSwitch'
+      | 'onSessionWorkspaceSwitched'
+      | 'onWorktreeStatusChanged'
+      | 'onWorkspacePromoted'
     >,
   ) {}
+
+  isSessionWorkspaceBusy(
+    sessionId: string,
+    excludeToken?: symbol,
+    allowDeliveryRead = false,
+  ): boolean {
+    if (this.switchingSessions.has(sessionId)) return true
+    const session = this.options.sessions.find(sessionId)
+    const rootSessionId = session?.parentSessionId ?? sessionId
+    if (this.switchingSessions.has(rootSessionId)) return true
+    const worktree = this.options.worktrees.findForSession(rootSessionId, { includeRemoved: true })
+    if (allowDeliveryRead) return Boolean(worktree && this.activeWorktreeOps.has(worktree.id))
+    if (worktree)
+      return (
+        this.isWorktreeBusy(worktree.id, excludeToken) ||
+        this.hasActiveOperationOverlappingRoot(worktree.canonicalPath, excludeToken)
+      )
+    const project = session && this.options.projects.find(session.projectId)
+    return Boolean(
+      project && this.hasActiveOperationOverlappingRoot(project.directoryPath, excludeToken),
+    )
+  }
+
+  isWorktreeBusy(worktreeId: string, excludeToken?: symbol): boolean {
+    if (this.activeWorktreeOps.has(worktreeId)) return true
+    for (const [token, op] of this.activeExternalOps) {
+      if (excludeToken && token === excludeToken) continue
+      if (op.worktreeId === worktreeId) return true
+    }
+    return false
+  }
+
+  /** Includes external delivery writes and internal lifecycle operations. */
+  isArchiveScopeBusy(scope: WorkspaceArchiveScope): boolean {
+    if (scope.kind === 'session') {
+      return this.isSessionWorkspaceBusy(scope.sessionId)
+    }
+    for (const sessionId of this.switchingSessions) {
+      if (this.options.sessions.find(sessionId)?.projectId === scope.projectId) return true
+    }
+    for (const worktreeId of this.activeWorktreeOps) {
+      if (this.options.worktrees.findById(worktreeId)?.projectId === scope.projectId) return true
+    }
+    const project = this.options.projects.find(scope.projectId)
+    const projectCanonical = project ? canonicalizePathSync(project.directoryPath) : undefined
+    for (const op of this.activeExternalOps.values()) {
+      if (op.projectId === scope.projectId) return true
+      if (projectCanonical && op.roots.some((root) => pathsOverlap(root, projectCanonical))) {
+        return true
+      }
+    }
+    return false
+  }
+
+  /** Lists Session IDs currently executing worktree lifecycle or delivery mutations. */
+  busySessionIds(): string[] {
+    const ids = new Set<string>(this.switchingSessions)
+    for (const worktreeId of this.activeWorktreeOps) {
+      const owner = this.options.worktrees.findActiveOwnerSession(worktreeId)
+      if (owner) ids.add(owner.sessionId)
+    }
+    for (const op of this.activeExternalOps.values()) {
+      ids.add(op.rootSessionId)
+    }
+    return [...ids]
+  }
+
+  bindingRoot(sessionId: string) {
+    const session = this.options.sessions.find(sessionId)
+    if (!session || session.status === 'archived')
+      throw new SessionWorktreeError('VALIDATION', 'This Session is no longer available.')
+    if (session.parentSessionId)
+      throw new SessionWorktreeError(
+        'CONFLICT',
+        'Side chats inherit their parent Session’s workspace.',
+      )
+    const project = this.options.projects.find(session.projectId)
+    if (!project || project.archivedAt || project.kind !== 'git')
+      throw new SessionWorktreeError('VALIDATION', 'Isolated worktrees require a Git Project.')
+    const previous = this.options.worktrees.findForSession(sessionId, { includeRemoved: true })
+    return { session, project, previous }
+  }
+
+  beginBinding(
+    { sessionId, target, dirtyTransferMode, expectedMainHeadOid }: SessionWorktreeBindInput,
+    options: WorktreeBindingOptions,
+  ) {
+    const { session, project, previous } = this.bindingRoot(sessionId)
+    const reuseId = target.mode === 'reuse' ? target.worktreeId : undefined
+    if (reuseId && this.isWorktreeBusy(reuseId))
+      throw new SessionWorktreeError('WORKSPACE_BUSY', 'The workspace is busy.')
+    const scope = this.transitionScope(sessionId, options.queued)
+    const promote = scope.availability === 'promote_from_main'
+    if (scope.availability === 'blocked_active_work')
+      throw new SessionWorktreeError(
+        'WORKSPACE_BUSY',
+        'Wait for all Session and side chat work to settle.',
+      )
+    if (
+      (!promote && scope.availability !== 'empty_switch') ||
+      (promote && target.mode === 'main') ||
+      (options.promotionSource === 'agent' && !promote) ||
+      (!promote && dirtyTransferMode === 'copy') ||
+      (expectedMainHeadOid && (previous || target.mode === 'main'))
+    )
+      throw new SessionWorktreeError(
+        'CONFLICT',
+        'This Session cannot switch to the requested workspace.',
+      )
+    const release = this.beginLifecycle(sessionId, reuseId, undefined, scope.family)
+    return { session, project, previous, scope, promote, release }
+  }
+
+  assertFamilyIdle(family: readonly string[]) {
+    for (const id of family) {
+      this.options.assertSessionIdleForWorkspaceSwitch?.(id)
+      if (this.options.workspaceChanges?.hasSessionWork(id))
+        throw new SessionWorktreeError(
+          'WORKSPACE_BUSY',
+          'Wait for workspace recording or restore to finish.',
+        )
+    }
+  }
+
+  transitionScope(sessionId: string, queued?: WorktreeBindingOptions['queued']) {
+    const scope = this.options.worktrees.transitionScope(sessionId, queued)
+    if (scope.availability === 'empty_switch' || scope.availability === 'promote_from_main') {
+      if (
+        this.isSessionWorkspaceBusy(sessionId) ||
+        scope.family.some((id) => this.switchingSessions.has(id))
+      )
+        scope.availability = 'blocked_active_work'
+      try {
+        this.assertFamilyIdle(scope.family)
+      } catch {
+        scope.availability = 'blocked_active_work'
+      }
+    }
+    return scope
+  }
+
+  async publishSwitch(
+    family: readonly string[],
+    previous: string | undefined,
+    action: SessionControlActionSummary | undefined,
+  ) {
+    const root = family[0]!
+    // Completion is durable. A failed projection must not roll it back or suppress other notifications.
+    if (action) {
+      try {
+        await this.options.onWorkspacePromoted?.(family)
+      } catch {
+        /* resync from SQLite */
+      }
+    }
+    try {
+      this.options.onSessionWorkspaceSwitched?.(root, previous)
+    } catch {
+      /* resync from SQLite */
+    }
+    try {
+      if (action) this.options.onWorktreeStatusChanged?.(root, action)
+      else this.options.onWorktreeStatusChanged?.(root)
+    } catch {
+      /* resync from SQLite */
+    }
+  }
+
   private notify(roots: readonly string[]) {
-    for (const root of roots) this.onMutationChanged?.(root)
+    for (const root of roots) {
+      try {
+        this.onMutationChanged?.(root)
+      } catch {
+        /* Never strand a reservation on a failed wake. */
+      }
+    }
   }
   // Keep the source and destination stable across detach, removal and DB changes.
-  beginLifecycle(sessionId?: string, worktreeId?: string, extraRoot?: string) {
+  beginLifecycle(
+    sessionId?: string,
+    worktreeId?: string,
+    extraRoot?: string,
+    family: readonly string[] = sessionId ? [sessionId] : [],
+  ) {
     const session = sessionId ? this.options.sessions.find(sessionId) : undefined
     const source = sessionId
       ? this.options.worktrees.findForSession(sessionId, { includeRemoved: true })
@@ -39,13 +243,13 @@ export class WorktreeOperations {
           .map(canonicalizePathSync),
       ),
     ]
-    if (sessionId) this.switchingSessions.add(sessionId)
+    for (const id of family) this.switchingSessions.add(id)
     if (worktreeId) this.activeWorktreeOps.add(worktreeId)
     this.lifecycleRoots.add(roots)
     this.notify(roots)
     return () => {
       if (!this.lifecycleRoots.delete(roots)) return
-      if (sessionId) this.switchingSessions.delete(sessionId)
+      for (const id of family) this.switchingSessions.delete(id)
       if (worktreeId) this.activeWorktreeOps.delete(worktreeId)
       this.notify(roots)
     }

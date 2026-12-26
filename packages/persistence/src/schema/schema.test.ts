@@ -11,7 +11,9 @@ describe('persistence schema barrel', () => {
       .toSorted()
     const registeredTables = Object.keys(schemaExports.schema).toSorted()
 
-    expect(exportedTables).toHaveLength(79)
+    expect(exportedTables).toHaveLength(81)
+    expect(exportedTables).toContain('managedWorktreeRoots')
+    expect(exportedTables).toContain('worktreePromotionOperations')
     expect(exportedTables).toContain('incrementalTriages')
     expect(exportedTables).toContain('workspaceWriteLeases')
     expect(exportedTables).toContain('workspaceReviewEvidence')

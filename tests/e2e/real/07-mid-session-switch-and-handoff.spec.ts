@@ -1,4 +1,7 @@
 import { expect } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 
 import type { DesktopBridge } from '../../../packages/contracts/src/index.js'
 
@@ -192,6 +195,106 @@ test(
       const answer4 = afterTurn4.messages.findLast((msg) => msg.role === 'assistant')?.content ?? ''
       expect(answer4).toContain(instrMarkerV2)
       expect(answer4).not.toContain(instrMarkerV1)
+    } finally {
+      await closeRealWorkspace(ctx)
+    }
+  },
+)
+
+test(
+  'real post-Q&A dirty-Main promotion to worktree carries uncommitted edits and conversation context across workspace generations',
+  { tag: ['@real', '@real-extended'] },
+  async () => {
+    test.setTimeout(420_000)
+    const ctx = await launchRealWorkspace('real-worktree-promote-handoff', {
+      activePair: ['claude', 'codex'],
+    })
+    try {
+      const token = authMarker('WT_PROMOTE')
+      const carriedMarker = authMarker('WT_FILE')
+
+      // Seed an initial Git commit so the repo has a valid HEAD branch for worktree creation.
+      await writeFile(
+        join(ctx.projectDirectory, 'README.md'),
+        '# Real Worktree Promotion\n',
+        'utf8',
+      )
+      const gitEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_AUTHOR_NAME: 'Pact E2E',
+        GIT_AUTHOR_EMAIL: 'pact-e2e@example.com',
+        GIT_COMMITTER_NAME: 'Pact E2E',
+        GIT_COMMITTER_EMAIL: 'pact-e2e@example.com',
+      }
+      execFileSync('git', ['-c', 'commit.gpgsign=false', 'checkout', '-B', 'dev'], {
+        cwd: ctx.projectDirectory,
+        env: gitEnv,
+      })
+      execFileSync('git', ['add', 'README.md'], { cwd: ctx.projectDirectory, env: gitEnv })
+      execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '-m', 'init', '--quiet'], {
+        cwd: ctx.projectDirectory,
+        env: gitEnv,
+      })
+
+      // 1. Turn 1 on Main establishes a continuity token with the real CLI Lead.
+      await sendRealMessage(
+        ctx,
+        `Remember this non-sensitive continuity token for later verification: ${token}. Reply with only ACK and do not use tools.`,
+        'primary',
+      )
+      const afterTurn1 = await waitForRealCompletion(ctx, 1)
+      expect(afterTurn1.runs[0]?.status).toBe('completed')
+
+      // 2. Create an uncommitted untracked file on Main and promote via ProjectContextMenu + Dirty-Main modal.
+      const carriedFileName = 'carried-note.txt'
+      await writeFile(join(ctx.projectDirectory, carriedFileName), `${carriedMarker}\n`, 'utf8')
+
+      const folderTrigger = ctx.page
+        .locator('.pact-project-context button[popovertarget^="project-folder-"]')
+        .first()
+      await expect(folderTrigger).toBeVisible({ timeout: 20_000 })
+      await folderTrigger.click()
+      await expect(ctx.page.getByText('Context carries over')).toBeVisible({ timeout: 20_000 })
+      await ctx.page.getByText('Create & switch worktree').first().click()
+
+      const modal = ctx.page.locator('[data-pact-worktree-dirty-modal]')
+      await expect(modal).toBeVisible({ timeout: 20_000 })
+      await expect(modal.locator('input[type="checkbox"]')).toHaveCount(0)
+      await ctx.page.locator('[data-pact-worktree-dirty-confirm]').click()
+      await expect(modal).toHaveCount(0)
+
+      await expect(ctx.page.getByText('Switched to worktree').first()).toBeVisible({
+        timeout: 30_000,
+      })
+      await expect(ctx.page.getByText(/Auto-continued|已自动续跑/i)).toHaveCount(0)
+
+      // Verify Main directory was kept untouched and the new worktree holds the carried-over file.
+      expect(await readFile(join(ctx.projectDirectory, carriedFileName), 'utf8')).toBe(
+        `${carriedMarker}\n`,
+      )
+      const worktreePath = await ctx.page.evaluate(async (id) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        const res = await bridge.getSessionSettings(id, ['claude'])
+        return res.ok ? (res.value.session.worktree?.canonicalPath ?? null) : null
+      }, ctx.sessionId)
+      expect(worktreePath).toBeTruthy()
+      expect(worktreePath).not.toBe(ctx.projectDirectory)
+      expect(await readFile(join(worktreePath!, carriedFileName), 'utf8')).toBe(
+        `${carriedMarker}\n`,
+      )
+
+      // 3. Turn 2 inside the promoted worktree recalls Turn 1's continuity token after workspace_generation handoff.
+      await sendRealMessage(
+        ctx,
+        'What exact non-sensitive continuity token (starting with WT_PROMOTE_) did I ask you to remember before we switched to the worktree? Reply with only that token and do not use tools.',
+        'primary',
+      )
+      const afterTurn2 = await waitForRealCompletion(ctx, 2)
+      const answer2 = afterTurn2.messages.findLast((msg) => msg.role === 'assistant')?.content ?? ''
+      expect(answer2).toContain(token)
     } finally {
       await closeRealWorkspace(ctx)
     }

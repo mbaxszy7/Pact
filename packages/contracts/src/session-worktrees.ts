@@ -83,7 +83,19 @@ export const sessionCreateWorktreeInputSchema = z.discriminatedUnion('mode', [
 ])
 export type SessionCreateWorktreeInput = z.infer<typeof sessionCreateWorktreeInputSchema>
 
+export const workspaceTransitionAvailabilitySchema = z.enum([
+  'empty_switch',
+  'promote_from_main',
+  'locked_in_worktree',
+  'blocked_active_work',
+  'blocked_side_chat',
+  'blocked_collaboration_task',
+  'not_git',
+])
+export type WorkspaceTransitionAvailability = z.infer<typeof workspaceTransitionAvailabilitySchema>
+
 export const projectWorktreeListInputSchema = z.strictObject({
+  sessionId: z.uuid().optional(),
   projectId: z.string().uuid(),
 })
 export type ProjectWorktreeListInput = z.infer<typeof projectWorktreeListInputSchema>
@@ -105,6 +117,7 @@ export const projectWorktreeListItemSchema = z.strictObject({
 export type ProjectWorktreeListItem = z.infer<typeof projectWorktreeListItemSchema>
 
 export const projectWorktreeOverviewSchema = z.strictObject({
+  workspaceTransitionAvailability: workspaceTransitionAvailabilitySchema.optional(),
   projectId: z.string().uuid(),
   isGitRepo: z.boolean(),
   currentBranch: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT).nullable(),
@@ -119,7 +132,39 @@ export const projectWorktreeOverviewSchema = z.strictObject({
 })
 export type ProjectWorktreeOverview = z.infer<typeof projectWorktreeOverviewSchema>
 
+export const sessionWorktreeInspectMainInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  target: z.discriminatedUnion('mode', [
+    z.strictObject({ mode: z.literal('new'), baseRef: sessionWorktreeRefNameSchema.optional() }),
+    z.strictObject({ mode: z.literal('reuse'), worktreeId: z.string().uuid() }),
+  ]),
+})
+export type SessionWorktreeInspectMainInput = z.infer<typeof sessionWorktreeInspectMainInputSchema>
+
+export const sessionWorktreeMainInspectionSchema = z.strictObject({
+  isDirty: z.boolean(),
+  dirtyFileCount: z.number().int().nonnegative(),
+  stagedCount: z.number().int().nonnegative(),
+  unstagedCount: z.number().int().nonnegative(),
+  untrackedCount: z.number().int().nonnegative(),
+  mainHeadOid: gitHexOidSchema.nullable(),
+  targetBaseOid: gitHexOidSchema.nullable(),
+  canCopyLosslessly: z.boolean(),
+  copyBlockedReason: z
+    .enum([
+      'different_base',
+      'unmerged_conflicts',
+      'submodule_dirty',
+      'reuse_worktree_dirty',
+      'unborn_head',
+    ])
+    .nullable(),
+})
+export type SessionWorktreeMainInspection = z.infer<typeof sessionWorktreeMainInspectionSchema>
+
 export const sessionWorktreeBindInputSchema = z.strictObject({
+  dirtyTransferMode: z.enum(['clean', 'copy']).optional(),
+  expectedMainHeadOid: gitHexOidSchema.optional(),
   sessionId: z.string().uuid(),
   target: sessionCreateWorktreeInputSchema,
 })

@@ -818,9 +818,12 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
       } else if (latestChangesRunId) {
         isLatestChangeCard = changeSet.id === latestChangesRunId
       }
+      const isEarlierWorkspace =
+        (changeSet.workspaceGeneration ?? 0) < (snapshot?.session.workspaceGeneration ?? 0)
       const showRestore = Boolean(
         overrides?.allowRestore !== false &&
         !isSideChat &&
+        !isEarlierWorkspace &&
         onRequestRestoreCheckpoint &&
         changeSet.postCheckpointId &&
         !isLatestChangeCard &&
@@ -835,6 +838,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           list={list}
           undoing={undoingChangeSetId === changeSet.id}
           disabled={Boolean(activeRun || undoingChangeSetId || undoingFile)}
+          isEarlierWorkspace={isEarlierWorkspace}
           activeFilePath={activeFilePathForCard}
           undoingPath={undoingFile?.changeSetId === changeSet.id ? undoingFile.path : undefined}
           showRestore={showRestore}
@@ -858,6 +862,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
       activeWorkspaceFilePath,
       sessionId,
       isSideChat,
+      snapshot?.session.workspaceGeneration,
       hasNewerHistory,
       windowLatestChangeSetId,
       sessionLatestCheckpoint,

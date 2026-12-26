@@ -232,6 +232,7 @@ export const agentRuns = sqliteTable(
     durationMs: integer('duration_ms'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
+    workspaceGeneration: integer('workspace_generation').notNull().default(0),
   },
   (table) => [
     uniqueIndex('agent_runs_one_active_exclusive_per_session')
@@ -1063,6 +1064,54 @@ export const conversationCutoffRevisions = sqliteTable(
   ],
 )
 
+export const worktreePromotionOperations = sqliteTable(
+  'worktree_promotion_operations',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    triggerRunId: text('trigger_run_id')
+      .notNull()
+      .references(() => agentRuns.id, { onDelete: 'cascade' }),
+    expectedWorkspaceGeneration: integer('expected_workspace_generation').notNull(),
+    branchSlug: text('branch_slug').notNull(),
+    resolvedBranchName: text('resolved_branch_name'),
+    baseRef: text('base_ref'),
+    requestedDirtyMode: text('requested_dirty_mode', { enum: ['auto', 'clean', 'copy'] }).notNull(),
+    dirtyMode: text('dirty_mode', { enum: ['clean', 'copy'] }).notNull(),
+    expectedMainHeadOid: text('expected_main_head_oid'),
+    inspectionFingerprint: text('inspection_fingerprint'),
+    summary: text('summary'),
+    nativeCallId: text('native_call_id').notNull(),
+    status: text('status', {
+      enum: ['pending_cutover', 'promoting', 'promoted', 'continued', 'cancelled', 'failed'],
+    }).notNull(),
+    continuationRunId: text('continuation_run_id'),
+    failureMessage: text('failure_message'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (t) => [
+    index('worktree_promotions_session_status_idx').on(t.sessionId, t.status),
+    uniqueIndex('worktree_promotions_trigger_unique').on(t.triggerRunId),
+    uniqueIndex('worktree_promotions_active_unique')
+      .on(t.sessionId)
+      .where(sql`${t.status} IN ('pending_cutover','promoting','promoted')`),
+    check(
+      'worktree_promotions_requested_mode_check',
+      sql.raw("requested_dirty_mode IN ('auto','clean','copy')"),
+    ),
+    check('worktree_promotions_mode_check', sql.raw("dirty_mode IN ('clean','copy')")),
+    check(
+      'worktree_promotions_status_check',
+      sql.raw(
+        "status IN ('pending_cutover','promoting','promoted','continued','cancelled','failed')",
+      ),
+    ),
+  ],
+)
+
 export const sessionControlActions = sqliteTable(
   'session_control_actions',
   {
@@ -1076,7 +1125,7 @@ export const sessionControlActions = sqliteTable(
     }),
     nativeCallId: text('native_call_id').notNull(),
     kind: text('kind', {
-      enum: ['create_session', 'send_session_message', 'organize_session'],
+      enum: ['create_session', 'send_session_message', 'organize_session', 'enter_worktree'],
     }).notNull(),
     status: text('status', { enum: ['completed', 'queued_paused', 'failed'] }).notNull(),
     targetProjectId: text('target_project_id').notNull(),
@@ -1113,7 +1162,9 @@ export const sessionControlActions = sqliteTable(
       ),
     check(
       'session_control_actions_kind_check',
-      sql.raw("kind IN ('create_session', 'send_session_message', 'organize_session')"),
+      sql.raw(
+        "kind IN ('create_session', 'send_session_message', 'organize_session', 'enter_worktree')",
+      ),
     ),
     check(
       'session_control_actions_status_check',
@@ -1185,6 +1236,7 @@ export const workspaceWriteLeases = sqliteTable(
     createdAt: text('created_at').notNull(),
   },
   (t) => [
+    index('workspace_write_leases_session_idx').on(t.sessionId),
     uniqueIndex('workspace_write_leases_checkout_id_unique')
       .on(t.checkoutId)
       .where(sql`${t.priorRunId} IS NULL AND substr(${t.token},1,7)<>'legacy:'`),

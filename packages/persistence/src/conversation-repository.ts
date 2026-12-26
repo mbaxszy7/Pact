@@ -145,6 +145,7 @@ import {
   recordDeliveredInstructionsSha256,
 } from './session-repository/session-role-queries.js'
 import { WorkspaceArchiveRepository } from './workspace-archive-repository.js'
+import { WorktreePromotionRepository } from './worktree-promotion-repository.js'
 
 export {
   RunOperationConflictError,
@@ -172,6 +173,7 @@ export {
 } from './conversation-repository/types.js'
 
 export class ConversationRepository extends ConversationContextReader {
+  readonly worktreePromotions: WorktreePromotionRepository
   readonly triage: IncrementalTriageQueries
   readonly writes: WorkspaceWriteLeaseQueries
   readonly tasks: TaskControlQueries
@@ -179,6 +181,7 @@ export class ConversationRepository extends ConversationContextReader {
   constructor(database: PactDrizzleDatabase) {
     const archives = new WorkspaceArchiveRepository(database)
     super(createConversationRepositoryHost(database, archives))
+    this.worktreePromotions = new WorktreePromotionRepository(database)
     this.archives = archives
     this.tasks = new TaskControlQueries(this.host)
     this.writes = new WorkspaceWriteLeaseQueries(this.host)
@@ -2009,8 +2012,13 @@ export class ConversationRepository extends ConversationContextReader {
     return recordDeliveredInstructionsSha256(this.host.database, input)
   }
 
-  recordSystemMessage(sessionId: string, runId: string, content: string): ConversationPatch {
-    return eventStreamQueries.recordSystemMessage(this.host, sessionId, runId, content)
+  recordSystemMessage(
+    sessionId: string,
+    runId: string,
+    content: string,
+    eventType?: Parameters<typeof eventStreamQueries.recordSystemMessage>[4],
+  ): ConversationPatch {
+    return eventStreamQueries.recordSystemMessage(this.host, sessionId, runId, content, eventType)
   }
 
   rebuildOperations(sessionId: string) {

@@ -170,6 +170,8 @@ import {
   type SessionSidebarHiddenInput,
   type SessionSpeedSaveInput,
   type SessionLeadModelSaveInput,
+  type SessionWorktreeInspectMainInput,
+  type SessionWorktreeMainInspection,
   type SessionWorktreeBindInput,
   type SessionWorktreeMutationResult,
   type SessionWorktreeRecreateInput,
@@ -324,8 +326,12 @@ export interface UtilityProcessClient {
   listProjectWorktrees?(
     input: ProjectWorktreeListInput,
   ): Promise<RpcResult<ProjectWorktreeOverview>>
+  inspectMainForWorktreePromotion?(
+    input: SessionWorktreeInspectMainInput,
+  ): Promise<RpcResult<SessionWorktreeMainInspection>>
   bindSessionWorktree?(
     input: SessionWorktreeBindInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionWorktreeMutationResult>>
   recreateSessionWorktree?(
     input: SessionWorktreeRecreateInput,
@@ -1887,11 +1893,26 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'Unexpected project worktrees response.',
     )
   }
+  inspectMainForWorktreePromotion(
+    input: SessionWorktreeInspectMainInput,
+  ): Promise<RpcResult<SessionWorktreeMainInspection>> {
+    return this.transport.callResult(
+      { type: 'session-worktree.inspect-main.request', input },
+      'session-worktree.inspect-main.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected Main inspection response.',
+    )
+  }
   bindSessionWorktree(
     input: SessionWorktreeBindInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionWorktreeMutationResult>> {
     return this.transport.callUncertain(
-      { type: 'session-worktree.bind.request', input },
+      {
+        type: 'session-worktree.bind.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'session-worktree.bind.response',
       WORKTREE_IPC_TIMEOUT_MS,
       'Unexpected session worktree response.',

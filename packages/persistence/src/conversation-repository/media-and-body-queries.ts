@@ -761,6 +761,8 @@ export function unseenWorkspaceStateEvents(
           'workspace.round_undone',
         ]),
         gt(agentEventJournal.sequence, watermark),
+        sql`coalesce(json_extract(${agentEventJournal.payload}, '$.workspaceGeneration'),0) =
+          (SELECT workspace_generation FROM sessions WHERE id=${sessionId})`,
         sql`CAST(json_extract(${agentEventJournal.payload}, '$.appliedFileCount') AS INTEGER) > 0`,
       ),
     )

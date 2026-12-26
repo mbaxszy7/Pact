@@ -26,6 +26,7 @@ import {
   collaborationPublishPlanInputShape,
   collaborationReviewClaudeInputSchema,
   collaborationSourceAnyReadSchema,
+  enterWorktreeToolInputShape,
   createSessionToolInputShape,
   delegateRoleInputSchema,
   delegateRoleInputShape,
@@ -50,6 +51,7 @@ import {
   collaborationPlanRetentionReceiptText,
   collaborationSourceToolDescription,
 } from '../collaboration-prompt'
+import { canUseWorktree, enterWorktreeTool, invokeEnterWorktree } from '../enter-worktree-mcp'
 import {
   readFrozenSourceTool,
   reportSourceFailure,
@@ -87,6 +89,7 @@ export interface ClaudeTurnMcpServerParams {
   readonly nativeRetention: boolean
   readonly leadReadOnly?: boolean | undefined
   readonly delegateRoleAllowed: boolean
+  readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
   readonly sessionControlReadAllowed?: boolean | undefined
   readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
@@ -1042,6 +1045,36 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                   openWorldHint: false,
                 },
               },
+            ),
+          ]
+        : []),
+      ...(isMainLeadRoot &&
+      !workflow &&
+      !authorization &&
+      params.sessionControlEnterWorktreeAllowed &&
+      !leadReadOnly &&
+      canUseWorktree(input.host?.sessionControl) &&
+      consumeAdmittedSessionControlCall
+        ? [
+            tool(
+              enterWorktreeTool.name,
+              enterWorktreeTool.description,
+              enterWorktreeToolInputShape,
+              async (raw, extra) => {
+                const turn = currentInput()
+                const callId = extractClaudeToolUseId(extra)
+                const admitted =
+                  !isRetired() && leadRoot(turn) && !turn.isSideChat
+                    ? consumeAdmittedSessionControlCall(callId, 'enter_worktree', raw)
+                    : undefined
+                return invokeEnterWorktree(
+                  turn.host?.sessionControl,
+                  raw,
+                  admitted ? `claude:${admitted}` : undefined,
+                  mergeSessionControlSignal(extra),
+                )
+              },
+              { annotations: enterWorktreeTool.annotations, alwaysLoad: true },
             ),
           ]
         : []),

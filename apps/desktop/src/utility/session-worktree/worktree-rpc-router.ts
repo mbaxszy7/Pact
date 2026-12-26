@@ -8,6 +8,7 @@ type WorktreeUtilityResponse = Extract<
   {
     type:
       | 'project-worktrees.list.response'
+      | 'session-worktree.inspect-main.response'
       | 'session-worktree.bind.response'
       | 'session-worktree.recreate.response'
       | 'worktree-delivery.inspect.response'
@@ -37,6 +38,7 @@ export type WorktreeUtilityRequest = Extract<
   {
     type:
       | 'project-worktrees.list.request'
+      | 'session-worktree.inspect-main.request'
       | 'session-worktree.bind.request'
       | 'session-worktree.recreate.request'
       | 'worktree-delivery.inspect.request'
@@ -58,15 +60,24 @@ export function handleWorktreeRpcRequest(
     case 'project-worktrees.list.request': {
       const { input, requestId } = request
       context.replyAsync('project-worktrees.list.response', requestId, () =>
-        context.sessionWorktrees.listProjectWorktrees(input.projectId),
+        context.sessionWorktrees.listProjectWorktrees(input.projectId, input.sessionId),
       )
       return true
     }
 
+    case 'session-worktree.inspect-main.request': {
+      context.replyAsync('session-worktree.inspect-main.response', request.requestId, () =>
+        context.sessionWorktrees.inspectMainForWorktreePromotion(request.input),
+      )
+      return true
+    }
     case 'session-worktree.bind.request': {
       const { input, requestId } = request
       context.replyAsync('session-worktree.bind.response', requestId, async () => {
-        const result = await context.sessionWorktrees.bindSessionWorktree(input)
+        const result = await context.sessionWorktrees.bindSessionWorktree(
+          input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        )
         if (result.ok) context.onNativeMetadataChanged()
         return result
       })

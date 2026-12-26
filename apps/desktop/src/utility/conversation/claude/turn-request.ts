@@ -32,6 +32,7 @@ import {
   bindClaudeSteeringReservation,
   buildClaudeAllowedToolsOption,
   buildClaudeSystemPromptOption,
+  CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS,
   buildClaudeToolPermissionOptions,
   claudeTurnInstructions,
   configureFastMode,
@@ -847,7 +848,12 @@ export class ClaudeTurnRequest {
           }
         : this.buildCanUseTool(),
       ...(runPurpose === 'incremental_triage'
-        ? { tools: [], strictMcpConfig: true, permissionMode: 'default' as const }
+        ? {
+            tools: [],
+            disallowedTools: [...CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS],
+            strictMcpConfig: true,
+            permissionMode: 'default' as const,
+          }
         : {
             ...buildClaudeAllowedToolsOption({
               ...this.owner.policy,

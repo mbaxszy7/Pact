@@ -509,6 +509,10 @@ export function recordSystemMessage(
   sessionId: string,
   runId: string,
   content: string,
+  eventType:
+    | 'context_rebuilt'
+    | 'worktree.promotion_failed'
+    | 'worktree.continuation_unavailable' = 'context_rebuilt',
 ): ConversationPatch {
   const now = new Date().toISOString()
   const messageId = randomUUID()
@@ -533,7 +537,7 @@ export function recordSystemMessage(
     appendAgentEvent(transaction, {
       sessionId,
       runId,
-      eventType: 'context_rebuilt',
+      eventType,
       payload: JSON.stringify({ content }),
       createdAt: now,
     })

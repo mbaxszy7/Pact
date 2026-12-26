@@ -423,6 +423,14 @@ export class ForkCoordinator {
       const prepared = await this.core.prepareSession(input.sessionId, owner.controller.signal)
       if (!prepared.ok) return prepared
       const session = prepared.value.session
+      if ((checkpoint.workspaceGeneration ?? 0) !== (session.workspaceGeneration ?? 0))
+        return {
+          ok: false,
+          error: {
+            code: 'CONFLICT',
+            message: 'Cannot restore and fork a checkpoint from a previous workspace.',
+          },
+        }
       if (session.worktree) {
         return {
           ok: false,

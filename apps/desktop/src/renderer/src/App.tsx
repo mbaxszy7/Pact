@@ -2148,14 +2148,15 @@ function App(): React.JSX.Element {
           onCreateSession={(projectId, nextSettings, worktree, options) =>
             void sessionSettings.createSession(projectId, nextSettings, worktree, options)
           }
-          onBindSessionWorktree={async (sessionId, target) => {
+          onBindSessionWorktree={async (sessionId, target, options) => {
             const bound = await sessionWorkspace.bindWorktree(
-              { sessionId, target },
+              { sessionId, target, ...options },
               notifications.showWarning,
             )
-            if (!bound) return
+            if (!bound) return false
             const notice = formatWorktreeEnvSkipNotice(bound.skippedEnvSymlinks, t)
             if (notice) notifications.showToast(notice)
+            return true
           }}
           onRecreateSessionWorktree={handleRecreateSessionWorktree}
           onSelectSession={selectSession}

@@ -56,6 +56,7 @@ import type {
   SessionForkInput,
   SessionForkResult,
   SessionCatalogPushEvent,
+  SessionControlActionSummary,
   SessionNotificationEvent,
   SessionUsageGetInput,
   SessionUsageSnapshot,
@@ -195,6 +196,7 @@ export class Conversation {
       stopSession: (sessionId) => this.stop({ sessionId, scope: 'session' }),
     })
 
+    conversations.worktreePromotions.reconcileInterruptedOnBoot()
     conversations.archives.recover(this.core.archiveOwnerId)
     conversations.expireNativePermissions()
     conversations.recoverInterruptedRuns()
@@ -218,8 +220,16 @@ export class Conversation {
     this.archiveAndQuit.sessionTitleChanged(sessionId)
   }
 
-  refreshSessionWorktreeMetadata(rootSessionId: string): void {
-    this.core.refreshSessionWorktreeMetadata(rootSessionId)
+  refreshSessionWorktreeMetadata(
+    rootSessionId: string,
+    action?: SessionControlActionSummary,
+  ): void {
+    this.core.refreshSessionWorktreeMetadata(rootSessionId, action)
+  }
+
+  async workspacePromoted(family: readonly string[]): Promise<void> {
+    for (const id of family) if (id !== family[0]) this.core.handleSessionWorkspaceSwitched(id)
+    await this.core.evictIdleAdaptersForSessions(new Set(family))
   }
 
   handleSessionWorkspaceSwitched(sessionId: string, previousWorktreePath?: string): void {
@@ -325,6 +335,8 @@ export class Conversation {
 
   hasActiveSessionWork(sessionId: string): boolean {
     return (
+      this.core.collaborationActions.has(sessionId) ||
+      this.core.interactions.pendingNativeInteractions(sessionId).length > 0 ||
       this.core.triage.hasActive(sessionId) ||
       this.core.gate.hasSessionOperation(sessionId, {
         includeBackground: true,

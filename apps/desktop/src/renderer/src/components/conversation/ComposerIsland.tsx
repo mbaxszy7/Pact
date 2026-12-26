@@ -291,7 +291,11 @@ export interface ComposerIslandProps {
   onRecoverWorkspace?: (() => void) | undefined
   projectName?: string | undefined
   onBindWorktree?:
-    | ((sessionId: string, target: SessionCreateWorktreeInput) => Promise<void>)
+    | ((
+        sessionId: string,
+        target: SessionCreateWorktreeInput,
+        options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
+      ) => Promise<boolean>)
     | undefined
   onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
   onArchiveSession?: ((sessionId: string) => void) | undefined
@@ -641,19 +645,29 @@ function InteractiveComposerIsland({
   const effectiveWorktree = snapshot?.session.worktree ?? session.worktree
   const worktreeMissing = effectiveWorktree?.status === 'missing'
   const showRecoveryDim = recoveryLocked && (Boolean(snapshot) || Boolean(history.readError))
+  const isEmptySession =
+    (snapshot?.messages.length ?? 0) === 0 &&
+    (snapshot?.runs.length ?? 0) === 0 &&
+    draftComments.length === 0 &&
+    (snapshot?.commentsRevision ?? 0) === 0
   const canSwitchWorkspace =
     !isSideChat &&
     !responseInProgress &&
     session.status !== 'archived' &&
     Boolean(snapshot) &&
-    (snapshot?.messages.length ?? 0) === 0 &&
-    (snapshot?.runs.length ?? 0) === 0
-  const handleBindWorktree = async (target: SessionCreateWorktreeInput): Promise<void> => {
-    if (!onBindWorktree || switchingWorkspace) return
+    (isEmptySession || !effectiveWorktree)
+  const switchingWorkspaceRef = useRef(false)
+  const handleBindWorktree = async (
+    target: SessionCreateWorktreeInput,
+    options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
+  ): Promise<boolean> => {
+    if (!onBindWorktree || switchingWorkspace || switchingWorkspaceRef.current) return false
+    switchingWorkspaceRef.current = true
     setSwitchingWorkspace(true)
     try {
-      await onBindWorktree(session.id, target)
+      return await onBindWorktree(session.id, target, options)
     } finally {
+      switchingWorkspaceRef.current = false
       setSwitchingWorkspace(false)
     }
   }
@@ -2190,13 +2204,14 @@ function InteractiveComposerIsland({
                     sessionId={session.id}
                     worktree={effectiveWorktree}
                     canSwitchWorkspace={canSwitchWorkspace}
+                    isEmptySession={isEmptySession}
                     switchingWorkspace={switchingWorkspace}
                     onBindWorktree={onBindWorktree ? handleBindWorktree : undefined}
                     onJumpToSession={onJumpToSession}
                     worktreeDelivery={worktreeDelivery}
                     platform={platform}
                     visible={visible && !inputTakeover}
-                    refreshKey={`${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${effectiveWorktree?.id ?? 'main'}:${effectiveWorktree?.status ?? ''}`}
+                    refreshKey={`${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${effectiveWorktree?.id ?? 'main'}:${effectiveWorktree?.status ?? ''}:${snapshot?.session.workspaceGeneration ?? session.workspaceGeneration ?? 0}`}
                     onNotice={onNotice}
                   />
                 </div>

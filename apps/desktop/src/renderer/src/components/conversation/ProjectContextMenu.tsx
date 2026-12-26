@@ -25,6 +25,7 @@ import type {
   ProjectContext,
   ProjectWorktreeOverview,
   SessionCreateWorktreeInput,
+  SessionWorktreeMainInspection,
   SessionWorktreeSummary,
   WorktreeDeliveryStatus,
 } from '@pact/contracts'
@@ -38,6 +39,7 @@ import {
 } from '../project-file/WorktreeDeliveryBar'
 import { SettingsSelect } from '../settings/session/SettingsSelect'
 import { ScrollArea } from '../ui/ScrollArea'
+import { WorktreePromoteDirtyModal } from './WorktreePromoteDirtyModal'
 
 function focusMenu(menu: HTMLDivElement | null): void {
   if (!menu || menu.contains(document.activeElement)) return
@@ -52,6 +54,7 @@ export function ProjectContextMenu({
   sessionId,
   worktree,
   canSwitchWorkspace = false,
+  isEmptySession = true,
   switchingWorkspace = false,
   onBindWorktree,
   onJumpToSession,
@@ -66,8 +69,14 @@ export function ProjectContextMenu({
   sessionId?: string | undefined
   worktree?: SessionWorktreeSummary | undefined
   canSwitchWorkspace?: boolean | undefined
+  isEmptySession?: boolean | undefined
   switchingWorkspace?: boolean | undefined
-  onBindWorktree?: ((target: SessionCreateWorktreeInput) => Promise<void>) | undefined
+  onBindWorktree?:
+    | ((
+        target: SessionCreateWorktreeInput,
+        options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
+      ) => Promise<boolean>)
+    | undefined
   onJumpToSession?: ((sessionId: string) => void) | undefined
   worktreeDelivery?:
     | {
@@ -94,10 +103,22 @@ export function ProjectContextMenu({
   const [open, setOpen] = useState<'folder' | 'branch'>()
   const [copied, setCopied] = useState<'folder' | 'branch'>()
   const [acting, setActing] = useState(false)
-  const [worktreeOverview, setWorktreeOverview] = useState<ProjectWorktreeOverview>()
+  const [worktreeOverviewState, setWorktreeOverviewState] = useState<{
+    readonly projectId: string
+    readonly sessionId: string | undefined
+    readonly refreshKey: string
+    readonly overview: ProjectWorktreeOverview
+  }>()
   const [loadingWorktrees, setLoadingWorktrees] = useState(false)
   const [newBaseRef, setNewBaseRef] = useState('')
   const [newBranchName, setNewBranchName] = useState('')
+  const [inspectingDirtyMain, setInspectingDirtyMain] = useState(false)
+  const [pendingDirtyConfirm, setPendingDirtyConfirm] = useState<{
+    readonly target: SessionCreateWorktreeInput
+    readonly inspection: SessionWorktreeMainInspection
+    readonly sessionId: string | undefined
+    readonly projectId: string
+  }>()
   const installedEditors = useInstalledEditors(!isRemoteHost && open === 'folder', platform)
   const folderTrigger = useRef<HTMLButtonElement>(null)
   const branchTrigger = useRef<HTMLButtonElement>(null)
@@ -108,27 +129,69 @@ export function ProjectContextMenu({
   const refreshPending = useRef(false)
   const readGeneration = useRef(0)
   const worktreeReadGeneration = useRef(0)
+  const inspectGenerationRef = useRef(0)
+  const inspectingDirtyRef = useRef(false)
+  const switchingRef = useRef(false)
+  const lastPromoteContextKeyRef = useRef('')
   const isVisible = useRef(visible)
+  const currentProjectIdRef = useRef(projectId)
+  const currentSessionIdRef = useRef(sessionId)
+  const canSwitchWorkspaceRef = useRef(canSwitchWorkspace)
+  const hasWorktreeRef = useRef(Boolean(worktree))
   const actionPending = useRef(false)
   const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const folderId = `project-folder-${sessionId ?? projectId}`
   const branchId = `project-branch-${sessionId ?? projectId}`
 
+  useLayoutEffect(() => {
+    currentProjectIdRef.current = projectId
+    currentSessionIdRef.current = sessionId
+    canSwitchWorkspaceRef.current = canSwitchWorkspace
+    hasWorktreeRef.current = Boolean(worktree)
+  }, [projectId, sessionId, canSwitchWorkspace, worktree])
+
+  const worktreeOverview =
+    worktreeOverviewState &&
+    worktreeOverviewState.projectId === projectId &&
+    worktreeOverviewState.sessionId === sessionId
+      ? worktreeOverviewState.overview
+      : undefined
+  const overviewStale = Boolean(
+    worktreeOverviewState &&
+    worktreeOverviewState.projectId === projectId &&
+    worktreeOverviewState.sessionId === sessionId &&
+    worktreeOverviewState.refreshKey !== refreshKey,
+  )
+
   const refreshWorktrees = useCallback(async (): Promise<void> => {
     if (!canSwitchWorkspace || typeof window.pact?.listProjectWorktrees !== 'function') return
     const generation = (worktreeReadGeneration.current += 1)
+    const requestedProjectId = projectId
+    const requestedSessionId = sessionId
+    const requestedRefreshKey = refreshKey
     setLoadingWorktrees(true)
     try {
-      const result = await window.pact.listProjectWorktrees({ projectId })
+      const result = await window.pact.listProjectWorktrees(
+        requestedSessionId
+          ? { projectId: requestedProjectId, sessionId: requestedSessionId }
+          : { projectId: requestedProjectId },
+      )
       if (
         !mounted.current ||
         generation !== worktreeReadGeneration.current ||
+        currentProjectIdRef.current !== requestedProjectId ||
+        currentSessionIdRef.current !== requestedSessionId ||
         !result.ok ||
-        result.value.projectId !== projectId
+        result.value.projectId !== requestedProjectId
       ) {
         return
       }
-      setWorktreeOverview(result.value)
+      setWorktreeOverviewState({
+        projectId: requestedProjectId,
+        sessionId: requestedSessionId,
+        refreshKey: requestedRefreshKey,
+        overview: result.value,
+      })
       setNewBaseRef(
         (current) => current || result.value.currentBranch || result.value.branches[0] || '',
       )
@@ -139,7 +202,7 @@ export function ProjectContextMenu({
         setLoadingWorktrees(false)
       }
     }
-  }, [canSwitchWorkspace, projectId])
+  }, [canSwitchWorkspace, projectId, sessionId, refreshKey])
 
   const refresh = useCallback(async (): Promise<void> => {
     const request = sessionId ? { projectId, sessionId } : { projectId }
@@ -203,6 +266,27 @@ export function ProjectContextMenu({
       document.removeEventListener('visibilitychange', regainFocus)
     }
   }, [visible, refreshKey, refresh])
+
+  const promoteContextKey = `${projectId}:${sessionId ?? ''}:${visible ? '1' : '0'}:${canSwitchWorkspace ? '1' : '0'}:${worktree?.id ?? ''}`
+  const [lastPromoteContextKey, setLastPromoteContextKey] = useState(promoteContextKey)
+  if (lastPromoteContextKey !== promoteContextKey) {
+    setLastPromoteContextKey(promoteContextKey)
+    if (pendingDirtyConfirm) setPendingDirtyConfirm(undefined)
+    if (inspectingDirtyMain) setInspectingDirtyMain(false)
+  }
+
+  useEffect(() => {
+    if (lastPromoteContextKeyRef.current === promoteContextKey) return
+    lastPromoteContextKeyRef.current = promoteContextKey
+    inspectGenerationRef.current += 1
+    inspectingDirtyRef.current = false
+  }, [promoteContextKey])
+
+  useEffect(() => {
+    if (open === 'folder' && canSwitchWorkspace && visible) {
+      void Promise.resolve().then(refreshWorktrees)
+    }
+  }, [open, canSwitchWorkspace, visible, refreshWorktrees])
 
   const close = (kind: 'folder' | 'branch'): void => {
     const menu = kind === 'folder' ? folderMenu.current : branchMenu.current
@@ -303,11 +387,31 @@ export function ProjectContextMenu({
     copied === 'branch' ? Check : git?.state === 'detached' ? GitCommitHorizontal : GitBranch
   const FolderIcon = copied === 'folder' ? Check : Folder
   const itemClass = 'pact-composer-menu-item'
+  const transitionAvailability = worktreeOverview?.workspaceTransitionAvailability
+  const transitionControlsBusy =
+    loadingWorktrees ||
+    inspectingDirtyMain ||
+    overviewStale ||
+    (Boolean(sessionId) && !worktreeOverview)
+  const isLockedWorktree = Boolean(
+    worktree &&
+    (!canSwitchWorkspace || !isEmptySession || transitionAvailability === 'locked_in_worktree'),
+  )
+  const isPromoteMode =
+    transitionAvailability === 'promote_from_main' ||
+    (!transitionAvailability && !isEmptySession && !worktree)
+  const isBlockedTransition =
+    transitionAvailability === 'blocked_active_work' ||
+    transitionAvailability === 'blocked_collaboration_task'
   const showWorktreeSwitcher =
+    !isLockedWorktree &&
     canSwitchWorkspace &&
     Boolean(onBindWorktree) &&
-    (worktreeOverview?.isGitRepo ??
-      (Boolean(worktree) || git?.state === 'branch' || git?.state === 'detached'))
+    (transitionAvailability
+      ? transitionAvailability === 'empty_switch' || transitionAvailability === 'promote_from_main'
+      : !sessionId &&
+        (worktreeOverview?.isGitRepo ??
+          (Boolean(worktree) || git?.state === 'branch' || git?.state === 'detached')))
   const preservedWorktrees = (worktreeOverview?.worktrees ?? []).filter(
     (item) => item.status === 'preserved' && !item.activeSessionId,
   )
@@ -320,16 +424,107 @@ export function ProjectContextMenu({
       ? [worktreeOverview.currentBranch]
       : []
 
-  const applyWorkspaceSwitch = async (target: SessionCreateWorktreeInput): Promise<void> => {
-    if (!onBindWorktree || switchingWorkspace) return
+  const runWorkspaceSwitch = async (
+    target: SessionCreateWorktreeInput,
+    options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
+  ): Promise<void> => {
+    if (!onBindWorktree || switchingWorkspace || switchingRef.current) return
+    const requestedSessionId = sessionId
+    const requestedProjectId = projectId
+    switchingRef.current = true
     folderMenu.current?.hidePopover()
     branchMenu.current?.hidePopover()
-    await onBindWorktree(target)
-    if (mounted.current) {
-      setNewBranchName('')
+    try {
+      const bound = await onBindWorktree(target, options)
+      if (!mounted.current) return
+      if (
+        bound &&
+        currentSessionIdRef.current === requestedSessionId &&
+        currentProjectIdRef.current === requestedProjectId
+      ) {
+        setNewBranchName('')
+      }
       void refresh()
       void refreshWorktrees()
+    } finally {
+      switchingRef.current = false
     }
+  }
+
+  const applyWorkspaceSwitch = async (target: SessionCreateWorktreeInput): Promise<void> => {
+    if (
+      !onBindWorktree ||
+      switchingWorkspace ||
+      switchingRef.current ||
+      inspectingDirtyMain ||
+      inspectingDirtyRef.current
+    )
+      return
+    if (
+      isPromoteMode &&
+      sessionId &&
+      target.mode !== 'main' &&
+      typeof window.pact?.inspectMainForWorktreePromotion === 'function'
+    ) {
+      const inspectTarget =
+        target.mode === 'new'
+          ? { mode: 'new' as const, ...(target.baseRef ? { baseRef: target.baseRef } : {}) }
+          : { mode: 'reuse' as const, worktreeId: target.worktreeId }
+      const generation = (inspectGenerationRef.current += 1)
+      const requestedSessionId = sessionId
+      const requestedProjectId = projectId
+      inspectingDirtyRef.current = true
+      setInspectingDirtyMain(true)
+      try {
+        const res = await window.pact.inspectMainForWorktreePromotion({
+          sessionId: requestedSessionId,
+          target: inspectTarget,
+        })
+        if (
+          !mounted.current ||
+          !isVisible.current ||
+          !canSwitchWorkspaceRef.current ||
+          hasWorktreeRef.current ||
+          inspectGenerationRef.current !== generation ||
+          currentSessionIdRef.current !== requestedSessionId ||
+          currentProjectIdRef.current !== requestedProjectId
+        ) {
+          return
+        }
+        if (!res.ok) {
+          onNotice(res.error.message)
+          return
+        }
+        if (res.value.isDirty) {
+          folderMenu.current?.hidePopover()
+          branchMenu.current?.hidePopover()
+          setPendingDirtyConfirm({
+            target,
+            inspection: res.value,
+            sessionId: requestedSessionId,
+            projectId: requestedProjectId,
+          })
+          return
+        }
+      } catch {
+        if (
+          mounted.current &&
+          isVisible.current &&
+          inspectGenerationRef.current === generation &&
+          currentSessionIdRef.current === requestedSessionId &&
+          currentProjectIdRef.current === requestedProjectId
+        ) {
+          onNotice(t('conversation.promote_dirty.inspect_failed'))
+        }
+        return
+      } finally {
+        if (inspectGenerationRef.current === generation) {
+          inspectingDirtyRef.current = false
+          if (mounted.current) setInspectingDirtyMain(false)
+        }
+      }
+    }
+    await runWorkspaceSwitch(target, isPromoteMode ? { dirtyTransferMode: 'clean' } : undefined)
   }
 
   if (switchingWorkspace) {
@@ -380,7 +575,7 @@ export function ProjectContextMenu({
             strokeWidth={1.9}
           />
           <span className="truncate font-mono">{branchLabel}</span>
-          {!canSwitchWorkspace ? (
+          {isLockedWorktree ? (
             <span className="shrink-0 text-[10px] text-tertiary">Worktree</span>
           ) : null}
           <ChevronDown aria-hidden="true" className="pact-project-chevron size-3 shrink-0" />
@@ -482,13 +677,12 @@ export function ProjectContextMenu({
           if (event.newState === 'open') {
             setOpen('folder')
             void refresh()
-            if (canSwitchWorkspace) void refreshWorktrees()
-            if (worktree && !canSwitchWorkspace) void worktreeDelivery?.onRefresh?.()
+            if (isLockedWorktree) void worktreeDelivery?.onRefresh?.()
           } else setOpen((current) => (current === 'folder' ? undefined : current))
         }}
       >
         <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
-          {worktree && !canSwitchWorkspace ? (
+          {isLockedWorktree && worktree ? (
             <>
               <div className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-2">
                 <div className="flex items-center justify-between gap-2">
@@ -547,49 +741,53 @@ export function ProjectContextMenu({
                   {t('conversation.project_menu.session_workspace')}
                 </span>
                 <span className="font-mono text-[10px]">
-                  {t('conversation.project_menu.editable_until_first')}
+                  {isPromoteMode
+                    ? t('conversation.project_menu.context_carries_over')
+                    : t('conversation.project_menu.editable_until_first')}
                 </span>
               </div>
 
-              <button
-                type="button"
-                className={`flex w-full items-center justify-between rounded-control px-2.5 py-1.5 text-left transition-colors ${
-                  !worktree
-                    ? 'bg-navigation-selected text-primary'
-                    : 'hover:bg-row-hover text-primary'
-                }`}
-                disabled={acting}
-                onClick={() => {
-                  if (worktree) void applyWorkspaceSwitch({ mode: 'main' })
-                  else close('folder')
-                }}
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <Folder
-                    aria-hidden="true"
-                    className={`size-3.5 shrink-0 ${!worktree ? 'text-focus' : 'text-secondary'}`}
-                    strokeWidth={1.75}
-                  />
-                  <span className="min-w-0">
-                    <span className="block text-caption font-medium">
-                      {t('worktree_section.main_title')}
-                    </span>
-                    <span className="block truncate font-mono text-[11px] text-secondary">
-                      {projectName ??
-                        (worktree
-                          ? t('terminal.dir_menu.project_root')
-                          : (context?.folderName ??
-                            t('conversation.project_menu.project_fallback')))}
-                      {worktreeOverview?.currentBranch
-                        ? ` · ${worktreeOverview.currentBranch}`
-                        : ''}
+              {!isPromoteMode ? (
+                <button
+                  type="button"
+                  className={`flex w-full items-center justify-between rounded-control px-2.5 py-1.5 text-left transition-colors ${
+                    !worktree
+                      ? 'bg-navigation-selected text-primary'
+                      : 'hover:bg-row-hover text-primary'
+                  }`}
+                  disabled={acting || transitionControlsBusy}
+                  onClick={() => {
+                    if (worktree) void applyWorkspaceSwitch({ mode: 'main' })
+                    else close('folder')
+                  }}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Folder
+                      aria-hidden="true"
+                      className={`size-3.5 shrink-0 ${!worktree ? 'text-focus' : 'text-secondary'}`}
+                      strokeWidth={1.75}
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-caption font-medium">
+                        {t('worktree_section.main_title')}
+                      </span>
+                      <span className="block truncate font-mono text-[11px] text-secondary">
+                        {projectName ??
+                          (worktree
+                            ? t('terminal.dir_menu.project_root')
+                            : (context?.folderName ??
+                              t('conversation.project_menu.project_fallback')))}
+                        {worktreeOverview?.currentBranch
+                          ? ` · ${worktreeOverview.currentBranch}`
+                          : ''}
+                      </span>
                     </span>
                   </span>
-                </span>
-                {!worktree ? (
-                  <Check aria-hidden="true" className="size-3.5 shrink-0 text-focus" />
-                ) : null}
-              </button>
+                  {!worktree ? (
+                    <Check aria-hidden="true" className="size-3.5 shrink-0 text-focus" />
+                  ) : null}
+                </button>
+              ) : null}
 
               <div className="space-y-2 rounded-control border border-border bg-surface-muted p-2">
                 <div className="flex items-center gap-1.5 text-caption font-medium text-primary">
@@ -626,6 +824,7 @@ export function ProjectContextMenu({
                 </div>
                 <button
                   type="button"
+                  disabled={acting || transitionControlsBusy}
                   onClick={() =>
                     void applyWorkspaceSwitch({
                       mode: 'new',
@@ -633,7 +832,7 @@ export function ProjectContextMenu({
                       ...(newBranchName.trim() ? { branchName: newBranchName.trim() } : {}),
                     })
                   }
-                  className="h-7 w-full cursor-pointer rounded-[6px] bg-surface-inverse px-2.5 text-[11px] font-medium text-inverse transition-opacity hover:opacity-90"
+                  className="h-7 w-full cursor-pointer rounded-[6px] bg-surface-inverse px-2.5 text-[11px] font-medium text-inverse transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-50"
                 >
                   {t('conversation.project_menu.create_switch')}
                 </button>
@@ -648,10 +847,11 @@ export function ProjectContextMenu({
                     <button
                       key={item.id}
                       type="button"
+                      disabled={acting || transitionControlsBusy}
                       onClick={() =>
                         void applyWorkspaceSwitch({ mode: 'reuse', worktreeId: item.id })
                       }
-                      className="flex w-full items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left hover:bg-row-hover"
+                      className="flex w-full items-center justify-between gap-2 rounded-control px-2 py-1.5 text-left hover:bg-row-hover disabled:cursor-default disabled:opacity-50"
                     >
                       <span className="min-w-0">
                         <span className="block truncate font-mono text-caption font-medium text-primary">
@@ -700,6 +900,21 @@ export function ProjectContextMenu({
                   ))}
                 </div>
               ) : null}
+              <div className="border-t border-border" />
+            </div>
+          ) : canSwitchWorkspace && isBlockedTransition ? (
+            <div className="space-y-1.5 px-1.5 pb-1.5">
+              <p className="pact-composer-menu-heading">
+                {context?.folderName ?? t('conversation.project_menu.folder_title')}
+              </p>
+              <p
+                data-pact-worktree-transition-blocked={transitionAvailability}
+                className="mx-1.5 rounded-control bg-surface-muted px-2.5 py-2 text-caption leading-relaxed text-secondary"
+              >
+                {transitionAvailability === 'blocked_collaboration_task'
+                  ? t('conversation.project_menu.blocked_collaboration_task')
+                  : t('conversation.project_menu.blocked_active_work')}
+              </p>
               <div className="border-t border-border" />
             </div>
           ) : (
@@ -789,7 +1004,7 @@ export function ProjectContextMenu({
                 : t('conversation.project_menu.copy_path')}
             </span>
           </button>
-          {worktree && !canSwitchWorkspace ? (
+          {isLockedWorktree ? (
             <button
               type="button"
               role="menuitem"
@@ -892,6 +1107,29 @@ export function ProjectContextMenu({
           </p>
         </ScrollArea>
       </div>
+      {pendingDirtyConfirm &&
+      visible &&
+      canSwitchWorkspace &&
+      !worktree &&
+      pendingDirtyConfirm.sessionId === sessionId &&
+      pendingDirtyConfirm.projectId === projectId ? (
+        <WorktreePromoteDirtyModal
+          inspection={pendingDirtyConfirm.inspection}
+          submitting={switchingWorkspace}
+          onCancel={() => setPendingDirtyConfirm(undefined)}
+          onConfirm={(mode) => {
+            if (switchingRef.current || switchingWorkspace) return
+            const { target, inspection } = pendingDirtyConfirm
+            setPendingDirtyConfirm(undefined)
+            void runWorkspaceSwitch(target, {
+              dirtyTransferMode: mode,
+              ...(mode === 'copy' && inspection.mainHeadOid
+                ? { expectedMainHeadOid: inspection.mainHeadOid }
+                : {}),
+            })
+          }}
+        />
+      ) : null}
     </div>
   )
 }

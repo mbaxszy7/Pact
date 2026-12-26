@@ -1024,4 +1024,90 @@ describe('SessionWorkspace Lead + Custom Roles settings', () => {
       db.close()
     }
   })
+
+  it('does not invoke prepared.rollback() if a post-commit hook throws after worktree session creation commits', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pact-session-workspace-postcommit-'))
+    tempDirs.push(dir)
+    const db = await PactDatabase.open({
+      filePath: join(dir, 'pact.sqlite'),
+      migrationsFolder,
+    })
+
+    try {
+      const projectId = randomUUID()
+      db.projectCatalogRepository.add({
+        id: projectId,
+        name: 'PostCommit Project',
+        directoryPath: dir,
+        kind: 'git',
+        createdAt: '2026-12-15T10:00:00.000Z',
+      })
+
+      const rollbackSpy = vi.fn<() => Promise<void>>(async () => undefined)
+      const wtId = randomUUID()
+      const wtPath = join(dir, 'pact-wt', 'wdeadbeef')
+      const prepared = {
+        worktreeId: wtId,
+        canonicalPath: wtPath,
+        branchName: 'feat/post-commit-safe',
+        baseRef: 'main',
+        baseCommitOid: 'a'.repeat(40),
+        copiedEnvFiles: [],
+        skippedEnvSymlinks: [],
+        rollback: rollbackSpy,
+      }
+      db.sessionWorktreeRepository.beginCreate({
+        id: wtId,
+        projectId,
+        canonicalPath: wtPath,
+        branchName: prepared.branchName,
+        baseRef: prepared.baseRef,
+        baseCommitOid: prepared.baseCommitOid,
+        createdAt: '2026-12-15T10:00:00.000Z',
+      })
+
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal test double.
+      const defaultSettingsStub = {
+        validateSettings: async () => ({ ok: true as const, value: undefined }),
+        findDisabledAgentForSettings: () => undefined,
+        invalidateAutoCatalogCache: () => {
+          throw new Error('post-commit cache error')
+        },
+      } as unknown as DefaultSessionSettings
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal test double.
+      const worktreeManagerStub = {
+        prepareNewWorktree: async () => prepared,
+      } as unknown as import('../session-worktree/session-worktree-manager').SessionWorktreeManager
+
+      const workspace = new SessionWorkspace(
+        db.projectCatalogRepository,
+        db.sessionRepository,
+        defaultSettingsStub,
+        undefined,
+        undefined,
+        undefined,
+        worktreeManagerStub,
+      )
+
+      const sessionId = randomUUID()
+      const result = await workspace.create({
+        projectId,
+        sessionId,
+        settings: {
+          lead: { agentId: 'claude', model: null, effort: null },
+          roles: [defaultBuiltInAdvisorRole('codex')],
+          permissionMode: 'ask',
+        },
+        saveAsProjectDefaults: true,
+        worktree: { mode: 'new', baseRef: 'main', branchName: 'feat/post-commit-safe' },
+      })
+      // Even though invalidateAutoCatalogCache threw post-commit, rollback MUST NOT have been called
+      expect(result.ok).toBe(false)
+      expect(rollbackSpy).not.toHaveBeenCalled()
+      expect(db.sessionRepository.find(sessionId)?.worktree?.id).toBe(wtId)
+      expect(db.sessionWorktreeRepository.findById(wtId)?.status).toBe('active')
+    } finally {
+      db.close()
+    }
+  })
 })

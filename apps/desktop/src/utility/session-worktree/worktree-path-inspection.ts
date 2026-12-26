@@ -1,7 +1,12 @@
 import { lstat, mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import type { AppError } from '@pact/contracts'
+import type {
+  SessionWorktreeRecord,
+  SessionWorktreeRepository,
+  SessionWorktreeLocation,
+} from '@pact/persistence'
 
 import { isPathInsideRoot } from '../workspace-changes/workspace-git'
 
@@ -46,20 +51,12 @@ export function slugifySegment(raw: string, fallback: string): string {
   return cleaned || fallback
 }
 
-export function formatNewWorktreeRelativeSegments(
-  project: { readonly id: string; readonly name?: string; readonly directoryPath: string },
-  worktreeId: string,
-  compact: boolean,
-): readonly [string, string] {
-  const rawName = project.name || basename(project.directoryPath)
-  const slug = compact
-    ? slugifySegment(rawName, 'p').slice(0, 12).replace(/-+$/gu, '') || 'p'
-    : slugifySegment(rawName, 'project')
-  const projectSuffix = compact
-    ? slugifySegment(project.id, 'p').slice(0, 8)
-    : project.id.slice(0, 8)
-  const wtSuffix = compact ? slugifySegment(worktreeId, 'w').slice(0, 8) : worktreeId.slice(0, 8)
-  return [`${slug}-${projectSuffix}`, `wt-${wtSuffix}`]
+export function legacyProjectBucket(project: {
+  id: string
+  name?: string
+  directoryPath: string
+}): string {
+  return `${slugifySegment(project.name || basename(project.directoryPath), 'project')}-${project.id.slice(0, 8)}`
 }
 
 function mapWorktreesRootFallbackCode(error: unknown): WorktreesRootFallbackCode {
@@ -76,248 +73,257 @@ function rootsOverlap(left: string, right: string): boolean {
   return isPathInsideRoot(left, right) || isPathInsideRoot(right, left)
 }
 
-export interface HistoricalWorktreeHint {
-  readonly canonicalPath: string
-  readonly projectId: string
-  readonly id: string
-}
-
-function extractHistoricalShortRoot(hint: HistoricalWorktreeHint): string | undefined {
-  const normalized = resolve(hint.canonicalPath)
-  const sepRe = process.platform === 'win32' ? /[\\/]/u : /\//u
-  const parts = normalized.split(sepRe)
-  const projectSuffix = `-${slugifySegment(hint.projectId, 'p').slice(0, 8)}`.toLowerCase()
-  const expectedWorktreeDir = `wt-${slugifySegment(hint.id, 'w').slice(0, 8)}`.toLowerCase()
-  const joinSep = process.platform === 'win32' ? '\\' : '/'
-  for (let i = 1; i < parts.length - 2; i += 1) {
-    const tag = parts[i] ?? ''
-    const projDir = (parts[i + 1] ?? '').toLowerCase()
-    const wtDir = (parts[i + 2] ?? '').toLowerCase()
-    if (
-      /^[dp]-[a-f0-9]{8}$/iu.test(tag) &&
-      projDir.endsWith(projectSuffix) &&
-      wtDir === expectedWorktreeDir
-    ) {
-      const prefix = parts.slice(0, i + 1).join(joinSep)
-      return isAbsolute(prefix) ? resolve(prefix) : undefined
+async function canonicalStoragePath(path: string): Promise<string> {
+  const target = resolve(path)
+  for (let current = target; ; current = dirname(current)) {
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- Resolve the first existing ancestor before creation.
+      return join(await realpath(current), relative(current, target))
+    } catch (error) {
+      if (!isEnoent(error) || dirname(current) === current) return target
     }
   }
-  return undefined
 }
 
-const MAX_HISTORICAL_BLOCKED_ROOTS = 4
+type HistoricalWorktreeHint = Pick<SessionWorktreeRecord, 'canonicalPath' | 'projectId' | 'id'>
 
-/**
- * Owns canonical root resolution for Pact-managed worktrees, supporting a compact primary
- * creation root alongside read/rebuild-in-place/removal compatibility for `<storageRoot>/worktrees`.
- */
+function historicalLocation(
+  record: HistoricalWorktreeHint,
+  legacyRoot: string,
+): SessionWorktreeLocation | undefined {
+  const scope = resolve(record.canonicalPath)
+  if (
+    scope !== record.canonicalPath ||
+    !/^[a-f0-9]{8}/iu.test(record.id) ||
+    !/^[a-f0-9]{8}/iu.test(record.projectId)
+  )
+    return undefined
+  const bucketSuffix = `-${record.projectId.slice(0, 8)}`.toLowerCase()
+  const expected = `wt-${record.id.slice(0, 8)}`.toLowerCase()
+  let found: SessionWorktreeLocation | undefined
+  for (let top = scope; dirname(top) !== top; top = dirname(top)) {
+    if (basename(top).toLowerCase() !== expected) continue
+    const bucket = dirname(top)
+    if (!basename(bucket).toLowerCase().endsWith(bucketSuffix)) continue
+    const root = dirname(bucket)
+    const legacy = samePathForPlatform(root, legacyRoot)
+    if (!legacy && !/^[dp]-[a-f0-9]{8}$/iu.test(basename(root))) continue
+    if (found) return undefined
+    found = {
+      layoutVersion: legacy ? 'legacy' : 'compact-v1',
+      managedRoot: root,
+      checkoutTopLevel: top,
+    }
+  }
+  return found
+}
+
+/** A creation preference never grants ownership of an existing checkout. */
 export class ManagedWorktreeRoots {
   private readonly legacyDir: string
-  private readonly configuredWorktreesDir: string | undefined
+  private readonly candidates: string[]
   private activeCreateRoot: string | undefined
   private canonicalLegacyRoot: string | undefined
-  private fallbackRecognizedRoot: string | undefined
-  private readonly historicalShortRoots: string[] = []
-  private compactCreateLayout = false
-  private initialized = false
+  private readonly blocked = new Set<string>()
+  private overflow = false
+  private legacyPath: string
+  private initializing: Promise<void> | undefined
 
   constructor(
     private readonly options: {
       readonly storageRoot: string
-      readonly worktreesRoot?: string | undefined
+      readonly worktrees: SessionWorktreeRepository
+      readonly worktreesRootCandidates: readonly string[]
       readonly onFallback?: ((code: WorktreesRootFallbackCode) => void) | undefined
     },
   ) {
-    this.legacyDir = resolve(join(options.storageRoot, 'worktrees'))
-    const rawConfigured = options.worktreesRoot ? resolve(options.worktreesRoot) : undefined
-    this.configuredWorktreesDir =
-      rawConfigured && !samePathForPlatform(rawConfigured, this.legacyDir)
-        ? rawConfigured
-        : undefined
+    this.legacyDir = resolve(options.storageRoot, 'worktrees')
+    this.candidates = options.worktreesRootCandidates
+      .map((root) => resolve(root))
+      .filter((root) => !samePathForPlatform(root, this.legacyDir))
+    this.legacyPath = this.legacyDir
   }
 
-  async initialize(historicalHints: readonly HistoricalWorktreeHint[] = []): Promise<boolean> {
-    if (this.initialized) return Boolean(this.activeCreateRoot)
-    await this.recordHistoricalShortRoots(historicalHints)
-    try {
-      await this.ensureCreateRoot()
-      this.initialized = true
-      return true
-    } catch (error) {
-      this.options.onFallback?.(
-        error instanceof SessionWorktreeError && error.code === 'PERMISSION_DENIED'
-          ? 'CONFLICT'
-          : mapWorktreesRootFallbackCode(error),
-      )
-      return false
-    }
+  async initialize(): Promise<void> {
+    this.initializing ??= this.loadLocations()
+    await this.initializing
   }
 
-  private async recordHistoricalShortRoots(
-    historicalHints: readonly HistoricalWorktreeHint[],
-  ): Promise<void> {
-    const extractedRoots: string[] = []
-    for (const hint of historicalHints) {
-      if (extractedRoots.length >= MAX_HISTORICAL_BLOCKED_ROOTS) break
-      const extracted = extractHistoricalShortRoot(hint)
-      if (!extracted) continue
-      if (isPathInsideRoot(extracted, this.options.storageRoot)) continue
-      if (!extractedRoots.some((item) => samePathForPlatform(item, extracted))) {
-        extractedRoots.push(extracted)
-      }
+  private cacheRoot(path: string) {
+    if (this.blocked.size < 32) this.blocked.add(path)
+    else this.overflow = true
+  }
+
+  private remember(
+    raw: string,
+    canonical: string,
+    layout: SessionWorktreeLocation['layoutVersion'],
+  ) {
+    this.options.worktrees.registerManagedRoot(raw, canonical, layout)
+    this.cacheRoot(raw)
+    this.cacheRoot(canonical)
+  }
+
+  private async loadLocations() {
+    const repo = this.options.worktrees
+    const roots = repo.listManagedRoots()
+    this.overflow = roots.length > 16
+    for (const row of roots) {
+      this.cacheRoot(row.rawPath)
+      this.cacheRoot(row.canonicalPath)
     }
-    const resolvedPairs = await Promise.all(
-      extractedRoots.map(async (extracted) => {
-        try {
-          const stat = await lstat(extracted)
-          if (!stat.isSymbolicLink() && stat.isDirectory()) {
-            return { extracted, canonical: await realpath(extracted) }
-          }
-        } catch {
-          // Keep lexical historical root blocked even if offline.
+    const storage = await canonicalStoragePath(this.options.storageRoot)
+    this.legacyPath = join(storage, 'worktrees')
+    this.remember(this.legacyDir, this.legacyPath, 'legacy')
+    let cursor = ''
+    for (;;) {
+      const page = repo.listUnlocatedWorktrees(cursor)
+      if (!page.length) break
+      const updates = []
+      for (const row of page) {
+        cursor = row.id
+        const location = historicalLocation(row, this.legacyPath)
+        if (!location) {
+          // Unknown legacy rows can only deny preview, never authorize filesystem operations.
+          this.remember(row.canonicalPath, row.canonicalPath, 'legacy')
+          continue
         }
-        return { extracted, canonical: undefined }
-      }),
-    )
-    for (const { extracted, canonical } of resolvedPairs) {
-      if (this.historicalShortRoots.length >= MAX_HISTORICAL_BLOCKED_ROOTS) break
-      if (!this.historicalShortRoots.some((item) => samePathForPlatform(item, extracted))) {
-        this.historicalShortRoots.push(extracted)
+        const root = location.managedRoot
+        if (!this.blocked.has(root) && !repo.hasManagedRoot([root])) {
+          // oxlint-disable-next-line no-await-in-loop -- Only distinct historical roots need a probe.
+          const canonical = await realpath(root).catch(() => root)
+          this.remember(root, canonical, location.layoutVersion)
+        }
+        updates.push({ id: row.id, location })
       }
-      if (
-        canonical &&
-        this.historicalShortRoots.length < MAX_HISTORICAL_BLOCKED_ROOTS &&
-        !isPathInsideRoot(canonical, this.options.storageRoot) &&
-        !this.historicalShortRoots.some((item) => samePathForPlatform(item, canonical))
-      ) {
-        this.historicalShortRoots.push(canonical)
-      }
+      repo.saveHistoricalLocations(updates)
     }
+    for (const root of this.candidates) this.blocked.add(root)
   }
 
-  isCompactCreateLayout(): boolean {
-    return this.compactCreateLayout
-  }
-
-  /**
-   * Returns raw and canonicalized roots outside `storageRoot` that must be included in
-   * `internalBlockedRoots` so external preview cannot bypass protection via 8.3 names, junctions,
-   * or env changes across restarts.
-   */
   blockedInternalRoots(): string[] {
-    const out: string[] = []
-    const addIfExternal = (candidate: string | undefined): void => {
-      if (!candidate) return
-      if (isPathInsideRoot(candidate, this.options.storageRoot)) return
-      if (!out.some((existing) => samePathForPlatform(existing, candidate))) {
-        out.push(candidate)
-      }
-    }
-    addIfExternal(this.configuredWorktreesDir)
-    addIfExternal(this.activeCreateRoot)
-    for (const historical of this.historicalShortRoots) {
-      addIfExternal(historical)
-    }
-    return out
+    return [...this.blocked]
   }
 
-  async ensureCreateRoot(): Promise<string> {
-    if (this.activeCreateRoot) return this.activeCreateRoot
-    if (this.configuredWorktreesDir) {
-      const probed = await this.probeConfiguredCreateRoot(this.configuredWorktreesDir)
-      if (probed) {
-        this.activeCreateRoot = probed
-        this.compactCreateLayout = true
-        return probed
+  isManagedWorktreePath(path: string): boolean {
+    for (const root of this.blocked) if (isPathInsideRoot(path, root)) return true
+    if (!this.overflow) return false
+    // Never infer absence from a bounded worker list. Probe the registry's primary keys.
+    const parents = []
+    for (let current = resolve(path); current !== dirname(current); current = dirname(current)) {
+      parents.push(current)
+      if (parents.length === 128) {
+        if (this.options.worktrees.hasManagedRoot(parents)) return true
+        parents.length = 0
+      }
+    }
+    return parents.length > 0 && this.options.worktrees.hasManagedRoot(parents)
+  }
+
+  async resolveCreationRoot(): Promise<string> {
+    await this.initialize()
+    const active = this.activeCreateRoot
+    if (active) {
+      try {
+        if ((await realpath(active)) !== active)
+          throw new SessionWorktreeError(
+            'PERMISSION_DENIED',
+            'Managed worktrees directory was redirected.',
+          )
+        return active
+      } catch (error) {
+        if (!isEnoent(error)) throw error
+        this.activeCreateRoot = undefined
+        this.canonicalLegacyRoot = undefined
+      }
+    }
+    for (const candidate of this.candidates) {
+      // oxlint-disable-next-line no-await-in-loop -- Ordered preference, at most two probes.
+      const canonical = await this.probeConfiguredCreateRoot(candidate)
+      if (canonical) {
+        this.remember(candidate, canonical, 'flat-v2')
+        this.activeCreateRoot = canonical
+        return canonical
       }
     }
     const legacy = await this.ensureLegacyRoot()
+    this.remember(this.legacyDir, legacy, 'legacy')
     this.activeCreateRoot = legacy
-    this.compactCreateLayout = false
     return legacy
   }
 
-  /**
-   * Resolves which managed root owns `canonicalPath` (primary create root, legacy root, or
-   * startup-fallback lexical root). Never creates `legacyDir` unless `createIfMissing` is set
-   * for an explicit in-place rebuild/restore of a pre-existing legacy worktree record.
-   */
-  async resolveOwningRoot(
-    canonicalPath: string,
-    options?: { readonly createIfMissing?: boolean | undefined },
-  ): Promise<string> {
-    const createRoot = await this.ensureCreateRoot()
-    const normalized = resolve(canonicalPath)
-    if (!samePathForPlatform(normalized, createRoot) && isPathInsideRoot(normalized, createRoot)) {
-      if (options?.createIfMissing) {
-        await this.verifyOrRecreateCreateRoot(createRoot)
-      }
-      return createRoot
-    }
-
-    if (this.compactCreateLayout) {
-      const legacyRoot = await this.resolveLegacyRootForExisting(
-        normalized,
-        Boolean(options?.createIfMissing),
-      )
-      if (legacyRoot) return legacyRoot
-    } else if (
-      this.fallbackRecognizedRoot &&
-      !rootsOverlap(this.fallbackRecognizedRoot, createRoot) &&
-      !samePathForPlatform(normalized, this.fallbackRecognizedRoot) &&
-      isPathInsideRoot(normalized, this.fallbackRecognizedRoot)
-    ) {
-      // Never inspect an unverified/offline root as if its checkouts were confirmed missing;
-      // fail closed with RUNTIME_UNAVAILABLE so callers preserve persisted SQLite status.
-      throw new SessionWorktreeError(
-        'RUNTIME_UNAVAILABLE',
-        'Managed worktrees directory is currently unavailable.',
-      )
-    }
-
-    throw new SessionWorktreeError(
-      'VALIDATION',
-      'Worktree path lies outside Pact’s managed worktrees directory.',
-    )
+  usesFlatLayout(): boolean {
+    return this.activeCreateRoot !== this.canonicalLegacyRoot
   }
 
-  private async verifyOrRecreateCreateRoot(createRoot: string): Promise<void> {
-    let existed = true
-    try {
-      const stat = await lstat(createRoot)
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        throw new SessionWorktreeError(
-          'PERMISSION_DENIED',
-          'Managed worktrees directory is redirected or invalid.',
-        )
-      }
-    } catch (error) {
-      if (!isEnoent(error)) throw error
-      existed = false
-    }
-
-    if (!existed) {
-      await this.assertNearestExistingAncestorMatches(createRoot)
-      await mkdir(createRoot, { recursive: true, mode: 0o700 })
-      const createdStat = await lstat(createRoot)
-      if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
-        throw new SessionWorktreeError(
-          'PERMISSION_DENIED',
-          'Managed worktrees directory is redirected or invalid.',
-        )
-      }
-    }
-
-    const canonical = await realpath(createRoot)
-    if (
-      !samePathForPlatform(canonical, createRoot) ||
-      (this.compactCreateLayout && rootsOverlap(canonical, this.legacyDir))
+  async resolveExistingLocation(
+    record: SessionWorktreeRecord,
+    options?: { readonly createIfMissing?: boolean | undefined },
+  ): Promise<SessionWorktreeLocation> {
+    await this.initialize()
+    const { layoutVersion, managedRoot: root, checkoutTopLevel: top } = record
+    let location: SessionWorktreeLocation | undefined
+    if (layoutVersion === null && root === null && top === null) {
+      location = historicalLocation(record, this.legacyPath)
+    } else if (
+      root &&
+      top &&
+      layoutVersion &&
+      isAbsolute(root) &&
+      root === resolve(root) &&
+      dirname(root) !== root &&
+      record.canonicalPath === resolve(record.canonicalPath)
     ) {
-      throw new SessionWorktreeError(
-        'PERMISSION_DENIED',
-        'Managed worktrees directory is redirected or invalid.',
-      )
+      // Recover native spelling from the canonical scope, never from the case-folded index key.
+      const scope = relative(root, record.canonicalPath).split(sep)
+      const candidate = join(root, ...scope.slice(0, layoutVersion === 'flat-v2' ? 1 : 2))
+      if (isPathInsideRoot(record.canonicalPath, root) && samePathForPlatform(candidate, top)) {
+        if (layoutVersion === 'flat-v2' && /^w[a-f0-9]{8}$/u.test(basename(candidate))) {
+          location = { layoutVersion, managedRoot: root, checkoutTopLevel: candidate }
+        } else {
+          const historical = historicalLocation(
+            { ...record, canonicalPath: candidate },
+            this.legacyPath,
+          )
+          if (historical?.layoutVersion === layoutVersion && historical.managedRoot === root)
+            location = historical
+        }
+      }
     }
+    if (!location)
+      throw new SessionWorktreeError('VALIDATION', 'Invalid managed worktree location.')
+    const managedRoot = location.managedRoot
+    try {
+      const stat = await lstat(managedRoot)
+      if (
+        !stat.isDirectory() ||
+        stat.isSymbolicLink() ||
+        !samePathForPlatform(await realpath(managedRoot), managedRoot)
+      )
+        throw new SessionWorktreeError(
+          'PERMISSION_DENIED',
+          'Managed worktrees directory is redirected or invalid.',
+        )
+    } catch (error) {
+      if (error instanceof SessionWorktreeError) throw error
+      if (!isEnoent(error))
+        throw new SessionWorktreeError(
+          'RUNTIME_UNAVAILABLE',
+          'Managed worktrees directory is currently unavailable.',
+        )
+      await this.assertNearestExistingAncestorMatches(managedRoot)
+      if (options?.createIfMissing) {
+        await mkdir(managedRoot, { recursive: true, mode: 0o700 })
+        if (!samePathForPlatform(await realpath(managedRoot), managedRoot))
+          throw new SessionWorktreeError(
+            'PERMISSION_DENIED',
+            'Managed worktrees directory was redirected.',
+          )
+      }
+    }
+    if (await hasInvalidIntermediateSegment(managedRoot, location.checkoutTopLevel))
+      throw new SessionWorktreeError('PERMISSION_DENIED', 'Managed worktree parent is redirected.')
+    return location
   }
 
   private async assertNearestExistingAncestorMatches(targetPath: string): Promise<void> {
@@ -346,8 +352,8 @@ export class ManagedWorktreeRoots {
         const parent = dirname(current)
         if (parent === current) {
           throw new SessionWorktreeError(
-            'PERMISSION_DENIED',
-            'Managed worktrees directory is redirected or invalid.',
+            'RUNTIME_UNAVAILABLE',
+            'Managed worktrees directory is currently unavailable.',
           )
         }
         current = parent
@@ -365,7 +371,6 @@ export class ManagedWorktreeRoots {
       await mkdir(candidateDir, { recursive: true, mode: 0o700 })
       const stat = await lstat(candidateDir)
       if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        this.fallbackRecognizedRoot = candidateDir
         this.options.onFallback?.('CONFLICT')
         return undefined
       }
@@ -388,7 +393,6 @@ export class ManagedWorktreeRoots {
       if (probeSubdir) {
         await rmdir(probeSubdir).catch(() => undefined)
       }
-      this.fallbackRecognizedRoot = candidateDir
       this.options.onFallback?.(mapWorktreesRootFallbackCode(error))
       return undefined
     }
@@ -401,14 +405,15 @@ export class ManagedWorktreeRoots {
       if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined
       const canonical = await realpath(this.legacyDir)
       this.canonicalLegacyRoot = canonical
+      this.legacyPath = canonical
       return canonical
     } catch {
       return undefined
     }
   }
 
-  private async ensureLegacyRoot(forceCreate = false): Promise<string> {
-    if (!forceCreate && this.canonicalLegacyRoot) return this.canonicalLegacyRoot
+  private async ensureLegacyRoot(): Promise<string> {
+    if (this.canonicalLegacyRoot) return this.canonicalLegacyRoot
     await mkdir(this.legacyDir, { recursive: true, mode: 0o700 })
     const stat = await lstat(this.legacyDir)
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
@@ -419,47 +424,8 @@ export class ManagedWorktreeRoots {
       )
     }
     this.canonicalLegacyRoot = await realpath(this.legacyDir)
+    this.legacyPath = this.canonicalLegacyRoot
     return this.canonicalLegacyRoot
-  }
-
-  private async resolveLegacyRootForExisting(
-    normalizedPath: string,
-    createIfMissing: boolean,
-  ): Promise<string | undefined> {
-    try {
-      const stat = await lstat(this.legacyDir)
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined
-      const canonical = await realpath(this.legacyDir)
-      if (this.activeCreateRoot && rootsOverlap(canonical, this.activeCreateRoot)) return undefined
-      this.canonicalLegacyRoot = canonical
-      if (
-        !samePathForPlatform(normalizedPath, canonical) &&
-        isPathInsideRoot(normalizedPath, canonical)
-      ) {
-        return canonical
-      }
-      return undefined
-    } catch (error) {
-      if (!isEnoent(error)) return undefined
-      this.canonicalLegacyRoot = undefined
-      const canonicalStorage = await realpath(this.options.storageRoot).catch(() =>
-        resolve(this.options.storageRoot),
-      )
-      const canonicalLegacy = join(canonicalStorage, 'worktrees')
-      const candidateLegacy =
-        !samePathForPlatform(normalizedPath, canonicalLegacy) &&
-        isPathInsideRoot(normalizedPath, canonicalLegacy)
-          ? canonicalLegacy
-          : !samePathForPlatform(normalizedPath, this.legacyDir) &&
-              isPathInsideRoot(normalizedPath, this.legacyDir)
-            ? this.legacyDir
-            : undefined
-      if (!candidateLegacy) return undefined
-      if (!createIfMissing) return candidateLegacy
-      const created = await this.ensureLegacyRoot(true)
-      if (this.activeCreateRoot && rootsOverlap(created, this.activeCreateRoot)) return undefined
-      return created
-    }
   }
 }
 
@@ -489,28 +455,6 @@ export function parsePorcelainV1ZCount(stdout: Buffer): number {
     }
   }
   return count
-}
-
-export function resolveManagedWorktreeTopLevel(managedRoot: string, canonicalPath: string): string {
-  const normalized = resolve(canonicalPath)
-  if (samePathForPlatform(normalized, managedRoot) || !isPathInsideRoot(normalized, managedRoot)) {
-    throw new SessionWorktreeError(
-      'VALIDATION',
-      'Worktree path lies outside Pact’s managed worktrees directory.',
-    )
-  }
-  const rel = relative(managedRoot, normalized)
-  const segments = rel.split(process.platform === 'win32' ? /[/\\]/u : '/').filter(Boolean)
-  if (segments.length >= 2) {
-    return join(managedRoot, segments[0]!, segments[1]!)
-  }
-  if (segments.length === 1) {
-    return join(managedRoot, segments[0]!)
-  }
-  throw new SessionWorktreeError(
-    'VALIDATION',
-    'Worktree path lies outside Pact’s managed worktrees directory.',
-  )
 }
 
 export function repoPrefixSegments(repoPrefix: string): string[] {
@@ -579,10 +523,9 @@ export async function verifyWorktreeBidirectionalOwnership(
  * pointer presence, and (3) registered subdirectory realpath inside `worktreeTopLevel`.
  */
 export async function inspectManagedWorktreeCheckout(
-  managedRoot: string,
+  { managedRoot, checkoutTopLevel: worktreeTopLevel }: SessionWorktreeLocation,
   canonicalPath: string,
 ): Promise<ManagedWorktreeCheckoutState> {
-  const worktreeTopLevel = resolveManagedWorktreeTopLevel(managedRoot, canonicalPath)
   const invalid = (): ManagedWorktreeCheckoutState => ({
     worktreeTopLevel,
     topLevelState: 'invalid',

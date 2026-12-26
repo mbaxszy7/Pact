@@ -176,6 +176,7 @@ export {
   toSessionWorktreeSummary,
   type CreateSessionWorktreeRecordInput,
   type ProjectWorktreeOwnershipRecord,
+  type SessionWorktreeLocation,
   type SessionWorktreeMergeReceipt,
   type SessionWorktreePendingDelivery,
   type SessionWorktreeRecord,
@@ -214,3 +215,8 @@ export {
   searchConversationMentions,
 } from './conversation-mention-queries.js'
 export { readLocalTelemetrySessionState } from './local-telemetry-queries.js'
+
+export {
+  WorktreePromotionRepository,
+  type WorktreePromotion,
+} from './worktree-promotion-repository.js'

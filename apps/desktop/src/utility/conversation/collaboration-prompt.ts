@@ -335,13 +335,14 @@ export function isClaudeReadOnlyTool(name: string): boolean {
   return CLAUDE_READ_ONLY_TOOL_SET.has(name)
 }
 
+export const CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS = ['EnterWorktree', 'ExitWorktree'] as const
+
 export const CLAUDE_READ_ONLY_DISALLOWED_TOOLS = [
   'Bash',
   'Write',
   'Edit',
   'NotebookEdit',
-  'EnterWorktree',
-  'ExitWorktree',
+  ...CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS,
   'CronCreate',
   'ScheduleWakeup',
   'Monitor',
@@ -359,8 +360,7 @@ export const CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS = [
   'Write',
   'Edit',
   'NotebookEdit',
-  'EnterWorktree',
-  'ExitWorktree',
+  ...CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS,
   'EnterPlanMode',
   'ExitPlanMode',
 ] as const
@@ -601,6 +601,7 @@ export function createSideChatParentReadPort(
   readParentSession: NonNullable<RunSessionControlPort['readParentSession']>,
 ): RunSessionControlPort {
   return {
+    canEnterWorktree: false,
     canCreateOrMessage: false,
     canOrganize: false,
     canProposeLeadHandoff: false,

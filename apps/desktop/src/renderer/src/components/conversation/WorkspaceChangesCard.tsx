@@ -57,6 +57,7 @@ export function WorkspaceChangesCard({
   list,
   undoing,
   disabled,
+  isEarlierWorkspace = false,
   activeFilePath,
   undoingPath,
   showRestore = false,
@@ -71,6 +72,7 @@ export function WorkspaceChangesCard({
   list?: WorkspaceChangesList | undefined
   undoing: boolean
   disabled: boolean
+  isEarlierWorkspace?: boolean | undefined
   activeFilePath?: string | undefined
   undoingPath?: string | undefined
   showRestore?: boolean | undefined
@@ -84,23 +86,25 @@ export function WorkspaceChangesCard({
   const { t } = useI18n()
   const undoableCount = changeSet.undoableFileCount
   const canAttemptRoundUndoState =
+    !isEarlierWorkspace &&
     changeSet.state === 'ready' &&
     !changeSet.undoUnavailableReason &&
     (undoableCount ?? changeSet.fileCount) > 0
   const canAttemptPerFileUndoState =
-    (changeSet.state === 'ready' &&
+    !isEarlierWorkspace &&
+    ((changeSet.state === 'ready' &&
       !changeSet.undoUnavailableReason &&
       (undoableCount ?? changeSet.fileCount) > 0) ||
-    (changeSet.state === 'mixed' && (undoableCount ?? 0) > 0)
+      (changeSet.state === 'mixed' && (undoableCount ?? 0) > 0))
   const partialUndoable =
     canAttemptRoundUndoState && undoableCount !== undefined && undoableCount < changeSet.fileCount
   const unavailable = !canAttemptRoundUndoState
   const reason = changeSet.undoUnavailableReason
-  const shortReason = reason?.startsWith(
-    'The Agent did not provide complete original and final file versions.',
-  )
-    ? t('conversation.changes_card.versions_missing')
-    : reason?.split(/(?<=[.!?])\s/u)[0]?.trim()
+  const shortReason = isEarlierWorkspace
+    ? t('conversation.changes_card.earlier_workspace_readonly')
+    : reason?.startsWith('The Agent did not provide complete original and final file versions.')
+      ? t('conversation.changes_card.versions_missing')
+      : reason?.split(/(?<=[.!?])\s/u)[0]?.trim()
   const undoTooltipId = useId()
   const [undoTooltipDismissed, setUndoTooltipDismissed] = useState(false)
   const undoDisabled = unavailable || disabled || undoing

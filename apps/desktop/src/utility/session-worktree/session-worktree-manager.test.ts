@@ -378,7 +378,7 @@ describe('SessionWorktreeManager', () => {
       if (!shortBound.ok) return
       const shortWt = shortBound.value.change.session.worktree!
       expect(shortWt.canonicalPath.startsWith(canonicalShortRoot)).toBe(true)
-      expect(shortWt.canonicalPath).toMatch(/very-long-en-[a-f0-9]{8}[/\\]wt-[a-f0-9]{8}$/u)
+      expect(shortWt.canonicalPath).toMatch(/[/\\]w[a-f0-9]{8}$/u)
 
       // Both short and legacy worktrees are listed and verified cleanly
       const overview = await shortManager.listProjectWorktrees(f.projectId)
@@ -657,6 +657,383 @@ describe('SessionWorktreeManager', () => {
       expect(first).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
       expect(second).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
       expect(existsSync(join(redirectedTarget, 'd-abcdef01'))).toBe(false)
+    } finally {
+      await mgr.dispose()
+    }
+  })
+
+  it('coexists across v0 legacy, v1 compact-v1, and v2 flat-v2 roots and falls back across ordered candidates', async () => {
+    const f = await createFixture()
+    // 1. Create a v0 legacy worktree (under <storageRoot>/worktrees)
+    const sLegacy = randomUUID()
+    f.db.sessionRepository.create(
+      { id: sLegacy, projectId: f.projectId, title: 'v0 legacy', createdAt },
+      defaultSettings,
+    )
+    const legacyBound = await f.manager.bindSessionWorktree({
+      sessionId: sLegacy,
+      target: { mode: 'new', baseRef: 'dev', branchName: 'feat/v0-legacy' },
+    })
+    expect(legacyBound.ok).toBe(true)
+    if (!legacyBound.ok) return
+    const legacyWt = legacyBound.value.change.session.worktree!
+
+    // 2. Seed a historical v1 compact-v1 checkout with NULL location columns to verify startup backfill
+    const v1Root = join(f.root, 'd-12345678')
+    const v1Bucket = join(v1Root, `demo-repo-${f.projectId.slice(0, 8)}`)
+    const v1Id = randomUUID()
+    const v1Checkout = join(v1Bucket, `wt-${v1Id.slice(0, 8)}`)
+    mkdirSync(v1Bucket, { recursive: true })
+    const headOid = git(f.gitRepo, ['rev-parse', 'dev'])
+    git(f.gitRepo, [
+      'worktree',
+      'add',
+      '--lock',
+      '--reason',
+      'pact-session-worktree',
+      '-b',
+      'feat/v1-compact',
+      v1Checkout,
+      headOid,
+    ])
+    const sV1 = randomUUID()
+    f.db.sessionRepository.create(
+      { id: sV1, projectId: f.projectId, title: 'v1 compact', createdAt },
+      defaultSettings,
+    )
+    f.db.sessionWorktreeRepository.beginCreate({
+      id: v1Id,
+      projectId: f.projectId,
+      canonicalPath: await realpath(v1Checkout),
+      branchName: 'feat/v1-compact',
+      baseRef: 'dev',
+      baseCommitOid: headOid,
+      createdAt,
+    })
+    f.db.sessionWorktreeRepository.activateAndBindToSession({
+      worktreeId: v1Id,
+      sessionId: sV1,
+      canonicalPath: await realpath(v1Checkout),
+      branchName: 'feat/v1-compact',
+      baseCommitOid: headOid,
+      requireEmptySession: true,
+    })
+
+    // 3. Restart with ordered candidates where candidate[0] is blocked by a file -> falls back to candidate[1] (flat-v2)
+    const blockedCandidate = join(f.root, 'blocked-home-candidate')
+    writeFileSync(blockedCandidate, 'not a dir', 'utf8')
+    const v2Root = join(f.root, 'pact-wt-v2')
+    const v2Manager = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      worktreesRootCandidates: [blockedCandidate, v2Root],
+      lockPool: f.lockPool,
+    })
+    await v2Manager.initialize()
+    try {
+      const sV2 = randomUUID()
+      f.db.sessionRepository.create(
+        { id: sV2, projectId: f.projectId, title: 'v2 flat', createdAt },
+        defaultSettings,
+      )
+      const v2Bound = await v2Manager.bindSessionWorktree({
+        sessionId: sV2,
+        target: { mode: 'new', baseRef: 'dev', branchName: 'feat/v2-flat' },
+      })
+      expect(v2Bound.ok).toBe(true)
+      if (!v2Bound.ok) return
+      const v2Wt = v2Bound.value.change.session.worktree!
+      const canonicalV2Root = await realpath(v2Root)
+      expect(v2Wt.canonicalPath.startsWith(canonicalV2Root)).toBe(true)
+      expect(v2Wt.canonicalPath).toMatch(/[/\\]w[a-f0-9]{8}$/u)
+
+      // Persisted location metadata was populated for both v1 (backfilled) and v2 (created)
+      const v1Record = f.db.sessionWorktreeRepository.findById(v1Id)
+      const v2Record = f.db.sessionWorktreeRepository.findById(v2Wt.id)
+      expect(v1Record?.layoutVersion).toBe('compact-v1')
+      expect(v1Record?.checkoutTopLevel).toBe(await realpath(v1Checkout))
+      expect(v2Record?.layoutVersion).toBe('flat-v2')
+      expect(v2Record?.managedRoot).toBe(canonicalV2Root)
+      expect(v2Record?.checkoutTopLevel).toBe(v2Wt.canonicalPath)
+
+      // All 3 generations coexist: listed, verified, and managed-path protected
+      const overview = await v2Manager.listProjectWorktrees(f.projectId)
+      expect(overview.ok).toBe(true)
+      if (!overview.ok) return
+      expect(overview.value.worktrees.map((w) => w.id)).toEqual(
+        expect.arrayContaining([legacyWt.id, v1Id, v2Wt.id]),
+      )
+      await expect(v2Manager.assertSessionWorkspacePresent(sLegacy)).resolves.toBeUndefined()
+      await expect(v2Manager.assertSessionWorkspacePresent(sV1)).resolves.toBeUndefined()
+      await expect(v2Manager.assertSessionWorkspacePresent(sV2)).resolves.toBeUndefined()
+      expect(v2Manager.isManagedWorktreePath(join(v1Checkout, 'src/app.ts'))).toBe(true)
+      expect(v2Manager.isManagedWorktreePath(join(v2Wt.canonicalPath, 'src/app.ts'))).toBe(true)
+
+      // Even with >16 historical roots persisted in SQLite, overflow lookup still detects every managed root
+      for (let i = 0; i < 20; i += 1) {
+        const extra = join(f.root, `hist-root-${i}`)
+        f.db.sessionWorktreeRepository.registerManagedRoot(extra, extra, 'flat-v2')
+      }
+      const overflowMgr = new SessionWorktreeManager({
+        projects: f.db.projectCatalogRepository,
+        sessions: f.db.sessionRepository,
+        worktrees: f.db.sessionWorktreeRepository,
+        storageRoot: f.storageRoot,
+        worktreesRootCandidates: [v2Root],
+        lockPool: f.lockPool,
+      })
+      await overflowMgr.initialize()
+      expect(
+        overflowMgr.isManagedWorktreePath(join(f.root, 'hist-root-19', 'wdeadbeef', 'a.ts')),
+      ).toBe(true)
+      await overflowMgr.dispose()
+
+      // Removing all 3 generations succeeds cleanly
+      await v2Manager.removeWorktreeForArchive(legacyWt.id)
+      await v2Manager.removeWorktreeForArchive(v1Id)
+      await v2Manager.removeWorktreeForArchive(v2Wt.id)
+      expect(existsSync(legacyWt.canonicalPath)).toBe(false)
+      expect(existsSync(v1Checkout)).toBe(false)
+      expect(existsSync(v2Wt.canonicalPath)).toBe(false)
+    } finally {
+      await v2Manager.dispose()
+    }
+  })
+
+  it('guards rollback against deleting an already-bound worktree and cleans up unbound preparations cleanly', async () => {
+    const f = await createFixture()
+    const prepared = await f.manager.prepareNewWorktree(f.projectId, {
+      baseRef: 'dev',
+      branchName: 'feat/bound-rollback-guard',
+    })
+    const sid = randomUUID()
+    f.db.sessionRepository.create(
+      { id: sid, projectId: f.projectId, title: 'Bound Session', createdAt },
+      defaultSettings,
+    )
+    f.db.sessionWorktreeRepository.activateAndBindToSession({
+      worktreeId: prepared.worktreeId,
+      sessionId: sid,
+      canonicalPath: prepared.canonicalPath,
+      branchName: prepared.branchName,
+      baseCommitOid: prepared.baseCommitOid,
+      requireEmptySession: true,
+    })
+
+    // Once bound & active, calling stale prepared.rollback() MUST NOT delete checkout, branch, or row
+    await prepared.rollback()
+    expect(existsSync(prepared.canonicalPath)).toBe(true)
+    expect(git(f.gitRepo, ['branch', '--list', 'feat/bound-rollback-guard'])).toContain(
+      'feat/bound-rollback-guard',
+    )
+    expect(f.db.sessionWorktreeRepository.findById(prepared.worktreeId)?.status).toBe('active')
+
+    // By contrast, an unbound preparation rolls back cleanly (checkout + branch + DB row removed)
+    const unbound = await f.manager.prepareNewWorktree(f.projectId, {
+      baseRef: 'dev',
+      branchName: 'feat/unbound-rollback-ok',
+    })
+    expect(existsSync(unbound.canonicalPath)).toBe(true)
+    await unbound.rollback()
+    expect(existsSync(unbound.canonicalPath)).toBe(false)
+    expect(git(f.gitRepo, ['branch', '--list', 'feat/unbound-rollback-ok'])).toBe('')
+    expect(f.db.sessionWorktreeRepository.findById(unbound.worktreeId)).toBeUndefined()
+  })
+
+  it('canonicalizes non-existent legacy storageRoot under a symlinked parent in the same process', async () => {
+    const f = await createFixture()
+    const realParent = join(f.root, 'real-storage-parent')
+    const symlinkParent = join(f.root, 'link-storage-parent')
+    mkdirSync(realParent, { recursive: true })
+    symlinkSync(realParent, symlinkParent, process.platform === 'win32' ? 'junction' : 'dir')
+
+    // storageRoot does not yet exist when initialize() runs
+    const uncreatedStorageRoot = join(symlinkParent, 'nested-storage')
+    const mgr = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: uncreatedStorageRoot,
+      lockPool: f.lockPool,
+    })
+    await mgr.initialize()
+    try {
+      const sid = randomUUID()
+      f.db.sessionRepository.create(
+        { id: sid, projectId: f.projectId, title: 'Symlink Storage Legacy', createdAt },
+        defaultSettings,
+      )
+      const bound = await mgr.bindSessionWorktree({
+        sessionId: sid,
+        target: { mode: 'new', baseRef: 'dev', branchName: 'feat/symlink-storage-legacy' },
+      })
+      expect(bound.ok).toBe(true)
+      if (!bound.ok) return
+      const wt = bound.value.change.session.worktree!
+
+      // All follow-up operations in the SAME process must resolve cleanly without VALIDATION errors
+      await expect(mgr.assertSessionWorkspacePresent(sid)).resolves.toBeUndefined()
+      const overview = await mgr.listProjectWorktrees(f.projectId)
+      expect(overview.ok).toBe(true)
+      const archiveInfo = await mgr.inspectWorktreeForArchive(sid)
+      expect(archiveInfo?.status).toBe('active')
+      expect(archiveInfo?.statusUnavailableReason).toBeUndefined()
+      await mgr.removeWorktreeForArchive(wt.id)
+      expect(existsSync(wt.canonicalPath)).toBe(false)
+    } finally {
+      await mgr.dispose()
+    }
+  })
+
+  it('reconciles unbound creating rows cleanly when dir is missing or empty while preserving non-empty unowned dirs', async () => {
+    const f = await createFixture()
+    const flatRoot = join(f.root, 'reconcile-flat-v2')
+    mkdirSync(flatRoot, { recursive: true })
+    const canonicalFlatRoot = await realpath(flatRoot)
+    const headOid = git(f.gitRepo, ['rev-parse', 'dev'])
+
+    // (a) Unbound creating row whose directory was never created (or already deleted)
+    const missingId = randomUUID()
+    const missingPath = join(canonicalFlatRoot, `w${missingId.slice(0, 8)}`)
+    f.db.sessionWorktreeRepository.beginCreate({
+      id: missingId,
+      projectId: f.projectId,
+      canonicalPath: missingPath,
+      location: {
+        layoutVersion: 'flat-v2',
+        managedRoot: canonicalFlatRoot,
+        checkoutTopLevel: missingPath,
+      },
+      branchName: 'feat/crash-missing-dir',
+      baseRef: 'dev',
+      baseCommitOid: headOid,
+      createdAt,
+    })
+
+    // (b) Unbound creating row with an empty exclusive-mkdir stub (no .git)
+    const emptyId = randomUUID()
+    const emptyPath = join(canonicalFlatRoot, `w${emptyId.slice(0, 8)}`)
+    mkdirSync(emptyPath, { recursive: true })
+    f.db.sessionWorktreeRepository.beginCreate({
+      id: emptyId,
+      projectId: f.projectId,
+      canonicalPath: emptyPath,
+      location: {
+        layoutVersion: 'flat-v2',
+        managedRoot: canonicalFlatRoot,
+        checkoutTopLevel: emptyPath,
+      },
+      branchName: 'feat/crash-empty-stub',
+      baseRef: 'dev',
+      baseCommitOid: headOid,
+      createdAt,
+    })
+
+    // (c) Unbound creating row pointing at a non-empty unowned directory (no .git) -> MUST preserve
+    const nonEmptyId = randomUUID()
+    const nonEmptyPath = join(canonicalFlatRoot, `w${nonEmptyId.slice(0, 8)}`)
+    mkdirSync(nonEmptyPath, { recursive: true })
+    writeFileSync(join(nonEmptyPath, 'keep.txt'), 'preserve me', 'utf8')
+    f.db.sessionWorktreeRepository.beginCreate({
+      id: nonEmptyId,
+      projectId: f.projectId,
+      canonicalPath: nonEmptyPath,
+      location: {
+        layoutVersion: 'flat-v2',
+        managedRoot: canonicalFlatRoot,
+        checkoutTopLevel: nonEmptyPath,
+      },
+      branchName: 'feat/crash-non-empty',
+      baseRef: 'dev',
+      baseCommitOid: headOid,
+      createdAt,
+    })
+
+    const mgr = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      worktreesRootCandidates: [flatRoot],
+      lockPool: f.lockPool,
+    })
+    await mgr.initialize()
+    try {
+      expect(f.db.sessionWorktreeRepository.findById(missingId)).toBeUndefined()
+      expect(f.db.sessionWorktreeRepository.findById(emptyId)).toBeUndefined()
+      expect(existsSync(emptyPath)).toBe(false)
+      expect(f.db.sessionWorktreeRepository.findById(nonEmptyId)?.status).toBe('creating')
+      expect(await readFile(join(nonEmptyPath, 'keep.txt'), 'utf8')).toBe('preserve me')
+    } finally {
+      await mgr.dispose()
+    }
+  })
+
+  it('degrades cleanly when an entire online flat-v2 managedRoot is deleted and recreates without restart', async () => {
+    const f = await createFixture()
+    const flatRoot = join(f.root, 'online-flat-root', 'p')
+    const mgr = new SessionWorktreeManager({
+      projects: f.db.projectCatalogRepository,
+      sessions: f.db.sessionRepository,
+      worktrees: f.db.sessionWorktreeRepository,
+      storageRoot: f.storageRoot,
+      worktreesRootCandidates: [flatRoot],
+      lockPool: f.lockPool,
+    })
+    await mgr.initialize()
+    try {
+      const s1 = randomUUID()
+      const s2 = randomUUID()
+      f.db.sessionRepository.create(
+        { id: s1, projectId: f.projectId, title: 'Flat Deleted 1', createdAt },
+        defaultSettings,
+      )
+      f.db.sessionRepository.create(
+        { id: s2, projectId: f.projectId, title: 'Flat Deleted 2', createdAt },
+        defaultSettings,
+      )
+      const b1 = await mgr.bindSessionWorktree({
+        sessionId: s1,
+        target: { mode: 'new', baseRef: 'dev', branchName: 'feat/flat-del-1' },
+      })
+      const b2 = await mgr.bindSessionWorktree({
+        sessionId: s2,
+        target: { mode: 'new', baseRef: 'dev', branchName: 'feat/flat-del-2' },
+      })
+      expect(b1.ok && b2.ok).toBe(true)
+      if (!b1.ok || !b2.ok) return
+      const wt1 = b1.value.change.session.worktree!
+      const wt2 = b2.value.change.session.worktree!
+
+      // Delete the ENTIRE flat-v2 managedRoot while its parent stays online
+      await rm(flatRoot, { recursive: true, force: true })
+
+      // 1. archiveRestoreNeedsRebuild returns true (not swallowed error)
+      expect(await mgr.archiveRestoreNeedsRebuild(s1)).toBe(true)
+      // 2. assertSessionWorkspacePresent detects 'missing' (CONTEXT_UNAVAILABLE, not RUNTIME_UNAVAILABLE)
+      await expect(mgr.assertSessionWorkspacePresent(s1)).rejects.toMatchObject({
+        code: 'CONTEXT_UNAVAILABLE',
+      })
+      expect(f.db.sessionWorktreeRepository.findById(wt1.id)?.status).toBe('missing')
+      // 3. removeWorktreeForArchive succeeds cleanly for s2 even with managedRoot gone
+      await expect(mgr.removeWorktreeForArchive(wt2.id)).resolves.toBeUndefined()
+      // 4. withArchiveRestoreCheckout(..., true) rebuilds s1 in place
+      f.db.sessionRepository.archive(s1, undefined, { removeWorktree: false })
+      const rebuilt = await mgr.withArchiveRestoreCheckout(s1, true, (id) => ({
+        ok: true as const,
+        value: id,
+      }))
+      expect(rebuilt).toEqual({ ok: true, value: wt1.id })
+      expect(existsSync(join(wt1.canonicalPath, 'src/app.ts'))).toBe(true)
+      // 5. prepareNewWorktree succeeds without restarting the manager
+      const nextPrepared = await mgr.prepareNewWorktree(f.projectId, {
+        baseRef: 'dev',
+        branchName: 'feat/flat-after-delete',
+      })
+      expect(existsSync(nextPrepared.canonicalPath)).toBe(true)
+      await nextPrepared.rollback()
     } finally {
       await mgr.dispose()
     }

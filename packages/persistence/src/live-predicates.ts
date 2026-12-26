@@ -17,9 +17,13 @@ export function isSilentClarification(message: SQLWrapper = conversationMessages
       AND r.session_id=${message}.session_id AND r.role_persistence='ephemeral_cold'),'')=${LEAD_ROLE_ID})`
 }
 
+export function workspaceGenerationFor(sessionId: string | SQLWrapper): SQL<number> {
+  return sql<number>`(SELECT s.workspace_generation FROM sessions s WHERE s.id=${sessionId})`
+}
+
 // A later ordinary tip cannot launder a workflow-scoped native review thread.
 export function ordinaryReviewThread(run: SQLWrapper = sql`agent_runs`): SQL {
-  return sql`NOT EXISTS (SELECT 1 FROM agent_runs origin
+  return sql`${run}.workspace_generation=${workspaceGenerationFor(sql`${run}.session_id`)} AND NOT EXISTS (SELECT 1 FROM agent_runs origin
     WHERE origin.session_id=${run}.session_id AND origin.agent_id=${run}.agent_id
       AND origin.native_session_id=${run}.native_session_id
       AND (origin.collaboration_stage IS NOT NULL OR EXISTS(

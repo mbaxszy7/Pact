@@ -23,6 +23,8 @@ import type { GitLockPool } from './git-lock-pool'
 
 import { rootsOverlap } from '../session-workspace/workspace-identity'
 import {
+  captureTreeSnapshot,
+  type ProtectedLiveDbScope,
   checkpointRefNameFor,
   deleteCheckpointRef,
   deleteCheckpointRefsBatch,
@@ -87,6 +89,52 @@ export interface SessionDiffContext {
   incomplete: boolean
   objectEnv?: Record<string, string>
   signal: AbortSignal
+}
+
+export async function withSessionDiffTarget<T>(
+  repository: WorkspaceChangesRepository,
+  storageRoot: string,
+  {
+    verifiedRoot,
+    protectedDb,
+    signal,
+  }: { verifiedRoot: VerifiedGitRoot; protectedDb: ProtectedLiveDbScope; signal: AbortSignal },
+  baseline: SessionCheckpointRecord,
+  target: 'latest_checkpoint' | 'working_tree',
+  task: (ctx: SessionDiffContext) => Promise<T>,
+): Promise<T> {
+  const common = { verifiedRoot, baseline, signal }
+  if (target === 'working_tree') {
+    const live = await captureTreeSnapshot(verifiedRoot.scopeRoot, storageRoot, signal, {
+      ...verifiedRoot,
+      protectedLiveDbScope: protectedDb,
+      ephemeralPreview: true,
+    })
+    try {
+      return await task({
+        ...common,
+        headCheckpointId: null,
+        treeOid: live.treeOid,
+        skippedPaths: live.skippedPaths,
+        incomplete: live.incomplete,
+        ...(live.objectEnv ? { objectEnv: live.objectEnv } : {}),
+      })
+    } finally {
+      await live.cleanup()
+    }
+  }
+  const latest =
+    repository.findLatestCheckpoint(baseline.sessionId, {
+      excludeProtective: true,
+      root: verifiedRoot,
+    }) ?? baseline
+  return task({
+    ...common,
+    headCheckpointId: latest.id,
+    treeOid: latest.treeOid,
+    skippedPaths: latest.skippedPaths,
+    incomplete: latest.incomplete,
+  })
 }
 
 export interface StagedCheckpoint {

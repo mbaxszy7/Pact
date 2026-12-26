@@ -11,6 +11,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
+import { workspaceGenerationFor } from '../live-predicates.js'
 import { agentRuns, conversationMessages, workflowTurns } from '../schema/index.js'
 import { truncateUtf16Safe } from './helpers.js'
 import { HANDOFF_SOURCE_IDS_BYTES } from './types.js'
@@ -19,6 +20,7 @@ import { HANDOFF_SOURCE_IDS_BYTES } from './types.js'
 // Persistent roles acknowledge this independent journal cursor only after native acceptance.
 export function workspaceDelivery(repo: ConversationRepositoryHost, run: AgentRun) {
   const { sessionId, resumeFromRunId } = run
+  const generation = workspaceGenerationFor(sessionId)
   const through = repo.database.get<{ seq: number }>(
     sql`SELECT coalesce(max(sequence),-1) seq FROM agent_event_journal WHERE session_id=${sessionId}`,
   ).seq
@@ -49,7 +51,7 @@ export function workspaceDelivery(repo: ConversationRepositoryHost, run: AgentRu
           : 'initial'
   // Bound work even when a long-running session has a large journal or no new changes.
   const peerWindow = sql`FROM agent_event_journal j JOIN agent_runs r ON r.id=j.run_id AND r.session_id=j.session_id
-    WHERE j.session_id=${sessionId} AND j.sequence>${after ?? -1} AND j.sequence<=${through}
+    WHERE j.session_id=${sessionId} AND r.workspace_generation=${generation} AND j.sequence>${after ?? -1} AND j.sequence<=${through}
       AND r.id<>${run.id} AND r.id<>${source ?? ''}
       AND NOT (coalesce(r.role_id,'lead')=${run.roleId ?? 'lead'} AND r.agent_id=${run.agentId} AND r.binding_generation=${run.bindingGeneration ?? 1} AND r.role_persistence='persistent')`
   // A historical warning is deliverable. An unfinished recording still needs its files.
@@ -65,9 +67,9 @@ export function workspaceDelivery(repo: ConversationRepositoryHost, run: AgentRu
     SELECT w.id changeSetId,w.run_id runId,r.user_message_id messageId,
       (SELECT max(j.sequence) FROM agent_event_journal j WHERE j.run_id=w.run_id AND j.session_id=${sessionId}
         AND j.event_type IN ('workspace.changes_updated','turn.completed') AND j.sequence<=${through}) AS sequence
-    FROM workspace_change_sets w INDEXED BY workspace_change_sets_session_active_created_idx
+    FROM workspace_change_sets w INDEXED BY workspace_change_sets_generation_idx
     CROSS JOIN agent_runs r ON r.id=w.run_id
-    WHERE w.session_id=${sessionId} AND w.state!='undone' AND w.file_count>0 AND r.session_id=w.session_id
+    WHERE w.session_id=${sessionId} AND w.workspace_generation=${generation} AND r.workspace_generation=w.workspace_generation AND w.state!='undone' AND w.file_count>0 AND r.session_id=w.session_id
       AND NOT (coalesce(r.role_id,'lead')=${run.roleId ?? 'lead'} AND r.agent_id=${run.agentId} AND r.binding_generation=${run.bindingGeneration ?? 1} AND r.role_persistence='persistent')
       AND w.run_id<>${run.id} AND w.run_id<>${source ?? ''}
       AND EXISTS (SELECT 1 FROM workspace_file_changes f WHERE f.change_set_id=w.id AND f.hidden=0 AND f.undone=0)

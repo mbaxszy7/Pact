@@ -61,6 +61,7 @@ import {
   collaborationPlanRetentionReceiptText,
   collaborationReviewMode,
 } from '../collaboration-prompt'
+import { canUseWorktree, enterWorktreeTool } from '../enter-worktree-mcp'
 import {
   sourceToolFailure,
   reportSourceFailure,
@@ -241,6 +242,13 @@ export class AgyRunMcpServer {
     ) {
       this.allowedToolNames.add('read_parent_session')
     }
+    if (
+      isMainLeadRoot &&
+      !config.workflow &&
+      !config.authorization &&
+      canUseWorktree(config.sessionControl)
+    )
+      this.allowedToolNames.add('enter_worktree')
     if (isMainLeadRoot && config.sessionControl?.canCreateOrMessage === true) {
       this.allowedToolNames.add('create_session')
       this.allowedToolNames.add('send_session_message')
@@ -526,6 +534,10 @@ export class AgyRunMcpServer {
     if (this.allowedToolNames.has('read_terminal')) {
       contracts.push(`${prefix}read_terminal({ terminalId: uuid, maxBytes?: integer(256..24576) })`)
     }
+    if (this.allowedToolNames.has('enter_worktree'))
+      contracts.push(
+        `${prefix}enter_worktree({ branch_slug: string, base_ref?: string, dirty_mode?: "auto"|"copy"|"clean", summary?: string }) — ${enterWorktreeTool.description}`,
+      )
     if (this.allowedToolNames.has('create_session')) {
       contracts.push(
         `${prefix}create_session({ projectId?: uuid, title: string(1..160), initialPrompt?: string, useWorktree?: boolean, branchName?: string, baseRef?: string, groupId?: uuid, replyToCaller?: boolean })`,
@@ -990,6 +1002,7 @@ export class AgyRunMcpServer {
         inputSchema: readTerminalToolInputSchema.toJSONSchema(),
       })
     }
+    if (this.allowedToolNames.has('enter_worktree')) tools.push(enterWorktreeTool)
     if (this.allowedToolNames.has('create_session')) {
       tools.push({
         name: 'create_session',
@@ -1694,20 +1707,23 @@ export class AgyRunMcpServer {
     }
 
     if (
+      toolName === 'enter_worktree' ||
       toolName === 'create_session' ||
       toolName === 'send_session_message' ||
       toolName === 'organize_session'
     ) {
       const port = this.config.sessionControl
       const allowed =
-        toolName === 'organize_session'
-          ? Boolean(port?.canOrganize && typeof port.organizeSession === 'function')
-          : Boolean(
-              port?.canCreateOrMessage &&
-              (toolName === 'create_session'
-                ? typeof port.createSession === 'function'
-                : typeof port.sendSessionMessage === 'function'),
-            )
+        toolName === 'enter_worktree'
+          ? canUseWorktree(port)
+          : toolName === 'organize_session'
+            ? Boolean(port?.canOrganize && typeof port.organizeSession === 'function')
+            : Boolean(
+                port?.canCreateOrMessage &&
+                (toolName === 'create_session'
+                  ? typeof port.createSession === 'function'
+                  : typeof port.sendSessionMessage === 'function'),
+              )
       if (
         !port ||
         !allowed ||
@@ -1732,11 +1748,16 @@ export class AgyRunMcpServer {
       })
       try {
         const result =
-          toolName === 'create_session'
-            ? await port.createSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
-            : toolName === 'send_session_message'
-              ? await port.sendSessionMessage!(rawArgs, { nativeCallId, signal: callAbort.signal })
-              : await port.organizeSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
+          toolName === 'enter_worktree'
+            ? await port.enterWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })
+            : toolName === 'create_session'
+              ? await port.createSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
+              : toolName === 'send_session_message'
+                ? await port.sendSessionMessage!(rawArgs, {
+                    nativeCallId,
+                    signal: callAbort.signal,
+                  })
+                : await port.organizeSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
         if (
           callAbort.signal.aborted ||
           !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||

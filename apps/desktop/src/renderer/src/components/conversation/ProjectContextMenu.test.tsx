@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import type { DesktopBridge, ProjectContext } from '@pact/contracts'
@@ -130,9 +130,453 @@ it('does not flicker the worktree switcher open when git state is unavailable be
     <ProjectContextMenu
       {...f.props}
       canSwitchWorkspace
-      onBindWorktree={vi.fn<() => Promise<void>>(async () => undefined)}
+      onBindWorktree={vi.fn<() => Promise<boolean>>(async () => true)}
     />,
   )
   await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
   expect(screen.queryByText('Session workspace')).toBeNull()
+})
+
+it('renders one-way Main -> Worktree promotion UI (Context carries over, no Main radio) and blocked collaboration state', async () => {
+  const f = fixture()
+  const sessionId = crypto.randomUUID()
+  const listProjectWorktrees = vi.fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+  listProjectWorktrees.mockResolvedValueOnce({
+    ok: true,
+    value: {
+      projectId: f.props.projectId,
+      isGitRepo: true,
+      currentBranch: 'dev',
+      detachedCommit: null,
+      branches: ['dev', 'main'],
+      worktrees: [
+        {
+          id: crypto.randomUUID(),
+          projectId: f.props.projectId,
+          branchName: 'feat/preserved-branch',
+          baseRef: 'dev',
+          canonicalPath: '/tmp/wt-preserved',
+          status: 'preserved',
+          activeSessionId: null,
+          activeSessionTitle: null,
+          updatedAt: '2026-12-26T00:00:00.000Z',
+        },
+      ],
+      workspaceTransitionAvailability: 'promote_from_main',
+    },
+  })
+  vi.stubGlobal('pact', { readProjectContext: f.read, listProjectWorktrees })
+  const onBindWorktree = vi.fn<() => Promise<boolean>>(async () => true)
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
+
+  // Open folder popover to trigger listProjectWorktrees with sessionId
+  const folderMenu = view.container.querySelector(`#project-folder-${sessionId}`)!
+  // Close and re-open popover to fetch updated blocked_collaboration_task state
+  await act(async () => {
+    const closeEv = new Event('beforetoggle')
+    Object.defineProperty(closeEv, 'newState', { value: 'closed' })
+    folderMenu.dispatchEvent(closeEv)
+  })
+  await act(async () => {
+    const openEv = new Event('beforetoggle')
+    Object.defineProperty(openEv, 'newState', { value: 'open' })
+    folderMenu.dispatchEvent(openEv)
+  })
+  await waitFor(() =>
+    expect(listProjectWorktrees).toHaveBeenCalledWith({
+      projectId: f.props.projectId,
+      sessionId,
+    }),
+  )
+  expect(screen.getByText('Context carries over')).toBeTruthy()
+  expect(screen.queryByText('Main checkout')).toBeNull()
+  expect(screen.getByText('Create & switch worktree')).toBeTruthy()
+  expect(screen.getByText('feat/preserved-branch')).toBeTruthy()
+
+  // Blocked by active Plan/Review collaboration task hides creation controls and explains why
+  listProjectWorktrees.mockResolvedValueOnce({
+    ok: true,
+    value: {
+      projectId: f.props.projectId,
+      isGitRepo: true,
+      currentBranch: 'dev',
+      detachedCommit: null,
+      branches: ['dev'],
+      worktrees: [],
+      workspaceTransitionAvailability: 'blocked_collaboration_task',
+    },
+  })
+  // Close and re-open popover to fetch updated blocked_collaboration_task state
+  await act(async () => {
+    const closeEv = new Event('beforetoggle')
+    Object.defineProperty(closeEv, 'newState', { value: 'closed' })
+    folderMenu.dispatchEvent(closeEv)
+  })
+  await act(async () => {
+    const openEv = new Event('beforetoggle')
+    Object.defineProperty(openEv, 'newState', { value: 'open' })
+    folderMenu.dispatchEvent(openEv)
+  })
+  await waitFor(() =>
+    expect(
+      screen.getByText(
+        'Finish or cancel the active Plan/Review task before switching to an isolated worktree.',
+      ),
+    ).toBeTruthy(),
+  )
+  expect(screen.queryByText('Create & switch worktree')).toBeNull()
+})
+
+it('guards stale overview across refreshKey/sessionId changes and renders locked worktree UI when locked_in_worktree', async () => {
+  const f = fixture()
+  const sessionA = crypto.randomUUID()
+  const sessionB = crypto.randomUUID()
+  const pendingA =
+    Promise.withResolvers<Awaited<ReturnType<NonNullable<DesktopBridge['listProjectWorktrees']>>>>()
+  const listProjectWorktrees = vi
+    .fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+    .mockReturnValueOnce(pendingA.promise)
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'dev',
+        detachedCommit: null,
+        branches: ['dev'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'locked_in_worktree',
+      },
+    })
+  vi.stubGlobal('pact', { readProjectContext: f.read, listProjectWorktrees })
+  const onBindWorktree = vi.fn<() => Promise<boolean>>(async () => true)
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionA}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
+
+  // Open popover on sessionA while listProjectWorktrees is still pending -> no switcher rendered prematurely
+  const menuA = view.container.querySelector(`#project-folder-${sessionA}`)!
+  await act(async () => {
+    const ev = new Event('beforetoggle')
+    Object.defineProperty(ev, 'newState', { value: 'open' })
+    menuA.dispatchEvent(ev)
+  })
+  expect(screen.queryByText('Create & switch worktree')).toBeNull()
+
+  // Switch to sessionB with an active worktree -> late resolution from sessionA must be ignored
+  const worktree = {
+    id: crypto.randomUUID(),
+    branchName: 'feat/commented-wt',
+    baseRef: 'dev',
+    canonicalPath: '/tmp/wt-commented',
+    status: 'active' as const,
+  }
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionB}
+      worktree={worktree}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await act(async () => {
+    pendingA.resolve({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'dev',
+        detachedCommit: null,
+        branches: ['dev'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'promote_from_main',
+      },
+    })
+  })
+  expect(screen.getByText('Locked')).toBeTruthy()
+  expect(screen.getAllByText('Copy branch name').length).toBeGreaterThanOrEqual(1)
+  expect(screen.queryByText('Create & switch worktree')).toBeNull()
+})
+
+it('opens 2-choice Dirty-Main confirmation modal on dirty promote (no checkbox/snapshot text) and handles different_base cleanly', async () => {
+  const f = fixture()
+  const sessionId = crypto.randomUUID()
+  const headOid = 'a'.repeat(40)
+  const listProjectWorktrees = vi
+    .fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+    .mockResolvedValue({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'dev',
+        detachedCommit: null,
+        branches: ['dev', 'main'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'promote_from_main',
+      },
+    })
+  const inspectMainForWorktreePromotion = vi
+    .fn<NonNullable<DesktopBridge['inspectMainForWorktreePromotion']>>()
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        isDirty: true,
+        dirtyFileCount: 3,
+        stagedCount: 1,
+        unstagedCount: 1,
+        untrackedCount: 1,
+        mainHeadOid: headOid,
+        targetBaseOid: headOid,
+        canCopyLosslessly: true,
+        copyBlockedReason: null,
+      },
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        isDirty: true,
+        dirtyFileCount: 2,
+        stagedCount: 0,
+        unstagedCount: 2,
+        untrackedCount: 0,
+        mainHeadOid: headOid,
+        targetBaseOid: 'b'.repeat(40),
+        canCopyLosslessly: false,
+        copyBlockedReason: 'different_base',
+      },
+    })
+  vi.stubGlobal('pact', {
+    readProjectContext: f.read,
+    listProjectWorktrees,
+    inspectMainForWorktreePromotion,
+  })
+  const onBindWorktree = vi.fn<() => Promise<boolean>>(async () => true)
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
+
+  // Open folder popover
+  const folderMenu = view.container.querySelector(`#project-folder-${sessionId}`)!
+  await act(async () => {
+    const ev = new Event('beforetoggle')
+    Object.defineProperty(ev, 'newState', { value: 'open' })
+    folderMenu.dispatchEvent(ev)
+  })
+  const createBtn = await screen.findByText('Create & switch worktree')
+
+  // 1. Same-HEAD dirty Main -> opens 2-choice modal with 'copy' recommended, ZERO checkbox/snapshot copy
+  fireEvent.click(createBtn)
+  await screen.findByText('Main directory has uncommitted changes')
+  expect(screen.getByText('Bring current changes over')).toBeTruthy()
+  expect(screen.getByText('Recommended')).toBeTruthy()
+  expect(screen.getByText('Start clean from HEAD')).toBeTruthy()
+  expect(document.querySelectorAll('input[type="checkbox"]').length).toBe(0)
+  expect(screen.queryByText(/protective snapshot|保护快照/i)).toBeNull()
+
+  fireEvent.click(screen.getByText('Switch to worktree'))
+  await waitFor(() =>
+    expect(onBindWorktree).toHaveBeenCalledWith(
+      { mode: 'new', baseRef: 'dev' },
+      { dirtyTransferMode: 'copy', expectedMainHeadOid: headOid },
+    ),
+  )
+
+  // 2. Different-base dirty Main -> 'copy' disabled, defaults to 'clean'
+  fireEvent.click(createBtn)
+  await screen.findByText(
+    'Unavailable because the target base branch differs from the main directory HEAD.',
+  )
+  const copyRadio = document.querySelector<HTMLInputElement>('input[value="copy"]')!
+  const cleanRadio = document.querySelector<HTMLInputElement>('input[value="clean"]')!
+  expect(copyRadio.disabled).toBe(true)
+  expect(cleanRadio.checked).toBe(true)
+
+  fireEvent.click(screen.getByText('Switch to worktree'))
+  await waitFor(() =>
+    expect(onBindWorktree).toHaveBeenLastCalledWith(
+      { mode: 'new', baseRef: 'dev' },
+      { dirtyTransferMode: 'clean' },
+    ),
+  )
+})
+
+it('fences stale Main-inspection, closes modal on visibility/session change, blocks synchronous double-submit, and preserves branch input on failed bind', async () => {
+  const f = fixture()
+  const sessionA = crypto.randomUUID()
+  const sessionB = crypto.randomUUID()
+  const headOid = 'c'.repeat(40)
+  const listProjectWorktrees = vi
+    .fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+    .mockResolvedValue({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'dev',
+        detachedCommit: null,
+        branches: ['dev'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'promote_from_main',
+      },
+    })
+  const deferredInspect =
+    Promise.withResolvers<
+      Awaited<ReturnType<NonNullable<DesktopBridge['inspectMainForWorktreePromotion']>>>
+    >()
+  const inspectMainForWorktreePromotion = vi
+    .fn<NonNullable<DesktopBridge['inspectMainForWorktreePromotion']>>()
+    .mockReturnValueOnce(deferredInspect.promise)
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        isDirty: true,
+        dirtyFileCount: 1,
+        stagedCount: 0,
+        unstagedCount: 1,
+        untrackedCount: 0,
+        mainHeadOid: headOid,
+        targetBaseOid: headOid,
+        canCopyLosslessly: true,
+        copyBlockedReason: null,
+      },
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        isDirty: false,
+        dirtyFileCount: 0,
+        stagedCount: 0,
+        unstagedCount: 0,
+        untrackedCount: 0,
+        mainHeadOid: headOid,
+        targetBaseOid: headOid,
+        canCopyLosslessly: true,
+        copyBlockedReason: null,
+      },
+    })
+  vi.stubGlobal('pact', {
+    readProjectContext: f.read,
+    listProjectWorktrees,
+    inspectMainForWorktreePromotion,
+  })
+  const onBindWorktree = vi.fn<() => Promise<boolean>>(async () => false)
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionA}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await waitFor(() => expect(f.read).toHaveBeenCalledOnce())
+
+  const folderMenuA = view.container.querySelector(`#project-folder-${sessionA}`)!
+  await act(async () => {
+    const ev = new Event('beforetoggle')
+    Object.defineProperty(ev, 'newState', { value: 'open' })
+    folderMenuA.dispatchEvent(ev)
+  })
+  const createBtn = await screen.findByText('Create & switch worktree')
+
+  // (c) Synchronous double-click dispatches only ONE inspect RPC
+  fireEvent.click(createBtn)
+  fireEvent.click(createBtn)
+  expect(inspectMainForWorktreePromotion).toHaveBeenCalledTimes(1)
+
+  // (a) Switch session before slow inspect resolves -> stale dirty result must NOT open modal or bind
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionB}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  await act(async () => {
+    deferredInspect.resolve({
+      ok: true,
+      value: {
+        isDirty: true,
+        dirtyFileCount: 1,
+        stagedCount: 0,
+        unstagedCount: 1,
+        untrackedCount: 0,
+        mainHeadOid: headOid,
+        targetBaseOid: headOid,
+        canCopyLosslessly: true,
+        copyBlockedReason: null,
+      },
+    })
+  })
+  expect(screen.queryByText('Main directory has uncommitted changes')).toBeNull()
+  expect(onBindWorktree).not.toHaveBeenCalled()
+
+  // (b) Open modal on sessionB, then hide (visible=false) -> modal closes immediately
+  const folderMenuB = view.container.querySelector(`#project-folder-${sessionB}`)!
+  await act(async () => {
+    const ev = new Event('beforetoggle')
+    Object.defineProperty(ev, 'newState', { value: 'open' })
+    folderMenuB.dispatchEvent(ev)
+  })
+  const createBtnB = await screen.findByText('Create & switch worktree')
+  fireEvent.click(createBtnB)
+  await screen.findByText('Main directory has uncommitted changes')
+
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      visible={false}
+      sessionId={sessionB}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  expect(screen.queryByText('Main directory has uncommitted changes')).toBeNull()
+
+  // (d) Failed bind (returns false) preserves typed branch name
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      visible
+      sessionId={sessionB}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+    />,
+  )
+  const branchInput = view.container.querySelector<HTMLInputElement>('input[type="text"]')!
+  fireEvent.change(branchInput, { target: { value: 'feat/keep-my-name' } })
+  const createBtnB2 = await screen.findByText('Create & switch worktree')
+  fireEvent.click(createBtnB2)
+  await waitFor(() => expect(onBindWorktree).toHaveBeenCalledOnce())
+  expect(branchInput.value).toBe('feat/keep-my-name')
 })

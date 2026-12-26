@@ -10,6 +10,7 @@ import {
   utilityRequestSchema,
   utilityResponseSchema,
   workspaceStorageRootSchema,
+  worktreesRootCandidatesSchema,
 } from '@pact/contracts'
 import {
   DatabaseOpenError,
@@ -85,10 +86,7 @@ function isRetryableUnconfirmedProcessError(error: unknown): boolean {
 const databaseFile = process.argv[2]
 const migrationsFolder = process.argv[3]
 const workspaceStorageRoot = workspaceStorageRootSchema.parse(process.argv[5])
-const rawWorktreesRootArg = process.argv[10] ?? ''
-const worktreesRoot = rawWorktreesRootArg
-  ? workspaceStorageRootSchema.parse(rawWorktreesRootArg)
-  : undefined
+const worktreeRoots = worktreesRootCandidatesSchema.parse(process.argv.slice(10).filter(Boolean))
 let database: PactDatabase | undefined
 let conversation: Conversation | undefined
 let workspaceChanges: WorkspaceChanges | undefined
@@ -120,10 +118,10 @@ if (
   !/^pact-workspace-memory-[a-f\d-]{36}$/u.test(basename(workspaceStorageRoot))
 )
   throw new Error('Memory-only workspace storage requires an owned temporary directory.')
-if (worktreesRoot !== undefined && !isAbsolute(worktreesRoot)) {
+if (worktreeRoots.some((root) => !isAbsolute(root))) {
   throw new Error('Pact utility runtime requires an absolute worktrees root path')
 }
-if (databaseFile === ':memory:' && worktreesRoot !== undefined) {
+if (databaseFile === ':memory:' && worktreeRoots.length > 0) {
   throw new Error('Memory-only workspace storage cannot configure an external worktrees root.')
 }
 
@@ -161,7 +159,7 @@ async function bootstrap(
   runtimeDatabaseFile: string,
   runtimeMigrationsFolder: string,
   runtimeWorkspaceStorageRoot: string,
-  runtimeWorktreesRoot?: string,
+  worktreesRootCandidates: string[],
 ): Promise<void> {
   if (process.platform === 'win32') {
     const windowsBridgeExecutable = process.argv[7]
@@ -217,12 +215,26 @@ async function bootstrap(
   const gitLockPool = new GitLockPool(
     (message) => new WorkspaceChangeError('WORKSPACE_BUSY', message),
   )
+  const resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = (session, project) =>
+    sessionWorktrees.resolveSessionWorkspaceRoot(session, project)
+  workspaceChanges = new WorkspaceChanges(
+    openedDatabase.workspaceChangesRepository,
+    openedDatabase.sessionRepository,
+    openedDatabase.projectCatalogRepository,
+    runtimeWorkspaceStorageRoot,
+    runtimeDatabaseFile,
+    resolveSessionWorkspaceRoot,
+    gitLockPool,
+  )
+  const workspaceOwner = workspaceChanges
   const sessionWorktrees = new SessionWorktreeManager({
+    workspaceChanges: workspaceOwner,
+    onWorkspacePromoted: async (family) => conversation?.workspacePromoted(family),
     projects: openedDatabase.projectCatalogRepository,
     sessions: openedDatabase.sessionRepository,
     worktrees: openedDatabase.sessionWorktreeRepository,
     storageRoot: runtimeWorkspaceStorageRoot,
-    ...(runtimeWorktreesRoot ? { worktreesRoot: runtimeWorktreesRoot } : {}),
+    worktreesRootCandidates,
     onWorktreesRootFallback: (code) => {
       recordDiagnostic({
         operation: 'utility',
@@ -234,7 +246,11 @@ async function bootstrap(
     },
     lockPool: gitLockPool,
     assertSessionIdleForWorkspaceSwitch: (sessionId) => {
-      if (conversation?.hasActiveSessionWork(sessionId)) {
+      if (
+        conversation?.isQuitSealed() ||
+        conversation?.isTerminalQuitSealed() ||
+        conversation?.hasActiveSessionWork(sessionId)
+      ) {
         throw new SessionWorktreeError(
           'WORKSPACE_BUSY',
           'Wait for active work in this Session to finish before changing its workspace.',
@@ -255,9 +271,9 @@ async function bootstrap(
         terminalManagerOwner?.hasActiveTerminalsForWorktree(worktreeId) ||
         worktreeDeliveryOwner?.hasActiveWriteForWorktree(worktreeId),
       ),
-    onWorktreeStatusChanged: (rootSessionId) => {
+    onWorktreeStatusChanged: (rootSessionId, action) => {
       workspaceFileSearchOwner?.invalidateAll()
-      conversation?.refreshSessionWorktreeMetadata(rootSessionId)
+      conversation?.refreshSessionWorktreeMetadata(rootSessionId, action)
     },
     onSessionWorkspaceSwitched: (sessionId, previousWorktreePath) => {
       if (previousWorktreePath) workspaceFileSearchOwner?.invalidateRoot(previousWorktreePath)
@@ -288,18 +304,6 @@ async function bootstrap(
     },
   })
   worktreeDeliveryOwner = worktreeDelivery
-  const resolveSessionWorkspaceRoot: SessionWorkspaceRootResolver = (session, project) =>
-    sessionWorktrees.resolveSessionWorkspaceRoot(session, project)
-  workspaceChanges = new WorkspaceChanges(
-    openedDatabase.workspaceChangesRepository,
-    openedDatabase.sessionRepository,
-    openedDatabase.projectCatalogRepository,
-    runtimeWorkspaceStorageRoot,
-    runtimeDatabaseFile,
-    resolveSessionWorkspaceRoot,
-    gitLockPool,
-  )
-  const workspaceOwner = workspaceChanges
   workspaceOwner.setExternalRootBusyChecker((canonicalRoot) =>
     sessionWorktrees.hasActiveOperationOverlappingRoot(canonicalRoot),
   )
@@ -335,7 +339,6 @@ async function bootstrap(
   const internalBlockedRoots = [
     ...new Set([
       runtimeWorkspaceStorageRoot,
-      ...sessionWorktrees.blockedInternalRoots(),
       ...(runtimeDatabaseFile !== ':memory:'
         ? [join(dirname(runtimeDatabaseFile), 'backups')]
         : []),
@@ -389,6 +392,8 @@ async function bootstrap(
             branchName,
           })),
       internalBlockedRoots,
+      getInternalBlockedRoots: () => sessionWorktrees.blockedInternalRoots(),
+      isManagedWorktreePath: (path) => sessionWorktrees.isManagedWorktreePath(path),
       isSessionCitedExternalPath: (sessionId, localPath, checkOptions) =>
         sessionCitedExternalPaths.isCitedExternalPath(sessionId, localPath, checkOptions),
       clearCitationCache: () => sessionCitedExternalPaths.clear(),
@@ -936,7 +941,7 @@ process.once('exit', () => {
   configureDefaultAgyStorageTransport(undefined)
 })
 
-void bootstrap(databaseFile, migrationsFolder, workspaceStorageRoot, worktreesRoot).catch(
+void bootstrap(databaseFile, migrationsFolder, workspaceStorageRoot, worktreeRoots).catch(
   async (cause: unknown) => {
     eventLoopProbe?.disable()
     directoryFiles?.dispose()

@@ -36,6 +36,7 @@ import {
 import {
   formatCrossRootDisplayPath,
   matchPathAgainstSameProjectRoots,
+  isContainedRelativePath,
   verifyCanonicalDirectory,
   type ProjectWorktreeRootDescriptor,
   type VerifiedProjectRoot,
@@ -45,10 +46,7 @@ import {
   type ProjectImageReaderOptions,
   type ProjectImageReadOptions,
 } from './read-project-image'
-import {
-  isBlockedInternalPactPath,
-  type CitedExternalPathCheckResult,
-} from './session-cited-external-paths'
+import { PreviewRoots, type CitedExternalPathCheckResult } from './session-cited-external-paths'
 
 const MAX_WORKSPACE_SYMLINK_HOPS = 8
 const ZERO_CONTENT_HASH = '0'.repeat(64)
@@ -141,7 +139,7 @@ export class ProjectFileReader {
   private readonly listProjectWorktrees:
     | ((projectId: string) => readonly ProjectWorktreeRootDescriptor[])
     | undefined
-  private readonly internalBlockedRoots: readonly string[]
+  private readonly previewRoots: PreviewRoots
   private readonly isSessionCitedExternalPath:
     | ((
         sessionId: string,
@@ -167,7 +165,7 @@ export class ProjectFileReader {
   ) {
     this.listProjectWorktreePaths = imageReaderOptions?.listProjectWorktreePaths
     this.listProjectWorktrees = imageReaderOptions?.listProjectWorktrees
-    this.internalBlockedRoots = imageReaderOptions?.internalBlockedRoots ?? []
+    this.previewRoots = new PreviewRoots(imageReaderOptions)
     this.isSessionCitedExternalPath = imageReaderOptions?.isSessionCitedExternalPath
     this.clearCitationCache = imageReaderOptions?.clearCitationCache
     this.images = new ProjectImageReader(
@@ -508,7 +506,15 @@ export class ProjectFileReader {
             checked.normalized,
             signal,
           )
-          canonicalPath = contained.canonicalPath
+          canonicalPath =
+            process.platform === 'win32'
+              ? await realpath(contained.canonicalPath)
+              : contained.canonicalPath
+          if (!isContainedRelativePath(relative(matched.root.rootPath, canonicalPath)))
+            throw new ProjectFileError(
+              'Access to files outside this Project is blocked remotely.',
+              'PERMISSION_DENIED',
+            )
           const cleanRel =
             sep === '\\' ? contained.relativePath.split('\\').join('/') : contained.relativePath
           sourceKind = matched.root.kind
@@ -531,7 +537,7 @@ export class ProjectFileReader {
             input.rootScope ||
             !resolvedLocal ||
             isRemoteSensitivePath(localPath) ||
-            isBlockedInternalPactPath(resolvedLocal, this.internalBlockedRoots)
+            this.previewRoots.isBlockedExternal(resolvedLocal)
           ) {
             throw new ProjectFileError(
               'This file is outside the current Project and cannot be previewed remotely.',
@@ -634,7 +640,7 @@ export class ProjectFileReader {
             throw new ProjectFileError('File Comments must refer to a file inside this Project.')
           }
           const resolvedExternal = resolve(requestedPath)
-          if (isBlockedInternalPactPath(resolvedExternal, this.internalBlockedRoots)) {
+          if (this.previewRoots.isBlockedExternal(resolvedExternal)) {
             throw new ProjectFileError(
               'Pact internal files cannot be previewed.',
               'PERMISSION_DENIED',
@@ -715,6 +721,27 @@ export class ProjectFileReader {
         }
       }
 
+      const checkPreview = (path: string) => {
+        if (
+          this.previewRoots.denies(
+            path,
+            Boolean(externalTargetPath) || sourceKind === 'external',
+            resolvedWorkspace,
+            getWorktrees,
+          )
+        )
+          throw new ProjectFileError(
+            'Pact internal files cannot be previewed.',
+            'PERMISSION_DENIED',
+          )
+      }
+      checkPreview(canonicalPath)
+      const blockedRoots = externalTargetPath ? this.previewRoots.blocked : []
+      if (blockedRoots.length > 16)
+        throw new ProjectFileError(
+          'External preview cannot verify all managed roots.',
+          'PERMISSION_DENIED',
+        )
       const parts = externalTargetPath ? [] : relative(rootPath, canonicalPath).split(sep)
       const externalLeaf = externalTargetPath ? basename(externalTargetPath) : ''
       const name = externalTargetPath
@@ -739,9 +766,7 @@ export class ProjectFileReader {
           ...(externalTargetPath
             ? {
                 externalTargetPath,
-                ...(this.internalBlockedRoots.length > 0
-                  ? { blockedExternalRoots: [...this.internalBlockedRoots] }
-                  : {}),
+                ...(blockedRoots.length > 0 ? { blockedExternalRoots: blockedRoots } : {}),
                 ...(input.workspaceOnly ? { remoteRestricted: true } : {}),
               }
             : {}),
@@ -771,6 +796,7 @@ export class ProjectFileReader {
             : basename(canonicalPath)
       }
 
+      checkPreview(read.resolvedPath ?? canonicalPath)
       if (read.binary) {
         return {
           ok: true,

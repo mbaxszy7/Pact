@@ -160,3 +160,68 @@ it('retires delayed recorded-patch replies and upgrades to final versions withou
   expect(screen.getByRole('button', { name: 'Diff' }).getAttribute('aria-pressed')).toBe('true')
   expect(screen.queryByText('recorded patch B')).toBeNull()
 })
+
+it('refetches readWorkspaceChanges and hides Undo file immediately when sessionWorkspaceGeneration increments', async () => {
+  const f = fixture()
+  const readFile = vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+    ok: true,
+    value: f.preview(input.side, `${input.side} content`),
+  }))
+  const readChanges = vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+    ok: true,
+    value: {
+      changeSet: {
+        id: f.props.state.changeSetId,
+        runId: f.props.state.changeSetId,
+        sessionId: f.props.state.sessionId,
+        projectId: crypto.randomUUID(),
+        agentId: 'codex',
+        state: 'ready',
+        revision: 1,
+        workspaceGeneration: 0,
+        preCheckpointId: null,
+        postCheckpointId: null,
+        fileCount: 1,
+        undoableFileCount: 1,
+        additions: 1,
+        deletions: 0,
+        countsAvailable: true,
+        undoUnavailableReason: null,
+        createdAt: '2026-12-26T00:00:00.000Z',
+        finalizedAt: '2026-12-26T00:00:01.000Z',
+      },
+      files: [
+        {
+          path: f.props.state.path,
+          previousPath: null,
+          kind: 'modified',
+          before: { hash: 'a'.repeat(64), bytes: 14, mode: 0o644 },
+          after: { hash: 'a'.repeat(64), bytes: 13, mode: 0o644 },
+          additions: 1,
+          deletions: 0,
+          hidden: false,
+          reason: null,
+          undoStrategy: 'three_way',
+        },
+      ],
+      nextPath: null,
+    },
+  }))
+  vi.stubGlobal('pact', {
+    readWorkspaceChangeFile: readFile,
+    readWorkspaceChanges: readChanges,
+  })
+  const onUndoFile = vi.fn<() => Promise<boolean>>(async () => true)
+  const rendered = render(
+    <WorkspaceChangesPanel {...f.props} sessionWorkspaceGeneration={0} onUndoFile={onUndoFile} />,
+  )
+  await waitFor(() => expect(readChanges).toHaveBeenCalledTimes(1))
+  await screen.findByRole('button', { name: 'Undo this file' })
+
+  // Promote session to workspaceGeneration = 1 -> Undo file must disappear immediately & refetch
+  rendered.rerender(
+    <WorkspaceChangesPanel {...f.props} sessionWorkspaceGeneration={1} onUndoFile={onUndoFile} />,
+  )
+  await waitFor(() => expect(readChanges).toHaveBeenCalledTimes(2))
+  expect(screen.queryByRole('button', { name: 'Undo this file' })).toBeNull()
+})

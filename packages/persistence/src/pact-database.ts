@@ -156,6 +156,9 @@ export class PactDatabase {
   readonly searchRepository: SearchRepository
   readonly sessionRepository: SessionRepository
   readonly sessionWorktreeRepository: SessionWorktreeRepository
+  get worktreePromotionRepository() {
+    return this.conversationRepository.worktreePromotions
+  }
   readonly runtimePreparationRepository: RuntimePreparationRepository
   readonly workspaceChangesRepository: WorkspaceChangesRepository
 

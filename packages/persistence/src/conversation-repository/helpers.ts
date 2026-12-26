@@ -28,6 +28,7 @@ import {
 
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 
+import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
   collaborationInputs,
@@ -647,7 +648,11 @@ export function liveProtectiveCheckpointIds(
         .select({ id: sessionCheckpoints.id })
         .from(sessionCheckpoints)
         .where(
-          and(eq(sessionCheckpoints.sessionId, sessionId), inArray(sessionCheckpoints.id, chunk)),
+          and(
+            eq(sessionCheckpoints.sessionId, sessionId),
+            eq(sessionCheckpoints.workspaceGeneration, workspaceGenerationFor(sessionId)),
+            inArray(sessionCheckpoints.id, chunk),
+          ),
         )
         .all()
       for (const entry of fetched) existing.add(entry.id)

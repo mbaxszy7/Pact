@@ -87,6 +87,7 @@ import {
 } from './remote-peer-frame-writer'
 import {
   createRemoteConnectionQuotaState,
+  withoutEnvNames,
   isRemoteWorkspaceLeaseOrTransientRpc,
   projectUninterestedConversationPatchForRemoteWire,
   RemoteRpcExecutor,
@@ -2212,9 +2213,11 @@ export class RemoteHostService {
 
   private broadcastSessionCatalogPush(event: SessionCatalogPushEvent): void {
     if (this.peers.size === 0) return
+    const safe =
+      event.kind === 'session-change' ? { ...event, change: withoutEnvNames(event.change) } : event
     for (const peer of this.peers.values()) {
       if (!peer.confirmed) continue
-      this.sendEncryptedToPeer(peer.peerId, { kind: 'push.session_catalog', event })
+      this.sendEncryptedToPeer(peer.peerId, { kind: 'push.session_catalog', event: safe })
     }
   }
 

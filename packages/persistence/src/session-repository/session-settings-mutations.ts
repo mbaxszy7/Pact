@@ -140,7 +140,11 @@ function activeOrUnsettledRoleRunQuery(sessionId: string, roleId: string) {
   `
 }
 
-export function buildReplacementGateQueries(sessionId: string, retiredRoleIds: readonly string[]) {
+export function buildReplacementGateQueries(
+  sessionId: string,
+  retiredRoleIds: readonly string[],
+  carriedInputId?: string,
+) {
   return {
     activeRun: sql`
       SELECT id FROM ${agentRuns} INDEXED BY agent_runs_active_per_session_idx
@@ -160,6 +164,7 @@ export function buildReplacementGateQueries(sessionId: string, retiredRoleIds: r
       SELECT id FROM ${collaborationInputs} INDEXED BY collaboration_inputs_pending_session
       WHERE ${collaborationInputs.sessionId} = ${sessionId}
         AND ${collaborationInputs.state} IN ('accepted', 'blocked')
+        ${carriedInputId ? sql`AND ${collaborationInputs.id} <> ${carriedInputId}` : sql``}
       LIMIT 1
     `,
     pendingSteer: sql`
@@ -187,6 +192,7 @@ export function buildReplacementGateQueries(sessionId: string, retiredRoleIds: r
       SELECT id FROM ${conversationInputBatches} INDEXED BY conversation_input_batches_preparing_session_idx
       WHERE ${conversationInputBatches.sessionId} = ${sessionId}
         AND ${conversationInputBatches.dispatchState} = 'prepared'
+        ${carriedInputId ? sql`AND ${conversationInputBatches.clientMessageId} <> ${carriedInputId}` : sql``}
       LIMIT 1
     `,
     pendingPausedBatch: sql`
@@ -323,12 +329,13 @@ function assertSafeReviewerChange(
   }
 }
 
-function roleReplacementBlock(
+export function roleReplacementBlock(
   transaction: Pick<PactDrizzleDatabase, 'get'>,
   sessionId: string,
   retiredRoleIds: readonly string[],
+  carriedInputId?: string,
 ): { reason: LeadSwitchBlockReason; message: string } | null {
-  const queries = buildReplacementGateQueries(sessionId, retiredRoleIds)
+  const queries = buildReplacementGateQueries(sessionId, retiredRoleIds, carriedInputId)
   const replacingLead = retiredRoleIds.includes(LEAD_ROLE_ID)
   if (transaction.get<{ id: string }>(queries.activeRun)) {
     return {

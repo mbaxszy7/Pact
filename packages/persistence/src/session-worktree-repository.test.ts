@@ -367,4 +367,59 @@ describe('SessionWorktreeRepository & SessionRepository worktree persistence', (
       db.close()
     }
   })
+
+  it('persists managed_worktree_roots and enforces live checkout_top_level uniqueness across non-removed rows', async () => {
+    const { db, dir, projectId } = await openTestDatabase()
+    try {
+      const managedRoot = join(dir, 'pact-wt', 'p')
+      const topLevel = join(managedRoot, 'w12345678')
+      const canonicalScope = join(topLevel, 'apps', 'web')
+      db.sessionWorktreeRepository.registerManagedRoot(managedRoot, managedRoot, 'flat-v2')
+      expect(db.sessionWorktreeRepository.hasManagedRoot([managedRoot])).toBe(true)
+      expect(db.sessionWorktreeRepository.hasManagedRoot([join(dir, 'other')])).toBe(false)
+
+      const wt1 = randomUUID()
+      db.sessionWorktreeRepository.beginCreate({
+        id: wt1,
+        projectId,
+        canonicalPath: canonicalScope,
+        location: { layoutVersion: 'flat-v2', managedRoot, checkoutTopLevel: topLevel },
+        branchName: 'feat/unique-top-1',
+        baseRef: 'main',
+        baseCommitOid: 'e'.repeat(40),
+        createdAt,
+      })
+
+      // A second live row targeting the same checkoutTopLevel MUST be rejected by partial unique index
+      const wt2 = randomUUID()
+      expect(() =>
+        db.sessionWorktreeRepository.beginCreate({
+          id: wt2,
+          projectId,
+          canonicalPath: join(topLevel, 'apps', 'other'),
+          location: { layoutVersion: 'flat-v2', managedRoot, checkoutTopLevel: topLevel },
+          branchName: 'feat/unique-top-2',
+          baseRef: 'main',
+          baseCommitOid: 'e'.repeat(40),
+          createdAt,
+        }),
+      ).toThrow(/UNIQUE/i)
+
+      // Once the first row transitions to 'removed', the same checkoutTopLevel can be allocated again
+      db.sessionWorktreeRepository.updateStatus(wt1, 'removed', { removedAt: createdAt })
+      db.sessionWorktreeRepository.beginCreate({
+        id: wt2,
+        projectId,
+        canonicalPath: canonicalScope,
+        location: { layoutVersion: 'flat-v2', managedRoot, checkoutTopLevel: topLevel },
+        branchName: 'feat/unique-top-2',
+        baseRef: 'main',
+        baseCommitOid: 'e'.repeat(40),
+        createdAt,
+      })
+      expect(db.sessionWorktreeRepository.findById(wt2)?.checkoutTopLevel).toBe(topLevel)
+    } finally {
+      db.close()
+    }
+  })
 })

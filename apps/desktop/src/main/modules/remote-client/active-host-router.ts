@@ -251,6 +251,10 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
     rpc: 'session-checkpoints.restore-and-fork.request',
     wrapInput: true,
   },
+  inspectMainForWorktreePromotion: {
+    rpc: 'session-worktree.inspect-main.request',
+    wrapInput: true,
+  },
   bindSessionWorktree: { rpc: 'session-worktree.bind.request', wrapInput: true },
   recreateSessionWorktree: { rpc: 'session-worktree.recreate.request', wrapInput: true },
   inspectWorktreeDelivery: { rpc: 'worktree-delivery.inspect.request', wrapInput: true },

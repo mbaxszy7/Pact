@@ -16,6 +16,7 @@ export const WORKSPACE_STATE_SYNC_MAX_EVENTS = 4
 export const WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT = 32
 export const WORKSPACE_STATE_SYNC_MAX_BYTES = 4 * 1024
 export const workspaceStorageRootSchema = z.string().min(1).max(4096)
+export const worktreesRootCandidatesSchema = z.array(workspaceStorageRootSchema).max(2)
 
 /** Standard Git SHA-1 (40-hex) or SHA-256 (64-hex) object identifier. */
 export const gitOidSchema = z.string().regex(/^[a-f\d]{40}(?:[a-f\d]{24})?$/u)
@@ -36,6 +37,7 @@ export const workspaceFileVersionSchema = z.strictObject({
 export type WorkspaceFileVersion = z.infer<typeof workspaceFileVersionSchema>
 
 export const workspaceChangeSetSchema = z.strictObject({
+  workspaceGeneration: z.number().int().nonnegative().optional(),
   id: z.string().uuid(),
   runId: z.string().uuid(),
   sessionId: z.string().uuid(),
@@ -127,6 +129,7 @@ export const sessionCheckpointKindSchema = z.enum([
 export type SessionCheckpointKind = z.infer<typeof sessionCheckpointKindSchema>
 
 export const sessionCheckpointSchema = z.strictObject({
+  workspaceGeneration: z.number().int().nonnegative().optional(),
   id: z.string().uuid(),
   sessionId: z.string().uuid(),
   projectId: z.string().uuid(),

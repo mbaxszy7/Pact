@@ -1323,7 +1323,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       expect(planOpts?.permissionMode).toBe('plan')
       expect(planOpts?.allowDangerouslySkipPermissions).toBeUndefined()
       expect(planOpts?.strictMcpConfig).toBe(true)
-      expect(planOpts?.disallowedTools).toEqual(['Agent'])
+      expect(planOpts?.disallowedTools).toEqual(['Agent', 'EnterWorktree', 'ExitWorktree'])
       expect(planOpts?.agents).toBeUndefined()
       expect(planOpts?.tools).toEqual([
         'Read',

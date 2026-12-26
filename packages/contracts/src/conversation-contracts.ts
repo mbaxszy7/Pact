@@ -251,6 +251,7 @@ export type SessionRestoreInput = z.infer<typeof sessionRestoreInputSchema>
 export type SessionArchiveInput = z.infer<typeof sessionArchiveInputSchema>
 
 export const sessionWorktreeMutationResultSchema = z.strictObject({
+  promotionAction: sessionControlActionSummarySchema.optional(),
   change: sessionCatalogChangeSchema,
   copiedEnvFiles: z.array(z.string().min(1).max(255)).max(SESSION_WORKTREE_ENV_MAX_FILES),
   skippedEnvSymlinks: z.array(z.string().min(1).max(255)).max(SESSION_WORKTREE_ENV_MAX_FILES),
@@ -1031,6 +1032,7 @@ export const conversationSnapshotSchema = z.strictObject({
   }),
   sessionId: z.string().uuid(),
   session: z.strictObject({
+    workspaceGeneration: z.number().int().nonnegative().optional(),
     id: z.string().uuid(),
     title: z.string().min(1),
     titleSource: sessionTitleSourceSchema,
@@ -1044,6 +1046,10 @@ export const conversationSnapshotSchema = z.strictObject({
     autoApproveWriteGrants: z.array(writeApprovalGrantSchema).max(MAX_ROLES_PER_SCOPE).optional(),
     delegationLimitDisabled: z.boolean().optional(),
   }),
+  sessionControlActions: z
+    .array(sessionControlActionSummarySchema)
+    .max(SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS)
+    .optional(),
   messages: z.array(conversationMessageSchema),
   comments: z.array(anchoredCommentSchema),
   commentsRevision: z.number().int().nonnegative(),

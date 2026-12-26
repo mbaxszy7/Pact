@@ -1299,11 +1299,11 @@ export function readRunTriggerOriginReadOnly(
 export function listSessionControlActionsForRuns(
   database: PactDrizzleDatabase,
   sourceSessionId: string,
-  runIds: readonly string[],
+  runIds?: readonly string[],
   limit = SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS,
+  messageIds: readonly string[] = [],
 ): SessionControlActionSummary[] {
-  const uniqueRunIds = [...new Set(runIds)].filter(Boolean)
-  if (uniqueRunIds.length === 0) return []
+  const uniqueRunIds = runIds && [...new Set(runIds)].filter(Boolean)
   const maxItems = Math.max(1, Math.min(limit, SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS))
   const rows = database
     .select()
@@ -1311,13 +1311,26 @@ export function listSessionControlActionsForRuns(
     .where(
       and(
         eq(sessionControlActions.sourceSessionId, sourceSessionId),
-        inArray(sessionControlActions.sourceRunId, uniqueRunIds),
+        uniqueRunIds &&
+          or(
+            inArray(sessionControlActions.sourceRunId, uniqueRunIds),
+            and(
+              eq(sessionControlActions.kind, 'enter_worktree'),
+              or(
+                inArray(sessionControlActions.sourceMessageId, messageIds),
+                and(
+                  isNull(sessionControlActions.sourceRunId),
+                  isNull(sessionControlActions.sourceMessageId),
+                ),
+              ),
+            ),
+          ),
       ),
     )
-    .orderBy(asc(sessionControlActions.createdAt), asc(sessionControlActions.id))
+    .orderBy(desc(sessionControlActions.createdAt), desc(sessionControlActions.id))
     .limit(maxItems)
     .all()
-  return hydrateSessionControlActionRows(database, rows)
+  return hydrateSessionControlActionRows(database, rows.toReversed())
 }
 
 export function listSessionControlActionsTargetingChild(
@@ -1389,8 +1402,13 @@ export function attachFittedSessionControlActions(
       ...page.messages.flatMap((m) => (m.message.runId ? [m.message.runId] : [])),
     ]),
   ]
-  if (pageRunIds.length === 0) return
-  const actions = listSessionControlActionsForRuns(database, sessionId, pageRunIds)
+  const actions = listSessionControlActionsForRuns(
+    database,
+    sessionId,
+    pageRunIds,
+    SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS,
+    page.messages.map(({ message }) => message.id),
+  )
   if (actions.length === 0) return
   const fitted: SessionControlActionSummary[] = []
   for (const action of actions) {
