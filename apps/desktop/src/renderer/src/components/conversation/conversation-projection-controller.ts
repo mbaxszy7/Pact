@@ -26,6 +26,7 @@ import {
   clearCompletedManualActivitySegments,
   clearReachedFloor,
   collectActiveActivityTargets,
+  ConversationCommentsSyncOwner,
   currentExplicitAroundTargetId,
   enqueuePendingActivityLoad,
   evaluateConversationPageRecovery,
@@ -39,9 +40,7 @@ import {
   pruneRemovedMessageSequences,
   queuePendingPageNavigation,
   readActivityBody,
-  readDraftComments,
   readRunArtifactsPage,
-  readSentComments,
   reconcilePendingActivityLoads,
   resolveGapRecoveryBudget,
   resolveHistoryConflictAnchorId,
@@ -77,11 +76,9 @@ import {
   mergeConversationPatch,
   mergeMessagePage,
   mergeRunArtifactPage,
-  mergeSentComments,
   nativeInputRequests,
   WarmWindowCache,
   windowFromPage,
-  withCommentError,
   type ActivityBodySource,
   type ConversationWindow,
   type ExpandedActivityBody,
@@ -157,17 +154,7 @@ export class ConversationProjectionController {
   private readPending = true
   private loadingPage = false
   private loadingActivityKey: string | undefined
-  private draftLimitExceeded = false
-  private draftPageAfter: number | undefined
-  private draftHasMore = false
-  private draftHasEarlier = false
-  private draftError = false
-  private draftsReadyRevision: number | undefined
-  private draftReloadToken = 0
-  private commentReloadToken = 0
   private expandedActivityBody: ExpandedActivityBody | undefined
-  private commentPages: Record<string, { hasMore: boolean; hasEarlier: boolean }> = {}
-  private loadingCommentsFor: string | undefined
   private pageError: string | undefined
   private pageErrorKey: string | undefined
   private activityError:
@@ -218,15 +205,8 @@ export class ConversationProjectionController {
   private lastContextLimitRunId: string | undefined
   private markedRead: { sessionId: string; sequence: number } | undefined
   private confirmedRead: { sessionId: string; sequence: number; hasUnread: boolean } | undefined
-  private readonly commentReadOwner: {
-    pending: boolean
-    desired?: { messageId: string; first: boolean } | undefined
-  } = { pending: false }
+  private readonly commentsSync: ConversationCommentsSyncOwner
 
-  private activeDraftFetch: { cancelled: boolean } | undefined
-  private lastDraftFetchKey: string | undefined
-  private activeCommentBatch: { cancelled: boolean } | undefined
-  private failedCommentBatchKey: string | undefined
   private lastAppliedInitialPage:
     | { page: ConversationPage; dataUpdatedAt: number; sessionId: string }
     | undefined
@@ -268,6 +248,18 @@ export class ConversationProjectionController {
       getInterestFailureCode: options.getInterestFailureCode,
       waitForInterest: options.waitForInterest,
     }
+    this.commentsSync = new ConversationCommentsSyncOwner({
+      isDisposed: () => this.disposed,
+      isVisible: () => this.visible,
+      isProjectionActive: () => this.projectionActive,
+      getSessionId: () => this.sessionId,
+      getRequestGeneration: () => this.requestGeneration,
+      getWindow: () => this.window,
+      getConversation: (input) => this.transport.getConversation(input),
+      now: () => this.now(),
+      commitWindow: (next) => this.commitWindow(next),
+      emit: () => this.emit(),
+    })
     this.snapshot = this.buildSnapshot()
   }
 
@@ -324,17 +316,15 @@ export class ConversationProjectionController {
     this.visible = visible
     this.projectionActive = projectionActive
     if (!projectionActive && wasProjectionActive) {
-      this.cancelActiveDraftFetch()
-      this.lastDraftFetchKey = undefined
+      this.commentsSync.cancelDraftsForHiddenProjection()
     }
     if (!visible && wasVisible) {
-      this.cancelActiveCommentBatch()
-      this.failedCommentBatchKey = undefined
+      this.commentsSync.cancelCommentsForHiddenView()
       this.lastActivityRestoreKey = undefined
     }
-    if (projectionActive) this.syncDraftsLoad()
+    if (projectionActive) this.commentsSync.syncDraftsLoad()
     if (visible) {
-      this.syncCommentsLoad()
+      this.commentsSync.syncCommentsLoad()
       if (!wasVisible && projectionActive && this.sessionId) {
         if (
           this.lastAppliedInitialPage &&
@@ -413,10 +403,7 @@ export class ConversationProjectionController {
     this.navigationGeneration += 1
     this.artifactRequest?.abort()
     this.artifactRequest = undefined
-    this.cancelActiveDraftFetch()
-    this.cancelActiveCommentBatch()
-    this.lastDraftFetchKey = undefined
-    this.failedCommentBatchKey = undefined
+    this.commentsSync.resetForSessionSwitch()
     this.lastAppliedInitialPage = undefined
     this.lastActivityRestoreKey = undefined
     this.loadingArtifacts = undefined
@@ -447,17 +434,8 @@ export class ConversationProjectionController {
     this.clearNativeInputDraftsInternal()
     this.loadingPage = false
     this.loadingActivityKey = undefined
-    this.draftLimitExceeded = false
-    this.draftPageAfter = undefined
-    this.draftHasMore = false
-    this.draftHasEarlier = false
-    this.commentPages = {}
-    this.loadingCommentsFor = undefined
-    this.commentReadOwner.desired = undefined
-    this.draftError = false
     this.expandedActivityBody = undefined
     this.bodyRequestGeneration += 1
-    this.draftsReadyRevision = undefined
     this.pageError = undefined
     this.activityError = undefined
     this.historyResyncToken = 0
@@ -481,10 +459,7 @@ export class ConversationProjectionController {
     this.navigationGeneration += 1
     this.artifactRequest?.abort()
     this.artifactRequest = undefined
-    this.cancelActiveDraftFetch()
-    this.cancelActiveCommentBatch()
-    this.lastDraftFetchKey = undefined
-    this.failedCommentBatchKey = undefined
+    this.commentsSync.cancelForDeactivate()
     this.lastActivityRestoreKey = undefined
     this.loadingArtifacts = undefined
     this.activityRequestId += 1
@@ -824,7 +799,7 @@ export class ConversationProjectionController {
         !Object.values(next.messageMeta).some((meta) => meta.bodyResync)
       if (this.warmWindowVerified) this.hiddenStaleSessionId = undefined
       this.windowCachedAt = this.now()
-      this.failedCommentBatchKey = undefined
+      this.commentsSync.clearFailedCommentBatch()
       this.commitWindow(next)
       if (!pending || pending.patches.length === 0) {
         this.callbacks.onCatalogSessionPatch?.(next.view.session)
@@ -996,28 +971,15 @@ export class ConversationProjectionController {
       pending.bytes += bytes
       return true
     }
-    const baselineDraftsReady =
-      this.draftsReadyRevision !== undefined &&
-      this.draftsReadyRevision === current.view.commentsRevision
+    const priorCommentsRevision = current.view.commentsRevision
     const merged = mergeConversationPatch(current, patch)
     if (merged.applied) {
-      if (patch.resync?.drafts) {
-        this.draftsReadyRevision = undefined
-        this.draftReloadToken += 1
-      }
-      if (patch.comments) {
-        this.draftLimitExceeded = false
-        if (patch.resync?.drafts || merged.resyncMessages) {
-          this.draftsReadyRevision = undefined
-        } else if (
-          baselineDraftsReady &&
-          merged.window.view.commentsRevision === patch.comments.revision
-        ) {
-          // Only advance draftsReadyRevision when the prior baseline was already certified;
-          // a single upsert patch cannot prove that earlier unloaded draft comments exist in memory.
-          this.draftsReadyRevision = patch.comments.revision
-        }
-      }
+      this.commentsSync.onPatchCommentsApplied({
+        priorCommentsRevision,
+        patch,
+        mergedCommentsRevision: merged.window.view.commentsRevision,
+        resyncMessages: merged.resyncMessages,
+      })
       if (patch.removedMessageIds?.length) {
         this.warmDestructiveSequence = advanceObservationFloor(
           this.warmDestructiveSequence,
@@ -1095,50 +1057,27 @@ export class ConversationProjectionController {
   }
 
   setDraftsReadyRevision(revision: number | undefined): void {
-    if (this.draftsReadyRevision === revision) return
-    this.draftsReadyRevision = revision
-    this.emit()
+    this.commentsSync.setDraftsReadyRevision(revision)
   }
 
   bumpDraftReloadToken(): void {
-    this.draftReloadToken += 1
-    this.syncDraftsLoad()
+    this.commentsSync.bumpDraftReloadToken()
   }
 
   loadMoreDrafts(): void {
-    const cursor = this.window?.view.draftComments.at(-1)?.position
-    if (cursor !== undefined && this.draftHasMore) {
-      this.draftPageAfter = cursor
-      this.emit()
-      this.syncDraftsLoad()
-    }
+    this.commentsSync.loadMoreDrafts()
   }
 
   firstDraftPage(): void {
-    if (this.draftPageAfter === undefined) return
-    this.draftPageAfter = undefined
-    this.emit()
-    this.syncDraftsLoad()
+    this.commentsSync.firstDraftPage()
   }
 
   retryDrafts(): void {
-    this.draftError = false
-    this.draftReloadToken += 1
-    this.emit()
-    this.syncDraftsLoad()
+    this.commentsSync.retryDrafts()
   }
 
   retryComments(): void {
-    this.commentReloadToken += 1
-    this.cancelActiveCommentBatch()
-    this.commentReadOwner.pending = false
-    this.failedCommentBatchKey = undefined
-    this.loadingCommentsFor = undefined
-    if (this.window) {
-      this.commitWindow(withCommentError(this.window, undefined))
-    } else {
-      this.emit()
-    }
+    this.commentsSync.retryComments()
   }
 
   setNativeInputDraft(
@@ -1356,79 +1295,7 @@ export class ConversationProjectionController {
   }
 
   loadCommentPage(messageId: string, first = false): void {
-    const targetSessionId = this.sessionId
-    if (!targetSessionId || !this.visible) return
-    const owner = this.commentReadOwner
-    owner.desired = { messageId, first }
-    const read = async (): Promise<void> => {
-      if (owner.pending || !owner.desired) return
-      const requested = owner.desired
-      const current = this.window
-      if (
-        !current ||
-        !current.view.messages.some((message) => message.id === requested.messageId)
-      ) {
-        owner.desired = undefined
-        return
-      }
-      const generation = this.requestGeneration
-      const afterPosition = requested.first
-        ? undefined
-        : current.sentCommentsByMessage[requested.messageId]?.at(-1)?.position
-      owner.pending = true
-      this.loadingCommentsFor = requested.messageId
-      this.emit()
-      try {
-        const page = unwrapRpcResult(
-          await this.transport.getConversation({
-            scope: 'comments',
-            sessionId: targetSessionId,
-            messageIds: [requested.messageId],
-            ...(afterPosition === undefined ? {} : { afterPosition }),
-          }),
-        )
-        if (generation !== this.requestGeneration || !this.visible || owner.desired !== requested)
-          return
-        if (page.scope !== 'comments') throw new Error('Unexpected Comment page.')
-        const latest = this.window
-        if (!latest || latest.view.sessionId !== targetSessionId) return
-        this.commentPages = {
-          ...this.commentPages,
-          [requested.messageId]: {
-            hasMore: page.hasMore,
-            hasEarlier: afterPosition !== undefined,
-          },
-        }
-        this.commitWindow(
-          withCommentError(
-            mergeSentComments(latest, [requested.messageId], page.comments),
-            undefined,
-          ),
-        )
-      } catch (error) {
-        if (generation === this.requestGeneration && this.window) {
-          this.commitWindow(
-            withCommentError(
-              this.window,
-              error instanceof Error ? error.message : 'Comments could not be loaded.',
-            ),
-          )
-        }
-      } finally {
-        owner.pending = false
-        if (generation === this.requestGeneration) {
-          this.loadingCommentsFor = undefined
-          this.emit()
-        }
-        if (owner.desired && owner.desired !== requested && generation === this.requestGeneration) {
-          void read()
-        } else {
-          if (owner.desired === requested) owner.desired = undefined
-          if (this.visible && !this.disposed) this.syncCommentsLoad()
-        }
-      }
-    }
-    void read()
+    this.commentsSync.loadCommentPage(messageId, first)
   }
 
   async loadHistory(
@@ -1673,7 +1540,7 @@ export class ConversationProjectionController {
         if (!next.hasNewer && !isBeforeObservationFloor(this.skippedNewerPatch, page.observation)) {
           this.skippedNewerPatch = undefined
         }
-        if (effectiveDirection === 'around') this.failedCommentBatchKey = undefined
+        if (effectiveDirection === 'around') this.commentsSync.clearFailedCommentBatch()
         const incarnationChanged =
           resident.view.observation.incarnation !== next.view.observation.incarnation
         if (incarnationChanged) {
@@ -2042,11 +1909,8 @@ export class ConversationProjectionController {
     this.bodyRequestGeneration += 1
     this.artifactRequest?.abort()
     this.artifactRequest = undefined
-    this.cancelActiveDraftFetch()
-    this.cancelActiveCommentBatch()
+    this.commentsSync.resetForDispose()
     this.clearNativeInputDraftsInternal()
-    this.lastDraftFetchKey = undefined
-    this.failedCommentBatchKey = undefined
     this.lastAppliedInitialPage = undefined
     this.lastActivityRestoreKey = undefined
     this.activePageRead = undefined
@@ -2063,8 +1927,6 @@ export class ConversationProjectionController {
     this.pendingActivityLoads = []
     this.pendingHydrationRunIds.clear()
     this.activityError = undefined
-    this.commentReadOwner.desired = undefined
-    this.commentReadOwner.pending = false
     this.confirmedRead = undefined
     this.markedRead = undefined
     this.window = undefined
@@ -2078,15 +1940,7 @@ export class ConversationProjectionController {
     this.readPending = true
     this.loadingPage = false
     this.loadingActivityKey = undefined
-    this.draftLimitExceeded = false
-    this.draftPageAfter = undefined
-    this.draftHasMore = false
-    this.draftHasEarlier = false
-    this.draftError = false
-    this.draftsReadyRevision = undefined
     this.expandedActivityBody = undefined
-    this.commentPages = {}
-    this.loadingCommentsFor = undefined
     this.pageError = undefined
     this.activityError = undefined
     this.historyResyncToken = 0
@@ -2143,10 +1997,7 @@ export class ConversationProjectionController {
     this.activityError = undefined
     this.bodyRequestGeneration += 1
     this.expandedActivityBody = undefined
-    this.draftsReadyRevision = undefined
-    this.draftReloadToken += 1
-    this.cancelActiveCommentBatch()
-    this.failedCommentBatchKey = undefined
+    this.commentsSync.resetForIncarnationChange()
     this.confirmedRead = undefined
   }
 
@@ -2212,8 +2063,8 @@ export class ConversationProjectionController {
     this.emit()
     if (next) {
       this.callbacks.onWindowCommitted?.(next)
-      this.syncDraftsLoad()
-      this.syncCommentsLoad()
+      this.commentsSync.syncDraftsLoad()
+      this.commentsSync.syncCommentsLoad()
     }
   }
 
@@ -2275,205 +2126,6 @@ export class ConversationProjectionController {
     }
   }
 
-  private syncDraftsLoad(): void {
-    const targetSessionId = this.sessionId
-    const revision =
-      this.window?.view.sessionId === targetSessionId
-        ? this.window?.view.commentsRevision
-        : undefined
-    if (this.disposed || !this.projectionActive || !targetSessionId || revision === undefined)
-      return
-    const fetchKey = `${targetSessionId}:${revision}:${this.draftPageAfter ?? ''}:${this.draftReloadToken}`
-    if (this.lastDraftFetchKey === fetchKey) return
-    this.cancelActiveDraftFetch()
-    this.lastDraftFetchKey = fetchKey
-
-    const generation = this.requestGeneration
-    const reloadToken = this.draftReloadToken
-    const startAfterPosition = this.draftPageAfter
-    const token = { cancelled: false }
-    this.activeDraftFetch = token
-
-    void (async () => {
-      try {
-        const result = await readDraftComments(
-          targetSessionId,
-          revision,
-          startAfterPosition,
-          () =>
-            !token.cancelled &&
-            !this.disposed &&
-            generation === this.requestGeneration &&
-            reloadToken === this.draftReloadToken,
-          (input) => this.transport.getConversation(input),
-          this.now,
-        )
-        if (result.cancelled) return
-        const current = this.window
-        if (current?.view.commentsRevision !== revision) return
-        this.draftLimitExceeded = false
-        this.draftHasMore = result.hasMore
-        this.draftHasEarlier = startAfterPosition !== undefined
-        this.draftsReadyRevision = revision
-        this.draftError = false
-        this.commitWindow({ ...current, view: { ...current.view, draftComments: result.drafts } })
-      } catch {
-        if (
-          !token.cancelled &&
-          !this.disposed &&
-          generation === this.requestGeneration &&
-          this.window?.view.sessionId === targetSessionId &&
-          this.window.view.commentsRevision === revision
-        ) {
-          this.draftError = true
-          this.emit()
-        }
-      } finally {
-        if (this.activeDraftFetch === token) this.activeDraftFetch = undefined
-      }
-    })()
-  }
-
-  private syncCommentsLoad(): void {
-    const targetSessionId = this.sessionId
-    const commentWindow = this.window?.view.sessionId === targetSessionId ? this.window : undefined
-    if (this.disposed || !this.visible || !targetSessionId || !commentWindow) return
-    const pendingCommentIds = commentWindow.view.messages
-      .filter(
-        (message) =>
-          commentWindow.messageMeta[message.id]?.hasComments &&
-          !commentWindow.loadedCommentMessageIds[message.id],
-      )
-      .map((message) => message.id)
-    const pendingCommentKey = pendingCommentIds.join(',')
-    if (!pendingCommentKey) {
-      this.failedCommentBatchKey = undefined
-      return
-    }
-    const batchKey = `${targetSessionId}:${pendingCommentKey}:${this.commentReloadToken}`
-    if (this.commentReadOwner.pending || this.failedCommentBatchKey === batchKey) return
-    this.commentReadOwner.pending = true
-    this.loadingCommentsFor = '*'
-    this.emit()
-
-    const generation = this.requestGeneration
-    const reloadToken = this.commentReloadToken
-    const incarnation = commentWindow.view.observation.incarnation
-    const token = { cancelled: false }
-    this.activeCommentBatch = token
-
-    void (async () => {
-      try {
-        const page = await readSentComments(
-          targetSessionId,
-          pendingCommentIds,
-          () =>
-            !token.cancelled &&
-            !this.disposed &&
-            generation === this.requestGeneration &&
-            reloadToken === this.commentReloadToken,
-          (input) => this.transport.getConversation(input),
-          this.now,
-        )
-        if (
-          page.cancelled ||
-          token.cancelled ||
-          this.disposed ||
-          generation !== this.requestGeneration ||
-          reloadToken !== this.commentReloadToken
-        ) {
-          return
-        }
-        const current = this.window
-        if (
-          !current ||
-          current.view.sessionId !== targetSessionId ||
-          current.view.observation.incarnation !== incarnation
-        ) {
-          return
-        }
-        this.failedCommentBatchKey = undefined
-        this.commentPages = Object.fromEntries(
-          current.view.messages
-            .filter((message) => current.messageMeta[message.id]?.hasComments)
-            .map((message) => [
-              message.id,
-              pendingCommentIds.includes(message.id)
-                ? {
-                    hasMore:
-                      page.hasMore ||
-                      !page.comments.some((comment) => comment.sentWithMessageId === message.id),
-                    hasEarlier: false,
-                  }
-                : (this.commentPages[message.id] ?? { hasMore: true, hasEarlier: false }),
-            ]),
-        )
-        this.commitWindow(
-          withCommentError(mergeSentComments(current, pendingCommentIds, page.comments), undefined),
-        )
-      } catch (error) {
-        if (
-          token.cancelled ||
-          this.disposed ||
-          generation !== this.requestGeneration ||
-          reloadToken !== this.commentReloadToken
-        ) {
-          return
-        }
-        const current = this.window
-        if (
-          !current ||
-          current.view.sessionId !== targetSessionId ||
-          current.view.observation.incarnation !== incarnation
-        ) {
-          return
-        }
-        this.failedCommentBatchKey = batchKey
-        this.commitWindow(
-          withCommentError(
-            current,
-            error instanceof Error ? error.message : 'Comments could not load.',
-          ),
-        )
-      } finally {
-        const isActiveOwner = this.activeCommentBatch === token
-        if (isActiveOwner) {
-          this.activeCommentBatch = undefined
-          this.commentReadOwner.pending = false
-          if (
-            !token.cancelled &&
-            !this.disposed &&
-            generation === this.requestGeneration &&
-            reloadToken === this.commentReloadToken
-          ) {
-            this.loadingCommentsFor = undefined
-            this.emit()
-          }
-          const next = this.commentReadOwner.desired
-          if (next && this.visible && !this.disposed) {
-            this.loadCommentPage(next.messageId, next.first)
-          } else if (this.visible && !this.disposed) {
-            if (generation !== this.requestGeneration) this.commentReloadToken += 1
-            this.syncCommentsLoad()
-          }
-        }
-      }
-    })()
-  }
-
-  private cancelActiveDraftFetch(): void {
-    if (!this.activeDraftFetch) return
-    this.activeDraftFetch.cancelled = true
-    this.activeDraftFetch = undefined
-  }
-
-  private cancelActiveCommentBatch(): void {
-    if (!this.activeCommentBatch) return
-    this.activeCommentBatch.cancelled = true
-    this.activeCommentBatch = undefined
-    this.commentReadOwner.pending = false
-  }
-
   private clearNativeInputDraftsInternal(): void {
     if (this.nativeDraftExpiryTimer !== undefined) {
       this.clearTimeoutFn(this.nativeDraftExpiryTimer)
@@ -2522,15 +2174,8 @@ export class ConversationProjectionController {
       ),
       failedExplicitAroundTargetId: this.currentFailedExplicitAroundTargetId(),
       loadingActivityKey: this.loadingActivityKey,
-      draftLimitExceeded: this.draftLimitExceeded,
-      draftPageAfter: this.draftPageAfter,
-      draftHasMore: this.draftHasMore,
-      draftHasEarlier: this.draftHasEarlier,
-      draftError: this.draftError,
-      draftsReadyRevision: this.draftsReadyRevision,
+      ...this.commentsSync.snapshotFields(),
       expandedActivityBody: this.expandedActivityBody,
-      commentPages: this.commentPages,
-      loadingCommentsFor: this.loadingCommentsFor,
       pageError: this.pageError,
       pageErrorKey: this.pageError ? this.pageErrorKey : undefined,
       activityError: this.activityError,

@@ -38,8 +38,10 @@ import {
   getValidHydratedRunMessage,
   isRunResponseComplete,
   MAX_RESIDENT_ACTIVITY_SEGMENTS,
+  mergeSentComments,
   nativeInputRequests,
   pruneResidentActivityState,
+  withCommentError,
   type ActivityBodySource,
   type ConversationViewProjection,
   type ConversationWindow,
@@ -1781,4 +1783,490 @@ export interface ConversationProjectionSnapshot {
   readonly nativeInputDrafts: Record<string, NativeInputDraft>
   readonly removedMessageSequences: ReadonlyMap<string, number>
   readonly removedMessagesVersion: number
+}
+
+export interface ConversationCommentsSyncHost {
+  isDisposed(): boolean
+  isVisible(): boolean
+  isProjectionActive(): boolean
+  getSessionId(): string | undefined
+  getRequestGeneration(): number
+  getWindow(): ConversationWindow | undefined
+  getConversation: ConversationReadTransport['getConversation']
+  now(): number
+  commitWindow(next: ConversationWindow | undefined): void
+  emit(): void
+}
+
+export interface ConversationCommentsSnapshotFields {
+  readonly draftLimitExceeded: boolean
+  readonly draftPageAfter: number | undefined
+  readonly draftHasMore: boolean
+  readonly draftHasEarlier: boolean
+  readonly draftError: boolean
+  readonly draftsReadyRevision: number | undefined
+  readonly commentPages: Record<string, { hasMore: boolean; hasEarlier: boolean }>
+  readonly loadingCommentsFor: string | undefined
+}
+
+/**
+ * Cohesive coordinator owning draft-comment pagination and sent-comment batch/page loading,
+ * cancellation tokens, retry state, and snapshot fields for `ConversationProjectionController`.
+ */
+export class ConversationCommentsSyncOwner {
+  private draftLimitExceeded = false
+  private draftPageAfter: number | undefined
+  private draftHasMore = false
+  private draftHasEarlier = false
+  private draftError = false
+  private draftsReadyRevision: number | undefined
+  private draftReloadToken = 0
+  private commentReloadToken = 0
+  private commentPages: Record<string, { hasMore: boolean; hasEarlier: boolean }> = {}
+  private loadingCommentsFor: string | undefined
+  private readonly commentReadOwner: {
+    pending: boolean
+    desired?: { messageId: string; first: boolean } | undefined
+  } = { pending: false }
+  private activeDraftFetch: { cancelled: boolean } | undefined
+  private lastDraftFetchKey: string | undefined
+  private activeCommentBatch: { cancelled: boolean } | undefined
+  private failedCommentBatchKey: string | undefined
+
+  constructor(private readonly host: ConversationCommentsSyncHost) {}
+
+  snapshotFields(): ConversationCommentsSnapshotFields {
+    return {
+      draftLimitExceeded: this.draftLimitExceeded,
+      draftPageAfter: this.draftPageAfter,
+      draftHasMore: this.draftHasMore,
+      draftHasEarlier: this.draftHasEarlier,
+      draftError: this.draftError,
+      draftsReadyRevision: this.draftsReadyRevision,
+      commentPages: this.commentPages,
+      loadingCommentsFor: this.loadingCommentsFor,
+    }
+  }
+
+  setDraftsReadyRevision(revision: number | undefined): void {
+    if (this.draftsReadyRevision === revision) return
+    this.draftsReadyRevision = revision
+    this.host.emit()
+  }
+
+  bumpDraftReloadToken(): void {
+    this.draftReloadToken += 1
+    this.syncDraftsLoad()
+  }
+
+  loadMoreDrafts(): void {
+    const cursor = this.host.getWindow()?.view.draftComments.at(-1)?.position
+    if (cursor !== undefined && this.draftHasMore) {
+      this.draftPageAfter = cursor
+      this.host.emit()
+      this.syncDraftsLoad()
+    }
+  }
+
+  firstDraftPage(): void {
+    if (this.draftPageAfter === undefined) return
+    this.draftPageAfter = undefined
+    this.host.emit()
+    this.syncDraftsLoad()
+  }
+
+  retryDrafts(): void {
+    this.draftError = false
+    this.draftReloadToken += 1
+    this.host.emit()
+    this.syncDraftsLoad()
+  }
+
+  retryComments(): void {
+    this.commentReloadToken += 1
+    this.cancelActiveCommentBatch()
+    this.commentReadOwner.pending = false
+    this.failedCommentBatchKey = undefined
+    this.loadingCommentsFor = undefined
+    const window = this.host.getWindow()
+    if (window) {
+      this.host.commitWindow(withCommentError(window, undefined))
+    } else {
+      this.host.emit()
+    }
+  }
+
+  onPatchCommentsApplied(params: {
+    readonly priorCommentsRevision: number
+    readonly patch: ConversationPatch
+    readonly mergedCommentsRevision: number
+    readonly resyncMessages: boolean
+  }): void {
+    const { priorCommentsRevision, patch, mergedCommentsRevision, resyncMessages } = params
+    const baselineDraftsReady =
+      this.draftsReadyRevision !== undefined && this.draftsReadyRevision === priorCommentsRevision
+    if (patch.resync?.drafts) {
+      this.draftsReadyRevision = undefined
+      this.draftReloadToken += 1
+    }
+    if (patch.comments) {
+      this.draftLimitExceeded = false
+      if (patch.resync?.drafts || resyncMessages) {
+        this.draftsReadyRevision = undefined
+      } else if (baselineDraftsReady && mergedCommentsRevision === patch.comments.revision) {
+        // Only advance draftsReadyRevision when the prior baseline was already certified;
+        // a single upsert patch cannot prove that earlier unloaded draft comments exist in memory.
+        this.draftsReadyRevision = patch.comments.revision
+      }
+    }
+  }
+
+  clearFailedCommentBatch(): void {
+    this.failedCommentBatchKey = undefined
+  }
+
+  cancelDraftsForHiddenProjection(): void {
+    this.cancelActiveDraftFetch()
+    this.lastDraftFetchKey = undefined
+  }
+
+  cancelCommentsForHiddenView(): void {
+    this.cancelActiveCommentBatch()
+    this.failedCommentBatchKey = undefined
+  }
+
+  cancelForDeactivate(): void {
+    this.cancelActiveDraftFetch()
+    this.cancelActiveCommentBatch()
+    this.lastDraftFetchKey = undefined
+    this.failedCommentBatchKey = undefined
+  }
+
+  resetForIncarnationChange(): void {
+    this.draftsReadyRevision = undefined
+    this.draftReloadToken += 1
+    this.cancelActiveCommentBatch()
+    this.failedCommentBatchKey = undefined
+  }
+
+  resetForSessionSwitch(): void {
+    this.cancelActiveDraftFetch()
+    this.cancelActiveCommentBatch()
+    this.lastDraftFetchKey = undefined
+    this.failedCommentBatchKey = undefined
+    this.commentReadOwner.desired = undefined
+    this.draftLimitExceeded = false
+    this.draftPageAfter = undefined
+    this.draftHasMore = false
+    this.draftHasEarlier = false
+    this.draftError = false
+    this.draftsReadyRevision = undefined
+    this.commentPages = {}
+    this.loadingCommentsFor = undefined
+  }
+
+  resetForDispose(): void {
+    this.resetForSessionSwitch()
+    this.commentReadOwner.pending = false
+  }
+
+  loadCommentPage(messageId: string, first = false): void {
+    const targetSessionId = this.host.getSessionId()
+    if (!targetSessionId || !this.host.isVisible()) return
+    const owner = this.commentReadOwner
+    owner.desired = { messageId, first }
+    const read = async (): Promise<void> => {
+      if (owner.pending || !owner.desired) return
+      const requested = owner.desired
+      const current = this.host.getWindow()
+      if (
+        !current ||
+        !current.view.messages.some((message) => message.id === requested.messageId)
+      ) {
+        owner.desired = undefined
+        return
+      }
+      const generation = this.host.getRequestGeneration()
+      const afterPosition = requested.first
+        ? undefined
+        : current.sentCommentsByMessage[requested.messageId]?.at(-1)?.position
+      owner.pending = true
+      this.loadingCommentsFor = requested.messageId
+      this.host.emit()
+      try {
+        const page = unwrapRpcResult(
+          await this.host.getConversation({
+            scope: 'comments',
+            sessionId: targetSessionId,
+            messageIds: [requested.messageId],
+            ...(afterPosition === undefined ? {} : { afterPosition }),
+          }),
+        )
+        if (
+          generation !== this.host.getRequestGeneration() ||
+          !this.host.isVisible() ||
+          owner.desired !== requested
+        ) {
+          return
+        }
+        if (page.scope !== 'comments') throw new Error('Unexpected Comment page.')
+        const latest = this.host.getWindow()
+        if (!latest || latest.view.sessionId !== targetSessionId) return
+        this.commentPages = {
+          ...this.commentPages,
+          [requested.messageId]: {
+            hasMore: page.hasMore,
+            hasEarlier: afterPosition !== undefined,
+          },
+        }
+        this.host.commitWindow(
+          withCommentError(
+            mergeSentComments(latest, [requested.messageId], page.comments),
+            undefined,
+          ),
+        )
+      } catch (error) {
+        const currentWindow = this.host.getWindow()
+        if (generation === this.host.getRequestGeneration() && currentWindow) {
+          this.host.commitWindow(
+            withCommentError(
+              currentWindow,
+              error instanceof Error ? error.message : 'Comments could not be loaded.',
+            ),
+          )
+        }
+      } finally {
+        owner.pending = false
+        if (generation === this.host.getRequestGeneration()) {
+          this.loadingCommentsFor = undefined
+          this.host.emit()
+        }
+        if (
+          owner.desired &&
+          owner.desired !== requested &&
+          generation === this.host.getRequestGeneration()
+        ) {
+          void read()
+        } else {
+          if (owner.desired === requested) owner.desired = undefined
+          if (this.host.isVisible() && !this.host.isDisposed()) this.syncCommentsLoad()
+        }
+      }
+    }
+    void read()
+  }
+
+  syncDraftsLoad(): void {
+    const targetSessionId = this.host.getSessionId()
+    const currentWindow = this.host.getWindow()
+    const revision =
+      currentWindow?.view.sessionId === targetSessionId
+        ? currentWindow?.view.commentsRevision
+        : undefined
+    if (
+      this.host.isDisposed() ||
+      !this.host.isProjectionActive() ||
+      !targetSessionId ||
+      revision === undefined
+    ) {
+      return
+    }
+    const fetchKey = `${targetSessionId}:${revision}:${this.draftPageAfter ?? ''}:${this.draftReloadToken}`
+    if (this.lastDraftFetchKey === fetchKey) return
+    this.cancelActiveDraftFetch()
+    this.lastDraftFetchKey = fetchKey
+
+    const generation = this.host.getRequestGeneration()
+    const reloadToken = this.draftReloadToken
+    const startAfterPosition = this.draftPageAfter
+    const token = { cancelled: false }
+    this.activeDraftFetch = token
+
+    void (async () => {
+      try {
+        const result = await readDraftComments(
+          targetSessionId,
+          revision,
+          startAfterPosition,
+          () =>
+            !token.cancelled &&
+            !this.host.isDisposed() &&
+            generation === this.host.getRequestGeneration() &&
+            reloadToken === this.draftReloadToken,
+          (input) => this.host.getConversation(input),
+          () => this.host.now(),
+        )
+        if (result.cancelled) return
+        const current = this.host.getWindow()
+        if (current?.view.commentsRevision !== revision) return
+        this.draftLimitExceeded = false
+        this.draftHasMore = result.hasMore
+        this.draftHasEarlier = startAfterPosition !== undefined
+        this.draftsReadyRevision = revision
+        this.draftError = false
+        this.host.commitWindow({
+          ...current,
+          view: { ...current.view, draftComments: result.drafts },
+        })
+      } catch {
+        const latestWindow = this.host.getWindow()
+        if (
+          !token.cancelled &&
+          !this.host.isDisposed() &&
+          generation === this.host.getRequestGeneration() &&
+          latestWindow?.view.sessionId === targetSessionId &&
+          latestWindow.view.commentsRevision === revision
+        ) {
+          this.draftError = true
+          this.host.emit()
+        }
+      } finally {
+        if (this.activeDraftFetch === token) this.activeDraftFetch = undefined
+      }
+    })()
+  }
+
+  syncCommentsLoad(): void {
+    const targetSessionId = this.host.getSessionId()
+    const residentWindow = this.host.getWindow()
+    const commentWindow =
+      residentWindow?.view.sessionId === targetSessionId ? residentWindow : undefined
+    if (this.host.isDisposed() || !this.host.isVisible() || !targetSessionId || !commentWindow) {
+      return
+    }
+    const pendingCommentIds = commentWindow.view.messages
+      .filter(
+        (message) =>
+          commentWindow.messageMeta[message.id]?.hasComments &&
+          !commentWindow.loadedCommentMessageIds[message.id],
+      )
+      .map((message) => message.id)
+    const pendingCommentKey = pendingCommentIds.join(',')
+    if (!pendingCommentKey) {
+      this.failedCommentBatchKey = undefined
+      return
+    }
+    const batchKey = `${targetSessionId}:${pendingCommentKey}:${this.commentReloadToken}`
+    if (this.commentReadOwner.pending || this.failedCommentBatchKey === batchKey) return
+    this.commentReadOwner.pending = true
+    this.loadingCommentsFor = '*'
+    this.host.emit()
+
+    const generation = this.host.getRequestGeneration()
+    const reloadToken = this.commentReloadToken
+    const incarnation = commentWindow.view.observation.incarnation
+    const token = { cancelled: false }
+    this.activeCommentBatch = token
+
+    void (async () => {
+      try {
+        const page = await readSentComments(
+          targetSessionId,
+          pendingCommentIds,
+          () =>
+            !token.cancelled &&
+            !this.host.isDisposed() &&
+            generation === this.host.getRequestGeneration() &&
+            reloadToken === this.commentReloadToken,
+          (input) => this.host.getConversation(input),
+          () => this.host.now(),
+        )
+        if (
+          page.cancelled ||
+          token.cancelled ||
+          this.host.isDisposed() ||
+          generation !== this.host.getRequestGeneration() ||
+          reloadToken !== this.commentReloadToken
+        ) {
+          return
+        }
+        const current = this.host.getWindow()
+        if (
+          !current ||
+          current.view.sessionId !== targetSessionId ||
+          current.view.observation.incarnation !== incarnation
+        ) {
+          return
+        }
+        this.failedCommentBatchKey = undefined
+        this.commentPages = Object.fromEntries(
+          current.view.messages
+            .filter((message) => current.messageMeta[message.id]?.hasComments)
+            .map((message) => [
+              message.id,
+              pendingCommentIds.includes(message.id)
+                ? {
+                    hasMore:
+                      page.hasMore ||
+                      !page.comments.some((comment) => comment.sentWithMessageId === message.id),
+                    hasEarlier: false,
+                  }
+                : (this.commentPages[message.id] ?? { hasMore: true, hasEarlier: false }),
+            ]),
+        )
+        this.host.commitWindow(
+          withCommentError(mergeSentComments(current, pendingCommentIds, page.comments), undefined),
+        )
+      } catch (error) {
+        if (
+          token.cancelled ||
+          this.host.isDisposed() ||
+          generation !== this.host.getRequestGeneration() ||
+          reloadToken !== this.commentReloadToken
+        ) {
+          return
+        }
+        const current = this.host.getWindow()
+        if (
+          !current ||
+          current.view.sessionId !== targetSessionId ||
+          current.view.observation.incarnation !== incarnation
+        ) {
+          return
+        }
+        this.failedCommentBatchKey = batchKey
+        this.host.commitWindow(
+          withCommentError(
+            current,
+            error instanceof Error ? error.message : 'Comments could not load.',
+          ),
+        )
+      } finally {
+        const isActiveOwner = this.activeCommentBatch === token
+        if (isActiveOwner) {
+          this.activeCommentBatch = undefined
+          this.commentReadOwner.pending = false
+          if (
+            !token.cancelled &&
+            !this.host.isDisposed() &&
+            generation === this.host.getRequestGeneration() &&
+            reloadToken === this.commentReloadToken
+          ) {
+            this.loadingCommentsFor = undefined
+            this.host.emit()
+          }
+          const next = this.commentReadOwner.desired
+          if (next && this.host.isVisible() && !this.host.isDisposed()) {
+            this.loadCommentPage(next.messageId, next.first)
+          } else if (this.host.isVisible() && !this.host.isDisposed()) {
+            if (generation !== this.host.getRequestGeneration()) this.commentReloadToken += 1
+            this.syncCommentsLoad()
+          }
+        }
+      }
+    })()
+  }
+
+  private cancelActiveDraftFetch(): void {
+    if (!this.activeDraftFetch) return
+    this.activeDraftFetch.cancelled = true
+    this.activeDraftFetch = undefined
+  }
+
+  private cancelActiveCommentBatch(): void {
+    if (!this.activeCommentBatch) return
+    this.activeCommentBatch.cancelled = true
+    this.activeCommentBatch = undefined
+    this.commentReadOwner.pending = false
+  }
 }
