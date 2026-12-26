@@ -4026,4 +4026,319 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
 
     ctrl.dispose()
   })
+
+  it('Stage 2 (Record C / R10): target-scoped cancelNavigation cancels matching explicit around reads, discards late responses, clears queued around reads, and preserves reading protection unless clearReading is set', async () => {
+    const h = createHarness()
+    const sid = crypto.randomUUID()
+    const inc = 'inc-stage2'
+    const mk = (seq: number, id = crypto.randomUUID()) => ({
+      kind: 'complete' as const,
+      hasComments: false,
+      message: {
+        id,
+        sessionId: sid,
+        role: 'user' as const,
+        content: `Msg ${seq}`,
+        contentRevision: 0,
+        state: 'complete' as const,
+        sequence: seq,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      },
+    })
+    const m10 = mk(10)
+    const m11 = mk(11)
+    const m12 = mk(12)
+    const m1 = mk(1)
+    const m2 = mk(2)
+    const m3 = mk(3)
+
+    let aroundDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const olderDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const aroundCalls: string[] = []
+    h.getConversation.mockImplementation(async (input) => {
+      if (input.scope === 'drafts') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sid,
+            observation: { incarnation: inc, sequence: 12 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope !== 'messages') throw new Error(`Unexpected scope ${input.scope}`)
+      if (input.aroundMessageId) {
+        aroundCalls.push(input.aroundMessageId)
+        return aroundDeferred.promise
+      }
+      if (input.beforeDisplay) {
+        return olderDeferred.promise
+      }
+      return {
+        ok: true,
+        value: createMessagePage(sid, inc, 12, {
+          messages: [m10, m11, m12],
+          hasOlder: true,
+          hasNewer: false,
+        }),
+      }
+    })
+
+    const ctrl = new ConversationProjectionController({
+      sessionId: sid,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    ctrl.startListening()
+    await ctrl.loadInitial()
+    expect(ctrl.getSnapshot().window?.view.messages.map((m) => m.id)).toEqual([
+      m10.message.id,
+      m11.message.id,
+      m12.message.id,
+    ])
+
+    // 1. Mismatched targetMessageId or expectedGeneration must NOT cancel m1's around read
+    // and must expose explicitAroundTargetId === m1 while in flight.
+    ctrl.protectReading(m11.message.id)
+    const aroundM1 = ctrl.ensureMessage(m1.message.id, { historicalSource: false })
+    await vi.waitFor(() => expect(aroundCalls).toEqual([m1.message.id]))
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBe(m1.message.id)
+    ctrl.cancelNavigation({ targetMessageId: m2.message.id, clearReading: true })
+    ctrl.cancelNavigation({
+      targetMessageId: m1.message.id,
+      expectedGeneration: 9999,
+      clearReading: true,
+    })
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBe(m1.message.id)
+    aroundDeferred.resolve({
+      ok: true,
+      value: createMessagePage(sid, inc, 12, {
+        messages: [m1, m11, m12],
+        hasOlder: false,
+        hasNewer: true,
+      }),
+    })
+    await aroundM1
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBeUndefined()
+    expect(ctrl.getSnapshot().window?.view.messages.map((m) => m.id)).toEqual([
+      m1.message.id,
+      m11.message.id,
+      m12.message.id,
+    ])
+
+    // 2. Matching targetMessageId cancels m3 without clearing reading protection, clears explicitAroundTargetId immediately, and discards late response.
+    aroundDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const aroundM3 = ctrl.ensureMessage(m3.message.id, { historicalSource: false })
+    await vi.waitFor(() => expect(aroundCalls).toEqual([m1.message.id, m3.message.id]))
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBe(m3.message.id)
+    ctrl.cancelNavigation({ targetMessageId: m3.message.id })
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBeUndefined()
+    aroundDeferred.resolve({
+      ok: true,
+      value: createMessagePage(sid, inc, 12, {
+        messages: [m3],
+        hasOlder: false,
+        hasNewer: true,
+      }),
+    })
+    await aroundM3
+    expect(ctrl.getSnapshot().window?.view.messages.map((m) => m.id)).toEqual([
+      m1.message.id,
+      m11.message.id,
+      m12.message.id,
+    ])
+
+    // 3. Queued explicit around navigation behind an in-flight older page exposes explicitAroundTargetId and is cancelled by matching targetMessageId.
+    const olderPromise = ctrl.loadOlder()
+    const queuedAroundPromise = ctrl.ensureMessage(m2.message.id, { historicalSource: false })
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBe(m2.message.id)
+    ctrl.cancelNavigation({ targetMessageId: m2.message.id })
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBeUndefined()
+    olderDeferred.resolve({
+      ok: true,
+      value: createMessagePage(sid, inc, 12, {
+        messages: [m1, m11, m12],
+        hasOlder: true,
+        hasNewer: false,
+      }),
+    })
+    await Promise.all([olderPromise, queuedAroundPromise])
+    expect(aroundCalls).toEqual([m1.message.id, m3.message.id])
+
+    ctrl.dispose()
+  })
+
+  it('immediately publishes explicitAroundTargetId clears on resident ensureMessage/loadLatest and exposes failedExplicitAroundTargetId when warm-verified around fails', async () => {
+    const sid = crypto.randomUUID()
+    const inc = crypto.randomUUID()
+    const mk = (seq: number) => ({
+      kind: 'complete' as const,
+      message: {
+        id: crypto.randomUUID(),
+        sessionId: sid,
+        role: seq % 2 === 1 ? ('user' as const) : ('assistant' as const),
+        agentId: seq % 2 === 1 ? undefined : ('claude' as const),
+        state: 'complete' as const,
+        sequence: seq,
+        content: `Warm around msg ${seq}`,
+        contentRevision: 1,
+        createdAt: '2026-12-22T00:00:00.000Z',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      },
+      hasComments: false,
+    })
+    const m1 = mk(1)
+    const m2 = mk(2)
+    const m3 = mk(3)
+    const m4 = mk(4)
+    const h = createHarness()
+
+    let aroundDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    let latestDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    let initialMode: 'base' | 'hang' = 'base'
+    const hangInitial = Promise.withResolvers<RpcResult<ConversationPage>>()
+    h.getConversation.mockImplementation(async (input) => {
+      if (input.scope === 'drafts') {
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sid,
+            observation: { incarnation: inc, sequence: 3 },
+            commentsRevision: 0,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope !== 'messages') throw new Error(`Unexpected scope ${input.scope}`)
+      if (input.aroundMessageId) return aroundDeferred.promise
+      if (initialMode === 'hang') return hangInitial.promise
+      return {
+        ok: true,
+        value: createMessagePage(sid, inc, 3, {
+          messages: [m1, m2, m3],
+          hasOlder: true,
+          hasNewer: false,
+        }),
+      }
+    })
+
+    const ctrl = new ConversationProjectionController({
+      sessionId: sid,
+      visible: true,
+      projectionActive: true,
+      maxWarmWindows: 4,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    ctrl.startListening()
+    await ctrl.loadInitial()
+
+    // Stash warm window and re-enter so warmWindowVerified becomes false while m1/m2/m3 stay resident.
+    ctrl.selectSession(crypto.randomUUID())
+    initialMode = 'hang'
+    ctrl.selectSession(sid)
+    expect(ctrl.getSnapshot().warmUnverified).toBe(true)
+
+    // 1. Start explicit around(m2) on unverified warm window -> explicitAroundTargetId === m2.
+    const aroundFail = ctrl.ensureMessage(m2.message.id, { historicalSource: false })
+    await vi.waitFor(() => expect(ctrl.getSnapshot().explicitAroundTargetId).toBe(m2.message.id))
+
+    // Live patch verifies the window while around(m2) is still in flight.
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId: sid,
+      observation: { incarnation: inc, sequence: 4 },
+      session: createSession(sid),
+      messages: [{ mode: 'replace', message: m4.message, hasComments: false }],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    expect(ctrl.getSnapshot().warmUnverified).toBe(false)
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBe(m2.message.id)
+
+    // around(m2) fails -> explicitAroundTargetId clears AND failedExplicitAroundTargetId === m2 with pageError.
+    aroundDeferred.resolve({ ok: false, error: { code: 'INTERNAL', message: 'Around failed' } })
+    await aroundFail
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBeUndefined()
+    expect(ctrl.getSnapshot().failedExplicitAroundTargetId).toBe(m2.message.id)
+    expect(ctrl.getSnapshot().pageError).toBe('Around failed')
+
+    // Re-clicking resident verified m2 clears failedExplicitAroundTargetId and pageError synchronously.
+    const snapshots: Array<ReturnType<typeof ctrl.getSnapshot>> = []
+    const unsub = ctrl.subscribe(() => snapshots.push(ctrl.getSnapshot()))
+    await ctrl.ensureMessage(m2.message.id, { historicalSource: false })
+    expect(ctrl.getSnapshot().failedExplicitAroundTargetId).toBeUndefined()
+    expect(ctrl.getSnapshot().pageError).toBeUndefined()
+    expect(snapshots.length).toBeGreaterThanOrEqual(1)
+
+    // 2. While a new explicit around(m2) is in flight and warm window gets verified, re-clicking resident m2
+    // must immediately emit explicitAroundTargetId === undefined BEFORE the superseded physical IPC returns.
+    ctrl.selectSession(crypto.randomUUID())
+    ctrl.selectSession(sid)
+    expect(ctrl.getSnapshot().warmUnverified).toBe(true)
+    aroundDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const supersededAround = ctrl.ensureMessage(m2.message.id, { historicalSource: false })
+    await vi.waitFor(() => expect(ctrl.getSnapshot().explicitAroundTargetId).toBe(m2.message.id))
+    h.emit({
+      version: 'conversation-patch-v1',
+      sessionId: sid,
+      observation: { incarnation: inc, sequence: 5 },
+      session: createSession(sid),
+      messages: [],
+      runs: [],
+      activities: [],
+      activityStates: [],
+    })
+    expect(ctrl.getSnapshot().warmUnverified).toBe(false)
+    snapshots.length = 0
+    await ctrl.ensureMessage(m2.message.id, { historicalSource: false })
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBeUndefined()
+    expect(snapshots.some((snap) => snap.explicitAroundTargetId === undefined)).toBe(true)
+
+    // 3. loadLatest() while an explicit around is in flight immediately emits explicitAroundTargetId === undefined.
+    aroundDeferred.resolve({ ok: false, error: { code: 'INTERNAL', message: 'Late stale error' } })
+    await supersededAround
+    expect(ctrl.getSnapshot().pageError).toBeUndefined()
+    expect(ctrl.getSnapshot().failedExplicitAroundTargetId).toBeUndefined()
+
+    aroundDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    latestDeferred = Promise.withResolvers<RpcResult<ConversationPage>>()
+    const nonResidentId = crypto.randomUUID()
+    const aroundNonResident = ctrl.ensureMessage(nonResidentId, { historicalSource: false })
+    await vi.waitFor(() => expect(ctrl.getSnapshot().explicitAroundTargetId).toBe(nonResidentId))
+    snapshots.length = 0
+    const latestPromise = ctrl.loadLatest()
+    expect(ctrl.getSnapshot().explicitAroundTargetId).toBeUndefined()
+    expect(snapshots.some((snap) => snap.explicitAroundTargetId === undefined)).toBe(true)
+
+    aroundDeferred.resolve({
+      ok: false,
+      error: { code: 'INTERNAL', message: 'Superseded by latest' },
+    })
+    latestDeferred.resolve({
+      ok: true,
+      value: createMessagePage(sid, inc, 5, {
+        messages: [m1, m2, m3, m4],
+        hasOlder: false,
+        hasNewer: false,
+      }),
+    })
+    await Promise.all([aroundNonResident, latestPromise])
+    expect(ctrl.getSnapshot().pageError).toBeUndefined()
+    unsub()
+    ctrl.dispose()
+  })
 })

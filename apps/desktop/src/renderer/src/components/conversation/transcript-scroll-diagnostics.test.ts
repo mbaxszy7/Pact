@@ -412,6 +412,7 @@ describe('TranscriptScrollFlightRecorder', () => {
 
     // Case B (Order A: programmatic scroll arrives BEFORE layout commit after erroneous item_resize over-compensation)
     h.advance(1100)
+    h.recorder.recordModeChange('follow_tail', 'reading', h.geo({ top: 4000, vOff: 4000 }))
     h.recorder.onScroll({
       prevTop: 3970,
       isProgrammatic: false,

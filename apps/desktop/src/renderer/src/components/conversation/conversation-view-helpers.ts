@@ -106,26 +106,52 @@ export function useTranscriptHandoff(options: {
   }
 }
 
-/** Computes mounted virtual row indexes, seeding the bottom tail before initial scroll settles. */
+/**
+ * Computes mounted virtual row indexes bounded by `maxItems`, ensuring visible viewport rows
+ * and active selection/focus/anchor pins take precedence over ordinary overscan.
+ */
 export function buildTranscriptVirtualRange(
   rangeCount: number,
   defaultIndexes: readonly number[],
   pinnedIndexes: readonly number[],
   maxItems: number,
   preferInitialTail: boolean,
+  coreViewportRange?: { readonly startIndex: number; readonly endIndex: number },
 ): number[] {
-  const indexes = new Set(pinnedIndexes.slice(0, maxItems))
-  if (preferInitialTail && rangeCount > 0) {
+  if (rangeCount <= 0 || maxItems <= 0) return []
+  const indexes = new Set<number>()
+  const addValid = (index: number): boolean => {
+    if (index < 0 || index >= rangeCount) return false
+    if (indexes.size >= maxItems && !indexes.has(index)) return false
+    indexes.add(index)
+    return true
+  }
+  if (preferInitialTail) {
     const tailCount = Math.min(rangeCount, TRANSCRIPT_OVERSCAN * 2 + 4, maxItems)
     for (let index = rangeCount - tailCount; index < rangeCount; index += 1) {
+      addValid(index)
+    }
+    for (const index of pinnedIndexes) {
       if (indexes.size >= maxItems) break
-      indexes.add(index)
+      addValid(index)
     }
     return [...indexes].toSorted((a, b) => a - b)
   }
+  if (coreViewportRange) {
+    const start = Math.max(0, coreViewportRange.startIndex)
+    const end = Math.min(rangeCount - 1, coreViewportRange.endIndex)
+    for (let index = start; index <= end; index += 1) {
+      if (indexes.size >= maxItems) break
+      addValid(index)
+    }
+  }
+  for (const index of pinnedIndexes) {
+    if (indexes.size >= maxItems) break
+    addValid(index)
+  }
   for (const index of defaultIndexes) {
     if (indexes.size >= maxItems) break
-    indexes.add(index)
+    addValid(index)
   }
   return [...indexes].toSorted((a, b) => a - b)
 }

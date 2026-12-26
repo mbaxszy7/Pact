@@ -38,6 +38,7 @@ export function transcriptWidthBucket(containerWidth: number): number {
 export class TranscriptHeightCache {
   private readonly entries = new Map<string, number>()
   private widthBucket = transcriptWidthBucket(900)
+  private widthInitialized = false
   private readonly maxEntries: number
 
   constructor(maxEntries = TRANSCRIPT_HEIGHT_CACHE_CAPACITY) {
@@ -54,10 +55,26 @@ export class TranscriptHeightCache {
 
   syncWidth(containerWidth: number): boolean {
     const nextBucket = transcriptWidthBucket(containerWidth)
+    if (!this.widthInitialized) {
+      this.widthInitialized = true
+      this.widthBucket = nextBucket
+      return this.entries.size > 0 && nextBucket !== transcriptWidthBucket(900)
+        ? (this.entries.clear(), true)
+        : false
+    }
     if (nextBucket === this.widthBucket) return false
     this.widthBucket = nextBucket
     this.entries.clear()
     return true
+  }
+
+  /** Pure read safe during React render: does not mutate LRU insertion order. */
+  peek(rowKey: string): number | undefined {
+    return this.entries.get(rowKey)
+  }
+
+  has(rowKey: string): boolean {
+    return this.entries.has(rowKey)
   }
 
   get(rowKey: string): number | undefined {
@@ -71,14 +88,13 @@ export class TranscriptHeightCache {
 
   set(rowKey: string, height: number): void {
     if (!Number.isFinite(height) || height <= 0) return
-    const rounded = Math.round(height)
     if (this.entries.has(rowKey)) {
       this.entries.delete(rowKey)
     } else if (this.entries.size >= this.maxEntries) {
       const oldest = this.entries.keys().next().value
       if (oldest !== undefined) this.entries.delete(oldest)
     }
-    this.entries.set(rowKey, rounded)
+    this.entries.set(rowKey, height)
   }
 
   clear(): void {
@@ -401,6 +417,8 @@ export class UserScrollGestureTracker {
     this.middleClickActive = false
     this.directionalDir = undefined
     this.directionalExpiresAt = 0
+    this.lastAcceptedDir = undefined
+    this.lastAcceptedExpiresAt = 0
     this.anyDirHeld = true
     this.anyDirExpiresAt = Math.max(this.anyDirExpiresAt, t + 450)
   }
@@ -410,6 +428,8 @@ export class UserScrollGestureTracker {
     this.middleClickActive = false
     this.directionalDir = undefined
     this.directionalExpiresAt = 0
+    this.lastAcceptedDir = undefined
+    this.lastAcceptedExpiresAt = 0
     this.anyDirHeld = true
     this.anyDirExpiresAt = Math.max(this.anyDirExpiresAt, t + 600)
   }
@@ -418,6 +438,8 @@ export class UserScrollGestureTracker {
     const t = this.now()
     this.directionalDir = undefined
     this.directionalExpiresAt = 0
+    this.lastAcceptedDir = undefined
+    this.lastAcceptedExpiresAt = 0
     this.anyDirHeld = false
     this.middleClickActive = true
     this.anyDirExpiresAt = Math.max(this.anyDirExpiresAt, t + 1_500)
@@ -426,8 +448,7 @@ export class UserScrollGestureTracker {
   onPointerRelease(kind: 'up' | 'cancel' | 'blur'): void {
     const t = this.now()
     if (kind === 'blur') {
-      this.anyDirHeld = false
-      this.middleClickActive = false
+      this.clear()
       return
     }
     if (this.anyDirHeld) {
@@ -563,13 +584,16 @@ export interface LiveReadingAnchor {
   readonly capturedAtScrollTop: number
 }
 
-export interface PendingSlideCompensation {
-  readonly rowKey: string
-  readonly messageId?: string | undefined
-  readonly expectedClientTop: number
-  readonly expectedOffsetFromViewportTop: number
-  readonly fallbackTargetScrollTop?: number | undefined
-  readonly passes?: number | undefined
+export interface CommittedTranscriptLayout {
+  readonly scopeKey: string
+  readonly rowKeys: readonly string[]
+  readonly listOffset: number
+  readonly widthBucket: number
+  readonly totalSize: number
+  readonly anchor: LiveReadingAnchor | undefined
+  readonly neighbors: readonly LiveReadingAnchor[]
+  readonly scrollTop: number
+  readonly viewportHeight: number
 }
 
 type VirtualOffsetObserverCallback = (offset: number, isScrolling: boolean) => void
@@ -810,11 +834,13 @@ export interface ItemSizeCompensationInput {
   readonly hasMeasuredOnce: boolean
   readonly viewportTop: number
   readonly activeDirection: TranscriptScrollDirection | undefined
-  readonly stickToBottom: boolean
-  readonly suppressForHomeKey: boolean
-  readonly suppressForPendingSlide: boolean
-  readonly suppressForPrependCommit: boolean
-  readonly suppressForGapRestore: boolean
+  readonly allowAutomaticCompensation?: boolean | undefined
+  readonly stickToBottom?: boolean | undefined
+  readonly suppressForHomeKey?: boolean | undefined
+  readonly suppressForPendingSlide?: boolean | undefined
+  readonly suppressForPrependCommit?: boolean | undefined
+  readonly suppressForGapRestore?: boolean | undefined
+  readonly suppressForTargetConverge?: boolean | undefined
 }
 
 /**
@@ -825,11 +851,13 @@ export interface ItemSizeCompensationInput {
  */
 export function shouldCompensateItemSizeChange(input: ItemSizeCompensationInput): boolean {
   if (
+    input.allowAutomaticCompensation === false ||
     input.stickToBottom ||
     input.suppressForHomeKey ||
     input.suppressForPendingSlide ||
     input.suppressForPrependCommit ||
-    input.suppressForGapRestore
+    input.suppressForGapRestore ||
+    input.suppressForTargetConverge
   ) {
     return false
   }
@@ -1004,6 +1032,7 @@ export interface PinnedTranscriptRowIndexesInput {
   readonly selectionMessageIds: readonly string[]
   readonly restorationMessageIds: readonly string[]
   readonly focusedRowKey: string | undefined
+  readonly migrationAnchorIndex?: number | undefined
   readonly activitySegments: ConversationWindow['activitySegments'] | undefined
   readonly selectionPlan: MessageCommentAnchor['plan'] | undefined
   readonly selectionReport: MessageCommentAnchor['report'] | undefined
@@ -1022,6 +1051,7 @@ export function computePinnedTranscriptRowIndexes(
     selectionMessageIds,
     restorationMessageIds,
     focusedRowKey,
+    migrationAnchorIndex,
     activitySegments,
     selectionPlan,
     selectionReport,
@@ -1070,7 +1100,8 @@ export function computePinnedTranscriptRowIndexes(
             ),
           )),
       )
-    return row.key === focusedRowKey ||
+    return index === migrationAnchorIndex ||
+      row.key === focusedRowKey ||
       (row.message && ids.has(row.message.id)) ||
       Boolean(
         planRunId &&
@@ -1084,141 +1115,147 @@ export function computePinnedTranscriptRowIndexes(
   })
 }
 
-export function readFirstVisibleLiveReadingAnchor(
+export interface MeasurementItemLike {
+  readonly index: number
+  readonly key: string | number | bigint
+  readonly start: number
+  readonly end: number
+}
+
+export function readVisibleReadingAnchors(
   scrollElement: HTMLElement | null,
   list: HTMLElement | null,
   rows: readonly ConversationTranscriptRow[],
-): LiveReadingAnchor | undefined {
-  if (!scrollElement || !list) return undefined
+  fallbackMeasurements?: readonly MeasurementItemLike[],
+  maxAnchors = 3,
+): LiveReadingAnchor[] {
+  if (!scrollElement || !list) return []
   const viewportBounds = scrollElement.getBoundingClientRect()
   const viewportTop = viewportBounds.top
   const viewportBottom = viewportBounds.bottom
+  const anchors: LiveReadingAnchor[] = []
+  let sawMeasuredDomRow = false
   for (const child of list.children) {
     if (!(child instanceof HTMLElement)) continue
     const rowKey = child.dataset.pactRowKey
     if (!rowKey) continue
     const rect = child.getBoundingClientRect()
-    if (rect.bottom <= viewportTop || rect.top >= viewportBottom) continue
+    if (rect.height > 0) sawMeasuredDomRow = true
+    if (rect.height <= 0 || rect.bottom <= viewportTop || rect.top >= viewportBottom) continue
     const index = Number(child.dataset.index)
     const row = Number.isFinite(index) ? rows[index] : undefined
-    return {
+    anchors.push({
       rowKey,
       messageId: row?.message?.id,
       rowIndex: Number.isFinite(index) ? index : -1,
       offsetFromViewportTop: rect.top - viewportTop,
       clientTop: rect.top,
       capturedAtScrollTop: scrollElement.scrollTop,
+    })
+    if (anchors.length >= maxAnchors) break
+  }
+  if (
+    anchors.length === 0 &&
+    !sawMeasuredDomRow &&
+    scrollElement.clientHeight > 0 &&
+    fallbackMeasurements?.length
+  ) {
+    const top = scrollElement.scrollTop
+    const bottom = top + scrollElement.clientHeight
+    for (const item of fallbackMeasurements) {
+      if (item.end <= top || item.start >= bottom) continue
+      const row = rows[item.index]
+      if (!row) continue
+      const offset = item.start - top
+      anchors.push({
+        rowKey: String(item.key),
+        messageId: row.message?.id,
+        rowIndex: item.index,
+        offsetFromViewportTop: offset,
+        clientTop: viewportTop + offset,
+        capturedAtScrollTop: top,
+      })
+      if (anchors.length >= maxAnchors) break
+    }
+  }
+  return anchors
+}
+
+export function readFirstVisibleLiveReadingAnchor(
+  scrollElement: HTMLElement | null,
+  list: HTMLElement | null,
+  rows: readonly ConversationTranscriptRow[],
+  fallbackMeasurements?: readonly MeasurementItemLike[],
+): LiveReadingAnchor | undefined {
+  return readVisibleReadingAnchors(scrollElement, list, rows, fallbackMeasurements, 1)[0]
+}
+
+export function areRowKeysEqual(previous: readonly string[], next: readonly string[]): boolean {
+  if (previous === next) return true
+  if (previous.length !== next.length) return false
+  for (let i = 0; i < previous.length; i += 1) {
+    if (previous[i] !== next[i]) return false
+  }
+  return true
+}
+
+export function hasCommittedLayoutStructureChanged(
+  committed: CommittedTranscriptLayout | undefined,
+  nextScopeKey: string,
+  nextRowKeys: readonly string[],
+  nextListOffset: number,
+  nextWidthBucket: number,
+): boolean {
+  if (!committed || committed.scopeKey !== nextScopeKey) return false
+  if (committed.rowKeys.length === 0 || nextRowKeys.length === 0) return false
+  return (
+    committed.listOffset !== nextListOffset ||
+    committed.widthBucket !== nextWidthBucket ||
+    !areRowKeysEqual(committed.rowKeys, nextRowKeys)
+  )
+}
+
+export function findSurvivingAnchor(
+  rows: readonly ConversationTranscriptRow[],
+  rowKeys: readonly string[],
+  primaryAnchor: LiveReadingAnchor | undefined,
+  neighbors?: readonly LiveReadingAnchor[],
+): { readonly index: number; readonly anchor: LiveReadingAnchor } | undefined {
+  const candidates: LiveReadingAnchor[] = []
+  if (primaryAnchor) candidates.push(primaryAnchor)
+  if (neighbors) {
+    for (const neighbor of neighbors) {
+      if (neighbor.rowKey !== primaryAnchor?.rowKey) candidates.push(neighbor)
+    }
+  }
+  for (const candidate of candidates) {
+    let index = candidate.rowKey ? rowKeys.indexOf(candidate.rowKey) : -1
+    if (index < 0 && candidate.messageId) {
+      index = rows.findIndex((row) => row.message?.id === candidate.messageId)
+    }
+    if (index >= 0) {
+      return { index, anchor: candidate }
     }
   }
   return undefined
 }
 
-export interface TranscriptWindowSlideMigrationInput {
-  readonly prevRowKeys: readonly string[]
-  readonly rowKeys: readonly string[]
-  readonly prevRows: readonly ConversationTranscriptRow[]
-  readonly rows: readonly ConversationTranscriptRow[]
-  readonly anchor: LiveReadingAnchor | undefined
-  readonly prependAnchor:
-    | { readonly rowKey?: string | undefined; readonly messageId: string }
-    | undefined
-  readonly isPrependCommitting: boolean
-  readonly currentDomTop: number
-  readonly viewportClientHeight: number
-  readonly containerWidth: number
-  readonly heightCache: TranscriptHeightCache
-  readonly measurementsCache: ReadonlyArray<{
-    readonly key: string | number | bigint
-    readonly size: number
-  }>
-  readonly itemSizeCache: ReadonlyMap<string | number | bigint, number>
-  readonly messageMeta: ConversationWindow['messageMeta'] | undefined
-  readonly prevMessageMeta: ConversationWindow['messageMeta'] | undefined
-  readonly runsById: ReadonlyMap<string, AgentRun>
-  readonly prevRunsById: ReadonlyMap<string, AgentRun>
-}
-
-export function computeTranscriptWindowSlideMigration(input: TranscriptWindowSlideMigrationInput):
-  | {
-      readonly nextScrollOffset: number
-      readonly pendingSlide?: PendingSlideCompensation | undefined
-    }
-  | undefined {
-  const {
-    prevRowKeys,
-    rowKeys,
-    prevRows,
-    rows,
-    anchor,
-    prependAnchor,
-    isPrependCommitting,
-    currentDomTop,
-    viewportClientHeight,
-    containerWidth,
-    heightCache,
-    measurementsCache,
-    itemSizeCache,
-    messageMeta,
-    prevMessageMeta,
-    runsById,
-    prevRunsById,
-  } = input
-  const anchorKey = anchor?.rowKey ?? prependAnchor?.rowKey
-  const anchorMessageId = anchor?.messageId ?? prependAnchor?.messageId
-  const oldIdx = anchorKey ? prevRowKeys.indexOf(anchorKey) : (anchor?.rowIndex ?? -1)
-  let newIdx = anchorKey ? rowKeys.indexOf(anchorKey) : -1
-  if (newIdx < 0 && anchorMessageId) {
-    newIdx = rows.findIndex((row) => row.message?.id === anchorMessageId)
-  }
-  if (oldIdx < 0 || newIdx < 0 || newIdx === oldIdx) return undefined
-
-  let deltaPx = 0
-  if (newIdx > oldIdx) {
-    for (let i = 0; i < newIdx - oldIdx; i += 1) {
-      const added = rows[i]
-      if (!added) continue
-      deltaPx +=
-        heightCache.get(added.key) ??
-        estimateTranscriptRowHeight(added, messageMeta, runsById, containerWidth)
-    }
-  } else {
-    for (let i = 0; i < oldIdx - newIdx; i += 1) {
-      const removed = prevRows[i]
-      if (!removed) continue
-      const cachedMeasurement =
-        measurementsCache[i]?.key === removed.key ? measurementsCache[i]?.size : undefined
-      deltaPx -=
-        cachedMeasurement ??
-        itemSizeCache.get(removed.key) ??
-        heightCache.get(removed.key) ??
-        estimateTranscriptRowHeight(removed, prevMessageMeta, prevRunsById, containerWidth)
-    }
-  }
-  if (deltaPx === 0) return undefined
-
-  const nextScrollOffset = Math.max(0, currentDomTop + deltaPx)
-  if (!anchor || isPrependCommitting) {
-    return { nextScrollOffset }
-  }
-  const scrollDrift = currentDomTop - anchor.capturedAtScrollTop
-  const isFresh = Math.abs(scrollDrift) <= (viewportClientHeight || 600) * 1.5
-  return {
-    nextScrollOffset,
-    pendingSlide: isFresh
-      ? {
-          rowKey: rowKeys[newIdx]!,
-          messageId: anchorMessageId,
-          expectedClientTop: anchor.clientTop - scrollDrift,
-          expectedOffsetFromViewportTop: anchor.offsetFromViewportTop,
-          fallbackTargetScrollTop: nextScrollOffset,
-        }
-      : {
-          rowKey: '',
-          expectedClientTop: 0,
-          expectedOffsetFromViewportTop: 0,
-          fallbackTargetScrollTop: nextScrollOffset,
-        },
-  }
+export function computeAbsoluteAnchorScrollTarget<
+  TScrollElement extends HTMLElement,
+  TItemElement extends Element,
+>(
+  virtualizer: Virtualizer<TScrollElement, TItemElement>,
+  anchorIndex: number,
+  expectedOffsetFromViewportTop: number,
+  maxScroll: number,
+): number | undefined {
+  if (anchorIndex < 0) return undefined
+  virtualizer.getTotalSize()
+  const item = virtualizer.measurementsCache[anchorIndex]
+  if (!item) return undefined
+  const rawTarget = item.start - expectedOffsetFromViewportTop
+  if (!Number.isFinite(rawTarget)) return undefined
+  return Math.max(0, Math.min(Math.max(0, maxScroll), rawTarget))
 }
 
 export interface RectTargetConvergenceOptions {

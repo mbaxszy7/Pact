@@ -40,8 +40,10 @@ import {
   activeGapRestore,
   createReadingMode,
   createTargetConvergeMode,
+  currentLiveAnchor,
   isFollowTailMode,
   type RequestedResponseTarget,
+  type TargetConvergeAlignTarget,
   type TranscriptScrollMode,
 } from './transcript-scroll-mode'
 
@@ -385,13 +387,14 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
       align: 'start' | 'center',
       onSettled?: () => void,
       notifyRender = false,
+      alignTarget?: TargetConvergeAlignTarget,
     ): void => {
       const transcript = transcriptRef.current
       if (!transcript) {
         onSettled?.()
         return
       }
-      transitionScrollMode(createTargetConvergeMode(targetGen, { onSettled }), {
+      transitionScrollMode(createTargetConvergeMode(targetGen, { alignTarget, onSettled }), {
         notifyRender,
       })
       runRectTargetConvergence({
@@ -448,6 +451,7 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
         align,
         onSettled,
         notifyRender,
+        { messageId: targetId, align },
       )
     },
     [messageRefs, startRectTargetConvergence],
@@ -553,6 +557,9 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
               },
               navGen,
               'center',
+              undefined,
+              false,
+              { messageId: messageNavigation.messageId, align: 'center' },
             )
           }
           markNavigationApplied(messageNavigation)
@@ -577,6 +584,9 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
               () => (message.isConnected ? message.getBoundingClientRect() : undefined),
               navGen,
               'center',
+              undefined,
+              false,
+              { messageId: messageNavigation.messageId, align: 'center' },
             )
           }
           pulseMessageTarget(message)
@@ -635,13 +645,53 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
     }
   }, [projectionHighlightResetKey])
 
+  const isRequestedResponseReady = useCallback(
+    (target: RequestedResponseTarget): boolean => {
+      if (history.explicitAroundTargetId === target.id) return false
+      if (history.failedExplicitAroundTargetId === target.id) return false
+      if (target.exitHistoricalSource && history.window?.sourceMessageId) return false
+      if (
+        target.historicalSource &&
+        history.window?.sourceMessageId !== target.id &&
+        history.loadingPage
+      ) {
+        return false
+      }
+      if (
+        gapRecoveryPending ||
+        history.warmRefreshPending ||
+        history.warmUnverified ||
+        Boolean(history.window?.messageMeta[target.id]?.bodyResync)
+      ) {
+        return false
+      }
+      return rows.some((row) => row.message?.id === target.id)
+    },
+    [
+      gapRecoveryPending,
+      history.explicitAroundTargetId,
+      history.failedExplicitAroundTargetId,
+      history.loadingPage,
+      history.warmRefreshPending,
+      history.warmUnverified,
+      history.window?.messageMeta,
+      history.window?.sourceMessageId,
+      rows,
+    ],
+  )
+
   // Cancel pending response/timeline jumps when history page fails to load the requested target.
+  // Preserves prior reading protection (R10) instead of calling protectReading(undefined).
   useEffect(() => {
     if (!requestedResponse || history.loadingPage || !history.pageError) return
+    const currentMode = scrollModeRef.current
     if (
-      !requestedResponse.exitHistoricalSource &&
-      rows.some((row) => row.message?.id === requestedResponse.id)
+      currentMode.kind !== 'target_converge' ||
+      currentMode.requestedResponse !== requestedResponse
     ) {
+      return
+    }
+    if (isRequestedResponseReady(requestedResponse)) {
       return
     }
     responseNavGenerationRef.current += 1
@@ -649,31 +699,37 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
       notifyRender: true,
     })
     setRestorationMessageIds([])
-    protectReading(undefined)
     clearMessagePulse()
   }, [
     history.loadingPage,
     history.pageError,
-    protectReading,
+    isRequestedResponseReady,
     readLiveReadingAnchor,
     requestedResponse,
     responseNavGenerationRef,
-    rows,
+    scrollModeRef,
     setRestorationMessageIds,
     transcriptRef,
     transitionScrollMode,
   ])
 
-  // Mount & converge a requested saved-response or Turn Timeline target once resident.
+  // Mount & converge a requested saved-response or Turn Timeline target once resident and verified.
   useLayoutEffect(() => {
     if (!requestedResponse || !visible) return
+    const currentMode = scrollModeRef.current
+    if (
+      currentMode.kind !== 'target_converge' ||
+      currentMode.requestedResponse !== requestedResponse
+    ) {
+      return
+    }
     if (requestedResponse.generation !== responseNavGenerationRef.current) {
       transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcriptRef.current)), {
         notifyRender: true,
       })
       return
     }
-    if (requestedResponse.exitHistoricalSource && history.window?.sourceMessageId) return
+    if (!isRequestedResponseReady(requestedResponse)) return
     const index = rows.findIndex((row) => row.message?.id === requestedResponse.id)
     if (index < 0) return
     const align = requestedResponse.pulse ? 'start' : 'center'
@@ -681,6 +737,9 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
     const element =
       mountedRowKeys.length > 0 ? messageRefs.current.get(requestedResponse.id) : undefined
     if (!element) return
+    if (currentMode.protectOnAlignMessageId === requestedResponse.id) {
+      protectReading(requestedResponse.id)
+    }
     if (requestedResponse.pulse) {
       pulseMessageTarget(element)
     }
@@ -699,15 +758,55 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
       true,
     )
   }, [
-    history.window?.sourceMessageId,
+    isRequestedResponseReady,
     messageRefs,
     mountedRowKeys,
+    protectReading,
     readLiveReadingAnchor,
     requestedResponse,
     responseNavGenerationRef,
     rows,
+    scrollModeRef,
     scrollToIndexFenced,
     setRestorationMessageIds,
+    startTargetConvergence,
+    transcriptRef,
+    transitionScrollMode,
+    visible,
+  ])
+
+  // Re-arm an interrupted `target_converge (aligning)` after a same-session incarnation update
+  // cancelled its rAF, preserving alignment ownership on the navigation target instead of reverting
+  // to the pre-jump reading anchor.
+  useLayoutEffect(() => {
+    if (!visible || snapshot?.observation.incarnation === undefined) return
+    const currentMode = scrollModeRef.current
+    if (
+      currentMode.kind !== 'target_converge' ||
+      currentMode.phase !== 'aligning' ||
+      currentMode.activeRafId !== undefined
+    ) {
+      return
+    }
+    if (currentMode.generation !== responseNavGenerationRef.current || !currentMode.alignTarget) {
+      transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcriptRef.current)))
+      return
+    }
+    const { messageId, align } = currentMode.alignTarget
+    const index = rows.findIndex((row) => row.message?.id === messageId)
+    if (index < 0) {
+      transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcriptRef.current)))
+      return
+    }
+    scrollToIndexFenced(index, { align })
+    startTargetConvergence(messageId, currentMode.generation, align, currentMode.onSettled)
+  }, [
+    readLiveReadingAnchor,
+    responseNavGenerationRef,
+    rows,
+    scrollModeRef,
+    scrollToIndexFenced,
+    snapshot?.observation.incarnation,
     startTargetConvergence,
     transcriptRef,
     transitionScrollMode,
@@ -742,7 +841,11 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
             !transcript ||
             !row ||
             !isViewportCommitted(transcript) ||
-            Math.abs(row.getBoundingClientRect().top - restore.top) > 2
+            Math.abs(
+              row.getBoundingClientRect().top -
+                transcript.getBoundingClientRect().top -
+                restore.offsetFromViewportTop,
+            ) > 2
           )
             return false
           if (
@@ -800,6 +903,9 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
             },
             navGen,
             'center',
+            undefined,
+            false,
+            { messageId: messageNavigation.messageId, align: 'center' },
           )
         }
         markNavigationApplied(messageNavigation)
@@ -843,10 +949,19 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
       clearMessagePulse()
       clearScrollGesture()
       setHistoryReadAround(messageId, true)
+      const waitingAnchor =
+        readLiveReadingAnchor(transcriptRef.current) ?? currentLiveAnchor(scrollModeRef.current)
       const generation = ++responseNavGenerationRef.current
       transitionScrollMode(
         createTargetConvergeMode(generation, {
-          requestedResponse: { id: messageId, generation, pulse: false },
+          phase: 'waiting',
+          liveAnchor: waitingAnchor,
+          requestedResponse: {
+            id: messageId,
+            generation,
+            pulse: false,
+            historicalSource: true,
+          },
         }),
         { notifyRender: true },
       )
@@ -857,10 +972,13 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
       cancelPrepend,
       clearScrollGesture,
       history,
+      readLiveReadingAnchor,
       responseNavGenerationRef,
+      scrollModeRef,
       setHistoryReadAround,
       setRestorationMessageIds,
       settleInitialTail,
+      transcriptRef,
       transitionScrollMode,
     ],
   )
@@ -923,14 +1041,19 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
       clearTranscriptSelection({ keepProjectionHighlight: true })
       clearScrollGesture()
       setHistoryReadAround(userMessageId, false)
-      protectReading(userMessageId)
+      const waitingAnchor =
+        readLiveReadingAnchor(transcriptRef.current) ?? currentLiveAnchor(scrollModeRef.current)
       const generation = ++responseNavGenerationRef.current
       transitionScrollMode(
         createTargetConvergeMode(generation, {
+          phase: 'waiting',
+          liveAnchor: waitingAnchor,
+          protectOnAlignMessageId: userMessageId,
           requestedResponse: {
             id: userMessageId,
             generation,
             pulse: true,
+            historicalSource: false,
             exitHistoricalSource: Boolean(history.window?.sourceMessageId),
           },
         }),
@@ -946,12 +1069,14 @@ export function useTranscriptNavigationEffects(port: TranscriptScrollNavigationP
       clearTranscriptSelection,
       dismissCommentNavigation,
       history,
-      protectReading,
+      readLiveReadingAnchor,
       responseNavGenerationRef,
+      scrollModeRef,
       setHistoryReadAround,
       setRestorationMessageIds,
       settleInitialTail,
       snapshot,
+      transcriptRef,
       transitionScrollMode,
     ],
   )

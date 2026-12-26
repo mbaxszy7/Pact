@@ -7815,4 +7815,784 @@ describe('virtual scroll state machine review regression guards (F1/F3)', () => 
     })
     expect(transcript.scrollTop).toBeGreaterThanOrEqual(2900)
   })
+
+  it('Stage 2 (Record C / R10 / R11): jumpToTimelineTurn defers protectReading until aligning, wheel during waiting cancels matching targetMessageId, pageError preserves reading protection, and bodyResync/warmUnverified gate waits until cleared', async () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const offscreenTurnId = crypto.randomUUID()
+    const residentMessages = Array.from({ length: 6 }, (_, idx) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: idx % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      agentId: idx % 2 === 0 ? undefined : ('claude' as const),
+      content: `Resident turn message ${idx + 10}`,
+      contentRevision: 0,
+      state: 'complete' as const,
+      sequence: idx + 10,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }))
+    const residentTurnId = residentMessages[0]!.id
+    const latestTurnId = residentMessages[4]!.id
+    const protectReading =
+      vi.fn<ComponentProps<typeof ConversationView>['history']['protectReading']>()
+    const ensureMessage = vi
+      .fn<ComponentProps<typeof ConversationView>['history']['ensureMessage']>()
+      .mockResolvedValue(undefined)
+    const cancelNavigation = vi.fn<NonNullable<typeof props.history.cancelNavigation>>()
+    props.snapshot!.messages = residentMessages
+    props.history = {
+      ...props.history,
+      protectReading,
+      ensureMessage,
+      cancelNavigation,
+      window: {
+        ...props.history.window!,
+        view: { ...props.snapshot!, messages: residentMessages },
+        hasOlder: true,
+        hasNewer: false,
+      },
+    }
+
+    const basePact = composerBridgeFixture()
+    vi.stubGlobal('pact', {
+      ...basePact,
+      getConversation: vi.fn<DesktopBridge['getConversation']>(async (input) => {
+        if (input.scope === 'timeline') {
+          return {
+            ok: true,
+            value: {
+              scope: 'timeline',
+              sessionId: props.session.id,
+              observation: props.snapshot!.observation,
+              hasOlderTurns: false,
+              turns: [
+                {
+                  userMessageId: offscreenTurnId,
+                  sequence: 1,
+                  createdAt: props.session.createdAt,
+                  promptPreview: 'Older offscreen turn',
+                  promptKind: 'text',
+                  replyState: 'complete',
+                },
+                {
+                  userMessageId: residentTurnId,
+                  sequence: 10,
+                  createdAt: props.session.createdAt,
+                  promptPreview: 'Resident mid turn',
+                  promptKind: 'text',
+                  replyState: 'complete',
+                },
+                {
+                  userMessageId: latestTurnId,
+                  sequence: 14,
+                  createdAt: props.session.createdAt,
+                  promptPreview: 'Latest turn',
+                  promptKind: 'text',
+                  replyState: 'complete',
+                },
+              ],
+            } satisfies Extract<ConversationPage, { scope: 'timeline' }>,
+          }
+        }
+        return { ok: false, error: { code: 'VALIDATION', message: 'Unexpected scope' } }
+      }),
+    })
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute('data-pact-transcript')) return new DOMRect(200, 48, 980, 548)
+        if (this.parentElement?.hasAttribute('data-pact-transcript')) {
+          return new DOMRect(280, 48, 820, 548)
+        }
+        if (this.hasAttribute('data-pact-turn-timeline')) return new DOMRect(200, 48, 28, 548)
+        if (this.hasAttribute('data-pact-timeline-dot')) return new DOMRect(200, 320, 28, 11)
+        return new DOMRect(0, 120, 820, 100)
+      })
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        if (
+          this.hasAttribute('data-pact-turn-timeline') ||
+          this.hasAttribute('data-pact-transcript')
+        ) {
+          return 548
+        }
+        return 100
+      })
+    try {
+      const view = render(<ConversationView {...props} />)
+      const transcript = view.container.querySelector<HTMLElement>('[data-pact-transcript]')!
+      Object.defineProperty(transcript, 'scrollHeight', { configurable: true, value: 2400 })
+
+      await waitFor(() => {
+        expect(view.container.querySelectorAll('[data-pact-timeline-dot]').length).toBe(3)
+      })
+      const dots = () =>
+        view.container.querySelectorAll<HTMLButtonElement>('[data-pact-timeline-dot]')
+
+      // 1. Clicking offscreen turn 1 enters waiting phase: calls ensureMessage WITHOUT calling protectReading yet.
+      protectReading.mockClear()
+      cancelNavigation.mockClear()
+      fireEvent.click(dots()[0]!)
+      expect(ensureMessage).toHaveBeenCalledWith(offscreenTurnId, { historicalSource: false })
+      expect(protectReading).not.toHaveBeenCalledWith(offscreenTurnId)
+
+      // 2. User wheel while waiting cancels matching targetMessageId (Record C fix).
+      fireEvent.wheel(transcript, { deltaY: -120 })
+      expect(cancelNavigation).toHaveBeenCalledWith({ targetMessageId: offscreenTurnId })
+
+      // 3. Clicking offscreen turn 1 again and receiving pageError must NOT call protectReading(undefined) (R10).
+      protectReading.mockClear()
+      fireEvent.click(dots()[0]!)
+      expect(protectReading).not.toHaveBeenCalled()
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...props.history,
+            loadingPage: false,
+            pageError: 'Failed to load page',
+          }}
+        />,
+      )
+      expect(protectReading).not.toHaveBeenCalledWith(undefined)
+
+      // 4. R11 + F3: Clicking resident turn while warmUnverified/bodyResync is true stays in waiting;
+      // if pageError arrives while blocked, waiting retires cleanly (no zombie jump when later cleared).
+      protectReading.mockClear()
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...props.history,
+            warmUnverified: true,
+            window: {
+              ...props.history.window!,
+              messageMeta: {
+                [residentTurnId]: { hasComments: false, bodyResync: true },
+              },
+            },
+          }}
+        />,
+      )
+      fireEvent.click(dots()[1]!)
+      expect(protectReading).not.toHaveBeenCalledWith(residentTurnId)
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...props.history,
+            loadingPage: false,
+            pageError: 'Failed to verify warm window',
+            warmUnverified: true,
+            window: {
+              ...props.history.window!,
+              messageMeta: {
+                [residentTurnId]: { hasComments: false, bodyResync: true },
+              },
+            },
+          }}
+        />,
+      )
+      // Once warmUnverified/bodyResync clears after error, the failed jump must NOT zombie-fire!
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...props.history,
+            loadingPage: false,
+            pageError: undefined,
+            warmUnverified: false,
+            window: {
+              ...props.history.window!,
+              messageMeta: {},
+            },
+          }}
+        />,
+      )
+      expect(protectReading).not.toHaveBeenCalledWith(residentTurnId)
+
+      // 5. F2: Pointer drag-selection on message text during waiting preserves requestedResponse (still cancellable on wheel).
+      cancelNavigation.mockClear()
+      fireEvent.click(dots()[0]!)
+      const messageContent = view.container.querySelector<HTMLElement>(
+        '[data-pact-message-content]',
+      )!
+      fireEvent.pointerDown(messageContent, { button: 0, pointerType: 'mouse' })
+      const dragRange = document.createRange()
+      dragRange.selectNodeContents(messageContent)
+      const selection = window.getSelection()!
+      selection.removeAllRanges()
+      selection.addRange(dragRange)
+      await act(async () => {
+        document.dispatchEvent(new Event('selectionchange'))
+      })
+      fireEvent.pointerUp(window)
+      selection.removeAllRanges()
+      expect(cancelNavigation).not.toHaveBeenCalled()
+      fireEvent.wheel(transcript, { deltaY: -120 })
+      expect(cancelNavigation).toHaveBeenCalledWith({ targetMessageId: offscreenTurnId })
+
+      // 6. F1: Clicking a resident verified Turn Timeline turn aligns immediately even if background loadingPage is true.
+      protectReading.mockClear()
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...props.history,
+            loadingPage: true,
+            warmUnverified: false,
+            window: {
+              ...props.history.window!,
+              messageMeta: {},
+            },
+          }}
+        />,
+      )
+      fireEvent.click(dots()[1]!)
+      expect(protectReading).toHaveBeenCalledWith(residentTurnId)
+    } finally {
+      rectSpy.mockRestore()
+      clientHeightSpy.mockRestore()
+    }
+  })
+
+  it('Bug A regression: pointerDown + focusCapture on an inline button inside a tall bottom message does not yank scrollTop back to bottom before click', () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const messages = [
+      {
+        id: crypto.randomUUID(),
+        sessionId: props.session.id,
+        role: 'user' as const,
+        content: 'Initial prompt',
+        contentRevision: 0,
+        state: 'complete' as const,
+        sequence: 1,
+        createdAt: props.session.createdAt,
+        updatedAt: props.session.updatedAt,
+      },
+      {
+        id: crypto.randomUUID(),
+        sessionId: props.session.id,
+        role: 'assistant' as const,
+        agentId: 'claude' as const,
+        content: 'Tall bottom reply with inline action buttons.',
+        contentRevision: 0,
+        state: 'complete' as const,
+        sequence: 2,
+        createdAt: props.session.createdAt,
+        updatedAt: props.session.updatedAt,
+      },
+    ]
+    props.snapshot!.messages = messages
+    props.history = {
+      ...props.history,
+      window: {
+        ...props.history.window!,
+        view: { ...props.snapshot!, messages },
+        hasOlder: false,
+        hasNewer: false,
+      },
+    }
+
+    const view = render(<ConversationView {...props} />)
+    const transcript = view.container.querySelector<HTMLElement>('[data-pact-transcript]')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 3000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+
+    // Simulate scrollIntoViewIfNeeded scrolling a tall bottom message up to reveal an inline button
+    // while still in follow_tail, followed by pointerDown + focus before pointerUp/click.
+    transcript.scrollTop = 900
+    const copyButton = view.container.querySelector<HTMLButtonElement>(
+      'article button[aria-label]',
+    )!
+    expect(copyButton).toBeTruthy()
+    fireEvent.pointerDown(copyButton, { button: 0, pointerType: 'mouse' })
+    fireEvent.focus(copyButton)
+    expect(transcript.scrollTop).toBe(900)
+    fireEvent.pointerUp(window)
+  })
+
+  it('Astra XHigh F2/F3: same-session incarnation update preserves reading position, and hiding with active gap restore calls protectReading', async () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const messages = Array.from({ length: 12 }, (_, idx) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: idx % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      agentId: idx % 2 === 0 ? undefined : ('claude' as const),
+      content: `Incarnation msg ${idx + 1}`,
+      contentRevision: 0,
+      state: 'complete' as const,
+      sequence: idx + 1,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }))
+    const protectReading =
+      vi.fn<ComponentProps<typeof ConversationView>['history']['protectReading']>()
+    const cancelNavigation = vi.fn<NonNullable<typeof props.history.cancelNavigation>>()
+    props.snapshot!.messages = messages
+    props.history = {
+      ...props.history,
+      protectReading,
+      cancelNavigation,
+      window: {
+        ...props.history.window!,
+        view: { ...props.snapshot!, messages },
+        hasOlder: true,
+        hasNewer: false,
+      },
+    }
+
+    const view = render(<ConversationView {...props} />)
+    const transcript = view.container.querySelector<HTMLElement>('[data-pact-transcript]')!
+    Object.defineProperties(transcript, {
+      scrollHeight: { configurable: true, value: 3000 },
+      clientHeight: { configurable: true, value: 600 },
+    })
+
+    // 1. Enter historical reading position at scrollTop=400.
+    await act(async () => {
+      fireEvent.wheel(transcript, { deltaY: -200 })
+      transcript.scrollTop = 400
+      fireEvent.scroll(transcript)
+    })
+    expect(transcript.scrollTop).toBe(400)
+
+    // 2. F2: Same-session incarnation update (e.g. Utility restart + CONFLICT recovery) must NOT jump to bottom (2400)!
+    const nextObs = { incarnation: 'inc-new-after-restart', sequence: 20 }
+    view.rerender(
+      <ConversationView
+        {...props}
+        snapshot={{ ...props.snapshot!, observation: nextObs, messages }}
+        history={{
+          ...props.history,
+          window: {
+            ...props.history.window!,
+            view: { ...props.snapshot!, observation: nextObs, messages },
+            hasOlder: true,
+            hasNewer: false,
+          },
+        }}
+      />,
+    )
+    expect(transcript.scrollTop).toBeLessThan(1000)
+
+    // 3. F3: Trigger a history gap (historyResyncToken 0 -> 1) then hide view (Settings) before gap finishes ->
+    // protectReading must be called with the active gap restore's messageId.
+    const rowEl = view.container.querySelector<HTMLElement>('[data-pact-message-id]')!
+    const expectedGapMessageId = rowEl.dataset.pactMessageId!
+    vi.spyOn(transcript, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 900, 600))
+    vi.spyOn(rowEl, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 80, 900, 100))
+    protectReading.mockClear()
+    view.rerender(
+      <ConversationView
+        {...props}
+        snapshot={{ ...props.snapshot!, observation: nextObs, messages }}
+        history={{
+          ...props.history,
+          historyResyncToken: 1,
+          gapRecoveryPending: true,
+          window: {
+            ...props.history.window!,
+            view: { ...props.snapshot!, observation: nextObs, messages },
+            hasOlder: true,
+            hasNewer: false,
+          },
+        }}
+      />,
+    )
+    protectReading.mockClear()
+    view.rerender(
+      <ConversationView
+        {...props}
+        visible={false}
+        snapshot={{ ...props.snapshot!, observation: nextObs, messages }}
+        history={{
+          ...props.history,
+          historyResyncToken: 1,
+          gapRecoveryPending: true,
+          window: {
+            ...props.history.window!,
+            view: { ...props.snapshot!, observation: nextObs, messages },
+            hasOlder: true,
+            hasNewer: false,
+          },
+        }}
+      />,
+    )
+    expect(protectReading).toHaveBeenCalledWith(expectedGapMessageId)
+  })
+
+  it('Astra XHigh Round 2 #1: prepend_older onFinish clears isPrependCommitting suppression so subsequent above-fold async row growth compensates without another parent render', async () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const makeMsg = (seq: number) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: seq % 2 === 1 ? ('user' as const) : ('assistant' as const),
+      agentId: seq % 2 === 1 ? undefined : ('claude' as const),
+      content: `Prepend msg ${seq}`,
+      contentRevision: 0,
+      state: 'complete' as const,
+      sequence: seq,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    })
+    const initialMessages = Array.from({ length: 12 }, (_, idx) => makeMsg(idx + 11))
+    const olderMessages = Array.from({ length: 10 }, (_, idx) => makeMsg(idx + 1))
+    const olderGate = Promise.withResolvers<void>()
+    const loadOlder = vi.fn<() => Promise<void>>(() => olderGate.promise)
+    props.snapshot!.messages = initialMessages
+    props.history = {
+      ...props.history,
+      loadOlder,
+      window: {
+        ...props.history.window!,
+        view: { ...props.snapshot!, messages: initialMessages },
+        hasOlder: true,
+        hasNewer: false,
+      },
+    }
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute('data-pact-transcript')) return new DOMRect(0, 0, 900, 600)
+        const scrollTop = this.closest<HTMLElement>('[data-pact-transcript]')?.scrollTop ?? 0
+        if (this.tagName === 'OL') return new DOMRect(0, -scrollTop, 900, 2200)
+        const li = this.closest<HTMLElement>('li[data-index]')
+        if (li) {
+          const idx = Number(li.dataset.index)
+          return new DOMRect(0, idx * 100 - scrollTop, 900, 100)
+        }
+        return new DOMRect(0, 0, 900, 100)
+      })
+    try {
+      const view = render(<ConversationView {...props} />)
+      const transcript = view.container.querySelector<HTMLElement>('[data-pact-transcript]')!
+      Object.defineProperties(transcript, {
+        scrollHeight: { configurable: true, value: 1200 },
+        clientHeight: { configurable: true, value: 600 },
+      })
+
+      // Start at bottom, then scroll up near top to trigger loadOlder and capture PrependOlderAnchor.
+      await act(async () => {
+        transcript.scrollTop = 600
+        fireEvent.scroll(transcript)
+      })
+      await act(async () => {
+        fireEvent.wheel(transcript, { deltaY: -400 })
+        transcript.scrollTop = 20
+        fireEvent.scroll(transcript)
+      })
+      await waitFor(() => expect(loadOlder).toHaveBeenCalledTimes(1))
+
+      // Commit the prepended older messages and resolve loadOlder; prepend_older restore finishes via onFinish.
+      const combined = [...olderMessages, ...initialMessages]
+      Object.defineProperty(transcript, 'scrollHeight', { configurable: true, value: 2200 })
+      await act(async () => {
+        view.rerender(
+          <ConversationView
+            {...props}
+            snapshot={{ ...props.snapshot!, messages: combined }}
+            history={{
+              ...props.history,
+              window: {
+                ...props.history.window!,
+                view: { ...props.snapshot!, messages: combined },
+                hasOlder: false,
+                hasNewer: false,
+              },
+            }}
+          />,
+        )
+        olderGate.resolve()
+      })
+      await act(async () => {
+        await new Promise((resolve) => window.setTimeout(resolve, 60))
+      })
+
+      // Without ANY additional parent render, an above-viewport mounted row growing +160px
+      // MUST be compensated (not suppressed by leaked isPrependCommittingRef).
+      const instance = virtualState.instance!
+      expect(instance.shouldAdjustScrollPositionOnItemSizeChange).toBeDefined()
+      const currentTop = Math.max(400, transcript.scrollTop)
+      transcript.scrollTop = currentTop
+      instance.scrollOffset = currentTop
+      const aboveItem = {
+        key: `message:${olderMessages[0]!.id}`,
+        index: 0,
+        start: 0,
+        end: 100,
+        size: 100,
+        lane: 0,
+      }
+      instance.itemSizeCache.set(aboveItem.key, 100)
+      const adjusted = instance.shouldAdjustScrollPositionOnItemSizeChange!(
+        aboveItem,
+        160,
+        instance,
+      )
+      expect(adjusted).toBe(true)
+    } finally {
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('Astra XHigh Round 2 #2 & #3: explicitAroundTargetId blocks premature align across fail/succeed/supersede, and same-session incarnation change during aligning stays on target M', async () => {
+    virtualState.interactive = true
+    const props = fixture()
+    const messages = Array.from({ length: 14 }, (_, idx) => ({
+      id: crypto.randomUUID(),
+      sessionId: props.session.id,
+      role: idx % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      agentId: idx % 2 === 0 ? undefined : ('claude' as const),
+      content: `Nav target msg ${idx + 1}`,
+      contentRevision: 0,
+      state: 'complete' as const,
+      sequence: idx + 1,
+      createdAt: props.session.createdAt,
+      updatedAt: props.session.updatedAt,
+    }))
+    const anchorTurnId = messages[0]!.id
+    const targetTurnId = messages[10]!.id
+    const latestTurnId = messages[12]!.id
+    const protectReading =
+      vi.fn<ComponentProps<typeof ConversationView>['history']['protectReading']>()
+    const ensureMessage = vi
+      .fn<ComponentProps<typeof ConversationView>['history']['ensureMessage']>()
+      .mockResolvedValue(undefined)
+    props.snapshot!.messages = messages
+    props.history = {
+      ...props.history,
+      protectReading,
+      ensureMessage,
+      window: {
+        ...props.history.window!,
+        view: { ...props.snapshot!, messages },
+        hasOlder: false,
+        hasNewer: false,
+      },
+    }
+    vi.stubGlobal('pact', {
+      ...composerBridgeFixture(),
+      getConversation: vi
+        .fn<DesktopBridge['getConversation']>()
+        .mockImplementation(async (input) => {
+          if (input.scope === 'timeline') {
+            return {
+              ok: true,
+              value: {
+                scope: 'timeline',
+                sessionId: props.session.id,
+                observation: props.snapshot!.observation,
+                hasOlderTurns: false,
+                turns: [
+                  {
+                    userMessageId: anchorTurnId,
+                    sequence: 1,
+                    createdAt: props.session.createdAt,
+                    promptPreview: 'Turn X',
+                    promptKind: 'text',
+                    replyState: 'complete',
+                  },
+                  {
+                    userMessageId: targetTurnId,
+                    sequence: 11,
+                    createdAt: props.session.createdAt,
+                    promptPreview: 'Turn M',
+                    promptKind: 'text',
+                    replyState: 'complete',
+                  },
+                  {
+                    userMessageId: latestTurnId,
+                    sequence: 13,
+                    createdAt: props.session.createdAt,
+                    promptPreview: 'Turn Latest',
+                    promptKind: 'text',
+                    replyState: 'complete',
+                  },
+                ],
+              } satisfies Extract<ConversationPage, { scope: 'timeline' }>,
+            }
+          }
+          return { ok: false, error: { code: 'VALIDATION', message: 'Unexpected scope' } }
+        }),
+    })
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute('data-pact-transcript')) return new DOMRect(200, 48, 980, 548)
+        if (this.parentElement?.hasAttribute('data-pact-transcript')) {
+          return new DOMRect(280, 48, 820, 548)
+        }
+        if (this.hasAttribute('data-pact-turn-timeline')) return new DOMRect(200, 48, 28, 548)
+        if (this.hasAttribute('data-pact-timeline-dot')) return new DOMRect(200, 320, 28, 11)
+        const li = this.closest<HTMLElement>('li[data-index]')
+        if (li) {
+          const idx = Number(li.dataset.index)
+          const scrollTop = this.closest<HTMLElement>('[data-pact-transcript]')?.scrollTop ?? 0
+          return new DOMRect(280, 48 + idx * 100 - scrollTop, 820, 100)
+        }
+        return new DOMRect(280, 120, 820, 100)
+      })
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        if (
+          this.hasAttribute('data-pact-turn-timeline') ||
+          this.hasAttribute('data-pact-transcript')
+        ) {
+          return 548
+        }
+        return 100
+      })
+
+    try {
+      const view = render(<ConversationView {...props} />)
+      const transcript = view.container.querySelector<HTMLElement>('[data-pact-transcript]')!
+      Object.defineProperty(transcript, 'scrollHeight', { configurable: true, value: 2400 })
+      await waitFor(() => {
+        expect(view.container.querySelectorAll('[data-pact-timeline-dot]').length).toBe(3)
+      })
+      const dots = () =>
+        view.container.querySelectorAll<HTMLButtonElement>('[data-pact-timeline-dot]')
+
+      // Start reading at message X (scrollTop = 0).
+      await act(async () => {
+        fireEvent.wheel(transcript, { deltaY: -400 })
+        transcript.scrollTop = 0
+        fireEvent.scroll(transcript)
+      })
+
+      // 1. Block premature align on resident verified target M while explicitAroundTargetId === M.
+      protectReading.mockClear()
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...props.history,
+            loadingPage: true,
+            explicitAroundTargetId: targetTurnId,
+          }}
+        />,
+      )
+      fireEvent.click(dots()[1]!)
+      expect(protectReading).not.toHaveBeenCalledWith(targetTurnId)
+      expect(transcript.scrollTop).toBe(0)
+
+      // 2. Terminal state (fail): explicitAroundTargetId clears with failedExplicitAroundTargetId === M & pageError ->
+      // must NOT scroll or call protectReading(M).
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...props.history,
+            loadingPage: false,
+            explicitAroundTargetId: undefined,
+            failedExplicitAroundTargetId: targetTurnId,
+            pageError: 'Around failed',
+          }}
+        />,
+      )
+      expect(protectReading).not.toHaveBeenCalledWith(targetTurnId)
+      expect(transcript.scrollTop).toBe(0)
+
+      // 3. Terminal state (succeed): new jump blocked while explicitAroundTargetId === M, then clears cleanly -> aligns & protects M.
+      view.rerender(
+        <ConversationView
+          {...props}
+          history={{
+            ...props.history,
+            loadingPage: true,
+            explicitAroundTargetId: targetTurnId,
+            failedExplicitAroundTargetId: undefined,
+            pageError: undefined,
+          }}
+        />,
+      )
+      fireEvent.click(dots()[1]!)
+      expect(protectReading).not.toHaveBeenCalledWith(targetTurnId)
+
+      // Hold rAF frames manually so we can test Finding #3 (same-session incarnation update during aligning)!
+      const queuedFrames = new Map<number, FrameRequestCallback>()
+      let nextRafId = 100
+      const origRaf = window.requestAnimationFrame
+      const origCancelRaf = window.cancelAnimationFrame
+      const cancelledIds = new Set<number>()
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        const id = nextRafId++
+        queuedFrames.set(id, cb)
+        return id
+      })
+      vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+        cancelledIds.add(id)
+        queuedFrames.delete(id)
+      })
+      try {
+        view.rerender(
+          <ConversationView
+            {...props}
+            history={{
+              ...props.history,
+              loadingPage: false,
+              explicitAroundTargetId: undefined,
+              failedExplicitAroundTargetId: undefined,
+              pageError: undefined,
+            }}
+          />,
+        )
+        expect(protectReading).toHaveBeenCalledWith(targetTurnId)
+        expect(transcript.scrollTop).toBeGreaterThan(500)
+        const preIncarnationIds = Array.from(queuedFrames.keys())
+        expect(preIncarnationIds.length).toBeGreaterThan(0)
+
+        // Finding #3: Same-session incarnation update installs a new page containing both X and M BEFORE rAF fires.
+        // Old rAF must be cancelled, and viewport must stay on M (never pulled back to X at scrollTop=0)!
+        const nextObs = { incarnation: 'inc-aligning-update', sequence: 20 }
+        view.rerender(
+          <ConversationView
+            {...props}
+            snapshot={{ ...props.snapshot!, observation: nextObs, messages }}
+            history={{
+              ...props.history,
+              loadingPage: false,
+              explicitAroundTargetId: undefined,
+              failedExplicitAroundTargetId: undefined,
+              pageError: undefined,
+              window: {
+                ...props.history.window!,
+                view: { ...props.snapshot!, observation: nextObs, messages },
+              },
+            }}
+          />,
+        )
+        for (const id of preIncarnationIds) {
+          expect(cancelledIds.has(id)).toBe(true)
+        }
+        // Drain newly scheduled aligning rAFs and assert final position stays aligned to M (idx 10 -> ~972px, never 0).
+        await act(async () => {
+          for (let step = 0; step < 6 && queuedFrames.size > 0; step += 1) {
+            const entries = Array.from(queuedFrames.entries())
+            queuedFrames.clear()
+            for (const [, cb] of entries) cb(performance.now())
+          }
+        })
+        expect(transcript.scrollTop).toBeGreaterThan(500)
+      } finally {
+        vi.stubGlobal('requestAnimationFrame', origRaf)
+        vi.stubGlobal('cancelAnimationFrame', origCancelRaf)
+      }
+    } finally {
+      rectSpy.mockRestore()
+      clientHeightSpy.mockRestore()
+    }
+  })
 })

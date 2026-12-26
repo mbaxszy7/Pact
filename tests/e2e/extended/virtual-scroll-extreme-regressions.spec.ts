@@ -1,7 +1,12 @@
 import { expect, type ElectronApplication, type Page } from '@playwright/test'
 import { createHash, randomUUID } from 'node:crypto'
-import { resolve } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 
+import {
+  diagnosticRecordSchema,
+  type DiagnosticRecord,
+} from '../../../packages/contracts/src/diagnostics.js'
 import {
   defaultBuiltInAdvisorRole,
   type DesktopBridge,
@@ -69,6 +74,35 @@ async function readScrollMetrics(window: Page): Promise<{
       distanceFromBottom: Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight),
     }
   })
+}
+
+async function readScrollJumpDiagnostics(
+  fixture: RuntimeFixture,
+  window: Page,
+): Promise<DiagnosticRecord[]> {
+  await window.evaluate(async () => {
+    const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+    await bridge.getDiagnosticStatus?.()
+  })
+  const logPath = join(dirname(fixture.databaseFile), 'logs/development/pact-0.jsonl')
+  let text = ''
+  try {
+    text = await readFile(logPath, 'utf8')
+  } catch {
+    return []
+  }
+  const lines = text
+    .slice(0, text.lastIndexOf('\n') + 1)
+    .split('\n')
+    .filter(Boolean)
+  const records: DiagnosticRecord[] = []
+  for (const line of lines) {
+    const parsed = diagnosticRecordSchema.safeParse(JSON.parse(line))
+    if (parsed.success && parsed.data.scrollJump) {
+      records.push(parsed.data)
+    }
+  }
+  return records
 }
 
 async function seedMessagesSession(
@@ -561,7 +595,7 @@ test('E3 + E4 + E5: Nested <pre> wheel isolation during streaming, width resize 
   const app = await fixture.launch()
   try {
     const window = await app.firstWindow()
-    await setContentSize(app, window, 1440, 900)
+    await setContentSize(app, window, 1080, 900)
     await window.getByRole('button', { name: seeded.sessions[0]!.title, exact: true }).click()
 
     const transcript = window.locator('[data-pact-transcript]')
@@ -1128,6 +1162,427 @@ test('E9: switching to a super-long session and scrolling up slightly near the b
       ).toBeLessThanOrEqual(148)
       prev = cur
     }
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('E10 (R03): bidirectional continuous scroll across unmeasured rows + Markdown tables/code blocks near maxScroll has monotonic scrollTop and zero scrollJump anomalies', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'retry_progress',
+  })
+  const markdownTable = [
+    '| Column | Metric | Notes |',
+    '| --- | --- | --- |',
+    '| Row A | 1024 | First wide table row with long narrative text |',
+    '| Row B | 2048 | Second wide table row with long narrative text |',
+    '| Row C | 4096 | Third wide table row with long narrative text |',
+  ].join('\n')
+  const codeBlock = [
+    '```ts',
+    ...Array.from(
+      { length: 14 },
+      (_, idx) => `export const entry_${idx} = "${'scrollable_code_segment_'.repeat(3)}${idx}"`,
+    ),
+    '```',
+  ].join('\n')
+  const seeded = await seedMessagesSession(fixture, {
+    projectName: 'E10 Monotonic Scroll Project',
+    projectDirName: 'e10-monotonic-scroll-project',
+    sessions: [
+      {
+        title: 'E10 Monotonic Scroll Session',
+        count: 65,
+        contentFor: (seq) => {
+          if (seq % 2 === 0) return `[SEQ:${seq}] User turn ${seq} with concise prompt`
+          if (seq % 6 === 1) return `[SEQ:${seq}] Table analysis:\n\n${markdownTable}`
+          if (seq % 6 === 3) return `[SEQ:${seq}] Code walkthrough:\n\n${codeBlock}`
+          return `[SEQ:${seq}] Detailed response ${seq}\n\n${'Structured paragraph line for variable row heights.\n\n'.repeat(4)}`
+        },
+      },
+    ],
+  })
+
+  const app = await fixture.launch()
+  try {
+    const window = await app.firstWindow()
+    await setContentSize(app, window, 1080, 900)
+    await window.getByRole('button', { name: seeded.sessions[0]!.title, exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+
+    // Load older pages until >= 50 messages are resident while leaving top rows unmeasured.
+    for (let page = 0; page < 2; page += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Load older pages sequentially.
+      await transcript.evaluate((el) => {
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+        el.scrollTop = 0
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for bounded page commit.
+      await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+    }
+    await expect
+      .poll(async () =>
+        Number(await virtualTranscript.getAttribute('data-pact-resident-message-count')),
+      )
+      .toBeGreaterThanOrEqual(50)
+
+    const box = await transcript.boundingBox()
+    expect(box).not.toBeNull()
+    // Keep cursor in left padding of transcript so nested tables/pre don't capture wheel.
+    await window.mouse.move(box!.x + 24, box!.y + 160)
+
+    // Scroll to top, settle, then sweep continuously downward all the way to bottom (Record A guard).
+    await transcript.evaluate((el) => {
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await waitFrames(window, 3)
+    const setupAnomalies = await readScrollJumpDiagnostics(fixture, window)
+
+    let prevTop = (await readScrollMetrics(window)).scrollTop
+    let reachedBottom = false
+    for (let step = 0; step < 140; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Drive real downward wheel ticks.
+      await window.mouse.wheel(0, 220)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for pre-paint measurement commit.
+      await waitFrames(window, 2)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Inspect scrollTop monotonicity.
+      const metrics = await readScrollMetrics(window)
+      expect(
+        metrics.scrollTop,
+        `E10 downward step ${step}: backward rubber-band jump (${prevTop} -> ${metrics.scrollTop}, sh=${metrics.scrollHeight})`,
+      ).toBeGreaterThanOrEqual(prevTop - 2)
+      prevTop = metrics.scrollTop
+      if (metrics.distanceFromBottom <= 4) {
+        reachedBottom = true
+        break
+      }
+    }
+    expect(reachedBottom).toBe(true)
+
+    // Sweep continuously upward from bottom for 25 ticks -> monotonic non-increasing scrollTop.
+    prevTop = (await readScrollMetrics(window)).scrollTop
+    for (let step = 0; step < 25; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Drive real upward wheel ticks.
+      await window.mouse.wheel(0, -140)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for measurement commit.
+      await waitFrames(window, 2)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Verify smooth upward progress.
+      const metrics = await readScrollMetrics(window)
+      expect(
+        metrics.scrollTop,
+        `E10 upward step ${step}: unexpected forward jump (${prevTop} -> ${metrics.scrollTop})`,
+      ).toBeLessThanOrEqual(prevTop + 2)
+      prevTop = metrics.scrollTop
+      if (metrics.scrollTop <= 2) break
+    }
+
+    const scrollAnomalies = (await readScrollJumpDiagnostics(fixture, window)).slice(
+      setupAnomalies.length,
+    )
+    expect(scrollAnomalies).toEqual([])
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('E11 (R04): offscreen height growth of a previously measured row above viewport re-mounts without anchor visual jump', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'retry_progress',
+  })
+  const seeded = await seedMessagesSession(fixture, {
+    projectName: 'E11 Stale Cache Growth Project',
+    projectDirName: 'e11-stale-cache-growth-project',
+    sessions: [
+      {
+        title: 'E11 Stale Cache Growth Session',
+        count: 55,
+        contentFor: (seq) =>
+          `[SEQ:${seq}] ${seq % 2 === 0 ? 'User prompt' : 'Assistant reply'} body line 1.\n\nSecond paragraph for row ${seq}.`,
+      },
+    ],
+  })
+
+  const app = await fixture.launch()
+  try {
+    const window = await app.firstWindow()
+    await setContentSize(app, window, 1080, 900)
+    await window.getByRole('button', { name: seeded.sessions[0]!.title, exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+
+    // Load 1 older page so seq 5..54 (50 messages) are resident.
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '50')
+    await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+
+    const targetId = seeded.sessions[0]!.messageIds[22]!
+    const targetLocator = window.locator(`[data-pact-message-id="${targetId}"]`)
+
+    // 1. Start from top of resident 5..54 window (after prepend_older settles), then step down to mount seq 22.
+    await waitFrames(window, 4)
+    await transcript.evaluate((el) => {
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await waitFrames(window, 3)
+    for (let step = 0; step < 30; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Advance until target seq 22 mounts.
+      if ((await targetLocator.count()) > 0) break
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Step downward toward seq 22.
+      await transcript.evaluate((el) => {
+        el.scrollTop = Math.min(Math.max(0, el.scrollHeight - el.clientHeight), el.scrollTop + 450)
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Allow virtualizer commit.
+      await waitFrames(window, 2)
+    }
+    await expect(targetLocator).toHaveCount(1)
+    const originalHeight = await targetLocator.evaluate((el) => el.getBoundingClientRect().height)
+    expect(originalHeight).toBeGreaterThan(40)
+    expect(originalHeight).toBeLessThan(220)
+
+    // 2. Scroll downward past seq 22 until seq 22 unmounts completely above the viewport.
+    for (let step = 0; step < 30; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Stop once target row unmounts above viewport.
+      if ((await targetLocator.count()) === 0) break
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Scroll downward past target row.
+      await transcript.evaluate((el) => {
+        el.dispatchEvent(new WheelEvent('wheel', { deltaY: 500, bubbles: true }))
+        el.scrollTop = Math.min(Math.max(0, el.scrollHeight - el.clientHeight), el.scrollTop + 500)
+        el.dispatchEvent(new Event('scroll', { bubbles: true }))
+      })
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for unmount commit.
+      await waitFrames(window, 2)
+    }
+    await expect(targetLocator).toHaveCount(0)
+
+    // 3. Grow target seq 22's rendered height offscreen (+160px over its stale cached height).
+    const grownHeight = Math.round(originalHeight + 160)
+    await window.addStyleTag({
+      content: `[data-pact-message-id="${targetId}"] { min-height: ${grownHeight}px !important; }`,
+    })
+
+    const box = await transcript.boundingBox()
+    expect(box).not.toBeNull()
+    await window.mouse.move(box!.x + 24, box!.y + 160)
+
+    const readAnchor = async () =>
+      window.evaluate(() => {
+        const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+        const vp = scroller.getBoundingClientRect()
+        const rows = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')].map(
+          (row) => ({
+            id: row.dataset.pactMessageId!,
+            relTop: row.getBoundingClientRect().top - vp.top,
+            relBottom: row.getBoundingClientRect().bottom - vp.top,
+          }),
+        )
+        const visible = rows.find((r) => r.relBottom > 2 && r.relTop < vp.height - 2) ?? null
+        return {
+          visible,
+          byId: Object.fromEntries(rows.map((r) => [r.id, r.relTop])),
+        }
+      })
+
+    // 4. Wheel upward smoothly in 120px ticks until target seq 22 re-mounts above viewport.
+    let targetRemounted = false
+    let prev = await readAnchor()
+    for (let step = 0; step < 30; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Smooth upward wheel step.
+      await window.mouse.wheel(0, -120)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Allow pre-paint measurement & compensation.
+      await waitFrames(window, 3)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Compare visible anchor travel.
+      const cur = await readAnchor()
+      if (prev.visible && cur.byId[prev.visible.id] !== undefined) {
+        const travel = cur.byId[prev.visible.id]! - prev.visible.relTop
+        // Exact wheel delta is +120px; any uncompensated +160px stale-cache jump would yield ~280px!
+        expect(
+          travel,
+          `E11 upward step ${step}: anchor visual travel ${travel}px (expected ~120px, stale growth was +160px)`,
+        ).toBeGreaterThanOrEqual(95)
+        expect(
+          travel,
+          `E11 upward step ${step}: anchor visual travel ${travel}px (expected ~120px, stale growth was +160px)`,
+        ).toBeLessThanOrEqual(145)
+      }
+      prev = cur
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Check whether target seq 22 has re-mounted.
+      if ((await targetLocator.count()) > 0) {
+        targetRemounted = true
+        break
+      }
+    }
+    expect(targetRemounted).toBe(true)
+
+    const scrollAnomalies = await readScrollJumpDiagnostics(fixture, window)
+    expect(scrollAnomalies.filter((r) => r.scrollJump?.kind === 'anchor_visual_jump')).toEqual([])
+  } finally {
+    await quitPact(app)
+    await fixture.dispose()
+  }
+})
+
+test('E12 (R06 + R12): width resize preserves mid-transcript reading anchor, WorkLog collapse leaves zero phantom whitespace, and smooth Scroll to bottom converges cleanly', async () => {
+  test.setTimeout(180_000)
+  const fixture = await createRuntimeFixture({
+    mode: 'deterministic',
+    codexAppServer: 'retry_progress',
+  })
+  const seeded = await seedMessagesSession(fixture, {
+    projectName: 'E12 Resize Collapse Smooth Project',
+    projectDirName: 'e12-resize-collapse-smooth-project',
+    sessions: [
+      {
+        title: 'E12 Resize & Collapse Session',
+        count: 50,
+        workLogSequence: 47,
+        contentFor: (seq) =>
+          `[SEQ:${seq}] Narrative paragraph for responsive wrapping test. `.repeat(6) +
+          `\n\nSecond paragraph for seq ${seq}.`,
+      },
+    ],
+  })
+
+  const app = await fixture.launch()
+  try {
+    const window = await app.firstWindow()
+    await setContentSize(app, window, 1080, 900)
+    await window.getByRole('button', { name: seeded.sessions[0]!.title, exact: true }).click()
+
+    const transcript = window.locator('[data-pact-transcript]')
+    const virtualTranscript = window.locator('[data-pact-virtual-transcript]')
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '25')
+
+    // Load 1 older page so 50 messages are resident.
+    await transcript.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }))
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll', { bubbles: true }))
+    })
+    await expect(virtualTranscript).toHaveAttribute('data-pact-resident-message-count', '50')
+    await expect(virtualTranscript).toHaveAttribute('aria-busy', 'false')
+
+    // 1. R06: Let prepend_older settle, then park in mid-transcript reading mode via real upward wheel steps.
+    await waitFrames(window, 6)
+    const box = await transcript.boundingBox()
+    expect(box).not.toBeNull()
+    await window.mouse.move(box!.x + 24, box!.y + 160)
+    for (let step = 0; step < 6; step += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Settle mid-transcript reading position organically.
+      await window.mouse.wheel(0, -160)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for scroll & anchor commit.
+      await waitFrames(window, 2)
+    }
+    await waitFrames(window, 4)
+
+    const anchorBefore = await window.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      const vp = scroller.getBoundingClientRect()
+      const row = [...scroller.querySelectorAll<HTMLElement>('[data-pact-message-id]')].find(
+        (candidate) => {
+          const rect = candidate.getBoundingClientRect()
+          return rect.height > 0 && rect.bottom > vp.top && rect.top < vp.bottom
+        },
+      )
+      if (!row) throw new Error('Expected visible mid-transcript anchor row before resize.')
+      return {
+        id: row.dataset.pactMessageId!,
+        offsetFromTop: row.getBoundingClientRect().top - vp.top,
+      }
+    })
+
+    // Resize 1080 -> 720 -> 1080 (within WorkspaceShell's constrained tree) and assert sub-2px anchor lock!
+    await setContentSize(app, window, 720, 900)
+    await waitFrames(window, 6)
+    await expect
+      .poll(() =>
+        window.evaluate(
+          ({ id, expected }) => {
+            const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')
+            const row = document.querySelector<HTMLElement>(`[data-pact-message-id="${id}"]`)
+            if (!scroller || !row) return Number.POSITIVE_INFINITY
+            const actual = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+            return Math.abs(actual - expected)
+          },
+          { id: anchorBefore.id, expected: anchorBefore.offsetFromTop },
+        ),
+      )
+      .toBeLessThanOrEqual(2)
+
+    await setContentSize(app, window, 1080, 900)
+    await waitFrames(window, 6)
+    await expect
+      .poll(() =>
+        window.evaluate(
+          ({ id, expected }) => {
+            const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')
+            const row = document.querySelector<HTMLElement>(`[data-pact-message-id="${id}"]`)
+            if (!scroller || !row) return Number.POSITIVE_INFINITY
+            const actual = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+            return Math.abs(actual - expected)
+          },
+          { id: anchorBefore.id, expected: anchorBefore.offsetFromTop },
+        ),
+      )
+      .toBeLessThanOrEqual(2)
+
+    // 2. R12 (smooth scroll-to-bottom): Floating Scroll to bottom pill converges cleanly to bottom.
+    const scrollToBottomBtn = window.getByRole('button', { name: 'Scroll to bottom', exact: true })
+    await expect(scrollToBottomBtn).toBeVisible()
+    await scrollToBottomBtn.click()
+    await expect
+      .poll(async () => (await readScrollMetrics(window)).distanceFromBottom, { timeout: 10_000 })
+      .toBeLessThanOrEqual(2)
+    await expect(scrollToBottomBtn).toHaveCount(0)
+
+    // 3. R12 (WorkLog collapse): Expand then collapse 50-step WorkLog near bottom -> zero phantom whitespace.
+    const workLogMessageId = seeded.sessions[0]!.messageIds[47]!
+    const workLogToggle = window.locator(
+      `[data-pact-message-id="${workLogMessageId}"] [data-pact-work-log-segment="0"] > button`,
+    )
+    await expect(workLogToggle).toBeVisible()
+    await workLogToggle.click()
+    await expect(workLogToggle).toHaveAttribute('aria-expanded', 'true')
+    await waitFrames(window, 4)
+
+    await workLogToggle.click()
+    await expect(workLogToggle).toHaveAttribute('aria-expanded', 'false')
+    await waitFrames(window, 4)
+
+    const afterCollapse = await window.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('[data-pact-transcript]')!
+      const list = document.querySelector<HTMLElement>('[data-pact-virtual-transcript]')!
+      const lastRow = [...list.querySelectorAll<HTMLElement>('li[data-pact-row-key]')].at(-1)
+      if (!lastRow) throw new Error('Expected mounted last row after collapse.')
+      const listRect = list.getBoundingClientRect()
+      const lastRowRect = lastRow.getBoundingClientRect()
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+      return {
+        scrollTop: scroller.scrollTop,
+        maxScroll,
+        trailingWhitespacePx: Math.max(0, listRect.bottom - lastRowRect.bottom),
+      }
+    })
+    expect(afterCollapse.trailingWhitespacePx).toBeLessThanOrEqual(64)
+    expect(afterCollapse.scrollTop).toBeLessThanOrEqual(afterCollapse.maxScroll + 1)
   } finally {
     await quitPact(app)
     await fixture.dispose()

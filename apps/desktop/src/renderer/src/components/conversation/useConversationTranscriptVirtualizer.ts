@@ -53,14 +53,16 @@ import {
   classifyTranscriptScrollKey,
   computePinnedTranscriptRowIndexes,
   computeTranscriptPrefetchThreshold,
-  computeTranscriptWindowSlideMigration,
   cursorSignature,
   estimateTranscriptRowHeight,
+  findSurvivingAnchor,
   findVisibleReadingSource,
+  hasCommittedLayoutStructureChanged,
   isEditableScrollKeyTarget,
   isNestedScrollableConsumingWheel,
   ProgrammaticScrollFence,
   readFirstVisibleLiveReadingAnchor,
+  readVisibleReadingAnchors,
   shouldCompensateItemSizeChange,
   TRANSCRIPT_BOTTOM_STICK_EPSILON_PX,
   TRANSCRIPT_EDGE_SPINNER_DELAY_MS,
@@ -69,24 +71,30 @@ import {
   TranscriptHeightCache,
   TranscriptVirtualOffsetBridge,
   UserScrollGestureTracker,
+  type CommittedTranscriptLayout,
   type LiveReadingAnchor,
   type VisibleReadingSource,
 } from './transcript-scroll-engine'
 import {
   activeGapRestore,
+  activeLayoutRestore,
   activeRequestedResponse,
+  canAutoCompensateItemSize,
   captureGapVisibilityRestore,
   createAnchorRestoreMode,
   createFollowTailMode,
+  createLayoutAnchorRestore,
   createReadingMode,
   currentLiveAnchor,
   executeGapVisibilityRestoreEffect,
-  executePrependOlderRestorePass,
-  executeWindowSlideRestorePass,
+  executeLayoutAnchorRestorePass,
+  finishActiveLayoutRestore,
   getItemSizeSuppressionFlags,
   isFollowTailMode,
-  measureUnmeasuredListChildren,
   stripGapRestoreSelection,
+  syncMountedListChildrenMeasurements,
+  syncObservedRowElementsMeasurements,
+  withActiveLayoutRestore,
   type PrependOlderAnchor,
   type TranscriptScrollMode,
 } from './transcript-scroll-mode'
@@ -162,14 +170,12 @@ export function useConversationTranscriptVirtualizer(
   const [restorationReport, setRestorationReport] = useState<MessageCommentAnchor['report']>()
   const [restorationPlan, setRestorationPlan] = useState<MessageCommentAnchor['plan']>()
   const [restorationMessageIds, setRestorationMessageIds] = useState<string[]>([])
-  const [, bumpScrollModeRevision] = useState(0)
+  const [scrollModeRevision, bumpScrollModeRevision] = useState(0)
   const [focusedRowKey, setFocusedRowKey] = useState<string>()
   const [initialTailSettledForSession, setInitialTailSettledForSession] = useState<string>()
   const initialTailSettledRef = useRef<string | undefined>(undefined)
   const sessionIdRef = useRef(snapshot?.sessionId)
-  useLayoutEffect(() => {
-    sessionIdRef.current = snapshot?.sessionId
-  }, [snapshot?.sessionId])
+  const committedScopeKeyRef = useRef<string | undefined>(undefined)
 
   // Single authoritative scroll state machine + async IPC request state.
   const scrollModeRef = useRef<TranscriptScrollMode>(createFollowTailMode())
@@ -182,18 +188,19 @@ export function useConversationTranscriptVirtualizer(
   const scrollFenceRef = useRef(new ProgrammaticScrollFence())
   const isPointerSelectingRef = useRef(false)
   const scrollGestureRef = useRef(new UserScrollGestureTracker())
+  const admittedScrollDriftRef = useRef(0)
   const olderRequestedRef = useRef(false)
   const newerRequestedRef = useRef(false)
   const wasLoadingPageRef = useRef(false)
   const lastAttemptedNewerCursorRef = useRef<string | undefined>(undefined)
   const lastScrollTopRef = useRef(0)
-  const prevRowKeysRef = useRef<readonly string[]>([])
-  const prevRowsRef = useRef<readonly ConversationTranscriptRow[]>([])
-  const prevMessageMetaRef = useRef(history.window?.messageMeta)
-  const prevRunsByIdRef = useRef<ReadonlyMap<string, AgentRun>>(new Map())
+  const lastFollowTailPinSigRef = useRef('')
+  const committedLayoutRef = useRef<CommittedTranscriptLayout | undefined>(undefined)
+  const mountedRowElementsRef = useRef(new Map<string, HTMLLIElement>())
+  const rowResizeObserverRef = useRef<ResizeObserver | null>(null)
+  const suppressAutoCompForWidthMeasureRef = useRef(false)
   const historyLoadingPageRef = useRef(history.loadingPage)
   const historyWindowRef = useRef(history.window)
-  const prevSessionForCacheRef = useRef<string | undefined>(snapshot?.sessionId)
   const historyReadDirectionRef = useRef<
     | 'older'
     | 'newer'
@@ -207,12 +214,13 @@ export function useConversationTranscriptVirtualizer(
   const messagesRef = useRef(snapshot?.messages)
   const appliedGapResyncRef = useRef(0)
   const wasVisibleRef = useRef(visible)
+  const visibleRef = useRef(visible)
   const listOffsetRef = useRef(listOffset)
-  listOffsetRef.current = listOffset
   const hasOlderHistoryRef = useRef(false)
   const hasNewerHistoryRef = useRef(false)
   const rowsRef = useRef<readonly ConversationTranscriptRow[]>([])
   const virtualRowsRef = useRef<readonly VirtualItem[]>([])
+  const isPrependCommittingRef = useRef(false)
   const diagVirtualizerRef = useRef<{ scrollOffset: number | null } | null>(null)
   const prevWindowBoundsRef = useRef<{
     sessionId: string | undefined
@@ -309,12 +317,25 @@ export function useConversationTranscriptVirtualizer(
         (next.kind !== 'anchor_restore' || next.tx.kind !== 'gap_or_visibility')
       ) {
         clearRestorationState()
-      } else if (
-        prev.kind === 'anchor_restore' &&
-        prev.tx.kind === 'prepend_older' &&
-        (next.kind !== 'anchor_restore' || next.tx.kind !== 'prepend_older')
-      ) {
-        setRestorationMessageIds([])
+      } else {
+        const prevLayout = activeLayoutRestore(prev)
+        const nextLayout = activeLayoutRestore(next)
+        if (prevLayout?.origin === 'prepend_older' && nextLayout?.origin !== 'prepend_older') {
+          if (!inFlightOlderRequestRef.current) {
+            isPrependCommittingRef.current = false
+          }
+          const keepNavTargetId =
+            next.kind === 'target_converge'
+              ? (next.requestedResponse?.id ?? next.alignTarget?.messageId)
+              : undefined
+          const prependAnchorId = prevLayout.anchor.messageId
+          setRestorationMessageIds((cur) => {
+            if (cur.length === 0) return cur
+            if (keepNavTargetId && cur.length === 1 && cur[0] === keepNavTargetId) return cur
+            if (prependAnchorId && cur.length === 1 && cur[0] === prependAnchorId) return []
+            return keepNavTargetId ? cur : []
+          })
+        }
       }
       if (next.kind === 'follow_tail') {
         if (inFlightOlderRequestRef.current) {
@@ -351,8 +372,6 @@ export function useConversationTranscriptVirtualizer(
   const scrollVersion = `${tailMessage?.id ?? ''}:${tailMessage?.contentRevision ?? 0}:${tailMessage?.content.length ?? 0}:${snapshot?.messages.length ?? 0}:${snapshot?.activities.length ?? 0}:${snapshot?.runs.length ?? 0}:${loading}`
   const residentMessages = snapshot?.messages
   const historyLoadingPage = history.loadingPage
-  historyLoadingPageRef.current = historyLoadingPage
-  historyWindowRef.current = history.window
   const hasOlderHistory = history.window?.hasOlder
   const hasNewerHistory = Boolean(
     history.window &&
@@ -363,8 +382,6 @@ export function useConversationTranscriptVirtualizer(
           -1,
         ) ?? -1)),
   )
-  hasOlderHistoryRef.current = Boolean(hasOlderHistory)
-  hasNewerHistoryRef.current = hasNewerHistory
   const cancelNavigation = history.cancelNavigation
   const recoverFromGap = history.recoverFromGap
   const loadLatestForGap = history.recoverLatest ?? history.loadLatest
@@ -372,35 +389,137 @@ export function useConversationTranscriptVirtualizer(
   const gapRecoveryPending = history.gapRecoveryPending
   const historyResyncToken = history.historyResyncToken
   const protectReading = history.protectReading
+  const readingPositionLost = history.readingPositionLost
+  const scopeKey = `${snapshot?.sessionId ?? ''}:${history.window?.view.observation.incarnation ?? ''}`
 
-  // Reset per-session caches and transient scroll state on session switch.
+  // Reset per-session / incarnation caches and transient scroll state strictly in commit phase.
+  // True session switches reset cleanly to follow_tail; same-session incarnation updates (e.g.,
+  // Utility restart + CONFLICT recovery) preserve surviving reading anchors & pending navigation.
   useLayoutEffect(() => {
-    if (prevSessionForCacheRef.current === snapshot?.sessionId) return
-    prevSessionForCacheRef.current = snapshot?.sessionId
-    responseNavGenerationRef.current += 1
+    if (committedScopeKeyRef.current === scopeKey) return
+    const prevSessionId = sessionIdRef.current
+    const sessionChanged = prevSessionId !== snapshot?.sessionId
+    committedScopeKeyRef.current = scopeKey
+    sessionIdRef.current = snapshot?.sessionId
     inFlightOlderRequestRef.current = undefined
+    isPrependCommittingRef.current = false
     heightCacheRef.current.clear()
-    initialTailSettledRef.current = undefined
     lastAttemptedNewerCursorRef.current = undefined
-    scrollGestureRef.current.clear()
-    isPointerSelectingRef.current = false
-    prevRowKeysRef.current = []
-    prevRowsRef.current = []
-    prevMessageMetaRef.current = undefined
-    prevRunsByIdRef.current = new Map()
     scrollFenceRef.current.clear()
-    clearMessagePulse()
-    clearRestorationState()
-    transitionScrollMode(createFollowTailMode(), { notifyRender: true })
-    setNearLoadingEdge(undefined)
-    setShowEdgeLoadingPill(undefined)
+    offsetBridgeRef.current.cancelPendingClampReconcile()
+    lastFollowTailPinSigRef.current = ''
     prevWindowBoundsRef.current.sessionId = snapshot?.sessionId
     prevWindowBoundsRef.current.oldestSeq = -1
     prevWindowBoundsRef.current.newestSeq = -1
     prevWindowBoundsRef.current.count = 0
-    scrollDiag.resetSession(snapshot?.sessionId, readDiagGeometry())
+
+    if (sessionChanged) {
+      responseNavGenerationRef.current += 1
+      committedLayoutRef.current = undefined
+      admittedScrollDriftRef.current = 0
+      initialTailSettledRef.current = undefined
+      scrollGestureRef.current.clear()
+      isPointerSelectingRef.current = false
+      clearMessagePulse()
+      clearRestorationState()
+      transitionScrollMode(createFollowTailMode(), { notifyRender: true })
+      setNearLoadingEdge(undefined)
+      setShowEdgeLoadingPill(undefined)
+      scrollDiag.resetSession(snapshot?.sessionId, readDiagGeometry())
+      return
+    }
+
+    const current = scrollModeRef.current
+    if (current.kind === 'follow_tail') {
+      committedLayoutRef.current = undefined
+      return
+    }
+    if (readingPositionLost) {
+      committedLayoutRef.current = undefined
+      admittedScrollDriftRef.current = 0
+      transitionScrollMode(createReadingMode(undefined), {
+        notifyRender: Boolean(activeRequestedResponse(current)),
+      })
+      return
+    }
+    if (current.kind === 'anchor_restore' && current.tx.kind === 'gap_or_visibility') {
+      scrollModeRef.current = createAnchorRestoreMode(
+        {
+          kind: 'gap_or_visibility',
+          restore: { ...current.tx.restore, phase: 'waiting', startedAt: undefined, attempts: 0 },
+        },
+        current.liveAnchor,
+      )
+      if (committedLayoutRef.current) {
+        committedLayoutRef.current = { ...committedLayoutRef.current, scopeKey }
+      }
+      return
+    }
+    if (current.kind === 'target_converge') {
+      if (current.activeRafId !== undefined) cancelAnimationFrame(current.activeRafId)
+      if (current.requestedResponse) {
+        scrollModeRef.current = {
+          ...current,
+          phase: 'waiting',
+          activeRafId: undefined,
+          waitingLayoutRestore: undefined,
+        }
+        if (committedLayoutRef.current) {
+          committedLayoutRef.current = { ...committedLayoutRef.current, scopeKey }
+        }
+        return
+      }
+      committedLayoutRef.current = undefined
+      admittedScrollDriftRef.current = 0
+      if (
+        current.alignTarget &&
+        residentMessages?.some((message) => message.id === current.alignTarget?.messageId)
+      ) {
+        scrollModeRef.current = {
+          ...current,
+          activeRafId: undefined,
+        }
+      } else {
+        transitionScrollMode(createReadingMode(undefined), { notifyRender: true })
+      }
+      return
+    }
+    const existingLayout = activeLayoutRestore(current)
+    const anchorToPreserve =
+      existingLayout?.anchor ?? currentLiveAnchor(current) ?? committedLayoutRef.current?.anchor
+    const neighborsToPreserve = existingLayout?.neighbors ?? committedLayoutRef.current?.neighbors
+    if (anchorToPreserve) {
+      const expectedOffset =
+        (existingLayout?.expectedOffsetFromViewportTop ?? anchorToPreserve.offsetFromViewportTop) -
+        admittedScrollDriftRef.current
+      admittedScrollDriftRef.current = 0
+      transitionScrollMode(
+        createAnchorRestoreMode(
+          {
+            kind: 'layout',
+            restore: createLayoutAnchorRestore({
+              origin: 'window_slide',
+              anchor: anchorToPreserve,
+              neighbors: neighborsToPreserve,
+              expectedOffsetFromViewportTop: expectedOffset,
+            }),
+          },
+          anchorToPreserve,
+        ),
+      )
+      if (committedLayoutRef.current) {
+        committedLayoutRef.current = { ...committedLayoutRef.current, scopeKey }
+      }
+    } else {
+      committedLayoutRef.current = undefined
+      admittedScrollDriftRef.current = 0
+      transitionScrollMode(createReadingMode(undefined))
+    }
   }, [
+    scopeKey,
     snapshot?.sessionId,
+    residentMessages,
+    readingPositionLost,
     clearRestorationState,
     readDiagGeometry,
     scrollDiag,
@@ -486,7 +605,6 @@ export function useConversationTranscriptVirtualizer(
     [],
   )
 
-  const readingPositionLost = history.readingPositionLost
   const onSelectionDetectedRef = useRef<(() => void) | undefined>(undefined)
   const onStripGapRestoreSelectionRef = useRef<(() => void) | undefined>(undefined)
   const {
@@ -542,11 +660,45 @@ export function useConversationTranscriptVirtualizer(
     [rowKeySignature],
   )
   const getRowKey = useCallback((index: number) => rowKeys[index]!, [rowKeys])
-  const messageMetaRef = useRef(history.window?.messageMeta)
-  const runsByIdRef = useRef(runsById)
-  rowsRef.current = rows
-  messageMetaRef.current = history.window?.messageMeta
-  runsByIdRef.current = runsById
+  const requestedResponse = activeRequestedResponse(scrollModeRef.current)
+  const committedLayout = committedLayoutRef.current
+  const pendingPrependAnchor = inFlightOlderRequestRef.current
+  const activeLayoutRestoreState = activeLayoutRestore(scrollModeRef.current)
+  const renderMigrationAnchorCandidate =
+    activeLayoutRestoreState?.anchor ??
+    currentLiveAnchor(scrollModeRef.current) ??
+    (pendingPrependAnchor
+      ? {
+          rowKey: pendingPrependAnchor.rowKey ?? '',
+          messageId: pendingPrependAnchor.messageId,
+          rowIndex: -1,
+          offsetFromViewportTop: pendingPrependAnchor.offsetFromViewportTop,
+          clientTop: pendingPrependAnchor.top,
+          capturedAtScrollTop: pendingPrependAnchor.capturedAtScrollTop,
+        }
+      : undefined) ??
+    committedLayout?.anchor
+  const renderStructureChanged = hasCommittedLayoutStructureChanged(
+    committedLayout,
+    scopeKey,
+    rowKeys,
+    listOffset,
+    heightCacheRef.current.currentWidthBucket,
+  )
+  const migrationAnchorIndex =
+    (renderStructureChanged || activeLayoutRestoreState !== undefined) &&
+    !isFollowTailMode(scrollModeRef.current) &&
+    !(
+      scrollModeRef.current.kind === 'target_converge' && scrollModeRef.current.phase === 'aligning'
+    ) &&
+    !activeGapRestore(scrollModeRef.current)
+      ? findSurvivingAnchor(
+          rows,
+          rowKeys,
+          renderMigrationAnchorCandidate,
+          activeLayoutRestoreState?.neighbors ?? committedLayout?.neighbors,
+        )?.index
+      : undefined
 
   const pinnedIndexes = useMemo(
     () =>
@@ -555,6 +707,7 @@ export function useConversationTranscriptVirtualizer(
         selectionMessageIds,
         restorationMessageIds,
         focusedRowKey,
+        migrationAnchorIndex,
         activitySegments: history.window?.activitySegments,
         selectionPlan,
         selectionReport,
@@ -572,6 +725,7 @@ export function useConversationTranscriptVirtualizer(
       restorationPlan,
       restorationMessageIds,
       focusedRowKey,
+      migrationAnchorIndex,
       messageNavigation,
       dismissedNavigation,
       rows,
@@ -588,14 +742,14 @@ export function useConversationTranscriptVirtualizer(
     visible,
     warmRefreshPending: Boolean(history.warmRefreshPending),
   })
-  const requestedResponse = activeRequestedResponse(scrollModeRef.current)
+  const hasPendingMessageNavigation = Boolean(
+    messageNavigation &&
+    dismissedNavigation !== messageNavigation &&
+    !messageNavigation.plan &&
+    !isNavigationApplied(messageNavigation),
+  )
   const hasExplicitNavigation = Boolean(
-    history.window?.sourceMessageId ||
-    requestedResponse ||
-    (messageNavigation &&
-      dismissedNavigation !== messageNavigation &&
-      !messageNavigation.plan &&
-      !isNavigationApplied(messageNavigation)),
+    history.window?.sourceMessageId || requestedResponse || hasPendingMessageNavigation,
   )
   const needsInitialTailRange = Boolean(
     snapshot?.sessionId &&
@@ -604,18 +758,17 @@ export function useConversationTranscriptVirtualizer(
     !hasExplicitNavigation,
   )
 
-  const estimateRowSize = useCallback((index: number): number => {
-    const row = rowsRef.current[index]
-    if (!row) return 120
-    const cached = heightCacheRef.current.get(row.key)
-    if (cached !== undefined) return cached
-    return estimateTranscriptRowHeight(
-      row,
-      messageMetaRef.current,
-      runsByIdRef.current,
-      containerWidthRef.current,
-    )
-  }, [])
+  const messageMeta = history.window?.messageMeta
+  const estimateRowSize = useCallback(
+    (index: number): number => {
+      const row = rows[index]
+      if (!row) return 120
+      const cached = heightCacheRef.current.peek(row.key)
+      if (cached !== undefined) return cached
+      return estimateTranscriptRowHeight(row, messageMeta, runsById, containerWidthRef.current)
+    },
+    [messageMeta, rows, runsById],
+  )
 
   // oxlint-disable-next-line react/incompatible-library -- The transcript viewport owner consumes this mutable instance directly, never through memoized props.
   const virtualizer = useVirtualizer({
@@ -626,15 +779,8 @@ export function useConversationTranscriptVirtualizer(
     overscan: TRANSCRIPT_OVERSCAN,
     useFlushSync: false,
     observeElementOffset: offsetBridgeRef.current.observeElementOffset,
-    measureElement: (element, entry, instance) => {
-      instance?.getTotalSize?.()
-      const height = entry?.borderBoxSize[0]?.blockSize ?? element.getBoundingClientRect().height
-      const rowKey = element instanceof HTMLElement ? element.dataset.pactRowKey : undefined
-      if (rowKey && height > 0) {
-        heightCacheRef.current.set(rowKey, height)
-      }
-      return height
-    },
+    measureElement: (element, entry) =>
+      entry?.borderBoxSize[0]?.blockSize ?? element.getBoundingClientRect().height,
     scrollToFn: (offset, canSmooth, instance) => {
       const el = instance.scrollElement
       const maxScroll = el ? Math.max(0, el.scrollHeight - el.clientHeight) : offset
@@ -656,182 +802,162 @@ export function useConversationTranscriptVirtualizer(
           pinnedIndexes,
           CONVERSATION_WINDOW_MESSAGES,
           needsInitialTailRange,
+          { startIndex: range.startIndex, endIndex: range.endIndex },
         ),
       [needsInitialTailRange, pinnedIndexes],
     ),
   })
   const virtualizerRef = useRef(virtualizer)
-  virtualizerRef.current = virtualizer
-  diagVirtualizerRef.current = virtualizer
 
   const windowStartOrder = history.window ? conversationWindowStartOrder(history.window) : undefined
   const activePrependAnchor =
     inFlightOlderRequestRef.current ??
-    (scrollModeRef.current.kind === 'anchor_restore' &&
-    scrollModeRef.current.tx.kind === 'prepend_older'
-      ? scrollModeRef.current.tx.anchor
+    (activeLayoutRestoreState?.origin === 'prepend_older' && activeLayoutRestoreState.beforeDisplay
+      ? {
+          messageId: activeLayoutRestoreState.anchor.messageId ?? '',
+          rowKey: activeLayoutRestoreState.anchor.rowKey,
+          top: activeLayoutRestoreState.anchor.clientTop,
+          offsetFromViewportTop: activeLayoutRestoreState.expectedOffsetFromViewportTop,
+          capturedAtScrollTop: activeLayoutRestoreState.anchor.capturedAtScrollTop,
+          beforeDisplay: activeLayoutRestoreState.beforeDisplay,
+        }
       : undefined)
   const isPrependCommitting = Boolean(
     activePrependAnchor &&
     windowStartOrder &&
     compareConversationDisplayOrder(windowStartOrder, activePrependAnchor.beforeDisplay) < 0,
   )
-  const isPrependCommittingRef = useRef(isPrependCommitting)
-  isPrependCommittingRef.current = isPrependCommitting
 
-  // Synchronously migrate virtualizer.scrollOffset during render when rows shift above the reading
-  // anchor (head prepend on loadOlder or head eviction on loadNewer / live patch). Never calls setState.
-  const prevRowKeys = prevRowKeysRef.current
-  if (
-    prevRowKeys.length > 0 &&
-    rowKeys.length > 0 &&
-    prevRowKeys !== rowKeys &&
-    !isFollowTailMode(scrollModeRef.current) &&
-    !requestedResponse &&
-    !activeGapRestore(scrollModeRef.current)
-  ) {
-    const transcriptEl = transcriptRef.current
-    const liveAnchor = currentLiveAnchor(scrollModeRef.current)
-    const migration = computeTranscriptWindowSlideMigration({
-      prevRowKeys,
-      rowKeys,
-      prevRows: prevRowsRef.current,
-      rows,
-      anchor: liveAnchor,
-      prependAnchor: activePrependAnchor,
-      isPrependCommitting,
-      currentDomTop: transcriptEl?.scrollTop ?? virtualizer.scrollOffset ?? 0,
-      viewportClientHeight: transcriptEl?.clientHeight || 600,
-      containerWidth: containerWidthRef.current,
-      heightCache: heightCacheRef.current,
-      measurementsCache: virtualizer.measurementsCache,
-      itemSizeCache: virtualizer.itemSizeCache,
-      messageMeta: history.window?.messageMeta,
-      prevMessageMeta: prevMessageMetaRef.current,
-      runsById,
-      prevRunsById: prevRunsByIdRef.current,
-    })
-    if (migration) {
-      const prevOffset = virtualizer.scrollOffset ?? transcriptEl?.scrollTop ?? 0
-      offsetBridgeRef.current.syncRenderOffset(virtualizer, migration.nextScrollOffset)
-      if (migration.pendingSlide) {
-        scrollModeRef.current = createAnchorRestoreMode(
-          { kind: 'window_slide', pending: migration.pendingSlide },
-          liveAnchor,
-        )
+  const virtualRows = virtualizer.getVirtualItems()
+  const renderedTotalSize = virtualizer.getTotalSize()
+
+  // Keep commit-only refs and TanStack's item-size compensation predicate strictly out of render.
+  useLayoutEffect(() => {
+    virtualizerRef.current = virtualizer
+    diagVirtualizerRef.current = virtualizer
+    rowsRef.current = rows
+    virtualRowsRef.current = virtualRows
+    listOffsetRef.current = listOffset
+    visibleRef.current = visible
+    hasOlderHistoryRef.current = Boolean(hasOlderHistory)
+    hasNewerHistoryRef.current = hasNewerHistory
+    historyWindowRef.current = history.window
+    historyLoadingPageRef.current = historyLoadingPage
+    isPrependCommittingRef.current = isPrependCommitting
+    virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
+      const el = transcriptRef.current
+      const virtualTop = (instance.scrollOffset ?? el?.scrollTop ?? 0) + instance.scrollAdjustments
+      const hasMeasuredOnce =
+        instance.itemSizeCache.has(item.key) || heightCacheRef.current.has(String(item.key))
+      const suppression = getItemSizeSuppressionFlags(
+        scrollModeRef.current,
+        isPrependCommittingRef.current,
+      )
+      const shouldAdjust = suppressAutoCompForWidthMeasureRef.current
+        ? false
+        : shouldCompensateItemSizeChange({
+            itemStart: item.start,
+            itemEnd: item.end,
+            hasMeasuredOnce,
+            viewportTop: virtualTop,
+            activeDirection: scrollGestureRef.current.activeDirection(),
+            ...suppression,
+          })
+      if (!shouldAdjust) {
+        const ch = el?.clientHeight ?? 0
+        if (Math.abs(delta) >= 24 && item.start < virtualTop + ch) {
+          scrollDiag.recordItemResize({
+            adjusted: false,
+            index: item.index,
+            seq: rowSeqAt(item.index),
+            oldSize: item.size,
+            newSize: Math.max(0, item.size + delta),
+            delta,
+            flags: computeContextFlags({
+              hasMeasuredOnce,
+              spansViewportTop: item.start < virtualTop && item.end > virtualTop,
+              isPrependCommitting: isPrependCommittingRef.current,
+              hasOlder: hasOlderHistoryRef.current,
+              hasNewer: hasNewerHistoryRef.current,
+              loadingPage: historyLoadingPageRef.current,
+            }),
+            geometry: readDiagGeometry(el),
+          })
+        }
+        return false
       }
-      scrollDiag.recordWindowSlideRender(
-        migration.nextScrollOffset - prevOffset,
-        readDiagGeometry(transcriptEl),
-        computeContextFlags({
-          isPrependCommitting,
+      const maxScroll = el
+        ? Math.max(0, el.scrollHeight - el.clientHeight)
+        : Math.max(0, virtualTop + delta)
+      const nextVirtualTop = Math.max(0, virtualTop + delta)
+      const expectedDomTop = Math.min(nextVirtualTop, maxScroll)
+      scrollDiag.recordItemResize({
+        adjusted: true,
+        index: item.index,
+        seq: rowSeqAt(item.index),
+        oldSize: item.size,
+        newSize: Math.max(0, item.size + delta),
+        delta,
+        flags: computeContextFlags({
+          hasMeasuredOnce,
+          spansViewportTop: item.start < virtualTop && item.end > virtualTop,
+          isPrependCommitting: isPrependCommittingRef.current,
           hasOlder: hasOlderHistoryRef.current,
           hasNewer: hasNewerHistoryRef.current,
           loadingPage: historyLoadingPageRef.current,
+          clampedMaxScroll: nextVirtualTop > maxScroll + 0.5,
         }),
-      )
-    }
-  }
-  prevRowKeysRef.current = rowKeys
-  prevRowsRef.current = rows
-  prevMessageMetaRef.current = history.window?.messageMeta
-  prevRunsByIdRef.current = runsById
-
-  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta, instance) => {
-    const el = transcriptRef.current
-    const virtualTop = (instance.scrollOffset ?? el?.scrollTop ?? 0) + instance.scrollAdjustments
-    const hasMeasuredOnce = instance.itemSizeCache.has(item.key)
-    const suppression = getItemSizeSuppressionFlags(scrollModeRef.current, isPrependCommitting)
-    const shouldAdjust = shouldCompensateItemSizeChange({
-      itemStart: item.start,
-      itemEnd: item.end,
-      hasMeasuredOnce,
-      viewportTop: virtualTop,
-      activeDirection: scrollGestureRef.current.activeDirection(),
-      ...suppression,
-    })
-    if (!shouldAdjust) {
-      const ch = el?.clientHeight ?? 0
-      if (Math.abs(delta) >= 24 && item.start < virtualTop + ch) {
-        scrollDiag.recordItemResize({
-          adjusted: false,
-          index: item.index,
-          seq: rowSeqAt(item.index),
-          oldSize: item.size,
-          newSize: Math.max(0, item.size + delta),
-          delta,
-          flags: computeContextFlags({
-            hasMeasuredOnce,
-            spansViewportTop: item.start < virtualTop && item.end > virtualTop,
-            isPrependCommitting,
-            hasOlder: hasOlderHistoryRef.current,
-            hasNewer: hasNewerHistoryRef.current,
-            loadingPage: historyLoadingPageRef.current,
-          }),
-          geometry: readDiagGeometry(el),
+        geometry: readDiagGeometry(el),
+      })
+      if (el) {
+        offsetBridgeRef.current.noteItemSizeAdjustment(nextVirtualTop, maxScroll, () => {
+          const liveTranscript = transcriptRef.current
+          const liveVirtualizer = virtualizerRef.current
+          if (
+            !liveTranscript ||
+            !liveVirtualizer ||
+            isPrependCommittingRef.current ||
+            !canAutoCompensateItemSize(scrollModeRef.current, false)
+          ) {
+            offsetBridgeRef.current.cancelPendingClampReconcile()
+            return
+          }
+          const beforeTop = liveTranscript.scrollTop
+          const reconciledTop = offsetBridgeRef.current.reconcilePostBatchMaxScroll(
+            liveTranscript,
+            liveVirtualizer,
+            scrollFenceRef.current,
+          )
+          if (reconciledTop !== undefined) {
+            lastScrollTopRef.current = reconciledTop
+            scrollDiag.recordLayoutAction(
+              'layout_clamp_reconcile',
+              reconciledTop - beforeTop,
+              readDiagGeometry(liveTranscript),
+              computeContextFlags({ programmatic: true }),
+            )
+          }
         })
       }
-      return false
+      scrollFenceRef.current.mark(expectedDomTop)
+      lastScrollTopRef.current = expectedDomTop
+      return true
     }
-    const maxScroll = el
-      ? Math.max(0, el.scrollHeight - el.clientHeight)
-      : Math.max(0, virtualTop + delta)
-    const nextVirtualTop = Math.max(0, virtualTop + delta)
-    const expectedDomTop = Math.min(nextVirtualTop, maxScroll)
-    scrollDiag.recordItemResize({
-      adjusted: true,
-      index: item.index,
-      seq: rowSeqAt(item.index),
-      oldSize: item.size,
-      newSize: Math.max(0, item.size + delta),
-      delta,
-      flags: computeContextFlags({
-        hasMeasuredOnce,
-        spansViewportTop: item.start < virtualTop && item.end > virtualTop,
-        isPrependCommitting,
-        hasOlder: hasOlderHistoryRef.current,
-        hasNewer: hasNewerHistoryRef.current,
-        loadingPage: historyLoadingPageRef.current,
-        clampedMaxScroll: nextVirtualTop > maxScroll + 0.5,
-      }),
-      geometry: readDiagGeometry(el),
-    })
-    if (el) {
-      offsetBridgeRef.current.noteItemSizeAdjustment(nextVirtualTop, maxScroll, () => {
-        const liveTranscript = transcriptRef.current
-        const liveVirtualizer = virtualizerRef.current
-        if (
-          !liveTranscript ||
-          !liveVirtualizer ||
-          isPrependCommittingRef.current ||
-          scrollModeRef.current.kind !== 'reading'
-        ) {
-          offsetBridgeRef.current.cancelPendingClampReconcile()
-          return
-        }
-        const beforeTop = liveTranscript.scrollTop
-        const reconciledTop = offsetBridgeRef.current.reconcilePostBatchMaxScroll(
-          liveTranscript,
-          liveVirtualizer,
-          scrollFenceRef.current,
-        )
-        if (reconciledTop !== undefined) {
-          lastScrollTopRef.current = reconciledTop
-          scrollDiag.recordLayoutAction(
-            'layout_clamp_reconcile',
-            reconciledTop - beforeTop,
-            readDiagGeometry(liveTranscript),
-            computeContextFlags({ programmatic: true }),
-          )
-        }
-      })
-    }
-    scrollFenceRef.current.mark(expectedDomTop)
-    lastScrollTopRef.current = expectedDomTop
-    return true
-  }
-  const virtualRows = virtualizer.getVirtualItems()
-  virtualRowsRef.current = virtualRows
+  }, [
+    hasNewerHistory,
+    hasOlderHistory,
+    history.window,
+    historyLoadingPage,
+    isPrependCommitting,
+    listOffset,
+    readDiagGeometry,
+    rowSeqAt,
+    rows,
+    scrollDiag,
+    virtualRows,
+    virtualizer,
+    visible,
+  ])
 
   useLayoutEffect(() => {
     const id = snapshot?.sessionId
@@ -877,7 +1003,24 @@ export function useConversationTranscriptVirtualizer(
 
   const readLiveReadingAnchor = useCallback(
     (scrollElement: HTMLElement | null): LiveReadingAnchor | undefined =>
-      readFirstVisibleLiveReadingAnchor(scrollElement, messageListRef.current, rowsRef.current),
+      readFirstVisibleLiveReadingAnchor(
+        scrollElement,
+        messageListRef.current,
+        rowsRef.current,
+        virtualizerRef.current.measurementsCache,
+      ),
+    [],
+  )
+
+  const readLiveReadingAnchors = useCallback(
+    (scrollElement: HTMLElement | null): LiveReadingAnchor[] =>
+      readVisibleReadingAnchors(
+        scrollElement,
+        messageListRef.current,
+        rowsRef.current,
+        virtualizerRef.current.measurementsCache,
+        3,
+      ),
     [],
   )
 
@@ -894,6 +1037,33 @@ export function useConversationTranscriptVirtualizer(
       scrollFenceRef.current,
     )
   }, [])
+
+  const pinFollowTail = useCallback(
+    (element: HTMLElement | null, pinOptions?: { readonly forceInstant?: boolean }): void => {
+      if (!element || !visibleRef.current || document.hidden) return
+      const mode = scrollModeRef.current
+      if (mode.kind !== 'follow_tail') return
+      const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight)
+      if (!pinOptions?.forceInstant && mode.smoothTargetTop !== undefined) {
+        if (scrollFenceRef.current.isActive() && Math.abs(element.scrollTop - maxScroll) > 2) {
+          return
+        }
+        scrollModeRef.current = createFollowTailMode()
+      }
+      const beforeTop = element.scrollTop
+      writeScrollTop(element, element.scrollHeight)
+      if (Math.abs(element.scrollTop - beforeTop) > 1) {
+        scrollDiag.recordLayoutAction(
+          'layout_follow_tail',
+          element.scrollTop - beforeTop,
+          readDiagGeometry(element),
+          computeContextFlags({ programmatic: true }),
+        )
+      }
+      if (element.scrollHeight <= element.clientHeight + 1) settleInitialTail()
+    },
+    [readDiagGeometry, scrollDiag, settleInitialTail, writeScrollTop],
+  )
 
   const scrollToOffsetFenced = useCallback(
     (offset: number, scrollOptions?: { readonly behavior?: 'auto' | 'smooth' }): void => {
@@ -951,18 +1121,30 @@ export function useConversationTranscriptVirtualizer(
     }
   }, [retainedRowKeys])
 
-  // 100% referentially stable ref callback: never detaches/re-attaches across row updates.
+  // 100% referentially stable React 19 ref callback: registers mounted row DOM nodes for Pact's
+  // single controlled ResizeObserver and unregisters immediately on detach via cleanup return.
   const measureRow = useCallback((element: HTMLLIElement | null) => {
-    const v = virtualizerRef.current
-    if (!v) return
-    v.measureElement(element)
-    if (element) {
-      const rowKey = element.dataset.pactRowKey
-      if (rowKey) {
-        const measured = v.itemSizeCache.get(rowKey)
-        if (measured && measured > 0) {
-          heightCacheRef.current.set(rowKey, measured)
-        }
+    if (!element) return undefined
+    const rowKey = element.dataset.pactRowKey
+    if (!rowKey) return undefined
+    const map = mountedRowElementsRef.current
+    const observer = rowResizeObserverRef.current
+    const previous = map.get(rowKey)
+    if (previous && previous !== element) {
+      observer?.unobserve(previous)
+    }
+    map.set(rowKey, element)
+    if (observer) {
+      try {
+        observer.observe(element, { box: 'border-box' })
+      } catch {
+        observer.observe(element)
+      }
+    }
+    return () => {
+      rowResizeObserverRef.current?.unobserve(element)
+      if (map.get(rowKey) === element) {
+        map.delete(rowKey)
       }
     }
   }, [])
@@ -972,8 +1154,12 @@ export function useConversationTranscriptVirtualizer(
   }, [pruneMeasurements])
 
   const enterFollowTail = useCallback(
-    (stickOptions?: { readonly keepNavigation?: boolean | undefined }): void => {
-      transitionScrollMode(createFollowTailMode())
+    (stickOptions?: {
+      readonly keepNavigation?: boolean | undefined
+      readonly smoothTargetTop?: number | undefined
+    }): void => {
+      lastFollowTailPinSigRef.current = ''
+      transitionScrollMode(createFollowTailMode(stickOptions?.smoothTargetTop))
       if (!stickOptions?.keepNavigation) protectReading(undefined)
     },
     [protectReading, transitionScrollMode],
@@ -999,13 +1185,20 @@ export function useConversationTranscriptVirtualizer(
       if (
         exitOptions?.preserveCompensations &&
         current.kind === 'anchor_restore' &&
-        (current.tx.kind === 'window_slide' || current.tx.kind === 'prepend_older')
+        current.tx.kind === 'layout'
       ) {
         return
       }
-      const nextAnchor = readLiveReadingAnchor(transcriptRef.current) ?? currentLiveAnchor(current)
+      const freshAnchor = readLiveReadingAnchor(transcriptRef.current)
+      const fallbackAnchor = currentLiveAnchor(current)
+      if (freshAnchor || !fallbackAnchor) {
+        admittedScrollDriftRef.current = 0
+      }
       transitionScrollMode(
-        createReadingMode(nextAnchor, exitOptions?.suppressAboveFoldForHomeKey ?? false),
+        createReadingMode(
+          freshAnchor ?? fallbackAnchor,
+          exitOptions?.suppressAboveFoldForHomeKey ?? false,
+        ),
         { notifyRender: Boolean(activeRequestedResponse(current)) },
       )
     },
@@ -1013,11 +1206,17 @@ export function useConversationTranscriptVirtualizer(
   )
 
   onSelectionDetectedRef.current = () => {
-    // Programmatic projection highlights (focusProjectionRange) and passive non-pointer
-    // selectionchange events must only detach follow_tail and never kill target_converge or
-    // in-flight anchor restorations.
+    // Programmatic projection highlights (focusProjectionRange), passive non-pointer
+    // selectionchange events, and pointer drag-selection during an in-flight requestedResponse
+    // must never drop requestedResponse (leaving an uncancelled around IPC) or kill active
+    // anchor restorations.
+    const current = scrollModeRef.current
+    if (current.kind === 'target_converge' && current.requestedResponse) {
+      scrollGestureRef.current.clear()
+      return
+    }
     if (isProjectionHighlightOwned() || !isPointerSelectingRef.current) {
-      if (isFollowTailMode(scrollModeRef.current)) {
+      if (isFollowTailMode(current)) {
         enterReadingMode({ clearGesture: true, clearGapRestore: false })
       } else {
         scrollGestureRef.current.clear()
@@ -1036,9 +1235,10 @@ export function useConversationTranscriptVirtualizer(
   const cancelPrepend = useCallback(() => {
     const hadInFlight = Boolean(inFlightOlderRequestRef.current)
     inFlightOlderRequestRef.current = undefined
+    isPrependCommittingRef.current = false
     const current = scrollModeRef.current
-    if (current.kind === 'anchor_restore' && current.tx.kind === 'prepend_older') {
-      transitionScrollMode(createReadingMode(current.liveAnchor))
+    if (activeLayoutRestore(current)?.origin === 'prepend_older') {
+      transitionScrollMode(finishActiveLayoutRestore(current, currentLiveAnchor(current)))
     } else if (hadInFlight) {
       setRestorationMessageIds([])
     }
@@ -1107,23 +1307,6 @@ export function useConversationTranscriptVirtualizer(
     }
   }, [historyResyncToken, transitionScrollMode])
 
-  // Follow-tail live streaming / content growth pin.
-  useLayoutEffect(() => {
-    const element = transcriptRef.current
-    if (visible && scrollVersion && element && isFollowTailMode(scrollModeRef.current)) {
-      const beforeTop = element.scrollTop
-      writeScrollTop(element, element.scrollHeight)
-      if (Math.abs(element.scrollTop - beforeTop) > 1) {
-        scrollDiag.recordLayoutAction(
-          'layout_follow_tail',
-          element.scrollTop - beforeTop,
-          readDiagGeometry(element),
-          computeContextFlags({ programmatic: true }),
-        )
-      }
-    }
-  }, [scrollVersion, visible, mountedRowKeys, readDiagGeometry, scrollDiag, writeScrollTop])
-
   // Capture anchor + selection before view hides (Settings / minimization).
   useLayoutEffect(() => {
     if (wasVisibleRef.current === visible) return
@@ -1135,6 +1318,22 @@ export function useConversationTranscriptVirtualizer(
     responseNavGenerationRef.current += 1
     clearMessagePulse()
     cancelNavigation?.()
+    // If an unfinished gap_or_visibility restore is already active, pause it back to waiting phase
+    // so hidden dwell time never consumes aligning deadline budget.
+    const existingGap = activeGapRestore(scrollModeRef.current)
+    if (existingGap) {
+      scrollModeRef.current = createAnchorRestoreMode(
+        {
+          kind: 'gap_or_visibility',
+          restore: { ...existingGap, phase: 'waiting', startedAt: undefined, attempts: 0 },
+        },
+        currentLiveAnchor(scrollModeRef.current),
+      )
+      if (!readingPositionLost) {
+        protectReading(existingGap.messageId)
+      }
+      return
+    }
     const captured = captureGapVisibilityRestore({
       anchor: visibleReadingSource(),
       messages: snapshot?.messages,
@@ -1168,6 +1367,7 @@ export function useConversationTranscriptVirtualizer(
     cancelPrepend,
     protectReading,
     readDiagGeometry,
+    readingPositionLost,
     scrollDiag,
     snapshot?.messages,
     transitionScrollMode,
@@ -1175,12 +1375,32 @@ export function useConversationTranscriptVirtualizer(
     visibleReadingSource,
   ])
 
-  // Unified pre-paint measurement & AnchorRestoreTransaction executor (window_slide | prepend_older | gap_or_visibility).
+  // Single unified pre-paint layout pipeline (Step 0 ownership -> Step 1-2 two-phase row
+  // measurement -> Step 3 single-owner position convergence -> Step 4-5 committed layout snapshot).
   useLayoutEffect(() => {
     const list = messageListRef.current
     const transcript = transcriptRef.current
     const v = virtualizerRef.current
     const activeSessionId = sessionIdRef.current
+    const prevCommitted = committedLayoutRef.current
+
+    const hasLaidOutViewport =
+      transcript !== null &&
+      list !== null &&
+      transcript.getBoundingClientRect().height > 0 &&
+      (list.getBoundingClientRect().width > 0 || list.getBoundingClientRect().height > 0)
+    const liveListOffset = hasLaidOutViewport
+      ? Math.round(
+          list.getBoundingClientRect().top -
+            transcript.getBoundingClientRect().top +
+            transcript.scrollTop,
+        )
+      : listOffset
+    listOffsetRef.current = liveListOffset
+    if (Math.abs(liveListOffset - listOffset) >= 1) {
+      setListOffset(liveListOffset)
+    }
+
     if (activeSessionId && residentMessages) {
       const nextCount = residentMessages.length
       const nextOldest = residentMessages[0]?.sequence ?? -1
@@ -1212,32 +1432,14 @@ export function useConversationTranscriptVirtualizer(
         )
       }
     }
-    if (list && transcript) {
-      measureUnmeasuredListChildren(list, v, heightCacheRef.current, rows.length)
-      if (!isPrependCommitting && scrollModeRef.current.kind === 'reading') {
-        const beforeTop = transcript.scrollTop
-        const reconciledTop = offsetBridgeRef.current.reconcilePostBatchMaxScroll(
-          transcript,
-          v,
-          scrollFenceRef.current,
-        )
-        if (reconciledTop !== undefined) {
-          lastScrollTopRef.current = reconciledTop
-          scrollDiag.recordLayoutAction(
-            'layout_clamp_reconcile',
-            reconciledTop - beforeTop,
-            readDiagGeometry(transcript),
-            computeContextFlags({ programmatic: true }),
-          )
-        }
-      } else {
-        offsetBridgeRef.current.cancelPendingClampReconcile()
-      }
-    }
 
-    // Promote an in-flight loadOlder request once the older window has committed, only if we are
-    // still in reading / window_slide mode (never hijack follow_tail, gap_or_visibility, or target_converge).
+    // Step 0: Determine scroll ownership BEFORE any resizeItem runs so automatic per-item
+    // compensation never races with prepend_older, window_slide, width_change, or gap restores.
     const inFlight = inFlightOlderRequestRef.current
+    const modeAtStep0 = scrollModeRef.current
+    const isReadingOrWaitingTarget =
+      modeAtStep0.kind === 'reading' ||
+      (modeAtStep0.kind === 'target_converge' && modeAtStep0.phase === 'waiting')
     if (
       inFlight &&
       residentMessages &&
@@ -1245,171 +1447,272 @@ export function useConversationTranscriptVirtualizer(
       compareConversationDisplayOrder(windowStartOrder, inFlight.beforeDisplay) < 0
     ) {
       inFlightOlderRequestRef.current = undefined
-      const current = scrollModeRef.current
-      if (
-        current.kind === 'reading' ||
-        (current.kind === 'anchor_restore' && current.tx.kind === 'window_slide')
-      ) {
-        scrollModeRef.current = createAnchorRestoreMode(
-          { kind: 'prepend_older', anchor: inFlight },
-          currentLiveAnchor(current),
+      if (isReadingOrWaitingTarget || activeLayoutRestore(modeAtStep0) !== undefined) {
+        const existingLayout = activeLayoutRestore(modeAtStep0)
+        const latestAnchor =
+          existingLayout?.anchor ?? currentLiveAnchor(modeAtStep0) ?? prevCommitted?.anchor
+        const anchorToLock: LiveReadingAnchor = latestAnchor ?? {
+          rowKey: inFlight.rowKey ?? '',
+          messageId: inFlight.messageId,
+          rowIndex: -1,
+          offsetFromViewportTop: inFlight.offsetFromViewportTop,
+          clientTop: inFlight.top,
+          capturedAtScrollTop: inFlight.capturedAtScrollTop,
+        }
+        const baseExpectedOffset =
+          existingLayout !== undefined
+            ? existingLayout.expectedOffsetFromViewportTop
+            : anchorToLock.offsetFromViewportTop
+        const expectedOffset = baseExpectedOffset - admittedScrollDriftRef.current
+        admittedScrollDriftRef.current = 0
+        scrollModeRef.current = withActiveLayoutRestore(
+          modeAtStep0,
+          createLayoutAnchorRestore({
+            origin: 'prepend_older',
+            anchor: anchorToLock,
+            neighbors: existingLayout?.neighbors ?? prevCommitted?.neighbors,
+            expectedOffsetFromViewportTop: expectedOffset,
+            beforeDisplay: inFlight.beforeDisplay,
+          }),
+          anchorToLock,
         )
-      } else if (current.kind === 'follow_tail') {
+      } else if (modeAtStep0.kind === 'follow_tail') {
         setRestorationMessageIds([])
       }
-    }
-
-    const mode = scrollModeRef.current
-    if (mode.kind === 'anchor_restore') {
-      if (mode.tx.kind === 'window_slide') {
-        if (list && transcript) {
-          const pending = mode.tx.pending
-          const beforeTop = transcript.scrollTop
-          executeWindowSlideRestorePass({
-            pending,
-            list,
-            transcript,
-            virtualizer: v,
-            renderedVirtualRows: virtualRowsRef.current,
-            messageRefs: messageRefs.current,
-            writeScrollTop,
-            onContinuePass: (nextPending) => {
-              scrollModeRef.current = createAnchorRestoreMode(
-                { kind: 'window_slide', pending: nextPending },
-                mode.liveAnchor,
-              )
-            },
-            onFinish: () => {
-              transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcript)))
-            },
-            isCurrentPending: (candidate) =>
-              scrollModeRef.current.kind === 'anchor_restore' &&
-              scrollModeRef.current.tx.kind === 'window_slide' &&
-              scrollModeRef.current.tx.pending === candidate,
-          })
-          scrollDiag.recordLayoutAction(
-            'layout_window_slide',
-            transcript.scrollTop - beforeTop,
-            readDiagGeometry(transcript),
-            computeContextFlags({ programmatic: true }),
-          )
-        }
-        return undefined
-      }
-      if (mode.tx.kind === 'prepend_older') {
-        if (!residentMessages) return undefined
-        const anchor = mode.tx.anchor
-        const beforeTop = transcript?.scrollTop ?? 0
-        executePrependOlderRestorePass({
-          anchor,
-          latestLiveAnchor: mode.liveAnchor,
-          list,
-          transcript,
-          rows,
-          virtualizer: v,
-          renderedVirtualRows: virtualRowsRef.current,
-          messageRefs: messageRefs.current,
-          writeScrollTop,
-          scrollToIndexFenced,
-          onContinuePass: (nextAnchor) => {
-            scrollModeRef.current = createAnchorRestoreMode(
-              { kind: 'prepend_older', anchor: nextAnchor },
-              mode.liveAnchor,
-            )
-          },
-          onFinish: (captureFreshAnchor) => {
-            transitionScrollMode(
-              createReadingMode(
-                captureFreshAnchor && transcript
-                  ? readLiveReadingAnchor(transcript)
-                  : mode.liveAnchor,
-              ),
-            )
-          },
-          isCurrentAnchor: (candidate) =>
-            scrollModeRef.current.kind === 'anchor_restore' &&
-            scrollModeRef.current.tx.kind === 'prepend_older' &&
-            scrollModeRef.current.tx.anchor === candidate,
-        })
-        if (transcript) {
-          scrollDiag.recordLayoutAction(
-            'layout_prepend_older',
-            transcript.scrollTop - beforeTop,
-            readDiagGeometry(transcript),
-            computeContextFlags({ programmatic: true, isPrependCommitting }),
-          )
-        }
-        return undefined
-      }
-      if (mode.tx.kind !== 'gap_or_visibility') return undefined
-    }
-
-    const gapRestoreTarget = activeGapRestore(mode)
-    if (
-      (gapRestoreTarget || readingPositionLost) &&
-      visible &&
-      !loading &&
-      snapshot?.messages &&
-      transcript &&
-      !historyLoading &&
-      !gapRecoveryPending
-    ) {
-      scrollDiag.recordLayoutAction(
-        'layout_gap_restore',
-        undefined,
-        readDiagGeometry(transcript),
-        computeContextFlags({ programmatic: true }),
+    } else if (
+      isReadingOrWaitingTarget &&
+      activeLayoutRestore(modeAtStep0) === undefined &&
+      hasCommittedLayoutStructureChanged(
+        prevCommitted,
+        scopeKey,
+        rowKeys,
+        liveListOffset,
+        heightCacheRef.current.currentWidthBucket,
       )
-      return executeGapVisibilityRestoreEffect({
-        restore: gapRestoreTarget,
-        readingPositionLost,
-        transcript,
-        rows,
-        messageRefs: messageRefs.current,
-        isFollowTail: () => isFollowTailMode(scrollModeRef.current),
-        isStillActive: (candidate) =>
-          activeGapRestore(scrollModeRef.current) === candidate && wasVisibleRef.current,
-        isViewportCommitted,
-        clearScrollGesture,
-        clearGapRestore,
-        onStripSelection: () => {
-          const stripped = stripGapRestoreSelection(scrollModeRef.current)
-          if (stripped) {
-            scrollModeRef.current = stripped.nextMode
-            setRestorationMessageIds([stripped.restoreMessageId])
-          }
-          setSelectionMessageIds([])
-        },
-        onFallbackToLatest: (shouldLoadLatest) => {
-          historyReadDirectionRef.current = { mode: 'gap_latest' }
-          protectReading(undefined)
-          transitionScrollMode(createFollowTailMode())
-          writeScrollTop(transcript, transcript.scrollHeight)
-          if (shouldLoadLatest) void loadLatestForGap()
-        },
-        onSelectionRestored: (messageId) => {
-          setSelectionMessageIds([messageId])
-        },
-        scrollToIndexFenced,
-        writeScrollTop,
+    ) {
+      const anchorToLock = currentLiveAnchor(modeAtStep0) ?? prevCommitted?.anchor
+      if (anchorToLock) {
+        const expectedOffset = anchorToLock.offsetFromViewportTop - admittedScrollDriftRef.current
+        admittedScrollDriftRef.current = 0
+        scrollModeRef.current = withActiveLayoutRestore(
+          modeAtStep0,
+          createLayoutAnchorRestore({
+            origin:
+              prevCommitted &&
+              prevCommitted.widthBucket !== heightCacheRef.current.currentWidthBucket
+                ? 'width_change'
+                : 'window_slide',
+            anchor: anchorToLock,
+            neighbors: prevCommitted?.neighbors,
+            expectedOffsetFromViewportTop: expectedOffset,
+          }),
+          anchorToLock,
+        )
+      }
+    }
+
+    // Step 1 & 2: Two-phase (read-then-write) mounted row measurement with per-row geometry refresh.
+    if (list && transcript) {
+      syncMountedListChildrenMeasurements(list, v, heightCacheRef.current, rows.length, {
+        visible,
       })
     }
 
+    // Step 3: Single scroll-position owner convergence.
+    let effectCleanup: (() => void) | undefined
+    const mode = scrollModeRef.current
+    const followTailPinSignature = `${scopeKey}|${scrollVersion}|${visible ? 1 : 0}|${liveListOffset}|${Math.round(transcript?.clientHeight ?? 0)}|${mountedRowKeys}`
+    const layoutRestore = activeLayoutRestore(mode)
+    if (mode.kind === 'follow_tail') {
+      offsetBridgeRef.current.cancelPendingClampReconcile()
+      if (
+        visible &&
+        scrollVersion &&
+        transcript &&
+        !hasPendingMessageNavigation &&
+        !isPointerSelectingRef.current &&
+        lastFollowTailPinSigRef.current !== followTailPinSignature
+      ) {
+        lastFollowTailPinSigRef.current = followTailPinSignature
+        pinFollowTail(transcript)
+      }
+    } else if (!readingPositionLost && layoutRestore) {
+      offsetBridgeRef.current.cancelPendingClampReconcile()
+      if (transcript && rows.length > 0) {
+        const beforeTop = transcript.scrollTop
+        effectCleanup = executeLayoutAnchorRestorePass({
+          restore: layoutRestore,
+          list,
+          transcript,
+          rows,
+          rowKeys,
+          virtualizer: v,
+          renderedVirtualRows: virtualRowsRef.current,
+          committedTotalSize: renderedTotalSize,
+          messageRefs: messageRefs.current,
+          writeScrollTop,
+          onContinuePass: (nextRestore) => {
+            scrollModeRef.current = withActiveLayoutRestore(
+              scrollModeRef.current,
+              nextRestore,
+              nextRestore.anchor,
+            )
+          },
+          onFinish: (captureFreshAnchor) => {
+            admittedScrollDriftRef.current = 0
+            const curMode = scrollModeRef.current
+            const freshAnchor = captureFreshAnchor
+              ? readLiveReadingAnchor(transcript)
+              : currentLiveAnchor(curMode)
+            transitionScrollMode(finishActiveLayoutRestore(curMode, freshAnchor))
+          },
+          isCurrentRestore: (txId) =>
+            activeLayoutRestore(scrollModeRef.current)?.transactionId === txId,
+          getCurrentRestore: () => activeLayoutRestore(scrollModeRef.current),
+        })
+        scrollDiag.recordLayoutAction(
+          layoutRestore.origin === 'prepend_older' ? 'layout_prepend_older' : 'layout_window_slide',
+          transcript.scrollTop - beforeTop,
+          readDiagGeometry(transcript),
+          computeContextFlags({
+            programmatic: true,
+            isPrependCommitting: layoutRestore.origin === 'prepend_older' || isPrependCommitting,
+          }),
+        )
+      }
+    } else if (activeGapRestore(mode) || readingPositionLost) {
+      offsetBridgeRef.current.cancelPendingClampReconcile()
+      const gapRestoreTarget = activeGapRestore(mode)
+      const gapReady =
+        visible &&
+        !document.hidden &&
+        !loading &&
+        Boolean(snapshot?.messages) &&
+        Boolean(transcript) &&
+        !historyLoading &&
+        !history.warmRefreshPending &&
+        !gapRecoveryPending
+      if (gapReady && transcript) {
+        const aligningTarget =
+          gapRestoreTarget && gapRestoreTarget.phase !== 'aligning'
+            ? { ...gapRestoreTarget, phase: 'aligning' as const }
+            : gapRestoreTarget
+        if (
+          aligningTarget &&
+          aligningTarget !== gapRestoreTarget &&
+          mode.kind === 'anchor_restore'
+        ) {
+          scrollModeRef.current = createAnchorRestoreMode(
+            { kind: 'gap_or_visibility', restore: aligningTarget },
+            mode.liveAnchor,
+          )
+        }
+        scrollDiag.recordLayoutAction(
+          'layout_gap_restore',
+          undefined,
+          readDiagGeometry(transcript),
+          computeContextFlags({ programmatic: true }),
+        )
+        effectCleanup = executeGapVisibilityRestoreEffect({
+          restore: aligningTarget,
+          readingPositionLost,
+          transcript,
+          rows,
+          messageRefs: messageRefs.current,
+          isFollowTail: () => isFollowTailMode(scrollModeRef.current),
+          isStillActive: (txId) =>
+            activeGapRestore(scrollModeRef.current)?.transactionId === txId &&
+            wasVisibleRef.current,
+          isViewportCommitted,
+          clearScrollGesture,
+          clearGapRestore,
+          onStripSelection: () => {
+            const stripped = stripGapRestoreSelection(scrollModeRef.current)
+            if (stripped) {
+              scrollModeRef.current = stripped.nextMode
+              setRestorationMessageIds([stripped.restoreMessageId])
+            }
+            setSelectionMessageIds([])
+          },
+          onFallbackToLatest: (shouldLoadLatest) => {
+            historyReadDirectionRef.current = { mode: 'gap_latest' }
+            protectReading(undefined)
+            transitionScrollMode(createFollowTailMode())
+            writeScrollTop(transcript, transcript.scrollHeight)
+            if (shouldLoadLatest) void loadLatestForGap()
+          },
+          onSelectionRestored: (messageId) => {
+            setSelectionMessageIds([messageId])
+          },
+          scrollToIndexFenced,
+          writeScrollTop,
+        })
+      }
+    } else if (transcript && canAutoCompensateItemSize(mode, isPrependCommitting)) {
+      const beforeTop = transcript.scrollTop
+      const reconciledTop = offsetBridgeRef.current.reconcilePostBatchMaxScroll(
+        transcript,
+        v,
+        scrollFenceRef.current,
+      )
+      if (reconciledTop !== undefined) {
+        lastScrollTopRef.current = reconciledTop
+        scrollDiag.recordLayoutAction(
+          'layout_clamp_reconcile',
+          reconciledTop - beforeTop,
+          readDiagGeometry(transcript),
+          computeContextFlags({ programmatic: true }),
+        )
+      }
+    } else {
+      offsetBridgeRef.current.cancelPendingClampReconcile()
+    }
+
+    // Step 4 & 5: Advance committed layout snapshot & record flight diagnostics.
+    const postMode = scrollModeRef.current
+    const postLayoutRestore = activeLayoutRestore(postMode)
+    const postPrependCommitting = isPrependCommittingRef.current
     let nextReadingAnchor: LiveReadingAnchor | undefined
-    if (mode.kind === 'reading' && transcript && !isPrependCommitting) {
-      nextReadingAnchor = readLiveReadingAnchor(transcript)
-      if (nextReadingAnchor) scrollModeRef.current = { ...mode, liveAnchor: nextReadingAnchor }
+    let nextNeighbors: readonly LiveReadingAnchor[] = prevCommitted?.neighbors ?? []
+    if (postLayoutRestore) {
+      nextReadingAnchor = postLayoutRestore.anchor
+      nextNeighbors = postLayoutRestore.neighbors ?? nextNeighbors
+    } else if (
+      (postMode.kind === 'reading' ||
+        (postMode.kind === 'target_converge' && postMode.phase === 'waiting')) &&
+      transcript &&
+      !postPrependCommitting
+    ) {
+      const visibleAnchors = readLiveReadingAnchors(transcript)
+      nextReadingAnchor = visibleAnchors[0]
+      nextNeighbors = visibleAnchors
+      if (nextReadingAnchor) {
+        admittedScrollDriftRef.current = 0
+        scrollModeRef.current = { ...postMode, liveAnchor: nextReadingAnchor }
+      }
+    }
+    const isAligningTarget = postMode.kind === 'target_converge' && postMode.phase === 'aligning'
+    committedLayoutRef.current = {
+      scopeKey,
+      rowKeys,
+      listOffset: liveListOffset,
+      widthBucket: heightCacheRef.current.currentWidthBucket,
+      totalSize: renderedTotalSize,
+      anchor: isAligningTarget ? undefined : (nextReadingAnchor ?? prevCommitted?.anchor),
+      neighbors: isAligningTarget ? [] : nextNeighbors,
+      scrollTop: transcript?.scrollTop ?? 0,
+      viewportHeight: transcript?.clientHeight ?? 0,
     }
     if (transcript) {
       scrollDiag.onLayoutCommit({
-        isPrependCommitting,
+        isPrependCommitting: postPrependCommitting,
         hasNewerHistory: hasNewerHistoryRef.current,
         pointerActive: scrollGestureRef.current.hasActivePointerGesture(),
         anchor: nextReadingAnchor,
         anchorSeq: rowSeqAt(nextReadingAnchor?.rowIndex),
         virtualRows: virtualRowsRef.current,
         flags: computeContextFlags({
-          isPrependCommitting,
+          isPrependCommitting: postPrependCommitting,
           hasOlder: hasOlderHistoryRef.current,
           hasNewer: hasNewerHistoryRef.current,
           loadingPage: historyLoadingPageRef.current,
@@ -1417,26 +1720,37 @@ export function useConversationTranscriptVirtualizer(
         geometry: readDiagGeometry(transcript),
       })
     }
-    return undefined
+    return effectCleanup
   }, [
     clearGapRestore,
     clearScrollGesture,
     gapRecoveryPending,
+    hasPendingMessageNavigation,
+    history.warmRefreshPending,
     historyLoading,
     isPrependCommitting,
     isViewportCommitted,
+    listOffset,
     loadLatestForGap,
     loading,
     messageNavigation,
+    mountedRowKeys,
+    pinFollowTail,
     protectReading,
     readDiagGeometry,
     readLiveReadingAnchor,
+    readLiveReadingAnchors,
     readingPositionLost,
+    renderedTotalSize,
     residentMessages,
+    rowKeys,
     rowSeqAt,
     rows,
+    scopeKey,
     scrollDiag,
+    scrollModeRevision,
     scrollToIndexFenced,
+    scrollVersion,
     setSelectionMessageIds,
     snapshot?.messages,
     transitionScrollMode,
@@ -1530,26 +1844,107 @@ export function useConversationTranscriptVirtualizer(
     }
   }, [historyLoadingPage, hasNewerHistory, residentMessages])
 
-  // Track container width bucket changes, rounded listOffset, and follow-tail pin on resize.
+  // Single controlled ResizeObserver owning both container width-bucket invalidation
+  // (processed first, pre-empting anchor ownership before virtualizer.measure()) and mounted row resizes.
   useLayoutEffect(() => {
     const content = transcriptContentRef.current
+    const viewportEl = transcriptRef.current
     if (!content || typeof ResizeObserver === 'undefined') return undefined
     const observer = new ResizeObserver((entries) => {
+      if (!visibleRef.current || document.hidden) return
       const transcript = transcriptRef.current
       const list = messageListRef.current
-      const nextWidth = entries[0]?.contentRect.width ?? content.clientWidth
+      const v = virtualizerRef.current
+      let contentEntry: ResizeObserverEntry | undefined
+      const rowEntries: Array<{ element: HTMLElement; entry: ResizeObserverEntry }> = []
+      for (const entry of entries) {
+        if (entry.target === content) {
+          contentEntry = entry
+        } else if (entry.target === transcript) {
+          // Viewport height/width resize handled by follow_tail pin below (F7).
+        } else if (entry.target instanceof HTMLElement && entry.target.dataset.pactRowKey) {
+          rowEntries.push({ element: entry.target, entry })
+        }
+      }
+
+      const nextWidth =
+        contentEntry?.contentRect.width ??
+        (content.getBoundingClientRect().width || content.clientWidth)
+      let widthChanged = false
       if (nextWidth > 0) {
         containerWidthRef.current = nextWidth
         if (heightCacheRef.current.syncWidth(nextWidth)) {
-          virtualizerRef.current.measure()
+          widthChanged = true
+          // Pre-empt ownership BEFORE virtualizer.measure() wipes itemSizeCache so active reading
+          // (and target_converge waiting) anchors use the pre-resize baseline while existing
+          // prepend/gap/aligning/follow_tail owners are preserved untouched.
+          const currentMode = scrollModeRef.current
+          const activeWidthRestore = activeLayoutRestore(currentMode)
+          if (activeWidthRestore?.origin === 'width_change') {
+            scrollModeRef.current = withActiveLayoutRestore(
+              currentMode,
+              {
+                ...activeWidthRestore,
+                passes: 0,
+                startedAligningAt: undefined,
+              },
+              activeWidthRestore.anchor,
+            )
+          } else if (
+            (currentMode.kind === 'reading' ||
+              (currentMode.kind === 'target_converge' && currentMode.phase === 'waiting')) &&
+            activeWidthRestore === undefined &&
+            transcript
+          ) {
+            const preResizeAnchor =
+              currentLiveAnchor(currentMode) ?? committedLayoutRef.current?.anchor
+            const fallbackAnchors = preResizeAnchor ? [] : readLiveReadingAnchors(transcript)
+            const anchor = preResizeAnchor ?? fallbackAnchors[0]
+            if (anchor) {
+              const expectedOffset = anchor.offsetFromViewportTop - admittedScrollDriftRef.current
+              admittedScrollDriftRef.current = 0
+              scrollModeRef.current = withActiveLayoutRestore(
+                currentMode,
+                createLayoutAnchorRestore({
+                  origin: 'width_change',
+                  anchor,
+                  expectedOffsetFromViewportTop: expectedOffset,
+                  neighbors: committedLayoutRef.current?.neighbors.length
+                    ? committedLayoutRef.current.neighbors
+                    : fallbackAnchors,
+                }),
+                anchor,
+              )
+            }
+          }
+          suppressAutoCompForWidthMeasureRef.current = true
+          try {
+            v.measure()
+            v.getTotalSize()
+            if (list && transcript) {
+              syncMountedListChildrenMeasurements(
+                list,
+                v,
+                heightCacheRef.current,
+                rowsRef.current.length,
+                { visible: visibleRef.current },
+              )
+            }
+          } finally {
+            suppressAutoCompForWidthMeasureRef.current = false
+          }
           scrollDiag.recordLayoutAction(
             'container_resize',
             Math.round(nextWidth),
             readDiagGeometry(transcript),
           )
+          if (activeLayoutRestore(scrollModeRef.current)) {
+            bumpScrollModeRevision((rev) => rev + 1)
+          }
         }
       }
-      if (transcript && list) {
+
+      if (contentEntry && transcript && list) {
         const nextOffset = Math.round(
           list.getBoundingClientRect().top -
             transcript.getBoundingClientRect().top +
@@ -1565,14 +1960,62 @@ export function useConversationTranscriptVirtualizer(
           )
         }
       }
-      if (transcript && !document.hidden && isFollowTailMode(scrollModeRef.current)) {
-        writeScrollTop(transcript, transcript.scrollHeight)
-        if (transcript.scrollHeight <= transcript.clientHeight + 1) settleInitialTail()
+
+      if (!widthChanged && rowEntries.length > 0) {
+        syncObservedRowElementsMeasurements(
+          rowEntries,
+          v,
+          heightCacheRef.current,
+          rowsRef.current.length,
+          { visible: visibleRef.current },
+        )
+        if (
+          transcript &&
+          canAutoCompensateItemSize(scrollModeRef.current, isPrependCommittingRef.current)
+        ) {
+          const beforeTop = transcript.scrollTop
+          const reconciledTop = offsetBridgeRef.current.reconcilePostBatchMaxScroll(
+            transcript,
+            v,
+            scrollFenceRef.current,
+          )
+          if (reconciledTop !== undefined) {
+            lastScrollTopRef.current = reconciledTop
+            scrollDiag.recordLayoutAction(
+              'layout_clamp_reconcile',
+              reconciledTop - beforeTop,
+              readDiagGeometry(transcript),
+              computeContextFlags({ programmatic: true }),
+            )
+          }
+        }
+      }
+
+      if (transcript && isFollowTailMode(scrollModeRef.current) && !isPointerSelectingRef.current) {
+        pinFollowTail(transcript)
       }
     })
+    rowResizeObserverRef.current = observer
     observer.observe(content)
-    return () => observer.disconnect()
-  }, [readDiagGeometry, scrollDiag, settleInitialTail, writeScrollTop])
+    if (viewportEl && viewportEl !== content) {
+      observer.observe(viewportEl)
+    }
+    for (const mounted of mountedRowElementsRef.current.values()) {
+      if (mounted.isConnected) {
+        try {
+          observer.observe(mounted, { box: 'border-box' })
+        } catch {
+          observer.observe(mounted)
+        }
+      }
+    }
+    return () => {
+      if (rowResizeObserverRef.current === observer) {
+        rowResizeObserverRef.current = null
+      }
+      observer.disconnect()
+    }
+  }, [pinFollowTail, readDiagGeometry, readLiveReadingAnchors, scrollDiag])
 
   const currentGapRestore = activeGapRestore(scrollModeRef.current)
   const gapRestoreReveal = currentGapRestore
@@ -1670,10 +2113,13 @@ export function useConversationTranscriptVirtualizer(
       { notifyRender: Boolean(activeRequestedResponse(current)) },
     )
     const matchingRow = rowsRef.current.find((row) => row.message?.id === firstVisible.id)
+    const elementTop = element.getBoundingClientRect().top
+    const viewportTop = transcript ? transcript.getBoundingClientRect().top : 0
     const anchorToken: PrependOlderAnchor = {
       messageId: firstVisible.id,
       rowKey: matchingRow?.key,
-      top: element.getBoundingClientRect().top,
+      top: elementTop,
+      offsetFromViewportTop: elementTop - viewportTop,
       capturedAtScrollTop: transcript?.scrollTop ?? 0,
       beforeDisplay: startOrder,
     }
@@ -1830,17 +2276,42 @@ export function useConversationTranscriptVirtualizer(
     scrollDiag,
   ])
 
+  const interruptRequestedNavigationForUserScroll = useCallback((): void => {
+    const current = scrollModeRef.current
+    if (current.kind === 'target_converge') {
+      responseNavGenerationRef.current += 1
+      if (current.phase === 'waiting' && current.requestedResponse?.id) {
+        cancelNavigation?.({ targetMessageId: current.requestedResponse.id })
+      }
+      setRestorationMessageIds([])
+      transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcriptRef.current)), {
+        notifyRender: Boolean(current.requestedResponse),
+      })
+      return
+    }
+    if (current.kind === 'follow_tail' && current.smoothTargetTop !== undefined) {
+      scrollModeRef.current = createFollowTailMode()
+    }
+  }, [cancelNavigation, readLiveReadingAnchor, transitionScrollMode])
+
   const scrollToBottom = useCallback((): void => {
     const transcript = transcriptRef.current
     if (!transcript) return
     scrollDiag.noteExplicitJump(700)
+    if (!messageNavigation?.plan) {
+      if (hasPendingMessageNavigation && messageNavigation?.messageId) {
+        cancelNavigation?.({ targetMessageId: messageNavigation.messageId })
+      }
+      dismissCommentNavigation()
+    }
+    interruptRequestedNavigationForUserScroll()
     settleInitialTail()
     scrollGestureRef.current.clear()
-    enterFollowTail()
-    offsetBridgeRef.current.notifyAuthoritativeOffset(virtualizerRef.current, transcript.scrollTop)
     const targetTop = Math.max(0, transcript.scrollHeight - transcript.clientHeight)
+    offsetBridgeRef.current.notifyAuthoritativeOffset(virtualizerRef.current, transcript.scrollTop)
     if (typeof transcript.scrollTo === 'function') {
       try {
+        enterFollowTail({ smoothTargetTop: targetTop })
         scrollFenceRef.current.markSmooth(transcript.scrollTop, targetTop)
         transcript.scrollTo({ top: targetTop, behavior: 'smooth' })
         return
@@ -1848,8 +2319,20 @@ export function useConversationTranscriptVirtualizer(
         // Fallback below for environments without ScrollToOptions support.
       }
     }
+    enterFollowTail()
     writeScrollTop(transcript, targetTop)
-  }, [enterFollowTail, scrollDiag, settleInitialTail, writeScrollTop])
+  }, [
+    cancelNavigation,
+    dismissCommentNavigation,
+    enterFollowTail,
+    hasPendingMessageNavigation,
+    interruptRequestedNavigationForUserScroll,
+    messageNavigation?.messageId,
+    messageNavigation?.plan,
+    scrollDiag,
+    settleInitialTail,
+    writeScrollTop,
+  ])
 
   const maybePrefetchHistory = useCallback(
     (element: HTMLElement, direction: 'older' | 'newer' | 'either'): void => {
@@ -1905,8 +2388,9 @@ export function useConversationTranscriptVirtualizer(
   }, [virtualRows, historyLoadingPage, maybePrefetchHistory])
 
   const beginDetailRead = useCallback((): void => {
+    interruptRequestedNavigationForUserScroll()
     enterReadingMode({ clearGesture: true })
-  }, [enterReadingMode])
+  }, [enterReadingMode, interruptRequestedNavigationForUserScroll])
 
   const handleInputHeightDelta = useCallback(
     (delta: number): void => {
@@ -1922,9 +2406,9 @@ export function useConversationTranscriptVirtualizer(
       }
       const transcript = transcriptRef.current
       if (!transcript || !Number.isFinite(delta) || Math.abs(delta) <= 0.5) return
-      writeScrollTop(transcript, Math.max(0, transcript.scrollHeight - transcript.clientHeight))
+      pinFollowTail(transcript)
     },
-    [hasProtectedSelection, visible, writeScrollTop],
+    [hasProtectedSelection, pinFollowTail, visible],
   )
 
   const resetScrollForSubmit = useCallback((): void => {
@@ -1990,11 +2474,7 @@ export function useConversationTranscriptVirtualizer(
         if (event.button === 0) isPointerSelectingRef.current = true
         return
       }
-      if (current.kind === 'target_converge') {
-        transitionScrollMode(createReadingMode(readLiveReadingAnchor(transcriptRef.current)), {
-          notifyRender: Boolean(current.requestedResponse),
-        })
-      }
+      interruptRequestedNavigationForUserScroll()
       cancelPrepend()
       clearGapRestore()
       scrollFenceRef.current.clear()
@@ -2002,6 +2482,7 @@ export function useConversationTranscriptVirtualizer(
     [
       cancelPrepend,
       clearGapRestore,
+      interruptRequestedNavigationForUserScroll,
       readDiagGeometry,
       readLiveReadingAnchor,
       scrollDiag,
@@ -2021,6 +2502,7 @@ export function useConversationTranscriptVirtualizer(
       }
       settleInitialTail()
       scrollFenceRef.current.clear()
+      interruptRequestedNavigationForUserScroll()
       scrollDiag.recordWheel(
         event.deltaY,
         event.deltaMode,
@@ -2033,7 +2515,7 @@ export function useConversationTranscriptVirtualizer(
         maybePrefetchHistory(transcript, 'older')
       } else if (event.deltaY > 0) {
         const current = scrollModeRef.current
-        if (current.kind === 'target_converge' || activeGapRestore(current)) {
+        if (activeGapRestore(current)) {
           enterReadingMode()
         } else if (current.kind === 'reading' && current.suppressAboveFoldForHomeKey) {
           scrollModeRef.current = { ...current, suppressAboveFoldForHomeKey: false }
@@ -2042,7 +2524,14 @@ export function useConversationTranscriptVirtualizer(
         maybePrefetchHistory(transcript, 'newer')
       }
     },
-    [enterReadingMode, maybePrefetchHistory, readDiagGeometry, scrollDiag, settleInitialTail],
+    [
+      enterReadingMode,
+      interruptRequestedNavigationForUserScroll,
+      maybePrefetchHistory,
+      readDiagGeometry,
+      scrollDiag,
+      settleInitialTail,
+    ],
   )
 
   const handleTranscriptKeyDown = useCallback(
@@ -2059,6 +2548,7 @@ export function useConversationTranscriptVirtualizer(
         void loadLatest()
         return
       }
+      interruptRequestedNavigationForUserScroll()
       if (keyDir === 'older') {
         enterReadingMode(
           event.key === 'Home'
@@ -2067,7 +2557,7 @@ export function useConversationTranscriptVirtualizer(
         )
       } else {
         const current = scrollModeRef.current
-        if (current.kind === 'target_converge' || activeGapRestore(current)) {
+        if (activeGapRestore(current)) {
           enterReadingMode()
         } else if (current.kind === 'reading' && current.suppressAboveFoldForHomeKey) {
           scrollModeRef.current = { ...current, suppressAboveFoldForHomeKey: false }
@@ -2079,6 +2569,7 @@ export function useConversationTranscriptVirtualizer(
     [
       enterReadingMode,
       hasNewerHistory,
+      interruptRequestedNavigationForUserScroll,
       loadLatest,
       maybePrefetchHistory,
       readDiagGeometry,
@@ -2118,6 +2609,12 @@ export function useConversationTranscriptVirtualizer(
         } else if (scrollingDown && scrollGestureRef.current.admitScroll('newer')) {
           admittedDirection = 'newer'
           if (!hasNewerHistory && distanceFromBottom <= TRANSCRIPT_BOTTOM_STICK_EPSILON_PX) {
+            if (!messageNavigation?.plan) {
+              if (hasPendingMessageNavigation && messageNavigation?.messageId) {
+                cancelNavigation?.({ targetMessageId: messageNavigation.messageId })
+              }
+              dismissCommentNavigation()
+            }
             enterFollowTail()
           } else {
             const current = scrollModeRef.current
@@ -2154,10 +2651,40 @@ export function useConversationTranscriptVirtualizer(
       setNearLoadingEdge((prev) => (prev === nextEdge ? prev : nextEdge))
 
       const mode = scrollModeRef.current
+      const currentLayoutRestore = activeLayoutRestore(mode)
       let nextAnchor: LiveReadingAnchor | undefined
-      if (mode.kind === 'reading') {
+      if (currentLayoutRestore) {
+        if (!isProgrammatic && admittedDirection !== undefined) {
+          scrollModeRef.current = withActiveLayoutRestore(
+            mode,
+            {
+              ...currentLayoutRestore,
+              expectedOffsetFromViewportTop:
+                currentLayoutRestore.expectedOffsetFromViewportTop - (currentTop - prevTop),
+            },
+            currentLiveAnchor(mode),
+          )
+        }
+      } else if (
+        mode.kind === 'reading' ||
+        (mode.kind === 'target_converge' && mode.phase === 'waiting')
+      ) {
         nextAnchor = readLiveReadingAnchor(element)
-        if (nextAnchor) scrollModeRef.current = { ...mode, liveAnchor: nextAnchor }
+        if (nextAnchor) {
+          admittedScrollDriftRef.current = 0
+          scrollModeRef.current = { ...mode, liveAnchor: nextAnchor }
+        } else if (!isProgrammatic && admittedDirection !== undefined) {
+          admittedScrollDriftRef.current += currentTop - prevTop
+        }
+      } else if (mode.kind === 'follow_tail' && mode.smoothTargetTop !== undefined) {
+        if (Math.abs(distanceFromBottom) <= 2) {
+          scrollModeRef.current = createFollowTailMode()
+        } else if (isProgrammatic && !scrollFenceRef.current.isActive()) {
+          // Smooth scroll arrived at its initial targetTop while maxScroll grew mid-flight;
+          // complete the remaining bottom delta cleanly so follow_tail never strands above tail.
+          scrollModeRef.current = createFollowTailMode()
+          pinFollowTail(element, { forceInstant: true })
+        }
       }
       scrollDiag.onScroll({
         prevTop,
@@ -2180,13 +2707,19 @@ export function useConversationTranscriptVirtualizer(
       syncActiveTimelineAnchor(element)
     },
     [
+      cancelNavigation,
       clearOffscreenOrdinarySelection,
+      dismissCommentNavigation,
       enterFollowTail,
       enterReadingMode,
       hasNewerHistory,
       hasOlderHistory,
+      hasPendingMessageNavigation,
       hasProtectedSelection,
       maybePrefetchHistory,
+      messageNavigation?.messageId,
+      messageNavigation?.plan,
+      pinFollowTail,
       protectReading,
       readDiagGeometry,
       readLiveReadingAnchor,

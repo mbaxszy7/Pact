@@ -32,6 +32,7 @@ import {
   hasDecisionAnswers,
   sameDecision,
   shouldClearComposerAfterAck,
+  type CancelNavigationOptions,
   type CommentDraftSaveOutcome,
   type ComposerConversationAttachmentDraft,
   type ComposerTerminalAttachmentDraft,
@@ -53,6 +54,7 @@ export {
   hasDecisionAnswers,
   sameDecision,
   shouldClearComposerAfterAck,
+  type CancelNavigationOptions,
   type CommentDraftSaveOutcome,
   type ComposerConversationAttachmentDraft,
   type ComposerTerminalAttachmentDraft,
@@ -482,7 +484,7 @@ export function useConversation(
     [projection],
   )
   const cancelNavigation = useCallback(
-    (options?: { readonly clearReading?: boolean }): void => projection.cancelNavigation(options),
+    (options?: CancelNavigationOptions): void => projection.cancelNavigation(options),
     [projection],
   )
   const recoverFromGap = useCallback(
@@ -604,6 +606,10 @@ export function useConversation(
       },
       window: visibleWindow,
       loadingPage: Boolean(visibleWindow && projectionSnapshot.loadingPage),
+      explicitAroundTargetId: visibleWindow ? projectionSnapshot.explicitAroundTargetId : undefined,
+      failedExplicitAroundTargetId: visibleWindow
+        ? projectionSnapshot.failedExplicitAroundTargetId
+        : undefined,
       gapRecoveryPending: Boolean(visibleWindow && projectionSnapshot.gapRecoveryPending),
       loadingActivityKey: visibleWindow ? projectionSnapshot.loadingActivityKey : undefined,
       draftLimitExceeded: Boolean(visibleWindow && projectionSnapshot.draftLimitExceeded),
