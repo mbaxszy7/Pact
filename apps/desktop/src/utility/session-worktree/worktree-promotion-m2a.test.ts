@@ -356,11 +356,11 @@ describe('Module 2A: Post-Q&A Main -> Worktree promotion & workspace_generation 
     )
     expect(await readFile(join(f.gitRepo, 'src/app.ts'), 'utf8')).toBe('export const version = 2\n')
 
-    // 8. Promoted worktree session is now locked ('locked_in_worktree') and cannot switch again
+    // 8. Promoted worktree session can now exit back to Main ('exit_to_main'), but bare main switch without explicit exitAction is rejected
     const postOverview = await f.manager.listProjectWorktrees(f.projectId, rootSessionId)
     expect(postOverview.ok).toBe(true)
     if (!postOverview.ok) return
-    expect(postOverview.value.workspaceTransitionAvailability).toBe('locked_in_worktree')
+    expect(postOverview.value.workspaceTransitionAvailability).toBe('exit_to_main')
 
     const secondSwitch = await f.manager.bindSessionWorktree({
       sessionId: rootSessionId,

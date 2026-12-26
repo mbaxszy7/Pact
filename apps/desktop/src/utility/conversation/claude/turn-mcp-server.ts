@@ -27,6 +27,7 @@ import {
   collaborationReviewClaudeInputSchema,
   collaborationSourceAnyReadSchema,
   enterWorktreeToolInputShape,
+  exitWorktreeToolInputShape,
   createSessionToolInputShape,
   delegateRoleInputSchema,
   delegateRoleInputShape,
@@ -51,7 +52,14 @@ import {
   collaborationPlanRetentionReceiptText,
   collaborationSourceToolDescription,
 } from '../collaboration-prompt'
-import { canUseWorktree, enterWorktreeTool, invokeEnterWorktree } from '../enter-worktree-mcp'
+import {
+  canUseWorktree,
+  enterWorktreeTool,
+  invokeEnterWorktree,
+  canUseExitWorktree,
+  exitWorktreeTool,
+  invokeExitWorktree,
+} from '../enter-worktree-mcp'
 import {
   readFrozenSourceTool,
   reportSourceFailure,
@@ -90,6 +98,7 @@ export interface ClaudeTurnMcpServerParams {
   readonly leadReadOnly?: boolean | undefined
   readonly delegateRoleAllowed: boolean
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
+  readonly sessionControlExitWorktreeAllowed?: boolean | undefined
   readonly sessionControlReadAllowed?: boolean | undefined
   readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
@@ -1075,6 +1084,36 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
                 )
               },
               { annotations: enterWorktreeTool.annotations, alwaysLoad: true },
+            ),
+          ]
+        : []),
+      ...(isMainLeadRoot &&
+      !workflow &&
+      !authorization &&
+      params.sessionControlExitWorktreeAllowed &&
+      !leadReadOnly &&
+      canUseExitWorktree(input.host?.sessionControl) &&
+      consumeAdmittedSessionControlCall
+        ? [
+            tool(
+              exitWorktreeTool.name,
+              exitWorktreeTool.description,
+              exitWorktreeToolInputShape,
+              async (raw, extra) => {
+                const turn = currentInput()
+                const callId = extractClaudeToolUseId(extra)
+                const admitted =
+                  !isRetired() && leadRoot(turn) && !turn.isSideChat
+                    ? consumeAdmittedSessionControlCall(callId, 'exit_worktree', raw)
+                    : undefined
+                return invokeExitWorktree(
+                  turn.host?.sessionControl,
+                  raw,
+                  admitted ? `claude:${admitted}` : undefined,
+                  mergeSessionControlSignal(extra),
+                )
+              },
+              { annotations: exitWorktreeTool.annotations, alwaysLoad: true },
             ),
           ]
         : []),

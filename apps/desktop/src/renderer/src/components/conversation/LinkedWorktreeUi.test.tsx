@@ -436,4 +436,53 @@ describe('Phase 3 Linked Worktree & Child Approval UI', () => {
     expect(view.getByText('· 3 changes carried over')).toBeTruthy()
     expect(view.queryByText('Open session')).toBeNull()
   })
+
+  it('renders inline exit_worktree receipt collapsed by default with zero status badge and expands cleanly', () => {
+    const exitWorktreeAction: SessionControlActionSummary = {
+      id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      sourceSessionId: '22222222-2222-4222-8222-222222222222',
+      sourceRunId: '33333333-3333-4333-8333-333333333333',
+      sourceMessageId: null,
+      kind: 'exit_worktree',
+      status: 'completed',
+      targetProjectId: '55555555-5555-4555-8555-555555555555',
+      targetProjectName: 'Pact Core',
+      targetSessionId: null,
+      targetSessionTitle: 'feature/worktree-handoff',
+      crossProject: false,
+      summary: {
+        worktreeId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        worktreeAttached: false,
+        worktreeBranch: 'pact/wt-20261226-8fe2f4',
+        worktreeBaseRef: 'feature/worktree-handoff',
+        mainBranch: 'feature/worktree-handoff',
+        worktreeExitDisposition: 'removed',
+        promotionSource: 'user',
+      },
+      hopDepth: 0,
+      deliveredMessageId: null,
+      createdAt: '2026-12-26T00:00:00.000Z',
+    }
+
+    const view = render(
+      <LocaleProvider>
+        <SessionControlReceiptList actions={[exitWorktreeAction]} />
+      </LocaleProvider>,
+    )
+
+    expect(view.getByText('Switched back to Main')).toBeTruthy()
+    expect(view.getByText('feature/worktree-handoff')).toBeTruthy()
+    expect(view.getByText('Worktree folder removed · from pact/wt-20261226-8fe2f4')).toBeTruthy()
+    // Collapsed by default and zero status badge
+    expect(
+      view.queryByText('Conversation context carries over automatically to the Main directory.'),
+    ).toBeNull()
+    expect(view.queryByText(/auto-continued|已自动续跑/i)).toBeNull()
+
+    fireEvent.click(view.getByText('Switched back to Main'))
+    expect(
+      view.getByText('Conversation context carries over automatically to the Main directory.'),
+    ).toBeTruthy()
+    expect(view.getByText('Worktree · pact/wt-20261226-8fe2f4')).toBeTruthy()
+  })
 })

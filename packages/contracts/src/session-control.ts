@@ -18,6 +18,8 @@ import {
   targetHostKeySchema,
 } from './runtime-and-sessions.js'
 import {
+  SESSION_WORKTREE_BRANCH_LIMIT,
+  sessionWorktreeExitInspectionSchema,
   sessionWorktreeArchiveDispositionSchema,
   sessionWorktreeMainInspectionSchema,
   workspaceArchiveWorktreeInfoSchema,
@@ -80,6 +82,7 @@ export type SessionControlSideChatToolName = (typeof SESSION_CONTROL_SIDE_CHAT_T
 
 export const SESSION_CONTROL_WRITE_TOOL_NAMES = [
   'enter_worktree',
+  'exit_worktree',
   'create_session',
   'send_session_message',
   'organize_session',
@@ -246,6 +249,39 @@ export const enterWorktreeToolResultSchema = z.discriminatedUnion('status', [
   }),
 ])
 export type EnterWorktreeToolResult = z.infer<typeof enterWorktreeToolResultSchema>
+
+export const exitWorktreeToolInputShape = {
+  action: z.enum(['auto', 'keep', 'remove']).optional(),
+  discard_changes: z.boolean().optional(),
+  summary: z.string().trim().min(1).max(240).optional(),
+}
+export const exitWorktreeToolInputSchema = z.strictObject(exitWorktreeToolInputShape)
+export type ExitWorktreeToolInput = z.infer<typeof exitWorktreeToolInputSchema>
+
+export const exitWorktreeToolResultSchema = z.discriminatedUnion('status', [
+  sessionWorktreeExitInspectionSchema
+    .pick({
+      dirtyFileCount: true,
+      aheadCommitCount: true,
+      mergedIntoBase: true,
+      statusUnavailableReason: true,
+    })
+    .extend({
+      ok: z.literal(true),
+      status: z.literal('confirmation_required'),
+      instruction: z.string().min(1).max(1024),
+    }),
+  z.strictObject({
+    ok: z.literal(true),
+    status: z.literal('scheduled'),
+    operationId: z.uuid(),
+    exitAction: z.enum(['keep', 'remove']),
+    discardChanges: z.boolean(),
+    mainBranch: sessionWorktreeExitInspectionSchema.shape.mainBranch,
+    instruction: z.string().min(1).max(1024),
+  }),
+])
+export type ExitWorktreeToolResult = z.infer<typeof exitWorktreeToolResultSchema>
 
 export const listSessionsToolInputShape = {
   projectId: z.uuid().optional(),
@@ -666,6 +702,7 @@ export const sessionControlActionKindSchema = z.enum([
   'send_session_message',
   'organize_session',
   'enter_worktree',
+  'exit_worktree',
 ])
 export type SessionControlActionKind = z.infer<typeof sessionControlActionKindSchema>
 
@@ -679,6 +716,8 @@ export const sessionControlActionSummaryPayloadSchema = z.strictObject({
   worktreeBranch: z.string().max(255).nullable().optional(),
   worktreeId: z.uuid().optional(),
   worktreeBaseRef: z.string().max(255).nullable().optional(),
+  mainBranch: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT).nullable().optional(),
+  worktreeExitDisposition: z.enum(['kept', 'removed']).optional(),
   copiedDirtyFileCount: z.number().int().nonnegative().optional(),
   promotionSource: z.enum(['user', 'agent']).optional(),
   permissionMode: sessionPermissionModeSchema.optional(),
@@ -766,7 +805,7 @@ export type LeadHandoffState = z.infer<typeof leadHandoffStateSchema>
 export const leadHandoffProposalSchema = z
   .strictObject({
     id: z.uuid(),
-    actionKind: sessionControlActionKindSchema.exclude(['enter_worktree']),
+    actionKind: sessionControlActionKindSchema.exclude(['enter_worktree', 'exit_worktree']),
     targetLabel: z.string().trim().min(1).max(200),
     draftInstruction: z.string().trim().min(1).max(2_400),
     targetSessionId: z.uuid().optional(),
@@ -786,7 +825,7 @@ export const leadHandoffProposalSchema = z
 export type LeadHandoffProposal = z.infer<typeof leadHandoffProposalSchema>
 
 export const proposeLeadSessionActionToolInputShape = {
-  actionKind: sessionControlActionKindSchema.exclude(['enter_worktree']),
+  actionKind: sessionControlActionKindSchema.exclude(['enter_worktree', 'exit_worktree']),
   targetLabel: z.string().trim().min(1).max(200),
   draftInstruction: z.string().trim().min(1).max(2_400),
   targetSessionId: z.uuid().optional(),

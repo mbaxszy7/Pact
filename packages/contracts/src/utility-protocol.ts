@@ -387,7 +387,9 @@ import {
   projectWorktreeListInputSchema,
   projectWorktreeOverviewSchema,
   sessionWorktreeInspectMainInputSchema,
+  sessionWorktreeInspectExitInputSchema,
   sessionWorktreeMainInspectionSchema,
+  sessionWorktreeExitInspectionSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
   worktreeCommitInputSchema,
@@ -402,7 +404,9 @@ import {
   type ProjectWorktreeOverview,
   type SessionWorktreeArchiveDisposition,
   type SessionWorktreeInspectMainInput,
+  type SessionWorktreeInspectExitInput,
   type SessionWorktreeMainInspection,
+  type SessionWorktreeExitInspection,
   type SessionWorktreeBindInput,
   type SessionWorktreeRecreateInput,
   type WorktreeCommitInput,
@@ -1131,6 +1135,11 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: sessionWorktreeInspectMainInputSchema,
   }),
   z.strictObject({
+    type: z.literal('session-worktree.inspect-exit.request'),
+    requestId: z.string().uuid(),
+    input: sessionWorktreeInspectExitInputSchema,
+  }),
+  z.strictObject({
     type: z.literal('session-worktree.bind.request'),
     requestId: z.string().uuid(),
     input: sessionWorktreeBindInputSchema,
@@ -1680,6 +1689,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(sessionWorktreeMainInspectionSchema),
   }),
   z.strictObject({
+    type: z.literal('session-worktree.inspect-exit.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionWorktreeExitInspectionSchema),
+  }),
+  z.strictObject({
     type: z.literal('session-worktree.bind.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionWorktreeMutationResultSchema),
@@ -2086,6 +2100,9 @@ export interface DesktopBridge {
   inspectMainForWorktreePromotion?(
     input: SessionWorktreeInspectMainInput,
   ): Promise<RpcResult<SessionWorktreeMainInspection>>
+  inspectWorktreeForExit?(
+    input: SessionWorktreeInspectExitInput,
+  ): Promise<RpcResult<SessionWorktreeExitInspection>>
   bindSessionWorktree?(
     input: SessionWorktreeBindInput,
   ): Promise<RpcResult<SessionWorktreeMutationResult>>

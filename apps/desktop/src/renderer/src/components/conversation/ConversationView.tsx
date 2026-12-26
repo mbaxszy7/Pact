@@ -6,7 +6,7 @@ import type {
   CollaborationSession,
   RuntimeAgentId,
   SessionCatalogChange,
-  SessionCreateWorktreeInput,
+  SessionBindWorktreeTarget,
   SessionLeadModelSaveInput,
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
@@ -246,7 +246,7 @@ export interface ConversationViewProps {
   onBindWorktree?:
     | ((
         sessionId: string,
-        target: SessionCreateWorktreeInput,
+        target: SessionBindWorktreeTarget,
         options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
       ) => Promise<boolean>)
     | undefined
@@ -256,6 +256,8 @@ export interface ConversationViewProps {
   worktreeDelivery?:
     | {
         status?: import('@pact/contracts').WorktreeDeliveryStatus | undefined
+        loading?: boolean | undefined
+        error?: string | undefined
         onRefresh?: (() => Promise<unknown>) | undefined
         onOpenModal: (
           mode: import('../project-file/WorktreeDeliveryBar').WorktreeDeliveryModalMode,

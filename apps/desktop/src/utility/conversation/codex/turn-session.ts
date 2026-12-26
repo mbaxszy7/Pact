@@ -131,6 +131,7 @@ export function codexSessionControlMask(
     | Pick<
         import('@pact/agent-runtime').RunSessionControlPort,
         | 'canEnterWorktree'
+        | 'canExitWorktree'
         | 'canCreateOrMessage'
         | 'canOrganize'
         | 'canProposeLeadHandoff'
@@ -148,6 +149,7 @@ export function codexSessionControlMask(
     scPort?.canOrganize && lead && !isSideChat ? '1' : '0',
     scPort?.canProposeLeadHandoff && !lead && !isSideChat ? '1' : '0',
     scPort?.canReadParentSession && isSideChat && root ? '1' : '0',
+    scPort?.canExitWorktree && lead && !isSideChat && root ? '1' : '0',
   ].join('')
 }
 // The loaded catalog can serve a narrower caller. Each invocation still checks its live grant.

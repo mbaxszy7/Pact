@@ -1075,11 +1075,17 @@ export const worktreePromotionOperations = sqliteTable(
       .notNull()
       .references(() => agentRuns.id, { onDelete: 'cascade' }),
     expectedWorkspaceGeneration: integer('expected_workspace_generation').notNull(),
-    branchSlug: text('branch_slug').notNull(),
+    operationKind: text('operation_kind', { enum: ['enter', 'exit'] })
+      .notNull()
+      .default('enter'),
+    sourceWorktreeId: text('source_worktree_id'),
+    exitAction: text('exit_action', { enum: ['keep', 'remove'] }),
+    discardChanges: integer('discard_changes', { mode: 'boolean' }).notNull().default(false),
+    branchSlug: text('branch_slug'),
     resolvedBranchName: text('resolved_branch_name'),
     baseRef: text('base_ref'),
-    requestedDirtyMode: text('requested_dirty_mode', { enum: ['auto', 'clean', 'copy'] }).notNull(),
-    dirtyMode: text('dirty_mode', { enum: ['clean', 'copy'] }).notNull(),
+    requestedDirtyMode: text('requested_dirty_mode', { enum: ['auto', 'clean', 'copy'] }),
+    dirtyMode: text('dirty_mode', { enum: ['clean', 'copy'] }),
     expectedMainHeadOid: text('expected_main_head_oid'),
     inspectionFingerprint: text('inspection_fingerprint'),
     summary: text('summary'),
@@ -1098,11 +1104,13 @@ export const worktreePromotionOperations = sqliteTable(
     uniqueIndex('worktree_promotions_active_unique')
       .on(t.sessionId)
       .where(sql`${t.status} IN ('pending_cutover','promoting','promoted')`),
+    check('worktree_promotions_kind_check', sql.raw("operation_kind IN ('enter','exit')")),
     check(
-      'worktree_promotions_requested_mode_check',
-      sql.raw("requested_dirty_mode IN ('auto','clean','copy')"),
+      'worktree_promotions_target_check',
+      sql.raw(
+        "(operation_kind = 'enter' AND branch_slug IS NOT NULL AND requested_dirty_mode IS NOT NULL AND requested_dirty_mode IN ('auto','clean','copy') AND dirty_mode IS NOT NULL AND dirty_mode IN ('clean','copy') AND source_worktree_id IS NULL AND exit_action IS NULL AND discard_changes = 0) OR (operation_kind = 'exit' AND source_worktree_id IS NOT NULL AND exit_action IS NOT NULL AND exit_action IN ('keep','remove') AND (discard_changes = 0 OR (exit_action = 'remove' AND discard_changes = 1)))",
+      ),
     ),
-    check('worktree_promotions_mode_check', sql.raw("dirty_mode IN ('clean','copy')")),
     check(
       'worktree_promotions_status_check',
       sql.raw(
@@ -1125,7 +1133,13 @@ export const sessionControlActions = sqliteTable(
     }),
     nativeCallId: text('native_call_id').notNull(),
     kind: text('kind', {
-      enum: ['create_session', 'send_session_message', 'organize_session', 'enter_worktree'],
+      enum: [
+        'create_session',
+        'send_session_message',
+        'organize_session',
+        'enter_worktree',
+        'exit_worktree',
+      ],
     }).notNull(),
     status: text('status', { enum: ['completed', 'queued_paused', 'failed'] }).notNull(),
     targetProjectId: text('target_project_id').notNull(),
@@ -1163,7 +1177,7 @@ export const sessionControlActions = sqliteTable(
     check(
       'session_control_actions_kind_check',
       sql.raw(
-        "kind IN ('create_session', 'send_session_message', 'organize_session', 'enter_worktree')",
+        "kind IN ('create_session', 'send_session_message', 'organize_session', 'enter_worktree', 'exit_worktree')",
       ),
     ),
     check(

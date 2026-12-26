@@ -229,6 +229,8 @@ async function bootstrap(
   const workspaceOwner = workspaceChanges
   const sessionWorktrees = new SessionWorktreeManager({
     workspaceChanges: workspaceOwner,
+    evictWorktreeAdapters: async (topLevel) =>
+      conversation?.evictIdleAdaptersForCwd(topLevel) ?? { drained: false },
     onWorkspacePromoted: async (family) => conversation?.workspacePromoted(family),
     projects: openedDatabase.projectCatalogRepository,
     sessions: openedDatabase.sessionRepository,

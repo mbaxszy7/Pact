@@ -829,6 +829,7 @@ export const enConversationCatalog = {
   'conversation.project_menu.detached': 'Detached · {commit}',
   'conversation.project_menu.branch_unavailable': 'Branch unavailable',
   'conversation.project_menu.creating_worktree': 'Creating worktree…',
+  'conversation.project_menu.switching_workspace': 'Switching workspace…',
   'conversation.project_menu.worktree_path_copied': 'Worktree path copied',
   'conversation.project_menu.project_path_copied': 'Project path copied',
   'conversation.project_menu.branch_copied': 'Branch name copied',
@@ -876,6 +877,11 @@ export const enConversationCatalog = {
   'conversation.project_menu.current_branch': 'Current branch',
   'conversation.project_menu.no_branch': 'No branch is checked out.',
   'conversation.project_menu.refreshing': 'Refreshing…',
+  'conversation.project_menu.worktrees_loading': 'Loading worktree options…',
+  'conversation.project_menu.worktrees_load_failed': 'Couldn’t load worktree options. Try again.',
+  'conversation.project_menu.switch_back_to_main': 'Switch back to Main',
+  'conversation.project_menu.switch_back_carries_over': 'Context carries over',
+  'conversation.project_menu.switch_back_arrow': 'Switch',
 
   // WorktreePromoteDirtyModal
   'conversation.promote_dirty.title': 'Main directory has uncommitted changes',
@@ -907,6 +913,37 @@ export const enConversationCatalog = {
   'conversation.promote_dirty.confirm': 'Switch to worktree',
   'conversation.promote_dirty.inspect_failed':
     'Couldn’t check uncommitted changes in the main directory. Try again.',
+
+  // WorktreeExitConfirmModal
+  'conversation.exit_worktree.title': 'Worktree has unmerged changes',
+  'conversation.exit_worktree.title_unavailable': 'Confirm switching back to Main',
+  'conversation.exit_worktree.subtitle': '{summary}',
+  'conversation.exit_worktree.subtitle_unavailable':
+    'Couldn’t verify whether this worktree has unsaved changes.',
+  'conversation.exit_worktree.count_dirty': {
+    one: '{count} uncommitted file',
+    other: '{count} uncommitted files',
+  },
+  'conversation.exit_worktree.count_ahead': {
+    one: '{count} commit ahead',
+    other: '{count} commits ahead',
+  },
+  'conversation.exit_worktree.merged_note': 'Already merged into base branch',
+  'conversation.exit_worktree.ignored_files_note':
+    'Contains local ignored files (e.g. build output or modified .env)',
+  'conversation.exit_worktree.option_keep_title': 'Keep worktree & switch to Main',
+  'conversation.exit_worktree.option_keep_desc':
+    'Preserves this worktree so you can return to or reuse it anytime under Existing worktrees.',
+  'conversation.exit_worktree.option_remove_title':
+    'Discard uncommitted changes & remove worktree folder',
+  'conversation.exit_worktree.option_remove_desc':
+    'Removes this checkout directory and uncommitted edits (committed Git branch history stays in Git).',
+  'conversation.exit_worktree.remove_blocked_unavailable':
+    'Unavailable while worktree status cannot be verified safely. Keep the worktree to avoid losing work.',
+  'conversation.exit_worktree.confirm_keep': 'Switch to Main',
+  'conversation.exit_worktree.confirm_remove': 'Remove & switch to Main',
+  'conversation.exit_worktree.inspect_failed':
+    'Couldn’t inspect this worktree before switching back. Try again.',
 
   // CollaborationActionBar & CollaborationReview
   'conversation.collab.action_internal_error':
@@ -1570,13 +1607,19 @@ export const enConversationCatalog = {
   'conversation.session_control.verb.create': 'Created session',
   'conversation.session_control.verb.organize': 'Organized',
   'conversation.session_control.verb.enter_worktree': 'Switched to worktree',
+  'conversation.session_control.verb.exit_worktree': 'Switched back to Main',
   'conversation.session_control.enter_worktree_base': 'from {base}',
   'conversation.session_control.enter_worktree_copied': {
     one: '{count} change carried over',
     other: '{count} changes carried over',
   },
+  'conversation.session_control.exit_worktree_from': 'from {branch}',
+  'conversation.session_control.exit_worktree_cleaned': 'Worktree folder removed',
+  'conversation.session_control.exit_worktree_preserved': 'Worktree preserved',
   'conversation.session_control.detail.enter_worktree_context':
     'Conversation context carries over automatically.',
+  'conversation.session_control.detail.exit_worktree_context':
+    'Conversation context carries over automatically to the Main directory.',
   'conversation.session_control.status.paused': 'Waiting for review',
   'conversation.session_control.worktree_branch': 'Worktree · {branch}',
   'conversation.session_control.worktree_attached': 'Worktree',

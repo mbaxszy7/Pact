@@ -24,7 +24,8 @@ import {
 import type {
   ProjectContext,
   ProjectWorktreeOverview,
-  SessionCreateWorktreeInput,
+  SessionBindWorktreeTarget,
+  SessionWorktreeExitInspection,
   SessionWorktreeMainInspection,
   SessionWorktreeSummary,
   WorktreeDeliveryStatus,
@@ -39,6 +40,7 @@ import {
 } from '../project-file/WorktreeDeliveryBar'
 import { SettingsSelect } from '../settings/session/SettingsSelect'
 import { ScrollArea } from '../ui/ScrollArea'
+import { WorktreeExitConfirmModal } from './WorktreeExitConfirmModal'
 import { WorktreePromoteDirtyModal } from './WorktreePromoteDirtyModal'
 
 function focusMenu(menu: HTMLDivElement | null): void {
@@ -53,6 +55,7 @@ export function ProjectContextMenu({
   projectName,
   sessionId,
   worktree,
+  workspaceGeneration = 0,
   canSwitchWorkspace = false,
   isEmptySession = true,
   switchingWorkspace = false,
@@ -68,12 +71,13 @@ export function ProjectContextMenu({
   projectName?: string | undefined
   sessionId?: string | undefined
   worktree?: SessionWorktreeSummary | undefined
+  workspaceGeneration?: number | undefined
   canSwitchWorkspace?: boolean | undefined
   isEmptySession?: boolean | undefined
   switchingWorkspace?: boolean | undefined
   onBindWorktree?:
     | ((
-        target: SessionCreateWorktreeInput,
+        target: SessionBindWorktreeTarget,
         options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
       ) => Promise<boolean>)
     | undefined
@@ -81,6 +85,8 @@ export function ProjectContextMenu({
   worktreeDelivery?:
     | {
         status?: WorktreeDeliveryStatus | undefined
+        loading?: boolean | undefined
+        error?: string | undefined
         onRefresh?: (() => Promise<unknown>) | undefined
         onOpenModal: (mode: WorktreeDeliveryModalMode) => void
         onArchiveAndClean: () => void
@@ -109,15 +115,29 @@ export function ProjectContextMenu({
     readonly refreshKey: string
     readonly overview: ProjectWorktreeOverview
   }>()
+  const [worktreeOverviewErrorState, setWorktreeOverviewErrorState] = useState<{
+    readonly key: string
+    readonly message: string
+  }>()
   const [loadingWorktrees, setLoadingWorktrees] = useState(false)
-  const [newBaseRef, setNewBaseRef] = useState('')
+  const [selectedBaseRefState, setSelectedBaseRefState] = useState<{
+    readonly projectId: string
+    readonly value: string
+  }>()
   const [newBranchName, setNewBranchName] = useState('')
   const [inspectingDirtyMain, setInspectingDirtyMain] = useState(false)
+  const [inspectingExit, setInspectingExit] = useState(false)
   const [pendingDirtyConfirm, setPendingDirtyConfirm] = useState<{
-    readonly target: SessionCreateWorktreeInput
+    readonly target: SessionBindWorktreeTarget
     readonly inspection: SessionWorktreeMainInspection
     readonly sessionId: string | undefined
     readonly projectId: string
+  }>()
+  const [pendingExitConfirm, setPendingExitConfirm] = useState<{
+    readonly inspection: SessionWorktreeExitInspection
+    readonly sessionId: string
+    readonly projectId: string
+    readonly worktreeId: string
   }>()
   const installedEditors = useInstalledEditors(!isRemoteHost && open === 'folder', platform)
   const folderTrigger = useRef<HTMLButtonElement>(null)
@@ -129,8 +149,13 @@ export function ProjectContextMenu({
   const refreshPending = useRef(false)
   const readGeneration = useRef(0)
   const worktreeReadGeneration = useRef(0)
+  const worktreeInFlightRef = useRef<
+    | { readonly key: string; readonly generation: number; readonly promise: Promise<void> }
+    | undefined
+  >(undefined)
   const inspectGenerationRef = useRef(0)
   const inspectingDirtyRef = useRef(false)
+  const inspectingExitRef = useRef(false)
   const switchingRef = useRef(false)
   const lastPromoteContextKeyRef = useRef('')
   const isVisible = useRef(visible)
@@ -138,6 +163,7 @@ export function ProjectContextMenu({
   const currentSessionIdRef = useRef(sessionId)
   const canSwitchWorkspaceRef = useRef(canSwitchWorkspace)
   const hasWorktreeRef = useRef(Boolean(worktree))
+  const currentWorktreeIdRef = useRef(worktree?.id)
   const actionPending = useRef(false)
   const feedbackTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const folderId = `project-folder-${sessionId ?? projectId}`
@@ -148,8 +174,10 @@ export function ProjectContextMenu({
     currentSessionIdRef.current = sessionId
     canSwitchWorkspaceRef.current = canSwitchWorkspace
     hasWorktreeRef.current = Boolean(worktree)
+    currentWorktreeIdRef.current = worktree?.id
   }, [projectId, sessionId, canSwitchWorkspace, worktree])
 
+  const worktreeScopeKey = `${projectId}:${sessionId ?? ''}:${refreshKey}`
   const worktreeOverview =
     worktreeOverviewState &&
     worktreeOverviewState.projectId === projectId &&
@@ -162,47 +190,108 @@ export function ProjectContextMenu({
     worktreeOverviewState.sessionId === sessionId &&
     worktreeOverviewState.refreshKey !== refreshKey,
   )
+  const worktreeOverviewError =
+    worktreeOverviewErrorState?.key === worktreeScopeKey
+      ? worktreeOverviewErrorState.message
+      : undefined
 
-  const refreshWorktrees = useCallback(async (): Promise<void> => {
-    if (!canSwitchWorkspace || typeof window.pact?.listProjectWorktrees !== 'function') return
-    const generation = (worktreeReadGeneration.current += 1)
-    const requestedProjectId = projectId
-    const requestedSessionId = sessionId
-    const requestedRefreshKey = refreshKey
-    setLoadingWorktrees(true)
-    try {
-      const result = await window.pact.listProjectWorktrees(
-        requestedSessionId
-          ? { projectId: requestedProjectId, sessionId: requestedSessionId }
-          : { projectId: requestedProjectId },
-      )
+  const refreshWorktrees = useCallback(
+    async (options?: { force?: boolean }): Promise<void> => {
       if (
-        !mounted.current ||
-        generation !== worktreeReadGeneration.current ||
-        currentProjectIdRef.current !== requestedProjectId ||
-        currentSessionIdRef.current !== requestedSessionId ||
-        !result.ok ||
-        result.value.projectId !== requestedProjectId
-      ) {
-        return
-      }
-      setWorktreeOverviewState({
-        projectId: requestedProjectId,
-        sessionId: requestedSessionId,
-        refreshKey: requestedRefreshKey,
-        overview: result.value,
-      })
-      setNewBaseRef(
-        (current) => current || result.value.currentBranch || result.value.branches[0] || '',
+        !canSwitchWorkspace ||
+        !visible ||
+        typeof window.pact?.listProjectWorktrees !== 'function'
       )
-    } catch {
-      // Non-fatal: folder/branch actions remain usable.
-    } finally {
-      if (mounted.current && generation === worktreeReadGeneration.current) {
-        setLoadingWorktrees(false)
+        return
+      const requestKey = `${projectId}:${sessionId ?? ''}:${refreshKey}`
+      const existing = worktreeInFlightRef.current
+      if (!options?.force && existing && existing.key === requestKey) {
+        return await existing.promise
       }
-    }
-  }, [canSwitchWorkspace, projectId, sessionId, refreshKey])
+      const generation = (worktreeReadGeneration.current += 1)
+      const requestedProjectId = projectId
+      const requestedSessionId = sessionId
+      const requestedRefreshKey = refreshKey
+      setLoadingWorktrees(true)
+      const promise = (async (): Promise<void> => {
+        try {
+          const result = await window.pact?.listProjectWorktrees?.(
+            requestedSessionId
+              ? { projectId: requestedProjectId, sessionId: requestedSessionId }
+              : { projectId: requestedProjectId },
+          )
+          if (
+            !mounted.current ||
+            !isVisible.current ||
+            !canSwitchWorkspaceRef.current ||
+            generation !== worktreeReadGeneration.current ||
+            currentProjectIdRef.current !== requestedProjectId ||
+            currentSessionIdRef.current !== requestedSessionId
+          ) {
+            return
+          }
+          if (!result || !result.ok) {
+            setWorktreeOverviewState((current) =>
+              current &&
+              current.projectId === requestedProjectId &&
+              current.sessionId === requestedSessionId &&
+              current.refreshKey !== requestedRefreshKey
+                ? undefined
+                : current,
+            )
+            setWorktreeOverviewErrorState({
+              key: requestKey,
+              message:
+                result?.error.message ??
+                tRef.current('conversation.project_menu.worktrees_load_failed'),
+            })
+            return
+          }
+          if (result.value.projectId !== requestedProjectId) return
+          setWorktreeOverviewErrorState((current) =>
+            current?.key === requestKey ? undefined : current,
+          )
+          setWorktreeOverviewState({
+            projectId: requestedProjectId,
+            sessionId: requestedSessionId,
+            refreshKey: requestedRefreshKey,
+            overview: result.value,
+          })
+        } catch {
+          if (
+            mounted.current &&
+            isVisible.current &&
+            generation === worktreeReadGeneration.current &&
+            currentProjectIdRef.current === requestedProjectId &&
+            currentSessionIdRef.current === requestedSessionId
+          ) {
+            setWorktreeOverviewState((current) =>
+              current &&
+              current.projectId === requestedProjectId &&
+              current.sessionId === requestedSessionId &&
+              current.refreshKey !== requestedRefreshKey
+                ? undefined
+                : current,
+            )
+            setWorktreeOverviewErrorState({
+              key: requestKey,
+              message: tRef.current('conversation.project_menu.worktrees_load_failed'),
+            })
+          }
+        } finally {
+          if (worktreeInFlightRef.current?.generation === generation) {
+            worktreeInFlightRef.current = undefined
+          }
+          if (mounted.current && generation === worktreeReadGeneration.current) {
+            setLoadingWorktrees(false)
+          }
+        }
+      })()
+      worktreeInFlightRef.current = { key: requestKey, generation, promise }
+      await promise
+    },
+    [canSwitchWorkspace, visible, projectId, sessionId, refreshKey],
+  )
 
   const refresh = useCallback(async (): Promise<void> => {
     const request = sessionId ? { projectId, sessionId } : { projectId }
@@ -267,12 +356,14 @@ export function ProjectContextMenu({
     }
   }, [visible, refreshKey, refresh])
 
-  const promoteContextKey = `${projectId}:${sessionId ?? ''}:${visible ? '1' : '0'}:${canSwitchWorkspace ? '1' : '0'}:${worktree?.id ?? ''}`
+  const promoteContextKey = `${projectId}:${sessionId ?? ''}:${visible ? '1' : '0'}:${canSwitchWorkspace ? '1' : '0'}:${worktree?.id ?? ''}:${workspaceGeneration}`
   const [lastPromoteContextKey, setLastPromoteContextKey] = useState(promoteContextKey)
   if (lastPromoteContextKey !== promoteContextKey) {
     setLastPromoteContextKey(promoteContextKey)
     if (pendingDirtyConfirm) setPendingDirtyConfirm(undefined)
+    if (pendingExitConfirm) setPendingExitConfirm(undefined)
     if (inspectingDirtyMain) setInspectingDirtyMain(false)
+    if (inspectingExit) setInspectingExit(false)
   }
 
   useEffect(() => {
@@ -280,11 +371,26 @@ export function ProjectContextMenu({
     lastPromoteContextKeyRef.current = promoteContextKey
     inspectGenerationRef.current += 1
     inspectingDirtyRef.current = false
+    inspectingExitRef.current = false
   }, [promoteContextKey])
 
   useEffect(() => {
+    if (visible && canSwitchWorkspace && refreshKey) {
+      void Promise.resolve().then(() => refreshWorktrees())
+    } else {
+      const generation = (worktreeReadGeneration.current += 1)
+      worktreeInFlightRef.current = undefined
+      queueMicrotask(() => {
+        if (mounted.current && worktreeReadGeneration.current === generation) {
+          setLoadingWorktrees(false)
+        }
+      })
+    }
+  }, [visible, canSwitchWorkspace, refreshKey, refreshWorktrees])
+
+  useEffect(() => {
     if (open === 'folder' && canSwitchWorkspace && visible) {
-      void Promise.resolve().then(refreshWorktrees)
+      void Promise.resolve().then(() => refreshWorktrees())
     }
   }, [open, canSwitchWorkspace, visible, refreshWorktrees])
 
@@ -391,12 +497,21 @@ export function ProjectContextMenu({
   const transitionControlsBusy =
     loadingWorktrees ||
     inspectingDirtyMain ||
+    inspectingExit ||
     overviewStale ||
     (Boolean(sessionId) && !worktreeOverview)
-  const isLockedWorktree = Boolean(
+  const canExitWorktreeToMain = Boolean(
     worktree &&
-    (!canSwitchWorkspace || !isEmptySession || transitionAvailability === 'locked_in_worktree'),
+    worktree.status === 'active' &&
+    canSwitchWorkspace &&
+    Boolean(onBindWorktree) &&
+    !isEmptySession &&
+    transitionAvailability === 'exit_to_main',
   )
+  const isLockedWorktree = Boolean(
+    worktree && (!canSwitchWorkspace || transitionAvailability === 'locked_in_worktree'),
+  )
+  const showWorktreeHeaderCard = Boolean(worktree && !isEmptySession)
   const isPromoteMode =
     transitionAvailability === 'promote_from_main' ||
     (!transitionAvailability && !isEmptySession && !worktree)
@@ -404,6 +519,7 @@ export function ProjectContextMenu({
     transitionAvailability === 'blocked_active_work' ||
     transitionAvailability === 'blocked_collaboration_task'
   const showWorktreeSwitcher =
+    !showWorktreeHeaderCard &&
     !isLockedWorktree &&
     canSwitchWorkspace &&
     Boolean(onBindWorktree) &&
@@ -412,6 +528,16 @@ export function ProjectContextMenu({
       : !sessionId &&
         (worktreeOverview?.isGitRepo ??
           (Boolean(worktree) || git?.state === 'branch' || git?.state === 'detached')))
+  const showWorktreeOverviewFeedback =
+    !showWorktreeSwitcher &&
+    !showWorktreeHeaderCard &&
+    !isLockedWorktree &&
+    !isBlockedTransition &&
+    canSwitchWorkspace &&
+    Boolean(onBindWorktree) &&
+    !worktreeOverview &&
+    ((loadingWorktrees && git?.state !== 'none' && git?.state !== 'unavailable') ||
+      (Boolean(worktreeOverviewError) && git?.state !== 'none'))
   const preservedWorktrees = (worktreeOverview?.worktrees ?? []).filter(
     (item) => item.status === 'preserved' && !item.activeSessionId,
   )
@@ -423,9 +549,15 @@ export function ProjectContextMenu({
     : worktreeOverview?.currentBranch
       ? [worktreeOverview.currentBranch]
       : []
+  const effectiveBaseRef =
+    selectedBaseRefState &&
+    selectedBaseRefState.projectId === projectId &&
+    (branchOptions.length === 0 || branchOptions.includes(selectedBaseRefState.value))
+      ? selectedBaseRefState.value
+      : (worktreeOverview?.currentBranch ?? branchOptions[0] ?? '')
 
   const runWorkspaceSwitch = async (
-    target: SessionCreateWorktreeInput,
+    target: SessionBindWorktreeTarget,
     options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
   ): Promise<void> => {
     if (!onBindWorktree || switchingWorkspace || switchingRef.current) return
@@ -444,20 +576,23 @@ export function ProjectContextMenu({
       ) {
         setNewBranchName('')
       }
+      worktreeInFlightRef.current = undefined
       void refresh()
-      void refreshWorktrees()
+      void refreshWorktrees({ force: true })
     } finally {
       switchingRef.current = false
     }
   }
 
-  const applyWorkspaceSwitch = async (target: SessionCreateWorktreeInput): Promise<void> => {
+  const applyWorkspaceSwitch = async (target: SessionBindWorktreeTarget): Promise<void> => {
     if (
       !onBindWorktree ||
       switchingWorkspace ||
       switchingRef.current ||
       inspectingDirtyMain ||
-      inspectingDirtyRef.current
+      inspectingDirtyRef.current ||
+      inspectingExit ||
+      inspectingExitRef.current
     )
       return
     if (
@@ -527,6 +662,88 @@ export function ProjectContextMenu({
     await runWorkspaceSwitch(target, isPromoteMode ? { dirtyTransferMode: 'clean' } : undefined)
   }
 
+  const handleRequestExitToMain = async (): Promise<void> => {
+    if (
+      !onBindWorktree ||
+      !sessionId ||
+      !worktree ||
+      switchingWorkspace ||
+      switchingRef.current ||
+      inspectingExit ||
+      inspectingExitRef.current
+    )
+      return
+    if (typeof window.pact?.inspectWorktreeForExit !== 'function') {
+      await runWorkspaceSwitch({
+        mode: 'main',
+        exitAction: 'keep',
+        expectedWorktreeId: worktree.id,
+        expectedWorkspaceGeneration: workspaceGeneration,
+      })
+      return
+    }
+    const generation = (inspectGenerationRef.current += 1)
+    const requestedSessionId = sessionId
+    const requestedProjectId = projectId
+    const requestedWorktreeId = worktree.id
+    inspectingExitRef.current = true
+    setInspectingExit(true)
+    try {
+      const res = await window.pact.inspectWorktreeForExit({ sessionId: requestedSessionId })
+      if (
+        !mounted.current ||
+        !isVisible.current ||
+        !canSwitchWorkspaceRef.current ||
+        inspectGenerationRef.current !== generation ||
+        currentSessionIdRef.current !== requestedSessionId ||
+        currentProjectIdRef.current !== requestedProjectId ||
+        currentWorktreeIdRef.current !== requestedWorktreeId
+      ) {
+        return
+      }
+      if (!res.ok) {
+        onNotice(res.error.message)
+        return
+      }
+      if (res.value.canAutoClean) {
+        await runWorkspaceSwitch({
+          mode: 'main',
+          exitAction: 'remove',
+          discardChanges: false,
+          expectedWorktreeId: requestedWorktreeId,
+          expectedWorkspaceGeneration: workspaceGeneration,
+          ...(res.value.inspectionFingerprint
+            ? { inspectionFingerprint: res.value.inspectionFingerprint }
+            : {}),
+        })
+        return
+      }
+      folderMenu.current?.hidePopover()
+      branchMenu.current?.hidePopover()
+      setPendingExitConfirm({
+        inspection: res.value,
+        sessionId: requestedSessionId,
+        projectId: requestedProjectId,
+        worktreeId: requestedWorktreeId,
+      })
+    } catch {
+      if (
+        mounted.current &&
+        isVisible.current &&
+        inspectGenerationRef.current === generation &&
+        currentSessionIdRef.current === requestedSessionId &&
+        currentProjectIdRef.current === requestedProjectId
+      ) {
+        onNotice(t('conversation.exit_worktree.inspect_failed'))
+      }
+    } finally {
+      if (inspectGenerationRef.current === generation) {
+        inspectingExitRef.current = false
+        if (mounted.current) setInspectingExit(false)
+      }
+    }
+  }
+
   if (switchingWorkspace) {
     return (
       <div className="pact-project-context ml-auto text-caption">
@@ -535,7 +752,11 @@ export function ProjectContextMenu({
           aria-live="polite"
         >
           <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin" strokeWidth={1.75} />
-          <span>{t('conversation.project_menu.creating_worktree')}</span>
+          <span>
+            {worktree
+              ? t('conversation.project_menu.switching_workspace')
+              : t('conversation.project_menu.creating_worktree')}
+          </span>
         </span>
       </div>
     )
@@ -575,7 +796,7 @@ export function ProjectContextMenu({
             strokeWidth={1.9}
           />
           <span className="truncate font-mono">{branchLabel}</span>
-          {isLockedWorktree ? (
+          {showWorktreeHeaderCard ? (
             <span className="shrink-0 text-[10px] text-tertiary">Worktree</span>
           ) : null}
           <ChevronDown aria-hidden="true" className="pact-project-chevron size-3 shrink-0" />
@@ -655,7 +876,7 @@ export function ProjectContextMenu({
             ? t('conversation.project_menu.worktree_actions_aria')
             : t('conversation.project_menu.folder_actions_aria')
         }
-        className={`pact-project-popover pact-composer-popover ${showWorktreeSwitcher ? '!w-[332px]' : ''}`}
+        className={`pact-project-popover pact-composer-popover ${showWorktreeSwitcher || canExitWorktreeToMain ? '!w-[332px]' : ''}`}
         style={{ positionAnchor: `--${folderId}` }}
         onKeyDown={(event) => {
           if (
@@ -677,21 +898,23 @@ export function ProjectContextMenu({
           if (event.newState === 'open') {
             setOpen('folder')
             void refresh()
-            if (isLockedWorktree) void worktreeDelivery?.onRefresh?.()
+            if (worktree && worktree.status === 'active') void worktreeDelivery?.onRefresh?.()
           } else setOpen((current) => (current === 'folder' ? undefined : current))
         }}
       >
         <ScrollArea axis="y" inset="compact" className="min-h-0 flex-1 p-2">
-          {isLockedWorktree && worktree ? (
+          {showWorktreeHeaderCard && worktree ? (
             <>
               <div className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-caption font-medium text-primary">
                     {t('worktree_section.isolated_title')}
                   </span>
-                  <span className="rounded-pill border border-border px-1.5 py-0.5 text-[10px] text-secondary">
-                    {t('conversation.project_menu.locked')}
-                  </span>
+                  {isLockedWorktree && !canExitWorktreeToMain ? (
+                    <span className="rounded-pill border border-border px-1.5 py-0.5 text-[10px] text-secondary">
+                      {t('conversation.project_menu.locked')}
+                    </span>
+                  ) : null}
                 </div>
                 <p className="mt-1 truncate font-mono text-[11px] text-secondary">
                   {t('conversation.project_menu.branch_prefix', { branch: branchLabel })}
@@ -700,39 +923,172 @@ export function ProjectContextMenu({
                   {t('conversation.project_menu.base_prefix', { base: worktree.baseRef })}
                 </p>
               </div>
-              {worktreeDelivery?.status && worktree.status === 'active'
+              {worktree.status === 'active' && worktreeDelivery
                 ? (() => {
+                    if (worktreeDelivery.loading && !worktreeDelivery.status) {
+                      return (
+                        <div
+                          data-worktree-popover-delivery="loading"
+                          className="mx-1.5 mb-1.5 flex items-center gap-2 rounded-control bg-surface-muted px-2.5 py-1.5 text-caption text-secondary"
+                        >
+                          <LoaderCircle
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0 animate-spin text-focus"
+                          />
+                          <span className="truncate">{t('delivery.bar.checking')}</span>
+                        </div>
+                      )
+                    }
+                    if (worktreeDelivery.error && !worktreeDelivery.status) {
+                      return (
+                        <div
+                          data-worktree-popover-delivery="error"
+                          className="mx-1.5 mb-1.5 flex items-center justify-between gap-2 rounded-control bg-status-warning-muted px-2.5 py-1.5 text-caption text-status-warning-foreground"
+                        >
+                          <span className="truncate">
+                            {worktreeDelivery.error || t('delivery.bar.refresh_failed')}
+                          </span>
+                          {worktreeDelivery.onRefresh ? (
+                            <button
+                              type="button"
+                              onClick={() => void worktreeDelivery.onRefresh?.()}
+                              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-row-hover"
+                            >
+                              <RefreshCw aria-hidden="true" className="size-3" />
+                              <span>{t('side_chats.retry')}</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      )
+                    }
+                    if (!worktreeDelivery.status) return null
                     const summary = summarizeWorktreeDeliveryAction(worktreeDelivery.status, t)
+                    if (worktreeDelivery.loading && summary.kind === 'clean') {
+                      return (
+                        <div
+                          data-worktree-popover-delivery="loading"
+                          className="mx-1.5 mb-1.5 flex items-center gap-2 rounded-control bg-surface-muted px-2.5 py-1.5 text-caption text-secondary"
+                        >
+                          <LoaderCircle
+                            aria-hidden="true"
+                            className="size-3.5 shrink-0 animate-spin text-focus"
+                          />
+                          <span className="truncate">{t('delivery.bar.checking')}</span>
+                        </div>
+                      )
+                    }
                     const disabled = summary.popoverAction === null
                     return (
-                      <>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          disabled={disabled}
-                          data-worktree-popover-delivery={summary.kind}
-                          onClick={() => {
-                            folderMenu.current?.hidePopover()
-                            if (summary.popoverAction === 'archive') {
-                              worktreeDelivery.onArchiveAndClean()
-                            } else if (summary.popoverAction) {
-                              worktreeDelivery.onOpenModal(summary.popoverAction)
-                            }
-                          }}
-                          className="mx-1.5 mb-1.5 flex w-[calc(100%-0.75rem)] cursor-pointer items-center justify-between gap-2 rounded-control bg-accent-soft px-2.5 py-1.5 text-left text-caption font-medium text-focus transition-opacity hover:opacity-90 disabled:cursor-default disabled:bg-surface-muted disabled:text-secondary disabled:opacity-70"
-                        >
-                          <span className="truncate">{summary.popoverLabel}</span>
-                          {summary.popoverBadge ? (
-                            <span className="shrink-0 text-[11px] opacity-85">
-                              {summary.popoverBadge}
-                            </span>
-                          ) : null}
-                        </button>
-                        <div className="mb-1 border-t border-border" />
-                      </>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={disabled}
+                        data-worktree-popover-delivery={summary.kind}
+                        onClick={() => {
+                          folderMenu.current?.hidePopover()
+                          if (summary.popoverAction === 'archive') {
+                            worktreeDelivery.onArchiveAndClean()
+                          } else if (summary.popoverAction) {
+                            worktreeDelivery.onOpenModal(summary.popoverAction)
+                          }
+                        }}
+                        className="mx-1.5 mb-1.5 flex w-[calc(100%-0.75rem)] cursor-pointer items-center justify-between gap-2 rounded-control bg-accent-soft px-2.5 py-1.5 text-left text-caption font-medium text-focus transition-opacity hover:opacity-90 disabled:cursor-default disabled:bg-surface-muted disabled:text-secondary disabled:opacity-70"
+                      >
+                        <span className="truncate">{summary.popoverLabel}</span>
+                        {summary.popoverBadge ? (
+                          <span className="shrink-0 text-[11px] opacity-85">
+                            {summary.popoverBadge}
+                          </span>
+                        ) : null}
+                      </button>
                     )
                   })()
                 : null}
+              {canExitWorktreeToMain ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-pact-worktree-exit-trigger
+                  disabled={acting || transitionControlsBusy}
+                  onClick={() => void handleRequestExitToMain()}
+                  className="mx-1.5 mb-1.5 flex w-[calc(100%-0.75rem)] cursor-pointer items-center justify-between gap-2 rounded-control border border-border bg-surface px-2.5 py-1.5 text-left text-caption transition-colors hover:bg-row-hover disabled:cursor-default disabled:opacity-55"
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-1.5 font-medium text-primary">
+                      {inspectingExit ? (
+                        <LoaderCircle
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 animate-spin text-focus"
+                        />
+                      ) : (
+                        <Folder
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 text-focus"
+                          strokeWidth={1.85}
+                        />
+                      )}
+                      <span className="shrink-0">
+                        {t('conversation.project_menu.switch_back_to_main')}
+                      </span>
+                      {worktreeOverview?.currentBranch || worktreeOverview?.detachedCommit ? (
+                        <span className="truncate font-mono text-[11px] text-focus">
+                          {worktreeOverview.currentBranch ?? worktreeOverview.detachedCommit}
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-tertiary">
+                      {t('conversation.project_menu.switch_back_carries_over')}
+                    </span>
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-focus">
+                    <span>{t('conversation.project_menu.switch_back_arrow')}</span>
+                    <ArrowRight aria-hidden="true" className="size-3" />
+                  </span>
+                </button>
+              ) : isBlockedTransition ? (
+                <p
+                  data-pact-worktree-transition-blocked={transitionAvailability}
+                  className="mx-1.5 mb-1.5 rounded-control bg-surface-muted px-2.5 py-1.5 text-caption leading-relaxed text-secondary"
+                >
+                  {transitionAvailability === 'blocked_collaboration_task'
+                    ? t('conversation.project_menu.blocked_collaboration_task')
+                    : t('conversation.project_menu.blocked_active_work')}
+                </p>
+              ) : canSwitchWorkspace &&
+                Boolean(onBindWorktree) &&
+                !isLockedWorktree &&
+                !worktreeOverview ? (
+                worktreeOverviewError ? (
+                  <div
+                    data-pact-worktree-overview-error
+                    className="mx-1.5 mb-1.5 flex items-center justify-between gap-2 rounded-control bg-surface-muted px-2.5 py-1.5 text-caption text-secondary"
+                  >
+                    <span className="truncate">{worktreeOverviewError}</span>
+                    <button
+                      type="button"
+                      onClick={() => void refreshWorktrees({ force: true })}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-row-hover"
+                    >
+                      <RefreshCw aria-hidden="true" className="size-3" />
+                      <span>{t('side_chats.retry')}</span>
+                    </button>
+                  </div>
+                ) : loadingWorktrees ? (
+                  <div
+                    data-pact-worktree-overview-loading
+                    className="mx-1.5 mb-1.5 flex items-center gap-2 rounded-control bg-surface-muted px-2.5 py-1.5 text-caption text-secondary"
+                  >
+                    <LoaderCircle
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 animate-spin text-focus"
+                    />
+                    <span className="truncate">
+                      {t('conversation.project_menu.worktrees_loading')}
+                    </span>
+                  </div>
+                ) : null
+              ) : null}
+              <div className="mb-1 border-t border-border" />
             </>
           ) : showWorktreeSwitcher ? (
             <div className="space-y-1.5 px-1.5 pb-1.5">
@@ -799,9 +1155,11 @@ export function ProjectContextMenu({
                     size="sm"
                     inline
                     aria-label={t('conversation.project_menu.base_branch_aria')}
-                    value={newBaseRef}
+                    value={effectiveBaseRef}
                     disabled={loadingWorktrees || branchOptions.length === 0}
-                    onChange={(event) => setNewBaseRef(event.target.value)}
+                    onChange={(event) =>
+                      setSelectedBaseRefState({ projectId, value: event.target.value })
+                    }
                   >
                     {branchOptions.length === 0 ? (
                       <option value="">{t('conversation.project_menu.base_head')}</option>
@@ -828,7 +1186,7 @@ export function ProjectContextMenu({
                   onClick={() =>
                     void applyWorkspaceSwitch({
                       mode: 'new',
-                      ...(newBaseRef.trim() ? { baseRef: newBaseRef.trim() } : {}),
+                      ...(effectiveBaseRef.trim() ? { baseRef: effectiveBaseRef.trim() } : {}),
                       ...(newBranchName.trim() ? { branchName: newBranchName.trim() } : {}),
                     })
                   }
@@ -915,6 +1273,42 @@ export function ProjectContextMenu({
                   ? t('conversation.project_menu.blocked_collaboration_task')
                   : t('conversation.project_menu.blocked_active_work')}
               </p>
+              <div className="border-t border-border" />
+            </div>
+          ) : showWorktreeOverviewFeedback ? (
+            <div className="space-y-1.5 px-1.5 pb-1.5">
+              <p className="pact-composer-menu-heading">
+                {context?.folderName ?? t('conversation.project_menu.folder_title')}
+              </p>
+              {worktreeOverviewError ? (
+                <div
+                  data-pact-worktree-overview-error
+                  className="mx-1.5 flex items-center justify-between gap-2 rounded-control bg-surface-muted px-2.5 py-2 text-caption text-secondary"
+                >
+                  <span className="truncate">{worktreeOverviewError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void refreshWorktrees({ force: true })}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-row-hover"
+                  >
+                    <RefreshCw aria-hidden="true" className="size-3" />
+                    <span>{t('side_chats.retry')}</span>
+                  </button>
+                </div>
+              ) : (
+                <div
+                  data-pact-worktree-overview-loading
+                  className="mx-1.5 flex items-center gap-2 rounded-control bg-surface-muted px-2.5 py-2 text-caption text-secondary"
+                >
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 animate-spin text-focus"
+                  />
+                  <span className="truncate">
+                    {t('conversation.project_menu.worktrees_loading')}
+                  </span>
+                </div>
+              )}
               <div className="border-t border-border" />
             </div>
           ) : (
@@ -1004,7 +1398,7 @@ export function ProjectContextMenu({
                 : t('conversation.project_menu.copy_path')}
             </span>
           </button>
-          {isLockedWorktree ? (
+          {showWorktreeHeaderCard ? (
             <button
               type="button"
               role="menuitem"
@@ -1125,6 +1519,34 @@ export function ProjectContextMenu({
               dirtyTransferMode: mode,
               ...(mode === 'copy' && inspection.mainHeadOid
                 ? { expectedMainHeadOid: inspection.mainHeadOid }
+                : {}),
+            })
+          }}
+        />
+      ) : null}
+      {pendingExitConfirm &&
+      visible &&
+      canSwitchWorkspace &&
+      worktree &&
+      pendingExitConfirm.sessionId === sessionId &&
+      pendingExitConfirm.projectId === projectId &&
+      pendingExitConfirm.worktreeId === worktree.id ? (
+        <WorktreeExitConfirmModal
+          inspection={pendingExitConfirm.inspection}
+          submitting={switchingWorkspace}
+          onCancel={() => setPendingExitConfirm(undefined)}
+          onConfirm={(choice) => {
+            if (switchingRef.current || switchingWorkspace) return
+            const { inspection, worktreeId: targetWorktreeId } = pendingExitConfirm
+            setPendingExitConfirm(undefined)
+            void runWorkspaceSwitch({
+              mode: 'main',
+              exitAction: choice,
+              ...(choice === 'remove' ? { discardChanges: true } : {}),
+              expectedWorktreeId: targetWorktreeId,
+              expectedWorkspaceGeneration: workspaceGeneration,
+              ...(choice === 'remove' && inspection.inspectionFingerprint
+                ? { inspectionFingerprint: inspection.inspectionFingerprint }
                 : {}),
             })
           }}

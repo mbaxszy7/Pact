@@ -48,6 +48,8 @@ import {
   remoteTerminalCapabilitiesSchema,
   sessionCatalogChangeSchema,
   sessionWorktreeMainInspectionSchema,
+  sessionWorktreeExitInspectionSchema,
+  worktreeDeliveryStatusSchema,
   sessionWorktreeMutationResultSchema,
   sessionCatalogPageSchema,
   sessionCreationStateSchema,
@@ -118,6 +120,8 @@ const REMOTE_NO_WAIT_TERMINAL_MUTATIONS: ReadonlySet<RemoteAllowedRpcMethod> = n
 
 export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
   'session-worktree.inspect-main.request',
+  'session-worktree.inspect-exit.request',
+  'worktree-delivery.inspect.request',
   'project-file.read.request',
   'project-image.read.request',
   'project-image.chunk.request',
@@ -321,6 +325,8 @@ const READY_ACK_VALIDATOR: ResponseValidator = {
 
 const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
   'session-worktree.inspect-main.request': sessionWorktreeMainInspectionSchema,
+  'session-worktree.inspect-exit.request': sessionWorktreeExitInspectionSchema,
+  'worktree-delivery.inspect.request': worktreeDeliveryStatusSchema,
   'session-worktree.bind.request': sessionWorktreeMutationResultSchema,
   'session-worktree.recreate.request': sessionWorktreeMutationResultSchema,
   'native-input.read.request': nativeInteractionDetailsSchema,

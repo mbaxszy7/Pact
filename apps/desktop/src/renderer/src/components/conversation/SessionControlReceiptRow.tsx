@@ -2,6 +2,7 @@ import {
   ArrowUpRight,
   ChevronRight,
   Clock,
+  Folder,
   GitBranch,
   MessageSquarePlus,
   SlidersHorizontal,
@@ -57,6 +58,9 @@ function ActionIcon({ kind }: { kind: SessionControlActionSummary['kind'] }): Re
     return (
       <GitBranch aria-hidden="true" className="size-3.5 shrink-0 text-focus" strokeWidth={1.9} />
     )
+  }
+  if (kind === 'exit_worktree') {
+    return <Folder aria-hidden="true" className="size-3.5 shrink-0 text-focus" strokeWidth={1.9} />
   }
   if (kind === 'organize_session') {
     return (
@@ -269,21 +273,27 @@ function SessionControlReceiptRow({
 
   const canOpenTarget = Boolean(!action.targetDeleted && action.targetSessionId && onOpenSession)
   const isEnterWorktree = action.kind === 'enter_worktree'
+  const isExitWorktree = action.kind === 'exit_worktree'
+  const isWorktreeTransition = isEnterWorktree || isExitWorktree
   const verb =
     action.kind === 'enter_worktree'
       ? t('conversation.session_control.verb.enter_worktree')
-      : action.kind === 'create_session'
-        ? t('conversation.session_control.verb.create')
-        : action.kind === 'organize_session'
-          ? t('conversation.session_control.verb.organize')
-          : t('conversation.session_control.verb.send')
+      : action.kind === 'exit_worktree'
+        ? t('conversation.session_control.verb.exit_worktree')
+        : action.kind === 'create_session'
+          ? t('conversation.session_control.verb.create')
+          : action.kind === 'organize_session'
+            ? t('conversation.session_control.verb.organize')
+            : t('conversation.session_control.verb.send')
 
   const isPaused = action.status === 'queued_paused'
   const targetDisplayLabel = isEnterWorktree
     ? (action.summary.worktreeBranch ?? action.targetSessionTitle)
-    : action.crossProject && action.targetProjectName
-      ? `${action.targetProjectName} / ${action.targetSessionTitle}`
-      : action.targetSessionTitle
+    : isExitWorktree
+      ? (action.summary.mainBranch ?? action.targetSessionTitle)
+      : action.crossProject && action.targetProjectName
+        ? `${action.targetProjectName} / ${action.targetSessionTitle}`
+        : action.targetSessionTitle
 
   const organizeSummary =
     action.kind === 'organize_session'
@@ -307,12 +317,31 @@ function SessionControlReceiptRow({
         .join(' · ')
     : ''
 
+  const exitWorktreeSummary = isExitWorktree
+    ? [
+        action.summary.worktreeExitDisposition === 'removed'
+          ? t('conversation.session_control.exit_worktree_cleaned')
+          : action.summary.worktreeExitDisposition === 'kept'
+            ? t('conversation.session_control.exit_worktree_preserved')
+            : '',
+        action.summary.worktreeBranch
+          ? t('conversation.session_control.exit_worktree_from', {
+              branch: action.summary.worktreeBranch,
+            })
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
+
   const snippet =
     action.kind === 'enter_worktree'
       ? enterWorktreeBaseSummary
-      : action.kind === 'organize_session'
-        ? organizeSummary
-        : (action.summary.messagePreview ?? '')
+      : action.kind === 'exit_worktree'
+        ? exitWorktreeSummary
+        : action.kind === 'organize_session'
+          ? organizeSummary
+          : (action.summary.messagePreview ?? '')
 
   const fullText = action.summary.messageFull ?? action.summary.messagePreview
   const createdDate = new Date(action.createdAt)
@@ -359,7 +388,7 @@ function SessionControlReceiptRow({
                 action.targetDeleted ? t('conversation.cross_session.deleted_title') : undefined
               }
               className={
-                isEnterWorktree
+                isWorktreeTransition
                   ? 'max-w-[34ch] shrink-0 truncate font-mono font-medium text-primary'
                   : 'max-w-[34ch] shrink-0 truncate font-medium text-tertiary'
               }
@@ -441,6 +470,27 @@ function SessionControlReceiptRow({
             <p className="text-caption text-secondary">
               {t('conversation.session_control.detail.enter_worktree_context')}
             </p>
+          ) : null}
+          {isExitWorktree ? (
+            <>
+              {action.summary.worktreeBranch ? (
+                <div className="inline-flex items-center gap-1.5 font-mono text-[11.5px] text-secondary">
+                  <GitBranch
+                    aria-hidden="true"
+                    className="size-3 shrink-0 text-tertiary"
+                    strokeWidth={1.8}
+                  />
+                  <span className="truncate">
+                    {t('conversation.session_control.worktree_branch', {
+                      branch: action.summary.worktreeBranch,
+                    })}
+                  </span>
+                </div>
+              ) : null}
+              <p className="text-caption text-secondary">
+                {t('conversation.session_control.detail.exit_worktree_context')}
+              </p>
+            </>
           ) : null}
           {action.kind === 'create_session' && fullText ? (
             <div className="flex flex-col gap-1">

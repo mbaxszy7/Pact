@@ -295,6 +295,48 @@ test(
       const afterTurn2 = await waitForRealCompletion(ctx, 2)
       const answer2 = afterTurn2.messages.findLast((msg) => msg.role === 'assistant')?.content ?? ''
       expect(answer2).toContain(token)
+
+      // 4. Switch back from dirty Worktree -> Main (Keep) and verify Turn 3 on Main still carries context across generation 2.
+      const wtTrigger = ctx.page.getByRole('button', { name: /^Isolated worktree:/ })
+      await expect(wtTrigger).toBeVisible({ timeout: 20_000 })
+      await wtTrigger.click()
+      await expect(ctx.page.locator('[data-worktree-popover-delivery="dirty"]')).toBeVisible({
+        timeout: 20_000,
+      })
+      const exitTrigger = ctx.page.locator('[data-pact-worktree-exit-trigger]')
+      await expect(exitTrigger).toBeVisible({ timeout: 20_000 })
+      await exitTrigger.click()
+
+      const exitModal = ctx.page.locator('[data-pact-worktree-exit-modal]')
+      await expect(exitModal).toBeVisible({ timeout: 20_000 })
+      await expect(exitModal.locator('input[type="checkbox"]')).toHaveCount(0)
+      await ctx.page.locator('[data-pact-worktree-exit-confirm]').click()
+      await expect(exitModal).toHaveCount(0)
+      await expect(ctx.page.getByText('Switched back to Main').first()).toBeVisible({
+        timeout: 30_000,
+      })
+      await expect(ctx.page.getByText(/Auto-continued|已自动续跑/i)).toHaveCount(0)
+
+      const backToMainState = await ctx.page.evaluate(async (id) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        const res = await bridge.getSessionSettings(id, ['claude'])
+        return res.ok
+          ? {
+              hasWorktree: Boolean(res.value.session.worktree),
+              workspaceGeneration: res.value.session.workspaceGeneration ?? 0,
+            }
+          : null
+      }, ctx.sessionId)
+      expect(backToMainState).toEqual({ hasWorktree: false, workspaceGeneration: 2 })
+
+      await sendRealMessage(
+        ctx,
+        'What exact non-sensitive continuity token (starting with WT_PROMOTE_) did I ask you to remember at the start of this conversation? Reply with only that token and do not use tools.',
+        'primary',
+      )
+      const afterTurn3 = await waitForRealCompletion(ctx, 3)
+      const answer3 = afterTurn3.messages.findLast((msg) => msg.role === 'assistant')?.content ?? ''
+      expect(answer3).toContain(token)
     } finally {
       await closeRealWorkspace(ctx)
     }

@@ -335,6 +335,9 @@ export function isClaudeReadOnlyTool(name: string): boolean {
   return CLAUDE_READ_ONLY_TOOL_SET.has(name)
 }
 
+export const worktreeExitHint =
+  'When the user asks to return this Session to the Main checkout, use exit_worktree and obtain explicit confirmation before discarding changes.'
+
 export const CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS = ['EnterWorktree', 'ExitWorktree'] as const
 
 export const CLAUDE_READ_ONLY_DISALLOWED_TOOLS = [
@@ -603,6 +606,7 @@ export function createSideChatParentReadPort(
 ): RunSessionControlPort {
   return {
     canEnterWorktree: false,
+    canExitWorktree: false,
     canCreateOrMessage: false,
     canOrganize: false,
     canProposeLeadHandoff: false,

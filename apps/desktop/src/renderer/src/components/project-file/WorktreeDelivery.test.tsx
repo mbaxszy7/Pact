@@ -460,4 +460,78 @@ describe('WorktreeDeliveryModal & useWorktreeDelivery', () => {
     })
     expect(screen.getByTestId('state').textContent).toBe('merged_undoable:0')
   })
+
+  it('coalesces concurrent refreshes (single-flight + 1 trailing), clears stale clean status on timeout, and recovers on retry', async () => {
+    const cleanStatus = makeStatus({ dirtyFileCount: 0, aheadCommitCount: 0, canCommit: false })
+    const dirtyStatus = makeStatus({ dirtyFileCount: 3, canCommit: true })
+    const secondInspect = Promise.withResolvers<RpcResult<WorktreeDeliveryStatus>>()
+    const inspectWorktreeDelivery = vi
+      .fn<NonNullable<DesktopBridge['inspectWorktreeDelivery']>>()
+      .mockResolvedValueOnce({ ok: true, value: cleanStatus })
+      .mockReturnValueOnce(secondInspect.promise)
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: 'TIMEOUT', message: 'Git timed out while accessing the repository.' },
+      })
+      .mockResolvedValueOnce({ ok: true, value: dirtyStatus })
+    vi.stubGlobal('pact', { inspectWorktreeDelivery })
+
+    function Harness({ refreshKey, worktreeId }: { refreshKey: string; worktreeId: string }) {
+      const controller = useWorktreeDelivery({
+        sessionId: cleanStatus.sessionId,
+        worktreeId,
+        workspaceGeneration: 1,
+        enabled: true,
+        refreshKey,
+      })
+      return (
+        <div>
+          <WorktreeDeliveryBar
+            status={controller.status}
+            loading={controller.loading}
+            error={controller.error}
+            onRefresh={() => controller.refresh({ force: true })}
+            onOpenModal={controller.openModal}
+            onArchiveAndClean={() => undefined}
+          />
+          <button type="button" onClick={() => void controller.refresh()}>
+            Trigger Refresh
+          </button>
+        </div>
+      )
+    }
+
+    const view = render(<Harness refreshKey="rev-1" worktreeId={cleanStatus.worktreeId} />)
+    await screen.findByText(/Up to date with/i)
+    expect(inspectWorktreeDelivery).toHaveBeenCalledTimes(1)
+
+    // Rerender with new refreshKey -> starts 2nd inspect; concurrent refresh() joins same promise (no 3rd RPC yet)
+    view.rerender(<Harness refreshKey="rev-2" worktreeId={cleanStatus.worktreeId} />)
+    await waitFor(() => expect(inspectWorktreeDelivery).toHaveBeenCalledTimes(2))
+    // While clean status is refreshing, bar shows checking instead of claiming Up to date
+    expect(screen.getByText('Checking worktree branch status…')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Trigger Refresh' }))
+    expect(inspectWorktreeDelivery).toHaveBeenCalledTimes(2)
+
+    // Rerender with rev-3 while rev-2 is in-flight -> records 1 trailing refresh, executed after rev-2 finishes
+    view.rerender(<Harness refreshKey="rev-3" worktreeId={cleanStatus.worktreeId} />)
+    expect(inspectWorktreeDelivery).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      secondInspect.resolve({ ok: true, value: cleanStatus })
+      await Promise.resolve()
+    })
+
+    // Trailing rev-3 fails with TIMEOUT -> stale clean status MUST be cleared and Retry shown
+    await screen.findByText('Git timed out while accessing the repository.')
+    expect(screen.queryByText(/Up to date with/i)).toBeNull()
+
+    // Clicking Retry recovers with dirty=3 -> shows Commit button
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await screen.findByText('3 uncommitted')
+    expect(screen.getByRole('button', { name: 'Commit…' })).toBeTruthy()
+
+    // Switching to another worktreeId immediately invalidates prior status
+    view.rerender(<Harness refreshKey="rev-3" worktreeId="99999999-9999-4999-8999-999999999999" />)
+    expect(screen.queryByText('3 uncommitted')).toBeNull()
+  })
 })

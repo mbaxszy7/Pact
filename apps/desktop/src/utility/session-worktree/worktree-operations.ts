@@ -5,6 +5,7 @@ import type {
 } from '@pact/contracts'
 
 import type { SessionWorktreeManagerOptions } from './session-worktree-manager'
+import type { ExitSource } from './worktree-exit'
 
 import { canonicalizePathSync, pathsOverlap } from '../session-workspace/session-workspace-root'
 import { rootsOverlap } from '../session-workspace/workspace-identity'
@@ -18,6 +19,7 @@ export interface WorktreeBindingOptions {
   queued?: { id: string; queueRevision: number }
   inspectionFingerprint?: string
   assertCurrent?: () => void
+  readonly assertPostCommitRemovalAllowed?: (() => void) | undefined
   onPromotedInTx?: (branch: string) => void
 }
 
@@ -44,6 +46,7 @@ export class WorktreeOperations {
       | 'onSessionWorkspaceSwitched'
       | 'onWorktreeStatusChanged'
       | 'onWorkspacePromoted'
+      | 'hasActiveWorkInWorktree'
     >,
   ) {}
 
@@ -132,22 +135,46 @@ export class WorktreeOperations {
   beginBinding(
     { sessionId, target, dirtyTransferMode, expectedMainHeadOid }: SessionWorktreeBindInput,
     options: WorktreeBindingOptions,
+    exitSource?: ExitSource,
   ) {
     const { session, project, previous } = this.bindingRoot(sessionId)
+    if (target.mode === 'main' && target.discardChanges && !target.inspectionFingerprint)
+      throw new SessionWorktreeError('CONFLICT', 'Inspect the worktree before discarding changes.')
     const reuseId = target.mode === 'reuse' ? target.worktreeId : undefined
     if (reuseId && this.isWorktreeBusy(reuseId))
       throw new SessionWorktreeError('WORKSPACE_BUSY', 'The workspace is busy.')
+    if (exitSource && previous)
+      this.assertExitIdle(previous.id, previous.canonicalPath, exitSource.topLevel)
     const scope = this.transitionScope(sessionId, options.queued)
-    const promote = scope.availability === 'promote_from_main'
     if (scope.availability === 'blocked_active_work')
       throw new SessionWorktreeError(
         'WORKSPACE_BUSY',
         'Wait for all Session and side chat work to settle.',
       )
+    const exit = scope.availability === 'exit_to_main'
     if (
-      (!promote && scope.availability !== 'empty_switch') ||
+      target.mode === 'main' &&
+      ((target.expectedWorktreeId !== undefined && target.expectedWorktreeId !== previous?.id) ||
+        (target.expectedWorkspaceGeneration !== undefined &&
+          target.expectedWorkspaceGeneration !== scope.generation) ||
+        (target.discardChanges && target.exitAction !== 'remove') ||
+        (!exit && (target.exitAction === 'remove' || target.inspectionFingerprint)))
+    )
+      throw new SessionWorktreeError(
+        'CONFLICT',
+        'The requested worktree exit no longer matches this Session.',
+      )
+    const promote = scope.availability === 'promote_from_main'
+    if (
+      (!promote && !exit && scope.availability !== 'empty_switch') ||
+      (exit &&
+        (target.mode !== 'main' ||
+          !target.exitAction ||
+          !exitSource ||
+          previous?.id !== exitSource.record.id ||
+          scope.generation !== exitSource.generation)) ||
       (promote && target.mode === 'main') ||
-      (options.promotionSource === 'agent' && !promote) ||
+      (options.promotionSource === 'agent' && !promote && !exit) ||
       (!promote && dirtyTransferMode === 'copy') ||
       (expectedMainHeadOid && (previous || target.mode === 'main'))
     )
@@ -155,8 +182,33 @@ export class WorktreeOperations {
         'CONFLICT',
         'This Session cannot switch to the requested workspace.',
       )
-    const release = this.beginLifecycle(sessionId, reuseId, undefined, scope.family)
+    if (
+      exit &&
+      exitSource &&
+      (this.hasActiveOperationOverlappingRoot(project.directoryPath) ||
+        this.hasActiveOperationOverlappingRoot(exitSource.topLevel))
+    )
+      throw new SessionWorktreeError('WORKSPACE_BUSY', 'The workspace is busy.')
+    const release =
+      exit && exitSource
+        ? this.beginLifecycle(
+            sessionId,
+            exitSource.record.id,
+            exitSource.topLevel,
+            scope.family,
+            project.directoryPath,
+          )
+        : this.beginLifecycle(sessionId, reuseId, undefined, scope.family)
     return { session, project, previous, scope, promote, release }
+  }
+
+  assertExitIdle(worktreeId: string, path: string, topLevel: string) {
+    const busy = this.options.hasActiveWorkInWorktree
+    if (busy?.(worktreeId, path) || (topLevel !== path && busy?.(worktreeId, topLevel)))
+      throw new SessionWorktreeError(
+        'WORKSPACE_BUSY',
+        'Close open terminals in this worktree before switching back to Main.',
+      )
   }
 
   assertFamilyIdle(family: readonly string[]) {
@@ -172,7 +224,11 @@ export class WorktreeOperations {
 
   transitionScope(sessionId: string, queued?: WorktreeBindingOptions['queued']) {
     const scope = this.options.worktrees.transitionScope(sessionId, queued)
-    if (scope.availability === 'empty_switch' || scope.availability === 'promote_from_main') {
+    if (
+      scope.availability === 'empty_switch' ||
+      scope.availability === 'promote_from_main' ||
+      scope.availability === 'exit_to_main'
+    ) {
       if (
         this.isSessionWorkspaceBusy(sessionId) ||
         scope.family.some((id) => this.switchingSessions.has(id))
@@ -229,6 +285,7 @@ export class WorktreeOperations {
     worktreeId?: string,
     extraRoot?: string,
     family: readonly string[] = sessionId ? [sessionId] : [],
+    destinationRoot?: string,
   ) {
     const session = sessionId ? this.options.sessions.find(sessionId) : undefined
     const source = sessionId
@@ -238,7 +295,7 @@ export class WorktreeOperations {
     const main = session ? this.options.projects.find(session.projectId)?.directoryPath : undefined
     const roots = [
       ...new Set(
-        [source?.canonicalPath ?? main, target?.canonicalPath ?? main, extraRoot]
+        [source?.canonicalPath ?? main, target?.canonicalPath ?? main, extraRoot, destinationRoot]
           .filter((root): root is string => !!root)
           .map(canonicalizePathSync),
       ),

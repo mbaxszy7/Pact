@@ -1,12 +1,10 @@
 import type { BigIntStats } from 'node:fs'
 
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm, rmdir } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { lstat, mkdir, readdir, realpath, rmdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import {
-  PROJECT_BRANCH_LIST_LIMIT,
   SESSION_WORKTREE_BRANCH_LIMIT,
   SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
   type ProjectWorktreeListItem,
@@ -14,6 +12,8 @@ import {
   type RpcResult,
   type SessionControlActionSummary,
   type SessionWorktreeBindInput,
+  type SessionWorktreeInspectExitInput,
+  type SessionWorktreeExitInspection,
   type SessionWorktreeInspectMainInput,
   type SessionWorktreeMainInspection,
   type SessionWorktreeMutationResult,
@@ -57,8 +57,21 @@ import {
 } from './archive-restore-checkout'
 import { copyGitignoredEnvFiles, createEnvCopyBudget, type EnvCopyResult } from './env-copy'
 import { resolveAvailableBranchName } from './worktree-branch-collision'
+import {
+  readHeadInfo,
+  listLocalBranches,
+  readQuickWorktreeDirtyCount,
+  readAheadCount,
+  verifySquashMergedIntoBase,
+} from './worktree-checkout-status'
 import { ownsUnboundCreation, removeUnboundCreation } from './worktree-creation-rollback'
 import { inspectDirtyMain, promotionTransfer, verifyMain } from './worktree-dirty-copy'
+import {
+  inspectWorktreeForExitCore,
+  removeExitWorktreeCheckoutCore,
+  verifyExitRemoval,
+  type ExitSource,
+} from './worktree-exit'
 import { WorktreeOperations, type WorktreeBindingOptions } from './worktree-operations'
 import {
   defaultBranchName,
@@ -102,6 +115,9 @@ export interface SessionWorktreeManagerOptions {
   readonly onWorktreesRootFallback?: ((code: WorktreesRootFallbackCode) => void) | undefined
   readonly lockPool: GitLockPool
   readonly workspaceChanges?: WorkspaceChanges
+  readonly evictWorktreeAdapters?:
+    | ((worktreeTopLevel: string) => Promise<{ drained: boolean }>)
+    | undefined
   readonly onWorkspacePromoted?: ((family: readonly string[]) => Promise<void>) | undefined
   readonly assertSessionIdleForWorkspaceSwitch?: (sessionId: string) => void
   readonly hasActiveWorkInWorktree?: (worktreeId: string, canonicalPath: string) => boolean
@@ -350,6 +366,7 @@ export class SessionWorktreeManager {
         ok: false,
         error: { code: 'VALIDATION', message: 'Session does not belong to this Project.' },
       }
+    const dirtyProbeDeadline = performance.now() + (LIST_OVERVIEW_TIMEOUT_MS - 1_500)
     return await this.runWithDeadline<ProjectWorktreeOverview>(
       LIST_OVERVIEW_TIMEOUT_MS,
       async (signal) => {
@@ -359,6 +376,11 @@ export class SessionWorktreeManager {
             allowSubdirectory: true,
           })
         } catch {
+          if (signal.aborted)
+            throw (
+              signal.reason ??
+              new SessionWorktreeError('TIMEOUT', 'Worktree operation exceeded its time limit.')
+            )
           return {
             ok: true as const,
             value: {
@@ -374,8 +396,8 @@ export class SessionWorktreeManager {
         }
 
         const [headInfo, branches] = await Promise.all([
-          this.readHeadInfo(verifiedRoot.topLevel, signal),
-          this.listLocalBranches(verifiedRoot.topLevel, signal),
+          readHeadInfo(verifiedRoot.topLevel, signal),
+          listLocalBranches(verifiedRoot.topLevel, signal),
         ])
 
         const rows = this.options.worktrees.listForProject(projectId)
@@ -395,22 +417,35 @@ export class SessionWorktreeManager {
               state = undefined
             }
             if (state?.topLevelState === 'missing') {
+              // An exit may have removed this checkout while the list was reading its paths.
+              if (
+                this.isWorktreeBusy(row.id) ||
+                this.options.worktrees.findById(row.id)?.status !== row.status
+              )
+                continue
               this.options.worktrees.updateStatus(row.id, 'missing', { bumpCatalog: true })
               status = 'missing'
             } else if (
+              !sessionId &&
               state &&
               status === 'preserved' &&
               state.topLevelState === 'valid' &&
               state.dotGitState === 'valid' &&
               state.scopeState === 'valid'
             ) {
-              // Surface dirty count for preserved reusable worktrees without blocking if slow.
-              // oxlint-disable-next-line no-await-in-loop -- Bounded preserved worktrees inspected sequentially under 5-child budget.
-              const statusSummary = await this.readQuickWorktreeDirtyCount(
-                state.worktreeTopLevel,
-                signal,
-              )
-              dirtyFileCount = statusSummary
+              dirtyFileCount = null
+              const remaining = dirtyProbeDeadline - performance.now()
+              if (remaining > 0 && !signal.aborted) {
+                const probeSignal = AbortSignal.any([
+                  signal,
+                  AbortSignal.timeout(Math.min(1_500, Math.ceil(remaining))),
+                ])
+                // oxlint-disable-next-line no-await-in-loop -- Sequential probes share the overview deadline and child budget.
+                dirtyFileCount = await readQuickWorktreeDirtyCount(
+                  state.worktreeTopLevel,
+                  probeSignal,
+                )
+              }
             }
           }
           items.push({
@@ -749,7 +784,50 @@ export class SessionWorktreeManager {
     return this.operations.transitionScope(sessionId, queued).availability
   }
 
-  /** Empty roots may switch freely. Settled Main roots can promote only once. */
+  private async exitSource(sessionId: string): Promise<ExitSource> {
+    if (this.disposed)
+      throw new SessionWorktreeError('RUNTIME_UNAVAILABLE', 'Pact is shutting down.')
+    const { project, previous, session } = this.operations.bindingRoot(sessionId)
+    if (
+      previous?.status !== 'active' ||
+      previous.projectId !== project.id ||
+      previous.pendingDelivery
+    )
+      throw new SessionWorktreeError(
+        'CONFLICT',
+        'An active worktree without pending delivery is required.',
+      )
+    const location = await this.managedRoots.resolveExistingLocation(previous)
+    return {
+      options: this.options,
+      sessionId,
+      generation: session.workspaceGeneration ?? 0,
+      record: previous,
+      topLevel: location.checkoutTopLevel,
+      projectDirectory: project.directoryPath,
+      verifyDeletion: async (main, signal) => {
+        const checked = await this.verifyManagedWorktreeForDeletion(
+          previous,
+          location,
+          main,
+          signal,
+          false,
+        )
+        return checked.action === 'git_remove' && checked.state.scopeState === 'valid'
+      },
+    }
+  }
+
+  async inspectWorktreeForExit({
+    sessionId,
+  }: SessionWorktreeInspectExitInput): Promise<RpcResult<SessionWorktreeExitInspection>> {
+    return this.runWithDeadline(SESSION_WORKTREE_OPERATION_TIMEOUT_MS, async (signal) => {
+      const source = await this.exitSource(sessionId)
+      return { ok: true, value: await inspectWorktreeForExitCore(source, signal) }
+    })
+  }
+
+  /** Empty switches and settled transitions share one family reservation through publication. */
   async bindSessionWorktree(
     input: SessionWorktreeBindInput,
     options: WorktreeBindingOptions = {},
@@ -761,9 +839,11 @@ export class SessionWorktreeManager {
     let prepared: PreparedNewWorktree | undefined
     let committed = false
     try {
+      const source =
+        target.mode === 'main' && target.exitAction ? await this.exitSource(sessionId) : undefined
       if (this.disposed)
         throw new SessionWorktreeError('RUNTIME_UNAVAILABLE', 'Pact is shutting down.')
-      const binding = this.operations.beginBinding(input, options)
+      const binding = this.operations.beginBinding(input, options, source)
       release = binding.release
       const { session, project, previous, scope, promote } = binding
       if (options.inspectionFingerprint && target.mode === 'new')
@@ -786,9 +866,62 @@ export class SessionWorktreeManager {
       }
       assertIdle()
       let action: SessionControlActionSummary | undefined
-      if (target.mode === 'main')
+      let removalFingerprint: string | undefined
+      if (scope.availability === 'exit_to_main' && source && target.mode === 'main') {
+        const changes = this.options.workspaceChanges
+        if (!changes)
+          throw new SessionWorktreeError(
+            'RUNTIME_UNAVAILABLE',
+            'Workspace checkpoint recording is unavailable.',
+          )
+        const assertReady = () => {
+          assertIdle()
+          this.operations.assertExitIdle(
+            source.record.id,
+            source.record.canonicalPath,
+            source.topLevel,
+          )
+        }
+        action = await this.runThrowingWithDeadline(
+          deadline - performance.now(),
+          async (signal) => {
+            // Release the source checkout locks before withPromotionBaseline takes Main's lock.
+            if (target.exitAction === 'remove') {
+              const inspected = await inspectWorktreeForExitCore(source, signal)
+              removalFingerprint = verifyExitRemoval(inspected, target)
+            }
+            let mainBranch: string | null = null
+            assertReady()
+            return changes.withPromotionBaseline(
+              sessionId,
+              session.projectId,
+              project.directoryPath,
+              signal,
+              (saveBaseline) =>
+                this.options.worktrees.exitToMain({
+                  sessionId,
+                  previous: source.record,
+                  projectName: project.name,
+                  mainBranch,
+                  family: scope.family,
+                  generation: scope.generation,
+                  saveBaseline,
+                  assertIdleInTx: assertReady,
+                  queued: options.queued,
+                  promotionSource: options.promotionSource,
+                  onPromotedInTx: options.onPromotedInTx,
+                }),
+              async (root, _db, lockedSignal) => {
+                mainBranch = (await readHeadInfo(root.topLevel, lockedSignal)).branch
+                if (mainBranch && mainBranch.length > SESSION_WORKTREE_BRANCH_LIMIT)
+                  mainBranch = null
+              },
+            )
+          },
+        )
+      } else if (target.mode === 'main') {
         this.options.worktrees.unbindEmptySessionToMain(sessionId, assertIdle)
-      else {
+      } else {
         if (promote && !this.options.workspaceChanges)
           throw new SessionWorktreeError(
             'RUNTIME_UNAVAILABLE',
@@ -884,6 +1017,36 @@ export class SessionWorktreeManager {
       committed = true
       // Keep admission sealed through session-scoped adapter eviction. A failed subscriber cannot undo a commit.
       await this.operations.publishSwitch(scope.family, previous?.canonicalPath, action)
+      if (action && source && removalFingerprint && target.mode === 'main') {
+        const fingerprint = removalFingerprint
+        try {
+          const { record, topLevel } = source
+          const evicted = (await this.options.evictWorktreeAdapters?.(topLevel)) ?? {
+            drained: true,
+          }
+          const remaining = deadline - performance.now()
+          if (evicted.drained && !this.disposed && remaining > 0) {
+            this.operations.assertExitIdle(record.id, record.canonicalPath, topLevel)
+            options.assertPostCommitRemovalAllowed?.()
+            await this.runThrowingWithDeadline(remaining, (signal) =>
+              removeExitWorktreeCheckoutCore(
+                source,
+                target,
+                fingerprint,
+                signal,
+                options.assertPostCommitRemovalAllowed,
+              ),
+            )
+            const updated = this.options.worktrees.finalizeRemovedExitWorktree(record.id, action.id)
+            if (updated) {
+              action = updated
+              this.options.onWorktreeStatusChanged?.(sessionId, updated)
+            }
+          }
+        } catch {
+          // Main is already authoritative. A retained checkout stays preserved across restart.
+        }
+      }
       const copiedEnvFiles = prepared?.copiedEnvFiles ?? []
       const skippedEnvSymlinks = prepared?.skippedEnvSymlinks ?? []
       return {
@@ -1440,7 +1603,7 @@ export class SessionWorktreeManager {
       }
       const driverDisableArgs = await readRepoDriverDisableArgs(inspectCwd, controller.signal)
       const [head, statusRes, aheadCount, confirmedMergedOid] = await Promise.all([
-        this.readHeadInfo(inspectCwd, controller.signal),
+        readHeadInfo(inspectCwd, controller.signal),
         workspaceGitBuffer(
           [
             ...driverDisableArgs,
@@ -1454,9 +1617,9 @@ export class SessionWorktreeManager {
           controller.signal,
           { maxOutputBytes: 1024 * 1024, timeoutMs: ARCHIVE_INSPECT_TIMEOUT_MS },
         ),
-        this.readAheadCount(inspectCwd, record.baseRef, record.baseCommitOid, controller.signal),
+        readAheadCount(inspectCwd, record.baseRef, record.baseCommitOid, controller.signal),
         record.mergedCommitOid
-          ? this.verifySquashMergedIntoBase(
+          ? verifySquashMergedIntoBase(
               inspectCwd,
               record.baseRef,
               record.mergedCommitOid,
@@ -2184,200 +2347,12 @@ export class SessionWorktreeManager {
     }
   }
 
-  private async readHeadInfo(
-    directoryPath: string,
-    signal: AbortSignal,
-  ): Promise<{ branch: string | null; detachedCommit: string | null }> {
-    const branchResult = await workspaceGitBuffer(
-      ['symbolic-ref', '--quiet', '--short', 'HEAD'],
-      directoryPath,
-      signal,
-      { allowedExitCodes: [0, 1, 128], timeoutMs: 2_000 },
-    )
-    if (branchResult.code === 0) {
-      const name = branchResult.stdout.toString('utf8').replace(/\r?\n$/u, '')
-      if (name) return { branch: name, detachedCommit: null }
-    }
-    const commitResult = await workspaceGitBuffer(
-      ['rev-parse', '--verify', '--short=8', 'HEAD'],
-      directoryPath,
-      signal,
-      { allowedExitCodes: [0, 1, 128], timeoutMs: 2_000 },
-    )
-    if (commitResult.code === 0) {
-      const commit = commitResult.stdout.toString('utf8').trim()
-      if (/^[a-f0-9]{4,64}$/u.test(commit)) {
-        return { branch: null, detachedCommit: commit }
-      }
-    }
-    return { branch: null, detachedCommit: null }
-  }
-
-  private async listLocalBranches(directoryPath: string, signal: AbortSignal): Promise<string[]> {
-    const res = await workspaceGitBuffer(
-      [
-        'for-each-ref',
-        '--sort=-committerdate',
-        `--count=${PROJECT_BRANCH_LIST_LIMIT}`,
-        '--format=%(refname:short)',
-        'refs/heads',
-      ],
-      directoryPath,
-      signal,
-      { allowedExitCodes: [0, 128], maxOutputBytes: 64 * 1024, timeoutMs: 3_000 },
-    )
-    if (res.code !== 0) return []
-    return res.stdout
-      .toString('utf8')
-      .split(/\r?\n/u)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && line.length <= SESSION_WORKTREE_BRANCH_LIMIT)
-      .slice(0, PROJECT_BRANCH_LIST_LIMIT)
-  }
-
-  private async readQuickWorktreeDirtyCount(
-    canonicalPath: string,
-    signal: AbortSignal,
-  ): Promise<number | null> {
-    try {
-      const driverDisableArgs = await readRepoDriverDisableArgs(canonicalPath, signal)
-      const res = await workspaceGitBuffer(
-        [
-          ...driverDisableArgs,
-          'status',
-          '--porcelain=v1',
-          '-z',
-          '--untracked-files=all',
-          '--ignore-submodules=none',
-        ],
-        canonicalPath,
-        signal,
-        {
-          maxOutputBytes: 512 * 1024,
-          timeoutMs: 1_500,
-          priority: 'background',
-        },
-      )
-      return parsePorcelainV1ZCount(res.stdout)
-    } catch {
-      return null
-    }
-  }
-
-  /**
-   * Confirms that a previously recorded squash merge commit is still an ancestor of `baseRef`
-   * AND that `HEAD` introduces zero net changes beyond the merged worktree snapshot.
-   */
-  private async verifySquashMergedIntoBase(
-    canonicalPath: string,
-    baseRef: string,
-    mergedCommitOid: string,
-    mergedWorktreeHeadOid: string | null,
-    signal: AbortSignal,
-  ): Promise<string | null> {
-    try {
-      const baseFullRef = `refs/heads/${baseRef}`
-      const [ancestorRes, headTreeRes, targetTreeRes] = await Promise.all([
-        workspaceGitBuffer(
-          ['merge-base', '--is-ancestor', '--end-of-options', mergedCommitOid, baseFullRef],
-          canonicalPath,
-          signal,
-          { allowedExitCodes: [0, 1, 128], timeoutMs: 1_500 },
-        ),
-        workspaceGitBuffer(['rev-parse', '--verify', 'HEAD^{tree}'], canonicalPath, signal, {
-          allowedExitCodes: [0, 128],
-          timeoutMs: 1_500,
-        }),
-        workspaceGitBuffer(
-          ['rev-parse', '--verify', `${mergedWorktreeHeadOid ?? mergedCommitOid}^{tree}`],
-          canonicalPath,
-          signal,
-          { allowedExitCodes: [0, 128], timeoutMs: 1_500 },
-        ),
-      ])
-      if (ancestorRes.code !== 0 || headTreeRes.code !== 0 || targetTreeRes.code !== 0) return null
-      const headTreeOid = headTreeRes.stdout.toString('utf8').trim()
-      const targetTreeOid = targetTreeRes.stdout.toString('utf8').trim()
-      if (!headTreeOid || !targetTreeOid) return null
-      if (mergedWorktreeHeadOid) {
-        return headTreeOid === targetTreeOid ? mergedCommitOid : null
-      }
-      if (headTreeOid === targetTreeOid) {
-        return mergedCommitOid
-      }
-      const [driverDisableArgs, verified] = await Promise.all([
-        readRepoDriverDisableArgs(canonicalPath, signal),
-        verifyGitWorktreeRoot(canonicalPath, signal, { allowSubdirectory: true }),
-      ])
-      const tmpObjDir = await mkdtemp(join(tmpdir(), 'pact-archive-merge-preview-'))
-      try {
-        const mergeTreeRes = await workspaceGitBuffer(
-          [
-            ...driverDisableArgs,
-            'merge-tree',
-            '--write-tree',
-            '--no-messages',
-            mergedCommitOid,
-            'HEAD',
-          ],
-          canonicalPath,
-          signal,
-          {
-            allowedExitCodes: [0, 1, 128, 129],
-            timeoutMs: 2_000,
-            env: {
-              GIT_OBJECT_DIRECTORY: tmpObjDir,
-              GIT_ALTERNATE_OBJECT_DIRECTORIES: join(verified.gitCommonDir, 'objects'),
-            },
-          },
-        )
-        if (mergeTreeRes.code !== 0) return null
-        const mergedResultTree = mergeTreeRes.stdout.toString('utf8').trim().split(/\s+/u)[0] ?? ''
-        return mergedResultTree && mergedResultTree === targetTreeOid ? mergedCommitOid : null
-      } finally {
-        await rm(tmpObjDir, { recursive: true, force: true }).catch(() => undefined)
-      }
-    } catch {
-      return null
-    }
-  }
-
-  private async readAheadCount(
-    canonicalPath: string,
-    baseRef: string,
-    baseCommitOid: string | null,
-    signal: AbortSignal,
-  ): Promise<number | null> {
-    const candidates = [
-      baseRef,
-      ...(baseCommitOid && baseCommitOid !== baseRef ? [baseCommitOid] : []),
-    ]
-    for (const candidate of candidates) {
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- At most 2 candidates (baseRef then baseCommitOid fallback).
-        const res = await workspaceGitBuffer(
-          ['rev-list', '--count', '--end-of-options', `${candidate}..HEAD`],
-          canonicalPath,
-          signal,
-          { allowedExitCodes: [0, 128], timeoutMs: 1_500 },
-        )
-        if (res.code === 0) {
-          const parsed = Number.parseInt(res.stdout.toString('utf8').trim(), 10)
-          if (Number.isInteger(parsed) && parsed >= 0) return parsed
-        }
-      } catch {
-        // Try fallback base commit OID.
-      }
-    }
-    return null
-  }
-
   private async resolveBaseCommit(
     topLevel: string,
     requestedBaseRef: string | undefined,
     signal: AbortSignal,
   ): Promise<{ baseRef: string; baseCommitOid: string }> {
-    const headInfo = await this.readHeadInfo(topLevel, signal)
+    const headInfo = await readHeadInfo(topLevel, signal)
     const chosenRef =
       requestedBaseRef?.trim() || headInfo.branch || headInfo.detachedCommit || 'HEAD'
     if (chosenRef.startsWith('-')) {

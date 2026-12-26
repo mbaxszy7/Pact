@@ -199,6 +199,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(true)
     }
     expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('session-worktree.inspect-main.request')).toBe(true)
+    expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('session-worktree.inspect-exit.request')).toBe(true)
+    expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('worktree-delivery.inspect.request')).toBe(true)
     expect(REMOTE_SEND_TIMEOUT_METHODS.has('session-worktree.bind.request')).toBe(true)
     expect(REMOTE_SEND_TIMEOUT_METHODS.has('session-worktree.recreate.request')).toBe(true)
   })

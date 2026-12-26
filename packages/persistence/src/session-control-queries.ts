@@ -1144,6 +1144,29 @@ export function recordSessionControlAction(
   return hydrateSessionControlActionRows(database, [inserted])[0]!
 }
 
+export function updateSessionControlActionSummary(
+  database: PactDrizzleDatabase,
+  actionId: string,
+  update: (action: SessionControlActionSummary) => SessionControlActionSummaryPayload | undefined,
+): SessionControlActionSummary | undefined {
+  const row = database
+    .select()
+    .from(sessionControlActions)
+    .where(eq(sessionControlActions.id, actionId))
+    .get()
+  if (!row) return undefined
+  const action = hydrateSessionControlActionRows(database, [row])[0]!
+  const summary = update(action)
+  if (!summary) return undefined
+  const updated = database
+    .update(sessionControlActions)
+    .set({ summaryJson: encodeBoundedActionSummary(summary) })
+    .where(eq(sessionControlActions.id, actionId))
+    .returning()
+    .get()
+  return updated ? hydrateSessionControlActionRows(database, [updated])[0] : undefined
+}
+
 export function updateSessionControlActionDeliveryStatus(
   database: PactDrizzleDatabase,
   actionId: string,
@@ -1315,7 +1338,7 @@ export function listSessionControlActionsForRuns(
           or(
             inArray(sessionControlActions.sourceRunId, uniqueRunIds),
             and(
-              eq(sessionControlActions.kind, 'enter_worktree'),
+              inArray(sessionControlActions.kind, ['enter_worktree', 'exit_worktree']),
               or(
                 inArray(sessionControlActions.sourceMessageId, messageIds),
                 and(

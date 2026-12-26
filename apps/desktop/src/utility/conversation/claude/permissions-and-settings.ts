@@ -1479,6 +1479,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
+  readonly sessionControlExitWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed: boolean
   readonly sessionControlOrganizeAllowed: boolean
   readonly sessionControlProposeLeadHandoffAllowed: boolean
@@ -1511,6 +1512,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
     !input.sessionControlReadAllowed &&
     !input.sessionControlReadParentAllowed &&
     !input.sessionControlEnterWorktreeAllowed &&
+    !input.sessionControlExitWorktreeAllowed &&
     !input.sessionControlCreateOrMessageAllowed &&
     !input.sessionControlOrganizeAllowed &&
     !input.sessionControlProposeLeadHandoffAllowed
@@ -1540,6 +1542,9 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
         : []),
       ...(input.sessionControlEnterWorktreeAllowed
         ? [`mcp__${input.mcpServerName}__enter_worktree`]
+        : []),
+      ...(input.sessionControlExitWorktreeAllowed
+        ? [`mcp__${input.mcpServerName}__exit_worktree`]
         : []),
       ...(input.sessionControlCreateOrMessageAllowed
         ? input.sessionControlCreateOrMessageToolNames
@@ -1572,7 +1577,7 @@ export function denyUnmanagedWorktree(name: string, input: unknown) {
       hookEventName: 'PreToolUse' as const,
       permissionDecision: 'deny' as const,
       permissionDecisionReason:
-        "Unmanaged Claude worktrees are disabled in Pact. Use Pact's enter_worktree MCP tool (when available on a main-checkout Lead turn) instead so Pact manages the worktree path, environment files, and session lifecycle.",
+        "Unmanaged Claude worktrees are disabled in Pact. Use Pact's enter_worktree or exit_worktree MCP tool when available on a writable Lead turn.",
     },
   }
 }
@@ -1781,6 +1786,7 @@ export interface ClaudeTurnPolicy {
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed: boolean
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
+  readonly sessionControlExitWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed: boolean
   readonly sessionControlOrganizeAllowed: boolean
   readonly sessionControlProposeLeadHandoffAllowed: boolean
@@ -1880,13 +1886,21 @@ export function resolveClaudeTurnPolicy(
       mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
     input.host?.sessionControl?.canReadParentSession === true,
   )
-  const sessionControlEnterWorktreeAllowed =
+  const canSwitchWorktree =
     isLeadServer &&
     !workflow &&
     !authorization &&
     !roFlags.effectiveReadOnly &&
+    (!input.runPurpose || input.runPurpose === 'ordinary')
+  const sessionControlEnterWorktreeAllowed =
+    canSwitchWorktree &&
     input.host?.sessionControl?.canEnterWorktree === true &&
     typeof input.host.sessionControl.enterWorktree === 'function'
+  const sessionControlExitWorktreeAllowed =
+    canSwitchWorktree &&
+    !sessionControlEnterWorktreeAllowed &&
+    input.host?.sessionControl?.canExitWorktree === true &&
+    typeof input.host.sessionControl.exitWorktree === 'function'
   const sessionControlCreateOrMessageAllowed =
     isLeadServer && input.host?.sessionControl?.canCreateOrMessage === true
   const sessionControlOrganizeAllowed =
@@ -1929,6 +1943,7 @@ export function resolveClaudeTurnPolicy(
     sessionControlReadAllowed,
     sessionControlReadParentAllowed,
     sessionControlEnterWorktreeAllowed,
+    sessionControlExitWorktreeAllowed,
     sessionControlCreateOrMessageAllowed,
     sessionControlOrganizeAllowed,
     sessionControlProposeLeadHandoffAllowed,
@@ -1936,6 +1951,7 @@ export function resolveClaudeTurnPolicy(
       sessionControlReadAllowed ||
       sessionControlReadParentAllowed ||
       sessionControlEnterWorktreeAllowed ||
+      sessionControlExitWorktreeAllowed ||
       sessionControlCreateOrMessageAllowed ||
       sessionControlOrganizeAllowed ||
       sessionControlProposeLeadHandoffAllowed,

@@ -302,6 +302,9 @@ export const sessions = sqliteTable(
         sql`${table.parentSessionId} IS NULL AND ${table.archivedAt} IS NULL AND ${table.status} <> 'archived'`,
       ),
     index('sessions_parent_created_id_idx').on(table.parentSessionId, table.createdAt, table.id),
+    index('sessions_worktree_references_idx')
+      .on(table.worktreeId)
+      .where(sql`${table.worktreeId} IS NOT NULL`),
     uniqueIndex('sessions_active_worktree_unique')
       .on(table.worktreeId)
       .where(

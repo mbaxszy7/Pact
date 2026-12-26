@@ -43,8 +43,9 @@ function formatDirtyBreakdown(status: WorktreeDeliveryStatus, t: I18nRuntime['t'
 export interface WorktreeDeliveryController {
   status: WorktreeDeliveryStatus | undefined
   loading: boolean
+  error: string | undefined
   modalMode: WorktreeDeliveryModalMode | null
-  refresh: () => Promise<WorktreeDeliveryStatus | undefined>
+  refresh: (options?: { force?: boolean }) => Promise<WorktreeDeliveryStatus | undefined>
   openModal: (mode: WorktreeDeliveryModalMode) => void
   closeModal: () => void
   acceptStatus: (next: WorktreeDeliveryStatus) => void
@@ -52,57 +53,191 @@ export interface WorktreeDeliveryController {
 
 export function useWorktreeDelivery(options: {
   sessionId: string | undefined
+  worktreeId?: string | undefined
+  workspaceGeneration?: number | undefined
   enabled: boolean
   refreshKey: string
 }): WorktreeDeliveryController {
-  const { sessionId, enabled, refreshKey } = options
+  const { sessionId, worktreeId, workspaceGeneration, enabled, refreshKey } = options
+  const identityKey =
+    enabled && sessionId ? `${sessionId}:${worktreeId ?? ''}:${workspaceGeneration ?? 0}` : ''
   const [statusState, setStatusState] = useState<{
-    sessionId: string
+    identityKey: string
     status: WorktreeDeliveryStatus
   }>()
-  const [loading, setLoading] = useState(false)
+  const [errorState, setErrorState] = useState<{
+    identityKey: string
+    message: string
+  }>()
+  const [loadingState, setLoadingState] = useState<{
+    identityKey: string
+    active: boolean
+  }>()
   const [modalModeState, setModalModeState] = useState<{
-    sessionId: string
+    identityKey: string
     mode: WorktreeDeliveryModalMode
   }>()
   const mountedRef = useRef(true)
   const requestSeqRef = useRef(0)
+  const identityKeyRef = useRef(identityKey)
+  const refreshKeyRef = useRef(refreshKey)
+  const inFlightRef = useRef<
+    | {
+        readonly seq: number
+        readonly identityKey: string
+        readonly refreshKey: string
+        readonly promise: Promise<WorktreeDeliveryStatus | undefined>
+      }
+    | undefined
+  >(undefined)
+  const trailingRefreshRef = useRef<string | undefined>(undefined)
+
+  useEffect(() => {
+    identityKeyRef.current = identityKey
+    refreshKeyRef.current = refreshKey
+  }, [identityKey, refreshKey])
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      requestSeqRef.current += 1
+      inFlightRef.current = undefined
+      trailingRefreshRef.current = undefined
     }
   }, [])
 
-  const refresh = useCallback(async (): Promise<WorktreeDeliveryStatus | undefined> => {
-    if (!enabled || !sessionId || typeof window.pact?.inspectWorktreeDelivery !== 'function') {
-      return undefined
-    }
-    const seq = ++requestSeqRef.current
-    setLoading(true)
-    try {
-      const result = await window.pact.inspectWorktreeDelivery({ sessionId })
-      if (!mountedRef.current || seq !== requestSeqRef.current) return undefined
-      if (result.ok) {
-        setStatusState({ sessionId, status: result.value })
-        return result.value
+  const refresh = useCallback(
+    async (refreshOptions?: { force?: boolean }): Promise<WorktreeDeliveryStatus | undefined> => {
+      if (
+        !enabled ||
+        !sessionId ||
+        !identityKey ||
+        typeof window.pact?.inspectWorktreeDelivery !== 'function'
+      ) {
+        return undefined
       }
-      return undefined
-    } catch {
-      return undefined
-    } finally {
-      if (mountedRef.current && seq === requestSeqRef.current) {
-        setLoading(false)
+      const existing = inFlightRef.current
+      if (existing && existing.identityKey === identityKey) {
+        if (refreshOptions?.force || existing.refreshKey !== refreshKeyRef.current) {
+          trailingRefreshRef.current = refreshKeyRef.current
+        }
+        return await existing.promise
       }
-    }
-  }, [enabled, sessionId])
+      trailingRefreshRef.current = undefined
+      const requestedIdentity = identityKey
+      const requestedSessionId = sessionId
+      let currentKey = refreshKeyRef.current
+      const seq = ++requestSeqRef.current
+      setLoadingState({ identityKey: requestedIdentity, active: true })
+      const promise: Promise<WorktreeDeliveryStatus | undefined> = (async () => {
+        let latest: WorktreeDeliveryStatus | undefined
+        try {
+          for (;;) {
+            if (inFlightRef.current?.seq === seq) {
+              inFlightRef.current = {
+                seq,
+                identityKey: requestedIdentity,
+                refreshKey: currentKey,
+                promise: inFlightRef.current.promise,
+              }
+            }
+            try {
+              // oxlint-disable-next-line no-await-in-loop -- Single-flight drain with at most one trailing refresh intention.
+              const result = await window.pact?.inspectWorktreeDelivery?.({
+                sessionId: requestedSessionId,
+              })
+              if (
+                !result ||
+                !mountedRef.current ||
+                seq !== requestSeqRef.current ||
+                identityKeyRef.current !== requestedIdentity
+              ) {
+                return undefined
+              }
+              if (result.ok) {
+                latest = result.value
+                setStatusState({ identityKey: requestedIdentity, status: result.value })
+                setErrorState((current) =>
+                  current?.identityKey === requestedIdentity ? undefined : current,
+                )
+              } else {
+                latest = undefined
+                setStatusState((current) =>
+                  current?.identityKey === requestedIdentity ? undefined : current,
+                )
+                setErrorState({
+                  identityKey: requestedIdentity,
+                  message: result.error.message || 'Couldn’t check worktree status.',
+                })
+              }
+            } catch {
+              latest = undefined
+              if (
+                mountedRef.current &&
+                seq === requestSeqRef.current &&
+                identityKeyRef.current === requestedIdentity
+              ) {
+                setStatusState((current) =>
+                  current?.identityKey === requestedIdentity ? undefined : current,
+                )
+                setErrorState({
+                  identityKey: requestedIdentity,
+                  message: 'Couldn’t check worktree status.',
+                })
+              }
+            }
+            const trailingKey = trailingRefreshRef.current
+            if (
+              trailingKey === undefined ||
+              !mountedRef.current ||
+              seq !== requestSeqRef.current ||
+              identityKeyRef.current !== requestedIdentity
+            ) {
+              break
+            }
+            trailingRefreshRef.current = undefined
+            currentKey = trailingKey
+          }
+          return latest
+        } finally {
+          if (inFlightRef.current?.seq === seq) {
+            inFlightRef.current = undefined
+          }
+          if (
+            mountedRef.current &&
+            seq === requestSeqRef.current &&
+            identityKeyRef.current === requestedIdentity
+          ) {
+            setLoadingState((current) =>
+              current?.identityKey === requestedIdentity
+                ? { identityKey: requestedIdentity, active: false }
+                : current,
+            )
+          }
+        }
+      })()
+      inFlightRef.current = {
+        seq,
+        identityKey: requestedIdentity,
+        refreshKey: currentKey,
+        promise,
+      }
+      return await promise
+    },
+    [enabled, identityKey, sessionId],
+  )
 
   useEffect(() => {
-    if (!enabled || !sessionId || !refreshKey) return undefined
+    if (!enabled || !sessionId || !identityKey || !refreshKey) {
+      requestSeqRef.current += 1
+      inFlightRef.current = undefined
+      trailingRefreshRef.current = undefined
+      return undefined
+    }
     void Promise.resolve().then(() => refresh())
     const onFocus = (): void => {
-      if (!document.hidden) void refresh()
+      if (!document.hidden) void refresh({ force: true })
     }
     window.addEventListener('focus', onFocus)
     document.addEventListener('visibilitychange', onFocus)
@@ -110,37 +245,46 @@ export function useWorktreeDelivery(options: {
       window.removeEventListener('focus', onFocus)
       document.removeEventListener('visibilitychange', onFocus)
     }
-  }, [enabled, sessionId, refreshKey, refresh])
+  }, [enabled, identityKey, sessionId, refreshKey, refresh])
 
   const status =
-    enabled && sessionId && statusState?.sessionId === sessionId ? statusState.status : undefined
+    identityKey && statusState?.identityKey === identityKey ? statusState.status : undefined
+  const error =
+    identityKey && errorState?.identityKey === identityKey ? errorState.message : undefined
+  const loading = Boolean(
+    identityKey && loadingState?.identityKey === identityKey && loadingState.active,
+  )
   const modalMode =
-    enabled && sessionId && modalModeState?.sessionId === sessionId ? modalModeState.mode : null
+    identityKey && modalModeState?.identityKey === identityKey ? modalModeState.mode : null
 
   return {
     status,
     loading,
+    error,
     modalMode,
     refresh,
     openModal: useCallback(
       (mode: WorktreeDeliveryModalMode) => {
-        if (!enabled || !sessionId) return
-        setModalModeState({ sessionId, mode })
-        void refresh()
+        if (!enabled || !identityKey) return
+        setModalModeState({ identityKey, mode })
+        void refresh({ force: true })
       },
-      [enabled, sessionId, refresh],
+      [enabled, identityKey, refresh],
     ),
     closeModal: useCallback(() => {
       setModalModeState(undefined)
     }, []),
     acceptStatus: useCallback(
       (next: WorktreeDeliveryStatus) => {
-        if (!sessionId) return
+        if (!identityKey) return
         requestSeqRef.current += 1
-        setLoading(false)
-        setStatusState({ sessionId, status: next })
+        inFlightRef.current = undefined
+        trailingRefreshRef.current = undefined
+        setLoadingState({ identityKey, active: false })
+        setErrorState(undefined)
+        setStatusState({ identityKey, status: next })
       },
-      [sessionId],
+      [identityKey],
     ),
   }
 }
@@ -150,6 +294,7 @@ export interface WorktreeDeliveryModalProps {
   mode: WorktreeDeliveryModalMode
   status: WorktreeDeliveryStatus | undefined
   loading: boolean
+  inspectError?: string | undefined
   suspended?: boolean | undefined
   onClose: () => void
   onRefresh: () => Promise<WorktreeDeliveryStatus | undefined>
@@ -162,6 +307,7 @@ export function WorktreeDeliveryModal({
   mode,
   status,
   loading,
+  inspectError,
   suspended = false,
   onClose,
   onRefresh,
@@ -184,7 +330,7 @@ export function WorktreeDeliveryModal({
   }
 
   const busy = submitting || rechecking
-  const actionDisabled = busy || loading
+  const actionDisabled = busy || loading || Boolean(inspectError)
 
   useEffect(() => {
     const element = dialogRef.current
@@ -371,12 +517,24 @@ export function WorktreeDeliveryModal({
             {t('delivery.modal.checking')}
           </output>
         ) : !status ? (
-          <p
+          <div
             role="alert"
-            className="rounded-xl bg-status-warning-muted px-3 py-2.5 text-status-warning-foreground"
+            className="space-y-2 rounded-xl bg-status-warning-muted px-3 py-2.5 text-status-warning-foreground"
           >
-            {t('delivery.modal.inspect_failed')}
-          </p>
+            <p>{inspectError ?? t('delivery.modal.inspect_failed')}</p>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleRecheck()}
+              className={outlineButtonClass}
+            >
+              <RefreshCw
+                aria-hidden="true"
+                className={`size-3.5 ${rechecking ? 'animate-spin' : ''}`}
+              />
+              {t('delivery.modal.recheck')}
+            </button>
+          </div>
         ) : mode === 'commit' ? (
           <>
             <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-surface-muted px-3 py-2">

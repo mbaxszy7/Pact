@@ -223,12 +223,15 @@ export function selectForkSource(
     if (selected.runId) {
       const owningRun = database
         .select({
+          workspaceGeneration: agentRuns.workspaceGeneration,
           status: agentRuns.status,
           nativeOutcome: agentRuns.nativeOutcome,
         })
         .from(agentRuns)
         .where(eq(agentRuns.id, selected.runId))
         .get()
+      if (owningRun && owningRun.workspaceGeneration !== (session.workspaceGeneration ?? 0))
+        throw new Error('Messages from a previous workspace cannot be forked.')
       if (
         !owningRun ||
         owningRun.status !== 'completed' ||
@@ -375,6 +378,7 @@ export function selectForkSource(
           eq(conversationMessages.sessionId, sourceSessionId),
           eq(conversationMessages.agentId, leadAgentId),
           eq(agentRuns.roleId, LEAD_ROLE_ID),
+          eq(agentRuns.workspaceGeneration, session.workspaceGeneration ?? 0),
           eq(conversationMessages.role, 'assistant'),
           eq(conversationMessages.state, 'complete'),
           eq(conversationMessages.isVisible, true),
@@ -406,6 +410,7 @@ export function selectForkSource(
     const sourceRevision = createHash('sha256')
       .update(
         JSON.stringify({
+          workspaceGeneration: session.workspaceGeneration ?? 0,
           settingsRevision: session.settingsRevision,
           commentsRevision: session.commentsRevision,
           journalSequence,

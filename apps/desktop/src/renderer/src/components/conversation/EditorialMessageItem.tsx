@@ -428,7 +428,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     )
     const fanoutEnterWorktreeActions = (snapshot?.sessionControlActions ?? []).filter(
       (action) =>
-        action.kind === 'enter_worktree' &&
+        (action.kind === 'enter_worktree' || action.kind === 'exit_worktree') &&
         Boolean(action.sourceMessageId && fanoutMessageIds.has(action.sourceMessageId)),
     )
     const card = (
@@ -1155,12 +1155,16 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
           (action) => action.sourceRunId === activityRunId || action.sourceMessageId === message.id,
         )
       : (snapshot?.sessionControlActions ?? []).filter(
-          (action) => action.kind === 'enter_worktree' && action.sourceMessageId === message.id,
+          (action) =>
+            (action.kind === 'enter_worktree' || action.kind === 'exit_worktree') &&
+            action.sourceMessageId === message.id,
         )
     : []
   const userEnterWorktreeActions = isUser
     ? (snapshot?.sessionControlActions ?? []).filter(
-        (action) => action.kind === 'enter_worktree' && action.sourceMessageId === message.id,
+        (action) =>
+          (action.kind === 'enter_worktree' || action.kind === 'exit_worktree') &&
+          action.sourceMessageId === message.id,
       )
     : []
   const workflowHandoff =

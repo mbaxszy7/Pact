@@ -171,7 +171,9 @@ import {
   type SessionSpeedSaveInput,
   type SessionLeadModelSaveInput,
   type SessionWorktreeInspectMainInput,
+  type SessionWorktreeInspectExitInput,
   type SessionWorktreeMainInspection,
+  type SessionWorktreeExitInspection,
   type SessionWorktreeBindInput,
   type SessionWorktreeMutationResult,
   type SessionWorktreeRecreateInput,
@@ -329,6 +331,9 @@ export interface UtilityProcessClient {
   inspectMainForWorktreePromotion?(
     input: SessionWorktreeInspectMainInput,
   ): Promise<RpcResult<SessionWorktreeMainInspection>>
+  inspectWorktreeForExit?(
+    input: SessionWorktreeInspectExitInput,
+  ): Promise<RpcResult<SessionWorktreeExitInspection>>
   bindSessionWorktree?(
     input: SessionWorktreeBindInput,
     remoteRestricted?: boolean,
@@ -1901,6 +1906,16 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'session-worktree.inspect-main.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected Main inspection response.',
+    )
+  }
+  inspectWorktreeForExit(
+    input: SessionWorktreeInspectExitInput,
+  ): Promise<RpcResult<SessionWorktreeExitInspection>> {
+    return this.transport.callResult(
+      { type: 'session-worktree.inspect-exit.request', input },
+      'session-worktree.inspect-exit.response',
+      WORKTREE_IPC_TIMEOUT_MS,
+      'Unexpected worktree exit inspection response.',
     )
   }
   bindSessionWorktree(

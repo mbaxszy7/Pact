@@ -56,6 +56,7 @@ const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
 const SESSION_CONTROL_WRITE_MCP_TOOLS = new Set<string>([
   'cancel_task',
   'enter_worktree',
+  'exit_worktree',
   'create_session',
   'send_session_message',
   'organize_session',

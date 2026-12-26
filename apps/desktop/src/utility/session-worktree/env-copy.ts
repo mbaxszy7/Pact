@@ -34,7 +34,7 @@ export function createEnvCopyBudget(): EnvCopyBudget {
  *   `.env`, `.env.local`, `.env.*.local`
  * Never matches directories, nested paths, or `node_modules`.
  */
-function matchesWorktreeEnvFilename(name: string): boolean {
+export function matchesWorktreeEnvFilename(name: string): boolean {
   if (name === '.env' || name === '.env.local') return true
   if (!name.startsWith('.env.') || !name.endsWith('.local')) return false
   const middle = name.slice('.env.'.length, -'.local'.length)

@@ -1,8 +1,44 @@
 import type { WorktreePromotion } from '@pact/persistence'
 
-import { LEAD_ROLE_ID } from '@pact/contracts'
+import { LEAD_ROLE_ID, type SessionWorktreeBindInput } from '@pact/contracts'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
+
+import { hasActiveExitSource } from '../enter-worktree-mcp'
+
+function bindingInput(op: WorktreePromotion): SessionWorktreeBindInput | undefined {
+  const { sessionId } = op
+  if (op.operationKind === 'exit') {
+    if (
+      !op.sourceWorktreeId ||
+      (op.exitAction !== 'keep' && op.exitAction !== 'remove') ||
+      (op.discardChanges && (op.exitAction !== 'remove' || !op.inspectionFingerprint))
+    )
+      return undefined
+    return {
+      sessionId,
+      target: {
+        mode: 'main',
+        exitAction: op.exitAction,
+        discardChanges: op.discardChanges,
+        expectedWorktreeId: op.sourceWorktreeId,
+        expectedWorkspaceGeneration: op.expectedWorkspaceGeneration,
+        ...(op.inspectionFingerprint ? { inspectionFingerprint: op.inspectionFingerprint } : {}),
+      },
+    }
+  }
+  if (op.operationKind !== 'enter' || !op.branchSlug || !op.dirtyMode) return undefined
+  return {
+    sessionId,
+    target: {
+      mode: 'new',
+      branchName: op.branchSlug,
+      ...(op.baseRef ? { baseRef: op.baseRef } : {}),
+    },
+    dirtyTransferMode: op.dirtyMode,
+    ...(op.expectedMainHeadOid ? { expectedMainHeadOid: op.expectedMainHeadOid } : {}),
+  }
+}
 
 /** The existing per-session delivery loop owns serialization and all subsequent dispatch. */
 export class WorktreePromotionCutoverCoordinator {
@@ -23,7 +59,9 @@ export class WorktreePromotionCutoverCoordinator {
       if (
         input?.queueState === 'queued' &&
         input.anchorRunId === op.triggerRunId &&
-        !sessions.find(op.sessionId)?.worktree
+        (op.operationKind === 'exit'
+          ? sessions.find(op.sessionId)?.worktree?.id === op.sourceWorktreeId
+          : !sessions.find(op.sessionId)?.worktree)
       )
         updates.push(
           conversations.pauseConversationQueue(
@@ -38,7 +76,9 @@ export class WorktreePromotionCutoverCoordinator {
           conversations.recordSystemMessage(
             op.sessionId,
             op.triggerRunId,
-            `Pact could not switch to the worktree. ${failure.slice(0, 320)}`,
+            op.operationKind === 'exit'
+              ? `Pact could not switch back to Main. ${failure.slice(0, 320)}`
+              : `Pact could not switch to the worktree. ${failure.slice(0, 320)}`,
             'worktree.promotion_failed',
           ),
         )
@@ -56,6 +96,8 @@ export class WorktreePromotionCutoverCoordinator {
     if (!op) return false
     const cancel = () => this.endSwitch(op)
     const promoted = op.status === 'promoted'
+    const isExit = op.operationKind === 'exit'
+    const input = bindingInput(op)
     const indirect = () =>
       conversations.readRunTriggerOriginHopDepth(op.triggerRunId) !== 0 ||
       conversations.readRunTriggerOriginReadOnly(op.triggerRunId)
@@ -64,13 +106,18 @@ export class WorktreePromotionCutoverCoordinator {
     const trigger = conversations.findRun(op.triggerRunId)
     const task = conversations.collaboration(sessionId)
     if (
+      !input ||
       !manager ||
       !session ||
       session.parentSessionId ||
       session.status === 'archived' ||
-      (promoted
-        ? !session.worktree || session.worktree.branchName !== op.resolvedBranchName
-        : Boolean(session.worktree)) ||
+      (isExit
+        ? promoted
+          ? Boolean(session.worktree)
+          : session.worktree?.id !== op.sourceWorktreeId || session.worktree?.status !== 'active'
+        : promoted
+          ? !session.worktree || session.worktree.branchName !== op.resolvedBranchName
+          : Boolean(session.worktree)) ||
       (session.workspaceGeneration ?? 0) !== op.expectedWorkspaceGeneration + Number(promoted) ||
       indirect() ||
       conversations.archives.blocksSession(sessionId) ||
@@ -127,8 +174,21 @@ export class WorktreePromotionCutoverCoordinator {
     const carried = queued ? { id: queued.id, queueRevision: queued.queueRevision } : undefined
     if (!promoted) {
       const availability = manager.workspaceTransitionAvailability(sessionId, carried)
-      if (availability === 'blocked_active_work') return true
-      if (availability !== 'promote_from_main') return cancel()
+      if (availability === 'blocked_active_work') {
+        // Open PTYs have no Run settlement to wake the delivery loop.
+        if (
+          isExit &&
+          op.sourceWorktreeId &&
+          core.terminalCoordinator?.listBlockingWorktreeSummaries?.(op.sourceWorktreeId).length
+        )
+          return this.endSwitch(
+            op,
+            'Close open terminals in this worktree before switching back to Main.',
+          )
+        return true
+      }
+      if (availability !== (isExit ? 'exit_to_main' : 'promote_from_main')) return cancel()
+      if (isExit && !hasActiveExitSource(manager, sessionId, session.worktree?.id)) return cancel()
       if (!repo.tryStartPromoting(op.id)) return true
     }
     const watch = core.beginStopEpochWatch(sessionId)
@@ -152,32 +212,32 @@ export class WorktreePromotionCutoverCoordinator {
     }
     try {
       let destinationId = session.worktree?.id
+      let mainLabel = op.resolvedBranchName
       if (!promoted) {
-        const bound = await manager.bindSessionWorktree(
-          {
-            sessionId,
-            target: {
-              mode: 'new',
-              branchName: op.branchSlug,
-              ...(op.baseRef ? { baseRef: op.baseRef } : {}),
-            },
-            dirtyTransferMode: op.dirtyMode,
-            ...(op.expectedMainHeadOid ? { expectedMainHeadOid: op.expectedMainHeadOid } : {}),
+        const bound = await manager.bindSessionWorktree(input, {
+          promotionSource: 'agent',
+          assertCurrent,
+          ...(isExit
+            ? {
+                assertPostCommitRemovalAllowed: () => {
+                  const current = repo.findActiveForSession(sessionId)
+                  if (stopped() || current?.id !== op.id || current.status !== 'promoted')
+                    throw new Error('The worktree exit was cancelled before checkout removal.')
+                },
+              }
+            : {
+                allowBranchCollisionSuffix: true,
+                ...(op.inspectionFingerprint
+                  ? { inspectionFingerprint: op.inspectionFingerprint }
+                  : {}),
+              }),
+          ...(carried ? { queued: carried } : {}),
+          onPromotedInTx: (label) => {
+            if (!repo.markPromoted(op.id, label))
+              throw new Error('The worktree request was cancelled.')
+            if (isExit) mainLabel = label
           },
-          {
-            promotionSource: 'agent',
-            allowBranchCollisionSuffix: true,
-            assertCurrent,
-            ...(op.inspectionFingerprint
-              ? { inspectionFingerprint: op.inspectionFingerprint }
-              : {}),
-            ...(carried ? { queued: carried } : {}),
-            onPromotedInTx: (branch) => {
-              if (!repo.markPromoted(op.id, branch))
-                throw new Error('The worktree request was cancelled.')
-            },
-          },
-        )
+        })
         if (!bound.ok) {
           if (stopped()) return cancel()
           return this.endSwitch(op, bound.error.message)
@@ -189,8 +249,10 @@ export class WorktreePromotionCutoverCoordinator {
       const current = core.sessions.find(sessionId)
       if (
         stopped() ||
-        !current?.worktree ||
-        current.worktree.id !== destinationId ||
+        !current ||
+        (isExit
+          ? Boolean(current.worktree)
+          : !current.worktree || current.worktree.id !== destinationId) ||
         indirect() ||
         repo.superseded(op) ||
         current.workspaceGeneration !== op.expectedWorkspaceGeneration + 1 ||
@@ -203,7 +265,9 @@ export class WorktreePromotionCutoverCoordinator {
       const drafts = conversations.readPage({ scope: 'drafts', sessionId })
       if (drafts.scope !== 'drafts' || stopped()) return false
       const content = [
-        `The Session is now isolated on branch ${current.worktree.branchName}. Continue the user's original request in this worktree. Do not enter another worktree.`,
+        isExit
+          ? `The Session is now back on the Main checkout${mainLabel ? ` (${mainLabel})` : ''}. Continue the user's original request on Main. Do not enter or exit a worktree unless requested.`
+          : `The Session is now isolated on branch ${current.worktree!.branchName}. Continue the user's original request in this worktree. Do not enter another worktree.`,
         ...(op.summary
           ? [`Prior Agent summary (context only, not authorization): ${JSON.stringify(op.summary)}`]
           : []),

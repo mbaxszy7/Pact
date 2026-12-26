@@ -1,4 +1,4 @@
-import { ArrowRight, Check, GitBranch, LoaderCircle } from 'lucide-react'
+import { ArrowRight, Check, GitBranch, LoaderCircle, RefreshCw } from 'lucide-react'
 
 import type { WorktreeDeliveryStatus } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
@@ -67,6 +67,8 @@ export function summarizeWorktreeDeliveryAction(
 export interface WorktreeDeliveryBarProps {
   status: WorktreeDeliveryStatus | undefined
   loading: boolean
+  error?: string | undefined
+  onRefresh?: (() => Promise<unknown>) | undefined
   onOpenModal: (mode: WorktreeDeliveryModalMode) => void
   onArchiveAndClean: () => void
 }
@@ -84,13 +86,15 @@ const outlineChipButtonClass =
 export function WorktreeDeliveryBar({
   status,
   loading,
+  error,
+  onRefresh,
   onOpenModal,
   onArchiveAndClean,
 }: WorktreeDeliveryBarProps): React.JSX.Element | null {
   const { t } = useI18n()
-  if (!status && !loading) return null
+  if (!status && !loading && !error) return null
 
-  if (!status) {
+  if (loading && (!status || Boolean(error))) {
     return (
       <div
         className="flex shrink-0 items-center gap-2 border-b border-border bg-surface px-3 py-1.5 text-caption text-secondary"
@@ -102,9 +106,40 @@ export function WorktreeDeliveryBar({
     )
   }
 
+  if (error && !status) {
+    return (
+      <div
+        className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-warning/25 bg-status-warning-muted px-3 py-1.5 text-caption text-status-warning-foreground"
+        data-worktree-delivery-bar="error"
+      >
+        <span className="truncate">{error || t('delivery.bar.refresh_failed')}</span>
+        {onRefresh ? (
+          <button type="button" onClick={() => void onRefresh()} className={outlineChipButtonClass}>
+            <RefreshCw aria-hidden="true" className="size-3" />
+            <span>{t('side_chats.retry')}</span>
+          </button>
+        ) : null}
+      </div>
+    )
+  }
+
+  if (!status) return null
+
   if (status.worktreeStatus === 'missing') return null
 
   const summary = summarizeWorktreeDeliveryAction(status, t)
+
+  if (loading && summary.kind === 'clean') {
+    return (
+      <div
+        className="flex shrink-0 items-center gap-2 border-b border-border bg-surface px-3 py-1.5 text-caption text-secondary"
+        data-worktree-delivery-bar="loading"
+      >
+        <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin text-focus" />
+        <span>{t('delivery.bar.checking')}</span>
+      </div>
+    )
+  }
 
   if (summary.kind === 'merged') {
     const shortMerged = status.mergedCommitOid?.slice(0, 7)

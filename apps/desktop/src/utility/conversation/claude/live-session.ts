@@ -53,6 +53,7 @@ export interface ClaudeSessionReuseSignature {
   readonly configHash: string
   readonly taskControls?: boolean
   readonly enterWorktree?: boolean
+  readonly exitWorktree?: boolean
   readonly model: string | undefined
   readonly effort: string | undefined
   readonly permissionMode: SessionPermissionMode | undefined
@@ -84,6 +85,7 @@ export function decideClaudeSessionTransition(
     current.configHash !== target.configHash ||
     (target.taskControls && !current.taskControls) ||
     (target.enterWorktree && !current.enterWorktree) ||
+    (target.exitWorktree && !current.exitWorktree) ||
     current.effort !== target.effort ||
     current.permissionMode !== target.permissionMode ||
     current.speed !== target.speed ||
@@ -749,6 +751,7 @@ export function buildClaudeSessionReuseSignature(
     // authorize each call. Never reuse a Query missing newly required tools.
     taskControls: Boolean(policy.taskControlToolNames?.length),
     enterWorktree: Boolean(policy.sessionControlEnterWorktreeAllowed),
+    exitWorktree: Boolean(policy.sessionControlExitWorktreeAllowed),
     configHash: computeClaudeSessionConfigHash({
       bindingGeneration: input.bindingGeneration ?? 1,
       cwd: input.cwd,
@@ -761,6 +764,7 @@ export function buildClaudeSessionReuseSignature(
         ...policy,
         taskControlToolNames: undefined,
         sessionControlEnterWorktreeAllowed: undefined,
+        sessionControlExitWorktreeAllowed: undefined,
       },
       chromeEnabled,
       roleInstructions: input.roleInstructions ?? null,
@@ -1058,6 +1062,7 @@ export async function acquireClaudeLiveSession(params: {
           persistentSignature = {
             ...candidateSignature,
             enterWorktree: Boolean(existing.signature.enterWorktree),
+            exitWorktree: Boolean(existing.signature.exitWorktree),
           }
         } else if (expectedHandoff) {
           throw new ClaudeHandoffUnavailableError(

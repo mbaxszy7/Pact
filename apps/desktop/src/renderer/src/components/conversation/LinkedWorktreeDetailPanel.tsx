@@ -120,6 +120,7 @@ export function LinkedWorktreeDetailPanel({
 
   const delivery = useWorktreeDelivery({
     sessionId: targetSessionId,
+    worktreeId: action.summary.worktreeId ?? branchName ?? undefined,
     enabled: Boolean(targetSessionId && hasWorktree && !isArchived),
     refreshKey: diffRefreshKey,
   })
@@ -621,8 +622,9 @@ export function LinkedWorktreeDetailPanel({
           mode={delivery.modalMode}
           status={delivery.status}
           loading={delivery.loading}
+          inspectError={delivery.error}
           onClose={delivery.closeModal}
-          onRefresh={delivery.refresh}
+          onRefresh={() => delivery.refresh({ force: true })}
           onCompleted={(next) => {
             delivery.acceptStatus(next)
             delivery.closeModal()

@@ -25,6 +25,7 @@ import {
   collaborationPublishPlanInputSchema,
   collaborationReviewObservationSchema,
   enterWorktreeToolInputSchema,
+  exitWorktreeToolInputSchema,
   createSessionToolInputSchema,
   delegateRoleInputSchema,
   listSessionsToolInputSchema,
@@ -93,6 +94,7 @@ export interface ClaudePlanCaptureHost {
   readonly sessionControlReadAllowed?: boolean | undefined
   readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
+  readonly sessionControlExitWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed?: boolean | undefined
   readonly sessionControlOrganizeAllowed?: boolean | undefined
   readonly sessionControlProposeLeadHandoffAllowed?: boolean | undefined
@@ -195,6 +197,8 @@ function normalizeSessionControlArgs(toolName: string, raw: unknown): unknown {
   }
   if (toolName === 'enter_worktree')
     return enterWorktreeToolInputSchema.safeParse(candidate).data ?? candidate
+  if (toolName === 'exit_worktree')
+    return exitWorktreeToolInputSchema.safeParse(candidate).data ?? candidate
   if (toolName === 'create_session') {
     const parsed = createSessionToolInputSchema.safeParse(candidate)
     return parsed.success ? parsed.data : candidate
@@ -1748,6 +1752,7 @@ export class ClaudePlanCaptureCoordinator {
         sessionControlReadAllowed ||
         sessionControlReadParentAllowed ||
         this.host.sessionControlEnterWorktreeAllowed ||
+        this.host.sessionControlExitWorktreeAllowed ||
         sessionControlCreateOrMessageAllowed ||
         sessionControlOrganizeAllowed ||
         sessionControlProposeLeadHandoffAllowed)
@@ -1855,7 +1860,7 @@ export class ClaudePlanCaptureCoordinator {
                   }
                 }
                 const sessionControlMatch =
-                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|list_task_results|read_task_result|cancel_task|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|enter_worktree|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|list_task_results|read_task_result|cancel_task|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|enter_worktree|exit_worktree|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
                     hook.tool_name,
                   )
                 if (sessionControlMatch) {
@@ -1865,6 +1870,7 @@ export class ClaudePlanCaptureCoordinator {
                   const isWriteTool =
                     taskTool ||
                     matchedTool === 'enter_worktree' ||
+                    matchedTool === 'exit_worktree' ||
                     matchedTool === 'create_session' ||
                     matchedTool === 'send_session_message' ||
                     matchedTool === 'organize_session'
@@ -1892,7 +1898,9 @@ export class ClaudePlanCaptureCoordinator {
                             ? Boolean(sessionControlOrganizeAllowed)
                             : matchedTool === 'enter_worktree'
                               ? Boolean(this.host.sessionControlEnterWorktreeAllowed)
-                              : Boolean(sessionControlCreateOrMessageAllowed)
+                              : matchedTool === 'exit_worktree'
+                                ? Boolean(this.host.sessionControlExitWorktreeAllowed)
+                                : Boolean(sessionControlCreateOrMessageAllowed)
                   const tierMatches = isWriteTool
                     ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
                       matchedServer === PACT_MCP_SERVER_NAMES.lead

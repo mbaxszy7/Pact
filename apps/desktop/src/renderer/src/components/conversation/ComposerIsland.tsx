@@ -37,7 +37,7 @@ import {
   type NativeInputRespond,
   type NativePermissionDecision,
   type RuntimeAgentId,
-  type SessionCreateWorktreeInput,
+  type SessionBindWorktreeTarget,
   type SessionLeadModelSaveInput,
   type SessionPermissionSaveInput,
   type SessionSpeedSaveInput,
@@ -293,7 +293,7 @@ export interface ComposerIslandProps {
   onBindWorktree?:
     | ((
         sessionId: string,
-        target: SessionCreateWorktreeInput,
+        target: SessionBindWorktreeTarget,
         options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
       ) => Promise<boolean>)
     | undefined
@@ -303,6 +303,8 @@ export interface ComposerIslandProps {
   worktreeDelivery?:
     | {
         status?: import('@pact/contracts').WorktreeDeliveryStatus | undefined
+        loading?: boolean | undefined
+        error?: string | undefined
         onRefresh?: (() => Promise<unknown>) | undefined
         onOpenModal: (
           mode: import('../project-file/WorktreeDeliveryBar').WorktreeDeliveryModalMode,
@@ -642,7 +644,12 @@ function InteractiveComposerIsland({
   const queue = snapshot?.queue
   const queuedInput = queue?.input
   const queueActions = history.queueActions
-  const effectiveWorktree = snapshot?.session.worktree ?? session.worktree
+  const authoritativeSession =
+    snapshot && (snapshot.session.workspaceGeneration ?? 0) >= (session.workspaceGeneration ?? 0)
+      ? snapshot.session
+      : session
+  const effectiveWorktree = authoritativeSession.worktree
+  const effectiveWorkspaceGeneration = authoritativeSession.workspaceGeneration ?? 0
   const worktreeMissing = effectiveWorktree?.status === 'missing'
   const showRecoveryDim = recoveryLocked && (Boolean(snapshot) || Boolean(history.readError))
   const isEmptySession =
@@ -655,10 +662,10 @@ function InteractiveComposerIsland({
     !responseInProgress &&
     session.status !== 'archived' &&
     Boolean(snapshot) &&
-    (isEmptySession || !effectiveWorktree)
+    (isEmptySession || !effectiveWorktree || effectiveWorktree.status === 'active')
   const switchingWorkspaceRef = useRef(false)
   const handleBindWorktree = async (
-    target: SessionCreateWorktreeInput,
+    target: SessionBindWorktreeTarget,
     options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
   ): Promise<boolean> => {
     if (!onBindWorktree || switchingWorkspace || switchingWorkspaceRef.current) return false
@@ -2203,6 +2210,7 @@ function InteractiveComposerIsland({
                     projectName={projectName}
                     sessionId={session.id}
                     worktree={effectiveWorktree}
+                    workspaceGeneration={effectiveWorkspaceGeneration}
                     canSwitchWorkspace={canSwitchWorkspace}
                     isEmptySession={isEmptySession}
                     switchingWorkspace={switchingWorkspace}
@@ -2211,7 +2219,7 @@ function InteractiveComposerIsland({
                     worktreeDelivery={worktreeDelivery}
                     platform={platform}
                     visible={visible && !inputTakeover}
-                    refreshKey={`${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${effectiveWorktree?.id ?? 'main'}:${effectiveWorktree?.status ?? ''}:${snapshot?.session.workspaceGeneration ?? session.workspaceGeneration ?? 0}`}
+                    refreshKey={`${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${effectiveWorktree?.id ?? 'main'}:${effectiveWorktree?.status ?? ''}:${effectiveWorkspaceGeneration}`}
                     onNotice={onNotice}
                   />
                 </div>

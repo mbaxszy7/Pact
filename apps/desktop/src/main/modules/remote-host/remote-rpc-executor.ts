@@ -97,6 +97,7 @@ import {
   sessionLeadModelSaveInputSchema,
   sessionUsageGetInputSchema,
   sessionWorktreeInspectMainInputSchema,
+  sessionWorktreeInspectExitInputSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
   setSessionGroupInputSchema,
@@ -1943,6 +1944,14 @@ export class RemoteRpcExecutor {
         if (!parsed.success) return invalid('Invalid Main inspection input.')
         return (
           this.utilityClient.inspectMainForWorktreePromotion?.(parsed.data) ??
+          unavailable('Worktree inspection is unavailable.')
+        )
+      }
+      case 'session-worktree.inspect-exit.request': {
+        const parsed = sessionWorktreeInspectExitInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid worktree exit inspection input.')
+        return (
+          this.utilityClient.inspectWorktreeForExit?.(parsed.data) ??
           unavailable('Worktree inspection is unavailable.')
         )
       }

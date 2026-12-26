@@ -683,6 +683,7 @@ export const enWorkspaceCatalog = {
   },
   'delivery.action.up_to_date': 'Up to date with {baseRef}',
   'delivery.bar.checking': 'Checking worktree branch status…',
+  'delivery.bar.refresh_failed': 'Couldn’t check worktree status.',
   'delivery.bar.merged_into': 'Merged into {baseRef}',
   'delivery.bar.reset_title': 'Reset {baseRef} back to {oid}',
   'delivery.bar.undo_unavailable': 'Undo merge unavailable',

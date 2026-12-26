@@ -25,6 +25,7 @@ import {
   projectSessionDefaultsSaveInputSchema,
   projectWorktreeListInputSchema,
   sessionWorktreeInspectMainInputSchema,
+  sessionWorktreeInspectExitInputSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
   worktreeCommitInputSchema,
@@ -1228,6 +1229,16 @@ export function registerWorkspaceIpcHandlers(
           error: { code: 'VALIDATION' as const, message: 'Choose a valid worktree target.' },
         })
   })
+  ipcMain.handle(IPC_CHANNELS.sessionWorktreeInspectExit, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionWorktreeInspectExitInputSchema.safeParse(rawInput)
+    return input.success && utilityClient.inspectWorktreeForExit
+      ? utilityClient.inspectWorktreeForExit(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: { code: 'VALIDATION' as const, message: 'Choose a valid worktree target.' },
+        })
+  })
 
   ipcMain.handle(IPC_CHANNELS.sessionWorktreeBind, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -1317,6 +1328,7 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.projectDirectoryOpen)
     ipcMain.removeHandler(IPC_CHANNELS.projectWorktreesList)
     ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeInspectMain)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeInspectExit)
     ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeBind)
     ipcMain.removeHandler(IPC_CHANNELS.sessionWorktreeRecreate)
     ipcMain.removeHandler(IPC_CHANNELS.worktreeDeliveryInspect)

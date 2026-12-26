@@ -550,6 +550,49 @@ test('promotes a post-Q&A dirty Main session into a worktree with lossless copy,
       (row) => row.worktreeId === activeWt.id,
     )!
     expect(promotedSession.workspaceGeneration).toBe(1)
+
+    // 4. Verify real-time WorktreeDelivery CTA on dirty promoted worktree + unlocked 'Switch back to Main'.
+    const wtTrigger = window.getByRole('button', { name: /^Isolated worktree:/ })
+    await expect(wtTrigger).toBeVisible({ timeout: 20_000 })
+    await wtTrigger.click()
+    await expect(window.locator('[data-worktree-popover-delivery="dirty"]')).toBeVisible({
+      timeout: 20_000,
+    })
+    const exitTrigger = window.locator('[data-pact-worktree-exit-trigger]')
+    await expect(exitTrigger).toBeVisible()
+    await exitTrigger.click()
+
+    // 5. Dirty worktree exit shows 2-choice WorktreeExitConfirmModal (zero checkboxes / zero protective snapshot).
+    const exitModal = window.locator('[data-pact-worktree-exit-modal]')
+    await expect(exitModal).toBeVisible({ timeout: 20_000 })
+    await expect(exitModal).toContainText('Keep worktree & switch to Main')
+    await expect(exitModal).toContainText('Recommended')
+    await expect(exitModal).toContainText('Discard uncommitted changes & remove worktree folder')
+    await expect(exitModal.locator('input[type="checkbox"]')).toHaveCount(0)
+    await expect(exitModal).not.toContainText(/protective snapshot|保护快照/i)
+
+    // Confirm default 'Keep' -> switches back to Main, preserves worktree folder, renders collapsed 'exit_worktree' receipt.
+    await window.locator('[data-pact-worktree-exit-confirm]').click()
+    await expect(exitModal).toHaveCount(0)
+    await expect(window.getByText('Switched back to Main').first()).toBeVisible({ timeout: 20_000 })
+    await expect(window.getByText(/Auto-continued|已自动续跑/i)).toHaveCount(0)
+
+    const exitedSession = readSessionRows(fixture, seeded.projectId).find(
+      (row) => row.id === promotedSession.id,
+    )!
+    expect(exitedSession.worktreeId).toBeNull()
+    expect(exitedSession.workspaceGeneration).toBe(2)
+    expect(await pathExists(activeWt.canonicalPath)).toBe(true)
+    expect(
+      readWorktreeRows(fixture, seeded.projectId).find((r) => r.id === activeWt.id)?.status,
+    ).toBe('preserved')
+
+    // Folder menu back on Main immediately exposes 'Create & switch worktree' again.
+    await expect(folderTrigger).toBeVisible({ timeout: 20_000 })
+    await folderTrigger.click()
+    await expect(window.getByText('Create & switch worktree').first()).toBeVisible({
+      timeout: 20_000,
+    })
   } finally {
     try {
       if (app) await quitPact(app)

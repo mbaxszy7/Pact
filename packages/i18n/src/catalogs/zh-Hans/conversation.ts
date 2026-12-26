@@ -743,6 +743,7 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.project_menu.detached': '游离 HEAD · {commit}',
   'conversation.project_menu.branch_unavailable': '分支不可用',
   'conversation.project_menu.creating_worktree': '正在创建 Worktree…',
+  'conversation.project_menu.switching_workspace': '正在切换工作区…',
   'conversation.project_menu.worktree_path_copied': '已复制 Worktree 路径',
   'conversation.project_menu.project_path_copied': '已复制项目路径',
   'conversation.project_menu.branch_copied': '已复制分支名',
@@ -789,6 +790,11 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.project_menu.current_branch': '当前分支',
   'conversation.project_menu.no_branch': '当前未检出任何分支。',
   'conversation.project_menu.refreshing': '刷新中…',
+  'conversation.project_menu.worktrees_loading': '正在加载 Worktree 选项…',
+  'conversation.project_menu.worktrees_load_failed': '无法加载 Worktree 选项，请重试。',
+  'conversation.project_menu.switch_back_to_main': '切回主目录',
+  'conversation.project_menu.switch_back_carries_over': '自动延续当前对话',
+  'conversation.project_menu.switch_back_arrow': '切回',
 
   // WorktreePromoteDirtyModal
   'conversation.promote_dirty.title': '主目录有未提交改动',
@@ -814,6 +820,31 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.promote_dirty.blocked_unborn': '仓库尚无初始提交，无法复制当前改动。',
   'conversation.promote_dirty.confirm': '切入 Worktree',
   'conversation.promote_dirty.inspect_failed': '无法检查主目录的未提交改动，请重试。',
+
+  // WorktreeExitConfirmModal
+  'conversation.exit_worktree.title': '当前 Worktree 有未合并的改动',
+  'conversation.exit_worktree.title_unavailable': '确认切回主目录',
+  'conversation.exit_worktree.subtitle': '{summary}',
+  'conversation.exit_worktree.subtitle_unavailable': '暂无法确认此 Worktree 是否存在未保存的改动。',
+  'conversation.exit_worktree.count_dirty': {
+    other: '{count} 个未提交文件',
+  },
+  'conversation.exit_worktree.count_ahead': {
+    other: '{count} 个新提交',
+  },
+  'conversation.exit_worktree.merged_note': '已合并至基准分支',
+  'conversation.exit_worktree.ignored_files_note': '包含本地忽略文件（如构建产物或已修改的 .env）',
+  'conversation.exit_worktree.option_keep_title': '保留此 Worktree 并切回主目录',
+  'conversation.exit_worktree.option_keep_desc':
+    '改动保留在独立 Worktree 中，稍后可随时从「已有 Worktree」重新切回。',
+  'conversation.exit_worktree.option_remove_title': '丢弃未提交改动并移除此 Worktree 目录',
+  'conversation.exit_worktree.option_remove_desc':
+    '移除该检出目录与未提交改动并切回主目录（已提交的 Git 分支历史仍保留）。',
+  'conversation.exit_worktree.remove_blocked_unavailable':
+    '状态暂无法安全确认，当前禁止移除目录，建议先保留 Worktree 以防误删。',
+  'conversation.exit_worktree.confirm_keep': '切回主目录',
+  'conversation.exit_worktree.confirm_remove': '移除并切回主目录',
+  'conversation.exit_worktree.inspect_failed': '切回前无法检查当前 Worktree 状态，请重试。',
 
   // CollaborationActionBar & CollaborationReview
   'conversation.collab.action_internal_error': '无法启动此操作，请刷新后重试。',
@@ -1412,11 +1443,16 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.session_control.verb.create': '已创建会话',
   'conversation.session_control.verb.organize': '已整理',
   'conversation.session_control.verb.enter_worktree': '已切入 Worktree',
+  'conversation.session_control.verb.exit_worktree': '已切回主目录',
   'conversation.session_control.enter_worktree_base': '基于 {base}',
   'conversation.session_control.enter_worktree_copied': {
     other: '已带入 {count} 处改动',
   },
+  'conversation.session_control.exit_worktree_from': '来自 {branch}',
+  'conversation.session_control.exit_worktree_cleaned': 'Worktree 目录已清理',
+  'conversation.session_control.exit_worktree_preserved': '原 Worktree 已保留',
   'conversation.session_control.detail.enter_worktree_context': '当前对话上下文自动延续。',
+  'conversation.session_control.detail.exit_worktree_context': '当前对话上下文已自动延续至主目录。',
   'conversation.session_control.status.paused': '等待确认',
   'conversation.session_control.worktree_branch': 'Worktree · {branch}',
   'conversation.session_control.worktree_attached': 'Worktree',

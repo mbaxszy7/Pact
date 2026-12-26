@@ -436,6 +436,27 @@ export class WorktreeDeliveryService {
     signal: AbortSignal,
     lockedTarget?: LockedTargetIdentity,
   ): Promise<InspectedDeliveryContext> {
+    const batch = new AbortController()
+    try {
+      return await this.readDeliveryContext(
+        sessionId,
+        AbortSignal.any([signal, batch.signal]),
+        lockedTarget,
+      )
+    } finally {
+      // Promise.all rejects on the first failure. Cancel queued siblings and drain spawned children.
+      batch.abort()
+    }
+  }
+
+  private async readDeliveryContext(
+    sessionId: string,
+    signal: AbortSignal,
+    lockedTarget?: LockedTargetIdentity,
+  ): Promise<InspectedDeliveryContext> {
+    const deadline = performance.now() + SESSION_WORKTREE_OPERATION_TIMEOUT_MS
+    // The caller's signal also caps nested inspections and the shorter post-publish refresh.
+    const statusTimeout = () => Math.min(18_000, Math.ceil(deadline - performance.now()))
     const ctx = this.resolveTargetContext(sessionId, lockedTarget?.worktreeId)
     let wt = ctx.worktree
     if (
@@ -640,43 +661,62 @@ export class WorktreeDeliveryService {
       }
     }
 
-    const [
-      wtHeadInfo,
-      wtStatus,
-      mainHeadInfo,
-      mainStatus,
-      baseHeadOid,
-      commitAuthor,
-      mergeAuthor,
-      wtInProgress,
-      mainInProgress,
-      gitVersion,
-    ] = await Promise.all([
+    const [wtHeadInfo, wtStatus, baseHeadOid, wtInProgress] = await Promise.all([
       readHeadAndBranch(worktreeRoot, signal),
-      readPorcelainStatus(worktreeRoot, wtDriverDisableArgs, signal, 'none'),
-      readHeadAndBranch(mainRoot, signal),
-      readPorcelainStatus(mainRoot, mainDriverDisableArgs, signal, 'none'),
+      readPorcelainStatus(worktreeRoot, wtDriverDisableArgs, signal, 'none', statusTimeout()),
       readLocalBranchOid(mainRoot, wt.baseRef, signal),
-      resolveLocalGitAuthor(worktreeRoot, signal),
-      resolveLocalGitAuthor(mainRoot, signal),
       detectInProgressGitOperation(wtVerified.gitDir),
-      detectInProgressGitOperation(mainVerified.gitDir),
-      this.getGitVersion(mainRoot, signal),
     ])
 
+    const [aheadBehind, defaultCommitMessage, commitAuthor] = await Promise.all([
+      baseHeadOid && wtHeadInfo.headOid
+        ? readAheadBehindStrict(worktreeRoot, baseHeadOid, wtHeadInfo.headOid, signal)
+        : { ahead: 0, behind: 0 },
+      readLatestSubject(worktreeRoot, baseHeadOid, wtHeadInfo.headOid, fallbackTitle, signal),
+      resolveLocalGitAuthor(worktreeRoot, signal),
+    ])
     const maybeOutOfCone =
       wtVerified.repoPrefix !== '' &&
       wtStatus.paths.some((path) => !isWithinInitialSparseCone(path, wtVerified.repoPrefix))
     const [wtStageableStatus, requiredFilterName, outOfConeSparseBlocked] =
       wtStatus.total > 0
         ? await Promise.all([
-            readPorcelainStatus(worktreeRoot, wtDriverDisableArgs, signal, 'dirty'),
+            readPorcelainStatus(
+              worktreeRoot,
+              wtDriverDisableArgs,
+              signal,
+              'dirty',
+              statusTimeout(),
+            ),
             detectRequiredContentFilter(worktreeRoot, wtStatus.paths, signal),
             maybeOutOfCone
               ? detectOutOfConeSparseAddRejection(worktreeRoot, wtDriverDisableArgs, signal)
               : Promise.resolve(false),
           ])
         : [wtStatus, null, false]
+
+    // Locked writes always revalidate both checkouts. A display-only read needs Main
+    // status only for delivery recovery, a prior Undo receipt or a prospective merge.
+    const needsMainInspection = Boolean(
+      lockedTarget ||
+      ctx.worktree.pendingDelivery ||
+      (wt.preMergeBaseOid && wt.mergedCommitOid) ||
+      (wtStatus.total === 0 && aheadBehind.ahead > 0),
+    )
+    const [mainHeadInfo, mainInProgress, mainStatus] = await Promise.all([
+      readHeadAndBranch(mainRoot, signal),
+      detectInProgressGitOperation(mainVerified.gitDir),
+      needsMainInspection
+        ? readPorcelainStatus(mainRoot, mainDriverDisableArgs, signal, 'none', statusTimeout())
+        : null,
+    ])
+    const [mergeAuthor, gitVersion] = needsMainInspection
+      ? await Promise.all([
+          resolveLocalGitAuthor(mainRoot, signal),
+          this.getGitVersion(mainRoot, signal),
+        ])
+      : [null, null]
+    signal.throwIfAborted()
 
     const quitSealed = Boolean(this.options.isQuitSealed?.())
     const archiveBlocked = Boolean(this.options.isSessionBlockedByArchive?.(ctx.rootSessionId))
@@ -695,19 +735,6 @@ export class WorktreeDeliveryService {
       managerBusy || Boolean(this.options.hasActiveWorkInRoot?.(ctx.projectId, worktreeRoot))
     const mainBusy =
       mainExternalBusy || Boolean(this.options.hasActiveWorkInRoot?.(ctx.projectId, mainRoot))
-
-    const aheadBehind =
-      baseHeadOid && wtHeadInfo.headOid
-        ? await readAheadBehindStrict(worktreeRoot, baseHeadOid, wtHeadInfo.headOid, signal)
-        : { ahead: 0, behind: 0 }
-
-    const defaultCommitMessage = await readLatestSubject(
-      worktreeRoot,
-      baseHeadOid,
-      wtHeadInfo.headOid,
-      fallbackTitle,
-      signal,
-    )
 
     // Evaluate squash-merge coverage and incremental merge-base independently from Main dirtiness
     // or `canSquashMerge`, preserving graph accuracy after merges/reverts/Undo.
@@ -824,6 +851,8 @@ export class WorktreeDeliveryService {
         undoBlockReason = `Main directory is currently on ${mainHeadInfo.branch ?? 'detached HEAD'} (expected ${wt.baseRef}).`
       } else if (mainHeadInfo.headOid !== wt.mergedCommitOid) {
         undoBlockReason = `${wt.baseRef} has moved since this merge (${mainHeadInfo.headOid ? shortOid(mainHeadInfo.headOid) : 'unknown'} ≠ ${shortOid(wt.mergedCommitOid)}).`
+      } else if (!mainStatus) {
+        undoBlockReason = 'Main checkout has not been inspected.'
       } else if (mainStatus.total > 0) {
         undoBlockReason = `Main directory has ${mainStatus.total} uncommitted change${mainStatus.total === 1 ? '' : 's'}. Clean it before undoing this merge.`
       } else {
@@ -864,6 +893,9 @@ export class WorktreeDeliveryService {
     } else if (!wtHeadInfo.headOid || aheadBehind.ahead === 0) {
       mergeBlockCode = 'nothing_to_merge'
       mergeBlockReason = `No new commits ahead of ${wt.baseRef}.`
+    } else if (!mainStatus) {
+      mergeBlockCode = 'workspace_busy'
+      mergeBlockReason = 'Main checkout has not been inspected.'
     } else if (mainInProgress) {
       mergeBlockCode = 'main_dirty'
       mergeBlockReason = `Main directory has an in-progress Git ${mainInProgress}. Finish or abort it before merging.`
@@ -955,7 +987,8 @@ export class WorktreeDeliveryService {
       baseHeadOid,
       mainCurrentBranch: mainHeadInfo.branch,
       mainDetachedCommit: mainHeadInfo.detachedShort,
-      mainDirtyFileCount: mainStatus.total,
+      // Wire-compatible placeholder only. Eligibility above requires actual Main status.
+      mainDirtyFileCount: mainStatus?.total ?? 0,
       authorConfigured: Boolean(effectiveAuthor),
       authorName: effectiveAuthor?.name ?? null,
       authorEmail: effectiveAuthor?.email ?? null,

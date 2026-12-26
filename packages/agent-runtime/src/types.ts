@@ -35,6 +35,7 @@ import type {
   SendSessionMessageToolResult,
   SessionControlToolError,
   EnterWorktreeToolResult,
+  ExitWorktreeToolResult,
   SessionPermissionMode,
   SkillBinding,
   TurnWriteAccess,
@@ -476,6 +477,13 @@ export interface RunSessionControlPort {
         input: unknown,
         options: { readonly nativeCallId: string; readonly signal?: AbortSignal | undefined },
       ) => Promise<EnterWorktreeToolResult | SessionControlToolError>)
+    | undefined
+  readonly canExitWorktree?: boolean | undefined
+  readonly exitWorktree?:
+    | ((
+        input: unknown,
+        options: { readonly nativeCallId: string; readonly signal?: AbortSignal | undefined },
+      ) => Promise<ExitWorktreeToolResult | SessionControlToolError>)
     | undefined
   readonly canCreateOrMessage?: boolean | undefined
   readonly canOrganize?: boolean | undefined

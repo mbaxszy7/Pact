@@ -65,6 +65,7 @@ export const IPC_CHANNELS = {
   projectDirectoryOpen: 'pact:project-directory:open',
   projectWorktreesList: 'pact:project-worktrees:list',
   sessionWorktreeInspectMain: 'pact:session-worktree:inspect-main',
+  sessionWorktreeInspectExit: 'pact:session-worktree:inspect-exit',
   sessionWorktreeBind: 'pact:session-worktree:bind',
   sessionWorktreeRecreate: 'pact:session-worktree:recreate',
   worktreeDeliveryInspect: 'pact:worktree-delivery:inspect',

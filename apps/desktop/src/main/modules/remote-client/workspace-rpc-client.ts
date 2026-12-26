@@ -118,6 +118,7 @@ export type WorkspaceRpcClient = Pick<
   | 'restoreSessionCheckpoint'
   | 'restoreAndForkSessionCheckpoint'
   | 'inspectMainForWorktreePromotion'
+  | 'inspectWorktreeForExit'
   | 'bindSessionWorktree'
   | 'recreateSessionWorktree'
   | 'inspectWorktreeDelivery'

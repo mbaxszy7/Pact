@@ -38,6 +38,7 @@ import {
   collaborationReadOnly,
   collaborationReviewMode,
   collaborationReviewOrInputCommand,
+  worktreeExitHint,
 } from '../collaboration-prompt'
 import {
   hasQueuedDelegationHandoff,
@@ -1681,6 +1682,9 @@ export class RunExecutor {
         }),
       }
 
+      promptEnvelope.worktreeExitHint = host.sessionControl?.canExitWorktree
+        ? worktreeExitHint
+        : undefined
       const allowCrossSessionRead = Boolean(
         host.sessionControl && !host.sessionControl.canReadParentSession,
       )

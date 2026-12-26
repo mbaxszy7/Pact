@@ -28,6 +28,7 @@ import type {
   SessionSpeedSaveInput,
   SessionCatalogChange,
   SessionControlActionSummary,
+  SessionBindWorktreeTarget,
   SessionCreateWorktreeInput,
   ProjectNameChange,
   RpcResult,
@@ -296,7 +297,7 @@ export interface WorkspaceViewProps {
   ) => void
   onBindSessionWorktree?: (
     sessionId: string,
-    target: SessionCreateWorktreeInput,
+    target: SessionBindWorktreeTarget,
     options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
   ) => Promise<boolean>
   onRecreateSessionWorktree?: (sessionId: string) => Promise<void>
@@ -499,6 +500,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const [sideChatsMountedSessionId, setSideChatsMountedSessionId] = useState<string | undefined>()
   const [restoreRequest, setRestoreRequest] = useState<CheckpointRestoreRequest | undefined>()
   const [sessionDiffRefreshToken, setSessionDiffRefreshToken] = useState(0)
+  const [uncommittedChangesSessionId, setUncommittedChangesSessionId] = useState<string>()
   const [searchOpen, setSearchOpen] = useState(false)
   const [manageScriptsProjectId, setManageScriptsProjectId] = useState<string | undefined>()
   const searchButtonRef = useRef<HTMLButtonElement>(null)
@@ -507,30 +509,41 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     () =>
       (props.conversation?.runs ?? [])
         .filter((run) => Boolean(run.workspaceChanges))
-        .map((run) => {
-          const cs = run.workspaceChanges!
-          return `${cs.id}:${cs.state}:${cs.revision ?? 0}:${cs.postCheckpointId ?? ''}`
-        })
+        .map(
+          (run) =>
+            `${run.workspaceChanges!.id}:${run.workspaceChanges!.state}:${run.workspaceChanges!.revision ?? 0}:${run.workspaceChanges!.postCheckpointId ?? ''}`,
+        )
         .join('|'),
     [props.conversation?.runs],
   )
-  const wholeSessionRefreshKey = `${sessionDiffRefreshToken}:${selectedSession?.workspaceGeneration ?? 0}:${selectedSession?.worktree?.id ?? 'main'}:${runsChangesSignature}`
+  const latestRun = props.conversationHistory.window?.latestRun
+  const effectiveSession =
+    selectedSession &&
+    props.conversation?.session.id === selectedSession.id &&
+    (props.conversation.session.workspaceGeneration ?? 0) >=
+      (selectedSession.workspaceGeneration ?? 0)
+      ? props.conversation.session
+      : selectedSession
+  const wholeSessionRefreshKey = `${sessionDiffRefreshToken}:${effectiveSession?.workspaceGeneration ?? 0}:${effectiveSession?.worktree?.id ?? 'main'}:${runsChangesSignature}`
   const activeWorktreeSession =
     selectedSession &&
     selectedSession.status !== 'archived' &&
     !selectedSession.parentSessionId &&
-    selectedSession.worktree?.status === 'active'
-      ? selectedSession
+    effectiveSession?.worktree?.status === 'active'
+      ? effectiveSession
       : undefined
   const worktreeDelivery = useWorktreeDelivery({
     sessionId: activeWorktreeSession?.id,
+    worktreeId: activeWorktreeSession?.worktree?.id,
+    workspaceGeneration: activeWorktreeSession?.workspaceGeneration,
     enabled: Boolean(activeWorktreeSession && !props.settingsPage),
-    refreshKey: `${wholeSessionRefreshKey}:${activeWorktreeSession?.worktree?.id ?? ''}:${activeWorktreeSession?.worktree?.mergedCommitOid ?? ''}:${Boolean(props.workspaceChangesPanel)}`,
+    refreshKey: `${wholeSessionRefreshKey}:${activeWorktreeSession?.worktree?.mergedCommitOid ?? ''}:${Boolean(props.workspaceChangesPanel || uncommittedChangesSessionId === activeWorktreeSession?.id)}:${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${latestRun?.nativeEffectsState ?? ''}`,
   })
+  const activeWorktreeSessionId = activeWorktreeSession?.id
   const handleArchiveAndCleanWorktree = useCallback((): void => {
-    if (!activeWorktreeSession) return
-    props.onArchiveSession(activeWorktreeSession.id, { defaultWorktreeDisposition: 'remove' })
-  }, [activeWorktreeSession, props])
+    if (!activeWorktreeSessionId) return
+    props.onArchiveSession(activeWorktreeSessionId, { defaultWorktreeDisposition: 'remove' })
+  }, [activeWorktreeSessionId, props])
 
   const { onUndoWorkspaceChanges, onUndoWorkspaceFile } = props
   const handleUndoWorkspaceChangesWithRefresh = useCallback(
@@ -590,9 +603,6 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
   const registerCanAttachTerminal = useCallback((fn: (() => boolean) | undefined): void => {
     canAttachTerminalRef.current = fn
   }, [])
-  const [uncommittedChangesSessionId, setUncommittedChangesSessionId] = useState<
-    string | undefined
-  >()
   const sideChatsHostRef = useRef<HTMLDivElement>(null)
   const prePreviewFocusRef = useRef<HTMLElement | null>(null)
   const wasPreviewOpenRef = useRef(false)
@@ -1548,6 +1558,8 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             ? {
                 status: worktreeDelivery.status,
                 loading: worktreeDelivery.loading,
+                error: worktreeDelivery.error,
+                onRefresh: () => worktreeDelivery.refresh({ force: true }),
                 onOpenModal: worktreeDelivery.openModal,
                 onArchiveAndClean: handleArchiveAndCleanWorktree,
               }
@@ -2147,9 +2159,10 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           mode={worktreeDelivery.modalMode}
           status={worktreeDelivery.status}
           loading={worktreeDelivery.loading}
+          inspectError={worktreeDelivery.error}
           suspended={props.nativePresentationSuspended}
           onClose={worktreeDelivery.closeModal}
-          onRefresh={worktreeDelivery.refresh}
+          onRefresh={() => worktreeDelivery.refresh({ force: true })}
           onCompleted={(nextStatus) => {
             worktreeDelivery.acceptStatus(nextStatus)
             setSessionDiffRefreshToken((value) => value + 1)
@@ -2159,16 +2172,15 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             remoteActive
               ? undefined
               : () => {
+                  const pid = selectedSession?.projectId
+                  if (!pid) return
                   const targetMain =
                     worktreeDelivery.status?.mergeBlockCode === 'main_dirty' ||
                     worktreeDelivery.status?.mergeBlockCode === 'main_wrong_branch'
-                  if (targetMain) {
-                    void workspaceTerminals.openProjectTerminal(activeWorktreeSession.projectId)
-                  } else {
-                    void workspaceTerminals.openProjectTerminal(activeWorktreeSession.projectId, {
-                      sessionId: activeWorktreeSession.id,
-                    })
-                  }
+                  void workspaceTerminals.openProjectTerminal(
+                    pid,
+                    targetMain ? undefined : { sessionId: activeWorktreeSession.id },
+                  )
                 }
           }
         />
@@ -2383,6 +2395,10 @@ function WorkspaceContentWithTerminals({
           list.some((item) => item.id === workspaceTerminals.pendingClose?.terminalId)
             ? workspaceTerminals.pendingClose
             : undefined
+        const canRunScripts = isCurrentProject && !terminalReadOnly && Boolean(onRunProjectScript)
+        const currentSession =
+          selectedSession?.projectId === projectId ? selectedSession : undefined
+        const canFixTerminal = Boolean(isCurrentProject && onFixTerminalError && currentSession)
         return (
           <TerminalPanel
             key={projectId}
@@ -2404,14 +2420,11 @@ function WorkspaceContentWithTerminals({
               workspaceTerminals.selectTerminalTab(projectId, terminalId)
             }
             activeWorktreeBranch={
-              isCurrentProject && selectedSession?.projectId === projectId
-                ? selectedSession.worktree?.branchName
-                : undefined
+              isCurrentProject ? currentSession?.worktree?.branchName : undefined
             }
             onCreateTab={() =>
               void workspaceTerminals.createTab(projectId, {
-                sessionId:
-                  selectedSession?.projectId === projectId ? selectedSession.id : undefined,
+                sessionId: currentSession?.id,
                 target: 'session_workspace',
               })
             }
@@ -2436,21 +2449,9 @@ function WorkspaceContentWithTerminals({
             }
             onManualInput={(terminalId) => workspaceTerminals.clearTerminalScriptRun(terminalId)}
             nativePresentationSuspended={props.nativePresentationSuspended}
-            scripts={
-              isCurrentProject && !terminalReadOnly && onRunProjectScript
-                ? projectScripts.scripts
-                : undefined
-            }
-            primaryScript={
-              isCurrentProject && !terminalReadOnly && onRunProjectScript
-                ? projectScripts.primaryScript
-                : undefined
-            }
-            runningScriptId={
-              isCurrentProject && !terminalReadOnly && onRunProjectScript
-                ? projectScripts.runningScriptId
-                : undefined
-            }
+            scripts={canRunScripts ? projectScripts.scripts : undefined}
+            primaryScript={canRunScripts ? projectScripts.primaryScript : undefined}
+            runningScriptId={canRunScripts ? projectScripts.runningScriptId : undefined}
             onRunScript={isCurrentProject && !terminalReadOnly ? onRunProjectScript : undefined}
             onOpenManageScripts={
               isCurrentProject && !terminalReadOnly && onOpenManageScripts
@@ -2462,13 +2463,9 @@ function WorkspaceContentWithTerminals({
                 ? workspaceTerminals.scriptRunsByTerminal[activeTerminalForProject.id]
                 : undefined
             }
-            onFixError={
-              isCurrentProject && onFixTerminalError && selectedSession?.projectId === projectId
-                ? onFixTerminalError
-                : undefined
-            }
+            onFixError={canFixTerminal ? onFixTerminalError : undefined}
             onAttachContext={
-              isCurrentProject && onFixTerminalError && selectedSession?.projectId === projectId
+              canFixTerminal && onFixTerminalError
                 ? (terminal) => onFixTerminalError(terminal)
                 : undefined
             }

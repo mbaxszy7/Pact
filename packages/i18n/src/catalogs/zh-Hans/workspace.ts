@@ -649,6 +649,7 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   },
   'delivery.action.up_to_date': '已与 {baseRef} 保持同步',
   'delivery.bar.checking': '正在检查 Worktree 分支状态…',
+  'delivery.bar.refresh_failed': '无法获取 Worktree 状态。',
   'delivery.bar.merged_into': '已合并到 {baseRef}',
   'delivery.bar.reset_title': '将 {baseRef} 重置回 {oid}',
   'delivery.bar.undo_unavailable': '无法撤销合并',

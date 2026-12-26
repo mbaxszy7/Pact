@@ -11,7 +11,12 @@ import type {
 } from '@pact/contracts'
 
 import { sanitizeNativeTerminalFailure } from '@pact/agent-runtime'
-import { isTaskTool, taskInputSchemas } from '@pact/contracts'
+import {
+  enterWorktreeToolInputShape,
+  exitWorktreeToolInputShape,
+  isTaskTool,
+  taskInputSchemas,
+} from '@pact/contracts'
 
 import type { AgyIngress } from '../agy-acp-connection'
 
@@ -268,6 +273,8 @@ export function parseRootProgressToken(raw: unknown): StructuredProgressToken | 
 }
 
 const PACT_SEMANTIC_ARG_KEYS = new Set([
+  ...Object.keys(enterWorktreeToolInputShape),
+  ...Object.keys(exitWorktreeToolInputShape),
   'cursor',
   'taskId',
   'section',

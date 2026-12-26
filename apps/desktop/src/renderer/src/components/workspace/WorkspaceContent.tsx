@@ -318,7 +318,9 @@ function WorkspaceContent({
                   worktreeDelivery
                     ? {
                         status: worktreeDelivery.status,
-                        onRefresh: worktreeDelivery.refresh,
+                        loading: worktreeDelivery.loading,
+                        error: worktreeDelivery.error,
+                        onRefresh: () => worktreeDelivery.refresh({ force: true }),
                         onOpenModal: worktreeDelivery.openModal,
                         onArchiveAndClean: onArchiveAndCleanWorktree,
                       }

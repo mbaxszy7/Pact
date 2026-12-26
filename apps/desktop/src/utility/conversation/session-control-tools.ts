@@ -57,7 +57,7 @@ import type { ConversationTerminalCoordinator } from './conversation-types'
 import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
 
 import { createSideChatParentReadPort, isSessionEffectivelyReadOnly } from './collaboration-prompt'
-import { enterWorktreePort } from './enter-worktree-mcp'
+import { enterWorktreePort, exitWorktreePort } from './enter-worktree-mcp'
 import { createSessionControlReadHandlers } from './session-control-read-tools'
 
 const CREATE_WORKTREE_MCP_TIMEOUT_MS = 6_000
@@ -78,6 +78,7 @@ export interface SessionControlCallerContext {
   readonly sameSessionThroughSequence?: number | undefined
   readonly hasReviewTool: boolean
   readonly canEnterWorktree?: boolean | undefined
+  readonly canExitWorktree?: boolean | undefined
   readonly canCreateOrMessage?: boolean | undefined
   readonly canOrganize?: boolean | undefined
   readonly sourcePermissionMode?: SessionPermissionMode | undefined
@@ -828,7 +829,19 @@ export class SessionControlToolBroker {
     }
 
     const { canEnterWorktree, enterWorktree } = enterWorktreePort(this.deps, context, assertActive)
+    const { canExitWorktree, exitWorktree } = exitWorktreePort(this.deps, context, assertActive)
     return {
+      canExitWorktree,
+      ...(exitWorktree
+        ? {
+            exitWorktree: (input, options) =>
+              this.withRunWriteLock(context.runId, () =>
+                exitWorktree(input, options).catch(() =>
+                  makeToolError('internal_error', 'exit_worktree failed unexpectedly.'),
+                ),
+              ),
+          }
+        : {}),
       canEnterWorktree,
       ...(enterWorktree
         ? {

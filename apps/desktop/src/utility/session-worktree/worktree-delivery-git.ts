@@ -36,7 +36,7 @@ import {
   validateSafeRelativePath,
   WorkspaceChangeError,
 } from '../workspace-changes/workspace-restore-engine'
-import { SessionWorktreeError } from './session-worktree-manager'
+import { SessionWorktreeError } from './worktree-path-inspection'
 
 const GIT_OID_PATTERN = /^[a-f0-9]{40,64}$/u
 const EMPTY_TREE_OID_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
@@ -328,7 +328,7 @@ async function readGitConfigKeyStrict(
   const result = await workspaceGitBuffer(args, cwd, signal, {
     allowedExitCodes: [0, 1],
     maxOutputBytes: 4096,
-    timeoutMs: 3_000,
+    timeoutMs: INSPECT_TIMEOUT_MS,
   })
   if (result.code === 1) return { found: false }
   return { found: true, value: result.stdout.toString('utf8').trim() }
@@ -531,6 +531,7 @@ export async function readPorcelainStatus(
   driverDisableArgs: readonly string[],
   signal: AbortSignal,
   ignoreSubmodules: 'none' | 'dirty' = 'none',
+  timeoutMs = INSPECT_TIMEOUT_MS,
 ): Promise<ParsedPorcelainCounts> {
   const res = await workspaceGitBuffer(
     [
@@ -545,7 +546,7 @@ export async function readPorcelainStatus(
     signal,
     {
       maxOutputBytes: 2 * 1024 * 1024,
-      timeoutMs: INSPECT_TIMEOUT_MS,
+      timeoutMs,
     },
   )
   return parsePorcelainV1Z(res.stdout)

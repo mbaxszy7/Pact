@@ -255,6 +255,10 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
     rpc: 'session-worktree.inspect-main.request',
     wrapInput: true,
   },
+  inspectWorktreeForExit: {
+    rpc: 'session-worktree.inspect-exit.request',
+    wrapInput: true,
+  },
   bindSessionWorktree: { rpc: 'session-worktree.bind.request', wrapInput: true },
   recreateSessionWorktree: { rpc: 'session-worktree.recreate.request', wrapInput: true },
   inspectWorktreeDelivery: { rpc: 'worktree-delivery.inspect.request', wrapInput: true },

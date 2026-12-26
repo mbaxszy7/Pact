@@ -30,7 +30,10 @@ import {
   sessionWorktrees,
 } from './schema/index.js'
 import { deleteWorktreeSearchDocTx, syncWorktreeSearchDocTx } from './search-index-mutations.js'
-import { recordSessionControlAction } from './session-control-queries.js'
+import {
+  recordSessionControlAction,
+  updateSessionControlActionSummary,
+} from './session-control-queries.js'
 import {
   hasActiveForkOperation,
   hasActiveWorkspaceRecovery,
@@ -369,6 +372,28 @@ function assertSessionEmptyTx(
   }
 }
 
+interface WorkspaceTransitionInput {
+  sessionId: string
+  family: readonly string[]
+  generation: number
+  assertIdleInTx: () => void
+  promotionSource?: 'user' | 'agent' | undefined
+  queued?: { id: string; queueRevision: number } | undefined
+  onPromotedInTx?: ((branch: string) => void) | undefined
+  saveBaseline: () => SessionCheckpoint
+}
+
+interface PromotionInput extends WorkspaceTransitionInput {
+  target: SessionWorktreeRecord
+  copiedDirtyFileCount?: number
+}
+
+interface ExitToMainInput extends WorkspaceTransitionInput {
+  previous: SessionWorktreeRecord
+  projectName: string
+  mainBranch: string | null
+}
+
 export class SessionWorktreeRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
 
@@ -678,7 +703,19 @@ export class SessionWorktreeRepository {
     )
       return result('blocked_active_work')
     const empty = this.isSessionEmptyForSwitch(sessionId)
-    if (!empty && session.worktree) return result('locked_in_worktree')
+    if (!empty && session.worktree) {
+      const wt = db
+        .select({ status: sessionWorktrees.status, pending: sessionWorktrees.pendingDeliveryJson })
+        .from(sessionWorktrees)
+        .where(
+          and(
+            eq(sessionWorktrees.id, session.worktree),
+            eq(sessionWorktrees.projectId, session.projectId),
+          ),
+        )
+        .get()
+      if (!wt || wt.status !== 'active' || wt.pending !== null) return result('locked_in_worktree')
+    }
     family.push(...listAllChildSideChatIds(db, sessionId))
     if (hasActiveForkOperation(db, sessionId) || hasActiveWorkspaceRecovery(db, sessionId))
       return result('blocked_active_work')
@@ -717,21 +754,10 @@ export class SessionWorktreeRepository {
       )
         return result('blocked_active_work')
     }
-    return result(empty ? 'empty_switch' : 'promote_from_main')
+    return result(empty ? 'empty_switch' : session.worktree ? 'exit_to_main' : 'promote_from_main')
   }
 
-  promoteFromMain(input: {
-    sessionId: string
-    family: readonly string[]
-    generation: number
-    target: SessionWorktreeRecord
-    assertIdleInTx: () => void
-    copiedDirtyFileCount?: number
-    promotionSource?: 'user' | 'agent' | undefined
-    queued?: { id: string; queueRevision: number } | undefined
-    onPromotedInTx?: ((branch: string) => void) | undefined
-    saveBaseline: () => SessionCheckpoint
-  }): SessionControlActionSummary {
+  promoteFromMain(input: PromotionInput): SessionControlActionSummary {
     return this.database.transaction((tx) => {
       const { sessionId, target } = input
       assertSessionAvailable(tx, sessionId)
@@ -771,93 +797,177 @@ export class SessionWorktreeRepository {
           worktreeId: target.id,
           requireEmptySession: false,
         })
-      const now = new Date().toISOString()
-      for (const id of scope.family) {
-        tx.update(sessions)
-          .set({ workspaceGeneration: sql`${sessions.workspaceGeneration}+1`, updatedAt: now })
-          .where(eq(sessions.id, id))
-          .run()
-        // Keep monotonic binding generations so late callbacks cannot revive a Main thread.
-        const contexts = tx
-          .select({
-            roleId: nativeAgentContexts.roleId,
-            agentId: nativeAgentContexts.agentId,
-            generation: nativeAgentContexts.bindingGeneration,
-          })
-          .from(nativeAgentContexts)
-          .where(eq(nativeAgentContexts.sessionId, id))
-          .all()
-        for (const ctx of contexts)
-          tx.update(nativeAgentContexts)
-            .set(buildResetRoleNativeContextValues(ctx.agentId, ctx.generation + 1, now))
-            .where(
-              and(
-                eq(nativeAgentContexts.sessionId, id),
-                eq(nativeAgentContexts.roleId, ctx.roleId),
-              ),
-            )
-            .run()
-        refreshNativeSessionMetadata(tx, id)
-      }
-      const baseline = input.saveBaseline()
+      return this.finishWorkspaceTransition(tx, input)
+    })
+  }
+
+  hasOtherSessionReference(worktreeId: string, excludeSessionId: string): boolean {
+    return Boolean(
+      this.database
+        .select({ id: sessions.id })
+        .from(sessions)
+        .where(and(eq(sessions.worktreeId, worktreeId), ne(sessions.id, excludeSessionId)))
+        .limit(1)
+        .get(),
+    )
+  }
+
+  exitToMain(input: ExitToMainInput): SessionControlActionSummary {
+    return this.database.transaction((tx) => {
+      const { sessionId, previous } = input
+      assertSessionAvailable(tx, sessionId)
+      input.assertIdleInTx()
+      const scope = this.transitionScope(sessionId, input.queued)
+      const current = this.findForSession(sessionId)
       if (
-        baseline.sessionId !== sessionId ||
-        baseline.workspaceGeneration !== scope.generation + 1 ||
-        baseline.kind !== 'task_baseline'
+        scope.availability !== 'exit_to_main' ||
+        scope.generation !== input.generation ||
+        scope.family.length !== input.family.length ||
+        scope.family.some((id, i) => id !== input.family[i]) ||
+        !current ||
+        current.id !== previous.id ||
+        current.projectId !== previous.projectId ||
+        current.canonicalPath !== previous.canonicalPath ||
+        current.checkoutTopLevel !== previous.checkoutTopLevel ||
+        current.layoutVersion !== previous.layoutVersion ||
+        current.managedRoot !== previous.managedRoot ||
+        current.branchName !== previous.branchName ||
+        current.baseCommitOid !== previous.baseCommitOid ||
+        current.baseRef !== previous.baseRef
       )
-        throw new SessionWorktreeConflictError(
-          'The destination baseline does not match the new workspace.',
-        )
-      const latestVisible = (leadOnly: boolean) =>
-        tx
-          .select({ id: conversationMessages.id, runId: conversationMessages.runId })
-          .from(conversationMessages)
-          .where(
-            and(
-              eq(conversationMessages.sessionId, sessionId),
-              eq(conversationMessages.isVisible, true),
-              leadOnly
-                ? and(
-                    eq(conversationMessages.role, 'assistant'),
-                    isNull(conversationMessages.delegationId),
-                    isNull(conversationMessages.fanoutBatchId),
-                    sql`coalesce(${conversationMessages.roleId}, ${LEAD_ROLE_ID}) = ${LEAD_ROLE_ID}`,
-                  )
-                : inArray(conversationMessages.role, ['user', 'assistant']),
-            ),
-          )
-          .orderBy(desc(conversationMessages.sequence))
-          .limit(1)
-          .get()
-      const lead = latestVisible(true)
-      const anchor = lead ?? latestVisible(false)
-      input.onPromotedInTx?.(target.branchName)
-      const actionId = randomUUID()
-      return recordSessionControlAction(tx, {
-        id: actionId,
-        sourceSessionId: sessionId,
-        sourceRunId: lead?.runId ?? null,
-        sourceMessageId: anchor?.id ?? null,
-        nativeCallId: actionId,
-        kind: 'enter_worktree',
-        status: 'completed',
-        targetProjectId: target.projectId,
-        targetSessionId: null,
-        targetSessionTitle: target.branchName,
-        crossProject: false,
-        hopDepth: 0,
-        createdAt: now,
-        summary: {
-          worktreeId: target.id,
-          worktreeAttached: true,
-          worktreeBranch: target.branchName,
-          worktreeBaseRef: target.baseRef,
-          ...(input.copiedDirtyFileCount && input.copiedDirtyFileCount > 0
-            ? { copiedDirtyFileCount: input.copiedDirtyFileCount }
-            : {}),
-          promotionSource: input.promotionSource ?? 'user',
-        },
+        throw new SessionWorktreeConflictError('The Session or its worktree changed during exit.')
+      const now = new Date().toISOString()
+      tx.update(sessions)
+        .set({ worktreeId: null, updatedAt: now })
+        .where(eq(sessions.id, sessionId))
+        .run()
+      tx.update(sessionWorktrees)
+        .set({ status: 'preserved', updatedAt: now })
+        .where(eq(sessionWorktrees.id, previous.id))
+        .run()
+      syncWorktreeSearchDocTx(tx, previous.id)
+      bumpRevision(tx)
+      return this.finishWorkspaceTransition(tx, input)
+    })
+  }
+
+  finalizeRemovedExitWorktree(
+    worktreeId: string,
+    actionId: string,
+  ): SessionControlActionSummary | undefined {
+    return this.database.transaction((tx) => {
+      const record = this.findById(worktreeId)
+      if (record?.status !== 'preserved' || this.hasBoundSession(worktreeId)) return undefined
+      const updated = updateSessionControlActionSummary(tx, actionId, ({ kind, summary }) =>
+        kind === 'exit_worktree' &&
+        summary.worktreeId === worktreeId &&
+        summary.worktreeExitDisposition === 'kept'
+          ? { ...summary, worktreeExitDisposition: 'removed' }
+          : undefined,
+      )
+      if (!updated) return undefined
+      this.updateStatus(worktreeId, 'removed', {
+        removedAt: new Date().toISOString(),
+        bumpCatalog: true,
       })
+      return updated
+    })
+  }
+
+  private finishWorkspaceTransition(
+    tx: PactDrizzleDatabase,
+    input: PromotionInput | ExitToMainInput,
+  ): SessionControlActionSummary {
+    const exit = 'previous' in input ? input : undefined
+    const target = 'target' in input ? input.target : input.previous
+    const { sessionId } = input
+    const now = new Date().toISOString()
+    for (const id of input.family) {
+      tx.update(sessions)
+        .set({ workspaceGeneration: sql`${sessions.workspaceGeneration}+1`, updatedAt: now })
+        .where(eq(sessions.id, id))
+        .run()
+      // Keep monotonic binding generations so late callbacks cannot revive a thread in the previous workspace.
+      const contexts = tx
+        .select({
+          roleId: nativeAgentContexts.roleId,
+          agentId: nativeAgentContexts.agentId,
+          generation: nativeAgentContexts.bindingGeneration,
+        })
+        .from(nativeAgentContexts)
+        .where(eq(nativeAgentContexts.sessionId, id))
+        .all()
+      for (const ctx of contexts)
+        tx.update(nativeAgentContexts)
+          .set(buildResetRoleNativeContextValues(ctx.agentId, ctx.generation + 1, now))
+          .where(
+            and(eq(nativeAgentContexts.sessionId, id), eq(nativeAgentContexts.roleId, ctx.roleId)),
+          )
+          .run()
+      refreshNativeSessionMetadata(tx, id)
+    }
+    const baseline = input.saveBaseline()
+    if (
+      baseline.sessionId !== sessionId ||
+      baseline.workspaceGeneration !== input.generation + 1 ||
+      baseline.kind !== 'task_baseline'
+    )
+      throw new SessionWorktreeConflictError(
+        'The destination baseline does not match the new workspace.',
+      )
+    const latestVisible = (leadOnly: boolean) =>
+      tx
+        .select({ id: conversationMessages.id, runId: conversationMessages.runId })
+        .from(conversationMessages)
+        .where(
+          and(
+            eq(conversationMessages.sessionId, sessionId),
+            eq(conversationMessages.isVisible, true),
+            leadOnly
+              ? and(
+                  eq(conversationMessages.role, 'assistant'),
+                  isNull(conversationMessages.delegationId),
+                  isNull(conversationMessages.fanoutBatchId),
+                  sql`coalesce(${conversationMessages.roleId}, ${LEAD_ROLE_ID}) = ${LEAD_ROLE_ID}`,
+                )
+              : inArray(conversationMessages.role, ['user', 'assistant']),
+          ),
+        )
+        .orderBy(desc(conversationMessages.sequence))
+        .limit(1)
+        .get()
+    const lead = latestVisible(true)
+    const anchor = lead ?? latestVisible(false)
+    const title = exit ? (exit.mainBranch ?? exit.projectName) : target.branchName
+    input.onPromotedInTx?.(title)
+    const actionId = randomUUID()
+    return recordSessionControlAction(tx, {
+      id: actionId,
+      sourceSessionId: sessionId,
+      sourceRunId: lead?.runId ?? null,
+      sourceMessageId: anchor?.id ?? null,
+      nativeCallId: actionId,
+      kind: exit ? 'exit_worktree' : 'enter_worktree',
+      status: 'completed',
+      targetProjectId: target.projectId,
+      targetSessionId: null,
+      targetSessionTitle: title,
+      crossProject: false,
+      hopDepth: 0,
+      createdAt: now,
+      summary: {
+        worktreeId: target.id,
+        worktreeAttached: !exit,
+        ...(exit ? { mainBranch: exit.mainBranch, worktreeExitDisposition: 'kept' as const } : {}),
+        worktreeBranch: target.branchName,
+        worktreeBaseRef: target.baseRef,
+        ...('copiedDirtyFileCount' in input &&
+        input.copiedDirtyFileCount &&
+        input.copiedDirtyFileCount > 0
+          ? { copiedDirtyFileCount: input.copiedDirtyFileCount }
+          : {}),
+        promotionSource: input.promotionSource ?? 'user',
+      },
     })
   }
 

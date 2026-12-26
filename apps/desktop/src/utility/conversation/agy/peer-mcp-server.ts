@@ -61,7 +61,12 @@ import {
   collaborationPlanRetentionReceiptText,
   collaborationReviewMode,
 } from '../collaboration-prompt'
-import { canUseWorktree, enterWorktreeTool } from '../enter-worktree-mcp'
+import {
+  canUseWorktree,
+  enterWorktreeTool,
+  canUseExitWorktree,
+  exitWorktreeTool,
+} from '../enter-worktree-mcp'
 import {
   sourceToolFailure,
   reportSourceFailure,
@@ -242,13 +247,10 @@ export class AgyRunMcpServer {
     ) {
       this.allowedToolNames.add('read_parent_session')
     }
-    if (
-      isMainLeadRoot &&
-      !config.workflow &&
-      !config.authorization &&
-      canUseWorktree(config.sessionControl)
-    )
-      this.allowedToolNames.add('enter_worktree')
+    if (isMainLeadRoot && !config.workflow && !config.authorization) {
+      if (canUseWorktree(config.sessionControl)) this.allowedToolNames.add('enter_worktree')
+      else if (canUseExitWorktree(config.sessionControl)) this.allowedToolNames.add('exit_worktree')
+    }
     if (isMainLeadRoot && config.sessionControl?.canCreateOrMessage === true) {
       this.allowedToolNames.add('create_session')
       this.allowedToolNames.add('send_session_message')
@@ -537,6 +539,10 @@ export class AgyRunMcpServer {
     if (this.allowedToolNames.has('enter_worktree'))
       contracts.push(
         `${prefix}enter_worktree({ branch_slug: string, base_ref?: string, dirty_mode?: "auto"|"copy"|"clean", summary?: string }) — ${enterWorktreeTool.description}`,
+      )
+    if (this.allowedToolNames.has('exit_worktree'))
+      contracts.push(
+        `${prefix}exit_worktree({ action?: "auto"|"keep"|"remove", discard_changes?: boolean, summary?: string }) — ${exitWorktreeTool.description}`,
       )
     if (this.allowedToolNames.has('create_session')) {
       contracts.push(
@@ -1003,6 +1009,7 @@ export class AgyRunMcpServer {
       })
     }
     if (this.allowedToolNames.has('enter_worktree')) tools.push(enterWorktreeTool)
+    if (this.allowedToolNames.has('exit_worktree')) tools.push(exitWorktreeTool)
     if (this.allowedToolNames.has('create_session')) {
       tools.push({
         name: 'create_session',
@@ -1708,6 +1715,7 @@ export class AgyRunMcpServer {
 
     if (
       toolName === 'enter_worktree' ||
+      toolName === 'exit_worktree' ||
       toolName === 'create_session' ||
       toolName === 'send_session_message' ||
       toolName === 'organize_session'
@@ -1716,14 +1724,16 @@ export class AgyRunMcpServer {
       const allowed =
         toolName === 'enter_worktree'
           ? canUseWorktree(port)
-          : toolName === 'organize_session'
-            ? Boolean(port?.canOrganize && typeof port.organizeSession === 'function')
-            : Boolean(
-                port?.canCreateOrMessage &&
-                (toolName === 'create_session'
-                  ? typeof port.createSession === 'function'
-                  : typeof port.sendSessionMessage === 'function'),
-              )
+          : toolName === 'exit_worktree'
+            ? canUseExitWorktree(port)
+            : toolName === 'organize_session'
+              ? Boolean(port?.canOrganize && typeof port.organizeSession === 'function')
+              : Boolean(
+                  port?.canCreateOrMessage &&
+                  (toolName === 'create_session'
+                    ? typeof port.createSession === 'function'
+                    : typeof port.sendSessionMessage === 'function'),
+                )
       if (
         !port ||
         !allowed ||
@@ -1750,14 +1760,16 @@ export class AgyRunMcpServer {
         const result =
           toolName === 'enter_worktree'
             ? await port.enterWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })
-            : toolName === 'create_session'
-              ? await port.createSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
-              : toolName === 'send_session_message'
-                ? await port.sendSessionMessage!(rawArgs, {
-                    nativeCallId,
-                    signal: callAbort.signal,
-                  })
-                : await port.organizeSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
+            : toolName === 'exit_worktree'
+              ? await port.exitWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })
+              : toolName === 'create_session'
+                ? await port.createSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
+                : toolName === 'send_session_message'
+                  ? await port.sendSessionMessage!(rawArgs, {
+                      nativeCallId,
+                      signal: callAbort.signal,
+                    })
+                  : await port.organizeSession!(rawArgs, { nativeCallId, signal: callAbort.signal })
         if (
           callAbort.signal.aborted ||
           !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||

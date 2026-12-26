@@ -580,3 +580,347 @@ it('fences stale Main-inspection, closes modal on visibility/session change, blo
   await waitFor(() => expect(onBindWorktree).toHaveBeenCalledOnce())
   expect(branchInput.value).toBe('feat/keep-my-name')
 })
+
+it('single-flight prefetches overview on mount, surfaces timeout error with Retry, and joins in-flight request on popover open', async () => {
+  const f = fixture()
+  const sessionId = crypto.randomUUID()
+  const pending =
+    Promise.withResolvers<Awaited<ReturnType<NonNullable<DesktopBridge['listProjectWorktrees']>>>>()
+  const listProjectWorktrees = vi
+    .fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'main',
+        detachedCommit: null,
+        branches: ['main', 'dev'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'promote_from_main',
+      },
+    })
+  vi.stubGlobal('pact', { readProjectContext: f.read, listProjectWorktrees })
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={vi.fn<() => Promise<boolean>>(async () => true)}
+    />,
+  )
+  await waitFor(() => expect(listProjectWorktrees).toHaveBeenCalledTimes(1))
+
+  // Opening popover while prefetch is still in-flight joins the same Promise (no duplicate RPC)
+  const folderMenu = view.container.querySelector(`#project-folder-${sessionId}`)!
+  await act(async () => {
+    const ev = new Event('beforetoggle')
+    Object.defineProperty(ev, 'newState', { value: 'open' })
+    folderMenu.dispatchEvent(ev)
+  })
+  expect(listProjectWorktrees).toHaveBeenCalledTimes(1)
+  expect(view.container.querySelector('[data-pact-worktree-overview-loading]')).not.toBeNull()
+
+  // Failure surfaces Retry instead of disappearing silently
+  await act(async () => {
+    pending.resolve({
+      ok: false,
+      error: { code: 'TIMEOUT', message: 'Worktree operation exceeded its time limit.' },
+    })
+  })
+  const errorRetryBtn = view.container.querySelector<HTMLButtonElement>(
+    '[data-pact-worktree-overview-error] button',
+  )
+  expect(errorRetryBtn).not.toBeNull()
+  fireEvent.click(errorRetryBtn!)
+  await screen.findByText('Create & switch worktree')
+  expect(listProjectWorktrees).toHaveBeenCalledTimes(2)
+})
+
+it('renders decoupled Delivery CTA + Switch back to Main in active worktree popover, auto-cleans untouched in 1 click, and opens 2-choice exit modal when dirty', async () => {
+  const f = fixture()
+  const sessionId = crypto.randomUUID()
+  const worktreeId = crypto.randomUUID()
+  const worktree = {
+    id: worktreeId,
+    branchName: 'pact/wt-20261226-8fe2f4',
+    baseRef: 'feature/worktree-handoff',
+    canonicalPath: '/tmp/wt-8fe2f4',
+    status: 'active' as const,
+  }
+  const listProjectWorktrees = vi
+    .fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+    .mockResolvedValue({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'feature/worktree-handoff',
+        detachedCommit: null,
+        branches: ['feature/worktree-handoff'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'exit_to_main',
+      },
+    })
+  const inspectWorktreeForExit = vi
+    .fn<NonNullable<DesktopBridge['inspectWorktreeForExit']>>()
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        worktreeId,
+        branchName: worktree.branchName,
+        baseRef: worktree.baseRef,
+        mainBranch: 'feature/worktree-handoff',
+        mainDetachedCommit: null,
+        dirtyFileCount: 0,
+        aheadCommitCount: 0,
+        mergedIntoBase: false,
+        canAutoClean: true,
+        hasUnverifiedIgnoredFiles: false,
+        statusUnavailableReason: null,
+        inspectionFingerprint: 'fp-clean',
+      },
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        worktreeId,
+        branchName: worktree.branchName,
+        baseRef: worktree.baseRef,
+        mainBranch: 'feature/worktree-handoff',
+        mainDetachedCommit: null,
+        dirtyFileCount: 2,
+        aheadCommitCount: 1,
+        mergedIntoBase: false,
+        canAutoClean: false,
+        hasUnverifiedIgnoredFiles: true,
+        statusUnavailableReason: null,
+        inspectionFingerprint: 'fp-dirty',
+      },
+    })
+  vi.stubGlobal('pact', {
+    readProjectContext: f.read,
+    listProjectWorktrees,
+    inspectWorktreeForExit,
+  })
+  const onBindWorktree = vi.fn<() => Promise<boolean>>(async () => true)
+  const onOpenModal = vi.fn<() => void>()
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      worktree={worktree}
+      workspaceGeneration={1}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={onBindWorktree}
+      worktreeDelivery={{
+        status: {
+          sessionId,
+          worktreeId,
+          branchName: worktree.branchName,
+          baseRef: worktree.baseRef,
+          worktreePath: worktree.canonicalPath,
+          worktreeStatus: 'active',
+          dirtyFileCount: 3,
+          modifiedCount: 3,
+          addedCount: 0,
+          deletedCount: 0,
+          aheadCommitCount: 0,
+          behindCommitCount: 0,
+          worktreeHeadOid: 'a'.repeat(40),
+          baseHeadOid: 'a'.repeat(40),
+          mainCurrentBranch: worktree.baseRef,
+          mainDetachedCommit: null,
+          mainDirtyFileCount: 0,
+          authorConfigured: true,
+          authorName: 'Dev',
+          authorEmail: 'dev@example.com',
+          mergeState: 'none',
+          preMergeBaseOid: null,
+          mergedCommitOid: null,
+          mergedAt: null,
+          canCommit: true,
+          commitBlockReason: null,
+          canSquashMerge: false,
+          mergeBlockCode: 'worktree_dirty',
+          mergeBlockReason: 'Commit first',
+          canUndoMerge: false,
+          undoBlockReason: null,
+          conflictPaths: [],
+          defaultCommitMessage: 'fix',
+        },
+        loading: false,
+        error: undefined,
+        onOpenModal,
+        onArchiveAndClean: vi.fn<() => void>(),
+      }}
+    />,
+  )
+
+  // Wait for prefetched exit_to_main availability
+  const exitTrigger = await waitFor(() => {
+    const btn = view.container.querySelector<HTMLButtonElement>('[data-pact-worktree-exit-trigger]')
+    expect(btn).not.toBeNull()
+    return btn!
+  })
+  // Delivery CTA remains visible alongside Switch back to Main, and Locked badge is hidden
+  expect(screen.getByText('Commit changes…')).toBeTruthy()
+  expect(screen.queryByText('Locked')).toBeNull()
+
+  // 1. Untouched worktree -> 1-click auto-clean switch without modal
+  fireEvent.click(exitTrigger)
+  await waitFor(() =>
+    expect(onBindWorktree).toHaveBeenCalledWith(
+      {
+        mode: 'main',
+        exitAction: 'remove',
+        discardChanges: false,
+        expectedWorktreeId: worktreeId,
+        expectedWorkspaceGeneration: 1,
+        inspectionFingerprint: 'fp-clean',
+      },
+      undefined,
+    ),
+  )
+  expect(document.querySelector('[data-pact-worktree-exit-modal]')).toBeNull()
+
+  // 2. Dirty/ahead + unverified ignored files worktree -> opens 2-choice modal with localized ignored note and remove radio enabled
+  fireEvent.click(exitTrigger)
+  await screen.findByText('Worktree has unmerged changes')
+  expect(
+    screen.getByText(/Contains local ignored files \(e\.g\. build output or modified \.env\)/i),
+  ).toBeTruthy()
+  expect(document.querySelectorAll('input[type="checkbox"]').length).toBe(0)
+  expect(screen.queryByText(/protective snapshot|保护快照/i)).toBeNull()
+  fireEvent.click(screen.getByText('Discard uncommitted changes & remove worktree folder'))
+  fireEvent.click(screen.getByText('Remove & switch to Main'))
+  await waitFor(() =>
+    expect(onBindWorktree).toHaveBeenLastCalledWith(
+      {
+        mode: 'main',
+        exitAction: 'remove',
+        discardChanges: true,
+        expectedWorktreeId: worktreeId,
+        expectedWorkspaceGeneration: 1,
+        inspectionFingerprint: 'fp-dirty',
+      },
+      undefined,
+    ),
+  )
+})
+
+it('clears stale overview on refreshKey failure with Retry and avoids false Locked badge on active worktree overview error', async () => {
+  const f = fixture()
+  const sessionId = crypto.randomUUID()
+  const worktreeId = crypto.randomUUID()
+  const listProjectWorktrees = vi
+    .fn<NonNullable<DesktopBridge['listProjectWorktrees']>>()
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'dev',
+        detachedCommit: null,
+        branches: ['dev'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'promote_from_main',
+      },
+    })
+    .mockResolvedValueOnce({
+      ok: false,
+      error: { code: 'TIMEOUT', message: 'Timed out refreshing worktrees.' },
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'dev',
+        detachedCommit: null,
+        branches: ['dev'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'promote_from_main',
+      },
+    })
+  vi.stubGlobal('pact', { readProjectContext: f.read, listProjectWorktrees })
+  const view = render(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      refreshKey="r1"
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={vi.fn<() => Promise<boolean>>(async () => true)}
+    />,
+  )
+  await screen.findByText('Create & switch worktree')
+
+  // Refresh key advances to r2 and fails -> stale overview cleared, Retry shown (not deadlocked disabled buttons)
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      refreshKey="r2"
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={vi.fn<() => Promise<boolean>>(async () => true)}
+    />,
+  )
+  await waitFor(() =>
+    expect(view.container.querySelector('[data-pact-worktree-overview-error]')).not.toBeNull(),
+  )
+  fireEvent.click(
+    view.container.querySelector<HTMLButtonElement>('[data-pact-worktree-overview-error] button')!,
+  )
+  await screen.findByText('Create & switch worktree')
+
+  // Active non-empty worktree whose overview fails -> must NOT show Locked, must show Retry and recover Switch back to Main
+  listProjectWorktrees
+    .mockResolvedValueOnce({
+      ok: false,
+      error: { code: 'TIMEOUT', message: 'Timed out on worktree.' },
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      value: {
+        projectId: f.props.projectId,
+        isGitRepo: true,
+        currentBranch: 'dev',
+        detachedCommit: null,
+        branches: ['dev'],
+        worktrees: [],
+        workspaceTransitionAvailability: 'exit_to_main',
+      },
+    })
+  view.rerender(
+    <ProjectContextMenu
+      {...f.props}
+      sessionId={sessionId}
+      refreshKey="r3"
+      worktree={{
+        id: worktreeId,
+        branchName: 'feat/active',
+        baseRef: 'dev',
+        canonicalPath: '/tmp/wt-active',
+        status: 'active',
+      }}
+      canSwitchWorkspace
+      isEmptySession={false}
+      onBindWorktree={vi.fn<() => Promise<boolean>>(async () => true)}
+    />,
+  )
+  await waitFor(() =>
+    expect(view.container.querySelector('[data-pact-worktree-overview-error]')).not.toBeNull(),
+  )
+  expect(screen.queryByText('Locked')).toBeNull()
+  fireEvent.click(
+    view.container.querySelector<HTMLButtonElement>('[data-pact-worktree-overview-error] button')!,
+  )
+  await waitFor(() =>
+    expect(view.container.querySelector('[data-pact-worktree-exit-trigger]')).not.toBeNull(),
+  )
+})

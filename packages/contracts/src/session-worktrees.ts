@@ -86,6 +86,7 @@ export type SessionCreateWorktreeInput = z.infer<typeof sessionCreateWorktreeInp
 export const workspaceTransitionAvailabilitySchema = z.enum([
   'empty_switch',
   'promote_from_main',
+  'exit_to_main',
   'locked_in_worktree',
   'blocked_active_work',
   'blocked_side_chat',
@@ -162,11 +163,48 @@ export const sessionWorktreeMainInspectionSchema = z.strictObject({
 })
 export type SessionWorktreeMainInspection = z.infer<typeof sessionWorktreeMainInspectionSchema>
 
+export const sessionWorktreeInspectExitInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+})
+export type SessionWorktreeInspectExitInput = z.infer<typeof sessionWorktreeInspectExitInputSchema>
+
+export const sessionWorktreeExitInspectionSchema = z.strictObject({
+  worktreeId: z.string().uuid(),
+  branchName: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT),
+  baseRef: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT),
+  mainBranch: z.string().min(1).max(SESSION_WORKTREE_BRANCH_LIMIT).nullable(),
+  mainDetachedCommit: z
+    .string()
+    .regex(/^[a-f0-9]{4,64}$/u)
+    .nullable(),
+  dirtyFileCount: z.number().int().nonnegative().nullable(),
+  aheadCommitCount: z.number().int().nonnegative().nullable(),
+  mergedIntoBase: z.boolean(),
+  hasUnverifiedIgnoredFiles: z.boolean(),
+  canAutoClean: z.boolean(),
+  statusUnavailableReason: z.string().min(1).max(256).nullable(),
+  inspectionFingerprint: z.string().min(1).max(256).nullable(),
+})
+export type SessionWorktreeExitInspection = z.infer<typeof sessionWorktreeExitInspectionSchema>
+
+export const sessionBindWorktreeTargetSchema = z.discriminatedUnion('mode', [
+  sessionCreateWorktreeInputSchema.options[0].extend({
+    exitAction: z.enum(['keep', 'remove']).optional(),
+    discardChanges: z.boolean().optional(),
+    expectedWorktreeId: z.string().uuid().optional(),
+    expectedWorkspaceGeneration: z.number().int().nonnegative().optional(),
+    inspectionFingerprint: z.string().min(1).max(256).optional(),
+  }),
+  sessionCreateWorktreeInputSchema.options[1],
+  sessionCreateWorktreeInputSchema.options[2],
+])
+export type SessionBindWorktreeTarget = z.infer<typeof sessionBindWorktreeTargetSchema>
+
 export const sessionWorktreeBindInputSchema = z.strictObject({
   dirtyTransferMode: z.enum(['clean', 'copy']).optional(),
   expectedMainHeadOid: gitHexOidSchema.optional(),
   sessionId: z.string().uuid(),
-  target: sessionCreateWorktreeInputSchema,
+  target: sessionBindWorktreeTargetSchema,
 })
 export type SessionWorktreeBindInput = z.infer<typeof sessionWorktreeBindInputSchema>
 

@@ -64,7 +64,11 @@ import {
   collaborationReviewMode,
   collaborationSourceToolDescription,
 } from './collaboration-prompt'
-import { codexWorktreeCatalog, invokeEnterWorktree } from './enter-worktree-mcp'
+import {
+  codexWorktreeCatalog,
+  invokeWorktreeControlTool,
+  isWorktreeControlToolName,
+} from './enter-worktree-mcp'
 import {
   reportSourceFailure,
   sourceFailureFacts,
@@ -2238,7 +2242,7 @@ export class PactPeerToolServer {
         }
         if (
           (typeof name === 'string' && isTaskTool(name)) ||
-          name === 'enter_worktree' ||
+          isWorktreeControlToolName(name) ||
           name === 'create_session' ||
           name === 'send_session_message' ||
           name === 'organize_session'
@@ -2302,11 +2306,12 @@ export class PactPeerToolServer {
           const nativeCallId = canonicalizeSessionControlCallId(
             `codex:${turn.nativeRoot?.turnId ?? turn.receipt}:${rawMetaCallId.trim()}`,
           )
-          if (name === 'enter_worktree')
+          if (isWorktreeControlToolName(name))
             return {
               jsonrpc: '2.0',
               id: request.id,
-              result: await invokeEnterWorktree(
+              result: await invokeWorktreeControlTool(
+                name,
                 turn.sessionControl,
                 args,
                 nativeCallId,

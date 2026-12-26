@@ -40,8 +40,34 @@ export class WorktreePromotionRepository {
       .map((row) => row.id)
   }
 
-  schedulePending(input: ScheduleInput): WorktreePromotion {
+  isContinuationUserMessage(sessionId: string, userMessageId: string | null | undefined): boolean {
+    if (!userMessageId) return false
+    return Boolean(
+      this.db.get(
+        sql`SELECT 1 FROM worktree_promotion_operations WHERE session_id=${sessionId} AND id=${userMessageId} LIMIT 1`,
+      ),
+    )
+  }
+
+  hasSteerSince(sessionId: string, runId: string, sinceIso: string): boolean {
+    return Boolean(
+      this.db.get(
+        sql`SELECT 1 FROM conversation_queue_operations WHERE session_id=${sessionId}
+          AND target_run_id=${runId} AND kind='steer' AND state IN ('accepted','consumed','unknown')
+          AND updated_at>=${sinceIso} LIMIT 1`,
+      ),
+    )
+  }
+
+  schedulePending({
+    callStartedAt,
+    ...input
+  }: ScheduleInput & { callStartedAt?: string }): WorktreePromotion {
     return this.db.transaction((tx) => {
+      if (callStartedAt && this.hasSteerSince(input.sessionId, input.triggerRunId, callStartedAt))
+        throw new Error('A newer user instruction superseded this workspace switch.')
+      const kind = input.operationKind ?? 'enter'
+      if (kind === 'exit' && !input.sourceWorktreeId) throw Error('Missing worktree to exit.')
       const prior = tx.select().from(ops).where(eq(ops.triggerRunId, input.triggerRunId)).get()
       if (
         prior?.status === 'pending_cutover' &&
@@ -49,10 +75,17 @@ export class WorktreePromotionRepository {
         prior.nativeCallId === input.nativeCallId
       ) {
         if (
-          prior.branchSlug !== input.branchSlug ||
+          prior.operationKind !== kind ||
+          prior.expectedWorkspaceGeneration !== input.expectedWorkspaceGeneration ||
+          prior.sourceWorktreeId !== (input.sourceWorktreeId ?? null) ||
+          prior.exitAction !== (input.exitAction ?? null) ||
+          prior.discardChanges !== (input.discardChanges ?? false) ||
+          prior.inspectionFingerprint !== (input.inspectionFingerprint ?? null) ||
+          prior.expectedMainHeadOid !== (input.expectedMainHeadOid ?? null) ||
+          prior.branchSlug !== (input.branchSlug ?? null) ||
           prior.baseRef !== (input.baseRef ?? null) ||
-          prior.requestedDirtyMode !== input.requestedDirtyMode ||
-          prior.dirtyMode !== input.dirtyMode ||
+          prior.requestedDirtyMode !== (input.requestedDirtyMode ?? null) ||
+          prior.dirtyMode !== (input.dirtyMode ?? null) ||
           prior.summary !== (input.summary ?? null)
         )
           throw Error('Conflicting worktree call.')
@@ -69,7 +102,9 @@ export class WorktreePromotionRepository {
             eq(sessions.id, input.sessionId),
             eq(agentRuns.workspaceGeneration, input.expectedWorkspaceGeneration),
             eq(sessions.workspaceGeneration, input.expectedWorkspaceGeneration),
-            isNull(sessions.worktreeId),
+            kind === 'exit'
+              ? eq(sessions.worktreeId, input.sourceWorktreeId!)
+              : isNull(sessions.worktreeId),
             isNull(sessions.parentSessionId),
             isNull(sessions.archivedAt),
           ),
@@ -114,8 +149,7 @@ export class WorktreePromotionRepository {
 
   superseded(op: WorktreePromotion) {
     return Boolean(
-      this.db.get(sql`SELECT 1 FROM conversation_queue_operations WHERE session_id=${op.sessionId}
-      AND target_run_id=${op.triggerRunId} AND kind='steer' AND state IN ('accepted','consumed','unknown') AND updated_at>=${op.createdAt} LIMIT 1`) ||
+      this.hasSteerSince(op.sessionId, op.triggerRunId, op.createdAt) ||
       this.db
         .get(sql`SELECT 1 FROM agent_runs WHERE session_id=${op.sessionId} AND rowid>(SELECT rowid FROM agent_runs WHERE id=${op.triggerRunId})
         AND run_purpose='ordinary' AND delegation_id IS NULL LIMIT 1`),

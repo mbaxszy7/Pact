@@ -9,6 +9,7 @@ type WorktreeUtilityResponse = Extract<
     type:
       | 'project-worktrees.list.response'
       | 'session-worktree.inspect-main.response'
+      | 'session-worktree.inspect-exit.response'
       | 'session-worktree.bind.response'
       | 'session-worktree.recreate.response'
       | 'worktree-delivery.inspect.response'
@@ -39,6 +40,7 @@ export type WorktreeUtilityRequest = Extract<
     type:
       | 'project-worktrees.list.request'
       | 'session-worktree.inspect-main.request'
+      | 'session-worktree.inspect-exit.request'
       | 'session-worktree.bind.request'
       | 'session-worktree.recreate.request'
       | 'worktree-delivery.inspect.request'
@@ -68,6 +70,12 @@ export function handleWorktreeRpcRequest(
     case 'session-worktree.inspect-main.request': {
       context.replyAsync('session-worktree.inspect-main.response', request.requestId, () =>
         context.sessionWorktrees.inspectMainForWorktreePromotion(request.input),
+      )
+      return true
+    }
+    case 'session-worktree.inspect-exit.request': {
+      context.replyAsync('session-worktree.inspect-exit.response', request.requestId, () =>
+        context.sessionWorktrees.inspectWorktreeForExit(request.input),
       )
       return true
     }
