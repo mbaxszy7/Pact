@@ -339,6 +339,7 @@ export const CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS = ['EnterWorktree', 'Exi
 
 export const CLAUDE_READ_ONLY_DISALLOWED_TOOLS = [
   'Bash',
+  'PowerShell',
   'Write',
   'Edit',
   'NotebookEdit',

@@ -16,6 +16,7 @@ import {
   isInteractiveLead,
   orderReadySessions,
   evaluateDelivery,
+  deliveryGuidance,
 } from '../index.js'
 
 describe('deterministic orchestration', () => {
@@ -178,6 +179,9 @@ describe('deterministic orchestration', () => {
     }
     for (const leadDeliveryState of ['unknown', 'claimed', 'accepted', 'superseded'] as const)
       expect(evaluateDelivery({ ...row, leadDeliveryState }, basis).canClaim).toBe(false)
+    expect(deliveryGuidance(false)).toBe('')
+    expect(deliveryGuidance(true)).toContain('Reconcile them with all intervening user messages')
+    expect(deliveryGuidance(true)).not.toContain('grants no new authority to edit files')
   })
 })
 

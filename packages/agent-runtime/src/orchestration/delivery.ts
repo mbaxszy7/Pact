@@ -27,7 +27,7 @@ export function evaluateDelivery(
 
 export function deliveryGuidance(intentChanged: boolean): string {
   return intentChanged
-    ? 'These results belong to an earlier user request. Reconcile them with the latest instructions. The original brief grants no new authority to edit files.'
+    ? 'These results were requested earlier. Reconcile them with all intervening user messages and your replies. Follow the latest instructions, respect any changed or cancelled scope, and avoid repeating completed work.'
     : ''
 }
 

@@ -2008,7 +2008,8 @@ export class RoleDelegationExecution {
             (collaborationAuthorization?.stage ?? collaboration?.stage) === 'plan'
           const compactRoster = buildLeadCompactRosterPrompt(activeRoles, {
             leadReadOnly: leadIsReadOnly,
-            readOnlyOnly: isPlanningStage || resumed.intentChanged,
+            readOnlyOnly: isPlanningStage || (!expectedHandoff && resumed.strictFrozenResume),
+            readOnlyOnlyReason: isPlanningStage ? 'planning' : 'restricted_turn',
           })
           const isResumeThreadUnavailable = (item: typeof settledDelegation): boolean => {
             if (!(item.resumeFromDelegationId || item.resumeFromRunId)) return false

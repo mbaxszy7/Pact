@@ -1375,10 +1375,10 @@ describe('Incremental triage', () => {
     }
   })
 
-  it('enforces physical strictFrozenReadOnly on intentChanged synthesis resume even for a read-only Lead while keeping fanoutBatchId null (M5a 25, N13)', async () => {
+  it('keeps roleReadOnly on handled intentChanged synthesis for a read-only Lead while enforcing strictFrozenReadOnly when pending user input exists, keeping fanoutBatchId null (M5a 25, N13)', async () => {
     const f = await start(2)
     try {
-      // Switch Lead to read-only capability and send a new user turn while specialists are running so intentRevision advances.
+      // Switch Lead to read-only capability and send a new user turn while specialists are running so intentRevision advances cleanly.
       const session = f.db.sessionRepository.find(f.sessionId)!
       f.db.sessionRepository.saveSettings(
         f.sessionId,
@@ -1390,18 +1390,86 @@ describe('Incremental triage', () => {
       )
       expect((await f.flow.send(f.makeSendInput('New user intent mid-batch'))).ok).toBe(true)
       await vi.waitFor(() => expect(f.leads.length).toBe(1), { timeout: 3000 })
-      // Release both running specialists so synthesis wakes with intentChanged under read_only Lead.
+      // Release both running specialists so synthesis wakes after handled intentChanged under read_only Lead.
       f.end()
       await f.waitForIdle()
       const synthLead = f.leads.find((run) => run.runPurpose === 'delegation_synthesis')
       expect(synthLead).toBeDefined()
+      expect(synthLead?.strictFrozenReadOnly).toBe(false)
+      expect(synthLead?.requireBlockingReadOnlyHook).toBe(false)
+      expect(synthLead?.turnWriteAccess).toBe('read_only')
+      expect(f.repo.findRun(synthLead!.runId)?.fanoutBatchId).toBeUndefined()
+      expect(f.repo.delegationResumeFacts(synthLead!.runId)).toMatchObject({
+        strictFrozenResume: false,
+        intentChanged: true,
+      })
+    } finally {
+      f.end()
+    }
+
+    // Companion fail-closed case: when a queued/paused user input exists, read-only Lead synthesis enforces physical strictFrozenReadOnly + blocking hooks.
+    const f2 = await start(2)
+    try {
+      const session = f2.db.sessionRepository.find(f2.sessionId)!
+      f2.db.sessionRepository.saveSettings(
+        f2.sessionId,
+        {
+          ...session.settings,
+          lead: { ...session.settings.lead, capability: 'read_only' },
+        },
+        session.settingsRevision,
+      )
+      const queuedClientId = randomUUID()
+      const { inputId: queuedInputId } = f2.repo.writeConversationInput(
+        { type: 'begin', sessionId: f2.sessionId, clientMessageId: queuedClientId },
+        'sender',
+      )
+      f2.repo.writeConversationInput(
+        {
+          type: 'append',
+          sessionId: f2.sessionId,
+          inputId: queuedInputId,
+          offset: 0,
+          text: 'Queued follow-up',
+        },
+        'sender',
+      )
+      f2.repo.writeConversationInput(
+        { type: 'seal', sessionId: f2.sessionId, inputId: queuedInputId },
+        'sender',
+      )
+      const anchorRunId = f2.repo.read(f2.sessionId).runs[0]!.id
+      f2.repo.receiveQueuedInput(
+        {
+          sessionId: f2.sessionId,
+          clientMessageId: queuedClientId,
+          inputId: queuedInputId,
+          content: 'Queued follow-up',
+          expectedCommentsRevision: f2.repo.read(f2.sessionId).commentsRevision,
+          commentIds: [],
+          route: { type: 'primary' },
+        },
+        queuedInputId,
+        'claude',
+        'sender',
+        anchorRunId,
+        true,
+        { initialQueueState: 'paused', initialQueueReason: 'Paused for test' },
+      )
+      f2.end()
+      await f2.waitForIdle()
+      const synthLead = f2.leads.find((run) => run.runPurpose === 'delegation_synthesis')
+      expect(synthLead).toBeDefined()
       expect(synthLead?.strictFrozenReadOnly).toBe(true)
       expect(synthLead?.requireBlockingReadOnlyHook).toBe(true)
       expect(synthLead?.turnWriteAccess).toBe('read_only')
-      expect(f.repo.findRun(synthLead!.runId)?.fanoutBatchId).toBeUndefined()
-      expect(f.repo.delegationResumeFacts(synthLead!.runId)?.strictFrozenResume).toBe(true)
+      expect(f2.repo.findRun(synthLead!.runId)?.fanoutBatchId).toBeUndefined()
+      expect(f2.repo.delegationResumeFacts(synthLead!.runId)).toMatchObject({
+        strictFrozenResume: true,
+        freezeReason: 'pending_input',
+      })
     } finally {
-      f.end()
+      f2.end()
     }
   })
 

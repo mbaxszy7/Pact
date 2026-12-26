@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 
 import {
@@ -1237,6 +1237,7 @@ export function isLeadRunSupersededTx(
       generation: agentRuns.workspaceGeneration,
       currentGeneration: workspaceGenerationFor(parentRun.sessionId),
       workflow: agentRuns.collaborationTaskId,
+      purpose: agentRuns.runPurpose,
       fork: agentRuns.forkSourceRunId,
       role: agentRuns.roleId,
       agentId: agentRuns.agentId,
@@ -1313,7 +1314,14 @@ export function isLeadRunSupersededTx(
         ne(agentRuns.runPurpose, 'incremental_triage'),
         options?.existingTask === false && !parentMeta?.workflow
           ? sql`NOT (role_id<>'lead' AND collaboration_task_id IS NULL AND
-          (run_purpose='delegated_specialist' OR (role_capability IS 'write' AND rowid<${parentRowid ?? 0})))`
+          (run_purpose='delegated_specialist' OR (role_capability IS 'write' AND rowid<${parentRowid ?? 0})))
+          AND NOT (run_purpose='delegation_synthesis' AND role_id='lead' AND role_persistence='persistent'
+            AND collaboration_task_id IS NULL AND delegation_id IS NULL AND fork_source_run_id IS NULL
+            AND turn_write_access='read_only')
+          AND NOT (run_purpose='delegation_clarification' AND role_id='lead' AND role_persistence='ephemeral_cold'
+            AND collaboration_task_id IS NULL AND delegation_id IS NOT NULL AND turn_write_access='read_only'
+            AND EXISTS (SELECT 1 FROM role_delegations cd WHERE cd.id="agent_runs".delegation_id
+              AND cd.session_id="agent_runs".session_id AND cd.capability='read_only'))`
           : undefined,
         sql`NOT EXISTS (SELECT 1 FROM role_delegations d WHERE d.parent_run_id = ${parentRun.id} AND (d.specialist_run_id = "agent_runs"."id" OR d.id = "agent_runs"."delegation_id"))`,
         options?.retryDeliveryFor
@@ -1353,13 +1361,11 @@ export function isLeadRunSupersededTx(
     .get()
   if (newerOrActiveRun) return true
 
-  if (
-    hasNewerIndependentUserTurnTx(transaction, parentRun.sessionId, parentRun.userMessageId, true)
-  ) {
-    return true
-  }
-
-  return false
+  const mainSynthesis =
+    parentMeta?.purpose === 'delegation_synthesis' && !parentMeta.workflow && !parentMeta.fork
+  return mainSynthesis
+    ? hasSupersedingUserInputTx(transaction, parentRun.sessionId, parentRun.id)
+    : hasNewerIndependentUserTurnTx(transaction, parentRun.sessionId, parentRun.userMessageId, true)
 }
 
 function validateRoleDelegationCandidateTx(
@@ -2034,6 +2040,36 @@ export function enqueueRoleDelegation(
     const caller = resolveRoleDelegationCallerContextTx(host, transaction, input)
     if (!caller.ok) return caller
     const { parentRun, rootUserMessageId, forbidWriteRoles } = caller
+    let intentRevision: number | SQL
+    if (parentRun.runPurpose === 'delegation_synthesis') {
+      const resumeFacts = delegationResumeFacts(host, input.parentRunId)
+      const receipt = transaction.get<{
+        total: number
+        withRev: number
+        minDelRev: number | null
+        maxDelRev: number | null
+        minOrigRev: number | null
+      }>(sql`SELECT count(*) total, count(delivery_intent_revision) withRev,
+          min(delivery_intent_revision) minDelRev, max(delivery_intent_revision) maxDelRev,
+          min(intent_revision) minOrigRev FROM result_deliveries
+        WHERE delivery_run_id=${input.parentRunId} AND session_id=${input.sessionId}`)
+      if (
+        !receipt?.total ||
+        receipt.withRev !== receipt.total ||
+        receipt.minDelRev === null ||
+        receipt.minDelRev !== receipt.maxDelRev ||
+        receipt.minOrigRev === null
+      )
+        return {
+          ok: false,
+          code: 'turn_superseded',
+          message: 'The synthesis delivery authorization is unavailable.',
+          nextStep: 'Wait for the next user message.',
+        }
+      intentRevision = resumeFacts.strictFrozenResume ? receipt.minOrigRev : receipt.minDelRev
+    } else {
+      intentRevision = sql`(SELECT intent_revision FROM sessions WHERE id=${input.sessionId})`
+    }
 
     const contextRefsJson = JSON.stringify(normalizedContextRefs)
     const suggestedPathsJson = JSON.stringify(normalizedSuggestedPaths)
@@ -2154,11 +2190,7 @@ export function enqueueRoleDelegation(
       .insert(roleDelegations)
       .values({
         id: delegationId,
-        intentRevision: sql`coalesce(
-          (SELECT min(rd.intent_revision) FROM result_deliveries rd
-           JOIN agent_runs consumer ON consumer.id=rd.delivery_run_id AND consumer.run_purpose='delegation_synthesis'
-           WHERE rd.delivery_run_id=${input.parentRunId} AND rd.session_id=${input.sessionId}),
-          (SELECT intent_revision FROM sessions WHERE id=${input.sessionId}))`,
+        intentRevision,
         sessionId: input.sessionId,
         rootUserMessageId,
         parentRunId: input.parentRunId,

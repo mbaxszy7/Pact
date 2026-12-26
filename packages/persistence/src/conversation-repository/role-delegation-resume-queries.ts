@@ -68,12 +68,17 @@ import {
   isRunConfirmedUnstartedForResumeRevert,
   revertUnstartedDelegationResumeLeadRunTx,
 } from './delegation-resume-recovery.js'
-import { unstartedWriteFilter } from './delegation-user-input.js'
+import {
+  areInterveningMainInputsHandledByCurrentLeadTx,
+  hasPendingMainInputTx,
+  unstartedWriteFilter,
+} from './delegation-user-input.js'
 import {
   parseDelegationClarification,
   restoreTailClarificationTx,
 } from './fanout-delegation-queries.js'
 import { claimTriageNotes } from './incremental-triage-queries.js'
+import { delegationResumeFacts } from './native-control-queries.js'
 import { clearPassiveLeadRecoveryForManualResumeTx } from './native-recovery-block-queries.js'
 import {
   claimResultDeliveries,
@@ -320,6 +325,7 @@ export function beginDelegationResumeLeadRun(
   | {
       readonly run: AgentRun
       readonly intentChanged: boolean
+      readonly freezeReason?: string
       readonly strictFrozenResume: boolean
       readonly workflowOrSideChatFrozenResume: boolean
       readonly batchProgress?: DelegationBatchProgress | undefined
@@ -364,8 +370,7 @@ export function beginDelegationResumeLeadRun(
         !input.deliveryResults?.length)
     )
       return undefined
-    // A queued follow-up can itself be waiting for the final batch. Only an
-    // intermediate wake yields to it. A live user send owns the admission gate.
+    // Only intermediate wakes yield to a follow-up that may need the final batch.
     if (early && host.queueState(candidate.sessionId).input?.state === 'queued') return undefined
     let allMembers = [candidate]
     const activeReaderIds =
@@ -508,8 +513,7 @@ export function beginDelegationResumeLeadRun(
         return undefined
       }
 
-      // Whole-session Stop revocation check: if any recoverable sibling in this batch already had
-      // its resume revoked by Stop, never let another sibling auto-resume the stopped batch.
+      // Stop revocation on any recoverable sibling blocks the entire batch.
       const stopRevokedRow = transaction.get<{ id: string }>(sql`
         SELECT d.id FROM role_delegations d
         WHERE d.session_id = ${candidate.sessionId}
@@ -568,27 +572,30 @@ export function beginDelegationResumeLeadRun(
         'The selected result does not include the target delegation.',
       )
     const batchIds = claimMembers.map((row) => row.id)
-    const claimedRows = transaction
-      .update(roleDelegations)
-      .set({ resumeClaimedAt: now, updatedAt: now })
-      .where(
-        and(
-          inArray(roleDelegations.id, batchIds),
-          isNull(roleDelegations.resumeClaimedAt),
-          isNull(roleDelegations.resumeLeadRunId),
-          isNull(roleDelegations.resumeFailedAt),
-          deliverableStatus,
-        ),
-      )
-      .returning()
-      .all()
-    if (claimedRows.length !== claimMembers.length)
-      throw new RunOperationConflictError('Delegation ownership changed.')
-    const delegation =
-      claimedRows.find((row) => row.id === candidate.id) ??
-      claimedRows.find((row) => row.id === batchIds[0])!
-    if (deliveryParentExpired(host, transaction, delegation)) {
+    const delegation = claimMembers.find((row) => row.id === candidate.id) ?? claimMembers[0]!
+    const claimBatch = () => {
+      const { changes } = transaction
+        .update(roleDelegations)
+        .set({ resumeClaimedAt: now, updatedAt: now })
+        .where(
+          and(
+            inArray(roleDelegations.id, batchIds),
+            isNull(roleDelegations.resumeClaimedAt),
+            isNull(roleDelegations.resumeLeadRunId),
+            isNull(roleDelegations.resumeFailedAt),
+            deliverableStatus,
+          ),
+        )
+        .run()
+      if (changes !== claimMembers.length)
+        throw new RunOperationConflictError('Delegation ownership changed.')
+    }
+    const supersedeBatch = () => {
+      claimBatch()
       supersedeResults(transaction, claimMembers)
+    }
+    if (deliveryParentExpired(host, transaction, delegation)) {
+      supersedeBatch()
       return undefined
     }
 
@@ -623,7 +630,7 @@ export function beginDelegationResumeLeadRun(
       .where(eq(sessions.id, delegation.sessionId))
       .get()
     if (!session || session.status === 'archived') {
-      supersedeResults(transaction, claimMembers)
+      supersedeBatch()
       return undefined
     }
 
@@ -666,9 +673,7 @@ export function beginDelegationResumeLeadRun(
     const resumingAwaitingTask = Boolean(
       currentTask && !currentTask.ending && currentTask.status === 'waiting' && awaitingMatch,
     )
-    // G1-2: If the parent Run was a workflow turn whose Plan, decision, capture failure, or next
-    // stage already settled (e.g. late Plan recovered while delegation was `declined`), never
-    // overwrite `plan_review` or spawn a detached non-workflow Lead Run; only clear stale awaitingId.
+    // A progressed workflow may clear its stale wait but cannot resume a detached Lead.
     if (parentWfTurn) {
       const parentWorkflowProgressed =
         !resumingAwaitingTask ||
@@ -683,7 +688,7 @@ export function beginDelegationResumeLeadRun(
         host.workflowInputResult(delegation.parentRunId) !== undefined ||
         host.workflowPlanHasUnansweredInput(delegation.parentRunId)
       if (parentWorkflowProgressed) {
-        supersedeResults(transaction, claimMembers)
+        supersedeBatch()
         if (currentTask && awaitingMatch) {
           saveCollaboration(host, {
             ...currentTask,
@@ -730,16 +735,14 @@ export function beginDelegationResumeLeadRun(
         !currentTask.ending &&
         currentTask.runId === delegation.parentRunId
       if (restartPausedRetryable) {
-        // Cold restart after specialist Run committed but before delegation settlement (covers
-        // both `/plan` and Open Mode): preserve explicit retry eligibility identically to a
-        // restart right after delegation settlement without auto-resuming Lead.
-        const restartReason = 'restart_interrupted'
+        // Preserve explicit retry after restart without auto-resuming Lead.
+        claimBatch()
         transaction
           .update(roleDelegations)
           .set({
             resumeClaimedAt: now,
             resumeFailedAt: now,
-            resumeFailureReason: restartReason,
+            resumeFailureReason: 'restart_interrupted',
             updatedAt: now,
           })
           .where(
@@ -763,9 +766,8 @@ export function beginDelegationResumeLeadRun(
         (!currentTask.openMode && currentTask.automation === 'paused') ||
         inputSequenceAdvanced
       if (planResumeInvalidated) {
-        supersedeResults(transaction, claimMembers)
-        // Clear stale awaitingDelegationId while preserving reviewerRebindRequired / pending input
-        // so the rebind action or queued M2 reply dispatcher takes over cleanly (S2-F4).
+        supersedeBatch()
+        // Clear only the stale wait so reviewer rebind or queued input can proceed.
         saveCollaboration(host, {
           ...currentTask,
           awaitingDelegationId: undefined,
@@ -777,42 +779,56 @@ export function beginDelegationResumeLeadRun(
         return undefined
       }
     }
-    if (input.yieldOnly) {
-      // Revert the optimistic resumeClaimedAt CAS across the whole batch because resume is still
-      // valid; caller will proceed through normal preparation and claim again cleanly.
-      transaction
-        .update(roleDelegations)
-        .set({ resumeClaimedAt: null, updatedAt: now })
-        .where(and(inArray(roleDelegations.id, batchIds), deliverableStatus))
-        .run()
-      return undefined
-    }
-    // Fail-closed monotonic read-only guard (Invariant I3): never elevate Lead to 'write'/'full'
-    // if either the parent Lead Run or the current committed revision is read-only, or while
-    // an unfinished non-Open Mode /plan or /review task is active on this session.
+    if (input.yieldOnly) return undefined
+    // Preserve the parent's access ceiling across successive synthesis turns.
     const parentRun = host.findRun(delegation.parentRunId)
+    const parentFacts =
+      parentRun?.runPurpose === 'delegation_synthesis'
+        ? delegationResumeFacts(host, parentRun.id)
+        : undefined
     if (!admitsDelegationBackground(host, delegation, false, input.expectedHandoff))
       throw new RunOperationConflictError('Lead background ownership changed before resume.')
     const intentChanged = claimMembers.some((row) => row.intentRevision !== session.intentRevision)
+    let resumeFreezeReason: 'pending_input' | 'pending_writer' | 'unhandled_user_input' | null =
+      null
+    if (session.parentSessionId === null) {
+      if (hasPendingMainInputTx(transaction, session.id)) resumeFreezeReason = 'pending_input'
+      else if (
+        transaction.get(sql`SELECT 1 FROM role_delegations d WHERE d.session_id=${session.id}
+          AND d.capability='write' AND d.status IN ('queued_on_turn','awaiting_approval','approved','running')
+          LIMIT 1`)
+      )
+        resumeFreezeReason = 'pending_writer'
+      else if (
+        intentChanged &&
+        (!claimMembers.every((row) => row.capability === 'read_only') ||
+          !areInterveningMainInputsHandledByCurrentLeadTx(transaction, {
+            sessionId: session.id,
+            parentRunId: delegation.parentRunId,
+            rootUserMessageId: delegation.rootUserMessageId,
+            leadAgentId: revRow.leadAgentId,
+          }))
+      )
+        resumeFreezeReason = 'unhandled_user_input'
+    }
+    const freezeForUserInput = resumeFreezeReason !== null
+    const resumedRoleCapability =
+      (!input.expectedHandoff && (freezeForUserInput || parentFacts?.strictFrozenResume)) ||
+      revRow.leadCapability === 'read_only' ||
+      parentRun?.roleCapability === 'read_only'
+        ? 'read_only'
+        : 'write'
     const forceReadOnly = Boolean(
       input.expectedHandoff ||
       input.writerActiveReadOnly ||
-      intentChanged ||
-      revRow.leadCapability === 'read_only' ||
+      resumedRoleCapability === 'read_only' ||
       parentRun?.turnWriteAccess === 'read_only' ||
-      parentRun?.roleCapability === 'read_only' ||
       resumingPlanDraft ||
       (currentTask &&
         !currentTask.ending &&
         currentTask.status !== 'complete' &&
         !currentTask.openMode),
     )
-    const resumedRoleCapability =
-      intentChanged ||
-      revRow.leadCapability === 'read_only' ||
-      parentRun?.roleCapability === 'read_only'
-        ? 'read_only'
-        : 'write'
     const leadBindingGeneration =
       host.nativeContext(delegation.sessionId, revRow.leadAgentId, LEAD_ROLE_ID)
         ?.bindingGeneration ?? 1
@@ -895,7 +911,7 @@ export function beginDelegationResumeLeadRun(
         parentReceipt.taskId !== nextTask.id ||
         parentReceipt.rootReceiptId !== parentAuth.userAuthority.rootReceiptId)
     ) {
-      supersedeResults(transaction, claimMembers)
+      supersedeBatch()
       saveCollaboration(host, {
         ...currentTask,
         awaitingDelegationId: undefined,
@@ -957,7 +973,7 @@ export function beginDelegationResumeLeadRun(
           })()
         : undefined
     if (nextTask && currentTask && !resolvedWorkflowBatch) {
-      supersedeResults(transaction, claimMembers)
+      supersedeBatch()
       saveCollaboration(host, {
         ...currentTask,
         awaitingDelegationId: undefined,
@@ -971,6 +987,7 @@ export function beginDelegationResumeLeadRun(
     }
 
     const workflowOrSideChatFrozenResume = Boolean(
+      parentFacts?.workflowOrSideChatFrozenResume ||
       session.parentSessionId !== null ||
       resumingPlanDraft ||
       (nextTask && !['implement', 'repair', 'collaborate'].includes(nextTask.stage)) ||
@@ -980,7 +997,21 @@ export function beginDelegationResumeLeadRun(
         currentTask.status !== 'complete' &&
         !currentTask.openMode),
     )
-    const strictFrozenResume = intentChanged || workflowOrSideChatFrozenResume
+    const strictFrozenResume =
+      freezeForUserInput ||
+      workflowOrSideChatFrozenResume ||
+      Boolean(parentFacts?.strictFrozenResume)
+    if (input.expectedHandoff && strictFrozenResume && resumedRoleCapability === 'read_only') {
+      throw new RunOperationConflictError(
+        'Strict-frozen synthesis on a read-only Lead must wait for background work to drain.',
+      )
+    }
+    const freezeReason = workflowOrSideChatFrozenResume
+      ? 'workflow_or_side_chat'
+      : (resumeFreezeReason ??
+        (parentFacts?.strictFrozenResume
+          ? (parentFacts.freezeReason ?? 'unhandled_user_input')
+          : null))
     const synthesisFanoutBatchId =
       !session.parentSessionId &&
       !parentWfTurn &&
@@ -1004,6 +1035,7 @@ export function beginDelegationResumeLeadRun(
         'Workflow and side-chat Lead turns require exclusive admission.',
       )
 
+    claimBatch()
     transaction
       .insert(agentRuns)
       .values({
@@ -1026,7 +1058,7 @@ export function beginDelegationResumeLeadRun(
           delegation.rootUserMessageId,
           input.handoffSourceRefs ?? [],
           input.handoffThroughSequence,
-          claimedRows,
+          claimMembers,
         ),
         roleCapability: resumedRoleCapability,
         rolePersistence: 'persistent',
@@ -1162,6 +1194,7 @@ export function beginDelegationResumeLeadRun(
         originRunId: delegation.parentRunId,
         intentRevision: session.intentRevision,
         intentChanged,
+        ...(freezeReason ? { freezeReason } : {}),
         strictFrozenResume,
         workflowOrSideChatFrozenResume,
         synthesisFanoutBatchId,
@@ -1207,6 +1240,7 @@ export function beginDelegationResumeLeadRun(
     return {
       run: startedRun,
       intentChanged,
+      ...(freezeReason ? { freezeReason } : {}),
       strictFrozenResume,
       workflowOrSideChatFrozenResume,
       batchProgress: batchProgress(allMembers, latest, deliveryResults),
@@ -1246,6 +1280,7 @@ export function beginDelegationResumeLeadRun(
   return {
     run: claimed.run,
     intentChanged: claimed.intentChanged,
+    ...(claimed.freezeReason ? { freezeReason: claimed.freezeReason } : {}),
     strictFrozenResume: claimed.strictFrozenResume,
     workflowOrSideChatFrozenResume: claimed.workflowOrSideChatFrozenResume,
     batchProgress: claimed.batchProgress,

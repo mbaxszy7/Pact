@@ -5687,7 +5687,7 @@ describe('Claude persistent live session & slim wake lease', () => {
     } as SDKMessage)
     await vi.waitFor(() => expect(repo.findRun(r4Call.runId)?.status).toBe('completed'))
 
-    // --- Part B (R87): When no R4 arrives and R3's background drains, auto-synthesis runs in strictFrozenResume read_only mode ---
+    // --- Part B (R87): When no R4 arrives and R3's background drains cleanly, auto-synthesis restores write mode on the warm persistent session ---
     const b = await startLiveBackground(2)
     const bDispatch = vi.spyOn(b.adapter, 'run')
     await vi.waitFor(
@@ -5718,7 +5718,7 @@ describe('Claude persistent live session & slim wake lease', () => {
       { timeout: 8000 },
     )
     expect(b.harness.receivedPrompts).toHaveLength(3)
-    // Drain R3's live background without sending R4 -> auto-synthesis fires in read_only strictFrozenResume!
+    // Drain R3's live background without sending R4 -> auto-synthesis fires with restored write access and reuses the warm Query!
     const callsBeforeDrain = bDispatch.mock.calls.length
     b.harness.push({
       type: 'system',
@@ -5742,22 +5742,19 @@ describe('Claude persistent live session & slim wake lease', () => {
       timeout: 15_000,
     })
     const synthCall = bDispatch.mock.calls.at(-1)![0]
-    expect(synthCall.turnWriteAccess).toBe('read_only')
-    expect(synthCall.strictFrozenReadOnly).toBe(true)
+    expect(synthCall.turnWriteAccess).toBe('write')
+    expect(synthCall.strictFrozenReadOnly).toBe(false)
     expect(b.repo.findRun(synthCall.runId)?.runPurpose).toBe('delegation_synthesis')
-    // strictFrozenResume restarts the parked write Query into a read-only Query (captured in b.children[2]).
-    await vi.waitFor(() => expect(b.children.length).toBeGreaterThanOrEqual(3), {
+    // Restored writable synthesis reuses the warm persistent ClaudeLiveSession in-place (prompt #4 on b.harness, no respawn).
+    await vi.waitFor(() => expect(b.harness.receivedPrompts.length).toBeGreaterThanOrEqual(4), {
       timeout: 15_000,
     })
-    const synthHarness = b.children[2]!
-    await vi.waitFor(() => expect(synthHarness.receivedPrompts.length).toBeGreaterThanOrEqual(1), {
-      timeout: 15_000,
-    })
-    synthHarness.push({
+    expect(b.children.length).toBe(2)
+    b.harness.push({
       type: 'result',
       subtype: 'success',
       is_error: false,
-      session_id: synthHarness.receivedPrompts[0]!.session_id,
+      session_id: b.nativeSessionId,
       user_message_uuid: synthCall.runId,
       result: 'Post-drain auto-synthesis complete.',
     } as SDKMessage)

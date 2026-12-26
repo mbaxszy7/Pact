@@ -2,10 +2,14 @@ import { expect, type ElectronApplication, type Page } from '@playwright/test'
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
-import { LOG_FILE_SLOTS, LOG_SLOT_BYTES } from '../../../packages/contracts/src/diagnostics.js'
+import {
+  diagnosticRecordSchema,
+  LOG_FILE_SLOTS,
+  LOG_SLOT_BYTES,
+} from '../../../packages/contracts/src/diagnostics.js'
 import {
   defaultBuiltInAdvisorRole,
   type DesktopBridge,
@@ -1405,6 +1409,102 @@ test('checkout write lease preserves Full access Lead Bash CLI via roleReadOnly,
     await expect(j.page.locator('[data-pact-write-lease-strip]')).toHaveCount(0, { timeout })
     await j.send('[pact-test:probe-cli]')
     await expect.poll(async () => (await facts(f, 'cli-probe')).length, { timeout }).toBe(3)
+    expect((await facts(f, 'cli-probe')).at(-1)).toMatchObject({
+      bashAllowed: true,
+      writeBlocked: false,
+      hasTempLockNotice: false,
+    })
+  })
+})
+
+test('E2E-12 | mid-@advisor main chat restores writable synthesis, logs runAccess=writable, and keeps Bash/Write available', async () => {
+  await journey(async (j, f) => {
+    const root = await checkout(f, 'synthesis-write-restore')
+    const session = await setup(f, (db) =>
+      seed(db, root, 'Synthesis Write Restore', {
+        claude: true,
+        fullAccess: true,
+      }),
+    )
+    await j.launch()
+    await j.app!.evaluate(({ Menu }) => {
+      const entry = Menu.getApplicationMenu()
+        ?.items.find((i) => i.label === 'Diagnostics')
+        ?.submenu?.items.find((i) => i.label === 'Debug logging (30 minutes)')
+      if (!entry) throw Error('Diagnostic controls unavailable')
+      if (!entry.checked)
+        entry.click(entry, undefined, {
+          shiftKey: false,
+          ctrlKey: false,
+          altKey: false,
+          metaKey: false,
+          triggeredByAccelerator: false,
+        })
+    })
+    await j.select(session)
+    await expect(j.page.getByRole('button', { name: /Full access/u })).toBeVisible({ timeout })
+
+    // 1. Delegate read-only @advisor and hold it open.
+    await j.send('[pact-test:fan:advisor]')
+    await waitJob(f, 'advisor')
+
+    // 2. Chat with Lead in main Composer while @advisor is running (0 file edits, bumps intentRevision).
+    await j.send('[pact-test:answer:midchat]')
+    await j.reply('Foreground reply midchat')
+
+    // 3. Release @advisor -> delegation_synthesis runs with restored write access and zero warnings/breaker alerts.
+    await release(f, 'advisor')
+    await j.reply('Joined reports: advisor completed')
+    await expect(j.page.locator('[data-pact-loop-breaker]')).toHaveCount(0)
+    await expect(j.page.locator('[data-pact-session-warning]')).toHaveCount(0)
+
+    const synthRun = j.db.drizzle
+      .select()
+      .from(agentRuns)
+      .all()
+      .find((row) => row.sessionId === session.id && row.runPurpose === 'delegation_synthesis')
+    expect(synthRun).toBeDefined()
+    expect(synthRun?.turnWriteAccess).toBe('write')
+    expect(synthRun?.roleCapability).toBe('write')
+
+    // 4. Verify structured zero-PII runAccess diagnostic record persisted to JSONL log.
+    const logPath = join(dirname(f.databaseFile), 'logs/development/pact-0.jsonl')
+    await expect
+      .poll(
+        async () => {
+          const text = await readFile(logPath, 'utf8').catch(() => '')
+          const lines = text
+            .slice(0, text.lastIndexOf('\n') + 1)
+            .split('\n')
+            .filter(Boolean)
+          for (const line of lines) {
+            const parsed = diagnosticRecordSchema.safeParse(JSON.parse(line))
+            if (
+              parsed.success &&
+              parsed.data.operation === 'send' &&
+              parsed.data.scope === 'run' &&
+              parsed.data.phase === 'dispatched' &&
+              parsed.data.runId === synthRun!.id &&
+              parsed.data.runAccess
+            ) {
+              return parsed.data.runAccess
+            }
+          }
+          return undefined
+        },
+        { timeout },
+      )
+      .toEqual({
+        purpose: 'delegation_synthesis',
+        writeAccess: 'write',
+        readOnlyTier: 'none',
+        reason: 'writable',
+        intentChanged: true,
+      })
+
+    // 5. Confirm Bash and Write remain fully available immediately after synthesis.
+    await j.send('[pact-test:probe-cli]')
+    await expect.poll(async () => (await facts(f, 'cli-probe')).length, { timeout }).toBe(1)
     expect((await facts(f, 'cli-probe')).at(-1)).toMatchObject({
       bashAllowed: true,
       writeBlocked: false,
