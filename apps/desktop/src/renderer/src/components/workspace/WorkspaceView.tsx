@@ -294,7 +294,11 @@ export interface WorkspaceViewProps {
     worktree?: SessionCreateWorktreeInput,
     options?: SessionCreateOptions,
   ) => void
-  onBindSessionWorktree?: (sessionId: string, target: SessionCreateWorktreeInput) => Promise<void>
+  onBindSessionWorktree?: (
+    sessionId: string,
+    target: SessionCreateWorktreeInput,
+    options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
+  ) => Promise<boolean>
   onRecreateSessionWorktree?: (sessionId: string) => Promise<void>
   onSelectSession: (sessionId: string) => void
   onOpenSession?: ((sessionId: string, projectId?: string) => void) | undefined
@@ -510,7 +514,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         .join('|'),
     [props.conversation?.runs],
   )
-  const wholeSessionRefreshKey = `${sessionDiffRefreshToken}:${runsChangesSignature}`
+  const wholeSessionRefreshKey = `${sessionDiffRefreshToken}:${selectedSession?.workspaceGeneration ?? 0}:${selectedSession?.worktree?.id ?? 'main'}:${runsChangesSignature}`
   const activeWorktreeSession =
     selectedSession &&
     selectedSession.status !== 'archived' &&
@@ -1500,6 +1504,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         sessionId={state?.sessionId ?? selectedSession.id}
         projectId={selectedSession.projectId}
         worktreeId={selectedSession.worktree?.id}
+        sessionWorkspaceGeneration={selectedSession.workspaceGeneration ?? 0}
         platform={props.platform}
         expanded={props.projectFilePanelExpanded}
         onClose={closeInspector}

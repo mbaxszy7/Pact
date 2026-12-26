@@ -1037,6 +1037,27 @@
       "when": 1798172503153,
       "tag": "0147_conversation_attachments",
       "breakpoints": true
+    },
+    {
+      "idx": 148,
+      "version": "6",
+      "when": 1798247093166,
+      "tag": "0148_worktree_location_metadata",
+      "breakpoints": true
+    },
+    {
+      "idx": 149,
+      "version": "6",
+      "when": 1798250586944,
+      "tag": "0149_workspace_generation",
+      "breakpoints": true
+    },
+    {
+      "idx": 150,
+      "version": "6",
+      "when": 1798258166716,
+      "tag": "0150_worktree_promotion_operations",
+      "breakpoints": true
     }
   ]
 }

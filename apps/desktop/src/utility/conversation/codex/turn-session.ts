@@ -130,7 +130,11 @@ export function codexSessionControlMask(
   scPort:
     | Pick<
         import('@pact/agent-runtime').RunSessionControlPort,
-        'canCreateOrMessage' | 'canOrganize' | 'canProposeLeadHandoff' | 'canReadParentSession'
+        | 'canEnterWorktree'
+        | 'canCreateOrMessage'
+        | 'canOrganize'
+        | 'canProposeLeadHandoff'
+        | 'canReadParentSession'
       >
     | undefined,
   lead: boolean,
@@ -139,6 +143,7 @@ export function codexSessionControlMask(
 ) {
   return [
     scPort && !isSideChat && root ? '1' : '0',
+    scPort?.canEnterWorktree && lead && !isSideChat && root ? '1' : '0',
     scPort?.canCreateOrMessage && lead && !isSideChat ? '1' : '0',
     scPort?.canOrganize && lead && !isSideChat ? '1' : '0',
     scPort?.canProposeLeadHandoff && !lead && !isSideChat ? '1' : '0',

@@ -90,6 +90,21 @@ export function buildRunSessionControlPort(params: {
     isSideChat,
     delegationId: run.delegationId,
     hasReviewTool: params.hasReviewOrInputCmd,
+    canEnterWorktree:
+      effectiveRoleId === LEAD_ROLE_ID &&
+      !isSideChat &&
+      effectiveSubagentDepth === 0 &&
+      !run.delegationId &&
+      !params.hasReviewOrInputCmd &&
+      !params.strictFrozenReadOnly &&
+      !params.collaborationStage &&
+      !params.replyIntentKind &&
+      params.effectiveTurnWriteAccess === 'write' &&
+      params.effectiveRoleCapability === 'write' &&
+      !run.fanoutBatchId &&
+      (run.runPurpose ?? 'ordinary') === 'ordinary' &&
+      Boolean(core.sessionWorktrees) &&
+      core.conversations.readRunTriggerOriginHopDepth(run.id) === 0,
     canOrganize:
       effectiveRoleId === LEAD_ROLE_ID &&
       !isSideChat &&

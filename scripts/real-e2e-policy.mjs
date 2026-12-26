@@ -81,6 +81,13 @@ export const realCases = [
     scenario: 'mid-session-switch',
   },
   {
+    path: 'tests/e2e/real/07-mid-session-switch-and-handoff.spec.ts',
+    title:
+      'real post-Q&A dirty-Main promotion to worktree carries uncommitted edits and conversation context across workspace generations',
+    tier: 'extended',
+    scenario: 'mid-session-switch',
+  },
+  {
     path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Primary agy authors multi-round Brain Plans v1 and v2 while Secondary codex reviews plans, implements after cold restart, and agy reviews code',

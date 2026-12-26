@@ -477,6 +477,7 @@ export class SessionWorkspace {
         error: { code: 'CONFLICT', message: 'Another Session is still being created.' },
       }
     }
+    let releaseReuse: (() => void) | undefined
     this.pendingCreation = { sessionId: input.sessionId, projectId: input.projectId }
     try {
       if (this.sessions.find(input.sessionId)) {
@@ -575,6 +576,7 @@ export class SessionWorkspace {
           }
         }
         if (worktreeRequest.mode === 'reuse') {
+          releaseReuse = this.sessionWorktrees.reservePreservedWorktree(worktreeRequest.worktreeId)
           await this.sessionWorktrees.assertPreservedWorktreeReady(
             input.projectId,
             worktreeRequest.worktreeId,
@@ -618,39 +620,36 @@ export class SessionWorkspace {
             prepared = undefined
             return { ok: false, error: buildAgentDisabledError(disabledBeforeCreate, 'VALIDATION') }
           }
-          const created = this.decorateChange(
-            this.sessions.create(
-              {
-                id: input.sessionId,
-                projectId: input.projectId,
-                title: 'New session',
-                createdAt,
-              },
-              input.settings,
-              input.groupId ?? null,
-              input.expectedGroupRevision,
-              {
-                mode: 'new',
-                worktreeId: prepared.worktreeId,
-                canonicalPath: prepared.canonicalPath,
-                branchName: prepared.branchName,
-                baseCommitOid: prepared.baseCommitOid,
-              },
-              createOptions,
-            ),
+          const change = this.sessions.create(
+            {
+              id: input.sessionId,
+              projectId: input.projectId,
+              title: 'New session',
+              createdAt,
+            },
+            input.settings,
+            input.groupId ?? null,
+            input.expectedGroupRevision,
+            {
+              mode: 'new',
+              worktreeId: prepared.worktreeId,
+              canonicalPath: prepared.canonicalPath,
+              branchName: prepared.branchName,
+              baseCommitOid: prepared.baseCommitOid,
+            },
+            createOptions,
           )
+          const { copiedEnvFiles, skippedEnvSymlinks } = prepared
+          prepared = undefined
+          const created = this.decorateChange(change)
           if (input.saveAsProjectDefaults) this.defaultSettings.invalidateAutoCatalogCache?.()
           this.publishCatalogPush({ kind: 'session-change', change: created, created: true })
           return {
             ok: true,
             value: {
               ...created,
-              ...(prepared.copiedEnvFiles.length
-                ? { copiedEnvFiles: prepared.copiedEnvFiles }
-                : {}),
-              ...(prepared.skippedEnvSymlinks.length
-                ? { skippedEnvSymlinks: prepared.skippedEnvSymlinks }
-                : {}),
+              ...(copiedEnvFiles.length ? { copiedEnvFiles } : {}),
+              ...(skippedEnvSymlinks.length ? { skippedEnvSymlinks } : {}),
             },
           }
         } catch (error) {
@@ -680,6 +679,7 @@ export class SessionWorkspace {
     } catch (error) {
       return SessionWorkspace.catalogMutationFailure(error, 'Session could not be created.')
     } finally {
+      releaseReuse?.()
       this.pendingCreation = undefined
       this.nativeMetadataChanged()
     }

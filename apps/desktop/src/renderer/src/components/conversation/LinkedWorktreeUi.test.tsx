@@ -392,4 +392,48 @@ describe('Phase 3 Linked Worktree & Child Approval UI', () => {
     )
     expect(onNotice).toHaveBeenCalled()
   })
+
+  it('renders inline enter_worktree receipt collapsed and expanded without any auto-continued badge or open-session link', () => {
+    const enterWorktreeAction: SessionControlActionSummary = {
+      id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      sourceSessionId: '22222222-2222-4222-8222-222222222222',
+      sourceRunId: '33333333-3333-4333-8333-333333333333',
+      sourceMessageId: null,
+      kind: 'enter_worktree',
+      status: 'completed',
+      targetProjectId: '55555555-5555-4555-8555-555555555555',
+      targetProjectName: 'Pact Core',
+      targetSessionId: null,
+      targetSessionTitle: 'feat/post-qa-branch',
+      crossProject: false,
+      summary: {
+        worktreeId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        worktreeAttached: true,
+        worktreeBranch: 'feat/post-qa-branch',
+        worktreeBaseRef: 'dev',
+        copiedDirtyFileCount: 3,
+        promotionSource: 'user',
+      },
+      hopDepth: 0,
+      deliveredMessageId: null,
+      createdAt: '2026-12-26T00:00:00.000Z',
+    }
+
+    const view = render(
+      <LocaleProvider>
+        <SessionControlReceiptList actions={[enterWorktreeAction]} />
+      </LocaleProvider>,
+    )
+
+    expect(view.getByText('Switched to worktree')).toBeTruthy()
+    expect(view.getByText('feat/post-qa-branch')).toBeTruthy()
+    expect(view.getByText('from dev · 3 changes carried over')).toBeTruthy()
+    expect(view.queryByText(/auto-continued|已自动续跑/i)).toBeNull()
+
+    // Expand row
+    fireEvent.click(view.getByText('Switched to worktree'))
+    expect(view.getByText('Conversation context carries over automatically.')).toBeTruthy()
+    expect(view.getByText('· 3 changes carried over')).toBeTruthy()
+    expect(view.queryByText('Open session')).toBeNull()
+  })
 })

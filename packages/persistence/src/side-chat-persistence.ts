@@ -225,6 +225,7 @@ export function createSideChatInTransaction(
     .insert(sessions)
     .values({
       id: sideChatId,
+      workspaceGeneration: parent.workspaceGeneration,
       projectId: parent.projectId,
       title,
       titleSource,

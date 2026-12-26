@@ -437,3 +437,124 @@ test('undoes a squash merge cleanly on target branch and archives with worktree 
     }
   }
 })
+
+test('promotes a post-Q&A dirty Main session into a worktree with lossless copy, inline receipt without auto-continued badge, and generation fence', async () => {
+  test.setTimeout(120_000)
+  const fixture = await createRuntimeFixture({
+    claudeConversation: 'complete',
+    codexAppServer: 'complete',
+  })
+  let app: ElectronApplication | undefined
+
+  try {
+    const seeded = await seedGitProject(fixture, {
+      name: 'wt-promote-dirty-project',
+      branch: 'dev',
+    })
+    app = await fixture.launch()
+    await ensureWideWindow(app)
+    const window = await app.firstWindow()
+
+    // 1. Create a Main session and complete 1 Q&A turn so it is non-empty and settled.
+    const newSessionTrigger = window.getByRole('button', {
+      name: `New Session in ${seeded.projectName}`,
+    })
+    await newSessionTrigger.focus()
+    await newSessionTrigger.click()
+    await window.getByRole('button', { name: 'Create Session', exact: true }).click()
+
+    const composer = window.getByRole('combobox', { name: 'Message', exact: true })
+    await expect(composer).toBeVisible()
+    await composer.fill('Discuss architecture on Main before isolating')
+    await composer.press('Enter')
+    await expect(window.getByText('Bounded lifecycle response.', { exact: true })).toBeVisible()
+
+    await expect
+      .poll(() => {
+        const ro = ReadonlyFixtureDatabase.open(fixture)
+        try {
+          const s = ro.drizzle
+            .select()
+            .from(sessions)
+            .all()
+            .find((row) => row.projectId === seeded.projectId)
+          if (!s) return false
+          const runs = ro.drizzle
+            .select()
+            .from(agentRuns)
+            .all()
+            .filter((r) => r.sessionId === s.id)
+          return runs.length > 0 && runs.every((r) => r.status === 'completed')
+        } finally {
+          ro.close()
+        }
+      })
+      .toBe(true)
+
+    // 2. Dirty Main (staged + modified + untracked) and promote via ProjectContextMenu + Dirty-Main modal.
+    await writeFile(join(seeded.directoryPath, 'README.md'), '# Staged Main Edit\n')
+    git(seeded.directoryPath, ['add', 'README.md'])
+    await writeFile(join(seeded.directoryPath, 'src', 'app.ts'), "export const version = 'dirty'\n")
+    await writeFile(join(seeded.directoryPath, 'src', 'untracked.ts'), 'export const u = 1\n')
+
+    const folderTrigger = window
+      .locator('.pact-project-context button[popovertarget^="project-folder-"]')
+      .first()
+    await expect(folderTrigger).toBeVisible()
+    await folderTrigger.click()
+    await expect(window.getByText('Context carries over')).toBeVisible()
+    const createPromoteBtn = window.getByText('Create & switch worktree').first()
+    await expect(createPromoteBtn).toBeVisible()
+    await createPromoteBtn.click()
+
+    const modal = window.locator('[data-pact-worktree-dirty-modal]')
+    await expect(modal).toBeVisible()
+    await expect(modal).toContainText('Bring current changes over')
+    await expect(modal).toContainText('Recommended')
+    await expect(modal).toContainText('Start clean from HEAD')
+    await expect(modal.locator('input[type="checkbox"]')).toHaveCount(0)
+    await expect(modal).not.toContainText(/protective snapshot|保护快照/i)
+
+    await window.locator('[data-pact-worktree-dirty-confirm]').click()
+    await expect(modal).toHaveCount(0)
+
+    // 3. Verify inline 'enter_worktree' receipt (zero Auto-continued badge) & lossless copy into worktree.
+    const receiptRow = window.getByText('Switched to worktree').first()
+    await expect(receiptRow).toBeVisible({ timeout: 20_000 })
+    await expect(window.getByText('3 changes carried over')).toBeVisible()
+    await expect(window.getByText(/Auto-continued|已自动续跑/i)).toHaveCount(0)
+
+    await expect
+      .poll(
+        () =>
+          readWorktreeRows(fixture, seeded.projectId).find((r) => r.status === 'active')
+            ?.canonicalPath ?? null,
+      )
+      .not.toBeNull()
+    const activeWt = readWorktreeRows(fixture, seeded.projectId).find((r) => r.status === 'active')!
+    expect(await readFile(join(activeWt.canonicalPath, 'README.md'), 'utf8')).toBe(
+      '# Staged Main Edit\n',
+    )
+    expect(git(activeWt.canonicalPath, ['show', ':README.md'])).toBe('# Staged Main Edit')
+    expect(await readFile(join(activeWt.canonicalPath, 'src', 'app.ts'), 'utf8')).toBe(
+      "export const version = 'dirty'\n",
+    )
+    expect(await readFile(join(activeWt.canonicalPath, 'src', 'untracked.ts'), 'utf8')).toBe(
+      'export const u = 1\n',
+    )
+    // Main MUST stay untouched
+    expect(await readFile(join(seeded.directoryPath, 'src', 'untracked.ts'), 'utf8')).toBe(
+      'export const u = 1\n',
+    )
+    const promotedSession = readSessionRows(fixture, seeded.projectId).find(
+      (row) => row.worktreeId === activeWt.id,
+    )!
+    expect(promotedSession.workspaceGeneration).toBe(1)
+  } finally {
+    try {
+      if (app) await quitPact(app)
+    } finally {
+      await fixture.dispose()
+    }
+  }
+})

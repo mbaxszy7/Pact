@@ -34,6 +34,7 @@ import type {
   RunEffectiveExecutionSettings,
   SendSessionMessageToolResult,
   SessionControlToolError,
+  EnterWorktreeToolResult,
   SessionPermissionMode,
   SkillBinding,
   TurnWriteAccess,
@@ -469,6 +470,13 @@ export interface RunTaskControlPort {
 }
 
 export interface RunSessionControlPort {
+  readonly canEnterWorktree?: boolean | undefined
+  readonly enterWorktree?:
+    | ((
+        input: unknown,
+        options: { readonly nativeCallId: string; readonly signal?: AbortSignal | undefined },
+      ) => Promise<EnterWorktreeToolResult | SessionControlToolError>)
+    | undefined
   readonly canCreateOrMessage?: boolean | undefined
   readonly canOrganize?: boolean | undefined
   readonly canProposeLeadHandoff?: boolean | undefined

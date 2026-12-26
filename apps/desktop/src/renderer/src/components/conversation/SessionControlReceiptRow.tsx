@@ -53,6 +53,11 @@ function ActionIcon({ kind }: { kind: SessionControlActionSummary['kind'] }): Re
       />
     )
   }
+  if (kind === 'enter_worktree') {
+    return (
+      <GitBranch aria-hidden="true" className="size-3.5 shrink-0 text-focus" strokeWidth={1.9} />
+    )
+  }
   if (kind === 'organize_session') {
     return (
       <SlidersHorizontal
@@ -263,16 +268,20 @@ function SessionControlReceiptRow({
   }
 
   const canOpenTarget = Boolean(!action.targetDeleted && action.targetSessionId && onOpenSession)
+  const isEnterWorktree = action.kind === 'enter_worktree'
   const verb =
-    action.kind === 'create_session'
-      ? t('conversation.session_control.verb.create')
-      : action.kind === 'organize_session'
-        ? t('conversation.session_control.verb.organize')
-        : t('conversation.session_control.verb.send')
+    action.kind === 'enter_worktree'
+      ? t('conversation.session_control.verb.enter_worktree')
+      : action.kind === 'create_session'
+        ? t('conversation.session_control.verb.create')
+        : action.kind === 'organize_session'
+          ? t('conversation.session_control.verb.organize')
+          : t('conversation.session_control.verb.send')
 
   const isPaused = action.status === 'queued_paused'
-  const targetDisplayLabel =
-    action.crossProject && action.targetProjectName
+  const targetDisplayLabel = isEnterWorktree
+    ? (action.summary.worktreeBranch ?? action.targetSessionTitle)
+    : action.crossProject && action.targetProjectName
       ? `${action.targetProjectName} / ${action.targetSessionTitle}`
       : action.targetSessionTitle
 
@@ -281,8 +290,29 @@ function SessionControlReceiptRow({
       ? formatOrganizeChangesSummary(action.summary.changes, action.summary.groupName, t)
       : ''
 
+  const enterWorktreeBaseSummary = isEnterWorktree
+    ? [
+        action.summary.worktreeBaseRef
+          ? t('conversation.session_control.enter_worktree_base', {
+              base: action.summary.worktreeBaseRef,
+            })
+          : '',
+        action.summary.copiedDirtyFileCount && action.summary.copiedDirtyFileCount > 0
+          ? t('conversation.session_control.enter_worktree_copied', {
+              count: action.summary.copiedDirtyFileCount,
+            })
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
+
   const snippet =
-    action.kind === 'organize_session' ? organizeSummary : (action.summary.messagePreview ?? '')
+    action.kind === 'enter_worktree'
+      ? enterWorktreeBaseSummary
+      : action.kind === 'organize_session'
+        ? organizeSummary
+        : (action.summary.messagePreview ?? '')
 
   const fullText = action.summary.messageFull ?? action.summary.messagePreview
   const createdDate = new Date(action.createdAt)
@@ -328,7 +358,11 @@ function SessionControlReceiptRow({
               title={
                 action.targetDeleted ? t('conversation.cross_session.deleted_title') : undefined
               }
-              className="max-w-[34ch] shrink-0 truncate font-medium text-tertiary"
+              className={
+                isEnterWorktree
+                  ? 'max-w-[34ch] shrink-0 truncate font-mono font-medium text-primary'
+                  : 'max-w-[34ch] shrink-0 truncate font-medium text-tertiary'
+              }
             >
               {targetDisplayLabel}
             </span>
@@ -383,7 +417,30 @@ function SessionControlReceiptRow({
                     })
                   : t('conversation.session_control.worktree_attached')}
               </span>
+              {isEnterWorktree && action.summary.worktreeBaseRef ? (
+                <span className="shrink-0 text-tertiary">
+                  ·{' '}
+                  {t('conversation.project_menu.base_prefix', {
+                    base: action.summary.worktreeBaseRef,
+                  })}
+                </span>
+              ) : null}
+              {isEnterWorktree &&
+              action.summary.copiedDirtyFileCount &&
+              action.summary.copiedDirtyFileCount > 0 ? (
+                <span className="shrink-0 text-tertiary">
+                  ·{' '}
+                  {t('conversation.session_control.enter_worktree_copied', {
+                    count: action.summary.copiedDirtyFileCount,
+                  })}
+                </span>
+              ) : null}
             </div>
+          ) : null}
+          {isEnterWorktree ? (
+            <p className="text-caption text-secondary">
+              {t('conversation.session_control.detail.enter_worktree_context')}
+            </p>
           ) : null}
           {action.kind === 'create_session' && fullText ? (
             <div className="flex flex-col gap-1">

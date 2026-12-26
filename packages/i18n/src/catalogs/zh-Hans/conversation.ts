@@ -411,6 +411,8 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.changes_card.recover_first': '请先恢复文件再执行撤销。',
   'conversation.changes_card.wait_current_op': '请等待当前操作完成。',
   'conversation.changes_card.undo_unavailable_desc': '无法撤销这些改动。',
+  'conversation.changes_card.earlier_workspace_readonly':
+    '切换工作区前的历史改动仅支持查看，不可撤销。',
   'conversation.changes_card.undo_unavailable_aria': '无法撤销',
   'conversation.changes_card.undoing': '正在撤销',
   'conversation.changes_card.undo_partial': '撤销 ({undoable}/{total})',
@@ -759,6 +761,10 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.project_menu.base_prefix': '基准：{base}',
   'conversation.project_menu.session_workspace': '会话工作区',
   'conversation.project_menu.editable_until_first': '发首条消息前可切换',
+  'conversation.project_menu.context_carries_over': '自动延续当前对话',
+  'conversation.project_menu.blocked_active_work': '请等待当前任务完成后再切入 Worktree。',
+  'conversation.project_menu.blocked_collaboration_task':
+    '请先完成或取消当前的 Plan/Review 协作任务后再切入 Worktree。',
   'conversation.project_menu.new_worktree': '新建独立 Worktree',
   'conversation.project_menu.base_branch_aria': 'Worktree 基准分支',
   'conversation.project_menu.base_head': '基准：HEAD',
@@ -783,6 +789,31 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.project_menu.current_branch': '当前分支',
   'conversation.project_menu.no_branch': '当前未检出任何分支。',
   'conversation.project_menu.refreshing': '刷新中…',
+
+  // WorktreePromoteDirtyModal
+  'conversation.promote_dirty.title': '主目录有未提交改动',
+  'conversation.promote_dirty.subtitle': '检测到当前项目目录中有 {summary}。',
+  'conversation.promote_dirty.count_staged': '{count} 个已暂存',
+  'conversation.promote_dirty.count_unstaged': '{count} 个已修改',
+  'conversation.promote_dirty.count_untracked': '{count} 个未跟踪',
+  'conversation.promote_dirty.count_total': {
+    other: '{count} 个改动文件',
+  },
+  'conversation.promote_dirty.recommended': '推荐',
+  'conversation.promote_dirty.option_copy_title': '把当前改动一起带过去',
+  'conversation.promote_dirty.option_copy_desc':
+    '将主目录当前的暂存、未暂存与未跟踪改动无损复制到新 Worktree，同时保留主目录原样。',
+  'conversation.promote_dirty.option_clean_title': '从干净 HEAD 开始',
+  'conversation.promote_dirty.option_clean_desc':
+    '主目录中的改动原封不动保留，新 Worktree 从干净的基准提交开始。',
+  'conversation.promote_dirty.blocked_different_base':
+    '目标基准分支与主目录当前 HEAD 不一致，无法无损复制当前改动。',
+  'conversation.promote_dirty.blocked_unmerged': '主目录存在未解决的合并冲突，无法复制当前改动。',
+  'conversation.promote_dirty.blocked_submodule': '主目录子模块存在未提交改动，无法复制当前改动。',
+  'conversation.promote_dirty.blocked_reuse_dirty': '目标保留 Worktree 已有未提交改动，无法复制。',
+  'conversation.promote_dirty.blocked_unborn': '仓库尚无初始提交，无法复制当前改动。',
+  'conversation.promote_dirty.confirm': '切入 Worktree',
+  'conversation.promote_dirty.inspect_failed': '无法检查主目录的未提交改动，请重试。',
 
   // CollaborationActionBar & CollaborationReview
   'conversation.collab.action_internal_error': '无法启动此操作，请刷新后重试。',
@@ -1380,6 +1411,12 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.session_control.verb.send': '已发送给',
   'conversation.session_control.verb.create': '已创建会话',
   'conversation.session_control.verb.organize': '已整理',
+  'conversation.session_control.verb.enter_worktree': '已切入 Worktree',
+  'conversation.session_control.enter_worktree_base': '基于 {base}',
+  'conversation.session_control.enter_worktree_copied': {
+    other: '已带入 {count} 处改动',
+  },
+  'conversation.session_control.detail.enter_worktree_context': '当前对话上下文自动延续。',
   'conversation.session_control.status.paused': '等待确认',
   'conversation.session_control.worktree_branch': 'Worktree · {branch}',
   'conversation.session_control.worktree_attached': 'Worktree',
@@ -1521,6 +1558,10 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
     '后台任务已停止。准备好后可继续发送，或编辑/移除此消息。',
   'conversation.queue.paused_execution_incomplete':
     '上一轮未正常完成，确认后可恢复发送，或编辑/移除该消息。',
+  'conversation.queue.paused_worktree_switch_failed':
+    'Worktree 切换失败，请检查当前工作区后再恢复发送，或编辑/移除该消息。',
+  'conversation.queue.paused_worktree_switch_cancelled':
+    '原定的 Worktree 切换已取消，请检查当前工作区后再恢复发送，或编辑/移除该消息。',
   'conversation.queue.waiting_after_background': '待发送 · 将在后台任务结束后自动发出',
   'conversation.queue.stopping_background_to_send': '正在停止后台任务…',
   'conversation.activity.background_task.completed': '后台任务已完成',

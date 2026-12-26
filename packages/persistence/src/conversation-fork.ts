@@ -1484,6 +1484,7 @@ export function commitFork(
       .insert(sessions)
       .values({
         id: sessionId,
+        workspaceGeneration: source.workspaceGeneration,
         projectId: source.projectId,
         title: `${source.title.slice(0, 200)} (fork)`,
         titleSource: 'local',

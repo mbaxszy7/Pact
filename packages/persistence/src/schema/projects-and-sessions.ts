@@ -142,6 +142,15 @@ export const projectScripts = sqliteTable(
   ],
 )
 
+export const managedWorktreeRoots = sqliteTable('managed_worktree_roots', {
+  rootKey: text('root_key').primaryKey(),
+  rawPath: text('raw_path').notNull(),
+  canonicalPath: text('canonical_path').notNull(),
+  layoutFamily: text('layout_family', { enum: ['legacy', 'compact-v1', 'flat-v2'] }).notNull(),
+  createdAt: text('created_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+})
+
 export const sessionWorktrees = sqliteTable(
   'session_worktrees',
   {
@@ -150,6 +159,9 @@ export const sessionWorktrees = sqliteTable(
       .notNull()
       .references(() => projects.id, { onDelete: 'restrict' }),
     canonicalPath: text('canonical_path').notNull(),
+    layoutVersion: text('layout_version', { enum: ['legacy', 'compact-v1', 'flat-v2'] }),
+    managedRoot: text('managed_root'),
+    checkoutTopLevel: text('checkout_top_level'),
     branchName: text('branch_name').notNull(),
     baseRef: text('base_ref').notNull(),
     baseCommitOid: text('base_commit_oid'),
@@ -170,6 +182,9 @@ export const sessionWorktrees = sqliteTable(
     removedAt: text('removed_at'),
   },
   (table) => [
+    uniqueIndex('session_worktrees_live_checkout_top_level_unique')
+      .on(table.checkoutTopLevel)
+      .where(sql`${table.checkoutTopLevel} IS NOT NULL AND ${table.status} <> 'removed'`),
     uniqueIndex('session_worktrees_canonical_path_live_unique')
       .on(table.canonicalPath)
       .where(sql`${table.status} <> 'removed'`),
@@ -256,6 +271,7 @@ export const sessions = sqliteTable(
     updatedAt: text('updated_at').notNull(),
     archivedAt: text('archived_at'),
     pinnedAt: text('pinned_at'),
+    workspaceGeneration: integer('workspace_generation').notNull().default(0),
   },
   (table) => [
     index('sessions_project_pinned_idx')

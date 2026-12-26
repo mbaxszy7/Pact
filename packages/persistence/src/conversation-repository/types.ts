@@ -36,7 +36,7 @@ import {
 
 import { RunOperationConflictError } from '../conversation-errors.js'
 import { steerSummarySql } from '../conversation-output-snapshots.js'
-import { ordinaryReviewThread } from '../live-predicates.js'
+import { ordinaryReviewThread, workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
   type conversationImageAssets,
@@ -136,6 +136,8 @@ export const publicRunColumns = {
   handoffMessageCount: agentRuns.handoffMessageCount,
   leadHandoffProposalJson: agentRuns.leadHandoffProposalJson,
   leadHandoffState: agentRuns.leadHandoffState,
+  workspaceGeneration: agentRuns.workspaceGeneration,
+  currentWorkspaceGeneration: sql<number>`CASE WHEN ${agentRuns.workspaceChangesJson} IS NOT NULL THEN ${workspaceGenerationFor(sql`"agent_runs"."session_id"`)} END`,
   workspaceChangesJson: agentRuns.workspaceChangesJson,
   progressStepsJson: agentRuns.progressStepsJson,
   inputTokens: agentRuns.inputTokens,

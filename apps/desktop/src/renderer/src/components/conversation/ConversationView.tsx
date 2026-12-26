@@ -244,7 +244,11 @@ export interface ConversationViewProps {
   onNotice: (message: string) => void
   projectName?: string | undefined
   onBindWorktree?:
-    | ((sessionId: string, target: SessionCreateWorktreeInput) => Promise<void>)
+    | ((
+        sessionId: string,
+        target: SessionCreateWorktreeInput,
+        options?: { dirtyTransferMode?: 'clean' | 'copy'; expectedMainHeadOid?: string },
+      ) => Promise<boolean>)
     | undefined
   onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
   onArchiveSession?: ((sessionId: string) => void) | undefined
@@ -1176,10 +1180,16 @@ export function ConversationView({
       onOpenWorkspaceChanges,
       onNotice,
     })
+  const currentWorkspaceGeneration =
+    snapshot?.session.workspaceGeneration ?? session.workspaceGeneration ?? 0
   const workspaceRecoveryRequired = Boolean(
     !isSideChat &&
     onRequestRestoreCheckpoint &&
-    snapshot?.runs.some((run) => run.workspaceChanges?.state === 'recovery_required'),
+    snapshot?.runs.some(
+      (run) =>
+        run.workspaceChanges?.state === 'recovery_required' &&
+        (run.workspaceChanges.workspaceGeneration ?? 0) === currentWorkspaceGeneration,
+    ),
   )
   const [recoveringSessionId, setRecoveringSessionId] = useState<string | undefined>()
   const recoveringWorkspace = recoveringSessionId === session.id
@@ -1226,6 +1236,7 @@ export function ConversationView({
             return
           }
           for (const item of result.value.checkpoints) {
+            if ((item.workspaceGeneration ?? 0) !== currentWorkspaceGeneration) continue
             if (!latestFallback || item.sequence > latestFallback.sequence) {
               latestFallback = { id: item.id, sequence: item.sequence }
             }
@@ -1266,7 +1277,14 @@ export function ConversationView({
       }
     }
     void lookupRecovery()
-  }, [onNotice, onRequestRestoreCheckpoint, recoveringWorkspace, session.id, t])
+  }, [
+    currentWorkspaceGeneration,
+    onNotice,
+    onRequestRestoreCheckpoint,
+    recoveringWorkspace,
+    session.id,
+    t,
+  ])
 
   const workflowRestartPaused = Boolean(
     unfinishedTask &&

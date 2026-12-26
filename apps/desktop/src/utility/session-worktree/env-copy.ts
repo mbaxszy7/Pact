@@ -117,32 +117,25 @@ export async function copyGitignoredEnvFiles(
 
   // Ask Git which of the candidate root files are actively gitignored (tracked files are excluded automatically).
   const stdinPayload = `${regularCandidates.map((item) => item.name).join('\0')}\0`
-  const checkResult = await workspaceGitBuffer(
-    ['check-ignore', '--stdin', '-z'],
-    canonicalSource,
-    signal,
-    {
+  const ignoredAt = async (cwd: string) => {
+    const result = await workspaceGitBuffer(['check-ignore', '--stdin', '-z'], cwd, signal, {
       stdin: stdinPayload,
       allowedExitCodes: [0, 1],
       maxOutputBytes: 64 * 1024,
-      timeoutMs: 3_000,
-    },
-  )
-  if (checkResult.code !== 0 || checkResult.stdout.length === 0) {
-    return { copiedEnvFiles: [], skippedEnvSymlinks }
+      timeoutMs: 3000,
+    })
+    return new Set(result.stdout.toString('utf8').split('\0').filter(Boolean))
   }
-
-  const ignoredSet = new Set(
-    checkResult.stdout
-      .toString('utf8')
-      .split('\0')
-      .filter((item) => item.length > 0),
-  )
+  // Default check-ignore consults each checkout's actual index, excluding tracked paths.
+  const [sourceIgnored, targetIgnored] = await Promise.all([
+    ignoredAt(canonicalSource),
+    ignoredAt(canonicalTarget),
+  ])
 
   const copiedEnvFiles: string[] = []
   for (const candidate of regularCandidates) {
     signal.throwIfAborted()
-    if (!ignoredSet.has(candidate.name)) continue
+    if (!sourceIgnored.has(candidate.name) || !targetIgnored.has(candidate.name)) continue
     if (budget.remainingFiles <= 0 || candidate.size > budget.remainingBytes) continue
 
     const destPath = join(canonicalTarget, candidate.name)

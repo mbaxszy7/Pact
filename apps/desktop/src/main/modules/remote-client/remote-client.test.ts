@@ -198,6 +198,9 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     for (const method of REMOTE_SEND_TIMEOUT_METHODS) {
       expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(true)
     }
+    expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('session-worktree.inspect-main.request')).toBe(true)
+    expect(REMOTE_SEND_TIMEOUT_METHODS.has('session-worktree.bind.request')).toBe(true)
+    expect(REMOTE_SEND_TIMEOUT_METHODS.has('session-worktree.recreate.request')).toBe(true)
   })
 
   it('evicts stalled RemoteImageCache entries immediately and reaps idle entries after TTL (F-6)', async () => {
@@ -3777,6 +3780,9 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
                 reason: 'empty',
               },
             },
+      bindSessionWorktree: async () =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Deliberately return an invalid wire payload to test RemoteClientTransport RESPONSE_VALIDATORS mutation UNCERTAIN conversion.
+        ({ ok: true, value: { change: { invalidShape: true } } }) as never,
     })
     const clientUtility = stubUtility({
       subscribeConversation: () => () => undefined,
@@ -3954,6 +3960,18 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           message: expect.stringMatching(
             /invalid response for workspace-search\.conversation-preview\.request/u,
           ),
+        },
+      })
+
+      const badBind = await routed.bindSessionWorktree?.({
+        sessionId: ACTIVE_SESSION_ID,
+        target: { mode: 'new', baseRef: 'dev' },
+      })
+      expect(badBind).toEqual({
+        ok: false,
+        error: {
+          code: 'UNCERTAIN',
+          message: expect.stringMatching(/invalid response for session-worktree\.bind\.request/u),
         },
       })
     } finally {

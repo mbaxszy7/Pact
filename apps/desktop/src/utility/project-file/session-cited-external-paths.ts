@@ -81,6 +81,52 @@ export function isBlockedInternalPactPath(
   return false
 }
 
+export interface PreviewRootOptions {
+  readonly internalBlockedRoots?: readonly string[] | undefined
+  readonly getInternalBlockedRoots?: (() => readonly string[]) | undefined
+  readonly isManagedWorktreePath?: ((path: string) => boolean) | undefined
+}
+
+/** Recheck the resolved target before returning bytes or a stream grant. An ancestor Project
+ * never grants access to managed checkouts, even through a relative path or a junction. */
+export class PreviewRoots {
+  constructor(private readonly options: PreviewRootOptions = {}) {}
+
+  get blocked(): string[] {
+    const roots = [
+      ...(this.options.internalBlockedRoots ?? []),
+      ...(this.options.getInternalBlockedRoots?.() ?? []),
+    ]
+      .filter(Boolean)
+      .map((root) => resolve(root))
+      .toSorted((a, b) => a.length - b.length)
+    const parents: string[] = []
+    for (const root of roots) {
+      if (!parents.some((parent) => isSameOrInsidePath(parent, root))) parents.push(root)
+    }
+    return parents
+  }
+
+  isBlockedExternal(path: string): boolean {
+    return (
+      isBlockedInternalPactPath(path, this.blocked) ||
+      Boolean(this.options.isManagedWorktreePath?.(path))
+    )
+  }
+
+  denies(
+    path: string,
+    external: boolean,
+    workspace: { effectiveCwd: string; worktreeId: string | null },
+    worktrees: () => readonly { id: string; canonicalPath: string }[],
+  ): boolean {
+    if (!this.isBlockedExternal(path)) return false
+    if (external) return true
+    if (workspace.worktreeId && isSameOrInsidePath(workspace.effectiveCwd, path)) return false
+    return !worktrees().some((wt) => wt.id && isSameOrInsidePath(wt.canonicalPath, path))
+  }
+}
+
 function stripTrailingProsePunct(raw: string): string {
   let end = raw.length
   while (end > 0 && TRAILING_PROSE_PUNCT_CHARS.has(raw[end - 1]!)) {

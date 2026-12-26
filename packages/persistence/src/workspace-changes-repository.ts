@@ -29,6 +29,7 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { appendAgentEvent } from './agent-event-journal.js'
+import { workspaceGenerationFor } from './live-predicates.js'
 import {
   agentEventJournal,
   agentRuns,
@@ -146,6 +147,18 @@ function stripInternalChangeSetFields(row: typeof workspaceChangeSets.$inferSele
   return { persisted, internal: { root, rootDevice, rootInode, preTreeOid, postTreeOid } }
 }
 
+export function projectChangeSetGeneration(
+  summary: WorkspaceChangeSet,
+  generation: number,
+): WorkspaceChangeSet {
+  if ((summary.workspaceGeneration ?? 0) === generation) return summary
+  return {
+    ...summary,
+    undoableFileCount: 0,
+    undoUnavailableReason: 'Changes from an earlier workspace are read-only.',
+  }
+}
+
 /** Single authoritative summary builder shared by repository reads and publication validation. */
 export function buildWorkspaceChangeSetSummary(
   database: WorkspaceChangesQueryDb,
@@ -164,12 +177,20 @@ export function buildWorkspaceChangeSetSummary(
       ? (firstUnavailableFileReason(database, row.id) ??
         'Complete Git snapshot versions are unavailable for Undo.')
       : null)
-  return workspaceChangeSetSchema.parse({
-    ...persisted,
-    undoableFileCount,
-    undoUnavailableReason,
-    countsAvailable: !stats.incompleteCounts,
-  })
+  const current = database
+    .select({ generation: sessions.workspaceGeneration })
+    .from(sessions)
+    .where(eq(sessions.id, row.sessionId))
+    .get()
+  return projectChangeSetGeneration(
+    workspaceChangeSetSchema.parse({
+      ...persisted,
+      undoableFileCount,
+      undoUnavailableReason,
+      countsAvailable: !stats.incompleteCounts,
+    }),
+    current?.generation ?? -1,
+  )
 }
 
 function parseJsonStringArray(raw: string): string[] {
@@ -260,6 +281,17 @@ export function paginateWorkspaceFileList(
 const NOT_FORKED_SET_SQL = sql`NOT EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`
 const FORKED_SET_SQL = sql`EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${workspaceChangeSets.runId} AND r.fork_source_run_id IS NOT NULL)`
 
+type CheckpointRoot = { rootDevice: string; rootInode: string }
+
+function currentCheckpoints(sessionId: string, root?: CheckpointRoot) {
+  return and(
+    eq(sessionCheckpoints.sessionId, sessionId),
+    eq(sessionCheckpoints.workspaceGeneration, workspaceGenerationFor(sessionId)),
+    root && eq(sessionCheckpoints.rootDevice, root.rootDevice),
+    root && eq(sessionCheckpoints.rootInode, root.rootInode),
+  )
+}
+
 export class WorkspaceChangesRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
 
@@ -301,23 +333,24 @@ export class WorkspaceChangesRepository {
     if (input.refName !== undefined && input.refName !== canonicalRef) {
       throw new Error('Checkpoint refName does not match sessionId and sequence.')
     }
-    this.assertSessionInProject(
+    const workspaceGeneration = this.assertSessionInProject(
       input.sessionId,
       input.projectId,
       'Checkpoint Session does not belong to this Project.',
     )
     if (input.runId) {
       const run = this.database
-        .select({ sessionId: agentRuns.sessionId })
+        .select({ sessionId: agentRuns.sessionId, generation: agentRuns.workspaceGeneration })
         .from(agentRuns)
         .where(eq(agentRuns.id, input.runId))
         .get()
-      if (!run || run.sessionId !== input.sessionId) {
+      if (!run || run.sessionId !== input.sessionId || run.generation !== workspaceGeneration) {
         throw new Error('Checkpoint runId does not belong to this Session.')
       }
     }
     const checkpoint = sessionCheckpointSchema.parse({
       id: input.id ?? randomUUID(),
+      workspaceGeneration,
       sessionId: input.sessionId,
       projectId: input.projectId,
       runId: input.runId ?? null,
@@ -372,7 +405,7 @@ export class WorkspaceChangesRepository {
       .from(sessionCheckpoints)
       .where(
         and(
-          eq(sessionCheckpoints.sessionId, sessionId),
+          currentCheckpoints(sessionId),
           afterSequence === undefined ? undefined : gt(sessionCheckpoints.sequence, afterSequence),
         ),
       )
@@ -387,11 +420,14 @@ export class WorkspaceChangesRepository {
     }
   }
 
-  findBaselineCheckpoint(sessionId: string): SessionCheckpointRecord | undefined {
+  findBaselineCheckpoint(
+    sessionId: string,
+    root?: CheckpointRoot,
+  ): SessionCheckpointRecord | undefined {
     const row = this.database
       .select()
       .from(sessionCheckpoints)
-      .where(eq(sessionCheckpoints.sessionId, sessionId))
+      .where(currentCheckpoints(sessionId, root))
       .orderBy(
         sql`case when ${sessionCheckpoints.kind} = 'task_baseline' then 0 else 1 end`,
         asc(sessionCheckpoints.sequence),
@@ -403,14 +439,14 @@ export class WorkspaceChangesRepository {
 
   findLatestCheckpoint(
     sessionId: string,
-    options?: { excludeProtective?: boolean },
+    options?: { excludeProtective?: boolean; root?: CheckpointRoot },
   ): SessionCheckpointRecord | undefined {
     const row = this.database
       .select()
       .from(sessionCheckpoints)
       .where(
         and(
-          eq(sessionCheckpoints.sessionId, sessionId),
+          currentCheckpoints(sessionId, options?.root),
           options?.excludeProtective
             ? ne(sessionCheckpoints.kind, 'protective_restore')
             : undefined,
@@ -443,7 +479,7 @@ export class WorkspaceChangesRepository {
     const ownRow = this.database
       .select({ treeOid: sessionCheckpoints.treeOid })
       .from(sessionCheckpoints)
-      .where(and(eq(sessionCheckpoints.sessionId, input.sessionId), common))
+      .where(and(currentCheckpoints(input.sessionId), common))
       .orderBy(desc(sessionCheckpoints.sequence))
       .limit(1)
       .get()
@@ -465,7 +501,7 @@ export class WorkspaceChangesRepository {
       const siblingRow = this.database
         .select({ treeOid: sessionCheckpoints.treeOid })
         .from(sessionCheckpoints)
-        .where(and(eq(sessionCheckpoints.sessionId, sibling.id), common))
+        .where(and(currentCheckpoints(sibling.id), common))
         .orderBy(desc(sessionCheckpoints.sequence))
         .limit(1)
         .get()
@@ -536,7 +572,17 @@ export class WorkspaceChangesRepository {
       this.database
         .select({ id: sessionCheckpoints.id, projectId: sessionCheckpoints.projectId })
         .from(sessionCheckpoints)
-        .where(and(eq(sessionCheckpoints.sessionId, sessionId), filter))
+        .where(
+          and(
+            currentCheckpoints(
+              sessionId,
+              options.rootDevice && options.rootInode
+                ? { rootDevice: options.rootDevice, rootInode: options.rootInode }
+                : undefined,
+            ),
+            filter,
+          ),
+        )
         .orderBy(ascending ? asc(sessionCheckpoints.sequence) : desc(sessionCheckpoints.sequence))
         .limit(1)
         .get()
@@ -633,7 +679,7 @@ export class WorkspaceChangesRepository {
         .from(sessionCheckpoints)
         .where(
           and(
-            eq(sessionCheckpoints.sessionId, sessionId),
+            currentCheckpoints(sessionId),
             eq(sessionCheckpoints.pinned, false),
             cursorSequence === undefined
               ? undefined
@@ -1022,6 +1068,7 @@ export class WorkspaceChangesRepository {
         runId: `checkpoint_restore:${input.checkpointId}`,
         eventType: 'workspace.checkpoint_restored',
         payload: JSON.stringify({
+          workspaceGeneration: this.findCheckpoint(input.checkpointId)?.workspaceGeneration ?? 0,
           ...(input.opId ? { opId: input.opId } : {}),
           checkpointId: input.checkpointId,
           protectiveCheckpointId: input.protectiveCheckpointId,
@@ -1205,6 +1252,8 @@ export class WorkspaceChangesRepository {
       .select({
         sessionId: agentRuns.sessionId,
         agentId: agentRuns.agentId,
+        workspaceGeneration: agentRuns.workspaceGeneration,
+        current: sessions.workspaceGeneration,
         projectId: sessions.projectId,
       })
       .from(agentRuns)
@@ -1215,6 +1264,7 @@ export class WorkspaceChangesRepository {
       !run ||
       run.sessionId !== input.sessionId ||
       run.projectId !== input.projectId ||
+      run.workspaceGeneration !== run.current ||
       run.agentId !== input.agentId
     ) {
       throw new Error('Workspace changes do not belong to this Agent Run.')
@@ -1238,6 +1288,7 @@ export class WorkspaceChangesRepository {
       return this.summary(input.runId)
     }
     const changeSet = workspaceChangeSetSchema.parse({
+      workspaceGeneration: run.workspaceGeneration,
       id: input.runId,
       runId: input.runId,
       sessionId: input.sessionId,
@@ -1462,6 +1513,7 @@ export class WorkspaceChangesRepository {
           runId: `round_undo:${changeSetId}`,
           eventType: 'workspace.round_undone',
           payload: JSON.stringify({
+            workspaceGeneration: current.workspaceGeneration ?? 0,
             ...(opId ? { opId } : {}),
             changeSetId,
             appliedFileCount: uniquePaths.length,
@@ -1657,13 +1709,14 @@ export class WorkspaceChangesRepository {
     return { entries, truncated }
   }
 
-  private assertSessionInProject(sessionId: string, projectId: string, message: string): void {
+  private assertSessionInProject(sessionId: string, projectId: string, message: string): number {
     const row = this.database
-      .select({ projectId: sessions.projectId })
+      .select({ projectId: sessions.projectId, generation: sessions.workspaceGeneration })
       .from(sessions)
       .where(eq(sessions.id, sessionId))
       .get()
     if (!row || row.projectId !== projectId) throw new Error(message)
+    return row.generation
   }
 
   private hasCheckpointRestoreAudit(

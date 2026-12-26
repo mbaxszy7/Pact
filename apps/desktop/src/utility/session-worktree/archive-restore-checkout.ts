@@ -36,7 +36,7 @@ export async function addArchiveRestoreWorktree({
       messageKey: 'conversation.archive.path_conflict',
     })
   }
-  const registrations = await readArchiveWorktrees(projectRoot, signal)
+  const registrations = await readRegisteredWorktrees(projectRoot, signal)
   const stale = registrations.find(({ path }) => samePathForPlatform(path, topLevel))
   const checkedOutElsewhere = registrations.some(
     ({ path, facts }) =>
@@ -97,7 +97,7 @@ export async function addArchiveRestoreWorktree({
   )
 }
 
-async function readArchiveWorktrees(projectRoot: string, signal: AbortSignal) {
+export async function readRegisteredWorktrees(projectRoot: string, signal: AbortSignal) {
   const listed = await workspaceGitBuffer(
     ['worktree', 'list', '--porcelain', '-z'],
     projectRoot,
@@ -176,7 +176,7 @@ export async function inspectInterruptedArchiveCheckout(
   branch: string,
   signal: AbortSignal,
 ): Promise<'uninitialized' | 'complete'> {
-  const registration = (await readArchiveWorktrees(projectRoot, signal)).find(({ path }) =>
+  const registration = (await readRegisteredWorktrees(projectRoot, signal)).find(({ path }) =>
     samePathForPlatform(path, topLevel),
   )
   if (

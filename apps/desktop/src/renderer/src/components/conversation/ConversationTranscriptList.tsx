@@ -46,6 +46,7 @@ import {
   type ConversationTranscriptRow,
   type EditorialMessageItemProps,
 } from './EditorialMessageItem'
+import { SessionControlReceiptList } from './SessionControlReceiptRow'
 import { NativeForkRecovery } from './SessionFork'
 import { useConversationTranscriptVirtualizer } from './useConversationTranscriptVirtualizer'
 
@@ -487,6 +488,22 @@ export function ConversationTranscriptList({
                 >
                   {t('side_chats.retry')}
                 </button>
+              </div>
+            ) : null}
+            {!hasOlderHistory &&
+            (snapshot?.sessionControlActions?.some(
+              (action) => !action.sourceRunId && !action.sourceMessageId,
+            ) ??
+              false) ? (
+              <div className="mb-group">
+                <SessionControlReceiptList
+                  actions={(snapshot?.sessionControlActions ?? []).filter(
+                    (action) => !action.sourceRunId && !action.sourceMessageId,
+                  )}
+                  selectedActionId={selectedLinkedActionId}
+                  onInspectWorktree={onInspectLinkedWorktree}
+                  onOpenSession={onOpenSession}
+                />
               </div>
             ) : null}
             {rows.length ? (

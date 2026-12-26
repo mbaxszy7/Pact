@@ -386,6 +386,8 @@ import {
 import {
   projectWorktreeListInputSchema,
   projectWorktreeOverviewSchema,
+  sessionWorktreeInspectMainInputSchema,
+  sessionWorktreeMainInspectionSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
   worktreeCommitInputSchema,
@@ -399,6 +401,8 @@ import {
   type ProjectWorktreeListInput,
   type ProjectWorktreeOverview,
   type SessionWorktreeArchiveDisposition,
+  type SessionWorktreeInspectMainInput,
+  type SessionWorktreeMainInspection,
   type SessionWorktreeBindInput,
   type SessionWorktreeRecreateInput,
   type WorktreeCommitInput,
@@ -1122,9 +1126,15 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: projectWorktreeListInputSchema,
   }),
   z.strictObject({
+    type: z.literal('session-worktree.inspect-main.request'),
+    requestId: z.string().uuid(),
+    input: sessionWorktreeInspectMainInputSchema,
+  }),
+  z.strictObject({
     type: z.literal('session-worktree.bind.request'),
     requestId: z.string().uuid(),
     input: sessionWorktreeBindInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('session-worktree.recreate.request'),
@@ -1665,6 +1675,11 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     result: rpcResultSchema(projectWorktreeOverviewSchema),
   }),
   z.strictObject({
+    type: z.literal('session-worktree.inspect-main.response'),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(sessionWorktreeMainInspectionSchema),
+  }),
+  z.strictObject({
     type: z.literal('session-worktree.bind.response'),
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionWorktreeMutationResultSchema),
@@ -2068,6 +2083,9 @@ export interface DesktopBridge {
   listProjectWorktrees?(
     input: ProjectWorktreeListInput,
   ): Promise<RpcResult<ProjectWorktreeOverview>>
+  inspectMainForWorktreePromotion?(
+    input: SessionWorktreeInspectMainInput,
+  ): Promise<RpcResult<SessionWorktreeMainInspection>>
   bindSessionWorktree?(
     input: SessionWorktreeBindInput,
   ): Promise<RpcResult<SessionWorktreeMutationResult>>

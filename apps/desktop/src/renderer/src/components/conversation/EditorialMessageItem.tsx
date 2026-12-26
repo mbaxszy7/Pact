@@ -421,6 +421,16 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     : null
 
   if (row.fanout) {
+    const fanoutMessageIds = new Set(
+      row.fanout.entries
+        .map((entry) => entry.message?.id)
+        .filter((id): id is string => Boolean(id)),
+    )
+    const fanoutEnterWorktreeActions = (snapshot?.sessionControlActions ?? []).filter(
+      (action) =>
+        action.kind === 'enter_worktree' &&
+        Boolean(action.sourceMessageId && fanoutMessageIds.has(action.sourceMessageId)),
+    )
     const card = (
       <ParallelFanoutCard
         batchId={row.fanout.batchId}
@@ -440,9 +450,17 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
         onRetryResume={onRetryResumeDelegation}
       />
     )
-    return turnFooterElement ? (
+    return turnFooterElement || fanoutEnterWorktreeActions.length > 0 ? (
       <div className="group/message flex w-full min-w-0 flex-col">
         {card}
+        {fanoutEnterWorktreeActions.length > 0 ? (
+          <SessionControlReceiptList
+            actions={fanoutEnterWorktreeActions}
+            selectedActionId={selectedLinkedActionId}
+            onInspectWorktree={onInspectLinkedWorktree}
+            onOpenSession={onOpenSession}
+          />
+        ) : null}
         {turnFooterElement}
       </div>
     ) : (
@@ -1131,12 +1149,20 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     isConfirmedUnstartedRunFields(messageRun, true),
   )
   const crossSessionOrigin = !isSideChat && isUser ? message.originCrossSession : undefined
-  const runSessionControlActions =
-    !isUser && ownsRunActivity && activityRunId
+  const runSessionControlActions = !isUser
+    ? ownsRunActivity && activityRunId
       ? (snapshot?.sessionControlActions ?? []).filter(
           (action) => action.sourceRunId === activityRunId || action.sourceMessageId === message.id,
         )
-      : []
+      : (snapshot?.sessionControlActions ?? []).filter(
+          (action) => action.kind === 'enter_worktree' && action.sourceMessageId === message.id,
+        )
+    : []
+  const userEnterWorktreeActions = isUser
+    ? (snapshot?.sessionControlActions ?? []).filter(
+        (action) => action.kind === 'enter_worktree' && action.sourceMessageId === message.id,
+      )
+    : []
   const workflowHandoff =
     isUser &&
     !messageMeta?.oversized &&
@@ -1273,6 +1299,14 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
             disabled={disabled || recoveryLocked}
             inline
             onRetryResume={onRetryResumeDelegation}
+          />
+        ) : null}
+        {runSessionControlActions.length > 0 ? (
+          <SessionControlReceiptList
+            actions={runSessionControlActions}
+            selectedActionId={selectedLinkedActionId}
+            onInspectWorktree={onInspectLinkedWorktree}
+            onOpenSession={onOpenSession}
           />
         ) : null}
         {turnFooterElement}
@@ -1647,6 +1681,17 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                   <span>{t('conversation.context_mode.resend_fresh_thread')}</span>
                 </button>
               ) : null}
+            </div>
+          ) : null}
+
+          {userEnterWorktreeActions.length > 0 ? (
+            <div className="mt-2 w-full">
+              <SessionControlReceiptList
+                actions={userEnterWorktreeActions}
+                selectedActionId={selectedLinkedActionId}
+                onInspectWorktree={onInspectLinkedWorktree}
+                onOpenSession={onOpenSession}
+              />
             </div>
           ) : null}
 

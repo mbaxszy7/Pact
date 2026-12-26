@@ -44,6 +44,7 @@ import {
   supersededWriteExplainsAnchor,
 } from '../conversation-types'
 import { SessionDeliveryLoop } from './session-delivery-loop'
+import { WorktreePromotionCutoverCoordinator } from './worktree-promotion-cutover-coordinator'
 
 export async function loadCollaborationBasis(
   conversations: ConversationRepository,
@@ -153,8 +154,10 @@ function deriveCollaborationNotification(
  */
 export class CollaborationAndHandoffCoordinator {
   private readonly deliveryLoop: SessionDeliveryLoop
+  private readonly cutover: WorktreePromotionCutoverCoordinator
 
   constructor(private readonly core: ConversationRuntimeCore) {
+    this.cutover = new WorktreePromotionCutoverCoordinator(core)
     this.deliveryLoop = new SessionDeliveryLoop(
       async (sessionId) => {
         await this.dispatchSessionStep(sessionId)
@@ -164,6 +167,7 @@ export class CollaborationAndHandoffCoordinator {
   }
 
   private async dispatchSessionStep(sessionId: string): Promise<void> {
+    if (await this.cutover.step(sessionId)) return
     const pendingInput = this.core.conversations.receivedCollaborationInput(sessionId)
     if (pendingInput?.queueState === 'queued') {
       try {
@@ -250,6 +254,7 @@ export class CollaborationAndHandoffCoordinator {
       task: this.actOnCollaborationAdmitted(input).finally(() => {
         if (this.core.collaborationActions.get(input.sessionId) === entry) {
           this.core.collaborationActions.delete(input.sessionId)
+          if (!this.core.disposed) this.schedulePendingRoutedContinuations()
         }
       }),
     }
@@ -1428,6 +1433,8 @@ export class CollaborationAndHandoffCoordinator {
 
   private async resumePendingRoutedContinuations(): Promise<void> {
     this.core.delegations?.reconcilePendingSessions()
+    for (const id of this.core.conversations.worktreePromotions.listActiveSessionIds())
+      this.wakeSession(id)
     if (!this.queueScanDone) {
       if (!this.core.queueCandidateCursor) this.core.queueCandidateRescan = false
       const queuePageSize = 16

@@ -696,6 +696,7 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'project-catalog.rename.request',
   'project-catalog.archive.request',
   'project-catalog.restore.request',
+  'session-worktree.inspect-main.request',
   'project-worktrees.list.request',
   'workspace-archive.prepare.request',
   'workspace-archive.read.request',

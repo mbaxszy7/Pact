@@ -36,6 +36,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import type { HandoffSourceRef } from './types.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
   collaborationInputs,
@@ -1088,6 +1089,7 @@ export function beginDelegatedSpecialistRun(
       .values({
         id: runId,
         sessionId: delegation.sessionId,
+        workspaceGeneration: workspaceGenerationFor(delegation.sessionId),
         userMessageId: delegation.rootUserMessageId,
         agentId: activeRole.agentId,
         roleId: activeRole.id,

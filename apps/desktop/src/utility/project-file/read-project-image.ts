@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises'
 import { basename, isAbsolute, resolve } from 'node:path'
 
 import type { ProjectCatalogRepository, SessionRepository } from '@pact/persistence'
@@ -34,7 +35,8 @@ import {
 } from './project-root-resolver'
 import { parseRasterImageHeader } from './raster-image-header'
 import {
-  isBlockedInternalPactPath,
+  PreviewRoots,
+  type PreviewRootOptions,
   type CitedExternalPathCheckResult,
 } from './session-cited-external-paths'
 
@@ -46,12 +48,11 @@ export function detectRasterImageMime(buffer: Buffer): ProjectImageMimeType | un
   return parseRasterImageHeader(buffer)?.mimeType
 }
 
-export interface ProjectImageReaderOptions {
+export interface ProjectImageReaderOptions extends PreviewRootOptions {
   readonly listProjectWorktreePaths?: ((projectId: string) => readonly string[]) | undefined
   readonly listProjectWorktrees?:
     | ((projectId: string) => readonly ProjectWorktreeRootDescriptor[])
     | undefined
-  readonly internalBlockedRoots?: readonly string[] | undefined
   readonly isSessionCitedExternalPath?:
     | ((
         sessionId: string,
@@ -99,7 +100,7 @@ export class ProjectImageReader {
   private readonly listProjectWorktrees:
     | ((projectId: string) => readonly ProjectWorktreeRootDescriptor[])
     | undefined
-  private readonly internalBlockedRoots: readonly string[]
+  private readonly previewRoots: PreviewRoots
   private readonly isSessionCitedExternalPath:
     | ((
         sessionId: string,
@@ -124,7 +125,7 @@ export class ProjectImageReader {
   ) {
     this.listProjectWorktreePaths = options?.listProjectWorktreePaths
     this.listProjectWorktrees = options?.listProjectWorktrees
-    this.internalBlockedRoots = options?.internalBlockedRoots ?? []
+    this.previewRoots = new PreviewRoots(options)
     this.isSessionCitedExternalPath = options?.isSessionCitedExternalPath
   }
 
@@ -269,7 +270,7 @@ export class ProjectImageReader {
         rootScope ||
         !resolvedCandidate ||
         isRemoteSensitivePath(localPath) ||
-        isBlockedInternalPactPath(resolvedCandidate, this.internalBlockedRoots)
+        this.previewRoots.isBlockedExternal(resolvedCandidate)
       ) {
         return {
           ok: false,
@@ -320,7 +321,7 @@ export class ProjectImageReader {
     // 2. External local absolute path (TEMP, Desktop, other repos, etc.) — pre-check lexically
     //    then delegate realpath() + volume-root lstat() + post-realpath checks into the killable
     //    directory worker so slow mounts cannot exhaust Utility's 4 image preview slots.
-    if (isBlockedInternalPactPath(resolvedLocal, this.internalBlockedRoots)) {
+    if (this.previewRoots.isBlockedExternal(resolvedLocal)) {
       return {
         ok: false,
         code: 'PERMISSION_DENIED',
@@ -443,20 +444,41 @@ export class ProjectImageReader {
         }
       }
       const { anchor } = resolvedAnchor
+      const blockedRoots = anchor.externalTargetPath ? this.previewRoots.blocked : []
+      const denied = (path: string) =>
+        this.previewRoots.denies(path, Boolean(anchor.externalTargetPath), resolvedWorkspace, () =>
+          this.getProjectWorktrees(project.id),
+        )
+      const deniedResult = {
+        ok: false,
+        error: { code: 'PERMISSION_DENIED', message: 'Pact internal files cannot be previewed.' },
+      } as const
+      if (
+        blockedRoots.length > 16 ||
+        denied(
+          anchor.externalTargetPath ?? resolve(anchor.rootPath, ...anchor.directories, anchor.name),
+        )
+      )
+        return deniedResult
       const externalWorkerFields = anchor.externalTargetPath
         ? {
             externalTargetPath: anchor.externalTargetPath,
-            ...(this.internalBlockedRoots.length > 0
-              ? { blockedExternalRoots: [...this.internalBlockedRoots] }
-              : {}),
+            ...(blockedRoots.length > 0 ? { blockedExternalRoots: blockedRoots } : {}),
             ...(remoteRestricted ? { remoteRestricted: true } : {}),
           }
         : {}
 
-      const buildInspectedResult = (
+      // The worker reports the traversed directory. Expand Windows short aliases before granting a stream.
+      const deniedResolved = async (path: string) => {
+        if (denied(path)) return true
+        if (process.platform !== 'win32' || !anchor.matchedRoot || !path.includes('~')) return false
+        const canonical = await realpath(path).catch(() => undefined)
+        return !canonical || signal.aborted || Date.now() >= deadlineAt || denied(canonical)
+      }
+      const buildInspectedResult = async (
         inspected: Extract<DirectoryFileOperationResult, { ok: true }>,
         metadataOnly: boolean,
-      ): RpcResult<UtilityProjectImage> => {
+      ): Promise<RpcResult<UtilityProjectImage>> => {
         if (
           !inspected.existed ||
           !inspected.imageInspect ||
@@ -469,6 +491,7 @@ export class ProjectImageReader {
           }
         }
         const meta = inspected.imageInspect
+        if (await deniedResolved(meta.canonicalPath)) return deniedResult
         if (remoteRestricted) {
           if (anchor.matchedRoot) {
             const checked = validateRemoteWorkspaceRelativePath(meta.relativePath)
@@ -480,7 +503,7 @@ export class ProjectImageReader {
             }
           } else if (
             isRemoteSensitivePath(meta.canonicalPath) ||
-            isBlockedInternalPactPath(meta.canonicalPath, this.internalBlockedRoots)
+            this.previewRoots.isBlockedExternal(meta.canonicalPath)
           ) {
             return {
               ok: false,
@@ -583,7 +606,7 @@ export class ProjectImageReader {
             },
           }
         }
-        return buildInspectedResult(inspected, metadataOnly)
+        return await buildInspectedResult(inspected, metadataOnly)
       }
 
       // Lightweight freshness check (`metadataOnly: true`): 0 Base64, 0 stream grant, 1 Worker.
@@ -654,7 +677,7 @@ export class ProjectImageReader {
         }
       }
       if (read.imageInspect) {
-        return buildInspectedResult(read, false)
+        return await buildInspectedResult(read, false)
       }
       if (!read.existed || !read.imagePreview) {
         return {
@@ -667,6 +690,8 @@ export class ProjectImageReader {
       const contentRevision = read.hash ? `sha256:${read.hash}` : undefined
       const statVersion = mtimeNs && ctimeNs ? `${read.bytes}:${mtimeNs}:${ctimeNs}` : undefined
       const resolvedExternalPath = read.resolvedPath ?? anchor.externalTargetPath
+      if (await deniedResolved(resolvedExternalPath ?? resolve(anchor.rootPath, relativePath)))
+        return deniedResult
       const displayPath = anchor.matchedRoot
         ? formatCrossRootDisplayPath(anchor.matchedRoot, relativePath)
         : remoteRestricted
@@ -685,8 +710,7 @@ export class ProjectImageReader {
           }
         } else if (
           isRemoteSensitivePath(resolvedExternalPath ?? relativePath) ||
-          (resolvedExternalPath &&
-            isBlockedInternalPactPath(resolvedExternalPath, this.internalBlockedRoots))
+          (resolvedExternalPath && this.previewRoots.isBlockedExternal(resolvedExternalPath))
         ) {
           return {
             ok: false,

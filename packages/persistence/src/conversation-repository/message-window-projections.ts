@@ -16,6 +16,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import { parseSteerSummary } from '../conversation-output-snapshots.js'
 import { agentRuns, conversationMessages, nativeAgentContexts } from '../schema/index.js'
 import { parseStoredLeadHandoffProposal } from '../session-control-queries.js'
+import { projectChangeSetGeneration } from '../workspace-changes-repository.js'
 import { toNativeContext, toProgressSteps } from './helpers.js'
 import {
   INLINE_CONTENT_BYTES,
@@ -217,6 +218,7 @@ export function toRun(
     steerSummaryJson?: string | null
     resumeFromDelegationId?: string | null
     resumeFromRunId?: string | null
+    currentWorkspaceGeneration?: number | null
     resumable?: number | boolean | null
   },
   preloadedWorkLogSummaries?: ReadonlyMap<string, WorkLogSegmentSummary>,
@@ -307,7 +309,14 @@ export function toRun(
     ...(row.handoffMessageCount > 0 ? { handoffMessageCount: row.handoffMessageCount } : {}),
     ...(handoffSourceAgents ? { handoffSourceAgents } : {}),
     ...(row.workspaceChangesJson
-      ? { workspaceChanges: workspaceChangeSetSchema.parse(JSON.parse(row.workspaceChangesJson)) }
+      ? {
+          workspaceChanges: projectChangeSetGeneration(
+            workspaceChangeSetSchema.parse(JSON.parse(row.workspaceChangesJson)),
+            row.currentWorkspaceGeneration ??
+              repo.sourceQueries.session().get({ sessionId: row.sessionId })?.workspaceGeneration ??
+              -1,
+          ),
+        }
       : {}),
     ...(() => {
       const progressSteps = toProgressSteps(row.progressStepsJson)

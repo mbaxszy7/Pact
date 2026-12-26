@@ -329,6 +329,7 @@ describe('Pact database migrations', () => {
         roles: settings.roles.map((role) => ({ ...role, definitionRevision: 1, retiredAt: null })),
       },
       settingsRevision: 1,
+      workspaceGeneration: 0,
       createdAt: project.createdAt,
       updatedAt: project.createdAt,
     })

@@ -30,8 +30,14 @@ export const sessionCheckpoints = sqliteTable(
     skippedPathsJson: text('skipped_paths_json').notNull().default('[]'),
     incomplete: integer('incomplete', { mode: 'boolean' }).notNull().default(false),
     createdAt: text('created_at').notNull(),
+    workspaceGeneration: integer('workspace_generation').notNull().default(0),
   },
   (table) => [
+    index('session_checkpoints_generation_idx').on(
+      table.sessionId,
+      table.workspaceGeneration,
+      table.sequence,
+    ),
     uniqueIndex('session_checkpoints_session_sequence_unique').on(table.sessionId, table.sequence),
     uniqueIndex('session_checkpoints_project_ref_unique').on(table.projectId, table.refName),
     index('session_checkpoints_project_tree_idx').on(table.projectId, table.treeOid),
@@ -78,6 +84,7 @@ export const workspaceChangeSets = sqliteTable(
     finalizedAt: text('finalized_at'),
     projectionPending: integer('projection_pending', { mode: 'boolean' }).notNull().default(true),
     revision: integer('revision').notNull().default(1),
+    workspaceGeneration: integer('workspace_generation').notNull().default(0),
   },
   (table) => [
     index('workspace_change_sets_root_state_idx').on(table.root, table.state),
@@ -86,6 +93,12 @@ export const workspaceChangeSets = sqliteTable(
       .where(
         sql`${table.state} != 'undone' AND ${table.fileCount} > 0 AND ${table.finalizedAt} IS NOT NULL`,
       ),
+    index('workspace_change_sets_recording_session_idx')
+      .on(table.sessionId)
+      .where(sql`${table.state} = 'recording'`),
+    index('workspace_change_sets_generation_idx')
+      .on(table.sessionId, table.workspaceGeneration, table.createdAt)
+      .where(sql`${table.state} != 'undone' AND ${table.fileCount} > 0`),
     index('workspace_change_sets_session_created_idx').on(table.sessionId, table.createdAt),
     index('workspace_change_sets_session_active_created_idx')
       .on(table.sessionId, table.createdAt)

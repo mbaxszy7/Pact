@@ -16,6 +16,7 @@ import {
   utilityRequestSchema,
   utilityResponseSchema,
   workspaceStorageRootSchema,
+  worktreesRootCandidatesSchema,
   type AppError,
   type ConversationPatch,
   type DiagnosticEvent,
@@ -65,6 +66,7 @@ export interface UtilityProcessStartOptions {
   migrationsFolder: string
   workspaceStorageRoot?: string
   worktreesRoot?: string
+  worktreesRootCandidates?: string[]
   simulateAppearanceWriteFailure?: boolean
   localTelemetryEnabled?: boolean
   onExit?: () => void
@@ -276,9 +278,11 @@ export class UtilityTransportCore {
     if (options.workspaceStorageRoot && !isAbsolute(options.workspaceStorageRoot))
       throw new TypeError('Workspace storage must be an absolute private path.')
     if (options.workspaceStorageRoot) workspaceStorageRootSchema.parse(options.workspaceStorageRoot)
-    if (options.worktreesRoot && !isAbsolute(options.worktreesRoot))
-      throw new TypeError('Worktrees root must be an absolute private path.')
-    if (options.worktreesRoot) workspaceStorageRootSchema.parse(options.worktreesRoot)
+    const worktreeRoots = worktreesRootCandidatesSchema.parse(
+      options.worktreesRootCandidates ?? (options.worktreesRoot ? [options.worktreesRoot] : []),
+    )
+    if (worktreeRoots.some((path) => !isAbsolute(path)))
+      throw new TypeError('Worktrees roots must be absolute private paths.')
 
     this.restartOptions = options
     this.diagnostics = options.diagnostics
@@ -316,7 +320,8 @@ export class UtilityTransportCore {
             )
           : '',
         options.localTelemetryEnabled ? '1' : '0',
-        options.worktreesRoot ?? '',
+        worktreeRoots[0] ?? '',
+        ...worktreeRoots.slice(1),
       ],
       { serviceName: 'Pact Utility Process' },
     )

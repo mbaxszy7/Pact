@@ -189,6 +189,10 @@ export class NativeRecoveryCoordinator {
   }
 
   private pauseSessionForStop(sessionId: string, backgroundRunId?: string): void {
+    const promotions = this.core.conversations.worktreePromotions
+    const op = promotions.findActiveForSession(sessionId)
+    if (op && (!backgroundRunId || op.triggerRunId === backgroundRunId))
+      promotions.markCancelled(op.id, 'user_stopped')
     const queued = this.core.conversations.receivedCollaborationInput(sessionId)
     if (
       queued &&
@@ -493,7 +497,12 @@ export class NativeRecoveryCoordinator {
           savedTarget.status === 'failed' ||
           savedTarget.status === 'interrupted'
         ) {
-          // Already-terminal targeted run: read-only idempotent receipt (never mutate delegations).
+          // Only this run's deferred switch is still stoppable. Never interrupt a successor.
+          const op = this.core.conversations.worktreePromotions.findActiveForSession(
+            input.sessionId,
+          )
+          if (op?.triggerRunId === savedTarget.id)
+            this.pauseSessionForStop(input.sessionId, savedTarget.id)
           const patch = this.core.conversations.metadataPatch(input.sessionId)
           return { ok: true, value: patch }
         }

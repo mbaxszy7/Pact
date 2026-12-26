@@ -104,7 +104,7 @@ import {
   type ActiveRunRecording,
   type ActiveWriteOperation,
   type PendingTask,
-  type SessionDiffContext,
+  withSessionDiffTarget,
   type StagedCheckpoint,
 } from './workspace-checkpoint-ops'
 import { isPathInsideRoot } from './workspace-git'
@@ -581,6 +581,7 @@ export class WorkspaceChanges {
             projectId,
           )
           const latest = this.repository.findLatestCheckpoint(run.sessionId, {
+            root: verifiedRoot,
             excludeProtective: true,
           })
           const metadataReusable =
@@ -888,7 +889,7 @@ export class WorkspaceChanges {
       ? await this.withLockedGitRoot(
           active.root,
           async ({ verifiedRoot, protectedDb, signal }) => {
-            this.assertRootIdentityMatches(
+            assertRootIdentityMatches(
               active.root,
               active.rootDevice,
               active.rootInode,
@@ -1217,13 +1218,17 @@ export class WorkspaceChanges {
     options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<WorkspaceChangeSet> {
     const { record, project } = this.requireAccessibleChangeSet(changeSetId)
-    this.assertUndoEligible(record)
+    this.assertCurrentWorkspace(record.sessionId, record.root, record.workspaceGeneration)
+    if (record.workspaceGeneration && (!record.rootDevice || !record.rootInode))
+      fail('CONFLICT', 'This change has no verified checkout identity.')
+    assertUndoEligible(record)
     if (project.kind !== 'git') fail('VALIDATION', NON_GIT_UNAVAILABLE_REASON)
 
     return await this.runWriteOperation({
       sessionId: record.sessionId,
       projectId: record.projectId,
       directoryPath: record.root,
+      workspaceGeneration: record.workspaceGeneration ?? 0,
       workspaceBusy,
       protectCheckpointIds: [record.preCheckpointId, record.postCheckpointId].filter(
         (id): id is string => id !== null,
@@ -1240,8 +1245,8 @@ export class WorkspaceChanges {
       }) => {
         const latestRecord = this.repository.find(changeSetId)
         if (!latestRecord) fail('VALIDATION', 'Workspace changes do not exist.')
-        this.assertUndoEligible(latestRecord)
-        this.assertRootIdentityMatches(
+        assertUndoEligible(latestRecord)
+        assertRootIdentityMatches(
           latestRecord.root,
           latestRecord.rootDevice,
           latestRecord.rootInode,
@@ -1408,7 +1413,7 @@ export class WorkspaceChanges {
     return await this.withLockedGitRoot(
       effectiveCwd,
       async ({ verifiedRoot, protectedDb, signal }) => {
-        this.requireAccessibleSession(parsed.sessionId)
+        this.assertCurrentWorkspace(parsed.sessionId, effectiveCwd, checkpoint.workspaceGeneration)
         const context = evaluateContext?.(checkpoint)
         return await previewCheckpointRestore({
           canonicalRoot: verifiedRoot.scopeRoot,
@@ -1467,6 +1472,7 @@ export class WorkspaceChanges {
       sessionId: parsed.sessionId,
       projectId: project.id,
       directoryPath: effectiveCwd,
+      workspaceGeneration: checkpoint.workspaceGeneration ?? 0,
       workspaceBusy,
       execute: async ({
         verifiedRoot,
@@ -1478,6 +1484,12 @@ export class WorkspaceChanges {
         onProtectiveCreated,
         markDiskMutated,
       }) => {
+        assertRootIdentityMatches(
+          effectiveCwd,
+          checkpoint.rootDevice,
+          checkpoint.rootInode,
+          verifiedRoot,
+        )
         const outcome = await executeCheckpointRestore({
           canonicalRoot: verifiedRoot.scopeRoot,
           topLevel: verifiedRoot.topLevel,
@@ -1603,26 +1615,29 @@ export class WorkspaceChanges {
   async readSessionDiff(input: SessionDiffReadInput): Promise<SessionDiffPage> {
     const parsed = sessionDiffReadInputSchema.parse(input)
     const target = parsed.target ?? 'latest_checkpoint'
-    const { project, effectiveCwd } = this.requireAccessibleSession(parsed.sessionId)
+    const { project, effectiveCwd, generation } = this.requireAccessibleSession(parsed.sessionId)
     if (project.kind !== 'git') {
       return emptySessionDiffPage(parsed.sessionId, target, NON_GIT_UNAVAILABLE_REASON)
     }
-    const baseline = this.repository.findBaselineCheckpoint(parsed.sessionId)
-    if (!baseline) return emptySessionDiffPage(parsed.sessionId, target, null)
-
-    return await this.withSessionDiffContext(
-      parsed.sessionId,
-      effectiveCwd,
-      baseline,
-      target,
-      (ctx) =>
-        readSessionDiffPageFromContext(ctx, {
-          sessionId: parsed.sessionId,
-          target,
-          ignoreWhitespace: parsed.ignoreWhitespace,
-          afterPath: parsed.afterPath,
-        }),
-    )
+    return this.withLockedGitRoot(effectiveCwd, async (locked) => {
+      this.assertCurrentWorkspace(parsed.sessionId, effectiveCwd, generation)
+      const baseline = this.repository.findBaselineCheckpoint(parsed.sessionId, locked.verifiedRoot)
+      if (!baseline) return emptySessionDiffPage(parsed.sessionId, target, null)
+      return withSessionDiffTarget(
+        this.repository,
+        this.storageRoot,
+        locked,
+        baseline,
+        target,
+        (ctx) =>
+          readSessionDiffPageFromContext(ctx, {
+            sessionId: parsed.sessionId,
+            target,
+            ignoreWhitespace: parsed.ignoreWhitespace,
+            afterPath: parsed.afterPath,
+          }),
+      )
+    })
   }
 
   async readSessionDiffFile(
@@ -1632,24 +1647,27 @@ export class WorkspaceChanges {
     const parsed = sessionDiffFileReadInputSchema.parse(input)
     const safePath = validateSafeRelativePath(parsed.path)
     const target = parsed.target ?? 'latest_checkpoint'
-    const { project, effectiveCwd } = this.requireAccessibleSession(parsed.sessionId)
+    const { project, effectiveCwd, generation } = this.requireAccessibleSession(parsed.sessionId)
     if (project.kind !== 'git') fail('VALIDATION', NON_GIT_UNAVAILABLE_REASON)
-    const baseline = this.repository.findBaselineCheckpoint(parsed.sessionId)
-    if (!baseline) fail('VALIDATION', 'No Session Checkpoint baseline exists yet.')
-
-    return await this.withSessionDiffContext(
-      parsed.sessionId,
-      effectiveCwd,
-      baseline,
-      target,
-      (ctx) =>
-        readSessionDiffFileFromContext(ctx, {
-          sessionId: parsed.sessionId,
-          safePath,
-          side: parsed.side,
-          remoteRestricted: options?.remoteRestricted,
-        }),
-    )
+    return this.withLockedGitRoot(effectiveCwd, async (locked) => {
+      this.assertCurrentWorkspace(parsed.sessionId, effectiveCwd, generation)
+      const baseline = this.repository.findBaselineCheckpoint(parsed.sessionId, locked.verifiedRoot)
+      if (!baseline) fail('VALIDATION', 'No Session Checkpoint baseline exists yet.')
+      return withSessionDiffTarget(
+        this.repository,
+        this.storageRoot,
+        locked,
+        baseline,
+        target,
+        (ctx) =>
+          readSessionDiffFileFromContext(ctx, {
+            sessionId: parsed.sessionId,
+            safePath,
+            side: parsed.side,
+            remoteRestricted: options?.remoteRestricted,
+          }),
+      )
+    })
   }
 
   async readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<WorkingTreeDiffPage> {
@@ -1838,6 +1856,13 @@ export class WorkspaceChanges {
     ]
   }
 
+  hasSessionWork(sessionId: string): boolean {
+    return (
+      this.hasPendingFinalization({ kind: 'session', sessionId }) ||
+      [...this.activeNativeRuns.values()].some((run) => run.sessionId === sessionId)
+    )
+  }
+
   hasPendingFinalization(scope?: WorkspaceArchiveScope): boolean {
     return (
       this.allPendingRecords().some((item) =>
@@ -1908,6 +1933,7 @@ export class WorkspaceChanges {
     sessionId: string
     projectId: string
     directoryPath: string
+    workspaceGeneration: number
     workspaceBusy?: WorkspaceBusyChecker | undefined
     protectCheckpointIds?: readonly string[]
     execute: (ctx: {
@@ -1979,6 +2005,11 @@ export class WorkspaceChanges {
         canonicalRoot,
         async () => {
           const assertPreflightReady = (): void => {
+            this.assertCurrentWorkspace(
+              input.sessionId,
+              input.directoryPath,
+              input.workspaceGeneration,
+            )
             deadline.signal.throwIfAborted()
             this.assertArchiveAndBusyClear(
               input.sessionId,
@@ -2145,7 +2176,7 @@ export class WorkspaceChanges {
     const deadline = createDeadlineController(remaining, options?.signal)
     try {
       const verifiedRoot = await this.resolveCanonicalGitRoot(directoryPath, deadline.signal)
-      this.assertRootIdentityMatches(record.root, record.rootDevice, record.rootInode, verifiedRoot)
+      assertRootIdentityMatches(record.root, record.rootDevice, record.rootInode, verifiedRoot)
       deadline.signal.throwIfAborted()
       const result = await task(verifiedRoot, deadline.signal)
       deadline.signal.throwIfAborted()
@@ -2155,71 +2186,67 @@ export class WorkspaceChanges {
     }
   }
 
-  private async withSessionDiffContext<T>(
+  /** Hold the destination lock until the caller saves the staged ref in the binding transaction. */
+  async withPromotionBaseline<T>(
     sessionId: string,
-    directoryPath: string,
-    baseline: SessionCheckpointRecord,
-    target: 'latest_checkpoint' | 'working_tree',
-    task: (ctx: SessionDiffContext) => Promise<T>,
+    projectId: string,
+    path: string,
+    signal: AbortSignal,
+    commit: (save: StagedCheckpoint['save'], copiedDirtyFileCount: number) => T,
+    prepare?: (
+      root: VerifiedGitRoot,
+      db: ProtectedLiveDbScope,
+      signal: AbortSignal,
+    ) => Promise<void | {
+      count: number
+      verify: () => Promise<void>
+      finish: (committed: boolean) => Promise<void>
+    }>,
   ): Promise<T> {
-    return await this.withLockedGitRoot(
-      directoryPath,
-      async ({ verifiedRoot, protectedDb, signal }) => {
-        this.requireAccessibleSession(sessionId)
-        const assertCheckpointRoot = (cp: SessionCheckpointRecord): void => {
-          if (
-            !matchesPhysicalRoot(
-              cp.rootDevice,
-              cp.rootInode,
-              verifiedRoot.rootDevice,
-              verifiedRoot.rootInode,
-            )
-          ) {
-            fail(
-              'CONFLICT',
-              'This checkpoint was captured in a different Project directory identity.',
-            )
-          }
-        }
-        assertCheckpointRoot(baseline)
-        if (target === 'working_tree') {
-          const live = await captureTreeSnapshot(verifiedRoot.scopeRoot, this.storageRoot, signal, {
-            topLevel: verifiedRoot.topLevel,
-            repoPrefix: verifiedRoot.repoPrefix,
-            gitDir: verifiedRoot.gitDir,
-            gitCommonDir: verifiedRoot.gitCommonDir,
-            gitObjectsDir: verifiedRoot.gitObjectsDir,
-            protectedLiveDbScope: protectedDb,
-            ephemeralPreview: true,
-          })
+    return this.withLockedGitRoot(
+      path,
+      async ({ verifiedRoot, protectedDb, signal: deadline }) => {
+        if (this.disposed || this.hasActiveOrUnsettledWorkInRoot(projectId, path))
+          fail('WORKSPACE_BUSY', 'The destination checkout is busy.')
+        const transfer = await prepare?.(verifiedRoot, protectedDb, deadline)
+        let committed = false
+        try {
+          const snapshot = await this.captureCheckpointTree(verifiedRoot, protectedDb, deadline)
           try {
-            return await task({
-              verifiedRoot,
-              baseline,
-              headCheckpointId: null,
-              treeOid: live.treeOid,
-              skippedPaths: live.skippedPaths,
-              incomplete: live.incomplete,
-              ...(live.objectEnv ? { objectEnv: live.objectEnv } : {}),
-              signal,
+            if (snapshot.incomplete || snapshot.skippedPaths.length)
+              fail('CONFLICT', 'A complete baseline could not be captured for this checkout.')
+            const staged = await this.stageCheckpointLocked(verifiedRoot, {
+              sessionId,
+              projectId,
+              runId: null,
+              kind: 'task_baseline',
+              snapshot,
+              message: 'Pact worktree promotion baseline',
+              signal: deadline,
             })
+            try {
+              await transfer?.verify()
+              deadline.throwIfAborted()
+              if (
+                this.disposed ||
+                directoryIdentity(path) !== `${verifiedRoot.rootDevice}:${verifiedRoot.rootInode}`
+              )
+                fail('CONFLICT', 'The destination checkout changed during promotion.')
+              const result = commit(staged.save, transfer?.count ?? 0)
+              committed = true
+              return result
+            } catch (error) {
+              await staged.discard()
+              throw error
+            }
           } finally {
-            await live.cleanup()
+            await snapshot.cleanup().catch(() => undefined)
           }
+        } finally {
+          await transfer?.finish(committed)
         }
-        const latest =
-          this.repository.findLatestCheckpoint(sessionId, { excludeProtective: true }) ?? baseline
-        assertCheckpointRoot(latest)
-        return await task({
-          verifiedRoot,
-          baseline,
-          headCheckpointId: latest.id,
-          treeOid: latest.treeOid,
-          skippedPaths: latest.skippedPaths,
-          incomplete: latest.incomplete,
-          signal,
-        })
       },
+      signal,
     )
   }
 
@@ -2247,10 +2274,6 @@ export class WorkspaceChanges {
     input: Parameters<typeof readDiffEntryPreview>[0],
   ): Promise<WorkspaceChangeFilePreview> {
     return readDiffEntryPreview(input)
-  }
-
-  private assertUndoEligible(record: Parameters<typeof assertUndoEligible>[0]): void {
-    assertUndoEligible(record)
   }
 
   private assertArchiveAndBusyClear(
@@ -2291,7 +2314,18 @@ export class WorkspaceChanges {
     return this.protectedLiveDbScope
   }
 
+  private assertCurrentWorkspace(
+    sessionId: string,
+    path: string,
+    generation: number | undefined,
+  ): void {
+    const current = this.requireAccessibleSession(sessionId)
+    if (current.effectiveCwd !== path || current.generation !== (generation ?? 0))
+      fail('CONFLICT', 'This change belongs to an earlier Session workspace and is read-only.')
+  }
+
   private requireAccessibleSession(sessionId: string): {
+    generation: number
     project: { id: string; directoryPath: string; kind: 'git' | 'directory' }
     effectiveCwd: string
   } {
@@ -2302,6 +2336,7 @@ export class WorkspaceChanges {
     }
     return {
       project,
+      generation: session.workspaceGeneration ?? 0,
       effectiveCwd: this.resolveSessionWorkspaceRoot(session, project).effectiveCwd,
     }
   }
@@ -2313,15 +2348,6 @@ export class WorkspaceChanges {
     const record = this.repository.find(changeSetId)
     if (!record) fail('VALIDATION', 'Workspace changes do not exist.')
     return { record, project: this.requireAccessibleSession(record.sessionId).project }
-  }
-
-  private assertRootIdentityMatches(
-    expectedRoot: string,
-    expectedDevice: string | null,
-    expectedInode: string | null,
-    verified: VerifiedGitRoot,
-  ): void {
-    assertRootIdentityMatches(expectedRoot, expectedDevice, expectedInode, verified)
   }
 
   private requireGitCheckpoint(
@@ -2338,6 +2364,9 @@ export class WorkspaceChanges {
     if (!checkpoint || checkpoint.sessionId !== sessionId || checkpoint.projectId !== project.id) {
       fail('VALIDATION', 'This Session Checkpoint does not belong to the requested Session.')
     }
+    this.assertCurrentWorkspace(sessionId, effectiveCwd, checkpoint.workspaceGeneration)
+    if (checkpoint.workspaceGeneration && (!checkpoint.rootDevice || !checkpoint.rootInode))
+      fail('CONFLICT', 'This checkpoint has no verified checkout identity.')
     return { project, effectiveCwd, checkpoint }
   }
 

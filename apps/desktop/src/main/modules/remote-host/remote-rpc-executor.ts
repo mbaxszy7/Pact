@@ -5,6 +5,8 @@ import type {
   AgentModelCatalog,
   ConversationPatch,
   RemoteTerminalAccessMode,
+  SessionCatalogChange,
+  SessionWorktreeMutationResult,
   RpcResult,
   RuntimePreparation,
   TerminalSummary,
@@ -94,6 +96,7 @@ import {
   sessionSpeedSaveInputSchema,
   sessionLeadModelSaveInputSchema,
   sessionUsageGetInputSchema,
+  sessionWorktreeInspectMainInputSchema,
   sessionWorktreeBindInputSchema,
   sessionWorktreeRecreateInputSchema,
   setSessionGroupInputSchema,
@@ -366,6 +369,26 @@ export function sanitizeModelCatalogsForRemote<
     }
   }
   return { ...value, modelCatalogs: sanitized }
+}
+
+export function withoutEnvNames(change: SessionCatalogChange): SessionCatalogChange {
+  const { copiedEnvFiles: _copied, skippedEnvSymlinks: _skipped, ...safe } = change
+  return safe
+}
+
+function remoteWorktreeResult(
+  result: RpcResult<SessionWorktreeMutationResult>,
+): RpcResult<SessionWorktreeMutationResult> {
+  if (!result.ok) return result
+  return {
+    ok: true,
+    value: {
+      ...result.value,
+      change: withoutEnvNames(result.value.change),
+      copiedEnvFiles: [],
+      skippedEnvSymlinks: [],
+    },
+  }
 }
 
 function invalid(message: string): RpcResult<never> {
@@ -1049,9 +1072,9 @@ export class RemoteRpcExecutor {
       }
       case 'session.create.request': {
         const parsed = sessionCreateInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.createSession(parsed.data)
-          : invalid('Invalid create session input.')
+        if (!parsed.success) return invalid('Invalid create session input.')
+        const result = await this.utilityClient.createSession(parsed.data)
+        return result.ok ? { ok: true, value: withoutEnvNames(result.value) } : result
       }
       case 'session.rename.request': {
         const parsed = sessionRenameInputSchema.safeParse(inputRaw)
@@ -1915,20 +1938,28 @@ export class RemoteRpcExecutor {
           unavailable('Working tree diff is unavailable.')
         )
       }
+      case 'session-worktree.inspect-main.request': {
+        const parsed = sessionWorktreeInspectMainInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid Main inspection input.')
+        return (
+          this.utilityClient.inspectMainForWorktreePromotion?.(parsed.data) ??
+          unavailable('Worktree inspection is unavailable.')
+        )
+      }
       case 'session-worktree.bind.request': {
         const parsed = sessionWorktreeBindInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid worktree bind input.')
-        return (
-          this.utilityClient.bindSessionWorktree?.(parsed.data) ??
-          unavailable('Session worktrees are unavailable.')
+        return remoteWorktreeResult(
+          (await this.utilityClient.bindSessionWorktree?.(parsed.data, true)) ??
+            unavailable('Session worktrees are unavailable.'),
         )
       }
       case 'session-worktree.recreate.request': {
         const parsed = sessionWorktreeRecreateInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid worktree recreate input.')
-        return (
-          this.utilityClient.recreateSessionWorktree?.(parsed.data, true) ??
-          unavailable('Session worktrees are unavailable.')
+        return remoteWorktreeResult(
+          (await this.utilityClient.recreateSessionWorktree?.(parsed.data, true)) ??
+            unavailable('Session worktrees are unavailable.'),
         )
       }
       case 'worktree-delivery.inspect.request': {

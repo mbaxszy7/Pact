@@ -36,6 +36,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import type { HandoffSourceRef } from './types.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
   collaborationActionReceipts,
@@ -1011,6 +1012,7 @@ export function beginDelegationResumeLeadRun(
         collaborationKind: nextTask?.kind ?? null,
         collaborationStage: nextTask?.stage ?? null,
         sessionId: delegation.sessionId,
+        workspaceGeneration: workspaceGenerationFor(delegation.sessionId),
         userMessageId: delegation.rootUserMessageId,
         agentId: revRow.leadAgentId,
         roleId: LEAD_ROLE_ID,

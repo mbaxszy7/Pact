@@ -52,6 +52,7 @@ export interface ClaudeSessionReuseSignature {
   readonly nativeSessionId: string
   readonly configHash: string
   readonly taskControls?: boolean
+  readonly enterWorktree?: boolean
   readonly model: string | undefined
   readonly effort: string | undefined
   readonly permissionMode: SessionPermissionMode | undefined
@@ -82,6 +83,7 @@ export function decideClaudeSessionTransition(
     current.nativeSessionId !== target.nativeSessionId ||
     current.configHash !== target.configHash ||
     (target.taskControls && !current.taskControls) ||
+    (target.enterWorktree && !current.enterWorktree) ||
     current.effort !== target.effort ||
     current.permissionMode !== target.permissionMode ||
     current.speed !== target.speed ||
@@ -746,6 +748,7 @@ export function buildClaudeSessionReuseSignature(
     // A synthesis can reuse an ordinary Query. Its current owner still has to
     // authorize each call. Never reuse a Query missing newly required tools.
     taskControls: Boolean(policy.taskControlToolNames?.length),
+    enterWorktree: Boolean(policy.sessionControlEnterWorktreeAllowed),
     configHash: computeClaudeSessionConfigHash({
       bindingGeneration: input.bindingGeneration ?? 1,
       cwd: input.cwd,
@@ -754,7 +757,11 @@ export function buildClaudeSessionReuseSignature(
       delegationId: input.delegationId ?? null,
       subagentDepth: input.subagentDepth ?? 0,
       hasSourceReader: Boolean(input.host?.workflow?.sourceReader),
-      policy: { ...policy, taskControlToolNames: undefined },
+      policy: {
+        ...policy,
+        taskControlToolNames: undefined,
+        sessionControlEnterWorktreeAllowed: undefined,
+      },
       chromeEnabled,
       roleInstructions: input.roleInstructions ?? null,
       compactRoster:
@@ -1047,7 +1054,11 @@ export async function acquireClaudeLiveSession(params: {
         } else if (transition.type === 'update_model_in_session') {
           reuseLive = existing
           reuseModelUpdate = transition.model
-          persistentSignature = candidateSignature
+          // Updating the model does not replace the Query's startup tool catalog.
+          persistentSignature = {
+            ...candidateSignature,
+            enterWorktree: Boolean(existing.signature.enterWorktree),
+          }
         } else if (expectedHandoff) {
           throw new ClaudeHandoffUnavailableError(
             'The original Claude background session settings changed before handoff. Your message was not sent.',
@@ -1102,6 +1113,7 @@ export async function acquireClaudeLiveSession(params: {
       if (!exited) throw error
       reuseLive = undefined
       reuseModelUpdate = undefined
+      persistentSignature = candidateSignature
     }
   }
 

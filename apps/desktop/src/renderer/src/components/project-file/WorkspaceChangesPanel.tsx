@@ -106,6 +106,7 @@ interface WorkspaceChangesPanelProps {
   sessionId?: string | undefined
   projectId?: string | undefined
   worktreeId?: string | undefined
+  sessionWorkspaceGeneration?: number | undefined
   platform?: string | undefined
   expanded: boolean
   onClose: () => void
@@ -251,6 +252,7 @@ function SavedChangesPanel({
   state,
   projectId,
   worktreeId,
+  sessionWorkspaceGeneration,
   platform,
   expanded,
   onClose,
@@ -473,6 +475,7 @@ function SavedChangesPanel({
     sessionId: effectiveState.sessionId,
     changeSetId: effectiveState.changeSetId,
     revision: effectiveState.revision,
+    workspaceGeneration: sessionWorkspaceGeneration,
   })
   const {
     mergePage: mergeChangedFilesPage,
@@ -742,6 +745,8 @@ function SavedChangesPanel({
   )
   const canAttemptPerFileUndoSet = Boolean(
     changedFiles.changeSet &&
+    (sessionWorkspaceGeneration === undefined ||
+      (changedFiles.changeSet.workspaceGeneration ?? 0) === sessionWorkspaceGeneration) &&
     ((changedFiles.changeSet.state === 'ready' &&
       !changedFiles.changeSet.undoUnavailableReason &&
       (changedFiles.changeSet.undoableFileCount ?? changedFiles.changeSet.fileCount) > 0) ||

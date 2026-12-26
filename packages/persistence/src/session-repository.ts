@@ -1900,6 +1900,7 @@ export class SessionRepository {
     const writeGrants = parseWriteApprovalGrants(session.autoApproveWriteGrantsJson)
     const result: CollaborationSession = {
       id: session.id,
+      workspaceGeneration: session.workspaceGeneration,
       projectId: session.projectId,
       title: title.title,
       titleSource: title.titleSource,

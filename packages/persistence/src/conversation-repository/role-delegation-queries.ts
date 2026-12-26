@@ -37,7 +37,7 @@ import {
 
 import type { ConversationRepositoryHost } from './context.js'
 
-import { ordinaryReviewThread } from '../live-predicates.js'
+import { ordinaryReviewThread, workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentRuns,
   nativeAgentContexts,
@@ -1234,6 +1234,8 @@ export function isLeadRunSupersededTx(
   const parentMeta = transaction
     .select({
       rowid: sql<number>`rowid`,
+      generation: agentRuns.workspaceGeneration,
+      currentGeneration: workspaceGenerationFor(parentRun.sessionId),
       workflow: agentRuns.collaborationTaskId,
       fork: agentRuns.forkSourceRunId,
       role: agentRuns.roleId,
@@ -1245,6 +1247,7 @@ export function isLeadRunSupersededTx(
     .from(agentRuns)
     .where(eq(agentRuns.id, parentRun.id))
     .get()
+  if (!parentMeta || parentMeta.generation !== parentMeta.currentGeneration) return true
   const controlDisposition = parentRun.controlDisposition ?? parentMeta?.controlDisposition
   const nativeEffectsState = parentRun.nativeEffectsState ?? parentMeta?.nativeEffectsState
   if (controlDisposition === 'abandoned' || nativeEffectsState === 'unknown') return true

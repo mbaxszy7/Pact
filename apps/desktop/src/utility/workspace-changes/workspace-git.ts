@@ -367,6 +367,8 @@ export interface WorkspaceGitBufferOptions {
   stdin?: Buffer | string
   maxOutputBytes?: number
   outputFile?: string
+  /** Consume bounded chunks with backpressure instead of retaining stdout. */
+  consumeStdout?: (chunks: AsyncIterable<Buffer>, signal: AbortSignal) => Promise<void>
   /** Explicit non-zero exit codes treated as non-fatal (e.g. `[0, 1]` for `merge-file`). */
   allowedExitCodes?: readonly number[]
   /** When true, any exit code < 128 returns normally; caller MUST inspect `result.code`. */
@@ -924,6 +926,7 @@ export async function workspaceGitBuffer(
           }
         },
       })
+      const consume = options.consumeStdout
       const drain = outputFile
         ? pipeline(
             childStdout,
@@ -931,7 +934,11 @@ export async function workspaceGitBuffer(
             createWriteStream(outputFile, { flags: 'wx', mode: 0o600 }),
             { signal: operationSignal },
           )
-        : pipeline(childStdout, boundedOutput, { signal: operationSignal })
+        : consume
+          ? pipeline(childStdout, (chunks) => consume(chunks, operationSignal), {
+              signal: operationSignal,
+            })
+          : pipeline(childStdout, boundedOutput, { signal: operationSignal })
 
       const [code] = await Promise.all([exit, drain])
       operationSignal.throwIfAborted()

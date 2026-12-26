@@ -23,6 +23,7 @@ import type {
   RpcResult,
   RuntimeAgentId,
   SessionCatalogPushEvent,
+  SessionControlActionSummary,
   SessionCheckpointForkEligibility,
   SessionCheckpointRestoreInput,
   SessionCheckpointRestorePreview,
@@ -755,7 +756,10 @@ export class ConversationRuntimeCore {
     }
   }
 
-  refreshSessionWorktreeMetadata(rootSessionId: string): void {
+  refreshSessionWorktreeMetadata(
+    rootSessionId: string,
+    action?: SessionControlActionSummary,
+  ): void {
     if (this.disposed) return
     const targetIds = new Set<string>([rootSessionId])
     for (const sid of this.interestedSessionIds) {
@@ -767,10 +771,17 @@ export class ConversationRuntimeCore {
     }
     for (const sid of targetIds) {
       try {
-        this.publish(this.conversations.metadataPatch(sid))
+        this.publish(this.conversations.metadataPatch(sid, { resyncMessages: Boolean(action) }))
       } catch {
         // Ignore if session was archived or removed concurrently.
       }
+    }
+    if (action) {
+      this.publish(this.conversations.createSessionControlPatch(rootSessionId, [action]))
+      this.publishSessionCatalogPush({
+        kind: 'session-change',
+        change: this.sessions.change(rootSessionId),
+      })
     }
     this.sessionControlTools.notifyParentSessionsOfChildUpdate(rootSessionId)
   }

@@ -623,4 +623,61 @@ describe('Workspace checkpoint UI invariants (High #3, Medium #6, hairline divid
       fromForkedDivider: true,
     })
   })
+
+  it('disables Undo and hides Restore on earlier-workspace change cards using numeric workspaceGeneration', async () => {
+    const sessionId = crypto.randomUUID()
+    const projectId = crypto.randomUUID()
+    const session = { ...makeSession(sessionId, projectId), workspaceGeneration: 1 }
+    const userMsgId = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    const oldChangeSet = makeChangeSet(sessionId, projectId, runId, {
+      workspaceGeneration: 0,
+      undoableFileCount: 0,
+      undoUnavailableReason: 'Changes from an earlier workspace are read-only.',
+    })
+    const run = makeRun(sessionId, userMsgId, oldChangeSet, { id: runId })
+    const messages: ConversationMessage[] = [
+      {
+        id: userMsgId,
+        sessionId,
+        role: 'user',
+        content: 'Edit on Main before promotion',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 0,
+        createdAt: '2026-11-30T00:00:00.000Z',
+        updatedAt: '2026-11-30T00:00:00.000Z',
+      },
+      {
+        id: crypto.randomUUID(),
+        sessionId,
+        runId,
+        replyToMessageId: userMsgId,
+        role: 'assistant',
+        agentId: 'claude',
+        content: 'Done on Main.',
+        contentRevision: 0,
+        state: 'complete',
+        sequence: 1,
+        createdAt: '2026-11-30T00:00:05.000Z',
+        updatedAt: '2026-11-30T00:00:05.000Z',
+      },
+    ]
+    const page = makeMessagePage(session, messages, [run], { latestRun: run })
+    vi.stubGlobal('pact', composerBridgeFixture())
+    const onRequestRestoreCheckpoint = vi.fn<() => void>()
+    render(
+      <ConversationView
+        {...makeConversationProps(session, page, { onRequestRestoreCheckpoint })}
+      />,
+    )
+
+    const undoButton = await screen.findByRole('button', { name: 'Undo' })
+    if (!(undoButton instanceof HTMLButtonElement)) {
+      throw new Error('Expected Undo button element')
+    }
+    expect(undoButton.disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Restore' })).toBeNull()
+    expect(screen.getByText('Changes from an earlier workspace are read-only.')).toBeTruthy()
+  })
 })

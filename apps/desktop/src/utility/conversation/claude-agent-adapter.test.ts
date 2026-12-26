@@ -2885,7 +2885,7 @@ describe('Claude Agent lifecycle', () => {
         )
         expect(options.settingSources).toEqual(['user', 'project', 'local'])
         expect(options.allowedTools).toBeUndefined()
-        expect(options.disallowedTools).toBeUndefined()
+        expect(options.disallowedTools).toEqual(['EnterWorktree', 'ExitWorktree'])
         expect(initializationResult).toHaveBeenCalledTimes(
           permissionMode === 'auto' || permissionMode === 'full' ? 1 : 0,
         )

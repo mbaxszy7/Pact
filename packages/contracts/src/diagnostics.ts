@@ -126,6 +126,7 @@ export const diagnosticRequestTypeSchema = z.enum([
   'preferred-editor.get.request',
   'preferred-editor.set.request',
   'external-editor.resolve-root.request',
+  'session-worktree.inspect-main.request',
   'project-worktrees.list.request',
   'session-worktree.bind.request',
   'session-worktree.recreate.request',

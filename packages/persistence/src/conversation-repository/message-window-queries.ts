@@ -84,6 +84,7 @@ import {
 } from '../schema/index.js'
 import {
   attachFittedSessionControlActions,
+  listSessionControlActionsForRuns,
   liveOriginCrossSessionSources,
 } from '../session-control-queries.js'
 import {
@@ -346,6 +347,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
         latestCompleteAssistantSequence,
       ),
       updatedAt: session.updatedAt,
+      workspaceGeneration: session.workspaceGeneration,
       ...(snapshotWorktree ? { worktree: snapshotWorktree } : {}),
     },
     messages: messages.map((entry) =>
@@ -367,6 +369,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
       .all()
       .map((activity) => toActivity(activity)),
     runs,
+    sessionControlActions: listSessionControlActionsForRuns(repo.database, sessionId),
     nativeContexts: boundedHeaderNativeContexts(repo, sessionId),
     rebuildOperations: repo.rebuildOperations(sessionId),
     rebuildInputRecovery: repo.rebuildInputRecovery(sessionId),
@@ -988,6 +991,7 @@ export function readPage(
           latestCompleteAssistantSequence ?? undefined,
         ),
         updatedAt: session.updatedAt,
+        workspaceGeneration: session.workspaceGeneration,
         ...(headerWorktree ? { worktree: headerWorktree } : {}),
         ...projectSessionDelegationPolicy(session),
       },
@@ -1874,6 +1878,7 @@ function sessionProjection(
       latestCompleteAssistantSequence ?? undefined,
     ),
     updatedAt: session.updatedAt,
+    workspaceGeneration: session.workspaceGeneration,
     ...(projectedWorktree ? { worktree: projectedWorktree } : {}),
     ...projectSessionDelegationPolicy(session),
   }

@@ -80,6 +80,7 @@ export class SideChatCoordinator {
     ) {
       return this.core.archiveBusy()
     }
+    this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(parentSessionId)
     const sideChat = this.core.sessions.find(sideChatId)
     if (
       !sideChat ||
@@ -200,6 +201,7 @@ export class SideChatCoordinator {
         }
       }
       const { markdownVisibleProjection } = await import('../../../shared/message-anchor-text.js')
+      this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(input.parentSessionId)
       const receipt = this.core.conversations.createSideChat(input, {
         resolveVisibleText: markdownVisibleProjection,
       })

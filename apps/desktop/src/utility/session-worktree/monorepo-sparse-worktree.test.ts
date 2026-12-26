@@ -576,4 +576,74 @@ describe('Monorepo cone sparse-checkout isolated worktrees & delivery', () => {
     expect(await readFile(join(wtTopLevel, 'unowned-sentinel.txt'), 'utf8')).toBe('do not wipe\n')
     expect(f.db.sessionWorktreeRepository.findById(wt.id)?.status).toBe('creating')
   }, 30_000)
+
+  it('persists exact flat-v2 checkoutTopLevel even when monorepo repoPrefix contains a w<8hex> segment', async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-monorepo-w8hex-')))
+    const repoRoot = join(base, 'repo')
+    const appRoot = join(repoRoot, 'packages', 'w12345678', 'web-app')
+    const storageRoot = join(base, 'storage')
+    const shortRoot = join(base, 'pact-wt-p')
+    const dbPath = join(base, 'pact.sqlite')
+
+    await mkdir(join(appRoot, 'src'), { recursive: true })
+    await mkdir(storageRoot, { recursive: true })
+    git(repoRoot, ['init', '-b', 'main', '--quiet'])
+    git(repoRoot, ['config', '--local', 'user.name', 'Test User'])
+    git(repoRoot, ['config', '--local', 'user.email', 'test@example.com'])
+    await writeFile(join(appRoot, 'src', 'index.ts'), 'export const ok = 1\n', 'utf8')
+    git(repoRoot, ['add', '.'])
+    git(repoRoot, ['commit', '-m', 'init', '--quiet'])
+
+    const canonicalAppRoot = await realpath(appRoot)
+    const db = await PactDatabase.open({ filePath: dbPath, migrationsFolder })
+    const lockPool = new GitLockPool((message) => new Error(message))
+    const projectId = randomUUID()
+    const now = new Date().toISOString()
+    db.projectCatalogRepository.add({
+      id: projectId,
+      name: 'web-app',
+      directoryPath: canonicalAppRoot,
+      kind: 'git',
+      createdAt: now,
+    })
+    const manager = new SessionWorktreeManager({
+      projects: db.projectCatalogRepository,
+      sessions: db.sessionRepository,
+      worktrees: db.sessionWorktreeRepository,
+      storageRoot,
+      worktreesRootCandidates: [shortRoot],
+      lockPool,
+    })
+    cleanups.push(async () => {
+      await manager.dispose()
+      db.close()
+      await rm(base, { recursive: true, force: true })
+    })
+
+    await manager.initialize()
+    const sessionId = randomUUID()
+    db.sessionRepository.create(
+      { id: sessionId, projectId, title: 'w8hex subdir', createdAt: now },
+      defaultSettings,
+    )
+    const bound = await manager.bindSessionWorktree({
+      sessionId,
+      target: { mode: 'new', baseRef: 'main', branchName: 'feat/w8hex-subdir' },
+    })
+    expect(bound.ok).toBe(true)
+    if (!bound.ok) return
+
+    const wt = bound.value.change.session.worktree!
+    const record = db.sessionWorktreeRepository.findById(wt.id)
+    const canonicalShortRoot = await realpath(shortRoot)
+    expect(record?.layoutVersion).toBe('flat-v2')
+    expect(record?.managedRoot).toBe(canonicalShortRoot)
+    // checkoutTopLevel MUST be `<shortRoot>/w<8hex>`, NOT `<shortRoot>/w<8hex>/packages/w12345678`
+    expect(record?.checkoutTopLevel).toBe(resolve(wt.canonicalPath, '..', '..', '..'))
+    expect(existsSync(join(record!.checkoutTopLevel!, '.git'))).toBe(true)
+
+    await expect(manager.assertSessionWorkspacePresent(sessionId)).resolves.toBeUndefined()
+    await manager.removeWorktreeForArchive(wt.id)
+    expect(existsSync(record!.checkoutTopLevel!)).toBe(false)
+  })
 })

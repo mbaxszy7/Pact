@@ -38,6 +38,7 @@ import {
   projectSessionDefaultsEditorStateSchema,
   projectSessionDefaultsStateSchema,
   projectWorktreeOverviewSchema,
+  sessionWorktreeMainInspectionSchema,
   sessionWorktreeMutationResultSchema,
   worktreeCommitResultSchema,
   worktreeDeliveryStatusSchema,
@@ -667,6 +668,14 @@ const bridge: DesktopBridge = {
     return result.success
       ? result.data
       : { ok: false, error: { code: 'INTERNAL', message: 'Invalid project worktrees response.' } }
+  },
+  inspectMainForWorktreePromotion: async (input) => {
+    const result = rpcResultSchema(sessionWorktreeMainInspectionSchema).safeParse(
+      await invoke(IPC_CHANNELS.sessionWorktreeInspectMain, input),
+    )
+    return result.success
+      ? result.data
+      : { ok: false, error: { code: 'INTERNAL', message: 'Invalid Main inspection response.' } }
   },
   bindSessionWorktree: async (input) => {
     const result = rpcResultSchema(sessionWorktreeMutationResultSchema).safeParse(

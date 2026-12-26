@@ -20,6 +20,7 @@ import type { ConversationRepositoryHost } from './context.js'
 import type { HandoffSourceRef } from './types.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { workspaceGenerationFor } from '../live-predicates.js'
 import {
   agentEventJournal,
   agentRunActivities,
@@ -780,6 +781,7 @@ export function beginFanoutClarificationLeadRun(
       .values({
         id: runId,
         sessionId: delegation.sessionId,
+        workspaceGeneration: workspaceGenerationFor(delegation.sessionId),
         userMessageId: delegation.rootUserMessageId,
         agentId: revRow.leadAgentId,
         roleId: LEAD_ROLE_ID,
@@ -932,6 +934,7 @@ export function beginDirectFanoutSiblingRun(
       .values({
         id: runId,
         sessionId: input.sessionId,
+        workspaceGeneration: workspaceGenerationFor(input.sessionId),
         userMessageId: input.userMessageId,
         agentId: input.agentId,
         roleId: input.roleId,

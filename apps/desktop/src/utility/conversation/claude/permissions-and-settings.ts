@@ -49,6 +49,7 @@ import type { TurnResourceScope } from '../turn-resource-scope'
 import { AgentActivityDetail } from '../agent-activity-detail'
 import { AgentExecutionError, PermissionModeRejectedError } from '../agent-execution-error'
 import {
+  CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS,
   CLAUDE_READ_ONLY_DISALLOWED_TOOLS,
   CLAUDE_READ_ONLY_TOOLS,
   CLAUDE_ROLE_READ_ONLY_DISALLOWED_TOOLS,
@@ -1448,6 +1449,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   readonly taskControlToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed?: boolean | undefined
+  readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed: boolean
   readonly sessionControlOrganizeAllowed: boolean
   readonly sessionControlProposeLeadHandoffAllowed: boolean
@@ -1479,6 +1481,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
     !input.taskControlToolNames?.length &&
     !input.sessionControlReadAllowed &&
     !input.sessionControlReadParentAllowed &&
+    !input.sessionControlEnterWorktreeAllowed &&
     !input.sessionControlCreateOrMessageAllowed &&
     !input.sessionControlOrganizeAllowed &&
     !input.sessionControlProposeLeadHandoffAllowed
@@ -1506,6 +1509,9 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
       ...(input.sessionControlReadParentAllowed
         ? (input.sessionControlReadParentToolNames ?? [])
         : []),
+      ...(input.sessionControlEnterWorktreeAllowed
+        ? [`mcp__${input.mcpServerName}__enter_worktree`]
+        : []),
       ...(input.sessionControlCreateOrMessageAllowed
         ? input.sessionControlCreateOrMessageToolNames
         : []),
@@ -1516,6 +1522,29 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
       ...(input.hasSourceReader ? [`mcp__${input.mcpServerName}__read_collaboration_source`] : []),
     ],
     mcpServers: { [input.mcpServerName]: input.peerServer },
+  }
+}
+
+export { CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS }
+
+export function denyUnmanagedWorktree(name: string, input: unknown) {
+  const isolation = input && typeof input === 'object' ? Reflect.get(input, 'isolation') : undefined
+  if (
+    !CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS.some((tool) => tool === name) &&
+    !(
+      (name === 'Agent' || name === 'Task') &&
+      typeof isolation === 'string' &&
+      isolation.trim().toLowerCase() === 'worktree'
+    )
+  )
+    return undefined
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse' as const,
+      permissionDecision: 'deny' as const,
+      permissionDecisionReason:
+        "Unmanaged Claude worktrees are disabled in Pact. Use Pact's enter_worktree MCP tool (when available on a main-checkout Lead turn) instead so Pact manages the worktree path, environment files, and session lifecycle.",
+    },
   }
 }
 
@@ -1540,7 +1569,7 @@ export function buildClaudeToolPermissionOptions(params: {
         'ExitPlanMode',
         ...(params.hasDeferredMcpTools ? ['ToolSearch'] : []),
       ],
-      disallowedTools: ['Agent'],
+      disallowedTools: ['Agent', ...CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS],
       strictMcpConfig: true,
     }
   }
@@ -1574,7 +1603,10 @@ export function buildClaudeToolPermissionOptions(params: {
         : {}),
     }
   }
-  return permissionOptions(params.inputPermissionMode)
+  return {
+    ...permissionOptions(params.inputPermissionMode),
+    disallowedTools: [...CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS],
+  }
 }
 
 export async function verifyClaudeSteeringSkills(params: {
@@ -1719,6 +1751,7 @@ export interface ClaudeTurnPolicy {
   readonly taskControlToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed: boolean
+  readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
   readonly sessionControlCreateOrMessageAllowed: boolean
   readonly sessionControlOrganizeAllowed: boolean
   readonly sessionControlProposeLeadHandoffAllowed: boolean
@@ -1818,6 +1851,13 @@ export function resolveClaudeTurnPolicy(
       mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
     input.host?.sessionControl?.canReadParentSession === true,
   )
+  const sessionControlEnterWorktreeAllowed =
+    isLeadServer &&
+    !workflow &&
+    !authorization &&
+    !roFlags.effectiveReadOnly &&
+    input.host?.sessionControl?.canEnterWorktree === true &&
+    typeof input.host.sessionControl.enterWorktree === 'function'
   const sessionControlCreateOrMessageAllowed =
     isLeadServer && input.host?.sessionControl?.canCreateOrMessage === true
   const sessionControlOrganizeAllowed =
@@ -1859,12 +1899,14 @@ export function resolveClaudeTurnPolicy(
     delegateRoleAllowed,
     sessionControlReadAllowed,
     sessionControlReadParentAllowed,
+    sessionControlEnterWorktreeAllowed,
     sessionControlCreateOrMessageAllowed,
     sessionControlOrganizeAllowed,
     sessionControlProposeLeadHandoffAllowed,
     hasDeferredMcpTools:
       sessionControlReadAllowed ||
       sessionControlReadParentAllowed ||
+      sessionControlEnterWorktreeAllowed ||
       sessionControlCreateOrMessageAllowed ||
       sessionControlOrganizeAllowed ||
       sessionControlProposeLeadHandoffAllowed,

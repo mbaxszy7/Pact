@@ -47,6 +47,8 @@ import {
   remoteSessionHandshakeMessageSchema,
   remoteTerminalCapabilitiesSchema,
   sessionCatalogChangeSchema,
+  sessionWorktreeMainInspectionSchema,
+  sessionWorktreeMutationResultSchema,
   sessionCatalogPageSchema,
   sessionCreationStateSchema,
   sessionDeletePreviewSchema,
@@ -115,6 +117,7 @@ const REMOTE_NO_WAIT_TERMINAL_MUTATIONS: ReadonlySet<RemoteAllowedRpcMethod> = n
 ])
 
 export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'session-worktree.inspect-main.request',
   'project-file.read.request',
   'project-image.read.request',
   'project-image.chunk.request',
@@ -149,6 +152,8 @@ export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = 
   'session-lead-model.save.request',
   'session-checkpoints.restore.request',
   'session-checkpoints.restore-and-fork.request',
+  'session-worktree.bind.request',
+  'session-worktree.recreate.request',
   'worktree-delivery.commit.request',
   'worktree-delivery.squash-merge.request',
   'worktree-delivery.undo-merge.request',
@@ -315,6 +320,9 @@ const READY_ACK_VALIDATOR: ResponseValidator = {
 }
 
 const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
+  'session-worktree.inspect-main.request': sessionWorktreeMainInspectionSchema,
+  'session-worktree.bind.request': sessionWorktreeMutationResultSchema,
+  'session-worktree.recreate.request': sessionWorktreeMutationResultSchema,
   'native-input.read.request': nativeInteractionDetailsSchema,
   'workspace.deactivate.request': READY_ACK_VALIDATOR,
   'conversation.interests.request': READY_ACK_VALIDATOR,

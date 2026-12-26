@@ -18,6 +18,7 @@ import {
   configureApplicationProfile,
   resolveRuntimePaths,
   resolveWindowsWorktreesRoot,
+  resolveWindowsWorktreesRootCandidates,
   readConfiguredDefaultPaths,
 } from './utility-process/runtime-paths'
 
@@ -305,15 +306,23 @@ it('computes short Windows worktreesRoot cleanly with safety guards and leaves n
     }),
   ).toBeUndefined()
 
-  const realInstallDir = join(native.root, 'install-dir')
-  const otherInstallDir = join(native.root, 'other-install-dir')
   const fakeLocalDir = join(native.root, 'fake-local')
-  mkdirSync(realInstallDir, { recursive: true })
+  const containedInstallDir = join(fakeLocalDir, 'install-dir')
+  const otherInstallDir = join(native.root, 'other-install-dir')
+  const outsideTargetDir = join(native.root, 'outside-target')
+  const escapingAppData = join(native.root, 'escaping-local')
+  mkdirSync(containedInstallDir, { recursive: true })
   mkdirSync(otherInstallDir, { recursive: true })
-  mkdirSync(fakeLocalDir, { recursive: true })
+  mkdirSync(outsideTargetDir, { recursive: true })
+  mkdirSync(escapingAppData, { recursive: true })
   symlinkSync(
-    realInstallDir,
+    containedInstallDir,
     join(fakeLocalDir, 'pact-wt'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  symlinkSync(
+    outsideTargetDir,
+    join(escapingAppData, 'pact-wt'),
     process.platform === 'win32' ? 'junction' : 'dir',
   )
   expect(
@@ -321,7 +330,7 @@ it('computes short Windows worktreesRoot cleanly with safety guards and leaves n
       platform: 'win32',
       appData: fakeLocalDir,
       userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
-      executableDir: realInstallDir,
+      executableDir: containedInstallDir,
       isPackaged: true,
     }),
   ).toBeUndefined()
@@ -334,6 +343,97 @@ it('computes short Windows worktreesRoot cleanly with safety guards and leaves n
       isPackaged: true,
     }),
   ).toBeDefined()
+  // Non-Roaming appData must never escape via a symlinked pact-wt directory
+  expect(
+    resolveWindowsWorktreesRoot({
+      platform: 'win32',
+      appData: escapingAppData,
+      userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
+      executableDir: otherInstallDir,
+      isPackaged: true,
+    }),
+  ).toBeUndefined()
+
+  // Ordered candidates: prefer %USERPROFILE%\pact-wt\<tag>, fall back to %LOCALAPPDATA%\pact-wt\<tag>
+  const prodCiCandidates = resolveWindowsWorktreesRootCandidates({
+    platform: 'win32',
+    appData: 'C:\\Users\\alice\\AppData\\Roaming',
+    homeDir: 'C:\\Users\\alice',
+    localAppDataEnv: 'C:\\Users\\alice\\AppData\\Local',
+    identityKind: 'production-ci',
+    userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
+    executableDir: 'C:\\Users\\alice\\AppData\\Local\\Programs\\Pact',
+    isPackaged: true,
+  })
+  expect(prodCiCandidates).toEqual([
+    'C:\\Users\\alice\\pact-wt\\p',
+    'C:\\Users\\alice\\AppData\\Local\\pact-wt\\p',
+  ])
+
+  // Tag `p` is reserved strictly for production-ci with canonical Roaming\Pact userData
+  const prodLocalCandidates = resolveWindowsWorktreesRootCandidates({
+    platform: 'win32',
+    appData: 'C:\\Users\\alice\\AppData\\Roaming',
+    homeDir: 'C:\\Users\\alice',
+    localAppDataEnv: 'C:\\Users\\alice\\AppData\\Local',
+    identityKind: 'production-local',
+    userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
+    executableDir: 'C:\\Users\\alice\\AppData\\Local\\Programs\\Pact',
+    isPackaged: true,
+  })
+  expect(prodLocalCandidates[0]).toMatch(/^C:\\Users\\alice\\pact-wt\\p-[a-f0-9]{8}$/u)
+  expect(prodLocalCandidates[1]).toMatch(
+    /^C:\\Users\\alice\\AppData\\Local\\pact-wt\\p-[a-f0-9]{8}$/u,
+  )
+
+  const customProfileCiCandidates = resolveWindowsWorktreesRootCandidates({
+    platform: 'win32',
+    appData: 'C:\\Users\\alice\\AppData\\Roaming',
+    homeDir: 'C:\\Users\\alice',
+    localAppDataEnv: 'C:\\Users\\alice\\AppData\\Local',
+    identityKind: 'production-ci',
+    userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact-Custom',
+    executableDir: 'C:\\Users\\alice\\AppData\\Local\\Programs\\Pact',
+    isPackaged: true,
+  })
+  expect(customProfileCiCandidates[0]).toMatch(/^C:\\Users\\alice\\pact-wt\\p-[a-f0-9]{8}$/u)
+
+  // Invalid homeDir or executable overlap skips first candidate and keeps LOCALAPPDATA fallback
+  const fallbackCandidates = resolveWindowsWorktreesRootCandidates({
+    platform: 'win32',
+    appData: 'C:\\Users\\alice\\AppData\\Roaming',
+    homeDir: '\\\\server\\share\\alice',
+    localAppDataEnv: 'C:\\Users\\alice\\AppData\\Local',
+    identityKind: 'production-ci',
+    userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
+    executableDir: 'C:\\Users\\alice\\AppData\\Local\\Programs\\Pact',
+    isPackaged: true,
+  })
+  expect(fallbackCandidates).toEqual(['C:\\Users\\alice\\AppData\\Local\\pact-wt\\p'])
+
+  const exeOverlapFallback = resolveWindowsWorktreesRootCandidates({
+    platform: 'win32',
+    appData: 'C:\\Users\\alice\\AppData\\Roaming',
+    homeDir: 'C:\\Users\\alice',
+    localAppDataEnv: 'C:\\Users\\alice\\AppData\\Local',
+    identityKind: 'production-ci',
+    userData: 'C:\\Users\\alice\\AppData\\Roaming\\Pact',
+    executableDir: 'C:\\Users\\alice\\pact-wt',
+    isPackaged: true,
+  })
+  expect(exeOverlapFallback).toEqual(['C:\\Users\\alice\\AppData\\Local\\pact-wt\\p'])
+
+  // Non-Roaming appData must never receive the reserved 'p' tag even with production-ci + <appData>\Pact
+  const nonRoamingCiCandidates = resolveWindowsWorktreesRootCandidates({
+    platform: 'win32',
+    appData: 'C:\\Sandbox\\AppData',
+    identityKind: 'production-ci',
+    userData: 'C:\\Sandbox\\AppData\\Pact',
+    executableDir: 'C:\\Program Files\\Pact',
+    isPackaged: true,
+  })
+  expect(nonRoamingCiCandidates).toHaveLength(1)
+  expect(nonRoamingCiCandidates[0]).toMatch(/^C:\\Sandbox\\AppData\\pact-wt\\p-[a-f0-9]{8}$/u)
 
   // Non-Roaming test appData stays hermetically inside appData
   const sandboxRoot = resolveWindowsWorktreesRoot({
