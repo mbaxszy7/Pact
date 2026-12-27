@@ -39,6 +39,10 @@ import {
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
+import {
+  validateRemoteScopedRelativePath,
+  verifyGitWorktreeRoot,
+} from '../workspace-changes/git-checkpoint-store'
 import { workspaceGitBuffer } from '../workspace-changes/workspace-git'
 import {
   formatCrossRootDisplayPath,
@@ -220,6 +224,7 @@ export class ProjectFileReader {
 
   async listDirectory(
     rawInput: ProjectDirectoryListInput,
+    remoteRestricted = false,
   ): Promise<RpcResult<ProjectDirectoryListResult>> {
     const parsed = projectDirectoryListInputSchema.safeParse(rawInput)
     if (!parsed.success) {
@@ -229,7 +234,7 @@ export class ProjectFileReader {
       }
     }
     return this.runDirectoryListInPool(PROJECT_FILE_PREVIEW_TIMEOUT_MS, (signal, deadlineAt) =>
-      this.listDirectoryImpl(parsed.data, signal, deadlineAt),
+      this.listDirectoryImpl(parsed.data, signal, deadlineAt, remoteRestricted),
     )
   }
 
@@ -577,6 +582,7 @@ export class ProjectFileReader {
     input: ProjectDirectoryListInput,
     signal: AbortSignal,
     deadlineAt: number,
+    remoteRestricted: boolean,
   ): Promise<RpcResult<ProjectDirectoryListResult>> {
     try {
       const session = this.sessions.find(input.sessionId)
@@ -595,6 +601,26 @@ export class ProjectFileReader {
       signal.throwIfAborted()
 
       const relDir = input.relativePath ?? ''
+      let repoPrefix = ''
+      if (remoteRestricted && project.kind === 'git') {
+        const root = await verifyGitWorktreeRoot(verifiedRoot.rootPath, signal, {
+          allowSubdirectory: true,
+          requireCanonicalMatch: true,
+        })
+        signal.throwIfAborted()
+        if (
+          root.scopeRoot !== verifiedRoot.rootPath ||
+          root.rootDevice !== verifiedRoot.dev ||
+          root.rootInode !== verifiedRoot.ino
+        ) {
+          throw new ProjectFileError('The workspace root changed.', 'PERMISSION_DENIED')
+        }
+        repoPrefix = root.repoPrefix
+      }
+      if (remoteRestricted && relDir) {
+        const checked = validateRemoteScopedRelativePath(relDir, repoPrefix)
+        if (!checked.ok) throw new ProjectFileError(checked.reason, 'PERMISSION_DENIED')
+      }
       const directories = relDir ? relDir.split('/').filter(Boolean) : []
       if (directories.some((segment) => segment.toLowerCase() === '.git')) {
         throw new ProjectFileError('Access to internal Git metadata is blocked.')
@@ -603,6 +629,8 @@ export class ProjectFileReader {
       const read = await this.directoryOperation(
         {
           operation: 'listDirectory',
+          ...(remoteRestricted ? { remoteRestricted } : {}),
+          ...(repoPrefix ? { repoPrefix } : {}),
           rootPath: verifiedRoot.rootPath,
           rootDevice: verifiedRoot.dev,
           rootInode: verifiedRoot.ino,
@@ -687,7 +715,8 @@ export class ProjectFileReader {
         ok: true,
         value: projectDirectoryListResultSchema.parse({
           sessionId: input.sessionId,
-          scopeRootLabel: basename(verifiedRoot.rootPath) || verifiedRoot.rootPath,
+          scopeRootLabel:
+            basename(verifiedRoot.rootPath) || (remoteRestricted ? '.' : verifiedRoot.rootPath),
           relativePath: relDir,
           entries,
           nextCursor: read.directoryListing.nextCursor,

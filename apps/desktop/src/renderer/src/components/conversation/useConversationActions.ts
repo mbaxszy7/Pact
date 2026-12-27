@@ -1048,15 +1048,28 @@ export function useConversationActions(host: ConversationActionsHost) {
     }
   }
 
-  const refreshConflictedDrafts = async (ownerSessionId: string): Promise<void> => {
-    if (composerStore.getActiveSessionId() !== ownerSessionId || !projection.isProjectionActive())
+  const refreshConflictedDrafts = async (
+    ownerSessionId: string,
+    expectedScopeKey: string | undefined,
+  ): Promise<void> => {
+    if (
+      composerStore.getActiveSessionId() !== ownerSessionId ||
+      !projection.isProjectionActive() ||
+      projection.getSnapshot().scopeKey !== expectedScopeKey
+    ) {
       return
+    }
     projection.setDraftsReadyRevision(undefined)
     // A read started before the rejected save may itself contain the stale revision.
     // Cancel that observation and obtain a new authoritative page after the conflict.
     const result = await refetchConversation({ cancelRefetch: true })
-    if (composerStore.getActiveSessionId() !== ownerSessionId || !projection.isProjectionActive())
+    if (
+      composerStore.getActiveSessionId() !== ownerSessionId ||
+      !projection.isProjectionActive() ||
+      projection.getSnapshot().scopeKey !== expectedScopeKey
+    ) {
       return
+    }
     projection.bumpDraftReloadToken()
     if (result.isError) throw new Error(t('conversation.actions.comments_refresh_failed'))
   }
@@ -1065,6 +1078,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     input: CommentDraftInputWithoutRevision,
   ): Promise<CommentDraftSaveOutcome> => {
     if (!sessionId || input.sessionId !== sessionId || sending) return false
+    const startScopeKey = projection.getSnapshot().scopeKey
     const expectedCommentsRevision = projection.getWindow()?.view.commentsRevision
     if (expectedCommentsRevision === undefined) return false
     composerStore.updateSessionOperations(sessionId, (current) => ({
@@ -1075,19 +1089,23 @@ export function useConversationActions(host: ConversationActionsHost) {
       const patch = unwrapRpcResult(
         await window.pact.saveCommentDraft({ ...input, expectedCommentsRevision }),
       )
+      if (projection.getSnapshot().scopeKey !== startScopeKey) return false
       projection.cachePatch(patch)
       return patch.commentDraftReceipt?.commentId ?? false
     } catch (error) {
+      if (projection.getSnapshot().scopeKey !== startScopeKey) return false
       if (error instanceof RpcError && error.code === 'CONFLICT') {
         let message = t('conversation.actions.comments_refreshed_add')
         try {
-          await refreshConflictedDrafts(input.sessionId)
+          await refreshConflictedDrafts(input.sessionId, startScopeKey)
         } catch (refreshError) {
+          if (projection.getSnapshot().scopeKey !== startScopeKey) return false
           message =
             refreshError instanceof Error
               ? refreshError.message
               : t('conversation.actions.comment_refresh_failed_short')
         }
+        if (projection.getSnapshot().scopeKey !== startScopeKey) return false
         composerStore.updateSessionOperations(input.sessionId, (current) => ({
           ...current,
           error: message,
@@ -1107,6 +1125,7 @@ export function useConversationActions(host: ConversationActionsHost) {
 
   const removeCommentDraft = async (commentId: string): Promise<boolean> => {
     if (!sessionId || sending) return false
+    const startScopeKey = projection.getSnapshot().scopeKey
     const expectedCommentsRevision = projection.getWindow()?.view.commentsRevision
     if (expectedCommentsRevision === undefined) return false
     composerStore.updateSessionOperations(sessionId, (current) => ({
@@ -1117,19 +1136,23 @@ export function useConversationActions(host: ConversationActionsHost) {
       const patch = unwrapRpcResult(
         await window.pact.removeCommentDraft({ sessionId, commentId, expectedCommentsRevision }),
       )
+      if (projection.getSnapshot().scopeKey !== startScopeKey) return false
       projection.cachePatch(patch)
       return true
     } catch (error) {
+      if (projection.getSnapshot().scopeKey !== startScopeKey) return false
       if (error instanceof RpcError && error.code === 'CONFLICT') {
         let message = t('conversation.actions.comments_refreshed_remove')
         try {
-          await refreshConflictedDrafts(sessionId)
+          await refreshConflictedDrafts(sessionId, startScopeKey)
         } catch (refreshError) {
+          if (projection.getSnapshot().scopeKey !== startScopeKey) return false
           message =
             refreshError instanceof Error
               ? refreshError.message
               : t('conversation.actions.comment_refresh_failed_short')
         }
+        if (projection.getSnapshot().scopeKey !== startScopeKey) return false
         composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
           error: message,

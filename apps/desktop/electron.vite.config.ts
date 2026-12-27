@@ -172,6 +172,38 @@ function readEmbeddedAgySqliteFileMeta(requireValid: boolean): EmbeddedAgySqlite
   }
 }
 
+function readRendererOptimizeDepsInclude(): string[] {
+  const loaderPath = resolve(
+    __dirname,
+    'src/renderer/src/components/project-file/project-file-language-loader.ts',
+  )
+  const loaderSource = readFileSync(loaderPath, 'utf8')
+  const languageRegisters = [
+    ...loaderSource.matchAll(
+      /import\s*\(\s*['"](monaco-editor\/languages\/definitions\/[^'"]+)['"]\s*\)/gu,
+    ),
+  ].map((match) => match[1]!)
+  if (languageRegisters.length === 0) {
+    throw new Error(
+      `Expected Monaco language register imports in ${loaderPath}; refusing to start with an empty optimizeDeps list.`,
+    )
+  }
+  return [
+    ...new Set([
+      'monaco-editor/editor/editor.api.js',
+      'monaco-editor/editor/contrib/find/browser/findController.js',
+      'monaco-editor/features/codicon/register.js',
+      'monaco-editor/languages/features/json/register.js',
+      ...languageRegisters,
+      '@xterm/xterm',
+      '@xterm/addon-fit',
+      'mermaid',
+      'katex',
+      'gitdiff-parser',
+    ]),
+  ].toSorted()
+}
+
 export default defineConfig(({ command }) => ({
   main: {
     define: {
@@ -243,6 +275,9 @@ export default defineConfig(({ command }) => ({
       alias: {
         '@renderer': resolve(__dirname, 'src/renderer/src'),
       },
+    },
+    optimizeDeps: {
+      include: readRendererOptimizeDepsInclude(),
     },
     plugins: [tailwindcss(), react()],
   },

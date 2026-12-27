@@ -37,6 +37,7 @@ export const directoryFileOperationInputSchema = z
     externalTargetPath: z.string().min(1).max(4096).optional(),
     blockedExternalRoots: z.array(z.string().min(1).max(4096)).max(16).optional(),
     remoteRestricted: z.boolean().optional(),
+    repoPrefix: z.string().max(4096).optional(),
     listDirectoryCursor: z.string().min(1).max(255).optional(),
     listDirectoryLimit: z.number().int().min(1).max(500).optional(),
   })

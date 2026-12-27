@@ -547,30 +547,39 @@ export class Conversation {
     return this.core.readWorkingTreeDiffFile(input, options)
   }
 
-  readCodeTrail(input: ReadCodeTrailInput): RpcResult<ReadCodeTrailResult> {
-    return this.codeReview.readCodeTrail(input)
+  readCodeTrail(
+    input: ReadCodeTrailInput,
+    remoteRestricted = false,
+  ): Promise<RpcResult<ReadCodeTrailResult>> {
+    return this.codeReview.readCodeTrail(input, remoteRestricted)
   }
 
   listCodeReviewDecisions(
     input: CodeReviewDecisionsListInput,
-  ): RpcResult<CodeReviewDecisionsListResult> {
-    return this.codeReview.listDecisions(input)
+    remoteRestricted = false,
+  ): Promise<RpcResult<CodeReviewDecisionsListResult>> {
+    return this.codeReview.listDecisions(input, remoteRestricted)
   }
 
-  setCodeReviewDecision(input: CodeReviewDecisionSetInput): RpcResult<CodeReviewDecisionSetResult> {
-    return this.codeReview.setDecision(input)
+  setCodeReviewDecision(
+    input: CodeReviewDecisionSetInput,
+    remoteRestricted = false,
+  ): Promise<RpcResult<CodeReviewDecisionSetResult>> {
+    return this.codeReview.setDecision(input, remoteRestricted)
   }
 
   clearCodeReviewDecisions(
     input: CodeReviewDecisionsClearInput,
-  ): RpcResult<CodeReviewDecisionsClearResult> {
-    return this.codeReview.clearDecisions(input)
+    remoteRestricted = false,
+  ): Promise<RpcResult<CodeReviewDecisionsClearResult>> {
+    return this.codeReview.clearDecisions(input, remoteRestricted)
   }
 
   rejectWorkspaceHunk(
     input: WorkspaceHunkRejectInput,
+    remoteRestricted = false,
   ): Promise<RpcResult<WorkspaceHunkRejectResult>> {
-    return this.codeReview.rejectHunk(input)
+    return this.codeReview.rejectHunk(input, remoteRestricted)
   }
 
   actOnCollaboration(

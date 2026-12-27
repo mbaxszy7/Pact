@@ -978,32 +978,35 @@ export function dispatchUtilityRpcRequest(
       return
     case 'project-directory.list.request':
       replyAsync('project-directory.list.response', request.requestId, () =>
-        projectFileReader.listDirectory(request.input),
+        projectFileReader.listDirectory(request.input, request.remoteRestricted),
       )
       return
     case 'code-trail.read.request':
-      replySync('code-trail.read.response', request.requestId, () =>
-        conversation.readCodeTrail(request.input),
+      replyAsync('code-trail.read.response', request.requestId, () =>
+        conversation.readCodeTrail(request.input, request.remoteRestricted),
       )
       return
     case 'code-review-decisions.list.request':
-      replySync('code-review-decisions.list.response', request.requestId, () =>
-        conversation.listCodeReviewDecisions(request.input),
+      replyAsync('code-review-decisions.list.response', request.requestId, () =>
+        conversation.listCodeReviewDecisions(request.input, request.remoteRestricted),
       )
       return
     case 'code-review-decisions.set.request':
-      replySync('code-review-decisions.set.response', request.requestId, () =>
-        conversation.setCodeReviewDecision(request.input),
+      replyAsync('code-review-decisions.set.response', request.requestId, () =>
+        conversation.setCodeReviewDecision(request.input, request.remoteRestricted),
       )
       return
     case 'code-review-decisions.clear.request':
-      replySync('code-review-decisions.clear.response', request.requestId, () =>
-        conversation.clearCodeReviewDecisions(request.input),
+      replyAsync('code-review-decisions.clear.response', request.requestId, () =>
+        conversation.clearCodeReviewDecisions(request.input, request.remoteRestricted),
       )
       return
     case 'workspace-hunk.reject.request':
       replyAsync('workspace-hunk.reject.response', request.requestId, async () => {
-        const result = await conversation.rejectWorkspaceHunk(request.input)
+        const result = await conversation.rejectWorkspaceHunk(
+          request.input,
+          request.remoteRestricted,
+        )
         if (result.ok && result.value.status === 'applied') {
           workspaceFileSearch?.invalidateAll()
         }
@@ -1012,7 +1015,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'workspace-symbol.definitions.request':
       replyAsync('workspace-symbol.definitions.response', request.requestId, () =>
-        workspaceSearch.findSymbolDefinitions(request.input),
+        workspaceSearch.findSymbolDefinitions(request.input, request.remoteRestricted),
       )
       return
     case 'preferred-editor.get.request':
@@ -1222,7 +1225,7 @@ export function dispatchUtilityRpcRequest(
     // ── Workspace Search ──────────────────────────────────────────────────
     case 'workspace-search.query.request':
       replyAsync('workspace-search.query.response', request.requestId, () =>
-        workspaceSearch.search(request.input, !request.remoteRestricted),
+        workspaceSearch.search(request.input, request.remoteRestricted),
       )
       return
     case 'workspace-search.resolve.request':
@@ -1232,7 +1235,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'workspace-search.files.request':
       replyAsync('workspace-search.files.response', request.requestId, () =>
-        workspaceSearch.searchFiles(request.input),
+        workspaceSearch.searchFiles(request.input, request.remoteRestricted),
       )
       return
     case 'workspace-search.conversations.request':

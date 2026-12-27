@@ -17,6 +17,7 @@ import { tokenizeSearchQuery } from '@pact/persistence'
 
 import { canonicalizePathSync } from '../session-workspace/session-workspace-root'
 import { gitCheckout } from '../session-workspace/workspace-identity'
+import { validateRemoteScopedRelativePath } from '../workspace-changes/git-checkpoint-store'
 import {
   readRepoDriverDisableArgs,
   streamWorkspaceGitFiles,
@@ -60,6 +61,7 @@ function listingKey(root: string, kind?: ProjectKind): string {
 
 interface CachedRootListing {
   readonly isGit: boolean
+  readonly repoPrefix: string | undefined
   readonly paths: readonly string[]
   readonly changedStatus: ReadonlyMap<string, WorkspaceFileMentionStatus>
   readonly bytes: number
@@ -70,6 +72,7 @@ interface CachedRootListing {
 
 export interface WorkspaceFileListingResult {
   readonly isGit?: boolean
+  readonly repoPrefix?: string
   readonly paths: readonly string[]
   readonly changedStatus?: ReadonlyMap<string, WorkspaceFileMentionStatus> | undefined
   readonly bytes: number
@@ -89,6 +92,11 @@ export interface WorkspaceFileSearchOptions {
   readonly enumerateRoot?:
     | ((root: string, signal: AbortSignal) => Promise<WorkspaceFileListingResult>)
     | undefined
+}
+
+function isVisibleForRemote(path: string, repoPrefix: string | undefined): boolean {
+  // An unverified Git prefix is different from a verified repository root ('').
+  return repoPrefix !== undefined && validateRemoteScopedRelativePath(path, repoPrefix).ok
 }
 
 function normalizeRelativePath(raw: string): string {
@@ -252,14 +260,12 @@ async function defaultEnumerateWorkspaceRoot(
   if (files.status === 'rejected') throw files.reason
   if (files.value.code !== 0) throw new Error('Git could not enumerate this workspace.')
   truncated ||= files.value.stopped
-  if (
-    status.status === 'fulfilled' &&
-    status.value.code === 0 &&
-    prefix.status === 'fulfilled' &&
-    prefix.value.code === 0
-  ) {
-    const rawPrefix = prefix.value.stdout.toString('utf8').replace(/\r?\n$/u, '')
-    const repoPrefix = rawPrefix && !rawPrefix.endsWith('/') ? `${rawPrefix}/` : rawPrefix
+  if (prefix.status !== 'fulfilled' || prefix.value.code !== 0) {
+    return { isGit: true, paths, bytes, truncated }
+  }
+  const rawPrefix = prefix.value.stdout.toString('utf8').replace(/\r?\n$/u, '')
+  const repoPrefix = rawPrefix && !rawPrefix.endsWith('/') ? `${rawPrefix}/` : rawPrefix
+  if (status.status === 'fulfilled' && status.value.code === 0) {
     const changes = parseGitPorcelainStatusZ(status.value.stdout, repoPrefix)
     bytes += changes.bytes
     // Status keys also occupy the per-root budget. Preserve the status ranking on empty queries.
@@ -271,9 +277,9 @@ async function defaultEnumerateWorkspaceRoot(
       bytes -= Buffer.byteLength(paths.pop()!)
       truncated = true
     }
-    return { isGit: true, paths, bytes, truncated, changedStatus: changes.statusByPath }
+    return { isGit: true, repoPrefix, paths, bytes, truncated, changedStatus: changes.statusByPath }
   }
-  return { isGit: true, paths, bytes, truncated }
+  return { isGit: true, repoPrefix, paths, bytes, truncated }
 }
 
 function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -475,6 +481,7 @@ export class WorkspaceFileSearch {
 
   async searchFiles(input: {
     projectId: string
+    remoteRestricted?: boolean
     effectiveCwd: string
     projectKind?: ProjectKind
     query: string
@@ -501,7 +508,11 @@ export class WorkspaceFileSearch {
     const canonicalRoot = input.effectiveCwd
     if (!isCanonicalRoot(canonicalRoot)) return { hits: [], truncated: true }
     const listing = await this.getOrLoadListing(canonicalRoot, input.signal, input.projectKind)
-    if (input.signal.aborted || !isCanonicalRoot(canonicalRoot)) {
+    if (
+      input.signal.aborted ||
+      !isCanonicalRoot(canonicalRoot) ||
+      (input.remoteRestricted && listing.repoPrefix === undefined)
+    ) {
       return { hits: [], truncated: true }
     }
 
@@ -513,6 +524,7 @@ export class WorkspaceFileSearch {
       limit,
       false,
       input.signal,
+      input.remoteRestricted,
     )
     return {
       hits: paths.map((path) => buildFileHit(input.projectId, path, lowerTokens)),
@@ -527,6 +539,7 @@ export class WorkspaceFileSearch {
    */
   async searchFilesForMention(input: {
     effectiveCwd: string
+    remoteRestricted?: boolean
     projectKind?: ProjectKind
     query: string
     limit?: number | undefined
@@ -540,37 +553,36 @@ export class WorkspaceFileSearch {
     const canonicalRoot = input.effectiveCwd
     if (!isCanonicalRoot(canonicalRoot)) return { query: trimmedQuery, hits: [], truncated: true }
     const listing = await this.getOrLoadListing(canonicalRoot, input.signal, input.projectKind)
-    if (input.signal.aborted || !isCanonicalRoot(canonicalRoot)) {
+    if (
+      input.signal.aborted ||
+      !isCanonicalRoot(canonicalRoot) ||
+      (input.remoteRestricted && listing.repoPrefix === undefined)
+    ) {
       return { query: trimmedQuery, hits: [], truncated: true }
     }
 
     const tokens = tokenizeSearchQuery(trimmedQuery)
     if (tokens.length === 0) {
-      const selected: string[] = []
-      const seen = new Set<string>()
+      // Keep one extra visible result to determine truncation without mutating the shared listing.
+      const selected = new Set<string>()
       const changedPaths = [...listing.changedStatus.entries()]
         .filter(([, status]) => status !== 'D')
         .map(([path]) => path)
         .toSorted((left, right) => left.localeCompare(right))
-      for (const path of changedPaths) {
-        if (selected.length >= limit) break
-        seen.add(path)
-        selected.push(path)
+      for (const source of [changedPaths, listing.paths]) {
+        for (const path of source) {
+          if (selected.size > limit) break
+          if (listing.changedStatus.get(path) === 'D') continue
+          if (input.remoteRestricted && !isVisibleForRemote(path, listing.repoPrefix)) continue
+          selected.add(path)
+        }
       }
-      for (const path of listing.paths) {
-        if (selected.length >= limit) break
-        if (seen.has(path)) continue
-        if (listing.changedStatus.get(path) === 'D') continue
-        seen.add(path)
-        selected.push(path)
-      }
-      const totalEligible = listing.paths.length
       return {
         query: '',
-        hits: selected.map((path) =>
-          buildMentionFileHit(path, [], listing.changedStatus.get(path)),
-        ),
-        truncated: listing.truncated || totalEligible > selected.length,
+        hits: [...selected]
+          .slice(0, limit)
+          .map((path) => buildMentionFileHit(path, [], listing.changedStatus.get(path))),
+        truncated: listing.truncated || selected.size > limit,
       }
     }
 
@@ -582,6 +594,7 @@ export class WorkspaceFileSearch {
       limit,
       true,
       input.signal,
+      input.remoteRestricted,
     )
     return {
       query: trimmedQuery,
@@ -599,6 +612,7 @@ export class WorkspaceFileSearch {
     limit: number,
     mention: boolean,
     signal: AbortSignal,
+    remoteRestricted = false,
   ): Promise<{ paths: string[]; truncated: boolean }> {
     const query = tokens.join(' ')
     const capacity = Math.min(200, Math.max(limit * 2, 64))
@@ -608,6 +622,7 @@ export class WorkspaceFileSearch {
       if (seen.has(path) || (mention && listing.changedStatus.get(path) === 'D')) return
       const rank = rankFilePath(path, query, tokens)
       if (rank === null) return
+      if (remoteRestricted && !isVisibleForRemote(path, listing.repoPrefix)) return
       const item = { path, rank, changed: mention && listing.changedStatus.has(path) }
       if (top.length === capacity && compareFileMatches(item, top[capacity - 1]!) >= 0) return
       let lo = 0
@@ -696,9 +711,10 @@ export class WorkspaceFileSearch {
       const now = this.now()
       const entry: CachedRootListing = {
         isGit: result.isGit ?? false,
+        repoPrefix: result.repoPrefix ?? (result.isGit ? undefined : ''),
         paths: result.paths,
         changedStatus: result.changedStatus ?? new Map(),
-        bytes: result.bytes,
+        bytes: result.bytes + Buffer.byteLength(result.repoPrefix ?? ''),
         truncated: result.truncated,
         expiresAt: now + this.ttlMs,
         lastAccessedAt: now,

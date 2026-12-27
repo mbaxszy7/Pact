@@ -111,6 +111,7 @@ export interface CodeReviewEditorOverlayProps {
   readonly isChangedFile: boolean
   readonly isRetainedLoading: boolean
   readonly canComment: boolean
+  readonly acceptDisabled?: boolean | undefined
   readonly rejecting: boolean
   readonly rejectDisabledForFile: boolean
   readonly hunks: readonly NormalizedDiffHunk[]
@@ -143,6 +144,7 @@ export function CodeReviewEditorOverlay({
   isChangedFile,
   isRetainedLoading,
   canComment,
+  acceptDisabled = false,
   rejecting,
   rejectDisabledForFile,
   hunks,
@@ -419,7 +421,7 @@ export function CodeReviewEditorOverlay({
                   >
                     <button
                       type="button"
-                      disabled={rejecting}
+                      disabled={rejecting || acceptDisabled}
                       aria-pressed={isAccepted}
                       data-pact-cr-hunk-accept={hunk.hunkKey}
                       className={`inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-md px-2 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${

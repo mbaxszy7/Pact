@@ -80,17 +80,29 @@ export abstract class CodeReviewClientMethods {
   }
   listProjectDirectory(
     input: ProjectDirectoryListInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<ProjectDirectoryListResult>> {
     return this.transport.callResult(
-      { type: 'project-directory.list.request', input },
+      {
+        type: 'project-directory.list.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted } : {}),
+      },
       'project-directory.list.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected project directory listing response.',
     )
   }
-  readCodeTrail(input: ReadCodeTrailInput): Promise<RpcResult<ReadCodeTrailResult>> {
+  readCodeTrail(
+    input: ReadCodeTrailInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ReadCodeTrailResult>> {
     return this.transport.callResult(
-      { type: 'code-trail.read.request', input },
+      {
+        type: 'code-trail.read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'code-trail.read.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected Code Trail response.',
@@ -98,9 +110,14 @@ export abstract class CodeReviewClientMethods {
   }
   listCodeReviewDecisions(
     input: CodeReviewDecisionsListInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<CodeReviewDecisionsListResult>> {
     return this.transport.callResult(
-      { type: 'code-review-decisions.list.request', input },
+      {
+        type: 'code-review-decisions.list.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'code-review-decisions.list.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected code review decisions response.',
@@ -108,9 +125,14 @@ export abstract class CodeReviewClientMethods {
   }
   setCodeReviewDecision(
     input: CodeReviewDecisionSetInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<CodeReviewDecisionSetResult>> {
     return this.transport.callUncertain(
-      { type: 'code-review-decisions.set.request', input },
+      {
+        type: 'code-review-decisions.set.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'code-review-decisions.set.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected code review decision response.',
@@ -119,9 +141,14 @@ export abstract class CodeReviewClientMethods {
   }
   clearCodeReviewDecisions(
     input: CodeReviewDecisionsClearInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<CodeReviewDecisionsClearResult>> {
     return this.transport.callUncertain(
-      { type: 'code-review-decisions.clear.request', input },
+      {
+        type: 'code-review-decisions.clear.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       'code-review-decisions.clear.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected code review clear response.',
@@ -130,9 +157,14 @@ export abstract class CodeReviewClientMethods {
   }
   rejectWorkspaceHunk(
     input: WorkspaceHunkRejectInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceHunkRejectResult>> {
     return this.transport.callUncertain(
-      { type: 'workspace-hunk.reject.request', input },
+      {
+        type: 'workspace-hunk.reject.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted } : {}),
+      },
       'workspace-hunk.reject.response',
       WORKSPACE_IPC_RESTORE_TIMEOUT_MS,
       'Unexpected hunk reject response.',
@@ -141,9 +173,14 @@ export abstract class CodeReviewClientMethods {
   }
   findWorkspaceSymbolDefinitions(
     input: WorkspaceSymbolDefinitionsInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceSymbolDefinitionsResult>> {
     return this.transport.callResult(
-      { type: 'workspace-symbol.definitions.request', input },
+      {
+        type: 'workspace-symbol.definitions.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted } : {}),
+      },
       'workspace-symbol.definitions.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected symbol definition response.',

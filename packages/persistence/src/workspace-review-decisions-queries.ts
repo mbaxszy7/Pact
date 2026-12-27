@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
+import { and, asc, eq, gt, inArray, isNull, sql } from 'drizzle-orm'
 
 import {
   CODE_REVIEW_MAX_DECISIONS_PER_SCOPE,
@@ -23,6 +23,10 @@ import type { PactDrizzleDatabase } from './drizzle-database.js'
 import { RunOperationConflictError } from './conversation-errors.js'
 import { anchoredComments, workspaceReviewDecisions } from './schema/index.js'
 
+interface ReviewVisibility {
+  readonly isPathVisible?: ((filePath: string) => boolean) | undefined
+}
+
 function toDecisionRecord(
   row: typeof workspaceReviewDecisions.$inferSelect,
 ): WorkspaceReviewDecision {
@@ -41,6 +45,7 @@ function toDecisionRecord(
 export function listWorkspaceReviewDecisions(
   database: PactDrizzleDatabase,
   rawInput: CodeReviewDecisionsListInput,
+  options?: ReviewVisibility,
 ): CodeReviewDecisionsListResult {
   const input = codeReviewDecisionsListInputSchema.parse(rawInput)
   const rows = database
@@ -55,6 +60,8 @@ export function listWorkspaceReviewDecisions(
     .orderBy(asc(workspaceReviewDecisions.filePath), asc(workspaceReviewDecisions.hunkKey))
     .limit(CODE_REVIEW_MAX_DECISIONS_PER_SCOPE)
     .all()
+  const visible = options?.isPathVisible
+  const decisions = visible ? rows.filter((row) => visible(row.filePath)) : rows
   // Match freezeDrafts across the whole Session, independent of the resident draft page.
   const { total, file } = database
     .select({
@@ -74,7 +81,7 @@ export function listWorkspaceReviewDecisions(
   return codeReviewDecisionsListResultSchema.parse({
     sessionId: input.sessionId,
     scopeKey: input.scopeKey,
-    decisions: rows.map(toDecisionRecord),
+    decisions: decisions.map(toDecisionRecord),
     unqueuedDraftCounts: { total, file, chat: total - file },
   })
 }
@@ -175,6 +182,7 @@ export function setWorkspaceReviewDecisions(
 export function clearWorkspaceReviewDecisions(
   database: PactDrizzleDatabase,
   rawInput: CodeReviewDecisionsClearInput,
+  options?: ReviewVisibility,
 ): CodeReviewDecisionsClearResult {
   const input = codeReviewDecisionsClearInputSchema.parse(rawInput)
   const predicates = [eq(workspaceReviewDecisions.sessionId, input.sessionId)]
@@ -183,6 +191,34 @@ export function clearWorkspaceReviewDecisions(
   }
   if (input.filePath !== undefined) {
     predicates.push(eq(workspaceReviewDecisions.filePath, input.filePath))
+  }
+  const visible = options?.isPathVisible
+  if (visible) {
+    return database.transaction((tx) => {
+      // A session-wide clear can span more paths than a single scope or SQL parameter list.
+      const { filePath } = workspaceReviewDecisions
+      let after: string | undefined
+      let clearedCount = 0
+      for (;;) {
+        const rows = tx
+          .selectDistinct({ filePath })
+          .from(workspaceReviewDecisions)
+          .where(and(...predicates, after === undefined ? undefined : gt(filePath, after)))
+          .orderBy(asc(filePath))
+          .limit(CODE_REVIEW_MAX_DECISIONS_PER_SCOPE)
+          .all()
+        const paths = rows.map((row) => row.filePath).filter(visible)
+        if (paths.length) {
+          clearedCount += tx
+            .delete(workspaceReviewDecisions)
+            .where(and(...predicates, inArray(filePath, paths)))
+            .run().changes
+        }
+        if (rows.length < CODE_REVIEW_MAX_DECISIONS_PER_SCOPE) break
+        after = rows.at(-1)!.filePath
+      }
+      return codeReviewDecisionsClearResultSchema.parse({ clearedCount })
+    })
   }
   const result = database
     .delete(workspaceReviewDecisions)

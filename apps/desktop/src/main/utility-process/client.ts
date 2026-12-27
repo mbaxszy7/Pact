@@ -681,6 +681,7 @@ export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
   ): Promise<RpcResult<WorkspaceSearchResult>>
   searchWorkspaceFiles?(
     input: WorkspaceFileSearchInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceFileSearchResult>>
   searchConversationMentions?(
     input: ConversationMentionSearchInput,
@@ -2331,9 +2332,14 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
   }
   searchWorkspaceFiles(
     input: WorkspaceFileSearchInput,
+    remoteRestricted?: boolean,
   ): Promise<RpcResult<WorkspaceFileSearchResult>> {
     return this.transport.callResult(
-      { type: 'workspace-search.files.request', input },
+      {
+        type: 'workspace-search.files.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted } : {}),
+      },
       'workspace-search.files.response',
       WORKSPACE_IPC_READ_TIMEOUT_MS,
       'Unexpected workspace file search response.',

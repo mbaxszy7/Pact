@@ -8,6 +8,22 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: pact-media:; font-src 'self' data:; frame-src pact-sandbox:"
     />
+    <style>
+      @layer theme, base;
+      @layer base {
+        html {
+          background: var(--pact-canvas, #ebf5ff);
+        }
+        @media (prefers-color-scheme: dark) {
+          html {
+            background: var(--pact-canvas, #0f1720);
+          }
+        }
+        html[data-material='translucent'] {
+          background: transparent;
+        }
+      }
+    </style>
   </head>
 
   <body>

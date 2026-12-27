@@ -1341,6 +1341,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('workspace-search.files.request'),
     requestId: z.string().uuid(),
     input: workspaceFileSearchInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('workspace-search.conversations.request'),

@@ -22,14 +22,20 @@ export abstract class ConversationReviewQueries extends ConversationContextReade
     return trails.readCodeTrail(this.host, input)
   }
 
-  listCodeReviewDecisions(input: Parameters<typeof listWorkspaceReviewDecisions>[1]) {
-    return listWorkspaceReviewDecisions(this.host.database, input)
+  listCodeReviewDecisions(
+    input: Parameters<typeof listWorkspaceReviewDecisions>[1],
+    options?: Parameters<typeof listWorkspaceReviewDecisions>[2],
+  ) {
+    return listWorkspaceReviewDecisions(this.host.database, input, options)
   }
   setCodeReviewDecision(input: Parameters<typeof setWorkspaceReviewDecisions>[1]) {
     return setWorkspaceReviewDecisions(this.host.database, input)
   }
-  clearCodeReviewDecisions(input: Parameters<typeof clearWorkspaceReviewDecisions>[1]) {
-    return clearWorkspaceReviewDecisions(this.host.database, input)
+  clearCodeReviewDecisions(
+    input: Parameters<typeof clearWorkspaceReviewDecisions>[1],
+    options?: Parameters<typeof clearWorkspaceReviewDecisions>[2],
+  ) {
+    return clearWorkspaceReviewDecisions(this.host.database, input, options)
   }
   findOverlappingUnqueuedFileDrafts(
     input: Parameters<typeof hunkRejectSyncQueries.findOverlappingUnqueuedFileDrafts>[1],

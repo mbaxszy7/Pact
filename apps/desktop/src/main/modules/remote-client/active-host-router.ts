@@ -168,13 +168,6 @@ const UNSUPPORTED_REMOTELY_METHODS = new Set<string>([
   'openInExternalEditor',
   'detectExternalEditors',
   'openProjectDirectory',
-  'listProjectDirectory',
-  'readCodeTrail',
-  'listCodeReviewDecisions',
-  'setCodeReviewDecision',
-  'clearCodeReviewDecisions',
-  'rejectWorkspaceHunk',
-  'findWorkspaceSymbolDefinitions',
 ])
 
 /**
@@ -270,6 +263,13 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   readSessionDiffFile: { rpc: 'session-diff.file-read.request', wrapInput: true },
   readWorkingTreeDiff: { rpc: 'working-tree-diff.read.request', wrapInput: true },
   readWorkingTreeDiffFile: { rpc: 'working-tree-diff.file-read.request', wrapInput: true },
+  listProjectDirectory: { rpc: 'project-directory.list.request', wrapInput: true },
+  readCodeTrail: { rpc: 'code-trail.read.request', wrapInput: true },
+  listCodeReviewDecisions: { rpc: 'code-review-decisions.list.request', wrapInput: true },
+  setCodeReviewDecision: { rpc: 'code-review-decisions.set.request', wrapInput: true },
+  clearCodeReviewDecisions: { rpc: 'code-review-decisions.clear.request', wrapInput: true },
+  rejectWorkspaceHunk: { rpc: 'workspace-hunk.reject.request', wrapInput: true },
+  findWorkspaceSymbolDefinitions: { rpc: 'workspace-symbol.definitions.request', wrapInput: true },
   readWorkspaceChanges: { rpc: 'workspace-changes.read.request', wrapInput: true },
   readWorkspaceChangeFile: { rpc: 'workspace-changes.file-read.request', wrapInput: true },
   undoWorkspaceChanges: { rpc: 'workspace-changes.undo.request', wrapInput: true },
@@ -323,6 +323,10 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
 }
 
 const WORKSPACE_TRANSIENT_RPC_KEYS = new Set<string>([
+  'listProjectDirectory',
+  'readCodeTrail',
+  'listCodeReviewDecisions',
+  'findWorkspaceSymbolDefinitions',
   'writeConversationInput',
   'claimTerminalControl',
   'readUniversalSkillPreview',

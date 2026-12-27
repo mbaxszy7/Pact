@@ -22,6 +22,9 @@ import type {
 
 import {
   appErrorSchema,
+  codeReviewDecisionsListResultSchema,
+  codeReviewDecisionSetResultSchema,
+  codeReviewDecisionsClearResultSchema,
   conversationInputStateSchema,
   conversationMentionPreviewResultSchema,
   conversationMentionSearchResultSchema,
@@ -36,12 +39,14 @@ import {
   loopBreakerActionResultSchema,
   nativeInteractionDetailsSchema,
   projectCatalogStateSchema,
+  projectDirectoryListResultSchema,
   projectNameChangeSchema,
   projectScriptRunResultSchema,
   projectScriptsListResultSchema,
   projectSessionDefaultsEditorStateSchema,
   projectSessionDefaultsStateSchema,
   projectWorktreeOverviewSchema,
+  readCodeTrailResultSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
@@ -87,7 +92,9 @@ import {
   workspaceArchivePreviewSchema,
   workspaceArchiveReceiptSchema,
   workspaceFileSearchResultSchema,
+  workspaceHunkRejectResultSchema,
   workspaceSearchResultSchema,
+  workspaceSymbolDefinitionsResultSchema,
   worktreeCommitResultSchema,
   worktreeDeliveryStatusSchema,
   worktreeSquashMergeResultSchema,
@@ -137,6 +144,8 @@ const REMOTE_NO_WAIT_TERMINAL_MUTATIONS: ReadonlySet<RemoteAllowedRpcMethod> = n
 ])
 
 export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+  'project-directory.list.request',
+  'workspace-symbol.definitions.request',
   'session-worktree.inspect-main.request',
   'session-worktree.inspect-exit.request',
   'worktree-delivery.inspect.request',
@@ -182,6 +191,7 @@ export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = 
   'worktree-delivery.squash-merge.request',
   'worktree-delivery.undo-merge.request',
   'workspace-changes.undo.request',
+  'workspace-hunk.reject.request',
   'collaboration.action.request',
   'side-chat.sync-main.request',
 ])
@@ -192,6 +202,9 @@ export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = 
  * response MUST settle as `UNCERTAIN` so callers verify durable state rather than assuming non-delivery.
  */
 const REMOTE_MUTATION_METHOD_LIST = [
+  'code-review-decisions.set.request',
+  'code-review-decisions.clear.request',
+  'workspace-hunk.reject.request',
   'project-session-defaults.save.request',
   'project-session-defaults.reset.request',
   'project-catalog.rename.request',
@@ -334,6 +347,13 @@ type RemoteNonPatchMutationRpcMethod = Exclude<RemoteMutationRpcMethod, RemotePa
 
 const NON_PATCH_RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> &
   Record<RemoteNonPatchMutationRpcMethod, ResponseValidator> = {
+  'project-directory.list.request': projectDirectoryListResultSchema,
+  'code-trail.read.request': readCodeTrailResultSchema,
+  'code-review-decisions.list.request': codeReviewDecisionsListResultSchema,
+  'code-review-decisions.set.request': codeReviewDecisionSetResultSchema,
+  'code-review-decisions.clear.request': codeReviewDecisionsClearResultSchema,
+  'workspace-hunk.reject.request': workspaceHunkRejectResultSchema,
+  'workspace-symbol.definitions.request': workspaceSymbolDefinitionsResultSchema,
   'session-checkpoints.restore.request': sessionCheckpointRestoreResultSchema,
   'session-checkpoints.restore-and-fork.request': sessionCheckpointRestoreAndForkResultSchema,
   'session.fork.request': sessionForkResultSchema,

@@ -10,7 +10,16 @@ import {
   Send,
   X,
 } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   Group,
   type Layout,
@@ -28,18 +37,22 @@ import {
   type FileCommentAnchor,
   type Project,
   type ProjectFile,
-  type RpcResult,
   type WorkspaceChangeFilePreview,
   type WorkspaceSymbolDefinitionCandidate,
 } from '@pact/contracts'
 
 import type { PreviewTab } from '../../app/preview-tabs'
-import type { CodeReviewWorkbenchState } from '../../app/useCodeReviewWorkbench'
 import type { CodeTrailState } from '../../app/useCodeTrail'
 import type { DiffHunkState, ProjectDiffViewerHandle } from '../project-file/ProjectCodeViewer'
 import type { FileCommentSaveOutcome } from '../project-file/ProjectFilePanel'
 
-import { useIsRemoteHost } from '../../app/remote-host-scope'
+import { useIsRemoteHost, useWorkspaceHostKey } from '../../app/remote-host-scope'
+import {
+  makeEmptySidePreview,
+  readDiffSideCoalesced,
+  readProjectFileSerialized,
+  type CodeReviewWorkbenchState,
+} from '../../app/useCodeReviewWorkbench'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { PreviewTabStrip } from '../project-file/PreviewTabStrip'
 import { projectFileLanguage } from '../project-file/project-file-language'
@@ -110,183 +123,6 @@ interface ActiveFileContentState {
 
 const EMPTY_LINE_CHANGES: readonly monaco.editor.ILineChange[] = []
 const EMPTY_HUNKS: readonly NormalizedDiffHunk[] = []
-const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
-const FILE_BUSY_RETRY_DELAYS_MS = [25, 60, 120] as const
-
-interface InFlightFileRead {
-  readonly key: string
-  readonly requestId: string
-  readonly promise: Promise<RpcResult<ProjectFile>>
-  consumers: number
-  cancelled: boolean
-}
-
-// Single-flight serializer aligned with Utility ProjectFileReader's 1-slot foreground lock:
-// - Coalesces immediate React <StrictMode> unmount->remount reads for the same session/path.
-// - Cancels superseded reads and awaits slot release before dispatching the next path.
-let activeFileRead: InFlightFileRead | null = null
-
-const inFlightDiffSideReads = new Map<
-  string,
-  Promise<RpcResult<WorkspaceChangeFilePreview> | undefined>
->()
-
-function readDiffSideCoalesced(
-  key: string,
-  loader: () => Promise<RpcResult<WorkspaceChangeFilePreview> | undefined> | undefined,
-): Promise<RpcResult<WorkspaceChangeFilePreview> | undefined> {
-  const existing = inFlightDiffSideReads.get(key)
-  if (existing) return existing
-  const promise = Promise.resolve(loader()).finally(() => {
-    if (inFlightDiffSideReads.get(key) === promise) {
-      inFlightDiffSideReads.delete(key)
-    }
-  })
-  inFlightDiffSideReads.set(key, promise)
-  return promise
-}
-
-function makeEmptySidePreview(
-  sessionId: string,
-  path: string,
-  side: 'before' | 'after',
-): WorkspaceChangeFilePreview {
-  return {
-    status: 'available',
-    changeSetId: sessionId,
-    side,
-    file: {
-      sessionId,
-      relativePath: path,
-      anchorPath: path,
-      content: '',
-      contentHash: EMPTY_SHA256,
-      lineCount: 0,
-      updatedAt: new Date().toISOString(),
-    },
-    patchCount: 0,
-  }
-}
-
-async function readProjectFileSerialized(
-  sessionId: string,
-  path: string,
-  isCancelled: () => boolean,
-  onRegisterRelease: (release: () => void) => void,
-): Promise<RpcResult<ProjectFile> | undefined> {
-  const readKey = `${sessionId}\0${path}`
-  let busyRetries = 0
-  let lastResult: RpcResult<ProjectFile> | undefined
-
-  for (let step = 0; step < 32; step += 1) {
-    if (isCancelled()) return undefined
-    if (activeFileRead && activeFileRead.key === readKey && !activeFileRead.cancelled) {
-      const shared = activeFileRead
-      shared.consumers += 1
-      let released = false
-      const release = (): void => {
-        if (released) return
-        released = true
-        shared.consumers = Math.max(0, shared.consumers - 1)
-        if (shared.consumers === 0) {
-          queueMicrotask(() => {
-            if (shared.consumers === 0 && activeFileRead === shared) {
-              shared.cancelled = true
-              void window.pact.cancelProjectPreviewRead?.(shared.requestId)?.catch(() => undefined)
-            }
-          })
-        }
-      }
-      onRegisterRelease(release)
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- Sequential single-flight retry loop.
-        const res = await shared.promise
-        lastResult = res
-        if (isCancelled()) return undefined
-        if (
-          !res.ok &&
-          res.error.code === 'RUNTIME_UNAVAILABLE' &&
-          busyRetries < FILE_BUSY_RETRY_DELAYS_MS.length
-        ) {
-          const delayMs = FILE_BUSY_RETRY_DELAYS_MS[busyRetries]!
-          busyRetries += 1
-          // oxlint-disable-next-line no-await-in-loop -- Bounded short retry for transient cross-panel slot contention.
-          await new Promise((resolve) => window.setTimeout(resolve, delayMs))
-          continue
-        }
-        return res
-      } finally {
-        release()
-      }
-    }
-
-    if (activeFileRead && (activeFileRead.key !== readKey || activeFileRead.cancelled)) {
-      const prev = activeFileRead
-      prev.cancelled = true
-      void window.pact.cancelProjectPreviewRead?.(prev.requestId)?.catch(() => undefined)
-      // oxlint-disable-next-line no-await-in-loop -- Wait for superseded/cancelled Utility 1-slot read to release before dispatching.
-      await prev.promise.catch(() => undefined)
-      continue
-    }
-
-    const requestId = crypto.randomUUID()
-    const rawPromise = window.pact.readProjectFile({
-      sessionId,
-      path,
-      allowBinaryFallback: true,
-      requestId,
-    })
-    const entry: InFlightFileRead = {
-      key: readKey,
-      requestId,
-      promise: rawPromise,
-      consumers: 1,
-      cancelled: false,
-    }
-    activeFileRead = entry
-    const clearActive = (): void => {
-      if (activeFileRead === entry) activeFileRead = null
-    }
-    void rawPromise.then(clearActive, clearActive)
-
-    let released = false
-    const release = (): void => {
-      if (released) return
-      released = true
-      entry.consumers = Math.max(0, entry.consumers - 1)
-      if (entry.consumers === 0) {
-        queueMicrotask(() => {
-          if (entry.consumers === 0 && activeFileRead === entry) {
-            entry.cancelled = true
-            void window.pact.cancelProjectPreviewRead?.(entry.requestId)?.catch(() => undefined)
-          }
-        })
-      }
-    }
-    onRegisterRelease(release)
-    try {
-      // oxlint-disable-next-line no-await-in-loop -- Sequential single-flight retry loop.
-      const res = await rawPromise
-      lastResult = res
-      if (isCancelled()) return undefined
-      if (
-        !res.ok &&
-        res.error.code === 'RUNTIME_UNAVAILABLE' &&
-        busyRetries < FILE_BUSY_RETRY_DELAYS_MS.length
-      ) {
-        const delayMs = FILE_BUSY_RETRY_DELAYS_MS[busyRetries]!
-        busyRetries += 1
-        // oxlint-disable-next-line no-await-in-loop -- Bounded short retry for transient cross-panel slot contention.
-        await new Promise((resolve) => window.setTimeout(resolve, delayMs))
-        continue
-      }
-      return res
-    } finally {
-      release()
-    }
-  }
-  return isCancelled() ? undefined : lastResult
-}
 
 function baseNameOf(path: string): string {
   return path.split('/').at(-1) ?? path
@@ -425,7 +261,9 @@ export function CodeReviewWorkbench({
   onToast,
 }: CodeReviewWorkbenchProps): React.JSX.Element {
   const { t } = useI18n()
+  const hostKey = useWorkspaceHostKey()
   const isRemoteHost = useIsRemoteHost()
+  const offlineBlocked = Boolean(workbench.remoteDisconnected)
   const rootRef = useRef<HTMLDivElement>(null)
   const explorerToggleRef = useRef<HTMLButtonElement>(null)
   const explorerDrawerRef = useRef<HTMLDialogElement>(null)
@@ -433,6 +271,17 @@ export function CodeReviewWorkbench({
   const explorerPanelRef = usePanelRef()
   const symbolJumpSeqRef = useRef(0)
   const composerOpenNonceRef = useRef(0)
+  const mountedRef = useRef(true)
+  const activePathRef = useRef(workbench.activePath)
+  useLayoutEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  useLayoutEffect(() => {
+    activePathRef.current = workbench.activePath
+  }, [workbench.activePath])
 
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(isNarrowWorkbenchViewport)
   const [explorerOpen, setExplorerOpen] = useState<boolean>(() => !isNarrowWorkbenchViewport())
@@ -593,7 +442,7 @@ export function CodeReviewWorkbench({
   const effectiveMode: 'diff' | 'file' = isChangedFile ? viewMode : 'file'
 
   // Load active file diff or full content.
-  const targetKey = `${sessionId}:${workbench.scope}:${effectiveMode}:${activePath ?? ''}`
+  const targetKey = `${hostKey}:${sessionId}:${workbench.scope}:${effectiveMode}:${activePath ?? ''}`
   const contentKey = `${targetKey}:${activeChangedFile?.kind ?? ''}:${workbench.refreshNonce}:${fileRetryNonce}`
   const contentKeyRef = useRef(contentKey)
   const symbolPopover =
@@ -604,8 +453,13 @@ export function CodeReviewWorkbench({
   const [fileState, setFileState] = useState<ActiveFileContentState>({
     key: '',
   })
+  const settledFileKeyRef = useRef('')
+  useLayoutEffect(() => {
+    settledFileKeyRef.current = fileState.error ? '' : fileState.key
+  }, [fileState])
   const [retainedFileState, setRetainedFileState] = useState<
     | {
+        readonly hostKey: string
         readonly sessionId: string
         readonly scope: CodeReviewWorkbenchState['scope']
         readonly mode: 'diff' | 'file'
@@ -616,7 +470,7 @@ export function CodeReviewWorkbench({
   >(undefined)
 
   useEffect(() => {
-    if (!activePath) {
+    if (!activePath || offlineBlocked || settledFileKeyRef.current === contentKey) {
       return undefined
     }
     let cancelled = false
@@ -638,7 +492,7 @@ export function CodeReviewWorkbench({
                 value: makeEmptySidePreview(sessionId, activePath, 'after'),
               })
             }
-            const sideKey = `${sessionId}:${workbench.scope}:${activePath}:${side}:${workbench.refreshNonce}:${fileRetryNonce}`
+            const sideKey = `${hostKey}:${sessionId}:${workbench.scope}:${activePath}:${side}:${workbench.refreshNonce}:${fileRetryNonce}`
             return readDiffSideCoalesced(sideKey, () =>
               workbench.scope === 'uncommitted'
                 ? window.pact.readWorkingTreeDiffFile?.({ sessionId, path: activePath, side })
@@ -671,6 +525,7 @@ export function CodeReviewWorkbench({
           setFileState(settled)
           if (beforeRes.value.status === 'available' && afterRes.value.status === 'available') {
             setRetainedFileState({
+              hostKey,
               sessionId,
               scope: workbench.scope,
               mode: 'diff',
@@ -684,6 +539,7 @@ export function CodeReviewWorkbench({
         }
 
         const fileRes = await readProjectFileSerialized(
+          hostKey,
           sessionId,
           activePath,
           () => cancelled,
@@ -721,6 +577,7 @@ export function CodeReviewWorkbench({
         setFileState(settled)
         if (!fileRes.value.binaryFallback) {
           setRetainedFileState({
+            hostKey,
             sessionId,
             scope: workbench.scope,
             mode: 'file',
@@ -754,23 +611,26 @@ export function CodeReviewWorkbench({
     contentKey,
     effectiveMode,
     fileRetryNonce,
+    hostKey,
+    offlineBlocked,
     sessionId,
     t,
     workbench.refreshNonce,
     workbench.scope,
   ])
 
-  const fileLoading = Boolean(activePath && fileState.key !== contentKey)
+  const fileLoading = Boolean(activePath && !offlineBlocked && fileState.key !== contentKey)
   const fileError = fileState.key === contentKey ? fileState.error : undefined
-  // Stale-while-revalidate: keep the mounted Monaco viewer alive while loading the next file
-  // of the same mode so switching files never unmounts Monaco or collides with a disposed editor.
+  // Keep mounted viewer alive during same-mode loads or offline for the matching file only.
   const usableRetained =
-    fileLoading &&
+    fileState.key !== contentKey &&
     !fileError &&
     retainedFileState &&
+    retainedFileState.hostKey === hostKey &&
     retainedFileState.sessionId === sessionId &&
     retainedFileState.scope === workbench.scope &&
     retainedFileState.mode === effectiveMode &&
+    (!offlineBlocked || retainedFileState.path === activePath) &&
     !retainedFileState.state.fullFile?.binaryFallback
       ? retainedFileState
       : undefined
@@ -779,6 +639,9 @@ export function CodeReviewWorkbench({
   const displayedPath = usableRetained ? usableRetained.path : activePath
   const isRetainedLoading = Boolean(usableRetained && usableRetained.path !== activePath)
   const showInitialLoading = fileLoading && !usableRetained
+  const offlineFileMissing = Boolean(
+    offlineBlocked && activePath && fileState.key !== contentKey && !usableRetained,
+  )
 
   const beforeContent =
     activeDisplayState?.beforePreview?.status === 'available'
@@ -825,7 +688,11 @@ export function CodeReviewWorkbench({
             : (activeChangedFile?.after.hash ?? null)
         : (activeChangedFile?.after.hash ?? null)
   const binaryFallbackFile =
-    effectiveMode === 'file' && !fileLoading && !fileError && fileState.fullFile?.binaryFallback
+    effectiveMode === 'file' &&
+    fileState.key === contentKey &&
+    !fileLoading &&
+    !fileError &&
+    fileState.fullFile?.binaryFallback
       ? fileState.fullFile
       : undefined
 
@@ -931,7 +798,7 @@ export function CodeReviewWorkbench({
   const isFileAccepted =
     (isWholeFileAccepted && !hasPendingHunkException) ||
     (hunks.length > 0 && acceptedHunkCount === hunks.length)
-  const rejectDisabledForFile = activeChangedFile?.kind === 'renamed'
+  const rejectDisabledForFile = activeChangedFile?.kind === 'renamed' || offlineBlocked
 
   const currentHunkIndex =
     diffHunkState.key === displayedRevisionKey ? diffHunkState.state.currentIndex : -1
@@ -946,6 +813,7 @@ export function CodeReviewWorkbench({
   const viewerMounted = Boolean(
     activePath &&
     !showInitialLoading &&
+    !offlineFileMissing &&
     !fileError &&
     !diffPreviewUnavailable &&
     !binaryFallbackFile,
@@ -967,6 +835,7 @@ export function CodeReviewWorkbench({
   const canCommentActiveFile =
     Boolean(activePath) &&
     !recoveryBlocked &&
+    !offlineBlocked &&
     activeChangedFile?.kind !== 'deleted' &&
     Boolean(afterContentHash) &&
     !fileLoading &&
@@ -1038,16 +907,26 @@ export function CodeReviewWorkbench({
 
   const handleSaveInlineComment = useCallback(
     async (body: string): Promise<void> => {
-      if (!inlineComposer || !activePath || !afterContentHash || recoveryBlocked) return
+      if (
+        !inlineComposer ||
+        !activePath ||
+        !afterContentHash ||
+        recoveryBlocked ||
+        offlineBlocked
+      ) {
+        return
+      }
       const submittedNonce = inlineComposer.openNonce
+      const startPath = activePath
+      const startTargetKey = targetKey
       if (
         inlineComposer.sourceContentHash &&
         inlineComposer.sourceContentHash !== afterContentHash
       ) {
         setInlineComposerState((prev) =>
-          prev?.key === targetKey && prev.composer.openNonce === submittedNonce
+          prev?.key === startTargetKey && prev.composer.openNonce === submittedNonce
             ? {
-                key: targetKey,
+                key: startTargetKey,
                 composer: {
                   ...prev.composer,
                   submitting: false,
@@ -1119,30 +998,32 @@ export function CodeReviewWorkbench({
           }
         : anchorResult.anchor
       const outcome = await onCreateFileComment(anchorWithTrail, body)
+      if (!mountedRef.current) return
       if (outcome === true || typeof outcome === 'string') {
-        // Only close the composer if it is still the same instance with unchanged draft text.
         setInlineComposerState((prev) => {
           if (!prev) return undefined
           if (
-            prev.key === targetKey &&
+            prev.key === startTargetKey &&
             prev.composer.openNonce === submittedNonce &&
             prev.composer.draftBody === submittedDraftBody
           ) {
             return undefined
           }
-          if (prev.key === targetKey && prev.composer.openNonce === submittedNonce) {
-            return { key: targetKey, composer: { ...prev.composer, submitting: false } }
+          if (prev.key === startTargetKey && prev.composer.openNonce === submittedNonce) {
+            return { key: startTargetKey, composer: { ...prev.composer, submitting: false } }
           }
           return prev
         })
-        workbench.openFile(activePath, { pin: false, transient: false, pushHistory: false })
+        if (activePathRef.current === startPath) {
+          workbench.openFile(startPath, { pin: false, transient: false, pushHistory: false })
+        }
         return
       }
       const isConflict = typeof outcome === 'object' && outcome !== null && 'conflict' in outcome
       setInlineComposerState((prev) =>
-        prev?.key === targetKey && prev.composer.openNonce === submittedNonce
+        prev?.key === startTargetKey && prev.composer.openNonce === submittedNonce
           ? {
-              key: targetKey,
+              key: startTargetKey,
               composer: {
                 ...prev.composer,
                 submitting: false,
@@ -1159,6 +1040,7 @@ export function CodeReviewWorkbench({
       afterContent,
       afterContentHash,
       inlineComposer,
+      offlineBlocked,
       onCreateFileComment,
       recoveryBlocked,
       t,
@@ -1295,7 +1177,7 @@ export function CodeReviewWorkbench({
 
   const handleAcceptHunk = useCallback(
     async (hunk: NormalizedDiffHunk): Promise<void> => {
-      if (!activePath || fileLoading || workbench.rejecting) return
+      if (!activePath || fileLoading || workbench.rejecting || offlineBlocked) return
       const hunkIsAccepted = isHunkAccepted(hunk)
       const baseHash =
         activeChangedFile?.kind === 'added'
@@ -1339,13 +1221,14 @@ export function CodeReviewWorkbench({
       hunks,
       isHunkAccepted,
       isWholeFileAccepted,
+      offlineBlocked,
       workbench,
     ],
   )
 
   const handleRejectHunk = useCallback(
     async (hunk: NormalizedDiffHunk): Promise<void> => {
-      if (!activePath || !workbench.scopeKey || fileLoading) return
+      if (!activePath || !workbench.scopeKey || fileLoading || offlineBlocked) return
       const isWholeFileKind =
         activeChangedFile?.kind === 'added' || activeChangedFile?.kind === 'deleted'
       await workbench.rejectChange({
@@ -1382,13 +1265,16 @@ export function CodeReviewWorkbench({
       afterContentHash,
       beforeContentHash,
       fileLoading,
+      offlineBlocked,
       sessionId,
       workbench,
     ],
   )
 
   const handleAcceptFile = useCallback(async (): Promise<void> => {
-    if (!activePath || !activeChangedFile || fileLoading || workbench.rejecting) return
+    if (!activePath || !activeChangedFile || fileLoading || workbench.rejecting || offlineBlocked) {
+      return
+    }
     const nextDecision = isFileAccepted ? 'pending' : 'accepted'
     // Single `__file__` row — never fan out O(hunks) rows on whole-file Accept (B10).
     const ok = await workbench.setHunkDecision({
@@ -1433,13 +1319,16 @@ export function CodeReviewWorkbench({
     beforeContentHash,
     fileLoading,
     isFileAccepted,
+    offlineBlocked,
     onToast,
     t,
     workbench,
   ])
 
   const handleRejectFile = useCallback(async (): Promise<void> => {
-    if (!activePath || !activeChangedFile || !workbench.scopeKey || fileLoading) return
+    if (!activePath || !activeChangedFile || !workbench.scopeKey || fileLoading || offlineBlocked) {
+      return
+    }
     await workbench.rejectChange({
       sessionId,
       scope: workbench.scope,
@@ -1468,6 +1357,7 @@ export function CodeReviewWorkbench({
     afterContentHash,
     beforeContentHash,
     fileLoading,
+    offlineBlocked,
     sessionId,
     workbench,
   ])
@@ -1562,9 +1452,10 @@ export function CodeReviewWorkbench({
 
   const handleRemoveDraftStable = useCallback(
     (id: string) => {
+      if (offlineBlocked) return
       void onRemoveCommentDraft(id)
     },
-    [onRemoveCommentDraft],
+    [offlineBlocked, onRemoveCommentDraft],
   )
 
   const handleSymbolJumpStable = useCallback(
@@ -1618,6 +1509,7 @@ export function CodeReviewWorkbench({
     const isStepStale =
       activePath === activeTrailStep.filePath &&
       !fileLoading &&
+      !offlineFileMissing &&
       Boolean(afterContentHash) &&
       afterContentHash !== activeTrailStep.contentHash
     return {
@@ -1655,6 +1547,7 @@ export function CodeReviewWorkbench({
     codeTrail,
     fileLoading,
     handleOpenLineComposer,
+    offlineFileMissing,
     onLocateChatMessage,
   ])
 
@@ -1669,13 +1562,18 @@ export function CodeReviewWorkbench({
       isChangedFile={isChangedFile}
       isRetainedLoading={isRetainedLoading}
       canComment={canCommentActiveFile}
+      acceptDisabled={offlineBlocked}
       rejecting={workbench.rejecting}
       rejectDisabledForFile={rejectDisabledForFile}
       hunks={hunks}
       activeFileDecisions={activeFileDecisions}
       isWholeFileAccepted={isWholeFileAccepted}
       activeFileDraftComments={activeFileDraftComments}
-      inlineComposer={inlineComposer}
+      inlineComposer={
+        inlineComposer
+          ? { ...inlineComposer, submitting: inlineComposer.submitting || offlineBlocked }
+          : undefined
+      }
       codeTrailOverlay={codeTrailOverlay}
       onOpenLineComposer={handleOpenLineComposer}
       onComposerDraftChange={handleComposerDraftChange}
@@ -1688,7 +1586,7 @@ export function CodeReviewWorkbench({
     />
   )
 
-  const feedbackBlocked = nativeInputBlocked || recoveryBlocked
+  const feedbackBlocked = nativeInputBlocked || recoveryBlocked || offlineBlocked
   const canSendFeedback =
     !feedbackBlocked &&
     !workbench.sendingFeedback &&
@@ -1710,7 +1608,7 @@ export function CodeReviewWorkbench({
   const isDesktopExplorerOpen = !isNarrowViewport && explorerOpen
   const explorerRailElement = (
     <CodeReviewExplorerRail
-      key={sessionId}
+      key={`${hostKey}:${sessionId}`}
       sessionId={sessionId}
       projectId={projectId}
       scopeRootLabel={projectName}
@@ -1806,8 +1704,14 @@ export function CodeReviewWorkbench({
         maxInlineHunks={MAX_INLINE_HUNK_ZONES}
         currentHunkAccepted={activeCompactHunkAccepted}
         rejecting={workbench.rejecting}
+        acceptDisabled={offlineBlocked}
         rejectDisabled={rejectDisabledForFile}
-        rejectDisabledReason={t('code_review.hunk.renamed_reject_unsupported')}
+        refreshDisabled={offlineBlocked}
+        rejectDisabledReason={
+          offlineBlocked
+            ? t('code_review.feedback.blocked_disconnected')
+            : t('code_review.hunk.renamed_reject_unsupported')
+        }
         projectId={projectId}
         sessionId={sessionId}
         worktreeId={worktreeId}
@@ -1829,6 +1733,16 @@ export function CodeReviewWorkbench({
         onNotice={onNotice}
       />
 
+      {offlineBlocked ? (
+        <output
+          data-pact-cr-disconnected-banner
+          className="flex items-center gap-2 border-b border-status-warning/30 bg-status-warning-muted/70 px-3 py-1.5 text-[11.5px] text-status-warning-foreground"
+        >
+          <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
+          <span>{t('code_review.feedback.blocked_disconnected')}</span>
+        </output>
+      ) : null}
+
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         {!activePath ? (
           <div className="grid h-full place-items-center p-8 text-center text-caption text-tertiary">
@@ -1838,14 +1752,25 @@ export function CodeReviewWorkbench({
           <div className="grid h-full place-items-center text-caption text-secondary">
             {t('file.preview.loading')}
           </div>
+        ) : offlineFileMissing ? (
+          <div
+            data-pact-cr-file-offline
+            className="grid h-full place-items-center p-8 text-center text-caption text-status-warning-foreground"
+          >
+            <div className="flex max-w-sm flex-col items-center gap-2">
+              <AlertTriangle aria-hidden="true" className="size-4" strokeWidth={1.75} />
+              <span>{t('code_review.feedback.blocked_disconnected')}</span>
+            </div>
+          </div>
         ) : fileError ? (
           <div className="grid h-full place-items-center p-8 text-center text-caption text-status-danger-foreground">
             <div className="flex max-w-sm flex-col items-center gap-3">
               <span>{fileError}</span>
               <button
                 type="button"
+                disabled={offlineBlocked}
                 data-pact-cr-file-retry
-                className="pact-pressable inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-row-hover"
+                className="pact-pressable inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-row-hover disabled:cursor-not-allowed disabled:opacity-45"
                 onClick={() => setFileRetryNonce((n) => n + 1)}
               >
                 <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
@@ -2086,7 +2011,7 @@ export function CodeReviewWorkbench({
             >
               <button
                 type="button"
-                disabled={workbench.noBaselineFallback}
+                disabled={workbench.noBaselineFallback || offlineBlocked}
                 title={
                   workbench.noBaselineFallback ? t('code_review.empty.no_baseline') : undefined
                 }
@@ -2102,8 +2027,9 @@ export function CodeReviewWorkbench({
               </button>
               <button
                 type="button"
+                disabled={offlineBlocked}
                 data-pact-cr-scope="uncommitted"
-                className={`h-6.5 shrink-0 cursor-pointer whitespace-nowrap rounded-md px-2.5 text-[11.5px] font-medium transition-colors ${
+                className={`h-6.5 shrink-0 cursor-pointer whitespace-nowrap rounded-md px-2.5 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                   workbench.scope === 'uncommitted'
                     ? 'bg-surface-raised text-primary shadow-xs'
                     : 'text-secondary hover:text-primary'
@@ -2218,9 +2144,11 @@ export function CodeReviewWorkbench({
                           strokeWidth={1.75}
                         />
                         <p className="leading-relaxed">
-                          {nativeInputBlocked
-                            ? t('code_review.feedback.blocked_native_input')
-                            : t('code_review.feedback.blocked_recovery')}
+                          {offlineBlocked
+                            ? t('code_review.feedback.blocked_disconnected')
+                            : nativeInputBlocked
+                              ? t('code_review.feedback.blocked_native_input')
+                              : t('code_review.feedback.blocked_recovery')}
                         </p>
                       </div>
                       <button
@@ -2410,6 +2338,7 @@ export function CodeReviewWorkbench({
         targetPath={workbench.pendingOverlapReject?.request.path}
         comments={workbench.pendingOverlapReject?.comments}
         busy={workbench.rejecting}
+        confirmDisabled={offlineBlocked}
         onConfirm={() => void workbench.confirmOverlapReject()}
         onCancel={workbench.cancelOverlapReject}
       />

@@ -7,6 +7,7 @@ import {
   hasWindowsReservedDeviceSegment,
   isRemoteSensitivePath,
   isUncOrDevicePath,
+  validateRemoteWorkspaceRelativePath,
 } from '@pact/contracts'
 import {
   directoryFileOperationInputSchema,
@@ -767,6 +768,7 @@ async function listCurrentDirectory(
     throw new DirectoryFileError('CANCELLED', 'Directory listing timed out.')
   }
   const collected: Array<{ name: string; kind: 'directory' | 'file'; size?: number }> = []
+  const prefix = input.directories.length ? input.directories.join('/') + '/' : ''
   for (const dirent of rawEntries) {
     const name = dirent.name
     if (!name || name === '.' || name === '..' || name.includes('\0') || name.includes('/')) {
@@ -774,6 +776,15 @@ async function listCurrentDirectory(
     }
     if (name.toLowerCase() === '.git' || PACT_INTERNAL_SQLITE_FILE_RE.test(name)) {
       continue
+    }
+    // The final name of a page is also its cursor.
+    if (input.remoteRestricted) {
+      const path = prefix + name
+      if (
+        !validateRemoteWorkspaceRelativePath(path).ok ||
+        (input.repoPrefix && !validateRemoteWorkspaceRelativePath(input.repoPrefix + path).ok)
+      )
+        continue
     }
     if (dirent.isSymbolicLink()) continue
     if (dirent.isDirectory()) {

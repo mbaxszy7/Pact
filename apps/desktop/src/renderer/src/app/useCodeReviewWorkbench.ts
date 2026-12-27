@@ -1,13 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import {
   WORKSPACE_CHANGE_FILES,
   type AnchoredComment,
+  type CodeReviewDecisionsListResult,
   type ConversationMessageRoute,
+  type ConversationPatch,
   type Project,
+  type ProjectFile,
   type RpcResult,
   type SessionDiffPage,
   type WorkingTreeDiffPage,
+  type WorkspaceChangeFilePreview,
   type WorkspaceFileChange,
   type WorkspaceHunkOverlapComment,
   type WorkspaceHunkRejectInput,
@@ -74,6 +78,7 @@ export interface CodeReviewWorkbenchState {
   readonly refreshNonce: number
   readonly rejecting: boolean
   readonly sendingFeedback: boolean
+  readonly remoteDisconnected?: boolean | undefined
   readonly pendingOverlapReject: PendingOverlapRejectState | undefined
   readonly openWorkbench: (options?: OpenCodeReviewOptions) => void
   readonly closeWorkbench: () => void
@@ -112,6 +117,11 @@ export interface CodeReviewWorkbenchState {
 }
 
 export interface UseCodeReviewWorkbenchOptions {
+  readonly activeHostKey?: string | undefined
+  readonly remoteDisconnected?: boolean | undefined
+  readonly recoveryGeneration?: number | undefined
+  readonly onCacheConversationPatch?: ((patch: ConversationPatch) => void) | undefined
+  readonly onRefreshConversation?: (() => void) | undefined
   readonly sessionId: string | undefined
   readonly projectId: string | undefined
   readonly projectKind?: Project['kind'] | undefined
@@ -126,6 +136,7 @@ export interface UseCodeReviewWorkbenchOptions {
 
 const MAX_WORKBENCH_TABS = 8
 const MAX_HISTORY_ITEMS = 64
+const MAX_LOOKED_UP_FILES = 128
 const FOCUS_REFRESH_THROTTLE_MS = 1_500
 const EMPTY_CHANGED_FILES: readonly WorkspaceFileChange[] = []
 
@@ -135,6 +146,43 @@ const inFlightWorkingTreeDiffPage1 = new Map<
   string,
   Promise<RpcResult<WorkingTreeDiffPage> | undefined>
 >()
+const inFlightListDecisions = new Map<
+  string,
+  Promise<RpcResult<CodeReviewDecisionsListResult> | undefined>
+>()
+
+function readDecisionsCoalesced(
+  key: string,
+  sessionId: string,
+  scopeKey: string,
+): Promise<RpcResult<CodeReviewDecisionsListResult> | undefined> {
+  const existing = inFlightListDecisions.get(key)
+  if (existing) return existing
+  const promise = Promise.resolve(
+    window.pact.listCodeReviewDecisions?.({ sessionId, scopeKey }),
+  ).finally(() => {
+    if (inFlightListDecisions.get(key) === promise) inFlightListDecisions.delete(key)
+  })
+  inFlightListDecisions.set(key, promise)
+  return promise
+}
+
+function capLookedUpMap(
+  prev: ReadonlyMap<string, WorkspaceFileChange>,
+  entry: WorkspaceFileChange,
+): { readonly map: Map<string, WorkspaceFileChange>; readonly evicted: string[] } {
+  const next = new Map(prev)
+  const evicted: string[] = []
+  next.delete(entry.path)
+  next.set(entry.path, entry)
+  while (next.size > MAX_LOOKED_UP_FILES) {
+    const oldest = next.keys().next().value
+    if (oldest === undefined) break
+    next.delete(oldest)
+    evicted.push(oldest)
+  }
+  return { map: next, evicted }
+}
 
 function readSessionDiffPage1Coalesced(
   key: string,
@@ -193,6 +241,11 @@ function deriveCompleteness(
 }
 
 export function useCodeReviewWorkbench({
+  activeHostKey,
+  remoteDisconnected = false,
+  recoveryGeneration = 0,
+  onCacheConversationPatch,
+  onRefreshConversation,
   sessionId,
   projectKind,
   worktreeId,
@@ -204,7 +257,9 @@ export function useCodeReviewWorkbench({
   onToast,
 }: UseCodeReviewWorkbenchOptions): CodeReviewWorkbenchState {
   const { t } = useI18n()
-  const [openSessionId, setOpenSessionId] = useState<string | undefined>(undefined)
+  const hostKey = activeHostKey ?? 'local'
+  const currentOwnerKey = sessionId ? `${hostKey}:${sessionId}` : undefined
+  const [openOwnerKey, setOpenOwnerKey] = useState<string | undefined>(undefined)
   const [scope, setScopeState] = useState<CodeReviewScope>('session')
   const [scopeKey, setScopeKey] = useState<string | undefined>(undefined)
   const [noBaselineFallback, setNoBaselineFallback] = useState(false)
@@ -216,7 +271,7 @@ export function useCodeReviewWorkbench({
   const [unavailableReason, setUnavailableReason] = useState<string | undefined>(undefined)
   const [unqueuedDraftCountsState, setUnqueuedDraftCountsState] = useState<
     | {
-        readonly sessionId: string
+        readonly ownerKey: string
         readonly commentsRevision: number
         readonly counts: CodeReviewUnqueuedDraftCounts
       }
@@ -256,27 +311,82 @@ export function useCodeReviewWorkbench({
   const [refreshNonce, setRefreshNonce] = useState(0)
   const [rejecting, setRejecting] = useState(false)
   const [sendingFeedback, setSendingFeedback] = useState(false)
+  const [trackedOwnerKey, setTrackedOwnerKey] = useState(currentOwnerKey)
+  const [awaitingRecovery, setAwaitingRecovery] = useState<
+    { readonly hostKey: string; readonly fromGeneration: number } | undefined
+  >(undefined)
   const [pendingOverlapReject, setPendingOverlapReject] = useState<
     PendingOverlapRejectState | undefined
   >(undefined)
 
+  if (trackedOwnerKey !== currentOwnerKey) {
+    setTrackedOwnerKey(currentOwnerKey)
+    setRejecting(false)
+    setSendingFeedback(false)
+  }
+  if (hostKey !== 'local' && remoteDisconnected) {
+    if (
+      !awaitingRecovery ||
+      awaitingRecovery.hostKey !== hostKey ||
+      awaitingRecovery.fromGeneration !== recoveryGeneration
+    ) {
+      setAwaitingRecovery({ hostKey, fromGeneration: recoveryGeneration })
+    }
+  } else if (
+    awaitingRecovery &&
+    (hostKey === 'local' ||
+      awaitingRecovery.hostKey !== hostKey ||
+      awaitingRecovery.fromGeneration !== recoveryGeneration)
+  ) {
+    setAwaitingRecovery(undefined)
+  }
+  const effectivelyDisconnected = Boolean(
+    remoteDisconnected ||
+    (hostKey !== 'local' &&
+      awaitingRecovery &&
+      awaitingRecovery.hostKey === hostKey &&
+      awaitingRecovery.fromGeneration === recoveryGeneration),
+  )
+
   const navNonceRef = useRef(0)
   const loadEpochRef = useRef(0)
+  const pagingEpochRef = useRef(0)
   const draftCountsEpochRef = useRef(0)
+  const rejectOpIdRef = useRef(0)
+  const feedbackOpIdRef = useRef(0)
   const commentsRevisionRef = useRef(commentsRevision)
   useEffect(() => {
     commentsRevisionRef.current = commentsRevision
   }, [commentsRevision])
   const activeIdentityRef = useRef('')
   const activePathRef = useRef<string | undefined>(undefined)
+  const activeSnapshotIdRef = useRef<string | undefined>(undefined)
+  const loadKeyRef = useRef('')
+  const loadedKeyRef = useRef('')
+  const scopeKeyRef = useRef<string | undefined>(undefined)
+  const checkedLookupPathsRef = useRef<{ key: string; paths: Set<string> }>({
+    key: '',
+    paths: new Set(),
+  })
+  const settledDraftCountsKeyRef = useRef('')
   const fallbackRefreshNonceRef = useRef<number | null>(null)
   const pendingInitialPathRef = useRef<
     { path?: string | undefined; line?: number | undefined } | undefined
   >(undefined)
-  const lastWorkspaceTokenRef = useRef<{ sessionId: string; token: string } | undefined>(undefined)
+  const lastWorkspaceTokenRef = useRef<{ ownerKey: string; token: string } | undefined>(undefined)
   const lastFocusRefreshAtRef = useRef(0)
+  const hostKeyRef = useRef(hostKey)
+  const sessionIdRef = useRef(sessionId)
+  const ownerKeyRef = useRef(currentOwnerKey)
+  const remoteDisconnectedRef = useRef(effectivelyDisconnected)
   const rejectingRef = useRef(rejecting)
   const sendingFeedbackRef = useRef(sendingFeedback)
+  useLayoutEffect(() => {
+    hostKeyRef.current = hostKey
+    sessionIdRef.current = sessionId
+    ownerKeyRef.current = currentOwnerKey
+    remoteDisconnectedRef.current = effectivelyDisconnected
+  }, [currentOwnerKey, effectivelyDisconnected, hostKey, sessionId])
   useEffect(() => {
     rejectingRef.current = rejecting
   }, [rejecting])
@@ -284,12 +394,17 @@ export function useCodeReviewWorkbench({
     sendingFeedbackRef.current = sendingFeedback
   }, [sendingFeedback])
 
-  const open = Boolean(enabled && sessionId && openSessionId === sessionId)
+  const open = Boolean(enabled && currentOwnerKey && openOwnerKey === currentOwnerKey)
   const isDirectoryProject = projectKind === 'directory'
-  const workspaceIdentity = `${sessionId ?? ''}:${worktreeId ?? ''}`
-  const loadKey = `${workspaceIdentity}:${scope}:${refreshNonce}`
+  const effectiveRefreshNonce = refreshNonce + recoveryGeneration
+  const workspaceIdentity = `${hostKey}:${sessionId ?? ''}:${worktreeId ?? ''}`
+  const loadKey = `${workspaceIdentity}:${scope}:${effectiveRefreshNonce}`
   const changedLoading = Boolean(
-    open && sessionId && !isDirectoryProject && loadedState.key !== loadKey,
+    open &&
+    sessionId &&
+    !isDirectoryProject &&
+    !effectivelyDisconnected &&
+    loadedState.key !== loadKey,
   )
   const changedError = isDirectoryProject
     ? undefined
@@ -314,13 +429,14 @@ export function useCodeReviewWorkbench({
     !changedError,
   )
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     activeIdentityRef.current = `${workspaceIdentity}:${scope}:${scopeKey ?? ''}`
-  }, [scope, scopeKey, workspaceIdentity])
-
-  useEffect(() => {
     activePathRef.current = activePath
-  }, [activePath])
+    activeSnapshotIdRef.current = activeSnapshotId
+    loadKeyRef.current = loadKey
+    loadedKeyRef.current = loadedState.error ? '' : loadedState.key
+    scopeKeyRef.current = scopeKey
+  }, [activePath, activeSnapshotId, loadKey, loadedState, scope, scopeKey, workspaceIdentity])
 
   const openFile = useCallback(
     (
@@ -426,9 +542,15 @@ export function useCodeReviewWorkbench({
 
   const openWorkbench = useCallback(
     (options?: OpenCodeReviewOptions) => {
-      if (!enabled || !sessionId) return
-      if (openSessionId !== sessionId) {
+      if (!enabled || !currentOwnerKey) return
+      if (effectivelyDisconnected && openOwnerKey !== currentOwnerKey) return
+      if (openOwnerKey !== currentOwnerKey) {
         loadEpochRef.current += 1
+        pagingEpochRef.current += 1
+        rejectOpIdRef.current += 1
+        feedbackOpIdRef.current += 1
+        setRejecting(false)
+        setSendingFeedback(false)
         setChangedFiles([])
         setLookedUpFilesByPath(new Map())
         setCompleteness('complete')
@@ -448,8 +570,13 @@ export function useCodeReviewWorkbench({
         fallbackRefreshNonceRef.current = null
         setScopeState(options?.initialScope ?? 'session')
         setLoadedState({ key: '' })
-      } else if (options?.initialScope && options.initialScope !== scope) {
+      } else if (
+        !effectivelyDisconnected &&
+        options?.initialScope &&
+        options.initialScope !== scope
+      ) {
         loadEpochRef.current += 1
+        pagingEpochRef.current += 1
         setChangedFiles([])
         setLookedUpFilesByPath(new Map())
         setScopeKey(undefined)
@@ -461,8 +588,10 @@ export function useCodeReviewWorkbench({
         options?.initialPath !== undefined
           ? { path: options.initialPath, line: options.initialLine }
           : undefined
-      setOpenSessionId(sessionId)
-      setRefreshNonce((n) => n + 1)
+      setOpenOwnerKey(currentOwnerKey)
+      if (!effectivelyDisconnected) {
+        setRefreshNonce((n) => n + 1)
+      }
       if (options?.initialPath) {
         openFile(options.initialPath, {
           line: options.initialLine,
@@ -471,20 +600,26 @@ export function useCodeReviewWorkbench({
         })
       }
     },
-    [enabled, openFile, openSessionId, scope, sessionId],
+    [currentOwnerKey, effectivelyDisconnected, enabled, openFile, openOwnerKey, scope],
   )
 
   const closeWorkbench = useCallback(() => {
     loadEpochRef.current += 1
+    pagingEpochRef.current += 1
     navNonceRef.current += 1
-    setOpenSessionId(undefined)
+    rejectOpIdRef.current += 1
+    feedbackOpIdRef.current += 1
+    setRejecting(false)
+    setSendingFeedback(false)
+    setOpenOwnerKey(undefined)
     setPendingOverlapReject(undefined)
   }, [])
 
   const setScope = useCallback(
     (nextScope: CodeReviewScope) => {
-      if (nextScope === scope) return
+      if (effectivelyDisconnected || nextScope === scope) return
       loadEpochRef.current += 1
+      pagingEpochRef.current += 1
       navNonceRef.current += 1
       setScopeState(nextScope)
       setScopeKey(undefined)
@@ -503,30 +638,42 @@ export function useCodeReviewWorkbench({
       }
       setRefreshNonce((n) => n + 1)
     },
-    [scope],
+    [effectivelyDisconnected, scope],
   )
 
   const refresh = useCallback(() => {
+    if (effectivelyDisconnected) return
     setRefreshNonce((n) => n + 1)
-  }, [])
+  }, [effectivelyDisconnected])
+
+  // Derive visibility from the active owner so stale overlap modals vanish synchronously on host/session switch.
+  const visiblePendingOverlapReject =
+    pendingOverlapReject && currentOwnerKey && openOwnerKey === currentOwnerKey
+      ? pendingOverlapReject
+      : undefined
 
   // Auto-refresh quietly when Pact internal session mutations (Agent runs, Undo, Checkpoint restore, Worktree) settle.
   useEffect(() => {
-    if (!open || !enabled || !sessionId || workspaceChangeToken === undefined) {
+    if (!open || !enabled || !currentOwnerKey || workspaceChangeToken === undefined) {
       lastWorkspaceTokenRef.current = undefined
       return
     }
     const prev = lastWorkspaceTokenRef.current
-    lastWorkspaceTokenRef.current = { sessionId, token: workspaceChangeToken }
-    if (prev && prev.sessionId === sessionId && prev.token !== workspaceChangeToken) {
+    lastWorkspaceTokenRef.current = { ownerKey: currentOwnerKey, token: workspaceChangeToken }
+    if (
+      !effectivelyDisconnected &&
+      prev &&
+      prev.ownerKey === currentOwnerKey &&
+      prev.token !== workspaceChangeToken
+    ) {
       setRefreshNonce((n) => n + 1)
     }
-  }, [enabled, open, sessionId, workspaceChangeToken])
+  }, [currentOwnerKey, effectivelyDisconnected, enabled, open, workspaceChangeToken])
 
   // Auto-refresh quietly on window focus / visibility restore (1.5s throttle, zero polling / zero fs.watch)
   // so edits made in external editors, terminals, or Git immediately appear when returning to Pact.
   useEffect(() => {
-    if (!open || !enabled || !sessionId) return undefined
+    if (!open || !enabled || !sessionId || effectivelyDisconnected) return undefined
     const triggerRefresh = (): void => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       if (rejectingRef.current || sendingFeedbackRef.current) return
@@ -542,14 +689,29 @@ export function useCodeReviewWorkbench({
       window.removeEventListener('focus', triggerRefresh)
       document.removeEventListener('visibilitychange', triggerRefresh)
     }
-  }, [enabled, open, sessionId])
+  }, [effectivelyDisconnected, enabled, open, sessionId])
 
-  // Load Page 1 of changed files + review decisions whenever open, sessionId, worktreeId, scope, or refreshNonce changes.
+  // Load Page 1 of changed files + review decisions whenever open, sessionId, worktreeId, scope, or effectiveRefreshNonce changes.
   useEffect(() => {
-    if (!open || !enabled || !sessionId || isDirectoryProject) return undefined
+    if (
+      !open ||
+      !enabled ||
+      !sessionId ||
+      isDirectoryProject ||
+      effectivelyDisconnected ||
+      loadedKeyRef.current === loadKey
+    ) {
+      return undefined
+    }
     const epoch = ++loadEpochRef.current
     const currentLoadKey = loadKey
+    const startOwnerKey = currentOwnerKey
+    const startHostKey = hostKey
     const requestedLookup = pendingInitialPathRef.current?.path ?? activePathRef.current
+    const isCurrentLoad = () =>
+      epoch === loadEpochRef.current &&
+      ownerKeyRef.current === startOwnerKey &&
+      hostKeyRef.current === startHostKey
 
     const load = async (): Promise<void> => {
       try {
@@ -564,11 +726,11 @@ export function useCodeReviewWorkbench({
 
         if (scope === 'session') {
           const res = await readSessionDiffPage1Coalesced(
-            `session:${workspaceIdentity}:${refreshNonce}:${requestedLookup ?? ''}`,
+            `session:${workspaceIdentity}:${effectiveRefreshNonce}:${requestedLookup ?? ''}`,
             sessionId,
             requestedLookup,
           )
-          if (epoch !== loadEpochRef.current) return
+          if (!isCurrentLoad()) return
           if (res && !res.ok) throw new Error(res.error.message)
           if (res?.value.baselineCheckpointId) {
             resolvedKey = `baseline:${res.value.baselineCheckpointId}`
@@ -582,7 +744,7 @@ export function useCodeReviewWorkbench({
             setNoBaselineFallback(false)
             fallbackRefreshNonceRef.current = null
           } else {
-            fallbackRefreshNonceRef.current = refreshNonce
+            fallbackRefreshNonceRef.current = effectiveRefreshNonce
             setNoBaselineFallback(true)
             setScopeState('uncommitted')
             return
@@ -590,21 +752,21 @@ export function useCodeReviewWorkbench({
         } else {
           const shouldReprobeBaseline =
             fallbackRefreshNonceRef.current !== null &&
-            fallbackRefreshNonceRef.current !== refreshNonce
+            fallbackRefreshNonceRef.current !== effectiveRefreshNonce
           const [wtRes, baselineProbe] = await Promise.all([
             readWorkingTreeDiffPage1Coalesced(
-              `uncommitted:${workspaceIdentity}:${refreshNonce}:${requestedLookup ?? ''}`,
+              `uncommitted:${workspaceIdentity}:${effectiveRefreshNonce}:${requestedLookup ?? ''}`,
               sessionId,
               requestedLookup,
             ),
             shouldReprobeBaseline
               ? readSessionDiffPage1Coalesced(
-                  `probe:${workspaceIdentity}:${refreshNonce}`,
+                  `probe:${workspaceIdentity}:${effectiveRefreshNonce}`,
                   sessionId,
                 )
               : Promise.resolve(undefined),
           ])
-          if (epoch !== loadEpochRef.current) return
+          if (!isCurrentLoad()) return
           if (wtRes && !wtRes.ok) throw new Error(wtRes.error.message)
           if (baselineProbe?.ok && baselineProbe.value.baselineCheckpointId) {
             setNoBaselineFallback(false)
@@ -620,7 +782,7 @@ export function useCodeReviewWorkbench({
           resolvedLookedUp = wtRes?.value.lookedUpFile
         }
 
-        if (epoch !== loadEpochRef.current) return
+        if (!isCurrentLoad()) return
         setScopeKey(resolvedKey)
         setChangedFiles(collectedFiles)
         setLookedUpFilesByPath(() => {
@@ -628,6 +790,12 @@ export function useCodeReviewWorkbench({
           if (resolvedLookedUp) next.set(resolvedLookedUp.path, resolvedLookedUp)
           return next
         })
+        if (requestedLookup && resolvedLookedUp === null) {
+          checkedLookupPathsRef.current = {
+            key: currentLoadKey,
+            paths: new Set([requestedLookup]),
+          }
+        }
         setCompleteness(resolvedCompleteness)
         setUnavailableReason(resolvedUnavailable)
         setTotalChangedCount(Math.max(totalCount, collectedFiles.length))
@@ -640,16 +808,22 @@ export function useCodeReviewWorkbench({
 
         if (resolvedKey && window.pact.listCodeReviewDecisions) {
           const requestedCommentsRev = commentsRevisionRef.current
-          const decRes = await window.pact.listCodeReviewDecisions({
+          const decRes = await readDecisionsCoalesced(
+            `${startHostKey}:${sessionId}:${resolvedKey}:${requestedCommentsRev}:${effectiveRefreshNonce}`,
             sessionId,
-            scopeKey: resolvedKey,
-          })
-          if (epoch !== loadEpochRef.current) return
-          if (decRes.ok) {
+            resolvedKey,
+          )
+          if (!isCurrentLoad()) return
+          if (decRes?.ok) {
             setDecisions(decRes.value.decisions)
-            if (decRes.value.unqueuedDraftCounts) {
+            if (
+              decRes.value.unqueuedDraftCounts &&
+              startOwnerKey &&
+              requestedCommentsRev === commentsRevisionRef.current
+            ) {
+              settledDraftCountsKeyRef.current = `${startOwnerKey}:${resolvedKey}:${requestedCommentsRev}:0`
               setUnqueuedDraftCountsState({
-                sessionId,
+                ownerKey: startOwnerKey,
                 commentsRevision: requestedCommentsRev,
                 counts: decRes.value.unqueuedDraftCounts,
               })
@@ -679,11 +853,11 @@ export function useCodeReviewWorkbench({
             return firstPath
           })
         }
-        if (epoch === loadEpochRef.current) {
+        if (isCurrentLoad()) {
           setLoadedState({ key: currentLoadKey })
         }
       } catch (error) {
-        if (epoch !== loadEpochRef.current) return
+        if (!isCurrentLoad()) return
         setPagingState({ key: currentLoadKey, nextPath: null, snapshotId: undefined })
         setLoadedState({
           key: currentLoadKey,
@@ -693,13 +867,18 @@ export function useCodeReviewWorkbench({
     }
 
     void load()
-    return undefined
+    return () => {
+      loadEpochRef.current += 1
+    }
   }, [
+    currentOwnerKey,
+    effectiveRefreshNonce,
+    effectivelyDisconnected,
     enabled,
+    hostKey,
     isDirectoryProject,
     loadKey,
     open,
-    refreshNonce,
     scope,
     sessionId,
     t,
@@ -709,28 +888,46 @@ export function useCodeReviewWorkbench({
   // Re-sync authoritative unqueued draft counts whenever commentsRevision advances while open (B6),
   // including non-Git directory projects via a SQLite-only scope key without triggering any Git diff RPC.
   const effectiveDraftCountsScopeKey = isDirectoryProject ? 'uncommitted:unborn' : scopeKey
+  const draftCountsRefreshKey = isDirectoryProject ? effectiveRefreshNonce : 0
   useEffect(() => {
+    if (!open || !enabled || !sessionId || !currentOwnerKey) {
+      settledDraftCountsKeyRef.current = ''
+      return undefined
+    }
     if (
-      !open ||
-      !enabled ||
-      !sessionId ||
+      effectivelyDisconnected ||
       !effectiveDraftCountsScopeKey ||
       !window.pact.listCodeReviewDecisions
     ) {
       return undefined
     }
+    const requestKey = `${currentOwnerKey}:${effectiveDraftCountsScopeKey}:${commentsRevision}:${draftCountsRefreshKey}`
+    if (settledDraftCountsKeyRef.current === requestKey) {
+      return undefined
+    }
     const epoch = ++draftCountsEpochRef.current
+    const startOwnerKey = currentOwnerKey
+    const startHostKey = hostKey
     const targetRev = commentsRevision
     void (async () => {
       try {
-        const res = await window.pact.listCodeReviewDecisions?.({
+        const res = await readDecisionsCoalesced(
+          `${startHostKey}:${sessionId}:${effectiveDraftCountsScopeKey}:${targetRev}:${draftCountsRefreshKey}`,
           sessionId,
-          scopeKey: effectiveDraftCountsScopeKey,
-        })
-        if (epoch !== draftCountsEpochRef.current) return
+          effectiveDraftCountsScopeKey,
+        )
+        if (
+          epoch !== draftCountsEpochRef.current ||
+          ownerKeyRef.current !== startOwnerKey ||
+          hostKeyRef.current !== startHostKey ||
+          targetRev !== commentsRevisionRef.current
+        ) {
+          return
+        }
         if (res?.ok && res.value.unqueuedDraftCounts) {
+          settledDraftCountsKeyRef.current = requestKey
           setUnqueuedDraftCountsState({
-            sessionId,
+            ownerKey: startOwnerKey,
             commentsRevision: targetRev,
             counts: res.value.unqueuedDraftCounts,
           })
@@ -739,20 +936,52 @@ export function useCodeReviewWorkbench({
         // Ignore transient count sync failures; live draftComments remain available.
       }
     })()
-    return undefined
-  }, [commentsRevision, effectiveDraftCountsScopeKey, enabled, open, sessionId])
+    return () => {
+      draftCountsEpochRef.current += 1
+    }
+  }, [
+    commentsRevision,
+    currentOwnerKey,
+    draftCountsRefreshKey,
+    effectiveDraftCountsScopeKey,
+    effectivelyDisconnected,
+    enabled,
+    hostKey,
+    open,
+    sessionId,
+  ])
 
-  // On-demand single-path diff metadata lookup (B8): when opening an off-page file (e.g., #87 via Quick Open)
-  // while more changed pages exist or diff is truncated, look up its metadata from the live snapshot without loading all pages.
+  // On-demand single-path diff metadata lookup (B8): only when more changed pages exist or diff is truncated,
+  // look up metadata for an off-page file without scanning unchanged single-page complete diffs against expired snapshots.
   useEffect(() => {
-    if (!open || !enabled || !sessionId || !activePath || changedLoading) return undefined
+    if (
+      !open ||
+      !enabled ||
+      !sessionId ||
+      !activePath ||
+      changedLoading ||
+      changedError ||
+      effectivelyDisconnected
+    ) {
+      return undefined
+    }
     if (changedFiles.some((f) => f.path === activePath)) return undefined
     if (lookedUpFilesByPath.has(activePath)) return undefined
-    if (!activeSnapshotId && !hasMoreChanged && completeness !== 'truncated') return undefined
+    if (!hasMoreChanged && completeness !== 'truncated') return undefined
+
+    let checkedLookupPaths = checkedLookupPathsRef.current.paths
+    if (checkedLookupPathsRef.current.key !== loadKey) {
+      checkedLookupPaths = new Set<string>()
+      checkedLookupPathsRef.current = { key: loadKey, paths: checkedLookupPaths }
+    }
+    if (checkedLookupPaths.has(activePath)) return undefined
 
     let cancelled = false
     const targetPath = activePath
-    const snapId = activeSnapshotId
+    const snapId = activeSnapshotIdRef.current
+    const currentLoadKey = loadKey
+    const startOwnerKey = currentOwnerKey
+    const startHostKey = hostKey
     const fetchLookup = (useSnapId: string | undefined) =>
       scope === 'uncommitted'
         ? window.pact.readWorkingTreeDiff?.({
@@ -769,17 +998,128 @@ export function useCodeReviewWorkbench({
     void (async () => {
       try {
         let res = await fetchLookup(snapId)
-        // Expired snapshot CONFLICT -> retry once with fresh Page 1 + lookupPath so off-page changed files stay in Diff mode.
+        let retriedSnapshot = false
+        // Expired snapshot CONFLICT -> retry once with fresh Page 1 + lookupPath and commit atomically.
         if (!cancelled && res && !res.ok && res.error.code === 'CONFLICT' && snapId) {
+          retriedSnapshot = true
           res = await fetchLookup(undefined)
         }
-        if (cancelled || !res?.ok || !res.value.lookedUpFile) return
+        if (
+          cancelled ||
+          !res ||
+          ownerKeyRef.current !== startOwnerKey ||
+          hostKeyRef.current !== startHostKey ||
+          loadKeyRef.current !== currentLoadKey
+        ) {
+          return
+        }
+        if (!res.ok) {
+          if (retriedSnapshot) {
+            pagingEpochRef.current += 1
+            if (activeSnapshotIdRef.current === snapId) {
+              activeSnapshotIdRef.current = undefined
+            }
+            setPagingState((prev) =>
+              prev.key === currentLoadKey && prev.snapshotId === snapId
+                ? { key: currentLoadKey, nextPath: null, snapshotId: undefined }
+                : prev,
+            )
+          }
+          return
+        }
+        if (retriedSnapshot) {
+          let nextScopeKey: string
+          if ('baselineCheckpointId' in res.value) {
+            if (!res.value.baselineCheckpointId) {
+              pagingEpochRef.current += 1
+              fallbackRefreshNonceRef.current = effectiveRefreshNonce
+              setNoBaselineFallback(true)
+              setScopeState('uncommitted')
+              return
+            }
+            nextScopeKey = `baseline:${res.value.baselineCheckpointId}`
+          } else {
+            nextScopeKey = `uncommitted:${res.value.headCommitOid ?? 'unborn'}`
+          }
+          const requestedCommentsRev = commentsRevisionRef.current
+          const decRes = window.pact.listCodeReviewDecisions
+            ? await readDecisionsCoalesced(
+                `${startHostKey}:${sessionId}:${nextScopeKey}:${requestedCommentsRev}:${effectiveRefreshNonce}`,
+                sessionId,
+                nextScopeKey,
+              )
+            : undefined
+          if (
+            cancelled ||
+            ownerKeyRef.current !== startOwnerKey ||
+            hostKeyRef.current !== startHostKey ||
+            loadKeyRef.current !== currentLoadKey
+          ) {
+            return
+          }
+          // Commit page, cursor, scopeKey, lookup cache, and decisions together after all awaits settle.
+          pagingEpochRef.current += 1
+          const nextSnapshotId = res.value.snapshotId
+          activeSnapshotIdRef.current = nextSnapshotId
+          setChangedFiles(res.value.files)
+          setTotalChangedCount(Math.max(res.value.fileCount, res.value.files.length))
+          setCompleteness(deriveCompleteness(res.value))
+          setUnavailableReason(res.value.unavailableReason ?? undefined)
+          setPagingState({
+            key: currentLoadKey,
+            nextPath: res.value.nextPath,
+            snapshotId: nextSnapshotId,
+          })
+          setLoadMoreState({ key: currentLoadKey, loading: false })
+          setLookedUpFilesByPath(() =>
+            res.value.lookedUpFile
+              ? new Map([[res.value.lookedUpFile.path, res.value.lookedUpFile]])
+              : new Map(),
+          )
+          checkedLookupPathsRef.current = {
+            key: currentLoadKey,
+            paths: new Set([targetPath]),
+          }
+          setScopeKey(nextScopeKey)
+          if (decRes?.ok) {
+            setDecisions(decRes.value.decisions)
+            if (
+              decRes.value.unqueuedDraftCounts &&
+              startOwnerKey &&
+              requestedCommentsRev === commentsRevisionRef.current
+            ) {
+              settledDraftCountsKeyRef.current = `${startOwnerKey}:${nextScopeKey}:${requestedCommentsRev}:0`
+              setUnqueuedDraftCountsState({
+                ownerKey: startOwnerKey,
+                commentsRevision: requestedCommentsRev,
+                counts: decRes.value.unqueuedDraftCounts,
+              })
+            }
+          } else {
+            setDecisions([])
+          }
+          return
+        }
+        if (checkedLookupPathsRef.current.key === currentLoadKey) {
+          const checked = checkedLookupPathsRef.current.paths
+          checked.add(targetPath)
+          while (checked.size > MAX_LOOKED_UP_FILES) {
+            const oldest = checked.values().next().value
+            if (oldest === undefined) break
+            checked.delete(oldest)
+          }
+        }
+        if (!res.value.lookedUpFile) return
         const found = res.value.lookedUpFile
         setLookedUpFilesByPath((prev) => {
           if (prev.get(found.path) === found) return prev
-          const next = new Map(prev)
-          next.set(found.path, found)
-          return next
+          const capped = capLookedUpMap(prev, found)
+          if (checkedLookupPathsRef.current.key === currentLoadKey) {
+            for (const evictedPath of capped.evicted) {
+              checkedLookupPathsRef.current.paths.delete(evictedPath)
+            }
+          }
+          return capped.map
         })
       } catch {
         // Non-fatal; file falls back to normal project file view if snapshot unavailable.
@@ -790,12 +1130,17 @@ export function useCodeReviewWorkbench({
     }
   }, [
     activePath,
-    activeSnapshotId,
+    changedError,
     changedFiles,
     changedLoading,
     completeness,
+    currentOwnerKey,
+    effectiveRefreshNonce,
+    effectivelyDisconnected,
     enabled,
     hasMoreChanged,
+    hostKey,
+    loadKey,
     lookedUpFilesByPath,
     open,
     scope,
@@ -809,6 +1154,7 @@ export function useCodeReviewWorkbench({
       !open ||
       !enabled ||
       !sessionId ||
+      effectivelyDisconnected ||
       !nextChangedPath ||
       loadingMoreChanged ||
       changedFiles.length >= WORKSPACE_CHANGE_FILES
@@ -816,6 +1162,7 @@ export function useCodeReviewWorkbench({
       return undefined
     }
     const epoch = loadEpochRef.current
+    const pagingEpoch = pagingEpochRef.current
     const currentLoadKey = loadKey
     const cursor = nextChangedPath
     const snapshotId = activeSnapshotId
@@ -834,7 +1181,7 @@ export function useCodeReviewWorkbench({
               afterPath: cursor,
               ...(snapshotId ? { snapshotId } : {}),
             })
-      if (epoch !== loadEpochRef.current) return undefined
+      if (epoch !== loadEpochRef.current || pagingEpoch !== pagingEpochRef.current) return undefined
       if (!res) {
         setLoadMoreState({ key: currentLoadKey, loading: false })
         return undefined
@@ -867,7 +1214,7 @@ export function useCodeReviewWorkbench({
       setLoadMoreState({ key: currentLoadKey, loading: false })
       return appended
     } catch (error) {
-      if (epoch !== loadEpochRef.current) return undefined
+      if (epoch !== loadEpochRef.current || pagingEpoch !== pagingEpochRef.current) return undefined
       setLoadMoreState({
         key: currentLoadKey,
         loading: false,
@@ -883,6 +1230,7 @@ export function useCodeReviewWorkbench({
   }, [
     activeSnapshotId,
     changedFiles,
+    effectivelyDisconnected,
     enabled,
     loadKey,
     loadingMoreChanged,
@@ -1099,7 +1447,15 @@ export function useCodeReviewWorkbench({
       baseHash: string | null
       modifiedHash: string | null
     }): Promise<boolean> => {
-      if (!sessionId || !scopeKey || !window.pact.setCodeReviewDecision) return false
+      if (effectivelyDisconnected) {
+        onNotice(t('code_review.feedback.blocked_disconnected'))
+        return false
+      }
+      if (!sessionId || !scopeKey || !currentOwnerKey || !window.pact.setCodeReviewDecision) {
+        return false
+      }
+      const startHostKey = hostKey
+      const startOwnerKey = currentOwnerKey
       const identityAtStart = activeIdentityRef.current
       const epochAtStart = loadEpochRef.current
       const res = await window.pact.setCodeReviewDecision({
@@ -1111,24 +1467,21 @@ export function useCodeReviewWorkbench({
         baseHash: input.baseHash,
         modifiedHash: input.modifiedHash,
       })
-      if (identityAtStart !== activeIdentityRef.current || epochAtStart !== loadEpochRef.current) {
+      if (hostKeyRef.current !== startHostKey || ownerKeyRef.current !== startOwnerKey) {
         return false
       }
       if (!res.ok) {
-        if (res.error.code === 'UNCERTAIN' && window.pact.listCodeReviewDecisions) {
-          // Delivery unknown: re-read authoritative persisted decisions without replaying write.
-          const reread = await window.pact
-            .listCodeReviewDecisions({ sessionId, scopeKey })
-            .catch(() => undefined)
-          if (
-            reread?.ok &&
-            identityAtStart === activeIdentityRef.current &&
-            epochAtStart === loadEpochRef.current
-          ) {
-            setDecisions(reread.value.decisions)
-          }
+        if (res.error.code === 'UNCERTAIN') {
+          if (!remoteDisconnectedRef.current) setRefreshNonce((n) => n + 1)
+          onNotice(res.error.message)
+          return false
         }
-        onNotice(res.error.message)
+        if (identityAtStart === activeIdentityRef.current) {
+          onNotice(res.error.message)
+        }
+        return false
+      }
+      if (identityAtStart !== activeIdentityRef.current || epochAtStart !== loadEpochRef.current) {
         return false
       }
       setDecisions((prev) => [
@@ -1137,22 +1490,45 @@ export function useCodeReviewWorkbench({
       ])
       return true
     },
-    [onNotice, scopeKey, sessionId],
+    [currentOwnerKey, effectivelyDisconnected, hostKey, onNotice, scopeKey, sessionId, t],
   )
 
   const rejectChange = async (request: WorkspaceHunkRejectInput): Promise<boolean> => {
-    if (!window.pact.rejectWorkspaceHunk || rejecting) return false
+    if (effectivelyDisconnected) {
+      onNotice(t('code_review.feedback.blocked_disconnected'))
+      return false
+    }
+    if (!currentOwnerKey || !window.pact.rejectWorkspaceHunk || rejecting) return false
+    const startHostKey = hostKey
+    const startOwnerKey = currentOwnerKey
     const identityAtStart = activeIdentityRef.current
     const epochAtStart = loadEpochRef.current
     const navNonceAtStart = navNonceRef.current
+    const opId = ++rejectOpIdRef.current
     setRejecting(true)
     try {
       const res = await window.pact.rejectWorkspaceHunk(request)
-      if (identityAtStart !== activeIdentityRef.current || epochAtStart !== loadEpochRef.current) {
+      if (hostKeyRef.current !== startHostKey || ownerKeyRef.current !== startOwnerKey) {
         return false
       }
       if (!res.ok) {
-        onNotice(res.error.message)
+        if (res.error.code === 'UNCERTAIN') {
+          setPendingOverlapReject((prev) =>
+            prev?.request.path === request.path ? undefined : prev,
+          )
+          if (!remoteDisconnectedRef.current) {
+            setRefreshNonce((n) => n + 1)
+            onRefreshConversation?.()
+          }
+          onNotice(res.error.message)
+          return false
+        }
+        if (identityAtStart === activeIdentityRef.current) {
+          onNotice(res.error.message)
+        }
+        return false
+      }
+      if (identityAtStart !== activeIdentityRef.current || epochAtStart !== loadEpochRef.current) {
         return false
       }
       if (res.value.status === 'confirm_comment_discard') {
@@ -1183,16 +1559,16 @@ export function useCodeReviewWorkbench({
       setRefreshNonce((n) => n + 1)
       return true
     } finally {
-      setRejecting(false)
+      if (rejectOpIdRef.current === opId) setRejecting(false)
     }
   }
 
   const confirmOverlapReject = async (): Promise<boolean> => {
-    if (!pendingOverlapReject) return false
+    if (!visiblePendingOverlapReject) return false
     const withDiscard: WorkspaceHunkRejectInput = {
-      ...pendingOverlapReject.request,
-      expectedCommentsRevision: pendingOverlapReject.commentsRevision,
-      discardOverlappingDraftCommentIds: pendingOverlapReject.comments.map((c) => c.id),
+      ...visiblePendingOverlapReject.request,
+      expectedCommentsRevision: visiblePendingOverlapReject.commentsRevision,
+      discardOverlappingDraftCommentIds: visiblePendingOverlapReject.comments.map((c) => c.id),
     }
     return await rejectChange(withDiscard)
   }
@@ -1203,7 +1579,8 @@ export function useCodeReviewWorkbench({
 
   const unqueuedDraftCounts =
     unqueuedDraftCountsState &&
-    unqueuedDraftCountsState.sessionId === sessionId &&
+    currentOwnerKey &&
+    unqueuedDraftCountsState.ownerKey === currentOwnerKey &&
     unqueuedDraftCountsState.commentsRevision === commentsRevision
       ? unqueuedDraftCountsState.counts
       : undefined
@@ -1212,10 +1589,17 @@ export function useCodeReviewWorkbench({
     note: string
     route?: ConversationMessageRoute | undefined
   }): Promise<boolean> => {
-    if (!sessionId || sendingFeedback) return false
+    if (effectivelyDisconnected) {
+      onNotice(t('code_review.feedback.blocked_disconnected'))
+      return false
+    }
+    if (!sessionId || !currentOwnerKey || sendingFeedback) return false
     const trimmedNote = input.note.trim()
     const totalDrafts = unqueuedDraftCounts?.total ?? draftComments.length
     if (totalDrafts === 0 && trimmedNote.length === 0) return false
+    const startOwnerKey = currentOwnerKey
+    const startHostKey = hostKey
+    const opId = ++feedbackOpIdRef.current
     setSendingFeedback(true)
     try {
       const res = await window.pact.sendConversationMessage({
@@ -1227,15 +1611,25 @@ export function useCodeReviewWorkbench({
         expectedCommentsRevision: commentsRevision,
         freezeDrafts: true,
       })
+      if (hostKeyRef.current !== startHostKey || ownerKeyRef.current !== startOwnerKey) {
+        return false
+      }
       if (!res.ok) {
+        if (res.error.code === 'UNCERTAIN') {
+          if (!remoteDisconnectedRef.current) {
+            setRefreshNonce((n) => n + 1)
+            onRefreshConversation?.()
+          }
+        }
         onNotice(res.error.message)
         return false
       }
+      onCacheConversationPatch?.(res.value)
       setUnqueuedDraftCountsState(undefined)
       onToast(t('code_review.feedback.sent_toast'))
       return true
     } finally {
-      setSendingFeedback(false)
+      if (feedbackOpIdRef.current === opId) setSendingFeedback(false)
     }
   }
 
@@ -1264,10 +1658,11 @@ export function useCodeReviewWorkbench({
     openPaths: openTabs,
     canGoBack: historyState.index > 0,
     canGoForward: historyState.index >= 0 && historyState.index < historyState.entries.length - 1,
-    refreshNonce,
+    refreshNonce: effectiveRefreshNonce,
     rejecting,
     sendingFeedback,
-    pendingOverlapReject,
+    remoteDisconnected: effectivelyDisconnected,
+    pendingOverlapReject: visiblePendingOverlapReject,
     openWorkbench,
     closeWorkbench,
     setScope,
@@ -1285,4 +1680,177 @@ export function useCodeReviewWorkbench({
     cancelOverlapReject,
     sendReviewFeedback,
   }
+}
+
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+const FILE_BUSY_RETRY_DELAYS_MS = [25, 60, 120] as const
+
+interface InFlightFileRead {
+  readonly key: string
+  readonly requestId: string
+  readonly promise: Promise<RpcResult<ProjectFile>>
+  consumers: number
+  cancelled: boolean
+}
+
+let activeFileRead: InFlightFileRead | null = null
+const inFlightDiffSideReads = new Map<
+  string,
+  Promise<RpcResult<WorkspaceChangeFilePreview> | undefined>
+>()
+
+export function readDiffSideCoalesced(
+  key: string,
+  loader: () => Promise<RpcResult<WorkspaceChangeFilePreview> | undefined> | undefined,
+): Promise<RpcResult<WorkspaceChangeFilePreview> | undefined> {
+  const existing = inFlightDiffSideReads.get(key)
+  if (existing) return existing
+  const promise = Promise.resolve(loader()).finally(() => {
+    if (inFlightDiffSideReads.get(key) === promise) inFlightDiffSideReads.delete(key)
+  })
+  inFlightDiffSideReads.set(key, promise)
+  return promise
+}
+
+export function makeEmptySidePreview(
+  sessionId: string,
+  path: string,
+  side: 'before' | 'after',
+): WorkspaceChangeFilePreview {
+  return {
+    status: 'available',
+    changeSetId: sessionId,
+    side,
+    file: {
+      sessionId,
+      relativePath: path,
+      anchorPath: path,
+      content: '',
+      contentHash: EMPTY_SHA256,
+      lineCount: 0,
+      updatedAt: new Date().toISOString(),
+    },
+    patchCount: 0,
+  }
+}
+
+export async function readProjectFileSerialized(
+  hostKey: string,
+  sessionId: string,
+  path: string,
+  isCancelled: () => boolean,
+  onRegisterRelease: (release: () => void) => void,
+): Promise<RpcResult<ProjectFile> | undefined> {
+  const readKey = `${hostKey}\0${sessionId}\0${path}`
+  let busyRetries = 0
+  let lastResult: RpcResult<ProjectFile> | undefined
+
+  for (let step = 0; step < 32; step += 1) {
+    if (isCancelled()) return undefined
+    if (activeFileRead && activeFileRead.key === readKey && !activeFileRead.cancelled) {
+      const shared = activeFileRead
+      shared.consumers += 1
+      let released = false
+      const release = (): void => {
+        if (released) return
+        released = true
+        shared.consumers = Math.max(0, shared.consumers - 1)
+        if (shared.consumers === 0) {
+          queueMicrotask(() => {
+            if (shared.consumers === 0 && activeFileRead === shared) {
+              shared.cancelled = true
+              void window.pact.cancelProjectPreviewRead?.(shared.requestId)?.catch(() => undefined)
+            }
+          })
+        }
+      }
+      onRegisterRelease(release)
+      try {
+        // oxlint-disable-next-line no-await-in-loop -- Sequential single-flight retry loop.
+        const res = await shared.promise
+        lastResult = res
+        if (isCancelled()) return undefined
+        if (
+          !res.ok &&
+          res.error.code === 'RUNTIME_UNAVAILABLE' &&
+          busyRetries < FILE_BUSY_RETRY_DELAYS_MS.length
+        ) {
+          const delayMs = FILE_BUSY_RETRY_DELAYS_MS[busyRetries]!
+          busyRetries += 1
+          // oxlint-disable-next-line no-await-in-loop -- Bounded short retry for transient cross-panel slot contention.
+          await new Promise((resolve) => window.setTimeout(resolve, delayMs))
+          continue
+        }
+        return res
+      } finally {
+        release()
+      }
+    }
+
+    if (activeFileRead && (activeFileRead.key !== readKey || activeFileRead.cancelled)) {
+      const prev = activeFileRead
+      prev.cancelled = true
+      void window.pact.cancelProjectPreviewRead?.(prev.requestId)?.catch(() => undefined)
+      // oxlint-disable-next-line no-await-in-loop -- Wait for superseded/cancelled Utility 1-slot read to release before dispatching.
+      await prev.promise.catch(() => undefined)
+      continue
+    }
+
+    const requestId = crypto.randomUUID()
+    const rawPromise = window.pact.readProjectFile({
+      sessionId,
+      path,
+      allowBinaryFallback: true,
+      requestId,
+    })
+    const entry: InFlightFileRead = {
+      key: readKey,
+      requestId,
+      promise: rawPromise,
+      consumers: 1,
+      cancelled: false,
+    }
+    activeFileRead = entry
+    const clearActive = (): void => {
+      if (activeFileRead === entry) activeFileRead = null
+    }
+    void rawPromise.then(clearActive, clearActive)
+
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      entry.consumers = Math.max(0, entry.consumers - 1)
+      if (entry.consumers === 0) {
+        queueMicrotask(() => {
+          if (entry.consumers === 0 && activeFileRead === entry) {
+            entry.cancelled = true
+            void window.pact.cancelProjectPreviewRead?.(entry.requestId)?.catch(() => undefined)
+          }
+        })
+      }
+    }
+    onRegisterRelease(release)
+    try {
+      // oxlint-disable-next-line no-await-in-loop -- Sequential single-flight retry loop.
+      const res = await rawPromise
+      lastResult = res
+      if (isCancelled()) return undefined
+      if (
+        !res.ok &&
+        res.error.code === 'RUNTIME_UNAVAILABLE' &&
+        busyRetries < FILE_BUSY_RETRY_DELAYS_MS.length
+      ) {
+        const delayMs = FILE_BUSY_RETRY_DELAYS_MS[busyRetries]!
+        busyRetries += 1
+        // oxlint-disable-next-line no-await-in-loop -- Bounded short retry for transient cross-panel slot contention.
+        await new Promise((resolve) => window.setTimeout(resolve, delayMs))
+        continue
+      }
+      return res
+    } finally {
+      release()
+    }
+  }
+  return isCancelled() ? undefined : lastResult
 }

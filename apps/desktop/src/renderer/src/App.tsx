@@ -229,6 +229,7 @@ function App(): React.JSX.Element {
   const notifications = useAppNotifications()
   const appearance = useAppearanceSettings()
   const remoteControl = useRemoteControl({
+    selectedSessionId,
     onRemoteSessionDeleted: (hostId, sessionId, projectId) =>
       handleSessionDeletedPushRef.current(sessionId, projectId, `remote:${hostId}`),
     onRemoteSessionChanged: (hostId, updated) =>
@@ -499,15 +500,20 @@ function App(): React.JSX.Element {
     : undefined
   const subscribedSideChatId = sideChatFlow.subscribedSideChatId
 
-  const [remoteReconnectRecovery, setRemoteReconnectRecovery] = useState(0)
+  const remoteReconnectRecovery = remoteControl.reconnectGeneration
   const recoveryGeneration = utilityRecovery + remoteReconnectRecovery
 
   const codeReview = codeReviewUi.useCodeReviewEntry({
     session: selectedMainSession,
-    projects: projectCatalog.catalog?.projects,
+    projects: remoteControl.isRemoteActive
+      ? matchingActiveRemoteCatalog?.projects
+      : projectCatalog.catalog?.projects,
+    activeHostKey: remoteControl.activeHostKey,
+    isRemoteDisconnected:
+      remoteControl.isRemoteActive && remoteControl.activeHost?.connectionState !== 'connected',
+    recoveryGeneration,
     platform: runtime.appInfo?.platform,
     blocked: [
-      remoteControl.isRemoteActive,
       archivedMainSession,
       settingsPage,
       projectDefaults.editingProjectId,
@@ -596,15 +602,13 @@ function App(): React.JSX.Element {
     prevRemoteConnStateRef.current = nextState
     if (remoteControl.isRemoteActive && prevState === 'connected' && nextState !== 'connected') {
       invalidateRemoteMediaOnDisconnect()
-    }
-    if (
+    } else if (
       remoteControl.isRemoteActive &&
       nextState === 'connected' &&
-      prevState !== undefined &&
+      prevState &&
       prevState !== 'connected'
     ) {
       recoverRemoteMediaOnReconnect()
-      setRemoteReconnectRecovery((n) => n + 1)
     }
   }, [remoteControl.isRemoteActive, remoteControl.activeHost?.connectionState])
   useEffect(() => {

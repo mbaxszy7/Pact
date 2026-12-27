@@ -1094,6 +1094,8 @@ export const enWorkspaceCatalog = {
     'The agent is waiting for an answer in Chat before new feedback can be sent.',
   'code_review.feedback.blocked_recovery':
     'Finish the pending recovery step in Chat before sending new feedback.',
+  'code_review.feedback.blocked_disconnected':
+    'Waiting for the remote computer to reconnect. Your tabs and unsent notes are preserved.',
   'code_review.feedback.too_many_comments':
     'Remove drafts down to {max} comments before sending feedback together.',
   'code_review.feedback.go_to_chat': 'Open Chat',

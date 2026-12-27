@@ -15,7 +15,11 @@ import {
   type WorkspaceSymbolDefinitionsResult,
 } from '@pact/contracts'
 
-import { isEnoentOrEnotdir, verifyGitWorktreeRoot } from '../workspace-changes/git-checkpoint-store'
+import {
+  isEnoentOrEnotdir,
+  validateRemoteScopedRelativePath,
+  verifyGitWorktreeRoot,
+} from '../workspace-changes/git-checkpoint-store'
 import {
   readRepoDriverDisableArgs,
   WorkspaceGitCommandError,
@@ -183,7 +187,7 @@ function resolveHints(request: WorkspaceSymbolDefinitionsInput) {
 }
 
 type Hints = ReturnType<typeof resolveHints>
-type VisitLine = (path: string, line: number, text: string) => void
+type VisitLine = (path: string, line: number, text: string, repoPrefix: string) => void
 
 // Only normalized, project-relative literal paths reach Git. Never widen a retry to ".".
 function narrowedPaths({ relative, fromDir }: Hints): string[] {
@@ -268,7 +272,7 @@ async function scanDirectory(
         for (const br of text.matchAll(/\r\n?|\n|$/gu)) {
           if ((line & 255) === 0) signal.throwIfAborted()
           const content = text.slice(start, br.index)
-          if (content.includes(symbol)) visit(path, line, content)
+          if (content.includes(symbol)) visit(path, line, content, '')
           start = br.index + br[0].length
           line++
         }
@@ -430,13 +434,14 @@ async function scanGit(
       hits = 0
     }
     if (++hits === 24) truncated = true
-    visit(path, line, text)
+    visit(path, line, text, verified.repoPrefix)
   }
   return truncated
 }
 
 export async function searchWorkspaceSymbolDefinitions(input: {
   request: WorkspaceSymbolDefinitionsInput
+  remoteRestricted?: boolean
   projectKind: 'git' | 'directory'
   effectiveCwd: string
   signal?: AbortSignal | undefined
@@ -468,9 +473,10 @@ export async function searchWorkspaceSymbolDefinitions(input: {
     a.path.length - b.path.length ||
     a.path.localeCompare(b.path) ||
     a.line - b.line
-  const visit: VisitLine = (path, line, text) => {
+  const visit: VisitLine = (path, line, text, repoPrefix) => {
     if (performance.now() >= deadline) grepController.abort()
     signal.throwIfAborted()
+    if (input.remoteRestricted && !validateRemoteScopedRelativePath(path, repoPrefix).ok) return
     if (text.length > MAX_DECLARATION_CHARS) truncated = true
     const declaration = classifySymbolDefinitionLine(text, symbol)
     if (!declaration || candidates.some((c) => c.path === path && c.line === line)) return

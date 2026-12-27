@@ -676,4 +676,140 @@ describe('auditRemoteRpcRequest & path security guards', () => {
       }).success,
     ).toBe(true)
   })
+
+  it('allows the 7 Code Lens & Code Trail RPCs and strictly audits every relative path field', () => {
+    const allowedMethods = [
+      'project-directory.list.request',
+      'code-trail.read.request',
+      'code-review-decisions.list.request',
+      'code-review-decisions.set.request',
+      'code-review-decisions.clear.request',
+      'workspace-hunk.reject.request',
+      'workspace-symbol.definitions.request',
+    ] as const
+    for (const method of allowedMethods) {
+      expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(true)
+    }
+
+    const crSessionId = '55555555-5555-4555-8555-555555555555'
+    // Root directory listing permits undefined or exact '', rejecting './' or traversal/sensitive paths.
+    expect(
+      auditRemoteRpcRequest(
+        'project-directory.list.request',
+        { input: { sessionId: crSessionId } },
+        connOwnerKey,
+      ).ok,
+    ).toBe(true)
+    expect(
+      auditRemoteRpcRequest(
+        'project-directory.list.request',
+        { input: { sessionId: crSessionId, relativePath: '' } },
+        connOwnerKey,
+      ).ok,
+    ).toBe(true)
+    for (const badPath of ['./', '.', '../secret', '/etc', '.env', '.git/config', 'keys/id_rsa']) {
+      expect(
+        auditRemoteRpcRequest(
+          'project-directory.list.request',
+          { input: { sessionId: crSessionId, relativePath: badPath } },
+          connOwnerKey,
+        ),
+      ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+    }
+
+    // Required path fields reject missing/empty/traversal/sensitive values and normalize valid relative paths.
+    expect(
+      auditRemoteRpcRequest(
+        'workspace-hunk.reject.request',
+        { input: { sessionId: crSessionId, path: './src/app.ts' } },
+        connOwnerKey,
+      ),
+    ).toMatchObject({
+      ok: true,
+      payload: { input: { sessionId: crSessionId, path: 'src/app.ts' } },
+    })
+    for (const badPath of [
+      '',
+      '../outside.ts',
+      'C:\\repo\\a.ts',
+      '.env.production',
+      'certs/a.pem',
+    ]) {
+      expect(
+        auditRemoteRpcRequest(
+          'workspace-hunk.reject.request',
+          { input: { sessionId: crSessionId, path: badPath } },
+          connOwnerKey,
+        ),
+      ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+      expect(
+        auditRemoteRpcRequest(
+          'code-review-decisions.set.request',
+          { input: { sessionId: crSessionId, filePath: badPath } },
+          connOwnerKey,
+        ),
+      ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+      expect(
+        auditRemoteRpcRequest(
+          'workspace-symbol.definitions.request',
+          { input: { sessionId: crSessionId, fromPath: badPath } },
+          connOwnerKey,
+        ),
+      ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+    }
+    expect(
+      auditRemoteRpcRequest(
+        'code-review-decisions.set.request',
+        { input: { sessionId: crSessionId } },
+        connOwnerKey,
+      ),
+    ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+    expect(
+      auditRemoteRpcRequest(
+        'workspace-symbol.definitions.request',
+        { input: { sessionId: crSessionId } },
+        connOwnerKey,
+      ),
+    ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+
+    // Optional filePath on clear and lookupPath on diff reads reject empty/sensitive/traversal values.
+    expect(
+      auditRemoteRpcRequest(
+        'code-review-decisions.clear.request',
+        { input: { sessionId: crSessionId } },
+        connOwnerKey,
+      ).ok,
+    ).toBe(true)
+    expect(
+      auditRemoteRpcRequest(
+        'code-review-decisions.clear.request',
+        { input: { sessionId: crSessionId, filePath: 'auth.json' } },
+        connOwnerKey,
+      ),
+    ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+    for (const diffMethod of ['working-tree-diff.read.request', 'session-diff.read.request']) {
+      expect(
+        auditRemoteRpcRequest(diffMethod, { input: { sessionId: crSessionId } }, connOwnerKey).ok,
+      ).toBe(true)
+      expect(
+        auditRemoteRpcRequest(
+          diffMethod,
+          { input: { sessionId: crSessionId, lookupPath: './src/service.ts' } },
+          connOwnerKey,
+        ),
+      ).toMatchObject({
+        ok: true,
+        payload: { input: { sessionId: crSessionId, lookupPath: 'src/service.ts' } },
+      })
+      for (const badLookup of ['', '../secret.ts', '.env', 'tls/private.key']) {
+        expect(
+          auditRemoteRpcRequest(
+            diffMethod,
+            { input: { sessionId: crSessionId, lookupPath: badLookup } },
+            connOwnerKey,
+          ),
+        ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+      }
+    }
+  })
 })

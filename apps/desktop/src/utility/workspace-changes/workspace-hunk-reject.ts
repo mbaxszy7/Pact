@@ -5,6 +5,7 @@ import type { PactDrizzleTransaction, SessionCheckpointRecord } from '@pact/pers
 import {
   WORKSPACE_FILE_BYTES,
   gitOidSchema,
+  validateRemoteWorkspaceRelativePath,
   workspaceHunkRejectInputSchema,
   workspaceHunkRejectResultSchema,
   type WorkspaceHunkOverlapComment,
@@ -19,6 +20,7 @@ import {
   readTreeEntriesForPaths,
   resolveHeadSubtreeOid,
   revParseQuiet,
+  validateRemoteScopedRelativePath,
   type ProtectedLiveDbScope,
   type SnapshotMetadata,
   type VerifiedGitRoot,
@@ -218,6 +220,7 @@ interface RejectDraftSync {
 }
 
 export async function executeWorkspaceHunkReject(input: {
+  remoteRestricted?: boolean | undefined
   request: WorkspaceHunkRejectInput
   verifiedRoot: VerifiedGitRoot
   storageRoot: string
@@ -247,6 +250,10 @@ export async function executeWorkspaceHunkReject(input: {
 }> {
   const { request, verifiedRoot, storageRoot, protectedDb, signal, deadlineAt } = input
   const safePath = validateSafeRelativePath(request.path)
+  if (input.remoteRestricted) {
+    const checked = validateRemoteScopedRelativePath(safePath, verifiedRoot.repoPrefix)
+    if (!checked.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checked.reason)
+  }
   const wholeFile = Boolean(request.wholeFile)
   if (!wholeFile) validatePartialHunk(request.origLineCount, request.modLineCount)
 
@@ -603,6 +610,7 @@ export async function executeWorkspaceHunkReject(input: {
 }
 
 export interface RejectHunkCommitOptions {
+  readonly remoteRestricted?: boolean
   readonly findOverlappingDrafts?: (params: {
     filePath: string
     modStartLine: number
@@ -667,6 +675,7 @@ export async function runHunkRejectInWriteOp(input: {
     input.assertRootIdentityMatches(baselineCheckpoint.rootDevice, baselineCheckpoint.rootInode)
   }
   const outcome = await executeWorkspaceHunkReject({
+    remoteRestricted: input.options?.remoteRestricted,
     request: input.request,
     verifiedRoot: input.verifiedRoot,
     storageRoot: input.storageRoot,
@@ -762,6 +771,7 @@ export function executeHunkRejectWriteOp(params: {
     params.rawInput,
     params.requireAccessibleSession,
     params.nonGitReason,
+    params.options?.remoteRestricted,
   )
   return params.runWriteOperation({
     sessionId: parsed.sessionId,
@@ -825,6 +835,7 @@ export function validateHunkRejectBinding(
     generation: number
   },
   nonGitReason: string,
+  remoteRestricted = false,
 ): {
   parsed: WorkspaceHunkRejectInput
   projectId: string
@@ -840,7 +851,13 @@ export function validateHunkRejectBinding(
   const { project, effectiveCwd, worktreeId, generation } = requireAccessibleSession(
     parsed.sessionId,
   )
-  if (project.kind !== 'git') throw new WorkspaceChangeError('VALIDATION', nonGitReason)
+  if (project.kind !== 'git') {
+    if (remoteRestricted) {
+      const checked = validateRemoteWorkspaceRelativePath(parsed.path)
+      if (!checked.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checked.reason)
+    }
+    throw new WorkspaceChangeError('VALIDATION', nonGitReason)
+  }
   const projectId = project.id
   return {
     parsed,

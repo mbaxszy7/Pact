@@ -132,6 +132,7 @@ import {
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 
+import { dispatchRemoteCodeReviewRpc } from './remote-code-review-rpc'
 import { RemoteProjectImageStreamHost } from './remote-project-image-streams'
 
 const MAX_ACTIVE_BODY_INPUTS = 32
@@ -184,6 +185,10 @@ export function resetRemoteConnectionWorkspaceQuota(quota: RemoteConnectionQuota
 }
 
 const REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS = new Set<string>([
+  'project-directory.list.request',
+  'code-trail.read.request',
+  'code-review-decisions.list.request',
+  'workspace-symbol.definitions.request',
   'conversation.interests.request',
   'conversation.image.write.request',
   'conversation.input.request',
@@ -902,6 +907,17 @@ export class RemoteRpcExecutor {
     }
     const payload = audited.payload
     const inputRaw = extractInputPayload(payload)
+    const review = dispatchRemoteCodeReviewRpc(this.utilityClient, method, inputRaw)
+    if (review) {
+      const result = await review
+      if (!result.ok && /[/\\]/u.test(result.error.message)) {
+        return {
+          ok: false,
+          error: { code: result.error.code, message: 'Code review failed on the host computer.' },
+        }
+      }
+      return result
+    }
 
     switch (method) {
       case 'runtime-preparation.get.request': {
@@ -2061,7 +2077,7 @@ export class RemoteRpcExecutor {
         const parsed = workspaceFileSearchInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid workspace files search input.')
         return (
-          this.utilityClient.searchWorkspaceFiles?.(parsed.data) ??
+          this.utilityClient.searchWorkspaceFiles?.(parsed.data, true) ??
           unavailable('Workspace file search is unavailable.')
         )
       }

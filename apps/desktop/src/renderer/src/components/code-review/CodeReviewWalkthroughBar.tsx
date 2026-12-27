@@ -34,7 +34,9 @@ export interface CodeReviewWalkthroughBarProps {
   readonly maxInlineHunks?: number | undefined
   readonly currentHunkAccepted?: boolean | undefined
   readonly rejecting: boolean
+  readonly acceptDisabled?: boolean | undefined
   readonly rejectDisabled?: boolean | undefined
+  readonly refreshDisabled?: boolean | undefined
   readonly rejectDisabledReason?: string | undefined
   readonly projectId?: string | undefined
   readonly sessionId?: string | undefined
@@ -78,7 +80,9 @@ export function CodeReviewWalkthroughBar({
   maxInlineHunks = 80,
   currentHunkAccepted = false,
   rejecting,
+  acceptDisabled = false,
   rejectDisabled,
+  refreshDisabled = false,
   rejectDisabledReason,
   projectId,
   sessionId,
@@ -305,7 +309,7 @@ export function CodeReviewWalkthroughBar({
               <div className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-muted/60 p-0.5">
                 <button
                   type="button"
-                  disabled={rejecting || Boolean(fileLoading)}
+                  disabled={rejecting || Boolean(fileLoading) || acceptDisabled}
                   aria-pressed={currentHunkAccepted}
                   data-pact-cr-compact-accept-hunk
                   className={`inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${
@@ -431,8 +435,9 @@ export function CodeReviewWalkthroughBar({
 
               <button
                 type="button"
+                disabled={refreshDisabled}
                 data-pact-cr-refresh
-                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-primary transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+                className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-primary transition-colors hover:bg-row-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45"
                 onClick={() => {
                   setOptionsOpen(false)
                   optionsTriggerRef.current?.focus()
@@ -539,7 +544,7 @@ export function CodeReviewWalkthroughBar({
             </button>
             <button
               type="button"
-              disabled={rejecting || Boolean(fileLoading)}
+              disabled={rejecting || Boolean(fileLoading) || acceptDisabled}
               aria-pressed={fileAccepted}
               data-pact-cr-accept-file
               className={`pact-pressable inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border px-2.5 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45 ${

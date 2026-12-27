@@ -90,7 +90,7 @@ export class WorkspaceSearchService {
 
   async search(
     input: WorkspaceSearchInput,
-    includeArchived = true,
+    remoteRestricted = false,
   ): Promise<RpcResult<WorkspaceSearchResult>> {
     const startedAt = performance.now()
     const project = this.options.projects.find(input.projectId)
@@ -127,7 +127,7 @@ export class WorkspaceSearchService {
       projectId: input.projectId,
       query: trimmedQuery,
       limit,
-      includeArchived,
+      includeArchived: !remoteRestricted,
     })
 
     let fileHits: WorkspaceSearchHit[] = []
@@ -155,6 +155,7 @@ export class WorkspaceSearchService {
       deadline.unref?.()
       try {
         const files = await this.options.fileSearch.searchFiles({
+          remoteRestricted,
           projectId: project.id,
           projectKind: project.kind,
           effectiveCwd,
@@ -190,6 +191,7 @@ export class WorkspaceSearchService {
 
   async searchFiles(
     input: WorkspaceFileSearchInput,
+    remoteRestricted = false,
   ): Promise<RpcResult<WorkspaceFileSearchResult>> {
     const parsed = workspaceFileSearchInputSchema.safeParse(input)
     if (!parsed.success) {
@@ -226,6 +228,7 @@ export class WorkspaceSearchService {
     deadline.unref?.()
     try {
       const result = await this.options.fileSearch.searchFilesForMention({
+        remoteRestricted,
         projectKind: project.kind,
         effectiveCwd,
         query: parsed.data.query,
@@ -329,6 +332,7 @@ export class WorkspaceSearchService {
 
   async findSymbolDefinitions(
     rawInput: WorkspaceSymbolDefinitionsInput,
+    remoteRestricted = false,
   ): Promise<RpcResult<WorkspaceSymbolDefinitionsResult>> {
     const parsed = workspaceSymbolDefinitionsInputSchema.safeParse(rawInput)
     if (!parsed.success) {
@@ -353,6 +357,7 @@ export class WorkspaceSearchService {
     }
     const effectiveCwd = this.options.resolveSessionWorkspaceRoot(session, project).effectiveCwd
     const result = await searchWorkspaceSymbolDefinitions({
+      remoteRestricted,
       request: parsed.data,
       projectKind: project.kind,
       effectiveCwd,

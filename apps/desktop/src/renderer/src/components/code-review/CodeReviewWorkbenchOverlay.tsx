@@ -4,12 +4,14 @@ import {
   MESSAGE_ANCHOR_TEXT_BASIS,
   type AnchoredComment,
   type CollaborationSession,
+  type ConversationPatch,
   type MessageCommentAnchor,
   type Project,
 } from '@pact/contracts'
 
 import type { CodeReviewWorkbenchProps } from './CodeReviewWorkbench'
 
+import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import {
   useCodeReviewWorkbench,
   type CodeReviewWorkbenchState,
@@ -58,6 +60,9 @@ export interface CodeReviewConversationSnapshotLike {
 export function useCodeReviewEntry(input: {
   readonly session: CollaborationSession | undefined
   readonly projects: readonly Project[] | undefined
+  readonly activeHostKey?: string | undefined
+  readonly isRemoteDisconnected?: boolean | undefined
+  readonly recoveryGeneration?: number | undefined
   readonly platform: string | undefined
   readonly blocked: readonly unknown[]
   readonly presence: {
@@ -67,6 +72,10 @@ export function useCodeReviewEntry(input: {
   readonly conversation: {
     readonly snapshot: CodeReviewConversationSnapshotLike | undefined
     readonly removeCommentDraft: CodeReviewWorkbenchProps['onRemoveCommentDraft']
+    readonly history?: {
+      readonly cachePatch?: ((patch: ConversationPatch) => void) | undefined
+      readonly retryRead?: (() => void) | undefined
+    }
   }
   readonly panels: {
     readonly createFileComment: (
@@ -98,8 +107,11 @@ export function useCodeReviewEntry(input: {
   const project = input.session
     ? input.projects?.find((candidate) => candidate.id === input.session!.projectId)
     : undefined
+  const activeHostKey = input.activeHostKey ?? 'local'
+  const isRemoteDisconnected = Boolean(input.isRemoteDisconnected)
+  const recoveryGeneration = input.recoveryGeneration ?? 0
   const nativeQuitOpen = Boolean(input.presence.nativeQuitState)
-  const canOpenCodeReview = Boolean(
+  const canOpenWorkbench = Boolean(
     input.session &&
     !input.session.parentSessionId &&
     project &&
@@ -108,6 +120,7 @@ export function useCodeReviewEntry(input: {
     !input.presence.nativeAttentionOpen &&
     !nativeQuitOpen,
   )
+  const canOpenCodeReview = canOpenWorkbench && !isRemoteDisconnected
   const { workspaceChangeToken, trailRunsSignature } = useMemo(() => {
     const snapshot = input.conversation.snapshot
     const matchedRuns =
@@ -130,22 +143,29 @@ export function useCodeReviewEntry(input: {
     }
   }, [input.conversation.snapshot, input.session])
   const workbench = useCodeReviewWorkbench({
+    activeHostKey,
+    remoteDisconnected: isRemoteDisconnected,
+    recoveryGeneration,
+    onCacheConversationPatch: input.conversation.history?.cachePatch,
+    onRefreshConversation: input.conversation.history?.retryRead,
     sessionId: input.session?.id,
     projectId: project?.id,
     projectKind: project?.kind,
     worktreeId: input.session?.worktree?.id,
     workspaceChangeToken,
-    enabled: canOpenCodeReview,
+    enabled: canOpenWorkbench,
     draftComments: input.conversation.snapshot?.draftComments ?? [],
     commentsRevision: input.conversation.snapshot?.commentsRevision ?? 0,
     onNotice: input.notifications.showWarning,
     onToast: input.notifications.showToast,
   })
   const codeTrail = useCodeTrail({
+    activeHostKey,
     sessionId: input.session?.id,
-    enabled: canOpenCodeReview,
+    enabled: canOpenWorkbench,
+    refreshPaused: isRemoteDisconnected,
     refreshSignal: workbench.open
-      ? `${input.conversation.snapshot?.commentsRevision ?? 0}:${trailRunsSignature}`
+      ? `${input.conversation.snapshot?.commentsRevision ?? 0}:${trailRunsSignature}:${recoveryGeneration}`
       : undefined,
     onNotice: input.notifications.showWarning,
   })
@@ -205,6 +225,7 @@ export function useCodeReviewEntry(input: {
   return {
     open: workbench.open,
     shellProps: {
+      activeHostKey,
       entryValue,
       workbench: workbenchWithTrailClose,
       codeTrail,
@@ -225,6 +246,7 @@ export function useCodeReviewEntry(input: {
 }
 
 export function CodeReviewShell(props: {
+  readonly activeHostKey?: string | undefined
   readonly entryValue: CodeReviewEntryContextValue
   readonly workbench: CodeReviewWorkbenchState
   readonly codeTrail?: CodeTrailState | undefined
@@ -255,57 +277,60 @@ export function CodeReviewShell(props: {
     props.snapshot?.rebuildInputRecovery,
   )
   return (
-    <CodeReviewEntryContext.Provider value={props.entryValue}>
-      <div className="relative h-full min-h-0">
-        <div
-          className="h-full min-h-0"
-          inert={hidden || props.nativeQuitOpen}
-          aria-hidden={hidden || undefined}
-          style={{ visibility: hidden ? 'hidden' : 'visible' }}
-        >
-          {props.children}
-        </div>
-        {props.workbench.open && props.session && props.project ? (
-          <div className="absolute inset-0 z-30 flex h-full min-h-0 flex-col">
-            <Suspense
-              fallback={
-                <div className="grid h-full w-full place-items-center bg-canvas text-caption text-secondary">
-                  {t('code_review.explorer.loading')}
-                </div>
-              }
-            >
-              <LazyCodeReviewWorkbench
-                workbench={props.workbench}
-                codeTrail={props.codeTrail}
-                projectKind={props.project.kind}
-                onLocateChatMessage={props.onLocateChatMessage}
-                sessionId={props.session.id}
-                sessionTitle={props.session.title}
-                projectId={props.project.id}
-                projectName={props.project.name}
-                worktreeId={props.session.worktree?.id}
-                platform={props.platform}
-                draftComments={props.snapshot?.draftComments ?? []}
-                nativeInputBlocked={nativeInputBlocked}
-                recoveryBlocked={recoveryBlocked}
-                onCreateFileComment={props.onCreateFileComment}
-                onRemoveCommentDraft={props.onRemoveCommentDraft}
-                onNotice={props.onNotice}
-                onToast={props.onToast}
-              />
-            </Suspense>
-            {props.toastNotice}
+    <WorkspaceHostKeyProvider hostKey={props.activeHostKey ?? 'local'}>
+      <CodeReviewEntryContext.Provider value={props.entryValue}>
+        <div className="relative h-full min-h-0">
+          <div
+            className="h-full min-h-0"
+            inert={hidden || props.nativeQuitOpen}
+            aria-hidden={hidden || undefined}
+            style={{ visibility: hidden ? 'hidden' : 'visible' }}
+          >
+            {props.children}
           </div>
-        ) : null}
-        {props.nativeAttention ? (
-          <>
-            {props.nativeAttention}
-            {props.sessionReminderNotice}
-            {props.toastNotice}
-          </>
-        ) : null}
-        {props.quitConfirmation}
-      </div>
-    </CodeReviewEntryContext.Provider>
+          {props.workbench.open && props.session && props.project ? (
+            <div className="absolute inset-0 z-30 flex h-full min-h-0 flex-col">
+              <Suspense
+                fallback={
+                  <div className="grid h-full w-full place-items-center bg-canvas text-caption text-secondary">
+                    {t('code_review.explorer.loading')}
+                  </div>
+                }
+              >
+                <LazyCodeReviewWorkbench
+                  key={`${props.activeHostKey ?? 'local'}:${props.session.id}`}
+                  workbench={props.workbench}
+                  codeTrail={props.codeTrail}
+                  projectKind={props.project.kind}
+                  onLocateChatMessage={props.onLocateChatMessage}
+                  sessionId={props.session.id}
+                  sessionTitle={props.session.title}
+                  projectId={props.project.id}
+                  projectName={props.project.name}
+                  worktreeId={props.session.worktree?.id}
+                  platform={props.platform}
+                  draftComments={props.snapshot?.draftComments ?? []}
+                  nativeInputBlocked={nativeInputBlocked}
+                  recoveryBlocked={recoveryBlocked}
+                  onCreateFileComment={props.onCreateFileComment}
+                  onRemoveCommentDraft={props.onRemoveCommentDraft}
+                  onNotice={props.onNotice}
+                  onToast={props.onToast}
+                />
+              </Suspense>
+              {props.toastNotice}
+            </div>
+          ) : null}
+          {props.nativeAttention ? (
+            <>
+              {props.nativeAttention}
+              {props.sessionReminderNotice}
+              {props.toastNotice}
+            </>
+          ) : null}
+          {props.quitConfirmation}
+        </div>
+      </CodeReviewEntryContext.Provider>
+    </WorkspaceHostKeyProvider>
   )
 }

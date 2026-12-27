@@ -411,6 +411,7 @@ export interface RemoteControlFlow {
   readonly hostResolved: boolean
   readonly activeHost: RemoteActiveHostContext | undefined
   readonly isRemoteActive: boolean
+  readonly reconnectGeneration: number
   readonly loading: boolean
   readonly busy: boolean
   readonly loadError: string | undefined
@@ -481,15 +482,18 @@ export interface RemoteControlFlow {
 }
 
 export function useRemoteControl(options?: {
+  readonly selectedSessionId?: string | undefined
   readonly onRemoteSessionDeleted?: (hostId: string, sessionId: string, projectId: string) => void
   readonly onRemoteSessionChanged?: (hostId: string, session: CollaborationSession) => void
   readonly onActiveHostChanged?: (nextHostKey: string, prevHostKey: string) => void
 }): RemoteControlFlow {
   const queryClient = useQueryClient()
+  const selectedSessionIdRef = useRef(options?.selectedSessionId)
   const onRemoteSessionDeletedRef = useRef(options?.onRemoteSessionDeleted)
   const onRemoteSessionChangedRef = useRef(options?.onRemoteSessionChanged)
   const onActiveHostChangedRef = useRef(options?.onActiveHostChanged)
   useLayoutEffect(() => {
+    selectedSessionIdRef.current = options?.selectedSessionId
     onRemoteSessionDeletedRef.current = options?.onRemoteSessionDeleted
     onRemoteSessionChangedRef.current = options?.onRemoteSessionChanged
     onActiveHostChangedRef.current = options?.onActiveHostChanged
@@ -497,6 +501,7 @@ export function useRemoteControl(options?: {
     options?.onActiveHostChanged,
     options?.onRemoteSessionChanged,
     options?.onRemoteSessionDeleted,
+    options?.selectedSessionId,
   ])
   const [status, setStatus] = useState<RemoteControlStatus | undefined>(undefined)
   const [hostResolved, setHostResolved] = useState(
@@ -829,13 +834,30 @@ export function useRemoteControl(options?: {
               liveProjectIds.has(s.projectId) &&
               !fetchedIds.has(s.id),
           )
-          if (retainedHidden.length === 0) return res.value
+          const selectedId = selectedSessionIdRef.current
+          const retainedSelected = selectedId
+            ? prev.sessions
+                .filter(
+                  (s) =>
+                    s.id === selectedId &&
+                    !s.sidebarHidden &&
+                    s.status !== 'archived' &&
+                    liveProjectIds.has(s.projectId) &&
+                    !fetchedIds.has(s.id) &&
+                    !(
+                      deletedRemoteSessionsRef.current.hostId === hostId &&
+                      deletedRemoteSessionsRef.current.ids.has(s.id)
+                    ),
+                )
+                .slice(0, 1)
+            : []
+          if (retainedHidden.length === 0 && retainedSelected.length === 0) return res.value
+          const budget = Math.max(0, MAX_REMOTE_CATALOG_SESSIONS - retainedSelected.length)
           return {
             ...res.value,
-            sessions: [...res.value.sessions, ...retainedHidden].slice(
-              0,
-              MAX_REMOTE_CATALOG_SESSIONS,
-            ),
+            sessions: [...res.value.sessions, ...retainedHidden]
+              .slice(0, budget)
+              .concat(retainedSelected),
           }
         })
         activeLoadRef.current = undefined
@@ -1321,13 +1343,34 @@ export function useRemoteControl(options?: {
     [refreshRemoteHostCatalog],
   )
 
+  const isRemoteActive = status?.activeHost.kind === 'remote'
+  const remoteConnState = isRemoteActive ? status?.activeHost.connectionState : undefined
+  const [prevRemoteConn, setPrevRemoteConn] = useState<{
+    readonly hostKey: string
+    readonly state: RemoteHostConnectionState | undefined
+  }>({ hostKey: activeHostKey, state: remoteConnState })
+  const [reconnectGeneration, setReconnectGeneration] = useState(0)
+  if (prevRemoteConn.hostKey !== activeHostKey || prevRemoteConn.state !== remoteConnState) {
+    setPrevRemoteConn({ hostKey: activeHostKey, state: remoteConnState })
+    if (
+      prevRemoteConn.hostKey === activeHostKey &&
+      isRemoteActive &&
+      remoteConnState === 'connected' &&
+      prevRemoteConn.state !== undefined &&
+      prevRemoteConn.state !== 'connected'
+    ) {
+      setReconnectGeneration((n) => n + 1)
+    }
+  }
+
   return {
     status,
     activeHostKey,
     getActiveHostKey,
     hostResolved,
     activeHost: status?.activeHost,
-    isRemoteActive: status?.activeHost.kind === 'remote',
+    isRemoteActive,
+    reconnectGeneration,
     loading,
     busy,
     loadError,

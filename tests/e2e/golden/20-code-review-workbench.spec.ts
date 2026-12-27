@@ -250,6 +250,34 @@ test('Code Review Workbench walkthrough: monorepo subtree scope, accept/reject o
     const page = await app.firstWindow()
     await page.setViewportSize({ width: 1440, height: 900 })
 
+    // R11: Verify inline @layer base reload backdrop + translucent steady-state rule in real Electron.
+    const backdropState = await page.evaluate(() => {
+      const styleTexts = [...document.querySelectorAll('style')].map((el) => el.textContent ?? '')
+      const hasLayerRule = styleTexts.some(
+        (txt) =>
+          txt.includes('@layer base') &&
+          txt.includes('var(--pact-canvas, #ebf5ff)') &&
+          txt.includes('var(--pact-canvas, #0f1720)') &&
+          txt.includes("html[data-material='translucent']"),
+      )
+      const root = document.documentElement
+      const originalMaterial = root.dataset.material
+      const originalTheme = root.dataset.theme
+      root.dataset.theme = 'light'
+      root.dataset.material = 'translucent'
+      const translucentBg = getComputedStyle(root).backgroundColor
+      delete root.dataset.material
+      const fallbackLightBg = getComputedStyle(root).backgroundColor
+      if (originalMaterial === undefined) delete root.dataset.material
+      else root.dataset.material = originalMaterial
+      if (originalTheme === undefined) delete root.dataset.theme
+      else root.dataset.theme = originalTheme
+      return { hasLayerRule, translucentBg, fallbackLightBg }
+    })
+    expect(backdropState.hasLayerRule).toBe(true)
+    expect(backdropState.translucentBg).toBe('rgba(0, 0, 0, 0)')
+    expect(backdropState.fallbackLightBg).toBe('rgb(235, 245, 255)')
+
     // Open the seeded session.
     const sessionBtn = page.getByRole('button', { name: seeded.sessionTitle, exact: true })
     await expect(sessionBtn).toBeVisible()

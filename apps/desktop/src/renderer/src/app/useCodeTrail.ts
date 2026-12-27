@@ -27,8 +27,10 @@ export interface CodeTrailState {
 }
 
 export interface UseCodeTrailOptions {
+  readonly activeHostKey?: string | undefined
   readonly sessionId: string | undefined
   readonly enabled: boolean
+  readonly refreshPaused?: boolean | undefined
   readonly refreshSignal?: string | undefined
   readonly onNotice: (message: string) => void
 }
@@ -50,13 +52,17 @@ function rememberStep(
 }
 
 export function useCodeTrail({
+  activeHostKey,
   sessionId,
   enabled,
+  refreshPaused = false,
   refreshSignal,
   onNotice,
 }: UseCodeTrailOptions): CodeTrailState {
   const { t } = useI18n()
-  const [ownerSessionId, setOwnerSessionId] = useState<string | undefined>(sessionId)
+  const hostKey = activeHostKey ?? 'local'
+  const currentOwnerKey = `${hostKey}:${sessionId ?? ''}`
+  const [ownerKey, setOwnerKey] = useState<string>(`${activeHostKey ?? 'local'}:${sessionId ?? ''}`)
   const [activeTrail, setActiveTrail] = useState<CodeTrail | undefined>(undefined)
   const [activeRunId, setActiveRunId] = useState<string | undefined>(undefined)
   const [activeStepIndex, setActiveStepIndex] = useState(0)
@@ -74,11 +80,12 @@ export function useCodeTrail({
   const activeRunIdRef = useRef(activeRunId)
   const activeStepIndexRef = useRef(activeStepIndex)
   const sessionIdRef = useRef(sessionId)
+  const ownerKeyRef = useRef(currentOwnerKey)
   const enabledRef = useRef(enabled)
 
-  // Reset single-active trail state immediately during render when session switches.
-  if (ownerSessionId !== sessionId) {
-    setOwnerSessionId(sessionId)
+  // Reset single-active trail state immediately during render when host or session switches.
+  if (ownerKey !== currentOwnerKey) {
+    setOwnerKey(currentOwnerKey)
     setActiveTrail(undefined)
     setActiveRunId(undefined)
     setActiveStepIndex(0)
@@ -100,14 +107,15 @@ export function useCodeTrail({
     enabledRef.current = enabled
   }, [activeRunId, activeStepIndex, activeTrail, enabled])
 
-  // Sync active sessionId and invalidate all in-flight fetches whenever session switches or hook unmounts.
+  // Sync active host+session identity and invalidate all in-flight fetches on switch or unmount.
   useEffect(() => {
     sessionIdRef.current = sessionId
+    ownerKeyRef.current = currentOwnerKey
     return () => {
       openSeqRef.current += 1
       threadsSeqRef.current += 1
     }
-  }, [sessionId])
+  }, [currentOwnerKey, sessionId])
 
   const exitTrail = useCallback((): void => {
     openSeqRef.current += 1
@@ -127,6 +135,7 @@ export function useCodeTrail({
   const openTrail = useCallback(
     async (options: OpenCodeTrailOptions): Promise<CodeTrail | undefined> => {
       const targetSessionId = sessionIdRef.current
+      const targetOwnerKey = ownerKeyRef.current
       if (!enabledRef.current || !targetSessionId || !window.pact?.readCodeTrail) return undefined
       const seq = ++openSeqRef.current
       threadsSeqRef.current += 1
@@ -140,7 +149,7 @@ export function useCodeTrail({
         setHasOlderThreads(false)
       }
       const isCurrent = () =>
-        seq === openSeqRef.current && sessionIdRef.current === targetSessionId && enabledRef.current
+        seq === openSeqRef.current && ownerKeyRef.current === targetOwnerKey && enabledRef.current
       try {
         const res = await window.pact.readCodeTrail({
           sessionId: targetSessionId,
@@ -215,6 +224,7 @@ export function useCodeTrail({
 
   const refreshThreads = useCallback(async (): Promise<void> => {
     const targetSessionId = sessionIdRef.current
+    const targetOwnerKey = ownerKeyRef.current
     const trail = activeTrailRef.current
     if (!enabledRef.current || !targetSessionId || !trail || !window.pact?.readCodeTrail) return
     const expectedOpenSeq = openSeqRef.current
@@ -228,7 +238,7 @@ export function useCodeTrail({
       if (
         expectedOpenSeq !== openSeqRef.current ||
         myThreadsSeq !== threadsSeqRef.current ||
-        sessionIdRef.current !== targetSessionId ||
+        ownerKeyRef.current !== targetOwnerKey ||
         activeTrailRef.current?.trailId !== trail.trailId ||
         !res.ok
       ) {
@@ -244,11 +254,12 @@ export function useCodeTrail({
   // Refresh historical Q&A threads cleanly when commentsRevision or session runs update while a trail is open.
   const prevSignalRef = useRef(refreshSignal)
   useEffect(() => {
+    if (refreshPaused) return
     if (prevSignalRef.current === refreshSignal) return
     prevSignalRef.current = refreshSignal
     if (!activeTrail || !refreshSignal) return
     void refreshThreads()
-  }, [activeTrail, refreshSignal, refreshThreads])
+  }, [activeTrail, refreshPaused, refreshSignal, refreshThreads])
 
   return {
     activeTrail,

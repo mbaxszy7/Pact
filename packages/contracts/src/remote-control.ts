@@ -793,6 +793,13 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'session-diff.file-read.request',
   'working-tree-diff.read.request',
   'working-tree-diff.file-read.request',
+  'project-directory.list.request',
+  'code-trail.read.request',
+  'code-review-decisions.list.request',
+  'code-review-decisions.set.request',
+  'code-review-decisions.clear.request',
+  'workspace-hunk.reject.request',
+  'workspace-symbol.definitions.request',
   'session-worktree.bind.request',
   'session-worktree.recreate.request',
   'worktree-delivery.inspect.request',
@@ -859,12 +866,21 @@ const REMOTE_PROJECT_PREVIEW_PATH_METHODS = new Set<string>([
 ])
 
 const REMOTE_WORKSPACE_PATH_METHODS = new Set<string>([
+  'workspace-hunk.reject.request',
   'working-tree-diff.file-read.request',
   'session-diff.file-read.request',
   'workspace-changes.file-read.request',
 ])
 
-const REMOTE_OPTIONAL_WORKSPACE_PATH_METHODS = new Set<string>(['workspace-changes.undo.request'])
+const REMOTE_WORKSPACE_PATH_FIELDS = new Map<string, string>([
+  ['workspace-changes.undo.request', 'path'],
+  ['code-review-decisions.set.request', 'filePath'],
+  ['code-review-decisions.clear.request', 'filePath'],
+  ['workspace-symbol.definitions.request', 'fromPath'],
+  ['project-directory.list.request', 'relativePath'],
+  ['working-tree-diff.read.request', 'lookupPath'],
+  ['session-diff.read.request', 'lookupPath'],
+])
 const REMOTE_TOP_LEVEL_OWNER_KEY_METHODS = new Set<string>([
   'conversation.input.request',
   'conversation.image.write.request',
@@ -1214,14 +1230,18 @@ export function auditRemoteRpcRequest(
     return { ok: true, payload: wrapInputRecord(basePayload, input) }
   }
 
-  if (REMOTE_OPTIONAL_WORKSPACE_PATH_METHODS.has(method)) {
+  const field = REMOTE_WORKSPACE_PATH_FIELDS.get(method)
+  if (field) {
     const input = unwrapInputRecord(basePayload)
-    if (input.path !== undefined) {
-      const checked = validateRemoteWorkspaceRelativePath(input.path)
+    const path = input[field]
+    const required = method === 'code-review-decisions.set.request' || field === 'fromPath'
+    const root = field === 'relativePath' && path === ''
+    if (required || (path !== undefined && !root)) {
+      const checked = validateRemoteWorkspaceRelativePath(path)
       if (!checked.ok) {
         return { ok: false, code: 'FORBIDDEN', message: checked.reason }
       }
-      input.path = checked.normalized
+      input[field] = checked.normalized
     }
     return { ok: true, payload: wrapInputRecord(basePayload, input) }
   }

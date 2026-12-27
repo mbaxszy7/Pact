@@ -14,10 +14,22 @@ import type {
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
+import {
+  validateRemoteScopedRelativePath,
+  verifyGitWorktreeRoot,
+} from '../../workspace-changes/git-checkpoint-store'
+import { WorkspaceChangeError } from '../../workspace-changes/workspace-restore-engine'
+
+const hiddenFile: RpcResult<never> = {
+  ok: false,
+  error: { code: 'PERMISSION_DENIED', message: 'This file cannot be reviewed remotely.' },
+}
+
 export class CodeReviewCoordinator {
   constructor(private readonly core: ConversationRuntimeCore) {}
 
-  private requireAccessibleRootSession(sessionId: string): void {
+  private requireAccessibleRootSession(sessionId: string) {
+    if (this.core.disposed) throw new Error('Code review is unavailable.')
     const session = this.core.sessions.find(sessionId)
     if (!session || session.status === 'archived') {
       throw new Error('This Session is unavailable.')
@@ -29,48 +41,124 @@ export class CodeReviewCoordinator {
     if (!project || project.archivedAt) {
       throw new Error('This Project is unavailable.')
     }
+    return { session, project }
   }
 
-  readCodeTrail(input: ReadCodeTrailInput): RpcResult<ReadCodeTrailResult> {
+  private async resolveRemotePathVisibility(sessionId: string, remoteRestricted: boolean) {
+    const { session, project } = this.requireAccessibleRootSession(sessionId)
+    if (!remoteRestricted) return undefined
+    const { effectiveCwd } = this.core.resolveSessionWorkspaceRoot(session, project)
+    let repoPrefix = ''
+    if (project.kind === 'git') {
+      const signal = AbortSignal.timeout(5_000)
+      const root = await verifyGitWorktreeRoot(effectiveCwd, signal, {
+        allowSubdirectory: true,
+        requireCanonicalMatch: true,
+      })
+      signal.throwIfAborted()
+      const current = this.requireAccessibleRootSession(sessionId)
+      if (
+        current.session.workspaceGeneration !== session.workspaceGeneration ||
+        current.project.id !== project.id ||
+        root.scopeRoot !== effectiveCwd ||
+        this.core.resolveSessionWorkspaceRoot(current.session, current.project).effectiveCwd !==
+          effectiveCwd
+      ) {
+        throw new WorkspaceChangeError(
+          'CONFLICT',
+          'The Session workspace changed during code review.',
+        )
+      }
+      repoPrefix = root.repoPrefix
+    }
+    return (filePath: string) => validateRemoteScopedRelativePath(filePath, repoPrefix).ok
+  }
+
+  async readCodeTrail(
+    input: ReadCodeTrailInput,
+    remoteRestricted = false,
+  ): Promise<RpcResult<ReadCodeTrailResult>> {
     try {
-      this.requireAccessibleRootSession(input.sessionId)
+      const isPathVisible = await this.resolveRemotePathVisibility(
+        input.sessionId,
+        remoteRestricted,
+      )
       const value = this.core.conversations.readCodeTrail(input)
-      return value
-        ? { ok: true, value }
-        : { ok: false, error: { code: 'NOT_FOUND', message: 'Code Trail not found.' } }
+      if (!value)
+        return { ok: false, error: { code: 'NOT_FOUND', message: 'Code Trail not found.' } }
+      if (!isPathVisible) return { ok: true, value }
+      if (value.trail.steps.some((step) => !isPathVisible(step.filePath))) return hiddenFile
+      const threads = value.threads.filter((thread) => isPathVisible(thread.filePath))
+      return { ok: true, value: { ...value, threads } }
     } catch (error) {
       return this.core.sendFailure(error)
     }
   }
 
-  listDecisions(input: CodeReviewDecisionsListInput): RpcResult<CodeReviewDecisionsListResult> {
+  async listDecisions(
+    input: CodeReviewDecisionsListInput,
+    remoteRestricted = false,
+  ): Promise<RpcResult<CodeReviewDecisionsListResult>> {
     try {
-      this.requireAccessibleRootSession(input.sessionId)
-      return { ok: true, value: this.core.conversations.listCodeReviewDecisions(input) }
+      const isPathVisible = await this.resolveRemotePathVisibility(
+        input.sessionId,
+        remoteRestricted,
+      )
+      return {
+        ok: true,
+        value: this.core.conversations.listCodeReviewDecisions(
+          input,
+          isPathVisible ? { isPathVisible } : undefined,
+        ),
+      }
     } catch (error) {
       return this.core.sendFailure(error)
     }
   }
 
-  setDecision(input: CodeReviewDecisionSetInput): RpcResult<CodeReviewDecisionSetResult> {
+  async setDecision(
+    input: CodeReviewDecisionSetInput,
+    remoteRestricted = false,
+  ): Promise<RpcResult<CodeReviewDecisionSetResult>> {
     try {
-      this.requireAccessibleRootSession(input.sessionId)
+      const isPathVisible = await this.resolveRemotePathVisibility(
+        input.sessionId,
+        remoteRestricted,
+      )
+      if (isPathVisible && !isPathVisible(input.filePath)) return hiddenFile
       return { ok: true, value: this.core.conversations.setCodeReviewDecision(input) }
     } catch (error) {
       return this.core.sendFailure(error)
     }
   }
 
-  clearDecisions(input: CodeReviewDecisionsClearInput): RpcResult<CodeReviewDecisionsClearResult> {
+  async clearDecisions(
+    input: CodeReviewDecisionsClearInput,
+    remoteRestricted = false,
+  ): Promise<RpcResult<CodeReviewDecisionsClearResult>> {
     try {
-      this.requireAccessibleRootSession(input.sessionId)
-      return { ok: true, value: this.core.conversations.clearCodeReviewDecisions(input) }
+      const isPathVisible = await this.resolveRemotePathVisibility(
+        input.sessionId,
+        remoteRestricted,
+      )
+      if (isPathVisible && input.filePath !== undefined && !isPathVisible(input.filePath))
+        return hiddenFile
+      return {
+        ok: true,
+        value: this.core.conversations.clearCodeReviewDecisions(
+          input,
+          isPathVisible ? { isPathVisible } : undefined,
+        ),
+      }
     } catch (error) {
       return this.core.sendFailure(error)
     }
   }
 
-  async rejectHunk(input: WorkspaceHunkRejectInput): Promise<RpcResult<WorkspaceHunkRejectResult>> {
+  async rejectHunk(
+    input: WorkspaceHunkRejectInput,
+    remoteRestricted = false,
+  ): Promise<RpcResult<WorkspaceHunkRejectResult>> {
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
     try {
       this.requireAccessibleRootSession(input.sessionId)
@@ -96,6 +184,7 @@ export class CodeReviewCoordinator {
         | undefined
 
       const value = await this.core.workspaceChanges.rejectHunk(input, {
+        remoteRestricted,
         workspaceBusy: (projectId, canonicalRoot) =>
           this.core.gate.workspaceRootHasNativeWork(projectId, canonicalRoot),
         findOverlappingDrafts: ({ filePath, modStartLine, modLineCount, wholeFile }) =>

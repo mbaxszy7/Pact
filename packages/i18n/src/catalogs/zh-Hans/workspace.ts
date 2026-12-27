@@ -1019,6 +1019,8 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'code_review.feedback.blocked_native_input':
     'Agent 正在对话中等待你的确认或输入，请先处理后再发送反馈。',
   'code_review.feedback.blocked_recovery': '对话中存在待处理的恢复步骤，请先完成后再发送反馈。',
+  'code_review.feedback.blocked_disconnected':
+    '正在等待远端电脑重新连接，已打开的标签页和未发送说明已为你保留。',
   'code_review.feedback.too_many_comments': '单次最多附带 {max} 条评论草稿，请先移除多余草稿。',
   'code_review.feedback.go_to_chat': '前往对话',
   'code_review.quick_open.title': '快速打开文件',

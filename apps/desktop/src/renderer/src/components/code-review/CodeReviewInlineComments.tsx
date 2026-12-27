@@ -168,12 +168,14 @@ export function CodeReviewOverlapDiscardModal({
   targetPath,
   comments,
   busy,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }: {
   readonly targetPath?: string | undefined
   readonly comments: readonly WorkspaceHunkOverlapComment[] | undefined
   readonly busy: boolean
+  readonly confirmDisabled?: boolean | undefined
   readonly onConfirm: () => void
   readonly onCancel: () => void
 }): React.JSX.Element | null {
@@ -283,7 +285,7 @@ export function CodeReviewOverlapDiscardModal({
           <button
             ref={confirmBtnRef}
             type="button"
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             data-pact-confirm-overlap-discard
             className="pact-pressable h-8 cursor-pointer rounded-lg border border-status-danger/40 bg-status-danger-muted px-3 text-caption font-medium text-status-danger-foreground hover:brightness-95 focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"
             onClick={onConfirm}

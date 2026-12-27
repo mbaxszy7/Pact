@@ -39,36 +39,43 @@ export const codeReviewRequests = [
     type: z.literal('project-directory.list.request'),
     requestId: z.string().uuid(),
     input: projectDirectoryListInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('code-trail.read.request'),
     requestId: z.string().uuid(),
     input: readCodeTrailInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('code-review-decisions.list.request'),
     requestId: z.string().uuid(),
     input: codeReviewDecisionsListInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('code-review-decisions.set.request'),
     requestId: z.string().uuid(),
     input: codeReviewDecisionSetInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('code-review-decisions.clear.request'),
     requestId: z.string().uuid(),
     input: codeReviewDecisionsClearInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('workspace-hunk.reject.request'),
     requestId: z.string().uuid(),
     input: workspaceHunkRejectInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('workspace-symbol.definitions.request'),
     requestId: z.string().uuid(),
     input: workspaceSymbolDefinitionsInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
 ] as const
 
