@@ -94,6 +94,8 @@ export const enNativeCatalog = {
   'native.dialog.choose_cli.filter': 'Executable',
   'native.dialog.choose_images': 'Add images',
   'native.dialog.choose_images.filter': 'Images',
+  'native.dialog.choose_skill_folder.title': 'Choose a skill folder',
+  'native.dialog.choose_skill_folder.button': 'Inspect folder',
   'native.dialog.open_link_failed.title': 'Could not open link',
   'native.dialog.open_link_failed.body': 'Try opening the link in your browser.',
 

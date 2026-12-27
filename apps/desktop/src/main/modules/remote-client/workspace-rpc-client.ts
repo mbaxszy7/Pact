@@ -87,6 +87,8 @@ export type WorkspaceRpcClient = Pick<
   | 'saveCommentDraft'
   | 'removeCommentDraft'
   | 'resolveCommentSource'
+  | 'listUniversalSkills'
+  | 'readUniversalSkillPreview'
   | 'readSkillCatalog'
   | 'cancelSkillCatalog'
   | 'readSkillDocument'

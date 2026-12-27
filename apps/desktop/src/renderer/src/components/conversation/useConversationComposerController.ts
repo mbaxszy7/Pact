@@ -8,7 +8,7 @@ import type {
   ConversationMentionHit,
   RuntimeAgentId,
   SideChatSyncMainReceipt,
-  SkillSelection,
+  ComposerSkillSelection,
   TerminalSummary,
   UserInformationDeclaration,
 } from '@pact/contracts'
@@ -84,7 +84,7 @@ export interface UseConversationComposerControllerOptions {
   mainTargetAgentId?: RuntimeAgentId | undefined
   unfinishedTask?: CollaborationTask | undefined
   composer: string
-  composerSkills: SkillSelection[]
+  composerSkills: ComposerSkillSelection[]
   composerMention?: ConversationComposerMention | undefined
   composerRoute?: ComposerDocument['route']
   composerReturnedInputOperationId?: string | undefined
@@ -121,7 +121,7 @@ export interface UseConversationComposerControllerOptions {
   refreshTaskPlan: () => void
   onComposerChange: (value: string) => void
   onComposerDocumentChange?: ((value: ComposerDocument) => boolean | void) | undefined
-  onComposerSkillsChange: (value: SkillSelection[]) => void
+  onComposerSkillsChange: (value: ComposerSkillSelection[]) => void
   onComposerMentionChange: (value: ConversationComposerMention | undefined) => void
   onAddComposerTerminalAttachment?: ConversationFlow['addComposerTerminalAttachment'] | undefined
   onUpdateComposerTerminalAttachment?:

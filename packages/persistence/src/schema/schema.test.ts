@@ -11,7 +11,7 @@ describe('persistence schema barrel', () => {
       .toSorted()
     const registeredTables = Object.keys(schemaExports.schema).toSorted()
 
-    expect(exportedTables).toHaveLength(81)
+    expect(exportedTables).toHaveLength(83)
     expect(exportedTables).toContain('managedWorktreeRoots')
     expect(exportedTables).toContain('worktreePromotionOperations')
     expect(exportedTables).toContain('incrementalTriages')
@@ -19,6 +19,8 @@ describe('persistence schema barrel', () => {
     expect(exportedTables).toContain('workspaceReviewEvidence')
     expect(exportedTables).toContain('resultDeliveries')
     expect(exportedTables).toContain('delegationRoleSnapshots')
+    expect(exportedTables).toContain('pactSkillPreferences')
+    expect(exportedTables).toContain('pactSkillChangeProposals')
     expect(registeredTables).toEqual(exportedTables)
     for (const [name, entry] of Object.entries(schemaExports.schema)) {
       expect(is(entry, SQLiteTable), `schema.${name} must be a Drizzle SQLiteTable`).toBe(true)

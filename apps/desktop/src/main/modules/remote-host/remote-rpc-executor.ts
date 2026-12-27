@@ -102,6 +102,8 @@ import {
   sessionWorktreeRecreateInputSchema,
   setSessionGroupInputSchema,
   sideChatSyncMainInputSchema,
+  listUniversalSkillsInputSchema,
+  readUniversalSkillPreviewInputSchema,
   skillCatalogReadSchema,
   skillDocumentReadSchema,
   terminalClaimControlInputSchema,
@@ -189,6 +191,7 @@ const REMOTE_WORKSPACE_LEASE_OR_TRANSIENT_RPC_METHODS = new Set<string>([
   'project-file.read.request',
   'project-image.read.request',
   'project-image.chunk.request',
+  'universal-skill-preview.read.request',
   'skill-document.read.request',
   'provider-usage.refresh.request',
   'project-scripts.run.request',
@@ -478,11 +481,18 @@ function sanitizeMessageWrapperTerminalAttachments(rawMessages: unknown): unknow
   return changed ? mapped : undefined
 }
 
+function withoutLocalSkillProposals<T extends object>(value: T): T {
+  if (!Object.hasOwn(value, 'skillChangeProposals')) return value
+  const copy = { ...value }
+  Reflect.deleteProperty(copy, 'skillChangeProposals')
+  return copy
+}
+
 export function sanitizeConversationPatchTerminalAttachmentsForRemoteWire<T>(patch: T): T {
   if (!patch || typeof patch !== 'object') return patch
   const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(patch, 'messages'))
-  if (!nextMessages) return patch
-  return { ...patch, messages: nextMessages }
+  const safe = withoutLocalSkillProposals(patch)
+  return nextMessages ? { ...safe, messages: nextMessages } : safe
 }
 
 const REMOTE_UNINTERESTED_KEEP_FAILURE_KINDS = new Set([
@@ -503,6 +513,7 @@ export function projectUninterestedConversationPatchForRemoteWire(
   patch: ConversationPatch,
 ): ConversationPatch {
   const strippedProjection =
+    patch.skillChangeProposals !== undefined ||
     Boolean(patch.sessionControlActions?.length) ||
     patch.queue !== undefined ||
     Boolean(patch.delegations?.length) ||
@@ -583,7 +594,8 @@ export function sanitizeConversationPageTerminalAttachmentsForRemoteWire(value: 
   const scope = Reflect.get(value, 'scope')
   if (scope === 'messages') {
     const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(value, 'messages'))
-    return nextMessages ? { ...value, messages: nextMessages } : value
+    const safe = withoutLocalSkillProposals(value)
+    return nextMessages ? { ...safe, messages: nextMessages } : safe
   }
   if (scope === 'queued-input' || scope === 'rebuild-input') {
     const nextAttachments = sanitizeTerminalAttachmentArrayForRemoteWire(
@@ -822,7 +834,9 @@ export class RemoteRpcExecutor {
     for (const [key, entry] of Array.from(this.activeSkillDocReads)) {
       if (entry.connOwnerKey === connOwnerKey) {
         this.activeSkillDocReads.delete(key)
-        skillCancels.push(this.utilityClient.cancelSkillDocument(entry.hostRequestId))
+        skillCancels.push(
+          this.utilityClient.cancelSkillDocument(entry.hostRequestId, 'remote:' + connOwnerKey),
+        )
       }
     }
     const previewCancels: Promise<unknown>[] = []
@@ -875,6 +889,13 @@ export class RemoteRpcExecutor {
     rawPayload: Record<string, unknown> | undefined,
     quota: RemoteConnectionQuotaState,
   ): Promise<RpcResult<unknown>> {
+    if (
+      method === 'universal-skill-proposal.read.request' ||
+      method === 'universal-skill-proposal.resolve.request'
+    )
+      return forbidden('Skill proposals require the local host.')
+    if (method === 'universal-skill-import.inspect-remote.request')
+      return forbidden('Skill imports require the local host.')
     const audited = auditRemoteRpcRequest(method, rawPayload, quota.connOwnerKey)
     if (!audited.ok) {
       return audited.code === 'FORBIDDEN' ? forbidden(audited.message) : invalid(audited.message)
@@ -1210,6 +1231,7 @@ export class RemoteRpcExecutor {
           const res = await this.utilityClient.sendConversationMessage(
             parsed.data,
             quota.connOwnerKey,
+            true,
           )
           if (res.ok) {
             reclaimCommittedSendQuota(quota, parsed.data)
@@ -1525,7 +1547,7 @@ export class RemoteRpcExecutor {
       case 'collaboration.action.request': {
         const parsed = collaborationActionInputSchema.safeParse(inputRaw)
         return parsed.success
-          ? this.utilityClient.actOnCollaboration(parsed.data)
+          ? this.utilityClient.actOnCollaboration(parsed.data, true)
           : invalid('Invalid collaboration action input.')
       }
       case 'delegation.respond.request': {
@@ -1587,10 +1609,16 @@ export class RemoteRpcExecutor {
           ? this.utilityClient.resolveCommentSource(sessionId, commentId, true)
           : invalid('Invalid comment source resolve.')
       }
+      case 'universal-skills.list.request': {
+        const parsed = listUniversalSkillsInputSchema.safeParse(inputRaw)
+        if (!parsed.success) return invalid('Invalid Skill list input.')
+        const { targetHostKey: _target, ...input } = parsed.data
+        return this.utilityClient.listUniversalSkills(input, true)
+      }
       case 'skills.read.request': {
         const parsed = skillCatalogReadSchema.safeParse(inputRaw)
         return parsed.success
-          ? this.utilityClient.readSkillCatalog(parsed.data)
+          ? this.utilityClient.readSkillCatalog(parsed.data, true)
           : invalid('Invalid skills read input.')
       }
       case 'skills.cancel.request': {
@@ -1604,16 +1632,29 @@ export class RemoteRpcExecutor {
           ? { ok: true, value: { ready: true } }
           : invalid('Invalid skills cancel input.')
       }
+      case 'universal-skill-preview.read.request':
       case 'skill-document.read.request': {
-        const parsed = skillDocumentReadSchema.safeParse(inputRaw)
+        const parsed =
+          method === 'skill-document.read.request'
+            ? skillDocumentReadSchema.safeParse(inputRaw)
+            : readUniversalSkillPreviewInputSchema.safeParse(inputRaw)
         if (!parsed.success) return invalid('Invalid skill document read input.')
         const hostRequestId = randomUUID()
         const key = `${quota.connOwnerKey}:${parsed.data.requestId}`
         this.activeSkillDocReads.set(key, { connOwnerKey: quota.connOwnerKey, hostRequestId })
         try {
+          if ('scope' in parsed.data) {
+            const { targetHostKey: _target, ...input } = parsed.data
+            return await this.utilityClient.readUniversalSkillPreview(
+              { ...input, requestId: hostRequestId },
+              true,
+              'remote:' + quota.connOwnerKey,
+            )
+          }
           return await this.utilityClient.readSkillDocument(
             { ...parsed.data, requestId: hostRequestId },
             true,
+            'remote:' + quota.connOwnerKey,
           )
         } finally {
           if (this.activeSkillDocReads.get(key)?.hostRequestId === hostRequestId) {
@@ -1632,7 +1673,10 @@ export class RemoteRpcExecutor {
         const active = this.activeSkillDocReads.get(key)
         if (!active) return { ok: true, value: { ready: true } }
         this.activeSkillDocReads.delete(key)
-        return this.utilityClient.cancelSkillDocument(active.hostRequestId)
+        return this.utilityClient.cancelSkillDocument(
+          active.hostRequestId,
+          'remote:' + quota.connOwnerKey,
+        )
       }
       case 'side-chat.create.request': {
         const parsed = createSideChatInputSchema.safeParse(inputRaw)
@@ -1673,7 +1717,11 @@ export class RemoteRpcExecutor {
         }
         quota.pendingBytes += inlinePayloadBytes
         try {
-          const res = await this.utilityClient.syncSideChatToMain(parsed.data, quota.connOwnerKey)
+          const res = await this.utilityClient.syncSideChatToMain(
+            parsed.data,
+            quota.connOwnerKey,
+            true,
+          )
           if (res.ok) {
             reclaimCommittedSendQuota(quota, parsed.data)
           }

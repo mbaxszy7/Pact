@@ -14,7 +14,7 @@ import type {
   ConversationPatch,
   RuntimeAgentId,
   SessionCatalogChange,
-  SkillSelection,
+  ComposerSkillSelection,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -537,7 +537,7 @@ export function useConversation(
     composerReturnedInputOperationId:
       composerDraft?.returnedInputOperationId ?? composerDraft?.queueReturnOperationId,
     composerSkills: composerDraft?.skills ?? EMPTY_COMPOSER_SKILLS,
-    setComposerSkills: (skills: SkillSelection[]) =>
+    setComposerSkills: (skills: ComposerSkillSelection[]) =>
       composerStore.setComposerSkills(sessionId, skills),
     composerMention: composerDraft?.mention,
     setComposerMention,

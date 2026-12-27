@@ -14,6 +14,7 @@ import {
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
+import { readPinnedSkills, pinnedSkillsJson } from './pinned-skills.js'
 import {
   appSetupState,
   defaultRoles,
@@ -59,6 +60,7 @@ function toDefaultRole(row: DefaultRoleRow | ProjectDefaultRoleRow): DefaultRole
     effort: row.effort,
     speed: row.speed,
     instructions: row.instructions,
+    ...readPinnedSkills(row.pinnedSkillsJson),
     position: row.position,
   }
 }
@@ -72,6 +74,7 @@ function toDefaultSessionSettingsState(
     | 'leadSpeed'
     | 'leadCapability'
     | 'leadInstructions'
+    | 'pinnedSkillsJson'
     | 'permissionMode'
     | 'updatedAt'
   >,
@@ -86,6 +89,7 @@ function toDefaultSessionSettingsState(
         speed: row.leadSpeed,
         capability: row.leadCapability,
         instructions: row.leadInstructions,
+        ...readPinnedSkills(row.pinnedSkillsJson),
       },
       roles,
       ...(row.permissionMode ? { permissionMode: row.permissionMode } : {}),
@@ -193,12 +197,16 @@ export function saveProjectOverrideTx(
   assertProjectAvailable(transaction, projectId)
   const updatedAt = options?.now ?? new Date().toISOString()
   const existing = transaction
-    .select({ leadInstructions: projectSessionDefaults.leadInstructions })
+    .select({
+      pinnedSkillsJson: projectSessionDefaults.pinnedSkillsJson,
+      leadInstructions: projectSessionDefaults.leadInstructions,
+    })
     .from(projectSessionDefaults)
     .where(eq(projectSessionDefaults.projectId, projectId))
     .get()
   const leadCapability = settings.lead.capability ?? 'write'
   const leadInstructions = (settings.lead.instructions ?? existing?.leadInstructions ?? '').trim()
+  const leadPins = pinnedSkillsJson(settings.lead.pinnedSkills, existing?.pinnedSkillsJson)
   const permissionMode = settings.permissionMode ?? null
 
   const saved = transaction
@@ -211,6 +219,7 @@ export function saveProjectOverrideTx(
       leadSpeed: settings.lead.speed ?? 'native',
       leadCapability,
       leadInstructions,
+      pinnedSkillsJson: leadPins,
       permissionMode,
       updatedAt,
     })
@@ -223,6 +232,7 @@ export function saveProjectOverrideTx(
         leadSpeed: settings.lead.speed ?? 'native',
         leadCapability,
         leadInstructions,
+        pinnedSkillsJson: leadPins,
         permissionMode,
         updatedAt,
       },
@@ -231,13 +241,17 @@ export function saveProjectOverrideTx(
     .get()
   if (!saved) throw new Error('Project default session settings were not saved.')
 
-  const existingCreatedAt = new Map(
+  const existingRoles = new Map(
     transaction
-      .select({ id: projectDefaultRoles.id, createdAt: projectDefaultRoles.createdAt })
+      .select({
+        id: projectDefaultRoles.id,
+        createdAt: projectDefaultRoles.createdAt,
+        pinnedSkillsJson: projectDefaultRoles.pinnedSkillsJson,
+      })
       .from(projectDefaultRoles)
       .where(eq(projectDefaultRoles.projectId, projectId))
       .all()
-      .map((entry) => [entry.id, entry.createdAt]),
+      .map((entry) => [entry.id, entry]),
   )
 
   transaction
@@ -248,7 +262,8 @@ export function saveProjectOverrideTx(
     .run()
 
   for (const [index, role] of settings.roles.entries()) {
-    const createdAt = existingCreatedAt.get(role.id) ?? updatedAt
+    const previous = existingRoles.get(role.id)
+    const createdAt = previous?.createdAt ?? updatedAt
     const writeScopeJson =
       role.capability === 'write' && role.writeScope && role.writeScope.length > 0
         ? JSON.stringify(role.writeScope)
@@ -267,6 +282,7 @@ export function saveProjectOverrideTx(
       effort: role.effort,
       speed: role.speed ?? 'native',
       instructions: role.instructions,
+      pinnedSkillsJson: pinnedSkillsJson(role.pinnedSkills, previous?.pinnedSkillsJson),
       position: index,
       createdAt,
       updatedAt,
@@ -286,6 +302,7 @@ export function saveProjectOverrideTx(
             effort: rowValues.effort,
             speed: rowValues.speed,
             instructions: rowValues.instructions,
+            pinnedSkillsJson: rowValues.pinnedSkillsJson,
             position: rowValues.position,
             updatedAt: rowValues.updatedAt,
           },
@@ -370,6 +387,7 @@ export class DefaultSessionSettingsRepository {
       const existing = transaction
         .select({
           leadCapability: defaultSessionSettings.leadCapability,
+          pinnedSkillsJson: defaultSessionSettings.pinnedSkillsJson,
           leadInstructions: defaultSessionSettings.leadInstructions,
           permissionMode: defaultSessionSettings.permissionMode,
         })
@@ -382,6 +400,7 @@ export class DefaultSessionSettingsRepository {
         existing?.leadInstructions ??
         ''
       ).trim()
+      const leadPins = pinnedSkillsJson(settings.lead.pinnedSkills, existing?.pinnedSkillsJson)
       const permissionMode = settings.permissionMode ?? existing?.permissionMode ?? null
       const values: DefaultSessionSettingsValues = {
         id: DEFAULT_SESSION_SETTINGS_ID,
@@ -391,6 +410,7 @@ export class DefaultSessionSettingsRepository {
         leadSpeed: settings.lead.speed ?? 'native',
         leadCapability,
         leadInstructions,
+        pinnedSkillsJson: leadPins,
         permissionMode,
         runningMessagePolicy: 'next_round',
         updatedAt,
@@ -408,6 +428,7 @@ export class DefaultSessionSettingsRepository {
             leadSpeed: values.leadSpeed,
             leadCapability: values.leadCapability,
             leadInstructions: values.leadInstructions,
+            pinnedSkillsJson: values.pinnedSkillsJson,
             permissionMode: values.permissionMode,
             runningMessagePolicy: values.runningMessagePolicy,
             updatedAt: values.updatedAt,
@@ -417,12 +438,16 @@ export class DefaultSessionSettingsRepository {
         .get()
       if (!saved) throw new Error('Default Session Settings were not saved.')
 
-      const existingCreatedAt = new Map(
+      const existingRoles = new Map(
         transaction
-          .select({ id: defaultRoles.id, createdAt: defaultRoles.createdAt })
+          .select({
+            id: defaultRoles.id,
+            createdAt: defaultRoles.createdAt,
+            pinnedSkillsJson: defaultRoles.pinnedSkillsJson,
+          })
           .from(defaultRoles)
           .all()
-          .map((entry) => [entry.id, entry.createdAt]),
+          .map((entry) => [entry.id, entry]),
       )
 
       // Hard-delete custom templates (no runtime bindings) to avoid transient slug swap conflicts;
@@ -430,7 +455,8 @@ export class DefaultSessionSettingsRepository {
       transaction.delete(defaultRoles).where(eq(defaultRoles.isBuiltin, false)).run()
 
       for (const [index, role] of settings.roles.entries()) {
-        const createdAt = existingCreatedAt.get(role.id) ?? updatedAt
+        const previous = existingRoles.get(role.id)
+        const createdAt = previous?.createdAt ?? updatedAt
         const writeScopeJson =
           role.capability === 'write' && role.writeScope && role.writeScope.length > 0
             ? JSON.stringify(role.writeScope)
@@ -448,6 +474,7 @@ export class DefaultSessionSettingsRepository {
           effort: role.effort,
           speed: role.speed ?? 'native',
           instructions: role.instructions,
+          pinnedSkillsJson: pinnedSkillsJson(role.pinnedSkills, previous?.pinnedSkillsJson),
           position: index,
           createdAt,
           updatedAt,
@@ -467,6 +494,7 @@ export class DefaultSessionSettingsRepository {
                 effort: rowValues.effort,
                 speed: rowValues.speed,
                 instructions: rowValues.instructions,
+                pinnedSkillsJson: rowValues.pinnedSkillsJson,
                 position: rowValues.position,
                 updatedAt: rowValues.updatedAt,
               },

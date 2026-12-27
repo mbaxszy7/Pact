@@ -55,6 +55,7 @@ import type {
 } from '../session-worktree/session-worktree-manager'
 import type { ConversationTerminalCoordinator } from './conversation-types'
 import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
+import type { PactSkillTurn } from './pact-skills/skill-mcp'
 
 import { createSideChatParentReadPort, isSessionEffectivelyReadOnly } from './collaboration-prompt'
 import { enterWorktreePort, exitWorktreePort } from './enter-worktree-mcp'
@@ -69,6 +70,8 @@ const PAUSED_WORKFLOW_REASON =
   'This session has an active planning or review workflow. Finish or cancel it before resuming this cross-session message.'
 
 export interface SessionControlCallerContext {
+  readonly remoteRestricted?: boolean | undefined
+  readonly skillTurn?: PactSkillTurn | undefined
   readonly sessionId: string
   readonly runId: string
   readonly roleId: string
@@ -353,11 +356,15 @@ export class SessionControlToolBroker {
     readonly queueRevision: number
     readonly targetPatch: ConversationPatch
   } {
+    const remoteRestricted =
+      params.originCrossSession.sourceRunId === null ||
+      this.deps.conversations.readRunRemoteRestricted(params.originCrossSession.sourceRunId)
     const shouldPause = params.pauseForPrivilege || Boolean(params.pauseReason)
     if (params.allowCoalesce !== false) {
       const coalesced = this.deps.conversations.coalesceCrossSessionQueuedInput({
         targetSessionId: params.targetSessionId,
         content: params.content,
+        remoteRestricted,
         originCrossSession: params.originCrossSession,
         initialQueueState: shouldPause ? 'paused' : 'queued',
         ...(shouldPause
@@ -409,6 +416,7 @@ export class SessionControlToolBroker {
       anchorRunId,
       targetBusy || shouldPause,
       {
+        remoteRestricted,
         originCrossSession: params.originCrossSession,
         initialQueueState: shouldPause ? 'paused' : 'queued',
         ...(shouldPause
@@ -512,6 +520,32 @@ export class SessionControlToolBroker {
     if (this.disposed) {
       return undefined
     }
+    const skillPort =
+      context.skillTurn?.runId === context.runId &&
+      context.skillTurn.sessionId === context.sessionId &&
+      context.skillTurn.remoteRestricted === Boolean(context.remoteRestricted)
+        ? context.skillTurn.port
+        : undefined
+    if (
+      skillPort &&
+      !context.isSideChat &&
+      ((context.delegationId && context.subagentDepth === 1 && context.roleId !== LEAD_ROLE_ID) ||
+        (!context.delegationId &&
+          context.subagentDepth === 0 &&
+          (context.contextMode === 'clean_brief' || context.hasReviewTool)))
+    ) {
+      const denied = async () =>
+        makeToolError('unauthorized_caller', 'This turn only has access to Pact skills.')
+      return {
+        ...skillPort,
+        skillsOnly: true,
+        listSessions: denied,
+        readSession: denied,
+        readPactLogs: denied,
+        listTerminals: denied,
+        readTerminal: denied,
+      }
+    }
     if (!SessionControlToolBroker.isReadAuthorized(context)) {
       if (!SessionControlToolBroker.isSideChatParentReadAuthorized(context)) {
         return undefined
@@ -553,6 +587,7 @@ export class SessionControlToolBroker {
             return makeToolError('internal_error', 'Failed to read parent session updates.')
           }
         },
+        skillPort,
       )
     }
 
@@ -857,6 +892,14 @@ export class SessionControlToolBroker {
       canOrganize,
       canProposeLeadHandoff,
 
+      ...skillPort,
+      ...(skillPort &&
+      isMainLead &&
+      canCreateOrMessage &&
+      !context.remoteRestricted &&
+      !context.sourceReadOnly
+        ? context.skillTurn?.proposals
+        : {}),
       ...createSessionControlReadHandlers(
         {
           sessions: this.deps.sessions,
@@ -931,6 +974,7 @@ export class SessionControlToolBroker {
                       ? { capability: sourceSession.settings.lead.capability }
                       : {}),
                     instructions: sourceSession.settings.lead.instructions ?? '',
+                    pinnedSkills: sourceSession.settings.lead.pinnedSkills,
                   },
                   roles: sourceSession.settings.roles
                     .filter((r) => !r.retiredAt)
@@ -947,6 +991,7 @@ export class SessionControlToolBroker {
                         effort: r.effort,
                         speed: r.speed,
                         instructions: r.instructions,
+                        pinnedSkills: r.pinnedSkills,
                         position: r.position ?? index,
                       }
                       if (r.writeScope) role.writeScope = [...r.writeScope]
@@ -1358,7 +1403,6 @@ export class SessionControlToolBroker {
                   ? PAUSED_WORKFLOW_REASON
                   : undefined
               const shouldPause = pauseForPrivilege || pauseForWorkflow
-              const deliveryMode = input.delivery ?? 'auto'
               const targetHasActiveWorkflow = Boolean(
                 targetTask && targetTask.status !== 'complete' && !targetTask.ending,
               )
@@ -1380,7 +1424,14 @@ export class SessionControlToolBroker {
                     }),
                   })
                 : pauseForPrivilege
+              const requiresRestrictedRun = Boolean(
+                activeTargetRun &&
+                this.deps.conversations.readRunRemoteRestricted(context.runId) &&
+                !this.deps.conversations.readRunRemoteRestricted(activeTargetRun.id),
+              )
+              const deliveryMode = requiresRestrictedRun ? 'queue' : (input.delivery ?? 'auto')
               const runAcceptsLiveSteer = Boolean(
+                !requiresRestrictedRun &&
                 activeTargetRun &&
                 activeTargetRun.status === 'running' &&
                 activeTargetRun.dispatchPhase === 'accepted' &&

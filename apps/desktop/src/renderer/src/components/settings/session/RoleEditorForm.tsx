@@ -20,14 +20,18 @@ import {
   type RoleCapability,
   type RuntimeAgentId,
   type SessionSettingsEditorState,
+  type UniversalSkill,
+  type UniversalSkillRef,
 } from '@pact/contracts'
 
 import type { AgentPairAvailability } from './SessionSettingsFields'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
+import { PinnedSkillsField } from '../skills/PinnedSkillsField'
 import { SettingsSelect, visibleModelOptions } from './SettingsSelect'
 
 const utf8Encoder = new TextEncoder()
+const EMPTY_SKILLS: readonly UniversalSkill[] = []
 
 export interface RoleEditorFormProps {
   idPrefix: string
@@ -38,6 +42,7 @@ export interface RoleEditorFormProps {
   defaultAgentId: RuntimeAgentId
   modelCatalogs: SessionSettingsEditorState['modelCatalogs']
   agentAvailability?: AgentPairAvailability | undefined
+  availableSkills?: readonly UniversalSkill[] | undefined
   disabled: boolean
   refreshing?: boolean | undefined
   renderFooter?: boolean | undefined
@@ -105,6 +110,7 @@ export function RoleEditorForm({
   defaultAgentId,
   modelCatalogs,
   agentAvailability,
+  availableSkills = EMPTY_SKILLS,
   disabled,
   refreshing = false,
   renderFooter = true,
@@ -135,6 +141,7 @@ export function RoleEditorForm({
   const [model, setModel] = useState<string | null>(role?.model ?? null)
   const [effort, setEffort] = useState<string | null>(role?.effort ?? null)
   const [instructions, setInstructions] = useState(role?.instructions ?? '')
+  const [pinnedSkills, setPinnedSkills] = useState<UniversalSkillRef[]>(role?.pinnedSkills ?? [])
   const [validationError, setValidationError] = useState<string | undefined>()
 
   useEffect(() => {
@@ -236,6 +243,7 @@ export function RoleEditorForm({
       effort: model === null ? null : effort,
       speed: isEdit && agentId === role.agentId ? (role.speed ?? 'native') : 'native',
       instructions: instructions.trim(),
+      pinnedSkills,
       position: role?.position ?? allActiveRoles.length,
     }
     const parsedRole = defaultRoleSchema.safeParse(nextRole)
@@ -526,6 +534,14 @@ export function RoleEditorForm({
           }}
         />
       </label>
+
+      <PinnedSkillsField
+        idPrefix={`${idPrefix}-role`}
+        pinnedSkills={pinnedSkills}
+        availableSkills={availableSkills}
+        disabled={disabled}
+        onChange={setPinnedSkills}
+      />
 
       {scope === 'session' &&
       isEdit &&

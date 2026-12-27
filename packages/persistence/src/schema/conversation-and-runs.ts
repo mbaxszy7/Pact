@@ -1313,3 +1313,76 @@ export const incrementalTriages = sqliteTable(
     check('triage_attempt_cap', sql`attempt IN (1,2)`),
   ],
 )
+
+export const pactSkillChangeProposals = sqliteTable(
+  'pact_skill_change_proposals',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    runId: text('run_id').notNull(),
+    nativeCallId: text('native_call_id').notNull(),
+    operation: text('operation', { enum: ['create', 'update', 'delete'] }).notNull(),
+    scope: text('scope', { enum: ['global', 'project'] }).notNull(),
+    projectId: text('project_id'),
+    name: text('name').notNull(),
+    workspaceIdentity: text('workspace_identity'),
+    workspaceGeneration: integer('workspace_generation'),
+    expectedHash: text('expected_hash'),
+    proposedHash: text('proposed_hash'),
+    proposedContent: text('proposed_content'),
+    requestHash: text('request_hash').notNull(),
+    status: text('status', {
+      enum: [
+        'pending',
+        'applying',
+        'applied',
+        'declined',
+        'expired',
+        'conflict',
+        'failed',
+        'recovery_required',
+      ],
+    })
+      .notNull()
+      .default('pending'),
+    failureReason: text('failure_reason'),
+    createdAt: text('created_at').notNull(),
+    expiresAt: text('expires_at').notNull(),
+    resolvedAt: text('resolved_at'),
+  },
+  (table) => [
+    uniqueIndex('pact_skill_proposals_call_unique').on(table.runId, table.nativeCallId),
+    uniqueIndex('pact_skill_proposals_active_target_unique')
+      .on(table.scope, sql.raw("coalesce(project_id, '')"), sql.raw('lower(name)'))
+      .where(sql.raw("status IN ('pending', 'applying')")),
+    index('pact_skill_proposals_session_idx').on(table.sessionId, table.status, table.createdAt),
+    index('pact_skill_proposals_expiry_idx').on(table.status, table.expiresAt),
+    check(
+      'pact_skill_proposals_operation_check',
+      sql.raw("operation IN ('create', 'update', 'delete')"),
+    ),
+    check('pact_skill_proposals_scope_check', sql.raw("scope IN ('global', 'project')")),
+    check(
+      'pact_skill_proposals_status_check',
+      sql.raw(
+        "status IN ('pending', 'applying', 'applied', 'declined', 'expired', 'conflict', 'failed', 'recovery_required')",
+      ),
+    ),
+    check(
+      'pact_skill_proposals_project_check',
+      sql.raw(
+        "(scope = 'project' AND project_id IS NOT NULL) OR (scope = 'global' AND project_id IS NULL)",
+      ),
+    ),
+    check(
+      'pact_skill_proposals_terminal_content_check',
+      sql.raw("status IN ('pending', 'applying') OR proposed_content IS NULL"),
+    ),
+    check(
+      'pact_skill_proposals_content_check',
+      sql.raw('proposed_content IS NULL OR octet_length(proposed_content) <= 32768'),
+    ),
+  ],
+)

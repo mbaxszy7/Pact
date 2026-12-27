@@ -32,7 +32,7 @@ import {
   CONVERSATION_PATCH_TEXT_BYTES,
   CONVERSATION_WORK_LOG_ITEMS,
   conversationPatchSchema,
-  frozenSkillInvocationSchema,
+  persistedSkillInvocationSchema,
   isConversationBackgroundReport,
   LEAD_ROLE_ID,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
@@ -48,7 +48,7 @@ import {
   type ConversationPage,
   type ConversationPatch,
   type ConversationSnapshot,
-  type FrozenSkillInvocation,
+  type PersistedSkillInvocation,
   type NativeAgentContext,
   type RoleDelegationSummary,
   type SessionWorktreeSummary,
@@ -66,6 +66,7 @@ import {
   segmentMetadataBatch,
   type OutputTimelineItem,
 } from '../conversation-output-snapshots.js'
+import { listSkillProposalSummaries } from '../pact-skills-repository.js'
 import {
   agentEventJournal,
   agentRunActivities,
@@ -369,6 +370,7 @@ export function read(repo: ConversationRepositoryHost, sessionId: string): Conve
       .all()
       .map((activity) => toActivity(activity)),
     runs,
+    skillChangeProposals: listSkillProposalSummaries(repo.database, sessionId),
     sessionControlActions: listSessionControlActionsForRuns(repo.database, sessionId),
     nativeContexts: boundedHeaderNativeContexts(repo, sessionId),
     rebuildOperations: repo.rebuildOperations(sessionId),
@@ -1009,6 +1011,7 @@ export function readPage(
     }
     const page: Extract<ConversationPage, { scope: 'messages' }> = {
       scope: 'messages',
+      skillChangeProposals: listSkillProposalSummaries(repo.database, input.sessionId),
       sessionId: input.sessionId,
       observation,
       header,
@@ -2110,6 +2113,7 @@ export function createPatch(
           forkOperation: repo.forkOperation(sessionId),
         }),
     ...(terminalPreStartDelegations.length > 0 ? { terminalPreStartDelegations } : {}),
+    ...(input.skillChangeProposals ? { skillChangeProposals: input.skillChangeProposals } : {}),
     ...(input.sessionControlActions?.length
       ? { sessionControlActions: input.sessionControlActions }
       : {}),
@@ -2156,6 +2160,7 @@ export function createPatch(
     ...(patch.terminalPreStartDelegations
       ? { terminalPreStartDelegations: patch.terminalPreStartDelegations }
       : {}),
+    ...(patch.skillChangeProposals ? { skillChangeProposals: patch.skillChangeProposals } : {}),
     ...(patch.sessionControlActions ? { sessionControlActions: patch.sessionControlActions } : {}),
     ...(patch.rebuildInputRecovery !== undefined
       ? { rebuildInputRecovery: patch.rebuildInputRecovery }
@@ -2195,6 +2200,7 @@ export function createPatch(
     'fanoutBatch',
     'queue',
     'terminalPreStartDelegations',
+    'skillChangeProposals',
     'sessionControlActions',
     'delegations',
     'rebuildInputRecovery',
@@ -2250,13 +2256,19 @@ export function diagnostics(repo: ConversationRepositoryHost): {
 export function skillInvocation(
   repo: ConversationRepositoryHost,
   messageId: string,
-): FrozenSkillInvocation | undefined {
+  sessionId?: string,
+): PersistedSkillInvocation | undefined {
   const row = repo.database
     .select({ json: conversationMessages.skillInvocationJson })
     .from(conversationMessages)
-    .where(eq(conversationMessages.id, messageId))
+    .where(
+      and(
+        eq(conversationMessages.id, messageId),
+        sessionId ? eq(conversationMessages.sessionId, sessionId) : undefined,
+      ),
+    )
     .get()
-  return row?.json ? frozenSkillInvocationSchema.parse(JSON.parse(row.json)) : undefined
+  return row?.json ? persistedSkillInvocationSchema.parse(JSON.parse(row.json)) : undefined
 }
 
 export function submittedRunReceipt(
@@ -2320,7 +2332,7 @@ export function submittedRunReceipt(
       []
     ).map((a) => a.sessionId)
     const savedSkills = existingMessage.skillInvocationJson
-      ? frozenSkillInvocationSchema.parse(JSON.parse(existingMessage.skillInvocationJson))
+      ? persistedSkillInvocationSchema.parse(JSON.parse(existingMessage.skillInvocationJson))
           .selections
       : []
     if (

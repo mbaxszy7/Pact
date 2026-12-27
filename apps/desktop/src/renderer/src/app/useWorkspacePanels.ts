@@ -6,14 +6,16 @@ import type {
   MessageCommentAnchor,
   SessionSettingsEditorState,
   SideChatSyncMainReceipt,
-  SkillSelection,
 } from '@pact/contracts'
 
 import { isLocalRasterImagePath, MESSAGE_ANCHOR_TEXT_BASIS } from '@pact/contracts'
 
 import type { ProjectFileTarget } from '../components/conversation/MessageMarkdown'
 import type { RichPreviewPayload } from '../components/conversation/rich-media/rich-media-types'
-import type { SkillDocumentPanelState } from '../components/conversation/SkillDocumentPanel'
+import type {
+  SkillDocumentPanelState,
+  SkillDocumentTarget,
+} from '../components/conversation/SkillDocumentPanel'
 import type {
   CommentDraftSaveOutcome,
   ConversationFlow,
@@ -163,8 +165,12 @@ export interface WorkspacePanelsFlow {
   confirmExternalWorkspaceChanges: (target: WorkspaceChangesNavigationTarget) => void
   readSkillDocument: (
     sessionId: string,
-    skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
+    skill: SkillDocumentTarget,
+    activeFile?: string,
   ) => Promise<void>
+  openSkillDocument: (skill: SkillDocumentTarget, sessionIdOverride?: string) => void
+  retrySkillDocument: () => void
+  selectSkillDocumentFile: (relativePath: string) => void
   openProjectFile: (target: ProjectFileTarget, sessionIdOverride?: string) => void
   openRichPreview: (payload: RichPreviewPayload) => void
   openSideChatRichPreview: (payload: RichPreviewPayload, sideChatId: string) => void
@@ -176,10 +182,7 @@ export interface WorkspacePanelsFlow {
     targetSessionId?: string,
   ) => void
   openSideChatProjectFile: (target: ProjectFileTarget, sideChatId: string) => void
-  openSideChatSkillDocument: (
-    sideChatId: string,
-    skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
-  ) => void
+  openSideChatSkillDocument: (sideChatId: string, skill: SkillDocumentTarget) => void
   openSideChatWorkspaceChanges: (
     sideChatId: string,
     changeSetId: string,
@@ -567,15 +570,15 @@ export function useWorkspacePanels({
     setChangesNavigationToken((current) => current + 1)
   }, [])
 
-  const cancelSkillDocumentRead = (): void => {
+  const cancelSkillDocumentRead = (preserveSkillPanel = false): void => {
     const request = skillDocumentRequestRef.current
     skillDocumentRequestRef.current = undefined
     if (request) void window.pact.cancelSkillDocument(request).catch(() => undefined)
-    setSkillDocumentPanel(undefined)
+    if (!preserveSkillPanel) setSkillDocumentPanel(undefined)
   }
 
-  const invalidateContextRead = (): number => {
-    cancelSkillDocumentRead()
+  const invalidateContextRead = (options?: { readonly preserveSkillPanel?: boolean }): number => {
+    cancelSkillDocumentRead(Boolean(options?.preserveSkillPanel))
     cancelWorkbenchReadsWhere(() => true)
     setActiveWorkbenchSessionId(undefined)
     setWorkbenchState((current) => dehydrateBackgroundPreviewPayloads(current, undefined))
@@ -1284,43 +1287,117 @@ export function useWorkspacePanels({
 
   const readSkillDocument = async (
     sessionId: string,
-    skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
+    skill: SkillDocumentTarget,
+    activeFile = 'SKILL.md',
   ): Promise<void> => {
     cancelPendingNavigationTimer()
-    const epoch = invalidateContextRead()
+    const epoch = invalidateContextRead({ preserveSkillPanel: true })
     const requestId = crypto.randomUUID()
     skillDocumentRequestRef.current = requestId
     setProjectFileSessionId(undefined)
     setWorkspaceChangesPanel(undefined)
     setSessionSettingsEditorState(undefined)
     setSessionSettingsOpen(false)
-    setSkillDocumentPanel({ sessionId, skill, loading: true })
+    setSkillDocumentPanel((previous) => {
+      const sameSkill =
+        previous &&
+        previous.sessionId === sessionId &&
+        previous.skill.id === skill.id &&
+        previous.skill.name === skill.name &&
+        'origin' in previous.skill === 'origin' in skill &&
+        (!('origin' in skill) ||
+          ('origin' in previous.skill && previous.skill.scope === skill.scope))
+      const preservedFiles = sameSkill
+        ? previous.document && 'origin' in previous.document
+          ? previous.document.files
+          : previous.files
+        : undefined
+      const preservedHasScripts = sameSkill
+        ? previous.document && 'origin' in previous.document
+          ? previous.document.hasScripts
+          : previous.hasScripts
+        : undefined
+      return {
+        sessionId,
+        skill,
+        activeFile,
+        loading: true,
+        ...(preservedFiles ? { files: preservedFiles } : {}),
+        ...(preservedHasScripts !== undefined ? { hasScripts: preservedHasScripts } : {}),
+      }
+    })
     onInspectorNavigateRef.current?.()
     setFileNavigationToken((current) => current + 1)
     try {
-      const result = await window.pact.readSkillDocument({
-        sessionId,
-        agentId: skill.agentId,
-        skillId: skill.id,
-        requestId,
-      })
+      const expectedContentHash =
+        'origin' in skill
+          ? (skill.expectedContentHash ?? (/^[a-f0-9]{64}$/u.test(skill.id) ? skill.id : undefined))
+          : undefined
+      const result =
+        'origin' in skill
+          ? await window.pact.readUniversalSkillPreview({
+              scope: skill.scope,
+              name: skill.name,
+              sessionId,
+              activeFile,
+              requestId,
+              ...(expectedContentHash ? { expectedContentHash } : {}),
+            })
+          : await window.pact.readSkillDocument({
+              sessionId,
+              agentId: skill.agentId,
+              skillId: skill.id,
+              requestId,
+            })
       if (epoch !== projectFileRequestRef.current) return
-      setSkillDocumentPanel(
-        result.ok
-          ? { sessionId, skill, loading: false, document: result.value }
-          : { sessionId, skill, loading: false, error: result.error.message },
-      )
+      setSkillDocumentPanel((previous) => {
+        const preservedFiles = previous?.files
+        const preservedHasScripts = previous?.hasScripts
+        return result.ok
+          ? {
+              sessionId,
+              skill,
+              activeFile,
+              loading: false,
+              document: result.value,
+              ...('origin' in result.value
+                ? { files: result.value.files, hasScripts: result.value.hasScripts }
+                : {}),
+            }
+          : {
+              sessionId,
+              skill,
+              activeFile,
+              loading: false,
+              error: result.error.message,
+              ...(preservedFiles ? { files: preservedFiles } : {}),
+              ...(preservedHasScripts !== undefined ? { hasScripts: preservedHasScripts } : {}),
+            }
+      })
     } catch {
       if (epoch === projectFileRequestRef.current)
-        setSkillDocumentPanel({
+        setSkillDocumentPanel((previous) => ({
           sessionId,
           skill,
+          activeFile,
           loading: false,
           error: 'Pact could not read this Skill document.',
-        })
+          ...(previous?.files ? { files: previous.files } : {}),
+          ...(previous?.hasScripts !== undefined ? { hasScripts: previous.hasScripts } : {}),
+        }))
     } finally {
       if (skillDocumentRequestRef.current === requestId) skillDocumentRequestRef.current = undefined
     }
+  }
+
+  const openSkillDocument = (skill: SkillDocumentTarget, sessionIdOverride?: string): void => {
+    const targetSessionId = sessionIdOverride ?? selectedSessionId
+    if (!targetSessionId) return
+    if (activeSideChatId) maybeDiscardEmptySideChat(activeSideChatId)
+    setActiveSideChatId(undefined)
+    setSideChatsOpen(false)
+    setPreviewBackToSideChatId(undefined)
+    void readSkillDocument(targetSessionId, skill)
   }
 
   const openProjectFile = (target: ProjectFileTarget, sessionIdOverride?: string): void => {
@@ -1340,10 +1417,7 @@ export function useWorkspacePanels({
     void readProjectFile(sideChatId, target, { sideChatBackId: sideChatId })
   }
 
-  const openSideChatSkillDocument = (
-    sideChatId: string,
-    skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
-  ): void => {
+  const openSideChatSkillDocument = (sideChatId: string, skill: SkillDocumentTarget): void => {
     setSessionSettingsOpen(false)
     setSideChatsOpen(true)
     setPreviewBackToSideChatId(sideChatId)
@@ -2199,6 +2273,21 @@ export function useWorkspacePanels({
     registerChangesNavigationGuard,
     confirmExternalWorkspaceChanges,
     readSkillDocument,
+    openSkillDocument,
+    retrySkillDocument: () => {
+      if (skillDocumentPanel) {
+        void readSkillDocument(
+          skillDocumentPanel.sessionId,
+          skillDocumentPanel.skill,
+          skillDocumentPanel.activeFile,
+        )
+      }
+    },
+    selectSkillDocumentFile: (relativePath: string) => {
+      if (skillDocumentPanel) {
+        void readSkillDocument(skillDocumentPanel.sessionId, skillDocumentPanel.skill, relativePath)
+      }
+    },
     openProjectFile,
     openRichPreview,
     openSideChatRichPreview,

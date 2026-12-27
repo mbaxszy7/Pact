@@ -22,6 +22,7 @@ import {
   parseComposerCommandPrefix,
   resolveMainChatSyncTarget,
   validateSideChatMainSyncContent,
+  universalInvocationPart,
 } from '@pact/contracts'
 import { RunOperationConflictError } from '@pact/persistence'
 
@@ -289,6 +290,7 @@ export class SideChatCoordinator {
   async syncSideChatToMain(
     input: SideChatSyncMainInput,
     ownerKey?: string,
+    access?: import('./skills-coordinator').SkillAccess,
   ): Promise<RpcResult<SideChatSyncMainReceipt>> {
     let releaseSourceImages: (() => void) | undefined
     let releaseClonedImages: (() => void) | undefined
@@ -488,10 +490,11 @@ export class SideChatCoordinator {
       const preparationTimeoutMs =
         defaultParentActor === 'agy' ? AGY_PREPARATION_TIMEOUT_MS : PREPARATION_TIMEOUT_MS
       skillTimeout = setTimeout(() => skillController.abort(), preparationTimeoutMs)
-      await this.core.skills.prepareSkillInvocation(
+      const preparedSkills = await this.core.skills.prepareSkillInvocation(
         { sessionId: parentSessionId, content: stripped.content, skills: stripped.skills },
         parentTargets,
         skillController.signal,
+        { remoteRestricted: Boolean(access?.remoteRestricted) },
       )
 
       const postPrepGateFailure = this.checkSideChatSyncGateFailure(
@@ -541,6 +544,8 @@ export class SideChatCoordinator {
         originSideChat: prepared.originSideChat,
         syncMainOperationId: input.operationId,
         initialWaitContext: parentInitialWaitContext,
+        remoteRestricted: access?.remoteRestricted,
+        frozenUniversal: universalInvocationPart(preparedSkills) ?? null,
       })
       if (!sent.ok) {
         const finalized = this.core.conversations.readSyncSideChatReceipt(input.operationId)

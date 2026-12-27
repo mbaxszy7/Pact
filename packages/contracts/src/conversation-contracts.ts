@@ -109,7 +109,11 @@ import {
   sessionWorktreeSummarySchema,
 } from './session-worktrees.js'
 import { CONVERSATION_ACTIVE_SESSIONS_PER_VIEWER, originSideChatSchema } from './side-chats.js'
-import { skillSelectionsSchema } from './skills.js'
+import {
+  skillChangeProposalsSchema,
+  composerSkillSelectionsSchema,
+  frozenUniversalSkillInvocationSchema,
+} from './skills.js'
 import {
   MAX_TERMINAL_ATTACHMENTS_PER_MESSAGE,
   terminalAttachmentDraftsSchema,
@@ -468,7 +472,7 @@ const conversationMessageBaseSchema = z.strictObject({
   historicalBackgroundReport: z.literal(true).optional(),
   segmentOrdinal: z.number().int().nonnegative().max(63).optional(),
   segmentFrozen: z.boolean().optional(),
-  skills: skillSelectionsSchema.optional(),
+  skills: composerSkillSelectionsSchema.optional(),
   images: conversationImagesSchema.optional(),
   terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
   conversationAttachments: conversationAttachmentSnapshotsSchema.optional(),
@@ -1046,6 +1050,7 @@ export const conversationSnapshotSchema = z.strictObject({
     autoApproveWriteGrants: z.array(writeApprovalGrantSchema).max(MAX_ROLES_PER_SCOPE).optional(),
     delegationLimitDisabled: z.boolean().optional(),
   }),
+  skillChangeProposals: skillChangeProposalsSchema.optional(),
   sessionControlActions: z
     .array(sessionControlActionSummarySchema)
     .max(SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS)
@@ -1501,7 +1506,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
     comments: z.array(anchoredCommentSchema).max(CONVERSATION_PAGE_ITEMS),
     commentsNextPosition: z.number().int().nonnegative().nullable(),
     images: conversationImagesSchema.optional(),
-    skills: skillSelectionsSchema.optional(),
+    skills: composerSkillSelectionsSchema.optional(),
     terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
     conversationAttachments: conversationAttachmentSnapshotsSchema.optional(),
     route: conversationMessageRouteSchema,
@@ -1510,7 +1515,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
   z.strictObject({
     scope: z.literal('rebuild-input'),
     images: conversationImagesSchema.optional(),
-    skills: skillSelectionsSchema.optional(),
+    skills: composerSkillSelectionsSchema.optional(),
     terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
     conversationAttachments: conversationAttachmentSnapshotsSchema.optional(),
     sessionId: z.string().uuid(),
@@ -1528,6 +1533,7 @@ export const conversationPageSchema = z.discriminatedUnion('scope', [
     header: conversationPageHeaderSchema,
     messages: z.array(conversationPageMessageSchema).max(CONVERSATION_PAGE_ITEMS),
     runs: z.array(agentRunSchema).max(CONVERSATION_PAGE_ITEMS),
+    skillChangeProposals: skillChangeProposalsSchema.optional(),
     sessionControlActions: z
       .array(sessionControlActionSummarySchema)
       .max(SESSION_CONTROL_PAGE_ACTIONS_MAX_ITEMS)
@@ -1743,6 +1749,7 @@ export const conversationPatchSchema = z
       .array(roleDelegationSummarySchema)
       .max(MAX_DELEGATION_PATCH_ITEMS)
       .optional(),
+    skillChangeProposals: skillChangeProposalsSchema.optional(),
     sessionControlActions: z
       .array(sessionControlActionSummarySchema)
       .max(SESSION_CONTROL_PATCH_ACTIONS_MAX_ITEMS)
@@ -1886,7 +1893,7 @@ export const conversationSendInputSchema = z
       .optional(),
     inputId: z.string().uuid().optional(),
     imageIds: z.array(z.string().uuid()).max(128).optional(),
-    skills: skillSelectionsSchema.optional(),
+    skills: composerSkillSelectionsSchema.optional(),
     terminalAttachments: terminalAttachmentDraftsSchema.optional(),
     conversationAttachments: conversationAttachmentDraftsSchema.optional(),
     content: z.string().trim(),
@@ -2024,14 +2031,19 @@ const queuedCollaborationRouteSchema = z.union([
 ])
 
 export const collaborationReceivedMetadataSchema = z.strictObject({
+  remoteRestricted: z.literal(true).optional(),
   ...supersededDelegationReceiptFields,
+  // Lease-wait queues may have no owning Run yet, so they use the bounded inline form.
+  queuedUniversalSkills: z
+    .union([collaborationDocumentSchema, frozenUniversalSkillInvocationSchema])
+    .optional(),
   steerSkillInvocation: collaborationDocumentSchema.optional(),
   replyIntentBasis: collaborationReplyIntentBasisSchema.optional(),
   workflowCommand: z.boolean().default(false),
   inTaskReview: z.boolean().optional(),
   routeIntent: z.enum(['implicit', 'explicit']).optional(),
   rolePolicy: z.literal('split-stages-v1').optional(),
-  skills: skillSelectionsSchema.default([]),
+  skills: composerSkillSelectionsSchema.default([]),
   imageIds: conversationSendInputSchema.shape.imageIds.default([]),
   terminalAttachments: terminalAttachmentSnapshotsSchema.optional(),
   conversationAttachments: conversationAttachmentSnapshotsSchema.optional(),

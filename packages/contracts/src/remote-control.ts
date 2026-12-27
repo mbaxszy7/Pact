@@ -761,6 +761,8 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'comment-draft.save.request',
   'comment-draft.remove.request',
   'comment-source.resolve.request',
+  'universal-skills.list.request',
+  'universal-skill-preview.read.request',
   'skills.read.request',
   'skills.cancel.request',
   'skill-document.read.request',

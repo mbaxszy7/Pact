@@ -358,6 +358,10 @@ export class ArchiveAndQuitCoordinator {
       for (const id of this.core.sessionWorktrees?.busySessionIds() ?? []) identities.add(id)
       for (const id of this.core.titleEnrichments.keys()) identities.add(id)
       for (const id of this.core.nativeTitleSyncs.keys()) identities.add(id)
+      if (this.core.universalDiscovery?.sessionId)
+        identities.add(this.core.universalDiscovery.sessionId)
+      if (this.core.skillDocumentOwner?.sessionId)
+        identities.add(this.core.skillDocumentOwner.sessionId)
       for (const owner of this.core.skillDiscoveries.values()) identities.add(owner.sessionId)
       for (const owner of this.core.conversations.pendingRoutedContinuations())
         identities.add(owner.sessionId)
@@ -378,7 +382,9 @@ export class ArchiveAndQuitCoordinator {
         identities.size +
         unsettled.count +
         Number(
-          (otherPreparationActive || this.core.unrecordedArchiveFailureOverflow) &&
+          (otherPreparationActive ||
+            this.core.unrecordedArchiveFailureOverflow ||
+            this.core.gate.hasActiveWorkspaceWrites()) &&
             identities.size === 0 &&
             unsettled.count === 0,
         )
@@ -841,6 +847,7 @@ export class ArchiveAndQuitCoordinator {
       /* best-effort */
     }
     for (const sid of payload.deletedSessionIds) {
+      this.core.skills.cancelUniversalReads(sid)
       this.core.interestedSessionIds.delete(sid)
       this.core.clearSessionBreaker(sid)
       this.core.recentCompactions.delete(sid)
@@ -1179,6 +1186,8 @@ export class ArchiveAndQuitCoordinator {
         destructive,
         ...(options?.strictRunIds?.length ? { strictRunIds: options.strictRunIds } : {}),
       })
+    const projectWrite =
+      scope.kind === 'project' && this.core.gate.hasActiveWorkspaceWrites(projectId)
     const worktreeBusy = Boolean(this.core.sessionWorktrees?.isArchiveScopeBusy(scope))
     const blockingTerminals =
       scope.kind === 'project'
@@ -1188,11 +1197,13 @@ export class ArchiveAndQuitCoordinator {
       ? 'More than 5 tasks are active across this Session and its side chats. Wait for tasks to finish before archiving. Nothing was stopped.'
       : unsupported
         ? 'Wait for active agent work (recovery, fork, rebuild, background tasks, or unconfirmed endings) to finish before archiving. Nothing was stopped.'
-        : worktreeBusy
-          ? 'Wait for active worktree Git operations to finish before archiving. Nothing was stopped.'
-          : blockingTerminals.length > 0
-            ? 'Close running project terminals before archiving this project. Nothing was stopped.'
-            : undefined
+        : projectWrite
+          ? 'Wait for workspace writes to finish before archiving. Nothing was stopped.'
+          : worktreeBusy
+            ? 'Wait for active worktree Git operations to finish before archiving. Nothing was stopped.'
+            : blockingTerminals.length > 0
+              ? 'Close running project terminals before archiving this project. Nothing was stopped.'
+              : undefined
     return {
       tasks,
       ...(blockedReason ? { blockedReason } : {}),
@@ -1408,6 +1419,7 @@ export class ArchiveAndQuitCoordinator {
         )
           scopeSessionIds.add(entry.sessionId)
       }
+      for (const sessionId of scopeSessionIds) this.core.skills.cancelUniversalReads(sessionId)
       for (const [obsRunId, owner] of this.core.nativeObservations.entries()) {
         if (scopeSessionIds.has(owner.sessionId)) strictRunIds.add(obsRunId)
       }
@@ -1793,6 +1805,7 @@ export class ArchiveAndQuitCoordinator {
     clearTimeout(this.core.nativeQuitPreparation?.timer)
     this.core.nativeQuitPreparation = undefined
     this.core.nativeListeners.clear()
+    this.core.universalDiscovery?.controller.abort()
     this.core.skillDocumentOwner?.controller.abort()
     for (const owner of this.core.skillDiscoveries.values()) owner.controller.abort()
     this.core.skillCatalogs.clear()
@@ -1995,6 +2008,7 @@ export class ArchiveAndQuitCoordinator {
     // this path and never fabricates a user cancellation for old requests.
     for (const pending of this.core.permissions.values()) pending.withdraw('aborted')
     await Promise.allSettled([...this.core.skillDiscoveries.values()].map((owner) => owner.task))
+    if (this.core.universalDiscovery) await this.core.universalDiscovery.task
     if (this.core.skillDocumentOwner) await this.core.skillDocumentOwner.task
     if (!(await this.core.triage.settleShutdown(flushDeadlineAt))) flushed = false
     await this.core.adapterSlotTail

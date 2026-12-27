@@ -10,7 +10,12 @@ import { conversationAttachmentSnapshotsSchema } from './conversation-mentions.j
 import { conversationImagesSchema } from './images.js'
 import { userClarificationSchema } from './prepared-input.js'
 import { originCrossSessionSchema, SESSION_CONTROL_MAX_HOP_DEPTH } from './session-control.js'
-import { frozenSkillInvocationSchema, nativeSkillSchema } from './skills.js'
+import {
+  frozenSkillInvocationSchema,
+  frozenUniversalSkillInvocationSchema,
+  availablePactSkillsSchema,
+  nativeSkillSchema,
+} from './skills.js'
 import { terminalAttachmentSnapshotsSchema } from './terminal.js'
 import {
   WORKSPACE_STATE_SYNC_MAX_EVENTS,
@@ -60,6 +65,8 @@ export const frozenExecutionEnvelopeSchema = z
       .array(collaborationDocumentSchema)
       .max(FROZEN_EXECUTION_INPUT_ITEMS)
       .optional(),
+    availablePactSkills: availablePactSkillsSchema.optional(),
+    universalSkillInvocation: frozenUniversalSkillInvocationSchema.optional(),
     skillInvocation: frozenSkillInvocationSchema
       .safeExtend({
         bindings: z.array(nativeSkillSchema).max(FROZEN_EXECUTION_INPUT_ITEMS * 2),

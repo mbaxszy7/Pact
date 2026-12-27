@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  BookOpen,
   Brain,
   Check,
   ChevronRight,
@@ -27,6 +28,7 @@ import {
 } from '@pact/contracts'
 
 import type { ExpandedActivityBody, LoadMoreActivityBody } from './conversation-window'
+import type { SkillDocumentTarget } from './SkillDocumentPanel'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { speakerForegroundClass, speakerLineClass } from './conversation-view-helpers'
@@ -34,6 +36,48 @@ import { LargeActivityPreview } from './LargeBodyPreview'
 import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 
 const COLLAPSE_RETAIN_FALLBACK_MS = 260
+const PACT_SKILL_LOADED_TOOL_NAME = 'pact:skill_loaded'
+
+function parseLoadedPactSkillDetail(activity: AgentActivity): SkillDocumentTarget | undefined {
+  if (activity.toolName !== PACT_SKILL_LOADED_TOOL_NAME || !activity.detail) return undefined
+  try {
+    const parsed: unknown = JSON.parse(activity.detail)
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      !('scope' in parsed) ||
+      !('name' in parsed) ||
+      !('skillId' in parsed)
+    ) {
+      return undefined
+    }
+    const { scope, name, skillId } = parsed
+    const contentHash =
+      'contentHash' in parsed &&
+      typeof parsed.contentHash === 'string' &&
+      /^[a-f0-9]{64}$/u.test(parsed.contentHash)
+        ? parsed.contentHash
+        : undefined
+    if (
+      (scope === 'project' || scope === 'global') &&
+      typeof name === 'string' &&
+      name.length > 0 &&
+      typeof skillId === 'string' &&
+      skillId.length > 0
+    ) {
+      return {
+        origin: 'universal',
+        id: skillId,
+        scope,
+        name,
+        ...(contentHash ? { expectedContentHash: contentHash } : {}),
+      }
+    }
+  } catch {
+    return undefined
+  }
+  return undefined
+}
 
 type ToolGroupBucket = 'read' | 'search' | 'command' | 'edit'
 
@@ -60,7 +104,7 @@ const EDIT_TOOL_PATTERN =
   /\b(edit|write|patch|replace|write_to_file|replace_file_content|multi_replace_file_content|apply_patch)\b/iu
 
 function classifyToolBucket(activity: AgentActivity): ToolGroupBucket | null {
-  if (activity.kind !== 'tool') return null
+  if (activity.kind !== 'tool' || activity.toolName === PACT_SKILL_LOADED_TOOL_NAME) return null
   const probe = `${activity.toolName ?? ''} ${activity.title}`
   if (READ_TOOL_PATTERN.test(probe) || /^read\s/iu.test(activity.title)) return 'read'
   if (SEARCH_TOOL_PATTERN.test(probe) || /^(search|find|list)\s/iu.test(activity.title))
@@ -148,6 +192,10 @@ function useLiveNowMs(active: boolean): number {
 }
 
 function localizeActivityTitle(activity: AgentActivity, t: I18nRuntime['t']): string {
+  if (activity.toolName === PACT_SKILL_LOADED_TOOL_NAME) {
+    const parsed = parseLoadedPactSkillDetail(activity)
+    return t('conversation.activity.skill_loaded', { name: parsed?.name ?? activity.title })
+  }
   if (
     activity.toolName === 'background_task' ||
     activity.nativeId?.startsWith('background-task:')
@@ -169,6 +217,9 @@ function ToolKindIcon({
   activity: AgentActivity
   className?: string
 }): React.JSX.Element {
+  if (activity.toolName === PACT_SKILL_LOADED_TOOL_NAME) {
+    return <BookOpen aria-hidden="true" className={className} strokeWidth={1.75} />
+  }
   if (activity.kind === 'reasoning') {
     return <Brain aria-hidden="true" className={className} strokeWidth={1.75} />
   }
@@ -210,6 +261,7 @@ function WorkLogEntriesList({
   oversizedActivities,
   expandedBody,
   onLoadMoreBody,
+  onOpenSkillDocument,
 }: {
   activities: readonly AgentActivity[]
   autoExpandReasoning?: boolean
@@ -218,6 +270,7 @@ function WorkLogEntriesList({
     | undefined
   expandedBody?: ExpandedActivityBody | undefined
   onLoadMoreBody?: LoadMoreActivityBody | undefined
+  onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
 }): React.JSX.Element {
   const entries = useMemo(() => groupWorkLogActivities(activities), [activities])
   return (
@@ -231,6 +284,7 @@ function WorkLogEntriesList({
             oversizedActivities={oversizedActivities}
             expandedBody={expandedBody}
             onLoadMoreBody={onLoadMoreBody}
+            onOpenSkillDocument={onOpenSkillDocument}
           />
         ) : (
           <SingleActivityRow
@@ -240,6 +294,7 @@ function WorkLogEntriesList({
             oversized={oversizedActivities?.[entry.activity.id]}
             expandedBody={expandedBody}
             onLoadMoreBody={onLoadMoreBody}
+            onOpenSkillDocument={onOpenSkillDocument}
           />
         ),
       )}
@@ -253,6 +308,7 @@ function GroupedToolRow({
   oversizedActivities,
   expandedBody,
   onLoadMoreBody,
+  onOpenSkillDocument,
 }: {
   bucket: ToolGroupBucket
   items: readonly AgentActivity[]
@@ -261,6 +317,7 @@ function GroupedToolRow({
     | undefined
   expandedBody?: ExpandedActivityBody | undefined
   onLoadMoreBody?: LoadMoreActivityBody | undefined
+  onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
@@ -301,6 +358,7 @@ function GroupedToolRow({
               oversized={oversizedActivities?.[item.id]}
               expandedBody={expandedBody}
               onLoadMoreBody={onLoadMoreBody}
+              onOpenSkillDocument={onOpenSkillDocument}
             />
           ))}
         </ul>
@@ -316,6 +374,7 @@ function SingleActivityRow({
   oversized,
   expandedBody,
   onLoadMoreBody,
+  onOpenSkillDocument,
 }: {
   activity: AgentActivity
   compact?: boolean
@@ -323,13 +382,18 @@ function SingleActivityRow({
   oversized?: Extract<ConversationPageActivity, { kind: 'oversized' }> | undefined
   expandedBody?: ExpandedActivityBody | undefined
   onLoadMoreBody?: LoadMoreActivityBody | undefined
+  onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
   const isFailed = activity.status === 'failed'
   const isReasoning = activity.kind === 'reasoning'
-  const hasDetail = Boolean(oversized || activity.detail?.trim())
+  const isLoadedSkillActivity = activity.toolName === PACT_SKILL_LOADED_TOOL_NAME
+  const loadedSkill = isLoadedSkillActivity ? parseLoadedPactSkillDetail(activity) : undefined
+  const canOpenLoadedSkill = Boolean(loadedSkill && onOpenSkillDocument)
+  const hasDetail = isLoadedSkillActivity ? false : Boolean(oversized || activity.detail?.trim())
   const [detailOpen, setDetailOpen] = useState(
-    isFailed || Boolean(oversized) || (autoExpandReasoning && isReasoning),
+    !isLoadedSkillActivity &&
+      (isFailed || Boolean(oversized) || (autoExpandReasoning && isReasoning)),
   )
   const detailId = useId()
   const displayTitle = localizeActivityTitle(activity, t)
@@ -374,6 +438,12 @@ function SingleActivityRow({
           className={`ml-auto size-3.5 shrink-0 text-tertiary transition-transform duration-150 ${detailOpen ? 'rotate-90' : ''}`}
           strokeWidth={1.8}
         />
+      ) : canOpenLoadedSkill ? (
+        <ChevronRight
+          aria-hidden="true"
+          className="ml-auto size-3.5 shrink-0 text-tertiary"
+          strokeWidth={1.8}
+        />
       ) : null}
     </>
   )
@@ -388,7 +458,16 @@ function SingleActivityRow({
           : 'min-w-0'
       }
     >
-      {hasDetail ? (
+      {canOpenLoadedSkill && loadedSkill && onOpenSkillDocument ? (
+        <button
+          type="button"
+          data-pact-skill-loaded={loadedSkill.name}
+          onClick={() => onOpenSkillDocument(loadedSkill)}
+          className="flex min-h-6 w-full cursor-pointer items-center gap-2 rounded-control px-1 py-0.5 text-left text-caption text-secondary transition-colors hover:bg-surface-muted/75 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+        >
+          {rowHeader}
+        </button>
+      ) : hasDetail ? (
         <button
           type="button"
           aria-expanded={detailOpen}
@@ -460,6 +539,7 @@ export interface LiveActivityBarProps {
     | undefined
   expandedBody?: ExpandedActivityBody | undefined
   onLoadMoreBody?: LoadMoreActivityBody | undefined
+  onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
   fallbackLabel?: string | undefined
 }
 
@@ -479,6 +559,7 @@ export function LiveActivityBar({
   oversizedActivities,
   expandedBody,
   onLoadMoreBody,
+  onOpenSkillDocument,
   fallbackLabel,
 }: LiveActivityBarProps): React.JSX.Element {
   const { t } = useI18n()
@@ -499,10 +580,13 @@ export function LiveActivityBar({
     activities.some((activity) => activity.kind === 'reasoning' && activity.status === 'running') ||
     activities.at(-1)?.kind === 'reasoning'
 
-  const runningToolDetail = runningTool?.detail
-    ?.split(/\r?\n/u)
-    .find((line) => line.trim().length > 0)
-    ?.trim()
+  const runningToolDetail =
+    runningTool?.toolName === PACT_SKILL_LOADED_TOOL_NAME
+      ? undefined
+      : runningTool?.detail
+          ?.split(/\r?\n/u)
+          .find((line) => line.trim().length > 0)
+          ?.trim()
   const runningToolTitle = runningTool ? localizeActivityTitle(runningTool, t) : undefined
   const statusText = runningTool
     ? classifyToolBucket(runningTool) === 'command' && runningToolDetail
@@ -607,6 +691,7 @@ export function LiveActivityBar({
                 oversizedActivities={oversizedActivities}
                 expandedBody={expandedBody}
                 onLoadMoreBody={onLoadMoreBody}
+                onOpenSkillDocument={onOpenSkillDocument}
               />
             </div>
           ) : null}
@@ -636,6 +721,7 @@ export interface AgentActivityListProps {
     | undefined
   expandedBody?: ExpandedActivityBody | undefined
   onLoadMoreBody?: LoadMoreActivityBody | undefined
+  onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
   progressSteps?: readonly RunProgressStep[] | undefined
 }
 
@@ -660,6 +746,7 @@ export function AgentActivityList({
   oversizedActivities,
   expandedBody,
   onLoadMoreBody,
+  onOpenSkillDocument,
   progressSteps,
 }: AgentActivityListProps): React.JSX.Element | null {
   const { t } = useI18n()
@@ -867,6 +954,7 @@ export function AgentActivityList({
                   oversizedActivities={oversizedActivities}
                   expandedBody={expandedBody}
                   onLoadMoreBody={onLoadMoreBody}
+                  onOpenSkillDocument={onOpenSkillDocument}
                 />
                 {!active ? (
                   <button

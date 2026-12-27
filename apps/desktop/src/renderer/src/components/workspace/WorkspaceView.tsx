@@ -32,7 +32,7 @@ import type {
   SessionCreateWorktreeInput,
   ProjectNameChange,
   RpcResult,
-  SkillSelection,
+  ComposerSkillSelection,
   TerminalSummary,
   WorkspaceSearchHit,
 } from '@pact/contracts'
@@ -328,11 +328,14 @@ export interface WorkspaceViewProps {
   onNotice: (message: string) => void
   onConversationComposerChange: (value: string) => void
   onConversationComposerDocumentChange: (value: ComposerDocument) => boolean | void
-  onOpenSkillDocument: (skill: SkillSelection) => void
+  onOpenSkillDocument: (
+    skill: import('../conversation/SkillDocumentPanel').SkillDocumentTarget,
+  ) => void
   skillDocumentPanel?: SkillDocumentPanelState | undefined
   onRetrySkillDocument: () => void
-  conversationComposerSkills: SkillSelection[]
-  onConversationComposerSkillsChange: (skills: SkillSelection[]) => void
+  onSelectSkillDocumentFile?: ((relativePath: string) => void) | undefined
+  conversationComposerSkills: ComposerSkillSelection[]
+  onConversationComposerSkillsChange: (skills: ComposerSkillSelection[]) => void
   onConversationComposerMentionChange: (value: ConversationComposerMention | undefined) => void
   onCreateFileComment: (
     anchor: FileCommentAnchor,
@@ -1587,6 +1590,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           onClose={closeInspector}
           onBackToSideChat={props.onBackToSideChat}
           onRetry={props.onRetrySkillDocument}
+          onSelectFile={props.onSelectSkillDocumentFile}
         />
       )
     } else if (props.richPreviewPanel) {
@@ -1715,6 +1719,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
           rememberSpecialistFileOrigin(specialistRun, target.path)
           onOpenProjectFile(target)
         }}
+        onOpenSkillDocument={props.onOpenSkillDocument}
         onCreateComment={specialistInteractions?.createMessageComment}
         onAskInSideChat={!selectedSession?.parentSessionId ? props.onAskInSideChat : undefined}
         independentCheckRoleSlug={specialistInteractions?.independentCheckRoleSlug}
@@ -2078,7 +2083,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
               }
               fileResetKey={
                 props.skillDocumentPanel
-                  ? `skill:${props.skillDocumentPanel.sessionId}:${props.skillDocumentPanel.skill.id}`
+                  ? `skill:${props.skillDocumentPanel.sessionId}:${props.skillDocumentPanel.skill.id}:${props.skillDocumentPanel.activeFile ?? 'SKILL.md'}`
                   : props.richPreviewPanel
                     ? `rich:${richPreviewPayloadKey(props.richPreviewPanel)}`
                     : props.projectFilePanel

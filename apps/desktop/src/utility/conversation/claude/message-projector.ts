@@ -9,6 +9,9 @@ import {
   collaborationReviewObservationSchema,
   delegateRoleInputSchema,
   isLeadProgressEligible,
+  PACT_SKILL_WRITE_TOOL_NAMES,
+  PACT_SKILL_READ_TOOL_NAMES,
+  resolvePactMcpServerName,
   nativeBackgroundReportIdentitySchema,
   normalizeRunProgressStepStatus,
   normalizeRunProgressSteps,
@@ -303,6 +306,18 @@ export class ClaudeMessageProjector {
     return this.foreignBackgroundInput || this.nativeMessageIdentityUnconfirmed
   }
 
+  private isPactSkillCall(name: string) {
+    const input = this.host.input
+    if (!input.host?.sessionControl?.readPactSkill) return false
+    const tier = resolvePactMcpServerName({
+      ...input,
+      hasReviewTool: this.host.nativeReview || this.host.nativeInputResult,
+    })
+    return [...PACT_SKILL_READ_TOOL_NAMES, ...PACT_SKILL_WRITE_TOOL_NAMES].some(
+      (tool) => name === `mcp__${tier}__${tool}`,
+    )
+  }
+
   private *projectPostTerminalToolUses(
     message: Extract<SDKMessage, { type: 'assistant' }>,
   ): Generator<NormalizedAgentEvent> {
@@ -310,6 +325,7 @@ export class ClaudeMessageProjector {
     for (const block of message.message.content) {
       if (block.type !== 'tool_use') continue
       if (
+        this.isPactSkillCall(block.name) ||
         block.name === this.host.titleToolName ||
         block.name === this.host.reviewToolName ||
         block.name === this.host.inputResultToolName ||
@@ -1035,6 +1051,10 @@ export class ClaudeMessageProjector {
     const planCapture = this.host.planCapture
     for (const block of message.message.content) {
       if (block.type !== 'tool_use') continue
+      if (this.isPactSkillCall(block.name)) {
+        this.rememberSuppressedProgressTool(block.id)
+        continue
+      }
       if (this.host.nativePlanning && ['Write', 'Edit'].includes(block.name)) {
         if (
           !planCapture.nativePlan ||

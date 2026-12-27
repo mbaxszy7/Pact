@@ -1,9 +1,9 @@
 import type {
+  ComposerSkillSelection,
   ConversationSendInput,
   PactComposerSkill,
   RuntimeAgentId,
   SessionRole,
-  SkillSelection,
 } from '@pact/contracts'
 
 import {
@@ -34,7 +34,7 @@ export interface ComposerMention {
 }
 export interface ComposerDocument {
   text: string
-  skills: SkillSelection[]
+  skills: ComposerSkillSelection[]
   returnedInputOperationId?: string | undefined
   mention?: ComposerMention | undefined
   route?: ComposerRoute | undefined
@@ -56,7 +56,7 @@ export interface ComposerFileMention extends ComposerRange {
   path: string
   name: string
 }
-export type ComposerAtom = SkillSelection | ComposerPactCommand | ComposerFileMention
+export type ComposerAtom = ComposerSkillSelection | ComposerPactCommand | ComposerFileMention
 
 export const MAX_COMPOSER_FILE_MENTIONS = 12
 

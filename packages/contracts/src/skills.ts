@@ -2,6 +2,21 @@ import { z } from 'zod'
 
 import { PACT_SKILLS, pactSkillSchema, type PactSkill } from './collaboration.js'
 import { isReservedRoleSlug, MAX_PARALLEL_READ_ONLY_FANOUT, ROLE_SLUG_PATTERN } from './roles.js'
+import {
+  nameSchema,
+  universalSkillNameSchema,
+  universalSkillScopeSchema,
+  universalSkillRefSchema,
+} from './skill-refs.js'
+
+export {
+  MAX_PINNED_SKILLS_PER_ROLE,
+  universalSkillNameSchema,
+  universalSkillScopeSchema,
+  universalSkillRefSchema,
+  type UniversalSkillRef,
+  type UniversalSkillScope,
+} from './skill-refs.js'
 
 export const PACT_COMPOSER_SKILLS = [...PACT_SKILLS, 'btw'] as const
 export type PactComposerSkill = (typeof PACT_COMPOSER_SKILLS)[number]
@@ -15,11 +30,6 @@ export const SKILL_INVOCATION_BYTES = 64 * 1_024
 export const SKILL_ITEM_BYTES = 8 * 1_024
 
 const agentSchema = z.enum(['claude', 'codex', 'agy'])
-const nameSchema = z
-  .string()
-  .min(1)
-  .max(512)
-  .regex(/^[\p{L}\p{N}_.:-]+$/u)
 const fits = (value: unknown, bytes: number): boolean =>
   new TextEncoder().encode(JSON.stringify(value)).byteLength <= bytes
 
@@ -351,7 +361,10 @@ export function parseComposerCommandPrefix(
   return result
 }
 
-export function skillArguments(content: string, selections: SkillSelection[]): string {
+export function skillArguments(
+  content: string,
+  selections: readonly ComposerSkillSelection[],
+): string {
   const prefix = parseComposerCommandPrefix(content, selections)
   if (prefix.error) throw new Error(prefix.error)
   const ranges = selections.filter((entry) => entry.start >= prefix.argumentsStart)
@@ -394,3 +407,435 @@ export function validateSideChatMainSyncContent(
   }
   return { ok: true }
 }
+
+export const UNIVERSAL_SKILL_EXPLICIT_MAX_BYTES = 32 * 1024
+export const UNIVERSAL_SKILL_INDEX_MAX_BYTES = 4 * 1024
+export const UNIVERSAL_SKILL_INDEX_MAX_ITEMS = 32
+export const availablePactSkillsSchema = z
+  .string()
+  .min(1)
+  .max(UNIVERSAL_SKILL_INDEX_MAX_BYTES)
+  .refine(
+    (text) =>
+      new TextEncoder().encode(text).byteLength <= UNIVERSAL_SKILL_INDEX_MAX_BYTES &&
+      text.split('\n').length <= UNIVERSAL_SKILL_INDEX_MAX_ITEMS,
+  )
+export const UNIVERSAL_SKILL_MCP_READ_MAX_BYTES = 32 * 1024
+export const UNIVERSAL_SKILL_MCP_TURN_MAX_BYTES = 128 * 1024
+export const UNIVERSAL_SKILL_MAX_FILES = 32
+export const UNIVERSAL_SKILL_MAX_TOTAL_BYTES = 2 * 1024 * 1024
+export const UNIVERSAL_SKILL_MAX_FILE_BYTES = 512 * 1024
+export const UNIVERSAL_SKILL_MAX_MARKDOWN_BYTES = 128 * 1024
+export const UNIVERSAL_SKILL_MAX_DEPTH = 6
+export const UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES = 32 * 1024
+export const UNIVERSAL_SKILL_PROPOSAL_MAX_PER_RUN = 3
+export const UNIVERSAL_SKILL_PROPOSAL_MAX_PENDING_SESSION = 3
+export const UNIVERSAL_SKILL_PROPOSAL_MAX_PENDING_GLOBAL = 16
+export const UNIVERSAL_SKILL_PROPOSAL_TTL_MS = 30 * 60 * 1000
+
+const hashSchema = nativeSkillSchema.shape.id
+const utf8Bytes = (value: string) => new TextEncoder().encode(value).byteLength
+const boundedText = (max: number) =>
+  z
+    .string()
+    .max(max)
+    .refine((value) => utf8Bytes(value) <= max)
+const fileName = z.string().min(1).max(512)
+const skillFiles = z.array(fileName).max(UNIVERSAL_SKILL_MAX_FILES)
+export const universalSkillStaticFindingSchema = z.strictObject({
+  severity: z.enum(['blocking', 'warning', 'info']),
+  code: z.string().min(1).max(64),
+  message: z.string().min(1).max(512),
+  file: z.string().max(512).optional(),
+  line: z.number().int().positive().optional(),
+})
+export type UniversalSkillStaticFinding = z.infer<typeof universalSkillStaticFindingSchema>
+const findings = z.array(universalSkillStaticFindingSchema).max(256)
+export const universalSkillSourceSchema = z
+  .strictObject({
+    kind: z.enum(['local', 'github', 'skills_sh', 'blank', 'agent']),
+    repo: z.string().max(2048).optional(),
+    commit: z.string().max(128).optional(),
+    installedAt: z.string().datetime().optional(),
+  })
+  .refine((value) => fits(value, 4096))
+export type UniversalSkillSource = z.infer<typeof universalSkillSourceSchema>
+
+export const universalSkillSchema = z
+  .strictObject({
+    origin: z.literal('universal'),
+    id: hashSchema,
+    ...universalSkillRefSchema.shape,
+    description: z.string().max(4096),
+    enabled: z.boolean(),
+    approved: z.boolean(),
+    contentHash: hashSchema,
+    hasScripts: z.boolean(),
+    overridesGlobal: z.boolean().optional(),
+    shadowedByProject: z.boolean().optional(),
+    files: skillFiles,
+    source: universalSkillSourceSchema.optional(),
+  })
+  .refine((value) => fits(value, SKILL_ITEM_BYTES), 'Skill metadata exceeds its byte limit.')
+export type UniversalSkill = z.infer<typeof universalSkillSchema>
+
+export const universalSkillSelectionSchema = z.strictObject({
+  origin: z.literal('universal'),
+  id: hashSchema,
+  ...universalSkillRefSchema.shape,
+  start: skillSelectionSchema.shape.start,
+  end: skillSelectionSchema.shape.end,
+})
+export type UniversalSkillSelection = z.infer<typeof universalSkillSelectionSchema>
+export const composerSkillSelectionSchema = z.union([
+  skillSelectionSchema,
+  universalSkillSelectionSchema,
+])
+export type ComposerSkillSelection = z.infer<typeof composerSkillSelectionSchema>
+
+export const composerSkillSelectionsSchema = z
+  .array(composerSkillSelectionSchema)
+  .max(SKILL_CATALOG_ITEMS)
+  .refine(
+    (value) => fits(value, SKILL_INVOCATION_BYTES),
+    'Selected Skills exceed their byte limit.',
+  )
+
+export const frozenUniversalSkillEntrySchema = z.strictObject({
+  id: hashSchema,
+  ...universalSkillRefSchema.shape,
+  contentHash: hashSchema,
+  body: boundedText(UNIVERSAL_SKILL_EXPLICIT_MAX_BYTES),
+})
+export type FrozenUniversalSkillEntry = z.infer<typeof frozenUniversalSkillEntrySchema>
+export const frozenUniversalSkillInvocationSchema = z
+  .strictObject({
+    version: z.literal('pact-universal-v1'),
+    entries: z.array(frozenUniversalSkillEntrySchema).max(32),
+  })
+  .refine(
+    ({ entries }) =>
+      entries.reduce((total, entry) => total + utf8Bytes(entry.body), 0) <=
+      UNIVERSAL_SKILL_EXPLICIT_MAX_BYTES,
+    'Combined Skill bodies exceed their byte limit.',
+  )
+export type FrozenUniversalSkillInvocation = z.infer<typeof frozenUniversalSkillInvocationSchema>
+
+// SQLite projections read $.selections for every version. Only the native
+// branch ever carries executable CLI bindings.
+const storedFields = { arguments: z.string(), selections: composerSkillSelectionsSchema }
+export const persistedSkillInvocationSchema = z.discriminatedUnion('version', [
+  frozenSkillInvocationSchema,
+  frozenUniversalSkillInvocationSchema
+    .safeExtend(storedFields)
+    .refine(({ selections }) => selections.every((entry) => 'origin' in entry)),
+  z
+    .strictObject({
+      version: z.literal('pact-skills-mixed-v1'),
+      ...storedFields,
+      bindings: frozenSkillInvocationSchema.shape.bindings.min(1),
+      universalSkillInvocation: frozenUniversalSkillInvocationSchema,
+    })
+    .refine(({ selections, bindings }) =>
+      fits({ version: 'pact-skills-v1', selections, bindings }, SKILL_INVOCATION_BYTES),
+    ),
+])
+export type PersistedSkillInvocation = z.infer<typeof persistedSkillInvocationSchema>
+
+export function nativeInvocationPart(
+  value: PersistedSkillInvocation | undefined,
+): FrozenSkillInvocation | undefined {
+  if (!value || value.version === 'pact-universal-v1') return undefined
+  if (value.version === 'pact-skills-v1') return value
+  return {
+    version: 'pact-skills-v1',
+    arguments: value.arguments,
+    bindings: value.bindings,
+    selections: value.selections.filter((entry) => 'agentId' in entry),
+  }
+}
+export function universalInvocationPart(
+  value: PersistedSkillInvocation | undefined,
+): FrozenUniversalSkillInvocation | undefined {
+  if (!value || value.version === 'pact-skills-v1') return undefined
+  if (value.version === 'pact-skills-mixed-v1') return value.universalSkillInvocation
+  return { version: value.version, entries: value.entries }
+}
+
+export const universalSkillDocumentSchema = z
+  .strictObject({
+    status: z.literal('available'),
+    origin: z.literal('universal'),
+    ...universalSkillRefSchema.shape,
+    skillId: hashSchema,
+    content: boundedText(UNIVERSAL_SKILL_MAX_FILE_BYTES),
+    contentHash: hashSchema,
+    updatedAt: z.string().datetime(),
+    hasScripts: z.boolean(),
+    approved: z.boolean(),
+    files: skillFiles,
+    activeFile: fileName,
+    findings,
+  })
+  .refine(
+    (value) =>
+      value.files.includes(value.activeFile) &&
+      (value.activeFile !== 'SKILL.md' ||
+        utf8Bytes(value.content) <= UNIVERSAL_SKILL_MAX_MARKDOWN_BYTES) &&
+      fits(value, 1024 * 1024 - 2048),
+  )
+export type UniversalSkillDocument = z.infer<typeof universalSkillDocumentSchema>
+
+export const universalSkillPreferenceSchema = z.strictObject({
+  scopeKey: z
+    .string()
+    .max(256)
+    .regex(/^(?:global|project:[^\s:]+)$/u),
+  name: universalSkillNameSchema,
+  enabled: z.boolean(),
+  approvedContentHash: hashSchema.nullable(),
+  source: universalSkillSourceSchema.optional(),
+  updatedAt: z.string().datetime(),
+})
+export type UniversalSkillPreference = z.infer<typeof universalSkillPreferenceSchema>
+
+export const skillChangeProposalStatusSchema = z.enum([
+  'pending',
+  'applying',
+  'applied',
+  'declined',
+  'expired',
+  'conflict',
+  'failed',
+  'recovery_required',
+])
+export type SkillChangeProposalStatus = z.infer<typeof skillChangeProposalStatusSchema>
+const proposalId = z.string().min(1).max(256)
+export const skillChangeProposalSchema = z.strictObject({
+  id: proposalId,
+  sessionId: proposalId,
+  runId: proposalId,
+  nativeCallId: proposalId,
+  operation: z.enum(['create', 'update', 'delete']),
+  scope: universalSkillScopeSchema,
+  projectId: proposalId.nullable(),
+  name: universalSkillNameSchema,
+  workspaceIdentity: z.string().max(4096).nullable(),
+  workspaceGeneration: z.number().int().nonnegative().nullable(),
+  expectedHash: hashSchema.nullable(),
+  proposedHash: hashSchema.nullable(),
+  proposedContent: boundedText(UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES).nullable(),
+  requestHash: hashSchema,
+  status: skillChangeProposalStatusSchema,
+  failureReason: z.string().max(512).nullable(),
+  createdAt: z.string().datetime(),
+  expiresAt: z.string().datetime(),
+  resolvedAt: z.string().datetime().nullable(),
+})
+export type SkillChangeProposal = z.infer<typeof skillChangeProposalSchema>
+export const skillChangeProposalSummarySchema = skillChangeProposalSchema
+  .omit({
+    nativeCallId: true,
+    workspaceIdentity: true,
+    workspaceGeneration: true,
+    proposedContent: true,
+    requestHash: true,
+  })
+  .extend({
+    addedLines: z.number().int().nonnegative().optional(),
+    removedLines: z.number().int().nonnegative().optional(),
+  })
+export type SkillChangeProposalSummary = z.infer<typeof skillChangeProposalSummarySchema>
+export const skillChangeProposalsSchema = z.array(skillChangeProposalSummarySchema).max(16)
+export const readSkillChangeProposalInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  proposalId,
+})
+export type ReadSkillChangeProposalInput = z.infer<typeof readSkillChangeProposalInputSchema>
+export const skillChangeProposalDetailSchema = z.strictObject({
+  proposal: skillChangeProposalSummarySchema,
+  proposedContent: skillChangeProposalSchema.shape.proposedContent,
+  currentContent: boundedText(UNIVERSAL_SKILL_MAX_MARKDOWN_BYTES).nullable(),
+  findings,
+  hasSupportingFiles: z.boolean(),
+})
+export type SkillChangeProposalDetail = z.infer<typeof skillChangeProposalDetailSchema>
+export const resolveSkillChangeProposalInputSchema = readSkillChangeProposalInputSchema.extend({
+  decision: z.enum(['confirm', 'decline']),
+})
+export type ResolveSkillChangeProposalInput = z.infer<typeof resolveSkillChangeProposalInputSchema>
+export const resolveSkillChangeProposalResultSchema = z.strictObject({
+  proposal: skillChangeProposalSummarySchema,
+})
+export type ResolveSkillChangeProposalResult = z.infer<
+  typeof resolveSkillChangeProposalResultSchema
+>
+
+export const skillCheckResultSchema = z.strictObject({
+  approved: z.boolean().optional(),
+  existsInScope: z.boolean().optional(),
+  overridesGlobal: z.boolean().optional(),
+  valid: z.boolean(),
+  name: universalSkillNameSchema.optional(),
+  description: z.string().max(4096).optional(),
+  contentHash: hashSchema.optional(),
+  hasScripts: z.boolean(),
+  files: skillFiles,
+  findings,
+})
+export type SkillCheckResult = z.infer<typeof skillCheckResultSchema>
+
+const skillOwnerFields = {
+  projectId: z.string().uuid().optional(),
+  sessionId: z.string().uuid().optional(),
+}
+const skillTargetFields = { ...universalSkillRefSchema.shape, ...skillOwnerFields }
+const importTargetFields = { targetScope: universalSkillScopeSchema, ...skillOwnerFields }
+function hasSkillOwner(input: {
+  scope?: string
+  targetScope?: string
+  projectId?: string | undefined
+  sessionId?: string | undefined
+}) {
+  return (
+    (input.scope ?? input.targetScope) !== 'project' || Boolean(input.projectId || input.sessionId)
+  )
+}
+
+// Routing metadata is valid only on the two read operations.
+const skillTargetHostKey = z
+  .union([z.literal('local'), z.string().regex(/^remote:[a-f0-9]{32}$/u)])
+  .optional()
+
+export const listUniversalSkillsInputSchema = z
+  .strictObject({
+    scope: z.enum(['global', 'project', 'all']),
+    query: z.string().max(200).optional(),
+    names: z.array(universalSkillNameSchema).max(40).optional(),
+    offset: z.number().int().min(0).max(SKILL_CATALOG_ITEMS).default(0),
+    generation: z.string().min(1).max(128).optional(),
+    targetHostKey: skillTargetHostKey,
+    ...skillOwnerFields,
+  })
+  .refine(hasSkillOwner)
+export type ListUniversalSkillsInput = z.input<typeof listUniversalSkillsInputSchema>
+export const listUniversalSkillsResultSchema = z
+  .strictObject({
+    skills: z.array(universalSkillSchema).max(SKILL_PAGE_ITEMS),
+    nextOffset: z.number().int().min(1).max(SKILL_CATALOG_ITEMS).nullable(),
+    totalCount: z.number().int().min(0).max(SKILL_CATALOG_ITEMS),
+    generation: z.string().min(1).max(128),
+  })
+  .refine((value) => fits(value, SKILL_PAGE_BYTES))
+export type ListUniversalSkillsResult = z.infer<typeof listUniversalSkillsResultSchema>
+export const readUniversalSkillPreviewInputSchema = z
+  .strictObject({
+    ...skillTargetFields,
+    targetHostKey: skillTargetHostKey,
+    expectedContentHash: hashSchema.optional(),
+    activeFile: fileName.default('SKILL.md'),
+    requestId: z.string().uuid(),
+  })
+  .refine(hasSkillOwner)
+export type ReadUniversalSkillPreviewInput = z.input<typeof readUniversalSkillPreviewInputSchema>
+export const setUniversalSkillEnabledInputSchema = z
+  .strictObject({ ...skillTargetFields, enabled: z.boolean() })
+  .refine(hasSkillOwner)
+export type SetUniversalSkillEnabledInput = z.infer<typeof setUniversalSkillEnabledInputSchema>
+export const approveUniversalSkillInputSchema = z
+  .strictObject({ ...skillTargetFields, expectedContentHash: hashSchema })
+  .refine(hasSkillOwner)
+export type ApproveUniversalSkillInput = z.infer<typeof approveUniversalSkillInputSchema>
+export const deleteUniversalSkillInputSchema = z
+  .strictObject({ ...skillTargetFields, expectedContentHash: hashSchema.optional() })
+  .refine(hasSkillOwner)
+export type DeleteUniversalSkillInput = z.infer<typeof deleteUniversalSkillInputSchema>
+export const deleteUniversalSkillResultSchema = z.strictObject({ deleted: z.literal(true) })
+export type DeleteUniversalSkillResult = z.infer<typeof deleteUniversalSkillResultSchema>
+export const createBlankUniversalSkillInputSchema = z
+  .strictObject({
+    ...skillTargetFields,
+    description: z
+      .string()
+      .min(1)
+      .max(1024)
+      .regex(/^[^\p{Cc}]+$/u),
+    body: z
+      .string()
+      .min(1)
+      .max(UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES)
+      .refine((value) => utf8Bytes(value) <= UNIVERSAL_SKILL_PROPOSAL_MAX_BYTES),
+  })
+  .refine(hasSkillOwner)
+export type CreateBlankUniversalSkillInput = z.infer<typeof createBlankUniversalSkillInputSchema>
+export const pickAndInspectLocalSkillDirectoryInputSchema = z
+  .strictObject(importTargetFields)
+  .refine(hasSkillOwner)
+export type PickAndInspectLocalSkillDirectoryInput = z.infer<
+  typeof pickAndInspectLocalSkillDirectoryInputSchema
+>
+export const inspectRemoteSkillUrlInputSchema = z
+  .strictObject({
+    ...importTargetFields,
+    url: z.string().trim().min(1).max(2048),
+  })
+  .refine(hasSkillOwner)
+export type InspectRemoteSkillUrlInput = z.infer<typeof inspectRemoteSkillUrlInputSchema>
+/** Only Main can supply the path selected by the native picker. */
+export const inspectLocalSkillDirectoryInputSchema = z
+  .strictObject({ ...importTargetFields, directoryPath: z.string().min(1).max(32768) })
+  .refine(hasSkillOwner)
+export type InspectLocalSkillDirectoryInput = z.infer<typeof inspectLocalSkillDirectoryInputSchema>
+const reviewId = z.string().uuid()
+export const universalSkillImportReviewSchema = z.strictObject({
+  canceled: z.literal(false),
+  reviewId,
+  sourceKind: z.enum(['local', 'github', 'skills_sh']),
+  sourceRepo: z.string().min(1).max(140).optional(),
+  sourceCommit: z
+    .string()
+    .regex(/^[a-f0-9]{40}$/u)
+    .optional(),
+  name: universalSkillNameSchema,
+  description: z.string().max(4096),
+  contentHash: hashSchema,
+  hasScripts: z.boolean(),
+  files: skillFiles,
+  skillMarkdown: boundedText(UNIVERSAL_SKILL_MAX_MARKDOWN_BYTES),
+  findings,
+  conflictExists: z.boolean(),
+  expiresAt: z.string().datetime(),
+})
+export type UniversalSkillImportReview = z.infer<typeof universalSkillImportReviewSchema>
+export const pickAndInspectLocalSkillDirectoryResultSchema = z.union([
+  z.strictObject({ canceled: z.literal(true) }),
+  universalSkillImportReviewSchema,
+])
+export type PickAndInspectLocalSkillDirectoryResult = z.infer<
+  typeof pickAndInspectLocalSkillDirectoryResultSchema
+>
+export const readSkillImportReviewFileInputSchema = z.strictObject({
+  reviewId,
+  relativePath: fileName,
+})
+export type ReadSkillImportReviewFileInput = z.infer<typeof readSkillImportReviewFileInputSchema>
+export const readSkillImportReviewFileResultSchema = z
+  .strictObject({
+    reviewId,
+    relativePath: fileName,
+    content: boundedText(UNIVERSAL_SKILL_MAX_FILE_BYTES),
+    isText: z.boolean(),
+    sizeBytes: z.number().int().min(0).max(UNIVERSAL_SKILL_MAX_FILE_BYTES),
+  })
+  .refine((value) => value.isText || !value.content)
+export type ReadSkillImportReviewFileResult = z.infer<typeof readSkillImportReviewFileResultSchema>
+export const installReviewedSkillInputSchema = z
+  .strictObject({ ...importTargetFields, reviewId })
+  .refine(hasSkillOwner)
+export type InstallReviewedSkillInput = z.infer<typeof installReviewedSkillInputSchema>
+export const discardSkillImportReviewInputSchema = z.strictObject({ reviewId })
+export type DiscardSkillImportReviewInput = z.infer<typeof discardSkillImportReviewInputSchema>
+export const discardSkillImportReviewResultSchema = z.strictObject({ discarded: z.literal(true) })
+export type DiscardSkillImportReviewResult = z.infer<typeof discardSkillImportReviewResultSchema>
+export const openGlobalSkillsFolderResultSchema = z.strictObject({ opened: z.literal(true) })
+export type OpenGlobalSkillsFolderResult = z.infer<typeof openGlobalSkillsFolderResultSchema>

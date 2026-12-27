@@ -88,6 +88,13 @@ export const realCases = [
     scenario: 'mid-session-switch',
   },
   {
+    path: 'tests/e2e/real/08-universal-skills.spec.ts',
+    title:
+      'real CLI progressive disclosure reads approved project SKILL.md via read_pact_skill and records Loaded skill without touching native CLI homes',
+    tier: 'extended',
+    scenario: 'universal-skills',
+  },
+  {
     path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Primary agy authors multi-round Brain Plans v1 and v2 while Secondary codex reviews plans, implements after cold restart, and agy reviews code',

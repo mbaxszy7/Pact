@@ -13,21 +13,24 @@ import {
   type RefObject,
 } from 'react'
 
-import type {
-  AgentRun,
-  AnchoredComment,
-  CollaborationSession,
-  RuntimeAgentId,
-  SessionControlActionSummary,
-  WorkspaceChangeSet,
-} from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
+
+import {
+  LEAD_ROLE_ID,
+  type AgentRun,
+  type AnchoredComment,
+  type CollaborationSession,
+  type RuntimeAgentId,
+  type SessionControlActionSummary,
+  type WorkspaceChangeSet,
+} from '@pact/contracts'
 
 import type { PlanTextSelection, ReportTextSelection } from './CollaborationReview'
 import type { ConversationViewProjection } from './conversation-window'
 import type { ProjectFileTarget } from './MessageMarkdown'
 import type { MessageTextSelection } from './MessageSelectionSurface'
 import type { ReviewRepairSelection } from './ReviewFindingsCard'
+import type { SkillDocumentTarget } from './SkillDocumentPanel'
 import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
@@ -48,6 +51,7 @@ import {
 } from './EditorialMessageItem'
 import { SessionControlReceiptList } from './SessionControlReceiptRow'
 import { NativeForkRecovery } from './SessionFork'
+import { SkillProposalList } from './SkillProposalCard'
 import { useConversationTranscriptVirtualizer } from './useConversationTranscriptVirtualizer'
 
 export interface ConversationTranscriptListHandle {
@@ -95,6 +99,7 @@ export interface ConversationTranscriptListProps {
   readonly markNavigationApplied: (navigation: ConversationMessageNavigation) => void
   readonly onRequestFork: (messageId: string) => void
   readonly onOpenProjectFile: (target: ProjectFileTarget) => void
+  readonly onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
   readonly onCreateMessageComment: (selection: MessageTextSelection) => void
   readonly onCreatePlanComment: (selection: PlanTextSelection | ReportTextSelection) => void
   readonly onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
@@ -227,6 +232,7 @@ export function ConversationTranscriptList({
   markNavigationApplied,
   onRequestFork,
   onOpenProjectFile,
+  onOpenSkillDocument,
   onCreateMessageComment,
   onCreatePlanComment,
   onAskInSideChat,
@@ -506,6 +512,50 @@ export function ConversationTranscriptList({
                 />
               </div>
             ) : null}
+            {(() => {
+              const attachedRunIds = new Set<string>()
+              for (const row of rows) {
+                if (row.message) {
+                  if (
+                    row.message.role === 'assistant' &&
+                    row.message.runId &&
+                    activityOwnerMessageByRun.get(row.message.runId) === row.message.id
+                  ) {
+                    const run = runsById.get(row.message.runId)
+                    const isDelegated =
+                      Boolean(run?.delegationId) && (run?.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+                    if (!isDelegated) attachedRunIds.add(row.message.runId)
+                  }
+                } else if (row.run) {
+                  if (row.key.startsWith('changes:')) {
+                    const hasAssistant = Boolean(
+                      snapshot?.messages.some(
+                        (candidate) =>
+                          candidate.role === 'assistant' && candidate.runId === row.run!.id,
+                      ),
+                    )
+                    if (!hasAssistant) attachedRunIds.add(row.run.id)
+                  } else {
+                    const isDelegated =
+                      Boolean(row.run.delegationId) &&
+                      (row.run.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID
+                    if (!isDelegated) attachedRunIds.add(row.run.id)
+                  }
+                }
+              }
+              const orphanProposals = (snapshot?.skillChangeProposals ?? []).filter(
+                (proposal) => !attachedRunIds.has(proposal.runId),
+              )
+              if (orphanProposals.length === 0) return null
+              return (
+                <div className="mb-group">
+                  <SkillProposalList
+                    proposals={orphanProposals}
+                    projectRunActive={Boolean(activeRun || snapshot?.writerActiveReadOnly)}
+                  />
+                </div>
+              )
+            })()}
             {rows.length ? (
               <ol
                 ref={messageListRef}
@@ -601,6 +651,7 @@ export function ConversationTranscriptList({
                         onCopyMessage={copyMessage}
                         onRequestFork={onRequestFork}
                         onOpenProjectFile={onOpenProjectFile}
+                        onOpenSkillDocument={onOpenSkillDocument}
                         onCreateMessageComment={onCreateMessageComment}
                         onCreatePlanComment={onCreatePlanComment}
                         onAskInSideChat={onAskInSideChat}

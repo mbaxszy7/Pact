@@ -35,6 +35,8 @@ import {
   LEAD_ROLE_ID,
   NATIVE_PERMISSION_REQUESTS,
   PACT_MCP_SERVER_NAMES,
+  PACT_SKILL_WRITE_TOOL_NAMES,
+  PACT_SKILL_READ_TOOL_NAMES,
   SESSION_CONTROL_READ_TOOL_NAMES,
   SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
   collaborationAskMode,
@@ -78,6 +80,12 @@ import {
 import { nativeSkillCatalog } from '../native-skill-catalog'
 import { claudeQuestions, nativeElicitation } from '../native-user-input'
 import { NativeWorkingMemory, type NativeMemoryReservation } from '../native-working-memory'
+import {
+  isDelegatedSkillTurn,
+  hasPactSkillWriteTools,
+  hasPactSkillTools,
+  isSkillReviewTier,
+} from '../pact-skills/skill-mcp'
 import {
   FAST_MODE_CHECK_TIMEOUT_MS,
   isExactClaudeMissingSessionError,
@@ -1061,7 +1069,9 @@ const CLAUDE_LIVE_HANDOFF_TOOLS: ReadonlySet<string> = new Set([
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__list_task_results`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__read_task_result`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__cancel_task`,
-  ...SESSION_CONTROL_READ_TOOL_NAMES.map((name) => `mcp__${PACT_MCP_SERVER_NAMES.lead}__${name}`),
+  ...[...SESSION_CONTROL_READ_TOOL_NAMES, ...PACT_SKILL_READ_TOOL_NAMES].map(
+    (name) => `mcp__${PACT_MCP_SERVER_NAMES.lead}__${name}`,
+  ),
 ])
 
 export function isClaudeLiveHandoffToolAllowed(toolName: string, agentId: unknown): boolean {
@@ -1476,6 +1486,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   readonly hasSourceReader: boolean
   readonly delegateRoleAllowed: boolean
   readonly taskControlToolNames?: readonly string[] | undefined
+  readonly skillProposalToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed?: boolean | undefined
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
@@ -1536,6 +1547,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
         ? [input.publishPlanToolName]
         : []),
       ...(input.delegateRoleAllowed ? [input.delegateRoleToolName] : []),
+      ...(input.skillProposalToolNames ?? []),
       ...(input.sessionControlReadAllowed ? input.sessionControlReadToolNames : []),
       ...(input.sessionControlReadParentAllowed
         ? (input.sessionControlReadParentToolNames ?? [])
@@ -1783,6 +1795,7 @@ export interface ClaudeTurnPolicy {
   readonly mcpServerName: PactMcpServerName
   readonly delegateRoleAllowed: boolean
   readonly taskControlToolNames?: readonly string[] | undefined
+  readonly skillProposalToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
   readonly sessionControlReadParentAllowed: boolean
   readonly sessionControlEnterWorktreeAllowed?: boolean | undefined
@@ -1872,11 +1885,14 @@ export function resolveClaudeTurnPolicy(
     isLeadServer &&
     typeof input.host?.workflow?.validateDelegation === 'function' &&
     typeof input.host?.workflow?.enqueueDelegation === 'function'
+  const skillNames = hasPactSkillTools(input.host?.sessionControl) ? PACT_SKILL_READ_TOOL_NAMES : []
   const sessionControlReadAllowed =
-    rootNoSideOrDelegation &&
-    (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
-      mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect) &&
-    Boolean(input.host?.sessionControl)
+    isDelegatedSkillTurn(mcpServerName, input.host?.sessionControl, input) ||
+    (rootNoSideOrDelegation &&
+      (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+        mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect ||
+        isSkillReviewTier(mcpServerName, input.host?.sessionControl)) &&
+      Boolean(input.host?.sessionControl))
   const sessionControlReadParentAllowed = Boolean(
     input.isSideChat &&
     !input.delegationId &&
@@ -1969,10 +1985,17 @@ export function resolveClaudeTurnPolicy(
       input.host?.taskControl
         ? taskToolNames.map((name) => `mcp__${mcpServerName}__${name}`)
         : [],
-    sessionControlReadToolNames: SESSION_CONTROL_READ_TOOL_NAMES.map(
-      (name) => `mcp__${mcpServerName}__${name}`,
-    ),
-    sessionControlReadParentToolNames: SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES.map(
+    skillProposalToolNames:
+      isLeadServer &&
+      !roFlags.effectiveReadOnly &&
+      hasPactSkillWriteTools(input.host?.sessionControl)
+        ? PACT_SKILL_WRITE_TOOL_NAMES.map((name) => 'mcp__' + mcpServerName + '__' + name)
+        : [],
+    sessionControlReadToolNames: [
+      ...(input.host?.sessionControl?.skillsOnly ? [] : SESSION_CONTROL_READ_TOOL_NAMES),
+      ...skillNames,
+    ].map((name) => `mcp__${mcpServerName}__${name}`),
+    sessionControlReadParentToolNames: [...SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES, ...skillNames].map(
       (name) => `mcp__${mcpServerName}__${name}`,
     ),
     sessionControlCreateOrMessageToolNames: [

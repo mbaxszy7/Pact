@@ -4,7 +4,7 @@ import type {
   ComposerCommandPrefix,
   ConversationPatch,
   ConversationQueueActionInput,
-  FrozenSkillInvocation,
+  PersistedSkillInvocation,
   RpcResult,
 } from '@pact/contracts'
 
@@ -150,17 +150,27 @@ export async function steerQueuedConversationMessage(
     const delivery = {
       phase: 'prepared' as 'prepared' | 'possibly_sent' | 'accepted' | 'rejected',
     }
-    let invocation: FrozenSkillInvocation | undefined
+    let invocation: PersistedSkillInvocation | undefined
     let revokeNewlyAuthorizedCutoffs: (() => void) | undefined
     try {
       const queued = core.conversations.readReceivedInput(sessionId)
       if (!queued || queued.id !== input.inputId)
         throw new RunOperationConflictError('This queued message is no longer current.')
+      const restrictedRun = core.conversations.readRunRemoteRestricted(run.id)
+      const remoteRestricted = Boolean(queued.metadata.remoteRestricted) || restrictedRun
+      if (
+        remoteRestricted &&
+        queued.universalSkillInvocation?.entries.some((entry) => entry.scope === 'global')
+      )
+        throw new RunOperationConflictError(
+          'Global Skills cannot be steered into a remote turn. The message remains queued.',
+        )
       const isCrossSession = Boolean(queued.metadata.originCrossSession)
       const prefix: ComposerCommandPrefix = isCrossSession
         ? { skills: [], argumentsStart: 0 }
         : parseComposerCommandPrefix(queued.content, queued.metadata.skills)
       if (
+        (queued.metadata.remoteRestricted && !restrictedRun) ||
         prefix.pact ||
         prefix.roleSlug ||
         (queued.metadata.targetRoleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID ||
@@ -220,6 +230,7 @@ export async function steerQueuedConversationMessage(
             { sessionId, content: queued.content, skills: queued.metadata.skills },
             [run.agentId],
             signal,
+            { remoteRestricted, frozenUniversal: queued.universalSkillInvocation ?? null },
           )
       if (execution.steering?.operationId === input.operationId)
         execution.steering.invocation = invocation
@@ -241,6 +252,7 @@ export async function steerQueuedConversationMessage(
       const envelope = core.contextBroker.buildPromptEnvelope({
         sessionId,
         message: { id: queued.id, content: queued.content },
+        preparedSkills: invocation,
         comments: [],
         handoff: undefined,
         pendingImages: images,
@@ -274,7 +286,6 @@ export async function steerQueuedConversationMessage(
       })
       envelope.sourceGrant = { runId: run.id, grant: owner.generation }
       envelope.targetAgentId = run.agentId
-      envelope.skillInvocation = invocation
       envelope.collaboration = core.conversations.collaboration(sessionId, run.id, false)
       envelope.collaborationAuthorization = core.conversations.collaborationTurnAuthorization(
         run.id,

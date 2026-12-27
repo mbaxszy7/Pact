@@ -15,6 +15,7 @@ import {
 import {
   DatabaseOpenError,
   PactDatabase,
+  workspaceArchiveBlocked,
   readSessionAssistantBatchedHeads,
   readSessionAssistantCitationSignature,
   readSessionAssistantCitationSnapshot,
@@ -498,7 +499,28 @@ async function bootstrap(
     sessionWorktrees,
     (input, signal) => diagnosticLogOwner.readRecentLogs(input, signal),
     openedDatabase.defaultSessionSettingsRepository,
+    {
+      workspaceChanges: workspaceOwner,
+      repository: openedDatabase.pactSkillsRepository,
+      globalSkillsDir: join(
+        runtimeDatabaseFile === ':memory:'
+          ? runtimeWorkspaceStorageRoot
+          : dirname(runtimeDatabaseFile),
+        'skills',
+      ),
+    },
   )
+  if (runtimeDatabaseFile === ':memory:')
+    workspaceOwner.setArchiveBlockChecker((id) =>
+      openedDatabase.conversationRepository.archives.blocksSession(id),
+    )
+  workspaceOwner.setProjectArchiveBlockChecker((projectId) =>
+    workspaceArchiveBlocked(openedDatabase.drizzle, projectId),
+  )
+  workspaceOwner.setWorkspaceBusyChecker((projectId, root) =>
+    Boolean(conversation?.hasActiveWorkInWorkspaceRoot(projectId, root)),
+  )
+  await conversation.reconcileProposalsOnStartup()
   const unsubscribeNotifications = conversation.subscribeNotifications((event) => {
     parentPort.postMessage(utilityEventSchema.parse({ type: 'session.notification.event', event }))
   })

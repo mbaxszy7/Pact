@@ -359,6 +359,7 @@ async function bootstrap(): Promise<void> {
     identity.macSigning,
     localTelemetry,
     mediaPreviewGrants,
+    paths.databaseFile === ':memory:' ? paths.workspaceStorageRoot : dataDir,
   )
 
   app.on('browser-window-created', (_, window) => {

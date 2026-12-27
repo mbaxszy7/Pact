@@ -47,6 +47,7 @@ import { hydrateLinkedTargetStates } from './conversation-repository/cross-sessi
 import { RunOperationConflictError } from './conversation-repository/types.js'
 import { historyAllowed, liveProjects, liveRootSessions } from './live-predicates.js'
 import {
+  agentEventJournal,
   agentRuns,
   collaborationTasks,
   conversationBodyInputs,
@@ -1282,6 +1283,35 @@ function queryRunTriggerOriginCrossSessions(
     )
     .all()
     .flatMap((row) => (row.originCrossSessionJson ? [row.originCrossSessionJson] : []))
+}
+
+/** Continuations sharing a user message inherit its trusted admission receipt. */
+export function readRunRemoteRestricted(database: PactDrizzleDatabase, runId: string): boolean {
+  const row = database
+    .select({
+      restricted: sql<number>`json_extract(${agentEventJournal.payload}, '$.remoteRestricted')`,
+    })
+    .from(agentRuns)
+    .innerJoin(
+      conversationMessages,
+      and(
+        eq(conversationMessages.id, agentRuns.userMessageId),
+        eq(conversationMessages.sessionId, agentRuns.sessionId),
+      ),
+    )
+    .innerJoin(
+      agentEventJournal,
+      and(
+        eq(agentEventJournal.runId, conversationMessages.runId),
+        eq(agentEventJournal.eventType, 'user.message'),
+        eq(agentEventJournal.sessionId, agentRuns.sessionId),
+      ),
+    )
+    .where(eq(agentRuns.id, runId))
+    .limit(1)
+    .get()
+  // Missing origin evidence must not grant access to host-global skills.
+  return !row || row.restricted === 1
 }
 
 export function readRunTriggerOriginHopDepth(

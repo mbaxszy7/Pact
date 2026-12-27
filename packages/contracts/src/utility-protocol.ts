@@ -440,6 +440,28 @@ import {
 } from './side-chats.js'
 import {
   skillCatalogReadSchema,
+  listUniversalSkillsInputSchema,
+  readUniversalSkillPreviewInputSchema,
+  setUniversalSkillEnabledInputSchema,
+  approveUniversalSkillInputSchema,
+  readSkillChangeProposalInputSchema,
+  skillChangeProposalDetailSchema,
+  resolveSkillChangeProposalInputSchema,
+  resolveSkillChangeProposalResultSchema,
+  deleteUniversalSkillInputSchema,
+  createBlankUniversalSkillInputSchema,
+  inspectRemoteSkillUrlInputSchema,
+  inspectLocalSkillDirectoryInputSchema,
+  readSkillImportReviewFileInputSchema,
+  installReviewedSkillInputSchema,
+  discardSkillImportReviewInputSchema,
+  deleteUniversalSkillResultSchema,
+  discardSkillImportReviewResultSchema,
+  listUniversalSkillsResultSchema,
+  readSkillImportReviewFileResultSchema,
+  universalSkillSchema,
+  universalSkillDocumentSchema,
+  universalSkillImportReviewSchema,
   skillCatalogPageSchema,
   skillDocumentReadSchema,
   skillDocumentSchema,
@@ -542,6 +564,23 @@ import {
   type WorkspaceChangesUndoInput,
 } from './workspace-changes.js'
 
+const documentOwnerFields = { callerKey: z.string().min(1).max(256).optional() }
+function skillRequest<const T extends string, S extends z.ZodType>(type: T, input: S) {
+  return z.strictObject({
+    type: z.literal(type),
+    requestId: z.string().uuid(),
+    input,
+    remoteRestricted: z.boolean().optional(),
+  })
+}
+function skillResponse<const T extends string, S extends z.ZodType>(type: T, value: S) {
+  return z.strictObject({
+    type: z.literal(type),
+    requestId: z.string().uuid(),
+    result: rpcResultSchema(value),
+  })
+}
+
 export const utilityRequestSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('updates.get.request'), requestId: z.string().uuid() }),
   z.strictObject({ type: z.literal('updates.check.request'), requestId: z.string().uuid() }),
@@ -572,12 +611,14 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('skill-document.read.request'),
+    ...documentOwnerFields,
     requestId: z.string().uuid(),
     input: skillDocumentReadSchema,
     remoteRestricted: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('skill-document.cancel.request'),
+    ...documentOwnerFields,
     requestId: z.string().uuid(),
     input: z.object({ requestId: z.string().uuid() }),
   }),
@@ -905,11 +946,26 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: z.object({ sessionId: z.string().uuid() }),
   }),
-  z.object({
-    type: z.literal('skills.read.request'),
-    requestId: z.string().uuid(),
-    input: skillCatalogReadSchema,
-  }),
+  skillRequest('skills.read.request', skillCatalogReadSchema),
+  skillRequest('universal-skills.list.request', listUniversalSkillsInputSchema),
+  skillRequest('universal-skill-preview.read.request', readUniversalSkillPreviewInputSchema).extend(
+    documentOwnerFields,
+  ),
+  skillRequest('universal-skill.set-enabled.request', setUniversalSkillEnabledInputSchema),
+  skillRequest('universal-skill.approve.request', approveUniversalSkillInputSchema),
+  skillRequest('universal-skill-proposal.read.request', readSkillChangeProposalInputSchema),
+  skillRequest('universal-skill-proposal.resolve.request', resolveSkillChangeProposalInputSchema),
+  skillRequest('universal-skill.delete.request', deleteUniversalSkillInputSchema),
+  skillRequest('universal-skill.create-blank.request', createBlankUniversalSkillInputSchema),
+  skillRequest('universal-skill-import.inspect-remote.request', inspectRemoteSkillUrlInputSchema),
+  skillRequest(
+    'universal-skill-import.inspect-local.request',
+    inspectLocalSkillDirectoryInputSchema,
+  ),
+  skillRequest('universal-skill-import.read-file.request', readSkillImportReviewFileInputSchema),
+  skillRequest('universal-skill-import.install.request', installReviewedSkillInputSchema),
+  skillRequest('universal-skill-import.discard.request', discardSkillImportReviewInputSchema),
+
   z.object({
     type: z.literal('conversation.image.write.request'),
     requestId: z.string().uuid(),
@@ -973,6 +1029,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('conversation.send.request'),
+    remoteRestricted: z.boolean().optional(),
     requestId: z.string().uuid(),
     input: conversationSendInputSchema,
     ownerKey: z.string().uuid().optional(),
@@ -981,6 +1038,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('collaboration.action.request'),
     requestId: z.string().uuid(),
     input: collaborationActionInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('delegation.respond.request'),
@@ -1196,6 +1254,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({
     type: z.literal('side-chat.sync-main.request'),
+    remoteRestricted: z.boolean().optional(),
     requestId: z.string().uuid(),
     input: sideChatSyncMainInputSchema,
     ownerKey: z.string().uuid().optional(),
@@ -1373,6 +1432,22 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     result: rpcResultSchema(sessionDeleteReceiptSchema),
   }),
+  skillResponse('universal-skills.list.response', listUniversalSkillsResultSchema),
+  skillResponse('universal-skill-preview.read.response', universalSkillDocumentSchema),
+  skillResponse('universal-skill.set-enabled.response', universalSkillSchema),
+  skillResponse('universal-skill.approve.response', universalSkillSchema),
+  skillResponse('universal-skill-proposal.read.response', skillChangeProposalDetailSchema),
+  skillResponse(
+    'universal-skill-proposal.resolve.response',
+    resolveSkillChangeProposalResultSchema,
+  ),
+  skillResponse('universal-skill.delete.response', deleteUniversalSkillResultSchema),
+  skillResponse('universal-skill.create-blank.response', universalSkillSchema),
+  skillResponse('universal-skill-import.inspect-remote.response', universalSkillImportReviewSchema),
+  skillResponse('universal-skill-import.inspect-local.response', universalSkillImportReviewSchema),
+  skillResponse('universal-skill-import.read-file.response', readSkillImportReviewFileResultSchema),
+  skillResponse('universal-skill-import.install.response', universalSkillSchema),
+  skillResponse('universal-skill-import.discard.response', discardSkillImportReviewResultSchema),
   z.object({
     type: z.literal('skill-document.read.response'),
     requestId: z.string().uuid(),
@@ -2148,6 +2223,46 @@ export interface DesktopBridge {
   settleComposerEdit(
     input: import('./skills.js').ComposerEditReceipt,
   ): Promise<RpcResult<{ ready: true }>>
+  listUniversalSkills(
+    input: import('./skills.js').ListUniversalSkillsInput,
+  ): Promise<RpcResult<import('./skills.js').ListUniversalSkillsResult>>
+  readUniversalSkillPreview(
+    input: import('./skills.js').ReadUniversalSkillPreviewInput,
+  ): Promise<RpcResult<import('./skills.js').UniversalSkillDocument>>
+  setUniversalSkillEnabled(
+    input: import('./skills.js').SetUniversalSkillEnabledInput,
+  ): Promise<RpcResult<import('./skills.js').UniversalSkill>>
+  approveUniversalSkill(
+    input: import('./skills.js').ApproveUniversalSkillInput,
+  ): Promise<RpcResult<import('./skills.js').UniversalSkill>>
+  readSkillChangeProposal(
+    input: import('./skills.js').ReadSkillChangeProposalInput,
+  ): Promise<RpcResult<import('./skills.js').SkillChangeProposalDetail>>
+  resolveSkillChangeProposal(
+    input: import('./skills.js').ResolveSkillChangeProposalInput,
+  ): Promise<RpcResult<import('./skills.js').ResolveSkillChangeProposalResult>>
+  deleteUniversalSkill(
+    input: import('./skills.js').DeleteUniversalSkillInput,
+  ): Promise<RpcResult<import('./skills.js').DeleteUniversalSkillResult>>
+  createBlankUniversalSkill(
+    input: import('./skills.js').CreateBlankUniversalSkillInput,
+  ): Promise<RpcResult<import('./skills.js').UniversalSkill>>
+  inspectRemoteSkillUrl(
+    input: import('./skills.js').InspectRemoteSkillUrlInput,
+  ): Promise<RpcResult<import('./skills.js').UniversalSkillImportReview>>
+  pickAndInspectLocalSkillDirectory(
+    input: import('./skills.js').PickAndInspectLocalSkillDirectoryInput,
+  ): Promise<RpcResult<import('./skills.js').PickAndInspectLocalSkillDirectoryResult>>
+  readSkillImportReviewFile(
+    input: import('./skills.js').ReadSkillImportReviewFileInput,
+  ): Promise<RpcResult<import('./skills.js').ReadSkillImportReviewFileResult>>
+  installReviewedSkill(
+    input: import('./skills.js').InstallReviewedSkillInput,
+  ): Promise<RpcResult<import('./skills.js').UniversalSkill>>
+  discardSkillImportReview(
+    input: import('./skills.js').DiscardSkillImportReviewInput,
+  ): Promise<RpcResult<import('./skills.js').DiscardSkillImportReviewResult>>
+  openGlobalSkillsFolder(): Promise<RpcResult<import('./skills.js').OpenGlobalSkillsFolderResult>>
   readSkillDocument(
     input: import('./skills.js').SkillDocumentRead,
   ): Promise<RpcResult<import('./skills.js').SkillDocument>>

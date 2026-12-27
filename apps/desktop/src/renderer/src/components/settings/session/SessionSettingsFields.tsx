@@ -20,10 +20,14 @@ import {
   type RuntimeAgentId,
   type RuntimePreparation,
   type SessionSettingsEditorState,
+  type UniversalSkill,
+  type UniversalSkillRef,
 } from '@pact/contracts'
 
 import { useI18n } from '../../../i18n/LocaleProvider'
 import { runtimeReadinessUnavailableReason } from '../../runtime-preparation/RuntimePreparationView'
+import { loadPagedUniversalSkills } from '../skills/load-universal-skills'
+import { PinnedSkillsField } from '../skills/PinnedSkillsField'
 import {
   LeadInstructionsMarkdownPreview,
   LeadInstructionsTextarea,
@@ -459,6 +463,13 @@ interface SessionSettingsFieldsProps<T extends DefaultSessionSettings = DefaultS
   settings: T
   modelCatalogs: SessionSettingsEditorState['modelCatalogs']
   agentAvailability?: AgentPairAvailability | undefined
+  skillOwner?:
+    | {
+        readonly projectId?: string | undefined
+        readonly sessionId?: string | undefined
+        readonly targetHostKey?: string | undefined
+      }
+    | undefined
   pairNotice?: SessionPairNotice | undefined
   disabled: boolean
   lockedReadOnly?: boolean | undefined
@@ -554,7 +565,8 @@ function rolesEqual(left: readonly DefaultRole[], right: readonly DefaultRole[])
       (a.speed ?? 'native') !== (b.speed ?? 'native') ||
       a.instructions !== b.instructions ||
       a.position !== b.position ||
-      JSON.stringify(a.writeScope ?? null) !== JSON.stringify(b.writeScope ?? null)
+      JSON.stringify(a.writeScope ?? null) !== JSON.stringify(b.writeScope ?? null) ||
+      JSON.stringify(a.pinnedSkills ?? []) !== JSON.stringify(b.pinnedSkills ?? [])
     ) {
       return false
     }
@@ -572,6 +584,8 @@ export function sessionSettingsEqual(
     left.lead.effort === right.lead.effort &&
     (left.lead.capability ?? 'write') === (right.lead.capability ?? 'write') &&
     (left.lead.instructions ?? '').trim() === (right.lead.instructions ?? '').trim() &&
+    JSON.stringify(left.lead.pinnedSkills ?? []) ===
+      JSON.stringify(right.lead.pinnedSkills ?? []) &&
     (left.permissionMode ?? null) === (right.permissionMode ?? null) &&
     rolesEqual(left.roles, right.roles)
   )
@@ -589,6 +603,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   settings,
   modelCatalogs,
   agentAvailability,
+  skillOwner,
   pairNotice,
   disabled,
   lockedReadOnly = false,
@@ -620,6 +635,42 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
   const [internalEditingRole, setInternalEditingRole] = useState<EditingRoleTarget>(null)
   const [internalLeadInstructionsMode, setInternalLeadInstructionsMode] =
     useState<LeadInstructionsViewMode>('write')
+  const [availableSkills, setAvailableSkills] = useState<UniversalSkill[]>([])
+  const ownerProjectId = skillOwner?.projectId
+  const ownerSessionId = skillOwner?.sessionId
+  const ownerTargetHostKey = skillOwner?.targetHostKey
+  const isRemoteOwner = Boolean(ownerTargetHostKey && ownerTargetHostKey !== 'local')
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.pact?.listUniversalSkills !== 'function') {
+      return undefined
+    }
+    let cancelled = false
+    const hasProjectOwner = Boolean(ownerProjectId || ownerSessionId)
+    void (async () => {
+      try {
+        const result = await loadPagedUniversalSkills(
+          {
+            scope: hasProjectOwner ? 'all' : 'global',
+            ...(ownerProjectId ? { projectId: ownerProjectId } : {}),
+            ...(ownerSessionId ? { sessionId: ownerSessionId } : {}),
+            ...(ownerTargetHostKey ? { targetHostKey: ownerTargetHostKey } : {}),
+          },
+          '',
+        )
+        if (!cancelled) {
+          setAvailableSkills(result.ok ? result.skills : [])
+        }
+      } catch {
+        if (!cancelled) {
+          setAvailableSkills([])
+        }
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [ownerProjectId, ownerSessionId, ownerTargetHostKey])
   const editingTarget =
     controlledEditingRole !== undefined ? controlledEditingRole : internalEditingRole
   const activeLeadInstructionsMode =
@@ -826,6 +877,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
           defaultAgentId={settings.lead.agentId}
           modelCatalogs={modelCatalogs}
           agentAvailability={agentAvailability}
+          availableSkills={availableSkills}
           disabled={disabled}
           refreshing={refreshing}
           renderFooter={!roleEditorFormId}
@@ -1187,6 +1239,26 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
           </div>
         )}
 
+        {lockedReadOnly && (settings.lead.pinnedSkills?.length ?? 0) === 0 ? null : (
+          <PinnedSkillsField
+            idPrefix={`${idPrefix}-lead`}
+            pinnedSkills={settings.lead.pinnedSkills ?? []}
+            availableSkills={availableSkills}
+            hideMissingGlobal={isRemoteOwner}
+            disabled={disabled}
+            readOnly={lockedReadOnly}
+            onChange={(nextPinned: UniversalSkillRef[]) =>
+              onChange({
+                ...settings,
+                lead: {
+                  ...settings.lead,
+                  pinnedSkills: nextPinned,
+                },
+              })
+            }
+          />
+        )}
+
         {!leadLoading &&
         leadCatalog.status === 'unavailable' &&
         (leadCatalog.detailCode || leadCatalog.detail) ? (
@@ -1257,6 +1329,7 @@ export function SessionSettingsFields<T extends DefaultSessionSettings = Default
             defaultAgentId={settings.lead.agentId}
             modelCatalogs={modelCatalogs}
             agentAvailability={agentAvailability}
+            availableSkills={availableSkills}
             disabled={disabled}
             refreshing={refreshing}
             renderFooter

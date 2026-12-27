@@ -1,7 +1,7 @@
 import type {
   ConversationPatch,
   RpcResult,
-  SkillSelection,
+  ComposerSkillSelection,
   UserInformationDeclaration,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
@@ -53,7 +53,7 @@ export interface PinnedSubmittedDraft {
   readonly imageIds: readonly string[]
   readonly content?: string | undefined
   readonly commentIds?: readonly string[] | undefined
-  readonly skills?: readonly SkillSelection[] | undefined
+  readonly skills?: readonly ComposerSkillSelection[] | undefined
   readonly userInformation?: UserInformationDeclaration | undefined
   readonly expectedRevision?: number | undefined
   readonly expectedCommentsRevision?: number | undefined
@@ -254,7 +254,7 @@ export class ComposerResidencyStore {
     payload?: {
       readonly content?: string | undefined
       readonly commentIds?: readonly string[] | undefined
-      readonly skills?: readonly SkillSelection[] | undefined
+      readonly skills?: readonly ComposerSkillSelection[] | undefined
       readonly userInformation?: UserInformationDeclaration | undefined
       readonly expectedRevision?: number | undefined
       readonly expectedCommentsRevision?: number | undefined
@@ -784,7 +784,7 @@ export class ComposerResidencyStore {
     })
   }
 
-  setComposerSkills(sessionId: string | undefined, skills: SkillSelection[]): void {
+  setComposerSkills(sessionId: string | undefined, skills: ComposerSkillSelection[]): void {
     if (!sessionId || this.returnOperation?.sessionId === sessionId) return
     const previous = this.draftsBySession[sessionId]
     this.putDraft(sessionId, {
@@ -829,12 +829,13 @@ export class ComposerResidencyStore {
       const existingSkills = existing.skills ?? []
       const sameSkills =
         existingSkills.length === value.skills.length &&
-        existingSkills.every(
-          (skill, index) =>
-            skill.id === value.skills[index]?.id &&
-            skill.agentId === value.skills[index]?.agentId &&
-            skill.name === value.skills[index]?.name,
-        )
+        existingSkills.every((skill, index) => {
+          const other = value.skills[index]
+          if (!other || skill.id !== other.id || skill.name !== other.name) return false
+          if ('origin' in skill && 'origin' in other) return skill.scope === other.scope
+          if ('agentId' in skill && 'agentId' in other) return skill.agentId === other.agentId
+          return false
+        })
       const sameMention =
         JSON.stringify(existing.mention ?? null) === JSON.stringify(value.mention ?? null)
       const sameRoute = JSON.stringify(existing.route ?? null) === JSON.stringify(nextRoute ?? null)

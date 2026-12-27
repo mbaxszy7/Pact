@@ -9,7 +9,7 @@ import {
   CONVERSATION_PAGE_ITEMS,
   crossSessionReadOnlyEscalation,
   crossSessionTargetExceedsSourcePrivilege,
-  frozenSkillInvocationSchema,
+  persistedSkillInvocationSchema,
   isActiveRunEffectivelyReadOnly,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
@@ -27,7 +27,7 @@ import {
   type ConversationQueueEnabledInput,
   type ConversationQueueReturnInput,
   type ConversationQueueState,
-  type FrozenSkillInvocation,
+  type PersistedSkillInvocation,
   type OriginCrossSession,
   type OriginSideChat,
   type RuntimeAgentId,
@@ -63,7 +63,12 @@ import {
 } from '../side-chat-persistence.js'
 import { assertSessionAvailable } from '../workspace-archive-repository.js'
 import { sessionHasActiveWritableRoleTx } from './cross-session-inbox-queries.js'
-import { fitsPage, storedReceivedMetadata, toComment } from './helpers.js'
+import {
+  assertQueuedUniversalSkills,
+  fitsPage,
+  storedReceivedMetadata,
+  toComment,
+} from './helpers.js'
 import { advanceIntent } from './result-delivery.js'
 import {
   COLLABORATION_INDEX_ITEMS,
@@ -291,10 +296,12 @@ export function receiveQueuedInput(
   options?: {
     originSideChat?: OriginSideChat
     originCrossSession?: OriginCrossSession
+    remoteRestricted?: boolean | undefined
     initialQueueState?: 'queued' | 'paused'
     initialQueueReason?: string
     initialQueueReasonCode?: 'cross_session_permission'
     initialQueueReasonKey?: string
+    universalSkillInvocation?: import('@pact/contracts').FrozenUniversalSkillInvocation | undefined
     writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
     allowBackgroundWait?: boolean
     syncMainOperationId?: string
@@ -1274,7 +1281,7 @@ export function recordQueuedSteerConsumption(
     executorId?: string | undefined
   },
   inputId: string,
-  invocation?: FrozenSkillInvocation,
+  invocation?: PersistedSkillInvocation,
 ): ConversationPatch {
   return repo.database.transaction(() => {
     const run = repo.findRun(proof.runId)
@@ -1339,7 +1346,7 @@ export function prepareQueuedSteer(
   repo: ConversationRepositoryHost,
   input: ConversationQueueActionInput,
   target: { runId: string; bindingGeneration: number; nativeTurnId: string; executorId?: string },
-  invocation?: FrozenSkillInvocation,
+  invocation?: PersistedSkillInvocation,
 ) {
   return repo.database.transaction(() => {
     const checked = queueOperation(repo, input, 'steer')
@@ -1389,10 +1396,12 @@ export function prepareQueuedSteer(
       throw new RunOperationConflictError(
         'The supplemental input reuses the original native request identity. It remains queued.',
       )
+    assertQueuedUniversalSkills(meta, invocation)
     if (invocation) {
       if (!isDeepStrictEqual(invocation.selections, meta.skills))
         throw new RunOperationConflictError('The frozen Skill selections changed before Steer.')
-      const { arguments: _arguments, ...metadata } = frozenSkillInvocationSchema.parse(invocation)
+      const { arguments: _arguments, ...metadata } =
+        persistedSkillInvocationSchema.parse(invocation)
       meta.steerSkillInvocation = repo.saveCollaborationDocument(run.id, JSON.stringify(metadata))
       const json = JSON.stringify(meta)
       if (Buffer.byteLength(json) > 64 * 1024)
@@ -1679,7 +1688,7 @@ function transitionQueuedSteer(
 export function markQueuedSteerAccepted(
   repo: ConversationRepositoryHost,
   operationId: string,
-  skillInvocation?: FrozenSkillInvocation,
+  skillInvocation?: PersistedSkillInvocation,
 ): ConversationPatch {
   return repo.database.transaction(() => {
     const op = repo.database
@@ -1763,16 +1772,19 @@ export function markQueuedSteerAccepted(
       const source = received.metadata.steerSkillInvocation
       if (!source)
         throw new RunOperationConflictError(
-          'The frozen native Skill invocation is unavailable. Original delivery remains saved.',
+          received.metadata.queuedUniversalSkills
+            ? 'The frozen Skill invocation is unavailable. Original delivery remains saved.'
+            : 'The frozen native Skill invocation is unavailable. Original delivery remains saved.',
         )
       const metadata: unknown = JSON.parse(repo.collaborationDocumentText(op.sessionId, source))
       if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata))
         throw new RunOperationConflictError('The frozen native Skill invocation changed.')
-      skillInvocation = frozenSkillInvocationSchema.parse({
+      skillInvocation = persistedSkillInvocationSchema.parse({
         ...metadata,
         arguments: skillArguments(received.content, received.metadata.skills),
       })
     }
+    assertQueuedUniversalSkills(received.metadata, skillInvocation)
     const route = queueRoute(repo, row),
       now = new Date().toISOString()
     const sequence = allocateSessionMessageSequence(repo.database, op.sessionId)
@@ -1892,7 +1904,7 @@ export function markQueuedSteerConsumed(
   repo: ConversationRepositoryHost,
   operationId: string,
   nativeInputId: string,
-  skillInvocation?: FrozenSkillInvocation,
+  skillInvocation?: PersistedSkillInvocation,
 ): ConversationPatch {
   return repo.database.transaction(() => {
     const op = repo.database

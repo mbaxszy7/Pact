@@ -5,6 +5,7 @@ import {
   BUILTIN_ADVISOR_ROLE_ID,
   COLLABORATION_PROTOCOL,
   LEAD_ROLE_ID,
+  pinnedSkillsSetEqual,
   roleWriteScopeSchema,
   sessionRoleSchema,
   writeApprovalGrantSchema,
@@ -17,6 +18,7 @@ import {
 import type { PactDrizzleDatabase } from '../drizzle-database.js'
 
 import { appendAgentEvent } from '../agent-event-journal.js'
+import { readPinnedSkills, pinnedSkillsJson } from '../pinned-skills.js'
 import {
   agentRuns,
   collaborationTasks,
@@ -73,6 +75,7 @@ export function toSessionRole(row: SessionRoleRow): SessionRole {
     effort: row.effort,
     speed: row.speed,
     instructions: row.instructions,
+    ...readPinnedSkills(row.pinnedSkillsJson),
     position: row.position,
     retiredAt: row.retiredAt,
   }
@@ -136,6 +139,7 @@ export function cloneActiveSessionRolesTx(
         effort: row.effort,
         speed: row.speed,
         instructions: row.instructions,
+        pinnedSkillsJson: row.pinnedSkillsJson,
         position: index,
         retiredAt: null,
         createdAt: now,
@@ -462,6 +466,14 @@ function changedRoleFields(
   if (existing.speed !== (next.speed ?? 'native')) fields.push('speed')
   if (!sameWriteScope(parseSessionWriteScope(existing.writeScopeJson), next.writeScope))
     fields.push('writeScope')
+  if (
+    next.pinnedSkills !== undefined &&
+    !pinnedSkillsSetEqual(
+      readPinnedSkills(existing.pinnedSkillsJson).pinnedSkills,
+      next.pinnedSkills,
+    )
+  )
+    fields.push('pinnedSkills')
   return fields
 }
 
@@ -710,6 +722,7 @@ export function applySessionRoleReconciliationTx(
         ? JSON.stringify(role.writeScope)
         : null
     const existing = plan.activeRolesById.get(targetId)
+    const pins = pinnedSkillsJson(role.pinnedSkills, existing?.pinnedSkillsJson)
     if (existing) {
       const changedFields = changedRoleFields(existing, role)
       if (changedFields.length > 0) {
@@ -817,15 +830,16 @@ export function applySessionRoleReconciliationTx(
             effort: role.effort,
             speed: role.speed ?? 'native',
             instructions: role.instructions,
+            pinnedSkillsJson: pins,
             position,
             updatedAt,
           })
           .where(and(eq(sessionRoles.sessionId, sessionId), eq(sessionRoles.id, targetId)))
           .run()
-      } else if (existing.position !== position) {
+      } else if (existing.position !== position || existing.pinnedSkillsJson !== pins) {
         transaction
           .update(sessionRoles)
-          .set({ position, updatedAt })
+          .set({ position, pinnedSkillsJson: pins, updatedAt })
           .where(and(eq(sessionRoles.sessionId, sessionId), eq(sessionRoles.id, targetId)))
           .run()
       }
@@ -847,6 +861,7 @@ export function applySessionRoleReconciliationTx(
           effort: role.effort,
           speed: role.speed ?? 'native',
           instructions: role.instructions,
+          pinnedSkillsJson: pins,
           position,
           retiredAt: null,
           createdAt: updatedAt,

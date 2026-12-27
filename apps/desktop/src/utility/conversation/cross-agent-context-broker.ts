@@ -32,6 +32,11 @@ import type {
 
 import { agentPromptImageGroups, serializeAgentPromptEnvelope } from '@pact/agent-runtime'
 import {
+  nativeInvocationPart,
+  universalInvocationPart,
+  type PersistedSkillInvocation,
+} from '@pact/contracts'
+import {
   CUTOFF_INLINE_TAIL_MAX_BYTES,
   FROZEN_EXECUTION_INPUT_ITEMS,
   isCollaborationOpenMode,
@@ -624,6 +629,7 @@ export class CrossAgentContextBroker {
     handoff?: CollectedHandoff | undefined
     pendingImages?: ConversationImage[] | undefined
     imageOwner?: string | undefined
+    preparedSkills?: PersistedSkillInvocation | undefined
     suppressSkillInvocation?: boolean | undefined
     suppressInputBatch?: boolean | undefined
   }): AgentPromptEnvelope {
@@ -643,9 +649,13 @@ export class CrossAgentContextBroker {
       if (!this.deps.images) throw new Error('Image input is unavailable.')
       return this.deps.images.resolve(sessionId, image, imageOwner)
     })
-    const skillInvocation = suppressSkillInvocation
+    const persisted = suppressSkillInvocation
       ? undefined
-      : this.deps.conversations.skillInvocation(message.id)
+      : 'preparedSkills' in input
+        ? input.preparedSkills
+        : this.deps.conversations.persistedSkillInvocation(message.id, sessionId)
+    const skillInvocation = nativeInvocationPart(persisted)
+    const universalSkillInvocation = universalInvocationPart(persisted)
     const inlineBundles = handoff?.inlineBundles ?? []
     const foldedImageGroups = handoff?.foldedImageGroups ?? []
     const spine = handoff?.spine ?? []
@@ -662,7 +672,12 @@ export class CrossAgentContextBroker {
       sessionId,
       ...(handoff?.contextMode ? { contextMode: handoff.contextMode } : {}),
       ...(skillInvocation ? { skillInvocation } : {}),
-      message: { ...message, ...(currentImages.length ? { images: currentImages } : {}) },
+      ...(universalSkillInvocation ? { universalSkillInvocation } : {}),
+      message: {
+        ...message,
+        ...(persisted?.version === 'pact-universal-v1' ? { content: persisted.arguments } : {}),
+        ...(currentImages.length ? { images: currentImages } : {}),
+      },
       inputBatchRef: suppressInputBatch
         ? undefined
         : (this.deps.conversations.inputBatchForMessage(sessionId, message.id) ?? undefined),

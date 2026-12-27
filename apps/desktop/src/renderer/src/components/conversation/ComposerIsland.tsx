@@ -239,7 +239,9 @@ export interface ComposerIslandProps {
   onRequestStop: () => Promise<boolean>
   onOpenProjectFile: (target: ProjectFileTarget) => void
   onOpenSession?: ((sessionId: string, projectId?: string) => void) | undefined
-  onOpenSkillDocument?: ((skill: import('@pact/contracts').SkillSelection) => void) | undefined
+  onOpenSkillDocument?:
+    | ((skill: import('@pact/contracts').ComposerSkillSelection) => void)
+    | undefined
   onNotice: (message: string) => void
   onAddComposerImages?: ConversationFlow['addComposerImages'] | undefined
   onChooseComposerImages?: ConversationFlow['chooseComposerImages'] | undefined
@@ -1540,24 +1542,31 @@ function InteractiveComposerIsland({
                           event.preventDefault()
                           const next = skillComposer.active + (event.key === 'ArrowDown' ? 1 : -1)
                           const current = skillComposer.options[skillComposer.active]
+                          const nextOption = skillComposer.options[next]
+                          const currentAgent =
+                            current && 'agentId' in current && current.agentId !== 'pact'
+                              ? current.agentId
+                              : undefined
+                          const nextAgent =
+                            nextOption && 'agentId' in nextOption && nextOption.agentId !== 'pact'
+                              ? nextOption.agentId
+                              : undefined
                           if (
                             event.key === 'ArrowUp' &&
-                            current &&
-                            current.agentId !== 'pact' &&
-                            (skillComposer.pages[current.agentId]?.startOffset ?? 0) > 0 &&
-                            skillComposer.options[next]?.agentId !== current.agentId
+                            currentAgent &&
+                            (skillComposer.pages[currentAgent]?.startOffset ?? 0) > 0 &&
+                            nextAgent !== currentAgent
                           ) {
-                            void skillComposer.more(current.agentId, true)
+                            void skillComposer.more(currentAgent, true)
                             return
                           }
                           if (
                             event.key === 'ArrowDown' &&
-                            current &&
-                            current.agentId !== 'pact' &&
-                            skillComposer.pages[current.agentId]?.nextOffset != null &&
-                            skillComposer.options[next]?.agentId !== current.agentId
+                            currentAgent &&
+                            skillComposer.pages[currentAgent]?.nextOffset != null &&
+                            nextAgent !== currentAgent
                           )
-                            void skillComposer.more(current.agentId)
+                            void skillComposer.more(currentAgent)
                           else if (next >= skillComposer.options.length && skillComposer.hasMore)
                             void skillComposer.more()
                           else
@@ -1780,10 +1789,52 @@ function InteractiveComposerIsland({
                           })}
                         </>
                       ) : null}
+                      {skillComposer.universalOptions.length > 0 ? (
+                        <>
+                          <p className="px-2.5 pt-2 pb-1 text-caption font-medium text-tertiary">
+                            {t('conversation.skill.universal_group_heading')}
+                          </p>
+                          {skillComposer.universalOptions.map((entry) => {
+                            const index = skillComposer.options.indexOf(entry)
+                            return (
+                              <button
+                                key={`universal:${entry.scope}:${entry.name}`}
+                                id={`skill-${entry.id}`}
+                                type="button"
+                                role="option"
+                                aria-selected={index === skillComposer.active}
+                                className={`flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-control px-2.5 py-1.5 text-left text-caption ${index === skillComposer.active ? 'bg-surface-muted text-primary' : 'text-secondary hover:bg-surface-muted'}`}
+                                onMouseEnter={() => skillComposer.setActive(index, false)}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => onChooseSkill(entry)}
+                              >
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate font-medium text-primary">
+                                    /{entry.name}
+                                  </span>
+                                  <span
+                                    className="block truncate text-tertiary"
+                                    title={entry.description}
+                                  >
+                                    {entry.description}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 rounded-pill bg-surface-muted px-2 py-0.5 text-[11px] text-secondary">
+                                  {entry.scope === 'project'
+                                    ? t('conversation.skill.scope_project')
+                                    : t('conversation.skill.scope_global')}
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </>
+                      ) : null}
                       {skillComposer.agents.map((agent) => (
                         <Fragment key={agent}>
                           <p className="px-2.5 pt-2 pb-1 text-caption font-medium text-tertiary">
-                            {agentName(agent)}
+                            {t('conversation.skill.native_group_suffix', {
+                              agent: agentName(agent),
+                            })}
                           </p>
                           {skillComposer.visibleOptions
                             .filter((entry) => entry.agentId === agent)

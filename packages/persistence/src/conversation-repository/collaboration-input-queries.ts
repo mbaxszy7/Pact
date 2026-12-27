@@ -11,6 +11,7 @@ import {
   collaborationInputGate,
   collaborationInputProcessing,
   collaborationReceivedMetadataSchema,
+  frozenUniversalSkillInvocationSchema,
   collaborationTurnAuthorizationSchema,
   collaborationWorkflowInputBasis,
   conversationAttachmentSnapshotsSchema,
@@ -70,6 +71,8 @@ import {
   receivedInputReceipt,
   collaboration,
   collaborationDocumentRow,
+  saveQueuedSkillDocument,
+  queuedSkillDocumentText,
   workflowInputWasNotSent,
 } from './collaboration-document-queries.js'
 import {
@@ -394,10 +397,12 @@ export function receiveCollaborationInput(
   options?: {
     originSideChat?: OriginSideChat
     originCrossSession?: OriginCrossSession
+    remoteRestricted?: boolean | undefined
     initialQueueState?: 'queued' | 'paused'
     initialQueueReason?: string
     initialQueueReasonCode?: 'cross_session_permission'
     initialQueueReasonKey?: string
+    universalSkillInvocation?: import('@pact/contracts').FrozenUniversalSkillInvocation | undefined
     writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
     allowBackgroundWait?: boolean
     allowFinalizationWait?: boolean
@@ -614,6 +619,7 @@ export function receiveCollaborationInput(
       )
     }
     for (const skill of input.skills ?? []) {
+      if (!('agentId' in skill)) continue
       if (!allowedMembers.has(skill.agentId)) {
         throw new RunOperationConflictError(
           `Skill /${skill.name} belongs to ${agentDisplayName(skill.agentId)}, which is not an active Agent in this Session.`,
@@ -857,6 +863,25 @@ export function receiveCollaborationInput(
             { anchorRunId },
           )
         : undefined
+    const receiptAnchor =
+      options?.writeLeaseWait && !anchorRunId
+        ? input.clientMessageId
+        : (anchorRunId ??
+          task?.runId ??
+          repo.database
+            .select({ id: agentRuns.id })
+            .from(agentRuns)
+            .where(
+              and(
+                eq(agentRuns.sessionId, input.sessionId),
+                inArray(agentRuns.status, [...activeRunStatuses]),
+              ),
+            )
+            .get()?.id ??
+          input.clientMessageId)
+    const universal =
+      options?.universalSkillInvocation &&
+      frozenUniversalSkillInvocationSchema.parse(options.universalSkillInvocation)
     const metadata = JSON.stringify(
       collaborationReceivedMetadataSchema.parse({
         ...superseded,
@@ -864,7 +889,21 @@ export function receiveCollaborationInput(
         ...(inTaskReview ? { inTaskReview: true } : {}),
         ...(input.routeIntent ? { routeIntent: input.routeIntent } : {}),
         replyIntentBasis: intent,
+        ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
         skills: input.skills ?? [],
+        ...(universal
+          ? {
+              queuedUniversalSkills:
+                receiptAnchor === input.clientMessageId
+                  ? saveQueuedSkillDocument(
+                      repo,
+                      input.sessionId,
+                      input.clientMessageId,
+                      JSON.stringify(universal),
+                    )
+                  : repo.saveCollaborationDocument(receiptAnchor, JSON.stringify(universal)),
+            }
+          : {}),
         imageIds: images.map((v) => v.id),
         ...(terminalAttachments ? { terminalAttachments } : {}),
         ...(conversationAttachments ? { conversationAttachments } : {}),
@@ -933,22 +972,7 @@ export function receiveCollaborationInput(
         id: input.clientMessageId,
         sessionId: input.sessionId,
         taskId: effectiveTask?.id ?? null,
-        anchorRunId:
-          options?.writeLeaseWait && !anchorRunId
-            ? input.clientMessageId
-            : (anchorRunId ??
-              task?.runId ??
-              repo.database
-                .select({ id: agentRuns.id })
-                .from(agentRuns)
-                .where(
-                  and(
-                    eq(agentRuns.sessionId, input.sessionId),
-                    inArray(agentRuns.status, [...activeRunStatuses]),
-                  ),
-                )
-                .get()?.id ??
-              input.clientMessageId),
+        anchorRunId: receiptAnchor,
         preview: repo.receivedBodyPreview(body.id),
         queueRevision: session.queueRevision + 1,
         queueState: initialQueueState,
@@ -1086,7 +1110,20 @@ export function readReceivedInput(repo: ConversationRepositoryHost, sessionId: s
   const read = repo.readBody(body, true)
   if (read.hash !== input.digest) throw new RunOperationConflictError('The received body changed.')
   const metadata = storedReceivedMetadata(input.metadataJson)
+  const frozen = metadata.queuedUniversalSkills
+  const universalSkillInvocation =
+    frozen &&
+    ('entries' in frozen
+      ? frozen
+      : frozenUniversalSkillInvocationSchema.parse(
+          JSON.parse(
+            input.anchorRunId === input.id
+              ? queuedSkillDocumentText(repo, sessionId, input.id, frozen)
+              : repo.collaborationDocumentText(sessionId, frozen),
+          ),
+        ))
   return {
+    universalSkillInvocation,
     ...input,
     manuallyResumed: Boolean(
       repo.database

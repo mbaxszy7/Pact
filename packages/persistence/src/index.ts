@@ -1,3 +1,4 @@
+export { PactSkillsRepository, type CreateSkillChangeProposal } from './pact-skills-repository.js'
 export {
   DatabaseMigrationError,
   DatabaseOpenError,

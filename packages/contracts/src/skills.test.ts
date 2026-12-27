@@ -1,11 +1,20 @@
 import { describe, expect, it } from 'vitest'
 
-import { conversationSendInputSchema } from './index.js'
 import {
+  AGENTS,
+  conversationSendInputSchema,
+  normalizePinnedSkills,
+  pinnedSkillsSetEqual,
+} from './index.js'
+import {
+  composerSkillSelectionSchema,
   frozenSkillInvocationSchema,
+  frozenUniversalSkillInvocationSchema,
+  MAX_PINNED_SKILLS_PER_ROLE,
   parseComposerCommandPrefix,
   skillArguments,
   SKILL_CATALOG_ITEMS,
+  UNIVERSAL_SKILL_EXPLICIT_MAX_BYTES,
   validateSideChatMainSyncContent,
   type SkillSelection,
 } from './skills.js'
@@ -185,5 +194,99 @@ describe('Skill trust and payload bounds', () => {
         bindings: invocation.bindings.slice(0, 2),
       }).arguments,
     ).toBe('task')
+  })
+
+  it('keeps RuntimeAgentId strictly 3 CLIs, normalizes pinnedSkills, and bounds FrozenUniversalSkillInvocation to 32 KiB', () => {
+    expect(AGENTS).toEqual(['claude', 'codex', 'agy'])
+
+    const deduped = normalizePinnedSkills([
+      { scope: 'global', name: 'ui-atelier' },
+      { scope: 'project', name: 'browser-check' },
+      { scope: 'global', name: 'ui-atelier' },
+    ])
+    expect(deduped).toHaveLength(2)
+    expect(
+      pinnedSkillsSetEqual(deduped, [
+        { scope: 'project', name: 'browser-check' },
+        { scope: 'global', name: 'ui-atelier' },
+      ]),
+    ).toBe(true)
+    expect(MAX_PINNED_SKILLS_PER_ROLE).toBe(8)
+
+    expect(
+      composerSkillSelectionSchema.safeParse({
+        origin: 'universal',
+        id: 'b'.repeat(64),
+        scope: 'project',
+        name: 'browser-check',
+        start: 0,
+        end: 14,
+      }).success,
+    ).toBe(true)
+
+    // Regression guard (M1 F1): Universal names forbid traversal/reserved/colon names while native keeps plugin:skill.
+    for (const bad of ['..', '.', 'foo.', 'a:b', 'con', '.git', '.env', 'credentials']) {
+      expect(
+        composerSkillSelectionSchema.safeParse({
+          origin: 'universal',
+          id: 'b'.repeat(64),
+          scope: 'global',
+          name: bad,
+          start: 0,
+          end: bad.length + 1,
+        }).success,
+      ).toBe(false)
+    }
+    expect(
+      composerSkillSelectionSchema.safeParse({
+        id: 'a'.repeat(64),
+        agentId: 'claude',
+        name: 'plugin:skill-name',
+        start: 0,
+        end: 18,
+      }).success,
+    ).toBe(true)
+
+    const validFrozen = frozenUniversalSkillInvocationSchema.safeParse({
+      version: 'pact-universal-v1',
+      entries: [
+        {
+          id: 'a'.repeat(64),
+          scope: 'global',
+          name: 'ui-atelier',
+          contentHash: 'c'.repeat(64),
+          body: 'x'.repeat(16 * 1024),
+        },
+        {
+          id: 'b'.repeat(64),
+          scope: 'project',
+          name: 'browser-check',
+          contentHash: 'd'.repeat(64),
+          body: 'y'.repeat(16 * 1024),
+        },
+      ],
+    })
+    expect(validFrozen.success).toBe(true)
+
+    const oversizedFrozen = frozenUniversalSkillInvocationSchema.safeParse({
+      version: 'pact-universal-v1',
+      entries: [
+        {
+          id: 'a'.repeat(64),
+          scope: 'global',
+          name: 'ui-atelier',
+          contentHash: 'c'.repeat(64),
+          body: 'x'.repeat(UNIVERSAL_SKILL_EXPLICIT_MAX_BYTES),
+        },
+        {
+          id: 'b'.repeat(64),
+          scope: 'project',
+          name: 'browser-check',
+          contentHash: 'd'.repeat(64),
+          body: 'z',
+        },
+      ],
+    })
+    expect(oversizedFrozen.success).toBe(false)
   })
 })

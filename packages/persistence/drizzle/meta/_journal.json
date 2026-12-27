@@ -1065,6 +1065,13 @@
       "when": 1798290405069,
       "tag": "0151_worktree_exit_operations",
       "breakpoints": true
+    },
+    {
+      "idx": 152,
+      "version": "6",
+      "when": 1798305538658,
+      "tag": "0152_universal_skills",
+      "breakpoints": true
     }
   ]
 }

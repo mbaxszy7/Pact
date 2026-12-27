@@ -6,6 +6,7 @@ export const enSettingsShellCatalog = {
   'settings.nav.default_session': 'Default session',
   'settings.nav.agent_clis': 'Agent CLIs',
   'settings.nav.agent_clis_attention_aria': 'Agent CLIs need attention',
+  'settings.nav.skills': 'Skills',
   'settings.nav.appearance': 'Appearance',
   'settings.nav.remote_control': 'Remote control',
   'settings.nav.local_telemetry': 'Local telemetry',
@@ -751,6 +752,98 @@ export const enSettingsShellCatalog = {
   'remote_control.composer.disconnected': 'Remote device {name} is disconnected',
   'remote_control.error.switched_host':
     'Switched away from the remote computer before confirming the saved state.',
+
+  // Universal Skills (Global Settings, Project Defaults, Centered Modal, Role Pinning)
+  'skills.title': 'Skills',
+  'skills.subtitle':
+    'Manage personal global universal skills available across all enabled Agent CLIs. Project-shared skills are managed in each project’s settings.',
+  'skills.global_card_title': 'Global skills',
+  'skills.global_card_desc':
+    'Stored in Pact’s app data directory without modifying native CLI global folders.',
+  'skills.open_folder': 'Open skills folder',
+  'skills.add_skill': 'Add skill',
+  'skills.add_to_project': 'Add to project',
+  'skills.loading': 'Loading skills…',
+  'skills.load_error': 'Couldn’t load skills.',
+  'skills.empty_global':
+    'No global skills yet. Add one from a local folder or start from a blank template.',
+  'skills.empty_project':
+    'No project skills found in .agents/skills/. Add one here to share across your team.',
+  'skills.remote_local_only':
+    'Global skills are managed on the local host computer. Switch back to this computer to add, edit, or toggle global skills.',
+  'skills.project_card_title': 'Project skills',
+  'skills.project_card_desc':
+    'Shared from .agents/skills/ in this project repository and available to all enabled Agent CLIs.',
+  'skills.project_remote_readonly':
+    'Viewing approved project skills on the remote host (read-only).',
+  'skills.overrides_global': 'Overrides global',
+  'skills.review_needed': 'Review needed',
+  'skills.review_action': 'Review',
+  'skills.has_scripts_badge': 'Includes scripts',
+  'skills.toggle_aria': 'Enable skill {name}',
+  'skills.modal.close_aria': 'Close skill dialog',
+  'skills.modal.scope_global': 'Pact global',
+  'skills.modal.scope_project': 'Project (.agents/skills)',
+  'skills.modal.scripts_notice':
+    'This skill includes executable scripts. Whether scripts can run depends on the active Agent CLI’s permissions and sandbox.',
+  'skills.modal.findings_heading': 'Static checks',
+  'skills.modal.finding_blocking': 'Blocking',
+  'skills.modal.finding_warning': 'Warning',
+  'skills.modal.finding_info': 'Note',
+  'skills.modal.approve_action': 'Approve skill',
+  'skills.modal.approving': 'Approving…',
+  'skills.modal.delete_action': 'Delete skill',
+  'skills.modal.delete_confirm_prompt': 'Remove “{name}” from disk? This cannot be undone.',
+  'skills.modal.delete_confirm_action': 'Confirm delete',
+  'skills.modal.deleting': 'Deleting…',
+  'skills.modal.loading_file': 'Loading file…',
+  'skills.modal.binary_file_preview': 'Binary file ({bytes} bytes) — text preview is unavailable.',
+  'skills.modal.add_title_global': 'Add global skill',
+  'skills.modal.add_title_project': 'Add project skill',
+  'skills.modal.tab_local': 'Local folder',
+  'skills.modal.tab_blank': 'Blank template',
+  'skills.modal.tab_github': 'GitHub / skills.sh',
+  'skills.modal.github_hint':
+    'Paste a public GitHub repository or skills.sh URL to fetch and review before installing.',
+  'skills.modal.github_placeholder': 'https://github.com/owner/repo/tree/main/skills/my-skill',
+  'skills.modal.github_fetch': 'Fetch & review',
+  'skills.modal.github_fetching': 'Fetching…',
+  'skills.modal.github_change_url': 'Change URL',
+  'skills.modal.github_pinned_commit': 'Pinned to {repo}@{commit}',
+  'skills.modal.local_hint':
+    'Choose a folder containing a SKILL.md file. Pact inspects every file before installing and never modifies native CLI directories.',
+  'skills.modal.local_choose_folder': 'Choose local folder…',
+  'skills.modal.local_choose_another': 'Choose another folder',
+  'skills.modal.local_inspecting': 'Inspecting folder…',
+  'skills.modal.project_worktree_notice':
+    'Project skills are saved into .agents/skills/ in the active repository folder and are visible to Git.',
+  'skills.modal.conflict_notice':
+    'A skill named “{name}” already exists in this scope. Pact will not silently overwrite existing skills.',
+  'skills.modal.review_confirm_checkbox':
+    'I have reviewed SKILL.md and its attached files and want to install this skill.',
+  'skills.modal.install_action': 'Install skill',
+  'skills.modal.installing': 'Installing…',
+  'skills.modal.blank_name': 'Skill name',
+  'skills.modal.blank_name_placeholder': 'e.g. browser-check',
+  'skills.modal.blank_name_hint': 'Lowercase letters, numbers, and hyphens (max 64 characters).',
+  'skills.modal.blank_description': 'Description',
+  'skills.modal.blank_description_placeholder':
+    'One-line summary of when an Agent should use this skill',
+  'skills.modal.blank_body': 'Instructions (Markdown)',
+  'skills.modal.blank_body_placeholder':
+    '# Workflow\n\nDescribe the steps, checks, and references…',
+  'skills.modal.create_action': 'Create skill',
+  'skills.modal.creating': 'Creating…',
+  'skills.modal.err_required_fields': 'Enter a valid skill name, description, and Markdown body.',
+  'skills.pinned.label': 'Pinned skills',
+  'skills.pinned.hint': 'Always advertised to this role across any Agent CLI (up to {max}).',
+  'skills.pinned.add_button': 'Pin skill',
+  'skills.pinned.empty': 'No pinned skills.',
+  'skills.pinned.missing': 'Missing',
+  'skills.pinned.scope_project_short': 'Project',
+  'skills.pinned.scope_global_short': 'Global',
+  'skills.pinned.remove_aria': 'Unpin skill {name}',
+  'skills.pinned.no_available': 'No more enabled skills available to pin.',
 } as const
 
 export type SettingsShellCatalog = typeof enSettingsShellCatalog

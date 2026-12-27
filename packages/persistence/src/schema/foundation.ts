@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { check, index, integer, sqliteTable, text } from 'drizzle-orm/sqlite-core'
+import { check, index, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core'
 
 export const pactSchemaMeta = sqliteTable('pact_schema_meta', {
   key: text('key').primaryKey(),
@@ -130,6 +130,7 @@ export const defaultSessionSettings = sqliteTable(
       .notNull()
       .default('write'),
     leadInstructions: text('lead_instructions').notNull().default(''),
+    pinnedSkillsJson: text('pinned_skills_json').notNull().default('[]'),
     permissionMode: text('permission_mode', { enum: ['native', 'ask', 'auto', 'full'] }),
     runningMessagePolicy: text('running_message_policy', {
       enum: ['immediate_safe_point', 'next_round'],
@@ -139,6 +140,10 @@ export const defaultSessionSettings = sqliteTable(
     updatedAt: text('updated_at').notNull(),
   },
   () => [
+    check(
+      'default_session_settings_pinned_skills_len_check',
+      sql.raw('octet_length(pinned_skills_json) <= 4096'),
+    ),
     check(
       'default_session_settings_lead_agent_check',
       sql.raw("lead_agent_id IN ('claude', 'codex', 'agy')"),
@@ -179,12 +184,17 @@ export const defaultRoles = sqliteTable(
       .notNull()
       .default('native'),
     instructions: text('instructions').notNull().default(''),
+    pinnedSkillsJson: text('pinned_skills_json').notNull().default('[]'),
     position: integer('position').notNull().default(0),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
   (table) => [
     index('default_roles_position_idx').on(table.position, table.id),
+    check(
+      'default_roles_pinned_skills_len_check',
+      sql.raw('octet_length(pinned_skills_json) <= 4096'),
+    ),
     check('default_roles_is_builtin_check', sql.raw('is_builtin IN (0, 1)')),
     check('default_roles_capability_check', sql.raw("capability IN ('read_only', 'write')")),
     check('default_roles_agent_check', sql.raw("agent_id IN ('claude', 'codex', 'agy')")),
@@ -238,5 +248,25 @@ export const conversationImageAssets = sqliteTable(
       .on(t.updatedAt)
       .where(sql`${t.committed} = 0`),
     index('conversation_image_assets_storage_object_idx').on(t.storageObjectId),
+  ],
+)
+
+export const pactSkillPreferences = sqliteTable(
+  'pact_skill_preferences',
+  {
+    scopeKey: text('scope_key').notNull(),
+    name: text('name').notNull(),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+    approvedContentHash: text('approved_content_hash'),
+    sourceJson: text('source_json'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.scopeKey, table.name] }),
+    check('pact_skill_preferences_enabled_check', sql.raw('enabled IN (0, 1)')),
+    check(
+      'pact_skill_preferences_source_check',
+      sql.raw('source_json IS NULL OR octet_length(source_json) <= 4096'),
+    ),
   ],
 )

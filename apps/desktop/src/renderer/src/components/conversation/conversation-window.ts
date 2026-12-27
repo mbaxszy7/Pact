@@ -16,6 +16,7 @@ import type {
   RuntimeAgentId,
   SessionControlActionSummary,
   SessionIssues,
+  SkillChangeProposalSummary,
   ConversationQueueState,
   ConversationDisplayOrder,
   WorkLogSegmentSummary,
@@ -81,6 +82,7 @@ export interface ConversationViewProjection {
   fanoutBatches?: FanoutBatchProjection[] | undefined
   terminalPreStartDelegations?: RoleDelegationSummary[] | undefined
   sessionControlActions?: SessionControlActionSummary[] | undefined
+  skillChangeProposals?: SkillChangeProposalSummary[] | undefined
   rebuildInputRecovery?: ConversationSnapshot['rebuildInputRecovery']
   sessionIssues?: SessionIssues | undefined
   queue?: ConversationQueueState | undefined
@@ -830,6 +832,9 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
         sessionControlActions: page.sessionControlActions
           ? mergeSessionControlActions(undefined, page.sessionControlActions)
           : undefined,
+        skillChangeProposals: page.skillChangeProposals
+          ? [...page.skillChangeProposals]
+          : undefined,
         forkOperation: page.header.forkOperation,
         forkBlocked: page.header.forkBlocked,
         writerActiveReadOnly: page.header.writerActiveReadOnly,
@@ -1183,6 +1188,15 @@ export function mergeMessagePage(
           sameIncarnation ? current.view.sessionControlActions : undefined,
           page.sessionControlActions,
         ),
+        skillChangeProposals: keepCurrentValues
+          ? sameIncarnation
+            ? current.view.skillChangeProposals
+            : undefined
+          : page.skillChangeProposals
+            ? [...page.skillChangeProposals]
+            : sameIncarnation
+              ? current.view.skillChangeProposals
+              : undefined,
         rebuildInputRecovery:
           keepCurrentValues || page.header.rebuildInputRecovery === undefined
             ? current.view.rebuildInputRecovery
@@ -2275,6 +2289,10 @@ export function mergeConversationPatch(
         current.view.sessionControlActions,
         patch.sessionControlActions,
       ),
+      skillChangeProposals:
+        patch.skillChangeProposals !== undefined
+          ? [...patch.skillChangeProposals]
+          : current.view.skillChangeProposals,
       forkOperation: patch.forkOperation ?? current.view.forkOperation,
       forkBlocked: patch.forkBlocked ?? current.view.forkBlocked,
       writerActiveReadOnly:

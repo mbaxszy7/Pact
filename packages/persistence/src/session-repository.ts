@@ -102,6 +102,7 @@ import {
 } from './default-session-settings-repository.js'
 import { liveRootSessions, liveSideChatsOf, sidebarVisibleSessions } from './live-predicates.js'
 import { updateSessionNativeMetadata } from './native-presence-metadata.js'
+import { readPinnedSkills, pinnedSkillsJson } from './pinned-skills.js'
 import {
   agentRuns,
   conversationMessages,
@@ -1381,6 +1382,7 @@ export class SessionRepository {
             effort: role.effort,
             speed: role.speed ?? 'native',
             instructions: role.instructions,
+            pinnedSkillsJson: pinnedSkillsJson(role.pinnedSkills),
             position: index,
             retiredAt: null,
             createdAt: record.createdAt,
@@ -2015,6 +2017,7 @@ export class SessionRepository {
         speed: settings.leadSpeed,
         capability: settings.leadCapability,
         instructions: settings.leadInstructions,
+        ...readPinnedSkills(settings.pinnedSkillsJson),
         permissionMode: settings.leadPermissionMode,
       },
       roles,

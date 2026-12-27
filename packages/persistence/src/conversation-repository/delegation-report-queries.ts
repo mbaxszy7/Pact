@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto'
 
 import {
   collaborationReceivedMetadataSchema,
-  frozenSkillInvocationSchema,
+  persistedSkillInvocationSchema,
+  universalInvocationPart,
+  type FrozenUniversalSkillInvocation,
   isConfirmedUnstartedRunFields,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
@@ -17,7 +19,7 @@ import {
   type ConversationPatch,
   type ResumableReadOnlyThreadSummary,
   type RuntimeAgentId,
-  type SkillSelection,
+  type ComposerSkillSelection,
   type TerminalAttachmentSnapshot,
   type UserInformationDeclaration,
 } from '@pact/contracts'
@@ -635,7 +637,8 @@ export interface FailedDirectResumeSource {
   readonly failedRunId: string
   readonly userMessageId: string
   readonly content: string
-  readonly skills: SkillSelection[]
+  readonly skills: ComposerSkillSelection[]
+  readonly frozenUniversal: FrozenUniversalSkillInvocation | null
   readonly imageIds: string[]
   readonly terminalAttachments: TerminalAttachmentSnapshot[]
   readonly conversationAttachments: ConversationAttachmentSnapshot[]
@@ -759,14 +762,16 @@ export function readFailedDirectResumeSource(
     .get()
   if (!messageRow) return undefined
 
-  let skills: SkillSelection[] = []
+  let skills: ComposerSkillSelection[] = []
+  let frozenUniversal: FrozenUniversalSkillInvocation | null = null
   if (messageRow.skillInvocationJson) {
     try {
-      const parsed = frozenSkillInvocationSchema.safeParse(
+      const parsed = persistedSkillInvocationSchema.safeParse(
         JSON.parse(messageRow.skillInvocationJson),
       )
       if (!parsed.success) return undefined
       skills = parsed.data.selections
+      frozenUniversal = universalInvocationPart(parsed.data) ?? null
     } catch {
       return undefined
     }
@@ -825,6 +830,7 @@ export function readFailedDirectResumeSource(
     userMessageId: messageRow.id,
     content: messageRow.content,
     skills,
+    frozenUniversal,
     imageIds: imageRows.map((row) => row.imageId),
     terminalAttachments,
     conversationAttachments,

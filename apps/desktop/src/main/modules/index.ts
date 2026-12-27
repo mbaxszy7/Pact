@@ -50,6 +50,7 @@ export function registerDesktopModules(
   macSigning?: MacSigningKind,
   localTelemetry?: LocalTelemetryController,
   mediaPreviewGrants?: MediaPreviewGrantRegistry,
+  skillDataDir = userDataDir,
 ): () => void {
   const getLocale = (): 'en' | 'zh-Hans' => locale?.getEffectiveLocale() ?? 'en'
   const nativeLaunchSlot = new NativeLaunchSlot()
@@ -99,6 +100,7 @@ export function registerDesktopModules(
   )
   const conversation = registerConversationIpcHandlers(trust, workspaceClient, getLocale, {
     localUtilityClient: utilityClient,
+    skillDataDir,
     isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
     getRemoteSyncEpoch: () => activeHostRouter?.getRemoteInterestSyncEpoch(),
   })

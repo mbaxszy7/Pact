@@ -8,7 +8,6 @@ import {
   type RuntimeAgentId,
   type RuntimePreparation,
   type SideChatSyncMainReceipt,
-  type SkillSelection,
 } from '@pact/contracts'
 
 import type { ArchiveRestoreAction } from '../components/conversation/ComposerIsland'
@@ -63,7 +62,7 @@ export interface SideChatDetailViewProps {
   onNotice: (message: string) => void
   onOpenSkillDocument: (
     sideChatId: string,
-    skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>,
+    skill: import('../components/conversation/SkillDocumentPanel').SkillDocumentTarget,
   ) => void
   onOpenWorkspaceChanges: (
     sideChatId: string,

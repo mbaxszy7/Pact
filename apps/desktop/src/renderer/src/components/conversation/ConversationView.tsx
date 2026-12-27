@@ -11,7 +11,7 @@ import type {
   SessionPermissionSaveInput,
   SessionSpeedSaveInput,
   SideChatSyncMainReceipt,
-  SkillSelection,
+  ComposerSkillSelection,
   TerminalSummary,
   UserInformationDeclaration,
 } from '@pact/contracts'
@@ -35,6 +35,7 @@ import type { ConversationViewProjection } from './conversation-window'
 import type { DraftImage } from './image-client'
 import type { ProjectFileTarget } from './MessageMarkdown'
 import type { MessageTextSelection } from './MessageSelectionSurface'
+import type { SkillDocumentTarget } from './SkillDocumentPanel'
 import type {
   ComposerTerminalAttachmentDraft,
   ConversationComposerMention,
@@ -175,9 +176,9 @@ export interface ConversationViewProps {
   onFocusTerminal?: ((terminalId: string) => void) | undefined
   onComposerChange: (value: string) => void
   onComposerDocumentChange?: ((value: ComposerDocument) => boolean | void) | undefined
-  onOpenSkillDocument?: ((skill: SkillSelection) => void) | undefined
-  composerSkills?: SkillSelection[] | undefined
-  onComposerSkillsChange?: ((value: SkillSelection[]) => void) | undefined
+  onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
+  composerSkills?: ComposerSkillSelection[] | undefined
+  onComposerSkillsChange?: ((value: ComposerSkillSelection[]) => void) | undefined
   composerMention?: ConversationComposerMention | undefined
   composerRoute?: ComposerDocument['route']
   composerReturnedInputOperationId?: string | undefined
@@ -1792,6 +1793,7 @@ export function ConversationView({
           markNavigationApplied={markNavigationApplied}
           onRequestFork={requestForkForMessage}
           onOpenProjectFile={openProjectFile}
+          onOpenSkillDocument={onOpenSkillDocument}
           onCreateMessageComment={handleCreateMessageComment}
           onCreatePlanComment={handleCreatePlanComment}
           onAskInSideChat={onAskInSideChat}

@@ -7,7 +7,15 @@ import type {
   RunWorkflowSink,
 } from '@pact/agent-runtime'
 
-import { isTaskTool } from '@pact/contracts'
+import {
+  isPactSkillWriteTool,
+  PACT_SKILL_WRITE_TOOL_NAMES,
+  isPactSkillReadTool,
+  PACT_SKILL_READ_TOOL_NAMES,
+  isTaskTool,
+  SESSION_CONTROL_ALL_LEAD_TOOL_NAMES,
+  SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
+} from '@pact/contracts'
 import {
   LEAD_ROLE_ID,
   LEAD_DELEGATION_MCP_INSTRUCTION,
@@ -74,6 +82,16 @@ import {
   sourceFailureFacts,
   readFrozenSourceTool,
 } from './frozen-source-reader'
+import {
+  isDelegatedSkillTurn,
+  hasPactSkillTools,
+  isSkillReviewTier,
+  invokePactSkillTool,
+  invokeSkillProposal,
+  hasPactSkillWriteTools,
+  pactSkillWriteToolCatalog,
+  pactSkillToolCatalog,
+} from './pact-skills/skill-mcp'
 import { BoundedSourceReadQueue } from './source-read-queue'
 import { resolveSourceToolResult, SourceResponseDrains } from './source-tool-result'
 import { invokeTaskTool, taskToolCatalog } from './task-control-mcp'
@@ -470,10 +488,22 @@ export class PactPeerToolServer {
       turnOptions?.sessionControl?.canReadParentSession === true &&
       typeof turnOptions.sessionControl.readParentSession === 'function'
     const scopedSessionControl: RunSessionControlPort | undefined =
-      isMainLeadRoot || isDirectSpecialist
+      (turnOptions && isDelegatedSkillTurn(serverTier, turnOptions.sessionControl, turnOptions)) ||
+      isMainLeadRoot ||
+      isDirectSpecialist ||
+      (!sideChat &&
+        roleId !== LEAD_ROLE_ID &&
+        subagentDepth === 0 &&
+        !delegationId &&
+        isSkillReviewTier(serverTier, turnOptions?.sessionControl))
         ? turnOptions?.sessionControl
         : isSideChatParentReader && turnOptions?.sessionControl?.readParentSession
-          ? createSideChatParentReadPort(turnOptions.sessionControl.readParentSession)
+          ? createSideChatParentReadPort(
+              turnOptions.sessionControl.readParentSession,
+              hasPactSkillTools(turnOptions.sessionControl)
+                ? turnOptions.sessionControl
+                : undefined,
+            )
           : undefined
     this.agyRoot = undefined
     this.sourceGrant =
@@ -1179,6 +1209,12 @@ export class PactPeerToolServer {
         endpointTier === PACT_MCP_SERVER_NAMES.specialistSource ||
         endpointTier === PACT_MCP_SERVER_NAMES.specialistDirect)
     const isReviewEndpoint = endpointTier === PACT_MCP_SERVER_NAMES.specialistReview
+    const delegatedSkills =
+      turn &&
+      turn.serverTier === endpointTier &&
+      !endpoint.sideChat &&
+      turn.requireNativeTurnRoot &&
+      isDelegatedSkillTurn(endpointTier, turn.sessionControl, turn)
     const allowDelegateListing = Boolean(
       isMainLeadEndpoint &&
       turn &&
@@ -1221,7 +1257,7 @@ export class PactPeerToolServer {
       }
       case 'tools/list': {
         const allowSessionControlReadListing = Boolean(
-          isSessionControlReadEndpoint &&
+          (isSessionControlReadEndpoint || isSkillReviewTier(endpointTier, turn?.sessionControl)) &&
           turn &&
           turn.serverTier === endpointTier &&
           !turn.sideChat &&
@@ -1276,6 +1312,12 @@ export class PactPeerToolServer {
           this.collaboration &&
           collaborationInputResultAllowed(this.collaboration, this.collaborationAuthorization),
         )
+        const readOnlyAnnotations = {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        }
         const allTools = [
           ...(isMainLeadEndpoint
             ? [
@@ -1298,12 +1340,7 @@ export class PactPeerToolServer {
                   description:
                     'Explicitly retain the frozen official plan after handling the current input without changing the plan. Pass an empty object. Only the current planning owner with an existing plan can use this; finish the root normally afterward. This does not approve implementation or replace independent review.',
                   inputSchema: collaborationPlanRetentionInputSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
               ]
             : []),
@@ -1314,12 +1351,7 @@ export class PactPeerToolServer {
                   agyEnabled: allowInputResultListing,
                   description: collaborationInputResultDescription,
                   inputSchema: collaborationInputResultSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
               ]
             : []),
@@ -1372,17 +1404,24 @@ export class PactPeerToolServer {
                   agyEnabled: allowDelegateListing,
                   description: buildDelegateRoleToolDescription(turn?.compactRoster),
                   inputSchema: delegateRoleInputSchema.toJSONSchema({ io: 'input' }),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
               ]
             : []),
           ...(isMainLeadEndpoint && turn?.taskControl && !this.agyRoot
             ? taskToolCatalog.map((t) => Object.assign({ agyEnabled: false }, t))
+            : []),
+          ...(isMainLeadEndpoint &&
+          allowSessionControlReadListing &&
+          turn?.roleId === LEAD_ROLE_ID &&
+          hasPactSkillWriteTools(turn.sessionControl)
+            ? pactSkillWriteToolCatalog.map((tool) => Object.assign({ agyEnabled: true }, tool))
+            : []),
+          ...((allowSessionControlReadListing ||
+            allowSideChatParentReadListing ||
+            delegatedSkills) &&
+          hasPactSkillTools(turn?.sessionControl)
+            ? pactSkillToolCatalog.map((tool) => Object.assign({ agyEnabled: true }, tool))
             : []),
           ...(allowSessionControlReadCatalog
             ? [
@@ -1392,12 +1431,7 @@ export class PactPeerToolServer {
                   description:
                     'List Pact root sessions with bounded metadata (omits permissionMode). Optional filters: projectId, includeArchived, search, limit (<= 20). Read-only.',
                   inputSchema: listSessionsToolInputSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
                 {
                   name: 'read_session',
@@ -1405,12 +1439,7 @@ export class PactPeerToolServer {
                   description:
                     'Read a bounded excerpt of visible prose messages and optional latest official Plan from a Pact session (<= 64 KiB, tagged as untrusted data). Read-only.',
                   inputSchema: readSessionToolInputSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
               ]
             : []),
@@ -1422,12 +1451,7 @@ export class PactPeerToolServer {
                   description:
                     'Read bounded incremental visible messages (and optional latest official Plan) from the current side chat’s parent main session (<= 64 KiB, defaults to messages after side-chat creation cutoff, tagged as untrusted data). Read-only.',
                   inputSchema: readParentSessionToolInputSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
               ]
             : []),
@@ -1439,12 +1463,7 @@ export class PactPeerToolServer {
                   description:
                     'Read recent bounded structured Pact diagnostic log entries (newest first, <= 100 rows / <= 32 KiB) and sanitized run failure summaries. Read-only.',
                   inputSchema: readPactLogsToolInputSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
                 {
                   name: 'list_terminals',
@@ -1452,12 +1471,7 @@ export class PactPeerToolServer {
                   description:
                     'List open terminals in the current Pact project (<= 8) with id, title, cwd, worktreeBranch, state, foregroundCommand, and exitCode. Read-only.',
                   inputSchema: listTerminalsToolInputSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
                 {
                   name: 'read_terminal',
@@ -1465,12 +1479,7 @@ export class PactPeerToolServer {
                   description:
                     'Read the latest bounded ANSI-stripped tail output (<= 24 KiB, tagged as untrusted terminal data) of an open terminal in the current Pact project by terminalId. Use when an attached snapshot is truncated or a live terminal has newer output. Strictly read-only.',
                   inputSchema: readTerminalToolInputSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
               ]
             : []),
@@ -1526,35 +1535,25 @@ export class PactPeerToolServer {
                   description:
                     'Propose a transparent cross-session action (create_session, send_session_message, or organize_session) for the user to hand off to this session Lead with one click. User-direct non-Lead roles only (max 1/turn, <= 4 KiB).',
                   inputSchema: proposeLeadSessionActionToolInputSchema.toJSONSchema(),
-                  annotations: {
-                    readOnlyHint: true,
-                    destructiveHint: false,
-                    idempotentHint: true,
-                    openWorldHint: false,
-                  },
+                  annotations: readOnlyAnnotations,
                 },
               ]
             : []),
         ]
-        const sessionControlToolSet = new Set([
-          'list_sessions',
-          'read_session',
-          'read_parent_session',
-          'read_pact_logs',
-          'list_terminals',
-          'read_terminal',
-          'create_session',
-          'send_session_message',
-          'organize_session',
+        const sessionControlToolSet = new Set<string>([
+          ...PACT_SKILL_READ_TOOL_NAMES,
+          ...PACT_SKILL_WRITE_TOOL_NAMES,
+          ...SESSION_CONTROL_ALL_LEAD_TOOL_NAMES,
+          ...SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
           'propose_lead_session_action',
         ])
         const visibleTools = allTools
           .filter((t) => {
             if (this.agyRoot) return t.agyEnabled
-            // When an active turn is bound on Codex, advertise ONLY session-control tools actually
-            // authorized by the turn's capability port (avoiding stale over-broad tool catalogs).
-            if (turn && sessionControlToolSet.has(t.name)) return t.agyEnabled
-            return true
+            if (delegatedSkills && t.name === 'read_collaboration_source')
+              return Boolean(sourceGrant)
+            if (!turn || !sessionControlToolSet.has(t.name)) return true
+            return t.agyEnabled && (!turn.sessionControl?.skillsOnly || isPactSkillReadTool(t.name))
           })
           .map(({ agyEnabled: _agyEnabled, ...tool }) => tool)
         return {
@@ -2108,35 +2107,45 @@ export class PactPeerToolServer {
             false,
           )
         }
+        const makeSessionControlError = (
+          code: 'unauthorized_caller' | 'unavailable',
+          message: string,
+        ) => {
+          const payload = { ok: false as const, code, message }
+          return {
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(payload) }],
+              isError: true,
+            },
+          }
+        }
+        const skillRead = isPactSkillReadTool(name)
         if (
+          skillRead ||
           name === 'list_sessions' ||
           name === 'read_session' ||
           name === 'read_pact_logs' ||
           name === 'list_terminals' ||
           name === 'read_terminal'
         ) {
-          const makeSessionControlError = (
-            code: 'unauthorized_caller' | 'unavailable',
-            message: string,
-          ) => {
-            const payload = { ok: false as const, code, message }
-            return {
-              jsonrpc: '2.0',
-              id: request.id,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(payload) }],
-                isError: true,
-              },
-            }
-          }
+          const rootRead =
+            turn &&
+            !turn.delegationId &&
+            turn.subagentDepth === 0 &&
+            (isSessionControlReadEndpoint ||
+              (skillRead && isSkillReviewTier(endpointTier, turn.sessionControl)) ||
+              (skillRead &&
+                isSideChatParentReadEndpoint &&
+                turn.sessionControl?.canReadParentSession))
           if (
-            !isSessionControlReadEndpoint ||
             !turn ||
             turn !== this.turn ||
             turn.serverTier !== endpointTier ||
-            turn.sideChat ||
-            turn.subagentDepth !== 0 ||
-            Boolean(turn.delegationId) ||
+            turn.sideChat !== endpoint.sideChat ||
+            (!skillRead && turn.sessionControl?.skillsOnly) ||
+            (!rootRead && !(skillRead && delegatedSkills)) ||
             !turn.sessionControl
           ) {
             return makeSessionControlError(
@@ -2156,8 +2165,9 @@ export class PactPeerToolServer {
               `This ${name} request does not match the authenticated Codex root turn.`,
             )
           }
-          const result =
-            name === 'list_sessions'
+          const result = skillRead
+            ? await invokePactSkillTool(turn.sessionControl, name, args, requestSignal)
+            : name === 'list_sessions'
               ? await turn.sessionControl.listSessions(args, requestSignal)
               : name === 'read_session'
                 ? await turn.sessionControl.readSession(args, requestSignal)
@@ -2182,20 +2192,6 @@ export class PactPeerToolServer {
           }
         }
         if (name === 'read_parent_session') {
-          const makeSideChatError = (
-            code: 'unauthorized_caller' | 'unavailable',
-            message: string,
-          ) => {
-            const payload = { ok: false as const, code, message }
-            return {
-              jsonrpc: '2.0',
-              id: request.id,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(payload) }],
-                isError: true,
-              },
-            }
-          }
           if (
             !isSideChatParentReadEndpoint ||
             !turn ||
@@ -2207,26 +2203,26 @@ export class PactPeerToolServer {
             turn.sessionControl?.canReadParentSession !== true ||
             typeof turn.sessionControl.readParentSession !== 'function'
           ) {
-            return makeSideChatError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'read_parent_session is restricted to active side-chat root turns.',
             )
           }
           if (!turn.requireNativeTurnRoot) {
-            return makeSideChatError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'read_parent_session requires verified Codex native turn metadata.',
             )
           }
           if (!this.codexNativeRootMatches(request, turn)) {
-            return makeSideChatError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'This read_parent_session request does not match the authenticated Codex root turn.',
             )
           }
           const result = await turn.sessionControl.readParentSession(args, requestSignal)
           if (turn !== this.turn) {
-            return makeSideChatError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'This read_parent_session capability belongs to a retired root turn.',
             )
@@ -2241,23 +2237,13 @@ export class PactPeerToolServer {
           }
         }
         if (
+          isPactSkillWriteTool(name) ||
           (typeof name === 'string' && isTaskTool(name)) ||
           isWorktreeControlToolName(name) ||
           name === 'create_session' ||
           name === 'send_session_message' ||
           name === 'organize_session'
         ) {
-          const makeWriteError = (code: 'unauthorized_caller' | 'unavailable', message: string) => {
-            const payload = { ok: false as const, code, message }
-            return {
-              jsonrpc: '2.0',
-              id: request.id,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(payload) }],
-                isError: true,
-              },
-            }
-          }
           if (
             !isMainLeadEndpoint ||
             !turn ||
@@ -2269,19 +2255,19 @@ export class PactPeerToolServer {
             Boolean(turn.delegationId) ||
             (isTaskTool(name) ? !turn.taskControl : !turn.sessionControl)
           ) {
-            return makeWriteError(
+            return makeSessionControlError(
               'unauthorized_caller',
               `${name} is restricted to the active main session Lead root turn.`,
             )
           }
           if (!turn.requireNativeTurnRoot) {
-            return makeWriteError(
+            return makeSessionControlError(
               'unauthorized_caller',
               `${name} requires verified Codex native turn metadata.`,
             )
           }
           if (!this.codexNativeRootMatches(request, turn)) {
-            return makeWriteError(
+            return makeSessionControlError(
               'unauthorized_caller',
               `This ${name} request does not match the authenticated Codex root turn.`,
             )
@@ -2295,13 +2281,13 @@ export class PactPeerToolServer {
               ? (Reflect.get(meta, 'toolCallId') ?? Reflect.get(meta, 'callId'))
               : undefined
           if (typeof rawMetaCallId !== 'string' || rawMetaCallId.trim().length === 0) {
-            return makeWriteError(
+            return makeSessionControlError(
               'unauthorized_caller',
               `This ${name} request is missing a verified Codex native call ID.`,
             )
           }
           if (requestSignal?.aborted) {
-            return makeWriteError('unavailable', `This ${name} request was cancelled.`)
+            return makeSessionControlError('unavailable', `This ${name} request was cancelled.`)
           }
           const nativeCallId = canonicalizeSessionControlCallId(
             `codex:${turn.nativeRoot?.turnId ?? turn.receipt}:${rawMetaCallId.trim()}`,
@@ -2331,9 +2317,16 @@ export class PactPeerToolServer {
               ),
             }
           if (!turn.sessionControl)
-            return makeWriteError('unauthorized_caller', 'Session control is unavailable.')
-          const result =
-            name === 'create_session'
+            return makeSessionControlError('unauthorized_caller', 'Session control is unavailable.')
+          const result = isPactSkillWriteTool(name)
+            ? await invokeSkillProposal(
+                turn.sessionControl,
+                name,
+                args,
+                nativeCallId,
+                requestSignal,
+              )
+            : name === 'create_session'
               ? turn.sessionControl.createSession
                 ? await turn.sessionControl.createSession(args, {
                     nativeCallId,
@@ -2366,7 +2359,7 @@ export class PactPeerToolServer {
                       message: 'organize_session is not enabled for this turn.',
                     }
           if (turn !== this.turn || requestSignal?.aborted) {
-            return makeWriteError(
+            return makeSessionControlError(
               'unauthorized_caller',
               `This ${name} capability belongs to a cancelled or retired root turn.`,
             )
@@ -2381,20 +2374,6 @@ export class PactPeerToolServer {
           }
         }
         if (name === 'propose_lead_session_action') {
-          const makeHandoffError = (
-            code: 'unauthorized_caller' | 'unavailable',
-            message: string,
-          ) => {
-            const payload = { ok: false as const, code, message }
-            return {
-              jsonrpc: '2.0',
-              id: request.id,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(payload) }],
-                isError: true,
-              },
-            }
-          }
           if (
             !isDirectSpecialistEndpoint ||
             !turn ||
@@ -2407,19 +2386,19 @@ export class PactPeerToolServer {
             !turn.sessionControl?.canProposeLeadHandoff ||
             typeof turn.sessionControl.proposeLeadSessionAction !== 'function'
           ) {
-            return makeHandoffError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'propose_lead_session_action is restricted to user-direct non-Lead roles.',
             )
           }
           if (!turn.requireNativeTurnRoot) {
-            return makeHandoffError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'propose_lead_session_action requires verified Codex native turn metadata.',
             )
           }
           if (!this.codexNativeRootMatches(request, turn)) {
-            return makeHandoffError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'This propose_lead_session_action request does not match the authenticated Codex root turn.',
             )
@@ -2433,13 +2412,13 @@ export class PactPeerToolServer {
               ? (Reflect.get(meta, 'toolCallId') ?? Reflect.get(meta, 'callId'))
               : undefined
           if (typeof rawMetaCallId !== 'string' || rawMetaCallId.trim().length === 0) {
-            return makeHandoffError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'This propose_lead_session_action request is missing a verified Codex native call ID.',
             )
           }
           if (requestSignal?.aborted) {
-            return makeHandoffError(
+            return makeSessionControlError(
               'unavailable',
               'This propose_lead_session_action request was cancelled.',
             )
@@ -2452,7 +2431,7 @@ export class PactPeerToolServer {
             signal: requestSignal,
           })
           if (turn !== this.turn || requestSignal?.aborted) {
-            return makeHandoffError(
+            return makeSessionControlError(
               'unauthorized_caller',
               'This propose_lead_session_action capability belongs to a cancelled or retired root turn.',
             )

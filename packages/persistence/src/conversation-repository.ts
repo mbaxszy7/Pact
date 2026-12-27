@@ -32,6 +32,7 @@ import type {
   DelegateRoleResult,
   ExpectedBackgroundHandoff,
   FrozenSkillInvocation,
+  PersistedSkillInvocation,
   NativeAgentContext,
   NativeBackgroundReport,
   NativeContextRebuildChunk,
@@ -57,6 +58,8 @@ import type {
   WorkspaceChangeSet,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
+
+import { nativeInvocationPart, universalInvocationPart } from '@pact/contracts'
 
 import type { ConversationRepositoryHost } from './conversation-repository/context.js'
 import type {
@@ -122,6 +125,7 @@ import * as usageQueries from './conversation-repository/usage-queries.js'
 import * as workLogAndDelegationQueries from './conversation-repository/work-log-and-delegation-queries.js'
 import * as workflowPlanQueries from './conversation-repository/workflow-plan-queries.js'
 import { WorkspaceWriteLeaseQueries } from './conversation-repository/workspace-write-lease-queries.js'
+import { listSkillProposalSummaries } from './pact-skills-repository.js'
 import {
   countRecentCrossSessionSends,
   countSessionControlActionsForRun,
@@ -130,6 +134,7 @@ import {
   listSessionControlActionsForRuns,
   listSessionControlActionsTargetingChild,
   querySanitizedRunFailures,
+  readRunRemoteRestricted,
   readRunTriggerOriginHopDepth,
   readRunTriggerOriginReadOnly,
   deleteSessionControlAction,
@@ -879,10 +884,14 @@ export class ConversationRepository extends ConversationContextReader {
     options?: {
       originSideChat?: OriginSideChat
       originCrossSession?: OriginCrossSession
+      remoteRestricted?: boolean | undefined
       initialQueueState?: 'queued' | 'paused'
       initialQueueReason?: string
       initialQueueReasonCode?: 'cross_session_permission'
       initialQueueReasonKey?: string
+      universalSkillInvocation?:
+        | import('@pact/contracts').FrozenUniversalSkillInvocation
+        | undefined
       writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
       allowBackgroundWait?: boolean
       allowFinalizationWait?: boolean
@@ -978,7 +987,7 @@ export class ConversationRepository extends ConversationContextReader {
       executorId?: string | undefined
     },
     inputId: string,
-    invocation?: FrozenSkillInvocation,
+    invocation?: PersistedSkillInvocation,
   ): ConversationPatch {
     return queueAndSteerQueries.recordQueuedSteerConsumption(this.host, proof, inputId, invocation)
   }
@@ -993,7 +1002,7 @@ export class ConversationRepository extends ConversationContextReader {
   prepareQueuedSteer(
     input: ConversationQueueActionInput,
     target: { runId: string; bindingGeneration: number; nativeTurnId: string; executorId?: string },
-    invocation?: FrozenSkillInvocation,
+    invocation?: PersistedSkillInvocation,
   ) {
     return queueAndSteerQueries.prepareQueuedSteer(this.host, input, target, invocation)
   }
@@ -1026,7 +1035,7 @@ export class ConversationRepository extends ConversationContextReader {
 
   markQueuedSteerAccepted(
     operationId: string,
-    skillInvocation?: FrozenSkillInvocation,
+    skillInvocation?: PersistedSkillInvocation,
   ): ConversationPatch {
     return queueAndSteerQueries.markQueuedSteerAccepted(this.host, operationId, skillInvocation)
   }
@@ -1034,7 +1043,7 @@ export class ConversationRepository extends ConversationContextReader {
   markQueuedSteerConsumed(
     operationId: string,
     nativeInputId: string,
-    skillInvocation?: FrozenSkillInvocation,
+    skillInvocation?: PersistedSkillInvocation,
   ): ConversationPatch {
     return queueAndSteerQueries.markQueuedSteerConsumed(
       this.host,
@@ -1279,8 +1288,14 @@ export class ConversationRepository extends ConversationContextReader {
     return messageWindowQueries.diagnostics(this.host)
   }
 
+  persistedSkillInvocation(messageId: string, sessionId?: string) {
+    return messageWindowQueries.skillInvocation(this.host, messageId, sessionId)
+  }
   skillInvocation(messageId: string): FrozenSkillInvocation | undefined {
-    return messageWindowQueries.skillInvocation(this.host, messageId)
+    return nativeInvocationPart(this.persistedSkillInvocation(messageId))
+  }
+  universalSkillInvocation(messageId: string) {
+    return universalInvocationPart(this.persistedSkillInvocation(messageId))
   }
 
   submittedRunReceipt(input: SubmittedRunReceiptInput): BeginRunResult | undefined {
@@ -2339,6 +2354,10 @@ export class ConversationRepository extends ConversationContextReader {
     )
   }
 
+  readRunRemoteRestricted(runId: string): boolean {
+    return readRunRemoteRestricted(this.host.database, runId)
+  }
+
   readRunTriggerOriginHopDepth(sourceRunId: string): number {
     return readRunTriggerOriginHopDepth(this.host.database, sourceRunId)
   }
@@ -2405,6 +2424,11 @@ export class ConversationRepository extends ConversationContextReader {
       childSessionId,
       limit,
     )
+  }
+  createSkillProposalPatch(sessionId: string): ConversationPatch {
+    return this.host.createPatch(sessionId, {
+      skillChangeProposals: listSkillProposalSummaries(this.host.database, sessionId),
+    })
   }
   createSessionControlPatch(
     sessionId: string,

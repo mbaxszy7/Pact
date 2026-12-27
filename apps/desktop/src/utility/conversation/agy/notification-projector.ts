@@ -17,6 +17,7 @@ import {
   NATIVE_PERMISSION_REQUESTS,
   buildBoundedNativePlanId,
   isLeadProgressEligible,
+  isPactSkillTool,
   nativeBackgroundReportIdentitySchema,
   normalizeRunProgressSteps,
   sessionTitleInputSchema,
@@ -1409,9 +1410,10 @@ export class AgyNotificationProjector {
         }
 
         const verifiedAuthToolName = state.explicitToolName ?? ''
-        const isAuthorizedPactTool =
-          !state.toolIdentityConflicted &&
-          Boolean(context.mcpServer.isAuthorizedMcpToolCallName(verifiedAuthToolName))
+        const authorizedTool = state.toolIdentityConflicted
+          ? undefined
+          : context.mcpServer.isAuthorizedMcpToolCallName(verifiedAuthToolName)
+        const isAuthorizedPactTool = Boolean(authorizedTool)
 
         if (validated.tokens.suppliedCount > 0) {
           if (
@@ -1753,7 +1755,8 @@ export class AgyNotificationProjector {
 
         if (!state.startedEmitted) {
           state.startedEmitted = true
-          state.suppressToolActivity = isSuppressedLeadProgressSteps
+          state.suppressToolActivity =
+            isSuppressedLeadProgressSteps || isPactSkillTool(authorizedTool?.tool)
           if (!state.suppressToolActivity) {
             const invocationArgs = state.mergedArgs ?? state.rawInput ?? frameRawInput
             const canSignInvocation =

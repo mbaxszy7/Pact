@@ -20,6 +20,10 @@ import {
   type PactMcpServerName,
   createSessionToolInputSchema,
   listSessionsToolInputSchema,
+  PACT_SKILL_READ_TOOL_NAMES,
+  isPactSkillWriteTool,
+  PACT_SKILL_WRITE_TOOL_NAMES,
+  isPactSkillReadTool,
   listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
@@ -74,6 +78,16 @@ import {
   readFrozenSourceTool,
 } from '../frozen-source-reader'
 import { safeNativePermissionText } from '../native-permission-wait'
+import {
+  isDelegatedSkillTurn,
+  hasPactSkillTools,
+  isSkillReviewTier,
+  invokePactSkillTool,
+  invokeSkillProposal,
+  hasPactSkillWriteTools,
+  pactSkillWriteToolCatalog,
+  pactSkillToolCatalog,
+} from '../pact-skills/skill-mcp'
 import { BoundedSourceReadQueue } from '../source-read-queue'
 import { resolveSourceToolResult, SourceResponseDrains } from '../source-tool-result'
 import { invokeTaskTool, taskToolCatalog } from '../task-control-mcp'
@@ -232,7 +246,29 @@ export class AgyRunMcpServer {
     }
     if (isMainLeadRoot && !config.workflow && !config.authorization && config.taskControl)
       for (const name of taskToolNames) this.allowedToolNames.add(name)
-    if ((isMainLeadRoot || isDirectSpecialist) && config.sessionControl != null) {
+    if (
+      (isMainLeadRoot ||
+        isDelegatedSkillTurn(this.serverTier, config.sessionControl, config) ||
+        isDirectSpecialist ||
+        (!config.isSideChat &&
+          !config.delegationId &&
+          subagentDepth === 0 &&
+          isSkillReviewTier(this.serverTier, config.sessionControl)) ||
+        (config.isSideChat &&
+          subagentDepth === 0 &&
+          !config.delegationId &&
+          config.sessionControl?.canReadParentSession === true &&
+          this.serverTier !== PACT_MCP_SERVER_NAMES.specialistReview)) &&
+      hasPactSkillTools(config.sessionControl)
+    )
+      for (const name of PACT_SKILL_READ_TOOL_NAMES) this.allowedToolNames.add(name)
+    if (isMainLeadRoot && !config.delegationId && hasPactSkillWriteTools(config.sessionControl))
+      for (const name of PACT_SKILL_WRITE_TOOL_NAMES) this.allowedToolNames.add(name)
+    if (
+      (isMainLeadRoot || isDirectSpecialist) &&
+      config.sessionControl != null &&
+      !config.sessionControl.skillsOnly
+    ) {
       this.allowedToolNames.add('list_sessions')
       this.allowedToolNames.add('read_session')
       this.allowedToolNames.add('read_pact_logs')
@@ -509,6 +545,17 @@ export class AgyRunMcpServer {
         `${prefix}list_task_results({cursor?})`,
         `${prefix}read_task_result({taskId, resultRevision?, section?, offset?})`,
         `${prefix}cancel_task({taskId, executionVersion, reason})`,
+      )
+    if (this.allowedToolNames.has('save_pact_skill'))
+      contracts.push(
+        prefix + 'save_pact_skill({scope,name,content,expectedHash})',
+        prefix + 'delete_pact_skill({scope,name,expectedHash})',
+      )
+    if (this.allowedToolNames.has('list_pact_skills'))
+      contracts.push(
+        prefix + 'list_pact_skills({scope?, offset?})',
+        prefix + 'read_pact_skill({name, scope?, relativePath?})',
+        prefix + 'check_pact_skill({name?, scope?, content?})',
       )
     if (this.allowedToolNames.has('list_sessions')) {
       contracts.push(
@@ -891,7 +938,11 @@ export class AgyRunMcpServer {
   }
 
   private describeTools(): object[] {
-    const tools: object[] = taskToolCatalog.filter((tool) => this.allowedToolNames.has(tool.name))
+    const tools: object[] = [
+      ...taskToolCatalog,
+      ...pactSkillToolCatalog,
+      ...pactSkillWriteToolCatalog,
+    ].filter((tool) => this.allowedToolNames.has(tool.name))
     if (this.allowedToolNames.has('read_collaboration_source')) {
       const inputSchema = this.buildSourceToolInputSchema()
       tools.push({
@@ -1642,7 +1693,9 @@ export class AgyRunMcpServer {
       }
     }
 
+    const skillRead = isPactSkillReadTool(toolName)
     if (
+      skillRead ||
       toolName === 'read_parent_session' ||
       toolName === 'list_sessions' ||
       toolName === 'read_session' ||
@@ -1652,7 +1705,14 @@ export class AgyRunMcpServer {
     ) {
       const port = this.config.sessionControl
       const isParentRead = toolName === 'read_parent_session'
-      if (isParentRead) {
+      if (skillRead) {
+        if (
+          !hasPactSkillTools(port) ||
+          ((this.config.delegationId || (this.config.subagentDepth ?? 0) !== 0) &&
+            !isDelegatedSkillTurn(this.serverTier, port, this.config))
+        )
+          return rejectClaimedTool('Skill tools require an authorized turn.')
+      } else if (isParentRead) {
         if (
           !this.config.isSideChat ||
           (this.config.subagentDepth ?? 0) !== 0 ||
@@ -1681,17 +1741,19 @@ export class AgyRunMcpServer {
         callAbort.abort()
       })
       try {
-        const result = isParentRead
-          ? await port.readParentSession!(rawArgs, callAbort.signal)
-          : toolName === 'list_sessions'
-            ? await port.listSessions(rawArgs, callAbort.signal)
-            : toolName === 'read_session'
-              ? await port.readSession(rawArgs, callAbort.signal)
-              : toolName === 'read_pact_logs'
-                ? await port.readPactLogs(rawArgs, callAbort.signal)
-                : toolName === 'list_terminals'
-                  ? await port.listTerminals(rawArgs, callAbort.signal)
-                  : await port.readTerminal(rawArgs, callAbort.signal)
+        const result = skillRead
+          ? await invokePactSkillTool(port, toolName, rawArgs, callAbort.signal)
+          : isParentRead
+            ? await port.readParentSession!(rawArgs, callAbort.signal)
+            : toolName === 'list_sessions'
+              ? await port.listSessions(rawArgs, callAbort.signal)
+              : toolName === 'read_session'
+                ? await port.readSession(rawArgs, callAbort.signal)
+                : toolName === 'read_pact_logs'
+                  ? await port.readPactLogs(rawArgs, callAbort.signal)
+                  : toolName === 'list_terminals'
+                    ? await port.listTerminals(rawArgs, callAbort.signal)
+                    : await port.readTerminal(rawArgs, callAbort.signal)
         if (
           callAbort.signal.aborted ||
           !this.correlator.isOwnerCallAlive(liveClaim.ownerKey) ||
@@ -1714,6 +1776,7 @@ export class AgyRunMcpServer {
     }
 
     if (
+      isPactSkillWriteTool(toolName) ||
       toolName === 'enter_worktree' ||
       toolName === 'exit_worktree' ||
       toolName === 'create_session' ||
@@ -1721,8 +1784,9 @@ export class AgyRunMcpServer {
       toolName === 'organize_session'
     ) {
       const port = this.config.sessionControl
-      const allowed =
-        toolName === 'enter_worktree'
+      const allowed = isPactSkillWriteTool(toolName)
+        ? hasPactSkillWriteTools(port)
+        : toolName === 'enter_worktree'
           ? canUseWorktree(port)
           : toolName === 'exit_worktree'
             ? canUseExitWorktree(port)
@@ -1757,8 +1821,9 @@ export class AgyRunMcpServer {
         callAbort.abort()
       })
       try {
-        const result =
-          toolName === 'enter_worktree'
+        const result = isPactSkillWriteTool(toolName)
+          ? await invokeSkillProposal(port, toolName, rawArgs, nativeCallId, callAbort.signal)
+          : toolName === 'enter_worktree'
             ? await port.enterWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })
             : toolName === 'exit_worktree'
               ? await port.exitWorktree!(rawArgs, { nativeCallId, signal: callAbort.signal })

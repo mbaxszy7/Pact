@@ -8,6 +8,7 @@ import type {
 import type { AgentRun, RuntimeAgentId, SessionSettings } from '@pact/contracts'
 
 import {
+  isLeadSessionControlWriteStageAllowed,
   isCollaborationOpenMode,
   isDelegatedReader,
   LEAD_ROLE_ID,
@@ -1117,6 +1118,7 @@ export class RunExecutor {
       peerAssistanceAllowed,
       releaseWriteCheckout: () => this.activeWriteCheckouts.delete(run.id),
     })
+    let skillTurn: import('../pact-skills/skill-mcp').PactSkillTurn | undefined
     const { owner, stillOwned, currentControl, hasRunBackground, dispatch } = observation
     const { archiver, generation } = owner
     let resumingReview = false
@@ -1410,6 +1412,79 @@ export class RunExecutor {
       const effectiveNativeSessionId =
         context?.nativeSessionId ??
         (resumeResolution?.kind === 'resume' ? resumeResolution.nativeSessionId : undefined)
+      const hasReviewOrInputCmd = collaborationReviewOrInputCommand(
+        promptEnvelope.collaboration,
+        promptEnvelope.collaborationAuthorization,
+      )
+
+      const remoteRestricted = Boolean(
+        this.core.pactSkills && this.core.conversations.readRunRemoteRestricted(run.id),
+      )
+      if (
+        this.core.pactSkills &&
+        !isTriageRun &&
+        run.runPurpose !== 'delegation_clarification' &&
+        !(isSideChat && hasReviewOrInputCmd)
+      ) {
+        const pins =
+          effectiveRoleId === LEAD_ROLE_ID
+            ? settings.lead.pinnedSkills
+            : settings.roles.find((role) => role.id === effectiveRoleId)?.pinnedSkills
+        const canProposeSkillChange =
+          !remoteRestricted &&
+          !isSideChat &&
+          effectiveRoleId === LEAD_ROLE_ID &&
+          effectiveSubagentDepth === 0 &&
+          !run.delegationId &&
+          !run.fanoutBatchId &&
+          (run.runPurpose ?? 'ordinary') === 'ordinary' &&
+          effectiveRoleCapability === 'write' &&
+          effectiveTurnWriteAccess === 'write' &&
+          !strictFrozenReadOnly &&
+          run.contextMode !== 'clean_brief' &&
+          isLeadSessionControlWriteStageAllowed({
+            stage: frozenAuthorization?.stage ?? promptEnvelope.collaboration?.stage,
+            openMode: promptEnvelope.collaboration
+              ? isCollaborationOpenMode(promptEnvelope.collaboration)
+              : undefined,
+            replyIntentKind: frozenAuthorization?.replyIntentBasis?.kind,
+            isReviewCommand: hasReviewOrInputCmd,
+          }) &&
+          this.core.conversations.readRunTriggerOriginHopDepth(run.id) === 0
+        skillTurn = await this.core.skills.prepareSkillTurn({
+          canProposeSkillChange,
+          runId: run.id,
+          sessionId: run.sessionId,
+          cwd,
+          pins: pins ?? [],
+          signal,
+          remoteRestricted,
+          isCurrent: () => stillOwned() && currentControl() && !owner.foregroundExited,
+          onLoaded: async (skill) => {
+            const { scope, name, id: skillId, contentHash } = skill
+            const turnId = this.core.conversations.findRun(run.id)?.nativeTurnId ?? run.id
+            await archiver.admitEvent(
+              {
+                type: 'tool.completed',
+                agentId: run.agentId,
+                turnId,
+                toolCallId: `pact-skill:${skillId}:${contentHash}`,
+                toolName: 'pact:skill_loaded',
+                title: name,
+                detail: JSON.stringify({ scope, name, skillId, contentHash }),
+                outcome: 'completed',
+              },
+              'foreground',
+              signal,
+            )
+          },
+        })
+        signal.throwIfAborted()
+      }
+      if (skillTurn?.availablePactSkills)
+        promptEnvelope.availablePactSkills = skillTurn.availablePactSkills
+      else delete promptEnvelope.availablePactSkills
+
       execution.promptEnvelope = promptEnvelope
       broker.checkFanoutBudget(promptEnvelope, run.agentId, budgetRoleInstructions)
       adapter.preflightPrompt?.({
@@ -1471,11 +1546,6 @@ export class RunExecutor {
         strictFrozenReadOnly,
         forbidWriteRolesForLead,
       })
-      const hasReviewOrInputCmd = collaborationReviewOrInputCommand(
-        promptEnvelope.collaboration,
-        promptEnvelope.collaborationAuthorization,
-      )
-
       const ports = observation.ports(effectiveRoleId)
       if (ports.lifecycle && isPersistentCodexLead) {
         ports.lifecycle.readDeliveredInstructionsSha256 = (nativeSessionId, bindingGen) =>
@@ -1661,6 +1731,8 @@ export class RunExecutor {
         },
         taskControl: buildTaskControl(this.core, run, () => stillOwned() && !signal.aborted),
         sessionControl: buildRunSessionControlPort({
+          remoteRestricted,
+          skillTurn,
           core: this.core,
           run,
           effectiveRoleId,
@@ -1686,7 +1758,9 @@ export class RunExecutor {
         ? worktreeExitHint
         : undefined
       const allowCrossSessionRead = Boolean(
-        host.sessionControl && !host.sessionControl.canReadParentSession,
+        host.sessionControl &&
+        !host.sessionControl.skillsOnly &&
+        !host.sessionControl.canReadParentSession,
       )
       execution.allowCrossSessionRead = allowCrossSessionRead
       if (promptEnvelope.conversationAttachments?.length) {
@@ -1821,6 +1895,7 @@ export class RunExecutor {
       const consumeAdapterStream = async (attemptInput: AgentRunInput): Promise<void> => {
         let awaitingProgress = true
         for await (const event of adapter.run(attemptInput, signal)) {
+          if (event.type === 'turn.completed') skillTurn?.revoke()
           if (this.core.disposed) return
           const nonEmptyDelta =
             (event.type === 'text.delta' || event.type === 'reasoning.summary.delta') &&
@@ -1878,6 +1953,7 @@ export class RunExecutor {
         await consumeAdapterStream(runInput)
       } catch (streamError) {
         const retryInput = await tryPrepareDirectReadOnlyOccupiedFreshRetry({
+          skillTurn,
           core: this.core,
           run,
           execution,
@@ -1904,6 +1980,8 @@ export class RunExecutor {
         resumingReview = false
         execution.promptEnvelope = retryInput.promptEnvelope
         await consumeAdapterStream(retryInput)
+      } finally {
+        skillTurn?.revoke()
       }
 
       archiver.flushForeground()
@@ -2250,6 +2328,7 @@ export class RunExecutor {
         )
       }
     } finally {
+      skillTurn?.revoke()
       archiver.flushForeground()
       owner.foregroundExited = true
       observation.release()

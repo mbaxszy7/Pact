@@ -90,6 +90,8 @@ export const zhHansNativeCatalog: LocaleCatalog<NativeCatalog> = {
   'native.dialog.choose_cli.filter': '可执行文件',
   'native.dialog.choose_images': '添加图片',
   'native.dialog.choose_images.filter': '图片',
+  'native.dialog.choose_skill_folder.title': '选择技能文件夹',
+  'native.dialog.choose_skill_folder.button': '检查文件夹',
   'native.dialog.open_link_failed.title': '无法打开链接',
   'native.dialog.open_link_failed.body': '请尝试在浏览器中打开该链接。',
 

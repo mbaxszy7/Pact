@@ -123,7 +123,8 @@ import type { RoleDelegationCoordinator } from './coordinators/role-delegation-c
 import type { RunExecutor } from './coordinators/run-executor'
 import type { SendAndSteerCoordinator } from './coordinators/send-and-steer-coordinator'
 import type { SideChatCoordinator } from './coordinators/side-chat-coordinator'
-import type { SkillsCoordinator } from './coordinators/skills-coordinator'
+import type { SkillsCoordinator, UniversalDiscovery } from './coordinators/skills-coordinator'
+import type { PactSkillStorage } from './pact-skills/catalog'
 
 import { observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import { buildUnavailableRequiredAgentError } from '../runtime-preparation/readiness-cache-store'
@@ -275,6 +276,7 @@ export class ConversationRuntimeCore {
   readonly skillDiscoveries = new Map<string, SkillDiscoveryEntry>()
   readonly adapters = new Map<string, CachedAdapter>()
   readonly occupiedRecoveryAdapters = new Set<AgentAdapter>()
+  universalDiscovery: UniversalDiscovery | undefined
   skillDocumentOwner: SkillDocumentOwner | undefined
   readonly nativeObservations = new Map<string, NativeObservation>()
   readonly unrecordedArchiveFailures = new Map<string, { sessionId: string; error: unknown }>()
@@ -342,6 +344,7 @@ export class ConversationRuntimeCore {
     readonly sessionWorktrees?: SessionWorktreeManager,
     readDiagnosticLogs?: DiagnosticLogReaderFn,
     readonly defaultSettings?: DefaultSessionSettingsRepository,
+    readonly pactSkills?: PactSkillStorage,
   ) {
     const wake = (canonicalRoot: string) => {
       if (this.disposed) return
@@ -787,6 +790,7 @@ export class ConversationRuntimeCore {
   }
 
   handleSessionWorkspaceSwitched(sessionId: string, previousWorktreePath?: string): void {
+    this.skills?.cancelUniversalReads(sessionId)
     const prefix = `${sessionId}:`
     for (const key of this.skillCatalogs.keys()) {
       if (key.startsWith(prefix)) this.skillCatalogs.delete(key)
@@ -937,6 +941,8 @@ export class ConversationRuntimeCore {
     }
     return (
       [...this.routingOpenInputs.keys()].some(sessionOverlaps) ||
+      (this.universalDiscovery?.sessionId && sessionOverlaps(this.universalDiscovery.sessionId)) ||
+      (this.skillDocumentOwner?.sessionId && sessionOverlaps(this.skillDocumentOwner.sessionId)) ||
       [...this.skillDiscoveries.values()].some((owner) => sessionOverlaps(owner.sessionId)) ||
       [...this.nativeChecks.entries()].some(([key, owner]) => {
         const sessionId = key.split(':')[0]
@@ -2055,11 +2061,7 @@ export class ConversationRuntimeCore {
         error: { code: 'VALIDATION', message: 'Choose a bounded set of Sessions.' },
       }
     }
-    for (const owner of this.skillDiscoveries.values()) {
-      if (!input.data.sessionIds.includes(owner.sessionId)) {
-        this.skills.cancelSkillCatalog(owner.sessionId)
-      }
-    }
+    this.skills?.cancelUnobservedCatalogs(input.data.sessionIds)
     for (const id of this.steerReceiptChecks.keys()) {
       if (!input.data.sessionIds.includes(id)) this.steerReceiptChecks.delete(id)
     }

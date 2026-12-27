@@ -1,4 +1,8 @@
-import type { AgentCollaborationSourceCapability, RunSessionControlPort } from '@pact/agent-runtime'
+import type {
+  AgentCollaborationSourceCapability,
+  RunSessionControlPort,
+  RunPactSkillPort,
+} from '@pact/agent-runtime'
 
 import {
   COLLABORATION_DISPLAY_TEXT_RULES,
@@ -13,6 +17,7 @@ import {
   isCollaborationOpenMode,
   LEAD_ROLE_ID,
   resolveLeadDelegationPolicy,
+  PACT_SKILL_READ_TOOL_NAMES,
   SESSION_CONTROL_READ_TOOL_NAMES,
   SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES,
   type CollaborationTask,
@@ -558,6 +563,9 @@ export function collaborationToolAllowed(
     'submit_input_result',
     'retain_current_plan',
     ...(options.allowDelegateRole ? ['delegate_role'] : []),
+    ...(options.allowSessionControlRead || options.allowSessionControlReadParent
+      ? PACT_SKILL_READ_TOOL_NAMES
+      : []),
     ...(options.allowSessionControlRead ? SESSION_CONTROL_READ_TOOL_NAMES : []),
     ...(options.allowSessionControlReadParent ? SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES : []),
     ...(options.allowSessionControlCreateOrMessage && ownServer === 'pact_lead'
@@ -597,12 +605,13 @@ export function collaborationReviewOrInputCommand(
 const denyNonSideChatSessionControlTool = async () => ({
   ok: false as const,
   code: 'unauthorized_caller' as const,
-  message: 'Only read_parent_session is authorized inside side chats.',
+  message: 'This session control operation is not authorized inside side chats.',
 })
 
-/** Builds a fail-closed side-chat RunSessionControlPort exposing strictly `readParentSession`. */
+/** Side chats may only inspect their parent and explicitly granted Pact skills. */
 export function createSideChatParentReadPort(
   readParentSession: NonNullable<RunSessionControlPort['readParentSession']>,
+  skills?: RunPactSkillPort,
 ): RunSessionControlPort {
   return {
     canEnterWorktree: false,
@@ -610,6 +619,13 @@ export function createSideChatParentReadPort(
     canCreateOrMessage: false,
     canOrganize: false,
     canProposeLeadHandoff: false,
+    ...(skills
+      ? {
+          listPactSkills: skills.listPactSkills,
+          readPactSkill: skills.readPactSkill,
+          checkPactSkill: skills.checkPactSkill,
+        }
+      : {}),
     canReadParentSession: true,
     listSessions: denyNonSideChatSessionControlTool,
     readSession: denyNonSideChatSessionControlTool,

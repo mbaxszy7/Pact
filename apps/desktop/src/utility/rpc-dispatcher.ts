@@ -638,23 +638,117 @@ export function dispatchUtilityRpcRequest(
         return { ok: true, value: { ready: true } }
       })
       return
+    case 'universal-skills.list.request':
+      replyAsync('universal-skills.list.response', request.requestId, () =>
+        conversation.listUniversalSkills(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill-preview.read.request':
+      replyAsync('universal-skill-preview.read.response', request.requestId, () =>
+        conversation.readUniversalSkillPreview(request.input, {
+          callerKey: request.callerKey,
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill.set-enabled.request':
+      replyAsync('universal-skill.set-enabled.response', request.requestId, () =>
+        conversation.setUniversalSkillEnabled(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill.approve.request':
+      replyAsync('universal-skill.approve.response', request.requestId, () =>
+        conversation.approveUniversalSkill(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill-proposal.read.request':
+      replyAsync('universal-skill-proposal.read.response', request.requestId, () =>
+        conversation.readSkillChangeProposal(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill-proposal.resolve.request':
+      replyAsync('universal-skill-proposal.resolve.response', request.requestId, () =>
+        conversation.resolveSkillChangeProposal(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill.delete.request':
+      replyAsync('universal-skill.delete.response', request.requestId, () =>
+        conversation.deleteUniversalSkill(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill.create-blank.request':
+      replyAsync('universal-skill.create-blank.response', request.requestId, () =>
+        conversation.createBlankUniversalSkill(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill-import.inspect-remote.request':
+      replyAsync('universal-skill-import.inspect-remote.response', request.requestId, () =>
+        conversation.inspectRemoteSkillUrl(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill-import.inspect-local.request':
+      replyAsync('universal-skill-import.inspect-local.response', request.requestId, () =>
+        conversation.inspectLocalSkillDirectory(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill-import.read-file.request':
+      replyAsync('universal-skill-import.read-file.response', request.requestId, () =>
+        conversation.readSkillImportReviewFile(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill-import.install.request':
+      replyAsync('universal-skill-import.install.response', request.requestId, () =>
+        conversation.installReviewedSkill(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'universal-skill-import.discard.request':
+      replyAsync('universal-skill-import.discard.response', request.requestId, () =>
+        conversation.discardSkillImportReview(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
     case 'skills.read.request':
       replyAsync('skills.page.response', request.requestId, () =>
-        conversation.readSkillCatalog(request.input),
+        conversation.readSkillCatalog(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
       )
       return
     case 'skill-document.cancel.request':
       replySync('skill-document.cancel.response', request.requestId, () => {
-        conversation.cancelSkillDocument(request.input.requestId)
+        conversation.cancelSkillDocument(request.input.requestId, request.callerKey)
         return { ok: true, value: { ready: true } }
       })
       return
     case 'skill-document.read.request':
       replyAsync('skill-document.read.response', request.requestId, () =>
-        conversation.readSkillDocument(
-          request.input,
-          request.remoteRestricted ? { remoteRestricted: true } : undefined,
-        ),
+        conversation.readSkillDocument(request.input, {
+          remoteRestricted: request.remoteRestricted,
+          callerKey: request.callerKey,
+        }),
       )
       return
     case 'conversation.get.request': {
@@ -696,7 +790,9 @@ export function dispatchUtilityRpcRequest(
       return
     case 'conversation.send.request':
       replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.send(request.input, request.ownerKey),
+        conversation.send(request.input, request.ownerKey, {
+          remoteRestricted: request.remoteRestricted,
+        }),
       )
       return
     case 'conversation.queue.steer.request':
@@ -736,7 +832,7 @@ export function dispatchUtilityRpcRequest(
       return
     case 'collaboration.action.request':
       replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.actOnCollaboration(request.input),
+        conversation.actOnCollaboration(request.input, request.remoteRestricted),
       )
       return
     case 'delegation.respond.request':
@@ -919,7 +1015,9 @@ export function dispatchUtilityRpcRequest(
       return
     case 'side-chat.sync-main.request':
       replyAsync('side-chat.sync-main.response', request.requestId, () =>
-        conversation.syncSideChatToMain(request.input, request.ownerKey),
+        conversation.syncSideChatToMain(request.input, request.ownerKey, {
+          remoteRestricted: request.remoteRestricted,
+        }),
       )
       return
     case 'side-chat.sync-main-receipt.request':

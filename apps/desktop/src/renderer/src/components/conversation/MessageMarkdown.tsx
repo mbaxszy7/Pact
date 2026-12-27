@@ -18,7 +18,7 @@ import {
   normalizeLocalMediaPath,
   parseComposerCommandPrefix,
   type ProjectPreviewRootScope,
-  type SkillSelection,
+  type ComposerSkillSelection,
   type CollaborationMarkdownNode,
 } from '@pact/contracts'
 
@@ -62,7 +62,7 @@ export interface ProjectFileTarget {
 interface MessageMarkdownProps {
   content: string
   tree?: CollaborationMarkdownNode | undefined
-  skills?: SkillSelection[] | undefined
+  skills?: ComposerSkillSelection[] | undefined
   streaming?: boolean | undefined
   onOpenProjectFile: (target: ProjectFileTarget) => void
   messageId?: string | undefined

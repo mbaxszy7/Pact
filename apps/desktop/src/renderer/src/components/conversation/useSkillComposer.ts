@@ -10,12 +10,14 @@ import {
   RETIRED_ALL_MENTION_ERROR,
   resolveAdvisorRole,
   resolveConfiguredAgents,
+  universalSkillNameSchema,
+  type ComposerSkillSelection,
   type NativeSkill,
   type PactComposerSkill,
   type RuntimeAgentId,
-  type SkillSelection,
   type SkillCatalogPage,
   type CollaborationSession,
+  type UniversalSkill,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -31,7 +33,7 @@ type PactSkillOption = {
   name: PactComposerSkill
   description: string
 }
-export type ComposerSkillOption = NativeSkill | PactSkillOption
+export type ComposerSkillOption = NativeSkill | PactSkillOption | UniversalSkill
 type Agent = RuntimeAgentId
 interface Query {
   sessionId: string
@@ -79,7 +81,7 @@ const queryAt = (
   sessionId: string,
   value: string,
   cursor: number,
-  selections: SkillSelection[],
+  selections: ComposerSkillSelection[],
 ): Query | undefined => {
   const match = /(?:^|\s)\/([\p{L}\p{N}_.:-]*)$/u.exec(value.slice(0, cursor))
   if (!match) return undefined
@@ -114,7 +116,7 @@ const windowPage = (
 export function useSkillComposer(input: {
   session: CollaborationSession
   text: string
-  selections: SkillSelection[]
+  selections: ComposerSkillSelection[]
   route?: ComposerDocument['route']
   mention?: ComposerDocument['mention']
   returnedInputOperationId?: ComposerDocument['returnedInputOperationId']
@@ -127,6 +129,7 @@ export function useSkillComposer(input: {
   const dismissedQuery = useRef<Query | undefined>(undefined)
   const query = queryState?.sessionId === input.session.id ? queryState : undefined
   const [pages, setPages] = useState<Partial<Record<Agent, Page>>>({})
+  const [universalCatalog, setUniversalCatalog] = useState<UniversalSkill[]>([])
   const [errors, setErrors] = useState<Partial<Record<Agent, string>>>({})
   const [menuReady, setMenuReady] = useState('')
   const [menuOwner, setMenuOwner] = useState('')
@@ -136,6 +139,47 @@ export function useSkillComposer(input: {
   const [optionStarts, setOptionStarts] = useState<Partial<Record<Agent, number>>>({})
   const [validation, setValidation] = useState<{ key: string; warning?: string }>({ key: '' })
   const request = useRef(0)
+  const universalFetchRef = useRef<
+    | {
+        sessionId: string
+        key: string
+        promise: Promise<Awaited<ReturnType<typeof window.pact.listUniversalSkills>> | undefined>
+      }
+    | undefined
+  >(undefined)
+  const fetchUniversalPage = (
+    sessionId: string,
+    opts?: { query?: string; names?: string[]; offset?: number; generation?: string },
+  ) => {
+    if (typeof window.pact?.listUniversalSkills !== 'function') return Promise.resolve(undefined)
+    const key = JSON.stringify([
+      sessionId,
+      opts?.query ?? '',
+      opts?.names ?? [],
+      opts?.offset ?? 0,
+      opts?.generation ?? '',
+    ])
+    if (universalFetchRef.current?.key === key) {
+      return universalFetchRef.current.promise
+    }
+    const promise = window.pact
+      .listUniversalSkills({
+        scope: 'all',
+        sessionId,
+        offset: opts?.offset ?? 0,
+        ...(opts?.query ? { query: opts.query } : {}),
+        ...(opts?.names && opts.names.length > 0 ? { names: opts.names } : {}),
+        ...(opts?.generation ? { generation: opts.generation } : {}),
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (universalFetchRef.current?.promise === promise) {
+          universalFetchRef.current = undefined
+        }
+      })
+    universalFetchRef.current = { sessionId, key, promise }
+    return promise
+  }
   const prefix = useMemo(
     () => parseComposerCommandPrefix(input.text, input.selections),
     [input.text, input.selections],
@@ -203,7 +247,9 @@ export function useSkillComposer(input: {
     route,
     effectiveTargets,
     names,
-    input.selections.map((entry) => [entry.id, entry.agentId]),
+    input.selections.map((entry) =>
+      'agentId' in entry ? [entry.id, entry.agentId] : [entry.id, entry.origin, entry.scope],
+    ),
   ])
   const open = Boolean(query)
   const menuDelay = query?.text ? 80 : 0
@@ -218,7 +264,11 @@ export function useSkillComposer(input: {
   const settled = menuReady === menuKey
   // Retain one bounded window while its replacement arrives; never blank it per keystroke.
   const currentPages = menuOwner === menuIdentity ? pages : {}
+  const currentUniversal = menuOwner === menuIdentity ? universalCatalog : []
   const search = (query?.text ?? '').toLowerCase()
+  const matchedUniversal: UniversalSkill[] = currentUniversal.filter((entry) =>
+    `${entry.name} ${entry.description}`.toLowerCase().includes(search),
+  )
   const visiblePages: Partial<Record<Agent, Page>> = {}
   for (const agent of agents) {
     const page = currentPages[agent]
@@ -252,9 +302,25 @@ export function useSkillComposer(input: {
               ? t('conversation.skill.pact_review_desc')
               : t('conversation.skill.pact_btw_desc'),
       }))
-  const VISIBLE_SKILLS_PER_AGENT = pactOptions.length ? 18 : 20
+  const MAX_COMPOSER_DOM_OPTIONS = 40
+  const maxUniversalOptions = Math.max(
+    0,
+    agents.length > 0
+      ? Math.min(12, MAX_COMPOSER_DOM_OPTIONS - pactOptions.length)
+      : MAX_COMPOSER_DOM_OPTIONS - pactOptions.length,
+  )
+  const universalOptions: UniversalSkill[] = matchedUniversal.slice(0, maxUniversalOptions)
+  const remainingNativeDom = Math.max(
+    0,
+    MAX_COMPOSER_DOM_OPTIONS - pactOptions.length - universalOptions.length,
+  )
+  const VISIBLE_SKILLS_PER_AGENT =
+    agents.length > 0
+      ? Math.min(pactOptions.length ? 18 : 20, Math.floor(remainingNativeDom / agents.length))
+      : 0
   const options: ComposerSkillOption[] = [
     ...pactOptions,
+    ...universalOptions,
     ...agents.flatMap((agent) => visiblePages[agent]?.skills ?? []),
   ]
   const visibleOptions = agents.flatMap((agent) => {
@@ -262,7 +328,7 @@ export function useSkillComposer(input: {
     return visiblePages[agent]?.skills.slice(start, start + VISIBLE_SKILLS_PER_AGENT) ?? []
   })
   const beforeAgent = (agent: Agent): number => {
-    let offset = pactOptions.length
+    let offset = pactOptions.length + universalOptions.length
     for (const item of agents) {
       if (item === agent) break
       offset += visiblePages[item]?.skills.length ?? 0
@@ -279,7 +345,7 @@ export function useSkillComposer(input: {
     const entry = options[next]
     setRevealActive(reveal)
     setActiveIndex(next)
-    if (!entry || entry.agentId === 'pact') return
+    if (!entry || !('agentId' in entry) || entry.agentId === 'pact') return
     const local = next - beforeAgent(entry.agentId)
     const start = optionStarts[entry.agentId] ?? 0
     if (local < start || local >= start + VISIBLE_SKILLS_PER_AGENT)
@@ -335,7 +401,10 @@ export function useSkillComposer(input: {
     : undefined
   const wrong = btwHandoffActive
     ? undefined
-    : input.selections.find((entry) => !effectiveTargets.includes(entry.agentId))
+    : input.selections.find(
+        (entry): entry is Extract<ComposerSkillSelection, { agentId: RuntimeAgentId }> =>
+          'agentId' in entry && !effectiveTargets.includes(entry.agentId),
+      )
   const sourceWarning = wrong
     ? t('conversation.skill.wrong_agent', {
         name: wrong.name,
@@ -359,8 +428,19 @@ export function useSkillComposer(input: {
   const loadMenu = useEffectEvent(async (expectedKey: string, alive: () => boolean) => {
     const directory: Partial<Record<Agent, Page>> = {},
       failures: Partial<Record<Agent, string>> = {}
-    await Promise.all(
-      agents.map(async (agent) => {
+    let nextUniversal: UniversalSkill[] | undefined
+    await Promise.all([
+      fetchUniversalPage(input.session.id, { query: query?.text ?? '', offset: 0 }).then(
+        (result) => {
+          if (result?.ok) {
+            nextUniversal = result.value.skills.filter(
+              (entry) => entry.approved && entry.enabled && !entry.shadowedByProject,
+            )
+          }
+          return undefined
+        },
+      ),
+      ...agents.map(async (agent) => {
         const result = await window.pact.readSkillCatalog({
           sessionId: input.session.id,
           agentId: agent,
@@ -371,7 +451,7 @@ export function useSkillComposer(input: {
         if (result.ok) directory[agent] = windowPage(result.value, result.value.skills, 0, false)
         else failures[agent] = localizeSkillMessage(result.error.message, t)
       }),
-    ).catch(() => {
+    ]).catch(() => {
       for (const agent of agents) {
         failures[agent] = t('conversation.skill.load_failed')
       }
@@ -379,6 +459,7 @@ export function useSkillComposer(input: {
     if (alive()) {
       setPagingOwner('')
       setPages(directory)
+      if (nextUniversal !== undefined) setUniversalCatalog(nextUniversal)
       setErrors(failures)
       setActiveIndex(0)
       setRevealActive(true)
@@ -418,6 +499,83 @@ export function useSkillComposer(input: {
       return
     const deadline = Date.now() + 10_000
     try {
+      const universalSelections = input.selections.filter(
+        (entry): entry is Extract<ComposerSkillSelection, { origin: 'universal' }> =>
+          'origin' in entry,
+      )
+      const nativeSelections = input.selections.filter(
+        (entry): entry is Extract<ComposerSkillSelection, { agentId: RuntimeAgentId }> =>
+          'agentId' in entry,
+      )
+      const selectedOffsets = new Set(input.selections.map((entry) => entry.start))
+      const bareNames = [
+        ...new Set(
+          prefix.skills
+            .filter((entry) => !selectedOffsets.has(entry.start))
+            .map((entry) => entry.name),
+        ),
+      ]
+      const lookupNames = [
+        ...new Set([
+          ...universalSelections.map((entry) => entry.name),
+          ...bareNames.filter((name) => universalSkillNameSchema.safeParse(name).success),
+        ]),
+      ]
+      const eligibleUniversal = new Map<string, UniversalSkill>()
+      if (lookupNames.length > 0 && typeof window.pact?.listUniversalSkills === 'function') {
+        for (let batchStart = 0; batchStart < lookupNames.length; batchStart += 40) {
+          const batchNames = lookupNames.slice(batchStart, batchStart + 40)
+          let offset = 0
+          let generation: string | undefined
+          for (let page = 0; page < 6; page++) {
+            if (Date.now() >= deadline) throw new Error(t('conversation.skill.check_timeout'))
+            // oxlint-disable-next-line no-await-in-loop -- Bounded generation-fenced exact-name lookup across pages.
+            const result = await fetchUniversalPage(input.session.id, {
+              names: batchNames,
+              offset,
+              ...(generation ? { generation } : {}),
+            })
+            if (!alive()) return
+            if (!result || !result.ok) {
+              setValidation({
+                key: expectedKey,
+                warning: result
+                  ? localizeSkillMessage(result.error.message, t)
+                  : t('conversation.skill.verify_failed'),
+              })
+              return
+            }
+            generation = result.value.generation
+            for (const skill of result.value.skills) {
+              if (skill.approved && skill.enabled && !skill.shadowedByProject) {
+                eligibleUniversal.set(skill.name, skill)
+              }
+            }
+            if (result.value.nextOffset === null || result.value.nextOffset <= offset) break
+            offset = result.value.nextOffset
+          }
+        }
+      }
+      for (const selection of universalSelections) {
+        const matched = eligibleUniversal.get(selection.name)
+        if (!matched || matched.scope !== selection.scope || matched.contentHash !== selection.id) {
+          setValidation({
+            key: expectedKey,
+            warning: t('conversation.skill.universal_unavailable', { name: selection.name }),
+          })
+          return
+        }
+      }
+      const nativeNames = [
+        ...new Set([
+          ...nativeSelections.map((entry) => entry.name),
+          ...bareNames.filter((name) => !eligibleUniversal.has(name)),
+        ]),
+      ]
+      if (!nativeNames.length) {
+        if (alive()) setValidation({ key: expectedKey })
+        return
+      }
       for (const target of effectiveTargets) {
         const found = new Map<string, string>()
         let offset = 0,
@@ -428,7 +586,7 @@ export function useSkillComposer(input: {
           const result = await window.pact.readSkillCatalog({
             sessionId: input.session.id,
             agentId: target,
-            names,
+            names: nativeNames,
             query: '',
             offset,
             refresh: false,
@@ -447,7 +605,7 @@ export function useSkillComposer(input: {
           if (result.value.nextOffset === null) break
           offset = result.value.nextOffset
         }
-        const missing = names.find((name) => !found.has(name))
+        const missing = nativeNames.find((name) => !found.has(name))
         if (missing) {
           setValidation({
             key: expectedKey,
@@ -458,7 +616,7 @@ export function useSkillComposer(input: {
           })
           return
         }
-        const changed = input.selections.find(
+        const changed = nativeSelections.find(
           (entry) => entry.agentId === target && found.get(entry.name) !== entry.id,
         )
         if (changed) {
@@ -495,7 +653,7 @@ export function useSkillComposer(input: {
     }
   }, [key, open])
 
-  const update = (value: string, cursor: number, selections: SkillSelection[]): void => {
+  const update = (value: string, cursor: number, selections: ComposerSkillSelection[]): void => {
     const next = queryAt(input.session.id, value, cursor, selections)
     const dismissed = dismissedQuery.current
     if (
@@ -515,11 +673,28 @@ export function useSkillComposer(input: {
   }
   const choose = (
     entry: ComposerSkillOption,
-  ): { start: number; end: number; text: string; skill?: SkillSelection } | undefined => {
+  ): { start: number; end: number; text: string; skill?: ComposerSkillSelection } | undefined => {
     if (!query) return undefined
     const token = `/${entry.name}`
-    if (entry.agentId === 'pact') {
+    if ('agentId' in entry && entry.agentId === 'pact') {
       const replacement = { start: query.start, end: query.end, text: `${token} ` }
+      setQuery(undefined)
+      return replacement
+    }
+    if ('origin' in entry) {
+      const replacement = {
+        start: query.start,
+        end: query.end,
+        text: `${token} `,
+        skill: {
+          origin: 'universal' as const,
+          id: entry.contentHash,
+          scope: entry.scope,
+          name: entry.name,
+          start: query.start,
+          end: query.start + token.length,
+        },
+      }
       setQuery(undefined)
       return replacement
     }
@@ -611,6 +786,7 @@ export function useSkillComposer(input: {
     query,
     options,
     pactOptions,
+    universalOptions,
     visibleOptions,
     agents,
     pages: visiblePages,
@@ -628,6 +804,9 @@ export function useSkillComposer(input: {
     close: () => {
       dismissedQuery.current = query
       setQuery(undefined)
+      if (universalFetchRef.current?.sessionId === input.session.id) {
+        universalFetchRef.current = undefined
+      }
       void window.pact.cancelSkillCatalog(input.session.id).catch(() => undefined)
     },
     warning:

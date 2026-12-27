@@ -10,7 +10,7 @@ import type {
   ConversationStopInput,
   RevokeDelegationPolicyInput,
   SessionRoleDelegationRespondInput,
-  SkillSelection,
+  ComposerSkillSelection,
   TerminalAttachmentSnapshot,
 } from '@pact/contracts'
 import type { ConversationImage } from '@pact/contracts/images'
@@ -181,7 +181,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     composerSnapshot: string,
     commentIds: string[],
     route?: NonNullable<ConversationSendInput['route']>,
-    skills?: SkillSelection[],
+    skills?: ComposerSkillSelection[],
     decision?: DecisionReplyContext,
     replaceTask?: ConversationSendInput['replaceTask'],
     options?: {
@@ -677,7 +677,7 @@ export function useConversationActions(host: ConversationActionsHost) {
   const syncToMain = async (
     composerSnapshot: string,
     commentIds: string[],
-    skills?: SkillSelection[],
+    skills?: ComposerSkillSelection[],
   ): Promise<import('@pact/contracts').SideChatSyncMainReceipt | undefined> => {
     if (
       disposedRef.current ||
@@ -1379,7 +1379,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         afterPosition: number | undefined,
         first = true
       let restoredImages: ConversationImage[] = [],
-        restoredSkills: SkillSelection[] = [],
+        restoredSkills: ComposerSkillSelection[] = [],
         restoredTerminals: TerminalAttachmentSnapshot[] = [],
         restoredConversations: ConversationAttachmentSnapshot[] = []
       let restoredRoute: import('@pact/contracts').ConversationMessageRoute | undefined
@@ -1608,7 +1608,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         })
       try {
         let restoredImages: ConversationImage[] = []
-        let restoredSkills: SkillSelection[] = []
+        let restoredSkills: ComposerSkillSelection[] = []
         let restoredTerminals: TerminalAttachmentSnapshot[] = []
         let restoredConversations: ConversationAttachmentSnapshot[] = []
         let restoredRoute: import('@pact/contracts').ConversationMessageRoute | undefined

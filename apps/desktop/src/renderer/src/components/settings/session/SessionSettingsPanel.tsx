@@ -5,6 +5,7 @@ import {
   agentDisplayName,
   LEAD_ROLE_ID,
   MAX_ROLE_INSTRUCTIONS_BYTES,
+  pinnedSkillsSetEqual,
   resolveActiveRoles,
   resolveConfiguredAgents,
   type CollaborationSession,
@@ -190,7 +191,8 @@ function roleDefinitionEqual(
     left.instructions === right.instructions &&
     (left.retiredAt ?? null) === (right.retiredAt ?? null) &&
     leftScope.length === rightScope.length &&
-    leftScope.every((entry, idx) => entry === rightScope[idx])
+    leftScope.every((entry, idx) => entry === rightScope[idx]) &&
+    pinnedSkillsSetEqual(left.pinnedSkills, right.pinnedSkills)
   )
 }
 
@@ -413,6 +415,9 @@ export function SessionSettingsPanel({
         const preserveUnsavedLeadInstructions =
           (settings.lead.instructions ?? '') !== (prev.lead.instructions ?? '') &&
           (prev.lead.instructions ?? '') === (next.lead.instructions ?? '')
+        const preserveUnsavedLeadPinnedSkills =
+          !pinnedSkillsSetEqual(settings.lead.pinnedSkills, prev.lead.pinnedSkills) &&
+          pinnedSkillsSetEqual(prev.lead.pinnedSkills, next.lead.pinnedSkills)
         const nextLeadState =
           samePersistedLeadAgent && activeAgent !== prev.lead.agentId
             ? settings.lead
@@ -422,6 +427,9 @@ export function SessionSettingsPanel({
                 effort: reconciledNextLead.effort,
                 ...(preserveUnsavedLeadInstructions
                   ? { instructions: settings.lead.instructions }
+                  : {}),
+                ...(preserveUnsavedLeadPinnedSkills
+                  ? { pinnedSkills: settings.lead.pinnedSkills }
                   : {}),
               }
         setSettings({
@@ -589,7 +597,8 @@ export function SessionSettingsPanel({
         old.model !== next.model ||
         old.effort !== next.effort ||
         (old.speed ?? 'native') !== (next.speed ?? 'native') ||
-        old.instructions !== next.instructions)
+        old.instructions !== next.instructions ||
+        !pinnedSkillsSetEqual(old.pinnedSkills, next.pinnedSkills))
     )
   })
   const affected = changedReadOnly.filter(
@@ -894,6 +903,7 @@ export function SessionSettingsPanel({
               settings={settings}
               modelCatalogs={mergedCatalogs}
               agentAvailability={agentAvailability}
+              skillOwner={{ sessionId: editorState.session.id }}
               pairNotice={pairNotice}
               disabled={saving || isSideChat}
               lockedReadOnly={isSideChat}

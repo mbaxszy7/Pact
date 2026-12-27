@@ -79,6 +79,21 @@ import type {
   WorkspaceChangesReadInput,
   WorkspaceChangesUndoInput,
 } from '@pact/contracts'
+import type {
+  ListUniversalSkillsInput,
+  ReadUniversalSkillPreviewInput,
+  SetUniversalSkillEnabledInput,
+  ApproveUniversalSkillInput,
+  ReadSkillChangeProposalInput,
+  ResolveSkillChangeProposalInput,
+  DeleteUniversalSkillInput,
+  CreateBlankUniversalSkillInput,
+  InspectRemoteSkillUrlInput,
+  InspectLocalSkillDirectoryInput,
+  ReadSkillImportReviewFileInput,
+  InstallReviewedSkillInput,
+  DiscardSkillImportReviewInput,
+} from '@pact/contracts'
 import type { SessionWorktreeArchiveDisposition } from '@pact/contracts'
 import type {
   ConversationImage,
@@ -102,7 +117,9 @@ import type { SessionWorktreeManager } from '../session-worktree/session-worktre
 import type { WorkspaceChanges } from '../workspace-changes/workspace-changes'
 import type { ConversationImages } from './conversation-images'
 import type { ConversationTerminalCoordinator } from './conversation-types'
+import type { SkillAccess } from './coordinators/skills-coordinator'
 import type { DiagnosticLogReaderFn } from './diagnostic-log-client'
+import type { PactSkillStorage } from './pact-skills/catalog'
 
 import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core'
@@ -153,6 +170,7 @@ export class Conversation {
     sessionWorktrees?: SessionWorktreeManager,
     readDiagnosticLogs?: DiagnosticLogReaderFn,
     defaultSettings?: DefaultSessionSettingsRepository,
+    pactSkills?: PactSkillStorage,
   ) {
     this.core = new ConversationRuntimeCore(
       conversations,
@@ -168,6 +186,7 @@ export class Conversation {
       sessionWorktrees,
       readDiagnosticLogs,
       defaultSettings,
+      pactSkills,
     )
     this.gate = new ConversationAdmissionGate(this.core)
     this.archiveAndQuit = new ArchiveAndQuitCoordinator(this.core)
@@ -256,6 +275,9 @@ export class Conversation {
     return this.archiveAndQuit.nativePresenceVersion()
   }
 
+  reconcileProposalsOnStartup() {
+    return this.skills.reconcileProposalsOnStartup()
+  }
   initializeNativePresence(): Promise<void> {
     return this.archiveAndQuit.initializeNativePresence()
   }
@@ -397,8 +419,12 @@ export class Conversation {
     this.core.releaseInputOwner(ownerKey)
   }
 
-  send(input: ConversationSendInput, ownerKey?: string): Promise<RpcResult<ConversationPatch>> {
-    return this.sendAndSteer.send(input, ownerKey)
+  send(
+    input: ConversationSendInput,
+    ownerKey?: string,
+    options?: SkillAccess,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.sendAndSteer.send(input, ownerKey, options)
   }
 
   setConversationQueueEnabled(input: ConversationQueueEnabledInput): RpcResult<ConversationPatch> {
@@ -507,8 +533,11 @@ export class Conversation {
     return this.core.readWorkingTreeDiffFile(input, options)
   }
 
-  actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {
-    return this.collaboration.actOnCollaboration(input)
+  actOnCollaboration(
+    input: CollaborationActionInput,
+    remoteRestricted = false,
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.collaboration.actOnCollaboration(input, remoteRestricted)
   }
 
   respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>> {
@@ -533,19 +562,61 @@ export class Conversation {
     this.skills.cancelSkillCatalog(sessionId)
   }
 
-  cancelSkillDocument(requestId: string): void {
-    this.skills.cancelSkillDocument(requestId)
+  cancelSkillDocument(requestId: string, callerKey?: string): void {
+    this.skills.cancelSkillDocument(requestId, callerKey)
   }
 
   readSkillDocument(
     input: SkillDocumentRead,
-    options?: { readonly remoteRestricted?: boolean | undefined },
+    options?: SkillAccess,
   ): Promise<RpcResult<SkillDocument>> {
     return this.skills.readSkillDocument(input, options)
   }
 
-  readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>> {
-    return this.skills.readSkillCatalog(input)
+  listUniversalSkills(input: ListUniversalSkillsInput, options?: SkillAccess) {
+    return this.skills.listUniversalSkills(input, options)
+  }
+  readUniversalSkillPreview(input: ReadUniversalSkillPreviewInput, options?: SkillAccess) {
+    return this.skills.readUniversalSkillPreview(input, options)
+  }
+  setUniversalSkillEnabled(input: SetUniversalSkillEnabledInput, options?: SkillAccess) {
+    return this.skills.setUniversalSkillEnabled(input, options)
+  }
+  approveUniversalSkill(input: ApproveUniversalSkillInput, options?: SkillAccess) {
+    return this.skills.approveUniversalSkill(input, options)
+  }
+  readSkillChangeProposal(input: ReadSkillChangeProposalInput, options?: SkillAccess) {
+    return this.skills.readSkillChangeProposal(input, options)
+  }
+  resolveSkillChangeProposal(input: ResolveSkillChangeProposalInput, options?: SkillAccess) {
+    return this.skills.resolveSkillChangeProposal(input, options)
+  }
+  deleteUniversalSkill(input: DeleteUniversalSkillInput, options?: SkillAccess) {
+    return this.skills.deleteUniversalSkill(input, options)
+  }
+  createBlankUniversalSkill(input: CreateBlankUniversalSkillInput, options?: SkillAccess) {
+    return this.skills.createBlankUniversalSkill(input, options)
+  }
+  inspectRemoteSkillUrl(input: InspectRemoteSkillUrlInput, options?: SkillAccess) {
+    return this.skills.inspectRemoteSkillUrl(input, options)
+  }
+  inspectLocalSkillDirectory(input: InspectLocalSkillDirectoryInput, options?: SkillAccess) {
+    return this.skills.inspectLocalSkillDirectory(input, options)
+  }
+  readSkillImportReviewFile(input: ReadSkillImportReviewFileInput, options?: SkillAccess) {
+    return this.skills.readSkillImportReviewFile(input, options)
+  }
+  installReviewedSkill(input: InstallReviewedSkillInput, options?: SkillAccess) {
+    return this.skills.installReviewedSkill(input, options)
+  }
+  discardSkillImportReview(input: DiscardSkillImportReviewInput, options?: SkillAccess) {
+    return this.skills.discardSkillImportReview(input, options)
+  }
+  readSkillCatalog(
+    input: SkillCatalogRead,
+    options?: SkillAccess,
+  ): Promise<RpcResult<SkillCatalogPage>> {
+    return this.skills.readSkillCatalog(input, options)
   }
 
   stop(input: ConversationStopInput): RpcResult<ConversationPatch> {
@@ -595,7 +666,8 @@ export class Conversation {
   }
 
   dispose(shutdown?: { flushDeadlineAt?: number }): Promise<void> {
-    return this.archiveAndQuit.dispose(shutdown)
+    const imports = this.skills.dispose()
+    return Promise.all([imports, this.archiveAndQuit.dispose(shutdown)]).then(() => undefined)
   }
 
   createSideChat(input: CreateSideChatInput): Promise<RpcResult<CreateSideChatReceipt>> {
@@ -627,7 +699,8 @@ export class Conversation {
   syncSideChatToMain(
     input: SideChatSyncMainInput,
     ownerKey?: string,
+    options?: SkillAccess,
   ): Promise<RpcResult<SideChatSyncMainReceipt>> {
-    return this.sideChats.syncSideChatToMain(input, ownerKey)
+    return this.sideChats.syncSideChatToMain(input, ownerKey, options)
   }
 }

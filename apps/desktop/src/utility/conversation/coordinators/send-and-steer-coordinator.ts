@@ -152,8 +152,9 @@ export class SendAndSteerCoordinator {
   async send(
     input: ConversationSendInput,
     ownerKey?: string,
+    options?: Pick<SendSyncOptions, 'remoteRestricted'>,
   ): Promise<RpcResult<ConversationPatch>> {
-    return await this.sendWithOptions(input, ownerKey)
+    return await this.sendWithOptions(input, ownerKey, options)
   }
   async sendWithOptions(
     rawInput: ConversationSendInput,
@@ -371,7 +372,7 @@ export class SendAndSteerCoordinator {
           )
         }
         for (const selection of input.skills ?? []) {
-          if (!allowedAgents.has(selection.agentId)) {
+          if ('agentId' in selection && !allowedAgents.has(selection.agentId)) {
             throw new RunOperationConflictError(
               `/${selection.name} belongs to ${agentDisplayName(selection.agentId)}, which is not configured in this Session. Your draft was preserved.`,
             )
@@ -505,6 +506,13 @@ export class SendAndSteerCoordinator {
       })
       if (admission.kind === 'blocked') return this.core.gate.rejectSend(input.sessionId, admission)
       const enqueueOptions: SendOptions = {
+        remoteRestricted:
+          syncOptions?.remoteRestricted ||
+          (resolvedResend &&
+            this.core.conversations.readRunRemoteRestricted(resolvedResend.resendFreshFromRunId)),
+        frozenUniversal: resolvedResend
+          ? resolvedResend.frozenUniversal
+          : syncOptions?.frozenUniversal,
         writerTarget: directWriter,
         allowDelegatedReaders,
         ...(ownerKey ? { imageOwnerKey: ownerKey } : {}),
@@ -614,6 +622,15 @@ export class SendAndSteerCoordinator {
         if (this.core.sessionWorktrees) {
           await this.core.sessionWorktrees.assertSessionWorkspacePresent(input.sessionId)
         }
+        const frozenUniversal =
+          enqueueOptions.frozenUniversal === undefined &&
+          (prefix.skills.length || input.skills?.length)
+            ? await this.core.skills.freezeUniversal(
+                { ...input, content },
+                undefined,
+                enqueueOptions.remoteRestricted,
+              )
+            : enqueueOptions.frozenUniversal
         if (this.core.disposed) return this.core.shuttingDown()
         if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
         if (this.core.conversations.archives.blocksSession(input.sessionId))
@@ -729,6 +746,8 @@ export class SendAndSteerCoordinator {
           anchor?.id,
           currentWaitingForWork,
           {
+            remoteRestricted: enqueueOptions.remoteRestricted,
+            universalSkillInvocation: frozenUniversal ?? undefined,
             writeLeaseWait: this.core.writes.verifyDirectWriter(
               directWriter,
               queuedTargetRoleId,
@@ -1394,7 +1413,10 @@ export class SendAndSteerCoordinator {
       )
       const skillInvocation = isCrossSession
         ? undefined
-        : await this.core.skills.prepareSkillInvocation(input, targets, controller.signal)
+        : await this.core.skills.prepareSkillInvocation(input, targets, controller.signal, {
+            remoteRestricted: Boolean(options.remoteRestricted),
+            frozenUniversal: options.frozenUniversal,
+          })
       if (rolePersistence === 'persistent') {
         const binding = this.core.conversations.nativeContext(
           input.sessionId,
@@ -1535,6 +1557,7 @@ export class SendAndSteerCoordinator {
             )
           : undefined
       let prompt = this.core.contextBroker.buildPromptEnvelope({
+        preparedSkills: skillInvocation,
         sessionId: input.sessionId,
         message: { id: input.clientMessageId, content: input.content },
         comments: drafts,
@@ -1626,10 +1649,7 @@ export class SendAndSteerCoordinator {
           controller.signal,
         )
       }
-      if (skillInvocation) {
-        prompt.skillInvocation = skillInvocation
-        prompt.targetAgentId = agentId
-      }
+      if (skillInvocation) prompt.targetAgentId = agentId
       const validatePrompt = (config: ResolvedSessionRoleConfig) =>
         preflightRoleSendPrompt({
           contextBroker: this.core.contextBroker,
@@ -1906,6 +1926,7 @@ export class SendAndSteerCoordinator {
         ...(collaboration ? { collaboration } : {}),
         expectedCollaborationRevision: options.expectedCollaborationRevision,
         collaborationActionReceiptId: options.collaborationActionReceiptId,
+        remoteRestricted: options.remoteRestricted,
         ...(skillInvocation ? { skillInvocation } : {}),
         sessionId: input.sessionId,
         clientMessageId: input.clientMessageId,

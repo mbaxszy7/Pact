@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { MAX_COMMENT_QUOTE_LENGTH } from './anchored-comments.js'
 import { titlePlaceholderKindSchema } from './locale.js'
 import { userInformationDeclarationSchema } from './prepared-input.js'
-import { skillSelectionsSchema } from './skills.js'
+import { composerSkillSelectionsSchema } from './skills.js'
 
 export const SIDE_CHAT_LIST_PAGE_ITEMS = 5
 export const SIDE_CHAT_LIST_PAGE_BYTES = 64 * 1024
@@ -156,7 +156,7 @@ export const sideChatSyncMainInputSchema = z
     content: z.string().trim(),
     imageIds: z.array(z.string().uuid()).max(128).default([]),
     commentIds: z.array(z.string().uuid()).default([]),
-    skills: skillSelectionsSchema.default([]),
+    skills: composerSkillSelectionsSchema.default([]),
     userInformation: userInformationDeclarationSchema.optional(),
     expectedCommentsRevision: z.number().int().nonnegative(),
   })

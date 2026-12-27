@@ -46,6 +46,7 @@ import {
 import type { ConversationViewProjection } from './conversation-window'
 import type { MessageTextSelection } from './MessageSelectionSurface'
 import type { ReviewRepairSelection } from './ReviewFindingsCard'
+import type { SkillDocumentTarget } from './SkillDocumentPanel'
 import type { ConversationHistoryControls } from './useConversation'
 
 import { useI18n } from '../../i18n/LocaleProvider'
@@ -94,6 +95,7 @@ import { PreStartDelegationRow } from './PreStartDelegationRow'
 import { ArchivedRunProgressSteps } from './RunProgressChecklist'
 import { SentComments } from './SentComments'
 import { SessionControlReceiptList } from './SessionControlReceiptRow'
+import { SkillProposalList } from './SkillProposalCard'
 import { SentTerminalAttachmentCards } from './TerminalAttachments'
 
 export interface ConversationTranscriptRow {
@@ -153,6 +155,7 @@ export interface EditorialMessageItemProps {
   onCopyMessage: (messageId: string, content: string) => Promise<void>
   onRequestFork: (messageId: string) => void
   onOpenProjectFile: (target: ProjectFileTarget) => void
+  onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
   onCreateMessageComment: (selection: MessageTextSelection) => void
   onCreatePlanComment: (selection: PlanTextSelection | ReportTextSelection) => void
   onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
@@ -315,6 +318,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
   onCopyMessage,
   onRequestFork,
   onOpenProjectFile,
+  onOpenSkillDocument,
   onCreateMessageComment,
   onCreatePlanComment,
   onAskInSideChat: enabledOnAskInSideChat,
@@ -524,6 +528,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
             active={false}
             history={history}
             onRead={onBeginDetailRead}
+            onOpenSkillDocument={onOpenSkillDocument}
           />
         ) : null}
         {isInterruptedOrFailed ? (
@@ -578,6 +583,9 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
         (candidate) => candidate.role === 'assistant' && candidate.runId === run.id,
       ),
     )
+    const changesSkillProposals = !changesHasAssistantMessage
+      ? (snapshot?.skillChangeProposals ?? []).filter((proposal) => proposal.runId === run.id)
+      : []
     return (
       <article
         className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
@@ -594,6 +602,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
               progressSteps={changesProgressSteps}
               history={history}
               onRead={onBeginDetailRead}
+              onOpenSkillDocument={onOpenSkillDocument}
             />
           </div>
         ) : null}
@@ -605,6 +614,12 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
           renderWorkspaceChanges={renderWorkspaceChanges}
           onViewSavedResponse={onViewSavedResponse}
         />
+        {changesSkillProposals.length > 0 ? (
+          <SkillProposalList
+            proposals={changesSkillProposals}
+            projectRunActive={Boolean(activeRun || snapshot?.writerActiveReadOnly)}
+          />
+        ) : null}
         {run.collaboration && !changesRunActive && !changesHasAssistantMessage ? (
           <CollaborationReview
             session={session}
@@ -748,6 +763,9 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     const placeholderControlActions = (snapshot?.sessionControlActions ?? []).filter(
       (action) => action.sourceRunId === placeholderRun.id,
     )
+    const placeholderSkillProposals = (snapshot?.skillChangeProposals ?? []).filter(
+      (proposal) => proposal.runId === placeholderRun.id,
+    )
     return (
       <article
         className={`flex w-full min-w-0 flex-col ${turnFooterElement ? 'group/message' : ''}`}
@@ -798,6 +816,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                   progressSteps={placeholderProgressSteps}
                   history={history}
                   onRead={onBeginDetailRead}
+                  onOpenSkillDocument={onOpenSkillDocument}
                 />
               ) : null}
 
@@ -814,6 +833,12 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                     onOpenSession={onOpenSession}
                   />
                 </div>
+              ) : null}
+              {placeholderSkillProposals.length > 0 ? (
+                <SkillProposalList
+                  proposals={placeholderSkillProposals}
+                  projectRunActive={Boolean(activeRun || snapshot?.writerActiveReadOnly)}
+                />
               ) : null}
             </div>
 
@@ -834,6 +859,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                 progressSteps={placeholderProgressSteps}
                 history={history}
                 onRead={onBeginDetailRead}
+                onOpenSkillDocument={onOpenSkillDocument}
               />
             ) : null}
 
@@ -1160,6 +1186,12 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
             action.sourceMessageId === message.id,
         )
     : []
+  const runSkillProposals =
+    !isUser && ownsRunActivity && activityRunId
+      ? (snapshot?.skillChangeProposals ?? []).filter(
+          (proposal) => proposal.runId === activityRunId,
+        )
+      : []
   const userEnterWorktreeActions = isUser
     ? (snapshot?.sessionControlActions ?? []).filter(
         (action) =>
@@ -1507,6 +1539,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                 }
                 history={history}
                 onRead={onBeginDetailRead}
+                onOpenSkillDocument={onOpenSkillDocument}
               />
             ) : null}
 
@@ -1515,7 +1548,8 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
             hasVisibleAssistantProse ||
             Boolean(message.images?.length) ||
             Boolean(messageMeta?.hasComments) ||
-            runSessionControlActions.length > 0 ? (
+            runSessionControlActions.length > 0 ||
+            runSkillProposals.length > 0 ? (
               <div
                 className={
                   isUser || (isRepeatedLeadTurnHeader && !(activityRunId && !runActive))
@@ -1625,6 +1659,12 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                     onOpenSession={onOpenSession}
                   />
                 ) : null}
+                {runSkillProposals.length > 0 ? (
+                  <SkillProposalList
+                    proposals={runSkillProposals}
+                    projectRunActive={Boolean(activeRun || snapshot?.writerActiveReadOnly)}
+                  />
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -1645,6 +1685,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
               fallbackLabel={messageRun?.preparing ? t('conversation.run.preparing') : undefined}
               history={history}
               onRead={onBeginDetailRead}
+              onOpenSkillDocument={onOpenSkillDocument}
             />
           ) : pendingPeerAgentId ? (
             <MessageResponseIndicator agentId={pendingPeerAgentId} />
@@ -2003,6 +2044,7 @@ function RunWorkLog({
   progressSteps,
   history,
   onRead,
+  onOpenSkillDocument,
 }: {
   runId: string
   segmentOrdinal?: number | undefined
@@ -2016,6 +2058,7 @@ function RunWorkLog({
   progressSteps?: readonly RunProgressStep[] | undefined
   history: ConversationHistoryControls
   onRead: () => void
+  onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
 }): React.JSX.Element | null {
   const { t } = useI18n()
   const key = activitySegmentKey(runId, segmentOrdinal)
@@ -2044,6 +2087,7 @@ function RunWorkLog({
         oversizedActivities={history.oversizedActivities}
         expandedBody={history.expandedActivityBody}
         onLoadMoreBody={handleLoadMoreBody}
+        onOpenSkillDocument={onOpenSkillDocument}
         onToggleExpanded={(next) => {
           if (next) {
             onRead()
@@ -2111,6 +2155,7 @@ function RunWorkLog({
         oversizedActivities={history.oversizedActivities}
         expandedBody={history.expandedActivityBody}
         onLoadMoreBody={handleLoadMoreBody}
+        onOpenSkillDocument={onOpenSkillDocument}
         progressSteps={archivedProgressSteps}
       />
     </div>

@@ -180,6 +180,28 @@ import {
   type SetSessionGroupInput,
   type SideChatSyncMainInput,
   type SideChatSyncMainReceipt,
+  type ApproveUniversalSkillInput,
+  type CreateBlankUniversalSkillInput,
+  type ReadSkillChangeProposalInput,
+  type SkillChangeProposalDetail,
+  type ResolveSkillChangeProposalInput,
+  type ResolveSkillChangeProposalResult,
+  type DeleteUniversalSkillInput,
+  type DeleteUniversalSkillResult,
+  type DiscardSkillImportReviewInput,
+  type DiscardSkillImportReviewResult,
+  type InspectRemoteSkillUrlInput,
+  type InspectLocalSkillDirectoryInput,
+  type InstallReviewedSkillInput,
+  type ListUniversalSkillsInput,
+  type ListUniversalSkillsResult,
+  type ReadSkillImportReviewFileInput,
+  type ReadSkillImportReviewFileResult,
+  type ReadUniversalSkillPreviewInput,
+  type SetUniversalSkillEnabledInput,
+  type UniversalSkill,
+  type UniversalSkillDocument,
+  type UniversalSkillImportReview,
   type SkillCatalogPage,
   type SkillCatalogRead,
   type SkillDocument,
@@ -264,6 +286,7 @@ const CONVERSATION_SEND_BODY_READ_MS = 10_000
 const DEFAULT_SESSION_SETTINGS_TIMEOUT_MS = 45_000
 const PROVIDER_USAGE_REFRESH_TIMEOUT_MS = 40_000
 const SKILL_OPERATION_TIMEOUT_MS = 40_000
+const SKILL_REPLY = [SKILL_OPERATION_TIMEOUT_MS, 'Unexpected Skill reply.'] as const
 const WORKSPACE_OPERATION_TIMEOUT_MS = 5_000
 // Strict inner < middle < outer read timeout hierarchy (12s Utility IPC < 18s Remote Relay < 20s Renderer initial sync).
 const CONVERSATION_READ_IPC_TIMEOUT_MS = 12_000
@@ -284,6 +307,13 @@ const COLLABORATION_ACTION_TIMEOUT_MS: Record<CollaborationAction, number> = {
   recover_plan: CONVERSATION_PREPARATION_IPC_TIMEOUT_MS,
 }
 
+type SendArgs<T> = [input: T, ownerKey?: string, remoteRestricted?: boolean]
+
+type SkillRpc<I, O> = (
+  input: I,
+  remoteRestricted?: boolean,
+  callerKey?: string,
+) => Promise<RpcResult<O>>
 export interface UtilityProcessClient {
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
   readWorkspaceChangeFile(
@@ -469,13 +499,32 @@ export interface UtilityProcessClient {
     input: SessionSettingsSaveInput,
   ): Promise<RpcResult<SessionSettingsSaveResult>>
   cancelSkillCatalog(sessionId: string): Promise<RpcResult<{ ready: true }>>
-  readSkillDocument(
-    input: SkillDocumentRead,
+  readSkillDocument: SkillRpc<SkillDocumentRead, SkillDocument>
+  cancelSkillDocument(requestId: string, callerKey?: string): Promise<RpcResult<{ ready: true }>>
+  listUniversalSkills: SkillRpc<ListUniversalSkillsInput, ListUniversalSkillsResult>
+  readUniversalSkillPreview: SkillRpc<ReadUniversalSkillPreviewInput, UniversalSkillDocument>
+  setUniversalSkillEnabled: SkillRpc<SetUniversalSkillEnabledInput, UniversalSkill>
+  approveUniversalSkill: SkillRpc<ApproveUniversalSkillInput, UniversalSkill>
+  readSkillChangeProposal: SkillRpc<ReadSkillChangeProposalInput, SkillChangeProposalDetail>
+  resolveSkillChangeProposal: SkillRpc<
+    ResolveSkillChangeProposalInput,
+    ResolveSkillChangeProposalResult
+  >
+  deleteUniversalSkill: SkillRpc<DeleteUniversalSkillInput, DeleteUniversalSkillResult>
+  createBlankUniversalSkill: SkillRpc<CreateBlankUniversalSkillInput, UniversalSkill>
+  inspectRemoteSkillUrl: SkillRpc<InspectRemoteSkillUrlInput, UniversalSkillImportReview>
+  inspectLocalSkillDirectory: SkillRpc<InspectLocalSkillDirectoryInput, UniversalSkillImportReview>
+  readSkillImportReviewFile: SkillRpc<
+    ReadSkillImportReviewFileInput,
+    ReadSkillImportReviewFileResult
+  >
+  installReviewedSkill: SkillRpc<InstallReviewedSkillInput, UniversalSkill>
+  discardSkillImportReview: SkillRpc<DiscardSkillImportReviewInput, DiscardSkillImportReviewResult>
+  readSkillCatalog: SkillRpc<SkillCatalogRead, SkillCatalogPage>
+  actOnCollaboration(
+    input: CollaborationActionInput,
     remoteRestricted?: boolean,
-  ): Promise<RpcResult<SkillDocument>>
-  cancelSkillDocument(requestId: string): Promise<RpcResult<{ ready: true }>>
-  readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>>
-  actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>>
+  ): Promise<RpcResult<ConversationPatch>>
   respondRoleDelegation(input: RoleDelegationRespondInput): Promise<RpcResult<ConversationPatch>>
   revokeDelegationPolicy(input: RevokeDelegationPolicyInput): Promise<RpcResult<ConversationPatch>>
   resolveLeadHandoffProposal(
@@ -503,8 +552,7 @@ export interface UtilityProcessClient {
   ): Promise<RpcResult<ConversationInputState>>
   releaseConversationInputs(ownerKey: string): Promise<RpcResult<{ ready: true }>>
   sendConversationMessage(
-    input: ConversationSendInput,
-    ownerKey?: string,
+    ...args: SendArgs<ConversationSendInput>
   ): Promise<RpcResult<ConversationPatch>>
   stopConversation(input: ConversationStopInput): Promise<RpcResult<ConversationPatch>>
   recoverOccupiedNativeContext?(
@@ -548,8 +596,7 @@ export interface UtilityProcessClient {
     input: DiscardEmptySideChatInput,
   ): Promise<RpcResult<DiscardEmptySideChatResult>>
   syncSideChatToMain(
-    input: SideChatSyncMainInput,
-    ownerKey?: string,
+    ...args: SendArgs<SideChatSyncMainInput>
   ): Promise<RpcResult<SideChatSyncMainReceipt>>
   readSyncSideChatReceipt(
     input: ReadSideChatReceiptInput,
@@ -1383,40 +1430,146 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       'Unexpected Skill cancellation receipt.',
     )
   }
-  readSkillCatalog(input: SkillCatalogRead): Promise<RpcResult<SkillCatalogPage>> {
+  listUniversalSkills(input: ListUniversalSkillsInput, remoteRestricted = false) {
     return this.transport.callResult(
-      { type: 'skills.read.request', input },
-      'skills.page.response',
-      SKILL_OPERATION_TIMEOUT_MS,
-      'Unexpected Skill catalog reply.',
+      {
+        type: 'universal-skills.list.request',
+        input: { ...input, offset: input.offset ?? 0 },
+        remoteRestricted,
+      },
+      'universal-skills.list.response',
+      ...SKILL_REPLY,
     )
   }
-  readSkillDocument(
-    input: SkillDocumentRead,
-    remoteRestricted?: boolean,
-  ): Promise<RpcResult<SkillDocument>> {
+  readUniversalSkillPreview(
+    input: ReadUniversalSkillPreviewInput,
+    remoteRestricted = false,
+    callerKey?: string,
+  ) {
+    return this.transport.callResult(
+      {
+        type: 'universal-skill-preview.read.request',
+        callerKey,
+        input: { ...input, activeFile: input.activeFile ?? 'SKILL.md' },
+        remoteRestricted,
+      },
+      'universal-skill-preview.read.response',
+      ...SKILL_REPLY,
+    )
+  }
+  setUniversalSkillEnabled(input: SetUniversalSkillEnabledInput, remoteRestricted = false) {
+    return this.transport.callUncertain(
+      { type: 'universal-skill.set-enabled.request', input, remoteRestricted },
+      'universal-skill.set-enabled.response',
+      ...SKILL_REPLY,
+    )
+  }
+  approveUniversalSkill(input: ApproveUniversalSkillInput, remoteRestricted = false) {
+    return this.transport.callUncertain(
+      { type: 'universal-skill.approve.request', input, remoteRestricted },
+      'universal-skill.approve.response',
+      ...SKILL_REPLY,
+    )
+  }
+  readSkillChangeProposal(input: ReadSkillChangeProposalInput, remoteRestricted = false) {
+    return this.transport.callResult(
+      { type: 'universal-skill-proposal.read.request', input, remoteRestricted },
+      'universal-skill-proposal.read.response',
+      SKILL_OPERATION_TIMEOUT_MS,
+      'Unexpected Skill proposal reply.',
+    )
+  }
+  resolveSkillChangeProposal(input: ResolveSkillChangeProposalInput, remoteRestricted = false) {
+    return this.transport.callUncertain(
+      { type: 'universal-skill-proposal.resolve.request', input, remoteRestricted },
+      'universal-skill-proposal.resolve.response',
+      SKILL_OPERATION_TIMEOUT_MS,
+      'Unexpected Skill proposal reply.',
+    )
+  }
+  deleteUniversalSkill(input: DeleteUniversalSkillInput, remoteRestricted = false) {
+    return this.transport.callUncertain(
+      { type: 'universal-skill.delete.request', input, remoteRestricted },
+      'universal-skill.delete.response',
+      ...SKILL_REPLY,
+    )
+  }
+  createBlankUniversalSkill(input: CreateBlankUniversalSkillInput, remoteRestricted = false) {
+    return this.transport.callUncertain(
+      { type: 'universal-skill.create-blank.request', input, remoteRestricted },
+      'universal-skill.create-blank.response',
+      ...SKILL_REPLY,
+    )
+  }
+  inspectRemoteSkillUrl(input: InspectRemoteSkillUrlInput, remoteRestricted = false) {
+    return this.transport.callResult(
+      { type: 'universal-skill-import.inspect-remote.request', input, remoteRestricted },
+      'universal-skill-import.inspect-remote.response',
+      ...SKILL_REPLY,
+    )
+  }
+  inspectLocalSkillDirectory(input: InspectLocalSkillDirectoryInput, remoteRestricted = false) {
+    return this.transport.callResult(
+      { type: 'universal-skill-import.inspect-local.request', input, remoteRestricted },
+      'universal-skill-import.inspect-local.response',
+      ...SKILL_REPLY,
+    )
+  }
+  readSkillImportReviewFile(input: ReadSkillImportReviewFileInput, remoteRestricted = false) {
+    return this.transport.callResult(
+      { type: 'universal-skill-import.read-file.request', input, remoteRestricted },
+      'universal-skill-import.read-file.response',
+      ...SKILL_REPLY,
+    )
+  }
+  installReviewedSkill(input: InstallReviewedSkillInput, remoteRestricted = false) {
+    return this.transport.callUncertain(
+      { type: 'universal-skill-import.install.request', input, remoteRestricted },
+      'universal-skill-import.install.response',
+      ...SKILL_REPLY,
+    )
+  }
+  discardSkillImportReview(input: DiscardSkillImportReviewInput, remoteRestricted = false) {
+    return this.transport.callUncertain(
+      { type: 'universal-skill-import.discard.request', input, remoteRestricted },
+      'universal-skill-import.discard.response',
+      ...SKILL_REPLY,
+    )
+  }
+  readSkillCatalog(input: SkillCatalogRead, remoteRestricted?: boolean) {
+    return this.transport.callResult(
+      {
+        type: 'skills.read.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'skills.page.response',
+      ...SKILL_REPLY,
+    )
+  }
+  readSkillDocument(input: SkillDocumentRead, remoteRestricted?: boolean, callerKey?: string) {
     return this.transport.callResult(
       {
         type: 'skill-document.read.request',
         input,
-        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+        callerKey,
+        remoteRestricted,
       },
       'skill-document.read.response',
-      SKILL_OPERATION_TIMEOUT_MS,
-      'Unexpected Skill document reply.',
+      ...SKILL_REPLY,
     )
   }
-  cancelSkillDocument(requestId: string): Promise<RpcResult<{ ready: true }>> {
+  cancelSkillDocument(requestId: string, callerKey?: string) {
     return this.transport.callResult(
-      { type: 'skill-document.cancel.request', input: { requestId } },
+      { type: 'skill-document.cancel.request', input: { requestId }, callerKey },
       'skill-document.cancel.response',
       12_000,
       'Unexpected Skill document cancellation.',
     )
   }
-  actOnCollaboration(input: CollaborationActionInput): Promise<RpcResult<ConversationPatch>> {
+  actOnCollaboration(input: CollaborationActionInput, remoteRestricted = false) {
     return this.transport.callPatch(
-      { type: 'collaboration.action.request', input },
+      { type: 'collaboration.action.request', input, remoteRestricted },
       COLLABORATION_ACTION_TIMEOUT_MS[input.action],
     )
   }
@@ -1511,11 +1664,15 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     )
   }
   sendConversationMessage(
-    input: ConversationSendInput,
-    ownerKey?: string,
+    ...[input, ownerKey, remoteRestricted]: SendArgs<ConversationSendInput>
   ): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
-      { type: 'conversation.send.request', input, ...(ownerKey ? { ownerKey } : {}) },
+      {
+        type: 'conversation.send.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+        ...(ownerKey ? { ownerKey } : {}),
+      },
       CONVERSATION_SEND_TIMEOUT_MS + (input.inputId ? CONVERSATION_SEND_BODY_READ_MS : 0),
     )
   }
@@ -1704,11 +1861,15 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
     )
   }
   syncSideChatToMain(
-    input: SideChatSyncMainInput,
-    ownerKey?: string,
+    ...[input, ownerKey, remoteRestricted]: SendArgs<SideChatSyncMainInput>
   ): Promise<RpcResult<SideChatSyncMainReceipt>> {
     return this.transport.callUncertain(
-      { type: 'side-chat.sync-main.request', input, ...(ownerKey ? { ownerKey } : {}) },
+      {
+        type: 'side-chat.sync-main.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+        ...(ownerKey ? { ownerKey } : {}),
+      },
       'side-chat.sync-main.response',
       CONVERSATION_SEND_TIMEOUT_MS,
       'Unexpected side chat sync response.',

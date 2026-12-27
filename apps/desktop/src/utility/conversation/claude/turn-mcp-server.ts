@@ -66,6 +66,17 @@ import {
   sourceFailureFacts,
   sourceToolFailure,
 } from '../frozen-source-reader'
+import {
+  isDelegatedSkillTurn,
+  hasPactSkillTools,
+  isSkillReviewTier,
+  invokePactSkillTool,
+  invokeSkillProposal,
+  hasPactSkillWriteTools,
+  pactSkillWriteToolCatalog,
+  pactSkillToolCatalog,
+  pactSkillInputs,
+} from '../pact-skills/skill-mcp'
 import { BoundedSourceReadQueue } from '../source-read-queue'
 import { resolveSourceToolResult, SourceResponseDrains } from '../source-tool-result'
 import { invokeTaskTool, taskToolCatalog } from '../task-control-mcp'
@@ -259,7 +270,13 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
     typeof stageValidatedDelegation === 'function'
   const allowSessionControlRead = Boolean(
     sessionControlReadAllowed &&
-    (isMainLeadRoot || isDirectSpecialist) &&
+    (isDelegatedSkillTurn(serverName, input.host?.sessionControl, input) ||
+      isMainLeadRoot ||
+      isDirectSpecialist ||
+      (!input.isSideChat &&
+        !input.delegationId &&
+        (input.subagentDepth ?? 0) === 0 &&
+        isSkillReviewTier(serverName, input.host?.sessionControl))) &&
     input.host?.sessionControl &&
     typeof consumeAdmittedSessionControlCall === 'function',
   )
@@ -700,7 +717,99 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
             ),
           ]
         : []),
-      ...(allowSessionControlRead
+      ...(isMainLeadRoot &&
+      allowSessionControlRead &&
+      hasPactSkillWriteTools(input.host?.sessionControl)
+        ? pactSkillWriteToolCatalog.map(({ name, description, annotations }) =>
+            tool(
+              name,
+              description,
+              pactSkillInputs[name].shape,
+              async (raw, extra) => {
+                const turn = currentInput()
+                const port = turn.host?.sessionControl
+                const callId = consumeAdmittedSessionControlCall?.(
+                  extractClaudeToolUseId(extra),
+                  name,
+                  raw,
+                )
+                if (
+                  isRetired() ||
+                  !leadRoot(turn) ||
+                  turn.isSideChat ||
+                  !callId ||
+                  !hasPactSkillWriteTools(port)
+                )
+                  return {
+                    isError: true,
+                    content: [
+                      {
+                        type: 'text' as const,
+                        text: 'Skill proposal was not admitted by the active Lead.',
+                      },
+                    ],
+                  }
+                const result = await invokeSkillProposal(
+                  port,
+                  name,
+                  raw,
+                  'claude:' + callId,
+                  mergeSessionControlSignal(extra),
+                )
+                return {
+                  isError: !result.ok,
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                }
+              },
+              { alwaysLoad: true, annotations },
+            ),
+          )
+        : []),
+      ...((allowSessionControlRead || allowSessionControlReadParent) &&
+      hasPactSkillTools(input.host?.sessionControl)
+        ? pactSkillToolCatalog.map(({ name, description, annotations }) =>
+            tool(
+              name,
+              description,
+              pactSkillInputs[name].shape,
+              async (raw, extra) => {
+                const port = currentInput().host?.sessionControl
+                const denied = () => ({
+                  isError: true,
+                  content: [
+                    {
+                      type: 'text' as const,
+                      text: JSON.stringify({
+                        ok: false,
+                        code: 'unauthorized_caller',
+                        message: `This ${name} call was not admitted by the active root turn.`,
+                      }),
+                    },
+                  ],
+                })
+                if (
+                  isRetired() ||
+                  !hasPactSkillTools(port) ||
+                  !consumeAdmittedSessionControlCall?.(extractClaudeToolUseId(extra), name, raw)
+                )
+                  return denied()
+                const result = await invokePactSkillTool(
+                  port,
+                  name,
+                  raw,
+                  mergeSessionControlSignal(extra),
+                )
+                if (isRetired() || port !== currentInput().host?.sessionControl) return denied()
+                return {
+                  isError: !result.ok,
+                  content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                }
+              },
+              { alwaysLoad: true, annotations },
+            ),
+          )
+        : []),
+      ...(allowSessionControlRead && !input.host?.sessionControl?.skillsOnly
         ? [
             tool(
               'list_sessions',

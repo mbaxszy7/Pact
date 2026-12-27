@@ -1,6 +1,8 @@
 import {
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
   MAX_READ_ONLY_DELEGATIONS_PER_TURN,
+  PACT_SKILL_WRITE_TOOL_NAMES,
+  PACT_SKILL_READ_TOOL_NAMES,
   type DelegationStageRejectionReason,
 } from '@pact/contracts'
 
@@ -39,8 +41,8 @@ import {
   type CanonicalProgressToken,
   type CompactArgsFingerprint,
 } from './types'
-
 const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
+  ...PACT_SKILL_READ_TOOL_NAMES,
   'read_collaboration_source',
   'list_active_tasks',
   'list_task_results',
@@ -54,6 +56,7 @@ const IMMEDIATE_READ_MCP_TOOLS = new Set<string>([
 ])
 
 const SESSION_CONTROL_WRITE_MCP_TOOLS = new Set<string>([
+  ...PACT_SKILL_WRITE_TOOL_NAMES,
   'cancel_task',
   'enter_worktree',
   'exit_worktree',

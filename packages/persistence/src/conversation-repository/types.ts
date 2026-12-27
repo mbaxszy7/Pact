@@ -18,7 +18,7 @@ import {
   type ConversationMessageRoute,
   type ConversationPatch,
   type DelegationDeliveryMode,
-  type FrozenSkillInvocation,
+  type PersistedSkillInvocation,
   type HandoffCrossSessionOrigin,
   type NativeBackgroundReport,
   type NormalizedAgentEvent,
@@ -28,7 +28,7 @@ import {
   type RolePersistence,
   type SessionRole,
   type RuntimeAgentId,
-  type SkillSelection,
+  type ComposerSkillSelection,
   type TerminalAttachmentSnapshot,
   type TurnWriteAccess,
   type UserInformationDeclaration,
@@ -364,8 +364,9 @@ export interface BeginRunInput {
   expectedCollaborationRevision?: number | undefined
   sessionId: string
   clientMessageId: string
-  skills?: SkillSelection[] | undefined
-  skillInvocation?: FrozenSkillInvocation | undefined
+  skills?: ComposerSkillSelection[] | undefined
+  remoteRestricted?: boolean | undefined
+  skillInvocation?: PersistedSkillInvocation | undefined
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
   leadHandoffRunId?: string | undefined
@@ -468,6 +469,7 @@ export interface PatchInput {
   activities?: ConversationActivityChange[]
   activityStates?: ConversationPatch['activityStates']
   comments?: ConversationPatch['comments']
+  skillChangeProposals?: ConversationPatch['skillChangeProposals']
   sessionControlActions?: ConversationPatch['sessionControlActions']
   terminalPreStartDelegations?: ConversationPatch['terminalPreStartDelegations']
   fanoutBatchId?: string | undefined

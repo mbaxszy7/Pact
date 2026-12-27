@@ -84,7 +84,7 @@ Forward execution preserves native tools and user permissions. Recorded Changes 
 - Retain original sources and user decisions rather than relying on transcript summaries.
 - A settled answer is not automatically an accepted plan, handled later input or verified code change.
 - Implementation and review reports state confirmed checks with their evidence and label unknown results Unverified in the user's language. Author-reported results remain distinct from independent checks; existing reports carry these limits without a separate execution-proof system.
-- Keep native capabilities and credentials inside their provider boundaries.
+- Keep native capabilities and credentials inside their provider boundaries; share open-standard Universal Skills (`SKILL.md` / `.agents/skills/`) across all enabled Agent CLIs through Pact-owned storage and read-only/confirmed MCP tools without modifying native CLI global directories.
 - Preserve drafts, recoverable facts and unknown outcomes through failure/restart; never fabricate success to simplify a screen.
 - Bound UI work and disclose more progressively without silently hiding required opinions or user input.
 

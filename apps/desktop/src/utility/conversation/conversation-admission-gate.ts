@@ -2054,6 +2054,11 @@ export class ConversationAdmissionGate {
     )
   }
 
+  hasActiveWorkspaceWrites(projectId?: string): boolean {
+    const owner = this.core.workspaceChanges ?? this.core.pactSkills?.workspaceChanges
+    return owner?.hasActiveWriteOps(projectId) ?? false
+  }
+
   /** Presentation only: use real app-wide owners, never the truncated tray groups. */
   canPresentUpdateNotice(): boolean {
     if (
@@ -2073,7 +2078,10 @@ export class ConversationAdmissionGate {
       this.core.nativeForks.size ||
       this.core.titleEnrichments.size ||
       this.core.nativeTitleSyncs.size ||
+      this.core.universalDiscovery ||
+      this.core.skillDocumentOwner?.sessionId ||
       this.core.skillDiscoveries.size ||
+      this.hasActiveWorkspaceWrites() ||
       this.core.workspaceChanges?.pendingSessionIds().length
     ) {
       return false

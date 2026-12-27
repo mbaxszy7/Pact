@@ -25,6 +25,7 @@ import {
   isPersistentTurnNotSupersededSql,
   refreshNativeSessionMetadata,
 } from '../native-presence-metadata.js'
+import { readPinnedSkills, pinnedSkillsJson } from '../pinned-skills.js'
 import {
   agentRuns,
   collaborationInputs,
@@ -77,6 +78,7 @@ export function buildSessionSettingsRevisionValues(
     leadSpeed: settings.lead.speed ?? 'native',
     leadCapability: settings.lead.capability ?? 'write',
     leadInstructions: (settings.lead.instructions ?? '').trim(),
+    pinnedSkillsJson: pinnedSkillsJson(settings.lead.pinnedSkills),
     leadPermissionMode:
       settings.lead.permissionMode ?? defaultLeadPermissionMode(settings.lead.agentId),
     runningMessagePolicy: 'next_round',
@@ -666,6 +668,9 @@ function saveSessionSettingsInternal(
           : (next.lead.speed ?? currentSettingsRow.leadSpeed ?? 'native'),
         capability: nextLeadCapability,
         instructions: nextLeadInstructions,
+        pinnedSkills:
+          next.lead.pinnedSkills ??
+          readPinnedSkills(currentSettingsRow.pinnedSkillsJson).pinnedSkills,
         permissionMode: nextLeadPermissionMode,
       },
       updatedAt,

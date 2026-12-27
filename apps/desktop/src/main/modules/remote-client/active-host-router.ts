@@ -117,6 +117,19 @@ function skewConflict(): RpcResult<never> {
 }
 
 const UNSUPPORTED_REMOTELY_METHODS = new Set<string>([
+  'setUniversalSkillEnabled',
+  'approveUniversalSkill',
+  'readSkillChangeProposal',
+  'resolveSkillChangeProposal',
+  'deleteUniversalSkill',
+  'createBlankUniversalSkill',
+  'inspectRemoteSkillUrl',
+  'inspectLocalSkillDirectory',
+  'readSkillImportReviewFile',
+  'installReviewedSkill',
+  'discardSkillImportReview',
+  'pickAndInspectLocalSkillDirectory',
+  'openGlobalSkillsFolder',
   'addProjectDirectory',
   'updateRuntimeExecutablePath',
   'setRuntimeAgentEnabled',
@@ -215,6 +228,8 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
   respondNativePermission: { rpc: 'native-permission.respond.request', wrapInput: true },
   saveCommentDraft: { rpc: 'comment-draft.save.request', wrapInput: true },
   removeCommentDraft: { rpc: 'comment-draft.remove.request', wrapInput: true },
+  listUniversalSkills: { rpc: 'universal-skills.list.request', wrapInput: true },
+  readUniversalSkillPreview: { rpc: 'universal-skill-preview.read.request', wrapInput: true },
   readSkillCatalog: { rpc: 'skills.read.request', wrapInput: true },
   readSkillDocument: { rpc: 'skill-document.read.request', wrapInput: true },
   createSideChat: { rpc: 'side-chat.create.request', wrapInput: true },
@@ -282,6 +297,7 @@ export const REMOTE_WORKSPACE_RPC_METHODS: Readonly<
 const WORKSPACE_TRANSIENT_RPC_KEYS = new Set<string>([
   'writeConversationInput',
   'claimTerminalControl',
+  'readUniversalSkillPreview',
   'readSkillDocument',
   'refreshProviderUsage',
 ])

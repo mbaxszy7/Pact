@@ -30,10 +30,12 @@ import {
   useActivePairCatalogs,
   type EditingRoleTarget,
 } from '../settings/session/SessionSettingsFields'
+import { ProjectSkillsCard } from '../settings/skills/ProjectSkillsCard'
 
 interface ProjectDefaultsViewProps {
   project: Project
   targetHostKey?: string | undefined
+  isRemoteActive?: boolean | undefined
   editorState?: ProjectSessionDefaultsEditorState | undefined
   runtimePreparation?: RuntimePreparation | undefined
   loading: boolean
@@ -70,6 +72,7 @@ function formatModelLabel(
 export function ProjectDefaultsView({
   project,
   targetHostKey,
+  isRemoteActive = false,
   editorState,
   runtimePreparation,
   loading,
@@ -309,6 +312,14 @@ export function ProjectDefaultsView({
                 </div>
               </section>
 
+              <ProjectSkillsCard
+                projectId={project.id}
+                targetHostKey={targetHostKey}
+                readOnly={
+                  (targetHostKey !== undefined && targetHostKey !== 'local') || isRemoteActive
+                }
+              />
+
               {mode === 'inherit' ? (
                 <section
                   className="mb-section overflow-hidden rounded-card border border-border bg-surface-muted text-caption"
@@ -376,6 +387,10 @@ export function ProjectDefaultsView({
                     settings={settings}
                     modelCatalogs={mergedCatalogs}
                     agentAvailability={agentAvailability}
+                    skillOwner={{
+                      projectId: project.id,
+                      ...(targetHostKey ? { targetHostKey } : {}),
+                    }}
                     disabled={busy}
                     refreshing={loading || pairCatalogLoading}
                     showRefresh

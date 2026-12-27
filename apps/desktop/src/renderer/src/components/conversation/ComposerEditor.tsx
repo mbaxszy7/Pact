@@ -11,7 +11,11 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 
-import { agentDisplayName, skillSelectionsSchema, type SkillSelection } from '@pact/contracts'
+import {
+  agentDisplayName,
+  composerSkillSelectionsSchema,
+  type ComposerSkillSelection,
+} from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { usePactScrollbars } from '../ui/ScrollArea'
@@ -64,8 +68,8 @@ interface HistoryEntry {
   start: number
   deleted: string
   inserted: string
-  beforeSkills?: SkillSelection[]
-  afterSkills?: SkillSelection[]
+  beforeSkills?: ComposerSkillSelection[]
+  afterSkills?: ComposerSkillSelection[]
   beforeMention: ComposerDocument['mention']
   afterMention: ComposerDocument['mention']
   beforeRoute: ComposerDocument['route']
@@ -115,7 +119,7 @@ export function ComposerEditor({
   onCursor: (cursor: number) => void
   onKeyDown: (event: KeyboardEvent) => void
   onImages?: ((files: readonly File[]) => void) | undefined
-  onSkillOpen: (skill: SkillSelection) => void
+  onSkillOpen: (skill: ComposerSkillSelection) => void
   onFileMentionOpen?: ((path: string) => void) | undefined
   onNotice: (message: string) => void
   editorRef: Ref<ComposerEditorHandle>
@@ -399,9 +403,11 @@ export function ComposerEditor({
           const identity =
             'agentId' in token
               ? token.id
-              : token.kind === 'file'
-                ? `file:${token.path}`
-                : `pact:${token.name}`
+              : 'origin' in token
+                ? `universal:${token.scope}:${token.name}:${token.id}`
+                : token.kind === 'file'
+                  ? `file:${token.path}`
+                  : `pact:${token.name}`
           const number = occurrences.get(identity) ?? 0
           occurrences.set(identity, number + 1)
           const key = `${identity}:${number}`
@@ -546,7 +552,7 @@ export function ComposerEditor({
       const projectedRange = options?.preserveExternalFocus && !hostFocused ? undefined : range
       const fallbackRange =
         options?.preserveExternalFocus && !hostFocused ? undefined : lastRange.current
-      if (!skillSelectionsSchema.safeParse(next.skills).success) {
+      if (!composerSkillSelectionsSchema.safeParse(next.skills).success) {
         if (!options?.rethrowCapacity) {
           notifyEditingFailure(callbacks.current.t('conversation.composer.exceeds_capacity'))
         }
@@ -603,7 +609,7 @@ export function ComposerEditor({
     [project, remember, notifyEditingFailure],
   )
   const replace = useCallback(
-    (range: ComposerRange, text: string, skills: SkillSelection[] = []): void => {
+    (range: ComposerRange, text: string, skills: ComposerSkillSelection[] = []): void => {
       const expandedRange = wholeComposerAtoms(
         model.current,
         range,
@@ -708,7 +714,7 @@ export function ComposerEditor({
         assertComposerEditLengths(initial.text.length, chars)
         pieces.push(piece)
       }
-      const skills: SkillSelection[] = []
+      const skills: ComposerSkillSelection[] = []
       const visit = (node: Node): void => {
         if (++nodes > 10_000) throw new Error('Composer markup capacity exceeded')
         const marker = ownedMarkers.current.get(node)
@@ -720,7 +726,7 @@ export function ComposerEditor({
         if (skill) {
           const start = chars
           appendText('kind' in skill && skill.kind === 'file' ? `@${skill.path}` : `/${skill.name}`)
-          if ('agentId' in skill) skills.push({ ...skill, start, end: chars })
+          if ('agentId' in skill || 'origin' in skill) skills.push({ ...skill, start, end: chars })
           return
         }
         if (node instanceof Text) appendText(node.data)
@@ -1021,7 +1027,9 @@ export function ComposerEditor({
           ].toSorted((a, b) => a.start - b.start)
           repaint ||=
             JSON.stringify(
-              [...ownedAtoms.current.values()].filter((atom) => !('agentId' in atom)),
+              [...ownedAtoms.current.values()].filter(
+                (atom) => !('agentId' in atom) && !('origin' in atom),
+              ),
             ) !== JSON.stringify(expectedNonSkillAtoms)
           try {
             const index = indexComposerLists(edited.document.text)
@@ -1087,7 +1095,7 @@ export function ComposerEditor({
         const skill = ownedAtoms.current.get(target)!
         const start = offsetAt(target, 0, 'start')
         const current =
-          'agentId' in skill
+          'agentId' in skill || 'origin' in skill
             ? model.current.skills.find(
                 (entry) =>
                   entry.id === skill.id && entry.name === skill.name && entry.start === start,
@@ -1196,7 +1204,7 @@ export function ComposerEditor({
       }
       event.preventDefault()
       const text = event.clipboardData?.getData('text/plain') ?? ''
-      let skills: SkillSelection[] = []
+      let skills: ComposerSkillSelection[] = []
       try {
         const modern = event.clipboardData?.getData(CLIPBOARD_V2_TYPE) ?? ''
         const raw = modern || (event.clipboardData?.getData(CLIPBOARD_TYPE) ?? '')
@@ -1215,7 +1223,7 @@ export function ComposerEditor({
                 Reflect.get(fragment, 'digest') === composerClipboardDigest(text)
               : Reflect.get(fragment, 'version') === 1 && Reflect.get(fragment, 'text') === text)
           ) {
-            const parsed = skillSelectionsSchema.safeParse(Reflect.get(fragment, 'skills'))
+            const parsed = composerSkillSelectionsSchema.safeParse(Reflect.get(fragment, 'skills'))
             if (
               parsed.success &&
               parsed.data.every((entry) => text.slice(entry.start, entry.end) === `/${entry.name}`)
@@ -1346,6 +1354,30 @@ export function ComposerEditor({
               <BookOpen
                 aria-hidden="true"
                 className="size-3.5 shrink-0 self-center"
+                strokeWidth={1.75}
+              />
+              <span className="min-w-0 break-all">{atom.token.name}</span>
+            </button>
+          ) : 'origin' in atom.token ? (
+            <button
+              type="button"
+              contentEditable={false}
+              data-pact-universal-skill-chip={atom.token.name}
+              className="mx-0.5 inline-flex max-w-full cursor-pointer items-baseline gap-1.5 rounded-control border border-focus/35 bg-accent-soft px-2 py-0.5 align-baseline text-caption font-medium leading-normal text-primary hover:border-focus focus-visible:outline-2 focus-visible:outline-focus"
+              aria-label={t('conversation.composer.open_universal_skill_aria', {
+                name: atom.token.name,
+              })}
+              title={t('conversation.composer.open_universal_skill_title', {
+                name: atom.token.name,
+              })}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                if ('origin' in atom.token) callbacks.current.onSkillOpen(atom.token)
+              }}
+            >
+              <BookOpen
+                aria-hidden="true"
+                className="size-3.5 shrink-0 self-center text-focus"
                 strokeWidth={1.75}
               />
               <span className="min-w-0 break-all">{atom.token.name}</span>

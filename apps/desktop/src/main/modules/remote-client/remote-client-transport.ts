@@ -41,6 +41,8 @@ import {
   remoteRelayVersionMismatch,
   remoteVersionMismatch,
   REMOTE_RPC_TIMEOUT_MS,
+  listUniversalSkillsResultSchema,
+  universalSkillDocumentSchema,
   remoteEncryptedAppMessageSchema,
   remoteProjectImageWireSchema,
   remoteRelayServerMessageSchema,
@@ -134,6 +136,8 @@ export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> =
   'working-tree-diff.file-read.request',
   'workspace-changes.read.request',
   'workspace-changes.file-read.request',
+  'universal-skills.list.request',
+  'universal-skill-preview.read.request',
   'skill-document.read.request',
   'runtime-preparation.get.request',
 ])
@@ -337,6 +341,18 @@ const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValida
   'conversation.get.request': conversationPageSchema,
   'session-settings.get.request': sessionSettingsEditorStateSchema,
   'session-lead-model.save.request': sessionCatalogChangeSchema,
+  'universal-skills.list.request': listUniversalSkillsResultSchema.refine(({ skills }) =>
+    skills.every(
+      (s) =>
+        s.scope === 'project' &&
+        s.approved &&
+        s.overridesGlobal === undefined &&
+        s.shadowedByProject === undefined,
+    ),
+  ),
+  'universal-skill-preview.read.request': universalSkillDocumentSchema.refine(
+    (doc) => doc.scope === 'project' && doc.approved,
+  ),
   ...SIDEBAR_RESPONSE_VALIDATORS,
   'terminal.capabilities.request': remoteTerminalCapabilitiesSchema,
   'terminal.list.request': terminalListResultSchema,

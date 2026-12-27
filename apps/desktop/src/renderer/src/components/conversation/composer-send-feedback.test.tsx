@@ -164,6 +164,7 @@ function makeComposerProps(
       query: undefined,
       options: [],
       pactOptions: [],
+      universalOptions: [],
       visibleOptions: [],
       agents: [],
       pages: {},

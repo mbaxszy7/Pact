@@ -470,7 +470,31 @@ export interface RunTaskControlPort {
   ): import('@pact/contracts').CancelTaskResult
 }
 
-export interface RunSessionControlPort {
+export type ProposeSkillChange = (
+  input: unknown,
+  options: { readonly nativeCallId: string; readonly signal?: AbortSignal | undefined },
+) => Promise<import('@pact/contracts').SkillChangeProposalToolResult | SessionControlToolError>
+export interface RunPactSkillPort {
+  readonly canProposeSkillChange?: boolean
+  readonly savePactSkill?: ProposeSkillChange
+  readonly deletePactSkill?: ProposeSkillChange
+
+  readonly listPactSkills: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<import('@pact/contracts').ListPactSkillsToolResult | SessionControlToolError>
+  readonly readPactSkill: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<import('@pact/contracts').ReadPactSkillToolResult | SessionControlToolError>
+  readonly checkPactSkill: (
+    input: unknown,
+    signal?: AbortSignal,
+  ) => Promise<import('@pact/contracts').CheckPactSkillToolResult | SessionControlToolError>
+}
+export interface RunSessionControlPort extends Partial<RunPactSkillPort> {
+  /** Independent direct readers have no session history or management grant. */
+  readonly skillsOnly?: true
   readonly canEnterWorktree?: boolean | undefined
   readonly enterWorktree?:
     | ((

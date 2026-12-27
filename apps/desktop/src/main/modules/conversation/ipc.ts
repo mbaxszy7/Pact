@@ -1,5 +1,7 @@
-import { BrowserWindow, ipcMain, dialog, type WebContents } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog, type WebContents } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { lstat, mkdir, realpath } from 'node:fs/promises'
+import { join, relative } from 'node:path'
 
 import type { RpcResult, SupportedUiLocale } from '@pact/contracts'
 
@@ -13,6 +15,19 @@ import {
   imageWriteInputSchema,
   imageReadInputSchema,
   imageChooseInputSchema,
+  listUniversalSkillsInputSchema,
+  readUniversalSkillPreviewInputSchema,
+  setUniversalSkillEnabledInputSchema,
+  approveUniversalSkillInputSchema,
+  readSkillChangeProposalInputSchema,
+  resolveSkillChangeProposalInputSchema,
+  deleteUniversalSkillInputSchema,
+  createBlankUniversalSkillInputSchema,
+  inspectRemoteSkillUrlInputSchema,
+  pickAndInspectLocalSkillDirectoryInputSchema,
+  readSkillImportReviewFileInputSchema,
+  installReviewedSkillInputSchema,
+  discardSkillImportReviewInputSchema,
   skillCatalogReadSchema,
   skillDocumentReadSchema,
 } from '@pact/contracts'
@@ -51,6 +66,8 @@ import { createNativeTranslator } from '@pact/i18n/native'
 import type { RendererTrust } from '../../renderer-trust'
 import type { UtilityProcessClient } from '../../utility-process/client'
 
+import { overlapsNativeSkills } from '../../../utility/conversation/pact-skills/native-roots'
+
 export type ConversationIpcRegistration = (() => void) & {
   isSessionVisible: (sessionId: string) => boolean
   subscribeVisibilityChanges: (listener: () => void) => () => void
@@ -63,6 +80,7 @@ export function registerConversationIpcHandlers(
   utilityClient: UtilityProcessClient,
   getLocale: () => SupportedUiLocale = () => 'en',
   routing?: {
+    readonly skillDataDir?: string | undefined
     readonly localUtilityClient?: UtilityProcessClient | undefined
     readonly isRemoteActive?: (() => boolean) | undefined
     readonly getRemoteSyncEpoch?: (() => string | undefined) | undefined
@@ -147,6 +165,156 @@ export function registerConversationIpcHandlers(
           ok: false,
           error: { code: 'VALIDATION', message: 'Choose a valid input part and window.' },
         }
+  })
+  const localOnly = {
+    ok: false,
+    error: { code: 'PERMISSION_DENIED', message: 'Skill management requires the local host.' },
+  } as const
+  const invalidSkill = {
+    ok: false,
+    error: { code: 'VALIDATION', message: 'Invalid Skill input.' },
+  } as const
+  ipcMain.handle(IPC_CHANNELS.universalSkillsList, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = listUniversalSkillsInputSchema.safeParse(raw)
+    return input.success ? utilityClient.listUniversalSkills(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillPreviewRead, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = readUniversalSkillPreviewInputSchema.safeParse(raw)
+    return input.success ? utilityClient.readUniversalSkillPreview(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillSetEnabled, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = setUniversalSkillEnabledInputSchema.safeParse(raw)
+    return input.success ? utilityClient.setUniversalSkillEnabled(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillApprove, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = approveUniversalSkillInputSchema.safeParse(raw)
+    return input.success ? utilityClient.approveUniversalSkill(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillProposalRead, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = readSkillChangeProposalInputSchema.safeParse(raw)
+    return input.success ? utilityClient.readSkillChangeProposal(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillProposalResolve, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = resolveSkillChangeProposalInputSchema.safeParse(raw)
+    return input.success ? utilityClient.resolveSkillChangeProposal(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillDelete, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = deleteUniversalSkillInputSchema.safeParse(raw)
+    return input.success ? utilityClient.deleteUniversalSkill(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillCreateBlank, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = createBlankUniversalSkillInputSchema.safeParse(raw)
+    return input.success ? utilityClient.createBlankUniversalSkill(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillImportReadFile, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = readSkillImportReviewFileInputSchema.safeParse(raw)
+    return input.success ? utilityClient.readSkillImportReviewFile(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillImportInstall, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = installReviewedSkillInputSchema.safeParse(raw)
+    return input.success ? utilityClient.installReviewedSkill(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillImportDiscard, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = discardSkillImportReviewInputSchema.safeParse(raw)
+    return input.success ? utilityClient.discardSkillImportReview(input.data) : invalidSkill
+  })
+  ipcMain.handle(IPC_CHANNELS.universalSkillImportInspectRemote, (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = inspectRemoteSkillUrlInputSchema.safeParse(raw)
+    return input.success ? utilityClient.inspectRemoteSkillUrl(input.data) : invalidSkill
+  })
+  let picking = false
+  ipcMain.handle(IPC_CHANNELS.universalSkillImportPickLocal, async (event, raw: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    const input = pickAndInspectLocalSkillDirectoryInputSchema.safeParse(raw)
+    const window = BrowserWindow.fromWebContents(event.sender)
+    if (!input.success || !window) return invalidSkill
+    if (picking)
+      return { ok: false, error: { code: 'CONFLICT', message: 'A folder picker is already open.' } }
+    picking = true
+    try {
+      const { t } = createNativeTranslator(getLocale())
+      const result = await dialog.showOpenDialog(window, {
+        title: t('native.dialog.choose_skill_folder.title'),
+        buttonLabel: t('native.dialog.choose_skill_folder.button'),
+        properties: ['openDirectory'],
+      })
+      if (result.canceled) return { ok: true, value: { canceled: true } }
+      trust.assertTrustedMainFrame(event)
+      if (routing?.isRemoteActive?.()) return localOnly
+      const directoryPath = result.filePaths[0]
+      if (!directoryPath) return invalidSkill
+      return await utilityClient.inspectLocalSkillDirectory({ ...input.data, directoryPath })
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Could not inspect the selected Skill folder.' },
+      }
+    } finally {
+      picking = false
+    }
+  })
+  let opening = false
+  ipcMain.handle(IPC_CHANNELS.globalSkillsFolderOpen, async (event) => {
+    trust.assertTrustedMainFrame(event)
+    if (routing?.isRemoteActive?.()) return localOnly
+    if (opening)
+      return {
+        ok: false,
+        error: { code: 'CONFLICT', message: 'The Skills folder is already opening.' },
+      }
+    opening = true
+    try {
+      const data = routing?.skillDataDir ?? app.getPath('userData')
+      if (!(await lstat(data)).isDirectory()) return localOnly
+      if (await overlapsNativeSkills(join(data, 'skills'))) return localOnly
+      const root = join(await realpath(data), 'skills')
+      if (routing?.isRemoteActive?.()) return localOnly
+      try {
+        await mkdir(root, { mode: 0o700 })
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
+      }
+      if (
+        !(await lstat(root)).isDirectory() ||
+        relative(root, await realpath(root)) !== '' ||
+        (await overlapsNativeSkills(root)) ||
+        routing?.isRemoteActive?.()
+      )
+        return localOnly
+      trust.assertTrustedMainFrame(event)
+      if (await shell.openPath(root)) throw new Error('Skill folder unavailable.')
+      return { ok: true, value: { opened: true } }
+    } catch {
+      return {
+        ok: false,
+        error: { code: 'INTERNAL', message: 'Could not open the Skills folder.' },
+      }
+    } finally {
+      opening = false
+    }
   })
   ipcMain.handle(IPC_CHANNELS.skillDocumentRead, (event, input: unknown) => {
     trust.assertTrustedMainFrame(event)
@@ -763,6 +931,7 @@ export function registerConversationIpcHandlers(
       const interested = Boolean(entry?.sessionIds.includes(patch.sessionId) && entry.visible())
       if (progress && !interested) continue
       const strippedProjection =
+        payload.skillChangeProposals !== undefined ||
         Boolean(payload.sessionControlActions?.length) ||
         payload.queue !== undefined ||
         Boolean(payload.delegations?.length) ||
@@ -861,6 +1030,20 @@ export function registerConversationIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.conversationInterest)
     ipcMain.removeHandler(IPC_CHANNELS.sessionFork)
     ipcMain.removeHandler(IPC_CHANNELS.skillCatalogCancel)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillsList)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillPreviewRead)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillSetEnabled)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillApprove)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillProposalRead)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillProposalResolve)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillDelete)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillCreateBlank)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillImportInspectRemote)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillImportPickLocal)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillImportReadFile)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillImportInstall)
+    ipcMain.removeHandler(IPC_CHANNELS.universalSkillImportDiscard)
+    ipcMain.removeHandler(IPC_CHANNELS.globalSkillsFolderOpen)
     ipcMain.removeHandler(IPC_CHANNELS.skillCatalogRead)
     ipcMain.removeHandler(IPC_CHANNELS.skillDocumentRead)
     ipcMain.removeHandler(IPC_CHANNELS.skillDocumentCancel)

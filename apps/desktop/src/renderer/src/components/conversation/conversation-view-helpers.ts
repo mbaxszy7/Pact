@@ -12,7 +12,7 @@ import type {
   RuntimeAgentId,
   SessionRole,
   SessionSettings,
-  SkillSelection,
+  ComposerSkillSelection,
   SupportedUiLocale,
 } from '@pact/contracts'
 import type { I18nRuntime } from '@pact/i18n'
@@ -50,10 +50,10 @@ import {
   resolveComposerRoute,
 } from './composer-document'
 
-export const EMPTY_SKILLS: SkillSelection[] = []
+export const EMPTY_SKILLS: ComposerSkillSelection[] = []
 export const EMPTY_IMAGES: readonly DraftImage[] = []
 export const EMPTY_COMMENTS: AnchoredComment[] = []
-export const ignoreSkillChanges = (_value: SkillSelection[]): void => undefined
+export const ignoreSkillChanges = (_value: ComposerSkillSelection[]): void => undefined
 
 export const TRANSCRIPT_OVERSCAN = 4
 const SLOW_LOAD_INDICATOR_DELAY_MS = 180

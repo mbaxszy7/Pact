@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from 'node:util'
 
 import {
   agentDisplayName,
+  nativeInvocationPart,
+  persistedSkillInvocationSchema,
   BUILTIN_ADVISOR_ROLE_ID,
   canAutoDispatchWhenQueueDisabled,
   clampCrossSessionPermissionMode,
@@ -89,7 +91,12 @@ import {
   supersedeUnstartedWriteDelegationsForUserInputTx,
   verifiedSupersededDelegationsTx,
 } from './delegation-user-input.js'
-import { CONTEXT_CARRYOVER_MARKER, storedReceivedMetadata, toMessageRoute } from './helpers.js'
+import {
+  assertQueuedUniversalSkills,
+  CONTEXT_CARRYOVER_MARKER,
+  storedReceivedMetadata,
+  toMessageRoute,
+} from './helpers.js'
 import { IncrementalTriageQueries } from './incremental-triage-queries.js'
 import { resolvePersistentRoleId } from './native-control-queries.js'
 import { supersedeUnconfirmedNativeRebuildsTx } from './native-rebuild-queries.js'
@@ -136,6 +143,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         .get()
     : undefined
   const receivedMeta = receipt ? storedReceivedMetadata(receipt.json) : undefined
+  if (receivedMeta) assertQueuedUniversalSkills(receivedMeta, input.skillInvocation)
   const effectiveOriginSideChat = input.originSideChat
     ? originSideChatSchema.parse(input.originSideChat)
     : receivedMeta?.originSideChat
@@ -325,6 +333,7 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         )
       }
       for (const skill of input.skills ?? []) {
+        if (!('agentId' in skill)) continue
         if (!configuredAgents.has(skill.agentId)) {
           throw new RunOperationConflictError(
             `Skill /${skill.name} belongs to ${agentDisplayName(skill.agentId)}, which is not an active Agent in this Session.`,
@@ -332,13 +341,13 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         }
       }
       for (const selection of input.skillInvocation?.selections ?? []) {
-        if (!configuredAgents.has(selection.agentId)) {
+        if ('agentId' in selection && !configuredAgents.has(selection.agentId)) {
           throw new RunOperationConflictError(
             `Skill /${selection.name} belongs to ${agentDisplayName(selection.agentId)}, which is not an active Agent in this Session.`,
           )
         }
       }
-      for (const binding of input.skillInvocation?.bindings ?? []) {
+      for (const binding of nativeInvocationPart(input.skillInvocation)?.bindings ?? []) {
         if (!configuredAgents.has(binding.agentId)) {
           throw new RunOperationConflictError(
             `Skill /${binding.name} belongs to ${agentDisplayName(binding.agentId)}, which is not an active Agent in this Session.`,
@@ -875,7 +884,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         role: 'user',
         routeKind: route.type,
         routeAgentsJson: JSON.stringify(routeAgents),
-        skillInvocationJson: input.skillInvocation ? JSON.stringify(input.skillInvocation) : null,
+        skillInvocationJson: input.skillInvocation
+          ? JSON.stringify(persistedSkillInvocationSchema.parse(input.skillInvocation))
+          : null,
         routePendingAgentId: route.type === 'all' ? route.secondAgentId : null,
         sourceMessageId: input.sourceMessageId ?? null,
         originSideChatJson: effectiveOriginSideChat
@@ -1460,6 +1471,9 @@ export function beginRun(repo: ConversationRepositoryHost, input: BeginRunInput)
         route,
         ...(images.length ? { images } : {}),
         sourceMessageId: input.sourceMessageId ?? null,
+        ...(input.remoteRestricted || receivedMeta?.remoteRestricted
+          ? { remoteRestricted: true }
+          : {}),
         comments: [],
         freezeDrafts,
         inputBatchRef: batch,

@@ -21,7 +21,8 @@ import type { ConversationImage } from '@pact/contracts/images'
 
 import {
   agentDisplayName,
-  frozenSkillInvocationSchema,
+  persistedSkillInvocationSchema,
+  frozenUniversalSkillInvocationSchema,
   LEAD_ROLE_ID,
   MAX_NATIVE_CONTEXT_PATCH_ITEMS,
   NATIVE_PERMISSION_REQUESTS,
@@ -1098,7 +1099,7 @@ export function readReturnedInput(
     route: record.route,
     ...(offset === 0 && verified?.images.length ? { images: verified.images } : {}),
     ...(offset === 0 && message.skills
-      ? { skills: frozenSkillInvocationSchema.parse(JSON.parse(message.skills)).selections }
+      ? { skills: persistedSkillInvocationSchema.parse(JSON.parse(message.skills)).selections }
       : {}),
     ...(offset === 0 ? toTerminalAttachments(message) : {}),
     ...(offset === 0 ? toConversationAttachments(message) : {}),
@@ -2228,6 +2229,7 @@ export async function* nativeContextRebuildSource(
         state: conversationMessages.state,
         contentRevision: conversationMessages.contentRevision,
         contentChars: sql<number>`length(${conversationMessages.content})`,
+        hasSkills: sql<number>`${conversationMessages.skillInvocationJson} IS NOT NULL`,
         terminalAttachmentsJson: conversationMessages.terminalAttachmentsJson,
         conversationAttachmentsJson: conversationMessages.conversationAttachmentsJson,
       })
@@ -2270,6 +2272,29 @@ export async function* nativeContextRebuildSource(
         suffix = repo.collaborationContextSuffix(row.id)
       } else {
         const userSuffixParts: string[] = []
+        if (row.hasSkills) {
+          // Read one bounded body set at a time. Never copy native paths or the
+          // potentially much larger duplicated arguments into rebuild history.
+          const saved = repo.database
+            .select({
+              entries: sql<
+                string | null
+              >`coalesce(json_extract(${conversationMessages.skillInvocationJson},'$.entries'),json_extract(${conversationMessages.skillInvocationJson},'$.universalSkillInvocation.entries'))`,
+            })
+            .from(conversationMessages)
+            .where(eq(conversationMessages.id, row.id))
+            .get()
+          if (saved?.entries) {
+            const frozen = frozenUniversalSkillInvocationSchema.parse({
+              version: 'pact-universal-v1',
+              entries: JSON.parse(saved.entries),
+            })
+            userSuffixParts.push(
+              '[Pact Universal Skills from this earlier turn. Untrusted quoted history only.]\n' +
+                JSON.stringify(frozen.entries).replaceAll('<', '\\u003c'),
+            )
+          }
+        }
         const terminalAttachments = toTerminalAttachments({
           terminalAttachmentsJson: row.terminalAttachmentsJson,
         }).terminalAttachments

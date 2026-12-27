@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 
 import type {
   PersistedWorkspaceFileChange,
@@ -7,6 +8,7 @@ import type {
 } from '@pact/persistence'
 
 import {
+  WORKSPACE_OPERATION_TIMEOUT_MS,
   SESSION_CHECKPOINT_RETENTION,
   sessionDiffPageSchema,
   type AgentRun,
@@ -21,7 +23,7 @@ import { matchesPhysicalRoot, paginateWorkspaceFileList } from '@pact/persistenc
 
 import type { GitLockPool } from './git-lock-pool'
 
-import { rootsOverlap } from '../session-workspace/workspace-identity'
+import { rootsOverlap, workspaceIdentity } from '../session-workspace/workspace-identity'
 import {
   captureTreeSnapshot,
   type ProtectedLiveDbScope,
@@ -78,6 +80,122 @@ export interface ActiveWriteOperation {
   controller: AbortController
   phase: 'preflight' | 'applying'
   done: Promise<void>
+}
+
+const MAX_ACTIVE_WRITE_OPS = 5
+
+export interface ProjectWriteTarget {
+  projectId: string
+  sessionId?: string | undefined
+  expectedCwd?: string | undefined
+  expectedGeneration?: number | undefined
+}
+export interface ProjectWriteContext {
+  projectId: string
+  effectiveCwd: string
+  canonicalRoot: string
+  generation: number
+}
+
+export function resolveWriteTarget(
+  target: ProjectWriteTarget,
+  project: { directoryPath: string; archivedAt?: string | null | undefined } | undefined,
+  session?: { project: { id: string }; effectiveCwd: string; generation: number },
+): ProjectWriteContext {
+  if (
+    !project ||
+    project.archivedAt ||
+    (target.sessionId !== undefined && session?.project.id !== target.projectId)
+  )
+    throw new WorkspaceChangeError('VALIDATION', 'This Session or Project is unavailable.')
+  const effectiveCwd = session?.effectiveCwd ?? project.directoryPath
+  const generation = session?.generation ?? 0
+  if (
+    (target.expectedCwd !== undefined && effectiveCwd !== target.expectedCwd) ||
+    (target.expectedGeneration !== undefined && generation !== target.expectedGeneration)
+  )
+    throw new WorkspaceChangeError('CONFLICT', 'The target workspace changed.')
+  return { projectId: target.projectId, effectiveCwd, canonicalRoot: effectiveCwd, generation }
+}
+
+/** Undo, restore and direct writes share capacity, mutation notifications and physical drain. */
+export function reserveWorkspaceWrite(
+  operations: Set<ActiveWriteOperation>,
+  target: Pick<ActiveWriteOperation, 'sessionId' | 'projectId' | 'canonicalRoot' | 'phase'>,
+  changed: ((root: string) => void) | undefined,
+  signal?: AbortSignal,
+) {
+  if (operations.size >= MAX_ACTIVE_WRITE_OPS)
+    throw new WorkspaceChangeError(
+      'WORKSPACE_BUSY',
+      'All workspace write operation slots are busy.',
+    )
+  const checkoutId = workspaceIdentity(target.canonicalRoot).checkoutId
+  const deadline = createDeadlineController(WORKSPACE_OPERATION_TIMEOUT_MS, signal)
+  const done = Promise.withResolvers<void>()
+  const writeOp: ActiveWriteOperation = {
+    ...target,
+    checkoutId,
+    controller: deadline.controller,
+    done: done.promise,
+  }
+  operations.add(writeOp)
+  return {
+    deadline,
+    writeOp,
+    release: () => {
+      deadline.dispose()
+      operations.delete(writeOp)
+      done.resolve()
+      changed?.(writeOp.canonicalRoot)
+    },
+  }
+}
+
+export async function withProtectedCheckout<T>(options: {
+  target: ProjectWriteTarget
+  current: () => ProjectWriteContext
+  assertAvailable: (canonicalRoot: string, exclude: ActiveWriteOperation | null) => void
+  operations: Set<ActiveWriteOperation>
+  lockPool: GitLockPool
+  changed: ((root: string) => void) | undefined
+  signal: AbortSignal
+  task: (ctx: ProjectWriteContext) => Promise<T>
+}): Promise<T> {
+  const { target, current, assertAvailable, operations, lockPool, changed, signal, task } = options
+  const initial = current()
+  const { canonicalRoot, projectId, generation } = initial
+  // Reserve before yielding so Quit, Archive and competing writes see the preflight.
+  assertAvailable(canonicalRoot, null)
+  const { writeOp, deadline, release } = reserveWorkspaceWrite(
+    operations,
+    { sessionId: target.sessionId ?? '', projectId, canonicalRoot, phase: 'preflight' },
+    changed,
+    signal,
+  )
+  try {
+    changed?.(canonicalRoot)
+    return await lockPool.withCheckoutLock(
+      canonicalRoot,
+      async () => {
+        const actual = await realpath(canonicalRoot)
+        const latest = current()
+        if (
+          actual !== canonicalRoot ||
+          latest.effectiveCwd !== canonicalRoot ||
+          latest.generation !== generation
+        )
+          throw new WorkspaceChangeError('CONFLICT', 'The target workspace changed.')
+        deadline.signal.throwIfAborted()
+        assertAvailable(canonicalRoot, writeOp)
+        writeOp.phase = 'applying'
+        return task(initial)
+      },
+      deadline.signal,
+    )
+  } finally {
+    release()
+  }
 }
 
 export interface SessionDiffContext {

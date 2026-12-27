@@ -197,6 +197,7 @@ export function DefaultSessionSettingsView({
             settings={settings}
             modelCatalogs={mergedCatalogs}
             agentAvailability={agentAvailability}
+            skillOwner={{ targetHostKey: 'local' }}
             disabled={saving}
             refreshing={loading || pairCatalogLoading}
             showRefresh={!firstUse}

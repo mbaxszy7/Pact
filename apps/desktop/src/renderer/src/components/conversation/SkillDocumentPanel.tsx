@@ -1,7 +1,22 @@
-import { BookOpen, ChevronLeft, Maximize2, Minimize2, RotateCcw, X } from 'lucide-react'
+import {
+  AlertTriangle,
+  BookOpen,
+  ChevronLeft,
+  FileText,
+  Maximize2,
+  Minimize2,
+  RotateCcw,
+  X,
+} from 'lucide-react'
 import { Component, lazy, Suspense, type ReactNode } from 'react'
 
-import { agentDisplayName, type SkillDocument, type SkillSelection } from '@pact/contracts'
+import {
+  agentDisplayName,
+  type SkillDocument,
+  type SkillSelection,
+  type UniversalSkillDocument,
+  type UniversalSkillSelection,
+} from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ScrollArea } from '../ui/ScrollArea'
@@ -40,12 +55,32 @@ class SkillViewerBoundary extends Component<
   }
 }
 
+export type SkillDocumentTarget =
+  | Pick<SkillSelection, 'id' | 'agentId' | 'name'>
+  | (Pick<UniversalSkillSelection, 'origin' | 'id' | 'scope' | 'name'> & {
+      expectedContentHash?: string | undefined
+    })
+
 export interface SkillDocumentPanelState {
   sessionId: string
-  skill: Pick<SkillSelection, 'id' | 'agentId' | 'name'>
+  skill: SkillDocumentTarget
+  activeFile?: string | undefined
+  files?: string[] | undefined
+  hasScripts?: boolean | undefined
   loading: boolean
-  document?: SkillDocument | undefined
+  document?: SkillDocument | UniversalSkillDocument | undefined
   error?: string | undefined
+}
+
+function languageForSkillFile(path: string): string {
+  const lower = path.toLowerCase()
+  if (lower.endsWith('.md')) return 'markdown'
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'typescript'
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript'
+  if (lower.endsWith('.json')) return 'json'
+  if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'shell'
+  if (lower.endsWith('.py')) return 'python'
+  return 'plaintext'
 }
 
 /** Read-only presentation in the existing Context Panel; App owns requests and replacement. */
@@ -56,6 +91,7 @@ export function SkillDocumentPanel({
   onClose,
   onBackToSideChat,
   onRetry,
+  onSelectFile,
 }: {
   state: SkillDocumentPanelState
   expanded: boolean
@@ -63,10 +99,27 @@ export function SkillDocumentPanel({
   onClose: () => void
   onBackToSideChat?: (() => void) | undefined
   onRetry: () => void
+  onSelectFile?: ((relativePath: string) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
-  const label = agentDisplayName(state.skill.agentId)
+  const label =
+    'origin' in state.skill
+      ? state.skill.scope === 'project'
+        ? t('conversation.skill_panel.universal_project')
+        : t('conversation.skill_panel.universal_global')
+      : agentDisplayName(state.skill.agentId)
   const document = state.document
+  const universalDoc = document && 'origin' in document ? document : undefined
+  const activeFile = universalDoc?.activeFile ?? state.activeFile ?? 'SKILL.md'
+  const showScriptsNotice = Boolean(universalDoc?.hasScripts ?? state.hasScripts)
+  const rawFiles = universalDoc?.files ?? state.files ?? []
+  const previewableFiles = rawFiles.filter(
+    (filePath) =>
+      filePath === 'SKILL.md' ||
+      filePath.startsWith('references/') ||
+      filePath.startsWith('scripts/'),
+  )
+
   return (
     <section
       className="flex h-full min-h-0 flex-col"
@@ -94,7 +147,7 @@ export function SkillDocumentPanel({
           <div className="min-w-0">
             <h2 className="break-all text-body font-medium text-primary">{state.skill.name}</h2>
             <p className="mt-0.5 text-caption text-tertiary">
-              {label} · {document?.status === 'unavailable' ? 'Skill' : 'SKILL.md'}
+              {label} · {document?.status === 'unavailable' ? 'Skill' : activeFile}
             </p>
           </div>
         </div>
@@ -125,6 +178,45 @@ export function SkillDocumentPanel({
           </button>
         </div>
       </header>
+      {showScriptsNotice ? (
+        <div className="flex shrink-0 items-start gap-2 border-b border-border bg-status-warning-muted px-panel py-2 text-caption leading-snug text-status-warning-foreground">
+          <AlertTriangle
+            aria-hidden="true"
+            className="mt-0.5 size-3.5 shrink-0"
+            strokeWidth={1.85}
+          />
+          <span>{t('conversation.skill_panel.scripts_notice')}</span>
+        </div>
+      ) : null}
+      {previewableFiles.length > 1 && onSelectFile ? (
+        <div
+          className="flex shrink-0 flex-wrap gap-1.5 border-b border-border px-panel py-2"
+          role="tablist"
+        >
+          {previewableFiles.map((filePath) => {
+            const selected = filePath === activeFile
+            return (
+              <button
+                key={filePath}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => {
+                  if (filePath !== activeFile) onSelectFile(filePath)
+                }}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-[7px] border px-2 py-0.5 font-mono text-[11.5px] transition-colors ${
+                  selected
+                    ? 'border-focus bg-accent-soft text-focus'
+                    : 'border-border bg-surface text-secondary hover:border-border-strong hover:text-primary'
+                }`}
+              >
+                <FileText aria-hidden="true" className="size-3" strokeWidth={1.75} />
+                <span>{filePath}</span>
+              </button>
+            )
+          })}
+        </div>
+      ) : null}
       {state.loading ? (
         <output className="p-panel text-caption text-secondary">
           {t('conversation.skill_panel.loading')}
@@ -152,7 +244,7 @@ export function SkillDocumentPanel({
       ) : document?.status === 'available' ? (
         <div className="min-h-0 flex-1">
           <SkillViewerBoundary
-            key={`${document.skillId}:${document.contentHash}`}
+            key={`${document.skillId}:${document.contentHash}:${activeFile}`}
             content={document.content}
             fallbackMessage={t('conversation.skill_panel.viewer_unavailable')}
           >
@@ -164,9 +256,9 @@ export function SkillDocumentPanel({
               }
             >
               <CodeViewer
-                path={`skill-${state.sessionId}-${document.agentId}-${document.skillId}-${document.contentHash}/SKILL.md`}
+                path={`skill-${state.sessionId}-${'origin' in document ? document.scope : document.agentId}-${document.skillId}-${document.contentHash}/${activeFile}`}
                 content={document.content}
-                language="markdown"
+                language={languageForSkillFile(activeFile)}
               />
             </Suspense>
           </SkillViewerBoundary>

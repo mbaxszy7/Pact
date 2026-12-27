@@ -41,10 +41,15 @@ export const projectSessionDefaults = sqliteTable(
       .notNull()
       .default('write'),
     leadInstructions: text('lead_instructions').notNull().default(''),
+    pinnedSkillsJson: text('pinned_skills_json').notNull().default('[]'),
     permissionMode: text('permission_mode', { enum: ['native', 'ask', 'auto', 'full'] }),
     updatedAt: text('updated_at').notNull(),
   },
   () => [
+    check(
+      'project_session_defaults_pinned_skills_len_check',
+      sql.raw('octet_length(pinned_skills_json) <= 4096'),
+    ),
     check(
       'project_session_defaults_lead_agent_check',
       sql.raw("lead_agent_id IN ('claude', 'codex', 'agy')"),
@@ -88,6 +93,7 @@ export const projectDefaultRoles = sqliteTable(
       .notNull()
       .default('native'),
     instructions: text('instructions').notNull().default(''),
+    pinnedSkillsJson: text('pinned_skills_json').notNull().default('[]'),
     position: integer('position').notNull().default(0),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
@@ -99,6 +105,10 @@ export const projectDefaultRoles = sqliteTable(
       table.projectId,
       table.position,
       table.id,
+    ),
+    check(
+      'project_default_roles_pinned_skills_len_check',
+      sql.raw('octet_length(pinned_skills_json) <= 4096'),
     ),
     check('project_default_roles_is_builtin_check', sql.raw('is_builtin IN (0, 1)')),
     check(
@@ -431,6 +441,7 @@ export const sessionSettingsRevisions = sqliteTable(
       .notNull()
       .default('write'),
     leadInstructions: text('lead_instructions').notNull().default(''),
+    pinnedSkillsJson: text('pinned_skills_json').notNull().default('[]'),
     runningMessagePolicy: text('running_message_policy', {
       enum: ['immediate_safe_point', 'next_round'],
     })
@@ -440,6 +451,10 @@ export const sessionSettingsRevisions = sqliteTable(
   },
   (table) => [
     primaryKey({ columns: [table.sessionId, table.revision] }),
+    check(
+      'session_settings_revisions_pinned_skills_len_check',
+      sql.raw('octet_length(pinned_skills_json) <= 4096'),
+    ),
     check(
       'session_settings_revisions_lead_agent_check',
       sql.raw("lead_agent_id IN ('claude', 'codex', 'agy')"),
@@ -484,6 +499,7 @@ export const sessionRoles = sqliteTable(
       .notNull()
       .default('native'),
     instructions: text('instructions').notNull().default(''),
+    pinnedSkillsJson: text('pinned_skills_json').notNull().default('[]'),
     position: integer('position').notNull().default(0),
     retiredAt: text('retired_at'),
     createdAt: text('created_at').notNull(),
@@ -497,6 +513,10 @@ export const sessionRoles = sqliteTable(
     index('session_roles_active_position_idx')
       .on(table.sessionId, table.position, table.id)
       .where(sql`${table.retiredAt} IS NULL`),
+    check(
+      'session_roles_pinned_skills_len_check',
+      sql.raw('octet_length(pinned_skills_json) <= 4096'),
+    ),
     check('session_roles_is_builtin_check', sql.raw('is_builtin IN (0, 1)')),
     check('session_roles_capability_check', sql.raw("capability IN ('read_only', 'write')")),
     check('session_roles_agent_check', sql.raw("agent_id IN ('claude', 'codex', 'agy')")),

@@ -21,6 +21,8 @@ import {
 import {
   LEAD_ROLE_ID,
   PACT_MCP_SERVER_NAMES,
+  PACT_SKILL_WRITE_TOOL_NAMES,
+  PACT_SKILL_READ_TOOL_NAMES,
   buildDelegateRoleToolDescription,
   collaborationInputOutcomeAllowed,
   collaborationOpenPlanPublishAllowed,
@@ -87,6 +89,12 @@ import {
   collaborationReviewMode,
 } from '../collaboration-prompt'
 import { NativeWorkingMemory } from '../native-working-memory'
+import {
+  isDelegatedSkillTurn,
+  hasPactSkillWriteTools,
+  hasPactSkillTools,
+  isSkillReviewTier,
+} from '../pact-skills/skill-mcp'
 import { TurnResourceScope } from '../turn-resource-scope'
 import { extractCodexTokenUsage } from '../usage-metrics-normalizer'
 import { resolveCodexModelDefaults } from './connection-and-settings'
@@ -127,29 +135,21 @@ import {
 } from './types'
 
 export function codexSessionControlMask(
-  scPort:
-    | Pick<
-        import('@pact/agent-runtime').RunSessionControlPort,
-        | 'canEnterWorktree'
-        | 'canExitWorktree'
-        | 'canCreateOrMessage'
-        | 'canOrganize'
-        | 'canProposeLeadHandoff'
-        | 'canReadParentSession'
-      >
-    | undefined,
+  scPort: Partial<import('@pact/agent-runtime').RunSessionControlPort> | undefined,
   lead: boolean,
   isSideChat: boolean,
   root: boolean,
 ) {
   return [
-    scPort && !isSideChat && root ? '1' : '0',
+    scPort && !scPort.skillsOnly && !isSideChat && root ? '1' : '0',
     scPort?.canEnterWorktree && lead && !isSideChat && root ? '1' : '0',
     scPort?.canCreateOrMessage && lead && !isSideChat ? '1' : '0',
     scPort?.canOrganize && lead && !isSideChat ? '1' : '0',
     scPort?.canProposeLeadHandoff && !lead && !isSideChat ? '1' : '0',
     scPort?.canReadParentSession && isSideChat && root ? '1' : '0',
     scPort?.canExitWorktree && lead && !isSideChat && root ? '1' : '0',
+    root && hasPactSkillTools(scPort) ? '1' : '',
+    root && lead && !isSideChat && hasPactSkillWriteTools(scPort) ? 'w' : '',
   ].join('')
 }
 // The loaded catalog can serve a narrower caller. Each invocation still checks its live grant.
@@ -666,6 +666,7 @@ export class CodexTurnSession {
         sideChat: isSideChat,
       })
       const scPort = input.host?.sessionControl
+      const delegatedSkills = isDelegatedSkillTurn(mcpServerName, scPort, input)
       const taskControl =
         input.runPurpose !== 'incremental_triage' &&
         isLeadRoot &&
@@ -678,7 +679,7 @@ export class CodexTurnSession {
         scPort,
         roleId === LEAD_ROLE_ID,
         isSideChat,
-        !input.delegationId && subagentDepth === 0,
+        delegatedSkills || (!input.delegationId && subagentDepth === 0),
       )
       const computeDelegateRoleDescription = (nativeRootSupported: boolean): string | undefined =>
         nativeRootSupported &&
@@ -804,16 +805,18 @@ export class CodexTurnSession {
           taskControl: capabilities?.nativeTurnIdentity === 'supported' ? taskControl : undefined,
           sessionControl:
             capabilities?.nativeTurnIdentity === 'supported' &&
-            !input.delegationId &&
-            subagentDepth === 0 &&
-            ((!isSideChat &&
-              (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
-                mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)) ||
-              (isSideChat &&
-                input.host?.sessionControl?.canReadParentSession === true &&
-                (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
-                  mcpServerName === PACT_MCP_SERVER_NAMES.specialistSource ||
-                  mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)))
+            (delegatedSkills ||
+              (!input.delegationId &&
+                subagentDepth === 0 &&
+                ((!isSideChat &&
+                  (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+                    mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect ||
+                    isSkillReviewTier(mcpServerName, scPort))) ||
+                  (isSideChat &&
+                    input.host?.sessionControl?.canReadParentSession === true &&
+                    (mcpServerName === PACT_MCP_SERVER_NAMES.lead ||
+                      mcpServerName === PACT_MCP_SERVER_NAMES.specialistSource ||
+                      mcpServerName === PACT_MCP_SERVER_NAMES.specialistDirect)))))
               ? input.host?.sessionControl
               : undefined,
           requireNativeTurnRoot: capabilities?.nativeTurnIdentity === 'supported',
@@ -1899,6 +1902,8 @@ export class CodexTurnSession {
               'retain_current_plan',
               'publish_plan',
               'delegate_role',
+              ...PACT_SKILL_READ_TOOL_NAMES,
+              ...PACT_SKILL_WRITE_TOOL_NAMES,
             ].includes(String(Reflect.get(item, 'tool')))
           )
             continue
@@ -2028,6 +2033,8 @@ export class CodexTurnSession {
                 'retain_current_plan',
                 'publish_plan',
                 'delegate_role',
+                ...PACT_SKILL_READ_TOOL_NAMES,
+                ...PACT_SKILL_WRITE_TOOL_NAMES,
               ].includes(String(Reflect.get(item, 'tool'))))
           ) {
             // Root plan/review metadata was captured by the owned native observer.

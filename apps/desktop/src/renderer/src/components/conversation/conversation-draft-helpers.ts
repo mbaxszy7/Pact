@@ -16,7 +16,7 @@ import type {
   RuntimeAgentId,
   SessionCatalogChange,
   SessionRoleDelegationRespondInput,
-  SkillSelection,
+  ComposerSkillSelection,
   TerminalAttachmentDraft,
   TitlePlaceholderKind,
 } from '@pact/contracts'
@@ -221,7 +221,7 @@ export function toWireTerminalAttachmentDraft(
 
 export const EMPTY_ACTIVITY_META: ConversationWindow['activityMeta'] = {}
 export const EMPTY_COMPOSER_IMAGES: readonly DraftImage[] = []
-export const EMPTY_COMPOSER_SKILLS: SkillSelection[] = []
+export const EMPTY_COMPOSER_SKILLS: ComposerSkillSelection[] = []
 export const EMPTY_COMPOSER_TERMINALS: readonly ComposerTerminalAttachmentDraft[] = []
 export const EMPTY_COMPOSER_CONVERSATIONS: readonly ComposerConversationAttachmentDraft[] = []
 export const bodyTextEncoder = new TextEncoder()
@@ -240,7 +240,7 @@ export interface PendingSyncMain {
   content: string
   imageIds: string[]
   commentIds: string[]
-  skills: SkillSelection[]
+  skills: ComposerSkillSelection[]
   userInformation?: import('@pact/contracts').UserInformationDeclaration | undefined
   expectedRevision: number
   expectedCommentsRevision: number
@@ -1024,8 +1024,8 @@ export interface ConversationFlow {
   setComposerDocument(value: import('./composer-document').ComposerDocument): boolean
   composerRoute: import('./composer-document').ComposerDocument['route']
   composerReturnedInputOperationId: string | undefined
-  composerSkills: SkillSelection[]
-  setComposerSkills(value: SkillSelection[]): void
+  composerSkills: ComposerSkillSelection[]
+  setComposerSkills(value: ComposerSkillSelection[]): void
   composerMention: ConversationComposerMention | undefined
   setComposerMention(value: ConversationComposerMention | undefined): void
   composerRevision: number
@@ -1048,7 +1048,7 @@ export interface ConversationFlow {
   syncToMain?: (
     content: string,
     commentIds: string[],
-    skills?: SkillSelection[],
+    skills?: ComposerSkillSelection[],
   ) => Promise<import('@pact/contracts').SideChatSyncMainReceipt | undefined>
   loading: boolean
   sending: boolean
@@ -1058,7 +1058,7 @@ export interface ConversationFlow {
     content: string,
     commentIds: string[],
     route?: NonNullable<ConversationSendInput['route']>,
-    skills?: SkillSelection[],
+    skills?: ComposerSkillSelection[],
     decision?: DecisionReplyContext,
     replaceTask?: ConversationSendInput['replaceTask'],
     options?: {
@@ -1132,7 +1132,7 @@ export interface ConversationComposerDraft {
   revision?: number | undefined
   returnedInputOperationId?: string | undefined
   queueReturnOperationId?: string | undefined
-  skills?: SkillSelection[] | undefined
+  skills?: ComposerSkillSelection[] | undefined
   mention?: ConversationComposerMention | undefined
   route?: import('./composer-document').ComposerDocument['route']
 }
@@ -1185,7 +1185,7 @@ export interface PendingSubmission {
   clientMessageId: string
   content: string
   composerSnapshot: string
-  skills?: SkillSelection[] | undefined
+  skills?: ComposerSkillSelection[] | undefined
   commentIds: string[]
   expectedCommentsRevision: number
   route?: NonNullable<ConversationSendInput['route']> | undefined

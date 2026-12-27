@@ -30,6 +30,7 @@ import {
 
 import type { ConversationViewProjection, ConversationWindow } from './conversation-window'
 import type { MessageTextSelection } from './MessageSelectionSurface'
+import type { SkillDocumentTarget } from './SkillDocumentPanel'
 import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
@@ -187,6 +188,7 @@ export interface SpecialistDetailPanelProps {
     | undefined
   readonly onClose: () => void
   readonly onOpenProjectFile: (target: ProjectFileTarget) => void
+  readonly onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
   readonly onCreateComment?: ((selection: MessageTextSelection) => void) | undefined
   readonly onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
   readonly independentCheckRoleSlug?: string | undefined
@@ -390,6 +392,7 @@ export function SpecialistInspectorPane({
   renderWorkspaceChanges,
   onClose,
   onOpenProjectFile,
+  onOpenSkillDocument,
   onCreateComment,
   onAskInSideChat,
   independentCheckRoleSlug,
@@ -418,6 +421,7 @@ export function SpecialistInspectorPane({
     | undefined
   readonly onClose: () => void
   readonly onOpenProjectFile: (target: ProjectFileTarget) => void
+  readonly onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
   readonly onCreateComment?: ((selection: MessageTextSelection) => void) | undefined
   readonly onAskInSideChat?: ((selection: MessageTextSelection) => void) | undefined
   readonly independentCheckRoleSlug?: string | undefined
@@ -545,6 +549,7 @@ export function SpecialistInspectorPane({
       renderWorkspaceChanges={renderWorkspaceChanges}
       onClose={onClose}
       onOpenProjectFile={onOpenProjectFile}
+      onOpenSkillDocument={onOpenSkillDocument}
       onCreateComment={onCreateComment}
       onAskInSideChat={!messageMeta?.oversized ? onAskInSideChat : undefined}
       independentCheckRoleSlug={independentCheckRoleSlug}
@@ -586,6 +591,7 @@ export function SpecialistDetailPanel({
   renderWorkspaceChanges,
   onClose,
   onOpenProjectFile,
+  onOpenSkillDocument,
   onCreateComment,
   onAskInSideChat,
   independentCheckRoleSlug,
@@ -976,6 +982,7 @@ export function SpecialistDetailPanel({
           oversizedActivities={oversizedActivities}
           expandedBody={expandedActivityBody}
           onLoadMoreBody={onLoadMoreActivityBody}
+          onOpenSkillDocument={onOpenSkillDocument}
         />
       )
     }
@@ -1447,6 +1454,7 @@ export function SpecialistDetailPanel({
                                 oversizedActivities={attempt.oversizedActivities}
                                 expandedBody={expandedActivityBody}
                                 onLoadMoreBody={onLoadMoreActivityBody}
+                                onOpenSkillDocument={onOpenSkillDocument}
                               />
                             ) : null}
                             {attempt.oversizedPreview ? (

@@ -1,5 +1,6 @@
 import {
   ArrowLeft,
+  BookOpen,
   Camera,
   Globe,
   Info,
@@ -15,6 +16,7 @@ import { ScrollArea } from '../ui/ScrollArea'
 export type SettingsPage =
   | 'session-defaults'
   | 'agent-clis'
+  | 'skills'
   | 'appearance'
   | 'remote-control'
   | 'local-telemetry'
@@ -105,6 +107,22 @@ export function SettingsNavigation({
                 className="size-1.5 shrink-0 rounded-full bg-status-warning-foreground"
               />
             ) : null}
+          </button>
+          <button
+            className={navItemClass}
+            data-active={settingsPage === 'skills'}
+            aria-current={settingsPage === 'skills' ? 'page' : undefined}
+            type="button"
+            onClick={() => onOpenSettings('skills')}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <BookOpen
+                aria-hidden="true"
+                className="size-[15px] shrink-0 text-tertiary group-data-[active=true]:text-focus"
+                strokeWidth={1.75}
+              />
+              <span className="truncate">{t('settings.nav.skills')}</span>
+            </span>
           </button>
           <button
             className={navItemClass}

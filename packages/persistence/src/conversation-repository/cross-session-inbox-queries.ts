@@ -139,6 +139,7 @@ export function coalesceCrossSessionQueuedInput(
   params: {
     readonly targetSessionId: string
     readonly content: string
+    readonly remoteRestricted?: boolean | undefined
     readonly originCrossSession: OriginCrossSession
     readonly initialQueueState: 'queued' | 'paused'
     readonly initialQueueReason?: string | undefined
@@ -321,6 +322,7 @@ export function coalesceCrossSessionQueuedInput(
     Reflect.deleteProperty(rawMetadata, 'manualResumePermit')
     const updatedMetadataJson = JSON.stringify({
       ...rawMetadata,
+      ...(params.remoteRestricted ? { remoteRestricted: true } : {}),
       originCrossSession: mergedOrigin,
       ...(nextPauseReasonCode ? { pauseReasonCode: nextPauseReasonCode } : {}),
     })

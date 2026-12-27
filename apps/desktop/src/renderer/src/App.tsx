@@ -67,6 +67,7 @@ import {
   DefaultSessionOnboardingView,
   DefaultSessionSettingsView,
 } from './components/settings/session/DefaultSessionSettingsView'
+import { SkillsSettingsView } from './components/settings/skills/SkillsSettingsView'
 import { AboutUpdatesView } from './components/settings/updates/AboutUpdatesView'
 import { useAppUpdates } from './components/settings/updates/useAppUpdates'
 import { ScrollArea } from './components/ui/ScrollArea'
@@ -2188,17 +2189,10 @@ function App(): React.JSX.Element {
           onNotice={notifications.showWarning}
           onConversationComposerChange={(value) => conversation.setComposer(value)}
           onConversationComposerDocumentChange={(value) => conversation.setComposerDocument(value)}
-          onOpenSkillDocument={(skill) => {
-            if (selectedSessionId) void panels.readSkillDocument(selectedSessionId, skill)
-          }}
+          onOpenSkillDocument={panels.openSkillDocument}
           skillDocumentPanel={panels.skillDocumentPanel}
-          onRetrySkillDocument={() => {
-            if (panels.skillDocumentPanel)
-              void panels.readSkillDocument(
-                panels.skillDocumentPanel.sessionId,
-                panels.skillDocumentPanel.skill,
-              )
-          }}
+          onRetrySkillDocument={panels.retrySkillDocument}
+          onSelectSkillDocumentFile={panels.selectSkillDocumentFile}
           onConversationComposerMentionChange={(value) => conversation.setComposerMention(value)}
           onCreateFileComment={panels.createFileComment}
           onStopRun={(background, dispatchQueuedInput) =>
@@ -2341,6 +2335,7 @@ function App(): React.JSX.Element {
                 key={`${projectDefaults.editingTargetHostKey}:${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
                 project={editingProjectDefaults}
                 targetHostKey={projectDefaults.editingTargetHostKey}
+                isRemoteActive={remoteControl.isRemoteActive}
                 editorState={projectDefaults.editorState}
                 runtimePreparation={
                   projectDefaults.editingTargetHostKey === 'local'
@@ -2422,6 +2417,8 @@ function App(): React.JSX.Element {
               <RemoteControlSettingsView flow={remoteControl} />
             ) : effectiveSettingsPage === 'local-telemetry' && localTelemetry.enabled ? (
               <LocalTelemetrySettingsView telemetry={localTelemetry} />
+            ) : effectiveSettingsPage === 'skills' ? (
+              <SkillsSettingsView isRemoteActive={remoteControl.isRemoteActive} />
             ) : effectiveSettingsPage === 'agent-clis' ? (
               <AgentClisSettingsView
                 localPreparation={runtime.localPreparation}

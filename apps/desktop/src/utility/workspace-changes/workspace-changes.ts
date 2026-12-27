@@ -103,6 +103,11 @@ import {
   stripBlobOids,
   type ActiveRunRecording,
   type ActiveWriteOperation,
+  reserveWorkspaceWrite,
+  withProtectedCheckout,
+  resolveWriteTarget,
+  type ProjectWriteTarget,
+  type ProjectWriteContext,
   type PendingTask,
   withSessionDiffTarget,
   type StagedCheckpoint,
@@ -124,7 +129,6 @@ export type WorkspaceBusyChecker = (projectId: string, canonicalRoot: string) =>
 export const NON_GIT_UNAVAILABLE_REASON = NON_GIT_RECORDING_UNAVAILABLE_REASON
 
 export const RECORDING_RUNS = 5
-const MAX_ACTIVE_WRITE_OPS = 5
 const RECOVERY_PAGE_LIMIT = 1024
 
 function fail(code: AppError['code'], message: string): never {
@@ -164,6 +168,8 @@ export class WorkspaceChanges {
   private protectedLiveDbScope: ProtectedLiveDbScope | undefined
   private onChangeSetsUpdated: ((summaries: WorkspaceChangeSet[]) => void) | undefined
   private isSessionArchiveBlocked: ((sessionId: string) => boolean) | undefined
+  private isProjectArchiveBlocked: ((projectId: string) => boolean) | undefined
+  private workspaceBusy: WorkspaceBusyChecker | undefined
   private isExternalRootBusy: ((canonicalRoot: string) => boolean) | undefined
   private disposed = false
 
@@ -210,6 +216,20 @@ export class WorkspaceChanges {
   }
   setArchiveBlockChecker(checker: (sessionId: string) => boolean): void {
     this.isSessionArchiveBlocked = checker
+  }
+
+  setProjectArchiveBlockChecker(checker: (projectId: string) => boolean): void {
+    this.isProjectArchiveBlocked = checker
+  }
+
+  hasActiveWriteOps(projectId?: string): boolean {
+    return projectId === undefined
+      ? this.activeWriteOps.size > 0
+      : [...this.activeWriteOps].some((op) => op.projectId === projectId)
+  }
+
+  setWorkspaceBusyChecker(checker: WorkspaceBusyChecker): void {
+    this.workspaceBusy = checker
   }
 
   setExternalRootBusyChecker(checker: (canonicalRoot: string) => boolean): void {
@@ -466,7 +486,14 @@ export class WorkspaceChanges {
     if (this.disposed || this.prewarmingByScope.size >= 2) return
     const session = this.sessions.find(sessionId)
     const project = session ? this.projects.find(session.projectId) : undefined
-    if (!session || session.status === 'archived' || !project || project.archivedAt) return
+    if (
+      !session ||
+      session.archivedAt ||
+      session.status === 'archived' ||
+      !project ||
+      project.archivedAt
+    )
+      return
     if (project.kind !== 'git') return
     const workspace = this.resolveSessionWorkspaceRoot(session, project)
     const canonicalRoot = canonicalizePathSync(workspace.effectiveCwd)
@@ -1195,7 +1222,7 @@ export class WorkspaceChanges {
       record,
       record.root,
       (verifiedRoot, signal) =>
-        this.readDiffEntryPreview({
+        readDiffEntryPreview({
           cwd: verifiedRoot.topLevel,
           scopeRoot: verifiedRoot.scopeRoot,
           repoPrefix: verifiedRoot.repoPrefix,
@@ -1724,6 +1751,35 @@ export class WorkspaceChanges {
 
   // Coordination, cancellation, and disposal
 
+  async runProtectedProjectWrite<T>(
+    target: ProjectWriteTarget,
+    signal: AbortSignal,
+    task: (ctx: ProjectWriteContext) => Promise<T>,
+  ): Promise<T> {
+    const current = () => {
+      signal.throwIfAborted()
+      if (this.disposed) fail('PERMISSION_DENIED', 'Pact is closing.')
+      return resolveWriteTarget(
+        target,
+        this.projects.find(target.projectId),
+        target.sessionId ? this.requireAccessibleSession(target.sessionId) : undefined,
+      )
+    }
+    return withProtectedCheckout({
+      target,
+      signal,
+      task,
+      current,
+      operations: this.activeWriteOps,
+      lockPool: this.lockPool,
+      changed: this.onMutationChanged,
+      assertAvailable: (root, exclude) => {
+        this.abortPrewarmForScope(root)
+        this.assertArchiveAndBusyClear(target, this.workspaceBusy, root, exclude, true)
+      },
+    })
+  }
+
   async runWithCheckoutLock<T>(
     sessionId: string,
     signal: AbortSignal,
@@ -1731,7 +1787,7 @@ export class WorkspaceChanges {
   ): Promise<T> {
     const { effectiveCwd } = this.requireAccessibleSession(sessionId)
     const canonicalRoot = canonicalizePathSync(effectiveCwd)
-    return await this.withCheckoutLock(canonicalRoot, async () => await task(), signal)
+    return await this.lockPool.withCheckoutLock(canonicalRoot, async () => await task(), signal)
   }
 
   cancelUndoForNativeSession(sessionId: string): void {
@@ -1794,25 +1850,9 @@ export class WorkspaceChanges {
   }
 
   private hasOverlappingActiveNativeRun(canonicalRoot: string): boolean {
-    for (const other of this.activeNativeRuns.values()) {
-      if (rootsOverlap(other.canonicalRoot, canonicalRoot)) {
-        return true
-      }
-    }
-    return false
-  }
-
-  private hasOverlappingWriteOp(
-    excludeOp: ActiveWriteOperation | null,
-    canonicalRoot: string,
-  ): boolean {
-    for (const op of this.activeWriteOps) {
-      if (op === excludeOp) continue
-      if (op.canonicalRoot !== canonicalRoot && rootsOverlap(op.canonicalRoot, canonicalRoot)) {
-        return true
-      }
-    }
-    return false
+    return [...this.activeNativeRuns.values()].some((run) =>
+      rootsOverlap(run.canonicalRoot, canonicalRoot),
+    )
   }
 
   private allPendingRecords(): Array<{
@@ -1961,47 +2001,23 @@ export class WorkspaceChanges {
     if (this.disposed) fail('PERMISSION_DENIED', 'Pact is closing.')
     const initialCanonicalRoot = canonicalizePathSync(input.directoryPath)
     this.abortPrewarmForScope(initialCanonicalRoot)
-    this.assertArchiveAndBusyClear(
-      input.sessionId,
-      input.projectId,
-      input.workspaceBusy,
-      initialCanonicalRoot,
-      null,
-    )
-    if (this.activeWriteOps.size >= MAX_ACTIVE_WRITE_OPS) {
-      fail(
-        'WORKSPACE_BUSY',
-        'All five workspace write operation slots are busy. Wait for an active Undo or Restore to finish.',
-      )
-    }
-
+    const assertAvailable = (root: string, op: ActiveWriteOperation | null = null) =>
+      this.assertArchiveAndBusyClear(input, input.workspaceBusy, root, op)
+    assertAvailable(initialCanonicalRoot)
     const canonicalRoot = await realpath(input.directoryPath).catch(() =>
       resolve(input.directoryPath),
     )
-    this.assertArchiveAndBusyClear(
-      input.sessionId,
-      input.projectId,
-      input.workspaceBusy,
-      canonicalRoot,
-      null,
-    )
+    assertAvailable(canonicalRoot)
     const deadlineAt = performance.now() + WORKSPACE_OPERATION_TIMEOUT_MS
-    const deadline = createDeadlineController(WORKSPACE_OPERATION_TIMEOUT_MS)
-    const doneDeferred = Promise.withResolvers<void>()
-    const writeOp: ActiveWriteOperation = {
-      sessionId: input.sessionId,
-      projectId: input.projectId,
-      canonicalRoot,
-      checkoutId: workspaceIdentity(canonicalRoot).checkoutId,
-      controller: deadline.controller,
-      phase: 'preflight',
-      done: doneDeferred.promise,
-    }
-    this.activeWriteOps.add(writeOp)
+    const { deadline, writeOp, release } = reserveWorkspaceWrite(
+      this.activeWriteOps,
+      { sessionId: input.sessionId, projectId: input.projectId, canonicalRoot, phase: 'preflight' },
+      this.onMutationChanged,
+    )
     try {
       this.onMutationChanged?.(writeOp.canonicalRoot)
       const protectedDb = await this.getProtectedLiveDbScope()
-      return await this.withCheckoutLock(
+      return await this.lockPool.withCheckoutLock(
         canonicalRoot,
         async () => {
           const assertPreflightReady = (): void => {
@@ -2011,13 +2027,7 @@ export class WorkspaceChanges {
               input.workspaceGeneration,
             )
             deadline.signal.throwIfAborted()
-            this.assertArchiveAndBusyClear(
-              input.sessionId,
-              input.projectId,
-              input.workspaceBusy,
-              writeOp.canonicalRoot,
-              writeOp,
-            )
+            assertAvailable(writeOp.canonicalRoot, writeOp)
             if (deadlineAt <= performance.now()) {
               fail(
                 'TIMEOUT',
@@ -2126,10 +2136,7 @@ export class WorkspaceChanges {
         deadline.signal,
       )
     } finally {
-      deadline.dispose()
-      this.activeWriteOps.delete(writeOp)
-      doneDeferred.resolve()
-      this.onMutationChanged?.(writeOp.canonicalRoot)
+      release()
     }
   }
 
@@ -2148,7 +2155,7 @@ export class WorkspaceChanges {
         this.getProtectedLiveDbScope(),
         realpath(directoryPath).catch(() => resolve(directoryPath)),
       ])
-      return await this.withCheckoutLock(
+      return await this.lockPool.withCheckoutLock(
         canonicalRoot,
         async () => {
           deadline.signal.throwIfAborted()
@@ -2270,20 +2277,17 @@ export class WorkspaceChanges {
     return overlapped
   }
 
-  private readDiffEntryPreview(
-    input: Parameters<typeof readDiffEntryPreview>[0],
-  ): Promise<WorkspaceChangeFilePreview> {
-    return readDiffEntryPreview(input)
-  }
-
   private assertArchiveAndBusyClear(
-    sessionId: string,
-    projectId: string,
+    { sessionId, projectId }: ProjectWriteTarget,
     workspaceBusy: WorkspaceBusyChecker | undefined,
     canonicalRoot: string,
     excludeWriteOp?: ActiveWriteOperation | null,
+    rejectPreflight = false,
   ): void {
-    if (this.isSessionArchiveBlocked?.(sessionId)) {
+    if (
+      (projectId && this.isProjectArchiveBlocked?.(projectId)) ||
+      (sessionId && this.isSessionArchiveBlocked?.(sessionId))
+    ) {
       fail(
         'CONFLICT',
         'Wait for the active Archive operation to finish before modifying workspace files.',
@@ -2299,7 +2303,12 @@ export class WorkspaceChanges {
       )
     }
     if (
-      this.hasOverlappingWriteOp(excludeWriteOp ?? null, canonicalRoot) ||
+      [...this.activeWriteOps].some(
+        (op) =>
+          op !== excludeWriteOp &&
+          (rejectPreflight || op.phase === 'applying' || op.canonicalRoot !== canonicalRoot) &&
+          rootsOverlap(op.canonicalRoot, canonicalRoot),
+      ) ||
       this.isExternalRootBusy?.(canonicalRoot)
     ) {
       fail(
@@ -2331,7 +2340,13 @@ export class WorkspaceChanges {
   } {
     const session = this.sessions.find(sessionId)
     const project = session ? this.projects.find(session.projectId) : undefined
-    if (!session || session.status === 'archived' || !project || project.archivedAt) {
+    if (
+      !session ||
+      session.archivedAt ||
+      session.status === 'archived' ||
+      !project ||
+      project.archivedAt
+    ) {
       fail('VALIDATION', 'This Session or Project is unavailable.')
     }
     return {
@@ -2457,7 +2472,7 @@ export class WorkspaceChanges {
     const deadline = createDeadlineController(5_000)
     try {
       const verifiedRoot = await this.resolveCanonicalGitRoot(projectDirectory, deadline.signal)
-      await this.withSharedGitCommonDirLock(
+      await this.lockPool.withSharedGitCommonDirLock(
         verifiedRoot.gitCommonDir,
         async () => {
           await deleteCheckpointRefsBatch(verifiedRoot.topLevel, targets, deadline.signal, {
@@ -2471,26 +2486,5 @@ export class WorkspaceChanges {
     } finally {
       deadline.dispose()
     }
-  }
-
-  private withCheckoutLock<T>(
-    canonicalRoot: string,
-    task: () => Promise<T>,
-    signal: AbortSignal,
-  ): Promise<T> {
-    return this.lockPool.withCheckoutLock(canonicalRoot, task, signal)
-  }
-
-  /**
-   * Leaf lock serializing shared Git common-dir ref updates (`refs/pact/checkpoints/*` and
-   * `packed-refs.lock`) across a repository and all its linked worktrees.
-   * Callers MUST NEVER acquire `withCheckoutLock` while holding this lock.
-   */
-  private withSharedGitCommonDirLock<T>(
-    gitCommonDir: string,
-    task: () => Promise<T>,
-    signal: AbortSignal,
-  ): Promise<T> {
-    return this.lockPool.withSharedGitCommonDirLock(gitCommonDir, task, signal)
   }
 }

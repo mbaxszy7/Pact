@@ -224,8 +224,6 @@ export function collaboration(
 }
 
 /** Immutable Run-owned content; physical segment limits never bound cumulative text. */
-
-/** Immutable Run-owned content; physical segment limits never bound cumulative text. */
 export function saveCollaborationDocument(
   repo: ConversationRepositoryHost,
   runId: string,
@@ -233,14 +231,38 @@ export function saveCollaborationDocument(
 ): CollaborationDocument {
   const run = repo.findRun(runId)
   if (!run) throw new RunOperationConflictError('The content Run is unavailable.')
+  return saveSealedDocument(repo, run.sessionId, text, { sourceRunId: runId })
+}
+
+// A writer can be queued before this Session has any Run. The receipt owns
+// the sealed segments across restart without granting Run source access.
+export function saveQueuedSkillDocument(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  receiptId: string,
+  text: string,
+) {
+  return saveSealedDocument(repo, sessionId, text, { pendingReceiptId: receiptId })
+}
+
+function saveSealedDocument(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  text: string,
+  owner: { sourceRunId: string } | { pendingReceiptId: string },
+): CollaborationDocument {
   const sha256 = createHash('sha256').update(text).digest('hex')
-  const ownerKey = `collaboration:${runId}`
+  const ownerKey =
+    'sourceRunId' in owner
+      ? `collaboration:${owner.sourceRunId}`
+      : `queued-skills:${owner.pendingReceiptId}`
   const old = repo.database
     .select()
     .from(conversationBodyInputs)
     .where(
       and(
         eq(conversationBodyInputs.ownerKey, ownerKey),
+        eq(conversationBodyInputs.sessionId, sessionId),
         eq(conversationBodyInputs.clientMessageId, sha256),
         eq(conversationBodyInputs.purpose, 'collaboration'),
       ),
@@ -254,25 +276,48 @@ export function saveCollaborationDocument(
     .insert(conversationBodyInputs)
     .values({
       id,
-      sessionId: run.sessionId,
+      sessionId,
       clientMessageId: sha256,
       ownerKey,
       purpose: 'collaboration',
-      sourceRunId: runId,
+      ...owner,
       createdAt: now,
       updatedAt: now,
     })
     .run()
-  let row = repo.bodyInput(id, run.sessionId, ownerKey)
+  let row = repo.bodyInput(id, sessionId, ownerKey)
   for (let offset = 0; offset < text.length;) {
     let end = Math.min(text.length, offset + BODY_PART_UNITS)
     if (end < text.length && /[\uD800-\uDBFF]/u.test(text.charAt(end - 1))) end--
     repo.appendBodyPart(row, offset, text.slice(offset, end))
     offset = end
-    row = repo.bodyInput(id, run.sessionId, ownerKey)
+    row = repo.bodyInput(id, sessionId, ownerKey)
   }
   repo.sealBody(row)
   return { id, sha256, bytes: row.bytes, chars: row.chars }
+}
+
+export function queuedSkillDocumentText(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  receiptId: string,
+  ref: CollaborationDocument,
+): string {
+  const row = repo.bodyInput(ref.id, sessionId, `queued-skills:${receiptId}`)
+  if (
+    row.purpose !== 'collaboration' ||
+    row.pendingReceiptId !== receiptId ||
+    row.sourceRunId !== null ||
+    !row.sealed ||
+    row.hash !== ref.sha256 ||
+    row.bytes !== ref.bytes ||
+    row.chars !== ref.chars
+  )
+    throw new RunOperationConflictError('The queued Skill document is unavailable.')
+  const read = repo.readBody(row, true)
+  if (read.hash !== ref.sha256)
+    throw new RunOperationConflictError('The queued Skill document changed.')
+  return read.text
 }
 
 export function collaborationDocumentRow(

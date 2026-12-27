@@ -29,6 +29,8 @@ import {
   createSessionToolInputSchema,
   delegateRoleInputSchema,
   listSessionsToolInputSchema,
+  isPactSkillWriteTool,
+  isPactSkillReadTool,
   listTerminalsToolInputSchema,
   organizeSessionToolInputSchema,
   proposeLeadSessionActionToolInputSchema,
@@ -70,6 +72,12 @@ import {
 } from '../collaboration-prompt'
 import { enqueueDelegationAndSettle } from '../conversation-types'
 import { workspaceRelativePath } from '../native-file-changes'
+import {
+  isDelegatedSkillTurn,
+  hasPactSkillWriteTools,
+  hasPactSkillTools,
+  pactSkillInputs,
+} from '../pact-skills/skill-mcp'
 import { denyUnmanagedWorktree, isRequestUuid } from './permissions-and-settings'
 
 export interface ClaudePlanCaptureHost {
@@ -167,54 +175,24 @@ function workflowCallEntryBytes(key: string, value: ClaudeWorkflowCallEntry): nu
 
 function normalizeSessionControlArgs(toolName: string, raw: unknown): unknown {
   const candidate = raw ?? {}
-  if (isTaskTool(toolName)) {
-    const normalized = taskInputSchemas[toolName].safeParse(candidate)
-    return normalized.success ? normalized.data : candidate
+  const schemas = {
+    ...taskInputSchemas,
+    ...pactSkillInputs,
+    list_sessions: listSessionsToolInputSchema,
+    read_session: readSessionToolInputSchema,
+    read_parent_session: readParentSessionToolInputSchema,
+    read_pact_logs: readPactLogsToolInputSchema,
+    list_terminals: listTerminalsToolInputSchema,
+    read_terminal: readTerminalToolInputSchema,
+    enter_worktree: enterWorktreeToolInputSchema,
+    exit_worktree: exitWorktreeToolInputSchema,
+    create_session: createSessionToolInputSchema,
+    send_session_message: sendSessionMessageToolInputSchema,
+    organize_session: organizeSessionToolInputSchema,
+    propose_lead_session_action: proposeLeadSessionActionToolInputSchema,
   }
-  if (toolName === 'list_sessions') {
-    const parsed = listSessionsToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'read_session') {
-    const parsed = readSessionToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'read_parent_session') {
-    const parsed = readParentSessionToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'read_pact_logs') {
-    const parsed = readPactLogsToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'list_terminals') {
-    const parsed = listTerminalsToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'read_terminal') {
-    const parsed = readTerminalToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'enter_worktree')
-    return enterWorktreeToolInputSchema.safeParse(candidate).data ?? candidate
-  if (toolName === 'exit_worktree')
-    return exitWorktreeToolInputSchema.safeParse(candidate).data ?? candidate
-  if (toolName === 'create_session') {
-    const parsed = createSessionToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'send_session_message') {
-    const parsed = sendSessionMessageToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'organize_session') {
-    const parsed = organizeSessionToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
-  if (toolName === 'propose_lead_session_action') {
-    const parsed = proposeLeadSessionActionToolInputSchema.safeParse(candidate)
-    return parsed.success ? parsed.data : candidate
-  }
+  for (const [name, schema] of Object.entries(schemas))
+    if (name === toolName) return schema.safeParse(candidate).data ?? candidate
   return candidate
 }
 
@@ -1860,14 +1838,16 @@ export class ClaudePlanCaptureCoordinator {
                   }
                 }
                 const sessionControlMatch =
-                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|list_task_results|read_task_result|cancel_task|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|enter_worktree|exit_worktree|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
+                  /^mcp__(pact_[a-z0-9_]+)__(list_active_tasks|list_task_results|read_task_result|cancel_task|list_pact_skills|read_pact_skill|check_pact_skill|save_pact_skill|delete_pact_skill|list_sessions|read_session|read_parent_session|read_pact_logs|list_terminals|read_terminal|enter_worktree|exit_worktree|create_session|send_session_message|organize_session|propose_lead_session_action)$/u.exec(
                     hook.tool_name,
                   )
                 if (sessionControlMatch) {
                   const matchedServer = sessionControlMatch[1]!
                   const matchedTool = sessionControlMatch[2]!
                   const taskTool = isTaskTool(matchedTool)
+                  const proposal = isPactSkillWriteTool(matchedTool)
                   const isWriteTool =
+                    proposal ||
                     taskTool ||
                     matchedTool === 'enter_worktree' ||
                     matchedTool === 'exit_worktree' ||
@@ -1875,32 +1855,53 @@ export class ClaudePlanCaptureCoordinator {
                     matchedTool === 'send_session_message' ||
                     matchedTool === 'organize_session'
                   const isProposeLeadHandoff = matchedTool === 'propose_lead_session_action'
-                  const toolEnabled = taskTool
-                    ? Boolean(
-                        !workflow &&
-                        !this.host.input.isSideChat &&
-                        !this.host.input.delegationId &&
-                        (this.host.input.subagentDepth ?? 0) === 0 &&
-                        (this.host.input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
-                        this.host.input.host?.taskControl,
-                      )
-                    : matchedTool === 'list_sessions' ||
-                        matchedTool === 'read_session' ||
-                        matchedTool === 'read_pact_logs' ||
-                        matchedTool === 'list_terminals' ||
-                        matchedTool === 'read_terminal'
-                      ? Boolean(sessionControlReadAllowed)
-                      : matchedTool === 'read_parent_session'
-                        ? Boolean(sessionControlReadParentAllowed)
-                        : isProposeLeadHandoff
-                          ? Boolean(sessionControlProposeLeadHandoffAllowed)
-                          : matchedTool === 'organize_session'
-                            ? Boolean(sessionControlOrganizeAllowed)
-                            : matchedTool === 'enter_worktree'
-                              ? Boolean(this.host.sessionControlEnterWorktreeAllowed)
-                              : matchedTool === 'exit_worktree'
-                                ? Boolean(this.host.sessionControlExitWorktreeAllowed)
-                                : Boolean(sessionControlCreateOrMessageAllowed)
+                  const toolEnabled = proposal
+                    ? !effectiveReadOnly &&
+                      !this.host.input.isSideChat &&
+                      !this.host.input.delegationId &&
+                      (this.host.input.subagentDepth ?? 0) === 0 &&
+                      (this.host.input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+                      hasPactSkillWriteTools(this.host.input.host?.sessionControl)
+                    : taskTool
+                      ? Boolean(
+                          !workflow &&
+                          !this.host.input.isSideChat &&
+                          !this.host.input.delegationId &&
+                          (this.host.input.subagentDepth ?? 0) === 0 &&
+                          (this.host.input.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID &&
+                          this.host.input.host?.taskControl,
+                        )
+                      : isPactSkillReadTool(matchedTool)
+                        ? Boolean(
+                            (sessionControlReadAllowed || sessionControlReadParentAllowed) &&
+                            (!this.host.input.delegationId ||
+                              isDelegatedSkillTurn(
+                                matchedServer,
+                                this.host.input.host?.sessionControl,
+                                this.host.input,
+                              )) &&
+                            hasPactSkillTools(this.host.input.host?.sessionControl),
+                          )
+                        : matchedTool === 'list_sessions' ||
+                            matchedTool === 'read_session' ||
+                            matchedTool === 'read_pact_logs' ||
+                            matchedTool === 'list_terminals' ||
+                            matchedTool === 'read_terminal'
+                          ? Boolean(
+                              sessionControlReadAllowed &&
+                              !this.host.input.host?.sessionControl?.skillsOnly,
+                            )
+                          : matchedTool === 'read_parent_session'
+                            ? Boolean(sessionControlReadParentAllowed)
+                            : isProposeLeadHandoff
+                              ? Boolean(sessionControlProposeLeadHandoffAllowed)
+                              : matchedTool === 'organize_session'
+                                ? Boolean(sessionControlOrganizeAllowed)
+                                : matchedTool === 'enter_worktree'
+                                  ? Boolean(this.host.sessionControlEnterWorktreeAllowed)
+                                  : matchedTool === 'exit_worktree'
+                                    ? Boolean(this.host.sessionControlExitWorktreeAllowed)
+                                    : Boolean(sessionControlCreateOrMessageAllowed)
                   const tierMatches = isWriteTool
                     ? peerServerName === PACT_MCP_SERVER_NAMES.lead &&
                       matchedServer === PACT_MCP_SERVER_NAMES.lead
@@ -1914,7 +1915,7 @@ export class ClaudePlanCaptureCoordinator {
                       : undefined
                   if (
                     Boolean(hook.agent_id) ||
-                    (taskTool &&
+                    ((taskTool || proposal) &&
                       (typeof hook.tool_use_id !== 'string' || hook.tool_use_id.length > 200)) ||
                     !toolEnabled ||
                     !tierMatches ||
@@ -1946,7 +1947,7 @@ export class ClaudePlanCaptureCoordinator {
                       },
                     }
                   }
-                  if (taskTool) return {}
+                  if (taskTool || proposal) return {}
                 }
                 if (!workflow) {
                   if (!effectiveReadOnly) return {}

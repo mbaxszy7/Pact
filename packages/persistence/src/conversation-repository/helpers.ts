@@ -5,14 +5,18 @@ import {
   collaborationDocumentSchema,
   collaborationReceivedMetadataSchema,
   CONVERSATION_PAGE_BYTES,
-  frozenSkillInvocationSchema,
+  persistedSkillInvocationSchema,
+  frozenUniversalSkillInvocationSchema,
+  universalInvocationPart,
+  type PersistedSkillInvocation,
+  type CollaborationReceivedMetadata,
   NATIVE_PERMISSION_REQUESTS,
   nativePermissionRequestSchema,
   originCrossSessionSchema,
   originSideChatSchema,
   runProgressStepsSchema,
   type OriginCrossSession,
-  skillSelectionsSchema,
+  composerSkillSelectionsSchema,
   storedCommentAnchor,
   terminalAttachmentSnapshotsSchema,
   workspaceRestoreMessageMetaSchema,
@@ -89,6 +93,29 @@ export function clearStaleDelegationResumeFailuresTx(
       ),
     )
     .run()
+}
+
+// The queue receipt, not a later adapter attempt, owns the admitted bodies.
+// Compare the canonical payload with the existing document proof without
+// loading another copy of a segmented document inside the write transaction.
+export function assertQueuedUniversalSkills(
+  metadata: CollaborationReceivedMetadata,
+  invocation: PersistedSkillInvocation | undefined,
+): void {
+  const admitted = metadata.queuedUniversalSkills
+  const actual = universalInvocationPart(invocation)
+  if (!admitted && !actual) return
+  if (admitted && actual) {
+    const json = JSON.stringify(frozenUniversalSkillInvocationSchema.parse(actual))
+    const matches =
+      'entries' in admitted
+        ? JSON.stringify(admitted) === json
+        : createHash('sha256').update(json).digest('hex') === admitted.sha256
+    if (matches) return
+  }
+  throw new RunOperationConflictError(
+    'The frozen Universal Skill content changed after queue admission.',
+  )
 }
 
 export function storedReceivedMetadata(json: string) {
@@ -465,10 +492,11 @@ export function toMessageSkills(row: {
   skillInvocationJson?: string | null
 }): Pick<ConversationMessage, 'skills'> {
   if (row.skillsJson !== null && row.skillsJson !== undefined)
-    return { skills: skillSelectionsSchema.parse(JSON.parse(row.skillsJson)) }
+    return { skills: composerSkillSelectionsSchema.parse(JSON.parse(row.skillsJson)) }
   return row.skillInvocationJson
     ? {
-        skills: frozenSkillInvocationSchema.parse(JSON.parse(row.skillInvocationJson)).selections,
+        skills: persistedSkillInvocationSchema.parse(JSON.parse(row.skillInvocationJson))
+          .selections,
       }
     : {}
 }

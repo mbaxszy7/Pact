@@ -17,7 +17,9 @@ import {
   type RoleCapability,
   type TurnWriteAccess,
 } from './role-execution-policy.js'
+import { normalizePinnedSkills, pinnedSkillsSchema } from './skill-refs.js'
 
+export { normalizePinnedSkills, pinnedSkillsSchema, pinnedSkillsSetEqual } from './skill-refs.js'
 export * from './role-execution-policy.js'
 
 const utf8Encoder = new TextEncoder()
@@ -385,6 +387,7 @@ export const leadAgentSettingsSchema = z
     speed: agentSpeedSchema.optional(),
     capability: roleCapabilitySchema.optional(),
     instructions: roleInstructionsSchema.optional(),
+    pinnedSkills: pinnedSkillsSchema.optional(),
   })
   .refine((selection) => selection.model !== null || selection.effort === null, {
     message: 'A concrete effort requires a concrete model.',
@@ -401,6 +404,7 @@ export const sessionLeadAgentSettingsSchema = z
     permissionMode: sessionPermissionModeSchema.optional(),
     capability: roleCapabilitySchema.optional(),
     instructions: roleInstructionsSchema.optional(),
+    pinnedSkills: pinnedSkillsSchema.optional(),
   })
   .refine((selection) => selection.model !== null || selection.effort === null, {
     message: 'A concrete effort requires a concrete model.',
@@ -431,6 +435,7 @@ const roleBaseFields = {
   effort: z.string().min(1).nullable(),
   speed: agentSpeedSchema.optional(),
   instructions: roleInstructionsSchema,
+  pinnedSkills: pinnedSkillsSchema.optional(),
   position: z.number().int().nonnegative(),
 } as const
 
@@ -1718,14 +1723,23 @@ export function buildBoundedFanoutBatchProjection(input: {
   return fanoutBatchProjectionSchema.parse(candidate)
 }
 
+type AdvisorOverrides = Partial<
+  Pick<
+    DefaultRole,
+    | 'displayName'
+    | 'specialty'
+    | 'model'
+    | 'effort'
+    | 'speed'
+    | 'instructions'
+    | 'pinnedSkills'
+    | 'position'
+  >
+>
+
 export function defaultBuiltInAdvisorRole(
   agentId: RoleAgentId,
-  overrides: Partial<
-    Pick<
-      DefaultRole,
-      'displayName' | 'specialty' | 'model' | 'effort' | 'speed' | 'instructions' | 'position'
-    >
-  > = {},
+  overrides: AdvisorOverrides = {},
 ): DefaultRole {
   return {
     id: BUILTIN_ADVISOR_ROLE_ID,
@@ -1740,25 +1754,16 @@ export function defaultBuiltInAdvisorRole(
     effort: overrides.effort ?? null,
     speed: overrides.speed ?? 'native',
     instructions: overrides.instructions ?? '',
+    ...(overrides.pinnedSkills
+      ? { pinnedSkills: normalizePinnedSkills(overrides.pinnedSkills) }
+      : {}),
     position: overrides.position ?? 0,
   }
 }
 
 export function defaultBuiltInSessionAdvisorRole(
   agentId: RoleAgentId,
-  overrides: Partial<
-    Pick<
-      SessionRole,
-      | 'displayName'
-      | 'specialty'
-      | 'model'
-      | 'effort'
-      | 'speed'
-      | 'instructions'
-      | 'position'
-      | 'definitionRevision'
-    >
-  > = {},
+  overrides: AdvisorOverrides & Partial<Pick<SessionRole, 'definitionRevision'>> = {},
 ): SessionRole {
   return {
     ...defaultBuiltInAdvisorRole(agentId, overrides),

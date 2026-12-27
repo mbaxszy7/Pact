@@ -320,10 +320,14 @@ export interface ConversationRepositoryHost {
     options?: {
       originSideChat?: OriginSideChat
       originCrossSession?: OriginCrossSession
+      remoteRestricted?: boolean | undefined
       initialQueueState?: 'queued' | 'paused'
       initialQueueReason?: string
       initialQueueReasonCode?: 'cross_session_permission'
       initialQueueReasonKey?: string
+      universalSkillInvocation?:
+        | import('@pact/contracts').FrozenUniversalSkillInvocation
+        | undefined
       writeLeaseWait?: import('@pact/contracts').CollaborationReceivedMetadata['writeLeaseWait']
       allowBackgroundWait?: boolean
       syncMainOperationId?: string

@@ -15,7 +15,8 @@ import type {
   ConversationPatch,
   ConversationSendInput,
   ConversationStreamTrace,
-  FrozenSkillInvocation,
+  PersistedSkillInvocation,
+  FrozenUniversalSkillInvocation,
   NativeInteractionDetails,
   NativePermissionDecision,
   NativePermissionRequest,
@@ -312,7 +313,7 @@ export interface ActiveExecution {
     | {
         operationId: string
         inputId: string
-        invocation?: FrozenSkillInvocation | undefined
+        invocation?: PersistedSkillInvocation | undefined
         task: Promise<RpcResult<ConversationPatch>>
       }
     | undefined
@@ -470,6 +471,7 @@ export function resolveResendFreshDirectInputOrThrow(
   readonly input: ConversationSendInput
   readonly resendFreshFromRunId: string
   readonly resendSourceMessageId: string
+  readonly frozenUniversal: FrozenUniversalSkillInvocation | null
   readonly terminalAttachments: TerminalAttachmentSnapshot[]
   readonly conversationAttachments: ConversationAttachmentSnapshot[]
 } {
@@ -559,6 +561,7 @@ export function resolveResendFreshDirectInputOrThrow(
     input: resolvedInput,
     resendFreshFromRunId: rawInput.resendFreshFromRunId,
     resendSourceMessageId: source.userMessageId,
+    frozenUniversal: source.frozenUniversal,
     terminalAttachments: source.terminalAttachments,
     conversationAttachments: source.conversationAttachments,
   }
@@ -901,6 +904,8 @@ export interface DirectFanoutOwner {
 }
 
 export interface SendSyncOptions {
+  remoteRestricted?: boolean | undefined
+  frozenUniversal?: FrozenUniversalSkillInvocation | null | undefined
   originSideChat?: OriginSideChat | undefined
   syncMainOperationId?: string | undefined
   initialWaitContext?: {
@@ -917,6 +922,8 @@ export interface DirectWriter {
   wait: { checkoutId: string; definitionRevision: number }
 }
 export interface SendOptions {
+  remoteRestricted?: boolean | undefined
+  frozenUniversal?: FrozenUniversalSkillInvocation | null | undefined
   writerTarget?: DirectWriter | undefined
   allowDelegatedReaders?: boolean | undefined
   collaborationActionReceiptId?: string | undefined
@@ -1090,9 +1097,11 @@ export interface SkillDiscoveryEntry {
 }
 
 export interface SkillDocumentOwner {
+  callerKey: string
+  sessionId?: string
   requestId: string
   controller: AbortController
-  task: Promise<RpcResult<SkillDocument>>
+  task: Promise<RpcResult<SkillDocument> | void>
 }
 
 export interface ForkPreparationEntry {

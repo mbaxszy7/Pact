@@ -63,6 +63,8 @@ export function createRunDelegationPortHelpers(params: {
 }
 
 export function buildRunSessionControlPort(params: {
+  readonly remoteRestricted?: boolean | undefined
+  readonly skillTurn?: import('../pact-skills/skill-mcp').PactSkillTurn | undefined
   readonly core: ConversationRuntimeCore
   readonly run: AgentRun
   readonly effectiveRoleId: string
@@ -101,6 +103,8 @@ export function buildRunSessionControlPort(params: {
     ) &&
     core.conversations.readRunTriggerOriginHopDepth(run.id) === 0
   return core.sessionControlTools.createPortForRun({
+    remoteRestricted: params.remoteRestricted,
+    skillTurn: params.skillTurn,
     sameSessionThroughSequence: params.maxSearchSequence,
     sessionId: run.sessionId,
     runId: run.id,
@@ -145,6 +149,7 @@ export function buildRunSessionControlPort(params: {
 }
 
 export interface DirectReadOnlyOccupiedRetryContext {
+  readonly skillTurn?: import('../pact-skills/skill-mcp').PactSkillTurn | undefined
   readonly core: ConversationRuntimeCore
   readonly run: AgentRun
   readonly execution: ActiveExecution
@@ -307,6 +312,8 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
   if (!freshEnvelope.skillInvocation && promptEnvelope.skillInvocation) {
     freshEnvelope.skillInvocation = promptEnvelope.skillInvocation
   }
+  freshEnvelope.universalSkillInvocation ??= promptEnvelope.universalSkillInvocation
+  freshEnvelope.availablePactSkills = promptEnvelope.availablePactSkills
   const originalInputBatch = core.conversations.inputBatchForRun(run.id)
   freshEnvelope.inputBatchRef = originalInputBatch ?? promptEnvelope.inputBatchRef
   broker.inlineCurrentComments(freshEnvelope, {
@@ -358,6 +365,8 @@ export async function tryPrepareDirectReadOnlyOccupiedFreshRetry(
             sourceReader,
           },
           sessionControl: core.sessionControlTools.createPortForRun({
+            skillTurn: ctx.skillTurn,
+            remoteRestricted: ctx.skillTurn?.remoteRestricted,
             sameSessionThroughSequence: access.maxSearchSequence,
             sessionId: run.sessionId,
             runId: run.id,
