@@ -32,6 +32,7 @@ import { runDirectoryWorker } from '../../workspace-changes/directory-worker.tes
 import { WorkspaceChanges } from '../../workspace-changes/workspace-changes'
 import { Conversation } from '../conversation'
 import { nativeSkillCatalog } from '../native-skill-catalog'
+import { pactSkillToolCatalog, pactSkillWriteToolCatalog } from './skill-mcp'
 import { validateUniversalSkill } from './validator'
 
 const runtime = vi.hoisted(() => ({
@@ -934,3 +935,17 @@ it.each(['busy', 'archive', 'missing', 'available'] as const)(
     expect(existsSync(join(mode === 'missing' ? moved : root, stage, 'SKILL.md'))).toBe(!applied)
   },
 )
+
+describe('Pact Skill MCP tool authoring guidance', () => {
+  it('advertises open-standard CLI-neutral SKILL.md guidance on check_pact_skill and save_pact_skill', () => {
+    const checkTool = pactSkillToolCatalog.find((entry) => entry.name === 'check_pact_skill')
+    const saveTool = pactSkillWriteToolCatalog.find((entry) => entry.name === 'save_pact_skill')
+    expect(checkTool?.description).toMatch(/open-standard/iu)
+    expect(checkTool?.description).toMatch(/CLI-neutral/iu)
+    expect(checkTool?.description).toMatch(/all Agent CLIs/iu)
+    expect(saveTool?.description).toMatch(/open-standard/iu)
+    expect(saveTool?.description).toMatch(/CLI-neutral/iu)
+    expect(saveTool?.description).toMatch(/all Agent CLIs/iu)
+    expect(saveTool?.description).toMatch(/\$ARGUMENTS/u)
+  })
+})
