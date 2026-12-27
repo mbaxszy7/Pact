@@ -112,27 +112,7 @@ export function QueueMessageBar({
     items[next]?.focus()
   }
   if (!entry) {
-    return !queue.enabled ? (
-      <div
-        data-pact-queue-bar="disabled"
-        className="mx-2 mb-1.5 flex min-h-9 items-center gap-2 rounded-xl border border-border bg-surface-raised px-2.5 py-1 text-caption text-secondary shadow-sheet"
-      >
-        <ListEnd
-          aria-hidden="true"
-          className="size-3.5 shrink-0 text-tertiary"
-          strokeWidth={1.75}
-        />
-        <span>{t('conversation.queue.disabled')}</span>
-        <button
-          type="button"
-          disabled={busy}
-          className="ml-auto inline-flex h-[26px] cursor-pointer items-center rounded-lg border border-border-strong bg-surface px-2.5 text-[11.5px] font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
-          onClick={() => void onSetEnabled(true)}
-        >
-          {t('conversation.queue.enable')}
-        </button>
-      </div>
-    ) : null
+    return null
   }
   const formatAgentOrRole = (
     agentId: RuntimeAgentId,

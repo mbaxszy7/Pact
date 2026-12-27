@@ -702,14 +702,33 @@ describe('Slice 2 persistence: 0116 Lead + Custom Roles, (session_id, role_id) i
     expect(db.conversationRepository.ownsNativeControl(advisorStart.run.id)).toBe(true)
     expect(db.conversationRepository.nativeContexts(sessionId)).toEqual([])
 
-    // Cold run with uncertain effects projects into its own SessionIssues bucket without mutating Lead
+    // Cold run with uncertain write effects projects into its own SessionIssues bucket without mutating Lead,
+    // while read-only cold runs stay quiet above Composer (M2).
     const coldRunRow = db.conversationRepository.findRun(advisorStart.run.id)!
+    const quietReadOnlyIssues = projectSessionIssues(
+      sessionId,
+      [],
+      [
+        {
+          ...coldRunRow,
+          status: 'interrupted',
+          nativeEffectsState: 'unknown',
+          dispatchPhase: 'possibly_sent',
+        },
+      ],
+      [],
+      [],
+      [],
+      { activeRoleIds: [LEAD_ROLE_ID, BUILTIN_ADVISOR_ROLE_ID] },
+    )
+    expect(quietReadOnlyIssues.agents).toEqual([])
     const projectedIssues = projectSessionIssues(
       sessionId,
       [],
       [
         {
           ...coldRunRow,
+          turnWriteAccess: 'write',
           status: 'interrupted',
           nativeEffectsState: 'unknown',
           dispatchPhase: 'possibly_sent',

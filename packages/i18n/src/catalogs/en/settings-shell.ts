@@ -331,6 +331,7 @@ export const enSettingsShellCatalog = {
   'onboarding.degraded.review_setup': 'Review setup',
   'onboarding.degraded.dismiss_aria': 'Dismiss agent readiness notice',
   'onboarding.degraded.inline_recovery_aria': 'Agent setup required',
+  'onboarding.degraded.remote_hint': 'Fix on the remote host to continue.',
   'onboarding.degraded.role_hard_failure': '{agent}: {reason}',
   'onboarding.streaming.subtitle':
     'Shown only on first launch. Continue unlocks as soon as any single CLI is ready while slower checks keep streaming in the background.',
@@ -741,6 +742,7 @@ export const enSettingsShellCatalog = {
   'remote_control.sidebar.loading': 'Connecting to {name}…',
   'remote_control.sidebar.empty': 'No projects on this computer yet.',
   'remote_control.sidebar.offline': 'Unable to reach {name}.',
+  'remote_control.sidebar.load_failed': 'Couldn’t load projects from {name}.',
   'remote_control.sidebar.retry': 'Retry',
   'remote_control.sidebar.status_online': 'Online',
   'remote_control.sidebar.status_reconnecting': 'Reconnecting…',
@@ -749,7 +751,26 @@ export const enSettingsShellCatalog = {
   'remote_control.sidebar.reconnect': 'Reconnect',
   'remote_control.composer.reconnecting': 'Reconnecting to {name}…',
   'remote_control.composer.connecting': 'Connecting to {name}…',
+  'remote_control.composer.offline_retrying': '{name} is offline. Reconnecting automatically…',
   'remote_control.composer.disconnected': 'Remote device {name} is disconnected',
+  'remote_control.composer.incompatible_version':
+    'Pact on {name} uses an incompatible version. Update Pact on both devices.',
+  'remote_control.composer.unauthorized':
+    'Connection to {name} was rejected. Check pairing and relay access.',
+  'remote_control.composer.host_not_allowed':
+    '{name} is not allowed on this relay. Check your remote access settings.',
+  'remote_control.composer.monthly_limit': 'Remote relay monthly limit reached for {name}.',
+  'remote_control.composer.connection_failed': 'Could not connect to {name}.',
+  'remote_control.composer.reconnect_now': 'Reconnect now',
+  'remote_control.error.connection_unavailable':
+    'Remote device is offline or reconnecting. Nothing was sent.',
+  'remote_control.error.connection_lost':
+    'Connection to the remote device was lost before confirmation.',
+  'remote_control.error.incompatible': 'Remote device is running an incompatible Pact version.',
+  'remote_control.error.invalid_response':
+    'Couldn’t read the response from the remote device. Try again or check both Pact versions.',
+  'remote_control.error.uncertain_write':
+    'This change may have completed before the connection or response was lost. Check the current state before trying again.',
   'remote_control.error.switched_host':
     'Switched away from the remote computer before confirming the saved state.',
 

@@ -149,7 +149,10 @@ export function RemoteHostSidebarRow({
   const label = t('remote_control.devices.remote_prefix', { name: host.name })
   const online = host.connectionState === 'connected'
   const reconnecting =
-    host.connectionState === 'reconnecting' || host.connectionState === 'connecting'
+    !online &&
+    (host.autoReconnecting === true ||
+      host.connectionState === 'reconnecting' ||
+      host.connectionState === 'connecting')
   const disconnected = !online && !reconnecting
 
   const statusText = online
@@ -1220,8 +1223,7 @@ export function useRemoteSidebarController(opts: {
       () => true,
       () => false,
     )
-    if (ok) opts.onCopyNotice?.(t('nav.session_id_copied'))
-    else onNotice?.(t('nav.session_id_copy_failed'))
+    if (!ok) onNotice?.(t('nav.session_id_copy_failed'))
   }
 
   const saveGroupEditor = async (): Promise<void> => {
@@ -1952,6 +1954,10 @@ export function RemoteSidebarListItem(props: {
   }
   const statusLoading = Boolean(remoteControl?.remoteCatalogLoading)
   const statusError = remoteControl?.remoteCatalogError
+  const hostDisconnected =
+    row.host.connectionState === 'offline' ||
+    row.host.connectionState === 'disconnected' ||
+    Boolean(remoteControl?.remoteCatalogErrorIsConnection)
   return (
     <li {...attributes}>
       <div className="ml-[15px] flex h-8 items-center justify-between gap-2 border-l border-border-strong pl-3 pr-2 text-caption text-tertiary">
@@ -1965,7 +1971,9 @@ export function RemoteSidebarListItem(props: {
         ) : statusError ? (
           <>
             <span className="min-w-0 truncate text-secondary">
-              {t('remote_control.sidebar.offline', { name: row.host.name })}
+              {hostDisconnected
+                ? t('remote_control.sidebar.offline', { name: row.host.name })
+                : t('remote_control.sidebar.load_failed', { name: row.host.name })}
             </span>
             <button
               type="button"

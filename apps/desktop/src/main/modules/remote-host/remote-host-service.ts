@@ -218,6 +218,14 @@ export interface RemoteClientController {
   disconnectAll(): void
 }
 
+interface ClientTransportStatus {
+  readonly hostId: string
+  readonly connectionState: RemoteHostConnectionState
+  readonly autoReconnecting?: boolean | undefined
+  readonly failureReason?: RemoteRelayErrorCode | undefined
+  readonly latencyMs?: number | undefined
+}
+
 export interface RemoteHostServiceOptions {
   readonly userDataDir: string
   readonly utilityClient: UtilityProcessClient
@@ -265,13 +273,7 @@ export class RemoteHostService {
   private powerSaveBlockerId = -1
   private configRevision = 0
   private saveProbeSeq = 0
-  private transportStatus:
-    | {
-        readonly hostId: string
-        readonly connectionState: RemoteHostConnectionState
-        readonly latencyMs?: number | undefined
-      }
-    | undefined
+  private transportStatus: ClientTransportStatus | undefined
 
   private activePairing: HostPairingRuntime | undefined
   private clientPairing: RemoteClientPairingState | undefined
@@ -362,13 +364,10 @@ export class RemoteHostService {
 
   setTransportStatus(
     next:
-      | {
-          readonly hostId: string
-          readonly connectionState: RemoteHostConnectionState
-          readonly latencyMs?: number | undefined
+      | (ClientTransportStatus & {
           readonly relayControlError?: 'incompatible_version' | null | undefined
           readonly configRevision?: number | undefined
-        }
+        })
       | undefined,
     options?: { readonly suppressEmit?: boolean | undefined },
   ): void {
@@ -376,7 +375,9 @@ export class RemoteHostService {
       ? {
           hostId: next.hostId,
           connectionState: next.connectionState,
-          ...(next.latencyMs !== undefined ? { latencyMs: next.latencyMs } : {}),
+          autoReconnecting: next.autoReconnecting,
+          failureReason: next.failureReason,
+          latencyMs: next.latencyMs,
         }
       : undefined
     if (
@@ -408,12 +409,16 @@ export class RemoteHostService {
       }
     })
 
-    const addedHosts: RemoteAddedHost[] = snap.addedHosts.map((host) => {
+    const addedHosts: RemoteAddedHost[] = snap.addedHosts.map((entry) => {
+      const { failureReason: _staleFailureReason, ...host } = entry
+      void _staleFailureReason
       const transport =
         this.transportStatus?.hostId === host.hostId ? this.transportStatus : undefined
       return {
         ...host,
         connectionState: transport ? transport.connectionState : 'disconnected',
+        autoReconnecting: transport?.autoReconnecting ?? false,
+        ...(transport?.failureReason ? { failureReason: transport.failureReason } : {}),
         ...(transport?.latencyMs !== undefined ? { latencyMs: transport.latencyMs } : {}),
       }
     })
@@ -430,6 +435,8 @@ export class RemoteHostService {
           hostName: activeTarget.name,
           hostPlatform: activeTarget.platform,
           connectionState: activeTarget.connectionState ?? 'disconnected',
+          autoReconnecting: activeTarget.autoReconnecting ?? false,
+          ...(activeTarget.failureReason ? { failureReason: activeTarget.failureReason } : {}),
           ...(activeTarget.latencyMs !== undefined ? { latencyMs: activeTarget.latencyMs } : {}),
         }
       : {

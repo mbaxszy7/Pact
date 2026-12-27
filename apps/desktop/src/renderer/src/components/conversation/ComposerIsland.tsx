@@ -7,6 +7,8 @@ import {
   Check,
   CornerUpLeft,
   ImagePlus,
+  Info,
+  ListEnd,
   LoaderCircle,
   Lock,
   Square,
@@ -86,7 +88,7 @@ import {
 } from './conversation-view-helpers'
 import { ComposerConversationChips } from './ConversationAttachments'
 import { ConversationImages } from './ConversationImages'
-import { LoopBreakerBar } from './LoopBreakerBar'
+import { isMildLoopBreakerState, LoopBreakerBar } from './LoopBreakerBar'
 import { NativeInputCard } from './NativeInputCard'
 import { PermissionMenu } from './PermissionMenu'
 import { ProjectContextMenu } from './ProjectContextMenu'
@@ -307,6 +309,7 @@ export interface ComposerIslandProps {
         status?: import('@pact/contracts').WorktreeDeliveryStatus | undefined
         loading?: boolean | undefined
         error?: string | undefined
+        actionsVerified?: boolean | undefined
         onRefresh?: (() => Promise<unknown>) | undefined
         onOpenModal: (
           mode: import('../project-file/WorktreeDeliveryBar').WorktreeDeliveryModalMode,
@@ -326,6 +329,7 @@ export interface ComposerIslandProps {
   planRecoveryCard?: ReactNode
   runtimePreparation?: import('@pact/contracts').RuntimePreparation | undefined
   runtimeRecoveryBar?: ReactNode
+  runtimeRecoveryAuthAgentIds?: ReadonlySet<RuntimeAgentId> | undefined
   reviewRepairSelection?: ReviewRepairSelection | undefined
   onClearReviewRepairSelection?: (() => void) | undefined
   fixSubmitting?: boolean | undefined
@@ -333,6 +337,8 @@ export interface ComposerIslandProps {
   onRefreshSessionUsage?: (() => void) | undefined
   onForkFromUsage?: (() => void) | undefined
   loopBreaker?: LoopBreakerState | undefined
+  hideMildLoopBreaker?: boolean | undefined
+  suppressedCollaborationRunId?: string | undefined
   onRespondLoopBreaker?: ((input: LoopBreakerActionInput) => Promise<boolean>) | undefined
   readOnlyThreadControl?: ComposerReadOnlyThreadControl | undefined
   cleanBriefTargetRoleSlug?: string | undefined
@@ -342,6 +348,10 @@ export interface ComposerIslandProps {
   quoteChip?: ComposerQuoteChip | undefined
   onRemoveQuoteChip?: (() => void) | undefined
   remoteConnectionNotice?: React.ReactNode | undefined
+  recoveryGeneration?: number | undefined
+  operationError?: string | undefined
+  onClearOperationError?: (() => void) | undefined
+  onRemoteConnectionBlocked?: (() => void) | undefined
 }
 
 const EMPTY_FILE_MENTION_HITS: readonly WorkspaceFileSearchHit[] = []
@@ -580,6 +590,7 @@ function InteractiveComposerIsland({
   planRecoveryCard,
   runtimePreparation,
   runtimeRecoveryBar,
+  runtimeRecoveryAuthAgentIds,
   reviewRepairSelection,
   onClearReviewRepairSelection,
   fixSubmitting = false,
@@ -587,6 +598,8 @@ function InteractiveComposerIsland({
   onRefreshSessionUsage,
   onForkFromUsage,
   loopBreaker,
+  hideMildLoopBreaker = false,
+  suppressedCollaborationRunId,
   onRespondLoopBreaker,
   readOnlyThreadControl,
   cleanBriefTargetRoleSlug: propCleanBriefTargetRoleSlug,
@@ -596,6 +609,10 @@ function InteractiveComposerIsland({
   quoteChip: propQuoteChip,
   onRemoveQuoteChip: propOnRemoveQuoteChip,
   remoteConnectionNotice,
+  recoveryGeneration = 0,
+  operationError,
+  onClearOperationError,
+  onRemoteConnectionBlocked,
 }: ComposerIslandProps): React.JSX.Element {
   const cleanBriefTargetRoleSlug =
     readOnlyThreadControl?.targetRoleSlug ?? propCleanBriefTargetRoleSlug
@@ -799,6 +816,25 @@ function InteractiveComposerIsland({
       />
       <div className={`pact-input-dock-inner mx-auto flex ${CONVERSATION_WIDTH} flex-col gap-2`}>
         {remoteConnectionNotice}
+        {operationError ? (
+          <div
+            role="alert"
+            data-testid="composer-operation-error"
+            className="flex items-center justify-between gap-2 rounded-xl border border-danger/25 bg-status-danger-muted/65 px-3 py-1.5 text-caption text-danger"
+          >
+            <span className="min-w-0 flex-1 break-words">{operationError}</span>
+            {onClearOperationError ? (
+              <button
+                type="button"
+                aria-label={t('conversation.actions.dismiss_error_aria')}
+                onClick={onClearOperationError}
+                className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-danger/80 transition-colors hover:bg-danger/10 hover:text-danger focus-visible:outline-2 focus-visible:outline-focus"
+              >
+                <X aria-hidden="true" className="size-3.5" strokeWidth={1.85} />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         {runtimeRecoveryBar}
         {worktreeMissing && effectiveWorktree ? (
           <section
@@ -904,10 +940,13 @@ function InteractiveComposerIsland({
             value={visibleSessionIssues}
             enabled={agentActionsEnabled}
             suppressedUnconfirmedRoleIds={suppressedUnconfirmedRoleIds}
+            suppressedAuthAgentIds={runtimeRecoveryAuthAgentIds}
+            suppressedCollaborationRunId={suppressedCollaborationRunId}
             stoppingBackgroundRunId={stoppingBackgroundRunId}
             onStopBackground={onStopBackground}
             onOpenSetup={onOpenSetup}
             onNotice={onNotice}
+            onRemoteConnectionBlocked={onRemoteConnectionBlocked}
           />
         ) : null}
 
@@ -1138,6 +1177,20 @@ function InteractiveComposerIsland({
                   />
                   <span>{skillComposer.warning}</span>
                 </div>
+              ) : skillComposer.hint ? (
+                <div
+                  id={`skill-warning-${session.id}`}
+                  role="status"
+                  data-pact-skill-hint
+                  className="flex items-start gap-2 rounded-xl border border-border bg-surface-muted px-3 py-2 text-caption text-secondary"
+                >
+                  <Info
+                    aria-hidden="true"
+                    className="mt-0.5 size-3.5 shrink-0 text-tertiary"
+                    strokeWidth={1.75}
+                  />
+                  <span>{skillComposer.hint}</span>
+                </div>
               ) : null}
 
               {queue?.returnedInput &&
@@ -1195,7 +1248,10 @@ function InteractiveComposerIsland({
                 </div>
               ) : null}
 
-              {!planPanelExpanded && loopBreaker && onRespondLoopBreaker ? (
+              {!planPanelExpanded &&
+              loopBreaker &&
+              onRespondLoopBreaker &&
+              !(hideMildLoopBreaker && isMildLoopBreakerState(loopBreaker)) ? (
                 <LoopBreakerBar
                   sessionId={session.id}
                   state={loopBreaker}
@@ -1234,6 +1290,33 @@ function InteractiveComposerIsland({
               snapshot?.activeWriteLease
                 ? (() => {
                     const activeWriteLease = snapshot.activeWriteLease
+                    if (activeWriteLease.scope === 'other_session') {
+                      if (!hasDraft && !queue?.input && !operationError) {
+                        return null
+                      }
+                    } else {
+                      const expressedByQueue = Boolean(queue?.input?.waitingForWriteLease)
+                      const leaseRoleId = activeWriteLease.roleSlug
+                        ? session.settings.roles.find(
+                            (role) => !role.retiredAt && role.slug === activeWriteLease.roleSlug,
+                          )?.id
+                        : undefined
+                      const expressedByBackground = Boolean(
+                        visibleSessionIssues?.agents.some(
+                          (issue) =>
+                            (issue.phase === 'background_working' ||
+                              issue.phase === 'background_stopping') &&
+                            (activeWriteLease.roleSlug
+                              ? leaseRoleId
+                                ? issue.roleId === leaseRoleId
+                                : false
+                              : !issue.roleId || issue.roleId === LEAD_ROLE_ID),
+                        ),
+                      )
+                      if (expressedByQueue || expressedByBackground) {
+                        return null
+                      }
+                    }
                     return (
                       <div
                         role="status"
@@ -2054,6 +2137,19 @@ function InteractiveComposerIsland({
                   ) : null}
 
                   <div className="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
+                    {queue && queueActions && !queue.enabled && !queue.input ? (
+                      <button
+                        type="button"
+                        data-pact-queue-enable-pill
+                        disabled={composerDisabled || sending || queueActions.pending}
+                        title={t('conversation.queue.disabled')}
+                        onClick={() => void queueActions.setEnabled(true)}
+                        className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-border bg-surface-muted px-2 text-[11.5px] font-medium text-secondary transition-colors hover:border-border-strong hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40"
+                      >
+                        <ListEnd aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.8} />
+                        <span>{t('conversation.queue.enable')}</span>
+                      </button>
+                    ) : null}
                     <SessionUsageControl
                       sessionId={session.id}
                       usage={sessionUsage}
@@ -2089,29 +2185,6 @@ function InteractiveComposerIsland({
                     ) : null}
                     {showSend
                       ? (() => {
-                          const explicitMentionSlug =
-                            cleanBriefTargetRoleSlug ??
-                            /^[ \t]*@([a-z0-9][a-z0-9_-]*)(?=[ \t\r\n]|$)/iu
-                              .exec(composer)?.[1]
-                              ?.toLowerCase()
-                          const targetedRole = explicitMentionSlug
-                            ? session.settings.roles.find(
-                                (role) => !role.retiredAt && role.slug === explicitMentionSlug,
-                              )
-                            : undefined
-                          const targetRoleId = targetedRole ? targetedRole.id : LEAD_ROLE_ID
-                          const showSendAgainLabel = Boolean(
-                            !isMainRoute &&
-                            !reviewRepairSelection &&
-                            hasDraft &&
-                            visibleSessionIssues?.agents.some(
-                              (issue) =>
-                                issue.phase === 'notice' &&
-                                issue.titleKey ===
-                                  'conversation.notice.context_carryover_pending' &&
-                                (issue.roleId ?? LEAD_ROLE_ID) === targetRoleId,
-                            ),
-                          )
                           const sendButtonLabel = isMainRoute
                             ? t('conversation.composer.send_to_main')
                             : reviewRepairSelection
@@ -2125,15 +2198,13 @@ function InteractiveComposerIsland({
                                 })
                               : sending
                                 ? t('conversation.composer.sending')
-                                : showSendAgainLabel
-                                  ? t('conversation.composer.send_again')
-                                  : t('conversation.composer.send_message')
+                                : t('conversation.composer.send_message')
                           const showingSendButtonSpinner =
                             showSendSpinner && !isMainRoute && !reviewRepairSelection
                           return (
                             <button
                               className={`pact-pressable cursor-pointer rounded-xl bg-surface-inverse text-inverse hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-40 ${
-                                (reviewRepairSelection && !isMainRoute) || showSendAgainLabel
+                                reviewRepairSelection && !isMainRoute
                                   ? 'inline-flex h-9 items-center gap-1.5 px-3 text-caption font-medium'
                                   : 'grid size-9 place-items-center'
                               }`}
@@ -2181,11 +2252,6 @@ function InteractiveComposerIsland({
                                       : formatReviewRepairSendLabel(reviewRepairSelection, t)}
                                   </span>
                                   {renderSendArrowIcon(fixSubmitting, 'size-3.5', 2.1)}
-                                </>
-                              ) : showSendAgainLabel ? (
-                                <>
-                                  <span>{t('conversation.composer.send_again')}</span>
-                                  {renderSendArrowIcon(showSendSpinner, 'size-3.5', 2.1)}
                                 </>
                               ) : (
                                 <span
@@ -2270,6 +2336,8 @@ function InteractiveComposerIsland({
                     worktreeDelivery={worktreeDelivery}
                     platform={platform}
                     visible={visible && !inputTakeover}
+                    recoveryGeneration={recoveryGeneration}
+                    onRemoteConnectionBlocked={onRemoteConnectionBlocked}
                     refreshKey={`${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${effectiveWorktree?.id ?? 'main'}:${effectiveWorktree?.status ?? ''}:${effectiveWorkspaceGeneration}`}
                     onNotice={onNotice}
                   />

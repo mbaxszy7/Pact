@@ -37,9 +37,13 @@ const ANALYSIS_ERROR_KEYS = {
 
 interface Props {
   readonly telemetry: LocalTelemetryFlow
+  readonly diagnosticsUnavailable?: boolean | undefined
 }
 
-export function LocalTelemetrySettingsView({ telemetry }: Props): React.JSX.Element {
+export function LocalTelemetrySettingsView({
+  telemetry,
+  diagnosticsUnavailable = false,
+}: Props): React.JSX.Element {
   const { t, formatters } = useI18n()
   const { stateSnapshot, refreshState, activeCount } = telemetry
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -129,6 +133,26 @@ export function LocalTelemetrySettingsView({ telemetry }: Props): React.JSX.Elem
       </header>
 
       <div className="flex flex-1 flex-col gap-5 py-section">
+        {diagnosticsUnavailable ? (
+          <output
+            data-pact-diagnostics-unavailable-row
+            className="flex items-start gap-2.5 rounded-card border border-border bg-surface-muted px-4 py-3 text-caption text-secondary"
+          >
+            <TriangleAlert
+              aria-hidden="true"
+              className="mt-0.5 size-4 shrink-0 text-tertiary"
+              strokeWidth={1.75}
+            />
+            <div className="min-w-0 flex-1">
+              <p className="font-medium text-primary">
+                {t('local_telemetry.settings.diagnostics_unavailable_title')}
+              </p>
+              <p className="mt-0.5 leading-relaxed text-secondary">
+                {t('app.notice.diagnostics_unavailable')}
+              </p>
+            </div>
+          </output>
+        ) : null}
         <section
           className="flex flex-col gap-3 rounded-card border border-border bg-surface-raised p-5"
           aria-label={t('local_telemetry.settings.section_tasks')}

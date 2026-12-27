@@ -1066,8 +1066,9 @@ it('suppresses only a draining interruption, without masking real background or 
   expect(present(stopped, { ...context, continuationState: 'checking' }).agents[0]?.phase).toBe(
     'background_checking',
   )
-  expect(present(stopped, context, [stopped.id]).agents[0]?.resultDisposition).toBe('incomplete')
-  expect(present({ ...stopped, failureKind: 'protocol_error' }).agents).toHaveLength(1)
+  // Settled/draining lead_cancelled no longer emits an input-above warning card (rendered in transcript).
+  expect(present(stopped, context, [stopped.id]).agents).toEqual([])
+  expect(present({ ...stopped, failureKind: 'authentication_required' }).agents).toHaveLength(1)
   expect(projectSessionIssues(f.sessionId, [context], [stopped], [stopped]).agents[0]?.phase).toBe(
     'background_check',
   )

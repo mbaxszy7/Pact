@@ -390,7 +390,8 @@ describe('Phase 3 Linked Worktree & Child Approval UI', () => {
         }),
       ),
     )
-    expect(onNotice).toHaveBeenCalled()
+    // M4: closed-loop steer success no longer triggers a redundant global toast.
+    expect(onNotice).not.toHaveBeenCalled()
   })
 
   it('renders inline enter_worktree receipt collapsed and expanded without any auto-continued badge or open-session link', () => {

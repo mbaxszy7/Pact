@@ -15,7 +15,9 @@ import { agentDisplayName } from '@pact/contracts'
 
 import type { ProjectFileTarget } from './MessageMarkdown'
 
+import { useWorkspaceHostKey } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
+import { formatLocalizedError, isRemoteConnectionFailure } from '../../rpc-result'
 import { ScrollArea } from '../ui/ScrollArea'
 
 type FindingsPage = Extract<ConversationPage, { scope: 'collaboration-findings' }>
@@ -235,7 +237,10 @@ const FINDINGS_PAGE_CACHE_TTL_MS = 30_000
 const findingsPageCache = new Map<string, { page: FindingsPage; storedAt: number }>()
 const findingsPageInFlight = new Map<
   string,
-  Promise<{ ok: true; page: FindingsPage } | { ok: false; error: string }>
+  Promise<
+    | { ok: true; page: FindingsPage }
+    | { ok: false; error: string; remoteConnectionFailure?: boolean | undefined }
+  >
 >()
 
 function readCachedFindingsPage(key: string): FindingsPage | undefined {
@@ -266,7 +271,11 @@ function fetchFindingsPageShared(
   cacheKey: string,
   bypassCache: boolean,
   fallbackError: string,
-): Promise<{ ok: true; page: FindingsPage } | { ok: false; error: string }> {
+  tKey: (key: string, params?: Record<string, string | number | boolean>) => string | undefined,
+): Promise<
+  | { ok: true; page: FindingsPage }
+  | { ok: false; error: string; remoteConnectionFailure?: boolean | undefined }
+> {
   if (bypassCache) {
     findingsPageCache.delete(cacheKey)
   } else {
@@ -281,17 +290,28 @@ function fetchFindingsPageShared(
       sessionId,
       runId,
     })
-    .then((response): { ok: true; page: FindingsPage } | { ok: false; error: string } => {
-      if (response.ok && response.value.scope === 'collaboration-findings') {
-        storeCachedFindingsPage(cacheKey, response.value)
-        return { ok: true, page: response.value }
-      }
-      return {
-        ok: false,
-        error: response.ok ? fallbackError : response.error.message,
-      }
-    })
-    .catch((): { ok: false; error: string } => ({
+    .then(
+      (
+        response,
+      ):
+        | { ok: true; page: FindingsPage }
+        | { ok: false; error: string; remoteConnectionFailure?: boolean | undefined } => {
+        if (response.ok && response.value.scope === 'collaboration-findings') {
+          storeCachedFindingsPage(cacheKey, response.value)
+          return { ok: true, page: response.value }
+        }
+        if (!response.ok && isRemoteConnectionFailure(response.error)) {
+          return { ok: false, error: '', remoteConnectionFailure: true }
+        }
+        return {
+          ok: false,
+          error: response.ok
+            ? fallbackError
+            : formatLocalizedError(response.error, tKey, fallbackError),
+        }
+      },
+    )
+    .catch((): { ok: false; error: string; remoteConnectionFailure?: boolean | undefined } => ({
       ok: false,
       error: fallbackError,
     }))
@@ -315,15 +335,18 @@ function useReviewFindingsPage(
   error: string
   retry: () => void
 } {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
+  const hostKey = useWorkspaceHostKey()
   const [state, setState] = useState<{
+    hostKey: string
     sessionId: string
     runId: string
     page?: FindingsPage | undefined
     error: string
-  }>({ sessionId, runId, error: '' })
+    suppressed?: boolean | undefined
+  }>({ hostKey, sessionId, runId, error: '' })
   const [attempt, setAttempt] = useState(0)
-  const cacheKey = `${sessionId}:${runId}:${refreshKey}`
+  const cacheKey = `${hostKey}:${sessionId}:${runId}:${refreshKey}`
   const requestKey = `${cacheKey}:${attempt}`
   const fallbackError = t('conversation.findings.load_failed')
 
@@ -331,17 +354,22 @@ function useReviewFindingsPage(
     if (!enabled) return undefined
     let active = true
     const capturedKey = requestKey
-    void fetchFindingsPageShared(sessionId, runId, cacheKey, attempt > 0, fallbackError).then(
+    void fetchFindingsPageShared(sessionId, runId, cacheKey, attempt > 0, fallbackError, tKey).then(
       (result) => {
         if (!active || capturedKey !== requestKey) return undefined
         if (result.ok) {
-          setState({ sessionId, runId, page: result.page, error: '' })
+          setState({ hostKey, sessionId, runId, page: result.page, error: '', suppressed: false })
         } else {
           setState((prev) => ({
+            hostKey,
             sessionId,
             runId,
-            page: prev.sessionId === sessionId && prev.runId === runId ? prev.page : undefined,
-            error: result.error,
+            page:
+              prev.hostKey === hostKey && prev.sessionId === sessionId && prev.runId === runId
+                ? prev.page
+                : undefined,
+            error: result.remoteConnectionFailure ? '' : result.error,
+            suppressed: Boolean(result.remoteConnectionFailure),
           }))
         }
         return undefined
@@ -350,15 +378,17 @@ function useReviewFindingsPage(
     return () => {
       active = false
     }
-  }, [sessionId, runId, enabled, cacheKey, attempt, requestKey, fallbackError])
+  }, [hostKey, sessionId, runId, enabled, cacheKey, attempt, requestKey, fallbackError, tKey])
 
-  const matches = state.sessionId === sessionId && state.runId === runId
+  const matches =
+    state.hostKey === hostKey && state.sessionId === sessionId && state.runId === runId
   const currentPage = matches ? state.page : undefined
   const currentError = matches ? state.error : ''
+  const currentSuppressed = matches ? Boolean(state.suppressed) : false
 
   return {
     page: currentPage,
-    loading: enabled && !currentPage && !currentError,
+    loading: enabled && !currentPage && !currentError && !currentSuppressed,
     error: currentError,
     retry: () => setAttempt((value) => value + 1),
   }

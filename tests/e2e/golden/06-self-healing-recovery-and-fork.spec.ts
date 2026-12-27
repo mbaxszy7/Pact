@@ -252,12 +252,12 @@ test('self-healing recovery keeps Composer unlocked with zero legacy Rebuild but
     let page = await app.firstWindow()
     await page.getByRole('button', { name: 'Carryover Session', exact: true }).click()
 
-    // Composer stays completely unlocked; zero legacy Check session or Rebuild buttons exist.
+    // Composer stays completely unlocked; zero legacy Check session, Rebuild, or pre-send carryover warning exists.
     const composer = page.getByRole('combobox', { name: 'Message', exact: true })
     await expect(composer).toBeEnabled()
     await expect(
       page.getByText(/Previous conversation history is no longer available locally/u),
-    ).toBeVisible()
+    ).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Check session', exact: true })).toHaveCount(0)
     await expect(page.getByRole('button', { name: /Rebuild/u })).toHaveCount(0)
 
@@ -267,7 +267,7 @@ test('self-healing recovery keeps Composer unlocked with zero legacy Rebuild but
 
     await expect(page.locator('[data-pact-carryover-divider]')).toBeVisible({ timeout: 30_000 })
     await expect(
-      page.getByText('Previous session unavailable · continued with prior context', {
+      page.getByText('Continued in a fresh context', {
         exact: true,
       }),
     ).toBeVisible()

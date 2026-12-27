@@ -149,7 +149,8 @@ export function ConversationPlanPanelPortal({
 }
 
 export interface ConversationTranscriptEmptyStateProps {
-  readonly isRemoteSchemaMismatch: boolean
+  readonly isRemoteSchemaMismatch?: boolean | undefined
+  readonly remoteReadFailureKind?: 'incompatible' | 'invalid_response' | undefined
   readonly remoteHostName?: string | undefined
   readonly hasSnapshot: boolean
   readonly showSlowLoading: boolean
@@ -163,7 +164,8 @@ export interface ConversationTranscriptEmptyStateProps {
 }
 
 export function ConversationTranscriptEmptyState({
-  isRemoteSchemaMismatch,
+  isRemoteSchemaMismatch = false,
+  remoteReadFailureKind,
   remoteHostName,
   hasSnapshot,
   showSlowLoading,
@@ -177,24 +179,34 @@ export function ConversationTranscriptEmptyState({
 }: ConversationTranscriptEmptyStateProps): React.JSX.Element | null {
   const { t } = useI18n()
 
-  if (isRemoteSchemaMismatch) {
+  const effectiveRemoteFailureKind =
+    remoteReadFailureKind ?? (isRemoteSchemaMismatch ? 'incompatible' : undefined)
+  if (effectiveRemoteFailureKind) {
+    const isInvalidResponse = effectiveRemoteFailureKind === 'invalid_response'
     return (
       <div className="my-auto py-spacious">
         <div
           className="mx-auto max-w-[26rem] rounded-panel border border-status-warning-foreground/25 bg-status-warning-muted/60 px-5 py-5 text-center"
           role="alert"
           data-testid="remote-version-mismatch-notice"
+          data-remote-read-failure-kind={effectiveRemoteFailureKind}
         >
           <div className="mx-auto mb-3 grid size-10 place-items-center rounded-xl bg-status-warning-muted text-status-warning-foreground">
             <Globe aria-hidden="true" className="size-5" strokeWidth={1.75} />
           </div>
           <h2 className="text-balance text-subtitle font-medium text-primary">
-            {remoteHostName
-              ? t('conversation.remote.version_mismatch_title', { host: remoteHostName })
-              : t('conversation.remote.version_mismatch_title_generic')}
+            {isInvalidResponse
+              ? remoteHostName
+                ? t('conversation.remote.invalid_response_title', { host: remoteHostName })
+                : t('conversation.remote.invalid_response_title_generic')
+              : remoteHostName
+                ? t('conversation.remote.version_mismatch_title', { host: remoteHostName })
+                : t('conversation.remote.version_mismatch_title_generic')}
           </h2>
           <p className="mx-auto mt-1.5 max-w-[38ch] text-caption leading-relaxed text-secondary">
-            {t('conversation.remote.version_mismatch_desc')}
+            {isInvalidResponse
+              ? t('conversation.remote.invalid_response_desc')
+              : t('conversation.remote.version_mismatch_desc')}
           </p>
           <button
             className="pact-pressable mt-4 inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-focus disabled:opacity-50"

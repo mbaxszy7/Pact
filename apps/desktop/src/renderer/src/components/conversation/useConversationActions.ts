@@ -28,6 +28,7 @@ import type { ConversationProjectionController } from './conversation-projection
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { RpcError, sessionWorkspaceQueryKeys, unwrapRpcResult } from '../../query-client'
+import { formatLocalizedError, isRemoteConnectionFailure } from '../../rpc-result'
 import { assertComposerEditLengths, composerEncodedTextBytes } from './composer-capacity'
 import { composerRouteIntent } from './composer-document'
 import {
@@ -64,6 +65,7 @@ export interface ConversationActionsHost {
   readonly onNotice: (message: string) => void
   readonly onErrorNotice: (message: string) => void
   readonly onInfoNotice: (message: string) => void
+  readonly onRemoteConnectionBlocked?: (() => void) | undefined
   readonly queryClient: QueryClient
   readonly composerStore: ComposerResidencyStore
   readonly projection: ConversationProjectionController
@@ -122,19 +124,18 @@ export function useConversationActions(host: ConversationActionsHost) {
     tKeyRef.current = tKey
   }, [t, tKey])
   const localizeError = (error: {
+    readonly code?: import('@pact/contracts').AppError['code'] | undefined
+    readonly remoteFailure?: import('@pact/contracts').RemoteFailure | undefined
     readonly message: string
     readonly messageKey?: string | undefined
     readonly messageParams?: Record<string, string | number | boolean> | undefined
-  }): string =>
-    error.messageKey
-      ? (tKeyRef.current(error.messageKey, error.messageParams) ?? error.message)
-      : error.message
+  }): string => formatLocalizedError(error, tKeyRef.current, error.message)
   const {
     sessionId,
     visible,
     onNotice,
     onErrorNotice,
-    onInfoNotice,
+    onRemoteConnectionBlocked,
     composerStore,
     projection,
     refetchConversation,
@@ -610,7 +611,15 @@ export function useConversationActions(host: ConversationActionsHost) {
         if (result.error.code !== 'TIMEOUT' && result.error.code !== 'UNCERTAIN') {
           composerStore.deletePendingSubmission(sessionId)
         }
-        const localizedError = localizeError(result.error)
+        if (isRemoteConnectionFailure(result.error)) {
+          onRemoteConnectionBlocked?.()
+        }
+        const localizedError =
+          result.error.code === 'UNCERTAIN'
+            ? t('conversation.actions.remote_send_uncertain')
+            : result.error.remoteFailure === 'connection_unavailable'
+              ? t('conversation.actions.remote_not_sent_offline')
+              : localizeError(result.error)
         outstanding.acknowledgementError = localizedError
         composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
@@ -620,12 +629,6 @@ export function useConversationActions(host: ConversationActionsHost) {
       }
       // An ok reply from this exact typed Send confirms its durable client-message intent,
       // including when the bounded Patch carries resync instead of the oversized message.
-      if (
-        result.value.queuedInputIds?.includes(clientMessageId) &&
-        !result.value.sessionIssues?.agents.some((issue) => issue.phase === 'background_working') &&
-        !result.value.messages.some((item) => item.message.id === clientMessageId)
-      )
-        onInfoNotice(t('conversation.actions.message_queued'))
       if (result.value.sessionId === sessionId) {
         composerStore.settleSubmission(sessionId, clientMessageId)
       }
@@ -635,11 +638,18 @@ export function useConversationActions(host: ConversationActionsHost) {
       const outstanding = composerStore.getPendingSubmission(sessionId)
       if (outstanding?.operationId !== operationId) return true
       if (!didSubmit) composerStore.deletePendingSubmission(sessionId)
-      outstanding.acknowledgementError =
-        error instanceof Error ? error.message : t('conversation.actions.send_failed')
+      if (isRemoteConnectionFailure(error)) {
+        onRemoteConnectionBlocked?.()
+      }
+      const localizedError = formatLocalizedError(
+        error,
+        tKey,
+        t('conversation.actions.send_failed'),
+      )
+      outstanding.acknowledgementError = localizedError
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error: error instanceof Error ? error.message : t('conversation.actions.send_failed'),
+        error: localizedError,
       }))
       return false
     } finally {
@@ -971,10 +981,12 @@ export function useConversationActions(host: ConversationActionsHost) {
           composerStore.releaseSubmittedDraft(pendingEntry.operationId)
           keepRemoteInput = false
         }
+        if (!result.ok && isRemoteConnectionFailure(result.error)) {
+          onRemoteConnectionBlocked?.()
+        }
         const message = result.ok
           ? t('conversation.actions.sync_failed')
           : localizeError(result.error)
-        onErrorNotice(message)
         composerStore.updateSessionOperations(ownerSessionId, (current) => ({
           ...current,
           error: message,
@@ -1008,8 +1020,10 @@ export function useConversationActions(host: ConversationActionsHost) {
         }
         keepRemoteInput = false
       }
-      const message = error instanceof Error ? error.message : t('conversation.actions.sync_failed')
-      onErrorNotice(message)
+      if (isRemoteConnectionFailure(error)) {
+        onRemoteConnectionBlocked?.()
+      }
+      const message = formatLocalizedError(error, tKey, t('conversation.actions.sync_failed'))
       composerStore.updateSessionOperations(ownerSessionId, (current) => ({
         ...current,
         error: message,
@@ -1080,10 +1094,12 @@ export function useConversationActions(host: ConversationActionsHost) {
         }))
         return { conflict: true }
       }
+      if (isRemoteConnectionFailure(error)) {
+        onRemoteConnectionBlocked?.()
+      }
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error:
-          error instanceof Error ? error.message : t('conversation.actions.comment_save_failed'),
+        error: formatLocalizedError(error, tKey, t('conversation.actions.comment_save_failed')),
       }))
       return false
     }
@@ -1120,10 +1136,12 @@ export function useConversationActions(host: ConversationActionsHost) {
         }))
         return false
       }
+      if (isRemoteConnectionFailure(error)) {
+        onRemoteConnectionBlocked?.()
+      }
       composerStore.updateSessionOperations(sessionId, (current) => ({
         ...current,
-        error:
-          error instanceof Error ? error.message : t('conversation.actions.comment_remove_failed'),
+        error: formatLocalizedError(error, tKey, t('conversation.actions.comment_remove_failed')),
       }))
       return false
     }
@@ -1137,13 +1155,15 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...(path !== undefined ? { path } : {}),
       })
       if (!result.ok) {
+        if (isRemoteConnectionFailure(result.error)) onRemoteConnectionBlocked?.()
         onNotice(localizeError(result.error))
         return false
       }
       projection.cachePatch(result.value)
       return true
     } catch (error) {
-      onNotice(error instanceof Error ? error.message : t('conversation.actions.undo_failed'))
+      if (isRemoteConnectionFailure(error)) onRemoteConnectionBlocked?.()
+      onNotice(formatLocalizedError(error, tKey, t('conversation.actions.undo_failed')))
       return false
     }
   }
@@ -1160,6 +1180,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         decision,
       })
       if (!result.ok) {
+        if (isRemoteConnectionFailure(result.error)) onRemoteConnectionBlocked?.()
         onNotice(localizeError(result.error))
         return false
       }
@@ -1177,6 +1198,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     try {
       const result = await window.pact.respondNativeInput(input)
       if (!result.ok) {
+        if (isRemoteConnectionFailure(result.error)) onRemoteConnectionBlocked?.()
         onNotice(localizeError(result.error))
         return false
       }
@@ -1198,6 +1220,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...input,
       })
       if (!result.ok) {
+        if (isRemoteConnectionFailure(result.error)) onRemoteConnectionBlocked?.()
         onErrorNotice(localizeError(result.error))
         return false
       }
@@ -1219,6 +1242,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...input,
       })
       if (!result.ok) {
+        if (isRemoteConnectionFailure(result.error)) onRemoteConnectionBlocked?.()
         onErrorNotice(localizeError(result.error))
         return false
       }
@@ -1283,8 +1307,10 @@ export function useConversationActions(host: ConversationActionsHost) {
       if (owner.controller.signal.aborted) return false
       if (!result.ok) {
         if (composerStore.getActiveSessionId() === sessionId) {
+          const isConnFailure = isRemoteConnectionFailure(result.error)
+          if (isConnFailure) onRemoteConnectionBlocked?.()
           onNotice(localizeError(result.error))
-          void refetchConversation({ cancelRefetch: false })
+          if (!isConnFailure) void refetchConversation({ cancelRefetch: false })
         }
         return false
       }
@@ -1513,11 +1539,17 @@ export function useConversationActions(host: ConversationActionsHost) {
       composerStore.releaseUnheldImages(sessionId, replacedImageIds)
       return installed
     } catch (error) {
+      const remoteConnErr = isRemoteConnectionFailure(error)
+      if (remoteConnErr) {
+        onRemoteConnectionBlocked?.()
+      }
       if (composerStore.getActiveSessionId() === sessionId) {
         onNotice(
-          error instanceof Error ? error.message : t('conversation.actions.return_still_available'),
+          formatLocalizedError(error, tKey, t('conversation.actions.return_still_available')),
         )
-        void refetchConversation({ cancelRefetch: false })
+        if (!remoteConnErr) {
+          void refetchConversation({ cancelRefetch: false })
+        }
       }
       return false
     } finally {
@@ -1841,8 +1873,11 @@ export function useConversationActions(host: ConversationActionsHost) {
       )
       return true
     } catch (error) {
+      if (isRemoteConnectionFailure(error)) {
+        onRemoteConnectionBlocked?.()
+      }
       onNotice(
-        error instanceof Error ? error.message : t('conversation.actions.recovery_still_available'),
+        formatLocalizedError(error, tKey, t('conversation.actions.recovery_still_available')),
       )
       return false
     }
@@ -1873,6 +1908,7 @@ export function useConversationActions(host: ConversationActionsHost) {
         ...(dispatchQueuedInput ? { dispatchQueuedInput } : {}),
       })
       if (!result.ok) {
+        if (isRemoteConnectionFailure(result.error)) onRemoteConnectionBlocked?.()
         composerStore.updateSessionOperations(sessionId, (current) => ({
           ...current,
           stoppingOperationId: undefined,
@@ -1901,6 +1937,7 @@ export function useConversationActions(host: ConversationActionsHost) {
     try {
       const result = await window.pact.stopConversation({ sessionId, runId })
       if (!result.ok) {
+        if (isRemoteConnectionFailure(result.error)) onRemoteConnectionBlocked?.()
         onErrorNotice(localizeError(result.error))
         return false
       }

@@ -1931,6 +1931,14 @@ export class ConversationRepository extends ConversationContextReader {
     return nativeControlQueries.unacknowledgedNativeRun(this.host, sessionId, agentId, roleId)
   }
 
+  unsupersededWriteIssueRun(
+    sessionId: string,
+    agentId?: RuntimeAgentId,
+    roleId?: string,
+  ): AgentRun | undefined {
+    return nativeControlQueries.unsupersededWriteIssueRun(this.host, sessionId, agentId, roleId)
+  }
+
   unsettledColdNativeRun(
     sessionId: string,
     agentId?: RuntimeAgentId,

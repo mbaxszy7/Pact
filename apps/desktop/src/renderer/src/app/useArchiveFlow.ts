@@ -25,6 +25,7 @@ import {
 import { removeDeletedSession } from '../components/workspace/session-catalog-cache'
 import { useI18n } from '../i18n/LocaleProvider'
 import { conversationQueryKeys, sessionWorkspaceQueryKeys, unwrapRpcResult } from '../query-client'
+import { formatLocalizedError } from '../rpc-result'
 
 function archiveItem(item: WorkspaceArchivePreview): ArchivedItem {
   return item.scope.kind === 'session'
@@ -71,7 +72,7 @@ export function useArchiveFlow({
   beginUserSelection,
   requestSessionLocation,
   settingsButtonRef,
-  showToast,
+  showToast: _showToast,
   showWarning,
   showError,
   purgeSideChatCaches,
@@ -289,9 +290,9 @@ export function useArchiveFlow({
     const message =
       receipt.message ??
       (state === 'unresolved'
-        ? 'Couldn’t confirm whether archiving finished. Check its status before trying again.'
+        ? t('archive.error.unresolved')
         : state === 'failed'
-          ? 'Not archived. Tasks changed or this confirmation expired—review again.'
+          ? t('archive.error.failed_expired')
           : undefined)
     const existingEntry = archiveResultsRef.current.find((entry) => entry.id === id)
     const sidebarRemoved = existingEntry?.sidebarRemoved
@@ -310,7 +311,7 @@ export function useArchiveFlow({
     if (state === 'archived') {
       // Only durable success permits this idempotent catalog read; it never repeats Stop.
       if (!(await completeArchive(item, hostKey, selectionEpoch))) {
-        setArchiveActionError(id, 'Archived, but the sidebar couldn’t refresh. Reload to update.')
+        setArchiveActionError(id, t('archive.error.sidebar_refresh_failed'))
         if (hostKey.startsWith('remote:')) {
           void remoteContext?.onRefreshRemoteCatalog?.(hostKey.slice('remote:'.length))
         } else {
@@ -365,8 +366,7 @@ export function useArchiveFlow({
         await acceptArchiveReceipt(id, item, receipt, true, selectionEpoch, hostKey)
       }
     } catch {
-      const message =
-        'Couldn’t confirm whether archiving finished. Check its status before trying again.'
+      const message = t('archive.error.unresolved')
       recordArchiveResult({
         id,
         item: archiveItem(item),
@@ -434,7 +434,7 @@ export function useArchiveFlow({
         hostKey,
       )
     } catch {
-      const message = 'Couldn’t check status. Try Check status again.'
+      const message = t('archive.error.check_status_failed')
       setArchiveActionError(result.id, message)
       if (inDialog) setArchiveError(message)
     } finally {
@@ -490,15 +490,15 @@ export function useArchiveFlow({
       return
     }
     if (existing?.state === 'archived') {
-      showWarning('Already archived. Click Undo to restore it first.')
+      showWarning(t('archive.notice.already_archived'))
       return
     }
     if (existing?.sidebarRemoved) {
-      showWarning('Already removed from the sidebar. Click Undo to bring it back.')
+      showWarning(t('archive.notice.already_removed'))
       return
     }
     if (!existing && archiveResultsRef.current.length >= ARCHIVE_RESULT_LIMIT) {
-      showWarning('Dismiss or review older archive results before archiving more items.')
+      showWarning(t('archive.notice.review_older_first'))
       return
     }
     const id = existing?.id ?? resultId ?? crypto.randomUUID()
@@ -529,7 +529,7 @@ export function useArchiveFlow({
               : undefined
           })()
     if (fallback && fallback.title.length > 4096) {
-      showError('This name is too long to archive. Rename it first.')
+      showError(t('archive.error.name_too_long'))
       return
     }
     const selectionEpoch = userSelectionEpochRef.current
@@ -567,7 +567,7 @@ export function useArchiveFlow({
       const message =
         error instanceof Error && error.message.length <= 2048
           ? error.message
-          : 'Couldn’t prepare archive. Review the item and try again.'
+          : t('archive.error.prepare_failed')
       if (fallback || existing)
         recordArchiveResult({
           id,
@@ -636,9 +636,7 @@ export function useArchiveFlow({
       ])
       removed = true
     } catch {
-      setArchiveError(
-        'Could not confirm removal from the sidebar. Try again to check the saved state.',
-      )
+      setArchiveError(t('archive.error.sidebar_remove_unconfirmed'))
     } finally {
       archiveStoppingRef.current = false
       setArchiveStopping(false)
@@ -770,10 +768,7 @@ export function useArchiveFlow({
         ...(resolvedHostKey !== 'local' ? { targetHostKey: resolvedHostKey } : {}),
       })
       if (!result.ok) {
-        const localized = result.error.messageKey
-          ? tKey(result.error.messageKey, result.error.messageParams)
-          : undefined
-        showError(localized || result.error.message || t('delete_session.error.prepare'))
+        showError(formatLocalizedError(result.error, tKey, t('delete_session.error.prepare')))
         archiveBusyRef.current = false
         return
       }
@@ -822,10 +817,7 @@ export function useArchiveFlow({
         ...(worktreeDisposition ? { worktreeDisposition } : {}),
       })
       if (!result.ok) {
-        const localized = result.error.messageKey
-          ? tKey(result.error.messageKey, result.error.messageParams)
-          : undefined
-        setDeleteError(localized || result.error.message || t('delete_session.error.confirm'))
+        setDeleteError(formatLocalizedError(result.error, tKey, t('delete_session.error.confirm')))
         if (result.error.code === 'UNCERTAIN' && hostKey === 'local') {
           sessionWorkspace.retry()
         }
@@ -876,7 +868,6 @@ export function useArchiveFlow({
       if (selectionEpoch === userSelectionEpochRef.current) {
         onSessionArchived(receipt.sessionId, receipt.projectId, hostKey)
       }
-      showToast(t('delete_session.toast.deleted'))
     } catch {
       setDeleteError(t('delete_session.error.confirm'))
     } finally {

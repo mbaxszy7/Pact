@@ -957,9 +957,10 @@ describe('Module 3B: Bounded silent cold recovery, negative cache, preemption, a
       if (!loadedEmpty.ok || loadedEmpty.value.scope !== 'messages') {
         throw new Error('Expected messages page')
       }
-      expect(loadedEmpty.value.header.sessionIssues?.agents).toMatchObject([
-        { titleKey: 'conversation.notice.empty_completed_reply' },
-      ])
+      // M2: settled 0-text completed persistent Lead run stays quiet above Composer
+      // (surfaced via calm transcript HistoricalRunOutcomeLine instead of a Composer banner).
+      expect(loadedEmpty.value.header.sessionIssues?.agents ?? []).toEqual([])
+      expect(loadedEmpty.value.runs.some((r) => r.status === 'completed')).toBe(true)
 
       // 2. Settled zero-prose delegating Lead run: zero silent checks, stays ready, zero false session issues.
       const delegatingSessionId = createExtraSession('Zero Prose Delegating')

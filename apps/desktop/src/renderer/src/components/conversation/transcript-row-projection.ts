@@ -13,6 +13,8 @@ import {
   compareConversationDisplayOrder,
   conversationMessageOrder,
   fanoutTerminationReason,
+  isConfirmedUnstartedRunFields,
+  isConversationBackgroundReport,
   isLeadProgressEligible,
   LEAD_ROLE_ID,
   USER_SKIPPED_QUEUED_REASON,
@@ -192,7 +194,7 @@ function isLiveFanoutGroup(group: {
   })
 }
 
-function isSilentClarificationLeadRun(run: AgentRun | undefined): boolean {
+export function isSilentClarificationLeadRun(run: AgentRun | undefined): boolean {
   return Boolean(
     run &&
     (run.runPurpose === 'incremental_triage' ||
@@ -202,11 +204,44 @@ function isSilentClarificationLeadRun(run: AgentRun | undefined): boolean {
   )
 }
 
+export function hasArchivedLeadProgress(run: AgentRun | undefined, isSideChat: boolean): boolean {
+  return Boolean(
+    run &&
+    !isSideChat &&
+    isLeadProgressEligible({ roleId: run.roleId, delegationId: run.delegationId }) &&
+    (run.progressSteps?.length ?? 0) > 0,
+  )
+}
+
 function resolveRunMappedDelegationStatus(run: AgentRun): RoleDelegationStatus {
   if (run.status === 'completed') return 'completed'
   if (run.status === 'failed') return 'failed'
   if (run.status === 'interrupted') return 'cancelled'
   return 'running'
+}
+
+export function isRunGroupedInFanoutBatch(
+  snapshot: ConversationViewProjection | undefined,
+  run: AgentRun | undefined,
+): boolean {
+  if (!snapshot || !run || (run.roleId ?? LEAD_ROLE_ID) === LEAD_ROLE_ID) return false
+  if (
+    run.fanoutBatchId &&
+    snapshot.runs.filter(
+      (candidate) =>
+        (candidate.roleId ?? LEAD_ROLE_ID) !== LEAD_ROLE_ID &&
+        candidate.fanoutBatchId === run.fanoutBatchId,
+    ).length >= 2
+  ) {
+    return true
+  }
+  return (snapshot.fanoutBatches ?? []).some((batch) =>
+    batch.members.some(
+      (member) =>
+        member.specialistRunId === run.id ||
+        (run.delegationId !== undefined && member.delegationId === run.delegationId),
+    ),
+  )
 }
 
 export function projectConversationTranscriptRows(
@@ -224,14 +259,6 @@ export function projectConversationTranscriptRows(
     workflowRestartPaused,
     hasNewerHistory,
   } = input
-
-  const hasArchivedLeadProgress = (run: AgentRun | undefined): boolean =>
-    Boolean(
-      run &&
-      !isSideChat &&
-      isLeadProgressEligible({ roleId: run.roleId, delegationId: run.delegationId }) &&
-      (run.progressSteps?.length ?? 0) > 0,
-    )
 
   const lastAssistantMessageByRunId = new Map<string, ConversationMessage>()
   for (const message of snapshot?.messages ?? []) {
@@ -648,11 +675,12 @@ export function projectConversationTranscriptRows(
       message.content.trim() ||
       messageMeta?.[message.id]?.oversized ||
       messageMeta?.[message.id]?.hasComments ||
+      Boolean(messageMeta?.[message.id]?.workLogSummary) ||
       Boolean(
         message.runId &&
         (hasVisibleChanges(runsById.get(message.runId)) ||
           runsById.get(message.runId)?.collaboration ||
-          hasArchivedLeadProgress(runsById.get(message.runId))),
+          hasArchivedLeadProgress(runsById.get(message.runId), isSideChat)),
       )
     )
   })
@@ -759,7 +787,7 @@ export function projectConversationTranscriptRows(
   }
   for (const run of snapshot?.runs ?? []) {
     if (
-      (!run.collaboration && !hasArchivedLeadProgress(run)) ||
+      (!run.collaboration && !hasArchivedLeadProgress(run, isSideChat)) ||
       ['starting', 'running', 'recovering'].includes(run.status) ||
       result.some(
         (row) =>
@@ -775,6 +803,114 @@ export function projectConversationTranscriptRows(
         message: undefined,
         run,
       })
+  }
+  // Surface zero-output terminal non-delegated runs (stopped, context_limit, failed/interrupted,
+  // or empty completed) with a calm single-line historical outcome in the transcript so removing
+  // Composer-above historical banners never leaves a silent disappearing turn.
+  const runsWithVisibleArtifacts = new Set<string>()
+  for (const delegation of snapshot?.delegations ?? []) {
+    if (delegation.parentRunId) runsWithVisibleArtifacts.add(delegation.parentRunId)
+  }
+  for (const delegation of snapshot?.terminalPreStartDelegations ?? []) {
+    if (delegation.parentRunId) runsWithVisibleArtifacts.add(delegation.parentRunId)
+  }
+  for (const batch of snapshot?.fanoutBatches ?? []) {
+    if (batch.parentRunId) runsWithVisibleArtifacts.add(batch.parentRunId)
+  }
+  for (const action of snapshot?.sessionControlActions ?? []) {
+    if (
+      action.sourceRunId &&
+      (action.kind === 'enter_worktree' || action.kind === 'exit_worktree') &&
+      action.sourceMessageId &&
+      result.some((row) => row.message?.id === action.sourceMessageId)
+    ) {
+      runsWithVisibleArtifacts.add(action.sourceRunId)
+    }
+  }
+  const hasRepresentedRowForRun = (candidate: AgentRun): boolean =>
+    runsWithVisibleArtifacts.has(candidate.id) ||
+    hasVisibleChanges(candidate) ||
+    Boolean(
+      candidate.responseMessageId &&
+      !snapshot?.messages.some((message) => message.id === candidate.responseMessageId),
+    ) ||
+    result.some(
+      (row) =>
+        row.run?.id === candidate.id ||
+        row.postSteerTailRun?.id === candidate.id ||
+        (row.message?.role === 'assistant' && row.message.runId === candidate.id) ||
+        (row.message?.role === 'assistant' &&
+          isConversationBackgroundReport(row.message) &&
+          row.message.sourceMessageId === candidate.userMessageId &&
+          (row.message.roleId ?? LEAD_ROLE_ID) === (candidate.roleId ?? LEAD_ROLE_ID)),
+    )
+  const latestNonDelegatedRunByTurnRole = new Map<string, AgentRun>()
+  for (const run of snapshot?.runs ?? []) {
+    if (
+      run.controlDisposition === 'abandoned' ||
+      run.delegationId ||
+      isSilentClarificationLeadRun(run) ||
+      groupedRunToBatch.has(run.id)
+    ) {
+      continue
+    }
+    const turnRoleKey = `${run.userMessageId}:${run.roleId ?? LEAD_ROLE_ID}`
+    const existing = latestNonDelegatedRunByTurnRole.get(turnRoleKey)
+    if (!existing) {
+      latestNonDelegatedRunByTurnRole.set(turnRoleKey, run)
+    } else if (run.createdAt > existing.createdAt) {
+      latestNonDelegatedRunByTurnRole.set(turnRoleKey, run)
+    } else if (
+      run.createdAt === existing.createdAt &&
+      hasRepresentedRowForRun(run) &&
+      !hasRepresentedRowForRun(existing)
+    ) {
+      latestNonDelegatedRunByTurnRole.set(turnRoleKey, run)
+    }
+  }
+  for (const run of snapshot?.runs ?? []) {
+    if (
+      run.controlDisposition === 'abandoned' ||
+      run.delegationId ||
+      run.steerSummary ||
+      run.nativeEffectsState === 'pending' ||
+      isSilentClarificationLeadRun(run) ||
+      groupedRunToBatch.has(run.id) ||
+      !['completed', 'failed', 'interrupted'].includes(run.status) ||
+      (run.resumeFromRunId &&
+        run.status === 'failed' &&
+        (run.failureKind === 'context_resume_failed' ||
+          run.failureKind === 'native_session_occupied') &&
+        isConfirmedUnstartedRunFields(run, true)) ||
+      hasRepresentedRowForRun(run)
+    ) {
+      continue
+    }
+    const turnRoleKey = `${run.userMessageId}:${run.roleId ?? LEAD_ROLE_ID}`
+    if (latestNonDelegatedRunByTurnRole.get(turnRoleKey)?.id !== run.id) {
+      continue
+    }
+    const userIndex = result.findIndex((row) => row.message?.id === run.userMessageId)
+    if (userIndex < 0) continue
+    let insertAt = userIndex + 1
+    while (insertAt < result.length) {
+      const next = result[insertAt]!
+      if (
+        next.message?.replyToMessageId !== run.userMessageId &&
+        next.run?.userMessageId !== run.userMessageId
+      ) {
+        break
+      }
+      const nextRun =
+        next.run ?? (next.message?.runId ? runsById.get(next.message.runId) : undefined)
+      if (nextRun && nextRun.createdAt > run.createdAt) break
+      insertAt += 1
+    }
+    result.splice(insertAt, 0, {
+      key: `reply:${run.userMessageId}:${run.agentId}:${run.id}`,
+      message: undefined,
+      run,
+    })
   }
   if (
     activeRun &&

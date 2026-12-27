@@ -433,6 +433,9 @@ export class ConversationLiveProjection {
     addRun(anyUnacknowledged)
     for (const [roleId, agentId] of roleTargets) {
       const context = contexts.find((item) => (item.roleId ?? LEAD_ROLE_ID) === roleId)
+      if (context?.nativeSessionId) {
+        addRun(this.core.conversations.unsupersededWriteIssueRun(sessionId, agentId, roleId))
+      }
       if (anyUnacknowledged) {
         addRun(this.core.conversations.unacknowledgedNativeRun(sessionId, agentId, roleId))
       }

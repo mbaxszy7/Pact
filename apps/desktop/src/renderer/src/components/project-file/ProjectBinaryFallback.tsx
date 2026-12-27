@@ -1,10 +1,13 @@
-import { Copy, FolderOpen } from 'lucide-react'
+import { Check, Copy, FolderOpen } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 
 import { formatLocalImageBytes, type ProjectFile } from '@pact/contracts'
 
 import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { revealLabelForPlatform } from './ProjectImageViewer'
+
+const COPIED_FEEDBACK_MS = 1_600
 
 function extensionBadge(extension: string): string {
   const cleaned = extension.replace(/^\./u, '').trim().toUpperCase()
@@ -14,7 +17,7 @@ function extensionBadge(extension: string): string {
 interface ProjectBinaryFallbackProps {
   file: ProjectFile
   platform?: string | undefined
-  onCopyPath: () => void
+  onCopyPath: () => Promise<boolean> | boolean | void
   onRevealFile?: (() => void) | undefined
 }
 
@@ -26,6 +29,30 @@ export function ProjectBinaryFallback({
 }: ProjectBinaryFallbackProps): React.JSX.Element {
   const { t } = useI18n()
   const isRemoteHost = useIsRemoteHost()
+  const [copiedPath, setCopiedPath] = useState(false)
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current !== undefined) {
+        clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = undefined
+      }
+    },
+    [],
+  )
+
+  const handleCopyClick = async (): Promise<void> => {
+    const result = await onCopyPath()
+    if (result === false) return
+    setCopiedPath(true)
+    if (copiedTimerRef.current !== undefined) clearTimeout(copiedTimerRef.current)
+    copiedTimerRef.current = setTimeout(() => {
+      copiedTimerRef.current = undefined
+      setCopiedPath(false)
+    }, COPIED_FEEDBACK_MS)
+  }
+
   const binary = file.binaryFallback
   const badge = extensionBadge(binary?.extension ?? '')
   const sizeLabel = binary ? formatLocalImageBytes(binary.byteLength) : undefined
@@ -67,11 +94,18 @@ export function ProjectBinaryFallback({
           <button
             type="button"
             data-pact-binary-copy
-            className="pact-pressable inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-surface-muted"
-            onClick={onCopyPath}
+            data-pact-copied={copiedPath ? 'true' : undefined}
+            className={`pact-pressable inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium hover:bg-surface-muted ${
+              copiedPath ? 'text-status-ready-foreground' : 'text-primary'
+            }`}
+            onClick={() => void handleCopyClick()}
           >
-            <Copy aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-            <span>{t('file.image.copy_path')}</span>
+            {copiedPath ? (
+              <Check aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={2} />
+            ) : (
+              <Copy aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
+            )}
+            <span>{copiedPath ? t('file.image.copied_path') : t('file.image.copy_path')}</span>
           </button>
         </div>
       </div>

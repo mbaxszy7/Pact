@@ -8,6 +8,7 @@ import type {
   WorkspaceFileChange,
 } from '@pact/contracts'
 
+import { useWorkspaceHostKey } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { useWorktreeDelivery, WorktreeDeliveryModal } from '../project-file/WorktreeDeliveryModals'
 import { ScrollArea } from '../ui/ScrollArea'
@@ -20,6 +21,9 @@ export interface LinkedWorktreeDetailPanelProps {
   readonly onArchiveSession?: ((sessionId: string) => void) | undefined
   readonly onDeliveryCompleted?: (() => void) | undefined
   readonly onNotice?: ((message: string) => void) | undefined
+  readonly recoveryGeneration?: number | undefined
+  readonly remoteConnected?: boolean | undefined
+  readonly onRemoteConnectionBlocked?: (() => void) | undefined
 }
 
 interface DiffPreviewLine {
@@ -108,8 +112,12 @@ export function LinkedWorktreeDetailPanel({
   onArchiveSession,
   onDeliveryCompleted,
   onNotice,
+  recoveryGeneration = 0,
+  remoteConnected = true,
+  onRemoteConnectionBlocked,
 }: LinkedWorktreeDetailPanelProps): React.JSX.Element {
   const { t } = useI18n()
+  const hostKey = useWorkspaceHostKey()
   const targetSessionId = action.targetSessionId ?? undefined
   const live = action.liveTarget
   const branchName = live?.worktreeBranch ?? action.summary.worktreeBranch
@@ -120,7 +128,10 @@ export function LinkedWorktreeDetailPanel({
 
   const delivery = useWorktreeDelivery({
     sessionId: targetSessionId,
+    hostKey,
     worktreeId: action.summary.worktreeId ?? branchName ?? undefined,
+    recoveryGeneration,
+    remoteConnected,
     enabled: Boolean(targetSessionId && hasWorktree && !isArchived),
     refreshKey: diffRefreshKey,
   })
@@ -334,7 +345,6 @@ export function LinkedWorktreeDetailPanel({
       }
       setSentSteers((prev) => [...prev.slice(-4), { id: clientMessageId, text: trimmed }])
       setSteerText('')
-      onNotice?.(t('conversation.linked_worktree.steer_sent', { title: action.targetSessionTitle }))
     } catch {
       onNotice?.(t('conversation.linked_worktree.steer_failed'))
     } finally {
@@ -581,8 +591,9 @@ export function LinkedWorktreeDetailPanel({
           <button
             type="button"
             data-pact-linked-worktree-archive
+            disabled={!delivery.actionsVerified}
             onClick={() => onArchiveSession(targetSessionId)}
-            className="pact-pressable inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary transition-colors hover:bg-row-hover"
+            className="pact-pressable inline-flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary transition-colors hover:bg-row-hover disabled:cursor-default disabled:opacity-45"
           >
             {t('conversation.linked_worktree.archive_and_clean')}
           </button>
@@ -592,8 +603,9 @@ export function LinkedWorktreeDetailPanel({
               <button
                 type="button"
                 data-pact-linked-worktree-commit
+                disabled={!delivery.actionsVerified}
                 onClick={() => delivery.openModal('commit')}
-                className="pact-pressable inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse transition-opacity hover:opacity-90"
+                className="pact-pressable inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-control bg-surface-inverse px-3 text-caption font-medium text-inverse transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-45"
               >
                 {t('conversation.linked_worktree.commit_changes')}
               </button>
@@ -602,8 +614,9 @@ export function LinkedWorktreeDetailPanel({
               <button
                 type="button"
                 data-pact-linked-worktree-merge
+                disabled={!delivery.actionsVerified}
                 onClick={() => delivery.openModal('merge')}
-                className={`pact-pressable inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-control px-3 text-caption font-medium transition-opacity hover:opacity-90 ${
+                className={`pact-pressable inline-flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-control px-3 text-caption font-medium transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-45 ${
                   showCommitButton
                     ? 'border border-border bg-surface-raised text-primary hover:bg-row-hover'
                     : 'bg-surface-inverse text-inverse'
@@ -623,6 +636,9 @@ export function LinkedWorktreeDetailPanel({
           status={delivery.status}
           loading={delivery.loading}
           inspectError={delivery.error}
+          actionsVerified={delivery.actionsVerified}
+          remoteConnected={remoteConnected}
+          onRemoteConnectionBlocked={onRemoteConnectionBlocked}
           onClose={delivery.closeModal}
           onRefresh={() => delivery.refresh({ force: true })}
           onCompleted={(next) => {

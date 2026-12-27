@@ -109,6 +109,10 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.remote.version_mismatch_title_generic': '远程主机上的 Pact 版本与本机不一致',
   'conversation.remote.version_mismatch_desc':
     '请将两台设备上的 Pact 更新到同一最新版本后再重试加载该会话。',
+  'conversation.remote.invalid_response_title': '无法读取远程主机「{host}」的会话数据',
+  'conversation.remote.invalid_response_title_generic': '无法读取远程主机的会话数据',
+  'conversation.remote.invalid_response_desc':
+    '请重试加载该会话，或检查两台设备上的 Pact 是否为兼容版本。',
 
   // Editorial messages, runs, work logs & hover actions
   'conversation.expert.working': '处理中…',
@@ -349,6 +353,11 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   },
   'conversation.steer_tail.stopped': '未就这条补充消息产出新回复即已停止。',
   'conversation.steer_tail.interrupted': '补充消息发出后连接中断，尚未收到新回复。',
+  'conversation.run_outcome.stopped': '已停止',
+  'conversation.run_outcome.context_limit': '上下文已达上限',
+  'conversation.run_outcome.interrupted_before_completion': '完成前中断',
+  'conversation.run_outcome.reply_interrupted': '回复中断',
+  'conversation.run_outcome.no_visible_output': '本轮未返回可见内容',
   'conversation.delegation.pre_start.aria': '{role} 委派记录',
   'conversation.delegation.pre_start.status.failed': '启动失败',
   'conversation.delegation.pre_start.status.declined': '已拒绝',
@@ -1582,9 +1591,23 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
     '先前的对话记录已不在本地，再次发送将自动携带前文上下文继续。',
   'conversation.notice.check_setup': '检查设置',
   'conversation.notice.dismiss_aria': '关闭提示',
-  'conversation.system.context_carryover': '原会话已失效，已自动携带前文上下文继续',
+  'conversation.notice.session_needs_attention': '{agent} 会话需要处理。',
+  'conversation.issue.session_recovering.title': '正在恢复 {agent}',
+  'conversation.system.context_carryover': '已衔接前文，在新的上下文继续',
   'conversation.system.continued_in_new_thread': '已自动在新线程继续',
-  'conversation.background.strip_hint': '完成后会自动汇总结果，你现在仍可直接发消息',
+  'conversation.system.worktree_exit_failed': '未能切回主工作区：{detail}',
+  'conversation.system.worktree_enter_failed': '未能切换到工作树：{detail}',
+  'conversation.system.worktree_switch_manual_continue': '已完成工作树切换，发送消息即可继续。',
+  'conversation.work_log.unexpected_page': '无法加载工作日志，请重试。',
+  'conversation.work_log.changed_reopen': '工作日志已更新，请重新打开查看。',
+  'conversation.work_log.changed_retry': '工作日志已更新，请重试。',
+  'conversation.history.recovery_timeout': '会话恢复超时，请重试。',
+  'conversation.history.unexpected_page': '无法加载消息记录，请重试。',
+  'conversation.history.changing_retry': '会话正在更新，请重试。',
+  'conversation.fanout.dirty_disclosure': {
+    other: '只读阶段检测到 {count} 个工作区文件发生变动',
+  },
+  'conversation.background.strip_hint': '完成后会自动汇总结果',
   'conversation.background.strip_hint_queued': '完成后会自动汇总结果，新消息将在结束后发出',
   'conversation.background.strip_hint_waiting_write':
     '等待启动 {roles}；发新消息将取消待启动的 {roles}',
@@ -1649,6 +1672,9 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.error.read_timeout': '读取消息超时，请重试。',
   'conversation.error.subscribe_failed': '无法订阅会话更新，请重试。',
   'conversation.error.load_failed': '无法加载对话消息，请重试。',
+  'conversation.actions.remote_not_sent_offline': '远程设备当前未连接，消息未发出，草稿已保留。',
+  'conversation.actions.remote_send_uncertain': '发送结果尚未确认，正在回查状态，不会自动重发。',
+  'conversation.actions.dismiss_error_aria': '关闭错误提示',
   'conversation.capacity.execution':
     '当前有 {limit} 个 Agent 任务正在运行，已达并发上限，请等待任一任务完成后重试。',
   'conversation.capacity.adapter': '当前 {limit} 个 Agent 运行实例均在忙碌或清理中，请稍候重试。',

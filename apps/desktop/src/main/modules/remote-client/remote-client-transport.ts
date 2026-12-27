@@ -7,7 +7,9 @@ import type {
   RemoteAddedHost,
   RemoteAllowedRpcMethod,
   RemoteEncryptedAppMessage,
+  RemoteFailure,
   RemoteHostConnectionState,
+  RemoteRelayErrorCode,
   RpcResult,
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
@@ -20,13 +22,18 @@ import type {
 
 import {
   appErrorSchema,
+  conversationInputStateSchema,
   conversationMentionPreviewResultSchema,
   conversationMentionSearchResultSchema,
   conversationPageSchema,
   conversationPatchSchema,
+  createSideChatReceiptSchema,
   defaultSessionSettingsEditorStateSchema,
+  discardEmptySideChatResultSchema,
   imageReadPartSchema,
+  imageWriteStateSchema,
   locatedSessionNavigationSchema,
+  loopBreakerActionResultSchema,
   nativeInteractionDetailsSchema,
   projectCatalogStateSchema,
   projectNameChangeSchema,
@@ -34,6 +41,7 @@ import {
   projectScriptsListResultSchema,
   projectSessionDefaultsEditorStateSchema,
   projectSessionDefaultsStateSchema,
+  projectWorktreeOverviewSchema,
   REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   REMOTE_HOST_AUTH_MAX_SKEW_MS,
   REMOTE_OUTBOUND_BUFFER_MAX_BYTES,
@@ -51,18 +59,22 @@ import {
   sessionCatalogChangeSchema,
   sessionWorktreeMainInspectionSchema,
   sessionWorktreeExitInspectionSchema,
-  worktreeDeliveryStatusSchema,
   sessionWorktreeMutationResultSchema,
   sessionCatalogPageSchema,
+  sessionCheckpointRestoreAndForkResultSchema,
+  sessionCheckpointRestoreResultSchema,
   sessionCreationStateSchema,
   sessionDeletePreviewSchema,
   sessionDeleteReceiptSchema,
+  sessionForkResultSchema,
   sessionGroupDetailSchema,
   sessionGroupMutationSchema,
   sessionGroupPageSchema,
   sessionMembershipSchema,
   sessionPageSchema,
   sessionSettingsEditorStateSchema,
+  sessionSettingsSaveResultSchema,
+  sideChatSyncMainReceiptSchema,
   terminalClaimControlResultSchema,
   terminalCloseResultSchema,
   terminalListResultSchema,
@@ -76,6 +88,10 @@ import {
   workspaceArchiveReceiptSchema,
   workspaceFileSearchResultSchema,
   workspaceSearchResultSchema,
+  worktreeCommitResultSchema,
+  worktreeDeliveryStatusSchema,
+  worktreeSquashMergeResultSchema,
+  worktreeUndoMergeResultSchema,
 } from '@pact/contracts'
 import { diagnosticRequestTypeSchema } from '@pact/contracts/diagnostics'
 import {
@@ -175,7 +191,7 @@ export const REMOTE_SEND_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = 
  * Once handed to the wire (`sentOverWire === true`), ANY disconnect, dispose, timeout, or invalid
  * response MUST settle as `UNCERTAIN` so callers verify durable state rather than assuming non-delivery.
  */
-export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set([
+const REMOTE_MUTATION_METHOD_LIST = [
   'project-session-defaults.save.request',
   'project-session-defaults.reset.request',
   'project-catalog.rename.request',
@@ -202,31 +218,13 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
   'session-speed.save.request',
   'session-lead-model.save.request',
   'session.fork.request',
-  'conversation.send.request',
+  ...REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST,
   'conversation.input.request',
   'conversation.image.write.request',
-  'conversation.stop.request',
-  'conversation.recover-occupied-context.request',
-  'conversation.returned-input.request',
   'conversation.breaker.respond.request',
-  'conversation.queue.steer.request',
-  'conversation.queue.return.request',
-  'conversation.queue.remove.request',
-  'conversation.queue.resume.request',
-  'conversation.queue.enabled.request',
-  'conversation.resolve-lead-handoff.request',
-  'collaboration.action.request',
-  'delegation.respond.request',
-  'delegation.policy.revoke.request',
-  'native-permission.respond.request',
-  'native-input.respond.request',
-  'native-input.opened.request',
-  'comment-draft.save.request',
-  'comment-draft.remove.request',
   'side-chat.create.request',
   'side-chat.discard-empty.request',
   'side-chat.sync-main.request',
-  'workspace-changes.undo.request',
   'session-checkpoints.restore.request',
   'session-checkpoints.restore-and-fork.request',
   'session-worktree.bind.request',
@@ -240,7 +238,11 @@ export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new 
   'terminal.resize.request',
   'terminal.close.request',
   'project-scripts.run.request',
-])
+] as const satisfies readonly RemoteAllowedRpcMethod[]
+type RemoteMutationRpcMethod = (typeof REMOTE_MUTATION_METHOD_LIST)[number]
+export const REMOTE_MUTATION_METHODS: ReadonlySet<RemoteAllowedRpcMethod> = new Set(
+  REMOTE_MUTATION_METHOD_LIST,
+)
 
 type ResponseValidator = {
   safeParse: (value: unknown) => { success: true; data: unknown } | { success: false }
@@ -327,19 +329,36 @@ const READY_ACK_VALIDATOR: ResponseValidator = {
       : { success: false },
 }
 
-const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
+type RemotePatchRpcMethod = (typeof REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST)[number]
+type RemoteNonPatchMutationRpcMethod = Exclude<RemoteMutationRpcMethod, RemotePatchRpcMethod>
+
+const NON_PATCH_RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> &
+  Record<RemoteNonPatchMutationRpcMethod, ResponseValidator> = {
+  'session-checkpoints.restore.request': sessionCheckpointRestoreResultSchema,
+  'session-checkpoints.restore-and-fork.request': sessionCheckpointRestoreAndForkResultSchema,
+  'session.fork.request': sessionForkResultSchema,
+  'project-worktrees.list.request': projectWorktreeOverviewSchema,
   'session-worktree.inspect-main.request': sessionWorktreeMainInspectionSchema,
   'session-worktree.inspect-exit.request': sessionWorktreeExitInspectionSchema,
   'worktree-delivery.inspect.request': worktreeDeliveryStatusSchema,
+  'worktree-delivery.commit.request': worktreeCommitResultSchema,
+  'worktree-delivery.squash-merge.request': worktreeSquashMergeResultSchema,
+  'worktree-delivery.undo-merge.request': worktreeUndoMergeResultSchema,
   'session-worktree.bind.request': sessionWorktreeMutationResultSchema,
   'session-worktree.recreate.request': sessionWorktreeMutationResultSchema,
   'native-input.read.request': nativeInteractionDetailsSchema,
   'workspace.deactivate.request': READY_ACK_VALIDATOR,
   'conversation.interests.request': READY_ACK_VALIDATOR,
+  'conversation.breaker.respond.request': loopBreakerActionResultSchema,
+  'conversation.input.request': conversationInputStateSchema,
+  'conversation.image.write.request': imageWriteStateSchema,
   'conversation.image.read.request': imageReadPartSchema,
   'project-image.read.request': remoteProjectImageWireSchema,
   'conversation.get.request': conversationPageSchema,
   'session-settings.get.request': sessionSettingsEditorStateSchema,
+  'session-settings.save.request': sessionSettingsSaveResultSchema,
+  'session-permission.save.request': sessionCatalogChangeSchema,
+  'session-speed.save.request': sessionCatalogChangeSchema,
   'session-lead-model.save.request': sessionCatalogChangeSchema,
   'universal-skills.list.request': listUniversalSkillsResultSchema.refine(({ skills }) =>
     skills.every(
@@ -353,6 +372,9 @@ const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValida
   'universal-skill-preview.read.request': universalSkillDocumentSchema.refine(
     (doc) => doc.scope === 'project' && doc.approved,
   ),
+  'side-chat.create.request': createSideChatReceiptSchema,
+  'side-chat.discard-empty.request': discardEmptySideChatResultSchema,
+  'side-chat.sync-main.request': sideChatSyncMainReceiptSchema,
   ...SIDEBAR_RESPONSE_VALIDATORS,
   'terminal.capabilities.request': remoteTerminalCapabilitiesSchema,
   'terminal.list.request': terminalListResultSchema,
@@ -369,9 +391,13 @@ const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValida
   'workspace-search.files.request': workspaceFileSearchResultSchema,
   'workspace-search.conversations.request': conversationMentionSearchResultSchema,
   'workspace-search.conversation-preview.request': conversationMentionPreviewResultSchema,
+}
+
+const RESPONSE_VALIDATORS: Partial<Record<RemoteAllowedRpcMethod, ResponseValidator>> = {
   ...Object.fromEntries(
     REMOTE_CONVERSATION_PATCH_RPC_METHOD_LIST.map((method) => [method, conversationPatchSchema]),
   ),
+  ...NON_PATCH_RESPONSE_VALIDATORS,
 }
 
 function timeoutForRemoteMethod(method: RemoteAllowedRpcMethod): number {
@@ -469,11 +495,9 @@ export class RemoteClientTransport {
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined
   private pingTimer: ReturnType<typeof setInterval> | undefined
   private reconnectAttempt = 0
-  private haltReconnect = false
-  private incompatibleVersion = false
+  private lastFailureReason: RemoteRelayErrorCode | undefined
   private receivedRelayChallenge = false
   private reportedRelayIncompatible = false
-  private pendingCloseState: RemoteHostConnectionState | undefined
   private uploadBucketTokens = CLIENT_UPLOAD_BUCKET_BURST_BYTES
   private uploadBucketLastRefillMs = performance.now()
   private socketEpoch = 0
@@ -535,6 +559,22 @@ export class RemoteClientTransport {
     return this.state
   }
 
+  private get haltReconnect(): boolean {
+    return this.state === 'error' || this.state === 'disconnected'
+  }
+
+  private get incompatibleVersion(): boolean {
+    return this.lastFailureReason === 'incompatible_version'
+  }
+
+  get isAutoReconnecting(): boolean {
+    return !this.disposed && !this.haltReconnect && this.state !== 'connected'
+  }
+
+  get failureReason(): RemoteRelayErrorCode | undefined {
+    return this.lastFailureReason
+  }
+
   getLatencyMs(): number | undefined {
     return this.latencyMs
   }
@@ -583,7 +623,11 @@ export class RemoteClientTransport {
     if (!parsed.success) {
       return {
         ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Invalid remote image response.' },
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Invalid remote image response.',
+          remoteFailure: 'invalid_response',
+        },
       }
     }
     if (input.offset === 0 && input.variant === 'original' && !this.disposed) {
@@ -608,6 +652,7 @@ export class RemoteClientTransport {
     const failBeforeSend = (
       code: 'TIMEOUT' | 'RUNTIME_UNAVAILABLE',
       message: string,
+      remoteFailure?: RemoteFailure,
     ): RpcResult<never> => {
       this.emitRpcFailureDiagnostic(
         method,
@@ -616,20 +661,26 @@ export class RemoteClientTransport {
         code === 'TIMEOUT' ? 'timeout' : 'transport_failure',
         startedAtMs,
       )
-      return { ok: false, error: { code, message } }
+      return { ok: false, error: { code, message, ...(remoteFailure ? { remoteFailure } : {}) } }
     }
 
-    if (this.incompatibleVersion)
-      return failBeforeSend('RUNTIME_UNAVAILABLE', 'Incompatible Pact protocol version.')
-    if (this.disposed) {
-      return failBeforeSend(
-        'RUNTIME_UNAVAILABLE',
-        'Remote host disconnected before request was sent.',
-      )
-    }
+    const unavailable = (message: string): RpcResult<never> =>
+      this.incompatibleVersion
+        ? failBeforeSend(
+            'RUNTIME_UNAVAILABLE',
+            'Incompatible Pact protocol version.',
+            'incompatible',
+          )
+        : failBeforeSend('RUNTIME_UNAVAILABLE', message, 'connection_unavailable')
 
     if (signal?.aborted) {
       return failBeforeSend('TIMEOUT', `Remote request cancelled before sending (${method}).`)
+    }
+    if (this.disposed) {
+      return unavailable('Remote host disconnected before request was sent.')
+    }
+    if (this.haltReconnect) {
+      return unavailable('Remote host is currently offline or reconnecting.')
     }
 
     if (this.pendingRpcs.size + this.uploadPacingQueue.length >= MAX_PENDING_RPCS) {
@@ -649,6 +700,9 @@ export class RemoteClientTransport {
     const deadlineAt = startedAtMs + totalTimeoutMs
 
     const pacingOutcome = await this.acquireUploadBudget(method, payload, deadlineAt, callEpoch)
+    if (signal?.aborted) {
+      return failBeforeSend('TIMEOUT', `Remote request cancelled before sending (${method}).`)
+    }
     if (pacingOutcome === 'timeout') {
       return failBeforeSend('TIMEOUT', `Remote upload pacing timed out before sending (${method}).`)
     }
@@ -658,20 +712,14 @@ export class RemoteClientTransport {
       this.haltReconnect ||
       (isPacedUpload && this.socketEpoch !== callEpoch)
     ) {
-      return failBeforeSend(
-        'RUNTIME_UNAVAILABLE',
-        'Remote host disconnected before upload pacing completed.',
-      )
+      return unavailable('Remote host disconnected before upload pacing completed.')
     }
 
     if (
       REMOTE_NO_WAIT_TERMINAL_MUTATIONS.has(method) &&
       (this.state !== 'connected' || !this.channel || this.socketEpoch !== callEpoch)
     ) {
-      return failBeforeSend(
-        'RUNTIME_UNAVAILABLE',
-        'Remote host is currently offline or reconnecting.',
-      )
+      return unavailable('Remote host is currently offline or reconnecting.')
     }
 
     if (this.state !== 'connected' || !this.channel) {
@@ -686,15 +734,8 @@ export class RemoteClientTransport {
         !this.channel ||
         (isPacedUpload && this.socketEpoch !== callEpoch)
       ) {
-        return failBeforeSend(
-          'RUNTIME_UNAVAILABLE',
-          'Remote host is currently offline or reconnecting.',
-        )
+        return unavailable('Remote host is currently offline or reconnecting.')
       }
-    }
-
-    if (signal?.aborted) {
-      return failBeforeSend('TIMEOUT', `Remote request cancelled before sending (${method}).`)
     }
 
     const remainingMs = Math.ceil(deadlineAt - performance.now())
@@ -710,10 +751,7 @@ export class RemoteClientTransport {
       (isPacedUpload || REMOTE_NO_WAIT_TERMINAL_MUTATIONS.has(method)) &&
       (this.state !== 'connected' || !this.channel || this.socketEpoch !== callEpoch)
     ) {
-      return failBeforeSend(
-        'RUNTIME_UNAVAILABLE',
-        'Remote host disconnected before request was sent.',
-      )
+      return unavailable('Remote host disconnected before request was sent.')
     }
 
     const requestId = randomUUID()
@@ -723,10 +761,13 @@ export class RemoteClientTransport {
       method,
       ...(payload ? { payload } : {}),
     })
-    if (!sent) {
+    if (sent === 'disconnected') {
+      return unavailable('Remote host disconnected before request was sent.')
+    }
+    if (sent === 'buffer_saturated') {
       return failBeforeSend(
         'RUNTIME_UNAVAILABLE',
-        'Remote host disconnected or outbound buffer saturated before request was sent.',
+        'Remote outbound buffer saturated before request was sent.',
       )
     }
 
@@ -822,8 +863,7 @@ export class RemoteClientTransport {
   private connect(): void {
     if (this.disposed || this.haltReconnect) return
     if (!this.expectedRelayOrigin) {
-      this.haltReconnect = true
-      this.setState('error')
+      this.setState('error', 'connection_failed')
       this.notifyReadyWaiters(false)
       return
     }
@@ -835,7 +875,6 @@ export class RemoteClientTransport {
     this.pendingHandshake = undefined
     this.receivedRelayChallenge = false
     this.reportedRelayIncompatible = false
-    this.pendingCloseState = undefined
     this.reassembler.clear()
     this.setState(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting')
 
@@ -861,7 +900,7 @@ export class RemoteClientTransport {
     this.handshakeTimer.unref()
 
     ws.addEventListener('message', (event) => {
-      if (this.ws !== ws) return
+      if (this.ws !== ws || this.haltReconnect) return
       this.handleRelayMessage(String(event.data))
     })
 
@@ -876,34 +915,28 @@ export class RemoteClientTransport {
       this.cancelUploadPacing()
       this.reassembler.clear()
       this.imageCache.clear()
-      this.rejectAllPending()
-      const closeState = this.pendingCloseState
-      this.pendingCloseState = undefined
       const preChallenge4002 = event.code === 4002 && !this.receivedRelayChallenge
       this.receivedRelayChallenge = false
-      if (event.code === 4002) this.incompatibleVersion = true
-      if (event.code === 4029 || event.code === 4003 || this.incompatibleVersion) {
-        this.haltReconnect = true
+      if (this.disposed) return
+      if (event.code === 4002) {
+        this.setState('error', 'incompatible_version')
+      } else if (event.code === 4029) {
+        this.setState('error', 'monthly_limit')
+      } else if (!this.haltReconnect) {
+        // Preserve a relay error already reported before close, including a following 4003.
+        if (event.code === 4003) this.setState('disconnected')
+        else if (this.state !== 'offline') this.setState('reconnecting')
       }
-      if (!this.disposed) {
-        if (preChallenge4002 && !this.reportedRelayIncompatible) {
-          this.reportedRelayIncompatible = true
-          this.onRelayControlError?.('incompatible_version')
-        }
-        const nextState: RemoteHostConnectionState =
-          event.code === 4003
-            ? 'disconnected'
-            : event.code === 4029 || this.haltReconnect
-              ? 'error'
-              : (closeState ?? 'reconnecting')
-        this.setState(nextState)
-        if (this.haltReconnect || closeState === 'offline') {
-          this.notifyReadyWaiters(false)
-        }
-        if (!this.haltReconnect) {
-          this.scheduleReconnect()
-        }
+      // Publish the non-connected state before in-flight RPC failures reach the Renderer.
+      this.rejectAllPending()
+      if (preChallenge4002 && !this.reportedRelayIncompatible) {
+        this.reportedRelayIncompatible = true
+        this.onRelayControlError?.('incompatible_version')
       }
+      if (this.haltReconnect || this.state === 'offline') {
+        this.notifyReadyWaiters(false)
+      }
+      this.scheduleReconnect()
     })
 
     ws.addEventListener('error', () => {
@@ -930,9 +963,7 @@ export class RemoteClientTransport {
     if (msg.type === 'relay.challenge') {
       if (!this.expectedRelayOrigin || msg.relayOrigin !== this.expectedRelayOrigin) {
         this.emitProtocolDropDiagnostic()
-        this.haltReconnect = true
-        this.pendingCloseState = 'error'
-        this.setState('error')
+        this.setState('error', 'connection_failed')
         this.notifyReadyWaiters(false)
         this.ws?.close()
         return
@@ -976,16 +1007,13 @@ export class RemoteClientTransport {
 
     if (msg.type === 'relay.error') {
       if (msg.code === 'HOST_OFFLINE') {
-        this.pendingCloseState = 'offline'
         this.setState('offline')
-      } else if (
-        msg.code === 'UNAUTHORIZED' ||
-        msg.code === 'HOST_NOT_ALLOWED' ||
-        msg.code === 'MONTHLY_LIMIT_EXCEEDED'
-      ) {
-        this.haltReconnect = true
-        this.pendingCloseState = 'error'
-        this.setState('error')
+      } else if (msg.code === 'UNAUTHORIZED') {
+        this.setState('error', 'unauthorized')
+      } else if (msg.code === 'HOST_NOT_ALLOWED') {
+        this.setState('error', 'host_not_allowed')
+      } else if (msg.code === 'MONTHLY_LIMIT_EXCEEDED') {
+        this.setState('error', 'monthly_limit')
       }
       this.notifyReadyWaiters(false)
       this.ws?.close()
@@ -1047,14 +1075,12 @@ export class RemoteClientTransport {
   private rejectHandshakeFrame(incompatible: false | 'relay' | 'peer' = false): void {
     this.emitProtocolDropDiagnostic()
     if (incompatible) {
-      this.incompatibleVersion = true
-      this.haltReconnect = true
       this.pendingHandshake = undefined
+      this.setState('error', 'incompatible_version')
       if (incompatible === 'relay' && !this.reportedRelayIncompatible) {
         this.reportedRelayIncompatible = true
         this.onRelayControlError?.('incompatible_version')
       }
-      this.setState('error')
       this.notifyReadyWaiters(false)
       this.ws?.close(4002, 'Incompatible Pact protocol version')
       return
@@ -1154,6 +1180,7 @@ export class RemoteClientTransport {
             ok: false,
             error: {
               code,
+              remoteFailure: 'invalid_response',
               message: `Remote host returned an invalid response for ${pending.method}.`,
             },
           })
@@ -1169,6 +1196,7 @@ export class RemoteClientTransport {
         pending.resolve({ ok: true, value: parsed ? parsed.data : msg.value })
       } else {
         const parsedCode = appErrorSchema.shape.code.safeParse(msg.error?.code)
+        const invalidResponse = !msg.error || !parsedCode.success
         const rawCode = parsedCode.success ? parsedCode.data : 'RUNTIME_UNAVAILABLE'
         const isMutation = REMOTE_MUTATION_METHODS.has(pending.method)
         const effectiveCode =
@@ -1179,6 +1207,7 @@ export class RemoteClientTransport {
           ok: false,
           error: {
             code: effectiveCode,
+            ...(invalidResponse ? { remoteFailure: 'invalid_response' as const } : {}),
             message: msg.error?.message ?? 'Remote request failed.',
           },
         })
@@ -1186,7 +1215,11 @@ export class RemoteClientTransport {
           pending.method,
           effectiveCode === 'TIMEOUT' ? 'timeout' : 'failed',
           effectiveCode,
-          effectiveCode === 'TIMEOUT' ? 'timeout' : 'classified_error',
+          invalidResponse
+            ? 'transport_failure'
+            : effectiveCode === 'TIMEOUT'
+              ? 'timeout'
+              : 'classified_error',
           pending.startedAtMs,
         )
       }
@@ -1247,10 +1280,12 @@ export class RemoteClientTransport {
     }
   }
 
-  private sendEncrypted(msg: RemoteEncryptedAppMessage): boolean {
-    if (!this.channel || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false
+  private sendEncrypted(
+    msg: RemoteEncryptedAppMessage,
+  ): 'sent' | 'buffer_saturated' | 'disconnected' {
+    if (!this.channel || !this.ws || this.ws.readyState !== WebSocket.OPEN) return 'disconnected'
     if ((this.ws.bufferedAmount ?? 0) >= REMOTE_OUTBOUND_BUFFER_MAX_BYTES) {
-      return false
+      return 'buffer_saturated'
     }
     let frames: Buffer[]
     try {
@@ -1260,7 +1295,7 @@ export class RemoteClientTransport {
       frames = encodeAndEncryptLogicalMessage(this.channel, encoded, streamId)
     } catch {
       this.ws.close()
-      return false
+      return 'disconnected'
     }
     for (const frame of frames) {
       if (
@@ -1276,10 +1311,10 @@ export class RemoteClientTransport {
         } catch {
           // ignore
         }
-        return false
+        return 'disconnected'
       }
     }
-    return true
+    return 'sent'
   }
 
   private startPingLoop(): void {
@@ -1341,6 +1376,7 @@ export class RemoteClientTransport {
         ok: false,
         error: {
           code,
+          remoteFailure: 'connection_lost',
           message: uncertain
             ? 'Remote connection interrupted after sending write request; status uncertain.'
             : 'Remote host disconnected before response completed.',
@@ -1492,9 +1528,10 @@ export class RemoteClientTransport {
     })
   }
 
-  private setState(next: RemoteHostConnectionState): void {
-    if (this.state === next) return
+  private setState(next: RemoteHostConnectionState, reason?: RemoteRelayErrorCode): void {
+    if (this.state === next && this.lastFailureReason === reason) return
     this.state = next
+    this.lastFailureReason = reason
     this.onStateChange(next, this.latencyMs)
   }
 }

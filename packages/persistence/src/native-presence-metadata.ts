@@ -1,7 +1,7 @@
 import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm'
 
 import { isStopFailure } from '@pact/contracts'
-import { LEAD_ROLE_ID, MAX_AGENT_OPERATIONS } from '@pact/contracts'
+import { LEAD_ROLE_ID, MAX_AGENT_OPERATIONS, type RuntimeAgentId } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
@@ -29,13 +29,18 @@ const issueRunColumns = {
   agentId: agentRuns.agentId,
   roleId: agentRuns.roleId,
   roleDisplayName: agentRuns.roleDisplayName,
+  roleCapability: agentRuns.roleCapability,
   rolePersistence: agentRuns.rolePersistence,
+  turnWriteAccess: agentRuns.turnWriteAccess,
+  createdAt: agentRuns.createdAt,
   status: agentRuns.status,
   dispatchPhase: agentRuns.dispatchPhase,
   nativeOutcome: agentRuns.nativeOutcome,
   nativeEffectsState: agentRuns.nativeEffectsState,
+  nativeEffectsReason: agentRuns.nativeEffectsReason,
   bindingGeneration: agentRuns.bindingGeneration,
   failureKind: agentRuns.failureKind,
+  failureMessage: agentRuns.failureMessage,
   nativeSessionId: agentRuns.nativeSessionId,
   executorId: agentRuns.executorId,
   controlDisposition: agentRuns.controlDisposition,
@@ -48,9 +53,12 @@ function projectNativeIssueRun(
     ? {
         ...row,
         roleDisplayName: row.roleDisplayName ?? undefined,
+        roleCapability: row.roleCapability ?? undefined,
         nativeOutcome: row.nativeOutcome ?? undefined,
         nativeEffectsState: row.nativeEffectsState ?? undefined,
+        nativeEffectsReason: row.nativeEffectsReason ?? undefined,
         failureKind: row.failureKind ?? undefined,
+        failureMessage: row.failureMessage ?? undefined,
         nativeSessionId: row.nativeSessionId ?? undefined,
         executorId: row.executorId ?? undefined,
       }
@@ -87,6 +95,34 @@ export function isPersistentTurnNotSupersededSql() {
         AND later.native_outcome = 'completed'
         AND later.native_effects_state = 'settled'
     )
+  )`
+}
+
+/** Issue projection also tracks unacknowledged writes on already bound roles. */
+export function unsupersededWriteIssueRunIdSql(
+  sessionId: string,
+  agentId?: RuntimeAgentId,
+  roleId?: string,
+) {
+  const index = roleId
+    ? sql`agent_runs_native_role_unacknowledged_idx`
+    : sql`agent_runs_native_unacknowledged_idx`
+  return sql`(
+    SELECT id FROM ${agentRuns} INDEXED BY ${index}
+    WHERE session_id = ${sessionId}
+      ${agentId ? sql`AND agent_id = ${agentId}` : sql``}
+      ${roleId ? sql`AND role_id = ${roleId}` : sql``}
+      AND fork_source_run_id IS NULL AND control_disposition <> 'abandoned'
+      AND dispatch_phase IN ('possibly_sent', 'accepted')
+      AND status IN ('failed', 'interrupted', 'recovering') AND native_outcome IS NULL
+      AND role_persistence = 'persistent' AND turn_write_access = 'write'
+      AND NOT EXISTS (
+        SELECT 1 FROM native_agent_contexts c
+        WHERE c.session_id = ${agentRuns.sessionId} AND c.role_id = ${agentRuns.roleId}
+          AND c.binding_generation <> ${agentRuns.bindingGeneration}
+      )
+      AND ${isPersistentTurnNotSupersededSql()}
+    ORDER BY created_at DESC, rowid DESC LIMIT 1
   )`
 }
 
@@ -196,7 +232,7 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
                 ne(agentRuns.controlDisposition, 'abandoned'),
               ),
           unacknowledged
-            ? sql`${agentRuns.forkSourceRunId} IS NULL AND ${agentRuns.controlDisposition} <> 'abandoned' AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted') AND ${agentRuns.status} IN ('failed', 'interrupted', 'recovering') AND ${agentRuns.nativeOutcome} IS NULL`
+            ? eq(agentRuns.id, unsupersededWriteIssueRunIdSql(sessionId, undefined, roleId))
             : undefined,
         ),
       )
@@ -204,12 +240,13 @@ export function nativeSessionIssueMetadata(database: PactDrizzleDatabase, sessio
       .limit(1)
       .get()
 
-  const persistentRuns = [...persistentRoleIds].map((roleId) => {
-    const context = contexts.find((row) => row.roleId === roleId)
-    return projectNativeIssueRun(
-      (!context || !context.nativeSessionId ? readRun(roleId, undefined, true) : undefined) ??
-        readRun(roleId, context?.bindingGeneration),
-    )
+  const persistentRuns = [...persistentRoleIds].flatMap((roleId) => {
+    const generation = contexts.find((row) => row.roleId === roleId)?.bindingGeneration
+    const write = readRun(roleId, generation, true)
+    const latest = readRun(roleId, generation)
+    return write && write.id !== latest?.id
+      ? [projectNativeIssueRun(write), projectNativeIssueRun(latest)]
+      : [projectNativeIssueRun(latest)]
   })
   const runs: Array<SessionIssueRun | undefined> = [
     ...persistentRuns,

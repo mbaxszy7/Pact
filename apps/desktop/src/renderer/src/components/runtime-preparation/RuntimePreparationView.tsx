@@ -473,74 +473,6 @@ function buildDegradedReasonText(
   return parts.join(' ')
 }
 
-export function RuntimeDegradedNotice({
-  preparation,
-  relevantAgentIds,
-  onReview,
-  onRetry,
-  onDismiss,
-}: {
-  preparation: RuntimePreparation
-  relevantAgentIds?: readonly RuntimeAgentId[] | undefined
-  onReview: () => void
-  onRetry: () => void
-  onDismiss?: (() => void) | undefined
-}): React.JSX.Element | null {
-  const { t, formatters } = useI18n()
-  const relevantSet = relevantAgentIds ? new Set(relevantAgentIds) : undefined
-  const hardFailed = preparation.agents.filter(
-    (agent) =>
-      isConfirmedHardRuntimeFailure(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
-  )
-  if (hardFailed.length === 0) return null
-  const reasonText = buildDegradedReasonText(hardFailed, t, formatters)
-  return (
-    <div
-      className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-group border-b border-status-warning bg-status-warning-muted px-section py-2 text-status-warning-foreground"
-      role="alert"
-    >
-      <div className="flex min-w-0 items-center gap-group">
-        <span
-          className="grid size-5 shrink-0 place-items-center rounded-full border border-current text-caption font-medium"
-          aria-hidden="true"
-        >
-          !
-        </span>
-        <p className="min-w-0 text-caption">
-          <strong className="font-medium">{t('onboarding.degraded.paused')}</strong> {reasonText}
-        </p>
-      </div>
-      <div className="flex items-center gap-2">
-        <button
-          className="h-7 cursor-pointer rounded-control px-2.5 text-caption font-medium hover:bg-surface-raised/50"
-          type="button"
-          onClick={onRetry}
-        >
-          {t('onboarding.degraded.retry')}
-        </button>
-        <button
-          className="h-7 cursor-pointer rounded-control border border-current px-2.5 text-caption font-medium hover:bg-surface-raised/50"
-          type="button"
-          onClick={onReview}
-        >
-          {t('onboarding.degraded.review_setup')}
-        </button>
-        {onDismiss ? (
-          <button
-            className="grid size-7 cursor-pointer place-items-center rounded-control hover:bg-surface-raised/50 focus-visible:outline-2 focus-visible:outline-focus"
-            type="button"
-            data-pact-degraded-dismiss
-            aria-label={t('onboarding.degraded.dismiss_aria')}
-            onClick={onDismiss}
-          >
-            <X aria-hidden="true" className="size-3.5" strokeWidth={1.9} />
-          </button>
-        ) : null}
-      </div>
-    </div>
-  )
-}
-
 export function RuntimeInlineRecoveryBar({
   preparation,
   relevantAgentIds,
@@ -560,14 +492,12 @@ export function RuntimeInlineRecoveryBar({
 }): React.JSX.Element | null {
   const { t, formatters } = useI18n()
   const relevantSet = relevantAgentIds ? new Set(relevantAgentIds) : undefined
-  const hardFailed =
-    includeHardFailed && !readOnlyRemote
-      ? preparation.agents.filter(
-          (agent) =>
-            isConfirmedHardRuntimeFailure(agent) &&
-            (!relevantSet || relevantSet.has(agent.agentId)),
-        )
-      : []
+  const hardFailed = includeHardFailed
+    ? preparation.agents.filter(
+        (agent) =>
+          isConfirmedHardRuntimeFailure(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
+      )
+    : []
   const disabledRelevant = preparation.agents.filter(
     (agent) => !isRuntimeAgentEnabled(agent) && (!relevantSet || relevantSet.has(agent.agentId)),
   )
@@ -576,6 +506,9 @@ export function RuntimeInlineRecoveryBar({
   const parts: string[] = []
   if (hardFailed.length > 0) {
     parts.push(buildDegradedReasonText(hardFailed, t, formatters))
+    if (readOnlyRemote) {
+      parts.push(t('onboarding.degraded.remote_hint'))
+    }
   }
   if (disabledRelevant.length > 0) {
     parts.push(
@@ -605,7 +538,7 @@ export function RuntimeInlineRecoveryBar({
     >
       <div className="flex min-w-0 items-center gap-2">
         <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.9} />
-        <span className="truncate font-medium">{reasonText}</span>
+        <span className="min-w-0 break-words font-medium">{reasonText}</span>
       </div>
       {showRetry || showReview || onDismiss ? (
         <div className="flex shrink-0 items-center gap-1.5">

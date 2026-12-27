@@ -234,6 +234,15 @@ export const remoteAuthorizedClientSchema = z.strictObject({
 })
 export type RemoteAuthorizedClient = z.infer<typeof remoteAuthorizedClientSchema>
 
+export const remoteRelayErrorCodeSchema = z.enum([
+  'host_not_allowed',
+  'unauthorized',
+  'monthly_limit',
+  'incompatible_version',
+  'connection_failed',
+])
+export type RemoteRelayErrorCode = z.infer<typeof remoteRelayErrorCodeSchema>
+
 export const remoteAddedHostSchema = z.strictObject({
   hostId: remoteDeviceIdSchema,
   name: remoteDeviceNameSchema,
@@ -243,6 +252,8 @@ export const remoteAddedHostSchema = z.strictObject({
   pairedAt: z.string().datetime(),
   lastSeenAt: z.string().datetime().optional(),
   connectionState: remoteHostConnectionStateSchema.optional(),
+  autoReconnecting: z.boolean().optional(),
+  failureReason: remoteRelayErrorCodeSchema.optional(),
   latencyMs: z.number().int().nonnegative().max(60_000).optional(),
 })
 export type RemoteAddedHost = z.infer<typeof remoteAddedHostSchema>
@@ -261,6 +272,8 @@ export const remoteActiveHostContextSchema = z.strictObject({
   hostName: remoteDeviceNameSchema.optional(),
   hostPlatform: remoteDevicePlatformSchema,
   connectionState: remoteHostConnectionStateSchema,
+  autoReconnecting: z.boolean().optional(),
+  failureReason: remoteRelayErrorCodeSchema.optional(),
   latencyMs: z.number().int().nonnegative().max(60_000).optional(),
 })
 export type RemoteActiveHostContext = z.infer<typeof remoteActiveHostContextSchema>
@@ -271,15 +284,6 @@ export const remoteSafeStorageWarningSchema = z.enum([
   'encryption_failed',
 ])
 export type RemoteSafeStorageWarning = z.infer<typeof remoteSafeStorageWarningSchema>
-
-export const remoteRelayErrorCodeSchema = z.enum([
-  'host_not_allowed',
-  'unauthorized',
-  'monthly_limit',
-  'incompatible_version',
-  'connection_failed',
-])
-export type RemoteRelayErrorCode = z.infer<typeof remoteRelayErrorCodeSchema>
 
 export const remotePairingFailureCodeSchema = z.enum([
   'mismatch',

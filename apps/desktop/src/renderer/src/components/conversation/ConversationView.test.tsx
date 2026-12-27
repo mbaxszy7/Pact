@@ -3866,19 +3866,32 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     const otherSessionId = crypto.randomUUID()
     const onJumpToSession = vi.fn<(sessionId: string) => void>()
     const base = fixture()
+    const otherSessionSnapshot = {
+      ...base.snapshot!,
+      writerActiveReadOnly: true,
+      activeWriteLease: {
+        scope: 'other_session' as const,
+        sessionId: otherSessionId,
+        sessionTitle: 'Fix virtual scroll jump',
+      },
+    }
     const { rerender } = render(
       <ConversationView
         {...base}
         onJumpToSession={onJumpToSession}
-        snapshot={{
-          ...base.snapshot!,
-          writerActiveReadOnly: true,
-          activeWriteLease: {
-            scope: 'other_session',
-            sessionId: otherSessionId,
-            sessionTitle: 'Fix virtual scroll jump',
-          },
-        }}
+        snapshot={otherSessionSnapshot}
+      />,
+    )
+    // M2 quiet rule: other_session write-lease strip stays hidden while idle with no draft/queue/error.
+    expect(document.querySelector('[data-pact-write-lease-strip="other_session"]')).toBeNull()
+
+    // Once user drafts input, the cross-session write-lease strip surfaces with jump action.
+    rerender(
+      <ConversationView
+        {...base}
+        composer="Apply follow-up edit"
+        onJumpToSession={onJumpToSession}
+        snapshot={otherSessionSnapshot}
       />,
     )
     const crossStrip = document.querySelector('[data-pact-write-lease-strip="other_session"]')
@@ -4093,6 +4106,14 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     // 2. Settled clean user stop: inputGate = open, zero warning card, Work Log item shows neutral Stopped icon (not Failed).
     const settledSnapshot = {
       ...base.snapshot!,
+      runs: [
+        {
+          ...base.snapshot!.runs[0]!,
+          dispatchPhase: 'ended' as const,
+          nativeOutcome: 'interrupted' as const,
+          nativeEffectsState: 'settled' as const,
+        },
+      ],
       sessionIssues: {
         sessionId: base.session.id,
         inputGate: 'open' as const,
@@ -5484,7 +5505,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(view.queryByText(/Completed/u)).toBeNull()
   })
 
-  it('renders the centered remote version-mismatch notice instead of the Lead empty state on remote schema errors', () => {
+  it('renders the centered remote version-mismatch and invalid-response notices instead of the Lead empty state on remote schema errors', () => {
     const base = fixture()
     const retryRead = vi.fn<() => void>()
     base.snapshot!.messages = []
@@ -5492,6 +5513,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     base.history = {
       ...base.history,
       readError: 'Remote host returned an invalid response for conversation.get.request.',
+      readErrorRemoteFailure: 'incompatible',
       retryRead,
     }
 
@@ -5510,6 +5532,26 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
 
     fireEvent.click(within(notice).getByRole('button', { name: 'Retry loading messages' }))
     expect(retryRead).toHaveBeenCalledTimes(1)
+
+    // Structured invalid_response renders calm unexpected-response notice without exposing raw RPC names.
+    view.rerender(
+      <WorkspaceHostScope hostKey="remote:host-1">
+        <ConversationView
+          {...base}
+          history={{
+            ...base.history,
+            readErrorRemoteFailure: 'invalid_response',
+          }}
+          remoteHostName="Workstation-Win"
+        />
+      </WorkspaceHostScope>,
+    )
+    expect(view.getByTestId('remote-version-mismatch-notice').textContent).toContain(
+      'Couldn’t read session data from “Workstation-Win”',
+    )
+    expect(
+      view.queryByText('Remote host returned an invalid response for conversation.get.request.'),
+    ).toBeNull()
   })
 
   it('places the active LiveActivityBar directly beneath the streaming message bubble and before MessageHoverActions', () => {
@@ -8594,5 +8636,179 @@ describe('virtual scroll state machine review regression guards (F1/F3)', () => 
       rectSpy.mockRestore()
       clientHeightSpy.mockRestore()
     }
+  })
+
+  it('folds mild LoopBreaker into LiveActivityBar even during prose-only active streaming, falls back to LoopBreakerBar when hasNewer is true, and avoids duplicate LiveActivityBar when empty assistant has workLogSummary', async () => {
+    const bridge = composerBridgeFixture()
+    const mildState = {
+      status: 'warning' as const,
+      autoPauseEnabled: false,
+      escalated: false,
+      reason: 'repeat_tool' as const,
+      toolName: 'pnpm test',
+      repeatCount: 3,
+    }
+    vi.stubGlobal('pact', bridge)
+
+    const { props, run } = recordingFixture()
+    delete run.workspaceChanges
+    const activeRun: AgentRun = {
+      ...run,
+      status: 'running',
+      dispatchPhase: 'accepted',
+      nativeOutcome: undefined,
+    }
+    const userMsg = props.snapshot!.messages[0]!
+    const streamingMsg = {
+      id: '00000000-0000-4000-8000-000000000999',
+      sessionId: userMsg.sessionId,
+      role: 'assistant' as const,
+      agentId: activeRun.agentId,
+      replyToMessageId: userMsg.id,
+      content: 'Streaming prose without any tool activities yet.',
+      contentRevision: 1,
+      state: 'streaming' as const,
+      sequence: userMsg.sequence + 1,
+      createdAt: activeRun.createdAt,
+      updatedAt: activeRun.updatedAt,
+      runId: activeRun.id,
+    }
+    const baseSnapshot = {
+      ...props.snapshot!,
+      runs: [activeRun],
+      messages: [userMsg, streamingMsg],
+      activities: [],
+      nativeContexts: [],
+      loopBreaker: mildState,
+    }
+    const baseWindow = {
+      ...props.history.window!,
+      view: baseSnapshot,
+      latestRun: activeRun,
+      hasNewer: false,
+    }
+
+    // 1. Active run streaming prose with 0 activities -> mild breaker folds inline into LiveActivityBar
+    //    and hides Composer LoopBreakerBar (exactly 1 mild breaker rendered, zero double-hide).
+    const view = render(
+      <LocaleProvider>
+        <ConversationView
+          {...props}
+          snapshot={baseSnapshot}
+          history={{ ...props.history, window: baseWindow }}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() => {
+      const mildNodes = view.container.querySelectorAll(
+        '[data-pact-loop-breaker="warning"][data-pact-loop-breaker-tier="mild"]',
+      )
+      expect(mildNodes.length).toBe(1)
+    })
+    expect(view.container.querySelector('[data-pact-live-activity-bar]')).not.toBeNull()
+
+    // 2. When the user is viewing an older history window (hasNewer: true), mild breaker must NOT
+    //    be double-hidden — it falls back to LoopBreakerBar above Composer.
+    view.rerender(
+      <LocaleProvider>
+        <ConversationView
+          {...props}
+          snapshot={baseSnapshot}
+          history={{ ...props.history, window: { ...baseWindow, hasNewer: true } }}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() => {
+      const mildNodes = view.container.querySelectorAll(
+        '[data-pact-loop-breaker="warning"][data-pact-loop-breaker-tier="mild"]',
+      )
+      expect(mildNodes.length).toBe(1)
+    })
+    // In LoopBreakerBar fallback, the rendered mild warning lives outside LiveActivityBar.
+    const fallbackNode = view.container.querySelector(
+      '[data-pact-loop-breaker="warning"][data-pact-loop-breaker-tier="mild"]',
+    )
+    expect(fallbackNode?.closest('[data-pact-live-activity-bar]')).toBeNull()
+
+    // 3. When activeRun has an empty-text assistant message carrying workLogSummary, activeRunHasMessage
+    //    must match transcript-row-projection so no duplicate placeholder/LiveActivityBar is rendered.
+    const emptyWorkLogMsg = { ...streamingMsg, content: '' }
+    const emptyWorkLogSnapshot = {
+      ...baseSnapshot,
+      messages: [props.snapshot!.messages[0]!, emptyWorkLogMsg],
+    }
+    const emptyWorkLogWindow = {
+      ...baseWindow,
+      view: emptyWorkLogSnapshot,
+      hasNewer: false,
+      messageMeta: {
+        ...baseWindow.messageMeta,
+        [emptyWorkLogMsg.id]: {
+          hasComments: false,
+          workLogSummary: {
+            segmentOrdinal: 0,
+            toolSteps: 1,
+            failedSteps: 0,
+            interruptedSteps: 0,
+            hasThinking: false,
+            startedAt: activeRun.createdAt,
+          },
+        },
+      },
+    }
+    view.rerender(
+      <LocaleProvider>
+        <ConversationView
+          {...props}
+          snapshot={emptyWorkLogSnapshot}
+          history={{ ...props.history, window: emptyWorkLogWindow }}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() => {
+      expect(view.container.querySelectorAll('[data-pact-live-activity-bar]').length).toBe(1)
+      expect(
+        view.container.querySelectorAll(
+          '[data-pact-loop-breaker="warning"][data-pact-loop-breaker-tier="mild"]',
+        ).length,
+      ).toBe(1)
+    })
+  })
+
+  it('keeps Composer editable and Stop button enabled when sendTargetBlocked is true for an unavailable draft @mention', async () => {
+    const { props, run } = recordingFixture()
+    delete run.workspaceChanges
+    const activeRun: AgentRun = {
+      ...run,
+      status: 'running',
+      dispatchPhase: 'accepted',
+      nativeOutcome: undefined,
+    }
+    const baseSnapshot = {
+      ...props.snapshot!,
+      runs: [activeRun],
+      nativeContexts: [],
+    }
+    render(
+      <LocaleProvider>
+        <ConversationView
+          {...props}
+          composer="@advisor check this"
+          agentActionsEnabled
+          sendTargetBlocked
+          snapshot={baseSnapshot}
+          history={{
+            ...props.history,
+            window: { ...props.history.window!, view: baseSnapshot, latestRun: activeRun },
+          }}
+        />
+      </LocaleProvider>,
+    )
+    const composer = screen.getByRole('combobox', { name: 'Message' })
+    expect(composer.getAttribute('contenteditable')).toBe('true')
+    const stopBtn = screen.getByRole<HTMLButtonElement>('button', { name: /Stop/u })
+    expect(stopBtn.disabled).toBe(false)
+    const sendBtn = screen.queryByRole<HTMLButtonElement>('button', { name: /^Send/u })
+    expect(sendBtn?.disabled ?? true).toBe(true)
   })
 })

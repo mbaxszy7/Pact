@@ -51,8 +51,19 @@ import {
   MAX_REMOTE_IMAGE_SESSIONS,
   parseImageWriteStateReply,
   uploadLocalImageFiles,
+  validateSealedImageWriteReply,
   type RemoteImageSession,
 } from './remote-image-upload'
+
+function expiredImageUploadSession(): RpcResult<never> {
+  return {
+    ok: false,
+    error: {
+      code: 'RUNTIME_UNAVAILABLE',
+      message: 'Image upload session expired or host connection changed.',
+    },
+  }
+}
 
 /**
  * Sidebar local catalog queries, project defaults, and archive/delete/organization actions ALWAYS
@@ -101,12 +112,22 @@ function samePageScope(left: SessionPageScope, right: SessionPageScope): boolean
   )
 }
 
-function unavailable(message: string): RpcResult<never> {
-  return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message } }
+function connectionUnavailable(message = 'Remote host is not connected.'): RpcResult<never> {
+  return {
+    ok: false,
+    error: { code: 'RUNTIME_UNAVAILABLE', message, remoteFailure: 'connection_unavailable' },
+  }
+}
+
+function invalidResponse(message: string): RpcResult<never> {
+  return {
+    ok: false,
+    error: { code: 'RUNTIME_UNAVAILABLE', message, remoteFailure: 'invalid_response' },
+  }
 }
 
 function superseded(): RpcResult<never> {
-  return unavailable('Remote host connection was superseded.')
+  return connectionUnavailable('Remote host connection was superseded.')
 }
 
 function skewConflict(): RpcResult<never> {
@@ -458,10 +479,7 @@ export class ActiveHostRouter implements RemoteClientController {
       this.getRemoteInterestSyncEpoch() !== expectedSyncEpoch ||
       !this.activeTransport
     ) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection changed.' },
-      }
+      return connectionUnavailable('Remote host connection changed.')
     }
     const raw = await this.activeTransport.call(
       'project-image.chunk.request',
@@ -477,6 +495,7 @@ export class ActiveHostRouter implements RemoteClientController {
         error: {
           code: 'INTERNAL',
           message: 'Remote host returned an invalid image chunk response.',
+          remoteFailure: 'invalid_response',
         },
       }
     }
@@ -601,15 +620,15 @@ export class ActiveHostRouter implements RemoteClientController {
    * without disturbing an active local workspace (`activeHostId === null`).
    */
   async readRemoteHostCatalog(hostId: string): Promise<RpcResult<RemoteHostCatalogSnapshot>> {
-    if (this.disposed) return unavailable('Router disposed.')
+    if (this.disposed) return connectionUnavailable('Router disposed.')
     const unlocked = this.hostService.store.ensureSecretsUnlocked()
     const snap = this.hostService.store.getSnapshot()
     const target = snap.addedHosts.find((h) => h.hostId === hostId)
     if (!target) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Remote device not found.' } }
     }
-    if (!snap.relayUrl) return unavailable('Relay server is not configured.')
-    if (!unlocked) return unavailable('Remote credentials could not be unlocked.')
+    if (!snap.relayUrl) return connectionUnavailable('Relay server is not configured.')
+    if (!unlocked) return connectionUnavailable('Remote credentials could not be unlocked.')
 
     // V1 single active remote connection: if currently viewing Host A and user expands Host B,
     // cleanly reset active workspace back to local and dispose Host A before opening B.
@@ -641,7 +660,7 @@ export class ActiveHostRouter implements RemoteClientController {
     if (!isStillCurrent()) return superseded()
     if (!projectsRes.ok) return projectsRes
     const parsedProjects = projectCatalogStateSchema.safeParse(projectsRes.value)
-    if (!parsedProjects.success) return unavailable('Invalid remote project catalog.')
+    if (!parsedProjects.success) return invalidResponse('Invalid remote project catalog.')
 
     let readyAgents: RuntimeAgentId[] | undefined
     if (prepRes.ok) {
@@ -708,7 +727,7 @@ export class ActiveHostRouter implements RemoteClientController {
         }
         const parsedGroups = sessionGroupPageSchema.safeParse(groupsRes.value)
         if (!parsedGroups.success || parsedGroups.data.projectId !== projectId) {
-          return unavailable('Invalid remote session groups page.')
+          return invalidResponse('Invalid remote session groups page.')
         }
         if (
           stage.groupRevision !== undefined &&
@@ -781,7 +800,7 @@ export class ActiveHostRouter implements RemoteClientController {
           parsed.data.projectId !== projectId ||
           !samePageScope(parsed.data.scope, pinnedScope)
         ) {
-          return unavailable('Invalid remote session page.')
+          return invalidResponse('Invalid remote session page.')
         }
         if (
           (stage.groupRevision !== undefined &&
@@ -864,7 +883,7 @@ export class ActiveHostRouter implements RemoteClientController {
             parsed.data.projectId !== stage.projectId ||
             !samePageScope(parsed.data.scope, scope)
           ) {
-            return unavailable('Invalid remote session page.')
+            return invalidResponse('Invalid remote session page.')
           }
           if (
             (stage.groupRevision !== undefined &&
@@ -1026,46 +1045,25 @@ export class ActiveHostRouter implements RemoteClientController {
     const parsedPrep = runtimePreparationSchema.safeParse(remoteRes.value)
     return parsedPrep.success
       ? { ok: true, value: parsedPrep.data }
-      : {
-          ok: false,
-          error: {
-            code: 'RUNTIME_UNAVAILABLE',
-            message: 'Invalid remote runtime preparation response.',
-          },
-        }
+      : invalidResponse('Invalid remote runtime preparation response.')
   }
 
   private async ensureTransportForHost(
     hostId: string,
     allowSwitch = false,
   ): Promise<RpcResult<RemoteClientTransport>> {
-    if (this.disposed) {
-      return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: 'Router disposed.' } }
-    }
+    if (this.disposed) return connectionUnavailable('Router disposed.')
     const unlocked = this.hostService.store.ensureSecretsUnlocked()
     const snap = this.hostService.store.getSnapshot()
     const target = snap.addedHosts.find((h) => h.hostId === hostId)
     if (!target) {
       return { ok: false, error: { code: 'VALIDATION', message: 'Remote device not found.' } }
     }
-    if (!snap.relayUrl || !unlocked) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host is not connected.' },
-      }
-    }
+    if (!snap.relayUrl || !unlocked) return connectionUnavailable()
     let transport = this.activeTransport
     if (!transport || transport.host.hostId !== hostId || !this.isTransportReusable(transport)) {
       if (this.activeHostId !== null && this.activeHostId !== hostId) {
-        if (!allowSwitch) {
-          return {
-            ok: false,
-            error: {
-              code: 'RUNTIME_UNAVAILABLE',
-              message: 'Remote host is not connected.',
-            },
-          }
-        }
+        if (!allowSwitch) return connectionUnavailable()
         this.activationEpoch += 1
         this.disconnectAllSync()
       }
@@ -1073,10 +1071,7 @@ export class ActiveHostRouter implements RemoteClientController {
       transport = this.openSingleTransport(target, snap.relayUrl, snap.relayToken, snap.identity)
       await transport.waitUntilConnected(8_000)
       if (epoch !== this.activationEpoch || this.disposed || this.activeTransport !== transport) {
-        return {
-          ok: false,
-          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
-        }
+        return superseded()
       }
     }
     return { ok: true, value: transport }
@@ -1099,10 +1094,7 @@ export class ActiveHostRouter implements RemoteClientController {
       if (!result.ok && result.error.code === 'UNCERTAIN') {
         return result
       }
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
-      }
+      return superseded()
     }
     return result
   }
@@ -1123,10 +1115,7 @@ export class ActiveHostRouter implements RemoteClientController {
       if (!result.ok && result.error.code === 'UNCERTAIN') {
         return result
       }
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection was superseded.' },
-      }
+      return superseded()
     }
     return result
   }
@@ -1138,7 +1127,7 @@ export class ActiveHostRouter implements RemoteClientController {
     const workspaceEpoch = this.workspaceActivationEpoch
     const transport = this.activeTransport
     if (!hostId || !transport) {
-      return unavailable('Remote host is not connected.')
+      return connectionUnavailable()
     }
     const res = await transport.call('session-settings.get.request', { input })
     if (
@@ -1153,7 +1142,9 @@ export class ActiveHostRouter implements RemoteClientController {
     const parsedEditor = sessionSettingsEditorStateSchema.safeParse(res.value)
     return parsedEditor.success
       ? { ok: true, value: parsedEditor.data }
-      : unavailable('Remote host returned an invalid response for session-settings.get.request.')
+      : invalidResponse(
+          'Remote host returned an invalid response for session-settings.get.request.',
+        )
   }
 
   /**
@@ -1207,8 +1198,7 @@ export class ActiveHostRouter implements RemoteClientController {
           }
           const transport = this.activeTransport
           if (!transport) {
-            return async (): Promise<RpcResult<never>> =>
-              unavailable('Remote host is not connected.')
+            return async (): Promise<RpcResult<never>> => connectionUnavailable()
           }
           return () => transport.call('terminal.capabilities.request')
         }
@@ -1258,15 +1248,7 @@ export class ActiveHostRouter implements RemoteClientController {
               result = await target.getRuntimePreparation(forwardedInput)
             } else {
               const transport = startTransport
-              if (!transport) {
-                return {
-                  ok: false,
-                  error: {
-                    code: 'RUNTIME_UNAVAILABLE',
-                    message: 'Remote host is not connected.',
-                  },
-                }
-              }
+              if (!transport) return connectionUnavailable()
               result = await this.callRemoteRuntimePreparation(transport, forwardedInput)
             }
             if (expectedHostKey !== undefined) {
@@ -1358,13 +1340,7 @@ export class ActiveHostRouter implements RemoteClientController {
             }
             const transport = this.activeTransport
             if (!transport) {
-              return Promise.resolve({
-                ok: false,
-                error: {
-                  code: 'RUNTIME_UNAVAILABLE',
-                  message: 'Remote host is not connected.',
-                },
-              })
+              return Promise.resolve(connectionUnavailable())
             }
             const workspaceSignal = WORKSPACE_TRANSIENT_RPC_KEYS.has(key)
               ? this.workspaceAbortController.signal
@@ -1413,13 +1389,7 @@ export class ActiveHostRouter implements RemoteClientController {
 
         const transport = this.activeTransport
         if (!transport) {
-          return async (): Promise<RpcResult<never>> => ({
-            ok: false,
-            error: {
-              code: 'RUNTIME_UNAVAILABLE',
-              message: 'Remote host is not connected.',
-            },
-          })
+          return async (): Promise<RpcResult<never>> => connectionUnavailable()
         }
 
         if (key === 'getDefaultSessionSettingsEditorState') {
@@ -1689,26 +1659,27 @@ export class ActiveHostRouter implements RemoteClientController {
     this.disposeTransport(true)
     const configRevision = this.hostService.getConfigRevision()
     let hasConnectedOnce = false
+    const publishStatus = (relayControlError?: 'incompatible_version' | null): void => {
+      if (this.disposed || this.activeTransport !== transport) return
+      this.hostService.setTransportStatus({
+        hostId: target.hostId,
+        connectionState: transport.getState(),
+        autoReconnecting: transport.isAutoReconnecting,
+        failureReason: transport.failureReason,
+        latencyMs: transport.getLatencyMs(),
+        ...(relayControlError !== undefined ? { relayControlError, configRevision } : {}),
+      })
+    }
     const transport = new RemoteClientTransport({
       host: target,
       relayUrl,
       relayToken,
       clientIdentity,
       recordDiagnostic: this.recordDiagnostic,
-      onRelayControlError: (relayControlError) => {
-        if (this.disposed || this.activeTransport !== transport) return
-        this.hostService.setTransportStatus({
-          hostId: target.hostId,
-          connectionState: transport.getState(),
-          ...(transport.getLatencyMs() !== undefined
-            ? { latencyMs: transport.getLatencyMs() }
-            : {}),
-          relayControlError,
-          configRevision,
-        })
-      },
-      onStateChange: (state, latencyMs) => {
-        if (this.activeTransport !== transport) return
+      onRelayControlError: publishStatus,
+      onStateChange: (state) => {
+        // A synchronous constructor failure is published after activeTransport is assigned.
+        if (!this.activeTransport || this.activeTransport !== transport) return
         if (state !== 'connected') {
           this.transportConnectionEpoch += 1
           this.clearAllRemoteImageSessions()
@@ -1717,11 +1688,7 @@ export class ActiveHostRouter implements RemoteClientController {
           this.disposeTransport()
           return
         }
-        this.hostService.setTransportStatus({
-          hostId: target.hostId,
-          connectionState: state,
-          ...(latencyMs !== undefined ? { latencyMs } : {}),
-        })
+        publishStatus()
       },
       onConnected: () => {
         if (this.activeTransport !== transport) return
@@ -1796,11 +1763,7 @@ export class ActiveHostRouter implements RemoteClientController {
       },
     })
     this.activeTransport = transport
-    this.hostService.setTransportStatus({
-      hostId: target.hostId,
-      connectionState: transport.getState(),
-      ...(transport.getLatencyMs() !== undefined ? { latencyMs: transport.getLatencyMs() } : {}),
-    })
+    publishStatus()
     return transport
   }
 
@@ -1947,10 +1910,7 @@ export class ActiveHostRouter implements RemoteClientController {
       this.workspaceActivationEpoch === wsEpoch
 
     if (!isEpochAlive()) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection changed.' },
-      }
+      return connectionUnavailable('Remote host connection changed.')
     }
 
     if (data.type === 'begin') {
@@ -1963,10 +1923,7 @@ export class ActiveHostRouter implements RemoteClientController {
       const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
       if (!checked.ok) return checked
       if (!isEpochAlive()) {
-        return {
-          ok: false,
-          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection changed.' },
-        }
+        return connectionUnavailable('Remote host connection changed.')
       }
       const key = `${data.sessionId}:${checked.value.imageId}`
       this.deleteRemoteImageSession(key)
@@ -2018,14 +1975,11 @@ export class ActiveHostRouter implements RemoteClientController {
       return checked
     }
 
-    if (!session || !sessionMatchesEpoch || session.phase !== 'uploading') {
-      return {
-        ok: false,
-        error: {
-          code: 'RUNTIME_UNAVAILABLE',
-          message: 'Image upload session expired or host connection changed.',
-        },
-      }
+    if (session && !sessionMatchesEpoch) {
+      return connectionUnavailable('Remote host connection changed.')
+    }
+    if (!session || session.phase !== 'uploading') {
+      return expiredImageUploadSession()
     }
 
     const flushBuffered = async (
@@ -2045,20 +1999,17 @@ export class ActiveHostRouter implements RemoteClientController {
         this.markRemoteImageSessionFailed(session, bufferKey)
         return flushed
       }
-      if (
-        !isEpochAlive() ||
-        this.remoteImageSessions.get(bufferKey) !== session ||
-        session.phase !== 'uploading'
-      ) {
-        return {
-          ok: false,
-          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Remote host connection changed.' },
-        }
+      if (!isEpochAlive()) {
+        return connectionUnavailable('Remote host connection changed.')
+      }
+      if (this.remoteImageSessions.get(bufferKey) !== session || session.phase !== 'uploading') {
+        return expiredImageUploadSession()
       }
       return flushed
     }
 
     if (data.type === 'seal') {
+      const expectedByteLength = session.nextOffset
       const pendingChunks = session.chunks.splice(0)
       const pendingStartOffset = session.startOffset
       if (pendingChunks.length > 0) {
@@ -2071,8 +2022,13 @@ export class ActiveHostRouter implements RemoteClientController {
         IMAGE_UPLOAD_STEP_TIMEOUT_MS,
         signal,
       )
-      const checked = parseImageWriteStateReply(res, 'Invalid remote image write reply.')
-      if (!checked.ok || !checked.value.ready) {
+      const checked = validateSealedImageWriteReply(
+        res,
+        session.imageId,
+        expectedByteLength,
+        'Invalid remote image write reply.',
+      )
+      if (!checked.ok) {
         if (isEpochAlive() && this.remoteImageSessions.get(bufferKey) === session) {
           this.markRemoteImageSessionFailed(session, bufferKey)
         }
@@ -2151,7 +2107,7 @@ export class ActiveHostRouter implements RemoteClientController {
 
   private async callRemoteProjectFile(input: ProjectFileReadInput): Promise<RpcResult<unknown>> {
     const transport = this.activeTransport
-    if (!transport) return unavailable('Remote host is not connected.')
+    if (!transport) return connectionUnavailable()
     const controller = this.trackRemotePreviewAbort(input.requestId)
     const wsSignal = this.workspaceAbortController.signal
     const signal = controller ? AbortSignal.any([controller.signal, wsSignal]) : wsSignal
@@ -2175,7 +2131,7 @@ export class ActiveHostRouter implements RemoteClientController {
 
   private async callRemoteProjectImage(input: ProjectImageReadInput): Promise<RpcResult<unknown>> {
     const transport = this.activeTransport
-    if (!transport) return unavailable('Remote host is not connected.')
+    if (!transport) return connectionUnavailable()
     const controller = this.trackRemotePreviewAbort(input.requestId)
     const wsSignal = this.workspaceAbortController.signal
     const signal = controller ? AbortSignal.any([controller.signal, wsSignal]) : wsSignal

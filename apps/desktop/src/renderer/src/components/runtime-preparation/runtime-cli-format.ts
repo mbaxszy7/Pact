@@ -4,6 +4,7 @@ import type { I18nRuntime } from '@pact/i18n'
 import { isRuntimeAgentEnabled, RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
 
 import { RpcError } from '../../query-client'
+import { formatLocalizedError, getRemoteFailure } from '../../rpc-result'
 
 export const AGENT_CLI_META = {
   claude: {
@@ -54,6 +55,9 @@ export function localizeAppError(
   if (messageKey) {
     const translated = tKey(messageKey, messageParams)
     if (translated !== undefined) return translated
+  }
+  if (getRemoteFailure(error)) {
+    return formatLocalizedError(error, tKey, error.message)
   }
   if (t) {
     const normalized = error.message.trim().toLowerCase()

@@ -4341,4 +4341,99 @@ describe('ConversationProjectionController (pure TS state machine)', () => {
     unsub()
     ctrl.dispose()
   })
+
+  it('M3: loadActivities silently recovers on a single incarnation shift and never retries unexpected pages', async () => {
+    const h = createHarness()
+    const sid = crypto.randomUUID()
+    const inc1 = crypto.randomUUID()
+    const inc2 = crypto.randomUUID()
+    const runId = crypto.randomUUID()
+    const msgId = crypto.randomUUID()
+    const run = createRun(sid, runId, crypto.randomUUID(), 'completed')
+    const initialPage = createMessagePage(sid, inc1, 2, {
+      runs: [run],
+      latestRun: run,
+      messages: [
+        {
+          kind: 'complete',
+          message: {
+            id: msgId,
+            sessionId: sid,
+            runId,
+            role: 'assistant',
+            agentId: 'codex',
+            content: '',
+            contentRevision: 0,
+            state: 'complete',
+            sequence: 1,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          },
+          workLogSummary: {
+            segmentOrdinal: 0,
+            toolSteps: 1,
+            failedSteps: 0,
+            interruptedSteps: 0,
+            hasThinking: false,
+            startedAt: timestamp,
+          },
+          hasComments: false,
+        },
+      ],
+    })
+
+    h.getConversation.mockResolvedValueOnce({ ok: true, value: initialPage })
+    const ctrl = new ConversationProjectionController({
+      sessionId: sid,
+      visible: true,
+      projectionActive: true,
+      disableAutoInterest: false,
+      onNotice: h.onNotice,
+      onErrorNotice: h.onErrorNotice,
+      transport: h.transport,
+    })
+    ctrl.startListening()
+    await ctrl.loadInitial()
+    expect(ctrl.getSnapshot().window?.view.sessionId).toBe(sid)
+
+    // Attempt 1 returns shifted incarnation inc2 (fails merge), Attempt 2 returns matching inc1 -> silent recovery!
+    h.getConversation.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        scope: 'activities',
+        sessionId: sid,
+        runId,
+        observation: { incarnation: inc2, sequence: 1 },
+        activities: [],
+        truncated: false,
+      },
+    })
+    h.getConversation.mockResolvedValueOnce({
+      ok: true,
+      value: {
+        scope: 'activities',
+        sessionId: sid,
+        runId,
+        observation: { incarnation: inc1, sequence: 2 },
+        activities: [],
+        truncated: false,
+      },
+    })
+
+    const callsBefore = h.getConversation.mock.calls.length
+    await ctrl.loadActivities(runId)
+    expect(h.getConversation.mock.calls.length - callsBefore).toBe(2)
+    expect(ctrl.getSnapshot().activityError).toBeUndefined()
+
+    // Unexpected page scope must NOT trigger a retry (single call, localized error key).
+    h.getConversation.mockResolvedValueOnce({ ok: true, value: initialPage })
+    const callsBeforeUnexpected = h.getConversation.mock.calls.length
+    await ctrl.loadActivities(runId)
+    expect(h.getConversation.mock.calls.length - callsBeforeUnexpected).toBe(1)
+    expect(ctrl.getSnapshot().activityError).toMatchObject({
+      runId,
+      messageKey: 'conversation.work_log.unexpected_page',
+    })
+    ctrl.dispose()
+  })
 })

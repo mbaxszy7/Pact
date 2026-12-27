@@ -479,12 +479,13 @@ export function ProjectFilePanel({
     typeof window.pact?.openLocalHtmlInBrowser === 'function',
   )
 
-  const handleCopyPath = async (): Promise<void> => {
+  const handleCopyPath = async (): Promise<boolean> => {
     try {
       await navigator.clipboard.writeText(displayPath)
-      onNotice?.(t('file.image.copied_path'))
+      return true
     } catch {
       onNotice?.(t('file.image.copy_failed'))
+      return false
     }
   }
 
@@ -816,7 +817,7 @@ export function ProjectFilePanel({
             <ProjectBinaryFallback
               file={state.file}
               platform={platform}
-              onCopyPath={() => void handleCopyPath()}
+              onCopyPath={handleCopyPath}
               onRevealFile={canRevealLocal ? () => void handleRevealTarget() : undefined}
             />
           ) : null}

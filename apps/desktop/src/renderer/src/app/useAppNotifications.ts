@@ -18,6 +18,7 @@ export interface SessionReminderState {
 
 export interface AppNotificationsFlow {
   toast: AppToastState | undefined
+  diagnosticsUnavailable: boolean
   showToast: (message: string, tone?: AppToastTone) => void
   showWarning: (message: string) => void
   showError: (message: string) => void
@@ -30,6 +31,7 @@ export interface AppNotificationsFlow {
 export function useAppNotifications(): AppNotificationsFlow {
   const { t } = useI18n()
   const [toast, setToast] = useState<AppToastState | undefined>()
+  const [diagnosticsUnavailable, setDiagnosticsUnavailable] = useState(false)
   const [sessionReminder, setSessionReminder] = useState<SessionReminderState | undefined>()
   const toastTimerRef = useRef<number | undefined>(undefined)
 
@@ -89,11 +91,9 @@ export function useAppNotifications(): AppNotificationsFlow {
 
   useEffect(() => {
     let active = true
-    let notified = false
     const receive = (status: DiagnosticStatus): void => {
-      if (active && !notified && status.state === 'unavailable') {
-        notified = true
-        showWarning(t('app.notice.diagnostics_unavailable'))
+      if (active) {
+        setDiagnosticsUnavailable(status.state === 'unavailable')
       }
     }
     const remove = window.pact.onDiagnosticStatusChanged?.(receive)
@@ -111,10 +111,11 @@ export function useAppNotifications(): AppNotificationsFlow {
       window.removeEventListener('error', onError)
       window.removeEventListener('unhandledrejection', onRejection)
     }
-  }, [showWarning, t])
+  }, [])
 
   return {
     toast,
+    diagnosticsUnavailable,
     showToast,
     showWarning,
     showError,

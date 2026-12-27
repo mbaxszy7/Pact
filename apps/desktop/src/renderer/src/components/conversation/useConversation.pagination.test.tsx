@@ -886,21 +886,25 @@ it('shows an activity read error and permits Retry when the current selection re
       { runs: [run], latestRunId: run.id },
     ),
   )
-  f.getConversation.mockResolvedValueOnce({
-    ok: true,
+  // M3: loadActivities performs 1 bounded silent re-fetch on incarnation shift before surfacing changed_reopen.
+  const shiftedActivitiesPage = {
+    ok: true as const,
     value: {
-      scope: 'activities',
+      scope: 'activities' as const,
       sessionId: initial.sessionId,
       runId: run.id,
       observation: { incarnation: crypto.randomUUID(), sequence: 1 },
       activities: [],
       truncated: false,
     },
-  })
+  }
+  f.getConversation.mockResolvedValueOnce(shiftedActivitiesPage)
+  f.getConversation.mockResolvedValueOnce(shiftedActivitiesPage)
   await act(async () => f.result.current.history.loadActivities(run.id))
   expect(f.result.current.history.activityError).toMatchObject({
     runId: run.id,
-    message: 'The Work log changed. Open it again.',
+    messageKey: 'conversation.work_log.changed_reopen',
+    message: 'The work log updated. Open it again to view.',
   })
   expect(f.result.current.history.loadingActivityKey).toBeUndefined()
 })

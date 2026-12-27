@@ -308,6 +308,7 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'onboarding.degraded.review_setup': '前往 Agent CLIs 设置',
   'onboarding.degraded.dismiss_aria': '关闭 Agent 就绪提醒',
   'onboarding.degraded.inline_recovery_aria': '需要配置 Agent 环境',
+  'onboarding.degraded.remote_hint': '请在远程主机上修复后继续。',
   'onboarding.degraded.role_hard_failure': '{agent}：{reason}',
   'onboarding.streaming.subtitle':
     '仅在首次使用时出现。任意一个 CLI 就绪即可立即进入 Pact，其余仍在后台继续检测，也可稍后在「设置 → Agent CLIs」中调整。',
@@ -676,6 +677,7 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'remote_control.sidebar.loading': '正在连接 {name}…',
   'remote_control.sidebar.empty': '这台电脑还没有项目。',
   'remote_control.sidebar.offline': '暂时无法连接 {name}。',
+  'remote_control.sidebar.load_failed': '无法加载 {name} 上的项目。',
   'remote_control.sidebar.retry': '重试',
   'remote_control.sidebar.status_online': '在线',
   'remote_control.sidebar.status_reconnecting': '正在重连…',
@@ -684,7 +686,24 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'remote_control.sidebar.reconnect': '重新连接',
   'remote_control.composer.reconnecting': '正在重新连接远程设备 {name}…',
   'remote_control.composer.connecting': '正在连接远程设备 {name}…',
+  'remote_control.composer.offline_retrying': '远程设备 {name} 离线，正在自动重连…',
   'remote_control.composer.disconnected': '当前远程设备 {name} 已断联',
+  'remote_control.composer.incompatible_version':
+    '远程设备 {name} 上的 Pact 版本不兼容，请将两台设备更新至同一版本。',
+  'remote_control.composer.unauthorized':
+    '远程设备 {name} 拒绝了连接，请检查配对状态与中继访问权限。',
+  'remote_control.composer.host_not_allowed':
+    '当前中继未授权访问远程设备 {name}，请检查远程访问配置。',
+  'remote_control.composer.monthly_limit': '远程设备 {name} 已达到中继月度用量上限。',
+  'remote_control.composer.connection_failed': '无法连接到远程设备 {name}。',
+  'remote_control.composer.reconnect_now': '立即重连',
+  'remote_control.error.connection_unavailable': '远程设备离线或正在重连，本次操作未发出。',
+  'remote_control.error.connection_lost': '与远程设备的连接在确认前中断。',
+  'remote_control.error.incompatible': '远程设备上的 Pact 版本与本机不兼容。',
+  'remote_control.error.invalid_response':
+    '无法读取远程设备返回的数据，请重试或检查两台设备的 Pact 版本。',
+  'remote_control.error.uncertain_write':
+    '此更改可能在连接或响应中断前已完成，请先检查当前状态后再重试。',
   'remote_control.error.switched_host': '尚未确认保存结果时已切换离开远程电脑。',
 
   // Universal Skills (Global Settings, Project Defaults, Centered Modal, Role Pinning)

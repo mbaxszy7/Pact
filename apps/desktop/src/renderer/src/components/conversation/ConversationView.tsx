@@ -65,6 +65,7 @@ import {
   EMPTY_IMAGES,
   EMPTY_SKILLS,
   findLatestForkableMessageId,
+  hasVisibleChanges,
   ignoreSkillChanges,
   isDelegatedSpecialistMessage,
   resolveActiveConversationRun,
@@ -80,7 +81,11 @@ import {
   type ConversationTranscriptListHandle,
 } from './ConversationTranscriptList'
 import { LeadHandoffBar } from './LeadHandoffBar'
-import { useLoopBreakerControl } from './LoopBreakerBar'
+import {
+  formatLoopBreakerReason,
+  isMildLoopBreakerState,
+  useLoopBreakerControl,
+} from './LoopBreakerBar'
 import { ActiveReviewDock } from './ReviewFindingsCard'
 import { RichPreviewProvider, type RichPreviewPayload } from './rich-media/WorkspaceImageEmbed'
 import { type SessionForkOpening } from './SessionFork'
@@ -91,6 +96,11 @@ import {
   type SpecialistSelectionOptions,
 } from './SpecialistDetailPanel'
 import { filterProjectTerminalsForMention } from './TerminalAttachments'
+import {
+  hasArchivedLeadProgress,
+  isRunGroupedInFanoutBatch,
+  isSilentClarificationLeadRun,
+} from './transcript-row-projection'
 import { hasDecisionAnswers, sameDecision } from './useConversation'
 import { useConversationCommentComposer } from './useConversationCommentComposer'
 import { useConversationComposerController } from './useConversationComposerController'
@@ -116,13 +126,15 @@ const EMPTY_TERMINAL_DRAFTS: readonly ComposerTerminalAttachmentDraft[] = []
 const EMPTY_CONVERSATION_DRAFTS: readonly ComposerConversationAttachmentDraft[] = []
 const EMPTY_PROJECT_TERMINALS: readonly TerminalSummary[] = []
 const EMPTY_FILE_MENTION_HITS: readonly import('@pact/contracts').WorkspaceFileSearchHit[] = []
-const REMOTE_INVALID_RESPONSE_PATTERN = /^Remote host returned an invalid response for /i
 
-function isRemoteSchemaMismatchError(
-  readError: string | undefined,
+function resolveRemoteReadFailureKind(
+  readErrorRemoteFailure: import('@pact/contracts').RemoteFailure | undefined,
   isRemoteHost: boolean,
-): boolean {
-  return Boolean(isRemoteHost && readError && REMOTE_INVALID_RESPONSE_PATTERN.test(readError))
+): 'incompatible' | 'invalid_response' | undefined {
+  if (!isRemoteHost) return undefined
+  if (readErrorRemoteFailure === 'incompatible') return 'incompatible'
+  if (readErrorRemoteFailure === 'invalid_response') return 'invalid_response'
+  return undefined
 }
 
 export interface ConversationViewProps {
@@ -199,6 +211,7 @@ export interface ConversationViewProps {
   sending: boolean
   stopping: boolean
   agentActionsEnabled: boolean
+  sendTargetBlocked?: boolean | undefined
   mainSyncEnabled?: boolean | undefined
   sideChatSettingsState?: 'loading' | 'error' | undefined
   error?: string | undefined
@@ -259,6 +272,7 @@ export interface ConversationViewProps {
         status?: import('@pact/contracts').WorktreeDeliveryStatus | undefined
         loading?: boolean | undefined
         error?: string | undefined
+        actionsVerified?: boolean | undefined
         onRefresh?: (() => Promise<unknown>) | undefined
         onOpenModal: (
           mode: import('../project-file/WorktreeDeliveryBar').WorktreeDeliveryModalMode,
@@ -269,8 +283,12 @@ export interface ConversationViewProps {
   messageNavigation?: ConversationMessageNavigation | undefined
   remoteHostName?: string | undefined
   remoteConnectionNotice?: React.ReactNode | undefined
+  recoveryGeneration?: number | undefined
+  onClearError?: (() => void) | undefined
+  onRemoteConnectionBlocked?: (() => void) | undefined
   runtimePreparation?: import('@pact/contracts').RuntimePreparation | undefined
   runtimeRecoveryBar?: React.ReactNode | undefined
+  runtimeRecoveryAuthAgentIds?: ReadonlySet<RuntimeAgentId> | undefined
 }
 
 export function ConversationView({
@@ -339,6 +357,7 @@ export function ConversationView({
   sending,
   stopping: stopRequested,
   agentActionsEnabled,
+  sendTargetBlocked,
   mainSyncEnabled,
   sideChatSettingsState,
   error,
@@ -377,13 +396,20 @@ export function ConversationView({
   messageNavigation,
   remoteHostName,
   remoteConnectionNotice,
+  recoveryGeneration = 0,
+  onClearError,
+  onRemoteConnectionBlocked,
   runtimePreparation,
   runtimeRecoveryBar,
+  runtimeRecoveryAuthAgentIds,
 }: ConversationViewProps): React.JSX.Element {
   const { t } = useI18n()
   const hostKey = useWorkspaceHostKey()
   const isRemoteHost = useIsRemoteHost()
-  const isRemoteSchemaMismatch = isRemoteSchemaMismatchError(history.readError, isRemoteHost)
+  const remoteReadFailureKind = resolveRemoteReadFailureKind(
+    history.readErrorRemoteFailure,
+    isRemoteHost,
+  )
   const [prevSessionId, setPrevSessionId] = useState(session.id)
   const archived = Boolean(archiveRestore) || session.status === 'archived'
   const [forkPoint, setForkPoint] = useState<{
@@ -727,11 +753,23 @@ export function ConversationView({
     backgroundStopping ||
     backgroundCheckNeeded ||
     stopping
+  const isSideChat = Boolean(session.parentSessionId)
   const activeRunHasMessage = Boolean(
     activeRun &&
     snapshot?.messages.some((message) => {
-      if (message.role !== 'assistant') return false
-      if (!(message.content.trim() || history.window?.messageMeta[message.id]?.oversized))
+      if (message.role !== 'assistant' || message.segmentFrozen) return false
+      const meta = history.window?.messageMeta[message.id]
+      if (
+        !(
+          message.content.trim() ||
+          meta?.oversized ||
+          meta?.hasComments ||
+          meta?.workLogSummary ||
+          hasVisibleChanges(activeRun) ||
+          activeRun.collaboration ||
+          hasArchivedLeadProgress(activeRun, isSideChat)
+        )
+      )
         return false
       if (activeRun.steerSummary) {
         return (
@@ -741,8 +779,7 @@ export function ConversationView({
       }
       return (
         message.runId === activeRun.id ||
-        (!message.segmentFrozen &&
-          !activeRun.delegationId &&
+        (!activeRun.delegationId &&
           !message.delegationId &&
           message.state !== 'complete' &&
           message.replyToMessageId === activeRun.userMessageId &&
@@ -752,8 +789,17 @@ export function ConversationView({
       )
     }),
   )
+  const [activeRunRowMounted, setActiveRunRowMounted] = useState(true)
+  const [ignoringMildBreaker, setIgnoringMildBreaker] = useState(false)
+  const ignoringMildBreakerRef = useRef(false)
+  const canFoldMildLoopBreakerInline = Boolean(
+    activeRun &&
+    activeRunRowMounted &&
+    !history.window?.hasNewer &&
+    !isSilentClarificationLeadRun(activeRun) &&
+    !isRunGroupedInFanoutBatch(snapshot, activeRun),
+  )
 
-  const isSideChat = Boolean(session.parentSessionId)
   const effectiveMainSyncEnabled = !archived && (mainSyncEnabled ?? agentActionsEnabled)
   const anyComposerActionEnabled =
     agentActionsEnabled || (isSideChat && effectiveMainSyncEnabled && Boolean(onSyncToMain))
@@ -794,6 +840,7 @@ export function ConversationView({
     returnedInputOperationId: composerReturnedInputOperationId,
     mainTargetAgentId,
     disabled: skillComposerDisabled,
+    recoveryGeneration,
   })
   const activeSkillId = skillComposer.query
     ? skillComposer.options[skillComposer.active]?.id
@@ -832,6 +879,7 @@ export function ConversationView({
   const sendGateBlocked =
     inputGate === 'send_blocked' && (!activeRun?.collaboration || backgroundCheckNeeded)
   const disabled = commonComposerBlocked || stopping || sendGateBlocked
+  const composerSendDisabled = disabled || Boolean(sendTargetBlocked)
   const resendFreshBlocked =
     !agentActionsEnabled ||
     recoveryLocked ||
@@ -1675,6 +1723,25 @@ export function ConversationView({
     [history.restoringInput, onSend, sending],
   )
 
+  const respondLoopBreaker = async (
+    input: Parameters<typeof loopBreaker.respond>[0],
+  ): Promise<boolean> => {
+    if (input.action === 'ignore') {
+      if (ignoringMildBreakerRef.current) return false
+      ignoringMildBreakerRef.current = true
+      setIgnoringMildBreaker(true)
+      try {
+        const ok = await loopBreaker.respond(input)
+        if (ok) composerRef.current?.focus()
+        return ok
+      } finally {
+        ignoringMildBreakerRef.current = false
+        setIgnoringMildBreaker(false)
+      }
+    }
+    return loopBreaker.respond(input)
+  }
+
   return (
     <RichPreviewProvider
       session={session}
@@ -1761,8 +1828,9 @@ export function ConversationView({
           archived={archived}
           isSideChat={isSideChat}
           workflowRestartPaused={workflowRestartPaused}
-          isRemoteSchemaMismatch={isRemoteSchemaMismatch}
+          remoteReadFailureKind={remoteReadFailureKind}
           remoteHostName={remoteHostName}
+          recoveryGeneration={recoveryGeneration}
           sideChatSettingsState={sideChatSettingsState}
           primaryName={primaryName}
           session={session}
@@ -1785,7 +1853,6 @@ export function ConversationView({
           sending={sending}
           stopping={stopping}
           canFork={!archived && Boolean(onForkSessionCreated)}
-          error={error}
           messageNavigation={messageNavigation}
           dismissedNavigation={dismissedNavigation}
           dismissCommentNavigation={dismissCommentNavigation}
@@ -1825,6 +1892,21 @@ export function ConversationView({
           draftComments={draftComments}
           activeDockVisible={reviewRepair.showActiveReviewDock}
           findingsRefreshKey={reviewRepair.findingsRefreshKey}
+          onActiveRunRowMountedChange={setActiveRunRowMounted}
+          mildLoopBreaker={
+            canFoldMildLoopBreakerInline &&
+            isMildLoopBreakerState(loopBreaker.state) &&
+            loopBreaker.state
+              ? {
+                  text: formatLoopBreakerReason(loopBreaker.state, t),
+                  disabled:
+                    ignoringMildBreaker || recoveryLocked || inputTakeover || !agentActionsEnabled,
+                  onDismiss: () => {
+                    void respondLoopBreaker({ sessionId: session.id, action: 'ignore' })
+                  },
+                }
+              : undefined
+          }
         />
 
         <ComposerIsland
@@ -1852,7 +1934,7 @@ export function ConversationView({
           effectiveMainSyncEnabled={effectiveMainSyncEnabled}
           sideChatSettingsState={sideChatSettingsState}
           composerDisabled={composerDisabled}
-          disabled={disabled}
+          disabled={composerSendDisabled}
           commonComposerBlocked={commonComposerBlocked}
           mainSyncComposerBlocked={mainSyncComposerBlocked}
           recoveryLocked={recoveryLocked}
@@ -1994,8 +2076,13 @@ export function ConversationView({
           onOpenSessionSettings={onOpenSessionSettings}
           onInputHeightDelta={handleInputHeightDelta}
           remoteConnectionNotice={remoteConnectionNotice}
+          recoveryGeneration={recoveryGeneration}
+          operationError={error}
+          onClearOperationError={onClearError}
+          onRemoteConnectionBlocked={onRemoteConnectionBlocked}
           runtimePreparation={runtimePreparation}
           runtimeRecoveryBar={runtimeRecoveryBar}
+          runtimeRecoveryAuthAgentIds={runtimeRecoveryAuthAgentIds}
           activeReviewDock={
             reviewRepair.showActiveReviewDock &&
             reviewRepair.activeTaskForReview &&
@@ -2015,7 +2102,7 @@ export function ConversationView({
                   { agentId: reviewRepair.unresolvedReviewRepairActor },
                   { t },
                 )}
-                refreshKey={reviewRepair.findingsRefreshKey}
+                refreshKey={`${reviewRepair.findingsRefreshKey}:${recoveryGeneration}`}
                 selection={reviewRepair.activeReviewSelection}
                 hasComposerDraft={hasDraft}
                 disabled={disabled || responseInProgress}
@@ -2124,7 +2211,16 @@ export function ConversationView({
               : undefined
           }
           loopBreaker={loopBreaker.state}
-          onRespondLoopBreaker={loopBreaker.respond}
+          hideMildLoopBreaker={canFoldMildLoopBreakerInline}
+          suppressedCollaborationRunId={
+            !isSideChat &&
+            currentPlan?.sessionId === session.id &&
+            currentPlan.task &&
+            currentPlan.task.status === 'failed'
+              ? currentPlan.task.runId
+              : undefined
+          }
+          onRespondLoopBreaker={respondLoopBreaker}
           workspaceRecoveryRequired={workspaceRecoveryRequired}
           recoveringWorkspace={recoveringWorkspace}
           onRecoverWorkspace={workspaceRecoveryRequired ? handleRecoverWorkspace : undefined}

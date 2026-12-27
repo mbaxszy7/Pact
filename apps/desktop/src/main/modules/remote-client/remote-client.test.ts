@@ -1609,7 +1609,20 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         if (input.type === 'seal') {
           return {
             ok: true,
-            value: { imageId: input.imageId, offset: 10 * 32 * 1024, ready: true },
+            value: {
+              imageId: input.imageId,
+              offset: 10 * 32 * 1024,
+              ready: true,
+              image: {
+                id: input.imageId,
+                name: 'modern.png',
+                mediaType: 'image/png',
+                bytes: 10 * 32 * 1024,
+                width: 64,
+                height: 64,
+                sha256: 'a'.repeat(64),
+              },
+            },
           }
         }
         if (failFirstRelease) {
@@ -3917,6 +3930,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         error: {
           code: 'RUNTIME_UNAVAILABLE',
           message: expect.stringMatching(/invalid response for workspace-search\.query\.request/u),
+          remoteFailure: 'invalid_response',
         },
       })
 
@@ -3931,6 +3945,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         error: {
           code: 'RUNTIME_UNAVAILABLE',
           message: expect.stringMatching(/invalid response for workspace-search\.files\.request/u),
+          remoteFailure: 'invalid_response',
         },
       })
 
@@ -3947,6 +3962,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           message: expect.stringMatching(
             /invalid response for workspace-search\.conversations\.request/u,
           ),
+          remoteFailure: 'invalid_response',
         },
       })
 
@@ -3962,6 +3978,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           message: expect.stringMatching(
             /invalid response for workspace-search\.conversation-preview\.request/u,
           ),
+          remoteFailure: 'invalid_response',
         },
       })
 
@@ -3974,6 +3991,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         error: {
           code: 'UNCERTAIN',
           message: expect.stringMatching(/invalid response for session-worktree\.bind\.request/u),
+          remoteFailure: 'invalid_response',
         },
       })
     } finally {

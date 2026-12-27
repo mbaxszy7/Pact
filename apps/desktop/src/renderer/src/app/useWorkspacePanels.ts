@@ -30,6 +30,7 @@ import {
   type RemoteMediaLifecyclePhase,
 } from '../components/conversation/rich-media/WorkspaceImageEmbed'
 import { isMarkdownPreviewAutoDefault } from '../components/project-file/ProjectMarkdownViewer'
+import { useI18n } from '../i18n/LocaleProvider'
 import {
   activatePreviewTab,
   beginPreviewTabRehydrate,
@@ -295,6 +296,7 @@ export function useWorkspacePanels({
   openSideChatDetail: (sideChatId: string) => void
   showToast: (message: string, tone?: AppToastTone) => void
 }): WorkspacePanelsFlow {
+  const { t } = useI18n()
   const [workbenchState, setWorkbenchState] = useState<PreviewWorkbenchState>(
     EMPTY_PREVIEW_WORKBENCH_STATE,
   )
@@ -1055,7 +1057,7 @@ export function useWorkspacePanels({
         if (mountedRef.current && !commentNavigation) {
           setWorkbenchState((current) =>
             resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
-              error: 'Reading this file timed out. Try again.',
+              error: t('file.error.read_timeout'),
               displayedSessionId: activeWorkbenchSessionIdRef.current,
             }),
           )
@@ -1156,7 +1158,7 @@ export function useWorkspacePanels({
       }
       if (!result.ok) {
         if (commentNavigation) {
-          showToast('Comment source is unavailable.', 'error')
+          showToast(t('comment.error.source_unavailable'), 'error')
           return
         }
         setWorkbenchState((current) =>
@@ -1169,12 +1171,12 @@ export function useWorkspacePanels({
       }
       if (expectedContentHash && result.value.contentHash !== expectedContentHash) {
         if (commentNavigation) {
-          showToast('Comment source has changed.', 'warning')
+          showToast(t('comment.error.source_changed'), 'warning')
           return
         }
         setWorkbenchState((current) =>
           resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
-            error: 'This file no longer matches the requested version.',
+            error: t('file.error.version_mismatch'),
             displayedSessionId: activeWorkbenchSessionIdRef.current,
           }),
         )
@@ -1255,12 +1257,12 @@ export function useWorkspacePanels({
       }
       if (commentNavigation) {
         if (readEntry.navEpoch !== projectFileRequestRef.current) return
-        showToast('Comment source is unavailable.', 'error')
+        showToast(t('comment.error.source_unavailable'), 'error')
         return
       }
       setWorkbenchState((current) =>
         resolvePreviewTabRequest(current, sessionId, openedTabId, tabRequestId, {
-          error: 'Pact could not connect to the file reader.',
+          error: t('file.error.reader_disconnected'),
           displayedSessionId: activeWorkbenchSessionIdRef.current,
         }),
       )
@@ -1381,7 +1383,7 @@ export function useWorkspacePanels({
           skill,
           activeFile,
           loading: false,
-          error: 'Pact could not read this Skill document.',
+          error: t('file.error.skill_read_failed'),
           ...(previous?.files ? { files: previous.files } : {}),
           ...(previous?.hasScripts !== undefined ? { hasScripts: previous.hasScripts } : {}),
         }))
@@ -1709,7 +1711,7 @@ export function useWorkspacePanels({
         return
       }
       if (!resolved?.ok) {
-        showToast('Comment source is unavailable.', 'error')
+        showToast(t('comment.error.source_unavailable'), 'error')
         return
       }
       if (resolved.value.status !== 'resolved') {
@@ -1717,19 +1719,17 @@ export function useWorkspacePanels({
           const snippet = resolved.value.quote.trim().slice(0, 120)
           const suffix = resolved.value.quote.trim().length > 120 ? '…' : ''
           showToast(
-            snippet
-              ? `${resolved.value.reason} Quoted text: "${snippet}${suffix}"`
-              : resolved.value.reason,
+            snippet ? `${resolved.value.reason} "${snippet}${suffix}"` : resolved.value.reason,
             'warning',
           )
         } else {
-          showToast(resolved.value.reason || 'Comment location is unavailable.', 'warning')
+          showToast(resolved.value.reason || t('comment.error.location_unavailable'), 'warning')
         }
         return
       }
       const anchor = resolved.value.anchor
       if (anchor.type === 'unavailable') {
-        showToast(`Source unavailable. ${anchor.reason}`, 'warning')
+        showToast(anchor.reason || t('comment.error.source_unavailable'), 'warning')
         return
       }
       if (anchor.type === 'file') {
@@ -1830,7 +1830,7 @@ export function useWorkspacePanels({
   const openSentComment = (comment: AnchoredComment): void => {
     if (!selectedSessionId) return
     if (comment.anchor.type === 'unavailable') {
-      showToast(`Source unavailable. ${comment.anchor.reason}`, 'warning')
+      showToast(comment.anchor.reason || t('comment.error.source_unavailable'), 'warning')
       return
     }
     openCommentById(comment.sessionId, comment.id, { expectedParentSessionId: selectedSessionId })

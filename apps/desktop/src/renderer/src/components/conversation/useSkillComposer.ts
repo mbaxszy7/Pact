@@ -21,6 +21,7 @@ import {
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { formatLocalizedError, isRemoteConnectionFailure } from '../../rpc-result'
 import {
   extractBtwSideChatDraft,
   resolveComposerRoute,
@@ -122,8 +123,10 @@ export function useSkillComposer(input: {
   returnedInputOperationId?: ComposerDocument['returnedInputOperationId']
   mainTargetAgentId?: RuntimeAgentId | undefined
   disabled: boolean
+  recoveryGeneration?: number | undefined
 }) {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
+  const recoveryGeneration = input.recoveryGeneration ?? 0
   const isSideChat = Boolean(input.session.parentSessionId)
   const [queryState, setQuery] = useState<Query>()
   const dismissedQuery = useRef<Query | undefined>(undefined)
@@ -137,7 +140,11 @@ export function useSkillComposer(input: {
   const [active, setActiveIndex] = useState(0)
   const [revealActive, setRevealActive] = useState(true)
   const [optionStarts, setOptionStarts] = useState<Partial<Record<Agent, number>>>({})
-  const [validation, setValidation] = useState<{ key: string; warning?: string }>({ key: '' })
+  const [validation, setValidation] = useState<{
+    key: string
+    warning?: string
+    hint?: string
+  }>({ key: '' })
   const request = useRef(0)
   const universalFetchRef = useRef<
     | {
@@ -158,6 +165,7 @@ export function useSkillComposer(input: {
       opts?.names ?? [],
       opts?.offset ?? 0,
       opts?.generation ?? '',
+      recoveryGeneration,
     ])
     if (universalFetchRef.current?.key === key) {
       return universalFetchRef.current.promise
@@ -250,11 +258,12 @@ export function useSkillComposer(input: {
     input.selections.map((entry) =>
       'agentId' in entry ? [entry.id, entry.agentId] : [entry.id, entry.origin, entry.scope],
     ),
+    recoveryGeneration,
   ])
   const open = Boolean(query)
   const menuDelay = query?.text ? 80 : 0
   const menuIdentity = JSON.stringify([input.session.id, input.session.settingsRevision])
-  const menuKey = JSON.stringify([menuIdentity, query?.text])
+  const menuKey = JSON.stringify([menuIdentity, query?.text, recoveryGeneration])
   const paging = pagingOwner === menuKey
   const preferredFirst = effectiveTargets[0] ?? activePrimary
   const agents: Agent[] = [
@@ -449,7 +458,12 @@ export function useSkillComposer(input: {
           refresh: false,
         })
         if (result.ok) directory[agent] = windowPage(result.value, result.value.skills, 0, false)
-        else failures[agent] = localizeSkillMessage(result.error.message, t)
+        else if (!isRemoteConnectionFailure(result.error)) {
+          failures[agent] = localizeSkillMessage(
+            formatLocalizedError(result.error, tKey, result.error.message),
+            t,
+          )
+        }
       }),
     ]).catch(() => {
       for (const agent of agents) {
@@ -537,12 +551,21 @@ export function useSkillComposer(input: {
             })
             if (!alive()) return
             if (!result || !result.ok) {
-              setValidation({
-                key: expectedKey,
-                warning: result
-                  ? localizeSkillMessage(result.error.message, t)
-                  : t('conversation.skill.verify_failed'),
-              })
+              if (result && isRemoteConnectionFailure(result.error)) {
+                setValidation({ key: expectedKey })
+                return
+              }
+              const message = result
+                ? localizeSkillMessage(
+                    formatLocalizedError(result.error, tKey, result.error.message),
+                    t,
+                  )
+                : t('conversation.skill.verify_failed')
+              setValidation(
+                universalSelections.length > 0
+                  ? { key: expectedKey, warning: message }
+                  : { key: expectedKey, hint: message },
+              )
               return
             }
             generation = result.value.generation
@@ -581,7 +604,15 @@ export function useSkillComposer(input: {
         let offset = 0,
           generation: string | undefined
         for (let page = 0; page < 83; page++) {
-          if (Date.now() >= deadline) throw new Error(t('conversation.skill.check_timeout'))
+          if (Date.now() >= deadline) {
+            if (alive()) {
+              setValidation({
+                key: expectedKey,
+                hint: t('conversation.skill.check_timeout'),
+              })
+            }
+            return
+          }
           // oxlint-disable-next-line no-await-in-loop -- One bounded, generation-fenced ordered page reader.
           const result = await window.pact.readSkillCatalog({
             sessionId: input.session.id,
@@ -594,9 +625,18 @@ export function useSkillComposer(input: {
           })
           if (!alive()) return
           if (!result.ok) {
+            if (isRemoteConnectionFailure(result.error)) {
+              setValidation({ key: expectedKey })
+              return
+            }
+            // Catalog infrastructure / discovery failures are non-blocking hints so users
+            // can still send normal text without hitting a hard send-gate failure.
             setValidation({
               key: expectedKey,
-              warning: localizeSkillMessage(result.error.message, t),
+              hint: localizeSkillMessage(
+                formatLocalizedError(result.error, tKey, result.error.message),
+                t,
+              ),
             })
             return
           }
@@ -635,7 +675,7 @@ export function useSkillComposer(input: {
       if (alive())
         setValidation({
           key: expectedKey,
-          warning: t('conversation.skill.verify_failed'),
+          hint: t('conversation.skill.verify_failed'),
         })
     }
   })
@@ -767,13 +807,17 @@ export function useSkillComposer(input: {
           first,
           backward ? Math.max(0, Math.min(VISIBLE_SKILLS_PER_AGENT, incoming.length) - 1) : 0,
         )
-      } else
+      } else if (!isRemoteConnectionFailure(result.error)) {
         setErrors((current) => ({
           ...current,
-          [agent]: localizeSkillMessage(result.error.message, t),
+          [agent]: localizeSkillMessage(
+            formatLocalizedError(result.error, tKey, result.error.message),
+            t,
+          ),
         }))
-    } catch {
-      if (revision === request.current)
+      }
+    } catch (caught) {
+      if (revision === request.current && !isRemoteConnectionFailure(caught))
         setErrors((current) => ({
           ...current,
           [agent]: t('conversation.skill.load_more_failed'),
@@ -816,6 +860,7 @@ export function useSkillComposer(input: {
       inactiveTargetWarning ??
       sourceWarning ??
       (validation.key === key ? validation.warning : undefined),
+    ...(validation.key === key && validation.hint ? { hint: validation.hint } : {}),
     checking:
       !btwHandoffActive &&
       names.length > 0 &&

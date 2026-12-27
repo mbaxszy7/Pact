@@ -2,6 +2,7 @@ import type {
   ConversationPage,
   ConversationPatch,
   NativePermissionRequest,
+  RemoteFailure,
   RuntimeAgentId,
 } from '@pact/contracts'
 
@@ -14,7 +15,12 @@ import {
   nativeInputValuesSchema,
 } from '@pact/contracts'
 
-import { RpcError, unwrapRpcResult } from '../../rpc-result'
+import {
+  getRemoteFailure,
+  isRemoteConnectionFailure,
+  RpcError,
+  unwrapRpcResult,
+} from '../../rpc-result'
 import {
   advanceObservationFloor,
   advanceSkippedNewerFloor,
@@ -119,6 +125,15 @@ const DEFAULT_CONVERSATION_READ_TRANSPORT: ConversationReadTransport = {
  * strict separation of ordinary reading anchors vs `historicalSource` Comment jumps,
  * bounded 3-attempt / 30s `CONFLICT` recovery, and explicit per-session interest checks.
  */
+class LocalizedProjectionError extends Error {
+  readonly messageKey: string
+  constructor(messageKey: string, fallbackMessage: string) {
+    super(fallbackMessage)
+    this.name = 'LocalizedProjectionError'
+    this.messageKey = messageKey
+  }
+}
+
 export class ConversationProjectionController {
   private sessionId: string | undefined
   private scopeKey: string | undefined
@@ -157,8 +172,15 @@ export class ConversationProjectionController {
   private expandedActivityBody: ExpandedActivityBody | undefined
   private pageError: string | undefined
   private pageErrorKey: string | undefined
+  private pageErrorRemoteFailure: RemoteFailure | undefined
   private activityError:
-    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | {
+        key: string
+        runId: string
+        segmentOrdinal: number
+        message: string
+        messageKey?: string | undefined
+      }
     | undefined
   private historyResyncToken = 0
   private gapRecoveryPending = false
@@ -197,6 +219,10 @@ export class ConversationProjectionController {
     readonly segmentOrdinal: number
     readonly automatic: boolean
   }> = []
+  private readonly remotePendingActivityLoads = new Map<
+    string,
+    { readonly runId: string; readonly segmentOrdinal: number; readonly automatic: boolean }
+  >()
   private readonly pendingHydrationRunIds = new Set<string>()
   private activityRequestId = 0
   private artifactRequest: AbortController | undefined
@@ -246,6 +272,7 @@ export class ConversationProjectionController {
       disableAutoInterest: options.disableAutoInterest,
       ensureSessionInterest: options.ensureSessionInterest,
       getInterestFailureCode: options.getInterestFailureCode,
+      getInterestFailure: options.getInterestFailure,
       waitForInterest: options.waitForInterest,
     }
     this.commentsSync = new ConversationCommentsSyncOwner({
@@ -437,6 +464,8 @@ export class ConversationProjectionController {
     this.expandedActivityBody = undefined
     this.bodyRequestGeneration += 1
     this.pageError = undefined
+    this.pageErrorKey = undefined
+    this.pageErrorRemoteFailure = undefined
     this.activityError = undefined
     this.historyResyncToken = 0
     this.gapRecoveryPending = false
@@ -447,6 +476,7 @@ export class ConversationProjectionController {
     this.pendingAroundMessage = undefined
     // Keep physical `activityInFlight` transport slot owned until the in-flight RPC settles in `finally`.
     this.pendingActivityLoads = []
+    this.remotePendingActivityLoads.clear()
     this.pendingHydrationRunIds.clear()
     this.activityRequestId += 1
     this.emit()
@@ -474,6 +504,7 @@ export class ConversationProjectionController {
     this.gapRecoveryBudget = undefined
     // Keep physical `activityInFlight` transport slot owned until the in-flight RPC settles in `finally`.
     this.pendingActivityLoads = []
+    this.remotePendingActivityLoads.clear()
     this.pendingHydrationRunIds.clear()
     this.pendingAroundMessage = undefined
     this.loadingPage = false
@@ -592,16 +623,26 @@ export class ConversationProjectionController {
         )
       } else if (this.callbacks.ensureSessionInterest) {
         if (!(await this.callbacks.ensureSessionInterest(targetSessionId ?? ''))) {
+          const failure = this.callbacks.getInterestFailure?.(targetSessionId)
           throw new RpcError({
-            code: this.callbacks.getInterestFailureCode?.(targetSessionId) ?? 'INTERNAL',
+            code:
+              failure?.code ??
+              this.callbacks.getInterestFailureCode?.(targetSessionId) ??
+              'INTERNAL',
+            ...(failure?.remoteFailure ? { remoteFailure: failure.remoteFailure } : {}),
             message: 'Could not subscribe to active sessions.',
             messageKey: 'conversation.error.subscribe_failed',
           })
         }
       } else if (this.callbacks.waitForInterest) {
         if (!(await this.callbacks.waitForInterest())) {
+          const failure = this.callbacks.getInterestFailure?.(targetSessionId)
           throw new RpcError({
-            code: this.callbacks.getInterestFailureCode?.(targetSessionId) ?? 'INTERNAL',
+            code:
+              failure?.code ??
+              this.callbacks.getInterestFailureCode?.(targetSessionId) ??
+              'INTERNAL',
+            ...(failure?.remoteFailure ? { remoteFailure: failure.remoteFailure } : {}),
             message: 'Could not subscribe to active sessions.',
             messageKey: 'conversation.error.subscribe_failed',
           })
@@ -900,7 +941,13 @@ export class ConversationProjectionController {
       void this.loadActivities(target.runId, target.segmentOrdinal, true)
     }
     for (const segment of manualSegments) {
-      if (seenKeys.has(segment.key)) continue
+      if (
+        seenKeys.has(segment.key) ||
+        this.activityInFlight === segment.key ||
+        this.pendingActivityLoads.some((entry) => entry.key === segment.key)
+      ) {
+        continue
+      }
       void this.loadActivities(segment.runId, segment.segmentOrdinal, true)
     }
   }
@@ -908,17 +955,6 @@ export class ConversationProjectionController {
   handleIncomingEvent(patch: ConversationPatch): void {
     if (this.disposed) return
     const applied = this.cachePatch(patch)
-    const failure = patch.runs.at(-1)
-    if (
-      failure?.status === 'failed' &&
-      failure.failureKind === 'context_limit' &&
-      this.lastContextLimitRunId !== failure.id
-    ) {
-      this.lastContextLimitRunId = failure.id
-      this.callbacks.onErrorNotice(
-        'The context was too large for the Agent. Your message was saved.',
-      )
-    }
     if (applied) {
       const resident = this.window?.view.sessionId === patch.sessionId ? this.window : undefined
       void this.markSelectedRead(
@@ -1029,6 +1065,7 @@ export class ConversationProjectionController {
       }
       this.activityRequestId += 1
       this.pendingActivityLoads = []
+      this.remotePendingActivityLoads.clear()
       this.pendingHydrationRunIds.clear()
       this.loadingActivityKey = undefined
       this.bodyRequestGeneration += 1
@@ -1153,6 +1190,7 @@ export class ConversationProjectionController {
       )
     ) {
       this.pendingActivityLoads = this.pendingActivityLoads.filter((entry) => entry.key !== key)
+      this.remotePendingActivityLoads.delete(key)
       if (this.activityInFlight === key) {
         this.activityRequestId += 1
         this.loadingActivityKey = undefined
@@ -1215,69 +1253,114 @@ export class ConversationProjectionController {
     if (this.activityError?.key === key) this.activityError = undefined
     this.emit()
     try {
-      const page = unwrapRpcResult(
-        await this.transport.getConversation({
+      // Allow at most 1 bounded re-fetch when the Work log shifts mid-read (never retry unexpected pages).
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Bounded 1x retry on version shift.
+        const response = await this.transport.getConversation({
           scope: 'activities',
           sessionId: targetSessionId,
           runId,
           segmentOrdinal,
-        }),
-      )
-      if (page.scope !== 'activities' || page.runId !== runId) {
-        throw new Error('Unexpected Work log page.')
-      }
-      if (generation !== this.requestGeneration || requestId !== this.activityRequestId) return
-      const resident = this.window
-      if (!resident || resident.view.sessionId !== targetSessionId) return
-      const retained = collectRetainedActivityRunIds(
-        resident.view.runs,
-        resident.view.fanoutBatches,
-      )
-      const owned =
-        Boolean(resident.activitySegments[key]) || this.pendingHydrationRunIds.has(runId)
-      if (!owned || !retained.has(runId)) {
-        this.pendingHydrationRunIds.delete(runId)
-        return
-      }
-      const merged = mergeActivityPage(resident, page)
-      if (!merged) {
-        this.pendingHydrationRunIds.delete(runId)
-        if (owned && retained.has(runId)) {
-          throw new Error('The Work log changed. Open it again.')
+        })
+        if (generation !== this.requestGeneration || requestId !== this.activityRequestId) return
+        const page = unwrapRpcResult(response)
+        if (page.scope !== 'activities' || page.runId !== runId) {
+          throw new LocalizedProjectionError(
+            'conversation.work_log.unexpected_page',
+            'Unexpected Work log page.',
+          )
         }
-        return
-      }
-      this.pendingHydrationRunIds.delete(runId)
-      this.commitWindow(merged)
-      const segmentHasResync = merged.view.activities.some(
-        (activity) =>
-          activity.runId === runId &&
-          (activity.segmentOrdinal ?? 0) === segmentOrdinal &&
-          merged.activityBodyResync[activity.id],
-      )
-      if (segmentHasResync) {
-        throw new Error('Work log changed. Try again.')
+        const resident = this.window
+        if (!resident || resident.view.sessionId !== targetSessionId) return
+        const retained = collectRetainedActivityRunIds(
+          resident.view.runs,
+          resident.view.fanoutBatches,
+        )
+        const owned =
+          Boolean(resident.activitySegments[key]) || this.pendingHydrationRunIds.has(runId)
+        if (!owned || !retained.has(runId)) {
+          this.pendingHydrationRunIds.delete(runId)
+          return
+        }
+        const merged = mergeActivityPage(resident, page)
+        if (!merged) {
+          if (attempt === 0) {
+            this.pendingActivityLoads = this.pendingActivityLoads.filter(
+              (entry) => !(entry.key === key && entry.automatic),
+            )
+            continue
+          }
+          this.pendingHydrationRunIds.delete(runId)
+          if (owned && retained.has(runId)) {
+            throw new LocalizedProjectionError(
+              'conversation.work_log.changed_reopen',
+              'The Work log changed. Open it again.',
+            )
+          }
+          return
+        }
+        const segmentHasResync = merged.view.activities.some(
+          (activity) =>
+            activity.runId === runId &&
+            (activity.segmentOrdinal ?? 0) === segmentOrdinal &&
+            merged.activityBodyResync[activity.id],
+        )
+        if (segmentHasResync) {
+          if (attempt === 0) {
+            this.pendingActivityLoads = this.pendingActivityLoads.filter(
+              (entry) => !(entry.key === key && entry.automatic),
+            )
+            this.commitWindow(merged)
+            continue
+          }
+          this.pendingHydrationRunIds.delete(runId)
+          this.commitWindow(merged)
+          throw new LocalizedProjectionError(
+            'conversation.work_log.changed_retry',
+            'Work log changed. Try again.',
+          )
+        }
+        this.remotePendingActivityLoads.delete(key)
+        this.pendingHydrationRunIds.delete(runId)
+        this.commitWindow(merged)
+        break
       }
     } catch (error) {
+      const isCurrentRequest =
+        generation === this.requestGeneration && requestId === this.activityRequestId
       const stillOwned =
         Boolean(this.window?.activitySegments[key]) || this.pendingHydrationRunIds.has(runId)
-      this.pendingHydrationRunIds.delete(runId)
+      if (isCurrentRequest) {
+        this.pendingHydrationRunIds.delete(runId)
+      }
       if (
-        generation === this.requestGeneration &&
-        requestId === this.activityRequestId &&
+        isCurrentRequest &&
         this.window &&
         stillOwned &&
         collectRetainedActivityRunIds(this.window.view.runs, this.window.view.fanoutBatches).has(
           runId,
         )
       ) {
-        this.activityError = {
-          key,
-          runId,
-          segmentOrdinal,
-          message: error instanceof Error ? error.message : 'Work log could not load.',
+        if (isRemoteConnectionFailure(error)) {
+          this.remotePendingActivityLoads.set(key, { runId, segmentOrdinal, automatic })
+          if (this.activityError?.key === key) this.activityError = undefined
+          this.emit()
+        } else {
+          const messageKey =
+            error instanceof LocalizedProjectionError
+              ? error.messageKey
+              : error instanceof RpcError
+                ? error.messageKey
+                : undefined
+          this.activityError = {
+            key,
+            runId,
+            segmentOrdinal,
+            message: error instanceof Error ? error.message : 'Work log could not load.',
+            ...(messageKey ? { messageKey } : {}),
+          }
+          this.emit()
         }
-        this.emit()
       }
     } finally {
       const releasedTransport = this.activityTransportOwnerId === transportToken
@@ -1364,6 +1447,8 @@ export class ConversationProjectionController {
     this.pageInFlight = true
     this.loadingPage = true
     this.pageError = undefined
+    this.pageErrorKey = undefined
+    this.pageErrorRemoteFailure = undefined
     this.emit()
     const isStale = (): boolean =>
       generation !== this.requestGeneration ||
@@ -1379,7 +1464,10 @@ export class ConversationProjectionController {
       // 3-attempt / 30s budget across internal re-dispatches for the same gap & intent.
       while (budget.attemptsUsed < 3) {
         if (this.now() >= budget.deadlineAt)
-          throw new Error('Conversation recovery timed out. Try again.')
+          throw new LocalizedProjectionError(
+            'conversation.history.recovery_timeout',
+            'Conversation recovery timed out. Try again.',
+          )
         budget.attemptsUsed += 1
         const resyncGeneration = this.resyncGeneration
         const activeWindow = this.window ?? current
@@ -1412,7 +1500,10 @@ export class ConversationProjectionController {
           )
           conflictAroundAnchor = { active: true, anchorId }
           if (this.now() >= budget.deadlineAt)
-            throw new Error('Conversation recovery timed out. Try again.')
+            throw new LocalizedProjectionError(
+              'conversation.history.recovery_timeout',
+              'Conversation recovery timed out. Try again.',
+            )
           // oxlint-disable-next-line eslint/no-await-in-loop -- A changed repository incarnation requires one unfenced page at the same anchor.
           result = await this.transport.getConversation({
             scope: 'messages',
@@ -1434,7 +1525,10 @@ export class ConversationProjectionController {
           )
         ) {
           if (this.now() >= budget.deadlineAt) {
-            throw new Error('Conversation recovery timed out. Try again.')
+            throw new LocalizedProjectionError(
+              'conversation.history.recovery_timeout',
+              'Conversation recovery timed out. Try again.',
+            )
           }
           fallbackToLatest = true
           this.readingMessageId = undefined
@@ -1455,10 +1549,18 @@ export class ConversationProjectionController {
         )
           return
         if (this.now() > budget.deadlineAt) {
-          throw new Error('Conversation recovery timed out. Try again.')
+          throw new LocalizedProjectionError(
+            'conversation.history.recovery_timeout',
+            'Conversation recovery timed out. Try again.',
+          )
         }
         const page = unwrapRpcResult(result)
-        if (page.scope !== 'messages') throw new Error('Unexpected Message page.')
+        if (page.scope !== 'messages') {
+          throw new LocalizedProjectionError(
+            'conversation.history.unexpected_page',
+            'Unexpected Message page.',
+          )
+        }
         if (!isDirectional && this.pendingAroundMessage) return
         if (
           generation !== this.requestGeneration ||
@@ -1601,7 +1703,10 @@ export class ConversationProjectionController {
         if (effectiveDirection !== 'around' || recovered) return
       }
       if (missingExactTargetError) throw missingExactTargetError
-      throw new Error('Conversation is changing. Try again.')
+      throw new LocalizedProjectionError(
+        'conversation.history.changing_retry',
+        'Conversation is changing. Try again.',
+      )
     } catch (error) {
       if (
         startedNavigationGeneration === this.navigationGeneration &&
@@ -1623,7 +1728,13 @@ export class ConversationProjectionController {
         }
         this.pageError =
           error instanceof Error ? error.message : 'Conversation history could not load.'
-        this.pageErrorKey = error instanceof RpcError ? error.messageKey : undefined
+        this.pageErrorKey =
+          error instanceof LocalizedProjectionError
+            ? error.messageKey
+            : error instanceof RpcError
+              ? error.messageKey
+              : undefined
+        this.pageErrorRemoteFailure = getRemoteFailure(error)
         this.emit()
       }
     } finally {
@@ -1925,6 +2036,7 @@ export class ConversationProjectionController {
     this.pendingAroundMessage = undefined
     this.activityInFlight = undefined
     this.pendingActivityLoads = []
+    this.remotePendingActivityLoads.clear()
     this.pendingHydrationRunIds.clear()
     this.activityError = undefined
     this.confirmedRead = undefined
@@ -1942,6 +2054,8 @@ export class ConversationProjectionController {
     this.loadingActivityKey = undefined
     this.expandedActivityBody = undefined
     this.pageError = undefined
+    this.pageErrorKey = undefined
+    this.pageErrorRemoteFailure = undefined
     this.activityError = undefined
     this.historyResyncToken = 0
     this.gapRecoveryPending = false
@@ -1992,6 +2106,7 @@ export class ConversationProjectionController {
     this.removedMessagesVersion += 1
     this.activityRequestId += 1
     this.pendingActivityLoads = []
+    this.remotePendingActivityLoads.clear()
     this.pendingHydrationRunIds.clear()
     this.loadingActivityKey = undefined
     this.activityError = undefined
@@ -2158,6 +2273,39 @@ export class ConversationProjectionController {
       : undefined
   }
 
+  recoverFromRemoteReconnect(): void {
+    if (this.disposed) return
+    let changed = false
+    if (
+      this.pageErrorRemoteFailure &&
+      isRemoteConnectionFailure({ remoteFailure: this.pageErrorRemoteFailure })
+    ) {
+      this.pageError = undefined
+      this.pageErrorKey = undefined
+      this.pageErrorRemoteFailure = undefined
+      changed = true
+    }
+    this.commentsSync.recoverFromRemoteReconnect()
+    if (this.visible && this.window && this.remotePendingActivityLoads.size > 0) {
+      const pending = [...this.remotePendingActivityLoads.entries()]
+      this.remotePendingActivityLoads.clear()
+      const retained = collectRetainedActivityRunIds(
+        this.window.view.runs,
+        this.window.view.fanoutBatches,
+      )
+      for (const [key, entry] of pending) {
+        if (this.window.activitySegments[key] && retained.has(entry.runId)) {
+          enqueuePendingActivityLoad(this.pendingActivityLoads, this.window, {
+            key,
+            ...entry,
+          })
+        }
+      }
+      this.drainPendingActivityLoads()
+    }
+    if (changed) this.emit()
+  }
+
   private buildSnapshot(): ConversationProjectionSnapshot {
     return {
       scopeKey: this.scopeKey,
@@ -2178,6 +2326,7 @@ export class ConversationProjectionController {
       expandedActivityBody: this.expandedActivityBody,
       pageError: this.pageError,
       pageErrorKey: this.pageError ? this.pageErrorKey : undefined,
+      pageErrorRemoteFailure: this.pageError ? this.pageErrorRemoteFailure : undefined,
       activityError: this.activityError,
       historyResyncToken: this.historyResyncToken,
       gapRecoveryPending: this.gapRecoveryPending,

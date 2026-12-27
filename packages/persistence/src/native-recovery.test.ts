@@ -1470,12 +1470,14 @@ describe('clean user stop persistence and issue projection', () => {
       f.repo.recordNativeEffects(timedOut.id, 'settled')
       f.repo.settleKnownNativeEnding(timedOut.id)
       const failedSettled = f.repo.findRun(timedOut.id)!
+      expect(failedSettled.nativeOutcome).toBe('failed')
+      // Settled native failure with healthy context stays quiet above Composer (shown inline in transcript).
       const failedIssues = projectSessionIssues(
         f.sessionId,
         [f.repo.nativeContext(f.sessionId, 'codex')!],
         [failedSettled],
       )
-      expect(failedIssues.agents.length).toBeGreaterThan(0)
+      expect(failedIssues.agents).toEqual([])
 
       // 4. Real pact.output_unavailable + racing completed -> MUST NOT settle cleanly!
       const unavail = start(f, 'claude').run
@@ -1516,10 +1518,12 @@ describe('clean user stop persistence and issue projection', () => {
       f.repo.settleKnownNativeEnding(unavail.id)
       const unavailSettled = f.repo.findRun(unavail.id)!
       expect(unavailSettled.status).toBe('interrupted')
+      // Settled interrupted run stays quiet above Composer when context is healthy (shown in transcript),
+      // while unknown effects still surface recovery with resultDisposition: 'incomplete'.
       const unavailIssues = projectSessionIssues(
         f.sessionId,
         [f.repo.nativeContext(f.sessionId, 'claude')!],
-        [unavailSettled],
+        [{ ...unavailSettled, nativeEffectsState: 'unknown' }],
         [],
         [unavail.id],
       )
@@ -2474,6 +2478,7 @@ describe('clean user stop persistence and issue projection', () => {
           status: 'completed' | 'failed' | 'interrupted'
           nativeOutcome: 'completed' | 'failed' | 'interrupted' | null
           nativeEffectsState: 'pending' | 'unknown'
+          turnWriteAccess?: 'read_only' | 'write'
           failureKind?: string | null
           failureMessage?: string | null
         },
@@ -2498,7 +2503,7 @@ describe('clean user stop persistence and issue projection', () => {
             created_at, updated_at
           ) VALUES (
             ${runId}, ${f.sessionId}, ${userMessageId}, 'claude', 'builtin:triage', 'Triage',
-            'ephemeral_cold', 'read_only', 'clean_brief', ${opts.status}, 1,
+            'ephemeral_cold', ${opts.turnWriteAccess ?? 'read_only'}, 'clean_brief', ${opts.status}, 1,
             1, 'ended', ${`cold-m1-${idx}`}, ${opts.nativeOutcome},
             ${opts.nativeEffectsState}, ${opts.failureKind ?? null}, ${opts.failureMessage ?? null}, 'retained',
             ${ts}, ${ts}
@@ -2524,13 +2529,13 @@ describe('clean user stop persistence and issue projection', () => {
         expect.objectContaining({ runId: cleanPending.id, phase: 'background_check' }),
       )
 
-      // 2. Failed cold run draining -> skips background_check and directly projects failure notice.
+      // 2. Actionable failed cold run draining (e.g. auth expired) -> skips background_check and directly projects failure notice.
       const failedPending = insertCold(2, {
         status: 'failed',
         nativeOutcome: 'failed',
         nativeEffectsState: 'pending',
-        failureKind: 'transient_transport',
-        failureMessage: 'Upstream transport closed unexpectedly.',
+        failureKind: 'authentication_required',
+        failureMessage: 'Authentication required.',
       })
       const failedDrainingIssues = projectSessionIssues(
         f.sessionId,
@@ -2547,7 +2552,7 @@ describe('clean user stop persistence and issue projection', () => {
         phase: 'notice',
       })
 
-      // 3. Incomplete cold run draining -> skips background_check and projects incomplete notice.
+      // 3. Completed 0-text cold run draining -> skips both background_check and empty_completed_reply (quiet above Composer).
       const incompletePending = insertCold(3, {
         status: 'completed',
         nativeOutcome: 'completed',
@@ -2562,12 +2567,7 @@ describe('clean user stop persistence and issue projection', () => {
         [],
         { drainingStopRunIds: new Set([incompletePending.id]) },
       )
-      expect(incompleteDrainingIssues.agents).toHaveLength(1)
-      expect(incompleteDrainingIssues.agents[0]).toMatchObject({
-        runId: incompletePending.id,
-        phase: 'notice',
-        resultDisposition: 'incomplete',
-      })
+      expect(incompleteDrainingIssues.agents).toEqual([])
 
       // 4. Cold completed + nativeEffectsState='unknown' (silent-check eligible) -> NEVER masked by drainingStopRunIds; surfaces background_check.
       const completedUnknown = insertCold(4, {
@@ -2591,11 +2591,27 @@ describe('clean user stop persistence and issue projection', () => {
         }),
       )
 
-      // 5. Cold failed + nativeOutcome='failed' + unknown -> NEVER masked by drainingStopRunIds, and NEVER trapped in non-dismissible background_check; shows interrupted_unconfirmed notice.
+      // 5. Write-capable cold failed + nativeOutcome='failed' + unknown -> NEVER masked by drainingStopRunIds, and NEVER trapped in non-dismissible background_check; shows interrupted_unconfirmed notice.
+      //    Read-only cold failed + unknown stays quiet above Composer (cannot leave unconfirmed file edits).
+      const crashedReadOnlyUnknown = insertCold(50, {
+        status: 'failed',
+        nativeOutcome: 'failed',
+        nativeEffectsState: 'unknown',
+        turnWriteAccess: 'read_only',
+        failureKind: 'agent_process_crash',
+        failureMessage: 'Process exited with SIGKILL.',
+      })
+      expect(
+        projectSessionIssues(f.sessionId, [], [crashedReadOnlyUnknown], [], [], [], {
+          drainingStopRunIds: new Set([crashedReadOnlyUnknown.id]),
+        }).agents,
+      ).toEqual([])
+
       const crashedUnknown = insertCold(5, {
         status: 'failed',
         nativeOutcome: 'failed',
         nativeEffectsState: 'unknown',
+        turnWriteAccess: 'write',
         failureKind: 'agent_process_crash',
         failureMessage: 'Process exited with SIGKILL.',
       })
@@ -2615,11 +2631,12 @@ describe('clean user stop persistence and issue projection', () => {
         titleKey: 'conversation.notice.interrupted_unconfirmed',
       })
 
-      // 6. Cold interrupted/user_stopped + unknown -> notice (not permanent background_check), never hidden by drainingStopRunIds.
+      // 6. Write-capable cold interrupted/user_stopped + unknown -> notice (not permanent background_check), never hidden by drainingStopRunIds.
       const stoppedUnknown = insertCold(6, {
         status: 'interrupted',
         nativeOutcome: 'interrupted',
         nativeEffectsState: 'unknown',
+        turnWriteAccess: 'write',
         failureKind: 'user_stopped',
         failureMessage: 'Stopped by user.',
       })

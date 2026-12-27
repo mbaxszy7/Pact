@@ -147,6 +147,7 @@ export const enFoundationCatalog = {
   'local_telemetry.analysis_error.timeout':
     'Background analysis stopped producing progress and timed out.',
   'local_telemetry.settings.title': 'Local telemetry',
+  'local_telemetry.settings.diagnostics_unavailable_title': 'Local diagnostic logs unavailable',
   'local_telemetry.settings.subtitle':
     'Snapshots and diagnostic reports stay on your machine. Active background analyses keep running until completion without fixed wall-clock truncation.',
   'local_telemetry.settings.capture_button': 'Capture snapshot',

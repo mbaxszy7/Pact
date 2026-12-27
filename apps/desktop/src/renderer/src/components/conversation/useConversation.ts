@@ -19,7 +19,12 @@ import type {
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { conversationQueryKeys } from '../../query-client'
-import { formatLocalizedError, RpcError } from '../../rpc-result'
+import {
+  formatLocalizedError,
+  getRemoteFailure,
+  isRemoteConnectionFailure,
+  RpcError,
+} from '../../rpc-result'
 import { acceptSessionCatalogChange, patchCatalogSession } from '../workspace/session-catalog-cache'
 import { ComposerResidencyStore } from './composer-residency-store'
 import {
@@ -76,7 +81,16 @@ export function useConversation(
     disableAutoInterest?: boolean | undefined
     ensureSessionInterest?: ((sessionId: string) => Promise<boolean>) | undefined
     getInterestFailureCode?: ((sessionId?: string) => AppError['code'] | undefined) | undefined
+    getInterestFailure?:
+      | ((sessionId?: string) =>
+          | {
+              readonly code: AppError['code']
+              readonly remoteFailure?: import('@pact/contracts').RemoteFailure
+            }
+          | undefined)
+      | undefined
     waitForInterest?: (() => Promise<boolean>) | undefined
+    onRemoteConnectionBlocked?: (() => void) | undefined
     onSessionRead?: ((session: CollaborationSession) => void) | undefined
     onCatalogSessionPatch?: ((session: ConversationPatch['session']) => void) | undefined
     onCatalogSessionRead?: ((change: SessionCatalogChange) => void) | undefined
@@ -99,6 +113,7 @@ export function useConversation(
       new ComposerResidencyStore({
         activeSessionId: sessionId,
         onNotice,
+        tKey,
       }),
   )
 
@@ -135,6 +150,7 @@ export function useConversation(
     canStashWarmWindow: hookOptions?.canStashWarmWindow,
     ensureSessionInterest: hookOptions?.ensureSessionInterest,
     getInterestFailureCode: hookOptions?.getInterestFailureCode,
+    getInterestFailure: hookOptions?.getInterestFailure,
     waitForInterest: hookOptions?.waitForInterest,
   })
 
@@ -151,7 +167,7 @@ export function useConversation(
   )
 
   useLayoutEffect(() => {
-    composerStore.updateCallbacks({ onNotice })
+    composerStore.updateCallbacks({ onNotice, tKey })
     projection.updateCallbacks({
       onNotice,
       onErrorNotice,
@@ -182,6 +198,7 @@ export function useConversation(
       canStashWarmWindow: hookOptions?.canStashWarmWindow,
       ensureSessionInterest: hookOptions?.ensureSessionInterest,
       getInterestFailureCode: hookOptions?.getInterestFailureCode,
+      getInterestFailure: hookOptions?.getInterestFailure,
       waitForInterest: hookOptions?.waitForInterest,
     })
   }, [
@@ -190,6 +207,7 @@ export function useConversation(
     hookOptions?.canStashWarmWindow,
     hookOptions?.ensureSessionInterest,
     hookOptions?.getInterestFailureCode,
+    hookOptions?.getInterestFailure,
     hookOptions?.onCatalogSessionPatch,
     hookOptions?.onCatalogSessionRead,
     hookOptions?.onSessionRead,
@@ -198,6 +216,7 @@ export function useConversation(
     onNotice,
     projection,
     queryClient,
+    tKey,
   ])
 
   const pendingDisposeRef = useRef(false)
@@ -254,6 +273,7 @@ export function useConversation(
     retry: (failureCount, error) =>
       failureCount < 1 &&
       error instanceof RpcError &&
+      !isRemoteConnectionFailure(error) &&
       (error.code === 'TIMEOUT' ||
         (error.code === 'RUNTIME_UNAVAILABLE' &&
           error.messageKey === 'conversation.error.subscribe_failed')) &&
@@ -352,6 +372,7 @@ export function useConversation(
     onNotice,
     onErrorNotice,
     onInfoNotice,
+    onRemoteConnectionBlocked: hookOptions?.onRemoteConnectionBlocked,
     queryClient,
     composerStore,
     projection,
@@ -554,6 +575,13 @@ export function useConversation(
     sending: Boolean(currentOperations?.sendingOperationId),
     stopping: Boolean(currentOperations?.stoppingOperationId),
     error: currentOperations?.error,
+    clearError: () => {
+      if (!sessionId) return
+      composerStore.updateSessionOperations(sessionId, (current) => ({
+        ...current,
+        error: undefined,
+      }))
+    },
     send,
     saveCommentDraft,
     removeCommentDraft,
@@ -597,9 +625,16 @@ export function useConversation(
             },
           })
         : undefined,
+      readErrorRemoteFailure: getRemoteFailure(query.error),
       warmRefreshPending: Boolean(visibleWindow && projectionSnapshot.warmRefreshPending),
       warmUnverified: Boolean(visibleWindow && projectionSnapshot.warmUnverified),
       retryRead: () => {
+        if (sessionId && projection.isProjectionActive()) {
+          void refetchConversation({ cancelRefetch: false })
+        }
+      },
+      recoverAfterRemoteReconnect: () => {
+        projection.recoverFromRemoteReconnect()
         if (sessionId && projection.isProjectionActive()) {
           void refetchConversation({ cancelRefetch: false })
         }
@@ -638,7 +673,17 @@ export function useConversation(
             ? (tKey(projectionSnapshot.pageErrorKey) ?? projectionSnapshot.pageError)
             : projectionSnapshot.pageError
           : undefined,
-      activityError: visibleWindow ? projectionSnapshot.activityError : undefined,
+      pageErrorRemoteFailure: visibleWindow ? projectionSnapshot.pageErrorRemoteFailure : undefined,
+      activityError:
+        visibleWindow && projectionSnapshot.activityError
+          ? {
+              ...projectionSnapshot.activityError,
+              message: projectionSnapshot.activityError.messageKey
+                ? (tKey(projectionSnapshot.activityError.messageKey) ??
+                  projectionSnapshot.activityError.message)
+                : projectionSnapshot.activityError.message,
+            }
+          : undefined,
       loadOlder,
       loadNewer,
       loadLatest,

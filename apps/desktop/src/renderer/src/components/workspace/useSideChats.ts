@@ -12,12 +12,13 @@ import {
   type CollaborationSession,
   type ConversationPatch,
   type ListSideChatsPage,
+  type RemoteFailure,
   type SideChatCursor,
   type SideChatSummary,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { formatLocalizedError } from '../../rpc-result'
+import { formatLocalizedError, getRemoteFailure } from '../../rpc-result'
 
 const SIDE_CHAT_READ_TIMEOUT_MS = 5_000
 const textEncoder = new TextEncoder()
@@ -195,6 +196,9 @@ export function useActiveSessionInterest(
   waitForReady: () => Promise<boolean>
   ensureSessionInterest: (requestedSessionId?: string) => Promise<boolean>
   getInterestFailureCode: (requestedSessionId?: string) => AppError['code'] | undefined
+  getInterestFailure: (
+    requestedSessionId?: string,
+  ) => { readonly code: AppError['code']; readonly remoteFailure?: RemoteFailure } | undefined
   error: string | undefined
 } {
   const { t, tKey } = useI18n()
@@ -216,7 +220,9 @@ export function useActiveSessionInterest(
       }
     | undefined
   >(undefined)
-  const lastFailureRef = useRef<{ key: string; code: AppError['code'] } | undefined>(undefined)
+  const lastFailureRef = useRef<
+    { key: string; code: AppError['code']; remoteFailure?: RemoteFailure } | undefined
+  >(undefined)
   const [error, setError] = useState<string | undefined>(undefined)
 
   const unique: string[] = []
@@ -298,7 +304,11 @@ export function useActiveSessionInterest(
             return true
           }
           publishedRef.current = undefined
-          lastFailureRef.current = { key: targetKey, code: result.error.code }
+          lastFailureRef.current = {
+            key: targetKey,
+            code: result.error.code,
+            ...(result.error.remoteFailure ? { remoteFailure: result.error.remoteFailure } : {}),
+          }
           const localizedError = formatLocalizedError(
             result.error,
             i18nRef.current.tKey,
@@ -317,7 +327,12 @@ export function useActiveSessionInterest(
         .catch((caught: unknown) => {
           if (unmountedRef.current || generationRef.current !== generation) return false
           publishedRef.current = undefined
-          lastFailureRef.current = { key: targetKey, code: 'INTERNAL' }
+          const remoteFailure = getRemoteFailure(caught)
+          lastFailureRef.current = {
+            key: targetKey,
+            code: 'INTERNAL',
+            ...(remoteFailure ? { remoteFailure } : {}),
+          }
           setError(
             formatLocalizedError(
               caught,
@@ -453,8 +468,10 @@ export function useActiveSessionInterest(
     [dispatchInterest],
   )
 
-  const getInterestFailureCode = useCallback(
-    (requestedSessionId?: string): AppError['code'] | undefined => {
+  const getInterestFailure = useCallback(
+    (
+      requestedSessionId?: string,
+    ): { readonly code: AppError['code']; readonly remoteFailure?: RemoteFailure } | undefined => {
       if (unmountedRef.current) return undefined
       const current = desiredRef.current
       if (!current.visible) return undefined
@@ -462,11 +479,21 @@ export function useActiveSessionInterest(
       if (publishedRef.current?.key === current.effectiveKey && !pendingRef.current) {
         return undefined
       }
-      return lastFailureRef.current?.key === current.effectiveKey
-        ? lastFailureRef.current.code
-        : undefined
+      if (lastFailureRef.current?.key !== current.effectiveKey) return undefined
+      return {
+        code: lastFailureRef.current.code,
+        ...(lastFailureRef.current.remoteFailure
+          ? { remoteFailure: lastFailureRef.current.remoteFailure }
+          : {}),
+      }
     },
     [],
+  )
+
+  const getInterestFailureCode = useCallback(
+    (requestedSessionId?: string): AppError['code'] | undefined =>
+      getInterestFailure(requestedSessionId)?.code,
+    [getInterestFailure],
   )
 
   const waitForReady = useCallback(
@@ -474,7 +501,7 @@ export function useActiveSessionInterest(
     [ensureSessionInterest],
   )
 
-  return { waitForReady, ensureSessionInterest, getInterestFailureCode, error }
+  return { waitForReady, ensureSessionInterest, getInterestFailureCode, getInterestFailure, error }
 }
 
 /** Continuous, bidirectional keyset-cursor side chat list bounded to 100 items / 256 KiB. */

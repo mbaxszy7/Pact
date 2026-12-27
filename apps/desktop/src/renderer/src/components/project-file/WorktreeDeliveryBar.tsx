@@ -68,6 +68,7 @@ export interface WorktreeDeliveryBarProps {
   status: WorktreeDeliveryStatus | undefined
   loading: boolean
   error?: string | undefined
+  actionsVerified?: boolean | undefined
   onRefresh?: (() => Promise<unknown>) | undefined
   onOpenModal: (mode: WorktreeDeliveryModalMode) => void
   onArchiveAndClean: () => void
@@ -87,6 +88,7 @@ export function WorktreeDeliveryBar({
   status,
   loading,
   error,
+  actionsVerified = true,
   onRefresh,
   onOpenModal,
   onArchiveAndClean,
@@ -166,7 +168,7 @@ export function WorktreeDeliveryBar({
           {status.preMergeBaseOid && status.mergedCommitOid ? (
             <button
               type="button"
-              disabled={!status.canUndoMerge}
+              disabled={!actionsVerified || !status.canUndoMerge}
               title={
                 status.canUndoMerge
                   ? t('delivery.bar.reset_title', {
@@ -181,7 +183,12 @@ export function WorktreeDeliveryBar({
               {t('delivery.bar.undo_merge')}
             </button>
           ) : null}
-          <button type="button" onClick={onArchiveAndClean} className={primaryChipButtonClass}>
+          <button
+            type="button"
+            disabled={!actionsVerified}
+            onClick={onArchiveAndClean}
+            className={primaryChipButtonClass}
+          >
             {t('delivery.bar.archive_clean')}
           </button>
         </div>
@@ -244,6 +251,7 @@ export function WorktreeDeliveryBar({
           {status.canUndoMerge ? (
             <button
               type="button"
+              disabled={!actionsVerified}
               onClick={() => onOpenModal('undo')}
               className={outlineChipButtonClass}
             >
@@ -252,6 +260,7 @@ export function WorktreeDeliveryBar({
           ) : null}
           <button
             type="button"
+            disabled={!actionsVerified}
             onClick={() => onOpenModal('commit')}
             className={primaryChipButtonClass}
           >
@@ -270,6 +279,7 @@ export function WorktreeDeliveryBar({
         <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
+            disabled={!actionsVerified}
             onClick={() => onOpenModal('merge')}
             className={primaryChipButtonClass}
           >

@@ -86,7 +86,16 @@ export function ImageMoreMenu({
   const { t } = useI18n()
   const isRemoteHost = useIsRemoteHost()
   const [open, setOpen] = useState(false)
+  const [copiedPath, setCopiedPath] = useState(false)
+  const copiedTimerRef = useRef<number | undefined>(undefined)
   const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
+    },
+    [],
+  )
   const canReveal = Boolean(
     !isRemoteHost &&
     sessionId &&
@@ -120,7 +129,12 @@ export function ImageMoreMenu({
     setOpen(false)
     try {
       await navigator.clipboard.writeText(displayPath)
-      onNotice?.(t('file.image.copied_path'))
+      setCopiedPath(true)
+      if (copiedTimerRef.current !== undefined) window.clearTimeout(copiedTimerRef.current)
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = undefined
+        setCopiedPath(false)
+      }, 1_600)
     } catch {
       onNotice?.(t('file.image.copy_failed'))
     }
@@ -149,16 +163,25 @@ export function ImageMoreMenu({
       <button
         type="button"
         data-pact-image-more-trigger
+        data-pact-copied={copiedPath ? 'true' : undefined}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={t('file.image.more_aria')}
-        title={t('file.image.more_title')}
+        aria-label={copiedPath ? t('file.image.copied_path') : t('file.image.more_aria')}
+        title={copiedPath ? t('file.image.copied_path') : t('file.image.more_title')}
         className={`pact-pressable grid size-8 cursor-pointer place-items-center rounded-control hover:bg-surface-muted hover:text-primary ${
-          open ? 'bg-surface-muted text-primary' : 'text-secondary'
+          copiedPath
+            ? 'text-status-ready-foreground'
+            : open
+              ? 'bg-surface-muted text-primary'
+              : 'text-secondary'
         }`}
         onClick={() => setOpen((current) => !current)}
       >
-        <MoreHorizontal aria-hidden="true" className="size-4" strokeWidth={1.75} />
+        {copiedPath ? (
+          <Check aria-hidden="true" className="size-4" strokeWidth={2} />
+        ) : (
+          <MoreHorizontal aria-hidden="true" className="size-4" strokeWidth={1.75} />
+        )}
       </button>
 
       {open ? (

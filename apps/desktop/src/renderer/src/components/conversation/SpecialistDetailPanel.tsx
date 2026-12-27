@@ -432,6 +432,7 @@ export function SpecialistInspectorPane({
   readonly selectedResumeRunId?: string | undefined
   readonly onFollowUpSpecialistRun?: ((run: AgentRun) => void) | undefined
 }): React.JSX.Element {
+  const { tKey } = useI18n()
   const needsHydration = isHydratingRun || Boolean(run.responseMessageId && !message)
   const acquireActivities = useEffectEvent(
     (targetRunId: string, targetSegment: number, _epoch: number, _needsHydration: boolean) => {
@@ -536,7 +537,10 @@ export function SpecialistInspectorPane({
       activitiesLoading={conversationHistory.loadingActivityKey === segKey}
       activityError={
         conversationHistory.activityError?.key === segKey
-          ? conversationHistory.activityError.message
+          ? conversationHistory.activityError.messageKey
+            ? (tKey(conversationHistory.activityError.messageKey) ??
+              conversationHistory.activityError.message)
+            : conversationHistory.activityError.message
           : undefined
       }
       activitiesTruncated={Boolean(segmentMeta?.truncated)}
@@ -1265,12 +1269,10 @@ export function SpecialistDetailPanel({
           delegation?.turnWriteAccess === 'read_only' ||
           run.turnWriteAccess === 'read_only') &&
         (delegation?.repoModifiedPaths?.length || (delegation?.repoModifiedCount ?? 0) > 0) ? (
-          <div className="overflow-hidden rounded-control border border-status-warning/35">
-            <ReadOnlyRepoChangedStrip
-              paths={delegation?.repoModifiedPaths ?? []}
-              totalCount={delegation?.repoModifiedCount}
-            />
-          </div>
+          <ReadOnlyRepoChangedStrip
+            paths={delegation?.repoModifiedPaths ?? []}
+            totalCount={delegation?.repoModifiedCount}
+          />
         ) : null}
 
         {effectiveClarification ? (

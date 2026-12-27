@@ -23,8 +23,9 @@ import {
 } from '../components/conversation/ConversationView'
 import { RuntimeInlineRecoveryBar } from '../components/runtime-preparation/RuntimePreparationView'
 import { ConversationErrorBoundary } from '../components/workspace/ConversationErrorBoundary'
+import { RemoteComposerConnectionNotice } from '../components/workspace/RemoteWorkspaceBanner'
 import { useI18n } from '../i18n/LocaleProvider'
-import { requiredAgentsForSession } from './session-issues'
+import { requiredAgentsForSession, resolveComposerTargetAgents } from './session-issues'
 
 interface ActiveWorkspaceDiffTarget {
   sessionId: string
@@ -54,6 +55,12 @@ export interface SideChatDetailViewProps {
   readyAgentSet: Set<RuntimeAgentId>
   remoteAgentReadinessKnown?: boolean | undefined
   isRemoteActive?: boolean | undefined
+  remoteActiveHost?: import('@pact/contracts').RemoteActiveHostContext | undefined
+  onReconnectRemoteHost?: ((hostId: string) => void) | undefined
+  remoteImmediateRevealToken?: number | undefined
+  recoveryGeneration?: number | undefined
+  onRemoteConnectionBlocked?: (() => void) | undefined
+  mainComposerVisible?: boolean | undefined
   nativePresentationSuspended: boolean
   platform: string | undefined
   messageNavigation: MessageNavigationState | undefined
@@ -76,6 +83,7 @@ export interface SideChatDetailViewProps {
   onOpenRichPreview?: ((payload: RichPreviewPayload, sideChatId: string) => void) | undefined
   onUndoWorkspaceChanges: (changeSetId: string, path?: string) => Promise<boolean>
   onOpenSetup?: (() => void) | undefined
+  onRetryRuntime?: (() => void) | undefined
   onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
   onRecreateWorktree?: ((sessionId: string) => Promise<void>) | undefined
   activeWorkspaceDiff?: ActiveWorkspaceDiffTarget | undefined
@@ -100,6 +108,12 @@ export function SideChatDetailView({
   readyAgentSet,
   remoteAgentReadinessKnown,
   isRemoteActive,
+  remoteActiveHost,
+  onReconnectRemoteHost,
+  remoteImmediateRevealToken = 0,
+  recoveryGeneration = 0,
+  onRemoteConnectionBlocked,
+  mainComposerVisible = true,
   nativePresentationSuspended,
   platform,
   messageNavigation,
@@ -113,6 +127,7 @@ export function SideChatDetailView({
   onOpenRichPreview,
   onUndoWorkspaceChanges,
   onOpenSetup,
+  onRetryRuntime,
   onUndoWorkspaceFile,
   onRecreateWorktree,
   activeWorkspaceDiff,
@@ -148,26 +163,69 @@ export function SideChatDetailView({
           ['waiting_user', 'checking', 'rebuilding'].includes(ctx.continuationState ?? ''),
       ),
     )
-  const sideRequiredAgents = requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues)
+  const sideBaseRequiredAgents = requiredAgentsForSession(
+    sideSession,
+    sideSnapshot?.sessionIssues,
+    {
+      collaborationTask: sideSnapshot?.collaborationTask,
+    },
+  )
+  const sideComposerTargetAgents = resolveComposerTargetAgents(
+    sideSession,
+    sideChatConversation.composerMention,
+    sideChatConversation.composer,
+    sideChatConversation.composerSkills,
+  )
+  const sideRequiredAgents = requiredAgentsForSession(sideSession, sideSnapshot?.sessionIssues, {
+    collaborationTask: sideSnapshot?.collaborationTask,
+    mentionAgentIds: sideComposerTargetAgents,
+  })
   const unavailableAgentSet = new Set(
     (preparation?.agents ?? [])
       .filter((agent) => !isRuntimeAgentEnabled(agent) || isConfirmedHardRuntimeFailure(agent))
       .map((agent) => agent.agentId),
   )
+  const sideChatHardFailedAgents = preparation
+    ? preparation.agents.filter(
+        (agent) =>
+          isConfirmedHardRuntimeFailure(agent) && sideRequiredAgents.includes(agent.agentId),
+      )
+    : []
   const sideChatDisabledAgents = preparation
     ? preparation.agents.filter(
         (agent) => !isRuntimeAgentEnabled(agent) && sideRequiredAgents.includes(agent.agentId),
       )
     : []
+  const showSideChatRuntimeRecovery = Boolean(
+    preparation &&
+    sideSession.status !== 'archived' &&
+    (!isRemoteActive || remoteActiveHost?.connectionState === 'connected') &&
+    (sideChatHardFailedAgents.length > 0 || sideChatDisabledAgents.length > 0),
+  )
+  const sideChatRuntimeRecoveryAuthAgentIds =
+    showSideChatRuntimeRecovery && sideChatHardFailedAgents.length > 0
+      ? new Set<RuntimeAgentId>(
+          sideChatHardFailedAgents
+            .filter((agent) => agent.state === 'authentication_required')
+            .map((agent) => agent.agentId),
+        )
+      : undefined
   const sideChatAgentActionsEnabled =
     lockedSettingsLoaded &&
     !sideChatSettingsLoading &&
     (isRemoteActive
       ? !remoteAgentReadinessKnown ||
-        sideRequiredAgents.every((agentId) => readyAgentSet.has(agentId))
+        sideBaseRequiredAgents.every((agentId) => readyAgentSet.has(agentId))
       : Boolean(preparation) &&
-        sideRequiredAgents.every((agentId) => !unavailableAgentSet.has(agentId))) &&
+        sideBaseRequiredAgents.every((agentId) => !unavailableAgentSet.has(agentId))) &&
     sideSession.status !== 'archived'
+  const sideSendTargetBlocked =
+    sideComposerTargetAgents.length > 0 &&
+    (isRemoteActive
+      ? remoteAgentReadinessKnown &&
+        sideComposerTargetAgents.some((agentId) => !readyAgentSet.has(agentId))
+      : Boolean(preparation) &&
+        sideComposerTargetAgents.some((agentId) => unavailableAgentSet.has(agentId)))
   const effectiveSideWorktree = sideSnapshot?.session.worktree ?? sideSession.worktree
   const sideChatMainSyncEnabled =
     lockedSettingsLoaded &&
@@ -263,25 +321,40 @@ export function SideChatDetailView({
             agentActionsEnabled={
               !archiveRestore && sideSession.status !== 'archived' && sideChatAgentActionsEnabled
             }
+            sendTargetBlocked={sideSendTargetBlocked}
             runtimePreparation={preparation}
             runtimeRecoveryBar={
-              preparation &&
-              sideChatDisabledAgents.length > 0 &&
-              (isRemoteActive || onOpenSetup) ? (
+              showSideChatRuntimeRecovery && preparation ? (
                 <RuntimeInlineRecoveryBar
                   preparation={preparation}
                   relevantAgentIds={sideRequiredAgents}
-                  includeHardFailed={false}
+                  includeHardFailed
                   readOnlyRemote={isRemoteActive}
                   onReview={isRemoteActive ? undefined : onOpenSetup}
+                  onRetry={isRemoteActive ? undefined : onRetryRuntime}
                 />
               ) : undefined
             }
+            runtimeRecoveryAuthAgentIds={sideChatRuntimeRecoveryAuthAgentIds}
             mainSyncEnabled={sideChatMainSyncEnabled}
             sideChatSettingsState={
               sideChatSettingsLoading ? 'loading' : sideChatSettingsError ? 'error' : undefined
             }
             error={sideChatConversation.error}
+            onClearError={sideChatConversation.clearError}
+            recoveryGeneration={recoveryGeneration}
+            onRemoteConnectionBlocked={onRemoteConnectionBlocked}
+            remoteHostName={isRemoteActive ? remoteActiveHost?.hostName : undefined}
+            remoteConnectionNotice={
+              isRemoteActive && remoteActiveHost ? (
+                <RemoteComposerConnectionNotice
+                  activeHost={remoteActiveHost}
+                  onReconnect={onReconnectRemoteHost}
+                  immediateRevealToken={remoteImmediateRevealToken}
+                  announce={!mainComposerVisible}
+                />
+              ) : undefined
+            }
             onSend={(...args) => sideChatConversation.send(...args)}
             onSaveCommentDraft={(input) => sideChatConversation.saveCommentDraft(input)}
             onRemoveCommentDraft={(commentId) => sideChatConversation.removeCommentDraft(commentId)}

@@ -237,6 +237,14 @@ export const IPC_CHANNELS = {
   localTelemetryAnalysisEvent: 'pact:local-telemetry:analysis-event',
 } as const
 
+export const remoteFailureSchema = z.enum([
+  'connection_unavailable',
+  'connection_lost',
+  'incompatible',
+  'invalid_response',
+])
+export type RemoteFailure = z.infer<typeof remoteFailureSchema>
+
 export const appErrorSchema = z.object({
   code: z.enum([
     'NOT_FOUND',
@@ -265,6 +273,7 @@ export const appErrorSchema = z.object({
     'INTERNAL',
   ]),
   message: z.string(),
+  remoteFailure: remoteFailureSchema.optional(),
   messageKey: errorMessageKeySchema.optional(),
   messageParams: errorMessageParamsSchema.optional(),
 })

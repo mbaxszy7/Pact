@@ -100,6 +100,8 @@ export function useSideChatFlow({
   sessionSettingsOpen,
   ensureSessionInterest,
   getInterestFailureCode,
+  getInterestFailure,
+  onRemoteConnectionBlocked,
   sideChatsOpen,
   setSideChatsOpen,
   activeSideChatId,
@@ -126,6 +128,15 @@ export function useSideChatFlow({
   sessionSettingsOpen: boolean
   ensureSessionInterest: (sessionId?: string) => Promise<boolean>
   getInterestFailureCode?: ((sessionId?: string) => AppError['code'] | undefined) | undefined
+  getInterestFailure?:
+    | ((sessionId?: string) =>
+        | {
+            readonly code: AppError['code']
+            readonly remoteFailure?: import('@pact/contracts').RemoteFailure
+          }
+        | undefined)
+    | undefined
+  onRemoteConnectionBlocked?: (() => void) | undefined
   sideChatsOpen: boolean
   setSideChatsOpen: React.Dispatch<React.SetStateAction<boolean>>
   activeSideChatId: string | undefined
@@ -233,6 +244,8 @@ export function useSideChatFlow({
       disableAutoInterest: true,
       ensureSessionInterest,
       getInterestFailureCode,
+      getInterestFailure,
+      onRemoteConnectionBlocked,
       projectionActive: effectivePreviewActive,
       maxWarmWindows: SIDE_CHAT_WARM_WINDOWS,
       warmCacheScopeKey: mainParentSessionId,

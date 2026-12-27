@@ -30,6 +30,7 @@ import {
   isPersistentTurnNotSupersededSql,
   nativeSessionIssueMetadata,
   refreshNativeSessionMetadata,
+  unsupersededWriteIssueRunIdSql,
 } from '../native-presence-metadata.js'
 import {
   agentRuns,
@@ -1439,19 +1440,39 @@ export function unacknowledgedNativeRun(
         eq(agentRuns.sessionId, sessionId),
         ...(agentId ? [eq(agentRuns.agentId, agentId)] : []),
         ...(roleId ? [eq(agentRuns.roleId, roleId)] : []),
-        ne(agentRuns.controlDisposition, 'abandoned'),
         isNull(agentRuns.forkSourceRunId),
-        inArray(agentRuns.dispatchPhase, ['possibly_sent', 'accepted']),
-        inArray(agentRuns.status, ['failed', 'interrupted', 'recovering']),
-        sql`${agentRuns.nativeOutcome} IS NULL`,
-        sql`(${agentRuns.rolePersistence} = 'ephemeral_cold' OR NOT EXISTS (SELECT 1 FROM native_agent_contexts c
-              WHERE c.session_id = ${agentRuns.sessionId}
-                AND c.role_id = ${agentRuns.roleId}
-                AND c.native_session_id IS NOT NULL))`,
+        sql`${agentRuns.controlDisposition} <> 'abandoned'
+            AND ${agentRuns.dispatchPhase} IN ('possibly_sent', 'accepted')
+            AND ${agentRuns.status} IN ('failed', 'interrupted', 'recovering')
+            AND ${agentRuns.nativeOutcome} IS NULL`,
+        // Cold runs have independent recovery owners. Only an unsuperseded write
+        // can take precedence over the latest turn of an unbound persistent role.
+        sql`(${agentRuns.rolePersistence} = 'ephemeral_cold' OR (
+              ${agentRuns.turnWriteAccess} = 'write'
+              AND NOT EXISTS (SELECT 1 FROM native_agent_contexts c
+                WHERE c.session_id = ${agentRuns.sessionId}
+                  AND c.role_id = ${agentRuns.roleId}
+                  AND (c.native_session_id IS NOT NULL OR c.binding_generation <> ${agentRuns.bindingGeneration}))
+              AND ${isPersistentTurnNotSupersededSql()}
+            ))`,
       ),
     )
     .orderBy(desc(agentRuns.createdAt), desc(sql`${agentRuns}.rowid`))
     .limit(1)
+    .get()
+  return row ? repo.toRun(row) : undefined
+}
+
+export function unsupersededWriteIssueRun(
+  repo: ConversationRepositoryHost,
+  sessionId: string,
+  agentId?: RuntimeAgentId,
+  roleId?: string,
+): AgentRun | undefined {
+  const row = repo.database
+    .select(publicRunColumns)
+    .from(agentRuns)
+    .where(eq(agentRuns.id, unsupersededWriteIssueRunIdSql(sessionId, agentId, roleId)))
     .get()
   return row ? repo.toRun(row) : undefined
 }

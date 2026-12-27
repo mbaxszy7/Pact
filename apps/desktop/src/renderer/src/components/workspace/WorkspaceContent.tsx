@@ -1,8 +1,9 @@
-import { memo, type ReactNode } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 
 import type {
   CollaborationSession,
   Project,
+  ProjectScript,
   SessionControlActionSummary,
   TerminalSummary,
 } from '@pact/contracts'
@@ -14,11 +15,18 @@ import type {
 } from '../conversation/SpecialistDetailPanel'
 import type { RenderWorkspaceChangesFn } from '../conversation/useConversationWorkspaceChanges'
 import type { WorktreeDeliveryController } from '../project-file/WorktreeDeliveryModals'
+import type { ProjectScriptsController } from '../terminal/ProjectScriptsControl'
+import type {
+  TerminalScriptRunInfo,
+  WorkspaceTerminalsState,
+} from '../terminal/useWorkspaceTerminals'
 import type { ActiveWorkspaceDiffTarget, WorkspaceViewProps } from './WorkspaceView'
 
 import { WorkspaceHostScope } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { ConversationView } from '../conversation/ConversationView'
+import { focusTerminalView } from '../terminal/terminal-view-cache'
+import { TerminalPanel } from '../terminal/TerminalPanel'
 import { ScrollArea } from '../ui/ScrollArea'
 import { ConversationErrorBoundary } from './ConversationErrorBoundary'
 import { RemoteComposerConnectionNotice } from './RemoteWorkspaceBanner'
@@ -257,7 +265,11 @@ function WorkspaceContent({
                 sending={props.sendingMessage}
                 stopping={props.stoppingMessage}
                 agentActionsEnabled={props.agentActionsEnabled}
+                sendTargetBlocked={props.sendTargetBlocked}
                 error={props.conversationError}
+                onClearError={props.onClearConversationError}
+                recoveryGeneration={props.recoveryGeneration}
+                onRemoteConnectionBlocked={props.onRemoteConnectionBlocked}
                 onSend={props.onSendMessage}
                 onSaveCommentDraft={props.onSaveCommentDraft}
                 onRemoveCommentDraft={props.onRemoveCommentDraft}
@@ -309,17 +321,20 @@ function WorkspaceContent({
                     <RemoteComposerConnectionNotice
                       activeHost={props.remoteControl.activeHost}
                       onReconnect={(hostId) => void props.remoteControl?.reconnectHost(hostId)}
+                      immediateRevealToken={props.remoteImmediateRevealToken}
                     />
                   ) : undefined
                 }
                 runtimePreparation={props.runtimePreparation}
                 runtimeRecoveryBar={props.runtimeRecoveryBar}
+                runtimeRecoveryAuthAgentIds={props.runtimeRecoveryAuthAgentIds}
                 worktreeDelivery={
                   worktreeDelivery
                     ? {
                         status: worktreeDelivery.status,
                         loading: worktreeDelivery.loading,
                         error: worktreeDelivery.error,
+                        actionsVerified: worktreeDelivery.actionsVerified,
                         onRefresh: () => worktreeDelivery.refresh({ force: true }),
                         onOpenModal: worktreeDelivery.openModal,
                         onArchiveAndClean: onArchiveAndCleanWorktree,
@@ -375,6 +390,11 @@ function WorkspaceContent({
     )
     return (
       <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+        {props.runtimeRecoveryBar ? (
+          <div className="mx-auto w-full max-w-[46rem] px-section pt-4">
+            {props.runtimeRecoveryBar}
+          </div>
+        ) : null}
         <ProjectReadyState
           project={activeProject}
           creating={creatingReadySession}
@@ -389,11 +409,13 @@ function WorkspaceContent({
     return (
       <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
         <main className="flex min-h-full items-center justify-center px-section">
-          <div className="w-full max-w-[46rem]">
+          <div className="flex w-full max-w-[46rem] flex-col gap-3">
             <RemoteComposerConnectionNotice
               activeHost={props.remoteControl?.activeHost}
               onReconnect={(hostId) => void props.remoteControl?.reconnectHost(hostId)}
+              immediateRevealToken={props.remoteImmediateRevealToken}
             />
+            {props.runtimeRecoveryBar}
           </div>
         </main>
       </ScrollArea>
@@ -401,6 +423,11 @@ function WorkspaceContent({
   }
   return (
     <ScrollArea inset="sheet" className="h-full" viewportClassName="h-full">
+      {props.runtimeRecoveryBar ? (
+        <div className="mx-auto w-full max-w-[46rem] px-section pt-4">
+          {props.runtimeRecoveryBar}
+        </div>
+      ) : null}
       <ProjectEmptyState
         updateAvailable={props.updateAvailable ?? false}
         adding={props.adding}
@@ -420,3 +447,288 @@ function LoadingProjectsLabel(): React.JSX.Element {
 }
 
 export const MemoizedWorkspaceContent = memo(WorkspaceContent)
+
+export function WorkspaceContentWithTerminals({
+  props,
+  selectedSession,
+  creatingProject,
+  activeProject,
+  isChangesActive,
+  onRegisterShowCurrentPlan,
+  onRegisterCanAttachTerminal,
+  onRegisterSpecialistInteractions,
+  sharedRenderWorkspaceChanges,
+  onRequestRestoreCheckpoint,
+  onUndoWorkspaceChanges,
+  onUndoWorkspaceFile,
+  terminalProjects,
+  activeTerminalProjectId,
+  terminalReadOnly,
+  remoteTerminalScopeKey,
+  onRemoteTerminalPermissionDenied,
+  workspaceTerminals,
+  projectScripts,
+  onRunProjectScript,
+  onOpenManageScripts,
+  onFixTerminalError,
+  fixingErrorTerminalId,
+  terminalHostContainerRef,
+  restoreFocusAfterTerminalCollapse,
+  planPane,
+  selectedSpecialistRunId,
+  onSelectSpecialistRun,
+  selectedLinkedActionId,
+  onInspectLinkedWorktree,
+  worktreeDelivery,
+  onArchiveAndCleanWorktree,
+}: {
+  props: WorkspaceViewProps
+  selectedSession: CollaborationSession | undefined
+  creatingProject: Project | undefined
+  activeProject: Project | undefined
+  isChangesActive: boolean
+  onRegisterShowCurrentPlan: (fn: (() => void) | undefined) => void
+  onRegisterCanAttachTerminal: (fn: (() => boolean) | undefined) => void
+  onRegisterSpecialistInteractions: (handlers: SpecialistInteractionHandlers | undefined) => void
+  sharedRenderWorkspaceChanges: RenderWorkspaceChangesFn
+  onRequestRestoreCheckpoint: (
+    checkpointId: string,
+    options?: { fromForkedDivider?: boolean },
+  ) => void
+  onUndoWorkspaceChanges: (changeSetId: string) => Promise<boolean>
+  onUndoWorkspaceFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
+  terminalProjects: Project[]
+  activeTerminalProjectId?: string | undefined
+  terminalReadOnly: boolean
+  remoteTerminalScopeKey?: string | undefined
+  onRemoteTerminalPermissionDenied?: ((source?: 'view' | 'control') => void) | undefined
+  workspaceTerminals: WorkspaceTerminalsState
+  projectScripts: ProjectScriptsController
+  onRunProjectScript?: ((script: ProjectScript) => void) | undefined
+  onOpenManageScripts?: ((projectId: string) => void) | undefined
+  onFixTerminalError?:
+    | ((terminal: TerminalSummary, scriptRun?: TerminalScriptRunInfo) => void)
+    | undefined
+  fixingErrorTerminalId?: string | undefined
+  terminalHostContainerRef: React.RefObject<HTMLDivElement | null>
+  restoreFocusAfterTerminalCollapse: () => void
+  planPane: {
+    host: HTMLElement | null
+    available: boolean
+    open: boolean
+    expanded: boolean
+    onExpandedChange: (expanded: boolean) => void
+    onAvailable: (sessionId: string, taskId?: string) => void
+    onOpen: () => void
+    onClose: () => void
+    restoreFocusRef: React.RefObject<HTMLButtonElement | null>
+  }
+  selectedSpecialistRunId?: string | undefined
+  onSelectSpecialistRun?:
+    | ((runId: string, options?: SpecialistSelectionOptions) => void)
+    | undefined
+  selectedLinkedActionId?: string | undefined
+  onInspectLinkedWorktree?: ((action: SessionControlActionSummary) => void) | undefined
+  worktreeDelivery?: WorktreeDeliveryController | undefined
+  onArchiveAndCleanWorktree: () => void
+}): ReactNode {
+  const activeProjectId = activeTerminalProjectId
+  const activeUi = activeProjectId ? workspaceTerminals.uiByProject[activeProjectId] : undefined
+  const activeTerminalVisible = Boolean(
+    activeProjectId &&
+    !props.settingsPage &&
+    !creatingProject &&
+    !props.projectDefaultsView &&
+    !props.nativePresentationSuspended &&
+    activeUi?.open,
+  )
+  const activeTerminalMaximized = Boolean(activeTerminalVisible && activeUi?.maximized)
+  const mountedProjectIds = useMemo(() => {
+    if (!activeProjectId) return []
+    if (!terminalProjects.some((project) => project.id === activeProjectId)) return []
+    const shouldMount =
+      Boolean(workspaceTerminals.uiByProject[activeProjectId]?.open) ||
+      (workspaceTerminals.terminalsByProject[activeProjectId]?.length ?? 0) > 0
+    return shouldMount ? [activeProjectId] : []
+  }, [
+    activeProjectId,
+    terminalProjects,
+    workspaceTerminals.uiByProject,
+    workspaceTerminals.terminalsByProject,
+  ])
+
+  const activeTerminalOpenRef = useRef(activeTerminalVisible)
+  useLayoutEffect(() => {
+    activeTerminalOpenRef.current = activeTerminalVisible
+  }, [activeTerminalVisible])
+  const handleFocusTerminal = useCallback(
+    (terminalId: string) => {
+      if (!activeProjectId) return
+      workspaceTerminals.selectTerminalTab(activeProjectId, terminalId)
+      if (!activeTerminalOpenRef.current) {
+        void workspaceTerminals.openProjectTerminal(activeProjectId)
+      } else {
+        window.requestAnimationFrame(() => {
+          focusTerminalView(terminalId)
+        })
+      }
+    },
+    [activeProjectId, workspaceTerminals],
+  )
+  const activeProjectTerminals =
+    selectedSession && activeProjectId && selectedSession.projectId === activeProjectId
+      ? workspaceTerminals.terminalsByProject[activeProjectId]
+      : undefined
+
+  return (
+    <div ref={terminalHostContainerRef} className="flex h-full min-h-0 flex-col overflow-hidden">
+      <div
+        className="pact-center-sheet-frame flex-1 min-h-0"
+        hidden={activeTerminalMaximized}
+        inert={activeTerminalMaximized || undefined}
+      >
+        <div className="workspace-sheet pact-workspace-chat-sheet flex h-full min-h-0 flex-col overflow-hidden">
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <MemoizedWorkspaceContent
+              props={props}
+              selectedSession={selectedSession}
+              creatingProject={creatingProject}
+              activeProject={activeProject}
+              isChangesActive={isChangesActive}
+              terminalMaximized={activeTerminalMaximized}
+              onRegisterShowCurrentPlan={onRegisterShowCurrentPlan}
+              onRegisterCanAttachTerminal={onRegisterCanAttachTerminal}
+              onRegisterSpecialistInteractions={onRegisterSpecialistInteractions}
+              sharedRenderWorkspaceChanges={sharedRenderWorkspaceChanges}
+              projectTerminals={activeProjectTerminals}
+              onFocusTerminal={activeProjectId ? handleFocusTerminal : undefined}
+              onRequestRestoreCheckpoint={onRequestRestoreCheckpoint}
+              onUndoWorkspaceChanges={onUndoWorkspaceChanges}
+              onUndoWorkspaceFile={onUndoWorkspaceFile}
+              planPane={planPane}
+              selectedSpecialistRunId={selectedSpecialistRunId}
+              onSelectSpecialistRun={onSelectSpecialistRun}
+              selectedLinkedActionId={selectedLinkedActionId}
+              onInspectLinkedWorktree={onInspectLinkedWorktree}
+              worktreeDelivery={worktreeDelivery}
+              onArchiveAndCleanWorktree={onArchiveAndCleanWorktree}
+            />
+          </div>
+        </div>
+      </div>
+      {mountedProjectIds.map((projectId) => {
+        const list = workspaceTerminals.terminalsByProject[projectId] ?? []
+        const ui = workspaceTerminals.uiByProject[projectId] ?? {
+          open: false,
+          maximized: false,
+          height: 248,
+        }
+        const isCurrentProject =
+          activeProjectId === projectId &&
+          !props.settingsPage &&
+          !creatingProject &&
+          !props.projectDefaultsView &&
+          !props.nativePresentationSuspended
+        const activeTerminalForProject =
+          list.find((item) => item.id === ui.activeTerminalId) ?? list[0]
+        const pendingForProject =
+          workspaceTerminals.pendingClose &&
+          list.some((item) => item.id === workspaceTerminals.pendingClose?.terminalId)
+            ? workspaceTerminals.pendingClose
+            : undefined
+        const canRunScripts = isCurrentProject && !terminalReadOnly && Boolean(onRunProjectScript)
+        const currentSession =
+          selectedSession?.projectId === projectId ? selectedSession : undefined
+        const canFixTerminal = Boolean(isCurrentProject && onFixTerminalError && currentSession)
+        return (
+          <TerminalPanel
+            key={projectId}
+            projectId={projectId}
+            active={isCurrentProject}
+            platform={props.platform}
+            workspaceContainerRef={terminalHostContainerRef}
+            terminals={list}
+            uiState={ui}
+            busy={Boolean(workspaceTerminals.busyByProject[projectId])}
+            error={workspaceTerminals.errorByProject[projectId]}
+            inputError={
+              activeTerminalForProject
+                ? workspaceTerminals.inputErrorByTerminal[activeTerminalForProject.id]
+                : undefined
+            }
+            pendingClose={pendingForProject}
+            onSelectTab={(terminalId) =>
+              workspaceTerminals.selectTerminalTab(projectId, terminalId)
+            }
+            activeWorktreeBranch={
+              isCurrentProject ? currentSession?.worktree?.branchName : undefined
+            }
+            onCreateTab={() =>
+              void workspaceTerminals.createTab(projectId, {
+                sessionId: currentSession?.id,
+                target: 'session_workspace',
+              })
+            }
+            onCreateMainTab={() =>
+              void workspaceTerminals.createTab(projectId, { target: 'main_directory' })
+            }
+            onRequestCloseTab={(terminalId) =>
+              void workspaceTerminals.requestCloseTab(projectId, terminalId)
+            }
+            onConfirmCloseTab={() => void workspaceTerminals.confirmPendingClose()}
+            onCancelCloseTab={() => workspaceTerminals.cancelPendingClose()}
+            onToggleMaximize={() =>
+              workspaceTerminals.setProjectMaximized(projectId, !ui.maximized)
+            }
+            onCollapse={() => {
+              workspaceTerminals.collapseProjectTerminal(projectId)
+              restoreFocusAfterTerminalCollapse()
+            }}
+            onHeightChange={(height) => workspaceTerminals.setProjectHeight(projectId, height)}
+            onInputError={(terminalId, message) =>
+              workspaceTerminals.setTerminalInputError(terminalId, message)
+            }
+            onManualInput={(terminalId) => workspaceTerminals.clearTerminalScriptRun(terminalId)}
+            nativePresentationSuspended={props.nativePresentationSuspended}
+            scripts={canRunScripts ? projectScripts.scripts : undefined}
+            primaryScript={canRunScripts ? projectScripts.primaryScript : undefined}
+            runningScriptId={canRunScripts ? projectScripts.runningScriptId : undefined}
+            onRunScript={isCurrentProject && !terminalReadOnly ? onRunProjectScript : undefined}
+            onOpenManageScripts={
+              isCurrentProject && !terminalReadOnly && onOpenManageScripts
+                ? () => onOpenManageScripts(projectId)
+                : undefined
+            }
+            activeScriptRun={
+              activeTerminalForProject
+                ? workspaceTerminals.scriptRunsByTerminal[activeTerminalForProject.id]
+                : undefined
+            }
+            onFixError={canFixTerminal ? onFixTerminalError : undefined}
+            onAttachContext={
+              canFixTerminal && onFixTerminalError
+                ? (terminal) => onFixTerminalError(terminal)
+                : undefined
+            }
+            fixingError={Boolean(fixingErrorTerminalId)}
+            readOnly={terminalReadOnly}
+            remoteScopeKey={remoteTerminalScopeKey}
+            onRemoteSummaryUpdated={
+              remoteTerminalScopeKey
+                ? (summary) => workspaceTerminals.updateRemoteTerminalSummary(summary)
+                : undefined
+            }
+            onRemotePermissionDenied={onRemoteTerminalPermissionDenied}
+            onTakeOverControl={(terminalId) =>
+              void workspaceTerminals.claimControl(projectId, terminalId)
+            }
+            takingOverControl={Boolean(
+              activeTerminalForProject &&
+              workspaceTerminals.claimingTerminalId === activeTerminalForProject.id,
+            )}
+          />
+        )
+      })}
+    </div>
+  )
+}

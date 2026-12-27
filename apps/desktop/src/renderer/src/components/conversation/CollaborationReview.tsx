@@ -22,6 +22,7 @@ import type { ProjectFileTarget } from './MessageMarkdown'
 import type { MessageTextSelection } from './MessageSelectionSurface'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { formatLocalizedError, isRemoteConnectionFailure } from '../../rpc-result'
 import { CollaborationDocumentView } from './CollaborationDocumentView'
 import {
   formatReviewRepairScopeLabel,
@@ -68,6 +69,7 @@ export const CollaborationReview = memo(function CollaborationReview({
   commentingDisabled = false,
   findingsRefreshKey,
   collaborationRevision,
+  recoveryGeneration = 0,
 }: {
   session: CollaborationSession
   run: AgentRun
@@ -91,12 +93,15 @@ export const CollaborationReview = memo(function CollaborationReview({
   commentingDisabled?: boolean | undefined
   findingsRefreshKey?: string | undefined
   collaborationRevision?: number | undefined
+  recoveryGeneration?: number | undefined
 }) {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const tRef = useRef(t)
+  const tKeyRef = useRef(tKey)
   useLayoutEffect(() => {
     tRef.current = t
-  }, [t])
+    tKeyRef.current = tKey
+  }, [t, tKey])
   const verdictLabel = {
     accepted: t('conversation.collab.verdict.accepted'),
     changes_requested: t('conversation.collab.verdict.changes_requested'),
@@ -114,7 +119,7 @@ export const CollaborationReview = memo(function CollaborationReview({
   }
   const running = ['starting', 'running', 'recovering'].includes(run.status)
   const historical = run.id !== latestRunId
-  const reportVersion = `${run.updatedAt}:${session.settingsRevision}:${collaborationRevision ?? ''}:${run.workspaceChanges?.revision ?? ''}:${run.workspaceChanges?.state ?? ''}:${refresh}`
+  const reportVersion = `${run.updatedAt}:${session.settingsRevision}:${collaborationRevision ?? ''}:${run.workspaceChanges?.revision ?? ''}:${run.workspaceChanges?.state ?? ''}:${refresh}:${recoveryGeneration}`
   const revealKey =
     revealReport?.runId === run.id
       ? `${revealReportRequestId ?? ''}:${revealReportOffset ?? ''}`
@@ -145,7 +150,19 @@ export const CollaborationReview = memo(function CollaborationReview({
           setView(response.value.view)
           setLoadedAt(reportVersion)
           setReadError('')
-        } else if (!response.ok) setReadError(response.error.message)
+        } else if (!response.ok) {
+          if (isRemoteConnectionFailure(response.error)) {
+            setReadError('')
+          } else {
+            setReadError(
+              formatLocalizedError(
+                response.error,
+                tKeyRef.current,
+                tRef.current('conversation.collab.result_load_failed'),
+              ),
+            )
+          }
+        }
         return undefined
       })
       .catch(() => {
@@ -332,10 +349,10 @@ export const CollaborationReview = memo(function CollaborationReview({
           canSelect={canSelectFindings}
           refreshKey={
             findingsRefreshKey
-              ? refresh > 0
-                ? `${findingsRefreshKey}:${refresh}`
+              ? refresh > 0 || recoveryGeneration > 0
+                ? `${findingsRefreshKey}:${refresh}:${recoveryGeneration}`
                 : findingsRefreshKey
-              : `${latestRunId ?? ''}:${task.revision}:${refresh}`
+              : `${latestRunId ?? ''}:${task.revision}:${refresh}:${recoveryGeneration}`
           }
           expectedTotalCount={findingsSummary.totalCount}
           selection={reviewRepairSelection}

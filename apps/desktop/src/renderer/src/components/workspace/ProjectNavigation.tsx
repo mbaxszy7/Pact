@@ -284,8 +284,7 @@ export function ProjectNavigation({
     try {
       await navigator.clipboard.writeText(session.id)
       const message = t('nav.session_id_copied')
-      setNotice({ message, visible: !onCopyNotice })
-      onCopyNotice?.(message)
+      setNotice({ message, visible: false })
     } catch {
       const message = t('nav.session_id_copy_failed')
       setNotice({ message, visible: !onPinNotice })

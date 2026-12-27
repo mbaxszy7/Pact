@@ -393,7 +393,7 @@ function SingleActivityRow({
   const hasDetail = isLoadedSkillActivity ? false : Boolean(oversized || activity.detail?.trim())
   const [detailOpen, setDetailOpen] = useState(
     !isLoadedSkillActivity &&
-      (isFailed || Boolean(oversized) || (autoExpandReasoning && isReasoning)),
+      ((!isFailed && Boolean(oversized)) || (autoExpandReasoning && isReasoning)),
   )
   const detailId = useId()
   const displayTitle = localizeActivityTitle(activity, t)
@@ -525,6 +525,12 @@ function SingleActivityRow({
   )
 }
 
+export interface MildLoopBreakerInline {
+  readonly text: string
+  readonly onDismiss: () => void
+  readonly disabled?: boolean | undefined
+}
+
 export interface LiveActivityBarProps {
   activities: readonly AgentActivity[]
   agentId?: RuntimeAgentId | undefined
@@ -541,6 +547,7 @@ export interface LiveActivityBarProps {
   onLoadMoreBody?: LoadMoreActivityBody | undefined
   onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
   fallbackLabel?: string | undefined
+  mildLoopBreaker?: MildLoopBreakerInline | undefined
 }
 
 /**
@@ -561,6 +568,7 @@ export function LiveActivityBar({
   onLoadMoreBody,
   onOpenSkillDocument,
   fallbackLabel,
+  mildLoopBreaker,
 }: LiveActivityBarProps): React.JSX.Element {
   const { t } = useI18n()
   const [contentMounted, setContentMounted] = useState(expanded)
@@ -611,7 +619,7 @@ export function LiveActivityBar({
       aria-label={t('conversation.work_log.live_aria')}
       className="mt-1.5 flex flex-col gap-1.5"
     >
-      <div className="relative flex items-center">
+      <div className="relative flex min-w-0 items-center gap-1.5">
         <LoaderCircle
           aria-hidden="true"
           className={`pointer-events-none relative z-10 session-activity-spin size-3.5 shrink-0 ${accentClass}`}
@@ -628,7 +636,7 @@ export function LiveActivityBar({
               if (next) setContentMounted(true)
               onToggleExpanded(next)
             }}
-            className="-ms-3.5 inline-flex min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-control py-0.5 pe-2 ps-5.5 text-left text-caption text-secondary transition-colors hover:bg-surface-muted/75 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+            className="-ms-5 inline-flex min-h-7 min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-control py-0.5 pe-2 ps-5.5 text-left text-caption text-secondary transition-colors hover:bg-surface-muted/75 hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           >
             <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
             {elapsed ? (
@@ -643,7 +651,7 @@ export function LiveActivityBar({
             />
           </button>
         ) : (
-          <output className="ms-2 inline-flex min-h-7 min-w-0 max-w-full items-center gap-2 py-0.5 text-caption text-secondary">
+          <output className="ms-0.5 inline-flex min-h-7 min-w-0 max-w-full items-center gap-2 py-0.5 text-caption text-secondary">
             <span className="min-w-0 truncate font-medium text-primary">{statusText}</span>
             {elapsed ? (
               <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-tertiary">
@@ -652,6 +660,33 @@ export function LiveActivityBar({
             ) : null}
           </output>
         )}
+        {mildLoopBreaker ? (
+          <div
+            data-pact-loop-breaker="warning"
+            data-pact-loop-breaker-tier="mild"
+            className="inline-flex min-w-0 shrink items-center gap-1 text-caption text-tertiary"
+          >
+            <span aria-hidden="true">·</span>
+            <output
+              aria-live="polite"
+              className="min-w-0 truncate tabular-nums text-secondary"
+              title={mildLoopBreaker.text}
+            >
+              {mildLoopBreaker.text}
+            </output>
+            <button
+              type="button"
+              data-pact-breaker-ignore
+              aria-label={t('conversation.breaker.ignore_aria')}
+              title={t('conversation.breaker.ignore_aria')}
+              disabled={mildLoopBreaker.disabled}
+              onClick={mildLoopBreaker.onDismiss}
+              className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-control text-tertiary transition-colors hover:bg-surface-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-45"
+            >
+              <X aria-hidden="true" className="size-3" strokeWidth={1.85} />
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {canExpand ? (

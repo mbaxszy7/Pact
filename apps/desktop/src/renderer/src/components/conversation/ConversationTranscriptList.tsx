@@ -25,6 +25,7 @@ import {
   type WorkspaceChangeSet,
 } from '@pact/contracts'
 
+import type { MildLoopBreakerInline } from './AgentActivityList'
 import type { PlanTextSelection, ReportTextSelection } from './CollaborationReview'
 import type { ConversationViewProjection } from './conversation-window'
 import type { ProjectFileTarget } from './MessageMarkdown'
@@ -35,6 +36,7 @@ import type { ConversationHistoryControls } from './useConversation'
 import type { ConversationMessageNavigation } from './useConversationPlanPreview'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { isRemoteConnectionFailure } from '../../rpc-result'
 import { ScrollArea } from '../ui/ScrollArea'
 import {
   buildTurnFooterPlacements,
@@ -67,8 +69,9 @@ export interface ConversationTranscriptListProps {
   readonly archived?: boolean | undefined
   readonly isSideChat: boolean
   readonly workflowRestartPaused: boolean
-  readonly isRemoteSchemaMismatch: boolean
+  readonly remoteReadFailureKind?: 'incompatible' | 'invalid_response' | undefined
   readonly remoteHostName?: string | undefined
+  readonly recoveryGeneration?: number | undefined
   readonly sideChatSettingsState?: 'loading' | 'error' | undefined
   readonly primaryName: string
   readonly session: CollaborationSession
@@ -91,7 +94,6 @@ export interface ConversationTranscriptListProps {
   readonly sending: boolean
   readonly stopping: boolean
   readonly canFork: boolean
-  readonly error?: string | undefined
   readonly messageNavigation?: ConversationMessageNavigation | undefined
   readonly dismissedNavigation?: ConversationMessageNavigation | undefined
   readonly dismissCommentNavigation: () => void
@@ -141,6 +143,8 @@ export interface ConversationTranscriptListProps {
   readonly draftComments: readonly AnchoredComment[]
   readonly activeDockVisible?: boolean | undefined
   readonly findingsRefreshKey?: string | undefined
+  readonly mildLoopBreaker?: MildLoopBreakerInline | undefined
+  readonly onActiveRunRowMountedChange?: ((mounted: boolean) => void) | undefined
 }
 
 interface TranscriptVirtualRowItemProps extends EditorialMessageItemProps {
@@ -200,8 +204,9 @@ export function ConversationTranscriptList({
   archived,
   isSideChat,
   workflowRestartPaused,
-  isRemoteSchemaMismatch,
+  remoteReadFailureKind,
   remoteHostName,
+  recoveryGeneration = 0,
   sideChatSettingsState,
   primaryName,
   session,
@@ -224,7 +229,6 @@ export function ConversationTranscriptList({
   sending,
   stopping,
   canFork,
-  error,
   messageNavigation,
   dismissedNavigation,
   dismissCommentNavigation,
@@ -251,6 +255,7 @@ export function ConversationTranscriptList({
   onRetryResumeDelegation,
   selectedLinkedActionId,
   onInspectLinkedWorktree,
+  onActiveRunRowMountedChange,
   onOpenSideChat,
   onOpenSession,
   resolveSideChatTitle,
@@ -264,8 +269,9 @@ export function ConversationTranscriptList({
   draftComments,
   activeDockVisible,
   findingsRefreshKey,
+  mildLoopBreaker,
 }: ConversationTranscriptListProps): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
 
   const [turnHoverState, setTurnHoverState] = useState<{
     sessionId: string
@@ -417,6 +423,26 @@ export function ConversationTranscriptList({
     [rows, runsById],
   )
 
+  const activeRunRowMounted = Boolean(
+    activeRun &&
+    virtualRows.some((virtualRow) => {
+      const row = rows[virtualRow.index]
+      if (!row) return false
+      if (!row.message) {
+        return !row.postSteerTailRun && row.run?.id === activeRun.id
+      }
+      return (
+        row.message.role === 'assistant' &&
+        !row.message.segmentFrozen &&
+        row.message.runId === activeRun.id &&
+        activityOwnerMessageByRun.get(activeRun.id) === row.message.id
+      )
+    }),
+  )
+  useEffect(() => {
+    onActiveRunRowMountedChange?.(activeRunRowMounted)
+  }, [activeRunRowMounted, onActiveRunRowMountedChange])
+
   const showFloatingJumpLatest = hasNewerHistory
   const showFloatingScrollBottom = !hasNewerHistory && scrolledAwayFromBottom && rows.length > 0
   const totalVirtualSize = virtualizer.getTotalSize()
@@ -427,6 +453,22 @@ export function ConversationTranscriptList({
     0,
     totalVirtualSize - ((lastVirtualRow?.end ?? listOffset) - listOffset),
   )
+
+  const pageErrorSuppressedByRemote = Boolean(
+    history.pageErrorRemoteFailure &&
+    isRemoteConnectionFailure({ remoteFailure: history.pageErrorRemoteFailure }),
+  )
+  const readErrorSuppressedByRemote = Boolean(
+    history.readErrorRemoteFailure &&
+    isRemoteConnectionFailure({ remoteFailure: history.readErrorRemoteFailure }),
+  )
+  const visiblePageError = pageErrorSuppressedByRemote
+    ? undefined
+    : history.pageErrorKey
+      ? (tKey(history.pageErrorKey) ?? history.pageError)
+      : history.pageError
+  const visibleReadError = readErrorSuppressedByRemote ? undefined : history.readError
+  const isRemoteReadMismatch = Boolean(remoteReadFailureKind)
 
   return (
     <>
@@ -481,12 +523,12 @@ export function ConversationTranscriptList({
                     ? t('conversation.transcript.scroll_newer')
                     : t('conversation.transcript.beginning')}
             </output>
-            {history.pageError && !hasNewerHistory ? (
+            {visiblePageError && !hasNewerHistory ? (
               <div
                 className="mb-group flex items-center justify-center gap-2 text-caption text-danger"
                 role="alert"
               >
-                <span>{history.pageError}</span>
+                <span>{visiblePageError}</span>
                 <button
                   className="cursor-pointer font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus"
                   type="button"
@@ -685,6 +727,8 @@ export function ConversationTranscriptList({
                         draftComments={draftComments}
                         activeDockVisible={activeDockVisible}
                         findingsRefreshKey={findingsRefreshKey}
+                        recoveryGeneration={recoveryGeneration}
+                        mildLoopBreaker={mildLoopBreaker}
                       />
                     </Fragment>
                   )
@@ -697,11 +741,11 @@ export function ConversationTranscriptList({
               </ol>
             ) : (
               <ConversationTranscriptEmptyState
-                isRemoteSchemaMismatch={isRemoteSchemaMismatch}
+                remoteReadFailureKind={remoteReadFailureKind}
                 remoteHostName={remoteHostName}
                 hasSnapshot={Boolean(snapshot)}
                 showSlowLoading={transcriptHandoff.showSlowLoading}
-                hasReadError={Boolean(history.readError)}
+                hasReadError={Boolean(visibleReadError)}
                 loading={loading}
                 emptyStateClass={transcriptHandoff.emptyStateClass}
                 isSideChat={isSideChat}
@@ -715,12 +759,12 @@ export function ConversationTranscriptList({
               <NativeForkRecovery operation={snapshot.forkOperation} />
             ) : null}
 
-            {hasNewerHistory && history.pageError ? (
+            {hasNewerHistory && visiblePageError ? (
               <div
                 className="mt-group flex items-center justify-center gap-2 text-caption text-danger"
                 role="alert"
               >
-                <span>{history.pageError}</span>
+                <span>{visiblePageError}</span>
                 <button
                   className="cursor-pointer font-medium text-primary hover:underline focus-visible:outline-2 focus-visible:outline-focus"
                   type="button"
@@ -731,19 +775,23 @@ export function ConversationTranscriptList({
               </div>
             ) : null}
 
-            {history.readError && !(isRemoteSchemaMismatch && rows.length === 0) ? (
+            {visibleReadError && !(isRemoteReadMismatch && rows.length === 0) ? (
               <p
                 className={`mt-group flex items-center gap-2 text-caption ${
-                  isRemoteSchemaMismatch ? 'text-status-warning-foreground' : 'text-danger'
+                  isRemoteReadMismatch ? 'text-status-warning-foreground' : 'text-danger'
                 }`}
                 role="alert"
               >
                 <span>
-                  {isRemoteSchemaMismatch
+                  {remoteReadFailureKind === 'invalid_response'
                     ? remoteHostName
-                      ? t('conversation.remote.version_mismatch_title', { host: remoteHostName })
-                      : t('conversation.remote.version_mismatch_title_generic')
-                    : history.readError}
+                      ? t('conversation.remote.invalid_response_title', { host: remoteHostName })
+                      : t('conversation.remote.invalid_response_title_generic')
+                    : remoteReadFailureKind === 'incompatible'
+                      ? remoteHostName
+                        ? t('conversation.remote.version_mismatch_title', { host: remoteHostName })
+                        : t('conversation.remote.version_mismatch_title_generic')
+                      : visibleReadError}
                 </span>
                 <button
                   className="min-h-8 cursor-pointer font-medium hover:underline disabled:opacity-50"
@@ -754,11 +802,6 @@ export function ConversationTranscriptList({
                 >
                   {t('side_chats.retry')}
                 </button>
-              </p>
-            ) : null}
-            {error ? (
-              <p className="mt-group text-caption text-danger" role="alert">
-                {error}
               </p>
             ) : null}
           </div>

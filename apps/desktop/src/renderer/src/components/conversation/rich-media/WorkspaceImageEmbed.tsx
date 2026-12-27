@@ -60,7 +60,12 @@ export type WorkspaceImageReadOutcome =
       byteLength?: number | undefined
       version: number
     }
-  | { ok: false; errorMessage?: string | undefined; disconnected?: boolean | undefined }
+  | {
+      ok: false
+      errorMessage?: string | undefined
+      errorKey?: string | undefined
+      disconnected?: boolean | undefined
+    }
 
 type CacheLifecycleEvent = 'evicted' | 'expired' | 'remote-disconnected'
 export type RemoteMediaLifecyclePhase = 'disconnected' | 'reconnected'
@@ -526,13 +531,21 @@ function subscribeWorkspaceImageRead(
           }
           const contentBytes = utf8ByteLength(fileResult.value.content)
           if (!isRichPayloadWithinBudget(fileResult.value.content, contentBytes)) {
-            return { ok: false, errorMessage: 'SVG exceeds the 1 MiB preview limit.' }
+            return {
+              ok: false,
+              errorKey: 'file.image.svg_too_large',
+              errorMessage: 'SVG exceeds the 1 MiB preview limit.',
+            }
           }
           const sanitized = sanitizeSvgDocument(fileResult.value.content, {
             theme: readCurrentDocumentTheme(),
           })
           if (!sanitized) {
-            return { ok: false, errorMessage: 'This SVG file cannot be rendered safely.' }
+            return {
+              ok: false,
+              errorKey: 'file.image.svg_unsafe',
+              errorMessage: 'This SVG file cannot be rendered safely.',
+            }
           }
           const resolvedPath = fileResult.value.absolutePath || fileResult.value.relativePath
           const payload = {
@@ -549,7 +562,11 @@ function subscribeWorkspaceImageRead(
           ) {
             const admitted = writeCachedImage(cacheKey, payload)
             if (!admitted) {
-              return { ok: false, errorMessage: 'Preview memory budget reached.' }
+              return {
+                ok: false,
+                errorKey: 'file.image.preview_memory_budget',
+                errorMessage: 'Preview memory budget reached.',
+              }
             }
           }
           return { ok: true, ...payload }
@@ -600,7 +617,11 @@ function subscribeWorkspaceImageRead(
         ) {
           const admitted = writeCachedImage(cacheKey, payload)
           if (!admitted) {
-            return { ok: false, errorMessage: 'Preview memory budget reached.' }
+            return {
+              ok: false,
+              errorKey: 'file.image.preview_memory_budget',
+              errorMessage: 'Preview memory budget reached.',
+            }
           }
         }
         return { ok: true, ...payload }
@@ -673,7 +694,7 @@ export function WorkspaceImageEmbed({
   src?: string | undefined
   alt?: string | undefined
 }): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const { sessionId, cacheScope, cacheVersion, rootScope, onOpenLocalImage, onOpenProjectFile } =
     useRichPreviewContext()
   const rawSrc = (src ?? '').trim()
@@ -707,7 +728,12 @@ export function WorkspaceImageEmbed({
 
   // Component state holds ONLY lightweight metadata & lifecycle status — NEVER `src` payload strings.
   const [embedState, setEmbedState] = useState<
-    | { key: string; status: 'error'; errorMessage?: string | undefined }
+    | {
+        key: string
+        status: 'error'
+        errorMessage?: string | undefined
+        errorKey?: string | undefined
+      }
     | {
         key: string
         status: 'evicted'
@@ -904,7 +930,12 @@ export function WorkspaceImageEmbed({
             })
             return
           }
-          setEmbedState({ key: requestKey, status: 'error', errorMessage: outcome.errorMessage })
+          setEmbedState({
+            key: requestKey,
+            status: 'error',
+            errorMessage: outcome.errorMessage,
+            errorKey: outcome.errorKey,
+          })
           return
         }
         setEmbedState({
@@ -963,7 +994,9 @@ export function WorkspaceImageEmbed({
     const canRetry = isLocal && Boolean(sessionId) && canReadBridge && isErrorForRequest
     const errorDetail =
       embedState !== undefined && embedState.key === requestKey && embedState.status === 'error'
-        ? embedState.errorMessage
+        ? embedState.errorKey
+          ? (tKey(embedState.errorKey) ?? embedState.errorMessage)
+          : embedState.errorMessage
         : undefined
     const label = alt?.trim() || basenameOf(rawSrc) || t('message.preview.image_unavailable')
     return (

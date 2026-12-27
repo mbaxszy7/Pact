@@ -36,7 +36,6 @@ import {
   BUILTIN_ADVISOR_DEFAULT_NAME,
   isConfirmedUnstartedRunFields,
   isConversationBackgroundReport,
-  isLeadProgressEligible,
   LEAD_ROLE_ID,
   resolveActiveRoles,
   resolveRoleById,
@@ -50,20 +49,23 @@ import type { SkillDocumentTarget } from './SkillDocumentPanel'
 import type { ConversationHistoryControls } from './useConversation'
 
 import { useI18n } from '../../i18n/LocaleProvider'
-import { AgentActivityList, LiveActivityBar } from './AgentActivityList'
+import { AgentActivityList, LiveActivityBar, type MildLoopBreakerInline } from './AgentActivityList'
 import {
   CollaborationReview,
   type PlanTextSelection,
   type ReportTextSelection,
 } from './CollaborationReview'
 import {
+  archivedLeadProgressSteps,
   canStopSpecialistIndividually,
   formatMessageDateTime,
   formatMessageTime,
   hasVisibleChanges,
   isDelegatedSpecialistMessage as checkDelegatedSpecialistMessage,
   isMessageForkEligible,
+  isUserStoppedRun,
   localizeBuiltinAdvisorName,
+  resolveRunSegmentOutcome,
   resolveSessionRoleLabel,
   speakerCrestClasses,
   speakerForegroundClass,
@@ -193,6 +195,8 @@ export interface EditorialMessageItemProps {
   draftComments?: readonly AnchoredComment[] | undefined
   activeDockVisible?: boolean | undefined
   findingsRefreshKey?: string | undefined
+  recoveryGeneration?: number | undefined
+  mildLoopBreaker?: MildLoopBreakerInline | undefined
 }
 
 function resolveDirectRoleCrestLabel(
@@ -352,6 +356,8 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
   draftComments,
   activeDockVisible = false,
   findingsRefreshKey,
+  recoveryGeneration = 0,
+  mildLoopBreaker,
 }: EditorialMessageItemProps): React.JSX.Element | null {
   const renderWorkspaceChanges = archived ? () => <></> : renderLiveWorkspaceChanges
   const onAskInSideChat = archived ? undefined : enabledOnAskInSideChat
@@ -506,18 +512,19 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
     const segOrd = tailRun.steerSummary?.activeSegmentOrdinal ?? 1
     const tailActivities = activitiesBySegment.get(activitySegmentKey(tailRun.id, segOrd)) ?? []
     const tailSummary = tailRun.steerSummary?.workLogSummary
-    const isStopped =
-      tailRun.status === 'interrupted' &&
-      (tailRun.failureKind === 'user_stopped' || tailRun.nativeOutcome === 'interrupted')
+    const hasTailWorkLog = Boolean(tailSummary || tailActivities.length > 0)
+    const isStopped = isUserStoppedRun(tailRun)
     const isInterruptedOrFailed = tailRun.status === 'interrupted' || tailRun.status === 'failed'
     const tailOutcome: 'completed' | 'stopped' | 'interrupted' = isStopped
       ? 'stopped'
       : isInterruptedOrFailed
         ? 'interrupted'
         : 'completed'
+    // When RunWorkLog already displays the Stopped status, skip the duplicate stopped card below it.
+    const showSteerTailStatus = isInterruptedOrFailed && !(isStopped && hasTailWorkLog)
     const tailBody = (
       <>
-        {tailSummary || tailActivities.length > 0 ? (
+        {hasTailWorkLog ? (
           <RunWorkLog
             runId={tailRun.id}
             segmentOrdinal={segOrd}
@@ -531,7 +538,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
             onOpenSkillDocument={onOpenSkillDocument}
           />
         ) : null}
-        {isInterruptedOrFailed ? (
+        {showSteerTailStatus ? (
           <div
             data-pact-steer-tail-status={isStopped ? 'stopped' : 'interrupted'}
             className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-caption ${
@@ -643,6 +650,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
             commentingDisabled={recoveryLocked || inputTakeover}
             findingsRefreshKey={findingsRefreshKey}
             collaborationRevision={snapshot?.collaborationRevision}
+            recoveryGeneration={recoveryGeneration}
           />
         ) : null}
         {turnFooterElement}
@@ -805,6 +813,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                 <RunWorkLog
                   runId={placeholderRun.id}
                   segmentOrdinal={placeholderSegmentOrdinal}
+                  segmentOutcome={resolveRunSegmentOutcome(placeholderRun)}
                   summary={placeholderRun.steerSummary?.workLogSummary}
                   startedAt={
                     placeholderRun.steerSummary?.workLogSummary?.startedAt ??
@@ -820,12 +829,23 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                 />
               ) : null}
 
+              {!runActive &&
+              !placeholderRun.steerSummary?.workLogSummary &&
+              placeholderActivities.length === 0 &&
+              !placeholderProgressSteps?.length &&
+              placeholderControlActions.length === 0 &&
+              placeholderSkillProposals.length === 0 &&
+              !placeholderRun.collaboration &&
+              !placeholderRun.workspaceChanges &&
+              history.loadingActivityKey !==
+                activitySegmentKey(placeholderRun.id, placeholderSegmentOrdinal) &&
+              history.activityError?.key !==
+                activitySegmentKey(placeholderRun.id, placeholderSegmentOrdinal) ? (
+                <HistoricalRunOutcomeLine run={placeholderRun} />
+              ) : null}
+
               {placeholderControlActions.length > 0 ? (
                 <div className={suppressLeadHeader && runActive ? '' : 'mt-2'}>
-                  {null}
-                  {null}
-                  {null}
-                  {null}
                   <SessionControlReceiptList
                     actions={placeholderControlActions}
                     selectedActionId={selectedLinkedActionId}
@@ -856,6 +876,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                 fallbackLabel={
                   placeholderRun.preparing ? t('conversation.run.preparing') : undefined
                 }
+                mildLoopBreaker={placeholderRun.id === activeRun?.id ? mildLoopBreaker : undefined}
                 progressSteps={placeholderProgressSteps}
                 history={history}
                 onRead={onBeginDetailRead}
@@ -890,6 +911,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
             commentingDisabled={recoveryLocked || inputTakeover}
             findingsRefreshKey={findingsRefreshKey}
             collaborationRevision={snapshot?.collaborationRevision}
+            recoveryGeneration={recoveryGeneration}
           />
         ) : null}
         {turnFooterElement}
@@ -988,28 +1010,56 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
 
     const nativeRebuildMatch = /^(.+) native session rebuilt$/u.exec(message.content)
     const plainRestoreMatch = /^Restored (\d+) files?( & forked)?$/u.exec(message.content)
+    const worktreeExitFailedPrefix = 'Pact could not switch back to Main. '
+    const worktreeEnterFailedPrefix = 'Pact could not switch to the worktree. '
+    const worktreeManualContinueText =
+      'Worktree switch completed. Automatic continuation was unavailable. Send a message to continue.'
     const nativeRebuild = Boolean(nativeRebuildMatch)
     const systemText = nativeRebuildMatch
-      ? t('conversation.system.native_rebuilt', { agent: nativeRebuildMatch[1]! })
-      : plainRestoreMatch
-        ? plainRestoreMatch[2]
-          ? t('conversation.system.restored_files_forked', { count: Number(plainRestoreMatch[1]!) })
-          : t('conversation.system.restored_files', { count: Number(plainRestoreMatch[1]!) })
-        : message.content
+      ? t('conversation.system.context_carryover')
+      : message.content.startsWith(worktreeExitFailedPrefix)
+        ? t('conversation.system.worktree_exit_failed', {
+            detail: message.content.slice(worktreeExitFailedPrefix.length),
+          })
+        : message.content.startsWith(worktreeEnterFailedPrefix)
+          ? t('conversation.system.worktree_enter_failed', {
+              detail: message.content.slice(worktreeEnterFailedPrefix.length),
+            })
+          : message.content === worktreeManualContinueText
+            ? t('conversation.system.worktree_switch_manual_continue')
+            : plainRestoreMatch
+              ? plainRestoreMatch[2]
+                ? t('conversation.system.restored_files_forked', {
+                    count: Number(plainRestoreMatch[1]!),
+                  })
+                : t('conversation.system.restored_files', { count: Number(plainRestoreMatch[1]!) })
+              : message.content
+    if (nativeRebuild) {
+      return (
+        <div
+          data-pact-message-id={message.id}
+          data-pact-carryover-divider
+          tabIndex={-1}
+          ref={(element) => onRegisterMessageElement(message.id, element)}
+          className="flex items-center gap-3 py-2 text-caption text-tertiary select-none"
+        >
+          <hr aria-hidden="true" className="h-px min-w-8 flex-1 border-0 bg-border" />
+          <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+            <RefreshCw aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.8} />
+            <span>{systemText}</span>
+          </span>
+          <hr aria-hidden="true" className="h-px min-w-8 flex-1 border-0 bg-border" />
+        </div>
+      )
+    }
     return (
       <div
         data-pact-message-id={message.id}
         tabIndex={-1}
         ref={(element) => onRegisterMessageElement(message.id, element)}
-        className={
-          nativeRebuild
-            ? 'flex items-center gap-3 py-1 text-caption text-tertiary'
-            : 'py-1 text-center text-caption text-tertiary'
-        }
+        className="py-1 text-center text-caption text-tertiary"
       >
-        {nativeRebuild ? <span aria-hidden="true" className="h-px flex-1 bg-border" /> : null}
         <span>{systemText}</span>
-        {nativeRebuild ? <span aria-hidden="true" className="h-px flex-1 bg-border" /> : null}
       </div>
     )
   }
@@ -1102,12 +1152,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
   )
   const segmentOutcome: 'completed' | 'stopped' | 'interrupted' = message.segmentFrozen
     ? 'completed'
-    : messageRun?.status === 'interrupted' &&
-        (messageRun.failureKind === 'user_stopped' || messageRun.nativeOutcome === 'interrupted')
-      ? 'stopped'
-      : messageRun?.status === 'failed' || messageRun?.status === 'interrupted'
-        ? 'interrupted'
-        : 'completed'
+    : resolveRunSegmentOutcome(messageRun)
   const pendingPeerAgentId =
     !activeRun &&
     !recoveryLocked &&
@@ -1135,8 +1180,14 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
       (history.loadingActivityKey === activeSegmentKey ||
         history.window?.activitySegments[activeSegmentKey]?.manual)),
   )
+  const canHostMildLoopBreaker = Boolean(
+    isLastAssistantInRun && activityRunId === activeRun?.id && mildLoopBreaker,
+  )
   const showLiveWorkLog = Boolean(
-    !isUser && runActive && activityRunId && (!hasVisibleAssistantProse || hasLiveWorkLogDetail),
+    !isUser &&
+    runActive &&
+    activityRunId &&
+    (!hasVisibleAssistantProse || hasLiveWorkLogDetail || canHostMildLoopBreaker),
   )
   const hasLiveBottomRow = Boolean(showLiveWorkLog || pendingPeerAgentId)
   const showUserSideChatBadge = Boolean(
@@ -1543,6 +1594,25 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
               />
             ) : null}
 
+            {!isUser &&
+            !runActive &&
+            !message.segmentFrozen &&
+            messageRun &&
+            !hasVisibleAssistantProse &&
+            !message.images?.length &&
+            !messageMeta?.hasComments &&
+            runSessionControlActions.length === 0 &&
+            !messageMeta?.workLogSummary &&
+            segmentActivities.length === 0 &&
+            !(ownsRunActivity && archivedLeadProgressSteps(messageRun, isSideChat)?.length) &&
+            !messageRun.collaboration &&
+            !messageRun.workspaceChanges &&
+            (!activeSegmentKey ||
+              (history.loadingActivityKey !== activeSegmentKey &&
+                history.activityError?.key !== activeSegmentKey)) ? (
+              <HistoricalRunOutcomeLine run={messageRun} />
+            ) : null}
+
             {isUser ||
             message.state !== 'streaming' ||
             hasVisibleAssistantProse ||
@@ -1683,6 +1753,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
               activities={segmentActivities}
               active
               fallbackLabel={messageRun?.preparing ? t('conversation.run.preparing') : undefined}
+              mildLoopBreaker={canHostMildLoopBreaker ? mildLoopBreaker : undefined}
               history={history}
               onRead={onBeginDetailRead}
               onOpenSkillDocument={onOpenSkillDocument}
@@ -1794,6 +1865,7 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
           commentingDisabled={recoveryLocked || inputTakeover}
           findingsRefreshKey={findingsRefreshKey}
           collaborationRevision={snapshot?.collaborationRevision}
+          recoveryGeneration={recoveryGeneration}
         />
       ) : null}
     </article>
@@ -2015,20 +2087,37 @@ function MessageResponseIndicator({
   )
 }
 
-function archivedLeadProgressSteps(
-  run: AgentRun | undefined,
-  isSideChat: boolean,
-): readonly RunProgressStep[] | undefined {
-  if (
-    !run ||
-    !isLeadProgressEligible({
-      roleId: run.roleId,
-      delegationId: run.delegationId,
-      isSideChat,
-    })
+function HistoricalRunOutcomeLine({ run }: { readonly run: AgentRun }): React.JSX.Element | null {
+  const { t } = useI18n()
+  let label: string | undefined
+  let outcomeKind: string | undefined
+  if (isUserStoppedRun(run)) {
+    label = t('conversation.run_outcome.stopped')
+    outcomeKind = 'stopped'
+  } else if (run.failureKind === 'context_limit') {
+    label = t('conversation.run_outcome.context_limit')
+    outcomeKind = 'context_limit'
+  } else if (run.status === 'failed' || run.status === 'interrupted') {
+    if (run.dispatchPhase === 'ended') {
+      label = t('conversation.run_outcome.reply_interrupted')
+      outcomeKind = 'reply_interrupted'
+    } else {
+      label = t('conversation.run_outcome.interrupted_before_completion')
+      outcomeKind = 'interrupted_before_completion'
+    }
+  } else if (run.status === 'completed') {
+    label = t('conversation.run_outcome.no_visible_output')
+    outcomeKind = 'no_visible_output'
+  }
+  if (!label) return null
+  return (
+    <p
+      data-pact-run-outcome={outcomeKind}
+      className="mt-1.5 text-caption leading-snug text-tertiary"
+    >
+      {label}
+    </p>
   )
-    return undefined
-  return run.progressSteps && run.progressSteps.length > 0 ? run.progressSteps : undefined
 }
 
 function RunWorkLog({
@@ -2041,6 +2130,7 @@ function RunWorkLog({
   activities,
   active,
   fallbackLabel,
+  mildLoopBreaker,
   progressSteps,
   history,
   onRead,
@@ -2055,15 +2145,21 @@ function RunWorkLog({
   activities: AgentActivity[]
   active: boolean
   fallbackLabel?: string | undefined
+  mildLoopBreaker?: MildLoopBreakerInline | undefined
   progressSteps?: readonly RunProgressStep[] | undefined
   history: ConversationHistoryControls
   onRead: () => void
   onOpenSkillDocument?: ((skill: SkillDocumentTarget) => void) | undefined
 }): React.JSX.Element | null {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
   const key = activitySegmentKey(runId, segmentOrdinal)
   const residentSegment = history.window?.activitySegments[key]
-  const detailError = history.activityError?.key === key ? history.activityError.message : undefined
+  const detailError =
+    history.activityError?.key === key
+      ? history.activityError.messageKey
+        ? (tKey(history.activityError.messageKey) ?? history.activityError.message)
+        : history.activityError.message
+      : undefined
   const truncated = Boolean(residentSegment?.truncated)
   const loading = history.loadingActivityKey === key
   const archivedProgressSteps =
@@ -2080,6 +2176,7 @@ function RunWorkLog({
         agentId={agentId}
         startedAt={startedAt ?? summary?.startedAt}
         fallbackLabel={fallbackLabel}
+        mildLoopBreaker={mildLoopBreaker}
         expanded={Boolean(residentSegment?.manual)}
         loading={loading}
         truncated={truncated}

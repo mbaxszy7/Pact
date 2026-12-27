@@ -457,12 +457,8 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     expect(container.querySelector('[data-pact-fanout-row="run-sec"]')?.textContent).toContain(
       'Blocked',
     )
-    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
-      'docs/trace-cache.log',
-    )
-    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
-      '+1 more',
-    )
+    // M3: ReadOnlyRepoChangedStrip removed from ParallelFanoutCard (moved to collapsed disclosure in SpecialistDetailPanel).
+    expect(container.querySelector('[data-pact-readonly-dirty-strip]')).toBeNull()
 
     fireEvent.click(getByText('Needs approval'))
     expect(onFocusPending).toHaveBeenCalledWith('run-triage')
@@ -534,9 +530,16 @@ describe('Phase 2 Parallel Fan-Out UI', () => {
     expect(container.textContent).toContain('Root cause confirmed in login redirect.')
     expect(container.textContent).not.toContain('<pact_outcome')
     expect(container.textContent).toContain('Partial')
-    expect(container.querySelector('[data-pact-readonly-dirty-strip]')?.textContent).toContain(
-      'tmp/out.log',
+    // M3: read-only dirty files strip is collapsed by default inside SpecialistDetailPanel and expands on click.
+    const dirtyStrip = container.querySelector('[data-pact-readonly-dirty-strip]')
+    expect(dirtyStrip?.textContent).toContain('1 workspace file changed during read-only review')
+    expect(dirtyStrip?.textContent).not.toContain('tmp/out.log')
+    const dirtyToggle = container.querySelector<HTMLButtonElement>(
+      '[data-pact-readonly-dirty-toggle]',
     )
+    expect(dirtyToggle).not.toBeNull()
+    fireEvent.click(dirtyToggle!)
+    expect(dirtyStrip?.textContent).toContain('tmp/out.log')
 
     const toggle = container.querySelector<HTMLButtonElement>('[data-pact-specialist-brief-toggle]')
     expect(toggle).not.toBeNull()

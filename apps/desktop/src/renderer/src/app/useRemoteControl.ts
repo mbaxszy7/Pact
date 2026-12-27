@@ -23,6 +23,7 @@ import type {
 } from '@pact/contracts'
 
 import { sessionWorkspaceQueryKeys } from '../query-client'
+import { isRemoteConnectionFailure } from '../rpc-result'
 import { clearRendererHostCaches } from './remote-host-scope'
 
 const MAX_REMOTE_CATALOG_PROJECTS = 64
@@ -418,6 +419,7 @@ export interface RemoteControlFlow {
   readonly remoteCatalog: RemoteHostCatalogSnapshot | undefined
   readonly remoteCatalogLoading: boolean
   readonly remoteCatalogError: string | undefined
+  readonly remoteCatalogErrorIsConnection: boolean
   readonly clearActionError: () => void
   readonly retry: () => void
   readonly saveRelay: (input: RemoteRelaySettingsInput) => Promise<boolean>
@@ -537,6 +539,7 @@ export function useRemoteControl(options?: {
   }, [])
   const [remoteCatalogLoading, setRemoteCatalogLoading] = useState(false)
   const [remoteCatalogError, setRemoteCatalogError] = useState<string | undefined>(undefined)
+  const [remoteCatalogErrorIsConnection, setRemoteCatalogErrorIsConnection] = useState(false)
   const lastHostKeyRef = useRef<string>('local')
   const nextLoadReqIdRef = useRef(0)
   const activeLoadRef = useRef<
@@ -803,6 +806,7 @@ export function useRemoteControl(options?: {
     activeLoadRef.current = load
     setRemoteCatalogLoading(true)
     setRemoteCatalogError(undefined)
+    setRemoteCatalogErrorIsConnection(false)
     try {
       const res = await window.pact.readRemoteHostCatalog({ deviceId: hostId })
       if (activeLoadRef.current?.reqId !== load.reqId) return undefined
@@ -839,6 +843,7 @@ export function useRemoteControl(options?: {
         return res.value
       }
       setRemoteCatalogError(res.error.message)
+      setRemoteCatalogErrorIsConnection(isRemoteConnectionFailure(res.error))
       activeLoadRef.current = undefined
       setRemoteCatalogLoading(false)
       return undefined
@@ -847,6 +852,7 @@ export function useRemoteControl(options?: {
       setRemoteCatalogError(
         error instanceof Error ? error.message : 'Failed to load remote host projects.',
       )
+      setRemoteCatalogErrorIsConnection(isRemoteConnectionFailure(error))
       activeLoadRef.current = undefined
       setRemoteCatalogLoading(false)
       return undefined
@@ -1330,6 +1336,7 @@ export function useRemoteControl(options?: {
     remoteCatalog,
     remoteCatalogLoading,
     remoteCatalogError,
+    remoteCatalogErrorIsConnection,
     clearActionError: () => setActionError(undefined),
     retry,
     saveRelay: (input) =>

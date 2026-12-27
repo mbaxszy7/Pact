@@ -9,6 +9,7 @@ import type {
   CommentAnchor,
   ConversationPage,
   RoleCapability,
+  RunProgressStep,
   RuntimeAgentId,
   SessionRole,
   SessionSettings,
@@ -29,6 +30,8 @@ import {
   fanoutTerminationReason,
   isCollaborationOpenMode,
   isConversationBackgroundReport,
+  isLeadProgressEligible,
+  isStopFailure,
   LEAD_ROLE_ID,
   parseComposerCommandPrefix,
   resolveActiveRoles,
@@ -1593,4 +1596,53 @@ export function formatLeadCancelLabel(
   return displayReason
     ? t('conversation.fanout.lead_cancelled_with_reason', { reason: displayReason })
     : t('conversation.fanout.lead_cancelled')
+}
+
+export function archivedLeadProgressSteps(
+  run: AgentRun | undefined,
+  isSideChat: boolean,
+): readonly RunProgressStep[] | undefined {
+  if (
+    !run ||
+    !isLeadProgressEligible({
+      roleId: run.roleId,
+      delegationId: run.delegationId,
+      isSideChat,
+    })
+  )
+    return undefined
+  return run.progressSteps && run.progressSteps.length > 0 ? run.progressSteps : undefined
+}
+
+export function isUserStoppedRun(run: AgentRun | undefined): boolean {
+  if (!run || run.status !== 'interrupted' || run.nativeOutcome === 'failed') return false
+  if (
+    !isStopFailure(run.failureKind) &&
+    !(!run.failureKind && run.nativeOutcome === 'interrupted')
+  ) {
+    return false
+  }
+  if (run.dispatchPhase === 'ended') {
+    return (
+      (run.nativeOutcome === 'interrupted' || run.nativeOutcome === 'completed') &&
+      (run.nativeEffectsState === 'settled' || run.nativeEffectsState === 'not_dispatched')
+    )
+  }
+  if (run.dispatchPhase === 'not_sent' || run.dispatchPhase === 'rejected') {
+    return (
+      !run.nativeEffectsState ||
+      run.nativeEffectsState === 'not_dispatched' ||
+      run.nativeEffectsState === 'settled'
+    )
+  }
+  return false
+}
+
+export function resolveRunSegmentOutcome(
+  run: AgentRun | undefined,
+): 'completed' | 'stopped' | 'interrupted' {
+  if (!run) return 'completed'
+  if (isUserStoppedRun(run)) return 'stopped'
+  if (run.status === 'failed' || run.status === 'interrupted') return 'interrupted'
+  return 'completed'
 }

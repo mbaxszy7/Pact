@@ -2,8 +2,119 @@ import { Check, CircleAlert, TriangleAlert, X } from 'lucide-react'
 import { useCallback, useState } from 'react'
 
 import type { LoopBreakerActionInput, LoopBreakerState } from '@pact/contracts'
+import type { I18nRuntime } from '@pact/i18n'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+
+export function isMildLoopBreakerState(state: LoopBreakerState | undefined): boolean {
+  return Boolean(
+    state && state.status !== 'healthy' && state.status !== 'paused_for_user' && !state.escalated,
+  )
+}
+
+export function formatLoopBreakerReason(state: LoopBreakerState, t: I18nRuntime['t']): string {
+  const isPaused = state.status === 'paused_for_user'
+  const isEscalated = isPaused || Boolean(state.escalated)
+  const tier: 'mild' | 'escalated' | 'paused' = isPaused
+    ? 'paused'
+    : isEscalated
+      ? 'escalated'
+      : 'mild'
+  const count = state.repeatCount ?? 1
+  const specialistRole =
+    state.roleSlug && state.roleSlug !== 'lead' ? `@${state.roleSlug}` : undefined
+
+  if (tier === 'mild') {
+    if (state.reason === 'repeat_tool' && state.toolName) {
+      return specialistRole
+        ? t('conversation.breaker.repeat_tool_by_role', {
+            role: specialistRole,
+            tool: state.toolName,
+            count,
+          })
+        : t('conversation.breaker.repeat_tool', { tool: state.toolName, count })
+    }
+    if (state.reason === 'repeat_error') {
+      if (state.sameCommandError) {
+        return specialistRole
+          ? t('conversation.breaker.mild.same_error_by_role', { role: specialistRole, count })
+          : t('conversation.breaker.mild.same_error', { count })
+      }
+      return specialistRole
+        ? t('conversation.breaker.mild.repeat_error_by_role', { role: specialistRole, count })
+        : t('conversation.breaker.mild.repeat_error', { count })
+    }
+    return specialistRole
+      ? t('conversation.breaker.repeat_generic_by_role', { role: specialistRole, count })
+      : t('conversation.breaker.repeat_generic', { count })
+  }
+
+  if (tier === 'escalated') {
+    if (state.reason === 'repeat_tool' && state.toolName) {
+      return specialistRole
+        ? t('conversation.breaker.escalated.repeat_tool_by_role', {
+            role: specialistRole,
+            tool: state.toolName,
+            count,
+          })
+        : t('conversation.breaker.escalated.repeat_tool', { tool: state.toolName, count })
+    }
+    if (state.reason === 'repeat_error') {
+      if (state.sameCommandError) {
+        return specialistRole
+          ? t('conversation.breaker.escalated.same_error_by_role', {
+              role: specialistRole,
+              count,
+            })
+          : t('conversation.breaker.escalated.same_error', { count })
+      }
+      return specialistRole
+        ? t('conversation.breaker.escalated.repeat_error_by_role', {
+            role: specialistRole,
+            count,
+          })
+        : t('conversation.breaker.escalated.repeat_error', { count })
+    }
+    if (state.reason === 'repeat_delegation_failure' && state.roleSlug) {
+      return t('conversation.breaker.repeat_delegation', {
+        role: `@${state.roleSlug}`,
+        count,
+      })
+    }
+    return specialistRole
+      ? t('conversation.breaker.repeat_generic_by_role', { role: specialistRole, count })
+      : t('conversation.breaker.repeat_generic', { count })
+  }
+
+  if (state.reason === 'repeat_tool' && state.toolName) {
+    return specialistRole
+      ? t('conversation.breaker.repeat_tool_by_role', {
+          role: specialistRole,
+          tool: state.toolName,
+          count,
+        })
+      : t('conversation.breaker.repeat_tool', { tool: state.toolName, count })
+  }
+  if (state.reason === 'repeat_error') {
+    if (state.sameCommandError) {
+      return specialistRole
+        ? t('conversation.breaker.paused.same_error_by_role', { role: specialistRole, count })
+        : t('conversation.breaker.paused.same_error', { count })
+    }
+    return specialistRole
+      ? t('conversation.breaker.repeat_error_by_role', { role: specialistRole, count })
+      : t('conversation.breaker.repeat_error', { count })
+  }
+  if (state.reason === 'repeat_delegation_failure' && state.roleSlug) {
+    return t('conversation.breaker.repeat_delegation', {
+      role: `@${state.roleSlug}`,
+      count,
+    })
+  }
+  return specialistRole
+    ? t('conversation.breaker.repeat_generic_by_role', { role: specialistRole, count })
+    : t('conversation.breaker.repeat_generic', { count })
+}
 
 export function useLoopBreakerControl({
   sessionId,
@@ -98,103 +209,7 @@ export function LoopBreakerBar({
       ? 'escalated'
       : 'mild'
 
-  const count = state.repeatCount ?? 1
-  const specialistRole =
-    state.roleSlug && state.roleSlug !== 'lead' ? `@${state.roleSlug}` : undefined
-
-  const reasonText = (() => {
-    if (tier === 'mild') {
-      if (state.reason === 'repeat_tool' && state.toolName) {
-        return specialistRole
-          ? t('conversation.breaker.repeat_tool_by_role', {
-              role: specialistRole,
-              tool: state.toolName,
-              count,
-            })
-          : t('conversation.breaker.repeat_tool', { tool: state.toolName, count })
-      }
-      if (state.reason === 'repeat_error') {
-        if (state.sameCommandError) {
-          return specialistRole
-            ? t('conversation.breaker.mild.same_error_by_role', { role: specialistRole, count })
-            : t('conversation.breaker.mild.same_error', { count })
-        }
-        return specialistRole
-          ? t('conversation.breaker.mild.repeat_error_by_role', { role: specialistRole, count })
-          : t('conversation.breaker.mild.repeat_error', { count })
-      }
-      return specialistRole
-        ? t('conversation.breaker.repeat_generic_by_role', { role: specialistRole, count })
-        : t('conversation.breaker.repeat_generic', { count })
-    }
-
-    if (tier === 'escalated') {
-      if (state.reason === 'repeat_tool' && state.toolName) {
-        return specialistRole
-          ? t('conversation.breaker.escalated.repeat_tool_by_role', {
-              role: specialistRole,
-              tool: state.toolName,
-              count,
-            })
-          : t('conversation.breaker.escalated.repeat_tool', { tool: state.toolName, count })
-      }
-      if (state.reason === 'repeat_error') {
-        if (state.sameCommandError) {
-          return specialistRole
-            ? t('conversation.breaker.escalated.same_error_by_role', {
-                role: specialistRole,
-                count,
-              })
-            : t('conversation.breaker.escalated.same_error', { count })
-        }
-        return specialistRole
-          ? t('conversation.breaker.escalated.repeat_error_by_role', {
-              role: specialistRole,
-              count,
-            })
-          : t('conversation.breaker.escalated.repeat_error', { count })
-      }
-      if (state.reason === 'repeat_delegation_failure' && state.roleSlug) {
-        return t('conversation.breaker.repeat_delegation', {
-          role: `@${state.roleSlug}`,
-          count,
-        })
-      }
-      return specialistRole
-        ? t('conversation.breaker.repeat_generic_by_role', { role: specialistRole, count })
-        : t('conversation.breaker.repeat_generic', { count })
-    }
-
-    // tier === 'paused'
-    if (state.reason === 'repeat_tool' && state.toolName) {
-      return specialistRole
-        ? t('conversation.breaker.repeat_tool_by_role', {
-            role: specialistRole,
-            tool: state.toolName,
-            count,
-          })
-        : t('conversation.breaker.repeat_tool', { tool: state.toolName, count })
-    }
-    if (state.reason === 'repeat_error') {
-      if (state.sameCommandError) {
-        return specialistRole
-          ? t('conversation.breaker.paused.same_error_by_role', { role: specialistRole, count })
-          : t('conversation.breaker.paused.same_error', { count })
-      }
-      return specialistRole
-        ? t('conversation.breaker.repeat_error_by_role', { role: specialistRole, count })
-        : t('conversation.breaker.repeat_error', { count })
-    }
-    if (state.reason === 'repeat_delegation_failure' && state.roleSlug) {
-      return t('conversation.breaker.repeat_delegation', {
-        role: `@${state.roleSlug}`,
-        count,
-      })
-    }
-    return specialistRole
-      ? t('conversation.breaker.repeat_generic_by_role', { role: specialistRole, count })
-      : t('conversation.breaker.repeat_generic', { count })
-  })()
+  const reasonText = formatLoopBreakerReason(state, t)
 
   const runAction = async (
     action: LoopBreakerActionInput['action'],

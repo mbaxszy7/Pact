@@ -6,6 +6,8 @@ import { NATIVE_METADATA_TIMEOUT_MS, NATIVE_RECENT_CANDIDATES } from '@pact/cont
 
 import type { NavigationIntent } from '../components/workspace/ProjectNavigation'
 
+import { useI18n } from '../i18n/LocaleProvider'
+
 interface NativeSessionOpening {
   sessionId: string
   openingId: string
@@ -37,9 +39,9 @@ export interface WindowPresenceFlow {
 }
 
 export function useWindowPresence({
-  showWarning,
+  showWarning: _showWarning,
 }: {
-  showWarning: (message: string) => void
+  showWarning?: (message: string) => void
 }): WindowPresenceFlow {
   const [documentVisible, setDocumentVisible] = useState(() => !document.hidden)
   const [windowFocused, setWindowFocused] = useState(() => document.hasFocus())
@@ -95,59 +97,46 @@ export function useWindowPresence({
     return ++userSelectionEpochRef.current
   }, [acknowledgeNativeNavigation])
 
-  const recordSessionOpened = useCallback(
-    (sessionId: string, openingId: string): void => {
-      const owner = nativeOpeningQueueRef.current
-      if (!owner.active || owner.inFlight?.openingId === openingId) return
-      if (owner.pending.some((item) => item.openingId === openingId)) return
-      // Only the latest uncommitted visit to the same Session is needed. The
-      // durable Utility receipt, rather than this queue, owns saved MRU order.
-      owner.pending = owner.pending.filter((item) => item.sessionId !== sessionId)
-      if (owner.pending.length >= NATIVE_RECENT_CANDIDATES) {
-        showWarning('Couldn’t update your recent sessions list.')
+  const recordSessionOpened = useCallback((sessionId: string, openingId: string): void => {
+    const owner = nativeOpeningQueueRef.current
+    if (!owner.active || owner.inFlight?.openingId === openingId) return
+    if (owner.pending.some((item) => item.openingId === openingId)) return
+    // Only the latest uncommitted visit to the same Session is needed. The
+    // durable Utility receipt, rather than this queue, owns saved MRU order.
+    owner.pending = owner.pending.filter((item) => item.sessionId !== sessionId)
+    if (owner.pending.length >= NATIVE_RECENT_CANDIDATES) {
+      return
+    }
+    owner.pending.push({
+      sessionId,
+      openingId,
+      selectionEpoch: userSelectionEpochRef.current,
+      deadline: performance.now() + NATIVE_METADATA_TIMEOUT_MS,
+    })
+    owner.pending.sort((left, right) => left.selectionEpoch - right.selectionEpoch)
+    const drain = (): void => {
+      if (!owner.active) {
+        owner.pending = []
         return
       }
-      owner.pending.push({
-        sessionId,
-        openingId,
-        selectionEpoch: userSelectionEpochRef.current,
-        deadline: performance.now() + NATIVE_METADATA_TIMEOUT_MS,
-      })
-      owner.pending.sort((left, right) => left.selectionEpoch - right.selectionEpoch)
-      const drain = (): void => {
-        if (!owner.active) {
-          owner.pending = []
-          return
-        }
-        if (owner.inFlight) return
-        const next = owner.pending.shift()
-        if (!next) return
-        if (performance.now() >= next.deadline) {
-          showWarning('Couldn’t update your recent sessions list.')
-          drain()
-          return
-        }
-        owner.inFlight = next
-        void window.pact
-          .recordNativeSessionOpened({ sessionId: next.sessionId, openingId: next.openingId })
-          .then((result) => {
-            if (owner.active && !result.ok)
-              showWarning('Could not confirm the recent Session list. Your Session is still open.')
-            return undefined
-          })
-          .catch(() => {
-            if (owner.active)
-              showWarning('Could not confirm the recent Session list. Your Session is still open.')
-          })
-          .finally(() => {
-            owner.inFlight = undefined
-            drain()
-          })
+      if (owner.inFlight) return
+      const next = owner.pending.shift()
+      if (!next) return
+      if (performance.now() >= next.deadline) {
+        drain()
+        return
       }
-      drain()
-    },
-    [showWarning],
-  )
+      owner.inFlight = next
+      void window.pact
+        .recordNativeSessionOpened({ sessionId: next.sessionId, openingId: next.openingId })
+        .catch(() => undefined)
+        .finally(() => {
+          owner.inFlight = undefined
+          drain()
+        })
+    }
+    drain()
+  }, [])
 
   useEffect(() => {
     const owner = nativeOpeningQueueRef.current
@@ -240,6 +229,7 @@ export function useNativeNavigation({
     userSelectionEpochRef,
   } = presence
 
+  const { t } = useI18n()
   const acceptNativeSession = useEffectEvent(onEnterResolvedSession)
   const showNativeAttention = useEffectEvent((): void => setNativeAttentionOpen(true))
   const showNativeWorkspace = useEffectEvent(onBackToWorkspace)
@@ -277,7 +267,7 @@ export function useNativeNavigation({
         })
         .catch(() => {
           if (!current()) return
-          showWarning('Could not open this Session. Try its shortcut again to check its status.')
+          showWarning(t('app.notice.open_session_shortcut_failed'))
           acknowledgeNativeNavigation(intent.navigationId)
         })
         .finally(() => {
@@ -340,6 +330,7 @@ export function useNativeNavigation({
     nativeNavigationIntentRef,
     nativeNavigationRequestRef,
     showWarning,
+    t,
     userSelectionEpochRef,
   ])
 
@@ -364,7 +355,7 @@ export function useNativeNavigation({
         selectionEpoch === userSelectionEpochRef.current &&
         requestId === nativeNavigationRequestRef.current
       )
-        showWarning('Could not open this Session. Try again to check its status.')
+        showWarning(t('app.notice.open_session_retry_failed'))
     }
   }
 

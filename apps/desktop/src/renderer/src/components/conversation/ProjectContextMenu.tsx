@@ -31,8 +31,9 @@ import type {
   WorktreeDeliveryStatus,
 } from '@pact/contracts'
 
-import { useIsRemoteHost } from '../../app/remote-host-scope'
+import { useIsRemoteHost, useWorkspaceHostKey } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
+import { formatLocalizedError, isRemoteConnectionFailure } from '../../rpc-result'
 import { useInstalledEditors } from '../project-file/OpenInSplitButton'
 import {
   summarizeWorktreeDeliveryAction,
@@ -64,6 +65,8 @@ export function ProjectContextMenu({
   worktreeDelivery,
   visible,
   refreshKey,
+  recoveryGeneration = 0,
+  onRemoteConnectionBlocked,
   onNotice,
   platform,
 }: {
@@ -87,6 +90,7 @@ export function ProjectContextMenu({
         status?: WorktreeDeliveryStatus | undefined
         loading?: boolean | undefined
         error?: string | undefined
+        actionsVerified?: boolean | undefined
         onRefresh?: (() => Promise<unknown>) | undefined
         onOpenModal: (mode: WorktreeDeliveryModalMode) => void
         onArchiveAndClean: () => void
@@ -94,15 +98,20 @@ export function ProjectContextMenu({
     | undefined
   visible: boolean
   refreshKey: string
+  recoveryGeneration?: number | undefined
+  onRemoteConnectionBlocked?: (() => void) | undefined
   onNotice: (message: string) => void
   platform?: string | undefined
 }): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, tKey } = useI18n()
+  const hostKey = useWorkspaceHostKey()
   const isRemoteHost = useIsRemoteHost()
   const tRef = useRef(t)
+  const tKeyRef = useRef(tKey)
   useLayoutEffect(() => {
     tRef.current = t
-  }, [t])
+    tKeyRef.current = tKey
+  }, [t, tKey])
   const [context, setContext] = useState<ProjectContext>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string>()
@@ -177,7 +186,7 @@ export function ProjectContextMenu({
     currentWorktreeIdRef.current = worktree?.id
   }, [projectId, sessionId, canSwitchWorkspace, worktree])
 
-  const worktreeScopeKey = `${projectId}:${sessionId ?? ''}:${refreshKey}`
+  const worktreeScopeKey = `${hostKey}:${projectId}:${sessionId ?? ''}:${refreshKey}:${recoveryGeneration}`
   const worktreeOverview =
     worktreeOverviewState &&
     worktreeOverviewState.projectId === projectId &&
@@ -203,7 +212,7 @@ export function ProjectContextMenu({
         typeof window.pact?.listProjectWorktrees !== 'function'
       )
         return
-      const requestKey = `${projectId}:${sessionId ?? ''}:${refreshKey}`
+      const requestKey = `${hostKey}:${projectId}:${sessionId ?? ''}:${refreshKey}:${recoveryGeneration}`
       const existing = worktreeInFlightRef.current
       if (!options?.force && existing && existing.key === requestKey) {
         return await existing.promise
@@ -231,19 +240,29 @@ export function ProjectContextMenu({
             return
           }
           if (!result || !result.ok) {
+            if (result && isRemoteConnectionFailure(result.error)) {
+              setWorktreeOverviewErrorState((current) =>
+                current?.key === requestKey ? undefined : current,
+              )
+              return
+            }
             setWorktreeOverviewState((current) =>
               current &&
               current.projectId === requestedProjectId &&
               current.sessionId === requestedSessionId &&
-              current.refreshKey !== requestedRefreshKey
+              (Boolean(options?.force) || current.refreshKey !== requestedRefreshKey)
                 ? undefined
                 : current,
             )
             setWorktreeOverviewErrorState({
               key: requestKey,
-              message:
-                result?.error.message ??
-                tRef.current('conversation.project_menu.worktrees_load_failed'),
+              message: result
+                ? formatLocalizedError(
+                    result.error,
+                    tKeyRef.current,
+                    tRef.current('conversation.project_menu.worktrees_load_failed'),
+                  )
+                : tRef.current('conversation.project_menu.worktrees_load_failed'),
             })
             return
           }
@@ -290,7 +309,7 @@ export function ProjectContextMenu({
       worktreeInFlightRef.current = { key: requestKey, generation, promise }
       await promise
     },
-    [canSwitchWorkspace, visible, projectId, sessionId, refreshKey],
+    [canSwitchWorkspace, visible, hostKey, projectId, sessionId, refreshKey, recoveryGeneration],
   )
 
   const refresh = useCallback(async (): Promise<void> => {
@@ -314,7 +333,17 @@ export function ProjectContextMenu({
           if (result.ok) {
             setContext(result.value)
             setError(undefined)
-          } else setError(result.error.message)
+          } else if (isRemoteConnectionFailure(result.error)) {
+            setError(undefined)
+          } else {
+            setError(
+              formatLocalizedError(
+                result.error,
+                tKeyRef.current,
+                tRef.current('conversation.project_menu.read_failed'),
+              ),
+            )
+          }
         } catch {
           if (mounted.current && isVisible.current && generation === readGeneration.current)
             setError(tRef.current('conversation.project_menu.read_failed'))
@@ -335,9 +364,10 @@ export function ProjectContextMenu({
       clearTimeout(feedbackTimer.current)
     }
   }, [])
+  const effectiveRefreshKey = refreshKey ? `${refreshKey}:${recoveryGeneration}` : ''
   useEffect(() => {
     isVisible.current = visible
-    if (!visible || !refreshKey) {
+    if (!visible || !effectiveRefreshKey) {
       refreshPending.current = false
       readGeneration.current += 1
       folderMenu.current?.hidePopover()
@@ -354,9 +384,9 @@ export function ProjectContextMenu({
       window.removeEventListener('focus', regainFocus)
       document.removeEventListener('visibilitychange', regainFocus)
     }
-  }, [visible, refreshKey, refresh])
+  }, [visible, effectiveRefreshKey, refresh])
 
-  const promoteContextKey = `${projectId}:${sessionId ?? ''}:${visible ? '1' : '0'}:${canSwitchWorkspace ? '1' : '0'}:${worktree?.id ?? ''}:${workspaceGeneration}`
+  const promoteContextKey = `${hostKey}:${projectId}:${sessionId ?? ''}:${visible ? '1' : '0'}:${canSwitchWorkspace ? '1' : '0'}:${worktree?.id ?? ''}:${workspaceGeneration}:${recoveryGeneration}`
   const [lastPromoteContextKey, setLastPromoteContextKey] = useState(promoteContextKey)
   if (lastPromoteContextKey !== promoteContextKey) {
     setLastPromoteContextKey(promoteContextKey)
@@ -627,7 +657,13 @@ export function ProjectContextMenu({
           return
         }
         if (!res.ok) {
-          onNotice(res.error.message)
+          if (isRemoteConnectionFailure(res.error)) {
+            onRemoteConnectionBlocked?.()
+          } else {
+            onNotice(
+              formatLocalizedError(res.error, tKey, t('conversation.promote_dirty.inspect_failed')),
+            )
+          }
           return
         }
         if (res.value.isDirty) {
@@ -702,7 +738,17 @@ export function ProjectContextMenu({
         return
       }
       if (!res.ok) {
-        onNotice(res.error.message)
+        if (isRemoteConnectionFailure(res.error)) {
+          onRemoteConnectionBlocked?.()
+        } else {
+          onNotice(
+            formatLocalizedError(
+              res.error,
+              tKeyRef.current,
+              tRef.current('conversation.exit_worktree.inspect_failed'),
+            ),
+          )
+        }
         return
       }
       if (res.value.canAutoClean) {
@@ -977,7 +1023,8 @@ export function ProjectContextMenu({
                         </div>
                       )
                     }
-                    const disabled = summary.popoverAction === null
+                    const disabled =
+                      summary.popoverAction === null || worktreeDelivery.actionsVerified === false
                     return (
                       <button
                         type="button"

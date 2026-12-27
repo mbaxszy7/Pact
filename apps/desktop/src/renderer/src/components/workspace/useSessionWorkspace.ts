@@ -46,6 +46,7 @@ import {
   sessionWorkspaceQueryKeys,
   unwrapRpcResult,
 } from '../../query-client'
+import { isRemoteConnectionFailure } from '../../rpc-result'
 import { localizeAppError } from '../runtime-preparation/runtime-cli-format'
 import {
   acceptSessionCatalogChange,
@@ -267,10 +268,12 @@ export interface SessionWorkspaceFlow {
   bindWorktree(
     input: SessionWorktreeBindInput,
     onError?: (message: string) => void,
+    onRemoteConnectionBlocked?: () => void,
   ): Promise<SessionWorktreeMutationResult | undefined>
   recreateWorktree(
     sessionId: string,
     onError?: (message: string) => void,
+    onRemoteConnectionBlocked?: () => void,
   ): Promise<SessionWorktreeMutationResult | undefined>
   setSidebarHidden(
     sessionId: string,
@@ -1704,6 +1707,7 @@ export function useSessionWorkspace(
   const bindWorktree = async (
     input: SessionWorktreeBindInput,
     onError?: (message: string) => void,
+    onRemoteConnectionBlocked?: () => void,
   ): Promise<SessionWorktreeMutationResult | undefined> => {
     if (typeof window.pact?.bindSessionWorktree !== 'function') return undefined
     const originHostKey = currentHostKey()
@@ -1712,9 +1716,25 @@ export function useSessionWorkspace(
       applyCatalogChange(result.change, originHostKey)
       return result
     } catch (error) {
-      const fallback = 'Couldn’t update the Session workspace.'
-      const message =
-        localizeAppError(error instanceof Error ? error : fallback, tKey, t) ?? fallback
+      const isUncertain = error instanceof RpcError && error.code === 'UNCERTAIN'
+      if (isRemoteConnectionFailure(error)) {
+        onRemoteConnectionBlocked?.()
+      }
+      if (isUncertain) {
+        if (originHostKey.startsWith('remote:')) {
+          void remoteRoutingRef.current?.onRefreshRemoteCatalog?.(
+            originHostKey.slice('remote:'.length),
+          )
+        } else {
+          void catalogQuery.refetch()
+        }
+      }
+      const fallback = isUncertain
+        ? t('worktree.error.switch_uncertain')
+        : t('worktree.error.update_failed')
+      const message = isUncertain
+        ? fallback
+        : (localizeAppError(error instanceof Error ? error : fallback, tKey, t) ?? fallback)
       if (onError) onError(message)
       else onNoticeRef.current?.(message)
       return undefined
@@ -1724,6 +1744,7 @@ export function useSessionWorkspace(
   const recreateWorktree = async (
     sessionId: string,
     onError?: (message: string) => void,
+    onRemoteConnectionBlocked?: () => void,
   ): Promise<SessionWorktreeMutationResult | undefined> => {
     if (typeof window.pact?.recreateSessionWorktree !== 'function') return undefined
     const originHostKey = currentHostKey()
@@ -1732,9 +1753,25 @@ export function useSessionWorkspace(
       applyCatalogChange(result.change, originHostKey)
       return result
     } catch (error) {
-      const fallback = 'Couldn’t recreate the missing worktree.'
-      const message =
-        localizeAppError(error instanceof Error ? error : fallback, tKey, t) ?? fallback
+      const isUncertain = error instanceof RpcError && error.code === 'UNCERTAIN'
+      if (isRemoteConnectionFailure(error)) {
+        onRemoteConnectionBlocked?.()
+      }
+      if (isUncertain) {
+        if (originHostKey.startsWith('remote:')) {
+          void remoteRoutingRef.current?.onRefreshRemoteCatalog?.(
+            originHostKey.slice('remote:'.length),
+          )
+        } else {
+          void catalogQuery.refetch()
+        }
+      }
+      const fallback = isUncertain
+        ? t('worktree.error.switch_uncertain')
+        : t('worktree.error.recreate_failed')
+      const message = isUncertain
+        ? fallback
+        : (localizeAppError(error instanceof Error ? error : fallback, tKey, t) ?? fallback)
       if (onError) onError(message)
       else onNoticeRef.current?.(message)
       return undefined

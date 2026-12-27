@@ -131,6 +131,7 @@ export const zhHansFoundationCatalog: LocaleCatalog<FoundationCatalog> = {
   'local_telemetry.analysis_error.cancelled': '后台分析在完成前已取消。',
   'local_telemetry.analysis_error.timeout': '后台分析长时间无新输出已超时。',
   'local_telemetry.settings.title': '本地诊断快照',
+  'local_telemetry.settings.diagnostics_unavailable_title': '本地诊断日志暂不可用',
   'local_telemetry.settings.subtitle':
     '现场截图与诊断报告仅保存在本机。后台分析在活跃输出期间持续运行直至完成，不受固定短超时截断。',
   'local_telemetry.settings.capture_button': '记录现场快照',

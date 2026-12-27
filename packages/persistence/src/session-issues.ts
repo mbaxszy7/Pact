@@ -34,7 +34,10 @@ export type SessionIssueRun = Pick<
       | 'controlDisposition'
       | 'roleId'
       | 'roleDisplayName'
+      | 'roleCapability'
       | 'rolePersistence'
+      | 'turnWriteAccess'
+      | 'createdAt'
     >
   >
 type SessionIssueRebuild = Pick<
@@ -72,6 +75,44 @@ function persistentBucketKey(item: {
   agentId: RuntimeAgentId
 }): string {
   return item.roleId ?? `legacy:${item.agentId}`
+}
+
+function isWriteCapableRun(run: SessionIssueRun): boolean {
+  return (run.turnWriteAccess ?? run.roleCapability) !== 'read_only'
+}
+
+// Keep the database's rowid ordering on timestamp ties.
+function supersedesRun(previous: SessionIssueRun, next: SessionIssueRun): boolean {
+  const newer =
+    previous.agentId === next.agentId &&
+    previous.bindingGeneration === next.bindingGeneration &&
+    previous.createdAt !== undefined &&
+    next.createdAt !== undefined &&
+    next.createdAt > previous.createdAt &&
+    next.controlDisposition !== 'abandoned'
+  if (!newer || previous.nativeEffectsState === 'pending') return false
+  if (previous.nativeEffectsState === 'settled' || previous.nativeEffectsState === 'not_dispatched')
+    return true
+  if (previous.status !== 'failed' && previous.status !== 'interrupted') return false
+  if (!isWriteCapableRun(previous)) return true
+  if (
+    next.nativeEffectsState === 'pending' ||
+    ['starting', 'running', 'recovering'].includes(next.status) ||
+    next.failureKind === 'authentication_required' ||
+    next.failureKind === 'native_session_occupied' ||
+    next.failureKind === 'quota_or_rate_limit' ||
+    next.failureKind === 'permission_blocked' ||
+    next.failureKind === 'response_too_large'
+  )
+    return true
+  // A read-only successor cannot settle an earlier unconfirmed write.
+  return (
+    isWriteCapableRun(next) &&
+    next.status === 'completed' &&
+    next.dispatchPhase === 'ended' &&
+    next.nativeOutcome === 'completed' &&
+    next.nativeEffectsState === 'settled'
+  )
 }
 
 export function isRetiredAgentRecoverySettled(input: {
@@ -159,7 +200,7 @@ export function projectSessionIssues(
 ): SessionIssues {
   const isCodexArchivedSessionRejection =
     presentation?.isArchivedRejection ?? defaultIsCodexArchivedSessionRejection
-  const safeNativePermissionText = presentation?.sanitize ?? (() => '')
+  const safeNativePermissionText = presentation?.sanitize
   const activeRoleSet = presentation?.activeRoleIds
     ? new Set(presentation.activeRoleIds)
     : undefined
@@ -198,7 +239,8 @@ export function projectSessionIssues(
     }
     const key = persistentBucketKey(run)
     persistentKeys.add(key)
-    if (!runByKey.has(key)) runByKey.set(key, run)
+    const previous = runByKey.get(key)
+    if (!previous || supersedesRun(previous, run)) runByKey.set(key, run)
   }
   for (const cursor of cursors) {
     if (!cursor) continue
@@ -286,22 +328,23 @@ export function projectSessionIssues(
       context?.continuationState === 'ready' && savedOperation?.stage === 'failed'
         ? undefined
         : savedOperation
-    const pending =
-      operation && ['preparing', 'creating', 'seeding', 'unconfirmed'].includes(operation.stage)
+    const liveRebuild = Boolean(
+      operation && ['preparing', 'creating', 'seeding'].includes(operation.stage),
+    )
+    const pending = liveRebuild || operation?.stage === 'unconfirmed'
     const state = context?.continuationState
     const draining = run && presentation?.drainingStopRunIds?.has(run.id)
     const pendingDrain = draining && run?.nativeEffectsState === 'pending'
+    // Only a retained cursor can represent current work. A stale cursor must not
+    // turn a newer settled result into an interruption warning.
     const uncertainWork =
       state === 'responding' ||
       state === 'waiting_user' ||
-      [run, cursor].some(
-        (item) =>
-          item &&
-          ((!['not_sent', 'rejected', 'ended'].includes(item.dispatchPhase ?? '') &&
-            !item.nativeOutcome) ||
-            (item.nativeEffectsState === 'pending' && !(pendingDrain && item.id === run.id)) ||
-            item.nativeEffectsState === 'unknown'),
-      )
+      (run &&
+        ((!['not_sent', 'rejected', 'ended'].includes(run.dispatchPhase ?? '') &&
+          !run.nativeOutcome) ||
+          (run.nativeEffectsState === 'pending' && !pendingDrain) ||
+          run.nativeEffectsState === 'unknown'))
     const backgroundRecovery =
       retainedCursor &&
       run?.dispatchPhase === 'ended' &&
@@ -312,7 +355,7 @@ export function projectSessionIssues(
       (state === 'recovery_required' && !backgroundRecovery) ||
       state === 'rebuilding' ||
       state === 'checking' ||
-      Boolean(pending)
+      pending
     const isForegroundStopping = Boolean(
       presentation?.stoppingRunId && run?.id === presentation.stoppingRunId,
     )
@@ -355,7 +398,7 @@ export function projectSessionIssues(
         recoveryAction: context?.recoveryAction,
         recoveryFailureKind: context?.recoveryFailureKind,
         hasPendingPermission,
-        hasPendingRebuild: Boolean(pending) || state === 'rebuilding',
+        hasPendingRebuild: pending || state === 'rebuilding',
         hasUnsettledRun:
           Boolean(processing || uncertainWork || unsettledEffects || lostForeground) || incomplete,
       })
@@ -417,18 +460,13 @@ export function projectSessionIssues(
       ['not_sent', 'rejected'].includes(run.dispatchPhase ?? ''),
     )
     if (supersededPreDispatchRun) continue
-    const carryoverPending = Boolean(
-      context &&
-      context.state === 'missing' &&
-      (context.continuationState === 'ready' || context.continuationState === 'recovery_required'),
-    )
-    const contextNoticeFailure =
-      context?.recoveryFailureKind &&
-      ['native_session_occupied', 'authentication_required', 'quota_or_rate_limit'].includes(
-        context.recoveryFailureKind,
-      )
-        ? context.recoveryFailureKind
-        : undefined
+    const contextNoticeFailure = [
+      'native_session_occupied',
+      'authentication_required',
+      'quota_or_rate_limit',
+      'permission_blocked',
+      'response_too_large',
+    ].includes(context?.recoveryFailureKind ?? '')
     const isArchivedCodexNotice = Boolean(
       agentId === 'codex' &&
       context?.nativeSessionId &&
@@ -437,8 +475,7 @@ export function projectSessionIssues(
         context.nativeSessionId,
       ),
     )
-    const hasNonBlockingNotice =
-      carryoverPending || Boolean(contextNoticeFailure) || isArchivedCodexNotice
+    const hasNonBlockingNotice = contextNoticeFailure || isArchivedCodexNotice
     if (
       !blocked &&
       !lostForeground &&
@@ -462,6 +499,15 @@ export function projectSessionIssues(
           ? 'possibly_submitted'
           : 'submitted'
     const currentFailure = context?.recoveryFailureKind ?? run?.failureKind
+    const canHaveUnconfirmedEffects =
+      !run ||
+      (isWriteCapableRun(run) &&
+        run.nativeEffectsState !== 'settled' &&
+        run.nativeEffectsState !== 'not_dispatched' &&
+        run.controlDisposition !== 'abandoned' &&
+        (context?.bindingGeneration === undefined ||
+          run.bindingGeneration === undefined ||
+          run.bindingGeneration === context.bindingGeneration))
     let phase: SessionIssue['phase'] = 'notice'
     let noticeTone: SessionIssue['noticeTone'] = 'neutral'
     let action: SessionIssue['action'] = 'none'
@@ -504,14 +550,6 @@ export function projectSessionIssues(
       titleKey = 'conversation.notice.session_archived'
       titleParams = { agent: name }
       reason = ''
-    } else if (carryoverPending) {
-      phase = 'notice'
-      noticeTone = 'neutral'
-      action = 'none'
-      title =
-        'Previous conversation history is no longer available locally. Send again to continue with prior context.'
-      titleKey = 'conversation.notice.context_carryover_pending'
-      reason = ''
     } else if (currentFailure === 'authentication_required') {
       phase = 'notice'
       noticeTone = 'warn'
@@ -553,27 +591,6 @@ export function projectSessionIssues(
         run.nativeEffectsReason === 'pact_restarted'
           ? 'conversation.issue.background_unknown_restarted.reason'
           : 'conversation.issue.background_unknown.reason'
-    } else if (
-      run?.dispatchPhase === 'ended' &&
-      run.nativeOutcome === 'interrupted' &&
-      run.nativeEffectsState === 'settled' &&
-      !uncertainWork &&
-      context?.state === 'active' &&
-      state === 'ready' &&
-      !context.recoveryReason &&
-      !context.recoveryFailureKind &&
-      !context.recoveryFailureMessage &&
-      (!run.failureKind || isStopFailure(run.failureKind)) &&
-      (!run.failureMessage || isStopFailure(run.failureKind))
-    ) {
-      phase = 'resolved'
-      noticeTone = undefined
-      action = 'none'
-      title = `${name} task stopped`
-      titleKey = 'conversation.issue.task_stopped.title'
-      titleParams = { agent: name }
-      reason = 'This task was stopped. You can continue below.'
-      reasonKey = 'conversation.issue.task_stopped.reason'
     } else if (currentFailure === 'permission_blocked') {
       phase = 'notice'
       noticeTone = 'warn'
@@ -590,14 +607,6 @@ export function projectSessionIssues(
       titleKey = 'conversation.notice.response_too_large'
       titleParams = { agent: name }
       reason = ''
-    } else if (uncertainWork || run?.nativeEffectsReason === 'pact_restarted') {
-      phase = 'notice'
-      noticeTone = 'neutral'
-      action = 'none'
-      title =
-        'The previous run was interrupted before finishing and won’t be re-sent automatically. You can continue below.'
-      titleKey = 'conversation.notice.interrupted_unconfirmed'
-      reason = ''
     } else if (
       failed &&
       !incomplete &&
@@ -610,33 +619,39 @@ export function projectSessionIssues(
       title = `${name} couldn’t start before sending. Your message wasn’t sent — try again.`
       titleKey = 'conversation.notice.start_failed'
       titleParams = { agent: name }
-    } else if (
-      !blocked &&
-      !lostForeground &&
-      !failed &&
-      !uncertainWork &&
-      !unsettledEffects &&
-      operation?.stage !== 'failed' &&
-      contextHealthy &&
-      !currentFailure &&
-      incomplete &&
-      run?.status === 'completed' &&
-      run.nativeOutcome === 'completed'
-    ) {
-      phase = 'notice'
-      noticeTone = 'neutral'
-      action = 'none'
-      title =
-        'The previous turn finished without a visible reply. Session context is kept — send a message to continue.'
-      titleKey = 'conversation.notice.empty_completed_reply'
+    } else if (state === 'rebuilding' || liveRebuild) {
+      phase = 'checking'
+      noticeTone = undefined
+      title = `Recovering ${name}`
+      titleKey = 'conversation.issue.session_recovering.title'
+      titleParams = { agent: name }
       reason = ''
-    } else if (failed || incomplete || blocked || lostForeground) {
-      phase = 'notice'
-      noticeTone = 'neutral'
-      action = 'none'
+    } else if (operation?.stage === 'unconfirmed') {
+      titleKey = 'conversation.notice.session_needs_attention'
+      titleParams = { agent: name }
+      reason = ''
+    } else if (
+      currentFailure !== 'context_limit' &&
+      canHaveUnconfirmedEffects &&
+      (uncertainWork ||
+        (run?.nativeEffectsReason === 'pact_restarted' && run.nativeEffectsState === 'unknown'))
+    ) {
+      noticeTone = 'warn'
       title =
-        'Connection interrupted before a complete reply arrived. Session context is kept — send a message to continue.'
-      titleKey = 'conversation.notice.interrupted_network'
+        'The previous run was interrupted before finishing and won’t be re-sent automatically. You can continue below.'
+      titleKey = 'conversation.notice.interrupted_unconfirmed'
+      reason = ''
+    } else if (lostForeground || (blocked && context?.state !== 'missing')) {
+      if (currentFailure === 'context_limit' && !lostForeground) continue
+      if (canHaveUnconfirmedEffects && currentFailure !== 'context_limit') {
+        title =
+          'Connection interrupted before a complete reply arrived. Session context is kept — send a message to continue.'
+        titleKey = 'conversation.notice.interrupted_network'
+      } else {
+        title = `${name} session needs attention`
+        titleKey = 'conversation.notice.session_needs_attention'
+        titleParams = { agent: name }
+      }
       reason = ''
     } else {
       continue
@@ -653,7 +668,8 @@ export function projectSessionIssues(
       title: truncateUtf16Safe(title, 120),
       ...(titleKey ? { titleKey } : {}),
       ...(titleParams ? { titleParams } : {}),
-      reason: safeNativePermissionText(reason, 1024),
+      // Only keyed, fixed background copy is safe without the live diagnostic sanitizer.
+      reason: safeNativePermissionText?.(reason, 1024) ?? (reasonKey ? reason : ''),
       ...(reasonKey ? { reasonKey } : {}),
       inputDisposition,
       resultDisposition: incomplete

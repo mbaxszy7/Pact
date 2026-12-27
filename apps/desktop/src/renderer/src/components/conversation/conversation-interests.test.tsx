@@ -1237,4 +1237,184 @@ describe('Selected Session synchronization', () => {
     expect(result.current.subscribedSideChatId).toBe(sideChatB)
     await waitFor(() => expect(result.current.conversation.snapshot?.sessionId).toBe(sideChatB))
   })
+
+  it('M1: ConversationCommentsSyncOwner stops retrying on remote connection_lost (no spin loop) and recovers cleanly on reconnect', async () => {
+    const sid = randomUUID()
+    const msgId = randomUUID()
+    let failCommentSync = false
+    let commentsRev = 1
+    let patchListener: ((patch: ConversationPatch) => void) | undefined
+
+    const initialPage = page(sid, 1)
+    initialPage.header.commentsRevision = 1
+    initialPage.messages = [
+      {
+        kind: 'complete',
+        hasComments: true,
+        message: {
+          id: msgId,
+          sessionId: sid,
+          role: 'assistant',
+          agentId: 'codex',
+          content: 'Anchored reply',
+          contentRevision: 0,
+          state: 'complete',
+          sequence: 1,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      },
+    ]
+
+    const draftsCalls: number[] = []
+    const commentsCalls: number[] = []
+    const getConversation = vi.fn<DesktopBridge['getConversation']>(async (input) => {
+      if (input.scope === 'drafts') {
+        draftsCalls.push(commentsRev)
+        if (failCommentSync) {
+          return {
+            ok: false as const,
+            error: {
+              code: 'RUNTIME_UNAVAILABLE' as const,
+              remoteFailure: 'connection_lost' as const,
+              message: 'Remote host disconnected.',
+            },
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            scope: 'drafts',
+            sessionId: sid,
+            observation: { incarnation, sequence: commentsRev },
+            commentsRevision: commentsRev,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      if (input.scope === 'comments') {
+        commentsCalls.push(commentsRev)
+        if (failCommentSync) {
+          return {
+            ok: false as const,
+            error: {
+              code: 'RUNTIME_UNAVAILABLE' as const,
+              remoteFailure: 'connection_lost' as const,
+              message: 'Remote host disconnected.',
+            },
+          }
+        }
+        return {
+          ok: true,
+          value: {
+            scope: 'comments',
+            sessionId: sid,
+            observation: { incarnation, sequence: commentsRev },
+            commentsRevision: commentsRev,
+            comments: [],
+            hasMore: false,
+          },
+        }
+      }
+      return { ok: true, value: initialPage }
+    })
+    const setConversationInterest = vi.fn<DesktopBridge['setConversationInterest']>(async () => ({
+      ok: true as const,
+      value: { ready: true as const },
+    }))
+    vi.stubGlobal('pact', {
+      getConversation,
+      setConversationInterest,
+      onConversationChanged: vi.fn<DesktopBridge['onConversationChanged']>((listener) => {
+        patchListener = listener
+        return () => {
+          patchListener = undefined
+        }
+      }),
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    )
+
+    const hook = renderHook(
+      ({ recoveryGeneration }) => {
+        const interest = useActiveSessionInterest([sid], true, recoveryGeneration)
+        const conv = useConversation(sid, noop, true, noop, noop, {
+          disableAutoInterest: true,
+          ensureSessionInterest: interest.ensureSessionInterest,
+          getInterestFailureCode: interest.getInterestFailureCode,
+          getInterestFailure: interest.getInterestFailure,
+        })
+        return { interest, conv }
+      },
+      { initialProps: { recoveryGeneration: 0 }, wrapper },
+    )
+
+    // 1. Healthy initial load populates visibleWindow and hydrates initial drafts/comments at rev 1.
+    await waitFor(() => expect(hook.result.current.conv.history.window?.view.sessionId).toBe(sid))
+    await waitFor(() => expect(draftsCalls.length).toBeGreaterThanOrEqual(1))
+    await waitFor(() => expect(commentsCalls.length).toBeGreaterThanOrEqual(1))
+
+    // 2. Simulate remote disconnect before rev 2 arrives; ConversationCommentsSyncOwner must attempt
+    // sync, enter remoteConnectionPending, avoid flashing draftError/commentError, and stop spinning.
+    failCommentSync = true
+    commentsRev = 2
+    const draftsBeforeDisconnect = draftsCalls.length
+    const commentsBeforeDisconnect = commentsCalls.length
+    act(() => {
+      patchListener?.({
+        version: 'conversation-patch-v1',
+        sessionId: sid,
+        observation: { incarnation, sequence: 2 },
+        session: initialPage.header.session,
+        resync: { messages: false, drafts: true, activityRunIds: [] },
+        messages: [
+          {
+            mode: 'replace',
+            text: 'Second anchored reply',
+            hasComments: true,
+            message: {
+              id: randomUUID(),
+              sessionId: sid,
+              role: 'assistant',
+              agentId: 'codex',
+              contentRevision: 0,
+              state: 'complete',
+              sequence: 2,
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            },
+          },
+        ],
+        runs: [],
+        activities: [],
+        activityStates: [],
+        nativeContexts: [],
+      })
+    })
+    await waitFor(() => expect(draftsCalls.length).toBeGreaterThan(draftsBeforeDisconnect))
+    await waitFor(() => expect(commentsCalls.length).toBeGreaterThan(commentsBeforeDisconnect))
+    const draftsAfterDisconnect = draftsCalls.length
+    const commentsAfterDisconnect = commentsCalls.length
+    await new Promise((r) => setTimeout(r, 80))
+    expect(draftsCalls.length).toBe(draftsAfterDisconnect)
+    expect(commentsCalls.length).toBe(commentsAfterDisconnect)
+    expect(hook.result.current.conv.history.draftError).toBe(false)
+    expect(hook.result.current.conv.history.window?.commentError).toBeUndefined()
+
+    // 3. Reconnect recovery clears pending flags and cleanly rehydrates both drafts & comments!
+    failCommentSync = false
+    hook.rerender({ recoveryGeneration: 1 })
+    act(() => hook.result.current.conv.history.recoverAfterRemoteReconnect?.())
+    await waitFor(() => expect(draftsCalls.length).toBeGreaterThan(draftsAfterDisconnect))
+    await waitFor(() => expect(commentsCalls.length).toBeGreaterThan(commentsAfterDisconnect))
+    await waitFor(() => expect(hook.result.current.conv.history.draftsLoading).toBe(false))
+    expect(hook.result.current.conv.history.draftError).toBe(false)
+    expect(hook.result.current.conv.history.window?.commentError).toBeUndefined()
+  })
 })

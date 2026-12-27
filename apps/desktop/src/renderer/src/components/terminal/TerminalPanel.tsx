@@ -123,6 +123,16 @@ function statusDotClass(terminal: TerminalSummary): string {
   return terminal.hasActiveChild ? 'bg-focus' : 'bg-status-ready'
 }
 
+let terminalLastExitDelivered = false
+let terminalLastExitPromise: Promise<number | undefined> | undefined
+let terminalLastExitResetEpoch = 0
+
+export function resetTerminalLastExitNoticeForTests(): void {
+  terminalLastExitResetEpoch += 1
+  terminalLastExitDelivered = false
+  terminalLastExitPromise = undefined
+}
+
 export function TerminalPanel({
   projectId,
   active,
@@ -741,7 +751,54 @@ export function TerminalPanel({
     [clampedHeight, onHeightChange, uiState.maximized, workspaceContainerRef],
   )
 
+  const [lastExitUnconfirmedCount, setLastExitUnconfirmedCount] = useState<number | undefined>()
   const canAddMore = terminals.length < MAX_TERMINALS_PER_PROJECT
+
+  useEffect(() => {
+    if (remoteScopeKey || !active || !uiState.open || terminalLastExitDelivered) {
+      return undefined
+    }
+    let mounted = true
+    const epoch = terminalLastExitResetEpoch
+    let pending = terminalLastExitPromise
+    if (!pending) {
+      const request = (window.pact?.consumeTerminalLastExitNotice?.() ?? Promise.resolve(undefined))
+        .then((result) => {
+          if (epoch !== terminalLastExitResetEpoch) return undefined
+          if (!result || !result.ok) {
+            if (terminalLastExitPromise === request) terminalLastExitPromise = undefined
+            return undefined
+          }
+          const count = result.value?.unconfirmedCount ?? 0
+          if (count <= 0) {
+            terminalLastExitDelivered = true
+            return undefined
+          }
+          return count
+        })
+        .catch(() => {
+          if (epoch === terminalLastExitResetEpoch && terminalLastExitPromise === request) {
+            terminalLastExitPromise = undefined
+          }
+          return undefined
+        })
+      terminalLastExitPromise = request
+      pending = request
+    }
+    void pending.then((count) => {
+      if (!mounted || epoch !== terminalLastExitResetEpoch || terminalLastExitDelivered) {
+        return undefined
+      }
+      if (count && count > 0) {
+        terminalLastExitDelivered = true
+        setLastExitUnconfirmedCount(count)
+      }
+      return undefined
+    })
+    return () => {
+      mounted = false
+    }
+  }, [active, remoteScopeKey, uiState.open])
   const terminalStateError =
     activeTerminal?.state === 'error' ? activeTerminal.errorMessage : undefined
   const activeBannerError = inputError ?? terminalStateError ?? error
@@ -1194,6 +1251,25 @@ export function TerminalPanel({
                 {t('terminal.remote.take_over')}
               </button>
             </div>
+          ) : null}
+
+          {!remoteScopeKey && lastExitUnconfirmedCount ? (
+            <output
+              data-pact-terminal-last-exit-strip
+              className="flex items-center justify-between gap-2 border-b border-border bg-surface-muted px-3 py-1.5 text-caption text-secondary"
+            >
+              <span className="min-w-0 truncate">
+                {t('app.notice.terminal_last_exit', { count: lastExitUnconfirmedCount })}
+              </span>
+              <button
+                type="button"
+                aria-label={t('terminal.dismiss')}
+                onClick={() => setLastExitUnconfirmedCount(undefined)}
+                className="grid size-5 shrink-0 cursor-pointer place-items-center rounded-control text-tertiary hover:bg-surface-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+              >
+                <X aria-hidden="true" className="size-3" strokeWidth={1.85} />
+              </button>
+            </output>
           ) : null}
 
           {activeBannerError ? (

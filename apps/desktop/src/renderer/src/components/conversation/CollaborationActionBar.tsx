@@ -508,7 +508,7 @@ export const CollaborationActionBar = memo(function CollaborationActionBar({
       reviewer: reviewerDisplayLabel,
     })
   } else if (primaryAction === 'fix') {
-    tone = 'warning'
+    tone = zeroWriterBlocksAnyAction ? 'warning' : 'neutral'
     const isPlanFix = unresolvedReview?.stage === 'plan_review' || stage === 'plan_review'
     headline = isPlanFix
       ? t('conversation.collab.plan_changes_requested')

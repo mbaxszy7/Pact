@@ -6,11 +6,13 @@ import {
   LEAD_ROLE_ID,
   type BackgroundStopTarget,
   type RecoverOccupiedContextInput,
+  type RuntimeAgentId,
   type SessionIssue,
   type SessionIssues,
 } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { formatLocalizedError, isRemoteConnectionFailure } from '../../rpc-result'
 
 function issueKeyOf(sessionId: string, issue: SessionIssue): string {
   return `${sessionId}:${issue.roleId ?? 'lead'}:${issue.agentId}:${issue.generation}:${issue.runId ?? ''}:${issue.phase}:${issue.titleKey ?? issue.title}`
@@ -36,20 +38,26 @@ export function SessionWarningCard({
   value,
   enabled,
   suppressedUnconfirmedRoleIds,
+  suppressedAuthAgentIds,
+  suppressedCollaborationRunId,
   stoppingBackgroundRunId,
   onStopBackground,
   onOpenSetup,
   onRecoverOccupiedContext,
-  onNotice,
+  onNotice: _onNotice,
+  onRemoteConnectionBlocked,
 }: {
   value: SessionIssues
   enabled: boolean
   suppressedUnconfirmedRoleIds?: ReadonlySet<string> | undefined
+  suppressedAuthAgentIds?: ReadonlySet<RuntimeAgentId> | undefined
+  suppressedCollaborationRunId?: string | undefined
   stoppingBackgroundRunId?: string | undefined
   onStopBackground?: ((target: BackgroundStopTarget) => Promise<boolean>) | undefined
   onOpenSetup?: (() => void) | undefined
   onRecoverOccupiedContext?: ((input: RecoverOccupiedContextInput) => Promise<boolean>) | undefined
   onNotice?: ((message: string) => void) | undefined
+  onRemoteConnectionBlocked?: (() => void) | undefined
 }): React.JSX.Element | null {
   const { t, tKey } = useI18n()
   const [dismissedState, setDismissedState] = useState<{
@@ -69,6 +77,20 @@ export function SessionWarningCard({
       issue.titleKey === 'conversation.notice.interrupted_unconfirmed' &&
       issue.roleId &&
       suppressedUnconfirmedRoleIds?.has(issue.roleId)
+    ) {
+      return false
+    }
+    if (
+      issue.titleKey === 'conversation.notice.auth_expired' &&
+      suppressedAuthAgentIds?.has(issue.agentId)
+    ) {
+      return false
+    }
+    if (
+      suppressedCollaborationRunId &&
+      issue.runId === suppressedCollaborationRunId &&
+      (issue.titleKey === 'conversation.notice.interrupted_network' ||
+        issue.titleKey === 'conversation.notice.session_needs_attention')
     ) {
       return false
     }
@@ -126,14 +148,7 @@ export function SessionWarningCard({
     setError(undefined)
     try {
       if (onRecoverOccupiedContext) {
-        const ok = await onRecoverOccupiedContext(payload)
-        if (ok) {
-          onNotice?.(
-            mode === 'fork'
-              ? t('conversation.notice.fork_continue_done')
-              : t('conversation.notice.continue_fresh_done'),
-          )
-        }
+        await onRecoverOccupiedContext(payload)
         return
       }
       if (typeof window === 'undefined' || !window.pact?.recoverOccupiedNativeContext) {
@@ -142,18 +157,26 @@ export function SessionWarningCard({
       }
       const result = await window.pact.recoverOccupiedNativeContext(payload)
       if (!result.ok) {
-        setError(result.error.message)
+        const remoteConnErr = isRemoteConnectionFailure(result.error)
+        if (remoteConnErr) {
+          onRemoteConnectionBlocked?.()
+        }
+        if (!remoteConnErr || result.error.code === 'UNCERTAIN') {
+          setError(
+            formatLocalizedError(result.error, tKey, t('conversation.warning.request_failed')),
+          )
+        }
         return
       }
-      onNotice?.(
-        mode === 'fork'
-          ? t('conversation.notice.fork_continue_done')
-          : t('conversation.notice.continue_fresh_done'),
-      )
     } catch (failure) {
-      setError(
-        failure instanceof Error ? failure.message : t('conversation.warning.request_failed'),
-      )
+      const remoteConnErr = isRemoteConnectionFailure(failure)
+      if (remoteConnErr) {
+        onRemoteConnectionBlocked?.()
+      }
+      const code = failure && typeof failure === 'object' ? Reflect.get(failure, 'code') : undefined
+      if (!remoteConnErr || code === 'UNCERTAIN') {
+        setError(formatLocalizedError(failure, tKey, t('conversation.warning.request_failed')))
+      }
     } finally {
       inFlight.current = false
       setRecoveringKey(undefined)
@@ -185,10 +208,11 @@ export function SessionWarningCard({
         const reasonText = issue.reasonKey
           ? (tKey(issue.reasonKey, issue.reasonParams) ?? issue.reason)
           : issue.reason
-        const showRolePrefix = visibleIssues.length > 1 || Boolean(issue.roleDisplayName)
-        const rolePrefix = showRolePrefix
-          ? `${issue.roleDisplayName ?? agentDisplayName(issue.agentId)} · `
-          : ''
+        const displayAgentLabel = issue.roleDisplayName ?? agentDisplayName(issue.agentId)
+        const titleIncludesRoleName = issue.titleParams?.agent === displayAgentLabel
+        const showRolePrefix =
+          !titleIncludesRoleName && (visibleIssues.length > 1 || Boolean(issue.roleDisplayName))
+        const rolePrefix = showRolePrefix ? `${displayAgentLabel} · ` : ''
 
         if (issue.phase === 'background_working' || issue.phase === 'background_stopping') {
           const stopping =
@@ -345,7 +369,9 @@ export function SessionWarningCard({
                 />
               )}
               <span className="min-w-0 flex-1 break-words">
-                {issue.roleDisplayName ? `${issue.roleDisplayName} · ` : null}
+                {issue.roleDisplayName && !titleIncludesRoleName
+                  ? `${issue.roleDisplayName} · `
+                  : null}
                 <span className={reasonText ? 'font-medium' : undefined}>{titleText}</span>
                 {reasonText ? <span className="opacity-80"> · {reasonText}</span> : null}
               </span>

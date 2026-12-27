@@ -25,7 +25,6 @@ import { CurrentPlanPanel } from '../../conversation/CurrentPlanPanel'
 import { PermissionMenu } from '../../conversation/PermissionMenu'
 import { SpeedMenu } from '../../conversation/SpeedMenu'
 import {
-  RuntimeDegradedNotice,
   RuntimeInlineRecoveryBar,
   RuntimePreparationView,
 } from '../../runtime-preparation/RuntimePreparationView'
@@ -154,7 +153,7 @@ afterEach(() => {
 })
 
 describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and Antigravity controls', () => {
-  it('renders RuntimePreparationView readiness and scopes RuntimeDegradedNotice to relevant agents', () => {
+  it('renders RuntimePreparationView readiness and scopes RuntimeInlineRecoveryBar to relevant agents', () => {
     const onContinue = vi.fn<() => void>()
     const onRetry = vi.fn<() => void>()
     const twoOfThree = makePreparation({
@@ -183,7 +182,7 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
 
     cleanup()
     const { container } = render(
-      <RuntimeDegradedNotice
+      <RuntimeInlineRecoveryBar
         preparation={twoOfThree}
         relevantAgentIds={['claude', 'agy']}
         onReview={vi.fn<() => void>()}
@@ -1104,7 +1103,7 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
     expect(screen.getByText('Does not edit repository files.')).toBeTruthy()
   })
 
-  it('shows secondary Check again on RuntimePreparationView, filters RuntimeDegradedNotice to hard failures with dismiss, and renders RuntimeInlineRecoveryBar', () => {
+  it('shows secondary Check again on RuntimePreparationView and filters RuntimeInlineRecoveryBar to confirmed hard failures with remote read-only hint', () => {
     const onRetry = vi.fn<() => void>()
     const onReview = vi.fn<() => void>()
     const onDismiss = vi.fn<() => void>()
@@ -1130,10 +1129,10 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
     fireEvent.click(recheck!)
     expect(onRetry).toHaveBeenCalledTimes(1)
 
-    // cannot_verify alone produces NO RuntimeDegradedNotice!
+    // cannot_verify alone produces NO RuntimeInlineRecoveryBar!
     cleanup()
     const cannotVerifyOnly = render(
-      <RuntimeDegradedNotice
+      <RuntimeInlineRecoveryBar
         preparation={mixed}
         relevantAgentIds={['codex', 'agy']}
         onReview={onReview}
@@ -1142,10 +1141,10 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
     )
     expect(cannotVerifyOnly.container.firstChild).toBeNull()
 
-    // Confirmed hard failure preserves immutable E2E "Agent actions paused." prefix + specific reason + dismiss ×
+    // Inline recovery bar displays specific hard-failure summary + Retry + Review setup + optional dismiss ×
     cleanup()
     const hardFail = render(
-      <RuntimeDegradedNotice
+      <RuntimeInlineRecoveryBar
         preparation={mixed}
         relevantAgentIds={['claude', 'agy']}
         onReview={onReview}
@@ -1153,26 +1152,27 @@ describe('Module 1 settings: Lead + Chief Advisor, 3-CLI catalog loading, and An
         onDismiss={onDismiss}
       />,
     )
-    const alert = screen.getByRole('alert')
-    expect(alert.textContent).toContain('Agent actions paused.')
-    expect(alert.textContent).toContain('Claude Code needs sign-in.')
-    expect(alert.textContent).not.toContain('Antigravity')
+    expect(screen.getByText('Claude Code needs sign-in.')).toBeTruthy()
+    expect(hardFail.container.textContent).not.toContain('Antigravity')
+    fireEvent.click(screen.getByRole('button', { name: 'Review setup' }))
+    expect(onReview).toHaveBeenCalledTimes(1)
     fireEvent.click(hardFail.container.querySelector('[data-pact-degraded-dismiss]')!)
     expect(onDismiss).toHaveBeenCalledTimes(1)
 
-    // Inline recovery bar displays specific hard-failure summary + Retry + Review setup
+    // Remote read-only mode hides local Retry/Review actions and appends remote hint
     cleanup()
     render(
       <RuntimeInlineRecoveryBar
         preparation={mixed}
-        relevantAgentIds={['claude', 'agy']}
+        relevantAgentIds={['claude']}
+        readOnlyRemote
         onReview={onReview}
         onRetry={onRetry}
       />,
     )
-    expect(screen.getByText('Claude Code needs sign-in.')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Review setup' }))
-    expect(onReview).toHaveBeenCalledTimes(1)
+    expect(screen.getByText(/Fix on the remote host to continue/iu)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Review setup' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
   })
 
   it('SessionSettingsPanel preserves per-CLI Lead model/effort drafts, syncs open-drawer revisions from Composer, shows idle carryover notice, and disables Lead CLI with localized block reason', () => {

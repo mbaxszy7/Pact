@@ -11,6 +11,7 @@ import type {
   ConversationStopInput,
   NativeInputValues,
   NativePermissionRequest,
+  RemoteFailure,
   RevokeDelegationPolicyInput,
   RpcResult,
   RuntimeAgentId,
@@ -30,7 +31,7 @@ import {
 import type { ComposerMention } from './composer-document'
 import type { DraftImage } from './image-client'
 
-import { unwrapRpcResult } from '../../rpc-result'
+import { isRemoteConnectionFailure, unwrapRpcResult } from '../../rpc-result'
 import {
   activitySegmentKey,
   collectActiveProtectedSegmentKeys,
@@ -115,7 +116,9 @@ export interface ConversationHistoryControls {
   protectReading: (messageId: string | undefined) => void
   readingPositionLost: boolean
   readError?: string | undefined
+  readErrorRemoteFailure?: RemoteFailure | undefined
   retryRead: () => void
+  recoverAfterRemoteReconnect?: (() => void) | undefined
   window?: ConversationWindow | undefined
   loadingPage: boolean
   gapRecoveryPending: boolean
@@ -134,8 +137,16 @@ export interface ConversationHistoryControls {
   loadCommentPage?: ((messageId: string, first?: boolean) => void) | undefined
   oversizedActivities: ConversationWindow['activityMeta']
   pageError?: string | undefined
+  pageErrorKey?: string | undefined
+  pageErrorRemoteFailure?: RemoteFailure | undefined
   activityError?:
-    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | {
+        key: string
+        runId: string
+        segmentOrdinal: number
+        message: string
+        messageKey?: string | undefined
+      }
     | undefined
   loadOlder: () => Promise<void>
   loadNewer?: (() => Promise<void>) | undefined
@@ -728,7 +739,13 @@ export function reconcilePendingActivityLoads(params: {
   }>
   readonly activityInFlight: string | undefined
   readonly activityError:
-    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | {
+        key: string
+        runId: string
+        segmentOrdinal: number
+        message: string
+        messageKey?: string | undefined
+      }
     | undefined
 }): {
   readonly invalidateInFlight: boolean
@@ -1054,6 +1071,7 @@ export interface ConversationFlow {
   sending: boolean
   stopping: boolean
   error: string | undefined
+  clearError?: (() => void) | undefined
   send(
     content: string,
     commentIds: string[],
@@ -1720,6 +1738,11 @@ export interface ConversationProjectionCallbacks {
   disableAutoInterest: boolean
   ensureSessionInterest?: ((sessionId: string) => Promise<boolean>) | undefined
   getInterestFailureCode?: ((sessionId?: string) => AppError['code'] | undefined) | undefined
+  getInterestFailure?:
+    | ((
+        sessionId?: string,
+      ) => { readonly code: AppError['code']; readonly remoteFailure?: RemoteFailure } | undefined)
+    | undefined
   waitForInterest?: (() => Promise<boolean>) | undefined
 }
 
@@ -1763,8 +1786,15 @@ export interface ConversationProjectionSnapshot {
   readonly loadingCommentsFor: string | undefined
   readonly pageError: string | undefined
   readonly pageErrorKey?: string | undefined
+  readonly pageErrorRemoteFailure?: RemoteFailure | undefined
   readonly activityError:
-    | { key: string; runId: string; segmentOrdinal: number; message: string }
+    | {
+        key: string
+        runId: string
+        segmentOrdinal: number
+        message: string
+        messageKey?: string | undefined
+      }
     | undefined
   readonly historyResyncToken: number
   readonly gapRecoveryPending: boolean
@@ -1832,6 +1862,8 @@ export class ConversationCommentsSyncOwner {
   private lastDraftFetchKey: string | undefined
   private activeCommentBatch: { cancelled: boolean } | undefined
   private failedCommentBatchKey: string | undefined
+  private draftRemoteConnectionPending = false
+  private commentRemoteConnectionPending = false
 
   constructor(private readonly host: ConversationCommentsSyncHost) {}
 
@@ -1887,12 +1919,31 @@ export class ConversationCommentsSyncOwner {
     this.cancelActiveCommentBatch()
     this.commentReadOwner.pending = false
     this.failedCommentBatchKey = undefined
+    this.commentRemoteConnectionPending = false
     this.loadingCommentsFor = undefined
     const window = this.host.getWindow()
     if (window) {
       this.host.commitWindow(withCommentError(window, undefined))
     } else {
       this.host.emit()
+    }
+  }
+
+  recoverFromRemoteReconnect(): void {
+    const shouldRetryDrafts = this.draftRemoteConnectionPending || this.draftError
+    const shouldRetryComments =
+      this.commentRemoteConnectionPending || Boolean(this.failedCommentBatchKey)
+    this.draftRemoteConnectionPending = false
+    this.commentRemoteConnectionPending = false
+    if (shouldRetryDrafts) {
+      this.draftError = false
+      this.lastDraftFetchKey = undefined
+      this.draftReloadToken += 1
+      this.syncDraftsLoad()
+    }
+    if (shouldRetryComments) {
+      this.retryComments()
+      this.syncCommentsLoad()
     }
   }
 
@@ -1960,6 +2011,8 @@ export class ConversationCommentsSyncOwner {
     this.draftHasMore = false
     this.draftHasEarlier = false
     this.draftError = false
+    this.draftRemoteConnectionPending = false
+    this.commentRemoteConnectionPending = false
     this.draftsReadyRevision = undefined
     this.commentPages = {}
     this.loadingCommentsFor = undefined
@@ -2028,12 +2081,16 @@ export class ConversationCommentsSyncOwner {
       } catch (error) {
         const currentWindow = this.host.getWindow()
         if (generation === this.host.getRequestGeneration() && currentWindow) {
-          this.host.commitWindow(
-            withCommentError(
-              currentWindow,
-              error instanceof Error ? error.message : 'Comments could not be loaded.',
-            ),
-          )
+          if (isRemoteConnectionFailure(error)) {
+            this.commentRemoteConnectionPending = true
+          } else {
+            this.host.commitWindow(
+              withCommentError(
+                currentWindow,
+                error instanceof Error ? error.message : 'Comments could not be loaded.',
+              ),
+            )
+          }
         }
       } finally {
         owner.pending = false
@@ -2049,7 +2106,13 @@ export class ConversationCommentsSyncOwner {
           void read()
         } else {
           if (owner.desired === requested) owner.desired = undefined
-          if (this.host.isVisible() && !this.host.isDisposed()) this.syncCommentsLoad()
+          if (
+            this.host.isVisible() &&
+            !this.host.isDisposed() &&
+            !this.commentRemoteConnectionPending
+          ) {
+            this.syncCommentsLoad()
+          }
         }
       }
     }
@@ -2104,11 +2167,12 @@ export class ConversationCommentsSyncOwner {
         this.draftHasEarlier = startAfterPosition !== undefined
         this.draftsReadyRevision = revision
         this.draftError = false
+        this.draftRemoteConnectionPending = false
         this.host.commitWindow({
           ...current,
           view: { ...current.view, draftComments: result.drafts },
         })
-      } catch {
+      } catch (error) {
         const latestWindow = this.host.getWindow()
         if (
           !token.cancelled &&
@@ -2117,7 +2181,13 @@ export class ConversationCommentsSyncOwner {
           latestWindow?.view.sessionId === targetSessionId &&
           latestWindow.view.commentsRevision === revision
         ) {
-          this.draftError = true
+          if (isRemoteConnectionFailure(error)) {
+            this.draftRemoteConnectionPending = true
+            this.lastDraftFetchKey = undefined
+            this.draftError = false
+          } else {
+            this.draftError = true
+          }
           this.host.emit()
         }
       } finally {
@@ -2147,7 +2217,13 @@ export class ConversationCommentsSyncOwner {
       return
     }
     const batchKey = `${targetSessionId}:${pendingCommentKey}:${this.commentReloadToken}`
-    if (this.commentReadOwner.pending || this.failedCommentBatchKey === batchKey) return
+    if (
+      this.commentReadOwner.pending ||
+      this.commentRemoteConnectionPending ||
+      this.failedCommentBatchKey === batchKey
+    ) {
+      return
+    }
     this.commentReadOwner.pending = true
     this.loadingCommentsFor = '*'
     this.host.emit()
@@ -2224,6 +2300,12 @@ export class ConversationCommentsSyncOwner {
         ) {
           return
         }
+        if (isRemoteConnectionFailure(error)) {
+          this.commentRemoteConnectionPending = true
+          this.failedCommentBatchKey = batchKey
+          this.host.emit()
+          return
+        }
         this.failedCommentBatchKey = batchKey
         this.host.commitWindow(
           withCommentError(
@@ -2248,7 +2330,11 @@ export class ConversationCommentsSyncOwner {
           const next = this.commentReadOwner.desired
           if (next && this.host.isVisible() && !this.host.isDisposed()) {
             this.loadCommentPage(next.messageId, next.first)
-          } else if (this.host.isVisible() && !this.host.isDisposed()) {
+          } else if (
+            this.host.isVisible() &&
+            !this.host.isDisposed() &&
+            !this.commentRemoteConnectionPending
+          ) {
             if (generation !== this.host.getRequestGeneration()) this.commentReloadToken += 1
             this.syncCommentsLoad()
           }

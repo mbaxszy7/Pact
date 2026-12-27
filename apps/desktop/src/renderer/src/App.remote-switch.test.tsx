@@ -992,8 +992,15 @@ describe('App remote ↔ local session switching', () => {
 
     expect(screen.queryByRole('heading', { name: 'Start with a project' })).toBeNull()
     expect(screen.getByTestId('conversation-session-title').textContent).toBe('Pact batch context')
-    expect(screen.getByTestId('remote-composer-connection-notice').textContent).toContain(
-      'Connecting to Workstation-Win…',
+    // M1: transient auto-connecting grace window suppresses flash at 0ms and reveals after 1.2s.
+    expect(screen.queryByTestId('remote-composer-connection-notice')).toBeNull()
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('remote-composer-connection-notice').textContent).toContain(
+          'Connecting to Workstation-Win…',
+        )
+      },
+      { timeout: 3_000 },
     )
     expect(remoteBtn.getAttribute('data-selected')).toBe('true')
     expect(localBtn.getAttribute('data-selected')).toBe('false')

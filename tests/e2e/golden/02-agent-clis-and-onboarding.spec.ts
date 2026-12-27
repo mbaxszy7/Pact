@@ -131,7 +131,9 @@ test('Agent CLIs settings toggles CLIs, guards all-disabled fallback, and recove
       return bridge.getRuntimePreparation({ forceRefresh: true })
     })
     expect(downgraded.ok).toBe(true)
-    await expect(window.getByRole('alert')).toContainText('Upgrade required: Codex 0.159.2+')
+    await expect(window.locator('[data-pact-runtime-inline-recovery]')).toContainText(
+      'Upgrade required: Codex 0.159.2+',
+    )
     await expect(window.locator('[data-agent-actions="disabled"]')).toBeVisible()
 
     // Restoring CLI and refocusing recovers cleanly without leaving stale alert.
@@ -140,7 +142,7 @@ test('Agent CLIs settings toggles CLIs, guards all-disabled fallback, and recove
       .poll(
         async () => {
           await window.evaluate(() => globalThis.dispatchEvent(new Event('focus')))
-          return await window.getByRole('alert').count()
+          return await window.locator('[data-pact-runtime-inline-recovery]').count()
         },
         { timeout: 15_000, intervals: [150, 300, 500] },
       )

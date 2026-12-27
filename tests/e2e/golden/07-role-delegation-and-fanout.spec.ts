@@ -835,31 +835,38 @@ test('2537c664 notice E2E: empty completed reply renders localized neutral notic
     app = await fixture.launch({ PACT_TEST_SYSTEM_LOCALE: 'en-US' })
     const page = await app.firstWindow()
     await page.getByRole('button', { name: 'Empty Completed Reply Session', exact: true }).click()
+    // M2: zero-output completed run renders calm 1-line HistoricalRunOutcomeLine in transcript (no warning card above Composer).
+    await expect(page.locator('[data-pact-run-outcome="no_visible_output"]')).toBeVisible({
+      timeout: 15_000,
+    })
     await expect(
-      page.getByText(
-        'The previous turn finished without a visible reply. Session context is kept — send a message to continue.',
-      ),
-    ).toBeVisible({ timeout: 15_000 })
-    await expect(page.getByText('Connection interrupted')).toHaveCount(0)
-
-    // Zero-prose delegating Lead session MUST show zero false warning notice!
-    await page.getByRole('button', { name: 'Zero Prose Delegating Session', exact: true }).click()
-    await expect(page.getByText('Delegate silently')).toBeVisible({ timeout: 15_000 })
+      page.getByText('Turn finished with no visible output', { exact: true }),
+    ).toBeVisible()
     await expect(page.getByText('The previous turn finished without a visible reply')).toHaveCount(
       0,
     )
     await expect(page.getByText('Connection interrupted')).toHaveCount(0)
 
-    // Switch live to zh-Hans and verify localized empty_completed_reply notice
+    // Zero-prose delegating Lead session MUST show zero false warning notice and zero empty-reply outcome!
+    await page.getByRole('button', { name: 'Zero Prose Delegating Session', exact: true }).click()
+    await expect(page.getByText('Delegate silently')).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator('[data-pact-run-outcome="no_visible_output"]')).toHaveCount(0)
+    await expect(page.getByText('The previous turn finished without a visible reply')).toHaveCount(
+      0,
+    )
+    await expect(page.getByText('Connection interrupted')).toHaveCount(0)
+
+    // Switch live to zh-Hans and verify localized calm transcript outcome line
     await page.getByRole('button', { name: /^(?:Open settings|Settings\b)/u }).click()
     await page.getByRole('button', { name: 'Appearance', exact: true }).click()
     await page.getByRole('combobox', { name: 'Language' }).selectOption('zh-Hans')
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hans')
     await page.getByRole('button', { name: '返回应用' }).click()
     await page.getByRole('button', { name: 'Empty Completed Reply Session', exact: true }).click()
-    await expect(
-      page.getByText('上一轮执行已结束但未输出可见回复。会话上下文已保留，发送消息即可继续。'),
-    ).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator('[data-pact-run-outcome="no_visible_output"]')).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(page.getByText('本轮未返回可见内容', { exact: true })).toBeVisible()
     await expect(page.getByText('连接中断')).toHaveCount(0)
   } finally {
     if (app) await quitPact(app)

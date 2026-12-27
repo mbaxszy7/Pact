@@ -144,7 +144,6 @@ vi.mock('./components/workspace/WorkspaceView', () => ({
   WorkspaceView: (props: ComponentProps<typeof WorkspaceView>) => (
     <main>
       <output aria-label="Main Actions Enabled">{String(props.agentActionsEnabled)}</output>
-      <div data-testid="runtime-notice">{props.runtimeNotice ?? null}</div>
       <div data-testid="runtime-recovery-bar">{props.runtimeRecoveryBar ?? null}</div>
       {props.sessions.map((session) => (
         <button key={session.id} type="button" onClick={() => props.onSelectSession(session.id)}>
@@ -489,7 +488,7 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Open Session Main Session' }))
     expect(screen.getByLabelText('Main Actions Enabled').textContent).toBe('true')
-    expect(screen.getByTestId('runtime-notice').textContent).toBe('')
+    expect(screen.getByTestId('runtime-recovery-bar').textContent).toBe('')
   })
 
   it('cold-opening a Side Chat shows transcript while getSessionSettings loads, disables send without inheriting parent settings, and retries after error', async () => {
@@ -1000,10 +999,9 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
     })
     fireEvent.click(await screen.findByRole('button', { name: 'Open Session Main Session' }))
     expect(screen.getByLabelText('Main Actions Enabled').textContent).toBe('true')
-    expect(screen.getByTestId('runtime-notice').textContent).toBe('')
     expect(screen.getByTestId('runtime-recovery-bar').textContent).toBe('')
 
-    // 2) Active foreground running Lead suppresses topbar banner even when Lead has hard failure
+    // 2) Active foreground running Lead suppresses inline recovery bar even when Lead has hard failure
     cleanup()
     const fixtureRunning = setupAppFixture({
       preparation: {
@@ -1051,9 +1049,9 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
       },
     ]
     fireEvent.click(await screen.findByRole('button', { name: 'Open Session Main Session' }))
-    expect(screen.getByTestId('runtime-notice').textContent).toBe('')
+    expect(screen.getByTestId('runtime-recovery-bar').textContent).toBe('')
 
-    // 3) Idle hard-failed Lead shows topbar banner; clicking × moves recovery to inline bar
+    // 3) Idle hard-failed Lead surfaces directly in the single inline recovery bar (zero topbar banner)
     cleanup()
     conversationState.mainSnapshot = undefined
     setupAppFixture({
@@ -1087,13 +1085,6 @@ describe('App 3-agent active-pair & Side Chat parity', () => {
     })
     fireEvent.click(await screen.findByRole('button', { name: 'Open Session Main Session' }))
     expect(screen.getByLabelText('Main Actions Enabled').textContent).toBe('false')
-    expect(screen.getByTestId('runtime-notice').textContent).toContain('Agent actions paused.')
-    expect(screen.getByTestId('runtime-recovery-bar').textContent).toBe('')
-
-    const dismissBtn = document.querySelector<HTMLButtonElement>('[data-pact-degraded-dismiss]')
-    expect(dismissBtn).not.toBeNull()
-    fireEvent.click(dismissBtn!)
-    expect(screen.getByTestId('runtime-notice').textContent).toBe('')
     expect(screen.getByTestId('runtime-recovery-bar').textContent).toContain(
       'Claude Code needs sign-in.',
     )

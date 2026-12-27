@@ -297,11 +297,7 @@ describe('Module 2 UI: Self-healing notices, carryover divider, background contr
       </LocaleProvider>,
     )
     expect(container.querySelector('[data-pact-carryover-divider]')).not.toBeNull()
-    await waitFor(() =>
-      expect(
-        screen.getByText('Previous session unavailable · continued with prior context'),
-      ).toBeTruthy(),
-    )
+    await waitFor(() => expect(screen.getByText('Continued in a fresh context')).toBeTruthy())
     cleanup()
 
     stubLocale('zh-Hans')
@@ -310,9 +306,7 @@ describe('Module 2 UI: Self-healing notices, carryover divider, background contr
         <EditorialMessageItem {...baseItemProps} />
       </LocaleProvider>,
     )
-    await waitFor(() =>
-      expect(screen.getByText('原会话已失效，已自动携带前文上下文继续')).toBeTruthy(),
-    )
+    await waitFor(() => expect(screen.getByText('已衔接前文，在新的上下文继续')).toBeTruthy())
   })
 
   it('Tab 4: decouples independent Stop background from QueueMessageBar and renders localized copy', async () => {

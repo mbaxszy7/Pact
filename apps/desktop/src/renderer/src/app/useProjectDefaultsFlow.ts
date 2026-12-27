@@ -56,7 +56,7 @@ function targetMutationKey(hostKey: string, projectId: string): string {
 }
 
 export function useProjectDefaultsFlow({
-  onNotice,
+  onNotice: _onNotice,
   onRemoteProjectDefaultsChanged,
 }: {
   onNotice?: (message: string) => void
@@ -328,7 +328,6 @@ export function useProjectDefaultsFlow({
         )
       }
       invalidateAfterMutation(hostKey, projectId)
-      onNotice?.(t('project_defaults.saved_toast', { project: projectName }))
       return true
     } catch {
       if (startEpoch === editorEpochRef.current) {
@@ -403,7 +402,6 @@ export function useProjectDefaultsFlow({
         onRemoteProjectDefaultsChanged?.(hostKey.slice('remote:'.length), projectId, false)
       }
       invalidateAfterMutation(hostKey, projectId)
-      onNotice?.(t('project_defaults.reset_toast', { project: projectName }))
       return true
     } catch {
       if (startEpoch === editorEpochRef.current) {

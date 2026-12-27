@@ -101,6 +101,7 @@ export interface ComposerResidencyTransport {
 export interface ComposerResidencyStoreOptions {
   readonly activeSessionId?: string | undefined
   readonly onNotice: (message: string) => void
+  readonly tKey?: ((key: string) => string | undefined) | undefined
   readonly transport?: ComposerResidencyTransport | undefined
   readonly setTimeoutFn?:
     | ((fn: () => void, ms: number) => ReturnType<typeof setTimeout>)
@@ -148,6 +149,7 @@ export class ComposerResidencyStore {
   }
 
   private onNotice: (message: string) => void
+  private tKey: ((key: string) => string | undefined) | undefined
   private readonly transport: ComposerResidencyTransport
   private readonly setTimeoutFn: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
   private readonly clearTimeoutFn: (id: ReturnType<typeof setTimeout>) => void
@@ -156,6 +158,7 @@ export class ComposerResidencyStore {
   constructor(options: ComposerResidencyStoreOptions) {
     this.activeSessionId = options.activeSessionId
     this.onNotice = options.onNotice
+    this.tKey = options.tKey
     this.transport = options.transport ?? DEFAULT_COMPOSER_TRANSPORT
     this.setTimeoutFn = options.setTimeoutFn ?? ((fn, ms) => globalThis.setTimeout(fn, ms))
     this.clearTimeoutFn = options.clearTimeoutFn ?? ((id) => globalThis.clearTimeout(id))
@@ -179,8 +182,16 @@ export class ComposerResidencyStore {
     return this.disposed
   }
 
-  updateCallbacks(callbacks: { onNotice: (message: string) => void }): void {
+  private tr(key: string, fallback: string): string {
+    return this.tKey?.(key) ?? fallback
+  }
+
+  updateCallbacks(callbacks: {
+    onNotice: (message: string) => void
+    tKey?: ((key: string) => string | undefined) | undefined
+  }): void {
     this.onNotice = callbacks.onNotice
+    this.tKey = callbacks.tKey
   }
 
   setActiveSession(sessionId: string | undefined): void {
@@ -337,7 +348,11 @@ export class ComposerResidencyStore {
         assertComposerEditCapacity(before, 0, before.length, candidate.text)
       } catch (error) {
         if (!this.draftCapacityNotified) {
-          this.onNotice(error instanceof Error ? error.message : 'Your previous draft was kept.')
+          this.onNotice(
+            error instanceof Error
+              ? error.message
+              : this.tr('composer.draft.kept', 'Your previous draft was kept.'),
+          )
         }
         this.draftCapacityNotified = true
         return undefined
@@ -458,7 +473,10 @@ export class ComposerResidencyStore {
         image.status === 'preparing' && !this.imageUploads.has(image.id)
           ? Object.assign({}, image, {
               status: 'failed' as const,
-              error: 'Image upload was cancelled. Remove it and try again.',
+              error: this.tr(
+                'composer.draft.image_upload_cancelled',
+                'Image upload was cancelled. Remove it and try again.',
+              ),
             })
           : image,
       ),
@@ -605,7 +623,10 @@ export class ComposerResidencyStore {
     }
     if (!this.draftCapacityNotified) {
       this.onNotice(
-        'Open drafts and pending messages need too much memory. Your previous draft was kept.',
+        this.tr(
+          'composer.draft.memory_budget',
+          'Open drafts and pending messages need too much memory. Your previous draft was kept.',
+        ),
       )
     }
     this.draftCapacityNotified = true
@@ -628,7 +649,11 @@ export class ComposerResidencyStore {
         assertComposerEditCapacity(before, 0, before.length, draft.text)
       } catch (error) {
         if (!this.draftCapacityNotified) {
-          this.onNotice(error instanceof Error ? error.message : 'Your previous draft was kept.')
+          this.onNotice(
+            error instanceof Error
+              ? error.message
+              : this.tr('composer.draft.kept', 'Your previous draft was kept.'),
+          )
         }
         this.draftCapacityNotified = true
         return false
@@ -706,7 +731,12 @@ export class ComposerResidencyStore {
       userInformation &&
       bodyTextEncoder.encode(JSON.stringify(userInformation)).byteLength > 4096
     ) {
-      this.onNotice('This information is too long. Your previous draft was kept.')
+      this.onNotice(
+        this.tr(
+          'composer.draft.info_too_long',
+          'This information is too long. Your previous draft was kept.',
+        ),
+      )
       return false
     }
     const previous = this.draftsBySession[sessionId] ?? { text: '' }
@@ -937,7 +967,12 @@ export class ComposerResidencyStore {
       images.length > IMAGE_REFERENCE_ITEMS ||
       resident - (draft.images?.length ?? 0) + images.length > 512
     ) {
-      this.onNotice('Open drafts have too many images. Remove an image before adding another.')
+      this.onNotice(
+        this.tr(
+          'composer.draft.too_many_images',
+          'Open drafts have too many images. Remove an image before adding another.',
+        ),
+      )
       return 'rejected'
     }
     return this.putDraft(ownerSessionId, {
@@ -965,7 +1000,10 @@ export class ComposerResidencyStore {
         256 * 1024 * 1024
     ) {
       this.onNotice(
-        'These images need too much memory to prepare together. Add them in smaller groups.',
+        this.tr(
+          'composer.draft.images_memory_budget',
+          'These images need too much memory to prepare together. Add them in smaller groups.',
+        ),
       )
       return
     }
@@ -1030,13 +1068,19 @@ export class ComposerResidencyStore {
             this.settleOrphanedPreparingImage(
               ownerSessionId,
               entry.id,
-              'Open drafts need too much memory for this image. Remove it and try again.',
+              this.tr(
+                'composer.draft.image_memory_budget',
+                'Open drafts need too much memory for this image. Remove it and try again.',
+              ),
             )
           }
         }
       } catch (error) {
         if (!this.disposed && !owner.controller.signal.aborted) {
-          const message = error instanceof Error ? error.message : 'Image could not be added.'
+          const message =
+            error instanceof Error
+              ? error.message
+              : this.tr('composer.draft.image_add_failed', 'Image could not be added.')
           const updateOutcome = this.updateImagesInternal(ownerSessionId, (current) =>
             current.map((value) =>
               value.id === entry.id ? { ...value, status: 'failed', error: message } : value,
@@ -1049,7 +1093,10 @@ export class ComposerResidencyStore {
           !this.disposed &&
           this.draftsBySession[ownerSessionId]?.images?.some((value) => value.id === entry.id)
         ) {
-          const timeoutMessage = 'Adding this image took too long. Remove it and try again.'
+          const timeoutMessage = this.tr(
+            'composer.draft.image_add_timeout',
+            'Adding this image took too long. Remove it and try again.',
+          )
           const updateOutcome = this.updateImagesInternal(ownerSessionId, (current) =>
             current.map((value) =>
               value.id === entry.id ? { ...value, status: 'failed', error: timeoutMessage } : value,
@@ -1106,7 +1153,10 @@ export class ComposerResidencyStore {
         this.onNotice(
           error instanceof Error
             ? error.message
-            : 'Images could not be added. Your draft was kept.',
+            : this.tr(
+                'composer.draft.images_add_failed',
+                'Images could not be added. Your draft was kept.',
+              ),
         )
       }
     } finally {

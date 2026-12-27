@@ -91,7 +91,7 @@ describe('empty_completed_reply notice & delegating Lead exemption', () => {
       updatedAt: '2026-12-23T08:26:51.000Z',
     }
 
-    // 1. Cleanly completed 0-text run -> empty_completed_reply (neutral notice, non-blocking)
+    // 1. Cleanly completed 0-text run -> quiet above Composer (empty_completed_reply removed; rendered in transcript HistoricalRunOutcomeLine)
     const emptyProjection = projectSessionIssues(
       sessionId,
       [baseContext],
@@ -100,15 +100,11 @@ describe('empty_completed_reply notice & delegating Lead exemption', () => {
       [runId],
       [],
     )
-    expect(emptyProjection.agents).toHaveLength(1)
-    expect(emptyProjection.agents[0]).toMatchObject({
-      phase: 'notice',
-      noticeTone: 'neutral',
-      titleKey: 'conversation.notice.empty_completed_reply',
-    })
+    expect(emptyProjection.agents).toEqual([])
 
-    // 2. Failed run -> NOT empty_completed_reply
-    const failedProjection = projectSessionIssues(
+    // 2. Failed run with settled effects -> quiet above Composer (rendered in transcript HistoricalRunOutcomeLine);
+    //    failed run with unknown/unconfirmed write effects -> surfaces interrupted_unconfirmed warn notice.
+    const failedSettledProjection = projectSessionIssues(
       sessionId,
       [baseContext],
       [{ ...baseRun, status: 'failed', failureKind: 'transient_transport' }],
@@ -116,7 +112,26 @@ describe('empty_completed_reply notice & delegating Lead exemption', () => {
       [runId],
       [],
     )
-    expect(failedProjection.agents[0]?.titleKey).toBe('conversation.notice.interrupted_network')
+    expect(failedSettledProjection.agents).toEqual([])
+    const failedUnconfirmedProjection = projectSessionIssues(
+      sessionId,
+      [baseContext],
+      [
+        {
+          ...baseRun,
+          status: 'failed',
+          failureKind: 'transient_transport',
+          nativeEffectsState: 'unknown',
+          nativeEffectsReason: 'pact_restarted',
+        },
+      ],
+      [],
+      [],
+      [],
+    )
+    expect(failedUnconfirmedProjection.agents[0]?.titleKey).toBe(
+      'conversation.notice.interrupted_unconfirmed',
+    )
 
     // 3. Uncertain effects -> background_unknown_incomplete (NOT empty_completed_reply)
     const uncertainProjection = projectSessionIssues(

@@ -104,29 +104,54 @@ export function ReadOnlyRepoChangedStrip({
   readonly totalCount?: number | undefined
 }): React.JSX.Element | null {
   const { t } = useI18n()
+  const [expanded, setExpanded] = useState(false)
+  const listId = useId()
   const count = totalCount ?? paths.length
   if (paths.length === 0 && count <= 0) return null
   const extraCount = Math.max(0, count - paths.length)
   return (
     <div
       data-pact-readonly-dirty-strip
-      className="flex flex-wrap items-center gap-1.5 border-t border-status-warning/30 bg-status-warning-muted/55 px-3.5 py-2 text-caption text-status-warning-foreground"
+      className="rounded-control border border-border bg-surface-muted/60 text-caption text-secondary"
     >
-      <AlertTriangle aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.85} />
-      <span>{t('conversation.fanout.dirty_notice')}</span>
-      {paths.map((filePath) => (
-        <code
-          key={filePath}
-          className="max-w-[28ch] truncate rounded bg-code-surface px-1.5 py-0.5 font-mono text-caption text-primary"
-          title={filePath}
-        >
-          {filePath}
-        </code>
-      ))}
-      {extraCount > 0 ? (
-        <span className="text-caption font-medium">
-          {t('conversation.fanout.dirty_more', { count: extraCount })}
+      <button
+        type="button"
+        data-pact-readonly-dirty-toggle
+        aria-expanded={expanded}
+        aria-controls={listId}
+        onClick={() => setExpanded((current) => !current)}
+        className="flex w-full cursor-pointer items-center gap-1.5 px-3 py-2 text-left font-medium text-secondary transition-colors hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+      >
+        <ChevronRight
+          aria-hidden="true"
+          className={`size-3.5 shrink-0 text-tertiary transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
+          strokeWidth={1.8}
+        />
+        <span className="min-w-0 flex-1 truncate">
+          {t('conversation.fanout.dirty_disclosure', { count })}
         </span>
+      </button>
+      {expanded ? (
+        <div
+          id={listId}
+          className="flex flex-wrap items-center gap-1.5 border-t border-border/75 px-3 py-2 text-caption text-secondary"
+        >
+          <span>{t('conversation.fanout.dirty_notice')}</span>
+          {paths.map((filePath) => (
+            <code
+              key={filePath}
+              className="max-w-[28ch] truncate rounded bg-code-surface px-1.5 py-0.5 font-mono text-caption text-primary"
+              title={filePath}
+            >
+              {filePath}
+            </code>
+          ))}
+          {extraCount > 0 ? (
+            <span className="text-caption font-medium">
+              {t('conversation.fanout.dirty_more', { count: extraCount })}
+            </span>
+          ) : null}
+        </div>
       ) : null}
     </div>
   )
@@ -682,14 +707,6 @@ export function ParallelFanoutCard({
       resolveClarificationStatus(entry) === 'pending_user',
   )
   const retryableDelegation = selectFanoutRetryTarget(entries)
-  const dirtyPathsSet = new Set<string>()
-  let dirtyTotalCount = 0
-  for (const entry of entries) {
-    const paths = entry.delegation?.repoModifiedPaths ?? []
-    for (const p of paths) dirtyPathsSet.add(p)
-    dirtyTotalCount = Math.max(dirtyTotalCount, entry.delegation?.repoModifiedCount ?? paths.length)
-  }
-  const dirtyPaths = [...dirtyPathsSet].slice(0, 4)
 
   const [userExpandedOverride, setUserExpandedOverride] = useState<boolean | undefined>(undefined)
   const expanded =
@@ -1208,8 +1225,6 @@ export function ParallelFanoutCard({
               )
             })}
           </ScrollArea>
-
-          <ReadOnlyRepoChangedStrip paths={dirtyPaths} totalCount={dirtyTotalCount} />
 
           {silentClarifications.length > 0 ? (
             <div className="border-t border-border/75 bg-surface-muted/35 px-3.5 py-2">

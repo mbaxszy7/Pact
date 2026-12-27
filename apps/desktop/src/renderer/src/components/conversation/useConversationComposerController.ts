@@ -1263,7 +1263,6 @@ export function useConversationComposerController({
     const document = composerRef.current?.document() ?? editorValue
     const prefix = parseComposerCommandPrefix(document.text, document.skills)
     if (isSideChat && (prefix.pact || prefix.btw)) {
-      onNotice(t('conversation.composer.commands_main_only'))
       return
     }
     const { route: effectiveRoute, sendRoute } = resolveComposerRoute(document, defaultRecipient, {
@@ -1272,7 +1271,6 @@ export function useConversationComposerController({
       roles: session.settings.roles,
     })
     if (effectiveRoute.type === 'all' || sendRoute?.type === 'all') {
-      onNotice(t('conversation.skill.retired_all'))
       return
     }
     if (disabledAgentSet && disabledAgentSet.size > 0) {

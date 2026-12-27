@@ -122,6 +122,11 @@ export const enConversationCatalog = {
     'Pact on the remote host is on a different version',
   'conversation.remote.version_mismatch_desc':
     'Update Pact to the latest version on both devices, then retry loading this session.',
+  'conversation.remote.invalid_response_title': 'Couldn’t read session data from “{host}”',
+  'conversation.remote.invalid_response_title_generic':
+    'Couldn’t read session data from the remote host',
+  'conversation.remote.invalid_response_desc':
+    'Retry loading this session, or check that both devices are running compatible Pact versions.',
 
   // Editorial messages, runs, work logs & hover actions
   'conversation.expert.working': 'Working…',
@@ -382,6 +387,11 @@ export const enConversationCatalog = {
   },
   'conversation.steer_tail.stopped': 'Stopped before replying to this message.',
   'conversation.steer_tail.interrupted': 'Interrupted before replying to this message.',
+  'conversation.run_outcome.stopped': 'Stopped',
+  'conversation.run_outcome.context_limit': 'Context limit reached',
+  'conversation.run_outcome.interrupted_before_completion': 'Interrupted before completion',
+  'conversation.run_outcome.reply_interrupted': 'Reply interrupted',
+  'conversation.run_outcome.no_visible_output': 'Turn finished with no visible output',
   'conversation.delegation.pre_start.aria': 'Specialist request for {role}',
   'conversation.delegation.pre_start.status.failed': 'Failed to start',
   'conversation.delegation.pre_start.status.declined': 'Declined',
@@ -1761,11 +1771,25 @@ export const enConversationCatalog = {
     'Previous conversation history is no longer available locally. Send again to continue with prior context.',
   'conversation.notice.check_setup': 'Check setup',
   'conversation.notice.dismiss_aria': 'Dismiss notice',
-  'conversation.system.context_carryover':
-    'Previous session unavailable · continued with prior context',
+  'conversation.notice.session_needs_attention': '{agent} session needs attention.',
+  'conversation.issue.session_recovering.title': 'Recovering {agent}',
+  'conversation.system.context_carryover': 'Continued in a fresh context',
   'conversation.system.continued_in_new_thread': 'Continued in a new thread',
-  'conversation.background.strip_hint':
-    'Results will arrive automatically; you can still send a message now',
+  'conversation.system.worktree_exit_failed': 'Couldn’t switch back to Main: {detail}',
+  'conversation.system.worktree_enter_failed': 'Couldn’t switch to the worktree: {detail}',
+  'conversation.system.worktree_switch_manual_continue':
+    'Worktree switch completed. Send a message to continue.',
+  'conversation.work_log.unexpected_page': 'Couldn’t load the work log. Try again.',
+  'conversation.work_log.changed_reopen': 'The work log updated. Open it again to view.',
+  'conversation.work_log.changed_retry': 'The work log updated. Try again.',
+  'conversation.history.recovery_timeout': 'Conversation recovery timed out. Try again.',
+  'conversation.history.unexpected_page': 'Couldn’t load messages. Try again.',
+  'conversation.history.changing_retry': 'Conversation is updating. Try again.',
+  'conversation.fanout.dirty_disclosure': {
+    one: '{count} workspace file changed during read-only review',
+    other: '{count} workspace files changed during read-only review',
+  },
+  'conversation.background.strip_hint': 'Summary will post when done',
   'conversation.background.strip_hint_queued':
     'Results will arrive automatically; new messages will queue until it finishes',
   'conversation.background.strip_hint_waiting_write':
@@ -1837,6 +1861,11 @@ export const enConversationCatalog = {
   'conversation.error.read_timeout': 'Reading messages timed out. Try again.',
   'conversation.error.subscribe_failed': 'Could not subscribe to session updates. Try again.',
   'conversation.error.load_failed': 'Could not load conversation messages. Try again.',
+  'conversation.actions.remote_not_sent_offline':
+    'Not sent while the remote device is offline. Your draft is kept.',
+  'conversation.actions.remote_send_uncertain':
+    'Send status isn’t confirmed yet. Checking without resending.',
+  'conversation.actions.dismiss_error_aria': 'Dismiss error',
   'conversation.capacity.execution':
     'All {limit} Agent operation slots are busy. Try again when an operation finishes.',
   'conversation.capacity.adapter':

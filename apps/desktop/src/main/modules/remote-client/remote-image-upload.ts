@@ -33,6 +33,10 @@ export interface RemoteImageSession {
   timer?: ReturnType<typeof setTimeout> | undefined
 }
 
+function invalidImageWriteReply(message: string): RpcResult<never> {
+  return { ok: false, error: { code: 'UNCERTAIN', message, remoteFailure: 'invalid_response' } }
+}
+
 export function parseImageWriteStateReply(
   res: RpcResult<unknown>,
   fallbackMessage: string,
@@ -41,7 +45,28 @@ export function parseImageWriteStateReply(
   const checked = imageWriteStateSchema.safeParse(res.value)
   return checked.success
     ? { ok: true, value: checked.data }
-    : { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: fallbackMessage } }
+    : invalidImageWriteReply(fallbackMessage)
+}
+
+export function validateSealedImageWriteReply(
+  res: RpcResult<unknown>,
+  expectedImageId: string,
+  expectedByteLength: number | undefined,
+  fallbackMessage: string,
+): RpcResult<ImageWriteState & { ready: true; image: ConversationImage }> {
+  const checked = parseImageWriteStateReply(res, fallbackMessage)
+  if (!checked.ok) return checked
+  const { imageId, ready, image, offset } = checked.value
+  if (
+    imageId !== expectedImageId ||
+    !ready ||
+    !image ||
+    image.id !== expectedImageId ||
+    (expectedByteLength !== undefined && offset !== expectedByteLength)
+  ) {
+    return invalidImageWriteReply(fallbackMessage)
+  }
+  return { ok: true, value: { imageId, ready, image, offset } }
 }
 
 export function decodedBase64ByteLength(base64: string): number {
@@ -87,11 +112,12 @@ export async function flushImageChunks(
   const checked = parseImageWriteStateReply(res, 'Couldn’t finish uploading this image.')
   if (!checked.ok) return checked
   const expectedBytes = chunks.reduce((sum, chunk) => sum + decodedBase64ByteLength(chunk), 0)
-  if (checked.value.offset !== startOffset + expectedBytes || checked.value.ready) {
-    return {
-      ok: false,
-      error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t finish uploading this image.' },
-    }
+  if (
+    checked.value.imageId !== imageId ||
+    checked.value.offset !== startOffset + expectedBytes ||
+    checked.value.ready
+  ) {
+    return invalidImageWriteReply('Couldn’t finish uploading this image.')
   }
   return checked
 }
@@ -115,6 +141,23 @@ async function uploadSingleLocalImage(
   let handle: Awaited<ReturnType<typeof open>> | undefined
   let activeFileOp: Promise<unknown> | undefined
   let imageId: string | undefined
+
+  const interruptedUpload = (timeout: boolean): RpcResult<never> => {
+    if (timeout) {
+      return {
+        ok: false,
+        error: { code: 'TIMEOUT', message: 'Image upload took too long. Try again.' },
+      }
+    }
+    return {
+      ok: false,
+      error: {
+        code: 'RUNTIME_UNAVAILABLE',
+        message: 'Remote host connection changed.',
+        ...(signal?.aborted ? {} : { remoteFailure: 'connection_unavailable' as const }),
+      },
+    }
+  }
 
   const raceFileOp = async <T>(op: Promise<T>): Promise<RpcResult<T>> => {
     const remaining = nextStepTimeout()
@@ -198,15 +241,7 @@ async function uploadSingleLocalImage(
     }
     const beginTimeout = nextStepTimeout()
     if (timedOut || beginTimeout <= 0 || !isEpochAlive()) {
-      return {
-        ok: false,
-        error: {
-          code: !isEpochAlive() ? 'RUNTIME_UNAVAILABLE' : 'TIMEOUT',
-          message: !isEpochAlive()
-            ? 'Remote host connection changed.'
-            : 'Image upload took too long. Try again.',
-        },
-      }
+      return interruptedUpload(timedOut || beginTimeout <= 0)
     }
     const beginRes = await transport.call(
       'conversation.image.write.request',
@@ -224,10 +259,7 @@ async function uploadSingleLocalImage(
     const begun = parseImageWriteStateReply(beginRes, 'Couldn’t start adding this image.')
     if (!begun.ok) return begun
     if (begun.value.offset !== 0 || begun.value.ready) {
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t start adding this image.' },
-      }
+      return invalidImageWriteReply('Couldn’t start adding this image.')
     }
     imageId = begun.value.imageId
     const buf = Buffer.allocUnsafe(Math.min(IMAGE_IO_BYTES, stat.size))
@@ -239,29 +271,13 @@ async function uploadSingleLocalImage(
         return { ok: true, value: { chunks, nextOffset: cursor } }
       }
       if (timedOut || !isEpochAlive()) {
-        return {
-          ok: false,
-          error: {
-            code: timedOut ? 'TIMEOUT' : 'RUNTIME_UNAVAILABLE',
-            message: timedOut
-              ? 'Image upload took too long. Try again.'
-              : 'Remote host connection changed.',
-          },
-        }
+        return interruptedUpload(timedOut)
       }
       const toRead = Math.min(buf.length, stat.size - cursor)
       const readRes = await raceFileOp(handle!.read(buf, 0, toRead, cursor))
       if (!readRes.ok) return readRes
       if (timedOut || !isEpochAlive()) {
-        return {
-          ok: false,
-          error: {
-            code: timedOut ? 'TIMEOUT' : 'RUNTIME_UNAVAILABLE',
-            message: timedOut
-              ? 'Image upload took too long. Try again.'
-              : 'Remote host connection changed.',
-          },
-        }
+        return interruptedUpload(timedOut)
       }
       const { bytesRead } = readRes.value
       if (bytesRead <= 0) {
@@ -277,28 +293,12 @@ async function uploadSingleLocalImage(
     const sendNextBatch = async (offset: number): Promise<RpcResult<true>> => {
       if (offset >= stat.size) return { ok: true, value: true }
       if (timedOut || !isEpochAlive()) {
-        return {
-          ok: false,
-          error: {
-            code: timedOut ? 'TIMEOUT' : 'RUNTIME_UNAVAILABLE',
-            message: timedOut
-              ? 'Image upload took too long. Try again.'
-              : 'Remote host connection changed.',
-          },
-        }
+        return interruptedUpload(timedOut)
       }
       const batchRead = await readBatchChunks(offset, [])
       if (!batchRead.ok) return batchRead
       if (timedOut || !isEpochAlive()) {
-        return {
-          ok: false,
-          error: {
-            code: timedOut ? 'TIMEOUT' : 'RUNTIME_UNAVAILABLE',
-            message: timedOut
-              ? 'Image upload took too long. Try again.'
-              : 'Remote host connection changed.',
-          },
-        }
+        return interruptedUpload(timedOut)
       }
       const { chunks, nextOffset } = batchRead.value
       const appendRes = await flushImageChunks(
@@ -312,10 +312,7 @@ async function uploadSingleLocalImage(
       )
       if (!appendRes.ok) return appendRes
       if (appendRes.value.offset !== nextOffset || appendRes.value.ready) {
-        return {
-          ok: false,
-          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t finish uploading this image.' },
-        }
+        return invalidImageWriteReply('Couldn’t finish uploading this image.')
       }
       return sendNextBatch(nextOffset)
     }
@@ -329,15 +326,7 @@ async function uploadSingleLocalImage(
     const sealTimeout = nextStepTimeout()
     if (timedOut || sealTimeout <= 0 || !isEpochAlive()) {
       await releaseIfStarted()
-      return {
-        ok: false,
-        error: {
-          code: !isEpochAlive() ? 'RUNTIME_UNAVAILABLE' : 'TIMEOUT',
-          message: !isEpochAlive()
-            ? 'Remote host connection changed.'
-            : 'Image upload took too long. Try again.',
-        },
-      }
+      return interruptedUpload(timedOut || sealTimeout <= 0)
     }
     const sealRes = await transport.call(
       'conversation.image.write.request',
@@ -345,17 +334,15 @@ async function uploadSingleLocalImage(
       sealTimeout,
       signal,
     )
-    const sealed = parseImageWriteStateReply(sealRes, 'Couldn’t attach this image.')
+    const sealed = validateSealedImageWriteReply(
+      sealRes,
+      imageId,
+      stat.size,
+      'Couldn’t attach this image.',
+    )
     if (!sealed.ok) {
       await releaseIfStarted()
       return sealed
-    }
-    if (!sealed.value.ready || !sealed.value.image || sealed.value.image.id !== imageId) {
-      await releaseIfStarted()
-      return {
-        ok: false,
-        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Couldn’t attach this image.' },
-      }
     }
     const sealedImage = sealed.value.image
     imageId = undefined

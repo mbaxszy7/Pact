@@ -272,15 +272,8 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
         throw new Error('Expected messages page')
       }
       expect(beforePage.value.header.sessionIssues?.inputGate).toBe('open')
-      expect(beforePage.value.header.sessionIssues?.agents).toEqual([
-        expect.objectContaining({
-          agentId: 'codex',
-          phase: 'notice',
-          noticeTone: 'neutral',
-          action: 'none',
-          titleKey: 'conversation.notice.context_carryover_pending',
-        }),
-      ])
+      // M2: automatic context carryover happens silently on next Send without pre-send Composer banner.
+      expect(beforePage.value.header.sessionIssues?.agents ?? []).toEqual([])
       expect(beforePage.value.header.rebuildInputRecovery).toMatchObject({
         state: 'pending',
         agentId: 'codex',
@@ -335,10 +328,8 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
       const loaded = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
       if (!loaded.ok || loaded.value.scope !== 'messages') throw new Error('Expected messages page')
       expect(loaded.value.header.sessionIssues?.inputGate).toBe('open')
-      expect(loaded.value.header.sessionIssues?.agents[0]).toMatchObject({
-        phase: 'notice',
-        titleKey: 'conversation.notice.context_carryover_pending',
-      })
+      // M2: legacy missing context carries over cleanly on explicit Send without pre-send banner.
+      expect(loaded.value.header.sessionIssues?.agents ?? []).toEqual([])
 
       // Explicit Send must NOT deadlock with NATIVE_CONTEXT_RECOVERY_REQUIRED.
       const healed = await f.send('Heal upgraded session')
@@ -597,7 +588,7 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
     expect(tab1.inputGate).toBe('open')
     expect(tab1.agents[0]).toMatchObject({
       phase: 'notice',
-      noticeTone: 'neutral',
+      noticeTone: 'warn',
       action: 'none',
       titleKey: 'conversation.notice.interrupted_unconfirmed',
     })
@@ -644,14 +635,10 @@ describe('Module 2: Auto context-carryover, returned-input decoupling, and local
       titleKey: 'conversation.notice.session_occupied',
     })
 
-    // Resolved stopped task -> localized task_stopped keys, open input gate.
+    // M2: settled user-stopped task stays quiet above Composer (rendered in transcript instead).
     const stopped = projectSessionIssues(sid, [baseContext], [baseRun])
     expect(stopped.inputGate).toBe('open')
-    expect(stopped.agents[0]).toMatchObject({
-      phase: 'resolved',
-      titleKey: 'conversation.issue.task_stopped.title',
-      reasonKey: 'conversation.issue.task_stopped.reason',
-    })
+    expect(stopped.agents).toEqual([])
   })
 
   it('Carbon Finding #1: returns and claims unsent draft on brand-new unbound first turn and isolates same-agentId specialist roleId', async () => {

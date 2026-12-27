@@ -286,6 +286,10 @@ describe('Modules 2–3 renderer regressions (Calm Work Log, Live Bar, LRU Segme
     expect(toggle.textContent).not.toMatch(/failed|recovered/iu)
     expect(screen.getByText('Read 2 files')).toBeTruthy()
     expect(screen.getByText('Ran 2 searches')).toBeTruthy()
+    // M3: failed activity detail is collapsed by default and expands on click.
+    expect(screen.queryByText('FAIL assertion')).toBeNull()
+    const failedRowButton = screen.getByRole('button', { name: /Run pnpm test/iu })
+    fireEvent.click(failedRowButton)
     expect(screen.getByText('FAIL assertion')).toBeTruthy()
 
     // Pure-thinking segment omits "0 steps"

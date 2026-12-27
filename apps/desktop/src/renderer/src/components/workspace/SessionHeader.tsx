@@ -106,14 +106,14 @@ function deriveQuietStatus(
 
   if (!collaborationTask || collaborationTask.ending) return null
   if (collaborationTask.unreviewedCodeActor) {
-    return { label: t('session_header.status.changes_unreviewed'), tone: 'warning' }
+    return { label: t('session_header.status.changes_unreviewed'), tone: 'info' }
   }
   if (collaborationTask.unreviewedPlanActor && collaborationTask.planVersion > 0) {
     return {
       label: t('session_header.status.plan_unreviewed', {
         version: collaborationTask.planVersion,
       }),
-      tone: 'warning',
+      tone: 'info',
     }
   }
   if (

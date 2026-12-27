@@ -717,6 +717,13 @@ export const enWorkspaceCatalog = {
     'Cannot merge right now — review the preflight status below.',
   'delivery.modal.checking': 'Checking worktree status…',
   'delivery.modal.inspect_failed': 'Couldn’t inspect worktree status. Try again.',
+  'delivery.modal.remote_reconnecting':
+    'Remote device is reconnecting. Your message is kept; actions resume once worktree status is re-verified.',
+  'delivery.modal.reverify_required': 'Re-verifying worktree status before enabling actions…',
+  'worktree.error.switch_uncertain':
+    'Workspace switch status isn’t confirmed yet. Check the current workspace before retrying.',
+  'worktree.error.update_failed': 'Couldn’t update the Session workspace.',
+  'worktree.error.recreate_failed': 'Couldn’t recreate the missing worktree.',
   'delivery.modal.uncommitted_changes': 'Uncommitted changes',
   'delivery.modal.dirty_modified': '{count} modified',
   'delivery.modal.dirty_added': '{count} added',
@@ -751,7 +758,70 @@ export const enWorkspaceCatalog = {
   'delivery.modal.rebase_hint_prefix': 'Rebase ',
   'delivery.modal.rebase_hint_mid': ' onto ',
   'delivery.modal.rebase_hint_suffix': ' in the terminal to resolve conflicts, then recheck.',
+  'app.notice.open_session_shortcut_failed':
+    'Couldn’t open this session. Try its shortcut again to check its status.',
+  'app.notice.open_session_retry_failed':
+    'Couldn’t open this session. Try again to check its status.',
+  'archive.notice.already_archived': 'Already archived. Undo to restore it first.',
+  'archive.notice.already_removed': 'Already removed from the sidebar. Undo to bring it back.',
+  'archive.notice.review_older_first':
+    'Dismiss or review older archive results before archiving more items.',
+  'archive.error.unresolved':
+    'Couldn’t confirm whether archiving finished. Check its status before trying again.',
+  'archive.error.failed_expired':
+    'Not archived. Tasks changed or this confirmation expired—review again.',
+  'archive.error.sidebar_refresh_failed':
+    'Archived, but the sidebar couldn’t refresh. Reload to update.',
+  'archive.error.check_status_failed': 'Couldn’t check status. Try Check status again.',
+  'archive.error.name_too_long': 'This name is too long to archive. Rename it first.',
+  'archive.error.prepare_failed': 'Couldn’t prepare archive. Review the item and try again.',
+  'archive.error.sidebar_remove_unconfirmed':
+    'Could not confirm removal from the sidebar. Try again to check the saved state.',
+  'file.error.read_timeout': 'Reading this file timed out. Try again.',
+  'file.error.version_mismatch': 'This file no longer matches the requested version.',
+  'file.error.reader_disconnected': 'Couldn’t connect to the file reader.',
+  'file.error.skill_read_failed': 'Couldn’t read this Skill document.',
+  'file.image.svg_too_large': 'SVG exceeds the 1 MiB preview limit.',
+  'file.image.svg_unsafe': 'This SVG file cannot be rendered safely.',
+  'file.image.preview_memory_budget': 'Preview memory limit reached.',
+  'comment.error.source_unavailable': 'Comment source is unavailable.',
+  'comment.error.source_changed': 'Comment source has changed.',
+  'comment.error.location_unavailable': 'Comment location is unavailable.',
+  'composer.draft.kept': 'Your previous draft was kept.',
+  'composer.draft.memory_budget':
+    'Open drafts and pending messages need too much memory. Your previous draft was kept.',
+  'composer.draft.info_too_long': 'This information is too long. Your previous draft was kept.',
+  'composer.draft.too_many_images':
+    'Open drafts have too many images. Remove an image before adding another.',
+  'composer.draft.images_memory_budget':
+    'These images need too much memory to prepare together. Add them in smaller groups.',
+  'composer.draft.image_memory_budget':
+    'Open drafts need too much memory for this image. Remove it and try again.',
+  'composer.draft.image_upload_cancelled': 'Image upload was cancelled. Remove it and try again.',
+  'composer.draft.image_add_failed': 'Image could not be added.',
+  'composer.draft.image_add_timeout': 'Adding this image took too long. Remove it and try again.',
+  'composer.draft.images_add_failed': 'Images could not be added. Your draft was kept.',
   'delivery.modal.merge_blocked_fallback': 'Cannot squash merge right now.',
+  'delivery.modal.merge_block.worktree_missing':
+    'This session’s worktree directory is missing on disk.',
+  'delivery.modal.merge_block.workspace_busy':
+    'Wait for active tasks in the main directory to finish before merging.',
+  'delivery.modal.merge_block.recovery_required':
+    'An earlier merge needs recovery before merging again.',
+  'delivery.modal.merge_block.worktree_dirty':
+    'Commit or discard uncommitted changes in this worktree before merging.',
+  'delivery.modal.merge_block.nothing_to_merge':
+    'There are no new changes to merge into {baseRef}.',
+  'delivery.modal.merge_block.main_wrong_branch':
+    'Switch the main directory back to {baseRef} before merging.',
+  'delivery.modal.merge_block.main_dirty':
+    'Clean uncommitted changes in the main directory before merging.',
+  'delivery.modal.merge_block.git_too_old_behind':
+    'This Git version cannot preflight a merge while {baseRef} is ahead. Rebase in Terminal first.',
+  'delivery.modal.merge_block.author_missing':
+    'Configure Git user.name and user.email before merging.',
+  'delivery.modal.merge_block.base_ref_missing':
+    'Base branch {baseRef} is missing or no longer available.',
   'delivery.modal.merge_blocked_hint':
     'No files were modified. Resolve the condition above, then recheck.',
   'delivery.modal.undo_desc_prefix': 'Resets local ',

@@ -432,7 +432,6 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
             loading: false,
             error: result.error.message,
           })
-          if (open) onNotice(result.error.message)
           return
         }
         if (
