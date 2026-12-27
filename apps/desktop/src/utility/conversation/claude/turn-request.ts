@@ -376,6 +376,7 @@ export class ClaudeTurnRequest {
       this.owner.runtime.hookOnFailureSupported !== false &&
       (this.owner.policy.effectiveReadOnly ||
         this.owner.policy.delegateRoleAllowed ||
+        Boolean(this.owner.policy.codeTrailToolName) ||
         Boolean(this.owner.policy.taskControlToolNames?.length) ||
         this.owner.policy.hasDeferredMcpTools)
     )

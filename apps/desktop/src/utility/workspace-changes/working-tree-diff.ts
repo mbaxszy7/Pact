@@ -1,15 +1,30 @@
-import {
-  workingTreeDiffPageSchema,
-  type WorkingTreeDiffPage,
-  type WorkspaceChangeFilePreview,
-  type WorkspaceFileChange,
-} from '@pact/contracts'
-import { paginateWorkspaceFileList, type PersistedWorkspaceFileChange } from '@pact/persistence'
+import { createHash } from 'node:crypto'
+import { constants, type BigIntStats } from 'node:fs'
+import { lstat, open } from 'node:fs/promises'
+import { join } from 'node:path'
 
 import {
+  WORKSPACE_FILE_BYTES,
+  WORKSPACE_PREVIEW_BYTES,
+  gitOidSchema,
+  workingTreeDiffPageSchema,
+  workspaceChangeFilePreviewSchema,
+  type WorkingTreeDiffPage,
+  type WorkspaceChangeFilePreview,
+} from '@pact/contracts'
+import { type PersistedWorkspaceFileChange, type SessionCheckpointRecord } from '@pact/persistence'
+
+import {
+  batchCheckObjectSizes,
   captureTreeSnapshot,
   diffTrees,
   GitObjectMissingError,
+  hasSymlinkAncestor,
+  isEnoentOrEnotdir,
+  isMissingGitObjectError,
+  isProtectedLiveDbPath,
+  parseNullDelimitedStrings,
+  readBlobBytes,
   readBlobPreview,
   resolveHeadSubtreeOid,
   unavailableFilePreview,
@@ -17,17 +32,13 @@ import {
   type ProtectedLiveDbScope,
   type VerifiedGitRoot,
 } from './git-checkpoint-store'
+import { stripBlobOids } from './workspace-checkpoint-ops'
 import { workspaceGitBuffer } from './workspace-git'
 import { WorkspaceChangeError } from './workspace-restore-engine'
 
 /** Canonical Git empty tree OIDs used when diffing an unborn repository with zero commits. */
 const GIT_EMPTY_TREE_OID_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const GIT_EMPTY_TREE_OID_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
-
-function stripBlobOids(entry: PersistedWorkspaceFileChange): WorkspaceFileChange {
-  const { beforeBlobOid: _before, afterBlobOid: _after, ...publicFile } = entry
-  return publicFile
-}
 
 export function emptyWorkingTreeDiffPage(
   sessionId: string,
@@ -41,6 +52,7 @@ export function emptyWorkingTreeDiffPage(
   return workingTreeDiffPageSchema.parse({
     sessionId,
     gitSupported: options.gitSupported,
+    completeness: 'unavailable',
     branchName: options.branchName ?? null,
     headCommitOid: options.headCommitOid ?? null,
     fileCount: 0,
@@ -85,30 +97,48 @@ async function resolveHeadTreeOid(
   return subtreeOid
 }
 
-export async function readWorkingTreeDiffPage(input: {
-  sessionId: string
+export interface LiveTreeContext {
   verifiedRoot: VerifiedGitRoot
   storageRoot: string
   protectedDb: ProtectedLiveDbScope
-  afterPath?: string | undefined
-  ignoreWhitespace?: boolean | undefined
   signal: AbortSignal
-}): Promise<WorkingTreeDiffPage> {
-  const { sessionId, verifiedRoot, storageRoot, protectedDb, afterPath, ignoreWhitespace, signal } =
-    input
-  const [branchName, live] = await Promise.all([
+}
+
+export function captureLiveTree({
+  verifiedRoot,
+  storageRoot,
+  protectedDb,
+  signal,
+}: LiveTreeContext) {
+  return captureTreeSnapshot(verifiedRoot.scopeRoot, storageRoot, signal, {
+    topLevel: verifiedRoot.topLevel,
+    repoPrefix: verifiedRoot.repoPrefix,
+    gitDir: verifiedRoot.gitDir,
+    gitCommonDir: verifiedRoot.gitCommonDir,
+    gitObjectsDir: verifiedRoot.gitObjectsDir,
+    protectedLiveDbScope: protectedDb,
+    ephemeralPreview: true,
+  })
+}
+
+/** Full bounded public metadata. WorkspaceDiffReader slices and validates each wire page. */
+export async function captureWorkingTreeDiff(
+  input: LiveTreeContext & {
+    sessionId: string
+    ignoreWhitespace?: boolean | undefined
+    lookupPath?: string | undefined
+  },
+): Promise<WorkingTreeDiffPage & { lookupBasis?: string }> {
+  const { sessionId, verifiedRoot, ignoreWhitespace, signal } = input
+  const [branch, captured] = await Promise.allSettled([
     resolveCurrentBranchName(verifiedRoot.topLevel, signal),
-    captureTreeSnapshot(verifiedRoot.scopeRoot, storageRoot, signal, {
-      topLevel: verifiedRoot.topLevel,
-      repoPrefix: verifiedRoot.repoPrefix,
-      gitDir: verifiedRoot.gitDir,
-      gitCommonDir: verifiedRoot.gitCommonDir,
-      gitObjectsDir: verifiedRoot.gitObjectsDir,
-      protectedLiveDbScope: protectedDb,
-      ephemeralPreview: true,
-    }),
+    captureLiveTree(input),
   ])
+  if (captured.status === 'rejected') throw captured.reason
+  const live = captured.value
   try {
+    if (branch.status === 'rejected') throw branch.reason
+    const branchName = branch.value
     let headTreeOid: string
     let diff: Awaited<ReturnType<typeof diffTrees>>
     try {
@@ -121,6 +151,7 @@ export async function readWorkingTreeDiffPage(input: {
         live.headSubtreeOid,
       )
       diff = await diffTrees(verifiedRoot.topLevel, headTreeOid, live.treeOid, signal, {
+        lookupPath: input.lookupPath,
         ...(ignoreWhitespace !== undefined ? { ignoreWhitespace } : {}),
         postSkippedPaths: live.skippedPaths,
         ...(live.objectEnv ? { objectEnv: live.objectEnv } : {}),
@@ -145,7 +176,7 @@ export async function readWorkingTreeDiffPage(input: {
       : live.incomplete
         ? 'Working tree skipped >256 oversized files; inspect full changes in Git.'
         : null
-    const base = {
+    return {
       sessionId,
       gitSupported: true,
       branchName,
@@ -154,47 +185,584 @@ export async function readWorkingTreeDiffPage(input: {
       additions,
       deletions,
       unavailableReason,
+      completeness: diff.truncated || live.incomplete ? 'truncated' : 'complete',
+      ...(diff.lookedUpFile ? { lookedUpFile: stripBlobOids(diff.lookedUpFile) } : {}),
+      ...(diff.truncated ? { lookupBasis: `${live.headCommitOid}:${live.treeOid}` } : {}),
+      files: publicFiles,
+      nextPath: null,
     }
-    const paged = paginateWorkspaceFileList(publicFiles, afterPath, (files, nextPath) => ({
-      ...base,
-      files,
-      nextPath,
-    }))
-    return workingTreeDiffPageSchema.parse({ ...base, ...paged })
   } finally {
     await live.cleanup()
   }
 }
 
-export async function readWorkingTreeDiffFilePreview(input: {
+interface SingleTreeEntry {
+  readonly mode: string
+  readonly type: string
+  readonly oid: string
+}
+
+async function readSingleTreeEntry(
+  topLevel: string,
+  treeOid: string,
+  safePath: string,
+  signal: AbortSignal,
+): Promise<SingleTreeEntry | undefined> {
+  const validTree = gitOidSchema.parse(treeOid)
+  let res: Awaited<ReturnType<typeof workspaceGitBuffer>>
+  try {
+    res = await workspaceGitBuffer(
+      ['--literal-pathspecs', 'ls-tree', '-z', validTree, '--', safePath],
+      topLevel,
+      signal,
+      { maxOutputBytes: 16 * 1024, priority: 'interactive' },
+    )
+  } catch (error) {
+    if (isMissingGitObjectError(error)) {
+      throw new GitObjectMissingError(
+        'The Git tree objects for this historical snapshot are no longer present in the repository.',
+      )
+    }
+    throw error
+  }
+  for (const token of parseNullDelimitedStrings(res.stdout)) {
+    const tab = token.indexOf('\t')
+    if (tab <= 0) continue
+    const relPath = token.slice(tab + 1)
+    if (relPath !== safePath) continue
+    const [mode, type, oid] = token.slice(0, tab).split(' ')
+    if (mode && type && oid) {
+      return { mode, type, oid }
+    }
+  }
+  return undefined
+}
+
+function buildAvailableDiskPreview(input: {
+  changeSetId: string
+  sessionId: string
+  scopeRoot: string
+  safePath: string
+  side: 'before' | 'after'
+  rawBytes: Buffer | null
+  updatedAt: string
+}): WorkspaceChangeFilePreview {
+  const unavailable = (
+    reason: Extract<WorkspaceChangeFilePreview, { status: 'unavailable' }>['reason'],
+  ) =>
+    unavailableFilePreview(input.changeSetId, input.sessionId, input.safePath, input.side, reason)
+  const bytes = input.rawBytes ?? Buffer.alloc(0)
+  if (bytes.byteLength > WORKSPACE_PREVIEW_BYTES) return unavailable('too_large')
+  if (bytes.includes(0)) return unavailable('unsupported_encoding')
+  let text: string
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+  } catch {
+    return unavailable('unsupported_encoding')
+  }
+  const anchorPath =
+    input.safePath.length > 0 && input.safePath.length <= 4096 && !input.safePath.includes('\\')
+      ? input.safePath
+      : undefined
+  const candidate: WorkspaceChangeFilePreview = {
+    status: 'available',
+    changeSetId: input.changeSetId,
+    side: input.side,
+    file: {
+      sessionId: input.sessionId,
+      relativePath: input.safePath,
+      ...(anchorPath ? { anchorPath } : {}),
+      absolutePath: join(input.scopeRoot, input.safePath),
+      content: text,
+      contentHash: createHash('sha256').update(bytes).digest('hex'),
+      lineCount: text.length === 0 ? 0 : text.split('\n').length,
+      updatedAt: input.updatedAt,
+    },
+    patchCount: 0,
+  }
+  return new TextEncoder().encode(JSON.stringify(candidate)).byteLength > WORKSPACE_PREVIEW_BYTES
+    ? unavailable('too_large')
+    : workspaceChangeFilePreviewSchema.parse(candidate)
+}
+
+const LIVE_PREVIEW_READ_CHUNK_BYTES = 64 * 1024
+
+function isBoundedOpenFallbackError(error: unknown): boolean {
+  if (isEnoentOrEnotdir(error)) return true
+  if (!error || typeof error !== 'object' || !('code' in error)) return false
+  const code = error.code
+  return code === 'ELOOP' || code === 'ENXIO' || code === 'EAGAIN' || code === 'EISDIR'
+}
+
+async function isPathVisibleInGitWorktree(
+  verifiedRoot: VerifiedGitRoot,
+  safePath: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const listed = await workspaceGitBuffer(
+    [
+      '--literal-pathspecs',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'core.untrackedCache=false',
+      'ls-files',
+      '--cached',
+      '--others',
+      '--exclude-standard',
+      '-z',
+      '--',
+      safePath,
+    ],
+    verifiedRoot.scopeRoot,
+    signal,
+    { maxOutputBytes: 16 * 1024, trustRoot: verifiedRoot.topLevel, priority: 'interactive' },
+  )
+  return parseNullDelimitedStrings(listed.stdout).includes(safePath)
+}
+
+/**
+ * Safely reads a single regular file up to `maxBytes` using `O_NOFOLLOW | O_NONBLOCK`,
+ * re-verifying `(dev, ino)` and `protectedDb` on the opened file descriptor and checking
+ * `AbortSignal` per chunk so concurrent symlink swaps, FIFOs, or growing files cannot bypass
+ * boundaries or buffer unbounded bytes.
+ */
+async function readBoundedLiveRegularFile(
+  scopeRoot: string,
+  safePath: string,
+  absPath: string,
+  expectedInfo: BigIntStats,
+  protectedDb: ProtectedLiveDbScope,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<{ kind: 'ok'; bytes: Buffer } | { kind: 'too_large' } | { kind: 'fallback' }> {
+  signal.throwIfAborted()
+  if (await hasSymlinkAncestor(scopeRoot, safePath, new Map())) {
+    return { kind: 'fallback' }
+  }
+  let handle: Awaited<ReturnType<typeof open>>
+  try {
+    handle = await open(
+      absPath,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0),
+    )
+  } catch (error) {
+    if (isBoundedOpenFallbackError(error)) return { kind: 'fallback' }
+    throw error
+  }
+  try {
+    signal.throwIfAborted()
+    const st = await handle.stat({ bigint: true })
+    if (
+      !st.isFile() ||
+      st.dev !== expectedInfo.dev ||
+      st.ino !== expectedInfo.ino ||
+      st.ctimeNs !== expectedInfo.ctimeNs ||
+      isProtectedLiveDbPath(absPath, protectedDb, st)
+    ) {
+      return { kind: 'fallback' }
+    }
+    if (st.size > BigInt(maxBytes)) return { kind: 'too_large' }
+    const expectedSize = Number(st.size)
+    const buffer = Buffer.allocUnsafe(expectedSize)
+    let offset = 0
+    while (offset < expectedSize) {
+      signal.throwIfAborted()
+      // oxlint-disable-next-line no-await-in-loop -- Bounded sequential 64 KiB descriptor reads enforce AbortSignal and maxBytes.
+      const { bytesRead } = await handle.read(
+        buffer,
+        offset,
+        Math.min(LIVE_PREVIEW_READ_CHUNK_BYTES, expectedSize - offset),
+        offset,
+      )
+      if (bytesRead === 0) return { kind: 'fallback' }
+      offset += bytesRead
+    }
+    signal.throwIfAborted()
+    const afterSt = await handle.stat({ bigint: true })
+    if (afterSt.size > BigInt(maxBytes)) return { kind: 'too_large' }
+    // An atomic rename can leave a stable but detached descriptor.
+    const named = await lstat(absPath, { bigint: true }).catch(() => undefined)
+    if (
+      !named ||
+      named.dev !== st.dev ||
+      named.ino !== st.ino ||
+      named.ctimeNs !== st.ctimeNs ||
+      afterSt.size !== st.size ||
+      afterSt.mtimeNs !== st.mtimeNs ||
+      afterSt.ctimeNs !== st.ctimeNs
+    ) {
+      return { kind: 'fallback' }
+    }
+    return { kind: 'ok', bytes: buffer }
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
+/**
+ * Serves single-file live working-tree / session-diff previews in O(1) without scanning the entire
+ * repository with `captureTreeSnapshot`, falling back to `undefined` whenever Git rename (`-M`)
+ * detection, symlink/submodule transitions, or incomplete checkpoint snapshots apply.
+ */
+async function tryFastWorkingTreeFilePreview(input: {
+  changeSetId: string
   sessionId: string
   safePath: string
   side: 'before' | 'after'
+  fromTreeOid: string | null
+  preSkippedPaths: readonly string[]
+  preIncomplete: boolean
+  updatedAt: string
+  unchangedErrorMessage: string
   verifiedRoot: VerifiedGitRoot
-  storageRoot: string
   protectedDb: ProtectedLiveDbScope
   signal: AbortSignal
   remoteRestricted?: boolean | undefined
-}): Promise<WorkspaceChangeFilePreview> {
+}): Promise<WorkspaceChangeFilePreview | undefined> {
   const {
+    changeSetId,
     sessionId,
     safePath,
     side,
+    fromTreeOid,
+    preSkippedPaths,
+    preIncomplete,
+    updatedAt,
+    unchangedErrorMessage,
     verifiedRoot,
-    storageRoot,
     protectedDb,
     signal,
     remoteRestricted,
   } = input
-  const live = await captureTreeSnapshot(verifiedRoot.scopeRoot, storageRoot, signal, {
-    topLevel: verifiedRoot.topLevel,
-    repoPrefix: verifiedRoot.repoPrefix,
-    gitDir: verifiedRoot.gitDir,
-    gitCommonDir: verifiedRoot.gitCommonDir,
-    gitObjectsDir: verifiedRoot.gitObjectsDir,
-    protectedLiveDbScope: protectedDb,
-    ephemeralPreview: true,
+
+  if (preIncomplete || preSkippedPaths.includes(safePath)) return undefined
+  if (remoteRestricted) {
+    const checkedPath = validateRemoteScopedRelativePath(safePath, verifiedRoot.repoPrefix)
+    if (!checkedPath.ok) {
+      throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPath.reason)
+    }
+  }
+
+  let beforeEntry: SingleTreeEntry | undefined
+  if (fromTreeOid !== null) {
+    try {
+      beforeEntry = await readSingleTreeEntry(verifiedRoot.topLevel, fromTreeOid, safePath, signal)
+    } catch (error) {
+      if (error instanceof GitObjectMissingError) {
+        return unavailableFilePreview(changeSetId, sessionId, safePath, side, 'blob_missing')
+      }
+      throw error
+    }
+    if (
+      beforeEntry &&
+      (beforeEntry.type !== 'blob' ||
+        (beforeEntry.mode !== '100644' && beforeEntry.mode !== '100755'))
+    ) {
+      return undefined
+    }
+  }
+
+  const absPath = join(verifiedRoot.scopeRoot, safePath)
+  let liveInfo: BigIntStats | null = null
+  if (
+    !isProtectedLiveDbPath(absPath, protectedDb) &&
+    !(await hasSymlinkAncestor(verifiedRoot.scopeRoot, safePath, new Map()))
+  ) {
+    try {
+      const info = await lstat(absPath, { bigint: true })
+      if (!isProtectedLiveDbPath(absPath, protectedDb, info)) {
+        if (!info.isFile()) return undefined
+        liveInfo = info
+      }
+    } catch (error) {
+      if (!isEnoentOrEnotdir(error)) throw error
+    }
+  }
+
+  // Enforce `.gitignore` / `git rm --cached` parity with `captureTreeSnapshot`: a file remaining
+  // on disk after `git rm --cached` + `.gitignore` is excluded from live snapshots (treated as deleted).
+  if (liveInfo !== null) {
+    const visibleInGit = await isPathVisibleInGitWorktree(verifiedRoot, safePath, signal)
+    if (!visibleInGit) {
+      if (!beforeEntry) {
+        throw new WorkspaceChangeError('VALIDATION', unchangedErrorMessage)
+      }
+      liveInfo = null
+    }
+  }
+
+  if (!beforeEntry && !liveInfo) {
+    throw new WorkspaceChangeError('VALIDATION', unchangedErrorMessage)
+  }
+
+  if (beforeEntry && liveInfo) {
+    if (process.platform === 'win32' && beforeEntry.mode === '100755') return undefined
+    const beforeSize = (
+      await batchCheckObjectSizes(verifiedRoot.topLevel, [beforeEntry.oid], signal)
+    ).get(beforeEntry.oid)
+    if (beforeSize === undefined) {
+      return unavailableFilePreview(changeSetId, sessionId, safePath, side, 'blob_missing')
+    }
+    // Symmetric 64 MiB round/file cap matching `captureTreeSnapshot` + `diffTrees` (`skippedPaths`).
+    if (liveInfo.size > BigInt(WORKSPACE_FILE_BYTES) || beforeSize > WORKSPACE_FILE_BYTES) {
+      return unavailableFilePreview(changeSetId, sessionId, safePath, side, 'too_large')
+    }
+    const liveMode: '100644' | '100755' =
+      process.platform !== 'win32' && (Number(liveInfo.mode) & 0o111) !== 0 ? '100755' : '100644'
+    const liveSize = Number(liveInfo.size)
+    if (liveMode === beforeEntry.mode && liveSize === beforeSize) {
+      if (liveSize > WORKSPACE_PREVIEW_BYTES) return undefined
+      const [before, live] = await Promise.allSettled([
+        readBlobBytes(verifiedRoot.topLevel, beforeEntry.oid, signal, WORKSPACE_PREVIEW_BYTES),
+        readBoundedLiveRegularFile(
+          verifiedRoot.scopeRoot,
+          safePath,
+          absPath,
+          liveInfo,
+          protectedDb,
+          WORKSPACE_PREVIEW_BYTES,
+          signal,
+        ),
+      ])
+      if (live.status === 'rejected') throw live.reason
+      if (before.status === 'rejected') {
+        if (before.reason instanceof GitObjectMissingError) {
+          return unavailableFilePreview(changeSetId, sessionId, safePath, side, 'blob_missing')
+        }
+        throw before.reason
+      }
+      const beforeBytes = before.value
+      const liveRead = live.value
+      if (liveRead.kind === 'fallback') return undefined
+      if (liveRead.kind === 'too_large') {
+        return side === 'after'
+          ? unavailableFilePreview(changeSetId, sessionId, safePath, 'after', 'too_large')
+          : undefined
+      }
+      if (liveRead.bytes.equals(beforeBytes)) {
+        throw new WorkspaceChangeError('VALIDATION', unchangedErrorMessage)
+      }
+      return buildAvailableDiskPreview({
+        changeSetId,
+        sessionId,
+        scopeRoot: verifiedRoot.scopeRoot,
+        safePath,
+        side,
+        rawBytes: side === 'before' ? beforeBytes : liveRead.bytes,
+        updatedAt,
+      })
+    }
+    if (side === 'before') {
+      return await readBlobPreview({
+        cwd: verifiedRoot.topLevel,
+        scopeRoot: verifiedRoot.scopeRoot,
+        changeSetId,
+        sessionId,
+        relativePath: safePath,
+        side: 'before',
+        oid: beforeEntry.oid,
+        allowMissingAsEmpty: false,
+        knownBytes: beforeSize,
+        updatedAt,
+        signal,
+      })
+    }
+    if (liveSize > WORKSPACE_PREVIEW_BYTES) {
+      return unavailableFilePreview(changeSetId, sessionId, safePath, 'after', 'too_large')
+    }
+    const liveRead = await readBoundedLiveRegularFile(
+      verifiedRoot.scopeRoot,
+      safePath,
+      absPath,
+      liveInfo,
+      protectedDb,
+      WORKSPACE_PREVIEW_BYTES,
+      signal,
+    )
+    if (liveRead.kind === 'fallback') return undefined
+    if (liveRead.kind === 'too_large') {
+      return unavailableFilePreview(changeSetId, sessionId, safePath, 'after', 'too_large')
+    }
+    return buildAvailableDiskPreview({
+      changeSetId,
+      sessionId,
+      scopeRoot: verifiedRoot.scopeRoot,
+      safePath,
+      side: 'after',
+      rawBytes: liveRead.bytes,
+      updatedAt,
+    })
+  }
+
+  if (!beforeEntry && liveInfo) {
+    if (liveInfo.size > BigInt(WORKSPACE_FILE_BYTES)) {
+      return unavailableFilePreview(changeSetId, sessionId, safePath, side, 'too_large')
+    }
+    if (fromTreeOid === null) {
+      if (side === 'before') {
+        return buildAvailableDiskPreview({
+          changeSetId,
+          sessionId,
+          scopeRoot: verifiedRoot.scopeRoot,
+          safePath,
+          side: 'before',
+          rawBytes: null,
+          updatedAt,
+        })
+      }
+      if (liveInfo.size > BigInt(WORKSPACE_PREVIEW_BYTES)) {
+        return unavailableFilePreview(changeSetId, sessionId, safePath, 'after', 'too_large')
+      }
+      const liveRead = await readBoundedLiveRegularFile(
+        verifiedRoot.scopeRoot,
+        safePath,
+        absPath,
+        liveInfo,
+        protectedDb,
+        WORKSPACE_PREVIEW_BYTES,
+        signal,
+      )
+      if (liveRead.kind === 'fallback') return undefined
+      if (liveRead.kind === 'too_large') {
+        return unavailableFilePreview(changeSetId, sessionId, safePath, 'after', 'too_large')
+      }
+      return buildAvailableDiskPreview({
+        changeSetId,
+        sessionId,
+        scopeRoot: verifiedRoot.scopeRoot,
+        safePath,
+        side: 'after',
+        rawBytes: liveRead.bytes,
+        updatedAt,
+      })
+    }
+    if (side === 'after' && !remoteRestricted) {
+      if (liveInfo.size > BigInt(WORKSPACE_PREVIEW_BYTES)) {
+        return unavailableFilePreview(changeSetId, sessionId, safePath, 'after', 'too_large')
+      }
+      const liveRead = await readBoundedLiveRegularFile(
+        verifiedRoot.scopeRoot,
+        safePath,
+        absPath,
+        liveInfo,
+        protectedDb,
+        WORKSPACE_PREVIEW_BYTES,
+        signal,
+      )
+      if (liveRead.kind === 'fallback') return undefined
+      if (liveRead.kind === 'too_large') {
+        return unavailableFilePreview(changeSetId, sessionId, safePath, 'after', 'too_large')
+      }
+      return buildAvailableDiskPreview({
+        changeSetId,
+        sessionId,
+        scopeRoot: verifiedRoot.scopeRoot,
+        safePath,
+        side: 'after',
+        rawBytes: liveRead.bytes,
+        updatedAt,
+      })
+    }
+    // `side === 'before'` (or `remoteRestricted`) requires `-M` rename detection against the live tree.
+    return undefined
+  }
+
+  // `beforeEntry && !liveInfo`: tracked regular file deleted (or excluded via `git rm --cached` + `.gitignore`).
+  // O(1) fast-path convention: direct queries on a deleted path serve deleted semantics without a
+  // full-repo `-M` rename scan because UI callers address rename entries by destination `file.path`.
+  const beforeSize = (
+    await batchCheckObjectSizes(verifiedRoot.topLevel, [beforeEntry!.oid], signal)
+  ).get(beforeEntry!.oid)
+  if (beforeSize === undefined) {
+    return unavailableFilePreview(changeSetId, sessionId, safePath, side, 'blob_missing')
+  }
+  if (beforeSize > WORKSPACE_FILE_BYTES) {
+    return unavailableFilePreview(changeSetId, sessionId, safePath, side, 'too_large')
+  }
+  if (side === 'after') {
+    return buildAvailableDiskPreview({
+      changeSetId,
+      sessionId,
+      scopeRoot: verifiedRoot.scopeRoot,
+      safePath,
+      side: 'after',
+      rawBytes: null,
+      updatedAt,
+    })
+  }
+  return await readBlobPreview({
+    cwd: verifiedRoot.topLevel,
+    scopeRoot: verifiedRoot.scopeRoot,
+    changeSetId,
+    sessionId,
+    relativePath: safePath,
+    side: 'before',
+    oid: beforeEntry!.oid,
+    allowMissingAsEmpty: false,
+    knownBytes: beforeSize,
+    updatedAt,
+    signal,
   })
+}
+
+interface LivePreviewInput extends LiveTreeContext {
+  sessionId: string
+  safePath: string
+  side: 'before' | 'after'
+  remoteRestricted?: boolean | undefined
+}
+
+/** Never captures a tree. An undefined result requires a locked full diff. */
+export async function tryFastLiveFilePreview(
+  input: LivePreviewInput,
+  baseline: SessionCheckpointRecord | undefined,
+  headCommitOid: string | null,
+): Promise<WorkspaceChangeFilePreview | undefined> {
+  const { sessionId, safePath, side, verifiedRoot, signal } = input
+  if (baseline) {
+    return tryFastWorkingTreeFilePreview({
+      ...input,
+      changeSetId: baseline.id,
+      fromTreeOid: baseline.treeOid,
+      preSkippedPaths: baseline.skippedPaths,
+      preIncomplete: baseline.incomplete,
+      updatedAt: baseline.createdAt,
+      unchangedErrorMessage: 'The requested file is not in this Session diff.',
+    })
+  }
+  let headSubtreeOid: string | null = null
+  if (headCommitOid !== null) {
+    try {
+      headSubtreeOid = await resolveHeadSubtreeOid(
+        verifiedRoot.topLevel,
+        headCommitOid,
+        verifiedRoot.repoPrefix,
+        signal,
+      )
+    } catch (error) {
+      if (error instanceof GitObjectMissingError) {
+        return unavailableFilePreview(sessionId, sessionId, safePath, side, 'blob_missing')
+      }
+      throw error
+    }
+  }
+  return tryFastWorkingTreeFilePreview({
+    ...input,
+    changeSetId: sessionId,
+    fromTreeOid: headSubtreeOid,
+    preSkippedPaths: [],
+    preIncomplete: false,
+    updatedAt: new Date().toISOString(),
+    unchangedErrorMessage: 'The requested file has no uncommitted changes against HEAD.',
+  })
+}
+
+export async function readWorkingTreeDiffFilePreview(
+  input: LivePreviewInput,
+): Promise<WorkspaceChangeFilePreview> {
+  const { sessionId, safePath, side, verifiedRoot, signal, remoteRestricted } = input
+  const live = await captureLiveTree(input)
   try {
     let diff: Awaited<ReturnType<typeof diffTrees>>
     try {
@@ -271,4 +839,130 @@ export async function readWorkingTreeDiffFilePreview(input: {
   } finally {
     await live.cleanup()
   }
+}
+
+export async function readSessionTreeDiffFilePreview(input: {
+  baseline: SessionCheckpointRecord
+  sessionId: string
+  safePath: string
+  side: 'before' | 'after'
+  verifiedRoot: VerifiedGitRoot
+  postTreeOid: string
+  postSkippedPaths: readonly string[]
+  postIncomplete: boolean
+  signal: AbortSignal
+  objectEnv?: Record<string, string> | undefined
+  remoteRestricted?: boolean | undefined
+}): Promise<WorkspaceChangeFilePreview> {
+  const {
+    baseline,
+    sessionId,
+    safePath,
+    side,
+    verifiedRoot,
+    postTreeOid,
+    postSkippedPaths,
+    postIncomplete,
+    signal,
+    objectEnv,
+    remoteRestricted,
+  } = input
+  let diff: Awaited<ReturnType<typeof diffTrees>>
+  try {
+    diff = await diffTrees(verifiedRoot.topLevel, baseline.treeOid, postTreeOid, signal, {
+      preSkippedPaths: baseline.skippedPaths,
+      postSkippedPaths,
+      computeSha256: false,
+      pathFilter: [safePath],
+      ...(objectEnv ? { objectEnv } : {}),
+    })
+  } catch (error) {
+    if (error instanceof GitObjectMissingError) {
+      return unavailableFilePreview(baseline.id, sessionId, safePath, side, 'blob_missing')
+    }
+    throw error
+  }
+  const match = diff.files.find((file) => file.path === safePath)
+  if (!match) {
+    throw new WorkspaceChangeError('VALIDATION', 'The requested file is not in this Session diff.')
+  }
+  const sideUncertain =
+    (side === 'before' && match.beforeBlobOid === null && baseline.incomplete) ||
+    (side === 'after' && match.afterBlobOid === null && postIncomplete)
+  if (sideUncertain) {
+    return unavailableFilePreview(baseline.id, sessionId, match.path, side, 'too_large')
+  }
+  return await readDiffEntryPreview({
+    cwd: verifiedRoot.topLevel,
+    scopeRoot: verifiedRoot.scopeRoot,
+    repoPrefix: verifiedRoot.repoPrefix,
+    changeSetId: baseline.id,
+    sessionId,
+    entry: match,
+    side,
+    updatedAt: baseline.createdAt,
+    signal,
+    ...(objectEnv ? { objectEnv } : {}),
+    ...(remoteRestricted ? { remoteRestricted: true } : {}),
+  })
+}
+
+export async function readDiffEntryPreview(input: {
+  cwd: string
+  scopeRoot?: string
+  repoPrefix?: string
+  changeSetId: string
+  sessionId: string
+  entry: PersistedWorkspaceFileChange
+  side: 'before' | 'after'
+  updatedAt: string
+  signal: AbortSignal
+  objectEnv?: Record<string, string>
+  remoteRestricted?: boolean | undefined
+}): Promise<WorkspaceChangeFilePreview> {
+  const {
+    cwd,
+    scopeRoot,
+    repoPrefix,
+    changeSetId,
+    sessionId,
+    entry,
+    side,
+    updatedAt,
+    signal,
+    objectEnv,
+    remoteRestricted,
+  } = input
+  if (remoteRestricted) {
+    const checkedPath = validateRemoteScopedRelativePath(entry.path, repoPrefix ?? '')
+    if (!checkedPath.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPath.reason)
+    if (side === 'before' && entry.previousPath) {
+      const checkedPrev = validateRemoteScopedRelativePath(entry.previousPath, repoPrefix ?? '')
+      if (!checkedPrev.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checkedPrev.reason)
+    }
+  }
+  if (entry.reason !== null && !entry.reason.includes('Binary')) {
+    const reason = entry.reason.includes('64 MiB')
+      ? 'too_large'
+      : entry.reason.includes('no longer available')
+        ? 'blob_missing'
+        : 'not_recorded'
+    return unavailableFilePreview(changeSetId, sessionId, entry.path, side, reason)
+  }
+  return await readBlobPreview({
+    cwd,
+    ...(scopeRoot ? { scopeRoot } : {}),
+    changeSetId,
+    sessionId,
+    relativePath: entry.path,
+    side,
+    oid: side === 'before' ? entry.beforeBlobOid : entry.afterBlobOid,
+    allowMissingAsEmpty:
+      (side === 'before' && entry.kind === 'added') ||
+      (side === 'after' && entry.kind === 'deleted'),
+    knownBytes: side === 'before' ? entry.before.bytes : entry.after.bytes,
+    updatedAt,
+    signal,
+    ...(objectEnv ? { objectEnv } : {}),
+  })
 }

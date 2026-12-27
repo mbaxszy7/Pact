@@ -976,7 +976,7 @@ describe('Wave 4 performance & lifecycle invariants (Shard 1)', () => {
       database.sessionRepository,
       database.projectCatalogRepository,
       (input) => {
-        workerPaths.push(input.name)
+        workerPaths.push(input.name ?? '')
         if (input.name === 'bg-slow.txt') {
           bgWorkerEntered()
           return new Promise((resolveOp) => {

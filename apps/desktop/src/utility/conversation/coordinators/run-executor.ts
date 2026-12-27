@@ -35,6 +35,7 @@ import {
   NativeThreadOccupiedError,
   PermissionModeRejectedError,
 } from '../agent-execution-error'
+import { createCodeTrailPort, canPresentCodeTrail } from '../code-trail-mcp'
 import {
   collaborationReadOnly,
   collaborationReviewMode,
@@ -1729,6 +1730,18 @@ export class RunExecutor {
               ioSignal,
             ),
         },
+        codeTrail: canPresentCodeTrail({
+          roleId: effectiveRoleId,
+          subagentDepth: effectiveSubagentDepth,
+          isSideChat,
+          delegationId: run.delegationId,
+          runPurpose: run.runPurpose,
+          hasReviewTool: hasReviewOrInputCmd,
+          stage:
+            promptEnvelope.collaborationAuthorization?.stage ?? promptEnvelope.collaboration?.stage,
+        })
+          ? createCodeTrailPort(this.core, run, signal, () => stillOwned() && !signal.aborted)
+          : undefined,
         taskControl: buildTaskControl(this.core, run, () => stillOwned() && !signal.aborted),
         sessionControl: buildRunSessionControlPort({
           remoteRestricted,

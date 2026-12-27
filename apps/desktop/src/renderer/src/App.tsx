@@ -50,6 +50,7 @@ import { useRuntimePreparationFlow, useSessionSettingsFlow } from './app/useSess
 import { useSideChatFlow } from './app/useSideChatFlow'
 import { useWorkspacePanels, type MessageNavigationState } from './app/useWorkspacePanels'
 import { useWorkspaceSearchNavigation } from './app/useWorkspaceSearchNavigation'
+import * as codeReviewUi from './components/code-review/CodeReviewWorkbenchOverlay'
 import { isStableIdleWarmWindow } from './components/conversation/conversation-draft-helpers'
 import { useConversation } from './components/conversation/useConversation'
 import { LocalTelemetryOverlay } from './components/local-telemetry/LocalTelemetryOverlay'
@@ -501,9 +502,27 @@ function App(): React.JSX.Element {
   const [remoteReconnectRecovery, setRemoteReconnectRecovery] = useState(0)
   const recoveryGeneration = utilityRecovery + remoteReconnectRecovery
 
+  const codeReview = codeReviewUi.useCodeReviewEntry({
+    session: selectedMainSession,
+    projects: projectCatalog.catalog?.projects,
+    platform: runtime.appInfo?.platform,
+    blocked: [
+      remoteControl.isRemoteActive,
+      archivedMainSession,
+      settingsPage,
+      projectDefaults.editingProjectId,
+      sessionSettings.creatingProjectId,
+      runtime.showFirstUseDefaults,
+    ],
+    presence,
+    conversation,
+    panels,
+    notifications,
+  })
+
   const mainInterest = useActiveSessionInterest(
     [selectedSessionId, subscribedSideChatId],
-    conversationVisible && Boolean(selectedSessionId),
+    (conversationVisible || codeReview.open) && Boolean(selectedSessionId),
     recoveryGeneration,
   )
   useLayoutEffect(() => {
@@ -1885,600 +1904,587 @@ function App(): React.JSX.Element {
     : undefined
 
   return renderWithLocalTelemetry(
-    <div className="relative h-full min-h-0">
-      <div
-        className="h-full min-h-0"
-        inert={presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)}
-        aria-hidden={presence.nativeAttentionOpen || undefined}
-        style={{ visibility: presence.nativeAttentionOpen ? 'hidden' : 'visible' }}
-      >
-        <WorkspaceView
-          runtimePreparation={preparation}
-          onForkSessionStarted={() => ({
-            selectionEpoch: presence.beginUserSelection(),
-            openingId: crypto.randomUUID(),
-          })}
-          nativePresentationSuspended={
-            presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
+    <codeReviewUi.CodeReviewShell
+      {...codeReview.shellProps}
+      toastNotice={toastNotice}
+      sessionReminderNotice={sessionReminderNotice}
+      quitConfirmation={quitConfirmation}
+      nativeAttention={
+        presence.nativeAttentionOpen ? (
+          <NativeAttentionView onBack={backToWorkspace} onOpenSession={openAttentionSession} />
+        ) : null
+      }
+    >
+      <WorkspaceView
+        runtimePreparation={preparation}
+        onForkSessionStarted={() => ({
+          selectionEpoch: presence.beginUserSelection(),
+          openingId: crypto.randomUUID(),
+        })}
+        nativePresentationSuspended={
+          presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
+        }
+        platform={runtime.appInfo?.platform}
+        onForkSessionCreated={(change, enter, opening) => {
+          if (remoteControl.isRemoteActive) {
+            remoteControl.upsertRemoteSession(change.session)
+          } else {
+            acceptSessionCatalogChange(queryClient, change)
           }
-          platform={runtime.appInfo?.platform}
-          onForkSessionCreated={(change, enter, opening) => {
-            if (remoteControl.isRemoteActive) {
-              remoteControl.upsertRemoteSession(change.session)
-            } else {
-              acceptSessionCatalogChange(queryClient, change)
-            }
-            if (enter && opening?.selectionEpoch === presence.userSelectionEpochRef.current) {
-              selectSession(change.session.id, {
+          if (enter && opening?.selectionEpoch === presence.userSelectionEpochRef.current) {
+            selectSession(change.session.id, {
+              projectId: change.session.projectId,
+              openingId: opening.openingId,
+              skipOpenedRecord: remoteControl.isRemoteActive,
+            })
+          } else if (!remoteControl.isRemoteActive) {
+            void sessionWorkspace
+              .loadPage({
                 projectId: change.session.projectId,
-                openingId: opening.openingId,
-                skipOpenedRecord: remoteControl.isRemoteActive,
+                scope: sessionScope(change.session),
               })
-            } else if (!remoteControl.isRemoteActive) {
-              void sessionWorkspace
-                .loadPage({
-                  projectId: change.session.projectId,
-                  scope: sessionScope(change.session),
-                })
-                .catch(() => undefined)
-            }
-          }}
-          onSaveSessionPermission={(input) => sessionWorkspace.savePermission(input)}
-          onSaveSessionSpeed={(input) => sessionWorkspace.saveSpeed(input)}
-          onSaveSessionLeadModel={(input) =>
-            sessionWorkspace.saveLeadModel
-              ? sessionWorkspace.saveLeadModel(input)
-              : Promise.resolve(false)
+              .catch(() => undefined)
           }
-          projects={projectCatalog.catalog?.projects ?? []}
-          sessions={sessionWorkspace.catalog?.sessions ?? []}
-          sessionWorkspace={sessionWorkspace}
-          navigationIntent={presence.navigationIntent}
-          loading={projectCatalog.loading}
-          sessionsLoading={sessionWorkspace.loading}
-          adding={projectCatalog.adding}
-          creatingSession={sessionWorkspace.creating}
-          savingSessionSettings={sessionWorkspace.savingSettings}
-          renamingSessionId={sessionWorkspace.renamingSessionId}
-          archivingSessionId={sessionWorkspace.archivingSessionId}
-          archivingProjectId={projectCatalog.archivingProjectId}
-          renamingProjectId={projectCatalog.renamingProjectId}
-          error={projectCatalog.error}
-          sessionError={sessionWorkspace.error}
-          sessionSettingsError={sessionWorkspace.settingsError}
-          updateAvailable={updates.state?.updateAvailable ?? false}
-          agentClisAttention={localAgentClisAttention}
-          remoteControlActive={Boolean(
-            remoteControl.status?.relayConfigured && remoteControl.status?.hostEnabled,
-          )}
-          localTelemetryEnabled={localTelemetry.enabled}
-          localTelemetryAnalyzingCount={localTelemetry.activeCount + localTelemetry.queuedCount}
-          remoteControl={remoteControl}
-          onSelectRemoteSession={selectRemoteSession}
-          onStartRemoteSession={startRemoteSession}
-          onSwitchToLocalHost={switchToLocalHost}
-          settingsPage={effectiveSettingsPage}
-          onOpenSettings={openSettingsPage}
-          onOpenProjectDefaults={openProjectDefaults}
-          onBackToApp={backToWorkspace}
-          onAddProject={() => void projectCatalog.chooseAndAdd()}
-          onArchiveProject={(projectId, targetHostKey) =>
-            void archive.requestArchive(
-              { kind: 'project', projectId },
-              undefined,
-              undefined,
-              targetHostKey,
-            )
-          }
-          onRenameProject={(projectId, name) => projectCatalog.rename(projectId, name)}
-          onRetry={() => projectCatalog.retry()}
-          onRetrySessions={() => sessionWorkspace.retry()}
-          archivedSession={archivedMainSession}
-          archiveRestore={archivedMainSession ? archiveRestore : undefined}
-          selectedSessionId={selectedSessionId}
-          selectedProjectId={selectedProjectId}
-          creatingProjectId={sessionSettings.creatingProjectId}
-          quickCreating={sessionSettings.quickCreating}
-          creatingGroupId={sessionSettings.creatingGroupId}
-          creationEditorState={sessionSettings.creationEditorState}
-          creationLoading={sessionSettings.creationLoading}
-          sessionSettingsEditorState={sessionSettings.sessionSettingsEditorState}
-          sessionSettingsLoading={sessionSettings.sessionSettingsLoading}
-          sessionSettingsOpen={sessionSettings.sessionSettingsOpen}
-          sessionSettingsNavigationToken={sessionSettings.sessionSettingsNavigationToken}
-          collaborationTask={sideChatFlow.collaborationTask}
-          sideChatsOpen={sideChatsOpen}
-          sideChatNavigationToken={sideChatFlow.sideChatNavigationToken}
-          changesNavigationToken={panels.changesNavigationToken}
-          fileNavigationToken={panels.fileNavigationToken}
-          inspectorNavigationEpoch={inspectorNavigationEpoch}
-          overlayCloseToken={panels.overlayCloseToken}
-          inspectionResetToken={panels.inspectionResetToken}
-          sideChatActiveCount={sideChatFlow.sideChats.activeCount}
-          sideChatAttentionCount={sideChatFlow.sideChats.attentionCount}
-          sideChatUnreadCount={sideChatFlow.sideChats.unreadCount}
-          onInspectorStateChange={handleInspectorStateChange}
-          onInspectorNavigate={bumpInspectorNavigationEpoch}
-          onRegisterChangesNavigationGuard={panels.registerChangesNavigationGuard}
-          onConfirmExternalWorkspaceChanges={panels.confirmExternalWorkspaceChanges}
-          onFocusChangesTab={panels.focusChangesTab}
-          onOpenSideChats={mainParentSessionId ? () => sideChatFlow.openSideChatsList() : undefined}
-          onBackToSideChat={sideChatFlow.backToSideChat}
-          onOpenBtwSideChat={mainParentSessionId ? sideChatFlow.openBtwSideChat : undefined}
-          onAskInSideChat={mainParentSessionId ? sideChatFlow.askInSideChat : undefined}
-          onOpenSideChat={mainParentSessionId ? sideChatFlow.openOriginSideChat : undefined}
-          resolveSideChatTitle={mainParentSessionId ? sideChatFlow.resolveSideChatTitle : undefined}
-          sideChatsPanel={
-            mainParentSessionId ? (
-              <SideChatsPanel
-                parentSessionId={mainParentSessionId}
-                activeSideChatId={activeSideChatId}
-                activeSideChatTitle={activeSideChatSession?.title}
-                activeSideChatTitlePlaceholderKind={activeSideChatSession?.titlePlaceholderKind}
-                sideChats={sideChatFlow.sideChats}
-                panelOpen={sideChatsOpen && sideChatsTabVisible}
-                creatingSideChat={sideChatFlow.creatingSideChat}
-                onNewSideChat={archivedMainSession ? undefined : sideChatFlow.createBlankSideChat}
-                onSelectSideChat={(sideChatId) => sideChatFlow.openSideChatDetail(sideChatId)}
-                onBackToList={() => {
-                  if (activeSideChatId) sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
-                  panels.invalidateContextRead()
-                  setActiveSideChatId(undefined)
-                }}
-                onClose={closeRightContext}
-                renderDetail={(sideChatId) => (
-                  <SideChatDetailView
-                    sideChatId={sideChatId}
-                    mainParentSessionId={mainParentSessionId}
-                    activeSideChatId={activeSideChatId}
-                    sideSession={sideChatFlow.resolveSideChatSession(sideChatId)}
-                    archiveRestore={
-                      archivedMainSession ||
-                      archiveSearchContext?.change.resolvedSideChat?.id === sideChatId
-                        ? archiveRestore
-                        : undefined
-                    }
-                    lockedSettingsLoaded={sideChatFlow.hasLockedSideChatSettings(sideChatId)}
-                    sideChatSettingsState={sideChatFlow.sideChatSettingsState}
-                    onRetrySideChatSettings={sideChatFlow.retrySideChatSettings}
-                    sideChatConversation={sideChatFlow.conversation}
-                    sideChatVisible={sideChatFlow.sideChatVisible}
-                    sideChatHandoffKey={sideChatFlow.sideChatHandoffKey}
-                    mainTargetAgentId={sideChatFlow.mainTargetAgentId}
-                    mainActionsEnabled={mainActionsEnabled}
-                    preparation={preparation}
-                    readyAgentSet={effectiveReadyAgentSet}
-                    isRemoteActive={remoteControl.isRemoteActive}
-                    remoteActiveHost={remoteControl.activeHost}
-                    onReconnectRemoteHost={(hostId) => void remoteControl.reconnectHost(hostId)}
-                    remoteImmediateRevealToken={remoteImmediateRevealToken}
-                    recoveryGeneration={recoveryGeneration}
-                    onRemoteConnectionBlocked={handleRemoteConnectionBlocked}
-                    mainComposerVisible={conversationVisible && Boolean(selectedMainSession)}
-                    remoteAgentReadinessKnown={remoteAgentReadinessKnown}
-                    nativePresentationSuspended={
-                      presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
-                    }
-                    platform={runtime.appInfo?.platform}
-                    messageNavigation={panels.messageNavigation}
-                    onViewMainMessage={panels.viewSyncedMainMessage}
-                    onOpenComment={panels.openSentComment}
-                    onNotice={notifications.showToast}
-                    onOpenSkillDocument={panels.openSideChatSkillDocument}
-                    onOpenWorkspaceChanges={panels.openSideChatWorkspaceChanges}
-                    onPrepareWorkspaceChanges={panels.invalidateContextRead}
-                    onOpenProjectFile={panels.openSideChatProjectFile}
-                    onOpenRichPreview={panels.openSideChatRichPreview}
-                    onUndoWorkspaceChanges={undoSideChatWorkspaceChanges}
-                    onOpenSetup={remoteControl.isRemoteActive ? undefined : openRuntimeSetup}
-                    onRetryRuntime={
-                      remoteControl.isRemoteActive
-                        ? undefined
-                        : () => void runtime.refetchRuntimePreparation()
-                    }
-                    onUndoWorkspaceFile={(changeSetId, path) =>
-                      undoSideChatWorkspaceChanges(changeSetId, path)
-                    }
-                    onRecreateWorktree={handleRecreateSessionWorktree}
-                    activeWorkspaceDiff={activeWorkspaceDiff}
-                    activeWorkspaceFilePath={
-                      changesTabVisible &&
-                      activeSideChatId &&
-                      panels.visibleWorkspaceChangesPanel?.sessionId === activeSideChatId
-                        ? panels.visibleWorkspaceChangesPanel.path
-                        : undefined
-                    }
-                  />
-                )}
-              />
-            ) : undefined
-          }
-          projectFilePanel={panels.projectFilePanel}
-          projectFileSessionId={panels.projectFileSessionId}
-          richPreviewPanel={panels.richPreviewPanel}
-          previewWorkbench={panels.previewWorkbench}
-          workspaceChangesPanel={panels.visibleWorkspaceChangesPanel}
-          activeWorkspaceDiff={activeWorkspaceDiff}
-          activeWorkspaceFilePath={
-            changesTabVisible &&
-            selectedSessionId &&
-            panels.visibleWorkspaceChangesPanel?.sessionId === selectedSessionId
-              ? panels.visibleWorkspaceChangesPanel.path
-              : undefined
-          }
-          projectFilePanelExpanded={panels.projectFilePanelExpanded}
-          conversation={conversation.snapshot}
-          sideChatConversation={sideChatFlow.conversation.snapshot}
-          conversationVisible={conversationVisible}
-          conversationHistory={conversation.history}
-          conversationComposer={conversation.composer}
-          conversationComposerImages={conversation.composerImages}
-          choosingConversationImages={conversation.choosingImages}
-          onAddConversationImages={conversation.addComposerImages}
-          onChooseConversationImages={conversation.chooseComposerImages}
-          onRemoveConversationImage={conversation.removeComposerImage}
-          conversationComposerTerminals={conversation.composerTerminals}
-          onAddConversationTerminalAttachment={conversation.addComposerTerminalAttachment}
-          onUpdateConversationTerminalAttachment={conversation.updateComposerTerminalAttachment}
-          onRemoveConversationTerminalAttachment={conversation.removeComposerTerminalAttachment}
-          conversationComposerSkills={conversation.composerSkills}
-          onConversationComposerSkillsChange={(values) => conversation.setComposerSkills(values)}
-          conversationComposerMention={conversation.composerMention}
-          conversationComposerRoute={conversation.composerRoute}
-          conversationComposerReturnedInputOperationId={
-            conversation.composerReturnedInputOperationId
-          }
-          conversationComposerUserInformation={conversation.composerUserInformation}
-          conversationComposerRevision={conversation.composerRevision}
-          onClearSubmittedConversationDraft={(expectedRevision) => {
-            if (selectedSessionId) {
-              conversation.clearSubmittedComposerDraft(selectedSessionId, expectedRevision)
-            }
-          }}
-          conversationLoading={conversation.loading}
-          sendingMessage={conversation.sending}
-          stoppingMessage={conversation.stopping}
-          conversationError={conversation.error}
-          onClearConversationError={conversation.clearError}
-          recoveryGeneration={recoveryGeneration}
-          remoteImmediateRevealToken={remoteImmediateRevealToken}
-          onRemoteConnectionBlocked={handleRemoteConnectionBlocked}
-          messageNavigation={
-            panels.messageNavigation?.sessionId === selectedSessionId
-              ? panels.messageNavigation
-              : undefined
-          }
-          onSessionSettingsOpenChange={(open) => {
-            if (!open) {
-              sessionWorkspace.clearSettingsError?.()
-              closeRightContext()
-            } else {
-              sessionSettings.setSessionSettingsOpen(true)
-            }
-          }}
-          onStartSession={startSession}
-          onCancelSessionCreation={sessionSettings.cancelSessionCreation}
-          onCreateSession={(projectId, nextSettings, worktree, options) =>
-            void sessionSettings.createSession(projectId, nextSettings, worktree, options)
-          }
-          onBindSessionWorktree={async (sessionId, target, options) => {
-            const bound = await sessionWorkspace.bindWorktree(
-              { sessionId, target, ...options },
-              notifications.showWarning,
-              handleRemoteConnectionBlocked,
-            )
-            if (!bound) return false
-            const notice = formatWorktreeEnvSkipNotice(bound.skippedEnvSymlinks, t)
-            if (notice) notifications.showToast(notice)
-            return true
-          }}
-          onRecreateSessionWorktree={handleRecreateSessionWorktree}
-          onSelectSession={selectSession}
-          onOpenSession={openCrossSession}
-          onOpenSessionSettings={(sessionId) => void sessionSettings.openSessionSettings(sessionId)}
-          onRetrySessionSettings={(sessionId) =>
-            void sessionSettings.openSessionSettings(sessionId)
-          }
-          onSaveSessionSettings={(sessionId, nextSettings, stop) =>
-            void sessionSettings.saveSessionSettings(sessionId, nextSettings, stop)
-          }
-          onArchiveSession={(sessionId, options) =>
-            void archive.requestArchive(
-              { kind: 'session', sessionId },
-              undefined,
-              options?.defaultWorktreeDisposition,
-              options?.targetHostKey,
-            )
-          }
-          onDeleteSession={(sessionId, targetHostKey) =>
-            void archive.requestDeleteSession(sessionId, targetHostKey)
-          }
-          onRenameSession={(sessionId, title) => sessionWorkspace.rename(sessionId, title)}
-          onSendMessage={(...args) => conversation.send(...args)}
-          onSaveCommentDraft={(input) => conversation.saveCommentDraft(input)}
-          onRemoveCommentDraft={(commentId) => conversation.removeCommentDraft(commentId)}
-          onOpenComment={panels.openSentComment}
-          onNotice={notifications.showToast}
-          onConversationComposerChange={(value) => conversation.setComposer(value)}
-          onConversationComposerDocumentChange={(value) => conversation.setComposerDocument(value)}
-          onOpenSkillDocument={panels.openSkillDocument}
-          skillDocumentPanel={panels.skillDocumentPanel}
-          onRetrySkillDocument={panels.retrySkillDocument}
-          onSelectSkillDocumentFile={panels.selectSkillDocumentFile}
-          onConversationComposerMentionChange={(value) => conversation.setComposerMention(value)}
-          onCreateFileComment={panels.createFileComment}
-          onStopRun={(background, dispatchQueuedInput) =>
-            conversation.stop(background, dispatchQueuedInput)
-          }
-          onStopSpecialistRun={(runId) =>
-            conversation.stopSpecialistRun?.(runId) ?? Promise.resolve(false)
-          }
-          onOpenSetup={remoteControl.isRemoteActive ? undefined : openRuntimeSetup}
-          onRespondNativePermission={(operationId, permissionId, decision) =>
-            conversation.respondNativePermission(operationId, permissionId, decision)
-          }
-          onRespondNativeInput={(input) => conversation.respondNativeInput(input)}
-          onRespondRoleDelegation={(input) =>
-            conversation.respondRoleDelegation?.(input) ?? Promise.resolve(false)
-          }
-          onRevokeDelegationPolicy={(input) =>
-            conversation.revokeDelegationPolicy?.(input) ?? Promise.resolve(false)
-          }
-          nativeInputDrafts={conversation.nativeInputDrafts}
-          onNativeInputDraftChange={conversation.setNativeInputDraft}
-          onUndoWorkspaceChanges={undoMainWorkspaceChanges}
-          onUndoWorkspaceFile={undoWorkspaceFile}
-          onOpenWorkspaceChanges={panels.openWorkspaceChanges}
-          onPrepareWorkspaceChanges={panels.invalidateContextRead}
-          onOpenProjectFile={panels.openProjectFile}
-          onOpenRichPreview={panels.openRichPreview}
-          onProjectFilePanelExpandedChange={panels.setProjectFilePanelExpanded}
-          onRetryProjectFile={panels.retryProjectFile}
-          onSelectSearchHit={handleSelectSearchHit}
-          archiveNotice={
-            <>
-              {archive.archiveResults.length ? (
-                <ArchiveNotice
-                  results={archive.archiveResults}
-                  action={archive.archiveAction}
-                  blocked={Boolean(archive.archivePreview || archive.archiveAction)}
-                  onUndo={(result) => void archive.restoreArchived(result)}
-                  onCheck={(result) => void archive.checkArchiveResult(result)}
-                  onReview={(result) =>
-                    void archive.requestArchive(
-                      result.preview?.scope ??
-                        (result.item.kind === 'session'
-                          ? { kind: 'session', sessionId: result.item.id }
-                          : { kind: 'project', projectId: result.item.id }),
-                      result.id,
-                      undefined,
-                      result.hostKey,
-                    )
+        }}
+        onSaveSessionPermission={(input) => sessionWorkspace.savePermission(input)}
+        onSaveSessionSpeed={(input) => sessionWorkspace.saveSpeed(input)}
+        onSaveSessionLeadModel={(input) =>
+          sessionWorkspace.saveLeadModel
+            ? sessionWorkspace.saveLeadModel(input)
+            : Promise.resolve(false)
+        }
+        projects={projectCatalog.catalog?.projects ?? []}
+        sessions={sessionWorkspace.catalog?.sessions ?? []}
+        sessionWorkspace={sessionWorkspace}
+        navigationIntent={presence.navigationIntent}
+        loading={projectCatalog.loading}
+        sessionsLoading={sessionWorkspace.loading}
+        adding={projectCatalog.adding}
+        creatingSession={sessionWorkspace.creating}
+        savingSessionSettings={sessionWorkspace.savingSettings}
+        renamingSessionId={sessionWorkspace.renamingSessionId}
+        archivingSessionId={sessionWorkspace.archivingSessionId}
+        archivingProjectId={projectCatalog.archivingProjectId}
+        renamingProjectId={projectCatalog.renamingProjectId}
+        error={projectCatalog.error}
+        sessionError={sessionWorkspace.error}
+        sessionSettingsError={sessionWorkspace.settingsError}
+        updateAvailable={updates.state?.updateAvailable ?? false}
+        agentClisAttention={localAgentClisAttention}
+        remoteControlActive={Boolean(
+          remoteControl.status?.relayConfigured && remoteControl.status?.hostEnabled,
+        )}
+        localTelemetryEnabled={localTelemetry.enabled}
+        localTelemetryAnalyzingCount={localTelemetry.activeCount + localTelemetry.queuedCount}
+        remoteControl={remoteControl}
+        onSelectRemoteSession={selectRemoteSession}
+        onStartRemoteSession={startRemoteSession}
+        onSwitchToLocalHost={switchToLocalHost}
+        settingsPage={effectiveSettingsPage}
+        onOpenSettings={openSettingsPage}
+        onOpenProjectDefaults={openProjectDefaults}
+        onBackToApp={backToWorkspace}
+        onAddProject={() => void projectCatalog.chooseAndAdd()}
+        onArchiveProject={(projectId, targetHostKey) =>
+          void archive.requestArchive(
+            { kind: 'project', projectId },
+            undefined,
+            undefined,
+            targetHostKey,
+          )
+        }
+        onRenameProject={(projectId, name) => projectCatalog.rename(projectId, name)}
+        onRetry={() => projectCatalog.retry()}
+        onRetrySessions={() => sessionWorkspace.retry()}
+        archivedSession={archivedMainSession}
+        archiveRestore={archivedMainSession ? archiveRestore : undefined}
+        selectedSessionId={selectedSessionId}
+        selectedProjectId={selectedProjectId}
+        creatingProjectId={sessionSettings.creatingProjectId}
+        quickCreating={sessionSettings.quickCreating}
+        creatingGroupId={sessionSettings.creatingGroupId}
+        creationEditorState={sessionSettings.creationEditorState}
+        creationLoading={sessionSettings.creationLoading}
+        sessionSettingsEditorState={sessionSettings.sessionSettingsEditorState}
+        sessionSettingsLoading={sessionSettings.sessionSettingsLoading}
+        sessionSettingsOpen={sessionSettings.sessionSettingsOpen}
+        sessionSettingsNavigationToken={sessionSettings.sessionSettingsNavigationToken}
+        collaborationTask={sideChatFlow.collaborationTask}
+        sideChatsOpen={sideChatsOpen}
+        sideChatNavigationToken={sideChatFlow.sideChatNavigationToken}
+        changesNavigationToken={panels.changesNavigationToken}
+        fileNavigationToken={panels.fileNavigationToken}
+        inspectorNavigationEpoch={inspectorNavigationEpoch}
+        overlayCloseToken={panels.overlayCloseToken}
+        inspectionResetToken={panels.inspectionResetToken}
+        sideChatActiveCount={sideChatFlow.sideChats.activeCount}
+        sideChatAttentionCount={sideChatFlow.sideChats.attentionCount}
+        sideChatUnreadCount={sideChatFlow.sideChats.unreadCount}
+        onInspectorStateChange={handleInspectorStateChange}
+        onInspectorNavigate={bumpInspectorNavigationEpoch}
+        onRegisterChangesNavigationGuard={panels.registerChangesNavigationGuard}
+        onConfirmExternalWorkspaceChanges={panels.confirmExternalWorkspaceChanges}
+        onFocusChangesTab={panels.focusChangesTab}
+        onOpenSideChats={mainParentSessionId ? () => sideChatFlow.openSideChatsList() : undefined}
+        onBackToSideChat={sideChatFlow.backToSideChat}
+        onOpenBtwSideChat={mainParentSessionId ? sideChatFlow.openBtwSideChat : undefined}
+        onAskInSideChat={mainParentSessionId ? sideChatFlow.askInSideChat : undefined}
+        onOpenSideChat={mainParentSessionId ? sideChatFlow.openOriginSideChat : undefined}
+        resolveSideChatTitle={mainParentSessionId ? sideChatFlow.resolveSideChatTitle : undefined}
+        sideChatsPanel={
+          mainParentSessionId ? (
+            <SideChatsPanel
+              parentSessionId={mainParentSessionId}
+              activeSideChatId={activeSideChatId}
+              activeSideChatTitle={activeSideChatSession?.title}
+              activeSideChatTitlePlaceholderKind={activeSideChatSession?.titlePlaceholderKind}
+              sideChats={sideChatFlow.sideChats}
+              panelOpen={sideChatsOpen && sideChatsTabVisible}
+              creatingSideChat={sideChatFlow.creatingSideChat}
+              onNewSideChat={archivedMainSession ? undefined : sideChatFlow.createBlankSideChat}
+              onSelectSideChat={(sideChatId) => sideChatFlow.openSideChatDetail(sideChatId)}
+              onBackToList={() => {
+                if (activeSideChatId) sideChatFlow.maybeDiscardEmptySideChat(activeSideChatId)
+                panels.invalidateContextRead()
+                setActiveSideChatId(undefined)
+              }}
+              onClose={closeRightContext}
+              renderDetail={(sideChatId) => (
+                <SideChatDetailView
+                  sideChatId={sideChatId}
+                  mainParentSessionId={mainParentSessionId}
+                  activeSideChatId={activeSideChatId}
+                  sideSession={sideChatFlow.resolveSideChatSession(sideChatId)}
+                  archiveRestore={
+                    archivedMainSession ||
+                    archiveSearchContext?.change.resolvedSideChat?.id === sideChatId
+                      ? archiveRestore
+                      : undefined
                   }
-                  onDismiss={archive.dismissArchiveResults}
-                />
-              ) : null}
-              {archive.archivePreview &&
-              !presence.nativeQuitState &&
-              !presence.nativeAttentionOpen ? (
-                <ArchiveConfirmation
-                  preview={archive.archivePreview}
-                  busy={archive.archiveStopping}
-                  {...(archive.archiveDefaultWorktreeDisposition
-                    ? { defaultWorktreeDisposition: archive.archiveDefaultWorktreeDisposition }
-                    : {})}
-                  {...(archive.archiveReceipt ? { receipt: archive.archiveReceipt } : {})}
-                  {...(archive.archiveError ? { error: archive.archiveError } : {})}
-                  uncertain={archive.archiveResults.some(
-                    (result) =>
-                      result.id === archive.archiveResultId && result.state === 'unresolved',
-                  )}
-                  onCancel={archive.closeArchive}
-                  onConfirm={(worktreeDisposition) =>
-                    void archive.confirmArchive(worktreeDisposition)
+                  lockedSettingsLoaded={sideChatFlow.hasLockedSideChatSettings(sideChatId)}
+                  sideChatSettingsState={sideChatFlow.sideChatSettingsState}
+                  onRetrySideChatSettings={sideChatFlow.retrySideChatSettings}
+                  sideChatConversation={sideChatFlow.conversation}
+                  sideChatVisible={sideChatFlow.sideChatVisible}
+                  sideChatHandoffKey={sideChatFlow.sideChatHandoffKey}
+                  mainTargetAgentId={sideChatFlow.mainTargetAgentId}
+                  mainActionsEnabled={mainActionsEnabled}
+                  preparation={preparation}
+                  readyAgentSet={effectiveReadyAgentSet}
+                  isRemoteActive={remoteControl.isRemoteActive}
+                  remoteActiveHost={remoteControl.activeHost}
+                  onReconnectRemoteHost={(hostId) => void remoteControl.reconnectHost(hostId)}
+                  remoteImmediateRevealToken={remoteImmediateRevealToken}
+                  recoveryGeneration={recoveryGeneration}
+                  onRemoteConnectionBlocked={handleRemoteConnectionBlocked}
+                  mainComposerVisible={conversationVisible && Boolean(selectedMainSession)}
+                  remoteAgentReadinessKnown={remoteAgentReadinessKnown}
+                  nativePresentationSuspended={
+                    presence.nativeAttentionOpen || Boolean(presence.nativeQuitState)
                   }
-                  onCheck={() => void archive.checkArchive()}
-                  onReview={archive.reviewArchive}
-                  {...(archive.archivePreview.scope.kind === 'session'
-                    ? { onRemove: () => void archive.removeFromSidebar() }
-                    : {})}
-                  removing={archive.archiveAction?.kind === 'removing'}
-                />
-              ) : null}
-              {archive.deletePreview &&
-              !presence.nativeQuitState &&
-              !presence.nativeAttentionOpen ? (
-                <DeleteSessionConfirmation
-                  preview={archive.deletePreview}
-                  busy={archive.deleteBusy}
-                  error={archive.deleteError}
-                  onCancel={archive.closeDeleteSession}
-                  onConfirm={(worktreeDisposition) =>
-                    void archive.confirmDeleteSession(worktreeDisposition)
+                  platform={runtime.appInfo?.platform}
+                  messageNavigation={panels.messageNavigation}
+                  onViewMainMessage={panels.viewSyncedMainMessage}
+                  onOpenComment={panels.openSentComment}
+                  onNotice={notifications.showToast}
+                  onOpenSkillDocument={panels.openSideChatSkillDocument}
+                  onOpenWorkspaceChanges={panels.openSideChatWorkspaceChanges}
+                  onPrepareWorkspaceChanges={panels.invalidateContextRead}
+                  onOpenProjectFile={panels.openSideChatProjectFile}
+                  onOpenRichPreview={panels.openSideChatRichPreview}
+                  onUndoWorkspaceChanges={undoSideChatWorkspaceChanges}
+                  onOpenSetup={remoteControl.isRemoteActive ? undefined : openRuntimeSetup}
+                  onRetryRuntime={
+                    remoteControl.isRemoteActive
+                      ? undefined
+                      : () => void runtime.refetchRuntimePreparation()
+                  }
+                  onUndoWorkspaceFile={(changeSetId, path) =>
+                    undoSideChatWorkspaceChanges(changeSetId, path)
+                  }
+                  onRecreateWorktree={handleRecreateSessionWorktree}
+                  activeWorkspaceDiff={activeWorkspaceDiff}
+                  activeWorkspaceFilePath={
+                    changesTabVisible &&
+                    activeSideChatId &&
+                    panels.visibleWorkspaceChangesPanel?.sessionId === activeSideChatId
+                      ? panels.visibleWorkspaceChangesPanel.path
+                      : undefined
                   }
                 />
-              ) : null}
-            </>
+              )}
+            />
+          ) : undefined
+        }
+        projectFilePanel={panels.projectFilePanel}
+        projectFileSessionId={panels.projectFileSessionId}
+        richPreviewPanel={panels.richPreviewPanel}
+        previewWorkbench={panels.previewWorkbench}
+        workspaceChangesPanel={panels.visibleWorkspaceChangesPanel}
+        activeWorkspaceDiff={activeWorkspaceDiff}
+        activeWorkspaceFilePath={
+          changesTabVisible &&
+          selectedSessionId &&
+          panels.visibleWorkspaceChangesPanel?.sessionId === selectedSessionId
+            ? panels.visibleWorkspaceChangesPanel.path
+            : undefined
+        }
+        projectFilePanelExpanded={panels.projectFilePanelExpanded}
+        conversation={conversation.snapshot}
+        sideChatConversation={sideChatFlow.conversation.snapshot}
+        conversationVisible={conversationVisible}
+        conversationHistory={conversation.history}
+        conversationComposer={conversation.composer}
+        conversationComposerImages={conversation.composerImages}
+        choosingConversationImages={conversation.choosingImages}
+        onAddConversationImages={conversation.addComposerImages}
+        onChooseConversationImages={conversation.chooseComposerImages}
+        onRemoveConversationImage={conversation.removeComposerImage}
+        conversationComposerTerminals={conversation.composerTerminals}
+        onAddConversationTerminalAttachment={conversation.addComposerTerminalAttachment}
+        onUpdateConversationTerminalAttachment={conversation.updateComposerTerminalAttachment}
+        onRemoveConversationTerminalAttachment={conversation.removeComposerTerminalAttachment}
+        conversationComposerSkills={conversation.composerSkills}
+        onConversationComposerSkillsChange={(values) => conversation.setComposerSkills(values)}
+        conversationComposerMention={conversation.composerMention}
+        conversationComposerRoute={conversation.composerRoute}
+        conversationComposerReturnedInputOperationId={conversation.composerReturnedInputOperationId}
+        conversationComposerUserInformation={conversation.composerUserInformation}
+        conversationComposerRevision={conversation.composerRevision}
+        onClearSubmittedConversationDraft={(expectedRevision) => {
+          if (selectedSessionId) {
+            conversation.clearSubmittedComposerDraft(selectedSessionId, expectedRevision)
           }
-          toastNotice={toastNotice}
-          sessionReminderNotice={sessionReminderNotice}
-          settingsButtonRef={settingsButtonRef}
-          agentActionsEnabled={!archivedMainSession && mainActionsEnabled}
-          sendTargetBlocked={mainSendTargetBlocked}
-          runtimeRecoveryBar={
-            !showInlineRuntimeRecovery || !preparation ? undefined : (
-              <RuntimeInlineRecoveryBar
-                preparation={preparation}
-                relevantAgentIds={relevantWorkspaceAgents}
-                includeHardFailed
-                readOnlyRemote={remoteControl.isRemoteActive}
-                onReview={remoteControl.isRemoteActive ? undefined : openRuntimeSetup}
-                onRetry={
-                  remoteControl.isRemoteActive
-                    ? undefined
-                    : () => void runtime.refetchRuntimePreparation()
-                }
-              />
-            )
+        }}
+        conversationLoading={conversation.loading}
+        sendingMessage={conversation.sending}
+        stoppingMessage={conversation.stopping}
+        conversationError={conversation.error}
+        onClearConversationError={conversation.clearError}
+        recoveryGeneration={recoveryGeneration}
+        remoteImmediateRevealToken={remoteImmediateRevealToken}
+        onRemoteConnectionBlocked={handleRemoteConnectionBlocked}
+        messageNavigation={
+          panels.messageNavigation?.sessionId === selectedSessionId
+            ? panels.messageNavigation
+            : undefined
+        }
+        onSessionSettingsOpenChange={(open) => {
+          if (!open) {
+            sessionWorkspace.clearSettingsError?.()
+            closeRightContext()
+          } else {
+            sessionSettings.setSessionSettingsOpen(true)
           }
-          runtimeRecoveryAuthAgentIds={runtimeRecoveryAuthAgentIds}
-          projectDefaultsView={
-            editingProjectDefaults ? (
-              <ProjectDefaultsView
-                key={`${projectDefaults.editingTargetHostKey}:${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
-                project={editingProjectDefaults}
-                targetHostKey={projectDefaults.editingTargetHostKey}
-                isRemoteActive={remoteControl.isRemoteActive}
-                editorState={projectDefaults.editorState}
-                runtimePreparation={
-                  projectDefaults.editingTargetHostKey === 'local'
-                    ? runtime.localPreparation
-                    : (projectDefaults.targetRuntimePreparation ??
-                      (remoteControl.activeHostKey === projectDefaults.editingTargetHostKey
-                        ? preparation
-                        : undefined))
-                }
-                loading={projectDefaults.loading}
-                saving={projectDefaults.saving}
-                resetting={projectDefaults.resetting}
-                loadError={projectDefaults.loadError}
-                saveError={projectDefaults.saveError}
-                onBack={closeProjectDefaults}
-                onRetry={projectDefaults.retry}
-                onOpenAppDefaults={
-                  projectDefaults.editingTargetHostKey === 'local'
-                    ? () => {
-                        projectDefaults.clear()
-                        setSettingsPage('session-defaults')
-                      }
-                    : undefined
-                }
-                onSave={(nextSettings, options) =>
-                  void projectDefaults.save(
-                    editingProjectDefaults.id,
-                    editingProjectDefaults.name,
-                    nextSettings,
-                    options,
+        }}
+        onStartSession={startSession}
+        onCancelSessionCreation={sessionSettings.cancelSessionCreation}
+        onCreateSession={(projectId, nextSettings, worktree, options) =>
+          void sessionSettings.createSession(projectId, nextSettings, worktree, options)
+        }
+        onBindSessionWorktree={async (sessionId, target, options) => {
+          const bound = await sessionWorkspace.bindWorktree(
+            { sessionId, target, ...options },
+            notifications.showWarning,
+            handleRemoteConnectionBlocked,
+          )
+          if (!bound) return false
+          const notice = formatWorktreeEnvSkipNotice(bound.skippedEnvSymlinks, t)
+          if (notice) notifications.showToast(notice)
+          return true
+        }}
+        onRecreateSessionWorktree={handleRecreateSessionWorktree}
+        onSelectSession={selectSession}
+        onOpenSession={openCrossSession}
+        onOpenSessionSettings={(sessionId) => void sessionSettings.openSessionSettings(sessionId)}
+        onRetrySessionSettings={(sessionId) => void sessionSettings.openSessionSettings(sessionId)}
+        onSaveSessionSettings={(sessionId, nextSettings, stop) =>
+          void sessionSettings.saveSessionSettings(sessionId, nextSettings, stop)
+        }
+        onArchiveSession={(sessionId, options) =>
+          void archive.requestArchive(
+            { kind: 'session', sessionId },
+            undefined,
+            options?.defaultWorktreeDisposition,
+            options?.targetHostKey,
+          )
+        }
+        onDeleteSession={(sessionId, targetHostKey) =>
+          void archive.requestDeleteSession(sessionId, targetHostKey)
+        }
+        onRenameSession={(sessionId, title) => sessionWorkspace.rename(sessionId, title)}
+        onSendMessage={(...args) => conversation.send(...args)}
+        onSaveCommentDraft={(input) => conversation.saveCommentDraft(input)}
+        onRemoveCommentDraft={(commentId) => conversation.removeCommentDraft(commentId)}
+        onOpenComment={panels.openSentComment}
+        onNotice={notifications.showToast}
+        onConversationComposerChange={(value) => conversation.setComposer(value)}
+        onConversationComposerDocumentChange={(value) => conversation.setComposerDocument(value)}
+        onOpenSkillDocument={panels.openSkillDocument}
+        skillDocumentPanel={panels.skillDocumentPanel}
+        onRetrySkillDocument={panels.retrySkillDocument}
+        onSelectSkillDocumentFile={panels.selectSkillDocumentFile}
+        onConversationComposerMentionChange={(value) => conversation.setComposerMention(value)}
+        onCreateFileComment={panels.createFileComment}
+        onStopRun={(background, dispatchQueuedInput) =>
+          conversation.stop(background, dispatchQueuedInput)
+        }
+        onStopSpecialistRun={(runId) =>
+          conversation.stopSpecialistRun?.(runId) ?? Promise.resolve(false)
+        }
+        onOpenSetup={remoteControl.isRemoteActive ? undefined : openRuntimeSetup}
+        onRespondNativePermission={(operationId, permissionId, decision) =>
+          conversation.respondNativePermission(operationId, permissionId, decision)
+        }
+        onRespondNativeInput={(input) => conversation.respondNativeInput(input)}
+        onRespondRoleDelegation={(input) =>
+          conversation.respondRoleDelegation?.(input) ?? Promise.resolve(false)
+        }
+        onRevokeDelegationPolicy={(input) =>
+          conversation.revokeDelegationPolicy?.(input) ?? Promise.resolve(false)
+        }
+        nativeInputDrafts={conversation.nativeInputDrafts}
+        onNativeInputDraftChange={conversation.setNativeInputDraft}
+        onUndoWorkspaceChanges={undoMainWorkspaceChanges}
+        onUndoWorkspaceFile={undoWorkspaceFile}
+        onOpenWorkspaceChanges={panels.openWorkspaceChanges}
+        onPrepareWorkspaceChanges={panels.invalidateContextRead}
+        onOpenProjectFile={panels.openProjectFile}
+        onOpenRichPreview={panels.openRichPreview}
+        onProjectFilePanelExpandedChange={panels.setProjectFilePanelExpanded}
+        onRetryProjectFile={panels.retryProjectFile}
+        onSelectSearchHit={handleSelectSearchHit}
+        archiveNotice={
+          <>
+            {archive.archiveResults.length ? (
+              <ArchiveNotice
+                results={archive.archiveResults}
+                action={archive.archiveAction}
+                blocked={Boolean(archive.archivePreview || archive.archiveAction)}
+                onUndo={(result) => void archive.restoreArchived(result)}
+                onCheck={(result) => void archive.checkArchiveResult(result)}
+                onReview={(result) =>
+                  void archive.requestArchive(
+                    result.preview?.scope ??
+                      (result.item.kind === 'session'
+                        ? { kind: 'session', sessionId: result.item.id }
+                        : { kind: 'project', projectId: result.item.id }),
+                    result.id,
+                    undefined,
+                    result.hostKey,
                   )
                 }
-                onReset={() =>
-                  void projectDefaults.reset(editingProjectDefaults.id, editingProjectDefaults.name)
+                onDismiss={archive.dismissArchiveResults}
+              />
+            ) : null}
+            {archive.archivePreview &&
+            !presence.nativeQuitState &&
+            !presence.nativeAttentionOpen ? (
+              <ArchiveConfirmation
+                preview={archive.archivePreview}
+                busy={archive.archiveStopping}
+                {...(archive.archiveDefaultWorktreeDisposition
+                  ? { defaultWorktreeDisposition: archive.archiveDefaultWorktreeDisposition }
+                  : {})}
+                {...(archive.archiveReceipt ? { receipt: archive.archiveReceipt } : {})}
+                {...(archive.archiveError ? { error: archive.archiveError } : {})}
+                uncertain={archive.archiveResults.some(
+                  (result) =>
+                    result.id === archive.archiveResultId && result.state === 'unresolved',
+                )}
+                onCancel={archive.closeArchive}
+                onConfirm={(worktreeDisposition) =>
+                  void archive.confirmArchive(worktreeDisposition)
+                }
+                onCheck={() => void archive.checkArchive()}
+                onReview={archive.reviewArchive}
+                {...(archive.archivePreview.scope.kind === 'session'
+                  ? { onRemove: () => void archive.removeFromSidebar() }
+                  : {})}
+                removing={archive.archiveAction?.kind === 'removing'}
+              />
+            ) : null}
+            {archive.deletePreview && !presence.nativeQuitState && !presence.nativeAttentionOpen ? (
+              <DeleteSessionConfirmation
+                preview={archive.deletePreview}
+                busy={archive.deleteBusy}
+                error={archive.deleteError}
+                onCancel={archive.closeDeleteSession}
+                onConfirm={(worktreeDisposition) =>
+                  void archive.confirmDeleteSession(worktreeDisposition)
                 }
               />
-            ) : undefined
-          }
-          settingsView={
-            effectiveSettingsPage === 'updates' ? (
-              <AboutUpdatesView
-                appInfo={runtime.appInfo}
-                state={updates.state}
-                busy={updates.busy}
-                error={updates.error}
-                onCheck={() => void updates.check()}
-                onRetry={() => void updates.retry()}
-                onAutoCheckChange={(value) => void updates.setAutoCheck(value)}
-              />
-            ) : effectiveSettingsPage === 'appearance' ? (
-              <AppearanceSettingsView
-                settings={appearance.settings}
-                effective={appearance.snapshot?.effective}
-                loading={appearance.loading}
-                saving={appearance.saving}
-                loadError={appearance.loadError}
-                saveError={appearance.saveError}
-                onThemeChange={(theme: AppearanceTheme) =>
-                  void appearance.save('update', { theme })
-                }
-                onTextSizeChange={(textSize: AppearanceTextSize) =>
-                  void appearance.save('update', { textSize })
-                }
-                onConversationWidthChange={(conversationWidth: AppearanceConversationWidth) =>
-                  void appearance.save('update', { conversationWidth })
-                }
-                onMaterialChange={(windowMaterial: WindowMaterial) =>
-                  void appearance.save('update', { windowMaterial })
-                }
-                onMaterialOpacityPreview={(materialOpacity) =>
-                  appearance.setPreview({ materialOpacity })
-                }
-                onMaterialOpacityCommit={appearance.saveMaterialOpacity}
-                onReset={() => void appearance.save('reset')}
-                onRetry={appearance.retry}
-                platform={runtime.appInfo?.platform}
-              />
-            ) : effectiveSettingsPage === 'remote-control' ? (
-              <RemoteControlSettingsView flow={remoteControl} />
-            ) : effectiveSettingsPage === 'local-telemetry' && localTelemetry.enabled ? (
-              <LocalTelemetrySettingsView
-                telemetry={localTelemetry}
-                diagnosticsUnavailable={notifications.diagnosticsUnavailable}
-              />
-            ) : effectiveSettingsPage === 'skills' ? (
-              <SkillsSettingsView isRemoteActive={remoteControl.isRemoteActive} />
-            ) : effectiveSettingsPage === 'agent-clis' ? (
-              <AgentClisSettingsView
-                localPreparation={runtime.localPreparation}
-                localLoading={runtime.localLoading}
-                localLoadError={runtime.localLoadError}
-                activeHostKey={remoteControl.activeHostKey}
-                activeRemotePreparation={
-                  remoteControl.isRemoteActive ? runtime.preparation : undefined
-                }
-                activeRemoteLoading={runtime.activeRemoteLoading}
-                activeRemoteLoadError={runtime.activeRemoteLoadError}
-                addedHosts={
-                  remoteControl.status?.relayConfigured ? remoteControl.status.addedHosts : []
-                }
-                choosingAgent={runtime.choosingAgent}
-                togglingAgent={runtime.togglingAgent}
-                resettingAgent={runtime.resettingAgent}
-                checkingAgents={runtime.checkingAgents}
-                refreshingAll={runtime.refreshingAll}
-                actionError={runtime.actionError}
-                onClearActionError={runtime.clearActionError}
-                onRetryLocalHydration={runtime.retryLocalHydration}
-                onRetryActiveRemote={runtime.refetchRuntimePreparation}
-                onCheckAllLocal={() => runtime.recheckLocalAgents({ refreshShellPath: true })}
-                onCheckOneLocal={(agentId) =>
-                  runtime.recheckLocalAgents({ agentIds: [agentId], refreshShellPath: true })
-                }
-                onSetAgentEnabled={(agentId, enabled) =>
-                  runtime.setRuntimeAgentEnabled(agentId, enabled)
-                }
-                onChooseExecutable={(agentId) => runtime.chooseRuntimeExecutable(agentId)}
-                onResetExecutablePath={(agentId) => runtime.resetRuntimeExecutablePath(agentId)}
-              />
-            ) : effectiveSettingsPage === 'session-defaults' ? (
-              <DefaultSessionSettingsView
-                key={
-                  runtime.defaultSessionSettings.editorState?.current?.updatedAt ??
-                  'default-session-new'
-                }
-                editorState={runtime.defaultSessionSettings.editorState}
-                runtimePreparation={runtime.localPreparation}
-                loading={runtime.defaultSessionSettings.loading}
-                saving={runtime.defaultSessionSettings.saving}
-                saveError={runtime.defaultSessionSettings.saveError}
-                loadError={runtime.defaultSessionSettings.loadError}
-                firstUse={false}
-                onRetry={() => runtime.defaultSessionSettings.retry()}
-                onSave={(nextSettings, options) =>
-                  void runtime.saveDefaultSessionSettings(nextSettings, options)
-                }
-              />
-            ) : undefined
-          }
-        />
-      </div>
-      {presence.nativeAttentionOpen ? (
-        <>
-          <NativeAttentionView onBack={backToWorkspace} onOpenSession={openAttentionSession} />
-          {sessionReminderNotice}
-          {toastNotice}
-        </>
-      ) : null}
-      {quitConfirmation}
-    </div>,
+            ) : null}
+          </>
+        }
+        toastNotice={toastNotice}
+        sessionReminderNotice={sessionReminderNotice}
+        settingsButtonRef={settingsButtonRef}
+        agentActionsEnabled={!archivedMainSession && mainActionsEnabled}
+        sendTargetBlocked={mainSendTargetBlocked}
+        runtimeRecoveryBar={
+          !showInlineRuntimeRecovery || !preparation ? undefined : (
+            <RuntimeInlineRecoveryBar
+              preparation={preparation}
+              relevantAgentIds={relevantWorkspaceAgents}
+              includeHardFailed
+              readOnlyRemote={remoteControl.isRemoteActive}
+              onReview={remoteControl.isRemoteActive ? undefined : openRuntimeSetup}
+              onRetry={
+                remoteControl.isRemoteActive
+                  ? undefined
+                  : () => void runtime.refetchRuntimePreparation()
+              }
+            />
+          )
+        }
+        runtimeRecoveryAuthAgentIds={runtimeRecoveryAuthAgentIds}
+        projectDefaultsView={
+          editingProjectDefaults ? (
+            <ProjectDefaultsView
+              key={`${projectDefaults.editingTargetHostKey}:${editingProjectDefaults.id}:${projectDefaults.editorState?.mode ?? 'loading'}:${projectDefaults.editorState?.projectOverride?.updatedAt ?? ''}`}
+              project={editingProjectDefaults}
+              targetHostKey={projectDefaults.editingTargetHostKey}
+              isRemoteActive={remoteControl.isRemoteActive}
+              editorState={projectDefaults.editorState}
+              runtimePreparation={
+                projectDefaults.editingTargetHostKey === 'local'
+                  ? runtime.localPreparation
+                  : (projectDefaults.targetRuntimePreparation ??
+                    (remoteControl.activeHostKey === projectDefaults.editingTargetHostKey
+                      ? preparation
+                      : undefined))
+              }
+              loading={projectDefaults.loading}
+              saving={projectDefaults.saving}
+              resetting={projectDefaults.resetting}
+              loadError={projectDefaults.loadError}
+              saveError={projectDefaults.saveError}
+              onBack={closeProjectDefaults}
+              onRetry={projectDefaults.retry}
+              onOpenAppDefaults={
+                projectDefaults.editingTargetHostKey === 'local'
+                  ? () => {
+                      projectDefaults.clear()
+                      setSettingsPage('session-defaults')
+                    }
+                  : undefined
+              }
+              onSave={(nextSettings, options) =>
+                void projectDefaults.save(
+                  editingProjectDefaults.id,
+                  editingProjectDefaults.name,
+                  nextSettings,
+                  options,
+                )
+              }
+              onReset={() =>
+                void projectDefaults.reset(editingProjectDefaults.id, editingProjectDefaults.name)
+              }
+            />
+          ) : undefined
+        }
+        settingsView={
+          effectiveSettingsPage === 'updates' ? (
+            <AboutUpdatesView
+              appInfo={runtime.appInfo}
+              state={updates.state}
+              busy={updates.busy}
+              error={updates.error}
+              onCheck={() => void updates.check()}
+              onRetry={() => void updates.retry()}
+              onAutoCheckChange={(value) => void updates.setAutoCheck(value)}
+            />
+          ) : effectiveSettingsPage === 'appearance' ? (
+            <AppearanceSettingsView
+              settings={appearance.settings}
+              effective={appearance.snapshot?.effective}
+              loading={appearance.loading}
+              saving={appearance.saving}
+              loadError={appearance.loadError}
+              saveError={appearance.saveError}
+              onThemeChange={(theme: AppearanceTheme) => void appearance.save('update', { theme })}
+              onTextSizeChange={(textSize: AppearanceTextSize) =>
+                void appearance.save('update', { textSize })
+              }
+              onConversationWidthChange={(conversationWidth: AppearanceConversationWidth) =>
+                void appearance.save('update', { conversationWidth })
+              }
+              onMaterialChange={(windowMaterial: WindowMaterial) =>
+                void appearance.save('update', { windowMaterial })
+              }
+              onMaterialOpacityPreview={(materialOpacity) =>
+                appearance.setPreview({ materialOpacity })
+              }
+              onMaterialOpacityCommit={appearance.saveMaterialOpacity}
+              onReset={() => void appearance.save('reset')}
+              onRetry={appearance.retry}
+              platform={runtime.appInfo?.platform}
+            />
+          ) : effectiveSettingsPage === 'remote-control' ? (
+            <RemoteControlSettingsView flow={remoteControl} />
+          ) : effectiveSettingsPage === 'local-telemetry' && localTelemetry.enabled ? (
+            <LocalTelemetrySettingsView
+              telemetry={localTelemetry}
+              diagnosticsUnavailable={notifications.diagnosticsUnavailable}
+            />
+          ) : effectiveSettingsPage === 'skills' ? (
+            <SkillsSettingsView isRemoteActive={remoteControl.isRemoteActive} />
+          ) : effectiveSettingsPage === 'agent-clis' ? (
+            <AgentClisSettingsView
+              localPreparation={runtime.localPreparation}
+              localLoading={runtime.localLoading}
+              localLoadError={runtime.localLoadError}
+              activeHostKey={remoteControl.activeHostKey}
+              activeRemotePreparation={
+                remoteControl.isRemoteActive ? runtime.preparation : undefined
+              }
+              activeRemoteLoading={runtime.activeRemoteLoading}
+              activeRemoteLoadError={runtime.activeRemoteLoadError}
+              addedHosts={
+                remoteControl.status?.relayConfigured ? remoteControl.status.addedHosts : []
+              }
+              choosingAgent={runtime.choosingAgent}
+              togglingAgent={runtime.togglingAgent}
+              resettingAgent={runtime.resettingAgent}
+              checkingAgents={runtime.checkingAgents}
+              refreshingAll={runtime.refreshingAll}
+              actionError={runtime.actionError}
+              onClearActionError={runtime.clearActionError}
+              onRetryLocalHydration={runtime.retryLocalHydration}
+              onRetryActiveRemote={runtime.refetchRuntimePreparation}
+              onCheckAllLocal={() => runtime.recheckLocalAgents({ refreshShellPath: true })}
+              onCheckOneLocal={(agentId) =>
+                runtime.recheckLocalAgents({ agentIds: [agentId], refreshShellPath: true })
+              }
+              onSetAgentEnabled={(agentId, enabled) =>
+                runtime.setRuntimeAgentEnabled(agentId, enabled)
+              }
+              onChooseExecutable={(agentId) => runtime.chooseRuntimeExecutable(agentId)}
+              onResetExecutablePath={(agentId) => runtime.resetRuntimeExecutablePath(agentId)}
+            />
+          ) : effectiveSettingsPage === 'session-defaults' ? (
+            <DefaultSessionSettingsView
+              key={
+                runtime.defaultSessionSettings.editorState?.current?.updatedAt ??
+                'default-session-new'
+              }
+              editorState={runtime.defaultSessionSettings.editorState}
+              runtimePreparation={runtime.localPreparation}
+              loading={runtime.defaultSessionSettings.loading}
+              saving={runtime.defaultSessionSettings.saving}
+              saveError={runtime.defaultSessionSettings.saveError}
+              loadError={runtime.defaultSessionSettings.loadError}
+              firstUse={false}
+              onRetry={() => runtime.defaultSessionSettings.retry()}
+              onSave={(nextSettings, options) =>
+                void runtime.saveDefaultSessionSettings(nextSettings, options)
+              }
+            />
+          ) : undefined
+        }
+      />
+    </codeReviewUi.CodeReviewShell>,
   )
 }
 

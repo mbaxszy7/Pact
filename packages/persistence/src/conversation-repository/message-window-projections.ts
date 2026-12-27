@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, isNotNull, ne, or, sql } from 'drizzle-orm'
 
 import {
   LEAD_ROLE_ID,
+  projectCodeTrailSummary,
   projectAssistantDisplayText,
   type ConversationPageMessage,
   workspaceChangeSetSchema,
@@ -17,6 +18,7 @@ import { parseSteerSummary } from '../conversation-output-snapshots.js'
 import { agentRuns, conversationMessages, nativeAgentContexts } from '../schema/index.js'
 import { parseStoredLeadHandoffProposal } from '../session-control-queries.js'
 import { projectChangeSetGeneration } from '../workspace-changes-repository.js'
+import { storedCodeTrail } from './code-trail-queries.js'
 import { toNativeContext, toProgressSteps } from './helpers.js'
 import {
   INLINE_CONTENT_BYTES,
@@ -308,6 +310,10 @@ export function toRun(
     ...(row.failureMessage ? { failureMessage: row.failureMessage } : {}),
     ...(row.handoffMessageCount > 0 ? { handoffMessageCount: row.handoffMessageCount } : {}),
     ...(handoffSourceAgents ? { handoffSourceAgents } : {}),
+    ...(() => {
+      const trail = storedCodeTrail(row.codeTrailJson)
+      return trail ? { codeTrail: projectCodeTrailSummary(trail) } : {}
+    })(),
     ...(row.workspaceChangesJson
       ? {
           workspaceChanges: projectChangeSetGeneration(

@@ -140,9 +140,6 @@ import {
   type SessionCreationPrepareInput,
   type SessionCreationState,
   type SessionCreationStateInput,
-  type SessionDiffFileReadInput,
-  type SessionDiffPage,
-  type SessionDiffReadInput,
   type SessionForkInput,
   type SessionForkResult,
   type SessionGroupDetail,
@@ -233,9 +230,6 @@ import {
   type TerminalWriteResult,
   type UpdateSessionGroupInput,
   type UtilityResponse,
-  type WorkingTreeDiffFileReadInput,
-  type WorkingTreeDiffPage,
-  type WorkingTreeDiffReadInput,
   type WorkspaceArchiveOperationInput,
   type WorkspaceArchivePrepareInput,
   type WorkspaceArchivePreview,
@@ -261,6 +255,11 @@ import {
   type WorktreeUndoMergeResult,
 } from '@pact/contracts'
 
+import {
+  CodeReviewClientMethods,
+  WORKSPACE_IPC_READ_TIMEOUT_MS,
+  WORKSPACE_IPC_RESTORE_TIMEOUT_MS,
+} from './code-review-client-methods'
 import { HostReverseChannels } from './host-reverse-channels'
 import {
   SessionOrganizationRecoveryState,
@@ -290,8 +289,6 @@ const SKILL_REPLY = [SKILL_OPERATION_TIMEOUT_MS, 'Unexpected Skill reply.'] as c
 const WORKSPACE_OPERATION_TIMEOUT_MS = 5_000
 // Strict inner < middle < outer read timeout hierarchy (12s Utility IPC < 18s Remote Relay < 20s Renderer initial sync).
 const CONVERSATION_READ_IPC_TIMEOUT_MS = 12_000
-const WORKSPACE_IPC_READ_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 5_000
-const WORKSPACE_IPC_RESTORE_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 10_000
 const WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 45_000
 const WORKTREE_IPC_TIMEOUT_MS = SESSION_WORKTREE_OPERATION_TIMEOUT_MS + 10_000
 
@@ -314,7 +311,7 @@ type SkillRpc<I, O> = (
   remoteRestricted?: boolean,
   callerKey?: string,
 ) => Promise<RpcResult<O>>
-export interface UtilityProcessClient {
+export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
   readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,
@@ -338,16 +335,6 @@ export interface UtilityProcessClient {
     input: SessionCheckpointRestoreAndForkInput,
     remoteRestricted?: boolean,
   ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>>
-  readSessionDiff?(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>>
-  readSessionDiffFile?(
-    input: SessionDiffFileReadInput,
-    remoteRestricted?: boolean,
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
-  readWorkingTreeDiff?(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>>
-  readWorkingTreeDiffFile?(
-    input: WorkingTreeDiffFileReadInput,
-    remoteRestricted?: boolean,
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>>
   getPreferredEditor?(): Promise<RpcResult<PersistableExternalEditorId | null>>
   setPreferredEditor?(
     input: PreferredEditorUpdateInput,
@@ -707,12 +694,12 @@ export interface UtilityProcessClient {
   settlement(): Promise<void>
 }
 
-class ElectronUtilityProcessClient implements UtilityProcessClient {
+class ElectronUtilityProcessClient extends CodeReviewClientMethods implements UtilityProcessClient {
   private readonly utilityScriptPath = join(__dirname, 'utility/index.js')
   private readonly reverseChannels = new HostReverseChannels(this.utilityScriptPath, app.isPackaged)
   private readonly terminalMirror = new TrackedTerminalMirror()
   private readonly organizationRecovery = new SessionOrganizationRecoveryState()
-  private readonly transport = new UtilityTransportCore({
+  protected readonly transport = new UtilityTransportCore({
     utilityScriptPath: this.utilityScriptPath,
     reverseChannels: this.reverseChannels,
     terminalMirror: this.terminalMirror,
@@ -1973,52 +1960,6 @@ class ElectronUtilityProcessClient implements UtilityProcessClient {
       WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS,
       'Unexpected restore-and-fork response.',
       'Restore and fork timed out or disconnected before confirmation. Inspect your workspace files and sidebar before retrying.',
-    )
-  }
-  readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
-    return this.transport.callResult(
-      { type: 'session-diff.read.request', input },
-      'session-diff.response',
-      WORKSPACE_IPC_READ_TIMEOUT_MS,
-      'Unexpected session diff response.',
-    )
-  }
-  readSessionDiffFile(
-    input: SessionDiffFileReadInput,
-    remoteRestricted?: boolean,
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    return this.transport.callResult(
-      {
-        type: 'session-diff.file-read.request',
-        input,
-        ...(remoteRestricted ? { remoteRestricted: true } : {}),
-      },
-      'workspace-changes.file-response',
-      WORKSPACE_IPC_READ_TIMEOUT_MS,
-      'Unexpected session diff file response.',
-    )
-  }
-  readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>> {
-    return this.transport.callResult(
-      { type: 'working-tree-diff.read.request', input },
-      'working-tree-diff.response',
-      WORKSPACE_IPC_READ_TIMEOUT_MS,
-      'Unexpected working tree diff response.',
-    )
-  }
-  readWorkingTreeDiffFile(
-    input: WorkingTreeDiffFileReadInput,
-    remoteRestricted?: boolean,
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    return this.transport.callResult(
-      {
-        type: 'working-tree-diff.file-read.request',
-        input,
-        ...(remoteRestricted ? { remoteRestricted: true } : {}),
-      },
-      'workspace-changes.file-response',
-      WORKSPACE_IPC_READ_TIMEOUT_MS,
-      'Unexpected working tree diff file response.',
     )
   }
   getPreferredEditor(): Promise<RpcResult<PersistableExternalEditorId | null>> {

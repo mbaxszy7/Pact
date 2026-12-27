@@ -122,6 +122,20 @@ import {
   terminalWriteResultSchema,
   workspaceFileSearchInputSchema,
   workspaceFileSearchResultSchema,
+  projectDirectoryListInputSchema,
+  projectDirectoryListResultSchema,
+  readCodeTrailInputSchema,
+  readCodeTrailResultSchema,
+  codeReviewDecisionsListInputSchema,
+  codeReviewDecisionsListResultSchema,
+  codeReviewDecisionSetInputSchema,
+  codeReviewDecisionSetResultSchema,
+  codeReviewDecisionsClearInputSchema,
+  codeReviewDecisionsClearResultSchema,
+  workspaceHunkRejectInputSchema,
+  workspaceHunkRejectResultSchema,
+  workspaceSymbolDefinitionsInputSchema,
+  workspaceSymbolDefinitionsResultSchema,
   workspaceSearchResolveInputSchema,
   workspaceSearchResolutionSchema,
   workspaceSearchInputSchema,
@@ -895,6 +909,46 @@ const bridge: DesktopBridge = {
   readSessionDiffFile: (input) => invoke(IPC_CHANNELS.sessionDiffFileRead, input),
   readWorkingTreeDiff: (input) => invoke(IPC_CHANNELS.workingTreeDiffRead, input),
   readWorkingTreeDiffFile: (input) => invoke(IPC_CHANNELS.workingTreeDiffFileRead, input),
+  listProjectDirectory: async (input) =>
+    rpcResultSchema(projectDirectoryListResultSchema).parse(
+      await invoke(IPC_CHANNELS.projectDirectoryList, projectDirectoryListInputSchema.parse(input)),
+    ),
+  readCodeTrail: async (input) =>
+    rpcResultSchema(readCodeTrailResultSchema).parse(
+      await invoke(IPC_CHANNELS.readCodeTrail, readCodeTrailInputSchema.parse(input)),
+    ),
+  listCodeReviewDecisions: async (input) =>
+    rpcResultSchema(codeReviewDecisionsListResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.codeReviewDecisionsList,
+        codeReviewDecisionsListInputSchema.parse(input),
+      ),
+    ),
+  setCodeReviewDecision: async (input) =>
+    rpcResultSchema(codeReviewDecisionSetResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.codeReviewDecisionSet,
+        codeReviewDecisionSetInputSchema.parse(input),
+      ),
+    ),
+  clearCodeReviewDecisions: async (input) =>
+    rpcResultSchema(codeReviewDecisionsClearResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.codeReviewDecisionsClear,
+        codeReviewDecisionsClearInputSchema.parse(input),
+      ),
+    ),
+  rejectWorkspaceHunk: async (input) =>
+    rpcResultSchema(workspaceHunkRejectResultSchema).parse(
+      await invoke(IPC_CHANNELS.workspaceHunkReject, workspaceHunkRejectInputSchema.parse(input)),
+    ),
+  findWorkspaceSymbolDefinitions: async (input) =>
+    rpcResultSchema(workspaceSymbolDefinitionsResultSchema).parse(
+      await invoke(
+        IPC_CHANNELS.workspaceSymbolDefinitions,
+        workspaceSymbolDefinitionsInputSchema.parse(input),
+      ),
+    ),
   listInstalledEditors: async (input) =>
     rpcResultSchema(externalEditorListResultSchema).parse(
       await invoke(

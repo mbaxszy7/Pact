@@ -67,6 +67,13 @@ import {
   sessionDiffReadInputSchema,
   workingTreeDiffFileReadInputSchema,
   workingTreeDiffReadInputSchema,
+  projectDirectoryListInputSchema,
+  readCodeTrailInputSchema,
+  codeReviewDecisionsListInputSchema,
+  codeReviewDecisionSetInputSchema,
+  codeReviewDecisionsClearInputSchema,
+  workspaceHunkRejectInputSchema,
+  workspaceSymbolDefinitionsInputSchema,
   workspaceChangeFileReadInputSchema,
   workspaceChangesReadInputSchema,
   workspaceChangesUndoInputSchema,
@@ -1163,6 +1170,156 @@ export function registerWorkspaceIpcHandlers(
     return utilityClient.readWorkingTreeDiffFile(input.data)
   })
 
+  ipcMain.handle(IPC_CHANNELS.projectDirectoryList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = projectDirectoryListInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'VALIDATION' as const,
+          message: 'Invalid project directory listing request.',
+        },
+      })
+    }
+    if (!utilityClient.listProjectDirectory) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Project directory listing is unavailable.',
+        },
+      })
+    }
+    return utilityClient.listProjectDirectory(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.readCodeTrail, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = readCodeTrailInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid Code Trail request.' },
+      })
+    }
+    if (!utilityClient.readCodeTrail) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Code Trail is unavailable.',
+        },
+      })
+    }
+    return utilityClient.readCodeTrail(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.codeReviewDecisionsList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = codeReviewDecisionsListInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid code review decisions request.' },
+      })
+    }
+    if (!utilityClient.listCodeReviewDecisions) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Code review decisions are unavailable.',
+        },
+      })
+    }
+    return utilityClient.listCodeReviewDecisions(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.codeReviewDecisionSet, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = codeReviewDecisionSetInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid code review decision update.' },
+      })
+    }
+    if (!utilityClient.setCodeReviewDecision) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Code review decisions are unavailable.',
+        },
+      })
+    }
+    return utilityClient.setCodeReviewDecision(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.codeReviewDecisionsClear, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = codeReviewDecisionsClearInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid code review clear request.' },
+      })
+    }
+    if (!utilityClient.clearCodeReviewDecisions) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Code review decisions are unavailable.',
+        },
+      })
+    }
+    return utilityClient.clearCodeReviewDecisions(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.workspaceHunkReject, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = workspaceHunkRejectInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid hunk reject request.' },
+      })
+    }
+    if (!utilityClient.rejectWorkspaceHunk) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Workspace hunk rejection is unavailable.',
+        },
+      })
+    }
+    return utilityClient.rejectWorkspaceHunk(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.workspaceSymbolDefinitions, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = workspaceSymbolDefinitionsInputSchema.safeParse(rawInput)
+    if (!input.success) {
+      return Promise.resolve({
+        ok: false as const,
+        error: { code: 'VALIDATION' as const, message: 'Invalid symbol definition query.' },
+      })
+    }
+    if (!utilityClient.findWorkspaceSymbolDefinitions) {
+      return Promise.resolve({
+        ok: false as const,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE' as const,
+          message: 'Workspace symbol lookup is unavailable.',
+        },
+      })
+    }
+    return utilityClient.findWorkspaceSymbolDefinitions(input.data)
+  })
+
   ipcMain.handle(IPC_CHANNELS.externalEditorsList, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = externalEditorListInputSchema.safeParse(rawInput === undefined ? {} : rawInput)
@@ -1381,6 +1538,13 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionDiffFileRead)
     ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffRead)
     ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffFileRead)
+    ipcMain.removeHandler(IPC_CHANNELS.projectDirectoryList)
+    ipcMain.removeHandler(IPC_CHANNELS.readCodeTrail)
+    ipcMain.removeHandler(IPC_CHANNELS.codeReviewDecisionsList)
+    ipcMain.removeHandler(IPC_CHANNELS.codeReviewDecisionSet)
+    ipcMain.removeHandler(IPC_CHANNELS.codeReviewDecisionsClear)
+    ipcMain.removeHandler(IPC_CHANNELS.workspaceHunkReject)
+    ipcMain.removeHandler(IPC_CHANNELS.workspaceSymbolDefinitions)
     ipcMain.removeHandler(IPC_CHANNELS.externalEditorsList)
     ipcMain.removeHandler(IPC_CHANNELS.externalEditorOpen)
     externalEditors?.dispose()

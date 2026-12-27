@@ -79,6 +79,7 @@ export interface AgentNativeCheckContext {
 
 export interface LiveBackgroundTurn extends ExpectedBackgroundHandoff {
   readonly requireBlockingReadOnlyHook?: boolean
+  readonly codeTrail?: boolean
   readonly taskControls?: boolean
   readonly sessionId: string
   readonly roleId?: string | undefined
@@ -451,6 +452,21 @@ export interface RunInteractionPort {
   requestUserInput?: NativeUserInputRequester
 }
 
+export type PreparedCodeTrail =
+  | { ok: true; trail: import('@pact/contracts').CodeTrail }
+  | { ok: false; error: string }
+export interface RunCodeTrailPort {
+  abortTurn(): void
+  prepare(raw: unknown, signal?: AbortSignal): Promise<PreparedCodeTrail>
+  commit(trail: import('@pact/contracts').CodeTrail): boolean
+  stage(
+    callId: string,
+    raw: unknown,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; token: string } | { ok: false; error: string }>
+  settle(callId: string, success: boolean, token?: string): boolean
+}
+
 export interface RunTaskControlPort {
   listTaskResults(
     input: unknown,
@@ -577,6 +593,7 @@ export interface RunExecutionHost {
   readonly workflow?: RunWorkflowSink | undefined
   readonly interactions?: RunInteractionPort | undefined
   readonly recovery?: RunRecoveryPort | undefined
+  readonly codeTrail?: RunCodeTrailPort | undefined
   readonly taskControl?: RunTaskControlPort | undefined
   readonly sessionControl?: RunSessionControlPort | undefined
 }

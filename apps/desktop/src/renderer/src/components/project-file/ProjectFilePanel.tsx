@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowUpRight,
   ChevronLeft,
   Code2,
   FileText,
@@ -43,6 +44,7 @@ import type { FileLocation } from './file-location'
 
 import { useIsRemoteHost } from '../../app/remote-host-scope'
 import { useI18n } from '../../i18n/LocaleProvider'
+import { useCodeReviewEntry } from '../code-review/CodeReviewEntryContext'
 import {
   isRichPayloadWithinBudget,
   readCurrentDocumentTheme,
@@ -192,7 +194,7 @@ class CodeViewerBoundary extends Component<
 function resolveViewerLanguage(file: ProjectFile | undefined): string | undefined {
   if (!file) return undefined
   return (
-    projectFileLanguage(file.relativePath) ??
+    projectFileLanguage(file.relativePath, file.content) ??
     (file.lineCount > NATIVE_PLAIN_LINE_LIMIT ? 'plaintext' : undefined)
   )
 }
@@ -224,6 +226,7 @@ export function ProjectFilePanel({
 }: ProjectFilePanelProps): React.JSX.Element {
   const { t } = useI18n()
   const isRemoteHost = useIsRemoteHost()
+  const codeReviewEntry = useCodeReviewEntry()
   const [wrapPlain, setWrapPlain] = useState(false)
   const [svgCheckerboard, setSvgCheckerboard] = useState(false)
   const [uncontrolledViewport, setUncontrolledViewport] = useState<HtmlViewportMode>('desktop')
@@ -564,7 +567,7 @@ export function ProjectFilePanel({
         />
       ) : (
         <>
-          <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+          <header className="@container relative z-20 flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
             <div className="flex min-w-0 items-center gap-2">
               <span
                 className={`grid size-7 shrink-0 place-items-center rounded-lg ${
@@ -658,6 +661,34 @@ export function ProjectFilePanel({
                   ) : (
                     <Smartphone aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
                   )}
+                </button>
+              ) : null}
+
+              {showContent &&
+              !isBinaryFile &&
+              editorTarget &&
+              !state.file?.isExternal &&
+              !onBackToSideChat &&
+              codeReviewEntry.canOpenCodeReview ? (
+                <button
+                  type="button"
+                  data-pact-open-code-review-btn
+                  title={t('code_review.entry.open_workbench_title')}
+                  aria-label={t('code_review.entry.open_workbench')}
+                  className="pact-pressable inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-control border border-border bg-surface-raised px-1.5 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus @[480px]:px-2"
+                  onClick={() =>
+                    codeReviewEntry.openCodeReview({
+                      initialPath: editorTarget.relativePath,
+                      initialLine: state.file?.lineStart ?? state.target.lineStart,
+                    })
+                  }
+                >
+                  <span className="hidden @[480px]:inline">{t('code_review.header.title')}</span>
+                  <ArrowUpRight
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 opacity-75"
+                    strokeWidth={1.75}
+                  />
                 </button>
               ) : null}
 

@@ -1,4 +1,5 @@
 export { PactSkillsRepository, type CreateSkillChangeProposal } from './pact-skills-repository.js'
+export { type PactDrizzleDatabase, type PactDrizzleTransaction } from './drizzle-database.js'
 export {
   DatabaseMigrationError,
   DatabaseOpenError,
@@ -216,7 +217,15 @@ export {
   searchConversationMentions,
 } from './conversation-mention-queries.js'
 export { readLocalTelemetrySessionState } from './local-telemetry-queries.js'
-
+export {
+  clearWorkspaceReviewDecisions,
+  listWorkspaceReviewDecisions,
+  setWorkspaceReviewDecisions,
+} from './workspace-review-decisions-queries.js'
+export {
+  findOverlappingUnqueuedFileDrafts,
+  syncUnqueuedFileDraftsAfterHunkRejectTx,
+} from './conversation-repository/hunk-reject-sync-queries.js'
 export {
   WorktreePromotionRepository,
   type WorktreePromotion,

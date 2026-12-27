@@ -1,0 +1,311 @@
+import { lazy, Suspense, useCallback, useMemo } from 'react'
+
+import {
+  MESSAGE_ANCHOR_TEXT_BASIS,
+  type AnchoredComment,
+  type CollaborationSession,
+  type MessageCommentAnchor,
+  type Project,
+} from '@pact/contracts'
+
+import type { CodeReviewWorkbenchProps } from './CodeReviewWorkbench'
+
+import {
+  useCodeReviewWorkbench,
+  type CodeReviewWorkbenchState,
+} from '../../app/useCodeReviewWorkbench'
+import { useCodeTrail, type CodeTrailState } from '../../app/useCodeTrail'
+import { useI18n } from '../../i18n/LocaleProvider'
+import {
+  CodeReviewEntryContext,
+  DISABLED_CODE_REVIEW_ENTRY,
+  type CodeReviewEntryContextValue,
+  type OpenCodeReviewOptions,
+  type OpenCodeTrailOptions,
+} from './CodeReviewEntryContext'
+
+const LazyCodeReviewWorkbench = lazy(async () => {
+  const mod = await import('./CodeReviewWorkbench')
+  return { default: mod.CodeReviewWorkbench }
+})
+
+export interface CodeReviewConversationSnapshotLike {
+  readonly sessionId?: string | undefined
+  readonly draftComments?: readonly AnchoredComment[] | undefined
+  readonly commentsRevision?: number | undefined
+  readonly nativeContexts?:
+    | readonly { readonly continuationState?: string | undefined }[]
+    | undefined
+  readonly rebuildInputRecovery?: unknown
+  readonly runs?:
+    | readonly {
+        readonly id?: string | undefined
+        readonly status?: string | undefined
+        readonly responseMessageId?: string | null | undefined
+        readonly workspaceChanges?:
+          | {
+              readonly id: string
+              readonly state: string
+              readonly revision?: number | undefined
+              readonly postCheckpointId?: string | null | undefined
+            }
+          | null
+          | undefined
+      }[]
+    | undefined
+}
+
+export function useCodeReviewEntry(input: {
+  readonly session: CollaborationSession | undefined
+  readonly projects: readonly Project[] | undefined
+  readonly platform: string | undefined
+  readonly blocked: readonly unknown[]
+  readonly presence: {
+    readonly nativeAttentionOpen: boolean
+    readonly nativeQuitState: unknown
+  }
+  readonly conversation: {
+    readonly snapshot: CodeReviewConversationSnapshotLike | undefined
+    readonly removeCommentDraft: CodeReviewWorkbenchProps['onRemoveCommentDraft']
+  }
+  readonly panels: {
+    readonly createFileComment: (
+      anchor: Parameters<CodeReviewWorkbenchProps['onCreateFileComment']>[0],
+      body: string,
+      options?: { readonly sessionId?: string | undefined },
+    ) => ReturnType<CodeReviewWorkbenchProps['onCreateFileComment']>
+    readonly navigateMainMessageTarget: (
+      parentSessionId: string,
+      target: {
+        messageId: string
+        startOffset: number
+        endOffset: number
+        textBasis?: MessageCommentAnchor['textBasis'] | undefined
+      },
+    ) => void
+  }
+  readonly notifications: {
+    readonly showWarning: (message: string) => void
+    readonly showToast: (message: string) => void
+  }
+}): {
+  readonly open: boolean
+  readonly shellProps: Omit<
+    Parameters<typeof CodeReviewShell>[0],
+    'children' | 'nativeAttention' | 'sessionReminderNotice' | 'quitConfirmation' | 'toastNotice'
+  >
+} {
+  const project = input.session
+    ? input.projects?.find((candidate) => candidate.id === input.session!.projectId)
+    : undefined
+  const nativeQuitOpen = Boolean(input.presence.nativeQuitState)
+  const canOpenCodeReview = Boolean(
+    input.session &&
+    !input.session.parentSessionId &&
+    project &&
+    !project.archivedAt &&
+    !input.blocked.some(Boolean) &&
+    !input.presence.nativeAttentionOpen &&
+    !nativeQuitOpen,
+  )
+  const { workspaceChangeToken, trailRunsSignature } = useMemo(() => {
+    const snapshot = input.conversation.snapshot
+    const matchedRuns =
+      input.session && (!snapshot?.sessionId || snapshot.sessionId === input.session.id)
+        ? (snapshot?.runs ?? [])
+        : []
+    const runsSig = matchedRuns
+      .filter((run) => Boolean(run.workspaceChanges))
+      .map((run) => {
+        const cs = run.workspaceChanges!
+        return `${cs.id}:${cs.state}:${cs.revision ?? 0}:${cs.postCheckpointId ?? ''}`
+      })
+      .join('|')
+    const allRunsSig = matchedRuns
+      .map((run) => `${run.id ?? ''}:${run.status ?? ''}:${run.responseMessageId ?? ''}`)
+      .join('|')
+    return {
+      workspaceChangeToken: `${input.session?.workspaceGeneration ?? 0}:${runsSig}`,
+      trailRunsSignature: allRunsSig,
+    }
+  }, [input.conversation.snapshot, input.session])
+  const workbench = useCodeReviewWorkbench({
+    sessionId: input.session?.id,
+    projectId: project?.id,
+    projectKind: project?.kind,
+    worktreeId: input.session?.worktree?.id,
+    workspaceChangeToken,
+    enabled: canOpenCodeReview,
+    draftComments: input.conversation.snapshot?.draftComments ?? [],
+    commentsRevision: input.conversation.snapshot?.commentsRevision ?? 0,
+    onNotice: input.notifications.showWarning,
+    onToast: input.notifications.showToast,
+  })
+  const codeTrail = useCodeTrail({
+    sessionId: input.session?.id,
+    enabled: canOpenCodeReview,
+    refreshSignal: workbench.open
+      ? `${input.conversation.snapshot?.commentsRevision ?? 0}:${trailRunsSignature}`
+      : undefined,
+    onNotice: input.notifications.showWarning,
+  })
+  const closeWorkbenchAndTrail = useCallback(() => {
+    codeTrail.exitTrail()
+    workbench.closeWorkbench()
+  }, [codeTrail, workbench])
+  const workbenchWithTrailClose = useMemo<CodeReviewWorkbenchState>(
+    () => ({
+      ...workbench,
+      closeWorkbench: closeWorkbenchAndTrail,
+    }),
+    [closeWorkbenchAndTrail, workbench],
+  )
+  const openNormalReview = useCallback(
+    (options?: OpenCodeReviewOptions) => {
+      codeTrail.exitTrail()
+      workbench.openWorkbench(options)
+    },
+    [codeTrail, workbench],
+  )
+  const openCodeTrail = useCallback(
+    (options: OpenCodeTrailOptions) => {
+      workbench.openWorkbench()
+      void codeTrail.openTrail(options)
+    },
+    [codeTrail, workbench],
+  )
+  const sessionId = input.session?.id
+  const navigateMainMessageTarget = input.panels.navigateMainMessageTarget
+  const locateChatMessage = useCallback(
+    (messageId: string) => {
+      closeWorkbenchAndTrail()
+      if (!sessionId) return
+      navigateMainMessageTarget(sessionId, {
+        messageId,
+        startOffset: 0,
+        endOffset: 0,
+        textBasis: MESSAGE_ANCHOR_TEXT_BASIS,
+      })
+    },
+    [closeWorkbenchAndTrail, navigateMainMessageTarget, sessionId],
+  )
+  const entryValue = useMemo<CodeReviewEntryContextValue>(
+    () =>
+      canOpenCodeReview
+        ? {
+            canOpenCodeReview,
+            sessionId,
+            openCodeReview: openNormalReview,
+            openCodeTrail,
+            lastTrailStepById: codeTrail.lastStepByTrailId,
+          }
+        : DISABLED_CODE_REVIEW_ENTRY,
+    [canOpenCodeReview, codeTrail.lastStepByTrailId, openCodeTrail, openNormalReview, sessionId],
+  )
+  return {
+    open: workbench.open,
+    shellProps: {
+      entryValue,
+      workbench: workbenchWithTrailClose,
+      codeTrail,
+      onLocateChatMessage: locateChatMessage,
+      session: input.session,
+      project,
+      platform: input.platform,
+      snapshot: input.conversation.snapshot,
+      nativeAttentionOpen: input.presence.nativeAttentionOpen,
+      nativeQuitOpen,
+      onCreateFileComment: (anchor, body) =>
+        input.panels.createFileComment(anchor, body, { sessionId: input.session!.id }),
+      onRemoveCommentDraft: input.conversation.removeCommentDraft,
+      onNotice: input.notifications.showWarning,
+      onToast: input.notifications.showToast,
+    },
+  }
+}
+
+export function CodeReviewShell(props: {
+  readonly entryValue: CodeReviewEntryContextValue
+  readonly workbench: CodeReviewWorkbenchState
+  readonly codeTrail?: CodeTrailState | undefined
+  readonly onLocateChatMessage?: ((messageId: string) => void) | undefined
+  readonly session: CollaborationSession | undefined
+  readonly project: Project | undefined
+  readonly platform: string | undefined
+  readonly snapshot: CodeReviewConversationSnapshotLike | undefined
+  readonly nativeAttentionOpen: boolean
+  readonly nativeQuitOpen: boolean
+  readonly onCreateFileComment: CodeReviewWorkbenchProps['onCreateFileComment']
+  readonly onRemoveCommentDraft: CodeReviewWorkbenchProps['onRemoveCommentDraft']
+  readonly onNotice: (message: string) => void
+  readonly onToast: (message: string) => void
+  readonly toastNotice: React.ReactNode
+  readonly sessionReminderNotice: React.ReactNode
+  readonly nativeAttention: React.ReactNode
+  readonly quitConfirmation: React.ReactNode
+  readonly children: React.ReactNode
+}): React.JSX.Element {
+  const { t } = useI18n()
+  const hidden = props.workbench.open || props.nativeAttentionOpen
+  const nativeInputBlocked = Boolean(
+    props.snapshot?.nativeContexts?.some((ctx) => ctx.continuationState === 'waiting_user'),
+  )
+  const recoveryBlocked = Boolean(
+    props.snapshot?.nativeContexts?.some((ctx) => ctx.continuationState === 'recovery_required') ||
+    props.snapshot?.rebuildInputRecovery,
+  )
+  return (
+    <CodeReviewEntryContext.Provider value={props.entryValue}>
+      <div className="relative h-full min-h-0">
+        <div
+          className="h-full min-h-0"
+          inert={hidden || props.nativeQuitOpen}
+          aria-hidden={hidden || undefined}
+          style={{ visibility: hidden ? 'hidden' : 'visible' }}
+        >
+          {props.children}
+        </div>
+        {props.workbench.open && props.session && props.project ? (
+          <div className="absolute inset-0 z-30 flex h-full min-h-0 flex-col">
+            <Suspense
+              fallback={
+                <div className="grid h-full w-full place-items-center bg-canvas text-caption text-secondary">
+                  {t('code_review.explorer.loading')}
+                </div>
+              }
+            >
+              <LazyCodeReviewWorkbench
+                workbench={props.workbench}
+                codeTrail={props.codeTrail}
+                projectKind={props.project.kind}
+                onLocateChatMessage={props.onLocateChatMessage}
+                sessionId={props.session.id}
+                sessionTitle={props.session.title}
+                projectId={props.project.id}
+                projectName={props.project.name}
+                worktreeId={props.session.worktree?.id}
+                platform={props.platform}
+                draftComments={props.snapshot?.draftComments ?? []}
+                nativeInputBlocked={nativeInputBlocked}
+                recoveryBlocked={recoveryBlocked}
+                onCreateFileComment={props.onCreateFileComment}
+                onRemoveCommentDraft={props.onRemoveCommentDraft}
+                onNotice={props.onNotice}
+                onToast={props.onToast}
+              />
+            </Suspense>
+            {props.toastNotice}
+          </div>
+        ) : null}
+        {props.nativeAttention ? (
+          <>
+            {props.nativeAttention}
+            {props.sessionReminderNotice}
+            {props.toastNotice}
+          </>
+        ) : null}
+        {props.quitConfirmation}
+      </div>
+    </CodeReviewEntryContext.Provider>
+  )
+}

@@ -206,13 +206,13 @@ export type SessionCheckpointTargetAnchor = z.infer<typeof sessionCheckpointTarg
 
 export const workspaceStateSyncFileSchema = z.strictObject({
   path: z.string().min(1).max(4096),
-  action: z.enum(['modify', 'restore', 'delete', 'undo']),
+  action: z.enum(['modify', 'restore', 'delete', 'undo', 'hunk_reject']),
 })
 export type WorkspaceStateSyncFile = z.infer<typeof workspaceStateSyncFileSchema>
 
 export const workspaceStateSyncEventSchema = z.strictObject({
   sequence: z.number().int().nonnegative(),
-  kind: z.enum(['checkpoint_restored', 'round_undone']),
+  kind: z.enum(['checkpoint_restored', 'round_undone', 'hunk_rejected']),
   createdAt: z.string().datetime(),
   checkpointId: z.string().uuid().optional(),
   changeSetId: z.string().uuid().optional(),
@@ -275,7 +275,18 @@ export type SessionCheckpointRestoreResult = z.infer<typeof sessionCheckpointRes
 export const sessionDiffTargetSchema = z.enum(['latest_checkpoint', 'working_tree'])
 export type SessionDiffTarget = z.infer<typeof sessionDiffTargetSchema>
 
+const diffSnapshotRequest = {
+  snapshotId: z.string().uuid().optional(),
+  lookupPath: z.string().min(1).max(4096).optional(),
+}
+const diffSnapshotMetadata = {
+  snapshotId: z.string().uuid().optional(),
+  completeness: z.enum(['complete', 'truncated', 'unavailable']).optional(),
+  lookedUpFile: workspaceFileChangeSchema.nullable().optional(),
+}
+
 export const sessionDiffReadInputSchema = z.strictObject({
+  ...diffSnapshotRequest,
   sessionId: z.string().uuid(),
   afterPath: z.string().min(1).max(4096).optional(),
   ignoreWhitespace: z.boolean().optional(),
@@ -285,6 +296,7 @@ export type SessionDiffReadInput = z.infer<typeof sessionDiffReadInputSchema>
 
 export const sessionDiffPageSchema = z
   .strictObject({
+    ...diffSnapshotMetadata,
     sessionId: z.string().uuid(),
     baselineCheckpointId: z.string().uuid().nullable(),
     headCheckpointId: z.string().uuid().nullable(),
@@ -316,6 +328,7 @@ export type SessionDiffFileReadInput = z.infer<typeof sessionDiffFileReadInputSc
 // ---------------------------------------------------------------------------
 
 export const workingTreeDiffReadInputSchema = z.strictObject({
+  ...diffSnapshotRequest,
   sessionId: z.string().uuid(),
   afterPath: z.string().min(1).max(4096).optional(),
   ignoreWhitespace: z.boolean().optional(),
@@ -324,6 +337,7 @@ export type WorkingTreeDiffReadInput = z.infer<typeof workingTreeDiffReadInputSc
 
 export const workingTreeDiffPageSchema = z
   .strictObject({
+    ...diffSnapshotMetadata,
     sessionId: z.string().uuid(),
     gitSupported: z.boolean(),
     branchName: z.string().min(1).max(256).nullable(),

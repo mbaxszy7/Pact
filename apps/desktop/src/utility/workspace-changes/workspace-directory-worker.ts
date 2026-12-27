@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants, type BigIntStats } from 'node:fs'
-import { lstat, open, readlink, realpath, stat, type FileHandle } from 'node:fs/promises'
+import { lstat, open, readdir, readlink, realpath, stat, type FileHandle } from 'node:fs/promises'
 import { basename, extname, isAbsolute, parse, relative, resolve, sep } from 'node:path'
 
 import {
@@ -147,7 +147,9 @@ async function verifyRootIdentity(input: DirectoryFileOperationInput): Promise<v
 }
 
 async function verifyRootDirectory(input: DirectoryFileOperationInput): Promise<void> {
-  for (const value of [...input.directories, input.name])
+  const components =
+    input.name !== undefined ? [...input.directories, input.name] : input.directories
+  for (const value of components)
     if (value.includes(sep))
       throw new DirectoryFileError('UNSUPPORTED', 'Invalid preview file-name component.')
   await verifyRootIdentity(input)
@@ -320,7 +322,7 @@ async function enterContainedImagePath(
   await verifyRootDirectory(input)
   const rootReal = process.cwd()
   const stack: Array<{ name: string; dev: bigint; ino: bigint }> = []
-  const pending: string[] = [...input.directories, input.name]
+  const pending: string[] = [...input.directories, input.name!]
   let hops = 0
 
   while (pending.length > 0) {
@@ -753,9 +755,78 @@ async function inspectImageFile(
   }
 }
 
+async function listCurrentDirectory(
+  input: DirectoryFileOperationInput,
+): Promise<DirectoryFileOperationResult> {
+  if (Date.now() >= input.deadlineAt) {
+    throw new DirectoryFileError('CANCELLED', 'Directory listing timed out.')
+  }
+  const limit = Math.max(1, Math.min(500, input.listDirectoryLimit ?? 500))
+  const rawEntries = await readdir('.', { withFileTypes: true })
+  if (Date.now() >= input.deadlineAt) {
+    throw new DirectoryFileError('CANCELLED', 'Directory listing timed out.')
+  }
+  const collected: Array<{ name: string; kind: 'directory' | 'file'; size?: number }> = []
+  for (const dirent of rawEntries) {
+    const name = dirent.name
+    if (!name || name === '.' || name === '..' || name.includes('\0') || name.includes('/')) {
+      continue
+    }
+    if (name.toLowerCase() === '.git' || PACT_INTERNAL_SQLITE_FILE_RE.test(name)) {
+      continue
+    }
+    if (dirent.isSymbolicLink()) continue
+    if (dirent.isDirectory()) {
+      collected.push({ name, kind: 'directory' })
+    } else if (dirent.isFile()) {
+      collected.push({ name, kind: 'file' })
+    }
+  }
+  collected.sort((left, right) => {
+    if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1
+    return (
+      left.name.localeCompare(right.name, undefined, { sensitivity: 'base' }) ||
+      (left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
+    )
+  })
+
+  let startIndex = 0
+  if (input.listDirectoryCursor) {
+    const idx = collected.findIndex((item) => item.name === input.listDirectoryCursor)
+    if (idx >= 0) {
+      startIndex = idx + 1
+    }
+  }
+  const sliced = collected.slice(startIndex, startIndex + limit)
+  const truncated = startIndex + sliced.length < collected.length
+  const nextCursor = truncated ? (sliced.at(-1)?.name ?? null) : null
+  const dirStat = await stat('.', { bigint: true })
+  return {
+    ok: true,
+    existed: true,
+    hash: null,
+    bytes: 0,
+    mode: Number(dirStat.mode & 0o7777n),
+    device: dirStat.dev.toString(),
+    inode: dirStat.ino.toString(),
+    directoryListing: {
+      entries: sliced,
+      nextCursor,
+      truncated,
+    },
+  }
+}
+
 async function execute(input: DirectoryFileOperationInput): Promise<DirectoryFileOperationResult> {
   if (Date.now() >= input.deadlineAt)
     throw new DirectoryFileError('CANCELLED', 'File preview timed out.')
+  if (input.operation === 'listDirectory') {
+    if (input.directories.some((segment) => segment.toLowerCase() === '.git')) {
+      throw new DirectoryFileError('UNSUPPORTED', 'Access to internal Git metadata is blocked.')
+    }
+    await enterDirectory(input)
+    return await listCurrentDirectory(input)
+  }
   const { effectiveInput, canonicalPath } = await resolveExternalTargetInput(input)
   let result: DirectoryFileOperationResult
   if (effectiveInput.operation === 'imagePreview') {
@@ -765,7 +836,7 @@ async function execute(input: DirectoryFileOperationInput): Promise<DirectoryFil
   } else {
     await enterDirectory(effectiveInput)
     result = await readPreview(
-      `./${effectiveInput.name}`,
+      `./${effectiveInput.name!}`,
       effectiveInput.deadlineAt,
       Boolean(effectiveInput.allowBinaryFallback),
     )

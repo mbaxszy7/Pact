@@ -14,7 +14,7 @@ export type DirectoryWorkerFault = 'preview-grow' | 'preview-leaf-swap' | 'previ
 
 const leafSwapSource = `import fs from 'node:fs';
 const real = fs.promises;
-export const link = real.link, lstat = real.lstat, readlink = real.readlink, realpath = real.realpath, rename = real.rename, stat = real.stat;
+export const link = real.link, lstat = real.lstat, readdir = real.readdir, readlink = real.readlink, realpath = real.realpath, rename = real.rename, stat = real.stat;
 let swapped = false;
 export async function open(path, ...args) {
   if (!swapped && path === './' + process.env.PACT_TEST_FAULT_LEAF) {
@@ -133,16 +133,18 @@ export async function runDirectoryWorker(
     if (fault) {
       env.PACT_TEST_DIRECTORY_FAULT = fault.kind
       env.PACT_TEST_FAULT_EVIDENCE = fault.evidence
-      env.PACT_TEST_FAULT_LEAF = input.name
+      env.PACT_TEST_FAULT_LEAF = input.name ?? ''
       if (fault.target) env.PACT_TEST_FAULT_TARGET = fault.target
     }
-    const isHtmlPreview = input.operation === 'preview' && /\.html?$/iu.test(input.name)
+    const isHtmlPreview = input.operation === 'preview' && /\.html?$/iu.test(input.name ?? '')
     const budget =
       input.operation === 'imagePreview'
         ? PROJECT_IMAGE_PREVIEW_BASE64_BYTES + 8192
         : input.operation === 'preview'
           ? (isHtmlPreview ? PROJECT_HTML_FILE_PREVIEW_JSON_BYTES : PROJECT_FILE_PREVIEW_BYTES) + 1
-          : 64 * 1024
+          : input.operation === 'listDirectory'
+            ? 256 * 1024
+            : 64 * 1024
     const child = spawn(
       process.execPath,
       [

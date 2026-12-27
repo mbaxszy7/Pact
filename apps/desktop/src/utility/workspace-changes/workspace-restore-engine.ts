@@ -99,7 +99,7 @@ interface DiskAction {
   expectedLive: LiveFingerprint
 }
 
-interface RestoreContext {
+export interface RestoreContext {
   root: string
   /** Git worktree top-level directory used for object/tree/ref commands (equals `root` at repo root). */
   gitRoot: string
@@ -164,7 +164,7 @@ function assertNotProtectedLiveDb(
   }
 }
 
-async function verifyRootIdentity(
+export async function verifyRootIdentity(
   root: string,
   device: string | null,
   inode: string | null,
@@ -305,7 +305,7 @@ async function inspectPathInsideRoot(
   return { leafPath, blockedByPlannedFileDelete: false, replacedDirectory }
 }
 
-async function readLiveRegularFile(
+export async function readLiveRegularFile(
   ctx: RestoreContext,
   relPath: string,
   signal: AbortSignal,
@@ -698,7 +698,11 @@ async function removePlannedEmptyDirs(
   }
 }
 
-function computeUndoMode(liveMode: number, beforeGitMode: number, execChanged: boolean): number {
+export function computeUndoMode(
+  liveMode: number,
+  beforeGitMode: number,
+  execChanged: boolean,
+): number {
   if (!execChanged) return liveMode
   if ((beforeGitMode & 0o111) !== 0) {
     const inferredExec = (liveMode & 0o444) >> 2
@@ -723,7 +727,7 @@ function fingerprintOf(live: { exists: false } | LiveRegularFile): LiveFingerpri
     : { exists: false }
 }
 
-function createActionPlanner(label: string) {
+export function createActionPlanner(label: string) {
   const actions: DiskAction[] = []
   let totalBytes = 0
   return {
@@ -746,8 +750,8 @@ function createActionPlanner(label: string) {
   }
 }
 
-/** Shared Phase 2 + Phase 3 engine for Round Undo & Checkpoint Restore. */
-async function commitAndApplyDiskPlan(input: {
+/** Shared Phase 2 + Phase 3 engine for Round Undo, Checkpoint Restore, and Hunk Reject. */
+export async function commitAndApplyDiskPlan(input: {
   label: string
   ctx: RestoreContext
   actions: DiskAction[]

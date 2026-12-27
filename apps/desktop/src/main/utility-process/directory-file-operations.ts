@@ -173,7 +173,7 @@ export class DirectoryFileOperations {
         response.success && response.data.ok
           ? parsed.data.externalTargetPath
             ? (response.data.resolvedPath ?? '')
-            : parsed.data.name
+            : (parsed.data.name ?? '')
           : ''
       const invalidHtmlFlag = Boolean(
         response.success &&

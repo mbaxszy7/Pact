@@ -1,11 +1,21 @@
 import { MessageCirclePlus } from 'lucide-react'
 import * as monaco from 'monaco-editor/editor/editor.api.js'
+// oxlint-disable-next-line import/no-unassigned-import -- Monaco's find widget (Cmd/Ctrl+F) is registered via side-effect import.
+import 'monaco-editor/editor/contrib/find/browser/findController.js'
 // oxlint-disable-next-line import/no-unassigned-import -- Monaco's icon font and glyph rules are stylesheet side effects.
 import 'monaco-editor/features/codicon/register.js'
 // Vite's `?worker` transform supplies these default constructors at bundle time.
 // oxlint-disable-next-line import/default
 import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker'
-import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
+import {
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 
 import { IPC_TRAFFIC_UNIT, MAX_COMMENT_QUOTE_LENGTH } from '@pact/contracts'
 
@@ -63,6 +73,8 @@ interface ProjectCodeViewerProps {
   activeCommentRange?: CodeCommentRange | undefined
   onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
   onRenderedTargetChange?: ((mounted: RenderedViewerTarget | undefined) => void) | undefined
+  onEditorReady?: ((editor: monaco.editor.IStandaloneCodeEditor | undefined) => void) | undefined
+  overlay?: ReactNode | undefined
 }
 
 interface ProjectDiffViewerProps {
@@ -72,13 +84,22 @@ interface ProjectDiffViewerProps {
   beforeContentHash?: string | undefined
   afterContentHash?: string | undefined
   language: string
+  location?: FileLocation | undefined
+  openRequest?: unknown
+  refreshToken?: number | undefined
   renderSideBySide?: boolean | undefined
   wordWrap?: boolean | undefined
   ignoreWhitespace?: boolean | undefined
+  hideUnchangedRegions?: boolean | undefined
   viewerRef?: React.RefObject<ProjectDiffViewerHandle | null> | undefined
   onHunkStateChange?: ((state: DiffHunkState) => void) | undefined
+  onLineChanges?: ((changes: readonly monaco.editor.ILineChange[]) => void) | undefined
   onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
   onRenderedTargetChange?: ((mounted: RenderedViewerTarget | undefined) => void) | undefined
+  onDiffEditorReady?:
+    | ((diffEditor: monaco.editor.IStandaloneDiffEditor | undefined) => void)
+    | undefined
+  overlay?: ReactNode | undefined
 }
 
 interface CodeSelectionAction {
@@ -306,6 +327,8 @@ export function ProjectCodeViewer({
   activeCommentRange,
   onCreateComment,
   onRenderedTargetChange,
+  onEditorReady,
+  overlay,
 }: ProjectCodeViewerProps): React.JSX.Element {
   const { t } = useI18n()
   const tRef = useRef(t)
@@ -325,6 +348,7 @@ export function ProjectCodeViewer({
     onCreateComment,
   })
   const onRenderedTargetChangeRef = useRef(onRenderedTargetChange)
+  const onEditorReadyRef = useRef(onEditorReady)
   const poolRef = useRef(new Map<string, PooledCodeEntry>())
   const activeKeyRef = useRef<string | undefined>(undefined)
   const modelVersionRef = useRef(0)
@@ -351,12 +375,14 @@ export function ProjectCodeViewer({
       onCreateComment,
     }
     onRenderedTargetChangeRef.current = onRenderedTargetChange
+    onEditorReadyRef.current = onEditorReady
   }, [
     content,
     language,
     normalizedHash,
     normalizedPath,
     onCreateComment,
+    onEditorReady,
     onRenderedTargetChange,
     t,
     targetKey,
@@ -371,8 +397,10 @@ export function ProjectCodeViewer({
     const editor = editorRef.current
     const mounted = mountedModelRef.current
     if (!editor || !mounted || !isCodeModelAligned(editor, mounted, targetPropsRef.current)) return
+    const wasSameOpenRequest = !isNewOpenRequest && hadLocationRef.current && Boolean(location)
     lastHandledOpenRequestRef.current = openRequest
     hadLocationRef.current = Boolean(location)
+    if (wasSameOpenRequest) return
     if (location) {
       runProgrammaticSelection(
         programmaticSelectionRef,
@@ -435,6 +463,7 @@ export function ProjectCodeViewer({
       editorRef.current = undefined
       mountedModelRef.current = undefined
       activeKeyRef.current = undefined
+      onEditorReadyRef.current?.(undefined)
       onRenderedTargetChangeRef.current?.(undefined)
       if (editor) {
         editor.setModel(null)
@@ -482,6 +511,7 @@ export function ProjectCodeViewer({
       })
       editor = currentEditor
       editorRef.current = currentEditor
+      onEditorReadyRef.current?.(currentEditor)
       const syncSelectionAction = (allowArm: boolean): void => {
         if (programmaticSelectionRef.current) {
           selectionActionArmedRef.current = false
@@ -773,6 +803,7 @@ export function ProjectCodeViewer({
   return (
     <div className="relative h-full min-h-0 w-full">
       <div ref={hostRef} className="h-full min-h-0 w-full" />
+      {overlay}
       {!ready ? (
         <span
           className="absolute inset-0 grid place-items-center text-caption text-secondary"
@@ -835,13 +866,20 @@ export function ProjectDiffViewer({
   beforeContentHash,
   afterContentHash,
   language,
+  location,
+  openRequest,
+  refreshToken,
   renderSideBySide = true,
   wordWrap = false,
   ignoreWhitespace = false,
+  hideUnchangedRegions = false,
   viewerRef,
   onHunkStateChange,
+  onLineChanges,
   onCreateComment,
   onRenderedTargetChange,
+  onDiffEditorReady,
+  overlay,
 }: ProjectDiffViewerProps): React.JSX.Element {
   const { t } = useI18n()
   const tRef = useRef(t)
@@ -870,9 +908,24 @@ export function ProjectDiffViewer({
     targetKey,
     onCreateComment,
   })
-  const diffOptionsRef = useRef({ renderSideBySide, wordWrap, ignoreWhitespace })
+  const forceVirtualizedSplit =
+    !renderSideBySide &&
+    before.length > 0 &&
+    after.length <= Math.floor(before.length / 2) &&
+    (before.length > 200_000 || before.split('\n').length > 5_000)
+  const effectiveRenderSideBySide = renderSideBySide || forceVirtualizedSplit
+
+  const diffOptionsRef = useRef({
+    renderSideBySide: effectiveRenderSideBySide,
+    forceVirtualizedSplit,
+    wordWrap,
+    ignoreWhitespace,
+    hideUnchangedRegions,
+  })
   const onRenderedTargetChangeRef = useRef(onRenderedTargetChange)
   const onHunkStateChangeRef = useRef(onHunkStateChange)
+  const onLineChangesRef = useRef(onLineChanges)
+  const onDiffEditorReadyRef = useRef(onDiffEditorReady)
   const goToHunkRef = useRef<((direction: -1 | 1) => void) | undefined>(undefined)
   const poolRef = useRef(new Map<string, PooledDiffEntry>())
   const activeKeyRef = useRef<string | undefined>(undefined)
@@ -885,6 +938,12 @@ export function ProjectDiffViewer({
   )
   const modelVersionRef = useRef(0)
   const jsonSupportRef = useRef<ProjectFileLanguageSupport | undefined>(undefined)
+  const locationDecorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | undefined>(
+    undefined,
+  )
+  const locationRef = useRef(location)
+  const openRequestRef = useRef(openRequest)
+  const lastHandledLocationOpenRef = useRef<unknown>(undefined)
   const [selectionAction, setSelectionAction] = useState<CodeSelectionAction | undefined>()
   const [ready, setReady] = useState(false)
   const [loadError, setLoadError] = useState<Error | undefined>()
@@ -902,6 +961,8 @@ export function ProjectDiffViewer({
 
   useLayoutEffect(() => {
     tRef.current = t
+    locationRef.current = location
+    openRequestRef.current = openRequest
     targetPropsRef.current = {
       path: normalizedPath,
       before,
@@ -912,21 +973,35 @@ export function ProjectDiffViewer({
       targetKey,
       onCreateComment,
     }
-    diffOptionsRef.current = { renderSideBySide, wordWrap, ignoreWhitespace }
+    diffOptionsRef.current = {
+      renderSideBySide: effectiveRenderSideBySide,
+      forceVirtualizedSplit,
+      wordWrap,
+      ignoreWhitespace,
+      hideUnchangedRegions,
+    }
     onRenderedTargetChangeRef.current = onRenderedTargetChange
     onHunkStateChangeRef.current = onHunkStateChange
+    onLineChangesRef.current = onLineChanges
+    onDiffEditorReadyRef.current = onDiffEditorReady
   }, [
     after,
     before,
+    hideUnchangedRegions,
     ignoreWhitespace,
     language,
     normalizedBeforeHash,
     normalizedHash,
     normalizedPath,
     onCreateComment,
+    onDiffEditorReady,
     onHunkStateChange,
+    onLineChanges,
     onRenderedTargetChange,
-    renderSideBySide,
+    openRequest,
+    location,
+    effectiveRenderSideBySide,
+    forceVirtualizedSplit,
     t,
     targetKey,
     wordWrap,
@@ -1006,7 +1081,11 @@ export function ProjectDiffViewer({
       pendingJumpTargetKeyRef.current = undefined
       lineChangesRef.current = []
       publishHunkState(-1, 0)
+      onLineChangesRef.current?.([])
+      onDiffEditorReadyRef.current?.(undefined)
       onRenderedTargetChangeRef.current?.(undefined)
+      locationDecorationsRef.current?.clear()
+      locationDecorationsRef.current = undefined
       if (diffEditor) {
         diffEditor.setModel(null)
         diffEditor.dispose()
@@ -1030,13 +1109,20 @@ export function ProjectDiffViewer({
         ariaLabel: tRef.current('diff.viewer.aria_default'),
         accessibilitySupport: 'auto',
         renderSideBySide: initialOptions.renderSideBySide,
-        useInlineViewWhenSpaceIsLimited: initialOptions.renderSideBySide,
+        useInlineViewWhenSpaceIsLimited:
+          initialOptions.renderSideBySide && !initialOptions.forceVirtualizedSplit,
         renderSideBySideInlineBreakpoint: 560,
         maxComputationTime: 2_000,
         diffAlgorithm: 'advanced',
         renderOverviewRuler: true,
         renderMarginRevertIcon: false,
         ignoreTrimWhitespace: initialOptions.ignoreWhitespace,
+        hideUnchangedRegions: {
+          enabled: initialOptions.hideUnchangedRegions,
+          revealLineCount: 4,
+          minimumLineCount: 8,
+          contextLineCount: 3,
+        },
         minimap: { enabled: false },
         overviewRulerBorder: false,
         overviewRulerLanes: 2,
@@ -1057,6 +1143,7 @@ export function ProjectDiffViewer({
       })
       diffEditor = currentEditor
       diffEditorRef.current = currentEditor
+      onDiffEditorReadyRef.current?.(currentEditor)
       const originalEditor = currentEditor.getOriginalEditor()
       const modifiedEditor = currentEditor.getModifiedEditor()
       const goToHunk = (direction: -1 | 1): void => {
@@ -1084,6 +1171,7 @@ export function ProjectDiffViewer({
         const mounted = mountedModelRef.current
         const target = targetPropsRef.current
         if (!mounted || !isDiffModelAligned(currentEditor, mounted, target)) return
+        onLineChangesRef.current?.(nextChanges)
         if (pendingJumpTargetKeyRef.current === target.targetKey) {
           pendingJumpTargetKeyRef.current = undefined
           if (nextChanges.length > 0) {
@@ -1318,6 +1406,7 @@ export function ProjectDiffViewer({
         const restoredChanges = diffEditor.getLineChanges()
         if (restoredChanges !== null) {
           lineChangesRef.current = restoredChanges
+          onLineChangesRef.current?.(restoredChanges)
           if (restoredChanges.length === 0) {
             publishHunkStateRef.current?.(-1, 0)
           } else {
@@ -1333,6 +1422,17 @@ export function ProjectDiffViewer({
         diffEditor.getOriginalEditor().setScrollLeft(0)
         diffEditor.getModifiedEditor().setScrollTop(0)
         diffEditor.getModifiedEditor().setScrollLeft(0)
+      }
+
+      if (locationRef.current && openRequestRef.current !== lastHandledLocationOpenRef.current) {
+        lastHandledLocationOpenRef.current = openRequestRef.current
+        pendingJumpTargetKeyRef.current = undefined
+        revealFileLocation(
+          diffEditor.getModifiedEditor(),
+          entry.modified,
+          locationRef.current,
+          locationDecorationsRef,
+        )
       }
 
       onRenderedTargetChangeRef.current?.({
@@ -1423,15 +1523,73 @@ export function ProjectDiffViewer({
   ])
 
   useEffect(() => {
+    const diffEditor = diffEditorRef.current
+    const mounted = mountedModelRef.current
+    if (
+      !diffEditor ||
+      !mounted ||
+      !isDiffModelAligned(diffEditor, mounted, targetPropsRef.current)
+    ) {
+      return
+    }
+    const modifiedEditor = diffEditor.getModifiedEditor()
+    if (location && openRequest !== lastHandledLocationOpenRef.current) {
+      lastHandledLocationOpenRef.current = openRequest
+      pendingJumpTargetKeyRef.current = undefined
+      revealFileLocation(modifiedEditor, mounted.modified, location, locationDecorationsRef)
+    } else if (!location) {
+      locationDecorationsRef.current?.clear()
+      locationDecorationsRef.current = undefined
+    }
+  }, [location, openRequest])
+
+  // Re-emit aligned Monaco diff state on consumer refresh when model content/hashes did not change.
+  useEffect(() => {
+    if (refreshToken === undefined) return
+    const diffEditor = diffEditorRef.current
+    const mounted = mountedModelRef.current
+    if (
+      !diffEditor ||
+      !mounted ||
+      !isDiffModelAligned(diffEditor, mounted, targetPropsRef.current)
+    ) {
+      return
+    }
+    const changes = diffEditor.getLineChanges()
+    if (changes === null) return
+    lineChangesRef.current = changes
+    onLineChangesRef.current?.(changes)
+    if (changes.length === 0) {
+      publishHunkStateRef.current?.(-1, 0)
+    } else {
+      const cursorLine = diffEditor.getModifiedEditor().getPosition()?.lineNumber ?? 1
+      publishHunkStateRef.current?.(resolveHunkIndexForLine(changes, cursorLine), changes.length)
+    }
+  }, [refreshToken])
+
+  useEffect(() => {
     diffEditorRef.current?.updateOptions({
       ariaLabel: t('diff.viewer.aria_default'),
-      renderSideBySide,
-      useInlineViewWhenSpaceIsLimited: renderSideBySide,
+      renderSideBySide: effectiveRenderSideBySide,
+      useInlineViewWhenSpaceIsLimited: effectiveRenderSideBySide && !forceVirtualizedSplit,
       wordWrap: wordWrap ? 'on' : 'off',
       diffWordWrap: wordWrap ? 'on' : 'off',
       ignoreTrimWhitespace: ignoreWhitespace,
+      hideUnchangedRegions: {
+        enabled: hideUnchangedRegions,
+        revealLineCount: 4,
+        minimumLineCount: 8,
+        contextLineCount: 3,
+      },
     })
-  }, [ignoreWhitespace, renderSideBySide, t, wordWrap])
+  }, [
+    effectiveRenderSideBySide,
+    forceVirtualizedSplit,
+    hideUnchangedRegions,
+    ignoreWhitespace,
+    t,
+    wordWrap,
+  ])
 
   if (loadError) throw loadError
 
@@ -1442,7 +1600,10 @@ export function ProjectDiffViewer({
           {t('diff.viewer.timeout')}
         </output>
       ) : null}
-      <div ref={hostRef} className="min-h-0 w-full flex-1" />
+      <div className="relative min-h-0 w-full flex-1">
+        <div ref={hostRef} className="h-full w-full" />
+        {overlay}
+      </div>
       {!ready ? (
         <span
           className="absolute inset-0 grid place-items-center text-caption text-secondary"

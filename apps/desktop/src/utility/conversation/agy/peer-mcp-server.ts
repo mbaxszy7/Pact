@@ -57,6 +57,7 @@ import {
 } from '@pact/contracts'
 
 import { AgentExecutionError } from '../agent-execution-error'
+import { codeTrailTool, trailReceipt } from '../code-trail-mcp'
 import {
   buildCollaborationSourceToolDescription,
   collaborationInputResultAllowed,
@@ -115,12 +116,24 @@ import {
   type McpJsonRpcRequest,
 } from './types'
 
+export function isSameVerifiedToolIdentity(
+  a: string,
+  b: string,
+  mcpServer: AgyRunMcpServer,
+): boolean {
+  if (a === b) return true
+  const authA = mcpServer.isAuthorizedMcpToolCallName(a)
+  const authB = mcpServer.isAuthorizedMcpToolCallName(b)
+  return authA !== undefined && authB !== undefined && authA.tool === authB.tool
+}
+
 export interface AgyMcpServerConfig {
   runId: string
   isSideChat?: boolean | undefined
   roleId?: string | undefined
   subagentDepth?: number | undefined
   delegationId?: string | undefined
+  codeTrail?: import('@pact/agent-runtime').RunCodeTrailPort | undefined
   taskControl?: import('@pact/agent-runtime').RunTaskControlPort | undefined
   sessionControl?: RunSessionControlPort | undefined
   getNativeSessionId: () => string | undefined
@@ -244,6 +257,8 @@ export class AgyRunMcpServer {
     ) {
       this.allowedToolNames.add('delegate_role')
     }
+    if (isMainLeadRoot && !isReviewMode && !isInputResultMode && config.codeTrail)
+      this.allowedToolNames.add(codeTrailTool.name)
     if (isMainLeadRoot && !config.workflow && !config.authorization && config.taskControl)
       for (const name of taskToolNames) this.allowedToolNames.add(name)
     if (
@@ -513,6 +528,12 @@ export class AgyRunMcpServer {
       if (this.sourceCapability.legacy) supportedForms.push(legacyForm)
       contracts.push(`${prefix}read_collaboration_source(${supportedForms.join(' | ')})`)
     }
+    if (this.allowedToolNames.has(codeTrailTool.name))
+      contracts.push(
+        prefix +
+          codeTrailTool.name +
+          '({title, mode?: "explore"|"changes", scope?: "session"|"uncommitted"|"files", steps: [{title, body, filePath, startLine, endLine, viewMode?: "file"|"diff", anchorSnippet?}]})',
+      )
     if (this.allowedToolNames.has('publish_session_title')) {
       contracts.push(`${prefix}publish_session_title({ title: string(1..120) })`)
     }
@@ -939,6 +960,7 @@ export class AgyRunMcpServer {
 
   private describeTools(): object[] {
     const tools: object[] = [
+      codeTrailTool,
       ...taskToolCatalog,
       ...pactSkillToolCatalog,
       ...pactSkillWriteToolCatalog,
@@ -1427,6 +1449,20 @@ export class AgyRunMcpServer {
       } finally {
         releaseSourceSlot()
       }
+    }
+
+    if (toolName === codeTrailTool.name && this.config.codeTrail) {
+      const prepared = await this.config.codeTrail.prepare(rawArgs, requestSignal)
+      if (!prepared.ok) return rejectClaimedTool(prepared.error)
+      if (requestSignal?.aborted || !isCurrent()) return rejectClaimedTool('Code Trail cancelled.')
+      const staged = this.correlator.stageOutcome(
+        auth,
+        toolName,
+        { type: 'code_trail', trail: prepared.trail },
+        isCurrent,
+      )
+      if (!staged.ok) return rejectClaimedTool(staged.error)
+      return { content: [{ type: 'text', text: trailReceipt }] }
     }
 
     if (toolName === 'publish_session_title') {

@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowUpRight,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -117,13 +118,18 @@ export function isDiffPanelShortcutBlocked(
   if (modal && !modal.contains(panel)) return true
   if (options?.allowEditableTarget) return false
   const target = event.target
-  if (target instanceof HTMLElement && !target.closest('.monaco-editor')) {
+  if (target instanceof HTMLElement) {
+    const isMonacoHiddenInput =
+      Boolean(target.closest('.monaco-editor')) &&
+      (target.classList.contains('inputarea') ||
+        target.getAttribute('aria-label') === 'Monaco hidden input')
     if (
-      target.tagName === 'TEXTAREA' ||
-      target.tagName === 'INPUT' ||
-      target.tagName === 'SELECT' ||
-      target.isContentEditable ||
-      target.closest('.xterm')
+      !isMonacoHiddenInput &&
+      (target.tagName === 'TEXTAREA' ||
+        target.tagName === 'INPUT' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable ||
+        Boolean(target.closest('.xterm')))
     ) {
       return true
     }
@@ -248,6 +254,7 @@ export function WorkspaceChangesScopeBar({
   sessionPanelId,
   uncommittedPanelId,
   onScopeChange,
+  onOpenCodeReview,
   onExpandedChange,
   onClose,
 }: {
@@ -265,6 +272,7 @@ export function WorkspaceChangesScopeBar({
   sessionPanelId?: string | undefined
   uncommittedPanelId?: string | undefined
   onScopeChange: (scope: WorkspaceChangesScope) => void
+  onOpenCodeReview?: (() => void) | undefined
   onExpandedChange: (expanded: boolean) => void
   onClose: () => void
 }): React.JSX.Element {
@@ -305,7 +313,7 @@ export function WorkspaceChangesScopeBar({
   }
 
   return (
-    <div className="flex shrink-0 items-center justify-between gap-1.5 bg-surface-muted/70 px-2.5 pt-2 pb-2">
+    <div className="@container flex shrink-0 items-center justify-between gap-1.5 bg-surface-muted/70 px-2.5 pt-2 pb-2">
       <ScrollArea
         axis="x"
         inset="compact"
@@ -370,6 +378,39 @@ export function WorkspaceChangesScopeBar({
         ) : null}
       </ScrollArea>
       <div className="flex shrink-0 items-center gap-1">
+        {onOpenCodeReview ? (
+          <button
+            type="button"
+            data-pact-open-code-review-btn
+            aria-label={t('code_review.entry.open_workbench')}
+            title={t('code_review.entry.open_workbench_title')}
+            onClick={onOpenCodeReview}
+            className={`pact-pressable mr-0.5 inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface text-[11.5px] font-medium text-secondary transition-colors hover:border-border-strong hover:bg-surface-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-focus ${
+              visibleScopes.length >= 3
+                ? 'px-1.5 @[480px]:px-2'
+                : visibleScopes.length === 2
+                  ? 'px-1.5 @[380px]:px-2'
+                  : 'px-1.5 @[300px]:px-2'
+            }`}
+          >
+            <span
+              className={
+                visibleScopes.length >= 3
+                  ? 'hidden @[480px]:inline'
+                  : visibleScopes.length === 2
+                    ? 'hidden @[380px]:inline'
+                    : 'hidden @[300px]:inline'
+              }
+            >
+              {t('code_review.header.title')}
+            </span>
+            <ArrowUpRight
+              aria-hidden="true"
+              className="size-3.5 shrink-0 opacity-75"
+              strokeWidth={1.75}
+            />
+          </button>
+        ) : null}
         <button
           className="pact-pressable grid size-7 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
           type="button"
@@ -535,6 +576,7 @@ export function WholeSessionDiffView({
   diffPrefs,
   onChangeDiffPrefs,
   onFileCountChange,
+  onActivePathChange,
   onRequestRevertAll,
   onCreateComment,
   commentingDisabled = false,
@@ -553,6 +595,7 @@ export function WholeSessionDiffView({
   diffPrefs: DiffViewerPreferences
   onChangeDiffPrefs: (updater: (current: DiffViewerPreferences) => DiffViewerPreferences) => void
   onFileCountChange?: ((count: number | null) => void) | undefined
+  onActivePathChange?: ((path: string | undefined) => void) | undefined
   onRequestRevertAll?: ((baselineCheckpointId: string) => void) | undefined
   onCreateComment?:
     | ((
@@ -802,6 +845,9 @@ export function WholeSessionDiffView({
 
   const activeFile = files.find((item) => item.path === selectedPath) ?? files[0]
   const activePath = activeFile?.path
+  useEffect(() => {
+    onActivePathChange?.(activePath)
+  }, [activePath, onActivePathChange])
   const activeIndex = activePath ? files.findIndex((item) => item.path === activePath) : -1
   const prevPath = activeIndex > 0 ? files[activeIndex - 1]?.path : undefined
   const nextFilePath =

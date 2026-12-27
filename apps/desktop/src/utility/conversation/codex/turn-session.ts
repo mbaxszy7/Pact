@@ -46,48 +46,15 @@ import {
   NativeThreadArchivedError,
   NativeThreadOccupiedError,
 } from '../agent-execution-error'
+import { trailPortFor } from '../code-trail-mcp'
 import { mergeWorkflowInput, mergeWorkflowReview } from '../collaboration-answer'
-import { enqueueDelegationAndSettle } from '../conversation-types'
-import { canDelegateOnCodexTurn } from './connection-capabilities'
-
-function extractCodexToolInvocationArgs(item: object): unknown {
-  const type = Reflect.get(item, 'type')
-  switch (type) {
-    case 'commandExecution': {
-      const command = Reflect.get(item, 'command')
-      if (typeof command !== 'string' || !command) return undefined
-      const cwd = Reflect.get(item, 'cwd')
-      return typeof cwd === 'string' && cwd ? { command, cwd } : { command }
-    }
-    case 'fileChange': {
-      const changes = Reflect.get(item, 'changes')
-      return Array.isArray(changes) && changes.length > 0 ? { changes } : undefined
-    }
-    case 'mcpToolCall':
-    case 'dynamicToolCall': {
-      const args = Reflect.get(item, 'arguments') ?? Reflect.get(item, 'input')
-      if (args === undefined) return undefined
-      const server = Reflect.get(item, 'server')
-      return typeof server === 'string' && server ? { server, args } : { args }
-    }
-    case 'webSearch': {
-      const query = Reflect.get(item, 'query')
-      return typeof query === 'string' && query ? { query } : undefined
-    }
-    case 'imageView': {
-      const path = Reflect.get(item, 'path')
-      return typeof path === 'string' && path ? { path } : undefined
-    }
-    default:
-      return undefined
-  }
-}
 import {
   collaborationInputResultAllowed,
   collaborationPlanMode,
   collaborationReadOnly,
   collaborationReviewMode,
 } from '../collaboration-prompt'
+import { enqueueDelegationAndSettle } from '../conversation-types'
 import { NativeWorkingMemory } from '../native-working-memory'
 import {
   isDelegatedSkillTurn,
@@ -98,6 +65,7 @@ import {
 import { TurnResourceScope } from '../turn-resource-scope'
 import { extractCodexTokenUsage } from '../usage-metrics-normalizer'
 import { resolveCodexModelDefaults } from './connection-and-settings'
+import { canDelegateOnCodexTurn } from './connection-capabilities'
 import {
   buildCodexLeadDeveloperInstructionsField,
   createDeferredCodexLeadInstructionsRecorder,
@@ -106,6 +74,7 @@ import {
 import { CodexTurnNativeObserver } from './native-event-observer'
 import { openCodexThread, unsubscribeAndConfirmCodexThreadUnload } from './thread-open'
 import {
+  extractCodexToolInvocationArgs,
   CODEX_THREAD_RPC_TIMEOUT_MS,
   CODEX_TURN_ACCEPT_TIMEOUT_MS,
   CodexReasoningSummaryTracker,
@@ -157,13 +126,19 @@ export function codexRequiresColdCatalog(
   owner: CodexLoadedThreadOwner,
   target: Pick<
     CodexLoadedThreadOwner,
-    'mcpServerName' | 'sideChat' | 'taskControls' | 'sessionControlMask' | 'delegateRoleDescription'
+    | 'mcpServerName'
+    | 'sideChat'
+    | 'taskControls'
+    | 'codeTrail'
+    | 'sessionControlMask'
+    | 'delegateRoleDescription'
   >,
   strict: boolean,
 ) {
   return (
     owner.mcpServerName !== target.mcpServerName ||
     owner.sideChat !== target.sideChat ||
+    (target.codeTrail && !owner.codeTrail) ||
     (target.taskControls && !owner.taskControls) ||
     (owner.sessionControlMask !== undefined &&
       owner.sessionControlMask !== target.sessionControlMask) ||
@@ -675,6 +650,7 @@ export class CodexTurnSession {
         !input.promptEnvelope.collaborationAuthorization
           ? input.host?.taskControl
           : undefined
+      const codeTrail = trailPortFor(input)
       const sessionControlMask = codexSessionControlMask(
         scPort,
         roleId === LEAD_ROLE_ID,
@@ -703,6 +679,7 @@ export class CodexTurnSession {
             mcpServerName,
             sideChat: isSideChat,
             taskControls: Boolean(taskControl),
+            codeTrail: Boolean(codeTrail),
             sessionControlMask,
             delegateRoleDescription,
           },
@@ -802,6 +779,7 @@ export class CodexTurnSession {
           validateDelegation: canDelegate ? input.host?.workflow?.validateDelegation : undefined,
           enqueueDelegation: canDelegate ? input.host?.workflow?.enqueueDelegation : undefined,
           compactRoster: canDelegate ? input.promptEnvelope.compactRoster : undefined,
+          codeTrail,
           taskControl: capabilities?.nativeTurnIdentity === 'supported' ? taskControl : undefined,
           sessionControl:
             capabilities?.nativeTurnIdentity === 'supported' &&
@@ -1178,6 +1156,7 @@ export class CodexTurnSession {
                           !strictFrozenReadOnly && toolConfig.hasExternalMcpServers,
                         sideChat: isSideChat,
                         taskControls: Boolean(taskControl),
+                        codeTrail: Boolean(codeTrail),
                         sessionControlMask,
                         delegateRoleDescription,
                       },
@@ -1288,6 +1267,7 @@ export class CodexTurnSession {
             loadedWithExternalMcpServers: !strictFrozenReadOnly && toolConfig.hasExternalMcpServers,
             sideChat: isSideChat,
             taskControls: Boolean(taskControl),
+            codeTrail: Boolean(codeTrail),
             sessionControlMask,
             delegateRoleDescription,
           },
@@ -1900,6 +1880,7 @@ export class CodexTurnSession {
               'submit_review',
               'submit_input_result',
               'retain_current_plan',
+              'present_code_trail',
               'publish_plan',
               'delegate_role',
               ...PACT_SKILL_READ_TOOL_NAMES,
@@ -2031,6 +2012,7 @@ export class CodexTurnSession {
                 'submit_review',
                 'submit_input_result',
                 'retain_current_plan',
+                'present_code_trail',
                 'publish_plan',
                 'delegate_role',
                 ...PACT_SKILL_READ_TOOL_NAMES,

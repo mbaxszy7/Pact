@@ -34,6 +34,7 @@ import {
   AGY_SESSION_LIFECYCLE_RPC_TIMEOUT_MS,
   createAgyRootFrameNotWrittenProof,
 } from '../agy-acp-connection'
+import { trailPortFor } from '../code-trail-mcp'
 import { collaborationReadOnly, collaborationReviewMode } from '../collaboration-prompt'
 import { agyPromptMemoryBytes } from '../native-image-content'
 import { NativePermissionWait } from '../native-permission-wait'
@@ -277,6 +278,7 @@ export class AgyTurnSession {
       roleId: input.roleId,
       subagentDepth: input.subagentDepth,
       delegationId: input.delegationId,
+      codeTrail: trailPortFor(input),
       taskControl: input.host?.taskControl,
       sessionControl: input.host?.sessionControl,
       getNativeSessionId: () => resolvedSessionId,

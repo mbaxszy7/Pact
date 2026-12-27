@@ -33,7 +33,6 @@ import {
   getRawTreeBaseline,
   getRawTreeBaselineEpoch,
   gitModeToPosix,
-  HASH_CONCURRENCY,
   hasHiddenIndexFlags,
   hasSymlinkAncestor,
   hasTrackedProtectedDbInHead,
@@ -51,6 +50,7 @@ import {
   persistRawTreeBaseline,
   RAW_BLOB_CACHE_TTL_MS,
   RAW_TREE_BASELINE_TTL_MS,
+  readBlobDigests,
   readEffectiveScopedConfigValue,
   resolveVerifiedRawTreeBaseline,
   runBoundedPool,
@@ -71,7 +71,13 @@ import {
 } from './workspace-git'
 
 export {
+  batchCheckObjectSizes,
+  clearBlobDigestCache,
+  hasSymlinkAncestor,
+  isEnoentOrEnotdir,
+  isMissingGitObjectError,
   isProtectedLiveDbPath,
+  parseNullDelimitedStrings,
   resolveProtectedLiveDbPaths,
   type ProtectedLiveDbScope,
 } from './git-raw-snapshot-helpers'
@@ -93,6 +99,7 @@ export function clearRawBlobCache(cwd?: string): void {
   clearRawTreeBaseline(cwd)
   clearRawBlobCacheEntries(cwd)
 }
+
 const DURABLE_GIT_WRITE_ARGS = [
   '-c',
   'core.fsync=objects,reference',
@@ -112,16 +119,6 @@ const CHECKPOINT_AUTHOR_ENV = {
 export function computeGitBlobOid(bytes: Buffer, oidLength = 40): string {
   const algo = oidLength === 64 ? 'sha256' : 'sha1'
   return createHash(algo).update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
-}
-
-function isBinaryContent(bytes: Buffer): boolean {
-  if (bytes.includes(0)) return true
-  try {
-    new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-    return false
-  } catch {
-    return true
-  }
 }
 
 export interface VerifiedGitRoot {
@@ -158,6 +155,7 @@ export type SnapshotMetadata = Pick<
 >
 
 export interface TreeDiffResult {
+  lookedUpFile?: PersistedWorkspaceFileChange | null
   files: PersistedWorkspaceFileChange[]
   truncated: boolean
 }
@@ -284,7 +282,7 @@ export async function verifyGitWorktreeRoot(
   }
 }
 
-async function revParseQuiet(
+export async function revParseQuiet(
   cwd: string,
   spec: string,
   signal: AbortSignal,
@@ -292,6 +290,7 @@ async function revParseQuiet(
 ): Promise<string | null> {
   const res = await workspaceGitBuffer(['rev-parse', '--verify', '--quiet', spec], cwd, signal, {
     allowedExitCodes: [0, 1],
+    priority: 'interactive',
     maxOutputBytes: 4096,
     ...(trustRoot ? { trustRoot } : {}),
   })
@@ -326,7 +325,7 @@ export async function resolveHeadSubtreeOid(
       ['--literal-pathspecs', 'ls-tree', '-d', '-z', validHead, '--', repoPrefixNoSlash],
       topLevel,
       signal,
-      { maxOutputBytes: 64 * 1024 },
+      { priority: 'interactive', maxOutputBytes: 64 * 1024 },
     )
   } catch (error) {
     if (isMissingGitObjectError(error)) {
@@ -728,6 +727,7 @@ export async function captureTreeSnapshot(
     dev: bigint
     ino: bigint
     mtimeNs: bigint
+    ctimeNs: bigint
   }> = []
   const symlinkEntries: Array<{ path: string; target: string }> = []
   const gitlinkEntries: Array<{ path: string; commitOid: string }> = []
@@ -793,6 +793,7 @@ export async function captureTreeSnapshot(
         dev: info.dev,
         ino: info.ino,
         mtimeNs: info.mtimeNs,
+        ctimeNs: info.ctimeNs,
       })
     } catch (error) {
       if (error instanceof GitRoundBudgetError) throw error
@@ -1440,7 +1441,7 @@ export async function captureTreeSnapshot(
         }
       }
     } else if (regularEntries.length > 0) {
-      const repoCacheKey = getOrCreateRepoRawBlobCacheKey(scopeRoot, !options.ephemeralPreview)
+      const repoCacheKey = getOrCreateRepoRawBlobCacheKey(scopeRoot, true)
       const nowMs = performance.now()
       const fallbackExpiresAt = quantizedRawBlobExpiresAt(nowMs)
       const resolvedOids: Array<string | undefined> = Array.from({ length: regularEntries.length })
@@ -1448,12 +1449,12 @@ export async function captureTreeSnapshot(
       const missIndices: number[] = []
       for (let i = 0; i < regularEntries.length; i += 1) {
         const entry = regularEntries[i]!
-        const sig = `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`
+        const sig = `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}:${entry.ctimeNs}`
         const cached = getRawBlobCacheEntry(repoCacheKey, entry.path)
         if (cached && cached.sig === sig && cached.expiresAt > nowMs) {
           candidateCacheHits.push({ idx: i, path: entry.path, oid: cached.oid })
         } else {
-          if (cached && !options.ephemeralPreview) deleteRawBlobCacheEntry(repoCacheKey, entry.path)
+          if (cached) deleteRawBlobCacheEntry(repoCacheKey, entry.path)
           missIndices.push(i)
         }
       }
@@ -1468,7 +1469,7 @@ export async function captureTreeSnapshot(
           if (presentOids.has(hit.oid)) {
             resolvedOids[hit.idx] = hit.oid
           } else {
-            if (!options.ephemeralPreview) deleteRawBlobCacheEntry(repoCacheKey, hit.path)
+            deleteRawBlobCacheEntry(repoCacheKey, hit.path)
             missIndices.push(hit.idx)
           }
         }
@@ -1510,26 +1511,42 @@ export async function captureTreeSnapshot(
               post.dev !== entry.dev ||
               post.ino !== entry.ino ||
               Number(post.size) !== entry.bytes ||
-              post.mtimeNs !== entry.mtimeNs
+              post.mtimeNs !== entry.mtimeNs ||
+              post.ctimeNs !== entry.ctimeNs
             ) {
               drifted.add(origIdx)
               return
             }
             resolvedOids[origIdx] = oid
-            if (!options.ephemeralPreview) {
-              setRawBlobCacheEntry(
-                repoCacheKey,
-                entry.path,
-                {
-                  sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}`,
-                  oid,
-                  expiresAt: fallbackExpiresAt,
-                },
-                nowMs,
-              )
-            }
           },
         )
+        // Temporary preview objects die with the snapshot. Only reuse independently resolvable blobs.
+        const permanent = options.ephemeralPreview
+          ? await verifyLiveBlobOids(
+              topLevel,
+              missIndices.flatMap((i) => resolvedOids[i] ?? []),
+              {},
+              signal,
+            )
+          : undefined
+        const postCacheKey = getOrCreateRepoRawBlobCacheKey(scopeRoot, false)
+        if (postCacheKey && postCacheKey === repoCacheKey) {
+          for (const idx of missIndices) {
+            const oid = resolvedOids[idx]
+            if (!oid || (permanent && !permanent.has(oid))) continue
+            const entry = regularEntries[idx]!
+            setRawBlobCacheEntry(
+              repoCacheKey,
+              entry.path,
+              {
+                sig: `${entry.dev}:${entry.ino}:${entry.bytes}:${entry.mtimeNs}:${entry.ctimeNs}`,
+                oid,
+                expiresAt: fallbackExpiresAt,
+              },
+              nowMs,
+            )
+          }
+        }
       }
       for (let i = 0; i < regularEntries.length; i += 1) {
         const entry = regularEntries[i]!
@@ -1554,6 +1571,7 @@ export async function captureTreeSnapshot(
         signal,
         {
           env: objectEnv,
+          priority: 'background',
           stdin: Buffer.from(entry.target, 'utf8'),
           maxOutputBytes: 4096,
         },
@@ -1893,6 +1911,7 @@ export async function diffTrees(
     enforceRoundBudget?: boolean
     objectEnv?: Record<string, string>
     pathFilter?: readonly string[]
+    lookupPath?: string | undefined
     /** True when both sides refer to the exact same checkpoint identity (guaranteed zero diff). */
     sameCheckpoint?: boolean
   } = {},
@@ -1962,7 +1981,12 @@ export async function diffTrees(
   const numstats = parseDiffTreeNumstatZ(numstatResult.stdout)
 
   const filteredRaw = rawEntries.filter((entry) => {
-    if (pathFilterSet && !pathFilterSet.has(entry.path)) return false
+    if (
+      pathFilterSet &&
+      !pathFilterSet.has(entry.path) &&
+      !(entry.previousPath && pathFilterSet.has(entry.previousPath))
+    )
+      return false
     if (!options.ignoreWhitespace) return true
     if (skippedPathSet.has(entry.path)) return true
     if (entry.statusCode !== 'M' || entry.beforeMode !== entry.afterMode) return true
@@ -1998,7 +2022,10 @@ export async function diffTrees(
   )
 
   const truncated = sortedItems.length > WORKSPACE_CHANGE_FILES
+  const lookup = options.lookupPath === undefined ? undefined : mergedByPath.get(options.lookupPath)
   const boundedItems = sortedItems.slice(0, WORKSPACE_CHANGE_FILES)
+  // Resolve one extra file through the same size, digest and availability checks as the page.
+  if (lookup && !boundedItems.includes(lookup)) boundedItems.push(lookup)
 
   const blobOids = new Set<string>()
   for (const item of boundedItems) {
@@ -2015,7 +2042,13 @@ export async function diffTrees(
       blobOids.add(entry.afterOid)
     }
   }
-  const objectSizes = await batchCheckObjectSizes(cwd, [...blobOids], signal, options.objectEnv)
+  const objectSizes = await batchCheckObjectSizes(
+    cwd,
+    [...blobOids],
+    signal,
+    options.objectEnv,
+    'background',
+  )
 
   if (options.enforceRoundBudget) {
     let totalBlobBytes = 0
@@ -2029,19 +2062,28 @@ export async function diffTrees(
     }
   }
 
-  const sha256ByOid = new Map<string, string>()
-  const binaryOids = new Set<string>()
-  if (options.computeSha256 !== false && blobOids.size > 0) {
-    const hashableOids = [...blobOids].filter((oid) => {
-      const sz = objectSizes.get(oid)
-      return sz !== undefined && sz <= WORKSPACE_FILE_BYTES
-    })
-    await runBoundedPool(hashableOids, HASH_CONCURRENCY, signal, async (oid) => {
-      const bytes = await readBlobBytes(cwd, oid, signal, WORKSPACE_FILE_BYTES, options.objectEnv)
-      sha256ByOid.set(oid, createHash('sha256').update(bytes).digest('hex'))
-      if (isBinaryContent(bytes)) binaryOids.add(oid)
-    })
-  }
+  const digests =
+    options.computeSha256 !== false
+      ? await readBlobDigests(
+          cwd,
+          objectSizes,
+          signal,
+          {
+            readLargeBlob: (oid) =>
+              readBlobBytes(
+                cwd,
+                oid,
+                signal,
+                WORKSPACE_FILE_BYTES,
+                options.objectEnv,
+                'background',
+              ),
+            createMissingObjectError: () =>
+              new GitObjectMissingError('The Git snapshot object is no longer available.'),
+          },
+          options.objectEnv,
+        )
+      : undefined
 
   const emptyMeta = { hash: null, bytes: 0, mode: 0 }
   const makeChange = (
@@ -2104,8 +2146,8 @@ export async function diffTrees(
     const validBlobs = !exceedsBudget && !missingBlob
     const contentOrPathChanged = beforeOid !== afterOid || entry.statusCode === 'R'
     const isBinaryBlob =
-      (beforeOid !== null && binaryOids.has(beforeOid)) ||
-      (afterOid !== null && binaryOids.has(afterOid)) ||
+      (beforeOid !== null && digests?.get(beforeOid)?.isBinary === true) ||
+      (afterOid !== null && digests?.get(afterOid)?.isBinary === true) ||
       (options.computeSha256 === false &&
         numstat?.additions === null &&
         numstat?.deletions === null)
@@ -2140,12 +2182,12 @@ export async function diffTrees(
         previousPath: entry.previousPath,
         kind,
         before: {
-          hash: validBlobs && beforeOid ? (sha256ByOid.get(beforeOid) ?? null) : null,
+          hash: validBlobs && beforeOid ? (digests?.get(beforeOid)?.sha256 ?? null) : null,
           bytes: exceedsBudget ? 0 : rawBeforeBytes,
           mode: gitModeToPosix(entry.beforeMode),
         },
         after: {
-          hash: validBlobs && afterOid ? (sha256ByOid.get(afterOid) ?? null) : null,
+          hash: validBlobs && afterOid ? (digests?.get(afterOid)?.sha256 ?? null) : null,
           bytes: exceedsBudget ? 0 : rawAfterBytes,
           mode: gitModeToPosix(entry.afterMode),
         },
@@ -2158,7 +2200,12 @@ export async function diffTrees(
     )
   }
 
-  return { files, truncated }
+  const lookedUpFile =
+    options.lookupPath === undefined
+      ? undefined
+      : (files.find((file) => file.path === options.lookupPath) ?? null)
+  if (files.length > WORKSPACE_CHANGE_FILES) files.pop()
+  return { files, truncated, ...(lookedUpFile !== undefined ? { lookedUpFile } : {}) }
 }
 
 export async function readTreeEntriesForPaths(
@@ -2202,11 +2249,13 @@ export async function readBlobBytes(
   signal: AbortSignal,
   maxBytes = WORKSPACE_FILE_BYTES,
   objectEnv?: Record<string, string>,
+  priority: GitOperationPriority = 'interactive',
 ): Promise<Buffer> {
   const validOid = gitOidSchema.parse(oid)
   try {
     const result = await workspaceGitBuffer(['cat-file', 'blob', validOid], cwd, signal, {
       ...(objectEnv ? { env: objectEnv } : {}),
+      priority,
       maxOutputBytes: maxBytes,
     })
     return result.stdout
@@ -2316,7 +2365,10 @@ export async function readBlobPreview(input: {
       input.objectEnv,
     )
     if (bytes.includes(0)) return unavailable('unsupported_encoding')
-    return buildAvailable(new TextDecoder('utf-8', { fatal: true }).decode(bytes), bytes)
+    return buildAvailable(
+      new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
+      bytes,
+    )
   } catch (error) {
     if (error instanceof GitObjectMissingError) return unavailable('blob_missing')
     if (error instanceof TypeError) return unavailable('unsupported_encoding')

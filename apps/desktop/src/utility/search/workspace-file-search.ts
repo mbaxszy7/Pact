@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
@@ -14,7 +16,12 @@ import {
 import { tokenizeSearchQuery } from '@pact/persistence'
 
 import { canonicalizePathSync } from '../session-workspace/session-workspace-root'
-import { workspaceGitBuffer } from '../workspace-changes/workspace-git'
+import { gitCheckout } from '../session-workspace/workspace-identity'
+import {
+  readRepoDriverDisableArgs,
+  streamWorkspaceGitFiles,
+  workspaceGitBuffer,
+} from '../workspace-changes/workspace-git'
 
 const WORKSPACE_FILE_CACHE_MAX_ROOTS = 4
 const WORKSPACE_FILE_CACHE_MAX_BYTES = 8 * 1024 * 1024
@@ -37,7 +44,22 @@ const NON_GIT_SKIP_DIRS = new Set([
 
 const WORKSPACE_GIT_STATUS_MAX_BYTES = 256 * 1024
 
+type ProjectKind = 'git' | 'directory'
+
+function isCanonicalRoot(root: string): boolean {
+  try {
+    return realpathSync(root) === root
+  } catch {
+    return false
+  }
+}
+
+function listingKey(root: string, kind?: ProjectKind): string {
+  return kind ? `${kind}\0${root}` : root
+}
+
 interface CachedRootListing {
+  readonly isGit: boolean
   readonly paths: readonly string[]
   readonly changedStatus: ReadonlyMap<string, WorkspaceFileMentionStatus>
   readonly bytes: number
@@ -47,6 +69,7 @@ interface CachedRootListing {
 }
 
 export interface WorkspaceFileListingResult {
+  readonly isGit?: boolean
   readonly paths: readonly string[]
   readonly changedStatus?: ReadonlyMap<string, WorkspaceFileMentionStatus> | undefined
   readonly bytes: number
@@ -72,28 +95,11 @@ function normalizeRelativePath(raw: string): string {
   return raw.replaceAll('\\', '/').replace(/^\.\//u, '')
 }
 
-function parseNullDelimitedGitPaths(stdout: Buffer): WorkspaceFileListingResult {
-  const text = stdout.toString('utf8')
-  const rawEntries = text.split('\0')
-  const paths: string[] = []
-  let bytes = 0
-  let truncated = false
-  for (const raw of rawEntries) {
-    if (!raw) continue
-    const normalized = normalizeRelativePath(raw)
-    if (!normalized || normalized.startsWith('../') || normalized.includes('\0')) continue
-    const entryBytes = Buffer.byteLength(normalized, 'utf8')
-    if (
-      paths.length >= WORKSPACE_FILE_LIST_MAX_PATHS ||
-      bytes + entryBytes > WORKSPACE_FILE_LIST_MAX_BYTES
-    ) {
-      truncated = true
-      break
-    }
-    paths.push(normalized)
-    bytes += entryBytes
-  }
-  return { paths, bytes, truncated }
+function gitFilePath(raw: string): string | undefined {
+  const path = normalizeRelativePath(raw)
+  if (!path || path.length > 4096 || path.startsWith('/') || /(?:^|\/)\.\.(?:\/|$)/u.test(path))
+    return undefined
+  return path
 }
 
 /**
@@ -197,72 +203,77 @@ export function parseGitPorcelainStatusZ(
   return { statusByPath, bytes }
 }
 
-/**
- * Enumerates workspace files using the hardened `workspaceGitBuffer` runner (`shell: false`) for
- * Git repositories, falling back cleanly to bounded non-symlink BFS for plain directories.
- */
 async function defaultEnumerateWorkspaceRoot(
   root: string,
   signal: AbortSignal,
+  projectKind?: ProjectKind,
 ): Promise<WorkspaceFileListingResult> {
-  try {
-    // A failed ls-files must not start the filesystem fallback while the other Git
-    // commands still own this directory as their cwd (notably on Windows).
-    const [files, statusResult, prefixResult] = await Promise.allSettled([
-      workspaceGitBuffer(
-        ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
-        root,
-        signal,
-        {
-          maxOutputBytes: WORKSPACE_FILE_LIST_MAX_BYTES,
-          timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
-          allowNonZero: true,
-          priority: 'interactive',
-        },
-      ),
-      workspaceGitBuffer(
-        ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'],
-        root,
-        signal,
-        {
-          maxOutputBytes: WORKSPACE_GIT_STATUS_MAX_BYTES,
-          timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
-          allowNonZero: true,
-          priority: 'interactive',
-        },
-      ),
-      workspaceGitBuffer(['rev-parse', '--show-prefix'], root, signal, {
-        maxOutputBytes: 4 * 1024,
-        timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
-        allowNonZero: true,
-        priority: 'interactive',
-      }),
-    ])
-    signal.throwIfAborted()
-    if (files.status === 'fulfilled' && files.value.code === 0) {
-      const listing = parseNullDelimitedGitPaths(files.value.stdout)
-      if (
-        statusResult.status === 'fulfilled' &&
-        statusResult.value.code === 0 &&
-        prefixResult.status === 'fulfilled' &&
-        prefixResult.value.code === 0
-      ) {
-        const rawPrefix = prefixResult.value.stdout.toString('utf8').replace(/\r?\n$/u, '')
-        const repoPrefix = rawPrefix === '' || rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`
-        const parsedStatus = parseGitPorcelainStatusZ(statusResult.value.stdout, repoPrefix)
-        return {
-          ...listing,
-          changedStatus: parsedStatus.statusByPath,
-          bytes: listing.bytes + parsedStatus.bytes,
-        }
-      }
-      return listing
-    }
-  } catch (error) {
-    if (signal.aborted) throw error
-    // Non-Git directory, missing git binary, or oversized repo output: fall back cleanly to bounded BFS.
+  // Plain directories do not require an installed Git. A registered Git root always fails closed.
+  if (projectKind === 'directory' || (!projectKind && !gitCheckout(root))) {
+    return enumerateNonGitFiles(root, signal)
   }
-  return enumerateNonGitFiles(root, signal)
+  const paths: string[] = []
+  let bytes = 0
+  let truncated = false
+  const options = {
+    timeoutMs: WORKSPACE_FILE_LIST_TIMEOUT_MS,
+    allowedExitCodes: [0, 128],
+    priority: 'interactive',
+  } as const
+  // A failed driver probe suppresses status badges without discarding the safe Git listing.
+  const [files, status, prefix] = await Promise.allSettled([
+    streamWorkspaceGitFiles(root, signal, WORKSPACE_FILE_LIST_TIMEOUT_MS, (raw) => {
+      const path = gitFilePath(raw)
+      if (!path) {
+        truncated = true
+        return true
+      }
+      const cost = Buffer.byteLength(path)
+      if (bytes + cost > WORKSPACE_FILE_LIST_MAX_BYTES) return false
+      paths.push(path)
+      bytes += cost
+      return paths.length < WORKSPACE_FILE_LIST_MAX_PATHS && bytes < WORKSPACE_FILE_LIST_MAX_BYTES
+    }),
+    readRepoDriverDisableArgs(root, signal).then((overrides) => {
+      if (!isCanonicalRoot(root)) throw new Error('Workspace root changed before Git status.')
+      return workspaceGitBuffer(
+        [...overrides, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'],
+        root,
+        signal,
+        { ...options, maxOutputBytes: WORKSPACE_GIT_STATUS_MAX_BYTES },
+      )
+    }),
+    workspaceGitBuffer(['rev-parse', '--show-prefix'], root, signal, {
+      ...options,
+      maxOutputBytes: 4096,
+    }),
+  ])
+  signal.throwIfAborted()
+  if (files.status === 'rejected') throw files.reason
+  if (files.value.code !== 0) throw new Error('Git could not enumerate this workspace.')
+  truncated ||= files.value.stopped
+  if (
+    status.status === 'fulfilled' &&
+    status.value.code === 0 &&
+    prefix.status === 'fulfilled' &&
+    prefix.value.code === 0
+  ) {
+    const rawPrefix = prefix.value.stdout.toString('utf8').replace(/\r?\n$/u, '')
+    const repoPrefix = rawPrefix && !rawPrefix.endsWith('/') ? `${rawPrefix}/` : rawPrefix
+    const changes = parseGitPorcelainStatusZ(status.value.stdout, repoPrefix)
+    bytes += changes.bytes
+    // Status keys also occupy the per-root budget. Preserve the status ranking on empty queries.
+    while (
+      paths.length &&
+      (bytes > WORKSPACE_FILE_LIST_MAX_BYTES ||
+        paths.length + changes.statusByPath.size > WORKSPACE_FILE_LIST_MAX_PATHS)
+    ) {
+      bytes -= Buffer.byteLength(paths.pop()!)
+      truncated = true
+    }
+    return { isGit: true, paths, bytes, truncated, changedStatus: changes.statusByPath }
+  }
+  return { isGit: true, paths, bytes, truncated }
 }
 
 function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -287,6 +298,20 @@ function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
       },
     )
   })
+}
+
+interface FileMatch {
+  path: string
+  rank: number
+  changed: boolean
+}
+function compareFileMatches(a: FileMatch, b: FileMatch): number {
+  return (
+    a.rank - b.rank ||
+    Number(b.changed) - Number(a.changed) ||
+    a.path.length - b.path.length ||
+    a.path.localeCompare(b.path)
+  )
 }
 
 function rankFilePath(
@@ -337,7 +362,10 @@ function buildFileHit(
     }
   }
   return {
-    id: `file:${filePath}`,
+    id:
+      filePath.length <= 240
+        ? `file:${filePath}`
+        : `file-sha:${createHash('sha256').update(filePath).digest('hex')}`,
     kind: 'file',
     projectId,
     filePath,
@@ -388,6 +416,7 @@ export class WorkspaceFileSearch {
   private readonly cache = new Map<string, CachedRootListing>()
   private readonly inFlight = new Map<string, Promise<CachedRootListing>>()
   private readonly disposeController = new AbortController()
+  private cacheGeneration = 0
   private totalCachedBytes = 0
   private disposed = false
 
@@ -398,25 +427,40 @@ export class WorkspaceFileSearch {
   private readonly enumerateRoot: (
     root: string,
     signal: AbortSignal,
+    projectKind?: ProjectKind,
   ) => Promise<WorkspaceFileListingResult>
 
   constructor(options: WorkspaceFileSearchOptions = {}) {
     this.now = options.now ?? (() => Date.now())
-    this.ttlMs = options.ttlMs ?? WORKSPACE_FILE_CACHE_TTL_MS
-    this.maxRoots = Math.max(1, options.maxRoots ?? WORKSPACE_FILE_CACHE_MAX_ROOTS)
-    this.maxTotalBytes = Math.max(4096, options.maxTotalBytes ?? WORKSPACE_FILE_CACHE_MAX_BYTES)
+    this.ttlMs = Math.min(WORKSPACE_FILE_CACHE_TTL_MS, options.ttlMs ?? WORKSPACE_FILE_CACHE_TTL_MS)
+    this.maxRoots = Math.min(
+      WORKSPACE_FILE_CACHE_MAX_ROOTS,
+      Math.max(1, options.maxRoots ?? WORKSPACE_FILE_CACHE_MAX_ROOTS),
+    )
+    this.maxTotalBytes = Math.min(
+      WORKSPACE_FILE_CACHE_MAX_BYTES,
+      Math.max(4096, options.maxTotalBytes ?? WORKSPACE_FILE_CACHE_MAX_BYTES),
+    )
     this.enumerateRoot = options.enumerateRoot ?? defaultEnumerateWorkspaceRoot
   }
 
   /** Invalidates a specific canonical or raw workspace root. */
   invalidateRoot(root: string): void {
     const canonical = canonicalizePathSync(root)
-    this.deleteFromCache(canonical)
-    this.deleteFromCache(root)
+    this.cacheGeneration++
+    for (const dir of new Set([canonical, root])) {
+      for (const kind of [undefined, 'directory', 'git'] as const) {
+        const key = listingKey(dir, kind)
+        this.inFlight.delete(key)
+        this.deleteFromCache(key)
+      }
+    }
   }
 
   /** Clears all cached workspace file listings. */
   invalidateAll(): void {
+    this.cacheGeneration++
+    this.inFlight.clear()
     this.cache.clear()
     this.totalCachedBytes = 0
   }
@@ -426,13 +470,13 @@ export class WorkspaceFileSearch {
     if (this.disposed) return
     this.disposed = true
     this.disposeController.abort(new Error('WorkspaceFileSearch disposed.'))
-    this.inFlight.clear()
     this.invalidateAll()
   }
 
   async searchFiles(input: {
     projectId: string
     effectiveCwd: string
+    projectKind?: ProjectKind
     query: string
     limit?: number | undefined
     signal: AbortSignal
@@ -454,34 +498,25 @@ export class WorkspaceFileSearch {
         ),
       ),
     )
-    const canonicalRoot = canonicalizePathSync(input.effectiveCwd)
-    const listing = await this.getOrLoadListing(canonicalRoot, input.signal)
-    if (input.signal.aborted) {
+    const canonicalRoot = input.effectiveCwd
+    if (!isCanonicalRoot(canonicalRoot)) return { hits: [], truncated: true }
+    const listing = await this.getOrLoadListing(canonicalRoot, input.signal, input.projectKind)
+    if (input.signal.aborted || !isCanonicalRoot(canonicalRoot)) {
       return { hits: [], truncated: true }
     }
 
     const lowerTokens = tokens.map((t) => t.toLowerCase())
-    const lowerQuery = lowerTokens.join(' ')
-    const matched: Array<{ path: string; rank: number }> = []
-
-    for (const filePath of listing.paths) {
-      const rank = rankFilePath(filePath, lowerQuery, lowerTokens)
-      if (rank !== null) {
-        matched.push({ path: filePath, rank })
-      }
-    }
-
-    matched.sort((a, b) => {
-      if (a.rank !== b.rank) return a.rank - b.rank
-      if (a.path.length !== b.path.length) return a.path.length - b.path.length
-      return a.path.localeCompare(b.path)
-    })
-
-    const truncatedByLimit = matched.length > limit
-    const top = truncatedByLimit ? matched.slice(0, limit) : matched
+    const { paths, truncated } = await this.rankMatches(
+      canonicalRoot,
+      listing,
+      lowerTokens,
+      limit,
+      false,
+      input.signal,
+    )
     return {
-      hits: top.map((item) => buildFileHit(input.projectId, item.path, lowerTokens)),
-      truncated: listing.truncated || truncatedByLimit,
+      hits: paths.map((path) => buildFileHit(input.projectId, path, lowerTokens)),
+      truncated,
     }
   }
 
@@ -492,6 +527,7 @@ export class WorkspaceFileSearch {
    */
   async searchFilesForMention(input: {
     effectiveCwd: string
+    projectKind?: ProjectKind
     query: string
     limit?: number | undefined
     signal: AbortSignal
@@ -501,9 +537,10 @@ export class WorkspaceFileSearch {
       return { query: trimmedQuery, hits: [], truncated: true }
     }
     const limit = Math.max(1, Math.min(WORKSPACE_FILE_MENTION_MAX_RESULTS, input.limit ?? 12))
-    const canonicalRoot = canonicalizePathSync(input.effectiveCwd)
-    const listing = await this.getOrLoadListing(canonicalRoot, input.signal)
-    if (input.signal.aborted) {
+    const canonicalRoot = input.effectiveCwd
+    if (!isCanonicalRoot(canonicalRoot)) return { query: trimmedQuery, hits: [], truncated: true }
+    const listing = await this.getOrLoadListing(canonicalRoot, input.signal, input.projectKind)
+    if (input.signal.aborted || !isCanonicalRoot(canonicalRoot)) {
       return { query: trimmedQuery, hits: [], truncated: true }
     }
 
@@ -538,69 +575,110 @@ export class WorkspaceFileSearch {
     }
 
     const lowerTokens = tokens.map((token) => token.toLowerCase())
-    const lowerQuery = lowerTokens.join(' ')
-    const matched: Array<{ path: string; rank: number; changed: boolean }> = []
-
-    for (const filePath of listing.paths) {
-      if (listing.changedStatus.get(filePath) === 'D') continue
-      const rank = rankFilePath(filePath, lowerQuery, lowerTokens)
-      if (rank !== null) {
-        matched.push({
-          path: filePath,
-          rank,
-          changed: listing.changedStatus.has(filePath),
-        })
-      }
-    }
-
-    matched.sort((a, b) => {
-      if (a.rank !== b.rank) return a.rank - b.rank
-      if (a.changed !== b.changed) return a.changed ? -1 : 1
-      if (a.path.length !== b.path.length) return a.path.length - b.path.length
-      return a.path.localeCompare(b.path)
-    })
-
-    const truncatedByLimit = matched.length > limit
-    const top = truncatedByLimit ? matched.slice(0, limit) : matched
+    const { paths, truncated } = await this.rankMatches(
+      canonicalRoot,
+      listing,
+      lowerTokens,
+      limit,
+      true,
+      input.signal,
+    )
     return {
       query: trimmedQuery,
-      hits: top.map((item) =>
-        buildMentionFileHit(item.path, lowerTokens, listing.changedStatus.get(item.path)),
+      hits: paths.map((path) =>
+        buildMentionFileHit(path, lowerTokens, listing.changedStatus.get(path)),
       ),
-      truncated: listing.truncated || truncatedByLimit,
+      truncated,
+    }
+  }
+
+  private async rankMatches(
+    root: string,
+    listing: CachedRootListing,
+    tokens: string[],
+    limit: number,
+    mention: boolean,
+    signal: AbortSignal,
+  ): Promise<{ paths: string[]; truncated: boolean }> {
+    const query = tokens.join(' ')
+    const capacity = Math.min(200, Math.max(limit * 2, 64))
+    const top: FileMatch[] = []
+    const seen = new Set<string>()
+    const consider = (path: string): void => {
+      if (seen.has(path) || (mention && listing.changedStatus.get(path) === 'D')) return
+      const rank = rankFilePath(path, query, tokens)
+      if (rank === null) return
+      const item = { path, rank, changed: mention && listing.changedStatus.has(path) }
+      if (top.length === capacity && compareFileMatches(item, top[capacity - 1]!) >= 0) return
+      let lo = 0
+      let hi = top.length
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1
+        if (compareFileMatches(top[mid]!, item) <= 0) lo = mid + 1
+        else hi = mid
+      }
+      if (top.length === capacity) seen.delete(top.pop()!.path)
+      top.splice(lo, 0, item)
+      seen.add(path)
+    }
+    for (const path of listing.paths) consider(path)
+    if (listing.isGit && listing.truncated && query) {
+      if (!isCanonicalRoot(root)) return { paths: [], truncated: true }
+      const scanSignal = AbortSignal.any([signal, this.disposeController.signal])
+      try {
+        await streamWorkspaceGitFiles(root, scanSignal, WORKSPACE_FILE_LIST_TIMEOUT_MS, (raw) => {
+          const path = gitFilePath(raw)
+          if (path) consider(path)
+          return !scanSignal.aborted
+        })
+      } catch {
+        // Partial results are still useful. This listing already carries the truncated flag.
+      }
+      if (!isCanonicalRoot(root)) return { paths: [], truncated: true }
+    }
+    return {
+      paths: this.disposed ? [] : top.slice(0, limit).map((item) => item.path),
+      truncated: listing.truncated || top.length > limit,
     }
   }
 
   private async getOrLoadListing(
     canonicalRoot: string,
     callerSignal: AbortSignal,
+    projectKind?: ProjectKind,
   ): Promise<CachedRootListing> {
+    const key = listingKey(canonicalRoot, projectKind)
     const currentNow = this.now()
-    const cached = this.cache.get(canonicalRoot)
+    const cached = this.cache.get(key)
     if (cached && cached.expiresAt > currentNow) {
       cached.lastAccessedAt = currentNow
       return cached
     }
     if (cached) {
-      this.deleteFromCache(canonicalRoot)
+      this.deleteFromCache(key)
     }
 
-    let pending = this.inFlight.get(canonicalRoot)
+    let pending = this.inFlight.get(key)
     if (!pending) {
-      pending = this.loadListingSingleFlight(canonicalRoot)
-      this.inFlight.set(canonicalRoot, pending)
+      pending = this.loadListingSingleFlight(canonicalRoot, key, projectKind)
+      this.inFlight.set(key, pending)
       void pending
         .catch(() => undefined)
         .finally(() => {
-          if (this.inFlight.get(canonicalRoot) === pending) {
-            this.inFlight.delete(canonicalRoot)
+          if (this.inFlight.get(key) === pending) {
+            this.inFlight.delete(key)
           }
         })
     }
     return raceWithSignal(pending, callerSignal)
   }
 
-  private async loadListingSingleFlight(canonicalRoot: string): Promise<CachedRootListing> {
+  private async loadListingSingleFlight(
+    canonicalRoot: string,
+    key: string,
+    projectKind?: ProjectKind,
+  ): Promise<CachedRootListing> {
+    const generation = this.cacheGeneration
     const loadController = new AbortController()
     const onDispose = (): void => loadController.abort(this.disposeController.signal.reason)
     if (this.disposeController.signal.aborted) {
@@ -614,9 +692,10 @@ export class WorkspaceFileSearch {
     )
     timer.unref?.()
     try {
-      const result = await this.enumerateRoot(canonicalRoot, loadController.signal)
+      const result = await this.enumerateRoot(canonicalRoot, loadController.signal, projectKind)
       const now = this.now()
       const entry: CachedRootListing = {
+        isGit: result.isGit ?? false,
         paths: result.paths,
         changedStatus: result.changedStatus ?? new Map(),
         bytes: result.bytes,
@@ -624,8 +703,14 @@ export class WorkspaceFileSearch {
         expiresAt: now + this.ttlMs,
         lastAccessedAt: now,
       }
-      if (!this.disposed && entry.bytes <= this.maxTotalBytes) {
-        this.insertIntoCache(canonicalRoot, entry)
+      if (
+        !this.disposed &&
+        this.cacheGeneration === generation &&
+        isCanonicalRoot(canonicalRoot) &&
+        entry.bytes <= Math.min(WORKSPACE_FILE_LIST_MAX_BYTES, this.maxTotalBytes) &&
+        entry.paths.length <= WORKSPACE_FILE_LIST_MAX_PATHS
+      ) {
+        this.insertIntoCache(key, entry)
       }
       return entry
     } finally {

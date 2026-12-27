@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowUpRight,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -35,6 +36,7 @@ import type {
 import type { FileCommentSaveOutcome } from './ProjectFilePanel'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { useCodeReviewEntry } from '../code-review/CodeReviewEntryContext'
 import { ScrollArea } from '../ui/ScrollArea'
 import { OpenInSplitButton } from './OpenInSplitButton'
 import { PlainFileViewer } from './PlainFileViewer'
@@ -181,6 +183,7 @@ function UncommittedOnlyChangesPanel({
   onClose,
   onBackToSideChat,
   backLabel,
+  isSideChatPreview,
   onExpandedChange,
   onCreateComment,
   commentingDisabled = false,
@@ -189,8 +192,21 @@ function UncommittedOnlyChangesPanel({
   worktreeDelivery,
 }: Omit<WorkspaceChangesPanelProps, 'state'> & { sessionId: string }): React.JSX.Element {
   const { t } = useI18n()
+  const codeReviewEntry = useCodeReviewEntry()
   const [diffPrefs, setDiffPrefs] = useState<DiffViewerPreferences>(DEFAULT_DIFF_VIEWER_PREFERENCES)
   const [uncommittedCount, setUncommittedCount] = useState<number | null>(null)
+  const [activeUncommittedPathState, setActiveUncommittedPathState] = useState<{
+    sessionId: string
+    path: string | undefined
+  }>({ sessionId, path: undefined })
+  const activeUncommittedPath =
+    activeUncommittedPathState.sessionId === sessionId ? activeUncommittedPathState.path : undefined
+  const handleUncommittedActivePathChange = useCallback(
+    (path: string | undefined): void => {
+      setActiveUncommittedPathState({ sessionId, path })
+    },
+    [sessionId],
+  )
   const scopeIdPrefix = useId()
   const uncommittedTabId = `${scopeIdPrefix}-uncommitted-tab`
   const uncommittedPanelId = `${scopeIdPrefix}-uncommitted-panel`
@@ -221,6 +237,15 @@ function UncommittedOnlyChangesPanel({
         uncommittedTabId={uncommittedTabId}
         uncommittedPanelId={uncommittedPanelId}
         onScopeChange={() => undefined}
+        onOpenCodeReview={
+          !isSideChatPreview && !onBackToSideChat && codeReviewEntry.canOpenCodeReview
+            ? () =>
+                codeReviewEntry.openCodeReview({
+                  initialScope: 'uncommitted',
+                  ...(activeUncommittedPath ? { initialPath: activeUncommittedPath } : {}),
+                })
+            : undefined
+        }
         onExpandedChange={onExpandedChange}
         onClose={onClose}
       />
@@ -240,6 +265,7 @@ function UncommittedOnlyChangesPanel({
         diffPrefs={diffPrefs}
         onChangeDiffPrefs={setDiffPrefs}
         onFileCountChange={setUncommittedCount}
+        onActivePathChange={handleUncommittedActivePathChange}
         onCreateComment={onCreateComment}
         commentingDisabled={commentingDisabled}
         onNotice={onNotice}
@@ -280,6 +306,11 @@ function SavedChangesPanel({
   state: WorkspaceChangesPanelState
 }): React.JSX.Element {
   const { t } = useI18n()
+  const codeReviewEntry = useCodeReviewEntry()
+  const [activeWholeDiffPathState, setActiveWholeDiffPathState] = useState<{
+    key: string
+    path: string | undefined
+  }>({ key: '', path: undefined })
   const effectiveIsSideChatPreview = Boolean(isSideChatPreview)
   const effectiveCanShowWholeSession = canShowWholeSession ?? !effectiveIsSideChatPreview
   const effectivePath = filePath ?? state.path
@@ -316,6 +347,25 @@ function SavedChangesPanel({
       setScopeState({ scope: nextScope, key: replyScopeKey })
     },
     [replyScopeKey],
+  )
+  const sessionActivePathKey = `session:${replyScopeKey}`
+  const uncommittedActivePathKey = `uncommitted:${replyScopeKey}`
+  const activeWholeDiffPathKey = `${scope}:${replyScopeKey}`
+  const scopedActiveWholeDiffPath =
+    activeWholeDiffPathState.key === activeWholeDiffPathKey
+      ? activeWholeDiffPathState.path
+      : undefined
+  const handleSessionActivePathChange = useCallback(
+    (path: string | undefined): void => {
+      setActiveWholeDiffPathState({ key: sessionActivePathKey, path })
+    },
+    [sessionActivePathKey],
+  )
+  const handleUncommittedActivePathChange = useCallback(
+    (path: string | undefined): void => {
+      setActiveWholeDiffPathState({ key: uncommittedActivePathKey, path })
+    },
+    [uncommittedActivePathKey],
   )
   const [mode, setMode] = useState<'diff' | 'after'>('diff')
   const [diffPrefs, setDiffPrefs] = useState<DiffViewerPreferences>(DEFAULT_DIFF_VIEWER_PREFERENCES)
@@ -1343,6 +1393,18 @@ function SavedChangesPanel({
           sessionPanelId={sessionPanelId}
           uncommittedPanelId={uncommittedPanelId}
           onScopeChange={setScope}
+          onOpenCodeReview={
+            !effectiveIsSideChatPreview && !onBackToSideChat && codeReviewEntry.canOpenCodeReview
+              ? () => {
+                  const resolvedInitialPath =
+                    scope === 'reply' ? effectiveState.path : scopedActiveWholeDiffPath
+                  codeReviewEntry.openCodeReview({
+                    initialScope: scope === 'uncommitted' ? 'uncommitted' : 'session',
+                    ...(resolvedInitialPath ? { initialPath: resolvedInitialPath } : {}),
+                  })
+                }
+              : undefined
+          }
           onExpandedChange={onExpandedChange}
           onClose={onClose}
         />
@@ -1365,6 +1427,7 @@ function SavedChangesPanel({
           diffPrefs={diffPrefs}
           onChangeDiffPrefs={setDiffPrefs}
           onFileCountChange={handleWholeSessionCountChange}
+          onActivePathChange={handleSessionActivePathChange}
           onRequestRevertAll={onRequestRevertAll}
           onCreateComment={onCreateComment}
           commentingDisabled={commentingDisabled}
@@ -1385,6 +1448,7 @@ function SavedChangesPanel({
           diffPrefs={diffPrefs}
           onChangeDiffPrefs={setDiffPrefs}
           onFileCountChange={handleUncommittedCountChange}
+          onActivePathChange={handleUncommittedActivePathChange}
           onCreateComment={onCreateComment}
           commentingDisabled={commentingDisabled}
           onNotice={onNotice}
@@ -1399,7 +1463,7 @@ function SavedChangesPanel({
           <header
             className={`shrink-0 border-b border-border bg-surface-muted/70 px-3 ${showScopeBar ? 'pt-0 pb-2' : 'py-2'}`}
           >
-            <div className="flex items-center gap-1.5">
+            <div className="@container flex items-center gap-1.5">
               <button
                 type="button"
                 id="workspace-changes-title"
@@ -1489,6 +1553,32 @@ function SavedChangesPanel({
                 </button>
                 {!showScopeBar ? (
                   <>
+                    {!effectiveIsSideChatPreview &&
+                    !onBackToSideChat &&
+                    codeReviewEntry.canOpenCodeReview ? (
+                      <button
+                        type="button"
+                        data-pact-open-code-review-btn
+                        aria-label={t('code_review.entry.open_workbench')}
+                        title={t('code_review.entry.open_workbench_title')}
+                        onClick={() =>
+                          codeReviewEntry.openCodeReview({
+                            initialPath: effectiveState.path,
+                            initialScope: 'session',
+                          })
+                        }
+                        className="pact-pressable inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-border bg-surface-raised px-0 text-caption font-medium text-secondary transition-colors hover:border-border-strong hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus @[420px]:w-auto @[420px]:px-2"
+                      >
+                        <span className="hidden @[420px]:inline">
+                          {t('code_review.header.title')}
+                        </span>
+                        <ArrowUpRight
+                          aria-hidden="true"
+                          className="size-3.5 shrink-0 opacity-75"
+                          strokeWidth={1.75}
+                        />
+                      </button>
+                    ) : null}
                     <button
                       className="pact-pressable grid size-8 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
                       type="button"

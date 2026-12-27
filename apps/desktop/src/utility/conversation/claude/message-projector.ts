@@ -326,6 +326,7 @@ export class ClaudeMessageProjector {
       if (block.type !== 'tool_use') continue
       if (
         this.isPactSkillCall(block.name) ||
+        block.name === 'mcp__pact_lead__present_code_trail' ||
         block.name === this.host.titleToolName ||
         block.name === this.host.reviewToolName ||
         block.name === this.host.inputResultToolName ||
@@ -1092,6 +1093,7 @@ export class ClaudeMessageProjector {
         }
         continue
       }
+      if (block.name === 'mcp__pact_lead__present_code_trail') continue
       if (block.name === this.host.reviewToolName && this.host.nativeReview) {
         const verdict = readWorkflowReview(block.input)
         if (

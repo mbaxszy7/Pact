@@ -11,6 +11,14 @@ import { readSessionHistory, type SessionHistoryScope } from './session-history-
 export abstract class ConversationContextReader {
   protected constructor(protected readonly host: ConversationRepositoryHost) {}
 
+  inputBatchForMessage(sessionId: string, messageId: string) {
+    return handoffSourceQueries.inputBatchForMessage(this.host, sessionId, messageId)
+  }
+
+  inputBatchForRun(runId: string) {
+    return handoffSourceQueries.inputBatchForRun(this.host, runId)
+  }
+
   handoffRange(
     sessionId: string,
     targetAgentId: RuntimeAgentId,

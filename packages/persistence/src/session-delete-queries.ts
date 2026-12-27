@@ -34,6 +34,7 @@ import {
   workspaceArchiveOperations,
   workspaceChangeSets,
   workspaceRestoreOps,
+  workspaceReviewDecisions,
 } from './schema/index.js'
 import { syncWorktreeSearchDocTx } from './search-index-mutations.js'
 import {
@@ -552,7 +553,10 @@ export function deleteSessionPermanently(
       .where(inArray(conversationMessageImages.messageId, messageIdSubquery))
       .run()
 
-    // 5i. Workspace restore ops & change sets (RESTRICT on agent_runs and sessions)
+    // 5i. Workspace restore ops, review decisions & change sets (RESTRICT on agent_runs and sessions)
+    tx.delete(workspaceReviewDecisions)
+      .where(inArray(workspaceReviewDecisions.sessionId, allSessionIds))
+      .run()
     tx.delete(workspaceRestoreOps)
       .where(inArray(workspaceRestoreOps.sessionId, allSessionIds))
       .run()

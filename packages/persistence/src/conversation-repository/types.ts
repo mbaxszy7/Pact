@@ -138,6 +138,7 @@ export const publicRunColumns = {
   leadHandoffState: agentRuns.leadHandoffState,
   workspaceGeneration: agentRuns.workspaceGeneration,
   currentWorkspaceGeneration: sql<number>`CASE WHEN ${agentRuns.workspaceChangesJson} IS NOT NULL THEN ${workspaceGenerationFor(sql`"agent_runs"."session_id"`)} END`,
+  codeTrailJson: agentRuns.codeTrailJson,
   workspaceChangesJson: agentRuns.workspaceChangesJson,
   progressStepsJson: agentRuns.progressStepsJson,
   inputTokens: agentRuns.inputTokens,

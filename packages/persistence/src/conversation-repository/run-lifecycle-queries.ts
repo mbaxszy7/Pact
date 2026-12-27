@@ -2144,7 +2144,7 @@ export function latestEffectiveWorkspaceMutation(
   db: Pick<ConversationRepositoryHost['database'], 'select'>,
   sessionId: string,
 ): { sequence: number; createdAt: string } | undefined {
-  return db
+  const latestRestore = db
     .select({
       sequence: agentEventJournal.sequence,
       createdAt: agentEventJournal.createdAt,
@@ -2160,6 +2160,25 @@ export function latestEffectiveWorkspaceMutation(
     .orderBy(desc(agentEventJournal.sequence))
     .limit(1)
     .get()
+  const latestHunkReject = db
+    .select({
+      sequence: agentEventJournal.sequence,
+      createdAt: agentEventJournal.createdAt,
+    })
+    .from(agentEventJournal)
+    .where(
+      and(
+        eq(agentEventJournal.sessionId, sessionId),
+        sql`${agentEventJournal.eventType} = 'workspace.hunk_rejected'`,
+        sql`CAST(json_extract(${agentEventJournal.payload}, '$.appliedFileCount') AS INTEGER) > 0`,
+      ),
+    )
+    .orderBy(desc(agentEventJournal.sequence))
+    .limit(1)
+    .get()
+  if (!latestRestore) return latestHunkReject
+  if (!latestHunkReject) return latestRestore
+  return latestHunkReject.sequence > latestRestore.sequence ? latestHunkReject : latestRestore
 }
 
 function isReviewSupersededByWorkspaceMutation(

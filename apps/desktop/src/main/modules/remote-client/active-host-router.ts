@@ -168,6 +168,13 @@ const UNSUPPORTED_REMOTELY_METHODS = new Set<string>([
   'openInExternalEditor',
   'detectExternalEditors',
   'openProjectDirectory',
+  'listProjectDirectory',
+  'readCodeTrail',
+  'listCodeReviewDecisions',
+  'setCodeReviewDecision',
+  'clearCodeReviewDecisions',
+  'rejectWorkspaceHunk',
+  'findWorkspaceSymbolDefinitions',
 ])
 
 /**

@@ -520,6 +520,11 @@ import {
   type TerminalWriteResult,
 } from './terminal.js'
 import {
+  codeReviewRequests,
+  codeReviewResponses,
+  type CodeReviewBridge,
+} from './utility-code-review-protocol.js'
+import {
   workspaceArchivePrepareInputSchema,
   workspaceArchiveOperationInputSchema,
   workspaceArchivePreviewSchema,
@@ -1168,6 +1173,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     input: workingTreeDiffFileReadInputSchema,
     remoteRestricted: z.boolean().optional(),
   }),
+  ...codeReviewRequests,
   z.strictObject({
     type: z.literal('preferred-editor.get.request'),
     requestId: z.string().uuid(),
@@ -1743,6 +1749,7 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     result: rpcResultSchema(workingTreeDiffPageSchema),
   }),
+  ...codeReviewResponses,
   z.strictObject({
     type: z.literal('preferred-editor.response'),
     requestId: z.string().uuid(),
@@ -2047,7 +2054,7 @@ export const utilityEventSchema = z.discriminatedUnion('type', [
 ])
 export type UtilityEvent = z.infer<typeof utilityEventSchema>
 
-export interface DesktopBridge {
+export interface DesktopBridge extends CodeReviewBridge {
   getUpdateState(): Promise<RpcResult<UpdateState>>
   checkForUpdates(): Promise<RpcResult<UpdateState>>
   setUpdatePreferences(input: UpdatePreferencesInput): Promise<RpcResult<UpdateState>>

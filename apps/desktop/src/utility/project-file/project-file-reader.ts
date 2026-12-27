@@ -8,6 +8,9 @@ import type {
   DirectoryFileOperationInput,
   DirectoryFileOperationResult,
   FileCommentAnchor,
+  ProjectDirectoryEntry,
+  ProjectDirectoryListInput,
+  ProjectDirectoryListResult,
   ProjectFile,
   ProjectFileReadInput,
   ProjectImageReadInput,
@@ -21,10 +24,13 @@ import {
   isRemoteSensitivePath,
   isUncOrDevicePath,
   normalizeLocalMediaPath,
+  PROJECT_DIRECTORY_LIST_DEFAULT_LIMIT,
   PROJECT_FILE_PREVIEW_BYTES,
   PROJECT_FILE_PREVIEW_TIMEOUT_MS,
   PROJECT_HTML_FILE_PREVIEW_BYTES,
   PROJECT_HTML_FILE_PREVIEW_JSON_BYTES,
+  projectDirectoryListInputSchema,
+  projectDirectoryListResultSchema,
   validateRemoteWorkspaceRelativePath,
 } from '@pact/contracts'
 import { ProjectCatalogRepository, SessionRepository } from '@pact/persistence'
@@ -33,6 +39,7 @@ import {
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
 } from '../session-workspace/session-workspace-root'
+import { workspaceGitBuffer } from '../workspace-changes/workspace-git'
 import {
   formatCrossRootDisplayPath,
   matchPathAgainstSameProjectRoots,
@@ -50,6 +57,21 @@ import { PreviewRoots, type CitedExternalPathCheckResult } from './session-cited
 
 const MAX_WORKSPACE_SYMLINK_HOPS = 8
 const ZERO_CONTENT_HASH = '0'.repeat(64)
+const MAX_CONCURRENT_DIRECTORY_LISTS = 3
+const MAX_DIRECTORY_LIST_WAITERS = 8
+
+type ReadPurpose = 'preview' | 'comment' | 'code-trail'
+
+interface ActiveDirectoryListTask {
+  readonly controller: AbortController
+  readonly promise: Promise<void>
+  readonly release: () => void
+}
+
+interface DirectoryListSlotWaiter {
+  readonly grant: () => void
+  readonly cancel: (outcome: 'timeout' | 'disposed') => void
+}
 
 class ProjectFileError extends Error {
   constructor(
@@ -133,6 +155,8 @@ export class ProjectFileReader {
     | { readonly requestId?: string | undefined; readonly cancel: () => void }
     | undefined
   private readonly pendingWaiterCancels = new Set<() => void>()
+  private readonly activeDirLists = new Set<ActiveDirectoryListTask>()
+  private readonly dirListWaiters: DirectoryListSlotWaiter[] = []
   private disposed = false
   private readonly images: ProjectImageReader
   private readonly listProjectWorktreePaths: ((projectId: string) => readonly string[]) | undefined
@@ -187,8 +211,26 @@ export class ProjectFileReader {
     }))
   }
 
-  read(input: ProjectFileReadInput): Promise<RpcResult<ProjectFile>> {
-    return this.readWithOptions(input, true)
+  read(
+    input: ProjectFileReadInput,
+    purpose: 'preview' | 'code-trail' = 'preview',
+  ): Promise<RpcResult<ProjectFile>> {
+    return this.readWithOptions(input, purpose)
+  }
+
+  async listDirectory(
+    rawInput: ProjectDirectoryListInput,
+  ): Promise<RpcResult<ProjectDirectoryListResult>> {
+    const parsed = projectDirectoryListInputSchema.safeParse(rawInput)
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid project directory listing input.' },
+      }
+    }
+    return this.runDirectoryListInPool(PROJECT_FILE_PREVIEW_TIMEOUT_MS, (signal, deadlineAt) =>
+      this.listDirectoryImpl(parsed.data, signal, deadlineAt),
+    )
   }
 
   readImage(
@@ -212,6 +254,135 @@ export class ProjectFileReader {
       cancelled = true
     }
     return cancelled
+  }
+
+  private reserveDirListSlot(): ActiveDirectoryListTask {
+    const done = Promise.withResolvers<void>()
+    const slot: ActiveDirectoryListTask = {
+      controller: new AbortController(),
+      promise: done.promise,
+      release: () => {
+        if (!this.activeDirLists.delete(slot)) return
+        done.resolve()
+        this.pumpDirListWaiters()
+      },
+    }
+    this.activeDirLists.add(slot)
+    return slot
+  }
+
+  private pumpDirListWaiters(): void {
+    while (
+      !this.disposed &&
+      this.dirListWaiters.length > 0 &&
+      this.activeDirLists.size < MAX_CONCURRENT_DIRECTORY_LISTS
+    ) {
+      const next = this.dirListWaiters.shift()
+      next?.grant()
+    }
+  }
+
+  private acquireDirListSlot(
+    deadlineAt: number,
+  ): Promise<ActiveDirectoryListTask | 'busy' | 'timeout' | 'disposed'> {
+    if (this.disposed) return Promise.resolve('disposed')
+    if (
+      this.dirListWaiters.length === 0 &&
+      this.activeDirLists.size < MAX_CONCURRENT_DIRECTORY_LISTS
+    ) {
+      return Promise.resolve(this.reserveDirListSlot())
+    }
+    if (this.dirListWaiters.length >= MAX_DIRECTORY_LIST_WAITERS) {
+      return Promise.resolve('busy')
+    }
+    const remaining = deadlineAt - Date.now()
+    if (remaining <= 0) return Promise.resolve('timeout')
+
+    return new Promise((resolveAcquire) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const removeWaiter = (): void => {
+        const index = this.dirListWaiters.indexOf(waiter)
+        if (index >= 0) this.dirListWaiters.splice(index, 1)
+      }
+      const finish = (outcome: 'granted' | 'timeout' | 'disposed'): void => {
+        if (settled) return
+        settled = true
+        if (timer) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        removeWaiter()
+        resolveAcquire(outcome === 'granted' ? this.reserveDirListSlot() : outcome)
+      }
+      const waiter: DirectoryListSlotWaiter = {
+        grant: () => finish('granted'),
+        cancel: (outcome) => finish(outcome),
+      }
+      this.dirListWaiters.push(waiter)
+      timer = setTimeout(() => finish('timeout'), remaining)
+      timer.unref?.()
+    })
+  }
+
+  private async runDirectoryListInPool<T>(
+    timeoutMs: number,
+    work: (signal: AbortSignal, deadlineAt: number) => Promise<RpcResult<T>>,
+  ): Promise<RpcResult<T>> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Project directory explorer is busy or closing. Try again.',
+        },
+      }
+    }
+    const deadlineAt = Date.now() + timeoutMs
+    const outcome = await this.acquireDirListSlot(deadlineAt)
+    if (outcome === 'disposed') {
+      return {
+        ok: false,
+        error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project directory explorer is closing.' },
+      }
+    }
+    if (outcome === 'timeout') {
+      return {
+        ok: false,
+        error: { code: 'TIMEOUT', message: 'Project directory listing timed out.' },
+      }
+    }
+    if (outcome === 'busy') {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: 'Project directory explorer is busy. Try again.',
+        },
+      }
+    }
+    const slot = outcome
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      if (this.disposed) {
+        return {
+          ok: false,
+          error: { code: 'RUNTIME_UNAVAILABLE', message: 'Project directory explorer is closing.' },
+        }
+      }
+      const remainingMs = deadlineAt - Date.now()
+      if (remainingMs <= 0) {
+        return {
+          ok: false,
+          error: { code: 'TIMEOUT', message: 'Project directory listing timed out.' },
+        }
+      }
+      timer = setTimeout(() => slot.controller.abort(), remainingMs)
+      return await work(slot.controller.signal, deadlineAt)
+    } finally {
+      if (timer) clearTimeout(timer)
+      slot.release()
+    }
   }
 
   private awaitBackgroundDrain(
@@ -258,7 +429,7 @@ export class ProjectFileReader {
 
   private async readWithOptions(
     input: ProjectFileReadInput,
-    allowFileUrl: boolean,
+    purpose: ReadPurpose,
   ): Promise<RpcResult<ProjectFile>> {
     const isBackground = input.backgroundCheck === true
     if (this.disposed) {
@@ -270,8 +441,6 @@ export class ProjectFileReader {
         },
       }
     }
-    // Reserve the slot strictly for any foreground request currently draining a preempted
-    // background probe so a new background/concurrent read cannot sneak in between finally & resume.
     if (this.pendingForegroundWaiters > 0) {
       return {
         ok: false,
@@ -283,8 +452,6 @@ export class ProjectFileReader {
     }
     const deadlineAt = Date.now() + PROJECT_FILE_PREVIEW_TIMEOUT_MS
     if (this.active) {
-      // Interactive user reads preempt a background disk-freshness probe cleanly within the
-      // foreground request's single overall deadline; concurrent foreground reads fail fast.
       if (!isBackground && this.active.background && this.pendingForegroundWaiters === 0) {
         this.pendingForegroundWaiters += 1
         let drainOutcome: 'drained' | 'timeout' | 'disposed' | 'cancelled'
@@ -363,17 +530,15 @@ export class ProjectFileReader {
         error: { code: 'INTERNAL', message: 'Pact could not read this local file.' },
       }),
     }
-    const promise = this.readFile(input, controller.signal, deadlineAt, allowFileUrl).finally(
-      () => {
-        clearTimeout(timer)
-        if (this.active === entry) {
-          this.active = undefined
-        }
-        const waiters = [...entry.settledWaiters]
-        entry.settledWaiters.clear()
-        for (const notify of waiters) notify()
-      },
-    )
+    const promise = this.readFile(input, controller.signal, deadlineAt, purpose).finally(() => {
+      clearTimeout(timer)
+      if (this.active === entry) {
+        this.active = undefined
+      }
+      const waiters = [...entry.settledWaiters]
+      entry.settledWaiters.clear()
+      for (const notify of waiters) notify()
+    })
     entry.promise = promise
     this.active = entry
     return promise
@@ -384,12 +549,173 @@ export class ProjectFileReader {
     const cancels = [...this.pendingWaiterCancels]
     this.pendingWaiterCancels.clear()
     for (const cancel of cancels) cancel()
+    while (this.dirListWaiters.length > 0) {
+      const waiter = this.dirListWaiters[0]!
+      waiter.cancel('disposed')
+      if (this.dirListWaiters[0] === waiter) {
+        this.dirListWaiters.shift()
+      }
+    }
     const active = this.active
     active?.controller.abort()
+    const runningDirLists = [...this.activeDirLists]
+    for (const task of runningDirLists) {
+      task.controller.abort()
+    }
     try {
-      await Promise.all([this.images.dispose(), active?.promise])
+      await Promise.all([
+        this.images.dispose(),
+        ...(active ? [active.promise] : []),
+        ...runningDirLists.map((task) => task.promise),
+      ])
     } finally {
       this.clearCitationCache?.()
+    }
+  }
+
+  private async listDirectoryImpl(
+    input: ProjectDirectoryListInput,
+    signal: AbortSignal,
+    deadlineAt: number,
+  ): Promise<RpcResult<ProjectDirectoryListResult>> {
+    try {
+      const session = this.sessions.find(input.sessionId)
+      if (!session || session.status === 'archived') {
+        throw new ProjectFileError('This Session is unavailable.')
+      }
+      const project = this.projects.find(session.projectId)
+      if (!project || project.archivedAt) {
+        throw new ProjectFileError('This Project is unavailable.')
+      }
+      const resolvedWorkspace = this.resolveSessionWorkspaceRoot(session, project)
+      const verifiedRoot = await verifyCanonicalDirectory(resolvedWorkspace.effectiveCwd, signal)
+      if (!verifiedRoot) {
+        throw new ProjectFileError('The workspace root is unavailable.')
+      }
+      signal.throwIfAborted()
+
+      const relDir = input.relativePath ?? ''
+      const directories = relDir ? relDir.split('/').filter(Boolean) : []
+      if (directories.some((segment) => segment.toLowerCase() === '.git')) {
+        throw new ProjectFileError('Access to internal Git metadata is blocked.')
+      }
+      const limit = input.limit ?? PROJECT_DIRECTORY_LIST_DEFAULT_LIMIT
+      const read = await this.directoryOperation(
+        {
+          operation: 'listDirectory',
+          rootPath: verifiedRoot.rootPath,
+          rootDevice: verifiedRoot.dev,
+          rootInode: verifiedRoot.ino,
+          directories,
+          deadlineAt,
+          ...(input.cursor ? { listDirectoryCursor: input.cursor } : {}),
+          listDirectoryLimit: limit,
+        },
+        signal,
+      )
+      signal.throwIfAborted()
+      if (!read.ok || !read.directoryListing) {
+        throw new ProjectFileError(
+          read.ok ? 'Pact could not list this Project directory.' : read.message,
+          read.ok ? 'VALIDATION' : read.code === 'CANCELLED' ? 'TIMEOUT' : 'VALIDATION',
+        )
+      }
+
+      const rawEntries = read.directoryListing.entries
+      const candidatePaths = rawEntries.map((entry) =>
+        relDir ? `${relDir}/${entry.name}` : entry.name,
+      )
+      const ignoredSet = new Set<string>()
+      if (project.kind === 'git' && candidatePaths.length > 0) {
+        // Prefix literal paths to prevent leading ':' from selecting Git pathspec magic.
+        // Leave headroom for stdout even when Git echoes every input path.
+        let offset = 0
+        while (offset < candidatePaths.length) {
+          signal.throwIfAborted()
+          const batch: string[] = []
+          let bytes = 0
+          while (offset < candidatePaths.length) {
+            const path = `./${candidatePaths[offset]!}`
+            const cost = Buffer.byteLength(path) + 1
+            if (batch.length && bytes + cost > 48 * 1024) break
+            batch.push(path)
+            bytes += cost
+            offset++
+          }
+          try {
+            // oxlint-disable-next-line no-await-in-loop -- One bounded Git ignore query at a time per slot.
+            const checkRes = await workspaceGitBuffer(
+              ['check-ignore', '--stdin', '-z'],
+              verifiedRoot.rootPath,
+              signal,
+              {
+                stdin: `${batch.join('\0')}\0`,
+                allowedExitCodes: [0, 1],
+                timeoutMs: 1_000,
+                maxOutputBytes: 64 * 1024,
+                priority: 'interactive',
+              },
+            )
+            for (const ignoredPath of checkRes.stdout.toString('utf8').split('\0')) {
+              if (!ignoredPath) continue
+              ignoredSet.add(ignoredPath.replace(/^\.\//u, '').replace(/\/$/u, ''))
+            }
+          } catch (error) {
+            if (signal.aborted || this.disposed) throw error
+            // Ignore classification remains best effort for other Git errors.
+          }
+        }
+      }
+      signal.throwIfAborted()
+
+      const entries: ProjectDirectoryEntry[] = []
+      for (let i = 0; i < rawEntries.length; i += 1) {
+        const raw = rawEntries[i]!
+        const relativePath = candidatePaths[i]!
+        const ignored = ignoredSet.has(relativePath)
+        if (ignored && !input.includeIgnored) continue
+        entries.push({
+          name: raw.name,
+          relativePath,
+          kind: raw.kind,
+          ignored,
+          ...(raw.size !== undefined ? { size: raw.size } : {}),
+        })
+      }
+
+      return {
+        ok: true,
+        value: projectDirectoryListResultSchema.parse({
+          sessionId: input.sessionId,
+          scopeRootLabel: basename(verifiedRoot.rootPath) || verifiedRoot.rootPath,
+          relativePath: relDir,
+          entries,
+          nextCursor: read.directoryListing.nextCursor,
+          truncated: read.directoryListing.truncated,
+        }),
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        return {
+          ok: false,
+          error: {
+            code: this.disposed ? 'RUNTIME_UNAVAILABLE' : 'TIMEOUT',
+            message: this.disposed
+              ? 'Directory listing is closing.'
+              : 'Directory listing timed out.',
+          },
+        }
+      }
+      return {
+        ok: false,
+        error: {
+          code: error instanceof ProjectFileError ? error.code : 'VALIDATION',
+          message:
+            error instanceof ProjectFileError
+              ? error.message
+              : 'Pact could not list this Project directory.',
+        },
+      }
     }
   }
 
@@ -397,8 +723,9 @@ export class ProjectFileReader {
     input: ProjectFileReadInput,
     signal: AbortSignal,
     deadlineAt: number,
-    allowFileUrl = true,
+    purpose: ReadPurpose,
   ): Promise<RpcResult<ProjectFile>> {
+    const allowFileUrl = purpose === 'preview'
     try {
       const session = this.sessions.find(input.sessionId)
       if (!session) {
@@ -474,7 +801,7 @@ export class ProjectFileReader {
       let externalTargetPath: string | undefined
       let localProjectRootForRelative: string | undefined
 
-      if (input.workspaceOnly) {
+      if (input.workspaceOnly || purpose === 'code-trail') {
         const verifiedCurrent = await verifyCanonicalDirectory(effectiveCwd, signal)
         if (!verifiedCurrent) {
           throw new ProjectFileError('The workspace root is unavailable.')
@@ -517,6 +844,15 @@ export class ProjectFileReader {
             )
           const cleanRel =
             sep === '\\' ? contained.relativePath.split('\\').join('/') : contained.relativePath
+          if (
+            purpose === 'code-trail' &&
+            (matched.root.kind !== 'current' ||
+              cleanRel.split('/').some((part) => part.toLowerCase() === '.git'))
+          )
+            throw new ProjectFileError(
+              'Code Trail requires a project source file.',
+              'PERMISSION_DENIED',
+            )
           sourceKind = matched.root.kind
           sourceWorktreeId = matched.root.worktreeId
           sourceRelativePath = cleanRel
@@ -909,7 +1245,7 @@ export class ProjectFileReader {
   }
 
   async validateCommentAnchor(sessionId: string, anchor: FileCommentAnchor): Promise<void> {
-    const source = await this.readWithOptions({ sessionId, path: anchor.path }, false)
+    const source = await this.readWithOptions({ sessionId, path: anchor.path }, 'comment')
     if (!source.ok) throw new ProjectFileError(source.error.message)
     if (source.value.isExternal) {
       throw new ProjectFileError('File Comments must refer to a file inside this Project.')
@@ -939,7 +1275,7 @@ export class ProjectFileReader {
         path: comment.anchor.path,
         ...(options?.remoteRestricted ? { workspaceOnly: true } : {}),
       },
-      false,
+      'comment',
     )
     if (!source.ok || source.value.isExternal) {
       return {

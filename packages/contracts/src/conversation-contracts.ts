@@ -7,6 +7,7 @@ import {
   anchoredCommentSummarySchema,
   MAX_COMMENTS_PER_MESSAGE,
 } from './anchored-comments.js'
+import { codeTrailSummarySchema } from './code-trail.js'
 import {
   COLLABORATION_BYTES,
   collaborationViewSchema,
@@ -830,6 +831,7 @@ export const agentRunSchema = z.strictObject({
   failureMessage: z.string().optional(),
   handoffMessageCount: z.number().int().positive().optional(),
   handoffSourceAgents: z.array(runtimeAgentIdSchema).min(1).max(3).optional(),
+  codeTrail: codeTrailSummarySchema.optional(),
   workspaceChanges: workspaceChangeSetSchema.optional(),
   leadHandoffProposal: leadHandoffProposalSchema.optional(),
   leadHandoffState: leadHandoffStateSchema.optional(),

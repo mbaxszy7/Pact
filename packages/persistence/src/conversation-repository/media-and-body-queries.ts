@@ -745,7 +745,10 @@ export function unseenWorkspaceStateEvents(
     return { events: [], hasMore: false }
   }
   const watermark = options?.afterJournalSeq ?? row?.workspaceSyncJournalSeq ?? -1
-  const rows = repo.database
+  const WORKSPACE_SYNC_FETCH_LIMIT = 32
+  const currentGeneration = sql`coalesce(json_extract(${agentEventJournal.payload}, '$.workspaceGeneration'),0) =
+          (SELECT workspace_generation FROM sessions WHERE id=${sessionId})`
+  const restoreRows = repo.database
     .select({
       sequence: agentEventJournal.sequence,
       eventType: agentEventJournal.eventType,
@@ -756,23 +759,41 @@ export function unseenWorkspaceStateEvents(
     .where(
       and(
         eq(agentEventJournal.sessionId, sessionId),
-        inArray(agentEventJournal.eventType, [
-          'workspace.checkpoint_restored',
-          'workspace.round_undone',
-        ]),
+        sql`${agentEventJournal.eventType} IN ('workspace.checkpoint_restored', 'workspace.round_undone')`,
         gt(agentEventJournal.sequence, watermark),
-        sql`coalesce(json_extract(${agentEventJournal.payload}, '$.workspaceGeneration'),0) =
-          (SELECT workspace_generation FROM sessions WHERE id=${sessionId})`,
+        currentGeneration,
         sql`CAST(json_extract(${agentEventJournal.payload}, '$.appliedFileCount') AS INTEGER) > 0`,
       ),
     )
     .orderBy(desc(agentEventJournal.sequence))
-    .limit(WORKSPACE_STATE_SYNC_MAX_EVENTS + 1)
+    .limit(WORKSPACE_SYNC_FETCH_LIMIT + 1)
     .all()
+  const hunkRejectRows = repo.database
+    .select({
+      sequence: agentEventJournal.sequence,
+      eventType: agentEventJournal.eventType,
+      payload: agentEventJournal.payload,
+      createdAt: agentEventJournal.createdAt,
+    })
+    .from(agentEventJournal)
+    .where(
+      and(
+        eq(agentEventJournal.sessionId, sessionId),
+        sql`${agentEventJournal.eventType} = 'workspace.hunk_rejected'`,
+        gt(agentEventJournal.sequence, watermark),
+        currentGeneration,
+        sql`CAST(json_extract(${agentEventJournal.payload}, '$.appliedFileCount') AS INTEGER) > 0`,
+      ),
+    )
+    .orderBy(desc(agentEventJournal.sequence))
+    .limit(WORKSPACE_SYNC_FETCH_LIMIT + 1)
+    .all()
+  const rows = [...restoreRows, ...hunkRejectRows]
+    .toSorted((a, b) => b.sequence - a.sequence)
+    .slice(0, WORKSPACE_SYNC_FETCH_LIMIT + 1)
 
-  const events: WorkspaceStateSyncEvent[] = []
-  for (const entry of rows) {
-    if (events.length >= WORKSPACE_STATE_SYNC_MAX_EVENTS) break
+  const parsedEvents: WorkspaceStateSyncEvent[] = []
+  for (const entry of rows.slice(0, WORKSPACE_SYNC_FETCH_LIMIT)) {
     let parsedPayload: unknown
     try {
       parsedPayload = JSON.parse(entry.payload)
@@ -793,7 +814,7 @@ export function unseenWorkspaceStateEvents(
 
     const rawFilesField = Reflect.get(parsedPayload, 'files')
     const rawFiles = Array.isArray(rawFilesField) ? rawFilesField : []
-    const files: Array<{ path: string; action: 'modify' | 'restore' | 'delete' | 'undo' }> = []
+    const files: WorkspaceStateSyncEvent['files'] = []
     for (const item of rawFiles) {
       if (files.length >= WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT) break
       const parsedFile = workspaceStateSyncFileSchema.safeParse(item)
@@ -809,12 +830,16 @@ export function unseenWorkspaceStateEvents(
     const rawCheckpointId = Reflect.get(parsedPayload, 'checkpointId')
     const rawChangeSetId = Reflect.get(parsedPayload, 'changeSetId')
 
+    const kind =
+      entry.eventType === 'workspace.checkpoint_restored'
+        ? 'checkpoint_restored'
+        : entry.eventType === 'workspace.hunk_rejected'
+          ? 'hunk_rejected'
+          : 'round_undone'
+
     const candidate = workspaceStateSyncEventSchema.safeParse({
       sequence: entry.sequence,
-      kind:
-        entry.eventType === 'workspace.checkpoint_restored'
-          ? 'checkpoint_restored'
-          : 'round_undone',
+      kind,
       createdAt: entry.createdAt,
       ...(typeof rawCheckpointId === 'string' ? { checkpointId: rawCheckpointId } : {}),
       ...(typeof rawChangeSetId === 'string' ? { changeSetId: rawChangeSetId } : {}),
@@ -822,9 +847,47 @@ export function unseenWorkspaceStateEvents(
       ...(truncatedFileCount !== undefined ? { truncatedFileCount } : {}),
       files,
     })
-    if (candidate.success) events.push(candidate.data)
+    if (candidate.success) parsedEvents.push(candidate.data)
   }
-  return { events: events.toReversed(), hasMore: rows.length > WORKSPACE_STATE_SYNC_MAX_EVENTS }
+
+  // Coalesce consecutive unread hunk_rejected events (newest-first order) so rejecting >4 hunks
+  // across files never drops earlier files behind WORKSPACE_STATE_SYNC_MAX_EVENTS = 4.
+  const coalesced: WorkspaceStateSyncEvent[] = []
+  for (const event of parsedEvents) {
+    const prev = coalesced.at(-1)
+    if (event.kind === 'hunk_rejected' && prev?.kind === 'hunk_rejected') {
+      const seen = new Set(prev.files.map((f) => f.path))
+      const mergedFiles = [...prev.files]
+      let addedUnique = 0
+      for (const file of event.files) {
+        if (seen.has(file.path)) continue
+        seen.add(file.path)
+        addedUnique += 1
+        if (mergedFiles.length < WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT) {
+          mergedFiles.push(file)
+        }
+      }
+      const totalUnique = Math.max(
+        prev.appliedFileCount + addedUnique + (event.truncatedFileCount ?? 0),
+        mergedFiles.length,
+      )
+      const truncated =
+        totalUnique > mergedFiles.length ? totalUnique - mergedFiles.length : undefined
+      coalesced[coalesced.length - 1] = {
+        ...prev,
+        appliedFileCount: totalUnique,
+        files: mergedFiles,
+        ...(truncated !== undefined ? { truncatedFileCount: truncated } : {}),
+      }
+      continue
+    }
+    coalesced.push(event)
+  }
+
+  const hasMore =
+    rows.length > WORKSPACE_SYNC_FETCH_LIMIT || coalesced.length > WORKSPACE_STATE_SYNC_MAX_EVENTS
+  const events = coalesced.slice(0, WORKSPACE_STATE_SYNC_MAX_EVENTS)
+  return { events: events.toReversed(), hasMore }
 }
 
 export function advanceWorkspaceSyncWatermark(

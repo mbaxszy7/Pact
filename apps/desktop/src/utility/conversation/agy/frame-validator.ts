@@ -275,6 +275,9 @@ export function parseRootProgressToken(raw: unknown): StructuredProgressToken | 
 const PACT_SEMANTIC_ARG_KEYS = new Set([
   ...Object.keys(enterWorktreeToolInputShape),
   ...Object.keys(exitWorktreeToolInputShape),
+  'mode',
+  'scope',
+  'steps',
   'cursor',
   'taskId',
   'section',
@@ -1772,6 +1775,7 @@ export interface ProvisionalTokenOwner {
 }
 
 export type StagedMcpOutcomeKind =
+  | { type: 'code_trail'; trail: import('@pact/contracts').CodeTrail }
   | { type: 'title'; title: string }
   | { type: 'review'; observation: CollaborationReviewObservation }
   | { type: 'input_result'; observation: CollaborationInputObservation }
@@ -1793,6 +1797,7 @@ export interface StagedMcpOutcomeRecord {
 }
 
 export type PromotedMcpOutcome =
+  | { type: 'code_trail'; trail: import('@pact/contracts').CodeTrail }
   | { type: 'title'; title: string }
   | { type: 'review'; observation: CollaborationReviewObservation }
   | { type: 'input_result'; observation: CollaborationInputObservation }
@@ -1831,6 +1836,10 @@ function estimateJsStringListBytes(values: readonly string[] | undefined): numbe
 
 export function estimateStagedOutcomePayloadBytes(kind: StagedMcpOutcomeKind): number {
   switch (kind.type) {
+    case 'code_trail': {
+      const encoded = JSON.stringify(kind.trail)
+      return Buffer.byteLength(encoded) + encoded.length * 2 + 64
+    }
     case 'title':
       return Buffer.byteLength(kind.title, 'utf8') + 32
     case 'review':

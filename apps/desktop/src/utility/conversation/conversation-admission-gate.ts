@@ -899,6 +899,7 @@ export class ConversationAdmissionGate {
           !this.core.conversations.forkOperation(session.id),
         roleCapability: capability,
         taskControls: !resumeParent && mainLead,
+        codeTrail: !resumeParent && mainLead,
         requireBlockingReadOnlyHook: readOnly && mainLead && capability === 'write',
         turnWriteAccess: readOnly ? 'read_only' : 'write',
         roleInstructions:

@@ -695,11 +695,67 @@ export async function acquireIsolatedGitNullFileLease(
 }
 
 /** Hardened, bounded Git subprocess returning raw bytes (safe for binary blobs and `-z` output). */
-export async function workspaceGitBuffer(
+export function workspaceGitBuffer(
   args: string[],
   cwd: string,
   signal: AbortSignal,
   options: WorkspaceGitBufferOptions = {},
+): Promise<WorkspaceGitBufferResult> {
+  return runWorkspaceGit(args, cwd, signal, options)
+}
+
+/** A fixed read-only command. Retain at most one incomplete UTF-8 path between stdout chunks. */
+export async function streamWorkspaceGitFiles(
+  cwd: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  onPath: (path: string) => boolean,
+): Promise<{ code: number; stopped: boolean }> {
+  const maxPathBytes = 4096 * 4
+  let pending: Buffer | undefined
+  let stopped = false
+  const consume = (chunk: Buffer): boolean => {
+    let start = 0
+    while (start < chunk.length) {
+      const nul = chunk.indexOf(0, start)
+      const part = chunk.subarray(start, nul < 0 ? chunk.length : nul)
+      if ((pending?.length ?? 0) + part.length > maxPathBytes) {
+        throw new WorkspaceGitCommandError(
+          'output_budget_exceeded',
+          'Git file path exceeds the workspace path budget.',
+        )
+      }
+      const record = pending ? Buffer.concat([pending, part]) : part
+      if (nul < 0) {
+        pending = Buffer.from(record)
+        break
+      }
+      pending = undefined
+      if (record.length && !onPath(record.toString('utf8'))) {
+        stopped = true
+        return false
+      }
+      start = nul + 1
+    }
+    return true
+  }
+  const result = await runWorkspaceGit(
+    ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+    cwd,
+    signal,
+    { priority: 'interactive', timeoutMs, allowedExitCodes: [0, 128] },
+    consume,
+  )
+  if (pending) throw new Error('Incomplete Git ls-files record.')
+  return { code: stopped ? 0 : result.code, stopped }
+}
+
+async function runWorkspaceGit(
+  args: string[],
+  cwd: string,
+  signal: AbortSignal,
+  options: WorkspaceGitBufferOptions,
+  consumeChunk?: (bytes: Buffer) => boolean,
 ): Promise<WorkspaceGitBufferResult> {
   const controller = new AbortController()
   const aborted = (): void => controller.abort(signal.reason)
@@ -781,6 +837,7 @@ export async function workspaceGitBuffer(
         })
     spawned = true
     let childStarted = false
+    let consumerStopped = false
     let stdoutBytes = 0
     let stderrBytes = 0
     const output: Buffer[] = []
@@ -908,6 +965,21 @@ export async function workspaceGitBuffer(
       })
       const boundedOutput = new Transform({
         transform(bytes: Buffer, _encoding, callback) {
+          if (consumeChunk) {
+            try {
+              if (!consumerStopped && !consumeChunk(bytes)) {
+                consumerStopped = true
+                // An exited child may still have buffered records. Drain without destroying its pipe.
+                if (child.exitCode === null && child.signalCode === null) terminate()
+              }
+            } catch (error) {
+              terminate()
+              callback(error instanceof Error ? error : new Error('Git stream consumer failed.'))
+              return
+            }
+            callback()
+            return
+          }
           stdoutBytes += bytes.length
           if (stdoutBytes > maxOutputBytes) {
             terminate()
@@ -949,7 +1021,7 @@ export async function workspaceGitBuffer(
         : options.allowNonZero
           ? code < 128
           : code === 0
-      if (!codeOk) {
+      if (!codeOk && !consumerStopped) {
         throw new WorkspaceGitCommandError(
           'nonzero_exit',
           stderr || `Git command exited with code ${code}.`,

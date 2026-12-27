@@ -50,6 +50,7 @@ import type { ConversationHistoryControls } from './useConversation'
 
 import { useI18n } from '../../i18n/LocaleProvider'
 import { AgentActivityList, LiveActivityBar, type MildLoopBreakerInline } from './AgentActivityList'
+import { CodeTrailCard } from './CodeTrailCard'
 import {
   CollaborationReview,
   type PlanTextSelection,
@@ -1809,6 +1810,17 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                 onOpenSession={onOpenSession}
               />
             </div>
+          ) : null}
+
+          {!isUser &&
+          !isSideChat &&
+          messageRun?.codeTrail &&
+          messageRun.codeTrail.segmentOrdinal === segmentOrdinal ? (
+            <CodeTrailCard
+              sessionId={message.sessionId}
+              runId={messageRun.id}
+              trail={messageRun.codeTrail}
+            />
           ) : null}
 
           {!suppressInlineActions ? (

@@ -1,0 +1,1288 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+
+import {
+  WORKSPACE_CHANGE_FILES,
+  type AnchoredComment,
+  type ConversationMessageRoute,
+  type Project,
+  type RpcResult,
+  type SessionDiffPage,
+  type WorkingTreeDiffPage,
+  type WorkspaceFileChange,
+  type WorkspaceHunkOverlapComment,
+  type WorkspaceHunkRejectInput,
+  type WorkspaceReviewDecision,
+} from '@pact/contracts'
+
+import type { OpenCodeReviewOptions } from '../components/code-review/CodeReviewEntryContext'
+
+import { useI18n } from '../i18n/LocaleProvider'
+
+export type CodeReviewScope = 'session' | 'uncommitted'
+export type CodeReviewDiffCompleteness = 'complete' | 'truncated' | 'unavailable'
+
+export interface CodeReviewNavigationEntry {
+  readonly path: string
+  readonly line?: number | undefined
+  readonly column?: number | undefined
+  readonly nonce: number
+}
+
+export interface PendingOverlapRejectState {
+  readonly request: WorkspaceHunkRejectInput
+  readonly commentsRevision: number
+  readonly comments: readonly WorkspaceHunkOverlapComment[]
+}
+
+export interface CodeReviewUnqueuedDraftCounts {
+  readonly total: number
+  readonly file: number
+  readonly chat: number
+}
+
+export interface CodeReviewWorkbenchState {
+  readonly open: boolean
+  readonly scope: CodeReviewScope
+  readonly scopeKey: string | undefined
+  readonly noBaselineFallback: boolean
+  readonly changedFiles: readonly WorkspaceFileChange[]
+  readonly lookedUpFilesByPath?: ReadonlyMap<string, WorkspaceFileChange> | undefined
+  readonly completeness?: CodeReviewDiffCompleteness | undefined
+  readonly unavailableReason?: string | undefined
+  readonly unqueuedDraftCounts?: CodeReviewUnqueuedDraftCounts | undefined
+  readonly totalChangedCount: number
+  readonly hasMoreChanged: boolean
+  readonly loadingMoreChanged: boolean
+  readonly loadMoreChangedError: string | undefined
+  readonly changedLoading: boolean
+  readonly changedError: string | undefined
+  readonly loadMoreChanged: () => Promise<void>
+  readonly advanceAfterAccept?: ((acceptedPath: string) => Promise<void>) | undefined
+  readonly decisionsByFile: ReadonlyMap<string, ReadonlyMap<string, WorkspaceReviewDecision>>
+  readonly reviewedFilePaths: ReadonlySet<string>
+  readonly activePath: string | undefined
+  readonly activeLocation:
+    | { lineStart: number; column?: number | undefined; nonce: number }
+    | undefined
+  readonly openPaths: readonly {
+    readonly path: string
+    readonly pinned: boolean
+    readonly transient?: boolean | undefined
+  }[]
+  readonly canGoBack: boolean
+  readonly canGoForward: boolean
+  readonly refreshNonce: number
+  readonly rejecting: boolean
+  readonly sendingFeedback: boolean
+  readonly pendingOverlapReject: PendingOverlapRejectState | undefined
+  readonly openWorkbench: (options?: OpenCodeReviewOptions) => void
+  readonly closeWorkbench: () => void
+  readonly setScope: (scope: CodeReviewScope) => void
+  readonly refresh: () => void
+  readonly openFile: (
+    path: string,
+    options?: {
+      readonly line?: number | undefined
+      readonly column?: number | undefined
+      readonly pin?: boolean | undefined
+      readonly transient?: boolean | undefined
+      readonly pushHistory?: boolean | undefined
+    },
+  ) => void
+  readonly pinTab: (path: string, pinned?: boolean) => void
+  readonly closeTab: (path: string) => void
+  readonly closeOtherTabs: (path: string) => void
+  readonly closeTabsToRight: (path: string) => void
+  readonly goBack: () => void
+  readonly goForward: () => void
+  readonly setHunkDecision: (input: {
+    filePath: string
+    hunkKeys: readonly string[]
+    decision: 'accepted' | 'rejected' | 'pending'
+    baseHash: string | null
+    modifiedHash: string | null
+  }) => Promise<boolean>
+  readonly rejectChange: (request: WorkspaceHunkRejectInput) => Promise<boolean>
+  readonly confirmOverlapReject: () => Promise<boolean>
+  readonly cancelOverlapReject: () => void
+  readonly sendReviewFeedback: (input: {
+    note: string
+    route?: ConversationMessageRoute | undefined
+  }) => Promise<boolean>
+}
+
+export interface UseCodeReviewWorkbenchOptions {
+  readonly sessionId: string | undefined
+  readonly projectId: string | undefined
+  readonly projectKind?: Project['kind'] | undefined
+  readonly worktreeId?: string | undefined
+  readonly workspaceChangeToken?: string | undefined
+  readonly enabled: boolean
+  readonly draftComments: readonly AnchoredComment[]
+  readonly commentsRevision: number
+  readonly onNotice: (message: string) => void
+  readonly onToast: (message: string) => void
+}
+
+const MAX_WORKBENCH_TABS = 8
+const MAX_HISTORY_ITEMS = 64
+const FOCUS_REFRESH_THROTTLE_MS = 1_500
+const EMPTY_CHANGED_FILES: readonly WorkspaceFileChange[] = []
+
+// Coalesce identical Page-1 diff reads triggered back-to-back by React <StrictMode> double-mount.
+const inFlightSessionDiffPage1 = new Map<string, Promise<RpcResult<SessionDiffPage> | undefined>>()
+const inFlightWorkingTreeDiffPage1 = new Map<
+  string,
+  Promise<RpcResult<WorkingTreeDiffPage> | undefined>
+>()
+
+function readSessionDiffPage1Coalesced(
+  key: string,
+  sessionId: string,
+  lookupPath?: string,
+): Promise<RpcResult<SessionDiffPage> | undefined> {
+  const existing = inFlightSessionDiffPage1.get(key)
+  if (existing) return existing
+  const promise = Promise.resolve(
+    window.pact.readSessionDiff?.({
+      sessionId,
+      target: 'working_tree',
+      ...(lookupPath ? { lookupPath } : {}),
+    }),
+  ).finally(() => {
+    if (inFlightSessionDiffPage1.get(key) === promise) {
+      inFlightSessionDiffPage1.delete(key)
+    }
+  })
+  inFlightSessionDiffPage1.set(key, promise)
+  return promise
+}
+
+function readWorkingTreeDiffPage1Coalesced(
+  key: string,
+  sessionId: string,
+  lookupPath?: string,
+): Promise<RpcResult<WorkingTreeDiffPage> | undefined> {
+  const existing = inFlightWorkingTreeDiffPage1.get(key)
+  if (existing) return existing
+  const promise = Promise.resolve(
+    window.pact.readWorkingTreeDiff?.({
+      sessionId,
+      ...(lookupPath ? { lookupPath } : {}),
+    }),
+  ).finally(() => {
+    if (inFlightWorkingTreeDiffPage1.get(key) === promise) {
+      inFlightWorkingTreeDiffPage1.delete(key)
+    }
+  })
+  inFlightWorkingTreeDiffPage1.set(key, promise)
+  return promise
+}
+
+function deriveCompleteness(
+  page:
+    | Pick<SessionDiffPage, 'completeness' | 'unavailableReason'>
+    | Pick<WorkingTreeDiffPage, 'completeness' | 'unavailableReason'>
+    | undefined,
+): CodeReviewDiffCompleteness {
+  if (page?.completeness) return page.completeness
+  if (page?.unavailableReason) {
+    return /exceeded 256|skipped >256/iu.test(page.unavailableReason) ? 'truncated' : 'unavailable'
+  }
+  return 'complete'
+}
+
+export function useCodeReviewWorkbench({
+  sessionId,
+  projectKind,
+  worktreeId,
+  workspaceChangeToken,
+  enabled,
+  draftComments,
+  commentsRevision,
+  onNotice,
+  onToast,
+}: UseCodeReviewWorkbenchOptions): CodeReviewWorkbenchState {
+  const { t } = useI18n()
+  const [openSessionId, setOpenSessionId] = useState<string | undefined>(undefined)
+  const [scope, setScopeState] = useState<CodeReviewScope>('session')
+  const [scopeKey, setScopeKey] = useState<string | undefined>(undefined)
+  const [noBaselineFallback, setNoBaselineFallback] = useState(false)
+  const [changedFiles, setChangedFiles] = useState<readonly WorkspaceFileChange[]>([])
+  const [lookedUpFilesByPath, setLookedUpFilesByPath] = useState<
+    ReadonlyMap<string, WorkspaceFileChange>
+  >(() => new Map())
+  const [completeness, setCompleteness] = useState<CodeReviewDiffCompleteness>('complete')
+  const [unavailableReason, setUnavailableReason] = useState<string | undefined>(undefined)
+  const [unqueuedDraftCountsState, setUnqueuedDraftCountsState] = useState<
+    | {
+        readonly sessionId: string
+        readonly commentsRevision: number
+        readonly counts: CodeReviewUnqueuedDraftCounts
+      }
+    | undefined
+  >(undefined)
+  const [totalChangedCount, setTotalChangedCount] = useState(0)
+  const [pagingState, setPagingState] = useState<{
+    readonly key: string
+    readonly nextPath: string | null
+    readonly snapshotId: string | undefined
+  }>({ key: '', nextPath: null, snapshotId: undefined })
+  const [loadMoreState, setLoadMoreState] = useState<{
+    readonly key: string
+    readonly loading: boolean
+    readonly error?: string | undefined
+  }>({ key: '', loading: false })
+  const [loadedState, setLoadedState] = useState<{
+    readonly key: string
+    readonly error?: string | undefined
+  }>({ key: '' })
+  const [decisions, setDecisions] = useState<readonly WorkspaceReviewDecision[]>([])
+  const [openTabs, setOpenTabs] = useState<
+    readonly {
+      readonly path: string
+      readonly pinned: boolean
+      readonly transient?: boolean | undefined
+    }[]
+  >([])
+  const [activePath, setActivePath] = useState<string | undefined>(undefined)
+  const [activeLocation, setActiveLocation] = useState<
+    { lineStart: number; column?: number | undefined; nonce: number } | undefined
+  >(undefined)
+  const [historyState, setHistoryState] = useState<{
+    readonly entries: readonly CodeReviewNavigationEntry[]
+    readonly index: number
+  }>({ entries: [], index: -1 })
+  const [refreshNonce, setRefreshNonce] = useState(0)
+  const [rejecting, setRejecting] = useState(false)
+  const [sendingFeedback, setSendingFeedback] = useState(false)
+  const [pendingOverlapReject, setPendingOverlapReject] = useState<
+    PendingOverlapRejectState | undefined
+  >(undefined)
+
+  const navNonceRef = useRef(0)
+  const loadEpochRef = useRef(0)
+  const draftCountsEpochRef = useRef(0)
+  const commentsRevisionRef = useRef(commentsRevision)
+  useEffect(() => {
+    commentsRevisionRef.current = commentsRevision
+  }, [commentsRevision])
+  const activeIdentityRef = useRef('')
+  const activePathRef = useRef<string | undefined>(undefined)
+  const fallbackRefreshNonceRef = useRef<number | null>(null)
+  const pendingInitialPathRef = useRef<
+    { path?: string | undefined; line?: number | undefined } | undefined
+  >(undefined)
+  const lastWorkspaceTokenRef = useRef<{ sessionId: string; token: string } | undefined>(undefined)
+  const lastFocusRefreshAtRef = useRef(0)
+  const rejectingRef = useRef(rejecting)
+  const sendingFeedbackRef = useRef(sendingFeedback)
+  useEffect(() => {
+    rejectingRef.current = rejecting
+  }, [rejecting])
+  useEffect(() => {
+    sendingFeedbackRef.current = sendingFeedback
+  }, [sendingFeedback])
+
+  const open = Boolean(enabled && sessionId && openSessionId === sessionId)
+  const isDirectoryProject = projectKind === 'directory'
+  const workspaceIdentity = `${sessionId ?? ''}:${worktreeId ?? ''}`
+  const loadKey = `${workspaceIdentity}:${scope}:${refreshNonce}`
+  const changedLoading = Boolean(
+    open && sessionId && !isDirectoryProject && loadedState.key !== loadKey,
+  )
+  const changedError = isDirectoryProject
+    ? undefined
+    : loadedState.key === loadKey
+      ? loadedState.error
+      : undefined
+  const loadingMoreChanged =
+    !isDirectoryProject && loadMoreState.key === loadKey && loadMoreState.loading
+  const loadMoreChangedError = isDirectoryProject
+    ? undefined
+    : loadMoreState.key === loadKey
+      ? loadMoreState.error
+      : undefined
+  const nextChangedPath =
+    !isDirectoryProject && pagingState.key === loadKey ? pagingState.nextPath : null
+  const activeSnapshotId =
+    !isDirectoryProject && pagingState.key === loadKey ? pagingState.snapshotId : undefined
+  const hasMoreChanged = Boolean(
+    nextChangedPath &&
+    changedFiles.length < WORKSPACE_CHANGE_FILES &&
+    !changedLoading &&
+    !changedError,
+  )
+
+  useEffect(() => {
+    activeIdentityRef.current = `${workspaceIdentity}:${scope}:${scopeKey ?? ''}`
+  }, [scope, scopeKey, workspaceIdentity])
+
+  useEffect(() => {
+    activePathRef.current = activePath
+  }, [activePath])
+
+  const openFile = useCallback(
+    (
+      path: string,
+      options?: {
+        readonly line?: number | undefined
+        readonly column?: number | undefined
+        readonly pin?: boolean | undefined
+        readonly transient?: boolean | undefined
+        readonly pushHistory?: boolean | undefined
+      },
+    ) => {
+      const normalized = path.replaceAll('\\', '/').replace(/^\.\//u, '')
+      if (!normalized) return
+      const pushHistory = options?.pushHistory !== false
+      const nonce = ++navNonceRef.current
+
+      setOpenTabs((prev) => {
+        const existingIdx = prev.findIndex((tab) => tab.path === normalized)
+        if (existingIdx >= 0) {
+          const existing = prev[existingIdx]!
+          const nextPinned = existing.pinned || Boolean(options?.pin)
+          const nextTransient = nextPinned
+            ? false
+            : options?.transient === false
+              ? false
+              : existing.transient
+          return prev.map((tab, idx) =>
+            idx === existingIdx
+              ? {
+                  ...tab,
+                  pinned: nextPinned,
+                  ...(nextTransient ? { transient: true } : { transient: undefined }),
+                }
+              : tab,
+          )
+        }
+        const fresh = {
+          path: normalized,
+          pinned: Boolean(options?.pin),
+          ...(options?.transient && !options?.pin ? { transient: true } : {}),
+        }
+        let next = [...prev]
+        if (fresh.transient) {
+          const transientIdx = next.findIndex((tab) => tab.transient && !tab.pinned)
+          if (transientIdx >= 0) {
+            next[transientIdx] = fresh
+            return next
+          }
+        }
+        next.push(fresh)
+        while (next.length > MAX_WORKBENCH_TABS) {
+          const transientEvictIdx = next.findIndex(
+            (tab) => tab.transient && !tab.pinned && tab.path !== normalized,
+          )
+          if (transientEvictIdx >= 0) {
+            next.splice(transientEvictIdx, 1)
+            continue
+          }
+          const evictIdx = next.findIndex((tab) => !tab.pinned && tab.path !== normalized)
+          if (evictIdx >= 0) {
+            next.splice(evictIdx, 1)
+          } else {
+            const fallbackIdx = next.findIndex((tab) => tab.path !== normalized)
+            if (fallbackIdx < 0) break
+            next.splice(fallbackIdx, 1)
+          }
+        }
+        return next
+      })
+
+      setActivePath(normalized)
+      if (options?.line !== undefined) {
+        setActiveLocation({ lineStart: options.line, column: options.column, nonce })
+      } else {
+        setActiveLocation(undefined)
+      }
+
+      if (pushHistory) {
+        setHistoryState((prev) => {
+          const sliced = prev.entries.slice(0, prev.index + 1)
+          const entry: CodeReviewNavigationEntry = {
+            path: normalized,
+            ...(options?.line !== undefined ? { line: options.line } : {}),
+            ...(options?.column !== undefined ? { column: options.column } : {}),
+            nonce,
+          }
+          const last = sliced.at(-1)
+          if (last && last.path === entry.path && last.line === entry.line) {
+            return { entries: sliced, index: sliced.length - 1 }
+          }
+          const combined = [...sliced, entry]
+          const trimmed =
+            combined.length > MAX_HISTORY_ITEMS
+              ? combined.slice(combined.length - MAX_HISTORY_ITEMS)
+              : combined
+          return { entries: trimmed, index: trimmed.length - 1 }
+        })
+      }
+    },
+    [],
+  )
+
+  const openWorkbench = useCallback(
+    (options?: OpenCodeReviewOptions) => {
+      if (!enabled || !sessionId) return
+      if (openSessionId !== sessionId) {
+        loadEpochRef.current += 1
+        setChangedFiles([])
+        setLookedUpFilesByPath(new Map())
+        setCompleteness('complete')
+        setUnavailableReason(undefined)
+        setUnqueuedDraftCountsState(undefined)
+        setTotalChangedCount(0)
+        setPagingState({ key: '', nextPath: null, snapshotId: undefined })
+        setLoadMoreState({ key: '', loading: false })
+        setDecisions([])
+        setOpenTabs([])
+        setActivePath(undefined)
+        setActiveLocation(undefined)
+        setHistoryState({ entries: [], index: -1 })
+        setPendingOverlapReject(undefined)
+        setScopeKey(undefined)
+        setNoBaselineFallback(false)
+        fallbackRefreshNonceRef.current = null
+        setScopeState(options?.initialScope ?? 'session')
+        setLoadedState({ key: '' })
+      } else if (options?.initialScope && options.initialScope !== scope) {
+        loadEpochRef.current += 1
+        setChangedFiles([])
+        setLookedUpFilesByPath(new Map())
+        setScopeKey(undefined)
+        setDecisions([])
+        setPagingState({ key: '', nextPath: null, snapshotId: undefined })
+        setScopeState(options.initialScope)
+      }
+      pendingInitialPathRef.current =
+        options?.initialPath !== undefined
+          ? { path: options.initialPath, line: options.initialLine }
+          : undefined
+      setOpenSessionId(sessionId)
+      setRefreshNonce((n) => n + 1)
+      if (options?.initialPath) {
+        openFile(options.initialPath, {
+          line: options.initialLine,
+          pin: false,
+          transient: false,
+        })
+      }
+    },
+    [enabled, openFile, openSessionId, scope, sessionId],
+  )
+
+  const closeWorkbench = useCallback(() => {
+    loadEpochRef.current += 1
+    navNonceRef.current += 1
+    setOpenSessionId(undefined)
+    setPendingOverlapReject(undefined)
+  }, [])
+
+  const setScope = useCallback(
+    (nextScope: CodeReviewScope) => {
+      if (nextScope === scope) return
+      loadEpochRef.current += 1
+      navNonceRef.current += 1
+      setScopeState(nextScope)
+      setScopeKey(undefined)
+      setChangedFiles([])
+      setLookedUpFilesByPath(new Map())
+      setTotalChangedCount(0)
+      setCompleteness('complete')
+      setUnavailableReason(undefined)
+      setDecisions([])
+      setPagingState({ key: '', nextPath: null, snapshotId: undefined })
+      setLoadMoreState({ key: '', loading: false })
+      setPendingOverlapReject(undefined)
+      if (nextScope === 'session') {
+        setNoBaselineFallback(false)
+        fallbackRefreshNonceRef.current = null
+      }
+      setRefreshNonce((n) => n + 1)
+    },
+    [scope],
+  )
+
+  const refresh = useCallback(() => {
+    setRefreshNonce((n) => n + 1)
+  }, [])
+
+  // Auto-refresh quietly when Pact internal session mutations (Agent runs, Undo, Checkpoint restore, Worktree) settle.
+  useEffect(() => {
+    if (!open || !enabled || !sessionId || workspaceChangeToken === undefined) {
+      lastWorkspaceTokenRef.current = undefined
+      return
+    }
+    const prev = lastWorkspaceTokenRef.current
+    lastWorkspaceTokenRef.current = { sessionId, token: workspaceChangeToken }
+    if (prev && prev.sessionId === sessionId && prev.token !== workspaceChangeToken) {
+      setRefreshNonce((n) => n + 1)
+    }
+  }, [enabled, open, sessionId, workspaceChangeToken])
+
+  // Auto-refresh quietly on window focus / visibility restore (1.5s throttle, zero polling / zero fs.watch)
+  // so edits made in external editors, terminals, or Git immediately appear when returning to Pact.
+  useEffect(() => {
+    if (!open || !enabled || !sessionId) return undefined
+    const triggerRefresh = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (rejectingRef.current || sendingFeedbackRef.current) return
+      const now = Date.now()
+      if (now - lastFocusRefreshAtRef.current < FOCUS_REFRESH_THROTTLE_MS) return
+      lastFocusRefreshAtRef.current = now
+      setRefreshNonce((n) => n + 1)
+    }
+    window.addEventListener('focus', triggerRefresh)
+    document.addEventListener('visibilitychange', triggerRefresh)
+    return () => {
+      lastFocusRefreshAtRef.current = 0
+      window.removeEventListener('focus', triggerRefresh)
+      document.removeEventListener('visibilitychange', triggerRefresh)
+    }
+  }, [enabled, open, sessionId])
+
+  // Load Page 1 of changed files + review decisions whenever open, sessionId, worktreeId, scope, or refreshNonce changes.
+  useEffect(() => {
+    if (!open || !enabled || !sessionId || isDirectoryProject) return undefined
+    const epoch = ++loadEpochRef.current
+    const currentLoadKey = loadKey
+    const requestedLookup = pendingInitialPathRef.current?.path ?? activePathRef.current
+
+    const load = async (): Promise<void> => {
+      try {
+        let collectedFiles: WorkspaceFileChange[] = []
+        let totalCount = 0
+        let nextCursor: string | null = null
+        let resolvedKey: string | undefined
+        let resolvedSnapshotId: string | undefined
+        let resolvedCompleteness: CodeReviewDiffCompleteness = 'complete'
+        let resolvedUnavailable: string | undefined
+        let resolvedLookedUp: WorkspaceFileChange | null | undefined
+
+        if (scope === 'session') {
+          const res = await readSessionDiffPage1Coalesced(
+            `session:${workspaceIdentity}:${refreshNonce}:${requestedLookup ?? ''}`,
+            sessionId,
+            requestedLookup,
+          )
+          if (epoch !== loadEpochRef.current) return
+          if (res && !res.ok) throw new Error(res.error.message)
+          if (res?.value.baselineCheckpointId) {
+            resolvedKey = `baseline:${res.value.baselineCheckpointId}`
+            collectedFiles = res.value.files
+            totalCount = res.value.fileCount
+            nextCursor = res.value.nextPath
+            resolvedSnapshotId = res.value.snapshotId
+            resolvedCompleteness = deriveCompleteness(res.value)
+            resolvedUnavailable = res.value.unavailableReason ?? undefined
+            resolvedLookedUp = res.value.lookedUpFile
+            setNoBaselineFallback(false)
+            fallbackRefreshNonceRef.current = null
+          } else {
+            fallbackRefreshNonceRef.current = refreshNonce
+            setNoBaselineFallback(true)
+            setScopeState('uncommitted')
+            return
+          }
+        } else {
+          const shouldReprobeBaseline =
+            fallbackRefreshNonceRef.current !== null &&
+            fallbackRefreshNonceRef.current !== refreshNonce
+          const [wtRes, baselineProbe] = await Promise.all([
+            readWorkingTreeDiffPage1Coalesced(
+              `uncommitted:${workspaceIdentity}:${refreshNonce}:${requestedLookup ?? ''}`,
+              sessionId,
+              requestedLookup,
+            ),
+            shouldReprobeBaseline
+              ? readSessionDiffPage1Coalesced(
+                  `probe:${workspaceIdentity}:${refreshNonce}`,
+                  sessionId,
+                )
+              : Promise.resolve(undefined),
+          ])
+          if (epoch !== loadEpochRef.current) return
+          if (wtRes && !wtRes.ok) throw new Error(wtRes.error.message)
+          if (baselineProbe?.ok && baselineProbe.value.baselineCheckpointId) {
+            setNoBaselineFallback(false)
+            fallbackRefreshNonceRef.current = null
+          }
+          resolvedKey = `uncommitted:${wtRes?.value.headCommitOid ?? 'unborn'}`
+          collectedFiles = wtRes?.value.files ?? []
+          totalCount = wtRes?.value.fileCount ?? collectedFiles.length
+          nextCursor = wtRes?.value.nextPath ?? null
+          resolvedSnapshotId = wtRes?.value.snapshotId
+          resolvedCompleteness = deriveCompleteness(wtRes?.value)
+          resolvedUnavailable = wtRes?.value.unavailableReason ?? undefined
+          resolvedLookedUp = wtRes?.value.lookedUpFile
+        }
+
+        if (epoch !== loadEpochRef.current) return
+        setScopeKey(resolvedKey)
+        setChangedFiles(collectedFiles)
+        setLookedUpFilesByPath(() => {
+          const next = new Map<string, WorkspaceFileChange>()
+          if (resolvedLookedUp) next.set(resolvedLookedUp.path, resolvedLookedUp)
+          return next
+        })
+        setCompleteness(resolvedCompleteness)
+        setUnavailableReason(resolvedUnavailable)
+        setTotalChangedCount(Math.max(totalCount, collectedFiles.length))
+        setPagingState({
+          key: currentLoadKey,
+          nextPath: nextCursor,
+          snapshotId: resolvedSnapshotId,
+        })
+        setLoadMoreState({ key: currentLoadKey, loading: false })
+
+        if (resolvedKey && window.pact.listCodeReviewDecisions) {
+          const requestedCommentsRev = commentsRevisionRef.current
+          const decRes = await window.pact.listCodeReviewDecisions({
+            sessionId,
+            scopeKey: resolvedKey,
+          })
+          if (epoch !== loadEpochRef.current) return
+          if (decRes.ok) {
+            setDecisions(decRes.value.decisions)
+            if (decRes.value.unqueuedDraftCounts) {
+              setUnqueuedDraftCountsState({
+                sessionId,
+                commentsRevision: requestedCommentsRev,
+                counts: decRes.value.unqueuedDraftCounts,
+              })
+            }
+          } else {
+            setDecisions([])
+          }
+        } else {
+          setDecisions([])
+        }
+
+        const initialTarget = pendingInitialPathRef.current
+        pendingInitialPathRef.current = undefined
+        if (!initialTarget?.path && collectedFiles.length > 0) {
+          setActivePath((current) => {
+            if (current) return current
+            const firstPath = collectedFiles[0]!.path
+            setOpenTabs((prev) =>
+              prev.some((tab) => tab.path === firstPath)
+                ? prev
+                : [...prev, { path: firstPath, pinned: false }],
+            )
+            setHistoryState({
+              entries: [{ path: firstPath, nonce: ++navNonceRef.current }],
+              index: 0,
+            })
+            return firstPath
+          })
+        }
+        if (epoch === loadEpochRef.current) {
+          setLoadedState({ key: currentLoadKey })
+        }
+      } catch (error) {
+        if (epoch !== loadEpochRef.current) return
+        setPagingState({ key: currentLoadKey, nextPath: null, snapshotId: undefined })
+        setLoadedState({
+          key: currentLoadKey,
+          error: error instanceof Error ? error.message : t('code_review.error.load_failed'),
+        })
+      }
+    }
+
+    void load()
+    return undefined
+  }, [
+    enabled,
+    isDirectoryProject,
+    loadKey,
+    open,
+    refreshNonce,
+    scope,
+    sessionId,
+    t,
+    workspaceIdentity,
+  ])
+
+  // Re-sync authoritative unqueued draft counts whenever commentsRevision advances while open (B6),
+  // including non-Git directory projects via a SQLite-only scope key without triggering any Git diff RPC.
+  const effectiveDraftCountsScopeKey = isDirectoryProject ? 'uncommitted:unborn' : scopeKey
+  useEffect(() => {
+    if (
+      !open ||
+      !enabled ||
+      !sessionId ||
+      !effectiveDraftCountsScopeKey ||
+      !window.pact.listCodeReviewDecisions
+    ) {
+      return undefined
+    }
+    const epoch = ++draftCountsEpochRef.current
+    const targetRev = commentsRevision
+    void (async () => {
+      try {
+        const res = await window.pact.listCodeReviewDecisions?.({
+          sessionId,
+          scopeKey: effectiveDraftCountsScopeKey,
+        })
+        if (epoch !== draftCountsEpochRef.current) return
+        if (res?.ok && res.value.unqueuedDraftCounts) {
+          setUnqueuedDraftCountsState({
+            sessionId,
+            commentsRevision: targetRev,
+            counts: res.value.unqueuedDraftCounts,
+          })
+        }
+      } catch {
+        // Ignore transient count sync failures; live draftComments remain available.
+      }
+    })()
+    return undefined
+  }, [commentsRevision, effectiveDraftCountsScopeKey, enabled, open, sessionId])
+
+  // On-demand single-path diff metadata lookup (B8): when opening an off-page file (e.g., #87 via Quick Open)
+  // while more changed pages exist or diff is truncated, look up its metadata from the live snapshot without loading all pages.
+  useEffect(() => {
+    if (!open || !enabled || !sessionId || !activePath || changedLoading) return undefined
+    if (changedFiles.some((f) => f.path === activePath)) return undefined
+    if (lookedUpFilesByPath.has(activePath)) return undefined
+    if (!activeSnapshotId && !hasMoreChanged && completeness !== 'truncated') return undefined
+
+    let cancelled = false
+    const targetPath = activePath
+    const snapId = activeSnapshotId
+    const fetchLookup = (useSnapId: string | undefined) =>
+      scope === 'uncommitted'
+        ? window.pact.readWorkingTreeDiff?.({
+            sessionId,
+            ...(useSnapId ? { snapshotId: useSnapId } : {}),
+            lookupPath: targetPath,
+          })
+        : window.pact.readSessionDiff?.({
+            sessionId,
+            target: 'working_tree',
+            ...(useSnapId ? { snapshotId: useSnapId } : {}),
+            lookupPath: targetPath,
+          })
+    void (async () => {
+      try {
+        let res = await fetchLookup(snapId)
+        // Expired snapshot CONFLICT -> retry once with fresh Page 1 + lookupPath so off-page changed files stay in Diff mode.
+        if (!cancelled && res && !res.ok && res.error.code === 'CONFLICT' && snapId) {
+          res = await fetchLookup(undefined)
+        }
+        if (cancelled || !res?.ok || !res.value.lookedUpFile) return
+        const found = res.value.lookedUpFile
+        setLookedUpFilesByPath((prev) => {
+          if (prev.get(found.path) === found) return prev
+          const next = new Map(prev)
+          next.set(found.path, found)
+          return next
+        })
+      } catch {
+        // Non-fatal; file falls back to normal project file view if snapshot unavailable.
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    activePath,
+    activeSnapshotId,
+    changedFiles,
+    changedLoading,
+    completeness,
+    enabled,
+    hasMoreChanged,
+    lookedUpFilesByPath,
+    open,
+    scope,
+    sessionId,
+  ])
+
+  const loadMoreChangedInternal = useCallback(async (): Promise<
+    readonly WorkspaceFileChange[] | undefined
+  > => {
+    if (
+      !open ||
+      !enabled ||
+      !sessionId ||
+      !nextChangedPath ||
+      loadingMoreChanged ||
+      changedFiles.length >= WORKSPACE_CHANGE_FILES
+    ) {
+      return undefined
+    }
+    const epoch = loadEpochRef.current
+    const currentLoadKey = loadKey
+    const cursor = nextChangedPath
+    const snapshotId = activeSnapshotId
+    setLoadMoreState({ key: currentLoadKey, loading: true })
+    try {
+      const res =
+        scope === 'uncommitted'
+          ? await window.pact.readWorkingTreeDiff?.({
+              sessionId,
+              afterPath: cursor,
+              ...(snapshotId ? { snapshotId } : {}),
+            })
+          : await window.pact.readSessionDiff?.({
+              sessionId,
+              target: 'working_tree',
+              afterPath: cursor,
+              ...(snapshotId ? { snapshotId } : {}),
+            })
+      if (epoch !== loadEpochRef.current) return undefined
+      if (!res) {
+        setLoadMoreState({ key: currentLoadKey, loading: false })
+        return undefined
+      }
+      if (!res.ok) {
+        if (res.error.code === 'CONFLICT' && snapshotId) {
+          // Snapshot expired or invalidated: transparently reload Page 1.
+          setLoadMoreState({ key: currentLoadKey, loading: false })
+          setRefreshNonce((n) => n + 1)
+          return undefined
+        }
+        setLoadMoreState({ key: currentLoadKey, loading: false, error: res.error.message })
+        return undefined
+      }
+      const existingPaths = new Set(changedFiles.map((item) => item.path))
+      const appended = res.value.files.filter((item) => !existingPaths.has(item.path))
+      setChangedFiles((prev) => {
+        const seen = new Set(prev.map((item) => item.path))
+        const fresh = res.value.files.filter((item) => !seen.has(item.path))
+        return [...prev, ...fresh]
+      })
+      setTotalChangedCount((prev) => Math.max(prev, res.value.fileCount))
+      setCompleteness(deriveCompleteness(res.value))
+      setUnavailableReason(res.value.unavailableReason ?? undefined)
+      setPagingState({
+        key: currentLoadKey,
+        nextPath: res.value.nextPath === cursor ? null : res.value.nextPath,
+        snapshotId: res.value.snapshotId ?? snapshotId,
+      })
+      setLoadMoreState({ key: currentLoadKey, loading: false })
+      return appended
+    } catch (error) {
+      if (epoch !== loadEpochRef.current) return undefined
+      setLoadMoreState({
+        key: currentLoadKey,
+        loading: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : scope === 'uncommitted'
+              ? t('changes.uncommitted.load_more_error')
+              : t('changes.session.load_more_error'),
+      })
+      return undefined
+    }
+  }, [
+    activeSnapshotId,
+    changedFiles,
+    enabled,
+    loadKey,
+    loadingMoreChanged,
+    nextChangedPath,
+    open,
+    scope,
+    sessionId,
+    t,
+  ])
+
+  const loadMoreChanged = useCallback(async (): Promise<void> => {
+    await loadMoreChangedInternal()
+  }, [loadMoreChangedInternal])
+
+  const decisionsByFile = useMemo(() => {
+    const map = new Map<string, Map<string, WorkspaceReviewDecision>>()
+    for (const item of decisions) {
+      let fileMap = map.get(item.filePath)
+      if (!fileMap) {
+        fileMap = new Map()
+        map.set(item.filePath, fileMap)
+      }
+      fileMap.set(item.hunkKey, item)
+    }
+    return map
+  }, [decisions])
+
+  const isFileReviewedByDecisions = useCallback(
+    (file: WorkspaceFileChange): boolean => {
+      const fileMap = decisionsByFile.get(file.path)
+      const fileMarker = fileMap?.get('__file__')
+      if (!fileMarker || fileMarker.decision !== 'accepted') return false
+      // Strict version match (B10): null never acts as a wildcard for recreated/changed files.
+      if (fileMarker.baseHash !== file.before.hash || fileMarker.modifiedHash !== file.after.hash) {
+        return false
+      }
+      if (fileMap) {
+        for (const entry of fileMap.values()) {
+          if (entry.hunkKey !== '__file__' && entry.decision === 'pending') return false
+        }
+      }
+      return true
+    },
+    [decisionsByFile],
+  )
+
+  const reviewedFilePaths = useMemo(() => {
+    const reviewed = new Set<string>()
+    const allKnown = [...changedFiles, ...lookedUpFilesByPath.values()]
+    for (const file of allKnown) {
+      if (isFileReviewedByDecisions(file)) {
+        reviewed.add(file.path)
+      }
+    }
+    return reviewed
+  }, [changedFiles, isFileReviewedByDecisions, lookedUpFilesByPath])
+
+  const advanceAfterAccept = useCallback(
+    async (acceptedPath: string): Promise<void> => {
+      const startNavNonce = navNonceRef.current
+      const startIdx = changedFiles.findIndex((file) => file.path === acceptedPath)
+      const isCandidate = (file: WorkspaceFileChange): boolean =>
+        file.path !== acceptedPath && !isFileReviewedByDecisions(file)
+
+      // 1. Sequential forward search from current index.
+      if (startIdx >= 0) {
+        for (let i = startIdx + 1; i < changedFiles.length; i += 1) {
+          const candidate = changedFiles[i]!
+          if (isCandidate(candidate)) {
+            openFile(candidate.path, { pin: false, transient: false })
+            return
+          }
+        }
+      }
+
+      // 2. If more pages exist, load the next page and select its first unreviewed file if user hasn't navigated away.
+      if (hasMoreChanged) {
+        const appended = await loadMoreChangedInternal()
+        if (navNonceRef.current !== startNavNonce) return
+        const nextFromNewPage = appended?.find(isCandidate)
+        if (nextFromNewPage) {
+          openFile(nextFromNewPage.path, { pin: false, transient: false })
+          return
+        }
+      }
+
+      // 3. Wrap around to any earlier unreviewed file before `startIdx`.
+      if (navNonceRef.current !== startNavNonce) return
+      const wrapCandidate = changedFiles.find(isCandidate)
+      if (wrapCandidate) {
+        openFile(wrapCandidate.path, { pin: false, transient: false })
+        return
+      }
+
+      // 4. Only claim all_reviewed when diff list is provably complete, loaded cleanly, and covers total count (B9).
+      if (
+        completeness === 'complete' &&
+        !hasMoreChanged &&
+        !changedError &&
+        changedFiles.length >= totalChangedCount
+      ) {
+        onToast(t('code_review.toast.all_reviewed'))
+      } else if (completeness === 'truncated') {
+        onToast(
+          t('code_review.toast.page_limit_reviewed', {
+            count: Math.max(totalChangedCount, changedFiles.length),
+          }),
+        )
+      }
+    },
+    [
+      changedError,
+      changedFiles,
+      completeness,
+      hasMoreChanged,
+      isFileReviewedByDecisions,
+      loadMoreChangedInternal,
+      onToast,
+      openFile,
+      t,
+      totalChangedCount,
+    ],
+  )
+
+  const pinTab = useCallback((path: string, pinned?: boolean) => {
+    setOpenTabs((prev) =>
+      prev.map((tab) => {
+        if (tab.path !== path) return tab
+        const nextPinned = pinned ?? !tab.pinned
+        return {
+          ...tab,
+          pinned: nextPinned,
+          ...(nextPinned ? { transient: undefined } : {}),
+        }
+      }),
+    )
+  }, [])
+
+  const closeTab = useCallback(
+    (path: string) => {
+      navNonceRef.current += 1
+      setPendingOverlapReject((prev) => (prev?.request.path === path ? undefined : prev))
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((tab) => tab.path === path)
+        if (idx < 0) return prev
+        const next = prev.filter((tab) => tab.path !== path)
+        if (activePath === path) {
+          const fallback = next[Math.min(idx, next.length - 1)]?.path
+          setActivePath(fallback)
+          setActiveLocation(undefined)
+        }
+        return next
+      })
+    },
+    [activePath],
+  )
+
+  const closeOtherTabs = useCallback((path: string) => {
+    navNonceRef.current += 1
+    setPendingOverlapReject((prev) => (prev?.request.path === path ? prev : undefined))
+    setOpenTabs((prev) => prev.filter((tab) => tab.path === path))
+    setActivePath(path)
+    setActiveLocation(undefined)
+  }, [])
+
+  const closeTabsToRight = useCallback(
+    (path: string) => {
+      navNonceRef.current += 1
+      setOpenTabs((prev) => {
+        const idx = prev.findIndex((tab) => tab.path === path)
+        if (idx < 0) return prev
+        const next = prev.slice(0, idx + 1)
+        if (activePath && !next.some((tab) => tab.path === activePath)) {
+          setActivePath(path)
+          setActiveLocation(undefined)
+        }
+        return next
+      })
+    },
+    [activePath],
+  )
+
+  const goBack = useCallback(() => {
+    if (historyState.index <= 0) return
+    const nextIdx = historyState.index - 1
+    const entry = historyState.entries[nextIdx]
+    if (!entry) return
+    setHistoryState((prev) => ({ ...prev, index: nextIdx }))
+    openFile(entry.path, {
+      line: entry.line,
+      column: entry.column,
+      pushHistory: false,
+    })
+  }, [historyState, openFile])
+
+  const goForward = useCallback(() => {
+    if (historyState.index < 0 || historyState.index >= historyState.entries.length - 1) return
+    const nextIdx = historyState.index + 1
+    const entry = historyState.entries[nextIdx]
+    if (!entry) return
+    setHistoryState((prev) => ({ ...prev, index: nextIdx }))
+    openFile(entry.path, {
+      line: entry.line,
+      column: entry.column,
+      pushHistory: false,
+    })
+  }, [historyState, openFile])
+
+  const setHunkDecision = useCallback(
+    async (input: {
+      filePath: string
+      hunkKeys: readonly string[]
+      decision: 'accepted' | 'rejected' | 'pending'
+      baseHash: string | null
+      modifiedHash: string | null
+    }): Promise<boolean> => {
+      if (!sessionId || !scopeKey || !window.pact.setCodeReviewDecision) return false
+      const identityAtStart = activeIdentityRef.current
+      const epochAtStart = loadEpochRef.current
+      const res = await window.pact.setCodeReviewDecision({
+        sessionId,
+        scopeKey,
+        filePath: input.filePath,
+        hunkKeys: [...input.hunkKeys],
+        decision: input.decision,
+        baseHash: input.baseHash,
+        modifiedHash: input.modifiedHash,
+      })
+      if (identityAtStart !== activeIdentityRef.current || epochAtStart !== loadEpochRef.current) {
+        return false
+      }
+      if (!res.ok) {
+        if (res.error.code === 'UNCERTAIN' && window.pact.listCodeReviewDecisions) {
+          // Delivery unknown: re-read authoritative persisted decisions without replaying write.
+          const reread = await window.pact
+            .listCodeReviewDecisions({ sessionId, scopeKey })
+            .catch(() => undefined)
+          if (
+            reread?.ok &&
+            identityAtStart === activeIdentityRef.current &&
+            epochAtStart === loadEpochRef.current
+          ) {
+            setDecisions(reread.value.decisions)
+          }
+        }
+        onNotice(res.error.message)
+        return false
+      }
+      setDecisions((prev) => [
+        ...prev.filter((item) => item.filePath !== input.filePath),
+        ...res.value.decisions,
+      ])
+      return true
+    },
+    [onNotice, scopeKey, sessionId],
+  )
+
+  const rejectChange = async (request: WorkspaceHunkRejectInput): Promise<boolean> => {
+    if (!window.pact.rejectWorkspaceHunk || rejecting) return false
+    const identityAtStart = activeIdentityRef.current
+    const epochAtStart = loadEpochRef.current
+    const navNonceAtStart = navNonceRef.current
+    setRejecting(true)
+    try {
+      const res = await window.pact.rejectWorkspaceHunk(request)
+      if (identityAtStart !== activeIdentityRef.current || epochAtStart !== loadEpochRef.current) {
+        return false
+      }
+      if (!res.ok) {
+        onNotice(res.error.message)
+        return false
+      }
+      if (res.value.status === 'confirm_comment_discard') {
+        // Only display overlap confirmation modal if the user is still viewing the same navigation target.
+        if (navNonceRef.current === navNonceAtStart) {
+          setPendingOverlapReject({
+            request,
+            commentsRevision: res.value.commentsRevision,
+            comments: res.value.overlappingComments,
+          })
+        }
+        return false
+      }
+      setPendingOverlapReject(undefined)
+      if (res.value.status === 'applied' && res.value.newLiveSha256 === null) {
+        setOpenTabs((prev) => {
+          const idx = prev.findIndex((tab) => tab.path === request.path)
+          if (idx < 0) return prev
+          const next = prev.filter((tab) => tab.path !== request.path)
+          if (navNonceRef.current === navNonceAtStart) {
+            setActivePath((current) =>
+              current === request.path ? next[Math.min(idx, next.length - 1)]?.path : current,
+            )
+          }
+          return next
+        })
+      }
+      setRefreshNonce((n) => n + 1)
+      return true
+    } finally {
+      setRejecting(false)
+    }
+  }
+
+  const confirmOverlapReject = async (): Promise<boolean> => {
+    if (!pendingOverlapReject) return false
+    const withDiscard: WorkspaceHunkRejectInput = {
+      ...pendingOverlapReject.request,
+      expectedCommentsRevision: pendingOverlapReject.commentsRevision,
+      discardOverlappingDraftCommentIds: pendingOverlapReject.comments.map((c) => c.id),
+    }
+    return await rejectChange(withDiscard)
+  }
+
+  const cancelOverlapReject = useCallback((): void => {
+    setPendingOverlapReject(undefined)
+  }, [])
+
+  const unqueuedDraftCounts =
+    unqueuedDraftCountsState &&
+    unqueuedDraftCountsState.sessionId === sessionId &&
+    unqueuedDraftCountsState.commentsRevision === commentsRevision
+      ? unqueuedDraftCountsState.counts
+      : undefined
+
+  const sendReviewFeedback = async (input: {
+    note: string
+    route?: ConversationMessageRoute | undefined
+  }): Promise<boolean> => {
+    if (!sessionId || sendingFeedback) return false
+    const trimmedNote = input.note.trim()
+    const totalDrafts = unqueuedDraftCounts?.total ?? draftComments.length
+    if (totalDrafts === 0 && trimmedNote.length === 0) return false
+    setSendingFeedback(true)
+    try {
+      const res = await window.pact.sendConversationMessage({
+        sessionId,
+        clientMessageId: crypto.randomUUID(),
+        content: trimmedNote,
+        ...(input.route ? { route: input.route } : {}),
+        commentIds: draftComments.map((c) => c.id),
+        expectedCommentsRevision: commentsRevision,
+        freezeDrafts: true,
+      })
+      if (!res.ok) {
+        onNotice(res.error.message)
+        return false
+      }
+      setUnqueuedDraftCountsState(undefined)
+      onToast(t('code_review.feedback.sent_toast'))
+      return true
+    } finally {
+      setSendingFeedback(false)
+    }
+  }
+
+  return {
+    open,
+    scope,
+    scopeKey: isDirectoryProject ? undefined : scopeKey,
+    noBaselineFallback: isDirectoryProject ? false : noBaselineFallback,
+    changedFiles: isDirectoryProject ? EMPTY_CHANGED_FILES : changedFiles,
+    lookedUpFilesByPath,
+    completeness: isDirectoryProject ? 'complete' : completeness,
+    unavailableReason: isDirectoryProject ? undefined : unavailableReason,
+    unqueuedDraftCounts,
+    totalChangedCount: isDirectoryProject ? 0 : Math.max(totalChangedCount, changedFiles.length),
+    hasMoreChanged,
+    loadingMoreChanged,
+    loadMoreChangedError,
+    changedLoading,
+    changedError,
+    loadMoreChanged,
+    advanceAfterAccept,
+    decisionsByFile,
+    reviewedFilePaths,
+    activePath,
+    activeLocation,
+    openPaths: openTabs,
+    canGoBack: historyState.index > 0,
+    canGoForward: historyState.index >= 0 && historyState.index < historyState.entries.length - 1,
+    refreshNonce,
+    rejecting,
+    sendingFeedback,
+    pendingOverlapReject,
+    openWorkbench,
+    closeWorkbench,
+    setScope,
+    refresh,
+    openFile,
+    pinTab,
+    closeTab,
+    closeOtherTabs,
+    closeTabsToRight,
+    goBack,
+    goForward,
+    setHunkDecision,
+    rejectChange,
+    confirmOverlapReject,
+    cancelOverlapReject,
+    sendReviewFeedback,
+  }
+}

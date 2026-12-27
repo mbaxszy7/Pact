@@ -5,9 +5,14 @@ import { constants as fsConstants } from 'node:fs'
 import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 
-import { gitOidSchema } from '@pact/contracts'
+import { gitOidSchema, WORKSPACE_FILE_BYTES } from '@pact/contracts'
 
-import { isPathInsideRoot, WorkspaceGitCommandError, workspaceGitBuffer } from './workspace-git'
+import {
+  type GitOperationPriority,
+  isPathInsideRoot,
+  WorkspaceGitCommandError,
+  workspaceGitBuffer,
+} from './workspace-git'
 
 export const METADATA_OUTPUT_BYTES = 4 * 1024 * 1024
 export const HASH_CONCURRENCY = 4
@@ -1361,6 +1366,7 @@ export async function batchCheckObjectSizes(
   oids: string[],
   signal: AbortSignal,
   objectEnv?: Record<string, string>,
+  priority: GitOperationPriority = 'interactive',
 ): Promise<Map<string, number>> {
   const sizes = new Map<string, number>()
   if (oids.length === 0) return sizes
@@ -1369,7 +1375,12 @@ export async function batchCheckObjectSizes(
     ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
     cwd,
     signal,
-    { ...(objectEnv ? { env: objectEnv } : {}), stdin, maxOutputBytes: METADATA_OUTPUT_BYTES },
+    {
+      ...(objectEnv ? { env: objectEnv } : {}),
+      stdin,
+      priority,
+      maxOutputBytes: METADATA_OUTPUT_BYTES,
+    },
   )
   for (const line of result.stdout.toString('utf8').split(/\r?\n/u)) {
     if (!line) continue
@@ -1383,7 +1394,9 @@ export async function batchCheckObjectSizes(
 
 export function isMissingGitObjectError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
-  return /not a valid object|bad object|invalid object|missing blob|could not read/iu.test(message)
+  return /not a tree object|not a valid object|bad object|invalid object|missing blob|could not read/iu.test(
+    message,
+  )
 }
 
 export function isEnoentOrEnotdir(error: unknown): boolean {
@@ -1397,4 +1410,137 @@ export function isEnoentOrEnotdir(error: unknown): boolean {
 
 export function gitModeToPosix(gitMode: string): number {
   return gitMode === '100755' ? 0o755 : gitMode === '100644' ? 0o644 : 0
+}
+
+export function isBinaryContent(bytes: Buffer): boolean {
+  if (bytes.includes(0)) return true
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    return false
+  } catch {
+    return true
+  }
+}
+
+export interface BlobDigest {
+  sha256: string
+  isBinary: boolean
+  bytes: number
+}
+
+const MAX_DIGEST_ENTRIES = 8192
+const MAX_DIGEST_BYTES = 2 * 1024 * 1024
+const DIGEST_TTL_MS = 30 * 60_000
+const BATCH_BLOB_BYTES = 3.5 * 1024 * 1024
+const blobDigestCache = new Map<string, BlobDigest & { expiresAt: number; cost: number }>()
+let digestCacheBytes = 0
+
+export function clearBlobDigestCache(): void {
+  blobDigestCache.clear()
+  digestCacheBytes = 0
+}
+
+function forgetDigest(key: string): void {
+  const cached = blobDigestCache.get(key)
+  if (!cached) return
+  digestCacheBytes -= cached.cost
+  blobDigestCache.delete(key)
+}
+
+function rememberDigest(oid: string, digest: BlobDigest): void {
+  const key = `${oid.length}:${oid}`
+  forgetDigest(key)
+  const cost = 144 + key.length + digest.sha256.length
+  while (blobDigestCache.size >= MAX_DIGEST_ENTRIES || digestCacheBytes + cost > MAX_DIGEST_BYTES) {
+    forgetDigest(blobDigestCache.keys().next().value!)
+  }
+  blobDigestCache.set(key, { ...digest, cost, expiresAt: performance.now() + DIGEST_TTL_MS })
+  digestCacheBytes += cost
+}
+
+function describeBlob(bytes: Buffer): BlobDigest {
+  return {
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    isBinary: isBinaryContent(bytes),
+    bytes: bytes.length,
+  }
+}
+
+export async function readBlobDigests(
+  cwd: string,
+  objectSizes: ReadonlyMap<string, number>,
+  signal: AbortSignal,
+  deps: {
+    readLargeBlob: (oid: string) => Promise<Buffer>
+    createMissingObjectError: () => Error
+  },
+  objectEnv?: Record<string, string>,
+): Promise<Map<string, BlobDigest>> {
+  const digests = new Map<string, BlobDigest>()
+  const batches: string[][] = []
+  let batch: string[] = []
+  let batchBytes = 0
+  const now = performance.now()
+  for (const [oid, size] of objectSizes) {
+    if (size > WORKSPACE_FILE_BYTES) continue
+    const key = `${oid.length}:${oid}`
+    const hit = blobDigestCache.get(key)
+    if (hit && hit.expiresAt > now && hit.bytes === size) {
+      blobDigestCache.delete(key)
+      blobDigestCache.set(key, hit)
+      digests.set(oid, hit)
+      continue
+    }
+    if (hit) forgetDigest(key)
+    if (size > BATCH_BLOB_BYTES) {
+      batches.push([oid])
+      continue
+    }
+    // 96 bytes covers even the SHA-256 header, decimal length and both line feeds.
+    if (batchBytes + size + 96 > METADATA_OUTPUT_BYTES) {
+      batches.push(batch)
+      batch = []
+      batchBytes = 0
+    }
+    batch.push(oid)
+    batchBytes += size + 96
+  }
+  if (batch.length) batches.push(batch)
+
+  await runBoundedPool(batches, 2, signal, async (oids) => {
+    const first = oids[0]!
+    if (objectSizes.get(first)! > BATCH_BLOB_BYTES) {
+      const bytes = await deps.readLargeBlob(first)
+      if (bytes.length !== objectSizes.get(first)) throw new Error('Unexpected Git blob size.')
+      digests.set(first, describeBlob(bytes))
+    } else {
+      const { stdout } = await workspaceGitBuffer(['cat-file', '--batch'], cwd, signal, {
+        ...(objectEnv ? { env: objectEnv } : {}),
+        stdin: `${oids.join('\n')}\n`,
+        maxOutputBytes: METADATA_OUTPUT_BYTES,
+        priority: 'background',
+      })
+      let offset = 0
+      for (const oid of oids) {
+        const size = objectSizes.get(oid)!
+        const header = Buffer.from(`${oid} blob ${size}\n`, 'ascii')
+        const start = offset + header.length
+        const end = start + size
+        if (!stdout.subarray(offset, start).equals(header) || stdout[end] !== 0x0a) {
+          if (
+            stdout.subarray(offset, offset + oid.length + 9).equals(Buffer.from(`${oid} missing\n`))
+          ) {
+            throw deps.createMissingObjectError()
+          }
+          throw new Error('Invalid Git cat-file batch record.')
+        }
+        digests.set(oid, describeBlob(stdout.subarray(start, end)))
+        offset = end + 1
+      }
+      if (offset !== stdout.length) throw new Error('Unexpected Git cat-file batch trailer.')
+    }
+    // Publish only complete, validated batches. Never retain a slice of the payload.
+    for (const oid of oids) rememberDigest(oid, digests.get(oid)!)
+  })
+  return digests
 }

@@ -205,13 +205,23 @@ function isSupersededByWorkspaceRestore(
       AND wro.status = 'completed'
       AND wro.session_id != ${sessionId}
       AND wro.updated_at > ${reviewCreatedAt}
-      AND EXISTS (
-        SELECT 1
-        FROM agent_event_journal aej
-        WHERE aej.session_id = wro.session_id
-          AND aej.event_type IN ('workspace.checkpoint_restored', 'workspace.round_undone')
-          AND CAST(json_extract(aej.payload, '$.appliedFileCount') AS INTEGER) > 0
-          AND aej.created_at > ${reviewCreatedAt}
+      AND (
+        EXISTS (
+          SELECT 1
+          FROM agent_event_journal aej
+          WHERE aej.session_id = wro.session_id
+            AND aej.event_type IN ('workspace.checkpoint_restored', 'workspace.round_undone')
+            AND CAST(json_extract(aej.payload, '$.appliedFileCount') AS INTEGER) > 0
+            AND aej.created_at > ${reviewCreatedAt}
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM agent_event_journal aej
+          WHERE aej.session_id = wro.session_id
+            AND aej.event_type = 'workspace.hunk_rejected'
+            AND CAST(json_extract(aej.payload, '$.appliedFileCount') AS INTEGER) > 0
+            AND aej.created_at > ${reviewCreatedAt}
+        )
       )
     ORDER BY wro.updated_at DESC
     LIMIT 1

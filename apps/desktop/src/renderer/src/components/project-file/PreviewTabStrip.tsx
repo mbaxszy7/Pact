@@ -18,6 +18,7 @@ import { useI18n } from '../../i18n/LocaleProvider'
 export interface PreviewWorkbenchStripProps {
   tabs: readonly PreviewTab[]
   activeTabId: string | undefined
+  leadingSlot?: React.ReactNode | undefined
   onSelectTab: (tabId: string) => void
   onPinTab: (tabId: string, pinned?: boolean) => void
   onCloseTab: (tabId: string) => void
@@ -89,6 +90,7 @@ function TabIcon({ tab }: { tab: PreviewTab }): React.JSX.Element {
 export function PreviewTabStrip({
   tabs,
   activeTabId,
+  leadingSlot,
   onSelectTab,
   onPinTab,
   onCloseTab,
@@ -132,7 +134,7 @@ export function PreviewTabStrip({
     }
   }, [contextMenu])
 
-  if (tabs.length === 0) return null
+  if (tabs.length === 0 && !leadingSlot) return null
 
   const contextTab = contextMenu ? tabs.find((tab) => tab.id === contextMenu.tabId) : undefined
   const contextTabIndex = contextTab ? tabs.findIndex((tab) => tab.id === contextTab.id) : -1
@@ -142,6 +144,7 @@ export function PreviewTabStrip({
       data-pact-preview-tab-strip
       className="relative flex h-9 shrink-0 items-center gap-1 border-b border-border bg-surface-muted/45 px-2"
     >
+      {leadingSlot}
       <div
         role="tablist"
         aria-label={t('file.preview.tabs_aria')}
@@ -186,7 +189,11 @@ export function PreviewTabStrip({
                 }}
               >
                 <TabIcon tab={tab} />
-                <span className="truncate font-medium">{tab.title}</span>
+                <span
+                  className={`truncate font-medium ${tab.transient && !tab.pinned ? 'italic' : ''}`}
+                >
+                  {tab.title}
+                </span>
                 {tab.dirtyOnDisk ? (
                   <span
                     data-pact-tab-dirty-dot
@@ -194,10 +201,11 @@ export function PreviewTabStrip({
                     className="size-1.5 shrink-0 rounded-full bg-status-info"
                   />
                 ) : tab.pinned ? (
-                  <span
-                    data-pact-tab-pinned-dot
+                  <Pin
+                    data-pact-tab-pinned-icon
                     aria-hidden="true"
-                    className="size-1.5 shrink-0 rounded-full bg-focus/75"
+                    className="size-2.5 shrink-0 text-tertiary"
+                    strokeWidth={1.75}
                   />
                 ) : null}
               </button>

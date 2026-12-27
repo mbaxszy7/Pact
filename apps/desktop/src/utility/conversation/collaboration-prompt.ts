@@ -544,6 +544,7 @@ export function collaborationToolAllowed(
   options: {
     readonly allowDelegateRole?: boolean | undefined
     readonly allowWorkflowInteraction?: boolean | undefined
+    readonly allowCodeTrail?: boolean | undefined
     readonly allowSessionControlRead?: boolean | undefined
     readonly allowSessionControlReadParent?: boolean | undefined
     readonly allowSessionControlCreateOrMessage?: boolean | undefined
@@ -566,6 +567,7 @@ export function collaborationToolAllowed(
     ...(options.allowSessionControlRead || options.allowSessionControlReadParent
       ? PACT_SKILL_READ_TOOL_NAMES
       : []),
+    ...(options.allowCodeTrail && ownServer === 'pact_lead' ? ['present_code_trail'] : []),
     ...(options.allowSessionControlRead ? SESSION_CONTROL_READ_TOOL_NAMES : []),
     ...(options.allowSessionControlReadParent ? SESSION_CONTROL_SIDE_CHAT_TOOL_NAMES : []),
     ...(options.allowSessionControlCreateOrMessage && ownServer === 'pact_lead'

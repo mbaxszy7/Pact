@@ -21,22 +21,29 @@ const previewComponent = z
     (value) => value !== '.' && value !== '..' && !value.includes('/') && !value.includes('\0'),
     'Invalid preview file-name component.',
   )
-export const directoryFileOperationInputSchema = z.strictObject({
-  operation: z.enum(['preview', 'imagePreview', 'imageInspect']),
-  rootPath: z.string().min(1).max(4096),
-  rootDevice: z.string().regex(/^\d{1,40}$/u),
-  rootInode: z.string().regex(/^\d{1,40}$/u),
-  directories: z.array(previewComponent).max(MAX_DIRECTORY_DEPTH),
-  name: previewComponent,
-  deadlineAt: z.number().int().positive(),
-  maxBytes: z.number().int().positive().max(PROJECT_IMAGE_STREAM_BYTES).optional(),
-  forbidSymlinks: z.boolean().optional(),
-  allowBinaryFallback: z.boolean().optional(),
-  fallbackToInspect: z.boolean().optional(),
-  externalTargetPath: z.string().min(1).max(4096).optional(),
-  blockedExternalRoots: z.array(z.string().min(1).max(4096)).max(16).optional(),
-  remoteRestricted: z.boolean().optional(),
-})
+export const directoryFileOperationInputSchema = z
+  .strictObject({
+    operation: z.enum(['preview', 'imagePreview', 'imageInspect', 'listDirectory']),
+    rootPath: z.string().min(1).max(4096),
+    rootDevice: z.string().regex(/^\d{1,40}$/u),
+    rootInode: z.string().regex(/^\d{1,40}$/u),
+    directories: z.array(previewComponent).max(MAX_DIRECTORY_DEPTH),
+    name: previewComponent.optional(),
+    deadlineAt: z.number().int().positive(),
+    maxBytes: z.number().int().positive().max(PROJECT_IMAGE_STREAM_BYTES).optional(),
+    forbidSymlinks: z.boolean().optional(),
+    allowBinaryFallback: z.boolean().optional(),
+    fallbackToInspect: z.boolean().optional(),
+    externalTargetPath: z.string().min(1).max(4096).optional(),
+    blockedExternalRoots: z.array(z.string().min(1).max(4096)).max(16).optional(),
+    remoteRestricted: z.boolean().optional(),
+    listDirectoryCursor: z.string().min(1).max(255).optional(),
+    listDirectoryLimit: z.number().int().min(1).max(500).optional(),
+  })
+  .refine((value) => value.operation === 'listDirectory' || value.name !== undefined, {
+    message: 'A target file name is required for file operations.',
+    path: ['name'],
+  })
 export type DirectoryFileOperationInput = z.infer<typeof directoryFileOperationInputSchema>
 
 export const directoryFileOperationResultSchema = z.discriminatedUnion('ok', [
@@ -104,6 +111,21 @@ export const directoryFileOperationResultSchema = z.discriminatedUnion('ok', [
         height: z.number().int().positive(),
         mtimeNs: z.string().regex(/^\d{1,40}$/u),
         ctimeNs: z.string().regex(/^\d{1,40}$/u),
+      })
+      .optional(),
+    directoryListing: z
+      .strictObject({
+        entries: z
+          .array(
+            z.strictObject({
+              name: z.string().min(1).max(255),
+              kind: z.enum(['directory', 'file']),
+              size: z.number().int().nonnegative().optional(),
+            }),
+          )
+          .max(500),
+        nextCursor: z.string().min(1).max(255).nullable(),
+        truncated: z.boolean(),
       })
       .optional(),
   }),

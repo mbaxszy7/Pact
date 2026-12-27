@@ -737,6 +737,23 @@ export class InteractionAndTitleCoordinator {
             : 'interactive_send',
         )
       if (checkDraftRecovery()) return this.core.nativeRecoveryRequired()
+      if (
+        input.mode === 'create' &&
+        input.anchor.type === 'file' &&
+        input.anchor.trail &&
+        !this.core.conversations.hasSessionCodeTrail(
+          input.sessionId,
+          input.anchor.trail.trailId,
+          input.anchor.trail.stepId,
+        )
+      )
+        return {
+          ok: false,
+          error: {
+            code: 'VALIDATION_ERROR',
+            message: 'The Code Trail or step does not belong to this Session.',
+          },
+        }
       if (input.mode === 'create') await this.validateCommentAnchor(input.sessionId, input.anchor)
       if (checkDraftRecovery()) return this.core.nativeRecoveryRequired()
       if (this.core.disposed) return this.core.shuttingDown()

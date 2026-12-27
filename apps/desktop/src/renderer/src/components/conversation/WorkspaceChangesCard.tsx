@@ -1,9 +1,10 @@
-import { ChevronDown, FileDiff, History, RotateCcw } from 'lucide-react'
+import { ChevronDown, Code2, FileDiff, History, RotateCcw } from 'lucide-react'
 import { useId, useState } from 'react'
 
 import type { WorkspaceChangeSet, WorkspaceFileChange } from '@pact/contracts'
 
 import { useI18n } from '../../i18n/LocaleProvider'
+import { useCodeReviewEntry } from '../code-review/CodeReviewEntryContext'
 import { ScrollArea } from '../ui/ScrollArea'
 
 export interface WorkspaceChangesList {
@@ -84,6 +85,7 @@ export function WorkspaceChangesCard({
   onOpenFile: (changeSetId: string, path: string) => void
 }): React.JSX.Element {
   const { t } = useI18n()
+  const codeReviewEntry = useCodeReviewEntry()
   const undoableCount = changeSet.undoableFileCount
   const canAttemptRoundUndoState =
     !isEarlierWorkspace &&
@@ -228,6 +230,23 @@ export function WorkspaceChangesCard({
           >
             {t('conversation.changes_card.view_changes')}
           </button>
+          {codeReviewEntry.canOpenCodeReview &&
+          (!codeReviewEntry.sessionId || codeReviewEntry.sessionId === changeSet.sessionId) ? (
+            <button
+              className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg bg-surface-inverse px-2.5 font-medium text-inverse hover:brightness-95 focus-visible:outline-2 focus-visible:outline-focus"
+              type="button"
+              data-pact-review-changes-btn
+              onClick={() =>
+                codeReviewEntry.openCodeReview({
+                  initialPath: files[0]?.path,
+                  initialScope: 'session',
+                })
+              }
+            >
+              <Code2 aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+              <span>{t('code_review.entry.review_changes')}</span>
+            </button>
+          ) : null}
         </div>
       </header>
       {files.length ? (

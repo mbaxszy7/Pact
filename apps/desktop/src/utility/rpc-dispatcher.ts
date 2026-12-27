@@ -976,6 +976,45 @@ export function dispatchUtilityRpcRequest(
         ),
       )
       return
+    case 'project-directory.list.request':
+      replyAsync('project-directory.list.response', request.requestId, () =>
+        projectFileReader.listDirectory(request.input),
+      )
+      return
+    case 'code-trail.read.request':
+      replySync('code-trail.read.response', request.requestId, () =>
+        conversation.readCodeTrail(request.input),
+      )
+      return
+    case 'code-review-decisions.list.request':
+      replySync('code-review-decisions.list.response', request.requestId, () =>
+        conversation.listCodeReviewDecisions(request.input),
+      )
+      return
+    case 'code-review-decisions.set.request':
+      replySync('code-review-decisions.set.response', request.requestId, () =>
+        conversation.setCodeReviewDecision(request.input),
+      )
+      return
+    case 'code-review-decisions.clear.request':
+      replySync('code-review-decisions.clear.response', request.requestId, () =>
+        conversation.clearCodeReviewDecisions(request.input),
+      )
+      return
+    case 'workspace-hunk.reject.request':
+      replyAsync('workspace-hunk.reject.response', request.requestId, async () => {
+        const result = await conversation.rejectWorkspaceHunk(request.input)
+        if (result.ok && result.value.status === 'applied') {
+          workspaceFileSearch?.invalidateAll()
+        }
+        return result
+      })
+      return
+    case 'workspace-symbol.definitions.request':
+      replyAsync('workspace-symbol.definitions.response', request.requestId, () =>
+        workspaceSearch.findSymbolDefinitions(request.input),
+      )
+      return
     case 'preferred-editor.get.request':
       replySync('preferred-editor.response', request.requestId, () => ({
         ok: true,

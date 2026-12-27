@@ -610,7 +610,7 @@ describe('Phase 0 Git worktree decoupling, locks, and driver hardening', () => {
       f.db.sessionRepository,
       f.db.projectCatalogRepository,
       async (input) => {
-        const fullPath = join(input.rootPath, ...input.directories, input.name)
+        const fullPath = join(input.rootPath, ...input.directories, input.name ?? '')
         const content = await readFile(fullPath, 'utf8')
         const info = await stat(fullPath)
         return {

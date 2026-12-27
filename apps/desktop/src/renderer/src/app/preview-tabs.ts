@@ -25,6 +25,7 @@ export interface PreviewTab {
   readonly title: string
   readonly subtitle: string
   readonly pinned: boolean
+  readonly transient?: boolean | undefined
   readonly lastAccessedAt: number
   readonly requestId?: number | undefined
   readonly loading: boolean
@@ -556,6 +557,7 @@ export interface OpenFilePreviewTabInput {
   readonly target: ProjectFileTarget
   readonly requestId: number
   readonly pin?: boolean | undefined
+  readonly transient?: boolean | undefined
   readonly sideChatBackId?: string | undefined
   readonly now?: number | undefined
 }
@@ -578,6 +580,8 @@ export function openFilePreviewTab(
   let nextTabs: PreviewTab[]
   if (existingIdx >= 0) {
     const prev = existingTabs[existingIdx]!
+    const nextPinned = prev.pinned || Boolean(input.pin)
+    const nextTransient = nextPinned ? false : input.transient === false ? false : prev.transient
     const updated: PreviewTab = {
       ...prev,
       target: input.target,
@@ -586,7 +590,8 @@ export function openFilePreviewTab(
       error: undefined,
       pendingRemoteReconnect: undefined,
       pendingRemoteHostKey: undefined,
-      pinned: prev.pinned || Boolean(input.pin),
+      pinned: nextPinned,
+      ...(nextTransient ? { transient: true } : { transient: undefined }),
       lastAccessedAt: now,
       dirtyOnDisk: false,
       ...(inferredMode !== undefined ? { viewMode: inferredMode } : {}),
@@ -601,6 +606,7 @@ export function openFilePreviewTab(
       title: baseNameOf(input.target.path),
       subtitle: input.target.path,
       pinned: Boolean(input.pin),
+      ...(input.transient && !input.pin ? { transient: true } : {}),
       lastAccessedAt: now,
       requestId: input.requestId,
       loading: true,
@@ -611,7 +617,14 @@ export function openFilePreviewTab(
       reloadNonce: 0,
       ...(input.sideChatBackId ? { sideChatBackId: input.sideChatBackId } : {}),
     }
-    nextTabs = evictOverflowTabs([...existingTabs, freshTab], tabId)
+    const transientReplaceIdx = freshTab.transient
+      ? existingTabs.findIndex((tab) => tab.transient && !tab.pinned)
+      : -1
+    const mergedTabs =
+      transientReplaceIdx >= 0
+        ? existingTabs.map((tab, idx) => (idx === transientReplaceIdx ? freshTab : tab))
+        : [...existingTabs, freshTab]
+    nextTabs = evictOverflowTabs(mergedTabs, tabId)
   }
 
   const nextState = pruneSessionMap({
@@ -821,8 +834,12 @@ export function pinPreviewTab(
   if (idx < 0) return state
   const current = tabs[idx]!
   const nextPinned = pinned ?? !current.pinned
-  if (nextPinned === current.pinned) return state
-  const nextTabs = replaceTabAt(tabs, idx, { ...current, pinned: nextPinned })
+  if (nextPinned === current.pinned && !(nextPinned && current.transient)) return state
+  const nextTabs = replaceTabAt(tabs, idx, {
+    ...current,
+    pinned: nextPinned,
+    ...(nextPinned ? { transient: undefined } : {}),
+  })
   return {
     ...state,
     tabsBySession: { ...state.tabsBySession, [sessionId]: nextTabs },

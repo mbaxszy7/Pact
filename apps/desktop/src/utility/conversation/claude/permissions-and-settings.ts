@@ -50,6 +50,7 @@ import type { TurnResourceScope } from '../turn-resource-scope'
 
 import { AgentActivityDetail } from '../agent-activity-detail'
 import { AgentExecutionError, PermissionModeRejectedError } from '../agent-execution-error'
+import { trailPortFor } from '../code-trail-mcp'
 import {
   CLAUDE_UNMANAGED_WORKTREE_DISALLOWED_TOOLS,
   CLAUDE_READ_ONLY_DISALLOWED_TOOLS,
@@ -1065,6 +1066,7 @@ const CLAUDE_LIVE_HANDOFF_TOOLS: ReadonlySet<string> = new Set([
   'ToolSearch',
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__delegate_role`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__read_collaboration_source`,
+  'mcp__pact_lead__present_code_trail',
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__list_active_tasks`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__list_task_results`,
   `mcp__${PACT_MCP_SERVER_NAMES.lead}__read_task_result`,
@@ -1485,6 +1487,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   readonly hasWorkflow: boolean
   readonly hasSourceReader: boolean
   readonly delegateRoleAllowed: boolean
+  readonly codeTrailToolName?: string | undefined
   readonly taskControlToolNames?: readonly string[] | undefined
   readonly skillProposalToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
@@ -1519,6 +1522,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
     !input.hasWorkflow &&
     !input.hasSourceReader &&
     !input.delegateRoleAllowed &&
+    !input.codeTrailToolName &&
     !input.taskControlToolNames?.length &&
     !input.sessionControlReadAllowed &&
     !input.sessionControlReadParentAllowed &&
@@ -1532,6 +1536,7 @@ export function buildClaudeAllowedToolsOption<TMcpServer>(input: {
   }
   return {
     allowedTools: [
+      ...(input.codeTrailToolName ? [input.codeTrailToolName] : []),
       ...(input.taskControlToolNames ?? []),
       ...(input.requestSessionTitle && input.subagentDepth === 0 ? [input.titleToolName] : []),
       ...(input.nativeReview ? [input.reviewToolName] : []),
@@ -1794,6 +1799,7 @@ export interface ClaudeTurnPolicy {
   readonly effectivePermissionMode: SessionPermissionMode | undefined
   readonly mcpServerName: PactMcpServerName
   readonly delegateRoleAllowed: boolean
+  readonly codeTrailToolName?: string | undefined
   readonly taskControlToolNames?: readonly string[] | undefined
   readonly skillProposalToolNames?: readonly string[] | undefined
   readonly sessionControlReadAllowed: boolean
@@ -1977,6 +1983,10 @@ export function resolveClaudeTurnPolicy(
     retentionToolName: `mcp__${mcpServerName}__retain_current_plan`,
     publishPlanToolName: `mcp__${mcpServerName}__publish_plan`,
     delegateRoleToolName: `mcp__${mcpServerName}__delegate_role`,
+    codeTrailToolName:
+      isLeadServer && !nativeReview && !nativeInputResult && trailPortFor(input)
+        ? 'mcp__pact_lead__present_code_trail'
+        : undefined,
     taskControlToolNames:
       isLeadServer &&
       (!input.runPurpose || input.runPurpose === 'ordinary') &&

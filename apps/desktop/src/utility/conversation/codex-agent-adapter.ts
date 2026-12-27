@@ -881,6 +881,7 @@ export class CodexAgentAdapter implements AgentAdapter {
         mcpServerName: PACT_MCP_SERVER_NAMES.lead,
         sideChat: false,
         taskControls: !!turn.taskControls,
+        codeTrail: Boolean(turn.codeTrail),
         // Ordinary Main Lead can inspect, create/message and organize sessions.
         sessionControlMask: codexSessionControlMask(
           { canCreateOrMessage: true, canOrganize: true },

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -26,7 +26,7 @@ afterEach(async () => {
 })
 
 async function createTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix))
+  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)))
   cleanupDirs.push(dir)
   return dir
 }
@@ -336,4 +336,129 @@ describe('WorkspaceFileSearch', () => {
       fileSearch.dispose()
     }
   })
+
+  it('R05: streams >2 MiB git ls-files -z without readdir BFS fallback and fences invalidation across in-flight enumeration', async () => {
+    const repoDir = await createTempDir('pact-file-search-large-git-')
+    await execFileAsync('git', ['init', '-b', 'main'], { cwd: repoDir })
+
+    // Build a Git index with 22,600 long paths (~2.3 MiB of NUL-delimited ls-files output) via git update-index --index-info
+    // (pure index write takes <300ms without writing 22,600 files to disk!).
+    await writeFile(join(repoDir, 'seed.txt'), 'ok\n', 'utf8')
+    const seedOid = (
+      await execFileAsync('git', ['hash-object', '-w', 'seed.txt'], { cwd: repoDir })
+    ).stdout.trim()
+
+    const indexLines: string[] = []
+    for (let i = 0; i < 22_599; i += 1) {
+      const bucket = String(Math.floor(i / 500)).padStart(2, '0')
+      const num = String(i).padStart(5, '0')
+      indexLines.push(
+        `100644 ${seedOid}\tpackages/monorepo-workspace-module-${bucket}/src/components/feature-directory-${bucket}/component-item-${num}.ts`,
+      )
+    }
+    indexLines.push(`100644 ${seedOid}\tz_tail/payments/invoice/tail-target-handler.ts`)
+    const { spawnSync } = await import('node:child_process')
+    const upd = spawnSync('git', ['update-index', '--index-info'], {
+      cwd: repoDir,
+      input: `${indexLines.join('\n')}\n`,
+      encoding: 'utf8',
+    })
+    expect(upd.status).toBe(0)
+
+    const fileSearch = new WorkspaceFileSearch()
+    try {
+      const quickOpenRes = await fileSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: repoDir,
+        query: 'payments/invoice/tail-target',
+        signal: new AbortController().signal,
+      })
+      expect(quickOpenRes.hits.map((h) => h.filePath)).toContain(
+        'z_tail/payments/invoice/tail-target-handler.ts',
+      )
+
+      const mentionRes = await fileSearch.searchFilesForMention({
+        effectiveCwd: repoDir,
+        query: 'tail-target-handler',
+        limit: 10,
+        signal: new AbortController().signal,
+      })
+      expect(mentionRes.hits.map((h) => h.path)).toContain(
+        'z_tail/payments/invoice/tail-target-handler.ts',
+      )
+    } finally {
+      fileSearch.dispose()
+    }
+
+    // Also verify cacheGeneration fence: invalidating while enumerateRoot is in flight prevents stale cache write.
+    let resolveFirst: ((value: WorkspaceFileListingResult) => void) | undefined
+    let callCount = 0
+    const fencedSearch = new WorkspaceFileSearch({
+      enumerateRoot: async () => {
+        callCount += 1
+        if (callCount === 1) {
+          return new Promise<WorkspaceFileListingResult>((resolve) => {
+            resolveFirst = resolve
+          })
+        }
+        return {
+          paths: ['src/fresh.ts'],
+          bytes: 'src/fresh.ts'.length,
+          truncated: false,
+          isGit: true,
+        }
+      },
+    })
+    try {
+      const p1 = fencedSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: repoDir,
+        query: 'fresh',
+        signal: new AbortController().signal,
+      })
+      fencedSearch.invalidateRoot(repoDir)
+      resolveFirst!({
+        paths: ['src/stale.ts'],
+        bytes: 'src/stale.ts'.length,
+        truncated: false,
+        isGit: true,
+      })
+      await p1
+      const p2 = await fencedSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: repoDir,
+        query: 'fresh',
+        signal: new AbortController().signal,
+      })
+      expect(callCount).toBe(2)
+      expect(p2.hits.map((h) => h.filePath)).toEqual(['src/fresh.ts'])
+    } finally {
+      fencedSearch.dispose()
+    }
+
+    // Round 2 regression: >252-character relative path produces bounded <=256-char hit id.
+    const longPath = `${'a/'.repeat(130)}deep-target.ts`
+    expect(longPath.length).toBeGreaterThan(256)
+    const longSearch = new WorkspaceFileSearch({
+      enumerateRoot: async () => ({
+        paths: [longPath],
+        bytes: longPath.length,
+        truncated: false,
+        isGit: true,
+      }),
+    })
+    try {
+      const longRes = await longSearch.searchFiles({
+        projectId: '00000000-0000-4000-8000-000000000001',
+        effectiveCwd: repoDir,
+        query: 'deep-target',
+        signal: new AbortController().signal,
+      })
+      expect(longRes.hits).toHaveLength(1)
+      expect(longRes.hits[0]!.id.length).toBeLessThanOrEqual(256)
+      expect(longRes.hits[0]!.filePath).toBe(longPath)
+    } finally {
+      longSearch.dispose()
+    }
+  }, 20_000)
 })

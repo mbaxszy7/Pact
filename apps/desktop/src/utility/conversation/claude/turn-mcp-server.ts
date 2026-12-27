@@ -9,7 +9,7 @@ import type {
   PactMcpServerName,
 } from '@pact/contracts'
 
-import { taskInputSchemas } from '@pact/contracts'
+import { presentCodeTrailToolInputSchema, taskInputSchemas } from '@pact/contracts'
 import {
   COLLABORATION_PLAN_CHUNK_BYTES,
   COLLABORATION_PUBLISHED_PLAN_MAX_BYTES,
@@ -46,6 +46,7 @@ import {
 
 import type { NativePermissionWait } from '../native-permission-wait'
 
+import { codeTrailTool, trailPortFor, trailReceipt } from '../code-trail-mcp'
 import {
   collaborationInputResultDescription,
   collaborationInputResultReceiptText,
@@ -176,6 +177,11 @@ function extractClaudeToolSignal(extra: unknown): AbortSignal | undefined {
   const rawSignal = Reflect.get(extra, 'signal')
   return rawSignal instanceof AbortSignal ? rawSignal : undefined
 }
+
+const trailFailure = (text: string) => ({
+  isError: true,
+  content: [{ type: 'text' as const, text }],
+})
 
 function delegationToolResult(payload: Record<string, unknown>, isError: boolean) {
   return {
@@ -337,6 +343,36 @@ export function createClaudeTurnMcpServer(params: ClaudeTurnMcpServerParams) {
         ? LEAD_DELEGATION_MCP_INSTRUCTION
         : 'Complete the current user request directly.'),
     tools: [
+      ...(isMainLeadRoot && trailPortFor(input) && consumeAdmittedSessionControlCall
+        ? [
+            tool(
+              codeTrailTool.name,
+              codeTrailTool.description,
+              presentCodeTrailToolInputSchema.shape,
+              async (raw, extra) => {
+                const port = trailPortFor(currentInput())
+                if (!port || isRetired())
+                  return trailFailure('Code Trail requires the active Lead turn.')
+                const callId = consumeAdmittedSessionControlCall(
+                  extractClaudeToolUseId(extra),
+                  codeTrailTool.name,
+                  raw,
+                )
+                if (!callId)
+                  return trailFailure('Code Trail was not admitted by the current Claude turn.')
+                const signal = mergeSessionControlSignal(extra)
+                const staged = await port.stage(callId, raw, signal)
+                if (!staged.ok) return trailFailure(staged.error)
+                if (isRetired() || signal?.aborted || trailPortFor(currentInput()) !== port) {
+                  port.settle(callId, false, staged.token)
+                  return trailFailure('Code Trail cancelled.')
+                }
+                return { content: [{ type: 'text' as const, text: trailReceipt }] }
+              },
+              { annotations: codeTrailTool.annotations, alwaysLoad: true },
+            ),
+          ]
+        : []),
       ...(!workflow && !authorization && taskControlFor(input) && consumeAdmittedSessionControlCall
         ? taskToolCatalog.map(({ name, description, annotations }) =>
             tool(

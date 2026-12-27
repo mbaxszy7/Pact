@@ -130,6 +130,7 @@ export interface PactTurnMcpOptions {
   readonly validateDelegation?: RunWorkflowSink['validateDelegation'] | undefined
   readonly enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
   readonly compactRoster?: string | undefined
+  readonly codeTrail?: import('@pact/agent-runtime').RunCodeTrailPort | undefined
   readonly taskControl?: import('@pact/agent-runtime').RunTaskControlPort | undefined
   readonly sessionControl?: RunSessionControlPort | undefined
   readonly requireNativeTurnRoot?: boolean | undefined
@@ -145,6 +146,7 @@ interface PactTurnState {
   readonly validateDelegation?: RunWorkflowSink['validateDelegation'] | undefined
   readonly enqueueDelegation?: RunWorkflowSink['enqueueDelegation'] | undefined
   readonly compactRoster?: string | undefined
+  readonly codeTrail?: import('@pact/agent-runtime').RunCodeTrailPort | undefined
   readonly taskControl?: import('@pact/agent-runtime').RunTaskControlPort | undefined
   readonly sessionControl?: RunSessionControlPort | undefined
   readonly requireNativeTurnRoot: boolean
@@ -174,24 +176,12 @@ interface PactTurnState {
     | undefined
 }
 
-interface ResolvedPeerEndpoint {
-  readonly tier: PactMcpServerName
-  readonly sideChat: boolean
-}
-
+import { codeTrailTool, trailReceipt } from './code-trail-mcp'
 import { createSideChatParentReadPort } from './collaboration-prompt'
+import { PactPeerEndpoints, type ResolvedPeerEndpoint } from './pact-peer-endpoints'
 
 export class PactPeerToolServer {
-  private readonly tokens = {
-    lead: randomUUID().replaceAll('-', ''),
-    leadSideChat: randomUUID().replaceAll('-', ''),
-    specialistReview: randomUUID().replaceAll('-', ''),
-    specialistReviewSideChat: randomUUID().replaceAll('-', ''),
-    specialistDirect: randomUUID().replaceAll('-', ''),
-    specialistDirectSideChat: randomUUID().replaceAll('-', ''),
-    specialistSource: randomUUID().replaceAll('-', ''),
-    specialistSourceSideChat: randomUUID().replaceAll('-', ''),
-  } as const
+  private readonly endpoints = new PactPeerEndpoints()
   readonly capabilityReceipt = randomUUID()
   private http: HttpServer | undefined
   private activeRequests = 0
@@ -550,6 +540,8 @@ export class PactPeerToolServer {
         isMainLeadRoot && !collaboration && !authorization && turnOptions?.requireNativeTurnRoot
           ? turnOptions.taskControl
           : undefined,
+      codeTrail:
+        isMainLeadRoot && turnOptions?.requireNativeTurnRoot ? turnOptions.codeTrail : undefined,
       sessionControl: scopedSessionControl,
       requireNativeTurnRoot: Boolean(turnOptions?.requireNativeTurnRoot),
       stagedDelegationBytes: 0,
@@ -677,8 +669,21 @@ export class PactPeerToolServer {
     }
   }
 
+  settleCodeTrail(
+    receipt: string,
+    callId: string,
+    token: string | undefined,
+    success: boolean,
+  ): void {
+    const turn = this.turn
+    if (turn?.receipt !== receipt) return
+    if (success && (!token?.trim() || !turn.nativeRoot?.current())) return
+    turn.codeTrail?.settle(callId.trim() || receipt, success, token)
+  }
+
   endTurn(receipt: string): void {
     if (this.turn?.receipt !== receipt) return
+    this.turn.codeTrail?.abortTurn()
     for (const controller of this.activeHttpRequests.values()) {
       controller.abort()
     }
@@ -841,68 +846,6 @@ export class PactPeerToolServer {
     return { ok: true, progressToken: rawProgressToken }
   }
 
-  private endpointUrl(serverTier?: PactMcpServerName, sideChat = false): string {
-    const origin = this.origin!
-    if (!serverTier) return `${origin}/${this.tokens.lead}`
-    if (serverTier === PACT_MCP_SERVER_NAMES.lead) {
-      return `${origin}/${sideChat ? this.tokens.leadSideChat : this.tokens.lead}/${serverTier}`
-    }
-    if (serverTier === PACT_MCP_SERVER_NAMES.specialistReview) {
-      return `${origin}/${sideChat ? this.tokens.specialistReviewSideChat : this.tokens.specialistReview}/${serverTier}`
-    }
-    if (serverTier === PACT_MCP_SERVER_NAMES.specialistDirect) {
-      return `${origin}/${sideChat ? this.tokens.specialistDirectSideChat : this.tokens.specialistDirect}/${serverTier}`
-    }
-    return `${origin}/${sideChat ? this.tokens.specialistSourceSideChat : this.tokens.specialistSource}/${serverTier}`
-  }
-
-  private resolveEndpoint(
-    url: string | undefined,
-    boundTurn: string | undefined,
-  ): ResolvedPeerEndpoint | undefined {
-    if (!url) return undefined
-    if (url === `/${this.tokens.lead}/${PACT_MCP_SERVER_NAMES.lead}`) {
-      return { tier: PACT_MCP_SERVER_NAMES.lead, sideChat: false }
-    }
-    if (url === `/${this.tokens.leadSideChat}/${PACT_MCP_SERVER_NAMES.lead}`) {
-      return { tier: PACT_MCP_SERVER_NAMES.lead, sideChat: true }
-    }
-    if (url === `/${this.tokens.specialistReview}/${PACT_MCP_SERVER_NAMES.specialistReview}`) {
-      return { tier: PACT_MCP_SERVER_NAMES.specialistReview, sideChat: false }
-    }
-    if (
-      url === `/${this.tokens.specialistReviewSideChat}/${PACT_MCP_SERVER_NAMES.specialistReview}`
-    ) {
-      return { tier: PACT_MCP_SERVER_NAMES.specialistReview, sideChat: true }
-    }
-    if (url === `/${this.tokens.specialistDirect}/${PACT_MCP_SERVER_NAMES.specialistDirect}`) {
-      return { tier: PACT_MCP_SERVER_NAMES.specialistDirect, sideChat: false }
-    }
-    if (
-      url === `/${this.tokens.specialistDirectSideChat}/${PACT_MCP_SERVER_NAMES.specialistDirect}`
-    ) {
-      return { tier: PACT_MCP_SERVER_NAMES.specialistDirect, sideChat: true }
-    }
-    if (url === `/${this.tokens.specialistSource}/${PACT_MCP_SERVER_NAMES.specialistSource}`) {
-      return { tier: PACT_MCP_SERVER_NAMES.specialistSource, sideChat: false }
-    }
-    if (
-      url === `/${this.tokens.specialistSourceSideChat}/${PACT_MCP_SERVER_NAMES.specialistSource}`
-    ) {
-      return { tier: PACT_MCP_SERVER_NAMES.specialistSource, sideChat: true }
-    }
-    if (
-      url === `/${this.tokens.lead}` ||
-      (boundTurn !== undefined && url === `/${this.tokens.lead}/${boundTurn}`)
-    ) {
-      return {
-        tier: PACT_MCP_SERVER_NAMES.lead,
-        sideChat: false,
-      }
-    }
-    return undefined
-  }
-
   private codexNativeRootMatches(request: JsonRpcRequest, turn: PactTurnState): boolean {
     const meta =
       request.params && typeof request.params === 'object'
@@ -930,13 +873,13 @@ export class PactPeerToolServer {
   ): Promise<string> {
     const sideChat = options?.sideChat === true
     if (this.origin) {
-      return this.endpointUrl(serverTier, sideChat)
+      return this.endpoints.endpointUrl(this.origin, serverTier, sideChat)
     }
     this.http = createServer((request, response) => {
       const entryTurn = this.turn
       const entrySource = this.sourceGrant
       const boundTurn = entryTurn?.receipt
-      const endpoint = this.resolveEndpoint(request.url, boundTurn)
+      const endpoint = this.endpoints.resolveEndpoint(request.url, boundTurn)
       if (!endpoint) {
         response.writeHead(404).end()
         return
@@ -1163,7 +1106,7 @@ export class PactPeerToolServer {
     const address = this.http.address()
     if (!address || typeof address === 'string') throw new Error('Pact peer Tool did not bind.')
     this.origin = `http://127.0.0.1:${address.port}`
-    return this.endpointUrl(serverTier, sideChat)
+    return this.endpoints.endpointUrl(this.origin, serverTier, sideChat)
   }
 
   async dispose(): Promise<void> {
@@ -1319,6 +1262,9 @@ export class PactPeerToolServer {
           openWorldHint: false,
         }
         const allTools = [
+          ...(isMainLeadEndpoint && turn?.codeTrail && !this.agyRoot
+            ? [{ ...codeTrailTool, agyEnabled: false }]
+            : []),
           ...(isMainLeadEndpoint
             ? [
                 {
@@ -1593,6 +1539,49 @@ export class PactPeerToolServer {
             result: {
               content: [{ type: 'text', text: agyAuth.error }],
               isError: true,
+            },
+          }
+        }
+        if (name === codeTrailTool.name) {
+          const error = (text: string) => ({
+            jsonrpc: '2.0',
+            id: request.id,
+            result: { isError: true, content: [{ type: 'text', text }] },
+          })
+          if (
+            !isMainLeadEndpoint ||
+            !turn?.codeTrail ||
+            turn !== this.turn ||
+            !this.codexNativeRootMatches(request, turn)
+          )
+            return error('Code Trail requires the current Codex Lead root.')
+          const meta =
+            request.params && typeof request.params === 'object'
+              ? Reflect.get(request.params, '_meta')
+              : undefined
+          const rawId =
+            meta && typeof meta === 'object'
+              ? (Reflect.get(meta, 'toolCallId') ?? Reflect.get(meta, 'callId'))
+              : undefined
+          const callId = typeof rawId === 'string' && rawId.trim() ? rawId.trim() : turn.receipt
+          const staged = await turn.codeTrail.stage(callId, args, requestSignal)
+          if (!staged.ok) return error(staged.error)
+          if (
+            turn !== this.turn ||
+            requestSignal?.aborted ||
+            !this.codexNativeRootMatches(request, turn)
+          ) {
+            turn.codeTrail.settle(callId, false, staged.token)
+            return error('Code Trail cancelled.')
+          }
+          return {
+            jsonrpc: '2.0',
+            id: request.id,
+            result: {
+              content: [{ type: 'text', text: trailReceipt }],
+              structuredContent: {
+                pactCodeTrail: { receipt: this.capabilityReceipt, stageToken: staged.token },
+              },
             },
           }
         }

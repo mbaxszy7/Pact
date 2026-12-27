@@ -51,6 +51,7 @@ export interface ClaudeSessionReuseSignature {
   readonly cwd: string
   readonly nativeSessionId: string
   readonly configHash: string
+  readonly codeTrail?: boolean
   readonly taskControls?: boolean
   readonly enterWorktree?: boolean
   readonly exitWorktree?: boolean
@@ -83,6 +84,7 @@ export function decideClaudeSessionTransition(
     current.cwd !== target.cwd ||
     current.nativeSessionId !== target.nativeSessionId ||
     current.configHash !== target.configHash ||
+    (target.codeTrail && !current.codeTrail) ||
     (target.taskControls && !current.taskControls) ||
     (target.enterWorktree && !current.enterWorktree) ||
     (target.exitWorktree && !current.exitWorktree) ||
@@ -434,6 +436,7 @@ export class ClaudeLiveSession {
     nativeId: string,
     chrome: boolean,
     taskControls = Boolean(policy.taskControlToolNames?.length),
+    codeTrail = Boolean(policy.codeTrailToolName),
   ): ClaudeSessionReuseSignature | undefined {
     if (!policy.persistentEligible || (!this.startupWriteCapable && !policy.effectiveReadOnly))
       return undefined
@@ -479,6 +482,7 @@ export class ClaudeLiveSession {
       const roleSignature = {
         ...buildClaudeSessionReuseSignature(roleCandidate, rolePolicy, nativeId, chrome),
         taskControls,
+        codeTrail,
       }
       if (decideClaudeSessionTransition(this.signature, roleSignature, false).type === 'reuse') {
         return roleSignature
@@ -487,6 +491,7 @@ export class ClaudeLiveSession {
     const signature = {
       ...buildClaudeSessionReuseSignature(input, policy, nativeId, chrome),
       taskControls,
+      codeTrail,
     }
     return decideClaudeSessionTransition(this.signature, signature, false).type === 'reuse'
       ? signature
@@ -547,6 +552,7 @@ export class ClaudeLiveSession {
         target.nativeSessionId,
         effectiveChrome,
         target.taskControls,
+        target.codeTrail,
       )
     ) {
       return 'unavailable'
@@ -750,6 +756,7 @@ export function buildClaudeSessionReuseSignature(
     // A synthesis can reuse an ordinary Query. Its current owner still has to
     // authorize each call. Never reuse a Query missing newly required tools.
     taskControls: Boolean(policy.taskControlToolNames?.length),
+    codeTrail: Boolean(policy.codeTrailToolName),
     enterWorktree: Boolean(policy.sessionControlEnterWorktreeAllowed),
     exitWorktree: Boolean(policy.sessionControlExitWorktreeAllowed),
     configHash: computeClaudeSessionConfigHash({
@@ -763,6 +770,7 @@ export function buildClaudeSessionReuseSignature(
       policy: {
         ...policy,
         taskControlToolNames: undefined,
+        codeTrailToolName: undefined,
         sessionControlEnterWorktreeAllowed: undefined,
         sessionControlExitWorktreeAllowed: undefined,
       },
@@ -1061,6 +1069,7 @@ export async function acquireClaudeLiveSession(params: {
           // Updating the model does not replace the Query's startup tool catalog.
           persistentSignature = {
             ...candidateSignature,
+            codeTrail: Boolean(existing.signature.codeTrail),
             enterWorktree: Boolean(existing.signature.enterWorktree),
             exitWorktree: Boolean(existing.signature.exitWorktree),
           }

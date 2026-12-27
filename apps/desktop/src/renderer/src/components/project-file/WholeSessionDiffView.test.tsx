@@ -18,6 +18,7 @@ import type {
   ProjectDiffViewerHandle,
 } from './ProjectCodeViewer'
 
+import { CodeReviewEntryContext } from '../code-review/CodeReviewEntryContext'
 import { WorkspaceChangesPanel, type WorkspaceChangesPanelState } from './WorkspaceChangesPanel'
 
 const viewerMockState = vi.hoisted(() => ({
@@ -201,6 +202,13 @@ function makeSessionDiffFixture() {
 
 type ReadSessionDiffFn = NonNullable<DesktopBridge['readSessionDiff']>
 type ReadSessionDiffFileFn = NonNullable<DesktopBridge['readSessionDiffFile']>
+
+function wrapEntry(
+  value: React.ComponentProps<typeof CodeReviewEntryContext.Provider>['value'],
+  children: React.ReactNode,
+): React.JSX.Element {
+  return <CodeReviewEntryContext.Provider value={value}>{children}</CodeReviewEntryContext.Provider>
+}
 
 describe('WholeSessionDiffView & WorkspaceChangesPanel Route A guards (High #4, Medium #5/#8, Low #9)', () => {
   it('supports roving tabIndex, arrow key scope switching, ignoreWhitespace count sync, and changesNavigationToken reset (Medium #5, Low #9)', async () => {
@@ -784,5 +792,121 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh uncommitted changes' }))
     await waitFor(() => expect(readWorkingTreeDiff).toHaveBeenCalledTimes(3))
+  })
+
+  it('R12: isolates Whole-session vs Uncommitted active path when jumping to Code Lens and hides Lens button in side-chat preview', async () => {
+    const f = makeSessionDiffFixture()
+    const openCodeReview =
+      vi.fn<
+        NonNullable<
+          Parameters<typeof CodeReviewEntryContext.Provider>[0]['value']['openCodeReview']
+        >
+      >()
+    const entryValue = { canOpenCodeReview: true, openCodeReview }
+    const uncommittedFiles = [makeFileChange('src/uncommitted-only.ts')]
+
+    vi.stubGlobal('pact', {
+      readSessionDiff: vi.fn<ReadSessionDiffFn>(async () => ({ ok: true, value: f.page() })),
+      readSessionDiffFile: vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, `${input.side}-ws`),
+      })),
+      readWorkingTreeDiff: vi.fn<ReadWorkingTreeDiffFn>(async () => ({
+        ok: true,
+        value: {
+          sessionId: f.sessionId,
+          gitSupported: true,
+          branchName: 'main',
+          headCommitOid: 'e'.repeat(40),
+          fileCount: uncommittedFiles.length,
+          additions: 5,
+          deletions: 2,
+          files: uncommittedFiles,
+          nextPath: null,
+          unavailableReason: null,
+        },
+      })),
+      readWorkingTreeDiffFile: vi.fn<ReadWorkingTreeDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, `${input.side}-wt`),
+      })),
+      readWorkspaceChangeFile: vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      })),
+      readWorkspaceChanges: vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+        ok: true,
+        value: {
+          changeSet: {
+            id: f.changeSetId,
+            runId: crypto.randomUUID(),
+            sessionId: f.sessionId,
+            projectId: crypto.randomUUID(),
+            agentId: 'claude',
+            state: 'ready',
+            revision: 1,
+            fileCount: 2,
+            undoableFileCount: 2,
+            additions: 10,
+            deletions: 4,
+            countsAvailable: true,
+            undoUnavailableReason: null,
+            createdAt: '2026-11-30T00:00:00.000Z',
+            finalizedAt: '2026-11-30T00:00:05.000Z',
+          },
+          files: f.files,
+          nextPath: null,
+        },
+      })),
+    })
+
+    const { container, rerender } = render(
+      wrapEntry(
+        entryValue,
+        <WorkspaceChangesPanel
+          state={f.state}
+          canShowUncommitted
+          expanded={false}
+          onClose={() => undefined}
+          onExpandedChange={() => undefined}
+        />,
+      ),
+    )
+
+    // Switch to Whole session tab -> active path is src/a.ts
+    fireEvent.click(screen.getByRole('tab', { name: /Whole session/u }))
+    await screen.findByText('before-ws → after-ws')
+    const lensBtn = container.querySelector<HTMLButtonElement>('[data-pact-open-code-review-btn]')
+    expect(lensBtn).not.toBeNull()
+    fireEvent.click(lensBtn!)
+    expect(openCodeReview).toHaveBeenLastCalledWith({
+      initialScope: 'session',
+      initialPath: 'src/a.ts',
+    })
+
+    // Switch to Uncommitted tab -> must NOT leak src/a.ts from Whole session; uses src/uncommitted-only.ts
+    fireEvent.click(screen.getByRole('tab', { name: /Uncommitted/u }))
+    await screen.findByText('before-wt → after-wt')
+    fireEvent.click(container.querySelector<HTMLButtonElement>('[data-pact-open-code-review-btn]')!)
+    expect(openCodeReview).toHaveBeenLastCalledWith({
+      initialScope: 'uncommitted',
+      initialPath: 'src/uncommitted-only.ts',
+    })
+
+    // Side-chat preview hides the Lens jump button completely
+    rerender(
+      wrapEntry(
+        entryValue,
+        <WorkspaceChangesPanel
+          state={f.state}
+          canShowUncommitted
+          isSideChatPreview
+          expanded={false}
+          onClose={() => undefined}
+          onExpandedChange={() => undefined}
+        />,
+      ),
+    )
+    expect(container.querySelector('[data-pact-open-code-review-btn]')).toBeNull()
   })
 })

@@ -157,7 +157,7 @@ export const workspaceRestoreOps = sqliteTable(
     changeSetId: text('change_set_id').references(() => workspaceChangeSets.id, {
       onDelete: 'set null',
     }),
-    kind: text('kind', { enum: ['undo', 'checkpoint_restore'] }).notNull(),
+    kind: text('kind', { enum: ['undo', 'checkpoint_restore', 'hunk_reject'] }).notNull(),
     status: text('status', { enum: ['applying', 'recovery_required', 'completed'] })
       .notNull()
       .default('applying'),
@@ -182,5 +182,27 @@ export const workspaceRestoreOps = sqliteTable(
       .on(table.root, table.updatedAt)
       .where(sql`${table.status} = 'completed'`),
     index('workspace_restore_ops_status_idx').on(table.status),
+  ],
+)
+
+export const workspaceReviewDecisions = sqliteTable(
+  'workspace_review_decisions',
+  {
+    sessionId: text('session_id')
+      .notNull()
+      .references(() => sessions.id, { onDelete: 'cascade' }),
+    scopeKey: text('scope_key').notNull(),
+    filePath: text('file_path').notNull(),
+    hunkKey: text('hunk_key').notNull(),
+    decision: text('decision', { enum: ['accepted', 'rejected', 'pending'] }).notNull(),
+    baseHash: text('base_hash'),
+    modifiedHash: text('modified_hash'),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.sessionId, table.scopeKey, table.filePath, table.hunkKey],
+    }),
+    index('workspace_review_decisions_session_scope_idx').on(table.sessionId, table.scopeKey),
   ],
 )

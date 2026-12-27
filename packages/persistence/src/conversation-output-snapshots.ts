@@ -9,6 +9,7 @@ import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import {
   agentRunActivities,
+  agentRuns,
   conversationBodyInputs,
   conversationBodyParts,
   conversationMessages,
@@ -603,6 +604,19 @@ export function freezeOutputAtSteer(
       )
       .run()
     movedActivities = result.changes > 0
+    database
+      .update(agentRuns)
+      .set({
+        codeTrailJson: sql`json_set(${agentRuns.codeTrailJson}, '$.segmentOrdinal', ${nextOrdinal})`,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(agentRuns.id, run.id),
+          sql`CASE WHEN json_valid(${agentRuns.codeTrailJson}) THEN json_extract(${agentRuns.codeTrailJson}, '$.segmentOrdinal') END = ${nextOrdinal - 1}`,
+        ),
+      )
+      .run()
   }
   database
     .insert(conversationOutputSnapshots)

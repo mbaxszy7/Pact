@@ -75,7 +75,11 @@ function isSessionControlWriteMcpTool(toolName: string): boolean {
 }
 
 function isStrictArgsRequiredMcpTool(toolName: string): boolean {
-  return toolName === 'delegate_role' || SESSION_CONTROL_WRITE_MCP_TOOLS.has(toolName)
+  return (
+    toolName === 'present_code_trail' ||
+    toolName === 'delegate_role' ||
+    SESSION_CONTROL_WRITE_MCP_TOOLS.has(toolName)
+  )
 }
 
 /**
@@ -1875,6 +1879,11 @@ export class McpCallCorrelator {
         ...(kind.type === 'delegate_role' ? { delegationStageReason: 'capacity' as const } : {}),
       }
     }
+    if (
+      kind.type === 'code_trail' &&
+      [...this.stagedOutcomes.values()].some((entry) => entry.kind.type === 'code_trail')
+    )
+      return { ok: false, error: 'A Code Trail is already pending.' }
     if (kind.type === 'title' && this.isTitleSlotTaken) {
       return { ok: false, error: 'A session title was already submitted in this turn.' }
     }
@@ -2159,7 +2168,7 @@ export class McpCallCorrelator {
     }
 
     if (
-      staged.kind.type === 'delegate_role' &&
+      (staged.kind.type === 'delegate_role' || staged.kind.type === 'code_trail') &&
       (!effectiveFp ||
         effectiveFp.keyDigests.size === 0 ||
         compareArgsFingerprints(effectiveFp, staged.httpFingerprint) === 'mismatch')
@@ -2188,6 +2197,8 @@ export class McpCallCorrelator {
         this.titleConfirmed = true
         promoted = kind
       }
+    } else if (kind.type === 'code_trail') {
+      promoted = info.toolName === 'present_code_trail' ? kind : undefined
     } else if (kind.type === 'review') {
       promoted = info.toolName === 'submit_review' ? kind : undefined
     } else if (kind.type === 'input_result') {

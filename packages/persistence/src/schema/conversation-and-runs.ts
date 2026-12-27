@@ -221,6 +221,7 @@ export const agentRuns = sqliteTable(
     leadHandoffState: text('lead_handoff_state', {
       enum: ['pending', 'handed_off', 'dismissed', 'superseded'],
     }),
+    codeTrailJson: text('code_trail_json'),
     workspaceChangesJson: text('workspace_changes_json'),
     progressStepsJson: text('progress_steps_json'),
     inputTokens: integer('input_tokens'),
@@ -235,6 +236,9 @@ export const agentRuns = sqliteTable(
     workspaceGeneration: integer('workspace_generation').notNull().default(0),
   },
   (table) => [
+    index('agent_runs_code_trail_idx')
+      .on(table.sessionId, sql`json_extract(${table.codeTrailJson}, '$.trailId')`)
+      .where(sql`${table.codeTrailJson} IS NOT NULL AND json_valid(${table.codeTrailJson})`),
     uniqueIndex('agent_runs_one_active_exclusive_per_session')
       .on(table.sessionId)
       .where(
@@ -497,6 +501,15 @@ export const anchoredComments = sqliteTable(
       table.sentWithMessageId,
       table.position,
     ),
+    index('anchored_comments_code_trail_idx')
+      .on(
+        table.sessionId,
+        sql`json_extract(${table.anchorJson}, '$.trail.trailId')`,
+        table.position,
+      )
+      .where(
+        sql`${table.sentWithMessageId} IS NOT NULL AND json_extract(${table.anchorJson}, '$.trail.trailId') IS NOT NULL`,
+      ),
     index('anchored_comments_message_source_idx')
       .on(table.sessionId, sql`json_extract(${table.anchorJson}, '$.messageId')`)
       .where(sql`json_extract(${table.anchorJson}, '$.type') = 'message'`),
@@ -670,6 +683,9 @@ export const agentEventJournal = sqliteTable(
       .where(
         sql`${table.eventType} IN ('workspace.checkpoint_restored', 'workspace.round_undone')`,
       ),
+    index('agent_event_journal_hunk_reject_sync_idx')
+      .on(table.sessionId, table.sequence)
+      .where(sql`${table.eventType} = 'workspace.hunk_rejected'`),
   ],
 )
 

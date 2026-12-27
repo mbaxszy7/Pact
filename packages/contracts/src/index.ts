@@ -19,6 +19,8 @@ export * from './native-fork.js'
 export * from './agy-storage.js'
 export * from './diagnostics.js'
 export * from './workspace-changes.js'
+export * from './code-review-workbench.js'
+export * from './code-trail.js'
 export * from './session-worktrees.js'
 export * from './directory-file-operations.js'
 export {

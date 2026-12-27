@@ -1,4 +1,12 @@
 import type {
+  CodeReviewDecisionsClearInput,
+  CodeReviewDecisionsClearResult,
+  ReadCodeTrailInput,
+  ReadCodeTrailResult,
+  CodeReviewDecisionsListInput,
+  CodeReviewDecisionsListResult,
+  CodeReviewDecisionSetInput,
+  CodeReviewDecisionSetResult,
   CollaborationActionInput,
   CommentDraftRemoveInput,
   CommentDraftSaveInput,
@@ -78,6 +86,8 @@ import type {
   WorkspaceChangesPage,
   WorkspaceChangesReadInput,
   WorkspaceChangesUndoInput,
+  WorkspaceHunkRejectInput,
+  WorkspaceHunkRejectResult,
 } from '@pact/contracts'
 import type {
   ListUniversalSkillsInput,
@@ -124,6 +134,7 @@ import type { PactSkillStorage } from './pact-skills/catalog'
 import { ConversationAdmissionGate } from './conversation-admission-gate'
 import { ConversationRuntimeCore } from './conversation-runtime-core'
 import { ArchiveAndQuitCoordinator } from './coordinators/archive-and-quit-coordinator'
+import { CodeReviewCoordinator } from './coordinators/code-review-coordinator'
 import { CollaborationAndHandoffCoordinator } from './coordinators/collaboration-and-handoff-coordinator'
 import { ForkCoordinator } from './coordinators/fork-coordinator'
 import { InteractionAndTitleCoordinator } from './coordinators/interaction-and-title-coordinator'
@@ -155,6 +166,7 @@ export class Conversation {
   private readonly collaboration: CollaborationAndHandoffCoordinator
   private readonly delegations: RoleDelegationCoordinator
   private readonly sideChats: SideChatCoordinator
+  private readonly codeReview: CodeReviewCoordinator
 
   constructor(
     conversations: ConversationRepository,
@@ -199,6 +211,7 @@ export class Conversation {
     this.collaboration = new CollaborationAndHandoffCoordinator(this.core)
     this.delegations = new RoleDelegationCoordinator(this.core)
     this.sideChats = new SideChatCoordinator(this.core)
+    this.codeReview = new CodeReviewCoordinator(this.core)
 
     this.core.bindCoordinators({
       gate: this.gate,
@@ -357,6 +370,7 @@ export class Conversation {
 
   hasActiveSessionWork(sessionId: string): boolean {
     return (
+      this.core.workspaceChanges?.hasActiveSessionWrite(sessionId) ||
       this.core.collaborationActions.has(sessionId) ||
       this.core.interactions.pendingNativeInteractions(sessionId).length > 0 ||
       this.core.triage.hasActive(sessionId) ||
@@ -531,6 +545,32 @@ export class Conversation {
     options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
     return this.core.readWorkingTreeDiffFile(input, options)
+  }
+
+  readCodeTrail(input: ReadCodeTrailInput): RpcResult<ReadCodeTrailResult> {
+    return this.codeReview.readCodeTrail(input)
+  }
+
+  listCodeReviewDecisions(
+    input: CodeReviewDecisionsListInput,
+  ): RpcResult<CodeReviewDecisionsListResult> {
+    return this.codeReview.listDecisions(input)
+  }
+
+  setCodeReviewDecision(input: CodeReviewDecisionSetInput): RpcResult<CodeReviewDecisionSetResult> {
+    return this.codeReview.setDecision(input)
+  }
+
+  clearCodeReviewDecisions(
+    input: CodeReviewDecisionsClearInput,
+  ): RpcResult<CodeReviewDecisionsClearResult> {
+    return this.codeReview.clearDecisions(input)
+  }
+
+  rejectWorkspaceHunk(
+    input: WorkspaceHunkRejectInput,
+  ): Promise<RpcResult<WorkspaceHunkRejectResult>> {
+    return this.codeReview.rejectHunk(input)
   }
 
   actOnCollaboration(

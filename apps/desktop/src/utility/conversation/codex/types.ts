@@ -82,6 +82,7 @@ export interface CodexLoadedThreadOwner {
   readonly externalMcpDisabled: boolean
   readonly loadedWithExternalMcpServers: boolean
   readonly sideChat: boolean
+  readonly codeTrail?: boolean
   readonly taskControls: boolean
   readonly sessionControlMask?: string | undefined
   readonly delegateRoleDescription?: string | undefined
@@ -1889,6 +1890,38 @@ export function buildCodexTurnStartParams(params: {
   }
 }
 
+export function extractCodexToolInvocationArgs(item: object): unknown {
+  const type = Reflect.get(item, 'type')
+  switch (type) {
+    case 'commandExecution': {
+      const command = Reflect.get(item, 'command')
+      if (typeof command !== 'string' || !command) return undefined
+      const cwd = Reflect.get(item, 'cwd')
+      return typeof cwd === 'string' && cwd ? { command, cwd } : { command }
+    }
+    case 'fileChange': {
+      const changes = Reflect.get(item, 'changes')
+      return Array.isArray(changes) && changes.length > 0 ? { changes } : undefined
+    }
+    case 'mcpToolCall':
+    case 'dynamicToolCall': {
+      const args = Reflect.get(item, 'arguments') ?? Reflect.get(item, 'input')
+      if (args === undefined) return undefined
+      const server = Reflect.get(item, 'server')
+      return typeof server === 'string' && server ? { server, args } : { args }
+    }
+    case 'webSearch': {
+      const query = Reflect.get(item, 'query')
+      return typeof query === 'string' && query ? { query } : undefined
+    }
+    case 'imageView': {
+      const path = Reflect.get(item, 'path')
+      return typeof path === 'string' && path ? { path } : undefined
+    }
+    default:
+      return undefined
+  }
+}
 export function applyCodexWorkflowMcpToolCall(params: {
   item: object
   runId: string
@@ -1925,6 +1958,7 @@ export function applyCodexWorkflowMcpToolCall(params: {
       'submit_review',
       'submit_input_result',
       'retain_current_plan',
+      'present_code_trail',
       'publish_plan',
       'delegate_role',
     ].includes(tool)
@@ -1938,6 +1972,9 @@ export function applyCodexWorkflowMcpToolCall(params: {
     result && typeof result === 'object' ? Reflect.get(result, 'structuredContent') : undefined
   const isErrorResult =
     result && typeof result === 'object' && Reflect.get(result, 'isError') === true
+  const codeTrailCall = tool === 'present_code_trail'
+  const rawCallId = Reflect.get(item, 'id')
+  const callId = typeof rawCallId === 'string' ? rawCallId : ''
   const inputResultCall = tool === 'submit_input_result'
   const retentionCall = tool === 'retain_current_plan'
   const publishPlanCall = tool === 'publish_plan'
@@ -1946,28 +1983,32 @@ export function applyCodexWorkflowMcpToolCall(params: {
     structured && typeof structured === 'object'
       ? Reflect.get(
           structured,
-          delegateRoleCall
-            ? 'pactDelegation'
-            : publishPlanCall
-              ? 'pactPublishedPlan'
-              : retentionCall
-                ? 'pactPlanRetention'
-                : inputResultCall
-                  ? 'pactInputResult'
-                  : 'pactReview',
+          codeTrailCall
+            ? 'pactCodeTrail'
+            : delegateRoleCall
+              ? 'pactDelegation'
+              : publishPlanCall
+                ? 'pactPublishedPlan'
+                : retentionCall
+                  ? 'pactPlanRetention'
+                  : inputResultCall
+                    ? 'pactInputResult'
+                    : 'pactReview',
         )
       : undefined
   const rawStageToken: unknown =
     receipt && typeof receipt === 'object' ? Reflect.get(receipt, 'stageToken') : undefined
   const stageToken = typeof rawStageToken === 'string' ? rawStageToken : undefined
-  const failedTerminal =
-    status === 'failed' ||
-    status === 'cancelled' ||
-    callError !== null ||
-    (status === 'completed' && isErrorResult)
+  const transportFailed = status === 'failed' || status === 'cancelled' || callError !== null
+  const failedTerminal = transportFailed || (status === 'completed' && isErrorResult)
   if (failedTerminal) {
     if (peerReceipt) {
-      if (delegateRoleCall) {
+      if (codeTrailCall) {
+        // A concurrent tool rejection without a token does not own the turn's staged trail.
+        const token = stageToken?.trim() ? stageToken : undefined
+        if (token || transportFailed)
+          peerToolServer.settleCodeTrail(peerReceipt, callId, token, false)
+      } else if (delegateRoleCall) {
         const transportLevelFailure =
           callError !== null && (result === null || result === undefined)
         peerToolServer.releaseStagedDelegation(peerReceipt, stageToken, transportLevelFailure)
@@ -1988,7 +2029,9 @@ export function applyCodexWorkflowMcpToolCall(params: {
   ) {
     return
   }
-  if (delegateRoleCall) {
+  if (codeTrailCall) {
+    if (stageToken?.trim()) peerToolServer.settleCodeTrail(peerReceipt, callId, stageToken, true)
+  } else if (delegateRoleCall) {
     const rawId = Reflect.get(item, 'id')
     if (
       captureDelegation &&

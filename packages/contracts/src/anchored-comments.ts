@@ -39,6 +39,9 @@ export type MessageCommentAnchor = z.infer<typeof messageCommentAnchorSchema>
 export const fileCommentAnchorSchema = z
   .strictObject({
     type: z.literal('file'),
+    trail: z
+      .strictObject({ trailId: z.string().uuid(), stepId: z.string().uuid().optional() })
+      .optional(),
     path: z
       .string()
       .min(1)

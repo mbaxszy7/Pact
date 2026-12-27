@@ -4,7 +4,6 @@ import type {
   ClaudePlanCheckpoint,
   CollaborationActionInput,
   CollaborationDocument,
-  CollaborationInputBatchReference,
   CollaborationInputObservation,
   CollaborationLimits,
   CollaborationMarkdownNode,
@@ -93,8 +92,8 @@ import type {
 } from './side-chat-persistence.js'
 
 import * as forkFacts from './conversation-fork.js'
+import { ConversationReviewQueries } from './conversation-repository/code-review-queries.js'
 import * as collaborationQueries from './conversation-repository/collaboration-queries.js'
-import { ConversationContextReader } from './conversation-repository/conversation-context-reader.js'
 import { createConversationRepositoryHost } from './conversation-repository/create-host.js'
 import * as crossSessionInboxQueries from './conversation-repository/cross-session-inbox-queries.js'
 import {
@@ -177,7 +176,7 @@ export {
   type StreamDeltaEvent,
 } from './conversation-repository/types.js'
 
-export class ConversationRepository extends ConversationContextReader {
+export class ConversationRepository extends ConversationReviewQueries {
   readonly worktreePromotions: WorktreePromotionRepository
   readonly triage: IncrementalTriageQueries
   readonly writes: WorkspaceWriteLeaseQueries
@@ -688,17 +687,6 @@ export class ConversationRepository extends ConversationContextReader {
     const snapshot = messageWindowQueries.read(this.host, sessionId)
     snapshot.writerActiveReadOnly = this.writes.occupiedSession(sessionId)
     return snapshot
-  }
-
-  inputBatchForMessage(
-    sessionId: string,
-    messageId: string,
-  ): CollaborationInputBatchReference | undefined {
-    return handoffSourceQueries.inputBatchForMessage(this.host, sessionId, messageId)
-  }
-
-  inputBatchForRun(runId: string): CollaborationInputBatchReference | undefined {
-    return handoffSourceQueries.inputBatchForRun(this.host, runId)
   }
 
   recordWorkflowPlan(runId: string, plan: { nativeId: string; text: string }): void {

@@ -69,7 +69,7 @@ export interface WorkspaceRestoreOpRecord {
   projectId: string
   sessionId: string
   changeSetId: string | null
-  kind: 'undo' | 'checkpoint_restore'
+  kind: 'undo' | 'checkpoint_restore' | 'hunk_reject'
   status: 'applying' | 'recovery_required' | 'completed'
   root: string
   rootDevice: string | null
@@ -427,7 +427,9 @@ export class WorkspaceChangesRepository {
     const row = this.database
       .select()
       .from(sessionCheckpoints)
-      .where(currentCheckpoints(sessionId, root))
+      .where(
+        and(currentCheckpoints(sessionId, root), ne(sessionCheckpoints.kind, 'protective_restore')),
+      )
       .orderBy(
         sql`case when ${sessionCheckpoints.kind} = 'task_baseline' then 0 else 1 end`,
         asc(sessionCheckpoints.sequence),
@@ -1102,6 +1104,58 @@ export class WorkspaceChangesRepository {
     return updatedSetIds.map((id) => this.summary(id))
   }
 
+  /**
+   * Atomically completes a verified Hunk/File Reject op, writes its `workspace.hunk_rejected`
+   * audit event, and runs the optional post-commit transaction callback (e.g. re-anchoring
+   * unqueued file draft comments and invalidating accepted `/review` state).
+   */
+  completeHunkRejectOp<T = void>(input: {
+    opId: string
+    sessionId: string
+    filePath: string
+    scopeKey: string
+    hunkKey?: string | undefined
+    protectiveCheckpointId: string | null
+    onCommittedInTransaction?: (
+      transaction: Parameters<Parameters<PactDrizzleDatabase['transaction']>[0]>[0],
+      now: string,
+    ) => T
+  }): T | undefined {
+    const now = new Date().toISOString()
+    let callbackResult: T | undefined
+    this.database.transaction((transaction) => {
+      const status = this.consumeApplyingRestoreOp(transaction, input.opId, {
+        kind: 'hunk_reject',
+        sessionId: input.sessionId,
+        now,
+      })
+      if (status === 'already_completed') return
+      const session = transaction
+        .select({ workspaceGeneration: sessions.workspaceGeneration })
+        .from(sessions)
+        .where(eq(sessions.id, input.sessionId))
+        .get()
+      if (!session) throw new Error('The Hunk Reject Session is unavailable.')
+      appendAgentEvent(transaction, {
+        sessionId: input.sessionId,
+        runId: `hunk_reject:${input.opId}`,
+        eventType: 'workspace.hunk_rejected',
+        payload: JSON.stringify({
+          workspaceGeneration: session.workspaceGeneration,
+          opId: input.opId,
+          scopeKey: input.scopeKey,
+          ...(input.hunkKey ? { hunkKey: input.hunkKey } : {}),
+          protectiveCheckpointId: input.protectiveCheckpointId,
+          appliedFileCount: 1,
+          files: [{ path: input.filePath, action: 'hunk_reject' }],
+        }),
+        createdAt: now,
+      })
+      callbackResult = input.onCommittedInTransaction?.(transaction, now)
+    })
+    return callbackResult
+  }
+
   /** Marks an in-progress restore/undo op recovery_required (and its changeSet if undo) after partial writes. */
   markRestoreOpRecoveryRequired(opId: string, reason: string): WorkspaceChangeSet | undefined {
     const sanitized = WorkspaceChangesRepository.reason(reason)
@@ -1761,7 +1815,7 @@ export class WorkspaceChangesRepository {
     db: Pick<PactDrizzleDatabase, 'select' | 'update'>,
     opId: string,
     expected: {
-      kind: 'undo' | 'checkpoint_restore'
+      kind: 'undo' | 'checkpoint_restore' | 'hunk_reject'
       sessionId: string
       changeSetId?: string
       targetCheckpointId?: string

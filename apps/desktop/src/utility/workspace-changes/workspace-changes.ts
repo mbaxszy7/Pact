@@ -9,10 +9,8 @@ import {
   sessionCheckpointRestoreResultSchema,
   sessionCheckpointsListInputSchema,
   sessionCheckpointsListSchema,
-  sessionDiffFileReadInputSchema,
-  sessionDiffReadInputSchema,
-  workingTreeDiffFileReadInputSchema,
-  workingTreeDiffReadInputSchema,
+  type WorkspaceHunkRejectInput,
+  type WorkspaceHunkRejectResult,
   workspaceChangeFileReadInputSchema,
   workspaceChangesPageSchema,
   workspaceChangesReadInputSchema,
@@ -28,10 +26,8 @@ import {
   type SessionCheckpointsList,
   type SessionCheckpointsListInput,
   type SessionDiffFileReadInput,
-  type SessionDiffPage,
   type SessionDiffReadInput,
   type WorkingTreeDiffFileReadInput,
-  type WorkingTreeDiffPage,
   type WorkingTreeDiffReadInput,
   type WorkspaceArchiveScope,
   type WorkspaceChangeFilePreview,
@@ -63,6 +59,7 @@ import {
 import { rootsOverlap, workspaceIdentity } from '../session-workspace/workspace-identity'
 import {
   captureTreeSnapshot,
+  clearBlobDigestCache,
   clearRawBlobCache,
   deleteCheckpointRefsBatch,
   diffTrees,
@@ -80,24 +77,16 @@ import {
 import { GitLockPool } from './git-lock-pool'
 import { getRawTreeBaseline, getRawTreeBaselineEpoch } from './git-raw-snapshot-helpers'
 import {
-  emptyWorkingTreeDiffPage,
-  readWorkingTreeDiffFilePreview,
-  readWorkingTreeDiffPage,
-} from './working-tree-diff'
-import {
   assertRootIdentityMatches,
   assertUndoEligible,
   createDeadlineController,
   directoryIdentity,
-  emptySessionDiffPage,
   findPrunableSessionCheckpoints,
   hasOverlappingRecoveryRoots,
   matchesArchiveScope,
   pruneSessionCheckpoints,
   raceWithAbort,
   readDiffEntryPreview,
-  readSessionDiffFileFromContext,
-  readSessionDiffPageFromContext,
   sameStringSet,
   stageSessionCheckpointRef,
   stripBlobOids,
@@ -109,10 +98,11 @@ import {
   type ProjectWriteTarget,
   type ProjectWriteContext,
   type PendingTask,
-  withSessionDiffTarget,
   type StagedCheckpoint,
 } from './workspace-checkpoint-ops'
+import { WorkspaceDiffReader } from './workspace-diff-reader'
 import { isPathInsideRoot } from './workspace-git'
+import { executeHunkRejectWriteOp, type RejectHunkCommitOptions } from './workspace-hunk-reject'
 import {
   CHECKPOINT_RESTORE_NOTICE,
   WorkspaceChangeError,
@@ -159,6 +149,8 @@ export class WorkspaceChanges {
    *   checkoutSemaphores(canonicalRoot) -> sharedGitCommonDirSemaphores(gitCommonDir) -> gitChildSemaphore
    */
   private readonly lockPool: GitLockPool
+  private readonly diffReader: WorkspaceDiffReader
+  private mutationEpoch = 0
   private readonly activeWriteOps = new Set<ActiveWriteOperation>()
   private readonly pendingPrunes = new Set<Promise<void>>()
   private readonly prewarmingByScope = new Map<
@@ -184,6 +176,17 @@ export class WorkspaceChanges {
   ) {
     this.lockPool =
       lockPool ?? new GitLockPool((message) => new WorkspaceChangeError('WORKSPACE_BUSY', message))
+    this.diffReader = new WorkspaceDiffReader({
+      repository,
+      storageRoot,
+      requireAccessibleSession: (id) => this.requireAccessibleSession(id),
+      withLockedGitRoot: (root, task, signal) => this.withLockedGitRoot(root, task, signal),
+      resolveCanonicalGitRoot: (root, signal) => this.resolveCanonicalGitRoot(root, signal),
+      getProtectedLiveDbScope: () => this.getProtectedLiveDbScope(),
+      mutationEpoch: () => this.mutationEpoch,
+      hasConflictingWriterIncludingSameRoot: (root) =>
+        this.hasConflictingWriterIncludingSameRoot(root),
+    })
   }
 
   setOnChangeSetsUpdated(handler: (summaries: WorkspaceChangeSet[]) => void): void {
@@ -423,6 +426,7 @@ export class WorkspaceChanges {
     signal.throwIfAborted()
     if (this.disposed) return 'Pact is closing.'
 
+    this.invalidateDiffReads(canonicalDir)
     if (project.kind !== 'git') {
       this.activeNativeRuns.set(run.id, {
         projectId: project.id,
@@ -716,7 +720,7 @@ export class WorkspaceChanges {
     if (this.runs.has(runId) && !this.repository.discardEmptyRecording(runId, 'unstarted'))
       throw new Error('The recording could not be discarded safely.')
     this.runs.delete(runId)
-    this.activeNativeRuns.delete(runId)
+    this.unregisterNativeRun(runId)
     this.overlappedRunIds.delete(runId)
   }
 
@@ -1019,7 +1023,7 @@ export class WorkspaceChanges {
     if (preparing) await preparing.attempt.catch(() => undefined)
     const active = this.runs.get(runId)
     if (!active) {
-      this.activeNativeRuns.delete(runId)
+      this.unregisterNativeRun(runId)
       this.overlappedRunIds.delete(runId)
       const stored = this.repository.find(runId)
       if (!stored) return undefined
@@ -1106,7 +1110,7 @@ export class WorkspaceChanges {
       if (persisted) {
         this.failedFinalizations.delete(runId)
         this.runs.delete(runId)
-        this.activeNativeRuns.delete(runId)
+        this.unregisterNativeRun(runId)
         this.overlappedRunIds.delete(runId)
       }
     }
@@ -1639,114 +1643,50 @@ export class WorkspaceChanges {
     })
   }
 
-  async readSessionDiff(input: SessionDiffReadInput): Promise<SessionDiffPage> {
-    const parsed = sessionDiffReadInputSchema.parse(input)
-    const target = parsed.target ?? 'latest_checkpoint'
-    const { project, effectiveCwd, generation } = this.requireAccessibleSession(parsed.sessionId)
-    if (project.kind !== 'git') {
-      return emptySessionDiffPage(parsed.sessionId, target, NON_GIT_UNAVAILABLE_REASON)
-    }
-    return this.withLockedGitRoot(effectiveCwd, async (locked) => {
-      this.assertCurrentWorkspace(parsed.sessionId, effectiveCwd, generation)
-      const baseline = this.repository.findBaselineCheckpoint(parsed.sessionId, locked.verifiedRoot)
-      if (!baseline) return emptySessionDiffPage(parsed.sessionId, target, null)
-      return withSessionDiffTarget(
-        this.repository,
-        this.storageRoot,
-        locked,
-        baseline,
-        target,
-        (ctx) =>
-          readSessionDiffPageFromContext(ctx, {
-            sessionId: parsed.sessionId,
-            target,
-            ignoreWhitespace: parsed.ignoreWhitespace,
-            afterPath: parsed.afterPath,
-          }),
-      )
-    })
+  readSessionDiff(input: SessionDiffReadInput) {
+    return this.diffReader.readSessionDiff(input)
   }
-
-  async readSessionDiffFile(
+  readSessionDiffFile(
     input: SessionDiffFileReadInput,
     options?: { readonly remoteRestricted?: boolean | undefined },
-  ): Promise<WorkspaceChangeFilePreview> {
-    const parsed = sessionDiffFileReadInputSchema.parse(input)
-    const safePath = validateSafeRelativePath(parsed.path)
-    const target = parsed.target ?? 'latest_checkpoint'
-    const { project, effectiveCwd, generation } = this.requireAccessibleSession(parsed.sessionId)
-    if (project.kind !== 'git') fail('VALIDATION', NON_GIT_UNAVAILABLE_REASON)
-    return this.withLockedGitRoot(effectiveCwd, async (locked) => {
-      this.assertCurrentWorkspace(parsed.sessionId, effectiveCwd, generation)
-      const baseline = this.repository.findBaselineCheckpoint(parsed.sessionId, locked.verifiedRoot)
-      if (!baseline) fail('VALIDATION', 'No Session Checkpoint baseline exists yet.')
-      return withSessionDiffTarget(
-        this.repository,
-        this.storageRoot,
-        locked,
-        baseline,
-        target,
-        (ctx) =>
-          readSessionDiffFileFromContext(ctx, {
-            sessionId: parsed.sessionId,
-            safePath,
-            side: parsed.side,
-            remoteRestricted: options?.remoteRestricted,
-          }),
-      )
-    })
+  ) {
+    return this.diffReader.readSessionDiffFile(input, options)
   }
-
-  async readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<WorkingTreeDiffPage> {
-    const parsed = workingTreeDiffReadInputSchema.parse(input)
-    const { project, effectiveCwd } = this.requireAccessibleSession(parsed.sessionId)
-    if (project.kind !== 'git') {
-      return emptyWorkingTreeDiffPage(parsed.sessionId, {
-        gitSupported: false,
-        unavailableReason: NON_GIT_UNAVAILABLE_REASON,
-      })
-    }
-    return await this.withLockedGitRoot(
-      effectiveCwd,
-      async ({ verifiedRoot, protectedDb, signal }) => {
-        this.requireAccessibleSession(parsed.sessionId)
-        return await readWorkingTreeDiffPage({
-          sessionId: parsed.sessionId,
-          verifiedRoot,
-          storageRoot: this.storageRoot,
-          protectedDb,
-          afterPath: parsed.afterPath,
-          ignoreWhitespace: parsed.ignoreWhitespace,
-          signal,
-        })
-      },
-    )
+  readWorkingTreeDiff(input: WorkingTreeDiffReadInput) {
+    return this.diffReader.readWorkingTreeDiff(input)
   }
-
-  async readWorkingTreeDiffFile(
+  readWorkingTreeDiffFile(
     input: WorkingTreeDiffFileReadInput,
     options?: { readonly remoteRestricted?: boolean | undefined },
-  ): Promise<WorkspaceChangeFilePreview> {
-    const parsed = workingTreeDiffFileReadInputSchema.parse(input)
-    const safePath = validateSafeRelativePath(parsed.path)
-    const { project, effectiveCwd } = this.requireAccessibleSession(parsed.sessionId)
-    if (project.kind !== 'git') fail('VALIDATION', NON_GIT_UNAVAILABLE_REASON)
-    return await this.withLockedGitRoot(
-      effectiveCwd,
-      async ({ verifiedRoot, protectedDb, signal }) => {
-        this.requireAccessibleSession(parsed.sessionId)
-        return await readWorkingTreeDiffFilePreview({
-          sessionId: parsed.sessionId,
-          safePath,
-          side: parsed.side,
-          verifiedRoot,
-          storageRoot: this.storageRoot,
-          protectedDb,
-          signal,
-          ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
-        })
-      },
-    )
+  ) {
+    return this.diffReader.readWorkingTreeDiffFile(input, options)
+  }
+
+  rejectHunk(
+    rawInput: WorkspaceHunkRejectInput,
+    options?: RejectHunkCommitOptions & {
+      readonly workspaceBusy?: WorkspaceBusyChecker | undefined
+    },
+  ): Promise<WorkspaceHunkRejectResult> {
+    return executeHunkRejectWriteOp({
+      rawInput,
+      nonGitReason: NON_GIT_UNAVAILABLE_REASON,
+      storageRoot: this.storageRoot,
+      options,
+      requireAccessibleSession: (id) => this.requireAccessibleSession(id),
+      findBaselineCheckpoint: (id, root) =>
+        this.repository.findBaselineCheckpoint(id, root) ?? null,
+      hasOverlappingRecovery: (root, dev, ino) => this.hasOverlappingRecovery(root, dev, ino),
+      assertRootIdentityMatches,
+      collectProtectedDirs: (root) => this.collectProtectedChildProjectDirs(root),
+      createCheckpointLocked: (root, cpInput) => this.createCheckpointLocked(root, cpInput),
+      completeHunkRejectOp: (p) => this.repository.completeHunkRejectOp(p),
+      runWriteOperation: (spec) =>
+        this.runWriteOperation({
+          ...spec,
+          workspaceBusy: options?.workspaceBusy,
+        }),
+    })
   }
 
   // Coordination, cancellation, and disposal
@@ -1772,12 +1712,20 @@ export class WorkspaceChanges {
       current,
       operations: this.activeWriteOps,
       lockPool: this.lockPool,
-      changed: this.onMutationChanged,
+      changed: (root) => {
+        this.invalidateDiffReads(root)
+        this.onMutationChanged?.(root)
+      },
       assertAvailable: (root, exclude) => {
         this.abortPrewarmForScope(root)
         this.assertArchiveAndBusyClear(target, this.workspaceBusy, root, exclude, true)
       },
     })
+  }
+
+  hasActiveSessionWrite(sessionId: string): boolean {
+    for (const op of this.activeWriteOps) if (op.sessionId === sessionId) return true
+    return false
   }
 
   async runWithCheckoutLock<T>(
@@ -1849,10 +1797,28 @@ export class WorkspaceChanges {
     }
   }
 
+  private unregisterNativeRun(runId: string): void {
+    const run = this.activeNativeRuns.get(runId)
+    if (run) this.invalidateDiffReads(run.canonicalRoot)
+    this.activeNativeRuns.delete(runId)
+  }
+
   private hasOverlappingActiveNativeRun(canonicalRoot: string): boolean {
     return [...this.activeNativeRuns.values()].some((run) =>
       rootsOverlap(run.canonicalRoot, canonicalRoot),
     )
+  }
+
+  private hasConflictingWriterIncludingSameRoot(root: string): boolean {
+    for (const op of this.activeWriteOps) {
+      if (rootsOverlap(op.canonicalRoot, root)) return true
+    }
+    return Boolean(this.isExternalRootBusy?.(root)) || this.hasOverlappingActiveNativeRun(root)
+  }
+
+  private invalidateDiffReads(root: string): void {
+    this.mutationEpoch++
+    this.diffReader.invalidate(root)
   }
 
   private allPendingRecords(): Array<{
@@ -1934,6 +1900,7 @@ export class WorkspaceChanges {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.diffReader.dispose()
     const pendingPrewarms = [...this.prewarmingByScope.values()].map((entry) => {
       entry.controller.abort()
       return entry.done
@@ -1957,9 +1924,11 @@ export class WorkspaceChanges {
     await Promise.all([
       ...[...this.activeWriteOps].map((op) => op.done.catch(() => undefined)),
       ...this.pendingPrunes,
+      this.diffReader.drainActiveReads(),
       this.lockPool.drainAll(),
     ])
     clearRawBlobCache()
+    clearBlobDigestCache()
     for (const outcome of finishOutcomes) {
       if (outcome.status === 'rejected') throw outcome.reason
     }
@@ -1982,7 +1951,7 @@ export class WorkspaceChanges {
       signal: AbortSignal
       deadlineAt: number
       beginOp: (params: {
-        kind: 'undo' | 'checkpoint_restore'
+        kind: 'undo' | 'checkpoint_restore' | 'hunk_reject'
         changeSetId?: string
         protectiveCheckpointId: string | null
         targetCheckpointId?: string
@@ -1999,15 +1968,12 @@ export class WorkspaceChanges {
     }>
   }): Promise<T> {
     if (this.disposed) fail('PERMISSION_DENIED', 'Pact is closing.')
-    const initialCanonicalRoot = canonicalizePathSync(input.directoryPath)
-    this.abortPrewarmForScope(initialCanonicalRoot)
+    const canonicalRoot = canonicalizePathSync(input.directoryPath)
+    this.abortPrewarmForScope(canonicalRoot)
     const assertAvailable = (root: string, op: ActiveWriteOperation | null = null) =>
       this.assertArchiveAndBusyClear(input, input.workspaceBusy, root, op)
-    assertAvailable(initialCanonicalRoot)
-    const canonicalRoot = await realpath(input.directoryPath).catch(() =>
-      resolve(input.directoryPath),
-    )
     assertAvailable(canonicalRoot)
+    // Reserve the checkout before yielding to filesystem I/O.
     const deadlineAt = performance.now() + WORKSPACE_OPERATION_TIMEOUT_MS
     const { deadline, writeOp, release } = reserveWorkspaceWrite(
       this.activeWriteOps,
@@ -2015,7 +1981,15 @@ export class WorkspaceChanges {
       this.onMutationChanged,
     )
     try {
+      this.invalidateDiffReads(canonicalRoot)
       this.onMutationChanged?.(writeOp.canonicalRoot)
+      const resolvedRoot = await realpath(input.directoryPath).catch(() =>
+        resolve(input.directoryPath),
+      )
+      deadline.signal.throwIfAborted()
+      if (resolvedRoot !== canonicalRoot)
+        fail('CONFLICT', 'The workspace root changed before the write.')
+      assertAvailable(canonicalRoot, writeOp)
       const protectedDb = await this.getProtectedLiveDbScope()
       return await this.lockPool.withCheckoutLock(
         canonicalRoot,
@@ -2041,6 +2015,7 @@ export class WorkspaceChanges {
             deadline.signal,
           )
           writeOp.canonicalRoot = verifiedRoot.scopeRoot
+          this.invalidateDiffReads(writeOp.canonicalRoot)
           assertPreflightReady()
           let activeOpId: string | null = null
           let diskMutated = false
@@ -2130,12 +2105,26 @@ export class WorkspaceChanges {
                 cleanupDeadline.dispose()
               }
             }
+            if (
+              activeOpId !== null &&
+              diskMutated &&
+              !(
+                error instanceof WorkspaceChangeError &&
+                error.code === 'WORKSPACE_RECOVERY_REQUIRED'
+              )
+            ) {
+              fail(
+                'WORKSPACE_RECOVERY_REQUIRED',
+                'Workspace files changed, but Pact could not confirm completion. Verify your files before continuing.',
+              )
+            }
             throw error
           }
         },
         deadline.signal,
       )
     } finally {
+      this.invalidateDiffReads(writeOp.canonicalRoot)
       release()
     }
   }
@@ -2256,7 +2245,6 @@ export class WorkspaceChanges {
       signal,
     )
   }
-
   private markConcurrentRunsOverlapped(runId: string, canonicalRoot: string): boolean {
     let overlapped = false
     for (const [otherRunId, other] of this.activeNativeRuns) {
@@ -2337,6 +2325,7 @@ export class WorkspaceChanges {
     generation: number
     project: { id: string; directoryPath: string; kind: 'git' | 'directory' }
     effectiveCwd: string
+    worktreeId: string | null
   } {
     const session = this.sessions.find(sessionId)
     const project = session ? this.projects.find(session.projectId) : undefined
@@ -2349,10 +2338,12 @@ export class WorkspaceChanges {
     ) {
       fail('VALIDATION', 'This Session or Project is unavailable.')
     }
+    const { effectiveCwd, worktreeId } = this.resolveSessionWorkspaceRoot(session, project)
     return {
       project,
       generation: session.workspaceGeneration ?? 0,
-      effectiveCwd: this.resolveSessionWorkspaceRoot(session, project).effectiveCwd,
+      effectiveCwd,
+      worktreeId,
     }
   }
 
@@ -2425,12 +2416,20 @@ export class WorkspaceChanges {
       signal: AbortSignal
     },
   ): Promise<StagedCheckpoint> {
-    return await stageSessionCheckpointRef({
+    const staged = await stageSessionCheckpointRef({
       repository: this.repository,
       lockPool: this.lockPool,
       verifiedRoot,
       ...input,
     })
+    return {
+      discard: staged.discard,
+      save: () => {
+        const checkpoint = staged.save()
+        this.invalidateDiffReads(verifiedRoot.scopeRoot)
+        return checkpoint
+      },
+    }
   }
 
   private schedulePostCommitPrune(directoryPath: string, sessionId: string): void {

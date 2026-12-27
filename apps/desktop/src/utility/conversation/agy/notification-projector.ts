@@ -27,7 +27,6 @@ import type { AgentAnswerAssembler } from '../agent-answer-assembler'
 import type { AgyAcpConnection } from '../agy-acp-connection'
 import type { NativeMemoryReservation } from '../native-working-memory'
 import type { AgyAdapterRuntime } from './adapter-runtime'
-import type { AgyRunMcpServer } from './peer-mcp-server'
 
 import { recordDiagnostic } from '../../../diagnostics/utility-log'
 import { AgentActivityDetail } from '../agent-activity-detail'
@@ -55,6 +54,7 @@ import {
   runAgyRoleReadOnlyFullAutoAllow,
   wrapAgyAutoAllowSyncForResumedExecution,
 } from './interactive-permission-wait'
+import { isSameVerifiedToolIdentity, type AgyRunMcpServer } from './peer-mcp-server'
 import {
   agyElicitationRequest,
   buildAgyPermissionCard,
@@ -88,13 +88,6 @@ import {
 } from './types'
 
 export { classifyAgyFileOperation }
-
-function isSameVerifiedToolIdentity(a: string, b: string, mcpServer: AgyRunMcpServer): boolean {
-  if (a === b) return true
-  const authA = mcpServer.isAuthorizedMcpToolCallName(a)
-  const authB = mcpServer.isAuthorizedMcpToolCallName(b)
-  return authA !== undefined && authB !== undefined && authA.tool === authB.tool
-}
 
 /**
  * Deep notification, permission/elicitation, steer-receipt verification, and
@@ -1756,7 +1749,9 @@ export class AgyNotificationProjector {
         if (!state.startedEmitted) {
           state.startedEmitted = true
           state.suppressToolActivity =
-            isSuppressedLeadProgressSteps || isPactSkillTool(authorizedTool?.tool)
+            isSuppressedLeadProgressSteps ||
+            isPactSkillTool(authorizedTool?.tool) ||
+            authorizedTool?.tool === 'present_code_trail'
           if (!state.suppressToolActivity) {
             const invocationArgs = state.mergedArgs ?? state.rawInput ?? frameRawInput
             const canSignInvocation =
@@ -1830,6 +1825,8 @@ export class AgyNotificationProjector {
                   type: 'session.title.updated',
                   title: promoted.title,
                 })
+              } else if (promoted.type === 'code_trail') {
+                input.host?.codeTrail?.commit(promoted.trail)
               } else if (promoted.type === 'review') {
                 context.onReviewAccepted(promoted.observation)
               } else if (promoted.type === 'input_result') {
