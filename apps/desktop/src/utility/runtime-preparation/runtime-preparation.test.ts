@@ -146,7 +146,7 @@ async function executable(
   agentId: 'claude' | 'codex',
   versionExit: number,
   authExit: number,
-  version = agentId === 'claude' ? '2.1.272 (Claude Code)' : 'codex-cli 0.159.2',
+  version = agentId === 'claude' ? '2.1.358 (Claude Code)' : 'codex-cli 0.180.0',
 ): Promise<string> {
   if (process.platform === 'win32') {
     return windowsExecutable(agentId, versionExit, authExit, 'cmd', version)
@@ -174,9 +174,9 @@ async function agyExecutable(options: AgyMockOptions = {}): Promise<{
   const isWin = process.platform === 'win32'
   const scriptPath = join(directory, 'agy-mock.mjs')
   const factsPath = join(directory, 'agy-facts.jsonl')
-  const cliVersion = options.cliVersion ?? '1.5.9'
+  const cliVersion = options.cliVersion ?? '1.6.4'
   const versionExit = options.versionExit ?? 0
-  const acpVersion = options.acpVersion ?? '1.5.11'
+  const acpVersion = options.acpVersion ?? '1.6.4'
   const behavior = options.behavior ?? 'ready'
   const probeSessionId = options.probeSessionId ?? '550e8400-e29b-41d4-a716-446655440000'
   const lockOnceFlagPath = options.lockOnceFlagPath ?? null
@@ -382,7 +382,7 @@ async function windowsExecutable(
   versionExit = 0,
   authExit = 0,
   extension = 'cmd',
-  version = agentId === 'claude' ? '2.1.272 (Claude Code)' : 'codex-cli 0.159.2',
+  version = agentId === 'claude' ? '2.1.358 (Claude Code)' : 'codex-cli 0.180.0',
 ): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'pact runtime cmd '))
   temporaryDirectories.push(directory)
@@ -468,7 +468,7 @@ afterEach(async () => {
 
 describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () => {
   it.each([
-    ['warning before version', 'startup warning', 'codex-cli 0.159.2', 'ready'],
+    ['warning before version', 'startup warning', 'codex-cli 0.180.0', 'ready'],
     ['version only in stderr', 'codex-cli 9.9.9', 'unknown CLI output', 'cannot_verify'],
   ])('uses stdout as the version result: %s', async (_label, stderr, stdout, state) => {
     const { env } = await createIsolatedEnv()
@@ -490,7 +490,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
         agents: [
           { agentId: 'claude', state: 'ready' },
           { agentId: 'codex', state, version: stdout },
-          { agentId: 'agy', state: 'ready', version: '1.5.9' },
+          { agentId: 'agy', state: 'ready', version: '1.6.4' },
         ],
       },
     })
@@ -511,8 +511,8 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
       executable('claude', 0, 0),
       executable('codex', 0, 0),
       agyExecutable({
-        cliVersion: '1.5.9',
-        acpVersion: '1.5.11',
+        cliVersion: '1.6.4',
+        acpVersion: '1.6.4',
         behavior: 'create_probe_db',
         probeSessionId: probeSid,
       }),
@@ -530,13 +530,13 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
       value: {
         firstUse: true,
         agents: [
-          { agentId: 'claude', state: 'ready', version: '2.1.272 (Claude Code)' },
-          { agentId: 'codex', state: 'ready', version: 'codex-cli 0.159.2' },
-          { agentId: 'agy', state: 'ready', version: '1.5.9', agentInfoVersion: '1.5.11' },
+          { agentId: 'claude', state: 'ready', version: '2.1.358 (Claude Code)' },
+          { agentId: 'codex', state: 'ready', version: 'codex-cli 0.180.0' },
+          { agentId: 'agy', state: 'ready', version: '1.6.4', agentInfoVersion: '1.6.4' },
         ],
       },
     })
-    expect(runtime.readLastAcpAgentVersion()).toBe('1.5.11')
+    expect(runtime.readLastAcpAgentVersion()).toBe('1.6.4')
 
     const agyFacts = (await readFile(agy.factsPath, 'utf8'))
       .trim()
@@ -583,7 +583,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
         executable('claude', 0, 1),
         executable('codex', 2, 0),
         agyExecutable({ behavior: 'unauthenticated' }),
-        agyExecutable({ cliVersion: '1.5.8' }),
+        agyExecutable({ cliVersion: '1.6.3' }),
         agyExecutable({ behavior: 'overflow' }),
       ])
 
@@ -611,7 +611,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
             {
               agentId: 'agy',
               state: 'authentication_required',
-              version: '1.5.9',
+              version: '1.6.4',
               detailCode: 'runtime.cli.detail.auth_required_agy',
             },
           ],
@@ -638,9 +638,9 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
             {
               agentId: 'agy',
               state: 'unsupported_version',
-              version: '1.5.8',
+              version: '1.6.3',
               detailCode: 'runtime.cli.detail.unsupported_version',
-              detailParams: { agent: 'Antigravity', minimumVersion: '1.5.9' },
+              detailParams: { agent: 'Antigravity', minimumVersion: '1.6.4' },
             },
           ],
         },
@@ -773,7 +773,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
             {
               agentId: 'agy',
               state: 'cannot_verify',
-              version: '1.5.9',
+              version: '1.6.4',
               detailCode: 'runtime.cli.detail.auth_timeout',
             },
           ],
@@ -794,7 +794,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
     const [claude, codex, agy] = await Promise.all([
       executable('claude', 0, 0),
       executable('codex', 0, 0),
-      agyExecutable({ cliVersion: '1.5.9' }),
+      agyExecutable({ cliVersion: '1.6.4' }),
     ])
     const runtime = trackPreparation(
       new RuntimePreparation(repository({ claude, codex, agy: agy.path }), { env }),
@@ -840,7 +840,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
     try {
       expect(await runtimeA.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.9' },
+        value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
       })
       const factsA = (await readFile(lockedAgy.factsPath, 'utf8'))
         .trim()
@@ -869,7 +869,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
     try {
       expect(await runtimeB.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.9' },
+        value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
       })
       const firstFacts = (await readFile(retryAgy.factsPath, 'utf8'))
         .trim()
@@ -883,7 +883,7 @@ describe.skipIf(process.platform === 'win32')('Runtime preparation utility', () 
 
       expect(await runtimeB.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.9' },
+        value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
       })
       const secondFacts = (await readFile(retryAgy.factsPath, 'utf8'))
         .trim()
@@ -928,9 +928,9 @@ describe.runIf(process.platform === 'win32')('Windows Runtime Preparation', () =
         ok: true,
         value: {
           agents: [
-            { agentId: 'claude', state: 'ready', version: '2.1.272 (Claude Code)' },
-            { agentId: 'codex', state: 'ready', version: 'codex-cli 0.159.2' },
-            { agentId: 'agy', state: 'ready', version: '1.5.9' },
+            { agentId: 'claude', state: 'ready', version: '2.1.358 (Claude Code)' },
+            { agentId: 'codex', state: 'ready', version: 'codex-cli 0.180.0' },
+            { agentId: 'agy', state: 'ready', version: '1.6.4' },
           ],
         },
       })
@@ -970,42 +970,42 @@ async function versionExecutable(agentId: 'claude' | 'codex', version: string): 
 
 describe('Runtime version compatibility through real CLI probes', () => {
   it.each([
-    ['minimum releases', '2.1.272 (Claude Code)', 'codex-cli 0.159.2', '1.5.9', 'ready'],
+    ['minimum releases', '2.1.358 (Claude Code)', 'codex-cli 0.180.0', '1.6.4', 'ready'],
     [
       'older releases',
-      '2.1.271 (Claude Code)',
-      'codex-cli 0.159.1',
-      '1.5.8',
+      '2.1.357 (Claude Code)',
+      'codex-cli 0.179.9',
+      '1.6.3',
       'unsupported_version',
     ],
-    ['numeric ordering', '2.10.1 (Claude Code)', 'codex-cli 0.159.10', '1.5.11', 'ready'],
+    ['numeric ordering', '2.10.1 (Claude Code)', 'codex-cli 0.180.10', '1.6.11', 'ready'],
     ['major upgrades', '3.0.0 (Claude Code)', 'codex-cli 1.0.0', '2.0.0', 'ready'],
     [
       'older minor versions',
       '2.0.999 (Claude Code)',
-      'codex-cli 0.158.999',
-      '1.4.999',
+      'codex-cli 0.179.999',
+      '1.5.999',
       'unsupported_version',
     ],
     [
       'minimum prereleases',
-      '2.1.272-rc.1 (Claude Code)',
-      'codex-cli 0.159.2-alpha.1',
-      '1.5.9-rc.1',
+      '2.1.358-rc.1 (Claude Code)',
+      'codex-cli 0.180.0-alpha.1',
+      '1.6.4-rc.1',
       'unsupported_version',
     ],
     [
       'newer prereleases',
-      '2.1.273-rc.1 (Claude Code)',
-      'codex-cli 0.160.0-alpha.1',
-      '1.5.10-alpha.1',
+      '2.1.359-rc.1 (Claude Code)',
+      'codex-cli 0.181.0-alpha.1',
+      '1.6.5-alpha.1',
       'ready',
     ],
     [
       'build metadata',
-      '2.1.272+build.1 (Claude Code)',
-      'codex-cli 0.159.2+build.1',
-      '1.5.9+b1',
+      '2.1.358+build.1 (Claude Code)',
+      'codex-cli 0.180.0+build.1',
+      '1.6.4+b1',
       'ready',
     ],
     [
@@ -1015,7 +1015,7 @@ describe('Runtime version compatibility through real CLI probes', () => {
       'unknown',
       'cannot_verify',
     ],
-    ['partial version tokens', '2.1 (Claude Code)', 'codex-cli 0.159.2.1', '1.5', 'cannot_verify'],
+    ['partial version tokens', '2.1 (Claude Code)', 'codex-cli 0.180.0.1', '1.6', 'cannot_verify'],
   ])(
     'checks %s before authentication',
     async (_label, claudeVersion, codexVersion, agyVersion, state) => {
@@ -1052,7 +1052,7 @@ describe('Runtime version compatibility through real CLI probes', () => {
       )
       expect(authentication).toEqual(state === 'ready' ? ['checked', 'checked'] : [null, null])
       expect(await exists(agy.factsPath)).toBe(state === 'ready')
-      const minimums = ['2.1.272', '0.159.2', '1.5.9']
+      const minimums = ['2.1.358', '0.180.0', '1.6.4']
       expect(
         result.value.agents.map(
           (agent, index) => agent.detailParams?.minimumVersion === minimums[index],
@@ -1064,9 +1064,9 @@ describe('Runtime version compatibility through real CLI probes', () => {
   it('rechecks a manually selected installation and recovers after an in-place upgrade', async () => {
     const { env } = await createIsolatedEnv()
     const [claude, codex, olderCodex, agy] = await Promise.all([
-      versionExecutable('claude', '2.1.272 (Claude Code)'),
-      versionExecutable('codex', 'codex-cli 0.159.2'),
-      versionExecutable('codex', 'codex-cli 0.159.1'),
+      versionExecutable('claude', '2.1.358 (Claude Code)'),
+      versionExecutable('codex', 'codex-cli 0.180.0'),
+      versionExecutable('codex', 'codex-cli 0.179.9'),
       agyExecutable(),
     ])
     const paths = repository({ claude, codex, agy: agy.path })
@@ -1084,7 +1084,7 @@ describe('Runtime version compatibility through real CLI probes', () => {
       },
     })
     expect(paths.readSelectedExecutablePath('codex')).toBe(olderCodex)
-    await writeFile(olderCodex, (await readFile(olderCodex, 'utf8')).replace('0.159.1', '0.159.2'))
+    await writeFile(olderCodex, (await readFile(olderCodex, 'utf8')).replace('0.179.9', '0.180.0'))
     expect(await preparation.inspectReadiness()).toMatchObject({
       ok: true,
       value: {
@@ -1148,8 +1148,8 @@ describe('Runtime version compatibility through real CLI probes', () => {
     const entriesBefore = (await readdir(conversationsDir)).toSorted()
 
     const [claude, codex] = await Promise.all([
-      versionExecutable('claude', '2.1.272 (Claude Code)'),
-      versionExecutable('codex', 'codex-cli 0.159.2'),
+      versionExecutable('claude', '2.1.358 (Claude Code)'),
+      versionExecutable('codex', 'codex-cli 0.180.0'),
     ])
 
     // (a) session/close error still leaves agy ready and deletes isolated probeRoot.
@@ -1218,9 +1218,9 @@ describe('Runtime version compatibility through real CLI probes', () => {
   it('isolates per-agent discovery failures to cannot_verify without blocking >= 2 ready setup, and probes only one provider via inspectProviderReadiness', async () => {
     const { env } = await createIsolatedEnv()
     const [claude, codex, agy] = await Promise.all([
-      versionExecutable('claude', '2.1.272 (Claude Code)'),
-      versionExecutable('codex', 'codex-cli 0.159.2'),
-      agyExecutable({ cliVersion: '1.5.9' }),
+      versionExecutable('claude', '2.1.358 (Claude Code)'),
+      versionExecutable('codex', 'codex-cli 0.180.0'),
+      agyExecutable({ cliVersion: '1.6.4' }),
     ])
 
     // Simulate a local Claude discovery failure (such as Windows Claude Desktop 128-entry cap or unreadable directory).
@@ -1270,7 +1270,7 @@ describe('Runtime version compatibility through real CLI probes', () => {
     const singleAgy = await singlePrep.inspectProviderReadiness('agy')
     expect(singleAgy).toMatchObject({
       ok: true,
-      value: { agentId: 'agy', state: 'ready', version: '1.5.9' },
+      value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
     })
     expect(await exists(join(dirname(claude), 'auth-called'))).toBe(false)
     expect(await exists(join(dirname(codex), 'auth-called'))).toBe(false)
@@ -1296,7 +1296,7 @@ const gateFile = ${JSON.stringify(gateFile)}
 const record = (entry) => appendFileSync(factsPath, JSON.stringify({ pid: process.pid, ...entry }) + '\\n')
 const args = process.argv.slice(2)
 if (args[0] === '--version') {
-  process.stdout.write('1.5.13\\n')
+  process.stdout.write('1.6.4\\n')
   process.exit(0)
 }
 if (args[0] === 'acp') {
@@ -1306,7 +1306,7 @@ if (args[0] === 'acp') {
     const msg = JSON.parse(line)
     record({ method: msg.method, id: msg.id })
     if (msg.method === 'initialize') {
-      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.13' } } }) + '\\n')
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' } } }) + '\\n')
     } else if (msg.method === 'session/new') {
       const reply = () => {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' } }) + '\\n')
@@ -1331,8 +1331,8 @@ if (args[0] === 'acp') {
 `,
       )
       const [claude, codex] = await Promise.all([
-        versionExecutable('claude', '2.1.272 (Claude Code)'),
-        versionExecutable('codex', 'codex-cli 0.159.2'),
+        versionExecutable('claude', '2.1.358 (Claude Code)'),
+        versionExecutable('codex', 'codex-cli 0.180.0'),
       ])
       const prep = trackPreparation(
         new RuntimePreparation(repository({ claude, codex, agy: agyHookScript }), { env }),
@@ -1409,19 +1409,19 @@ if (args[0] === 'acp') {
       ])
       expect(firstRes).toMatchObject({
         ok: true,
-        value: { agents: [{ agentId: 'agy', state: 'ready', version: '1.5.13' }] },
+        value: { agents: [{ agentId: 'agy', state: 'ready', version: '1.6.4' }] },
       })
       expect(secondRes).toMatchObject({ ok: false })
       expect(thirdRes).toMatchObject({
         ok: true,
-        value: { agents: [{ agentId: 'agy', state: 'ready', version: '1.5.13' }] },
+        value: { agents: [{ agentId: 'agy', state: 'ready', version: '1.6.4' }] },
       })
       expect(thrownHookCalled).toBe(true)
       expect(abortedHookCalled).toBe(false)
       expect(healthyPayloads).toEqual([
         {
           sessionId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
-          cliVersion: '1.5.13',
+          cliVersion: '1.6.4',
           echoed: 'coalesced',
         },
       ])
@@ -1456,9 +1456,9 @@ const readMode = () => readFileSync(modeFile, 'utf8').trim()
 if (args[0] === '--version') {
   const mode = readMode()
   if (mode === 'outdated') {
-    process.stdout.write('1.5.8\\n')
+    process.stdout.write('1.6.3\\n')
   } else {
-    process.stdout.write('1.5.14\\n')
+    process.stdout.write('1.6.4\\n')
   }
   process.exit(0)
 }
@@ -1472,7 +1472,7 @@ if (args[0] === 'acp') {
     rl.on('line', (line) => {
       const msg = JSON.parse(line)
       if (msg.method === 'initialize') {
-        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.14' } } }) + '\\n')
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' } } }) + '\\n')
       } else if (msg.method === 'session/new') {
         if (mode === 'unauthenticated') {
           process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Authentication required' } }) + '\\n')
@@ -1489,8 +1489,8 @@ if (args[0] === 'acp') {
 `,
       )
       const [claude, codex] = await Promise.all([
-        versionExecutable('claude', '2.1.272 (Claude Code)'),
-        versionExecutable('codex', 'codex-cli 0.159.2'),
+        versionExecutable('claude', '2.1.358 (Claude Code)'),
+        versionExecutable('codex', 'codex-cli 0.180.0'),
       ])
       const returningRepo: RuntimePreparationRepository = {
         ...repository({ claude, codex, agy: agyBin }),
@@ -1501,11 +1501,11 @@ if (args[0] === 'acp') {
       // 1. Initial probe spawns once; subsequent reads within TTL hit positive cache with zero extra spawns.
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
+        value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
       })
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
+        value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
       })
       const readSpawnCount = async (): Promise<number> => {
         const text = await readFile(factsPath, 'utf8').catch(() => '')
@@ -1518,14 +1518,14 @@ if (args[0] === 'acp') {
         await prep.inspectProviderReadiness('agy', undefined, { forceRefresh: true }),
       ).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
+        value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
       })
       expect(await readSpawnCount()).toBe(2)
 
       prep.invalidateAgentReadiness('agy')
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
+        value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
       })
       expect(await readSpawnCount()).toBe(3)
 
@@ -1537,7 +1537,7 @@ if (args[0] === 'acp') {
       try {
         expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
           ok: true,
-          value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
+          value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
         })
       } finally {
         cacheClock.mockRestore()
@@ -1561,7 +1561,7 @@ if (args[0] === 'acp') {
       // Non-forced read after 1st forced timeout still hits readyCache with zero spawns.
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'ready', version: '1.5.14' },
+        value: { agentId: 'agy', state: 'ready', version: '1.6.4' },
       })
       expect(await readSpawnCount()).toBe(4)
 
@@ -1621,7 +1621,7 @@ if (args[0] === 'acp') {
       await writeFile(modeFile, 'outdated', 'utf8')
       expect(await prep.inspectProviderReadiness('agy')).toMatchObject({
         ok: true,
-        value: { agentId: 'agy', state: 'unsupported_version', version: '1.5.8' },
+        value: { agentId: 'agy', state: 'unsupported_version', version: '1.6.3' },
       })
       expect(await readSpawnCount()).toBe(8)
 
@@ -1661,7 +1661,7 @@ if (args[0] === 'acp') {
     const [claude, codex, agy] = await Promise.all([
       executable('claude', 0, 0),
       executable('codex', 0, 0),
-      agyExecutable({ cliVersion: '1.5.15', behavior: 'require_gemini_provider' }),
+      agyExecutable({ cliVersion: '1.6.5', behavior: 'require_gemini_provider' }),
     ])
 
     // 1. Regular settings.json with extra keys -> seeds ONLY {"modelProvider":"gemini"}.
@@ -1679,7 +1679,7 @@ if (args[0] === 'acp') {
     )
     expect(await runtimeConfigured.inspectProviderReadiness('agy')).toMatchObject({
       ok: true,
-      value: { agentId: 'agy', state: 'ready', version: '1.5.15' },
+      value: { agentId: 'agy', state: 'ready', version: '1.6.5' },
     })
 
     // 2. Missing settings.json -> leaves probe settings.json absent.
@@ -1709,7 +1709,7 @@ if (args[0] === 'acp') {
       const [claude, codex, agy] = await Promise.all([
         executable('claude', 0, 0),
         executable('codex', 0, 0),
-        agyExecutable({ cliVersion: '1.5.15', behavior: 'require_gemini_provider' }),
+        agyExecutable({ cliVersion: '1.6.5', behavior: 'require_gemini_provider' }),
       ])
 
       const symlinked = await createIsolatedEnv()
@@ -1743,7 +1743,7 @@ if (args[0] === 'acp') {
       const [claude, codex, agy] = await Promise.all([
         executable('claude', 0, 0),
         executable('codex', 0, 0),
-        agyExecutable({ cliVersion: '1.5.15', behavior: 'require_gemini_provider' }),
+        agyExecutable({ cliVersion: '1.6.5', behavior: 'require_gemini_provider' }),
       ])
 
       const fifoEnv = await createIsolatedEnv()
@@ -1842,11 +1842,11 @@ if (args[0] === '--version') {
   }
   if (mode === 'slow_ready') {
     setTimeout(() => {
-      process.stdout.write('2.1.272 (Claude Code)\\n')
+      process.stdout.write('2.1.358 (Claude Code)\\n')
       process.exit(0)
     }, 180)
   } else {
-    process.stdout.write('2.1.272 (Claude Code)\\n')
+    process.stdout.write('2.1.358 (Claude Code)\\n')
     process.exit(0)
   }
 } else {
@@ -1856,8 +1856,8 @@ if (args[0] === '--version') {
 `,
       )
       const [codex, agy] = await Promise.all([
-        versionExecutable('codex', 'codex-cli 0.159.2'),
-        agyExecutable({ cliVersion: '1.5.15', behavior: 'ready' }),
+        versionExecutable('codex', 'codex-cli 0.180.0'),
+        agyExecutable({ cliVersion: '1.6.5', behavior: 'ready' }),
       ])
       const returningRepo: RuntimePreparationRepository = {
         ...repository({ claude: claudeBin, codex, agy: agy.path }),
@@ -1912,7 +1912,7 @@ if (args[0] === '--version') {
       const fallbackCodex = await writeNodeCliFixture(
         pathDir,
         'codex',
-        `if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.159.2\\n')
+        `if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.180.0\\n')
 process.exit(0)
 `,
       )
@@ -1937,7 +1937,7 @@ process.exit(0)
       await writeNodeCliFixture(
         dir,
         'selected-codex',
-        `if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.159.9\\n')
+        `if (process.argv[2] === '--version') process.stdout.write('codex-cli 0.180.9\\n')
 process.exit(0)
 `,
       )
@@ -1947,7 +1947,7 @@ process.exit(0)
           agentId: 'codex',
           state: 'ready',
           executablePath: missingSelectedCodex,
-          version: 'codex-cli 0.159.9',
+          version: 'codex-cli 0.180.9',
         },
       })
 
@@ -1960,12 +1960,12 @@ process.exit(0)
         `import { readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const mode = readFileSync(${JSON.stringify(agyModeFile)}, 'utf8').trim()
-if (process.argv[2] === '--version') { process.stdout.write('1.5.15\\n'); process.exit(0) }
+if (process.argv[2] === '--version') { process.stdout.write('1.6.5\\n'); process.exit(0) }
 if (mode === 'timeout') { setInterval(() => {}, 1000) } else {
   const rl = createInterface({ input: process.stdin })
   rl.on('line', (line) => {
     const msg = JSON.parse(line)
-    if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.15' } } }) + '\\n')
+    if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.5' } } }) + '\\n')
     else if (msg.method === 'session/new') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' } }) + '\\n')
     else if (msg.method === 'session/close') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n')
   })
@@ -2014,7 +2014,7 @@ if (process.argv[2] === '--version') {
   if (mode === 'old_version') { process.stdout.write('2.0.0 (Claude Code)\\n'); process.exit(0) }
   if (mode === 'timeout') { setInterval(() => {}, 1000) }
   else {
-    process.stdout.write('2.1.272 (Claude Code)\\n')
+    process.stdout.write('2.1.358 (Claude Code)\\n')
     process.exit(0)
   }
 } else {
@@ -2075,7 +2075,7 @@ if (process.argv[2] === '--version') {
       const loCodex = await writeNodeCliFixture(
         loBinDir,
         'codex',
-        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.159.2\\n'); process.exit(0) }
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.180.0\\n'); process.exit(0) }
 process.exit(0)
 `,
       )
@@ -2101,7 +2101,7 @@ process.exit(0)
       const hiCodex = await writeNodeCliFixture(
         hiBinDir,
         'codex',
-        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.165.0\\n'); process.exit(0) }
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.185.0\\n'); process.exit(0) }
 process.exit(0)
 `,
       )
@@ -2111,7 +2111,7 @@ process.exit(0)
           agentId: 'codex',
           state: 'ready',
           executablePath: hiCodex,
-          version: 'codex-cli 0.165.0',
+          version: 'codex-cli 0.185.0',
         },
       })
       // Warm AGY readyCache, then expire budget before AGY probe spawns -> MUST NOT absorb timeout!
@@ -2141,7 +2141,7 @@ process.exit(0)
       const codex130 = await writeNodeCliFixture(
         dir130,
         'codex',
-        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.160.0\\n'); process.exit(0) }
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.181.0\\n'); process.exit(0) }
 process.exit(0)
 `,
       )
@@ -2167,7 +2167,7 @@ process.exit(0)
       const codex129 = await writeNodeCliFixture(
         dir129,
         'codex',
-        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.170.0\\n'); process.exit(0) }
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.190.0\\n'); process.exit(0) }
 process.exit(0)
 `,
       )
@@ -2177,7 +2177,7 @@ process.exit(0)
           agentId: 'codex',
           state: 'ready',
           executablePath: codex129,
-          version: 'codex-cli 0.170.0',
+          version: 'codex-cli 0.190.0',
         },
       })
       const expiredCache = await longPathPrep.inspectReadiness(undefined, ['codex'], Date.now() - 1)
@@ -2201,7 +2201,7 @@ process.exit(0)
       const codexV1 = await writeNodeCliFixture(
         dir,
         'r5-codex',
-        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.160.0\\n'); process.exit(0) }
+        `if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.181.0\\n'); process.exit(0) }
 process.exit(0)
 `,
       )
@@ -2307,10 +2307,10 @@ process.stdout.write('{"loggedIn":true}\\n')
       temporaryDirectories.push(dir)
       const [codex, agy] = await Promise.all([
         executable('codex', 0, 0),
-        agyExecutable({ cliVersion: '1.5.15', behavior: 'ready' }),
+        agyExecutable({ cliVersion: '1.6.5', behavior: 'ready' }),
       ])
       const claudeCmd = join(dir, 'claude.cmd')
-      const goodBody = `@echo off\r\nif "%~1"=="--version" (\r\n  echo 2.1.272 ^(Claude Code^)\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n`
+      const goodBody = `@echo off\r\nif "%~1"=="--version" (\r\n  echo 2.1.358 ^(Claude Code^)\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n`
       const badBody = `@echo off\r\nif "%~1"=="--version" (\r\n  echo 2.0.000 ^(Claude Code^)\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n`
       expect(Buffer.byteLength(badBody)).toBe(Buffer.byteLength(goodBody))
       await writeFile(claudeCmd, goodBody, 'utf8')
@@ -2338,7 +2338,7 @@ process.stdout.write('{"loggedIn":true}\\n')
       const prep = trackPreparation(new RuntimePreparation(repo, { env }))
       expect(await prep.inspectProviderReadiness('claude')).toMatchObject({
         ok: true,
-        value: { agentId: 'claude', state: 'ready', version: '2.1.272 (Claude Code)' },
+        value: { agentId: 'claude', state: 'ready', version: '2.1.358 (Claude Code)' },
       })
       const savedFp = parsePersistedFingerprint(persisted.claude?.fingerprintJson)?.fingerprint
       expect(savedFp?.contentSha256).toMatch(/^[a-f0-9]{64}$/u)
@@ -2397,7 +2397,7 @@ process.stdout.write('{"loggedIn":true}\\n')
       const restarted = trackPreparation(new RuntimePreparation(repo, { env }))
       expect(await restarted.inspectProviderReadiness('claude')).toMatchObject({
         ok: true,
-        value: { agentId: 'claude', state: 'ready', version: '2.1.272 (Claude Code)' },
+        value: { agentId: 'claude', state: 'ready', version: '2.1.358 (Claude Code)' },
       })
     },
   )

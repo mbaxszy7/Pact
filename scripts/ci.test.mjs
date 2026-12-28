@@ -424,12 +424,12 @@ void test('the native owner admits only its fixed execution profile and fails cl
   const safe = ciEnvironment({
     PACT_NATIVE_CODEX_EXECUTABLE: '/legacy/codex',
     PACT_NATIVE_EXECUTION_CODEX_EXECUTABLE: '/private/codex',
-    PACT_NATIVE_EXECUTION_CODEX_VERSION: '0.163.0',
+    PACT_NATIVE_EXECUTION_CODEX_VERSION: '0.180.0',
     OPENAI_API_KEY: 'synthetic-never-forwarded',
   })
   assert.equal(safe.PACT_NATIVE_CODEX_EXECUTABLE, '/legacy/codex')
   assert.equal(safe.PACT_NATIVE_EXECUTION_CODEX_EXECUTABLE, '/private/codex')
-  assert.equal(safe.PACT_NATIVE_EXECUTION_CODEX_VERSION, '0.163.0')
+  assert.equal(safe.PACT_NATIVE_EXECUTION_CODEX_VERSION, '0.180.0')
   assert.equal(safe.OPENAI_API_KEY, undefined)
 })
 

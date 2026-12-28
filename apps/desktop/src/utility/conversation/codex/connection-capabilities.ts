@@ -1,6 +1,6 @@
 import type { AgentRunInput } from '@pact/agent-runtime'
 
-import { LEAD_ROLE_ID } from '@pact/contracts'
+import { LEAD_ROLE_ID, RUNTIME_MINIMUM_VERSIONS } from '@pact/contracts'
 
 // A process handshake identifies a compatibility profile, never the caller of a
 // tool. A verified request still needs the live executor, thread and turn.
@@ -17,7 +17,7 @@ export interface CodexConnectionCapabilities {
   steering: Support
 }
 
-const verifiedTurnIdentityVersions = new Set(['0.163.0', '0.167.0', '0.171.0', '0.177.3'])
+const [minMajor, minMinor, minPatch] = RUNTIME_MINIMUM_VERSIONS.codex.split('.').map(Number)
 
 export function codexConnectionCapabilities(userAgent: unknown): CodexConnectionCapabilities {
   const match =
@@ -27,17 +27,16 @@ export function codexConnectionCapabilities(userAgent: unknown): CodexConnection
         )
       : null
   const version = match?.slice(1, 4).join('.')
-  const verified = version !== undefined && !match?.[4] && verifiedTurnIdentityVersions.has(version)
+  const meetsMinimum = Boolean(
+    match &&
+    (Number(match[1]) - minMajor! ||
+      Number(match[2]) - minMinor! ||
+      Number(match[3]) - minPatch!) >= 0,
+  )
+  // Build metadata preserves speed compatibility but cannot establish turn identity.
+  const verified = Boolean(match && !match[4] && meetsMinimum)
   const nativeTurnIdentity = verified ? 'supported' : 'unknown'
-  // Only serviceTierForTurn has evidence for a minimum version. Never infer
-  // request identity, steering or instruction retention from that threshold.
-  const turnSpeedOverride = !match
-    ? 'unknown'
-    : Number(match[1]) > 0 ||
-        Number(match[2]) > 159 ||
-        (Number(match[2]) === 159 && Number(match[3]) >= 2)
-      ? 'supported'
-      : 'unsupported'
+  const turnSpeedOverride = !match ? 'unknown' : meetsMinimum ? 'supported' : 'unsupported'
   return {
     version,
     identityEvidence: verified

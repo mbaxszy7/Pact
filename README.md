@@ -192,15 +192,15 @@ Development builds are published as **Pact Dev** via [GitHub Actions](https://gi
 
 ### Supported CLIs
 
-Pact is built for a growing lineup of native coding CLIs. Start with these CI-verified baselines:
+Pact is built for a growing lineup of native coding CLIs. Start with these minimum CI-verified baselines:
 
-| CLI             | Protocol            | CI-pinned version | Check your installation |
-| --------------- | ------------------- | ----------------- | ----------------------- |
-| **Claude Code** | Agent SDK           | **2.1.272**       | `claude --version`      |
-| **Codex**       | App-Server JSON-RPC | **0.163.0**       | `codex --version`       |
-| **Antigravity** | ACP (`agy acp`)     | **1.5.11**        | `agy --version`         |
+| CLI             | Protocol            | Minimum & CI-pinned version | Check your installation |
+| --------------- | ------------------- | --------------------------- | ----------------------- |
+| **Claude Code** | Agent SDK           | **2.1.358**                 | `claude --version`      |
+| **Codex**       | App-Server JSON-RPC | **0.180.0**                 | `codex --version`       |
+| **Antigravity** | ACP (`agy acp`)     | **1.6.4**                   | `agy --version`         |
 
-Only **one** ready CLI is needed to get started — enable or disable individual CLIs anytime in **Settings → Agent CLIs**. These versions are reproducible CI baselines, not a guarantee across arbitrary future CLI releases. Pact probes each executable, authentication status, and model catalog independently and explains clearly if a native feature (such as per-turn speed or reasoning effort) is unavailable on your installed version.
+Only **one** ready CLI is needed to get started — enable or disable individual CLIs anytime in **Settings → Agent CLIs**. Pact checks each installed CLI against these minimum versions before authentication or execution and shows an **Upgrade required** warning (with the detected and required version) whenever an older CLI is found. These versions are reproducible CI baselines, not a guarantee across arbitrary future CLI releases. Pact probes each executable, authentication status, and model catalog independently and explains clearly if a native feature (such as per-turn speed or reasoning effort) is unavailable on your installed version.
 
 Pact never installs or logs into CLIs on your behalf — keep provider credentials and configuration in the native tools. See [docs/product/requirements.md](docs/product/requirements.md) and [docs/technical-foundation.md](docs/technical-foundation.md) for detailed boundaries and resource budgets.
 

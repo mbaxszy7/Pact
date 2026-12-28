@@ -695,9 +695,9 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
   it('defines AGENTS, minimum versions, display labels, and 2-or-3 unique agent readiness', () => {
     expect(AGENTS).toEqual(['claude', 'codex', 'agy'])
     expect(RUNTIME_MINIMUM_VERSIONS).toEqual({
-      claude: '2.1.272',
-      codex: '0.159.2',
-      agy: '1.5.9',
+      claude: '2.1.358',
+      codex: '0.180.0',
+      agy: '1.6.4',
     })
     expect(agentDisplayName('agy')).toBe('Antigravity')
     expect(providerUsageProviderSchema.options).toEqual(['claude', 'codex', 'agy'])
@@ -718,12 +718,12 @@ describe('Antigravity (agy) and 2-of-3 active pair contracts', () => {
     const threeAgents = runtimePreparationSchema.parse({
       firstUse: false,
       agents: [
-        { agentId: 'claude', state: 'ready', version: '2.1.272', checkedAt },
-        { agentId: 'codex', state: 'ready', version: '0.159.2', checkedAt },
+        { agentId: 'claude', state: 'ready', version: '2.1.358', checkedAt },
+        { agentId: 'codex', state: 'ready', version: '0.180.0', checkedAt },
         {
           agentId: 'agy',
           state: 'ready',
-          version: '1.5.9',
+          version: '1.6.4',
           agentInfoVersion: '1.0.0',
           acpVersion: '1',
           checkedAt,

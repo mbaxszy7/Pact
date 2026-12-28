@@ -32,8 +32,8 @@ async function fixture(startup?: string) {
   await Promise.all([
     ...(
       [
-        ['claude', '2.1.272 (Claude Code)'],
-        ['codex', 'codex-cli 0.159.2'],
+        ['claude', '2.1.358 (Claude Code)'],
+        ['codex', 'codex-cli 0.180.0'],
       ] as const
     ).map(([agent, version]) =>
       // Both wrappers need env-node, like the actual npm Codex installation.
@@ -45,7 +45,7 @@ async function fixture(startup?: string) {
     ),
     writeFile(
       join(bin, 'agy'),
-      `#!/usr/bin/env node\nif(process.argv[2] === '--version'){console.log('1.5.9');process.exit(0);}if(process.argv[2] === 'acp'){const rl=require('node:readline').createInterface({input:process.stdin});rl.on('line',l=>{const m=JSON.parse(l);if(m.method==='initialize')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:'1.5.11'}}})+'\\n');else if(m.method==='session/new')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{sessionId:'11111111-1111-4111-8111-111111111111'}})+'\\n');else if(m.method==='session/close'){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{}})+'\\n');process.exit(0);}});}\n`,
+      `#!/usr/bin/env node\nif(process.argv[2] === '--version'){console.log('1.6.4');process.exit(0);}if(process.argv[2] === 'acp'){const rl=require('node:readline').createInterface({input:process.stdin});rl.on('line',l=>{const m=JSON.parse(l);if(m.method==='initialize')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:'1.6.4'}}})+'\\n');else if(m.method==='session/new')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{sessionId:'11111111-1111-4111-8111-111111111111'}})+'\\n');else if(m.method==='session/close'){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{}})+'\\n');process.exit(0);}});}\n`,
       { mode: 0o700 },
     ),
   ])

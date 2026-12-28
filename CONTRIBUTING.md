@@ -279,7 +279,7 @@ raw exception or credentials. Debug logging does not backfill earlier events.
 | Real provider          | `pnpm test:e2e:real`                                              | All 9 default real CLI cases (4 core + 5 extended); paid model requests                        |
 | AGY real collaboration | `PACT_E2E_REAL_AGY_COLLAB=1 pnpm test:e2e:real:agy-collaboration` | Opt-in 5 real Antigravity multi-agent collaboration cases; paid model requests                 |
 | Complete E2E           | `pnpm test:e2e`                                                   | All three Electron lanes (`golden`, `extended`, `real`); private config admitted before build  |
-| Codex execution        | `pnpm test:native:execution`                                      | macOS arm64, Codex 0.163.0; owned reexecution, inline-provider and historical-owner proofs     |
+| Codex execution        | `pnpm test:native:execution`                                      | macOS arm64, Codex 0.180.0; owned reexecution, inline-provider and historical-owner proofs     |
 | Native protocol        | `pnpm test:native`                                                | Actual CLI/SDK storage and protocol against isolated loopback providers; no paid models        |
 | Packaged smoke         | Manifest-based commands below                                     | Actual installation/extraction, private data, seed and cold verification                       |
 | Packaged visible core  | `node scripts/package-smoke.mjs --manifest MANIFEST --real-core`  | Trusted local real-provider configuration; manual actual business observations required        |
@@ -289,10 +289,10 @@ total deadline with a five-minute build budget. Forward file names and `--grep` 
 override the project's lane with a second `--project`. UI/native changes follow the visual-first
 acceptance order in [change discipline above](#change-discipline).
 
-`pnpm test:native` retains the original Codex 0.159.2 and Claude Code 2.1.272 business-execution
+`pnpm test:native` retains the Codex 0.180.0 and Claude Code 2.1.358 business-execution
 cases on each supported platform. `pnpm test:native:execution` preserves four exact cases across
 three files: two genuine Codex reexecution boundaries, thread-local provider configuration and
-historical native-owner recovery. It requires macOS arm64 with Codex 0.163.0. The required
+historical native-owner recovery. It requires macOS arm64 with Codex 0.180.0. The required
 `native_mac` job runs both sequentially; skipped cases, missing files or a changed case inventory
 cannot satisfy the execution report gate. `node scripts/ci-native.mjs execution-codex` installs the second
 CLI through a separate private pnpm project, generates a lockfile, installs frozen and verifies
@@ -634,7 +634,7 @@ JSON in place. Diagnostics preserve the actual failing boundary before fixture d
 ### Native protocol regression
 
 `pnpm test:native` and `pnpm test:native:agy` fail on absent or unrecognized actual CLIs; neither substitutes the Electron fake.
-`pnpm test:native` runs the npm-pinned `legacy` CI profile (Codex 0.159.2, Claude Code 2.1.272, and the pinned desktop SDK) via PATH or `PACT_NATIVE_CODEX_EXECUTABLE` / `PACT_NATIVE_CLAUDE_EXECUTABLE`. `pnpm test:native:agy` runs the dedicated `agy` profile (`node scripts/ci.mjs native agy`), requiring real Antigravity (`agy >= 1.5.9`, non-prerelease) via PATH or `PACT_NATIVE_AGY_EXECUTABLE` to verify ACP handshake, zero-Turn session lifecycle, and `execution_id`-closed SQLite Fork checks inside isolated allowlist environments and fixture `ANTIGRAVITY_GEMINI_DIR` roots without paid model calls; other versions/platforms need their own
+`pnpm test:native` runs the npm-pinned `legacy` CI profile (Codex 0.180.0, Claude Code 2.1.358, and the pinned desktop SDK) via PATH or `PACT_NATIVE_CODEX_EXECUTABLE` / `PACT_NATIVE_CLAUDE_EXECUTABLE`. `pnpm test:native:agy` runs the dedicated `agy` profile (`node scripts/ci.mjs native agy`), requiring real Antigravity (`agy >= 1.6.4`, non-prerelease) via PATH or `PACT_NATIVE_AGY_EXECUTABLE` to verify ACP handshake, zero-Turn session lifecycle, and `execution_id`-closed SQLite Fork checks inside isolated allowlist environments and fixture `ANTIGRAVITY_GEMINI_DIR` roots without paid model calls; other versions/platforms need their own
 results. Each suite builds actual production Adapters/Workers into a temporary fixture.
 
 The generated Codex loopback configuration disables optional plugins, so protocol fixtures do not

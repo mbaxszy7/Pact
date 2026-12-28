@@ -610,6 +610,46 @@ it.each(['empty', 'positive'] as const)(
   },
 )
 
+it('Claude Fork accepts validated api-request-route metadata and rejects tampered route records', async () => {
+  try {
+    const fixture = await claudeAccountingFixture()
+    const validRoute = {
+      type: 'api-request-route',
+      provider: 'unrecorded',
+      credential: 'unrecorded',
+      sessionId: fixture.candidate.nativeSessionId,
+    }
+    await appendFile(fixture.candidate.nativePath!, JSON.stringify(validRoute) + '\n')
+    const checked = await files.execute(fixture.inspect, fixture.signal)
+    expect(checked.prefixHash).toBe(fixture.candidate.prefixHash)
+    expect(checked.idMap).toEqual(fixture.candidate.idMap)
+
+    for (const tampered of [
+      { ...validRoute, sessionId: randomUUID() },
+      { ...validRoute, extra: 'unexpected' },
+      { type: 'api-request-route', provider: 'unrecorded', sessionId: validRoute.sessionId },
+      { ...validRoute, provider: '' },
+      { ...validRoute, credential: 'bad\nvalue' },
+    ]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Each tampered candidate owns an isolated transcript fixture.
+      const badFixture = await claudeAccountingFixture()
+      const record =
+        tampered.sessionId === validRoute.sessionId
+          ? { ...tampered, sessionId: badFixture.candidate.nativeSessionId }
+          : tampered
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Each tampered candidate owns an isolated transcript fixture.
+      await appendFile(badFixture.candidate.nativePath!, JSON.stringify(record) + '\n')
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Verify each tampered route record fails closed independently.
+      await expect(files.execute(badFixture.inspect, badFixture.signal)).rejects.toThrow(
+        'The Native Fork candidate contains an additional turn or unsupported context change after its frozen cutoff.',
+      )
+    }
+    expect(workerLocation.live).toBe(0)
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
 it.each([
   'identity',
   'missing',

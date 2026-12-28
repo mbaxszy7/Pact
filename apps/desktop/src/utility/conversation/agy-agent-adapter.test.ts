@@ -418,12 +418,12 @@ function collectArraySchemasWithoutItems(
 }
 
 describe('AgyAgentAdapter probe, permissions, and B4 read-only ironclad wall', () => {
-  it('verifies minimum CLI version >= 1.5.9 in probe()', async () => {
+  it('verifies minimum CLI version >= 1.6.4 and rejects minimum prereleases in probe()', async () => {
     const adapterOk = new AgyAgentAdapter({
       probeProcessFactory() {
         const harness = createAcpHarness()
         queueMicrotask(() => {
-          harness.sendRawStdout('agy version 1.5.9\n')
+          harness.sendRawStdout('agy version 1.6.4\n')
           harness.child.kill()
         })
         return { child: harness.child }
@@ -432,15 +432,47 @@ describe('AgyAgentAdapter probe, permissions, and B4 read-only ironclad wall', (
     await expect(adapterOk.probe()).resolves.toEqual({
       id: 'agy',
       available: true,
-      version: '1.5.9',
+      version: '1.6.4',
     })
     await adapterOk.dispose()
+
+    const adapterBuild = new AgyAgentAdapter({
+      probeProcessFactory() {
+        const harness = createAcpHarness()
+        queueMicrotask(() => {
+          harness.sendRawStdout('agy version 1.6.4+build1\n')
+          harness.child.kill()
+        })
+        return { child: harness.child }
+      },
+    })
+    await expect(adapterBuild.probe()).resolves.toEqual({
+      id: 'agy',
+      available: true,
+      version: '1.6.4+build1',
+    })
+    await adapterBuild.dispose()
+
+    const adapterPrerelease = new AgyAgentAdapter({
+      probeProcessFactory() {
+        const harness = createAcpHarness()
+        queueMicrotask(() => {
+          harness.sendRawStdout('agy version 1.6.4-rc.1\n')
+          harness.child.kill()
+        })
+        return { child: harness.child }
+      },
+    })
+    const prereleaseRes = await adapterPrerelease.probe()
+    expect(prereleaseRes.available).toBe(false)
+    expect(prereleaseRes.version).toBe('1.6.4-rc.1')
+    await adapterPrerelease.dispose()
 
     const adapterOld = new AgyAgentAdapter({
       probeProcessFactory() {
         const harness = createAcpHarness()
         queueMicrotask(() => {
-          harness.sendRawStdout('agy version 1.5.8\n')
+          harness.sendRawStdout('agy version 1.6.3\n')
           harness.child.kill()
         })
         return { child: harness.child }
@@ -448,7 +480,7 @@ describe('AgyAgentAdapter probe, permissions, and B4 read-only ironclad wall', (
     })
     const oldRes = await adapterOld.probe()
     expect(oldRes.available).toBe(false)
-    expect(oldRes.version).toBe('1.5.8')
+    expect(oldRes.version).toBe('1.6.3')
     await adapterOld.dispose()
   })
 

@@ -531,14 +531,14 @@ rl.on('close', () => process.exit(0))
           agentId: 'codex' as const,
           state: 'ready' as const,
           executablePath: f.codexPath,
-          version: 'codex-cli 0.159.2',
+          version: 'codex-cli 0.180.0',
           checkedAt,
         },
         {
           agentId: 'agy' as const,
           state: 'ready' as const,
           executablePath: f.agyPath,
-          version: '1.5.9',
+          version: '1.6.4',
           checkedAt,
         },
       ]
@@ -564,7 +564,7 @@ rl.on('close', () => process.exit(0))
       expect(result.value.modelCatalogs.agy).toEqual({
         agentId: 'agy',
         status: 'available',
-        cliVersion: '1.5.9',
+        cliVersion: '1.6.4',
         checkedAt: expect.any(String),
         models: [
           {
@@ -643,14 +643,14 @@ rl.on('close', () => process.exit(0))
               agentId: 'codex',
               state: 'ready',
               executablePath: f.codexPath,
-              version: '0.159.2',
+              version: '0.180.0',
               checkedAt,
             },
             {
               agentId: 'agy',
               state: 'ready',
               executablePath: f.agyPath,
-              version: '1.5.9',
+              version: '1.6.4',
               checkedAt,
             },
           ],
@@ -708,14 +708,14 @@ rl.on('close', () => process.exit(0))
               agentId: 'codex',
               state: 'authentication_required',
               executablePath: f.codexPath,
-              version: '0.159.2',
+              version: '0.180.0',
               checkedAt,
             },
             {
               agentId: 'agy',
               state: 'ready',
               executablePath: f.agyPath,
-              version: '1.5.9',
+              version: '1.6.4',
               checkedAt,
             },
           ],
@@ -893,7 +893,7 @@ rl.on('line', (line) => {
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0',
       id: msg.id,
-      result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.11' } },
+      result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' } },
     }) + '\\n')
   } else if (msg.method === 'session/new') {
     process.stdout.write(JSON.stringify({
@@ -970,15 +970,15 @@ rl.on('close', () => process.exit(0))
               agentId: 'codex',
               state: 'ready',
               executablePath: codexPath,
-              version: '0.159.2',
+              version: '0.180.0',
               checkedAt,
             },
             {
               agentId: 'agy',
               state: 'ready',
               executablePath: agyPath,
-              version: '1.5.9',
-              agentInfoVersion: '1.5.11',
+              version: '1.6.4',
+              agentInfoVersion: '1.6.4',
               checkedAt,
             },
           ],
@@ -992,7 +992,7 @@ rl.on('close', () => process.exit(0))
       expect(result.value.modelCatalogs.agy).toMatchObject({
         agentId: 'agy',
         status: 'available',
-        cliVersion: '1.5.9',
+        cliVersion: '1.6.4',
         checkedAt: expect.any(String),
       })
       // Passes through ALL selectable family models AND ALL real availableModels entries unchanged!
@@ -1203,14 +1203,14 @@ rl.on('close', () => process.exit(0))
               agentId: 'codex',
               state: 'ready',
               executablePath: codexPath,
-              version: '0.159.2',
+              version: '0.180.0',
               checkedAt,
             },
             {
               agentId: 'agy',
               state: 'ready',
               executablePath: agyPath,
-              version: '1.5.9',
+              version: '1.6.4',
               checkedAt,
             },
           ],
@@ -1355,14 +1355,14 @@ setInterval(() => {}, 1000)
               agentId: 'codex',
               state: 'ready',
               executablePath: codexPath,
-              version: '0.159.2',
+              version: '0.180.0',
               checkedAt,
             },
             {
               agentId: 'agy',
               state: 'ready',
               executablePath: agyPath,
-              version: '1.5.9',
+              version: '1.6.4',
               checkedAt,
             },
           ],
@@ -1517,14 +1517,14 @@ rl.on('close', () => process.exit(0))
                 agentId: 'codex',
                 state: 'ready',
                 executablePath: codexPath,
-                version: '0.159.2',
+                version: '0.180.0',
                 checkedAt,
               },
               {
                 agentId: 'agy',
                 state: 'ready',
                 executablePath: agyPath,
-                version: '1.5.9',
+                version: '1.6.4',
                 checkedAt,
               },
             ],
@@ -1627,10 +1627,10 @@ rl.on('close', () => process.exit(0))
                 agentId: 'codex',
                 state: 'ready',
                 executablePath: f.codexPath,
-                version: 'codex-cli 0.159.2',
+                version: 'codex-cli 0.180.0',
                 checkedAt,
               },
-              { agentId: 'agy', state: 'authentication_required', version: '1.5.9', checkedAt },
+              { agentId: 'agy', state: 'authentication_required', version: '1.6.4', checkedAt },
             ],
           },
         })
@@ -1643,7 +1643,7 @@ rl.on('close', () => process.exit(0))
                 agentId: 'claude',
                 state: 'ready',
                 executablePath: f.claudePath,
-                version: '2.1.272 (Claude Code)',
+                version: '2.1.358 (Claude Code)',
                 checkedAt,
               },
               // Even if the extra lookup returned a ready selected agent, saveDefaults must keep only claude.
@@ -1651,7 +1651,7 @@ rl.on('close', () => process.exit(0))
                 agentId: 'agy',
                 state: 'ready',
                 executablePath: f.agyPath,
-                version: '1.5.9',
+                version: '1.6.4',
                 checkedAt,
               },
             ],
@@ -1698,21 +1698,21 @@ rl.on('close', () => process.exit(0))
               agentId: 'claude',
               state: 'ready',
               executablePath: f.claudePath,
-              version: '2.1.272 (Claude Code)',
+              version: '2.1.358 (Claude Code)',
               checkedAt,
             },
             {
               agentId: 'codex',
               state: 'ready',
               executablePath: f.codexPath,
-              version: 'codex-cli 0.159.2',
+              version: 'codex-cli 0.180.0',
               checkedAt,
             },
             {
               agentId: 'agy',
               state: 'ready',
               executablePath: f.agyPath,
-              version: '1.5.9',
+              version: '1.6.4',
               checkedAt,
             },
           ],
@@ -1760,7 +1760,7 @@ rl.on('close', () => process.exit(0))
           claudePath,
           `#!${process.execPath}
 if (process.argv[2] === '--version') {
-  process.stdout.write('2.1.272 (Claude Code)\\n')
+  process.stdout.write('2.1.358 (Claude Code)\\n')
   process.exit(0)
 }
 if (process.argv[2] === 'auth' && process.argv[3] === 'status') {
@@ -1777,7 +1777,7 @@ if (process.argv[2] === 'auth' && process.argv[3] === 'status') {
 import { createInterface } from 'node:readline'
 const args = process.argv.slice(2)
 if (args[0] === '--version') {
-  process.stdout.write('codex-cli 0.159.2\\n')
+  process.stdout.write('codex-cli 0.180.0\\n')
   process.exit(0)
 }
 if (args[0] === 'login' && args[1] === 'status') {
@@ -1814,7 +1814,7 @@ const emptyFlag = ${JSON.stringify(agyReturnEmptyFile)}
 const record = (entry) => appendFileSync(facts, JSON.stringify({ pid: process.pid, ...entry }) + '\\n')
 const args = process.argv.slice(2)
 if (args[0] === '--version') {
-  process.stdout.write('1.5.13\\n')
+  process.stdout.write('1.6.4\\n')
   process.exit(0)
 }
 if (args[0] === 'acp') {
@@ -1827,7 +1827,7 @@ if (args[0] === 'acp') {
       process.stdout.write(JSON.stringify({
         jsonrpc: '2.0',
         id: msg.id,
-        result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.13' } },
+        result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' } },
       }) + '\\n')
     } else if (msg.method === 'session/new') {
       const reply = () => {
@@ -1942,7 +1942,7 @@ if (args[0] === 'acp') {
         expect(singleLoaded.value.modelCatalogs.agy).toMatchObject({
           agentId: 'agy',
           status: 'available',
-          cliVersion: '1.5.13',
+          cliVersion: '1.6.4',
           models: [
             { id: 'gemini-4-neon', supportedEfforts: ['low', 'high'], defaultEffort: 'high' },
             { id: 'gemini-pro-orchestrator', supportedEfforts: [] },
@@ -1979,7 +1979,7 @@ if (args[0] === 'acp') {
               expect.objectContaining({
                 agentId: 'agy',
                 state: 'ready',
-                version: '1.5.13',
+                version: '1.6.4',
                 executablePath: agyPath,
                 checkedAt: expect.any(String),
               }),

@@ -64,7 +64,7 @@ async function writeLocalUsageCodexCli(directory: string): Promise<string> {
     `#!${process.execPath}
 import { createInterface } from 'node:readline'
 const args = process.argv.slice(2)
-if (args[0] === '--version') { console.log('codex-cli 0.159.2'); process.exit(0) }
+if (args[0] === '--version') { console.log('codex-cli 0.180.0'); process.exit(0) }
 if (args[0] === 'login' && args[1] === 'status') process.exit(0)
 if (args[0] === 'features' && args[1] === 'list') { console.log('shell_tool stable true'); process.exit(0) }
 if (args[0] !== 'app-server') process.exit(2)
@@ -168,7 +168,7 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
         agentId: 'codex',
         enabled: true,
         state: 'ready',
-        version: 'codex-cli 0.159.2',
+        version: 'codex-cli 0.180.0',
         executablePath: '/usr/local/bin/codex',
         checkedAt: remoteNow,
       },
@@ -176,7 +176,7 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
         agentId: 'claude',
         enabled: true,
         state: 'ready',
-        version: '2.1.272 (Claude Code)',
+        version: '2.1.358 (Claude Code)',
         executablePath: '/usr/local/bin/claude',
         checkedAt: remoteNow,
       },

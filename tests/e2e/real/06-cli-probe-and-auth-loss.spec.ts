@@ -97,9 +97,12 @@ test(
         timeout: 30_000,
       })
       await ctx.page.getByRole('button', { name: 'Back to app', exact: true }).click()
-      await expect(ctx.page.getByRole('alert')).toContainText('Agent actions paused', {
-        timeout: 30_000,
-      })
+      await expect(ctx.page.locator('[data-pact-runtime-inline-recovery]')).toContainText(
+        'Codex needs sign-in.',
+        {
+          timeout: 30_000,
+        },
+      )
       await expect(ctx.page.locator('article[data-pact-speaker="codex"]')).toContainText(marker)
       await expect(
         ctx.page.getByRole('button', { name: 'Send message', exact: true }),

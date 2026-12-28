@@ -346,8 +346,8 @@ async function writeCli(
 ): Promise<string> {
   const version =
     agentId === 'claude'
-      ? `${state === 'unsupported_version' ? '2.1.271' : '2.1.272'} (Claude Code)`
-      : `codex-cli ${state === 'unsupported_version' ? '0.159.1' : '0.159.2'}`
+      ? `${state === 'unsupported_version' ? '2.1.357' : '2.1.358'} (Claude Code)`
+      : `codex-cli ${state === 'unsupported_version' ? '0.179.9' : '0.180.0'}`
   if (agentId === 'claude' && sdkPath && process.platform === 'win32') {
     const entry = join(directory, 'claude-fixture-entry.mjs')
     await writeFile(
@@ -403,7 +403,7 @@ async function writeAgyCli(
   conversation?: RuntimeFixtureOptions['agyConversation'],
 ): Promise<string> {
   const scriptPath = join(directory, 'agy-fixture-script.mjs')
-  const versionText = state === 'unsupported_version' ? '1.5.8' : '1.5.11'
+  const versionText = state === 'unsupported_version' ? '1.6.3' : '1.6.4'
   const versionExit = state === 'startup_failed' ? 2 : 0
   const scriptSource = `import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
@@ -509,7 +509,7 @@ if (args[0] === 'acp') {
       send({
         jsonrpc: '2.0',
         id: req.id,
-        result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.5.11' } },
+        result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.4' } },
       })
       return
     }
@@ -1839,7 +1839,7 @@ for (;;) {
     send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response, pending_permission_requests: [], pending_user_dialog_requests: [] } })
   } else if (message.type === 'user') {
     const sessionId = message.session_id || fallbackSessionId
-    send({ type: 'system', subtype: 'init', session_id: sessionId, uuid: randomUUID(), cwd: process.cwd(), tools: [], mcp_servers: [], model: 'claude-fixture', permissionMode, slash_commands: [], output_style: 'default', apiKeySource: 'none', claude_code_version: '2.1.272', skills: [], plugins: [] })
+    send({ type: 'system', subtype: 'init', session_id: sessionId, uuid: randomUUID(), cwd: process.cwd(), tools: [], mcp_servers: [], model: 'claude-fixture', permissionMode, slash_commands: [], output_style: 'default', apiKeySource: 'none', claude_code_version: '2.1.358', skills: [], plugins: [] })
     // Native Skill metadata is a zero-query operation, not a Model Turn.
     if ((scenario === 'collaboration' || scenario === 'delegation' || scenario === 'scheduling' || sessionTitles) && message.message?.content === 'Pact native Skill metadata.') {
       facts.metadataReads = (facts.metadataReads ?? 0) + 1; persist()
@@ -2016,7 +2016,7 @@ for await (const line of lines) {
     const finish = approvalComplete; approvalComplete = undefined
     finish?.()
   }
-  else if (request.method === 'initialize') send({ id: request.id, result: ['scheduling','delegation'].includes(scenario) ? { userAgent: 'pact/0.167.0' } : {} })
+  else if (request.method === 'initialize') send({ id: request.id, result: ['scheduling','delegation'].includes(scenario) ? { userAgent: 'pact/0.180.0' } : {} })
   else if(request.method==='turn/interrupt' && scenario==='scheduling' && pendingStop){
     const stopped=pendingStop
     if(stopped.threadId!==request.params.threadId||stopped.turnId!==request.params.turnId)throw Error('Wrong stop target')

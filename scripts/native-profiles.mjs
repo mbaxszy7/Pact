@@ -78,7 +78,7 @@ export function nativeProfile(name = 'legacy') {
     return {
       name,
       command: 'test:native',
-      codexVersion: '0.159.2',
+      codexVersion: '0.180.0',
       directory: 'pact-native-cli',
       files: null,
     }
@@ -86,7 +86,7 @@ export function nativeProfile(name = 'legacy') {
     return {
       name,
       command: 'test:native:execution',
-      codexVersion: '0.163.0',
+      codexVersion: '0.180.0',
       directory: 'pact-codex-execution-cli',
       files: codexExecutionNativeFiles,
       cases: codexExecutionNativeCases,

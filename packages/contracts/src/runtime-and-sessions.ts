@@ -27,9 +27,9 @@ export const runtimeAgentIdSchema = z.enum(AGENTS)
 export type RuntimeAgentId = z.infer<typeof runtimeAgentIdSchema>
 
 export const RUNTIME_MINIMUM_VERSIONS = {
-  claude: '2.1.272',
-  codex: '0.159.2',
-  agy: '1.5.9',
+  claude: '2.1.358',
+  codex: '0.180.0',
+  agy: '1.6.4',
 } as const satisfies Record<RuntimeAgentId, string>
 
 export const runtimeReadinessStateSchema = z.enum([

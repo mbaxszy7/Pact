@@ -24,7 +24,7 @@ import { createInterface } from 'node:readline'
 
 const args = process.argv.slice(2)
 if (args[0] === '--version') {
-  console.log('codex-cli 0.159.2')
+  console.log('codex-cli 0.180.0')
   process.exit(0)
 }
 if (args[0] === 'login' && args[1] === 'status') process.exit(0)
@@ -83,7 +83,7 @@ import { createInterface } from 'node:readline'
 
 const args = process.argv.slice(2)
 if (args[0] === '--version') {
-  console.log('2.1.272 (Claude Code)')
+  console.log('2.1.358 (Claude Code)')
   process.exit(0)
 }
 if (args[0] === 'auth' && args[1] === 'status') process.exit(0)

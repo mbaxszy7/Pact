@@ -83,7 +83,7 @@ export async function waitForWindowsRuntimeReady(
   const deadline = Date.now() + 30_000
   const remaining = (): number => Math.max(1, deadline - Date.now())
   const enabled = page.locator('[data-agent-actions="enabled"]')
-  const notice = page.getByRole('alert').filter({ hasText: 'Agent actions paused.' })
+  const notice = page.locator('[data-pact-runtime-inline-recovery]')
   await enabled.or(notice).first().waitFor({ state: 'visible', timeout: remaining() })
   if (!(await enabled.count())) {
     const original = fixture.redactDiagnostic(await notice.innerText())

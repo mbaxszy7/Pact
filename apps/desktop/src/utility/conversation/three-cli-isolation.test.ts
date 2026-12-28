@@ -1453,7 +1453,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         harness.send({
           jsonrpc: '2.0',
           id,
-          result: { userAgent: 'codex_cli_rs/0.167.0' },
+          result: { userAgent: 'codex_cli_rs/0.180.0' },
         })
         return
       }
@@ -2821,11 +2821,11 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         const method = getStringField(frame, 'method')
         if (!method) return
         if (method === 'initialize') {
-          // Version '0.167.0' supports verified native turn root metadata for fail-closed delegate_role.
+          // Version '0.180.0' supports verified native turn root metadata for fail-closed delegate_role.
           harness.send({
             jsonrpc: '2.0',
             id,
-            result: { userAgent: 'codex_cli_rs/0.167.0' },
+            result: { userAgent: 'codex_cli_rs/0.180.0' },
           })
           return
         }
@@ -3073,7 +3073,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
       expect(firstTurnToolsList).toContain('cancel_task')
       expect(firstTurnDelegateError).toBe(true)
 
-      // 2. Lead Turn 2 (resumes th-lead-owner with enqueueDelegation on 0.167.0):
+      // 2. Lead Turn 2 (resumes th-lead-owner with enqueueDelegation on 0.180.0):
       //    mismatched _meta.threadId rejected fail-closed; matching verified root call succeeds.
       await collectEvents(
         adapter.run(
@@ -3266,7 +3266,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         const method = getStringField(frame, 'method')
         const id = getField(frame, 'id')
         if (method === 'initialize') {
-          harness.send({ jsonrpc: '2.0', id, result: { userAgent: 'codex_cli_rs/0.167.0' } })
+          harness.send({ jsonrpc: '2.0', id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
           return
         }
         if (method === 'config/read') {
@@ -4226,7 +4226,7 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         const id = Reflect.get(frame, 'id')
         const method = getStringField(frame, 'method')
         if (method === 'initialize') {
-          harness.send({ jsonrpc: '2.0', id, result: { userAgent: 'pact/0.171.0' } })
+          harness.send({ jsonrpc: '2.0', id, result: { userAgent: 'pact/0.180.0' } })
           return
         }
         if (method === 'config/read') {

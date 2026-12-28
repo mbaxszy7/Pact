@@ -32,12 +32,15 @@ import type {
   AgentNativeProbeInput,
   AgentNativeTitleInput,
 } from '../../packages/agent-runtime/src/index.js'
-import type { NativeProbeResult } from '../../packages/contracts/src/index.js'
 
 import {
   OwnedProcessGroup,
   type WindowsOwnedProcessConfiguration,
 } from '../../apps/desktop/src/utility/owned-process-group.js'
+import {
+  RUNTIME_MINIMUM_VERSIONS,
+  type NativeProbeResult,
+} from '../../packages/contracts/src/index.js'
 import {
   writeWindowsObservedLauncher,
   type WindowsLaunchOwner,
@@ -1125,7 +1128,9 @@ export async function executable(
       throw new Error(`Unexpected agy CLI identity: ${version}`)
     }
     if (parsed.status === 'outdated') {
-      throw new Error(`Unsupported agy CLI version (< 1.5.9): ${parsed.version}`)
+      throw new Error(
+        `Unsupported agy CLI version (< ${RUNTIME_MINIMUM_VERSIONS.agy}): ${parsed.version}`,
+      )
     }
     console.info(`[native gate] Antigravity CLI: ${parsed.version}`)
     return path
@@ -2422,7 +2427,7 @@ export function redactRealAgyText(text: string, secrets?: ReadonlySet<string>): 
 
 export function parseSupportedAgySemver(
   output: string,
-  minimumVersion = '1.5.9',
+  minimumVersion: string = RUNTIME_MINIMUM_VERSIONS.agy,
 ):
   | { status: 'supported'; version: string }
   | { status: 'outdated'; version: string }
@@ -2511,7 +2516,7 @@ export async function verifyAgyMinimumVersion(
         },
       )
     })
-    const requiredMinimum = options.minimumVersion ?? '1.5.9'
+    const requiredMinimum = options.minimumVersion ?? RUNTIME_MINIMUM_VERSIONS.agy
     const parsed = parseSupportedAgySemver(stdout, requiredMinimum)
     if (parsed.status === 'unknown') {
       throw new Error('Real agy --version did not report a semantic version.')

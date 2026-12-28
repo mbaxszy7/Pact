@@ -103,8 +103,14 @@ export class AgyLifecycleCoordinator {
         },
       )
 
-      const versionMatch = /(\d+\.\d+\.\d+)/u.exec(output.text)
-      const version = versionMatch?.[1]
+      const firstLine = output.text
+        .split(/\r?\n/u)
+        .find((line) => line.trim())
+        ?.trim()
+      const versionMatch = firstLine?.match(
+        /(?:^|\s)(\d{1,5})\.(\d{1,5})\.(\d{1,5})(-[\da-z]+(?:[.-][\da-z]+)*)?(?:\+[\da-z]+(?:[.-][\da-z]+)*)?(?=$|\s|\()/iu,
+      )
+      const version = versionMatch?.[0].trim()
       if (output.code !== 0 || !version) {
         return {
           id: 'agy',
@@ -114,7 +120,8 @@ export class AgyLifecycleCoordinator {
         }
       }
       const minVersion = RUNTIME_MINIMUM_VERSIONS.agy
-      if (compareSemver(version, minVersion) < 0) {
+      const order = compareSemver(version, minVersion)
+      if (order < 0 || (order === 0 && versionMatch?.[4])) {
         return {
           id: 'agy',
           available: false,

@@ -247,6 +247,16 @@ async function bootstrapIsolatedAgyAuth(
   env: NodeJS.ProcessEnv,
   deadlineAt: number,
 ): Promise<object> {
+  // Antigravity CLI >= 1.6.4 keeps ACP authenticate connection-scoped rather than writing
+  // settings.json on disk; seed isolated settings before starting ACP so both bootstrap and
+  // subsequent pooled ACP processes authenticate with the fixture's loopback GEMINI_API_KEY.
+  const agySettingsDir = join(owned.root, '.gemini', 'antigravity-cli')
+  await mkdir(agySettingsDir, { recursive: true, mode: 0o700 })
+  await writeFile(
+    join(agySettingsDir, 'settings.json'),
+    JSON.stringify({ modelProvider: 'gemini' }) + '\n',
+    { mode: 0o600 },
+  )
   const signal = AbortSignal.timeout(15_000)
   const spawned = await owned.processes.spawnOwnedAsync(
     agyExecutable,
@@ -358,6 +368,7 @@ it('completes ACP initialize (clientInfo), zero-Turn session/new + session/load 
   try {
     const deadlineAt = performance.now() + 45_000
     const env = isolatedAgyEnv(owned, guard.url, process.env)
+    vi.stubEnv('ANTIGRAVITY_GEMINI_DIR', env['ANTIGRAVITY_GEMINI_DIR'])
     expect(env['PACT_HOST_ENV_SENTINEL']).toBeUndefined()
     const signal = AbortSignal.timeout(20_000)
 
@@ -366,6 +377,7 @@ it('completes ACP initialize (clientInfo), zero-Turn session/new + session/load 
 
     pool = new bundle.AgyAcpConnectionPool({
       executablePath: agyExecutable,
+      geminiDir: env['ANTIGRAVITY_GEMINI_DIR'],
       clientInfo: { name: 'pact', title: 'Pact Native Gate', version: '0.4.0' },
       processFactory: (
         canonicalCwd: string,
@@ -487,12 +499,12 @@ it('completes ACP initialize (clientInfo), zero-Turn session/new + session/load 
     expect(guard.requestCount).toBe(0)
   } finally {
     await runAllCleanupSteps([
-      async () => {
-        vi.unstubAllEnvs()
-      },
       async () => pool?.dispose(),
       async () => guard.close(),
       async () => finishFixture(owned),
+      async () => {
+        vi.unstubAllEnvs()
+      },
     ])
   }
 })
@@ -507,6 +519,7 @@ it('prepares and executes an execution_id-closed SQLite Fork boundary with cold 
   try {
     const deadlineAt = performance.now() + 50_000
     const env = isolatedAgyEnv(owned, guard.url, process.env)
+    vi.stubEnv('ANTIGRAVITY_GEMINI_DIR', env['ANTIGRAVITY_GEMINI_DIR'])
     expect(env['PACT_HOST_ENV_SENTINEL']).toBeUndefined()
     const signal = AbortSignal.timeout(25_000)
     await bootstrapIsolatedAgyAuth(owned, env, deadlineAt)
@@ -541,6 +554,7 @@ it('prepares and executes an execution_id-closed SQLite Fork boundary with cold 
 
     shellPool = new bundle.AgyAcpConnectionPool({
       executablePath: agyExecutable,
+      geminiDir: env['ANTIGRAVITY_GEMINI_DIR'],
       clientInfo: { name: 'pact', title: 'Pact Native Gate', version: '0.4.0' },
       processFactory,
     })
@@ -955,13 +969,13 @@ it('prepares and executes an execution_id-closed SQLite Fork boundary with cold 
     expect(forkChildStatsAfter.live).toBe(0)
   } finally {
     await runAllCleanupSteps([
-      async () => {
-        vi.unstubAllEnvs()
-      },
       async () => shellPool?.dispose(),
       async () => forkFiles?.dispose(),
       async () => guard.close(),
       async () => finishFixture(owned, { adapters: adaptersToDispose }),
+      async () => {
+        vi.unstubAllEnvs()
+      },
     ])
   }
 })
@@ -998,29 +1012,29 @@ it('enforces explicit PACT_E2E_AGY_AUTH_DIR isolation without reading host HOME 
     expect(allowlisted['HOME']).toBe(isolatedHome)
     expect(allowlisted['ANTIGRAVITY_GEMINI_DIR']).toBe(join(isolatedHome, '.gemini'))
 
-    expect(parseSupportedAgySemver('agy version 1.5.9')).toEqual({
+    expect(parseSupportedAgySemver('agy version 1.6.4')).toEqual({
       status: 'supported',
-      version: '1.5.9',
+      version: '1.6.4',
     })
-    expect(parseSupportedAgySemver('agy version 1.5.9+build1')).toEqual({
+    expect(parseSupportedAgySemver('agy version 1.6.4+build1')).toEqual({
       status: 'supported',
-      version: '1.5.9+build1',
+      version: '1.6.4+build1',
     })
-    expect(parseSupportedAgySemver('agy version 1.5.9-rc.1')).toEqual({
+    expect(parseSupportedAgySemver('agy version 1.6.4-rc.1')).toEqual({
       status: 'outdated',
-      version: '1.5.9-rc.1',
+      version: '1.6.4-rc.1',
     })
-    expect(parseSupportedAgySemver('agy version 1.5.8')).toEqual({
+    expect(parseSupportedAgySemver('agy version 1.6.3')).toEqual({
       status: 'outdated',
-      version: '1.5.8',
+      version: '1.6.3',
     })
-    expect(parseSupportedAgySemver('agy version 1.5.13', '1.5.13')).toEqual({
+    expect(parseSupportedAgySemver('agy version 1.6.8', '1.6.8')).toEqual({
       status: 'supported',
-      version: '1.5.13',
+      version: '1.6.8',
     })
-    expect(parseSupportedAgySemver('agy version 1.5.12', '1.5.13')).toEqual({
+    expect(parseSupportedAgySemver('agy version 1.6.7', '1.6.8')).toEqual({
       status: 'outdated',
-      version: '1.5.12',
+      version: '1.6.7',
     })
 
     const writeVersionCli = async (name: string, versionOutput: string): Promise<string> => {
@@ -1041,22 +1055,22 @@ it('enforces explicit PACT_E2E_AGY_AUTH_DIR isolation without reading host HOME 
       return bin
     }
 
-    const prereleaseCli = await writeVersionCli('agy-rc', 'agy version 1.5.9-rc.1\n')
-    const buildMetaCli = await writeVersionCli('agy-build', 'agy version 1.5.9+build1\n')
+    const prereleaseCli = await writeVersionCli('agy-rc', 'agy version 1.6.4-rc.1\n')
+    const buildMetaCli = await writeVersionCli('agy-build', 'agy version 1.6.4+build1\n')
     await expect(
       verifyAgyMinimumVersion(
         prereleaseCli,
         { PATH: process.env.PATH, PACT_HOST_ENV_SENTINEL: 'DO_NOT_LEAK' },
         { cwd: isolatedHome, isolatedRoot: isolatedHome },
       ),
-    ).rejects.toThrow(/older than required 1\.5\.9/iu)
+    ).rejects.toThrow(/older than required 1\.6\.4/iu)
     await expect(
       verifyAgyMinimumVersion(
         buildMetaCli,
         { PATH: process.env.PATH, PACT_HOST_ENV_SENTINEL: 'DO_NOT_LEAK' },
         { cwd: isolatedHome, isolatedRoot: isolatedHome },
       ),
-    ).resolves.toBe('1.5.9+build1')
+    ).resolves.toBe('1.6.4+build1')
 
     expect(() =>
       requireExplicitAgyAuthDir({

@@ -25,7 +25,7 @@ import {
 
 const pinnedManifest = { name: 'pnpm', version: '12.11.2', bin: { pnpm: 'pnpm.exe' } }
 
-async function installedCodex(root, arch, version = '0.159.2') {
+async function installedCodex(root, arch, version = '0.180.0') {
   const packageRoot = join(root, 'node_modules', '@openai', 'codex')
   const alias = `@openai/codex-win32-${arch}`
   const binaryRoot = join(packageRoot, 'node_modules', alias)
@@ -77,16 +77,19 @@ for (const arch of ['x64', 'arm64']) {
       await rm(root, { recursive: true, force: true })
     }
   })
-  void test(`admits only exact execution 0.163.0 ${arch} wrapper, alias and PE while retaining legacy 0.159.2`, async () => {
+  void test(`admits only exact execution 0.180.0 ${arch} wrapper, alias and PE and rejects mismatched versions`, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pact-ci-execution-entry-'))
     try {
-      const entry = await installedCodex(await realpath(root), arch, '0.163.0')
+      const entry = await installedCodex(await realpath(root), arch, '0.180.0')
       assert.deepEqual(await windowsCodexEntry(root, arch, 'execution-codex'), {
         executable: entry.executable,
         packageRoot: entry.packageRoot,
       })
-      await assert.rejects(windowsCodexEntry(root, arch), /wrapper identity mismatch/)
-      await assert.rejects(windowsCodexEntry(root, arch, '0.163.0'), /Unknown fixed native profile/)
+      assert.deepEqual(await windowsCodexEntry(root, arch), {
+        executable: entry.executable,
+        packageRoot: entry.packageRoot,
+      })
+      await assert.rejects(windowsCodexEntry(root, arch, '0.180.0'), /Unknown fixed native profile/)
       for (const profile of ['windows-owner'])
         // oxlint-disable-next-line eslint/no-await-in-loop -- Each non-Codex profile is refused before filesystem admission.
         await assert.rejects(
@@ -96,26 +99,28 @@ for (const arch of ['x64', 'arm64']) {
       const wrapper = join(entry.packageRoot, 'package.json')
       const metadata = JSON.parse(await readFile(wrapper, 'utf8'))
       metadata.optionalDependencies[`@openai/codex-win32-${arch}`] =
-        `npm:@openai/codex@0.159.2-win32-${arch}`
+        `npm:@openai/codex@0.179.0-win32-${arch}`
       await writeFile(wrapper, JSON.stringify(metadata))
       await assert.rejects(
         windowsCodexEntry(root, arch, 'execution-codex'),
         /wrapper identity mismatch/,
       )
-      await installedCodex(await realpath(root), arch, '0.163.0')
+      await installedCodex(await realpath(root), arch, '0.180.0')
       const binary = join(entry.binaryRoot, 'package.json')
       const nativeMetadata = JSON.parse(await readFile(binary, 'utf8'))
-      nativeMetadata.version = `0.159.2-win32-${arch}`
+      nativeMetadata.version = `0.179.0-win32-${arch}`
       await writeFile(binary, JSON.stringify(nativeMetadata))
       await assert.rejects(
         windowsCodexEntry(root, arch, 'execution-codex'),
         /native package identity mismatch/,
       )
-      await installedCodex(await realpath(root), arch)
+      await installedCodex(await realpath(root), arch, '0.179.0')
       await assert.rejects(
         windowsCodexEntry(root, arch, 'execution-codex'),
         /wrapper identity mismatch/,
       )
+      await assert.rejects(windowsCodexEntry(root, arch), /wrapper identity mismatch/)
+      await installedCodex(await realpath(root), arch, '0.180.0')
       assert.deepEqual(await windowsCodexEntry(root, arch), {
         executable: entry.executable,
         packageRoot: entry.packageRoot,
@@ -135,7 +140,7 @@ void test('rejects wrapper/package drift and missing or oversized native metadat
       manifest,
       JSON.stringify({
         name: '@openai/codex',
-        version: '0.159.2-win32-x64',
+        version: '0.180.0-win32-x64',
         os: ['win32'],
         cpu: ['x64'],
       }),
@@ -147,7 +152,7 @@ void test('rejects wrapper/package drift and missing or oversized native metadat
     await assert.rejects(windowsCodexEntry(root, 'arm64'))
     await writeFile(
       join(entry.packageRoot, 'package.json'),
-      JSON.stringify({ name: '@openai/codex', version: '0.159.3' }),
+      JSON.stringify({ name: '@openai/codex', version: '0.180.1' }),
     )
     await assert.rejects(windowsCodexEntry(root, 'arm64'), /wrapper identity mismatch/)
     await assert.rejects(windowsCodexEntry(root, 'ia32'), /Invalid Windows Codex/)
@@ -364,7 +369,7 @@ void test(
   'decision setup verifies its private CLI before publishing only the separate executable namespace',
   { skip: process.platform !== 'darwin' || process.arch !== 'arm64' },
   async () => {
-    for (const version of ['0.163.0', '0.159.2']) {
+    for (const version of ['0.180.0', '0.179.0']) {
       // oxlint-disable-next-line eslint/no-await-in-loop -- Each setup outcome owns a distinct private installation.
       const root = await mkdtemp(join(tmpdir(), 'pact-decision-private-setup-'))
       try {
@@ -385,7 +390,7 @@ void test(
 const fs = require('node:fs');
 if (process.argv[2] !== 'install') process.exit(3);
 const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-if (JSON.stringify(manifest.dependencies) !== '{"@openai/codex":"0.163.0"}') process.exit(4);
+if (JSON.stringify(manifest.dependencies) !== '{"@openai/codex":"0.180.0"}') process.exit(4);
 fs.mkdirSync('node_modules/.bin', {recursive:true});
 fs.mkdirSync('node_modules/@openai/codex/bin', {recursive:true});
 fs.writeFileSync('node_modules/.bin/codex', ${JSON.stringify(shim)}, {mode:0o700});
@@ -404,7 +409,7 @@ fs.writeFileSync('pnpm-lock.yaml', ${JSON.stringify('owned-installation-fixture\
           GITHUB_ENV: environment,
           PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
         }
-        if (version === '0.163.0') {
+        if (version === '0.180.0') {
           // oxlint-disable-next-line eslint/no-await-in-loop -- No next installation starts before the real setup process settles.
           await main(source, 'execution-codex')
           // oxlint-disable-next-line eslint/no-await-in-loop -- Match the canonical installation selected by main.
@@ -414,7 +419,7 @@ fs.writeFileSync('pnpm-lock.yaml', ${JSON.stringify('owned-installation-fixture\
             await readFile(environment, 'utf8'),
             legacy +
               `PACT_NATIVE_EXECUTION_CODEX_EXECUTABLE=${join(directory, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')}\n` +
-              'PACT_NATIVE_EXECUTION_CODEX_VERSION=0.163.0\n',
+              'PACT_NATIVE_EXECUTION_CODEX_VERSION=0.180.0\n',
           )
         } else {
           // oxlint-disable-next-line eslint/no-await-in-loop -- A mismatched version must complete with no environment mutation.

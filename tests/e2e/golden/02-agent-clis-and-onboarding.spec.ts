@@ -20,8 +20,8 @@ test('completes first-use onboarding, saves default session settings, and reopen
     await expect(window.getByRole('heading', { name: 'Claude Code' })).toBeVisible()
     await expect(window.getByRole('heading', { name: 'Codex' })).toBeVisible()
     await expect(window.getByText('Ready', { exact: true })).toHaveCount(2)
-    await expect(window.getByText('Detected: 2.1.272 (Claude Code)', { exact: true })).toBeVisible()
-    await expect(window.getByText('Detected: codex-cli 0.159.2', { exact: true })).toBeVisible()
+    await expect(window.getByText('Detected: 2.1.358 (Claude Code)', { exact: true })).toBeVisible()
+    await expect(window.getByText('Detected: codex-cli 0.180.0', { exact: true })).toBeVisible()
 
     await window.getByRole('button', { name: 'Continue' }).click()
     await expect(window.getByRole('heading', { name: 'Set your default session' })).toBeVisible()
@@ -75,7 +75,7 @@ test('first-use blocks unsupported CLI versions, recovers after upgrade, and sur
       fixture.directory,
       process.platform === 'win32' ? 'claude-fixture.cmd' : 'claude-fixture',
     )
-    await writeFile(claudePath, (await readFile(claudePath, 'utf8')).replace('2.1.271', '2.1.272'))
+    await writeFile(claudePath, (await readFile(claudePath, 'utf8')).replace('2.1.357', '2.1.358'))
     await window.getByRole('button', { name: 'Check again', exact: true }).click()
     await expect(
       window.getByText('1 of 3 ready · Minimum 1 required', { exact: true }),
@@ -125,14 +125,14 @@ test('Agent CLIs settings toggles CLIs, guards all-disabled fallback, and recove
       process.platform === 'win32' ? 'codex-fixture.cmd' : 'codex-fixture',
     )
     const supported = await readFile(codexPath, 'utf8')
-    await writeFile(codexPath, supported.replace('0.159.2', '0.159.1'))
+    await writeFile(codexPath, supported.replace('0.180.0', '0.179.9'))
     const downgraded = await window.evaluate(() => {
       const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
       return bridge.getRuntimePreparation({ forceRefresh: true })
     })
     expect(downgraded.ok).toBe(true)
     await expect(window.locator('[data-pact-runtime-inline-recovery]')).toContainText(
-      'Upgrade required: Codex 0.159.2+',
+      'Upgrade required: Codex 0.180.0+',
     )
     await expect(window.locator('[data-agent-actions="disabled"]')).toBeVisible()
 

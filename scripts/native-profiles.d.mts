@@ -18,7 +18,7 @@ export function nativeProfileSetupSupports(
 export function nativeProfile(name?: string): {
   name: 'legacy' | 'execution-codex' | 'windows-owner' | 'agy'
   command: 'test:native' | 'test:native:execution' | 'test:native:windows-owner' | 'test:native:agy'
-  codexVersion: '0.159.2' | '0.163.0' | null
+  codexVersion: '0.180.0' | null
   claudeVersion?: null
   directory:
     | 'pact-native-cli'

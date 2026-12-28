@@ -5627,7 +5627,7 @@ it.each([false, true])(
       if (method === 'initialize') {
         initializes++
         void ack.promise.then(() => {
-          return respond({ id, result: { userAgent: 'pact/0.177.3' } })
+          return respond({ id, result: { userAgent: 'pact/0.180.0' } })
         })
       } else if (method === 'skills/list') {
         lists++
@@ -5677,7 +5677,7 @@ it.each([7, [], null])(
 )
 
 it('retires an unsuccessful Codex handshake and reassesses the replacement process without replay', async () => {
-  const versions = [undefined, 'codex_cli_rs/0.178.0', 'pact/0.177.3']
+  const versions = [undefined, 'codex_cli_rs/0.179.9', 'pact/0.180.0']
   let launches = 0,
     turns = 0
   const adapter = new CodexAgentAdapter('/fake/codex', () => {
@@ -5720,29 +5720,38 @@ it('retires an unsuccessful Codex handshake and reassesses the replacement proce
 })
 
 it('keeps the speed threshold separate from verified turn identity and per-connection evidence', () => {
-  expect(codexConnectionCapabilities('pact/0.159.1').turnSpeedOverride).toBe('unsupported')
-  expect(codexConnectionCapabilities('pact/0.159.2')).toMatchObject({
-    turnSpeedOverride: 'supported',
+  expect(codexConnectionCapabilities('pact/0.179.9')).toMatchObject({
+    turnSpeedOverride: 'unsupported',
+    nativeTurnIdentity: 'unknown',
     roleDelegation: 'unknown',
+    identityEvidence: 'unverified_version',
   })
-  expect(codexConnectionCapabilities('pact/0.177.3+build.4')).toMatchObject({
+  expect(codexConnectionCapabilities('pact/0.180.0+build.4')).toMatchObject({
     nativeTurnIdentity: 'unknown',
     roleDelegation: 'unknown',
     turnSpeedOverride: 'supported',
     identityEvidence: 'unverified_version',
   })
-  const future = codexConnectionCapabilities('codex_cli_rs/0.178.0')
+  const future = codexConnectionCapabilities('codex_cli_rs/0.180.1')
   expect(future).toMatchObject({
     turnSpeedOverride: 'supported',
-    identityEvidence: 'unverified_version',
-    nativeTurnIdentity: 'unknown',
+    identityEvidence: 'verified_version',
+    nativeTurnIdentity: 'supported',
+    roleDelegation: 'supported',
+    nativeSourceRead: 'supported',
   })
   future.steering = 'unsupported'
-  expect(codexConnectionCapabilities('pact/0.177.3')).toMatchObject({
+  expect(codexConnectionCapabilities('pact/0.180.0')).toMatchObject({
     steering: 'unknown',
     roleDelegation: 'supported',
+    nativeTurnIdentity: 'supported',
   })
-  for (const unknown of [undefined, 'pact/0.177.3-rc.1', 'other/0.177.3', {}]) {
+  expect(codexConnectionCapabilities('pact/1.0.0')).toMatchObject({
+    identityEvidence: 'verified_version',
+    roleDelegation: 'supported',
+    turnSpeedOverride: 'supported',
+  })
+  for (const unknown of [undefined, 'pact/0.180.0-rc.1', 'other/0.180.0', {}]) {
     expect(codexConnectionCapabilities(unknown)).toMatchObject({
       identityEvidence: 'unrecognized_actor',
       nativeTurnIdentity: 'unknown',
@@ -5752,20 +5761,15 @@ it('keeps the speed threshold separate from verified turn identity and per-conne
 })
 
 it.each([
-  'pact/0.163.0',
-  'codex_cli_rs/0.163.0',
-  'pact/0.167.0',
-  'codex_cli_rs/0.167.0',
-  'pact/0.171.0',
-  'codex_cli_rs/0.171.0',
+  'pact/0.180.0',
+  'codex_cli_rs/0.180.0',
+  'pact/0.180.1',
+  'codex_cli_rs/0.181.0',
+  'pact/1.0.0',
   'pact/0.177.3',
-  'codex_cli_rs/0.177.3',
-  'pact/0.162.1',
-  'pact/0.164.0',
-  'pact/0.177.4',
-  'pact/0.178.0',
-  'pact/0.177.3+local',
-  'codex_cli_rs/0.177.3-beta.1',
+  'pact/0.179.9',
+  'pact/0.180.0+local',
+  'codex_cli_rs/0.180.0-beta.1',
   'unknown',
 ])(
   'selects the source contract from the initialized native actor without a probe: %s',
@@ -5775,7 +5779,7 @@ it.each([
       collaborationAuthorization: _authorization,
       ...prompt
     } = planRunInput('codex').promptEnvelope
-    const supported = /^(?:pact|codex_cli_rs)\/0\.(?:(?:163|167|171)\.0|177\.3)$/u.test(version)
+    const supported = /^(?:pact|codex_cli_rs)\/(?:0\.18\d+\.\d+|1\.\d+\.\d+)$/u.test(version)
     const runId = randomUUID(),
       grant = randomUUID(),
       batchId = randomUUID(),
@@ -5882,7 +5886,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
           const id = Reflect.get(request, 'id')
           const method = String(Reflect.get(request, 'method'))
           if (method === 'initialize') {
-            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
           } else if (method === 'turn/start') {
             respond({ id, result: { turn: { id: 'turn-wave6a-1' } } })
           }
@@ -6025,7 +6029,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
           const id = Reflect.get(request, 'id')
           const method = String(Reflect.get(request, 'method'))
           if (method === 'initialize') {
-            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
           } else if (method === 'turn/start') {
             turnCounter += 1
             const turnId = `turn-shared-${turnCounter}`
@@ -6212,7 +6216,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
           const method = String(Reflect.get(request, 'method'))
           const params = (Reflect.get(request, 'params') ?? {}) as Record<string, unknown>
           if (method === 'initialize') {
-            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
           } else if (method === 'turn/start') {
             turnStartCount += 1
             const turnId = `turn-barrier-${turnStartCount}`
@@ -6462,7 +6466,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
           const id = Reflect.get(request, 'id')
           const method = String(Reflect.get(request, 'method'))
           if (method === 'initialize') {
-            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
           } else if (method === 'turn/start') {
             turnStartCount += 1
             if (turnStartCount === 1) {
@@ -6642,7 +6646,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
           const id = Reflect.get(request, 'id')
           const method = String(Reflect.get(request, 'method'))
           if (method === 'initialize') {
-            respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
           } else if (method === 'thread/start') {
             respond({
               id,
@@ -6878,7 +6882,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         const id = Reflect.get(request, 'id')
         const params = Reflect.get(request, 'params') as Record<string, unknown> | undefined
         if (method === 'initialize') {
-          respond({ id, result: { userAgent: 'codex_cli_rs/0.163.0' } })
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
         } else if (method === 'thread/start') {
           respond({
             id,
@@ -7048,7 +7052,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         const method = String(Reflect.get(request, 'method'))
         const id = Reflect.get(request, 'id')
         if (method === 'initialize') {
-          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
         } else if (method === 'config/read') {
           respond({ id, result: { config: {}, origins: {} } })
         } else if (method === 'thread/start' || method === 'thread/settings/update') {
@@ -7168,7 +7172,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
           const method = String(Reflect.get(request, 'method'))
           const id = Reflect.get(request, 'id')
           if (method === 'initialize') {
-            respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+            respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
           } else if (method === 'config/read') {
             respond({ id, result: { config: {}, origins: {} } })
           } else if (method === 'thread/start' || method === 'thread/settings/update') {
@@ -7317,7 +7321,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         const method = String(Reflect.get(request, 'method'))
         const id = Reflect.get(request, 'id')
         if (method === 'initialize') {
-          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
         } else if (method === 'config/read') {
           respond({ id, result: { config: {}, origins: {} } })
         } else if (method === 'thread/start' || method === 'thread/settings/update') {
@@ -7426,7 +7430,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         const method = String(Reflect.get(request, 'method'))
         const id = Reflect.get(request, 'id')
         if (method === 'initialize') {
-          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
         } else if (method === 'config/read') {
           respond({ id, result: { config: {}, origins: {} } })
         } else if (method === 'thread/start' || method === 'thread/settings/update') {
@@ -7547,7 +7551,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         const method = String(Reflect.get(request, 'method'))
         const id = Reflect.get(request, 'id')
         if (method === 'initialize') {
-          respond({ id, result: { userAgent: 'codex_cli_rs/0.177.3' } })
+          respond({ id, result: { userAgent: 'codex_cli_rs/0.180.0' } })
         } else if (method === 'config/read') {
           respond({ id, result: { config: {}, origins: {} } })
         } else if (method === 'thread/start' || method === 'thread/settings/update') {
@@ -7704,7 +7708,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
       const child = fakeCodexProcess((request, respond, notify) => {
         const id = Reflect.get(request, 'id')
         const method = Reflect.get(request, 'method')
-        if (method === 'initialize') respond({ id, result: { userAgent: 'pact/0.177.3' } })
+        if (method === 'initialize') respond({ id, result: { userAgent: 'pact/0.180.0' } })
         else if (method === 'thread/start')
           respond({ id, result: { thread: { id: `th-q-${idx}` } } })
         else if (method === 'thread/resume')
@@ -7820,7 +7824,7 @@ describe('Wave 6A Codex TurnSession adversarial regressions', () => {
         const child = fakeCodexProcess((request, respond, notify) => {
           const id = Reflect.get(request, 'id')
           const method = Reflect.get(request, 'method')
-          if (method === 'initialize') respond({ id, result: { userAgent: 'pact/0.177.3' } })
+          if (method === 'initialize') respond({ id, result: { userAgent: 'pact/0.180.0' } })
           else if (method === 'thread/start') respond({ id, result: { thread: { id: 'th-ka-1' } } })
           else if (method === 'turn/start') {
             respond({ id, result: { turn: { id: 'turn-ka-1' } } })

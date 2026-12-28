@@ -21,12 +21,12 @@ await test('the old native contract retains its pin while the fixed execution in
   assert.deepEqual(
     { codexVersion: legacy.codexVersion, directory: legacy.directory },
     {
-      codexVersion: '0.159.2',
+      codexVersion: '0.180.0',
       directory: 'pact-native-cli',
     },
   )
   const execution = nativeProfile('execution-codex')
-  assert.equal(execution.codexVersion, '0.163.0')
+  assert.equal(execution.codexVersion, '0.180.0')
   assert.equal(execution.command, 'test:native:execution')
   assert.equal(execution.directory, 'pact-codex-execution-cli')
   assert.equal(execution.files, codexExecutionNativeFiles)

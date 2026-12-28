@@ -116,6 +116,23 @@ function isClaudeCostState(entry: RecordValue, nativeSessionId: string): boolean
   return true
 }
 
+function isClaudeApiRequestRoute(entry: RecordValue, nativeSessionId: string): boolean {
+  return (
+    entry.type === 'api-request-route' &&
+    entry.sessionId === nativeSessionId &&
+    Object.keys(entry).length === 4 &&
+    ['type', 'sessionId', 'provider', 'credential'].every((key) => Object.hasOwn(entry, key)) &&
+    [entry.provider, entry.credential].every(
+      (value) =>
+        typeof value === 'string' &&
+        value.length > 0 &&
+        value.length <= 128 &&
+        // oxlint-disable-next-line eslint/no-control-regex -- Reject ASCII controls in route metadata.
+        !/[\x00-\x1f\x7f]/u.test(value),
+    )
+  )
+}
+
 function claudeRoot(): string {
   const configurationRoot = process.env['CLAUDE_CONFIG_DIR']?.trim() || join(homedir(), '.claude')
   if (!isAbsolute(configurationRoot))
@@ -677,7 +694,15 @@ export async function executeClaudeNativeFork(
       // Current Claude records standalone cost accounting after the frozen cutoff.
       // Validated accounting is not a conversation turn on any platform.
       const costState = type === 'cost-state' && isClaudeCostState(entry, input.nativeSessionId)
-      if (!harmlessMetadata && !hookSystem && !hookProgress && !hookAttachment && !costState)
+      const apiRequestRoute = isClaudeApiRequestRoute(entry, input.nativeSessionId)
+      if (
+        !harmlessMetadata &&
+        !hookSystem &&
+        !hookProgress &&
+        !hookAttachment &&
+        !costState &&
+        !apiRequestRoute
+      )
         throw new Error(
           'The Native Fork candidate contains an additional turn or unsupported context change after its frozen cutoff.',
         )

@@ -270,7 +270,7 @@ export async function main(source = process.env, profileName = 'legacy') {
         private: true,
         dependencies: executionCodex
           ? { '@openai/codex': profile.codexVersion }
-          : { '@openai/codex': profile.codexVersion, '@anthropic-ai/claude-code': '2.1.272' },
+          : { '@openai/codex': profile.codexVersion, '@anthropic-ai/claude-code': '2.1.358' },
       }) + '\n',
       { flag: 'wx', mode: 0o600 },
     )

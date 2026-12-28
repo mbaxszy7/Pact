@@ -63,7 +63,7 @@ async function createCountingCli(
       `    rl.on('line', (line) => {`,
       `      const msg = JSON.parse(line);`,
       `      if (msg.method === 'initialize') {`,
-      `        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.14' } } }) + '\\n');`,
+      `        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' } } }) + '\\n');`,
       `      } else if (msg.method === 'session/new') {`,
       `        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: '550e8400-e29b-41d4-a716-446655440000' } }) + '\\n');`,
       `      }`,
@@ -131,15 +131,15 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     const agyCounter = join(dir, 'agy.count')
 
     await createCountingCli(binDir, 'claude', {
-      versionText: '2.1.272 (Claude Code)',
+      versionText: '2.1.358 (Claude Code)',
       counterFile: claudeCounter,
     })
     await createCountingCli(binDir, 'codex', {
-      versionText: 'codex-cli 0.159.2',
+      versionText: 'codex-cli 0.180.0',
       counterFile: codexCounter,
     })
     await createCountingCli(binDir, 'agy', {
-      versionText: '1.5.14',
+      versionText: '1.6.4',
       counterFile: agyCounter,
     })
 
@@ -244,19 +244,19 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     const agyCounter = join(dir, 'agy.count')
 
     await createCountingCli(binDir, 'claude', {
-      versionText: '2.1.272 (Claude Code)',
+      versionText: '2.1.358 (Claude Code)',
       counterFile: claudeCounter,
     })
     const autoCodex = await createCountingCli(binDir, 'codex', {
-      versionText: 'codex-cli 0.159.2',
+      versionText: 'codex-cli 0.180.0',
       counterFile: codexCounter,
     })
     const customCodex = await createCountingCli(customDir, 'codex', {
-      versionText: 'codex-cli 0.160.0',
+      versionText: 'codex-cli 0.181.0',
       counterFile: codexCounter,
     })
     await createCountingCli(binDir, 'agy', {
-      versionText: '1.5.14',
+      versionText: '1.6.4',
       counterFile: agyCounter,
     })
 
@@ -312,7 +312,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
       state: 'ready',
       pathSource: 'custom',
       executablePath: customCodex,
-      version: 'codex-cli 0.160.0',
+      version: 'codex-cli 0.181.0',
     })
 
     // Single-CLI recheck (`agentIds: ['codex']` + `returnAllAgents: true`) only spawns codex.
@@ -340,7 +340,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
       state: 'ready',
       pathSource: 'auto',
       executablePath: autoCodex,
-      version: 'codex-cli 0.159.2',
+      version: 'codex-cli 0.180.0',
     })
 
     // Guardrail 2: cannot disable the last enabled CLI (fresh DB without default lead saved yet).
@@ -368,17 +368,17 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     await mkdir(binDir, { recursive: true })
 
     await createCountingCli(binDir, 'claude', {
-      versionText: '2.1.272 (Claude Code)',
+      versionText: '2.1.358 (Claude Code)',
       delayMs: 10,
       counterFile: join(dir, 'claude.count'),
     })
     await createCountingCli(binDir, 'codex', {
-      versionText: 'codex-cli 0.159.2',
+      versionText: 'codex-cli 0.180.0',
       delayMs: 20,
       counterFile: join(dir, 'codex.count'),
     })
     await createCountingCli(binDir, 'agy', {
-      versionText: '1.5.14',
+      versionText: '1.6.4',
       delayMs: 900,
       counterFile: join(dir, 'agy.count'),
     })
@@ -447,7 +447,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
           stale: false,
           checking: false,
           executablePath: '/Users/alice/secret/bin/claude',
-          version: '2.1.272 (Claude Code)',
+          version: '2.1.358 (Claude Code)',
           checkedAt: '2026-12-13T05:00:00.000Z',
         },
         {
@@ -467,7 +467,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
       pathSource: 'custom',
       stale: false,
       checking: false,
-      version: '2.1.272',
+      version: '2.1.358',
     })
     expect(sanitized.agents[0]?.executablePath).toBeUndefined()
     expect(sanitized.agents[1]).toMatchObject({
@@ -489,17 +489,17 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     const agyCounter = join(dir, 'agy.count')
 
     await createCountingCli(binDir, 'claude', {
-      versionText: '2.1.272 (Claude Code)',
+      versionText: '2.1.358 (Claude Code)',
       counterFile: claudeCounter,
     })
     await createCountingCli(binDir, 'codex', {
-      versionText: 'codex-cli 0.159.2',
+      versionText: 'codex-cli 0.180.0',
       authExitCode: 1,
       delayMs: 380,
       counterFile: codexCounter,
     })
     await createCountingCli(binDir, 'agy', {
-      versionText: '1.5.14',
+      versionText: '1.6.4',
       counterFile: agyCounter,
     })
 
@@ -576,7 +576,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     // F4: when a persisted `ready` CLI is evicted to `cannot_verify` (e.g. non-ready unrecognized auth),
     // SQLite ready cache is cleared and next non-forced inspectReadiness MUST NOT resurrect `ready`.
     await createCountingCli(binDir, 'claude', {
-      versionText: '2.1.272 (Claude Code)',
+      versionText: '2.1.358 (Claude Code)',
       authExitCode: 2, // unrecognized auth -> cannot_verify
       counterFile: claudeCounter,
     })
@@ -620,15 +620,15 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
     const agyCounter = join(dir, 'agy.count')
 
     await createCountingCli(binDir, 'claude', {
-      versionText: '2.1.272 (Claude Code)',
+      versionText: '2.1.358 (Claude Code)',
       counterFile: claudeCounter,
     })
     await createCountingCli(binDir, 'codex', {
-      versionText: 'codex-cli 0.159.2',
+      versionText: 'codex-cli 0.180.0',
       counterFile: codexCounter,
     })
     await createCountingCli(binDir, 'agy', {
-      versionText: '1.5.14',
+      versionText: '1.6.4',
       counterFile: agyCounter,
     })
 
@@ -718,7 +718,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
         codex: {
           agentId: 'codex',
           status: 'unavailable',
-          cliVersion: '/Users/secret/bin/codex codex-cli 0.159.2',
+          cliVersion: '/Users/secret/bin/codex codex-cli 0.180.0',
           models: [],
           detail: 'Failed to launch /Users/secret/bin/codex',
           checkedAt: '2026-12-13T08:00:00.000Z',
@@ -733,7 +733,7 @@ describeUnix('RuntimePreparation cached cold-start, toggles, path reset & stream
         },
       },
     })
-    expect(sanitizedCatalogs.modelCatalogs.codex?.cliVersion).toBe('0.159.2')
+    expect(sanitizedCatalogs.modelCatalogs.codex?.cliVersion).toBe('0.180.0')
     expect(sanitizedCatalogs.modelCatalogs.codex?.detail).not.toContain('/Users/secret')
     expect(sanitizedCatalogs.modelCatalogs.claude?.cliVersion).toBeUndefined()
     expect(sanitizedCatalogs.modelCatalogs.claude?.detail).toBe('Disabled in Agent CLIs settings.')

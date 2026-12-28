@@ -223,12 +223,12 @@ await test('execution evidence requires every fixed file, the verified pin and e
     completed: true,
     exitCode: 0,
     profile: 'execution-codex',
-    verifiedCodexVersion: '0.163.0',
+    verifiedCodexVersion: '0.180.0',
   }
   const supported = process.platform === 'darwin' && process.arch === 'arm64'
   assert.equal(nativeReport(raw, options).status, supported ? 'passed' : 'blocked')
   assert.notEqual(
-    nativeReport(raw, { ...options, verifiedCodexVersion: '0.159.2' }).status,
+    nativeReport(raw, { ...options, verifiedCodexVersion: '0.179.0' }).status,
     'passed',
   )
   assert.notEqual(nativeReport(raw, { ...options, verifiedCodexVersion: null }).status, 'passed')
