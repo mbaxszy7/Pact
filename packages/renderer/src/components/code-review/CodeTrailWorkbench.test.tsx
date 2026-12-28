@@ -9,22 +9,59 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react'
+import * as monaco from 'monaco-editor/editor/editor.api.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { CodeTrail, CodeTrailThreadItem, DesktopBridge } from '@pact/contracts'
 
 import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import {
+  EMPTY_PREVIEW_CACHE,
+  lookupPreviewCache,
+  MAX_PREVIEW_CACHE_ENTRIES,
+  prefetchProjectFileIfIdle,
+  readProjectFileSerialized,
+  upsertPreviewCache,
   useCodeReviewWorkbench,
   type CodeReviewWorkbenchState,
 } from '../../app/useCodeReviewWorkbench'
 import { useCodeTrail, type CodeTrailState } from '../../app/useCodeTrail'
 import { LocaleProvider } from '../../i18n/LocaleProvider'
+import {
+  CodeReviewEditorOverlay,
+  computeCodeTrailOpticalScrollTop,
+  type CodeReviewOverlayEditorLike,
+} from './CodeReviewEditorOverlay'
 import { CodeReviewWorkbench, type CodeReviewWorkbenchProps } from './CodeReviewWorkbench'
 import { CodeTrailCalloutCard, CodeTrailFloatingReturnPill } from './CodeTrailOverlayCards'
+import {
+  useCodeReviewFileContent,
+  useMonacoPlaceholderZones,
+  type MonacoPlaceholderZonesEditorLike,
+} from './project-code-review-addons'
 
 function LocaleWrapper({ children }: { children: React.ReactNode }): React.JSX.Element {
   return <LocaleProvider>{children}</LocaleProvider>
+}
+
+function makeZoneEditorStub(emitTop?: number): MonacoPlaceholderZonesEditorLike {
+  return {
+    getLayoutInfo: () => ({ height: 800 }),
+    onDidChangeModel: () => ({ dispose() {} }),
+    onDidLayoutChange: () => ({ dispose() {} }),
+    changeViewZones: (cb) => {
+      cb({
+        addZone: (z) => {
+          if (emitTop !== undefined) {
+            z.onDomNodeTop?.(emitTop)
+            z.onComputedHeight?.(z.heightInPx)
+          }
+          return 'z-1'
+        },
+        removeZone: () => {},
+      })
+    },
+  }
 }
 
 const TRAIL_A_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -482,5 +519,531 @@ describe('useCodeTrail & Code Lens Trail UI (R08–R10)', () => {
     expect(container.querySelector('[data-pact-code-trail-return-pill]')).toBeNull()
     expect(container.querySelector('[data-pact-code-trail-callout]')).toBeNull()
     expect(container.querySelector('[data-pact-code-trail-qa-block]')).toBeNull()
+  })
+
+  it('R01/R04: bounded LRU preview cache serves cross-mode diff->file hits, evicts past cap, invalidates on scopeKey, and idle prefetch never cancels foreground reads', async () => {
+    let cache = EMPTY_PREVIEW_CACHE
+    const scopeA = ['local', 'session-1', 'uncommitted', '1', '0'].join('\0')
+    for (let i = 0; i < MAX_PREVIEW_CACHE_ENTRIES + 2; i += 1) {
+      const path = `src/file-${i}.ts`
+      cache = upsertPreviewCache(cache, scopeA, {
+        mode: 'file',
+        path,
+        changeKind: '',
+        fullFile: {
+          sessionId: 'session-1',
+          relativePath: path,
+          absolutePath: `/repo/${path}`,
+          content: `export const n = ${i}\n`,
+          contentHash: `${i}`.padStart(64, 'a'),
+          lineCount: 1,
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+        byteLength: 40,
+      })
+    }
+    expect(cache.entries.size).toBe(MAX_PREVIEW_CACHE_ENTRIES)
+    expect(lookupPreviewCache(cache, scopeA, 'file', 'src/file-0.ts', '')).toBeUndefined()
+    expect(lookupPreviewCache(cache, scopeA, 'file', 'src/file-17.ts', '')).toBeDefined()
+
+    // Cross-mode diff -> file zero-RPC reuse (excludes deleted files)
+    cache = upsertPreviewCache(cache, scopeA, {
+      mode: 'diff',
+      path: 'src/modified.ts',
+      changeKind: 'modified',
+      beforePreview: {
+        status: 'available',
+        changeSetId: 'session-1',
+        side: 'before',
+        file: {
+          sessionId: 'session-1',
+          relativePath: 'src/modified.ts',
+          anchorPath: 'src/modified.ts',
+          content: 'before\n',
+          contentHash: HASH_V1,
+          lineCount: 1,
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+        patchCount: 1,
+      },
+      afterPreview: {
+        status: 'available',
+        changeSetId: 'session-1',
+        side: 'after',
+        file: {
+          sessionId: 'session-1',
+          relativePath: 'src/modified.ts',
+          anchorPath: 'src/modified.ts',
+          content: 'after\n',
+          contentHash: HASH_V2,
+          lineCount: 1,
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+        patchCount: 1,
+      },
+      byteLength: 26,
+    })
+    const crossModeHit = lookupPreviewCache(cache, scopeA, 'file', 'src/modified.ts', '')
+    expect(crossModeHit?.fullFile?.content).toBe('after\n')
+
+    // Scope/refresh invalidation drops stale scope immediately
+    const scopeB = ['local', 'session-1', 'uncommitted', '2', '0'].join('\0')
+    expect(lookupPreviewCache(cache, scopeB, 'file', 'src/modified.ts', '')).toBeUndefined()
+
+    // Idle prefetcher must wait for foreground read without cancelling it
+    let resolveForeground:
+      | ((value: Awaited<ReturnType<DesktopBridge['readProjectFile']>>) => void)
+      | undefined
+    const requestedPaths: string[] = []
+    const cancelProjectPreviewRead = vi.fn<NonNullable<DesktopBridge['cancelProjectPreviewRead']>>(
+      async () => ({ ok: true as const, value: { ready: true as const } }),
+    )
+    const readProjectFile = vi.fn<DesktopBridge['readProjectFile']>((input) => {
+      requestedPaths.push(input.path)
+      if (input.path === 'src/foreground.ts') {
+        return new Promise((resolve) => {
+          resolveForeground = resolve
+        })
+      }
+      return Promise.resolve({
+        ok: true as const,
+        value: {
+          sessionId: input.sessionId,
+          relativePath: input.path,
+          absolutePath: `/repo/${input.path}`,
+          content: 'prefetched\n',
+          contentHash: HASH_V2,
+          lineCount: 1,
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+      })
+    })
+    vi.stubGlobal('pact', { readProjectFile, cancelProjectPreviewRead })
+
+    const fgPromise = readProjectFileSerialized(
+      'local',
+      'session-1',
+      'src/foreground.ts',
+      () => false,
+      () => {},
+    )
+    const prefetchPromise = prefetchProjectFileIfIdle(
+      'local',
+      'session-1',
+      'src/next-step.ts',
+      () => false,
+      () => {},
+    )
+    await Promise.resolve()
+    // Foreground read is still active: prefetch must NOT have cancelled it or dispatched early.
+    expect(cancelProjectPreviewRead).not.toHaveBeenCalled()
+    expect(requestedPaths).toEqual(['src/foreground.ts'])
+
+    resolveForeground?.({
+      ok: true as const,
+      value: {
+        sessionId: 'session-1',
+        relativePath: 'src/foreground.ts',
+        absolutePath: '/repo/src/foreground.ts',
+        content: 'foreground\n',
+        contentHash: HASH_V1,
+        lineCount: 1,
+        updatedAt: '2026-12-28T00:00:00.000Z',
+      },
+    })
+    const [fgRes, preRes] = await Promise.all([fgPromise, prefetchPromise])
+    expect(fgRes?.ok).toBe(true)
+    expect(preRes?.ok).toBe(true)
+    expect(cancelProjectPreviewRead).not.toHaveBeenCalled()
+    expect(requestedPaths).toEqual(['src/foreground.ts', 'src/next-step.ts'])
+  })
+
+  it('R02: computeCodeTrailOpticalScrollTop centers short and tall ranges without clipping the callout card', () => {
+    const viewportHeight = 800
+    // Short 5-line mid-file block (lines 40-45 -> anchorTop=760, lineBottom=900, zoneHeight=160)
+    const midScroll = computeCodeTrailOpticalScrollTop({
+      viewportHeight,
+      anchorTop: 760,
+      lineBottom: 900,
+      zoneHeight: 160,
+    })
+    const midCardTop = 900 - midScroll
+    const midCardBottom = midCardTop + 160
+    expect(midCardTop).toBeGreaterThanOrEqual(viewportHeight * 0.35)
+    expect(midCardBottom).toBeLessThanOrEqual(viewportHeight * 0.78)
+
+    // Top-of-file clamps cleanly to 0
+    expect(
+      computeCodeTrailOpticalScrollTop({
+        viewportHeight,
+        anchorTop: 12,
+        lineBottom: 112,
+        zoneHeight: 160,
+      }),
+    ).toBe(0)
+
+    // Tall 45-line span (900px of code + 160px card) keeps trailing anchor lines + full card centered
+    const tallScroll = computeCodeTrailOpticalScrollTop({
+      viewportHeight,
+      anchorTop: 600,
+      lineBottom: 1500,
+      zoneHeight: 160,
+    })
+    const tallCardTop = 1500 - tallScroll
+    const tallCardBottom = tallCardTop + 160
+    expect(tallCardTop).toBeGreaterThanOrEqual(viewportHeight * 0.38)
+    expect(tallCardBottom).toBeLessThanOrEqual(viewportHeight * 0.78)
+  })
+
+  it('R03/R06: CodeReviewEditorOverlay uses smooth scroll on same-file step advance, honors reduced-motion, restores bottom padding on exit, and stops calibrating after user wheel', () => {
+    const editorDom = document.createElement('div')
+    document.body.appendChild(editorDom)
+    const setScrollTop = vi.fn<(top: number, scrollType?: monaco.editor.ScrollType) => void>()
+    const updateOptions = vi.fn<(options: monaco.editor.IEditorOptions) => void>()
+    const deltaDecorations = vi.fn<
+      (oldDecorations: string[], newDecorations: monaco.editor.IModelDeltaDecoration[]) => string[]
+    >((_, next) => (next.length > 0 ? ['spotlight-1'] : []))
+    const mockModel = {
+      uri: { path: '/src/auth.ts' },
+      getLineContent: () => '',
+      getLineCount: () => 120,
+      getValue: () => '',
+      getWordAtPosition: () => null,
+      deltaDecorations,
+    }
+    const editorStub: CodeReviewOverlayEditorLike = {
+      getDomNode: () => editorDom,
+      getModel: () => mockModel,
+      getLayoutInfo: () => ({
+        height: 800,
+        contentLeft: 64,
+        verticalScrollbarWidth: 12,
+        minimap: { minimapWidth: 0 },
+      }),
+      getTopForLineNumber: (line) => (line - 1) * 20,
+      getBottomForLineNumber: (line) => line * 20,
+      getScrollTop: () => 0,
+      setScrollTop,
+      updateOptions,
+      getTargetAtClientPoint: () => null,
+      onMouseMove: () => ({ dispose() {} }),
+      onMouseLeave: () => ({ dispose() {} }),
+      onMouseDown: () => ({ dispose() {} }),
+      onDidScrollChange: () => ({ dispose() {} }),
+      onDidChangeModel: () => ({ dispose() {} }),
+      onDidLayoutChange: () => ({ dispose() {} }),
+      changeViewZones: (cb) => {
+        cb({
+          addZone: () => 'z1',
+          removeZone: () => {},
+        })
+      },
+    }
+
+    const sameFileTrail = makeTrail({
+      steps: [
+        {
+          stepId: STEP_1_ID,
+          title: 'Step 1',
+          body: 'First explanation.',
+          filePath: 'src/auth.ts',
+          viewMode: 'file',
+          startLine: 20,
+          endLine: 24,
+          contentHash: HASH_V1,
+        },
+        {
+          stepId: STEP_2_ID,
+          title: 'Step 2',
+          body: 'Second explanation lower down.',
+          filePath: 'src/auth.ts',
+          viewMode: 'file',
+          startLine: 90,
+          endLine: 95,
+          contentHash: HASH_V1,
+        },
+      ],
+    })
+
+    const baseProps = {
+      editor: editorStub,
+      activePath: 'src/auth.ts',
+      effectiveMode: 'file' as const,
+      changeKind: undefined,
+      isChangedFile: false,
+      isRetainedLoading: false,
+      canComment: true,
+      rejecting: false,
+      rejectDisabledForFile: false,
+      hunks: [],
+      activeFileDecisions: undefined,
+      isWholeFileAccepted: false,
+      activeFileDraftComments: [],
+      inlineComposer: undefined,
+      onOpenLineComposer: vi.fn<(line: number, endLine?: number) => void>(),
+      onComposerDraftChange: vi.fn<(v: string) => void>(),
+      onSaveInlineComment: vi.fn<(body: string) => Promise<void>>(async () => undefined),
+      onCancelInlineComposer: vi.fn<() => void>(),
+      onRemoveCommentDraft: vi.fn<(id: string) => void>(),
+      onAcceptHunk: vi.fn<() => void>(),
+      onRejectHunk: vi.fn<() => void>(),
+      onSymbolJump: vi.fn<() => void>(),
+    }
+
+    const makeOverlayData = (stepIdx: number) => ({
+      trail: sameFileTrail,
+      step: sameFileTrail.steps[stepIdx]!,
+      stepIndex: stepIdx,
+      returnToStepNonce: 0,
+      isStepStale: false,
+      stepThreads: [],
+      standaloneThreadsByLine: new Map(),
+      hasOlderThreads: false,
+      onSelectStep: vi.fn<(idx: number) => void>(),
+      onPrevStep: vi.fn<() => void>(),
+      onNextStep: vi.fn<() => void>(),
+      onExitTrail: vi.fn<() => void>(),
+      onAskStep: vi.fn<() => void>(),
+    })
+
+    // Initial mount uses ScrollType.Immediate and expands temporary bottom padding
+    const { rerender } = render(
+      <LocaleWrapper>
+        <CodeReviewEditorOverlay {...baseProps} codeTrailOverlay={makeOverlayData(0)} />
+      </LocaleWrapper>,
+    )
+    expect(setScrollTop).toHaveBeenCalledTimes(1)
+    expect(setScrollTop.mock.calls[0]?.[1]).toBe(monaco.editor.ScrollType.Immediate)
+    expect(updateOptions).toHaveBeenCalledWith({ padding: { top: 12, bottom: 416 } })
+    const initialSpotlightOptions = deltaDecorations.mock.calls.at(-1)?.[1]?.[0]?.options
+    expect(initialSpotlightOptions).toMatchObject({
+      isWholeLine: true,
+      className: 'pact-code-trail-spotlight-line',
+      marginClassName: 'pact-code-trail-spotlight-gutter',
+      lineNumberClassName: 'pact-code-trail-spotlight-linenum',
+    })
+    expect(initialSpotlightOptions?.linesDecorationsClassName).toBeUndefined()
+
+    // Re-rendering with a fresh codeTrailOverlay object identity on the same step must not re-apply/flash spotlight
+    const spotlightCallsBeforeRerender = deltaDecorations.mock.calls.length
+    rerender(
+      <LocaleWrapper>
+        <CodeReviewEditorOverlay {...baseProps} codeTrailOverlay={makeOverlayData(0)} />
+      </LocaleWrapper>,
+    )
+    expect(deltaDecorations.mock.calls.length).toBe(spotlightCallsBeforeRerender)
+
+    // Marking the step stale clears spotlight decorations cleanly
+    rerender(
+      <LocaleWrapper>
+        <CodeReviewEditorOverlay
+          {...baseProps}
+          codeTrailOverlay={{ ...makeOverlayData(0), isStepStale: true }}
+        />
+      </LocaleWrapper>,
+    )
+    expect(deltaDecorations).toHaveBeenLastCalledWith(['spotlight-1'], [])
+
+    // Same-file step advance uses ScrollType.Smooth
+    rerender(
+      <LocaleWrapper>
+        <CodeReviewEditorOverlay {...baseProps} codeTrailOverlay={makeOverlayData(1)} />
+      </LocaleWrapper>,
+    )
+    expect(setScrollTop).toHaveBeenCalledTimes(2)
+    expect(setScrollTop.mock.calls[1]?.[1]).toBe(monaco.editor.ScrollType.Smooth)
+
+    // User wheel scroll disarms further post-measure calibrations
+    fireEvent.wheel(editorDom)
+    const callsAfterWheel = setScrollTop.mock.calls.length
+    rerender(
+      <LocaleWrapper>
+        <CodeReviewEditorOverlay
+          {...baseProps}
+          hunks={[
+            {
+              index: 0,
+              hunkKey: 'h1',
+              occurrenceOrdinal: 0,
+              origStartLine: 1,
+              origLineCount: 1,
+              modStartLine: 1,
+              modLineCount: 1,
+              anchorLine: 1,
+              hunkBeforeSha256: HASH_V1,
+              hunkAfterSha256: HASH_V2,
+            },
+          ]}
+          codeTrailOverlay={makeOverlayData(1)}
+        />
+      </LocaleWrapper>,
+    )
+    expect(setScrollTop.mock.calls.length).toBe(callsAfterWheel)
+
+    // Reduced-motion forces ScrollType.Immediate even for same-file step jumps
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      addEventListener: vi.fn<() => void>(),
+      removeEventListener: vi.fn<() => void>(),
+    }))
+    rerender(
+      <LocaleWrapper>
+        <CodeReviewEditorOverlay {...baseProps} codeTrailOverlay={makeOverlayData(0)} />
+      </LocaleWrapper>,
+    )
+    expect(setScrollTop.mock.calls.at(-1)?.[1]).toBe(monaco.editor.ScrollType.Immediate)
+
+    // Exiting Code Trail restores default 12px bottom padding and clears spotlight decorations (zero residue)
+    rerender(
+      <LocaleWrapper>
+        <CodeReviewEditorOverlay {...baseProps} codeTrailOverlay={undefined} />
+      </LocaleWrapper>,
+    )
+    expect(updateOptions).toHaveBeenLastCalledWith({ padding: { top: 12, bottom: 12 } })
+    expect(deltaDecorations).toHaveBeenLastCalledWith(['spotlight-1'], [])
+    editorDom.remove()
+  })
+
+  it('Review R1 guards: retains active file across A->B(cache)->A->refresh, isolates rejected +1 prefetch so -1 continues, and resets placeholder layouts across editor swaps', async () => {
+    // 1. Finding 3 + Finding 4: A (fetched) -> B (prefetched cache hit) -> A (return) -> refreshNonce++ retains A;
+    //    and a rejecting +1 prefetch does not cause an unhandled rejection or abort -1 prefetch.
+    const requested: string[] = []
+    let failStepC = true
+    const readProjectFile = vi.fn<DesktopBridge['readProjectFile']>(async (input) => {
+      requested.push(input.path)
+      if (input.path === 'src/c.ts' && failStepC) {
+        throw new Error('transient prefetch transport error')
+      }
+      return {
+        ok: true as const,
+        value: {
+          sessionId: input.sessionId,
+          relativePath: input.path,
+          absolutePath: `/repo/${input.path}`,
+          content: `// ${input.path}\n`,
+          contentHash: input.path.includes('b.ts') ? HASH_V2 : HASH_V1,
+          lineCount: 1,
+          updatedAt: '2026-12-28T00:00:00.000Z',
+        },
+      }
+    })
+    vi.stubGlobal('pact', { readProjectFile })
+
+    const threeStepTrail = makeTrail({
+      steps: [
+        {
+          stepId: STEP_1_ID,
+          title: 'Step A',
+          body: 'A',
+          filePath: 'src/a.ts',
+          viewMode: 'file',
+          startLine: 1,
+          endLine: 1,
+          contentHash: HASH_V1,
+        },
+        {
+          stepId: STEP_2_ID,
+          title: 'Step B',
+          body: 'B',
+          filePath: 'src/b.ts',
+          viewMode: 'file',
+          startLine: 1,
+          endLine: 1,
+          contentHash: HASH_V2,
+        },
+        {
+          stepId: '33333333-3333-4333-8333-333333333333',
+          title: 'Step C',
+          body: 'C',
+          filePath: 'src/c.ts',
+          viewMode: 'file',
+          startLine: 1,
+          endLine: 1,
+          contentHash: HASH_V1,
+        },
+      ],
+    })
+
+    const { result, rerender } = renderHook(
+      (props: { activePath: string; stepIndex: number; refreshNonce: number }) =>
+        useCodeReviewFileContent({
+          hostKey: 'local',
+          sessionId: 'session-1',
+          scope: 'uncommitted',
+          refreshNonce: props.refreshNonce,
+          fileRetryNonce: 0,
+          offlineBlocked: false,
+          activePath: props.activePath,
+          effectiveMode: 'file',
+          contentKey: `local:session-1:uncommitted:file:${props.activePath}::${props.refreshNonce}:0`,
+          activeChangedFile: undefined,
+          changedFiles: [],
+          lookedUpFilesByPath: undefined,
+          activeTrail: threeStepTrail,
+          activeTrailStep: threeStepTrail.steps[props.stepIndex],
+          activeTrailStepIndex: props.stepIndex,
+          unavailableMessage: 'unavailable',
+        }),
+      { initialProps: { activePath: 'src/a.ts', stepIndex: 0, refreshNonce: 1 } },
+    )
+
+    // Step A loads and prefetches Step B (+1)
+    await waitFor(() => {
+      expect(result.current.fileLoading).toBe(false)
+      expect(requested).toContain('src/b.ts')
+    })
+
+    // Advance to Step B (cache hit, zero new IPC for b.ts) -> Step C (+1) rejects without aborting Step A (-1) check
+    const countBeforeB = requested.filter((p) => p === 'src/b.ts').length
+    rerender({ activePath: 'src/b.ts', stepIndex: 1, refreshNonce: 1 })
+    expect(result.current.fileLoading).toBe(false)
+    expect(result.current.displayedPath).toBe('src/b.ts')
+    expect(requested.filter((p) => p === 'src/b.ts').length).toBe(countBeforeB)
+    await waitFor(() => expect(requested).toContain('src/c.ts'))
+    failStepC = false
+
+    // Return to Step A, then trigger focus refresh (refreshNonce: 2): retained view must stay on A, NOT stale B!
+    rerender({ activePath: 'src/a.ts', stepIndex: 0, refreshNonce: 1 })
+    expect(result.current.displayedPath).toBe('src/a.ts')
+    rerender({ activePath: 'src/a.ts', stepIndex: 0, refreshNonce: 2 })
+    expect(result.current.displayedPath).toBe('src/a.ts')
+    await waitFor(() => expect(result.current.fileLoading).toBe(false))
+
+    // 2. Finding 5: Swapping editorA -> editorB with identical spec.id must NOT inherit editorA's top/visible
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        cb(0)
+        return 1
+      })
+    try {
+      const editorA = makeZoneEditorStub(320)
+      const editorB = makeZoneEditorStub(undefined)
+      const specs = [{ id: 'trail:step:shared', afterLineNumber: 10, heightInPx: 160 }]
+      const initialProps: { editor: MonacoPlaceholderZonesEditorLike | undefined } = {
+        editor: editorA,
+      }
+      const zoneHook = renderHook(
+        (props: { editor: MonacoPlaceholderZonesEditorLike | undefined }) =>
+          useMonacoPlaceholderZones(props.editor, specs),
+        { initialProps },
+      )
+      expect(zoneHook.result.current['trail:step:shared']?.top).toBe(320)
+      expect(zoneHook.result.current['trail:step:shared']?.visible).toBe(true)
+
+      zoneHook.rerender({ editor: undefined })
+      expect(zoneHook.result.current['trail:step:shared']).toBeUndefined()
+
+      zoneHook.rerender({ editor: editorB })
+      expect(zoneHook.result.current['trail:step:shared']).toBeUndefined()
+
+      const editorC = makeZoneEditorStub(undefined)
+      zoneHook.rerender({ editor: editorA })
+      expect(zoneHook.result.current['trail:step:shared']?.top).toBe(320)
+      zoneHook.rerender({ editor: editorC })
+      expect(zoneHook.result.current['trail:step:shared']).toBeUndefined()
+    } finally {
+      rafSpy.mockRestore()
+    }
   })
 })

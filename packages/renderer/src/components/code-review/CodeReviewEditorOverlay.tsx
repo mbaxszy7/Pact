@@ -1,6 +1,6 @@
 import { Check, MessageSquarePlus, Plus, RotateCcw } from 'lucide-react'
 import * as monaco from 'monaco-editor/editor/editor.api.js'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import type {
   AnchoredComment,
@@ -19,6 +19,7 @@ import {
 import { CodeTrailCalloutCard, CodeTrailQaCollapsible } from './CodeTrailOverlayCards'
 import {
   estimateInlineCommentZoneHeight,
+  isMonacoModelAlignedWithPath,
   useMonacoCodeReviewInteractions,
   useMonacoEditorPaneBounds,
   useMonacoPlaceholderZones,
@@ -31,6 +32,40 @@ import {
 } from './project-code-review-addons'
 
 export const MAX_INLINE_HUNK_ZONES = 80
+const DEFAULT_EDITOR_PADDING_PX = 12
+const TRAIL_REVEAL_SETTLE_TIMEOUT_MS = 520
+const SCROLL_NAV_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'])
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+/**
+ * Computes the optical vertical `scrollTop` that centers `[anchor code + CodeTrailCalloutCard]`
+ * in the editor viewport, clamping tall multi-dozen-line code ranges so the trailing anchor lines
+ * and full callout card (including its Prev/Next bar) stay comfortably centered and unclipped.
+ */
+export function computeCodeTrailOpticalScrollTop(input: {
+  readonly viewportHeight: number
+  readonly anchorTop: number
+  readonly lineBottom: number
+  readonly zoneHeight: number
+}): number {
+  const viewportHeight = Math.max(200, input.viewportHeight)
+  const zoneHeight = Math.max(120, input.zoneHeight)
+  const focalBottom = input.lineBottom + zoneHeight
+  const maxLeadingCodePx = Math.min(220, Math.round(viewportHeight * 0.28))
+  const effectiveTop = Math.max(input.anchorTop, input.lineBottom - maxLeadingCodePx)
+  const windowHeight = Math.max(1, focalBottom - effectiveTop)
+
+  if (windowHeight <= viewportHeight - 32) {
+    const windowCenter = effectiveTop + windowHeight / 2
+    return Math.max(0, Math.round(windowCenter - viewportHeight * 0.45))
+  }
+  const topAnchor = Math.max(input.anchorTop, input.lineBottom - 56)
+  return Math.max(0, Math.round(topAnchor - 16))
+}
 
 export interface ActiveInlineComposerOverlayState {
   readonly path: string
@@ -78,6 +113,12 @@ export type CodeReviewOverlayEditorLike = MonacoPlaceholderZonesEditorLike &
   MonacoInteractionsEditorLike &
   MonacoBoundsEditorLike & {
     onDidChangeModel?: (listener: () => void) => monaco.IDisposable
+    getBottomForLineNumber?: ((lineNumber: number) => number) | undefined
+    getScrollHeight?: (() => number) | undefined
+    setScrollTop?:
+      | ((newScrollTop: number, scrollType?: monaco.editor.ScrollType) => void)
+      | undefined
+    updateOptions?: ((newOptions: monaco.editor.IEditorOptions) => void) | undefined
     deltaDecorations?: (
       oldDecorations: string[],
       newDecorations: monaco.editor.IModelDeltaDecoration[],
@@ -88,6 +129,7 @@ export interface ActiveCodeTrailOverlayData {
   readonly trail: CodeTrail
   readonly step: CodeTrailStep
   readonly stepIndex: number
+  readonly returnToStepNonce?: number | undefined
   readonly isStepStale: boolean
   readonly stepThreads: readonly CodeTrailThreadItem[]
   readonly standaloneThreadsByLine: ReadonlyMap<number, readonly CodeTrailThreadItem[]>
@@ -103,7 +145,11 @@ export interface ActiveCodeTrailOverlayData {
 
 export interface CodeReviewEditorOverlayProps {
   readonly editor: CodeReviewOverlayEditorLike | undefined
-  readonly secondaryEditor?: MonacoInteractionsEditorLike | undefined
+  readonly secondaryEditor?:
+    | (MonacoInteractionsEditorLike & {
+        updateOptions?: ((newOptions: monaco.editor.IEditorOptions) => void) | undefined
+      })
+    | undefined
   readonly activePath: string | undefined
   readonly secondaryFilePath?: string | undefined
   readonly effectiveMode: 'diff' | 'file'
@@ -194,7 +240,14 @@ export function CodeReviewEditorOverlay({
   )
 
   const compactHunkMode = hunks.length > MAX_INLINE_HUNK_ZONES
-  const trailHeightsScopeKey = `${activePath ?? ''}:${codeTrailOverlay?.trail.trailId ?? ''}:${codeTrailOverlay?.step.stepId ?? ''}`
+  const activeTrailZoneId = codeTrailOverlay
+    ? `trail:step:${codeTrailOverlay.trail.trailId}:${codeTrailOverlay.step.stepId}`
+    : undefined
+  const activeTrailRevealKey =
+    codeTrailOverlay && codeTrailOverlay.step.filePath === activePath
+      ? `${codeTrailOverlay.trail.trailId}:${codeTrailOverlay.step.stepId}:${codeTrailOverlay.returnToStepNonce ?? 0}`
+      : undefined
+  const trailHeightsScopeKey = `${activePath ?? ''}:${activeTrailZoneId ?? ''}`
   const [measuredTrailHeightsState, setMeasuredTrailHeightsState] = useState<{
     readonly scopeKey: string
     readonly heights: ReadonlyMap<string, number>
@@ -217,9 +270,85 @@ export function CodeReviewEditorOverlay({
     [trailHeightsScopeKey],
   )
   const handleActiveStepHeight = useCallback(
-    (height: number) => reportZoneHeight('trail:active-step', height),
-    [reportZoneHeight],
+    (height: number) => {
+      if (activeTrailZoneId) reportZoneHeight(activeTrailZoneId, height)
+    },
+    [activeTrailZoneId, reportZoneHeight],
   )
+
+  const activeStepZoneHeight = useMemo(() => {
+    if (!codeTrailOverlay || !activeTrailZoneId) return 180
+    return (
+      measuredTrailHeights?.get(activeTrailZoneId) ??
+      Math.max(
+        148,
+        estimateInlineCommentZoneHeight(codeTrailOverlay.step.body, commentAvailableTextWidth) +
+          (codeTrailOverlay.stepThreads.length > 0 ? 104 : 64),
+      )
+    )
+  }, [activeTrailZoneId, codeTrailOverlay, commentAvailableTextWidth, measuredTrailHeights])
+
+  const hasActiveTrailOnFile = Boolean(
+    editor &&
+    !isRetainedLoading &&
+    codeTrailOverlay &&
+    codeTrailOverlay.step.filePath === activePath,
+  )
+  const keepTrailBottomPadding = Boolean(
+    editor &&
+    codeTrailOverlay &&
+    (codeTrailOverlay.step.filePath === activePath || isRetainedLoading),
+  )
+
+  // Grant temporary bottom scroll room while a Code Trail step is active on this file so steps near
+  // the end of a file can still center optically in the viewport; restore cleanly on exit.
+  const appliedBottomPaddingRef = useRef<number>(DEFAULT_EDITOR_PADDING_PX)
+  useLayoutEffect(() => {
+    if (!editor?.updateOptions) return undefined
+    const applyBottomPadding = (bottom: number): void => {
+      if (
+        Math.abs(bottom - appliedBottomPaddingRef.current) < 8 &&
+        bottom !== DEFAULT_EDITOR_PADDING_PX
+      ) {
+        return
+      }
+      if (bottom === appliedBottomPaddingRef.current) return
+      appliedBottomPaddingRef.current = bottom
+      editor.updateOptions?.({
+        padding: { top: DEFAULT_EDITOR_PADDING_PX, bottom },
+      })
+      secondaryEditor?.updateOptions?.({
+        padding: { top: DEFAULT_EDITOR_PADDING_PX, bottom },
+      })
+    }
+    if (!keepTrailBottomPadding) {
+      applyBottomPadding(DEFAULT_EDITOR_PADDING_PX)
+      return undefined
+    }
+    const syncPadding = (): void => {
+      const viewportHeight = editor.getLayoutInfo().height || 720
+      const desiredBottom = Math.max(DEFAULT_EDITOR_PADDING_PX, Math.round(viewportHeight * 0.52))
+      applyBottomPadding(desiredBottom)
+    }
+    syncPadding()
+    const layoutDisp = editor.onDidLayoutChange(syncPadding)
+    return () => {
+      layoutDisp.dispose()
+      if (appliedBottomPaddingRef.current !== DEFAULT_EDITOR_PADDING_PX) {
+        appliedBottomPaddingRef.current = DEFAULT_EDITOR_PADDING_PX
+        try {
+          editor.updateOptions?.({
+            padding: { top: DEFAULT_EDITOR_PADDING_PX, bottom: DEFAULT_EDITOR_PADDING_PX },
+          })
+          secondaryEditor?.updateOptions?.({
+            padding: { top: DEFAULT_EDITOR_PADDING_PX, bottom: DEFAULT_EDITOR_PADDING_PX },
+          })
+        } catch {
+          // Ignore disposed editor cleanup.
+        }
+      }
+    }
+  }, [editor, keepTrailBottomPadding, secondaryEditor])
 
   const zoneSpecs = useMemo<PlaceholderZoneSpec[]>(() => {
     if (isRetainedLoading) return []
@@ -233,17 +362,11 @@ export function CodeReviewEditorOverlay({
         })
       }
     }
-    if (codeTrailOverlay && codeTrailOverlay.step.filePath === activePath) {
+    if (codeTrailOverlay && activeTrailZoneId && codeTrailOverlay.step.filePath === activePath) {
       specs.push({
-        id: 'trail:active-step',
+        id: activeTrailZoneId,
         afterLineNumber: codeTrailOverlay.step.endLine,
-        heightInPx:
-          measuredTrailHeights?.get('trail:active-step') ??
-          Math.max(
-            148,
-            estimateInlineCommentZoneHeight(codeTrailOverlay.step.body, commentAvailableTextWidth) +
-              (codeTrailOverlay.stepThreads.length > 0 ? 104 : 64),
-          ),
+        heightInPx: activeStepZoneHeight,
       })
     }
     if (codeTrailOverlay) {
@@ -276,6 +399,8 @@ export function CodeReviewEditorOverlay({
   }, [
     activeFileDraftComments,
     activePath,
+    activeStepZoneHeight,
+    activeTrailZoneId,
     codeTrailOverlay,
     commentAvailableTextWidth,
     compactHunkMode,
@@ -287,13 +412,251 @@ export function CodeReviewEditorOverlay({
     measuredTrailHeights,
   ])
 
-  const zoneLayouts = useMonacoPlaceholderZones(editor, zoneSpecs)
+  const zoneLayouts = useMonacoPlaceholderZones(
+    editor,
+    zoneSpecs,
+    isRetainedLoading ? undefined : activePath,
+  )
   const revealedComposerNonceRef = useRef<number | undefined>(undefined)
+  const onTrailZoneVisibleChangeRef = useRef(codeTrailOverlay?.onTrailZoneVisibleChange)
+  useLayoutEffect(() => {
+    onTrailZoneVisibleChangeRef.current = codeTrailOverlay?.onTrailZoneVisibleChange
+  }, [codeTrailOverlay?.onTrailZoneVisibleChange])
 
-  const trailZoneVisible = Boolean(zoneLayouts['trail:active-step']?.visible)
+  const revealTimeoutRef = useRef<number | undefined>(undefined)
+  const revealStateRef = useRef<{ key: string | undefined; revealing: boolean }>({
+    key: undefined,
+    revealing: false,
+  })
+  const userInteractedRef = useRef<{ revealKey: string | undefined; interacted: boolean }>({
+    revealKey: undefined,
+    interacted: false,
+  })
+  const prevCenteredRef = useRef<
+    | {
+        readonly revealKey: string
+        readonly trailId: string
+        readonly path: string
+        readonly mode: 'diff' | 'file'
+        lastScrollTop: number
+      }
+    | undefined
+  >(undefined)
+
+  const activeTrailZoneVisible = Boolean(
+    activeTrailZoneId && zoneLayouts[activeTrailZoneId]?.visible,
+  )
+  const activeTrailZoneVisibleRef = useRef(activeTrailZoneVisible)
+  useLayoutEffect(() => {
+    activeTrailZoneVisibleRef.current = activeTrailZoneVisible
+  }, [activeTrailZoneVisible])
+
+  const publishTrailZoneVisibility = useCallback((revealKey: string | undefined): void => {
+    if (!revealKey) return
+    const pendingOrRevealing =
+      revealStateRef.current.key !== revealKey || revealStateRef.current.revealing
+    onTrailZoneVisibleChangeRef.current?.(activeTrailZoneVisibleRef.current || pendingOrRevealing)
+  }, [])
+
   useEffect(() => {
-    codeTrailOverlay?.onTrailZoneVisibleChange?.(trailZoneVisible)
-  }, [codeTrailOverlay, trailZoneVisible])
+    if (!activeTrailRevealKey) {
+      prevCenteredRef.current = undefined
+      revealStateRef.current = { key: undefined, revealing: false }
+      userInteractedRef.current = { revealKey: undefined, interacted: false }
+      return undefined
+    }
+    userInteractedRef.current = { revealKey: activeTrailRevealKey, interacted: false }
+    const editorDom = editor?.getDomNode?.()
+    const overlayDom = overlayRef.current
+    const markUserInteracted = (): void => {
+      if (userInteractedRef.current.revealKey === activeTrailRevealKey) {
+        userInteractedRef.current.interacted = true
+      }
+      if (revealTimeoutRef.current !== undefined) {
+        window.clearTimeout(revealTimeoutRef.current)
+        revealTimeoutRef.current = undefined
+      }
+      if (revealStateRef.current.key === activeTrailRevealKey && revealStateRef.current.revealing) {
+        revealStateRef.current = { key: activeTrailRevealKey, revealing: false }
+        publishTrailZoneVisibility(activeTrailRevealKey)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (SCROLL_NAV_KEYS.has(event.key)) markUserInteracted()
+    }
+    editorDom?.addEventListener('wheel', markUserInteracted, { passive: true })
+    editorDom?.addEventListener('touchmove', markUserInteracted, { passive: true })
+    editorDom?.addEventListener('pointerdown', markUserInteracted, { passive: true })
+    editorDom?.addEventListener('keydown', onKeyDown, { passive: true })
+    overlayDom?.addEventListener('pointerdown', markUserInteracted, { passive: true })
+    return () => {
+      editorDom?.removeEventListener('wheel', markUserInteracted)
+      editorDom?.removeEventListener('touchmove', markUserInteracted)
+      editorDom?.removeEventListener('pointerdown', markUserInteracted)
+      editorDom?.removeEventListener('keydown', onKeyDown)
+      overlayDom?.removeEventListener('pointerdown', markUserInteracted)
+    }
+  }, [activeTrailRevealKey, editor, publishTrailZoneVisibility])
+
+  // Optically center `[anchor code + CodeTrailCalloutCard]` after `useMonacoPlaceholderZones`
+  // mounts the step's ViewZone on the aligned model (smooth scroll within same file, immediate across files).
+  const diffHunkCount = hunks.length
+  useEffect(() => {
+    if (
+      !editor ||
+      !editor.setScrollTop ||
+      !hasActiveTrailOnFile ||
+      !codeTrailOverlay ||
+      !activeTrailRevealKey ||
+      !activePath
+    ) {
+      return undefined
+    }
+    const centerIfAligned = (): void => {
+      if (!isMonacoModelAlignedWithPath(editor.getModel?.(), activePath, { requireModel: true })) {
+        publishTrailZoneVisibility(activeTrailRevealKey)
+        return
+      }
+      const rawModel = editor.getModel?.()
+      const rawLineCountFn =
+        rawModel && typeof rawModel === 'object' ? Reflect.get(rawModel, 'getLineCount') : undefined
+      const modelLineCount =
+        typeof rawLineCountFn === 'function'
+          ? Number(Reflect.apply(rawLineCountFn, rawModel, []))
+          : undefined
+      const lineCount = Math.max(
+        1,
+        typeof modelLineCount === 'number' && Number.isFinite(modelLineCount)
+          ? modelLineCount
+          : codeTrailOverlay.step.endLine,
+      )
+      const clampedStartLine = Math.max(1, Math.min(lineCount, codeTrailOverlay.step.startLine))
+      const clampedEndLine = Math.max(
+        clampedStartLine,
+        Math.min(lineCount, codeTrailOverlay.step.endLine),
+      )
+      const contextStartLine = Math.max(1, clampedStartLine - 2)
+      const anchorTop = editor.getTopForLineNumber(contextStartLine)
+      const lineBottom =
+        editor.getBottomForLineNumber?.(clampedEndLine) ??
+        editor.getTopForLineNumber(clampedEndLine) + 20
+      const viewportHeight = editor.getLayoutInfo().height || 720
+      const targetScrollTop = computeCodeTrailOpticalScrollTop({
+        viewportHeight,
+        anchorTop,
+        lineBottom,
+        zoneHeight: activeStepZoneHeight,
+      })
+
+      const prev = prevCenteredRef.current
+      if (!prev || prev.revealKey !== activeTrailRevealKey) {
+        const isSameFileTransition =
+          prev?.trailId === codeTrailOverlay.trail.trailId &&
+          prev.path === activePath &&
+          prev.mode === effectiveMode
+        const scrollType =
+          isSameFileTransition && !prefersReducedMotion()
+            ? monaco.editor.ScrollType.Smooth
+            : monaco.editor.ScrollType.Immediate
+        prevCenteredRef.current = {
+          revealKey: activeTrailRevealKey,
+          trailId: codeTrailOverlay.trail.trailId,
+          path: activePath,
+          mode: effectiveMode,
+          lastScrollTop: targetScrollTop,
+        }
+        editor.setScrollTop?.(targetScrollTop, scrollType)
+        if (revealTimeoutRef.current !== undefined) {
+          window.clearTimeout(revealTimeoutRef.current)
+          revealTimeoutRef.current = undefined
+        }
+        if (scrollType === monaco.editor.ScrollType.Smooth || !activeTrailZoneVisibleRef.current) {
+          const settleTimeoutMs =
+            scrollType === monaco.editor.ScrollType.Smooth ? TRAIL_REVEAL_SETTLE_TIMEOUT_MS : 120
+          revealStateRef.current = { key: activeTrailRevealKey, revealing: true }
+          publishTrailZoneVisibility(activeTrailRevealKey)
+          revealTimeoutRef.current = window.setTimeout(() => {
+            revealTimeoutRef.current = undefined
+            if (revealStateRef.current.key === activeTrailRevealKey) {
+              revealStateRef.current = { key: activeTrailRevealKey, revealing: false }
+              publishTrailZoneVisibility(activeTrailRevealKey)
+            }
+          }, settleTimeoutMs)
+        } else {
+          revealStateRef.current = { key: activeTrailRevealKey, revealing: false }
+          publishTrailZoneVisibility(activeTrailRevealKey)
+        }
+        return
+      }
+
+      // Gentle post-measure / diff-hunk settle calibration while the user has not scrolled or clicked.
+      const interacted =
+        userInteractedRef.current.revealKey === activeTrailRevealKey &&
+        userInteractedRef.current.interacted
+      if (
+        !interacted &&
+        diffHunkCount >= 0 &&
+        Math.abs(targetScrollTop - prev.lastScrollTop) > 16
+      ) {
+        prev.lastScrollTop = targetScrollTop
+        editor.setScrollTop?.(targetScrollTop, monaco.editor.ScrollType.Immediate)
+      }
+    }
+
+    let pendingModelCenterRaf: number | undefined
+    centerIfAligned()
+    const modelListener = editor.onDidChangeModel?.(() => {
+      // Wait one animation frame after model swap so `useMonacoPlaceholderZones` registers the new zone first.
+      if (pendingModelCenterRaf !== undefined) {
+        window.cancelAnimationFrame(pendingModelCenterRaf)
+      }
+      pendingModelCenterRaf = window.requestAnimationFrame(() => {
+        pendingModelCenterRaf = undefined
+        centerIfAligned()
+      })
+    })
+    return () => {
+      if (pendingModelCenterRaf !== undefined) {
+        window.cancelAnimationFrame(pendingModelCenterRaf)
+      }
+      modelListener?.dispose()
+    }
+  }, [
+    activePath,
+    activeStepZoneHeight,
+    activeTrailRevealKey,
+    codeTrailOverlay,
+    diffHunkCount,
+    editor,
+    effectiveMode,
+    hasActiveTrailOnFile,
+    publishTrailZoneVisibility,
+  ])
+
+  useEffect(() => {
+    if (
+      activeTrailRevealKey &&
+      revealStateRef.current.key === activeTrailRevealKey &&
+      revealStateRef.current.revealing &&
+      activeTrailZoneVisible
+    ) {
+      if (revealTimeoutRef.current !== undefined) {
+        window.clearTimeout(revealTimeoutRef.current)
+        revealTimeoutRef.current = undefined
+      }
+      revealStateRef.current = { key: activeTrailRevealKey, revealing: false }
+    }
+    publishTrailZoneVisibility(activeTrailRevealKey)
+  }, [activeTrailRevealKey, activeTrailZoneVisible, publishTrailZoneVisibility])
+
+  useEffect(() => {
+    return () => {
+      if (revealTimeoutRef.current !== undefined) {
+        window.clearTimeout(revealTimeoutRef.current)
+        revealTimeoutRef.current = undefined
+      }
+    }
+  }, [])
 
   // Apply Monaco line-range spotlight decoration for active Code Trail step when file is not stale,
   // re-applying cleanly on pooled `setModel()` swaps and clearing the exact model it attached to.
@@ -303,13 +666,20 @@ export function CodeReviewEditorOverlay({
     ids: string[]
   }>({ model: null, editor: undefined, ids: [] })
 
+  const spotlightFilePath = codeTrailOverlay?.step.filePath
+  const spotlightStartLine = codeTrailOverlay?.step.startLine
+  const spotlightEndLine = codeTrailOverlay?.step.endLine
+  const spotlightIsStale = Boolean(codeTrailOverlay?.isStepStale)
+
   useEffect(() => {
     const clear = () => {
       const applied = appliedSpotlightRef.current
       if (applied.ids.length === 0) return
       try {
-        if (applied.model && !applied.model.isDisposed?.() && applied.model.deltaDecorations) {
-          applied.model.deltaDecorations(applied.ids, [])
+        if (applied.model) {
+          if (!applied.model.isDisposed?.() && applied.model.deltaDecorations) {
+            applied.model.deltaDecorations(applied.ids, [])
+          }
         } else if (applied.editor?.deltaDecorations) {
           applied.editor.deltaDecorations(applied.ids, [])
         }
@@ -322,21 +692,29 @@ export function CodeReviewEditorOverlay({
       if (
         !editor ||
         isRetainedLoading ||
-        !codeTrailOverlay ||
-        codeTrailOverlay.step.filePath !== activePath ||
-        codeTrailOverlay.isStepStale
+        !spotlightFilePath ||
+        spotlightStartLine === undefined ||
+        spotlightEndLine === undefined ||
+        spotlightFilePath !== activePath ||
+        spotlightIsStale ||
+        !isMonacoModelAlignedWithPath(editor.getModel?.(), activePath)
       ) {
         clear()
         return
       }
       clear()
-      const { startLine, endLine } = codeTrailOverlay.step
       const decoration: monaco.editor.IModelDeltaDecoration = {
-        range: new monaco.Range(startLine, 1, Math.max(startLine, endLine), 1),
+        range: new monaco.Range(
+          spotlightStartLine,
+          1,
+          Math.max(spotlightStartLine, spotlightEndLine),
+          1,
+        ),
         options: {
           isWholeLine: true,
           className: 'pact-code-trail-spotlight-line',
-          linesDecorationsClassName: 'pact-code-trail-spotlight-margin',
+          marginClassName: 'pact-code-trail-spotlight-gutter',
+          lineNumberClassName: 'pact-code-trail-spotlight-linenum',
         },
       }
       try {
@@ -358,7 +736,15 @@ export function CodeReviewEditorOverlay({
       modelListener?.dispose()
       clear()
     }
-  }, [activePath, codeTrailOverlay, editor, isRetainedLoading])
+  }, [
+    activePath,
+    editor,
+    isRetainedLoading,
+    spotlightEndLine,
+    spotlightFilePath,
+    spotlightIsStale,
+    spotlightStartLine,
+  ])
 
   // Ensure opening a comment on a tall hunk scrolls its target line into viewport so the virtualized zone mounts.
   useEffect(() => {
@@ -506,11 +892,12 @@ export function CodeReviewEditorOverlay({
 
       {!isRetainedLoading &&
       codeTrailOverlay &&
+      activeTrailZoneId &&
       codeTrailOverlay.step.filePath === activePath &&
-      zoneLayouts['trail:active-step']?.visible ? (
+      zoneLayouts[activeTrailZoneId]?.visible ? (
         <div
           style={{
-            top: zoneLayouts['trail:active-step'].top,
+            top: zoneLayouts[activeTrailZoneId].top,
             paddingLeft: cardInsetLeft,
             paddingRight: cardInsetRight,
           }}

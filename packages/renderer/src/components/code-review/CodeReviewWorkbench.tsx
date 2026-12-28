@@ -36,23 +36,16 @@ import {
   type CodeTrailThreadItem,
   type FileCommentAnchor,
   type Project,
-  type ProjectFile,
-  type WorkspaceChangeFilePreview,
   type WorkspaceSymbolDefinitionCandidate,
 } from '@pact/contracts'
 
 import type { PreviewTab } from '../../app/preview-tabs'
+import type { CodeReviewWorkbenchState } from '../../app/useCodeReviewWorkbench'
 import type { CodeTrailState } from '../../app/useCodeTrail'
 import type { DiffHunkState, ProjectDiffViewerHandle } from '../project-file/ProjectCodeViewer'
 import type { FileCommentSaveOutcome } from '../project-file/ProjectFilePanel'
 
 import { useIsRemoteHost, useWorkspaceHostKey } from '../../app/remote-host-scope'
-import {
-  makeEmptySidePreview,
-  readDiffSideCoalesced,
-  readProjectFileSerialized,
-  type CodeReviewWorkbenchState,
-} from '../../app/useCodeReviewWorkbench'
 import { useI18n } from '../../i18n/LocaleProvider'
 import { PreviewTabStrip } from '../project-file/PreviewTabStrip'
 import { projectFileLanguage } from '../project-file/project-file-language'
@@ -75,18 +68,116 @@ import { CodeReviewWalkthroughBar } from './CodeReviewWalkthroughBar'
 import { CodeTrailFloatingReturnPill } from './CodeTrailOverlayCards'
 import {
   normalizeMonacoLineChanges,
+  useCodeReviewFileContent,
   type CodeReviewSymbolJumpTrigger,
   type NormalizedDiffHunk,
 } from './project-code-review-addons'
 
-const ProjectCodeViewer = lazy(async () => {
-  const module = await import('../project-file/ProjectCodeViewer')
-  return { default: module.ProjectCodeViewer }
-})
-const ProjectDiffViewer = lazy(async () => {
-  const module = await import('../project-file/ProjectCodeViewer')
-  return { default: module.ProjectDiffViewer }
-})
+type CodeReviewViewerShellProps =
+  | {
+      readonly mode: 'diff'
+      readonly path: string
+      readonly before: string
+      readonly after: string
+      readonly beforeContentHash: string | undefined
+      readonly afterContentHash: string | undefined
+      readonly language: string
+      readonly renderSideBySide: boolean
+      readonly hideUnchangedRegions: boolean
+      readonly refreshToken: number
+      readonly location: { lineStart: number; lineEnd: number } | undefined
+      readonly openRequest: unknown
+      readonly suppressAutoScroll: boolean
+      readonly viewerRef: React.RefObject<ProjectDiffViewerHandle | null>
+      readonly onHunkStateChange: (state: DiffHunkState) => void
+      readonly onLineChanges: (changes: readonly monaco.editor.ILineChange[]) => void
+      readonly onDiffEditorReady: (
+        diffEditor: monaco.editor.IStandaloneDiffEditor | undefined,
+      ) => void
+      readonly onCreateComment:
+        | ((selection: { startLine: number; endLine: number }) => void)
+        | undefined
+      readonly overlay: React.ReactNode
+    }
+  | {
+      readonly mode: 'file'
+      readonly path: string
+      readonly content: string
+      readonly contentHash: string | undefined
+      readonly language: string
+      readonly location: { lineStart: number; lineEnd: number } | undefined
+      readonly openRequest: unknown
+      readonly suppressAutoScroll: boolean
+      readonly onEditorReady: (editor: monaco.editor.IStandaloneCodeEditor | undefined) => void
+      readonly onCreateComment:
+        | ((selection: { startLine: number; endLine: number }) => void)
+        | undefined
+      readonly overlay: React.ReactNode
+    }
+
+let viewerModuleInFlight: Promise<typeof import('../project-file/ProjectCodeViewer')> | undefined
+
+function loadViewerModule(): Promise<typeof import('../project-file/ProjectCodeViewer')> {
+  if (viewerModuleInFlight) return viewerModuleInFlight
+  const pending = import('../project-file/ProjectCodeViewer').catch((error: unknown) => {
+    if (viewerModuleInFlight === pending) viewerModuleInFlight = undefined
+    throw error
+  })
+  viewerModuleInFlight = pending
+  return pending
+}
+
+function createCodeReviewViewerShell(
+  module: typeof import('../project-file/ProjectCodeViewer'),
+): (props: CodeReviewViewerShellProps) => React.JSX.Element {
+  const { ProjectCodeViewer, ProjectDiffViewer } = module
+  return function CodeReviewViewerShell(props: CodeReviewViewerShellProps): React.JSX.Element {
+    if (props.mode === 'diff') {
+      return (
+        <ProjectDiffViewer
+          path={props.path}
+          before={props.before}
+          after={props.after}
+          beforeContentHash={props.beforeContentHash}
+          afterContentHash={props.afterContentHash}
+          language={props.language}
+          renderSideBySide={props.renderSideBySide}
+          hideUnchangedRegions={props.hideUnchangedRegions}
+          refreshToken={props.refreshToken}
+          location={props.location}
+          openRequest={props.openRequest}
+          suppressAutoScroll={props.suppressAutoScroll}
+          viewerRef={props.viewerRef}
+          onHunkStateChange={props.onHunkStateChange}
+          onLineChanges={props.onLineChanges}
+          onDiffEditorReady={props.onDiffEditorReady}
+          onCreateComment={props.onCreateComment}
+          overlay={props.overlay}
+        />
+      )
+    }
+    return (
+      <ProjectCodeViewer
+        path={props.path}
+        content={props.content}
+        contentHash={props.contentHash}
+        language={props.language}
+        location={props.location}
+        openRequest={props.openRequest}
+        suppressAutoScroll={props.suppressAutoScroll}
+        onEditorReady={props.onEditorReady}
+        onCreateComment={props.onCreateComment}
+        overlay={props.overlay}
+      />
+    )
+  }
+}
+
+// Single stable React.lazy shell keeps Monaco's React element type constant (never unmounting
+// on first `onEditorReady` re-render) and eliminates Suspense flashes on `diff <-> file` switches.
+const LazyCodeReviewViewer = lazy(async () => ({
+  default: createCodeReviewViewerShell(await loadViewerModule()),
+}))
 
 export interface CodeReviewWorkbenchProps {
   readonly workbench: CodeReviewWorkbenchState
@@ -109,16 +200,6 @@ export interface CodeReviewWorkbenchProps {
   readonly onRemoveCommentDraft: (commentId: string) => Promise<boolean> | void
   readonly onNotice: (message: string) => void
   readonly onToast: (message: string) => void
-}
-
-interface ActiveFileContentState {
-  readonly key: string
-  readonly path?: string | undefined
-  readonly mode?: 'diff' | 'file' | undefined
-  readonly error?: string | undefined
-  readonly beforePreview?: WorkspaceChangeFilePreview | undefined
-  readonly afterPreview?: WorkspaceChangeFilePreview | undefined
-  readonly fullFile?: ProjectFile | undefined
 }
 
 const EMPTY_LINE_CHANGES: readonly monaco.editor.ILineChange[] = []
@@ -409,16 +490,45 @@ export function CodeReviewWorkbench({
   const activeTrailStep = codeTrail?.activeStep
   const activeTrailStepIndex = codeTrail?.activeStepIndex ?? 0
   const isExploreChrome = projectKind === 'directory' || activeTrail?.mode === 'explore'
-  const [trailZoneVisible, setTrailZoneVisible] = useState(true)
-  const [syncedTrailStepKey, setSyncedTrailStepKey] = useState<string | undefined>(undefined)
+  const [returnToStepNonce, setReturnToStepNonce] = useState(0)
   const trailStepNavKey =
     activeTrail && activeTrailStep ? `${activeTrail.trailId}:${activeTrailStep.stepId}` : undefined
+  const trailVisibilityToken = trailStepNavKey
+    ? `${trailStepNavKey}:${returnToStepNonce}`
+    : undefined
+  const [trailZoneVisibilityState, setTrailZoneVisibilityState] = useState<{
+    readonly token: string | undefined
+    readonly visible: boolean
+  }>({ token: undefined, visible: true })
+  const trailZoneVisible =
+    trailZoneVisibilityState.token === trailVisibilityToken
+      ? trailZoneVisibilityState.visible
+      : true
+  const [syncedTrailStepKey, setSyncedTrailStepKey] = useState<string | undefined>(trailStepNavKey)
+  const [pendingStepFileNav, setPendingStepFileNav] = useState<
+    { readonly stepKey: string; readonly targetPath: string } | undefined
+  >(undefined)
 
   if (trailStepNavKey !== syncedTrailStepKey) {
     setSyncedTrailStepKey(trailStepNavKey)
     if (activeTrailStep) {
       setViewMode(activeTrailStep.viewMode)
+      if (activePath !== activeTrailStep.filePath) {
+        setPendingStepFileNav({
+          stepKey: trailStepNavKey!,
+          targetPath: activeTrailStep.filePath,
+        })
+      } else if (pendingStepFileNav !== undefined) {
+        setPendingStepFileNav(undefined)
+      }
+    } else if (pendingStepFileNav !== undefined) {
+      setPendingStepFileNav(undefined)
     }
+  } else if (
+    pendingStepFileNav &&
+    (pendingStepFileNav.stepKey !== trailStepNavKey || activePath === pendingStepFileNav.targetPath)
+  ) {
+    setPendingStepFileNav(undefined)
   }
 
   const lastNavigatedTrailStepKeyRef = useRef<string | undefined>(undefined)
@@ -437,8 +547,9 @@ export function CodeReviewWorkbench({
     ) {
       workbench.setScope(activeTrail.scope)
     }
+    // Omit `line` so `CodeReviewEditorOverlay` is the single owner of Code Trail optical centering
+    // after the step's ViewZone mounts (avoiding competing immediate startLine jumps).
     workbench.openFile(activeTrailStep.filePath, {
-      line: activeTrailStep.startLine,
       pin: false,
       transient: false,
     })
@@ -464,198 +575,34 @@ export function CodeReviewWorkbench({
   const inlineComposer =
     inlineComposerState?.key === targetKey ? inlineComposerState.composer : undefined
 
-  const [fileState, setFileState] = useState<ActiveFileContentState>({
-    key: '',
-  })
-  const settledFileKeyRef = useRef('')
-  useLayoutEffect(() => {
-    settledFileKeyRef.current = fileState.error ? '' : fileState.key
-  }, [fileState])
-  const [retainedFileState, setRetainedFileState] = useState<
-    | {
-        readonly hostKey: string
-        readonly sessionId: string
-        readonly scope: CodeReviewWorkbenchState['scope']
-        readonly mode: 'diff' | 'file'
-        readonly path: string
-        readonly state: ActiveFileContentState
-      }
-    | undefined
-  >(undefined)
-
-  useEffect(() => {
-    if (!activePath || offlineBlocked || settledFileKeyRef.current === contentKey) {
-      return undefined
-    }
-    let cancelled = false
-    let releaseActiveRead: (() => void) | undefined
-
-    const loadContent = async (): Promise<void> => {
-      try {
-        if (effectiveMode === 'diff' && activeChangedFile) {
-          const readSide = (side: 'before' | 'after') => {
-            if (side === 'before' && activeChangedFile.kind === 'added') {
-              return Promise.resolve({
-                ok: true as const,
-                value: makeEmptySidePreview(sessionId, activePath, 'before'),
-              })
-            }
-            if (side === 'after' && activeChangedFile.kind === 'deleted') {
-              return Promise.resolve({
-                ok: true as const,
-                value: makeEmptySidePreview(sessionId, activePath, 'after'),
-              })
-            }
-            const sideKey = `${hostKey}:${sessionId}:${workbench.scope}:${activePath}:${side}:${workbench.refreshNonce}:${fileRetryNonce}`
-            return readDiffSideCoalesced(sideKey, () =>
-              workbench.scope === 'uncommitted'
-                ? window.pact.readWorkingTreeDiffFile?.({ sessionId, path: activePath, side })
-                : window.pact.readSessionDiffFile?.({
-                    sessionId,
-                    path: activePath,
-                    side,
-                    target: 'working_tree',
-                  }),
-            )
-          }
-          const [beforeRes, afterRes] = await Promise.all([readSide('before'), readSide('after')])
-          if (cancelled) return
-          if (!beforeRes?.ok || !afterRes?.ok) {
-            const msg =
-              (!beforeRes?.ok && beforeRes?.error.message) ||
-              (!afterRes?.ok && afterRes?.error.message) ||
-              t('file.preview.unavailable')
-            setRetainedFileState(undefined)
-            setFileState({ key: contentKey, path: activePath, mode: 'diff', error: msg })
-            return
-          }
-          const settled: ActiveFileContentState = {
-            key: contentKey,
-            path: activePath,
-            mode: 'diff',
-            beforePreview: beforeRes.value,
-            afterPreview: afterRes.value,
-          }
-          setFileState(settled)
-          if (beforeRes.value.status === 'available' && afterRes.value.status === 'available') {
-            setRetainedFileState({
-              hostKey,
-              sessionId,
-              scope: workbench.scope,
-              mode: 'diff',
-              path: activePath,
-              state: settled,
-            })
-          } else {
-            setRetainedFileState(undefined)
-          }
-          return
-        }
-
-        const fileRes = await readProjectFileSerialized(
-          hostKey,
-          sessionId,
-          activePath,
-          () => cancelled,
-          (release) => {
-            releaseActiveRead = release
-          },
-        )
-        if (cancelled) return
-        if (!fileRes) {
-          setRetainedFileState(undefined)
-          setFileState({
-            key: contentKey,
-            path: activePath,
-            mode: 'file',
-            error: t('file.preview.unavailable'),
-          })
-          return
-        }
-        if (!fileRes.ok) {
-          setRetainedFileState(undefined)
-          setFileState({
-            key: contentKey,
-            path: activePath,
-            mode: 'file',
-            error: fileRes.error.message,
-          })
-          return
-        }
-        const settled: ActiveFileContentState = {
-          key: contentKey,
-          path: activePath,
-          mode: 'file',
-          fullFile: fileRes.value,
-        }
-        setFileState(settled)
-        if (!fileRes.value.binaryFallback) {
-          setRetainedFileState({
-            hostKey,
-            sessionId,
-            scope: workbench.scope,
-            mode: 'file',
-            path: activePath,
-            state: settled,
-          })
-        } else {
-          setRetainedFileState(undefined)
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setRetainedFileState(undefined)
-          setFileState({
-            key: contentKey,
-            path: activePath,
-            mode: effectiveMode,
-            error: error instanceof Error ? error.message : t('file.preview.unavailable'),
-          })
-        }
-      }
-    }
-
-    void loadContent()
-    return () => {
-      cancelled = true
-      releaseActiveRead?.()
-    }
-  }, [
-    activeChangedFile,
-    activePath,
-    contentKey,
-    effectiveMode,
-    fileRetryNonce,
+  const {
+    resolvedFileState,
+    activeDisplayState,
+    displayedPath,
+    displayedMode,
+    fileLoading,
+    fileError,
+    isRetainedLoading,
+    showInitialLoading,
+    offlineFileMissing,
+  } = useCodeReviewFileContent({
     hostKey,
-    offlineBlocked,
     sessionId,
-    t,
-    workbench.refreshNonce,
-    workbench.scope,
-  ])
-
-  const fileLoading = Boolean(activePath && !offlineBlocked && fileState.key !== contentKey)
-  const fileError = fileState.key === contentKey ? fileState.error : undefined
-  // Keep mounted viewer alive during same-mode loads or offline for the matching file only.
-  const usableRetained =
-    fileState.key !== contentKey &&
-    !fileError &&
-    retainedFileState &&
-    retainedFileState.hostKey === hostKey &&
-    retainedFileState.sessionId === sessionId &&
-    retainedFileState.scope === workbench.scope &&
-    retainedFileState.mode === effectiveMode &&
-    (!offlineBlocked || retainedFileState.path === activePath) &&
-    !retainedFileState.state.fullFile?.binaryFallback
-      ? retainedFileState
-      : undefined
-  const activeDisplayState =
-    fileState.key === contentKey ? fileState : (usableRetained?.state ?? undefined)
-  const displayedPath = usableRetained ? usableRetained.path : activePath
-  const isRetainedLoading = Boolean(usableRetained && usableRetained.path !== activePath)
-  const showInitialLoading = fileLoading && !usableRetained
-  const offlineFileMissing = Boolean(
-    offlineBlocked && activePath && fileState.key !== contentKey && !usableRetained,
-  )
+    scope: workbench.scope,
+    refreshNonce: workbench.refreshNonce,
+    fileRetryNonce,
+    offlineBlocked,
+    activePath,
+    effectiveMode,
+    contentKey,
+    activeChangedFile,
+    changedFiles: workbench.changedFiles,
+    lookedUpFilesByPath: workbench.lookedUpFilesByPath,
+    activeTrail,
+    activeTrailStep,
+    activeTrailStepIndex,
+    unavailableMessage: t('file.preview.unavailable'),
+  })
 
   const beforeContent =
     activeDisplayState?.beforePreview?.status === 'available'
@@ -679,7 +626,7 @@ export function CodeReviewWorkbench({
       : activeDisplayState?.fullFile
         ? activeDisplayState.fullFile.contentHash
         : undefined
-  const displayedRevisionKey = `${sessionId}:${workbench.scope}:${effectiveMode}:${displayedPath ?? ''}:${displayedBeforeContentHash ?? ''}:${displayedAfterContentHash ?? ''}`
+  const displayedRevisionKey = `${sessionId}:${workbench.scope}:${displayedMode}:${displayedPath ?? ''}:${displayedBeforeContentHash ?? ''}:${displayedAfterContentHash ?? ''}`
   const rawLineChanges =
     rawLineChangesState.key === displayedRevisionKey
       ? rawLineChangesState.changes
@@ -703,17 +650,17 @@ export function CodeReviewWorkbench({
         : (activeChangedFile?.after.hash ?? null)
   const binaryFallbackFile =
     effectiveMode === 'file' &&
-    fileState.key === contentKey &&
+    resolvedFileState?.key === contentKey &&
     !fileLoading &&
     !fileError &&
-    fileState.fullFile?.binaryFallback
-      ? fileState.fullFile
+    resolvedFileState.fullFile?.binaryFallback
+      ? resolvedFileState.fullFile
       : undefined
 
   // Normalize Monaco diff line changes into canonical 1-based hunk descriptors with SHA-256 digests.
   const hunksKey = `${displayedRevisionKey}:${rawLineChanges.length}`
   useEffect(() => {
-    if (effectiveMode !== 'diff' || rawLineChanges.length === 0) {
+    if (displayedMode !== 'diff' || rawLineChanges.length === 0) {
       return undefined
     }
     let cancelled = false
@@ -729,13 +676,13 @@ export function CodeReviewWorkbench({
     return () => {
       cancelled = true
     }
-  }, [afterContent, beforeContent, effectiveMode, hunksKey, rawLineChanges])
+  }, [afterContent, beforeContent, displayedMode, hunksKey, rawLineChanges])
 
   const hunks =
-    effectiveMode === 'diff' && rawLineChanges.length > 0 && hunksState.key === hunksKey
+    displayedMode === 'diff' && rawLineChanges.length > 0 && hunksState.key === hunksKey
       ? hunksState.hunks
       : EMPTY_HUNKS
-  const compactHunkMode = effectiveMode === 'diff' && hunks.length > MAX_INLINE_HUNK_ZONES
+  const compactHunkMode = displayedMode === 'diff' && hunks.length > MAX_INLINE_HUNK_ZONES
 
   // Comment counts and strict contentHash-matched active-file draft comments (B2).
   const commentCountByPath = useMemo(() => {
@@ -769,9 +716,9 @@ export function CodeReviewWorkbench({
 
   const diffPreviewUnavailable =
     effectiveMode === 'diff' &&
-    fileState.key === contentKey &&
-    (fileState.beforePreview?.status === 'unavailable' ||
-      fileState.afterPreview?.status === 'unavailable')
+    resolvedFileState?.key === contentKey &&
+    (resolvedFileState.beforePreview?.status === 'unavailable' ||
+      resolvedFileState.afterPreview?.status === 'unavailable')
 
   // Strict hash-matched decisions (no null wildcard matching stale revisions — B10).
   const rawActiveFileDecisions = activePath ? workbench.decisionsByFile.get(activePath) : undefined
@@ -834,17 +781,17 @@ export function CodeReviewWorkbench({
   )
   const activeMonacoEditor = useMemo<monaco.editor.ICodeEditor | undefined>(() => {
     if (!viewerMounted) return undefined
-    if (effectiveMode === 'diff' && activeChangedFile) {
+    if (displayedMode === 'diff') {
       const mod = diffEditor?.getModifiedEditor()
       return mod && mod.getDomNode()?.isConnected ? mod : undefined
     }
     return codeEditor && codeEditor.getDomNode()?.isConnected ? codeEditor : undefined
-  }, [activeChangedFile, codeEditor, diffEditor, effectiveMode, viewerMounted])
+  }, [codeEditor, diffEditor, displayedMode, viewerMounted])
   const secondaryMonacoEditor = useMemo<monaco.editor.ICodeEditor | undefined>(() => {
-    if (!viewerMounted || effectiveMode !== 'diff' || !activeChangedFile) return undefined
+    if (!viewerMounted || displayedMode !== 'diff') return undefined
     const orig = diffEditor?.getOriginalEditor()
     return orig && orig.getDomNode()?.isConnected ? orig : undefined
-  }, [activeChangedFile, diffEditor, effectiveMode, viewerMounted])
+  }, [diffEditor, displayedMode, viewerMounted])
 
   const canCommentActiveFile =
     Boolean(activePath) &&
@@ -1530,6 +1477,7 @@ export function CodeReviewWorkbench({
       trail: activeTrail,
       step: activeTrailStep,
       stepIndex: activeTrailStepIndex,
+      returnToStepNonce,
       isStepStale,
       stepThreads,
       standaloneThreadsByLine,
@@ -1550,7 +1498,13 @@ export function CodeReviewWorkbench({
         })
       },
       onLocateInChat: onLocateChatMessage,
-      onTrailZoneVisibleChange: setTrailZoneVisible,
+      onTrailZoneVisibleChange: (visible) => {
+        setTrailZoneVisibilityState((prev) =>
+          prev.token === trailVisibilityToken && prev.visible === visible
+            ? prev
+            : { token: trailVisibilityToken, visible },
+        )
+      },
     }
   }, [
     activePath,
@@ -1563,6 +1517,8 @@ export function CodeReviewWorkbench({
     handleOpenLineComposer,
     offlineFileMissing,
     onLocateChatMessage,
+    returnToStepNonce,
+    trailVisibilityToken,
   ])
 
   const editorOverlay = (
@@ -1571,7 +1527,7 @@ export function CodeReviewWorkbench({
       secondaryEditor={secondaryMonacoEditor}
       activePath={activePath}
       secondaryFilePath={activeChangedFile?.previousPath ?? activePath}
-      effectiveMode={effectiveMode}
+      effectiveMode={displayedMode}
       changeKind={activeChangedFile?.kind}
       isChangedFile={isChangedFile}
       isRetainedLoading={isRetainedLoading}
@@ -1617,6 +1573,12 @@ export function CodeReviewWorkbench({
           }
         : undefined,
     [isRetainedLoading, workbench.activeLocation],
+  )
+  const suppressViewerAutoScroll = Boolean(
+    activeTrailStep &&
+    displayedPath === activeTrailStep.filePath &&
+    !isRetainedLoading &&
+    !viewerLocation,
   )
 
   const totalChangedFiles = Math.max(workbench.totalChangedCount, workbench.changedFiles.length)
@@ -1903,15 +1865,18 @@ export function CodeReviewWorkbench({
               </div>
             }
           >
-            {effectiveMode === 'diff' && activeChangedFile ? (
-              <Suspense
-                fallback={
-                  <div className="grid h-full place-items-center text-caption text-secondary">
-                    {t('diff.viewer.loading')}
-                  </div>
-                }
-              >
-                <ProjectDiffViewer
+            <Suspense
+              fallback={
+                <div className="grid h-full place-items-center text-caption text-secondary">
+                  {displayedMode === 'diff'
+                    ? t('diff.viewer.loading')
+                    : t('file.code_viewer.loading')}
+                </div>
+              }
+            >
+              {displayedMode === 'diff' ? (
+                <LazyCodeReviewViewer
+                  mode="diff"
                   path={displayedPath ?? activePath}
                   before={beforeContent}
                   after={afterContent}
@@ -1928,6 +1893,7 @@ export function CodeReviewWorkbench({
                   refreshToken={workbench.refreshNonce}
                   location={viewerLocation}
                   openRequest={!isRetainedLoading ? workbench.activeLocation?.nonce : undefined}
+                  suppressAutoScroll={suppressViewerAutoScroll}
                   viewerRef={diffViewerHandleRef}
                   onHunkStateChange={(state) => {
                     if (!isRetainedLoading) setDiffHunkState({ key: displayedRevisionKey, state })
@@ -1946,16 +1912,9 @@ export function CodeReviewWorkbench({
                   }
                   overlay={editorOverlay}
                 />
-              </Suspense>
-            ) : (
-              <Suspense
-                fallback={
-                  <div className="grid h-full place-items-center text-caption text-secondary">
-                    {t('file.code_viewer.loading')}
-                  </div>
-                }
-              >
-                <ProjectCodeViewer
+              ) : (
+                <LazyCodeReviewViewer
+                  mode="file"
                   path={displayedPath ?? activePath}
                   content={afterContent}
                   contentHash={displayedAfterContentHash}
@@ -1967,6 +1926,7 @@ export function CodeReviewWorkbench({
                   }
                   location={viewerLocation}
                   openRequest={!isRetainedLoading ? workbench.activeLocation?.nonce : undefined}
+                  suppressAutoScroll={suppressViewerAutoScroll}
                   onEditorReady={setCodeEditor}
                   onCreateComment={
                     !isRetainedLoading
@@ -1976,23 +1936,25 @@ export function CodeReviewWorkbench({
                   }
                   overlay={editorOverlay}
                 />
-              </Suspense>
-            )}
+              )}
+            </Suspense>
           </SavedCodeBoundary>
         )}
 
         {activeTrail &&
         activeTrailStep &&
         codeTrail &&
-        (activePath !== activeTrailStep.filePath || !trailZoneVisible) ? (
+        !pendingStepFileNav &&
+        (activePath !== activeTrailStep.filePath ||
+          (!fileLoading && !isRetainedLoading && !trailZoneVisible)) ? (
           <CodeTrailFloatingReturnPill
             stepIndex={activeTrailStepIndex}
             totalSteps={activeTrail.steps.length}
             stepTitle={activeTrailStep.title}
             onReturnToStep={() => {
               setViewMode(activeTrailStep.viewMode)
+              setReturnToStepNonce((n) => n + 1)
               workbench.openFile(activeTrailStep.filePath, {
-                line: activeTrailStep.startLine,
                 pin: false,
                 transient: false,
               })

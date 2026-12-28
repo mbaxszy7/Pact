@@ -1,7 +1,28 @@
 import * as monaco from 'monaco-editor/editor/editor.api.js'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
-import type { WorkspaceSymbolDefinitionCandidate } from '@pact/contracts'
+import type {
+  CodeTrail,
+  CodeTrailStep,
+  ProjectFile,
+  WorkspaceChangeFilePreview,
+  WorkspaceFileChange,
+  WorkspaceSymbolDefinitionCandidate,
+} from '@pact/contracts'
+
+import {
+  EMPTY_PREVIEW_CACHE,
+  lookupPreviewCache,
+  measurePreviewRecordBytes,
+  prefetchCodeTrailStepPreview,
+  readDiffPreviewSides,
+  readProjectFileSerialized,
+  upsertPreviewCache,
+  type BoundedPreviewCache,
+  type CodeReviewScope,
+} from '../../app/useCodeReviewWorkbench'
+import { projectFileLanguage } from '../project-file/project-file-language'
+import { loadProjectFileLanguage } from '../project-file/project-file-language-loader'
 
 export interface NormalizedDiffHunk {
   readonly index: number
@@ -532,6 +553,7 @@ function overlayLayoutsEqual(
 
 export interface MonacoPlaceholderZonesEditorLike {
   getLayoutInfo(): { height: number }
+  getModel?: (() => unknown) | undefined
   revealLineInCenterIfOutsideViewport?: ((lineNumber: number) => void) | undefined
   onDidChangeModel(listener: () => void): { dispose(): void }
   onDidLayoutChange(listener: () => void): { dispose(): void }
@@ -550,16 +572,40 @@ export interface MonacoPlaceholderZonesEditorLike {
   ): void
 }
 
+export function isMonacoModelAlignedWithPath(
+  model: unknown,
+  expectedPath: string | undefined,
+  options?: { readonly requireModel?: boolean },
+): boolean {
+  if (!expectedPath) return true
+  if (!model || typeof model !== 'object') return !options?.requireModel
+  const uri = Reflect.get(model, 'uri')
+  if (!uri || typeof uri !== 'object') return true
+  const rawUriPath = Reflect.get(uri, 'path')
+  if (typeof rawUriPath !== 'string') return true
+  const normalizedExpected = `/${expectedPath.replaceAll('\\', '/').replace(/^\/+/u, '')}`
+  return rawUriPath === normalizedExpected
+}
+
 export function useMonacoPlaceholderZones(
   editor: MonacoPlaceholderZonesEditorLike | undefined,
   specs: readonly PlaceholderZoneSpec[],
+  expectedModelPath?: string,
 ): Readonly<Record<string, OverlayZoneLayout>> {
-  const [layouts, setLayouts] = useState<Record<string, OverlayZoneLayout>>({})
+  const [layoutsState, setLayoutsState] = useState<{
+    readonly editor: MonacoPlaceholderZonesEditorLike | undefined
+    readonly layouts: Record<string, OverlayZoneLayout>
+  }>({ editor: undefined, layouts: {} })
   const [modelGeneration, setModelGeneration] = useState(0)
   const rafRef = useRef<number | undefined>(undefined)
   const pendingRef = useRef<Record<string, OverlayZoneLayout>>({})
   const rawMetricsRef = useRef<Record<string, { top: number | undefined; height: number }>>({})
-  const lastFlushedRef = useRef<Record<string, OverlayZoneLayout>>({})
+  const lastFlushedRef = useRef<{
+    readonly editor: MonacoPlaceholderZonesEditorLike | undefined
+    readonly layouts: Record<string, OverlayZoneLayout>
+  }>({ editor: undefined, layouts: {} })
+  const prevEditorRef = useRef<MonacoPlaceholderZonesEditorLike | undefined>(undefined)
+  const prevModelGenRef = useRef<number>(-1)
 
   useEffect(() => {
     if (!editor) return undefined
@@ -573,9 +619,25 @@ export function useMonacoPlaceholderZones(
 
   useEffect(() => {
     if (!editor) {
+      prevEditorRef.current = undefined
+      prevModelGenRef.current = -1
+      pendingRef.current = {}
+      rawMetricsRef.current = {}
       return undefined
     }
+    if (
+      expectedModelPath &&
+      !isMonacoModelAlignedWithPath(editor.getModel?.(), expectedModelPath)
+    ) {
+      return undefined
+    }
+    const sameModel =
+      prevEditorRef.current === editor && prevModelGenRef.current === modelGeneration
+    prevEditorRef.current = editor
+    prevModelGenRef.current = modelGeneration
     const zoneIds: string[] = []
+    const prevFlushed =
+      lastFlushedRef.current.editor === editor ? lastFlushedRef.current.layouts : {}
     pendingRef.current = {}
     rawMetricsRef.current = {}
     const computeLayout = (
@@ -597,14 +659,30 @@ export function useMonacoPlaceholderZones(
         visible,
       }
     }
+    // Preserve last known positions for existing zone IDs on the same model while height refines
+    // (e.g. ResizeObserver measuring a CodeTrailCalloutCard) so portals never unmount for 1 frame.
+    if (sameModel) {
+      for (const spec of specs) {
+        const existing = prevFlushed[spec.id]
+        if (existing?.visible) {
+          rawMetricsRef.current[spec.id] = { top: existing.top, height: spec.heightInPx }
+          pendingRef.current[spec.id] = computeLayout(spec.id, existing.top, spec.heightInPx)
+        }
+      }
+    }
     const scheduleFlush = (): void => {
       if (rafRef.current !== undefined) return
       rafRef.current = window.requestAnimationFrame(() => {
         rafRef.current = undefined
         const next = { ...pendingRef.current }
-        if (overlayLayoutsEqual(lastFlushedRef.current, next)) return
-        lastFlushedRef.current = next
-        setLayouts(next)
+        if (
+          lastFlushedRef.current.editor === editor &&
+          overlayLayoutsEqual(lastFlushedRef.current.layouts, next)
+        ) {
+          return
+        }
+        lastFlushedRef.current = { editor, layouts: next }
+        setLayoutsState({ editor, layouts: next })
       })
     }
 
@@ -641,6 +719,7 @@ export function useMonacoPlaceholderZones(
         zoneIds.push(zoneId)
       }
     })
+    scheduleFlush()
 
     const layoutDisposable = editor.onDidLayoutChange(() => {
       for (const [id, metric] of Object.entries(rawMetricsRef.current)) {
@@ -666,9 +745,9 @@ export function useMonacoPlaceholderZones(
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `specsKey` & `modelGeneration` capture full spec/model identity without churn.
-  }, [editor, modelGeneration, specsKey])
+  }, [editor, expectedModelPath, modelGeneration, specsKey])
 
-  return editor ? layouts : EMPTY_OVERLAY_LAYOUTS
+  return editor && layoutsState.editor === editor ? layoutsState.layouts : EMPTY_OVERLAY_LAYOUTS
 }
 
 /**
@@ -1169,4 +1248,446 @@ export function useMonacoEditorPaneBounds(
   }, [editor, overlayRef])
 
   return editor && boundsState?.editor === editor ? boundsState.bounds : undefined
+}
+
+export interface ActiveFileContentState {
+  readonly key: string
+  readonly path?: string | undefined
+  readonly mode?: 'diff' | 'file' | undefined
+  readonly error?: string | undefined
+  readonly beforePreview?: WorkspaceChangeFilePreview | undefined
+  readonly afterPreview?: WorkspaceChangeFilePreview | undefined
+  readonly fullFile?: ProjectFile | undefined
+}
+
+/**
+ * Owns active file/diff loading, bounded LRU preview caching, cross-mode viewer retention,
+ * and idle-safe adjacent Code Trail step prefetching (`+1`, `-1`) for `CodeReviewWorkbench`.
+ */
+export function useCodeReviewFileContent(input: {
+  readonly hostKey: string
+  readonly sessionId: string
+  readonly scope: CodeReviewScope
+  readonly refreshNonce: number
+  readonly fileRetryNonce: number
+  readonly offlineBlocked: boolean
+  readonly activePath: string | undefined
+  readonly effectiveMode: 'diff' | 'file'
+  readonly contentKey: string
+  readonly activeChangedFile: WorkspaceFileChange | undefined
+  readonly changedFiles: readonly WorkspaceFileChange[]
+  readonly lookedUpFilesByPath: ReadonlyMap<string, WorkspaceFileChange> | undefined
+  readonly activeTrail: CodeTrail | undefined
+  readonly activeTrailStep: CodeTrailStep | undefined
+  readonly activeTrailStepIndex: number
+  readonly unavailableMessage: string
+}) {
+  const {
+    hostKey,
+    sessionId,
+    scope,
+    refreshNonce,
+    fileRetryNonce,
+    offlineBlocked,
+    activePath,
+    effectiveMode,
+    contentKey,
+    activeChangedFile,
+    changedFiles,
+    lookedUpFilesByPath,
+    activeTrail,
+    activeTrailStep,
+    activeTrailStepIndex,
+    unavailableMessage,
+  } = input
+
+  const [fileState, setFileState] = useState<ActiveFileContentState>({ key: '' })
+  const cacheScopeKey = `${hostKey}\0${sessionId}\0${scope}\0${refreshNonce}\0${fileRetryNonce}`
+  const [previewCache, setPreviewCache] = useState<BoundedPreviewCache>(EMPTY_PREVIEW_CACHE)
+  if (previewCache.scopeKey && previewCache.scopeKey !== cacheScopeKey) {
+    setPreviewCache(EMPTY_PREVIEW_CACHE)
+  }
+
+  const cachedPreview = useMemo(
+    () =>
+      fileState.key !== contentKey && activePath && !offlineBlocked
+        ? lookupPreviewCache(
+            previewCache,
+            cacheScopeKey,
+            effectiveMode,
+            activePath,
+            activeChangedFile?.kind ?? '',
+          )
+        : undefined,
+    [
+      activeChangedFile?.kind,
+      activePath,
+      cacheScopeKey,
+      contentKey,
+      effectiveMode,
+      fileState.key,
+      offlineBlocked,
+      previewCache,
+    ],
+  )
+  const resolvedFileState = useMemo<ActiveFileContentState | undefined>(
+    () =>
+      fileState.key === contentKey
+        ? fileState
+        : cachedPreview && activePath
+          ? {
+              key: contentKey,
+              path: activePath,
+              mode: cachedPreview.mode,
+              beforePreview: cachedPreview.beforePreview,
+              afterPreview: cachedPreview.afterPreview,
+              fullFile: cachedPreview.fullFile,
+            }
+          : undefined,
+    [activePath, cachedPreview, contentKey, fileState],
+  )
+  const settledFileKeyRef = useRef('')
+  useLayoutEffect(() => {
+    settledFileKeyRef.current =
+      resolvedFileState && !resolvedFileState.error ? resolvedFileState.key : ''
+  }, [resolvedFileState])
+  const [retainedFileState, setRetainedFileState] = useState<
+    | {
+        readonly hostKey: string
+        readonly sessionId: string
+        readonly scope: CodeReviewScope
+        readonly mode: 'diff' | 'file'
+        readonly path: string
+        readonly state: ActiveFileContentState
+      }
+    | undefined
+  >(undefined)
+
+  if (cachedPreview && resolvedFileState && fileState.key !== resolvedFileState.key) {
+    setFileState(resolvedFileState)
+  }
+
+  const canRetainResolved = Boolean(
+    activePath &&
+    resolvedFileState &&
+    resolvedFileState.key === contentKey &&
+    !resolvedFileState.error &&
+    !resolvedFileState.fullFile?.binaryFallback &&
+    (resolvedFileState.mode !== 'diff' ||
+      (resolvedFileState.beforePreview?.status === 'available' &&
+        resolvedFileState.afterPreview?.status === 'available' &&
+        !resolvedFileState.beforePreview.file.binaryFallback &&
+        !resolvedFileState.afterPreview.file.binaryFallback)),
+  )
+
+  if (
+    canRetainResolved &&
+    activePath &&
+    resolvedFileState &&
+    (retainedFileState?.hostKey !== hostKey ||
+      retainedFileState.sessionId !== sessionId ||
+      retainedFileState.scope !== scope ||
+      retainedFileState.mode !== effectiveMode ||
+      retainedFileState.path !== activePath ||
+      retainedFileState.state.key !== resolvedFileState.key)
+  ) {
+    setRetainedFileState({
+      hostKey,
+      sessionId,
+      scope,
+      mode: effectiveMode,
+      path: activePath,
+      state: resolvedFileState,
+    })
+  }
+
+  const hasCacheHit = Boolean(cachedPreview)
+  useEffect(() => {
+    if (!activePath || offlineBlocked || settledFileKeyRef.current === contentKey || hasCacheHit) {
+      return undefined
+    }
+    let cancelled = false
+    let releaseActiveRead: (() => void) | undefined
+
+    const loadContent = async (): Promise<void> => {
+      try {
+        if (effectiveMode === 'diff' && activeChangedFile) {
+          const [beforeRes, afterRes] = await readDiffPreviewSides({
+            hostKey,
+            sessionId,
+            scope,
+            path: activePath,
+            changeKind: activeChangedFile.kind,
+            refreshNonce,
+            fileRetryNonce,
+          })
+          if (cancelled) return
+          if (!beforeRes?.ok || !afterRes?.ok) {
+            const msg =
+              (!beforeRes?.ok && beforeRes?.error.message) ||
+              (!afterRes?.ok && afterRes?.error.message) ||
+              unavailableMessage
+            setRetainedFileState(undefined)
+            setFileState({ key: contentKey, path: activePath, mode: 'diff', error: msg })
+            return
+          }
+          const settled: ActiveFileContentState = {
+            key: contentKey,
+            path: activePath,
+            mode: 'diff',
+            beforePreview: beforeRes.value,
+            afterPreview: afterRes.value,
+          }
+          setFileState(settled)
+          if (beforeRes.value.status === 'available' && afterRes.value.status === 'available') {
+            setPreviewCache((prev) =>
+              upsertPreviewCache(prev, cacheScopeKey, {
+                mode: 'diff',
+                path: activePath,
+                changeKind: activeChangedFile.kind,
+                beforePreview: beforeRes.value,
+                afterPreview: afterRes.value,
+                byteLength: measurePreviewRecordBytes({
+                  beforePreview: beforeRes.value,
+                  afterPreview: afterRes.value,
+                }),
+              }),
+            )
+            setRetainedFileState({
+              hostKey,
+              sessionId,
+              scope,
+              mode: 'diff',
+              path: activePath,
+              state: settled,
+            })
+          } else {
+            setRetainedFileState(undefined)
+          }
+          return
+        }
+
+        const fileRes = await readProjectFileSerialized(
+          hostKey,
+          sessionId,
+          activePath,
+          () => cancelled,
+          (release) => {
+            releaseActiveRead = release
+          },
+        )
+        if (cancelled) return
+        if (!fileRes) {
+          setRetainedFileState(undefined)
+          setFileState({
+            key: contentKey,
+            path: activePath,
+            mode: 'file',
+            error: unavailableMessage,
+          })
+          return
+        }
+        if (!fileRes.ok) {
+          setRetainedFileState(undefined)
+          setFileState({
+            key: contentKey,
+            path: activePath,
+            mode: 'file',
+            error: fileRes.error.message,
+          })
+          return
+        }
+        const settled: ActiveFileContentState = {
+          key: contentKey,
+          path: activePath,
+          mode: 'file',
+          fullFile: fileRes.value,
+        }
+        setFileState(settled)
+        if (!fileRes.value.binaryFallback) {
+          setPreviewCache((prev) =>
+            upsertPreviewCache(prev, cacheScopeKey, {
+              mode: 'file',
+              path: activePath,
+              changeKind: '',
+              fullFile: fileRes.value,
+              byteLength: measurePreviewRecordBytes({ fullFile: fileRes.value }),
+            }),
+          )
+          setRetainedFileState({
+            hostKey,
+            sessionId,
+            scope,
+            mode: 'file',
+            path: activePath,
+            state: settled,
+          })
+        } else {
+          setRetainedFileState(undefined)
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setRetainedFileState(undefined)
+          setFileState({
+            key: contentKey,
+            path: activePath,
+            mode: effectiveMode,
+            error: error instanceof Error ? error.message : unavailableMessage,
+          })
+        }
+      }
+    }
+
+    void loadContent()
+    return () => {
+      cancelled = true
+      releaseActiveRead?.()
+    }
+  }, [
+    activeChangedFile,
+    activePath,
+    cacheScopeKey,
+    contentKey,
+    effectiveMode,
+    fileRetryNonce,
+    hasCacheHit,
+    hostKey,
+    offlineBlocked,
+    refreshNonce,
+    scope,
+    sessionId,
+    unavailableMessage,
+  ])
+
+  const fileLoading = Boolean(
+    activePath && !offlineBlocked && resolvedFileState?.key !== contentKey,
+  )
+  const fileError = resolvedFileState?.key === contentKey ? resolvedFileState.error : undefined
+  // Keep mounted viewer alive across file and diff/file transitions so Next/Prev never flashes a blank loader.
+  const usableRetained =
+    resolvedFileState?.key !== contentKey &&
+    !fileError &&
+    retainedFileState &&
+    retainedFileState.hostKey === hostKey &&
+    retainedFileState.sessionId === sessionId &&
+    retainedFileState.scope === scope &&
+    (!offlineBlocked ||
+      (retainedFileState.path === activePath && retainedFileState.mode === effectiveMode)) &&
+    !retainedFileState.state.fullFile?.binaryFallback
+      ? retainedFileState
+      : undefined
+  const activeDisplayState =
+    resolvedFileState?.key === contentKey ? resolvedFileState : (usableRetained?.state ?? undefined)
+  const displayedPath = usableRetained ? usableRetained.path : activePath
+  const displayedMode: 'diff' | 'file' = activeDisplayState?.mode ?? effectiveMode
+  const isRetainedLoading = Boolean(
+    usableRetained && (usableRetained.path !== activePath || usableRetained.mode !== effectiveMode),
+  )
+  const showInitialLoading = fileLoading && !usableRetained
+  const offlineFileMissing = Boolean(
+    offlineBlocked && activePath && resolvedFileState?.key !== contentKey && !usableRetained,
+  )
+
+  const previewCacheRef = useRef(previewCache)
+  useLayoutEffect(() => {
+    previewCacheRef.current = previewCache
+  }, [previewCache])
+
+  useEffect(() => {
+    if (
+      !activeTrail ||
+      !activeTrailStep ||
+      offlineBlocked ||
+      fileLoading ||
+      resolvedFileState?.key !== contentKey
+    ) {
+      return undefined
+    }
+    const candidates = [
+      activeTrail.steps[activeTrailStepIndex + 1],
+      activeTrail.steps[activeTrailStepIndex - 1],
+    ].filter((step): step is NonNullable<typeof step> => Boolean(step))
+    if (candidates.length === 0) return undefined
+
+    let cancelled = false
+    let releasePrefetch: (() => void) | undefined
+
+    const runPrefetch = async (): Promise<void> => {
+      for (const candidate of candidates) {
+        if (cancelled) return
+        const candidateLanguage = projectFileLanguage(candidate.filePath)
+        if (
+          candidateLanguage &&
+          candidateLanguage !== 'json' &&
+          candidateLanguage !== 'plaintext'
+        ) {
+          void loadProjectFileLanguage(candidateLanguage).catch(() => undefined)
+        }
+        const changedFile =
+          changedFiles.find((f) => f.path === candidate.filePath) ??
+          lookedUpFilesByPath?.get(candidate.filePath)
+        try {
+          // oxlint-disable-next-line no-await-in-loop -- Sequential bounded prefetch (+1 then -1).
+          await prefetchCodeTrailStepPreview({
+            hostKey,
+            sessionId,
+            scope,
+            refreshNonce,
+            fileRetryNonce,
+            cacheScopeKey,
+            stepPath: candidate.filePath,
+            stepViewMode: candidate.viewMode,
+            trailMode: activeTrail.mode,
+            changedFile,
+            getCache: () => previewCacheRef.current,
+            isCancelled: () => cancelled,
+            onRegisterRelease: (release) => {
+              releasePrefetch = release
+            },
+            onResolved: (record) => {
+              setPreviewCache((prev) => upsertPreviewCache(prev, cacheScopeKey, record))
+            },
+          })
+        } catch {
+          // Ignore transient speculative prefetch errors; foreground loads surface errors explicitly.
+        } finally {
+          releasePrefetch = undefined
+        }
+      }
+    }
+
+    void runPrefetch()
+    return () => {
+      cancelled = true
+      releasePrefetch?.()
+    }
+  }, [
+    activeTrail,
+    activeTrailStep,
+    activeTrailStepIndex,
+    cacheScopeKey,
+    changedFiles,
+    contentKey,
+    fileLoading,
+    fileRetryNonce,
+    hostKey,
+    lookedUpFilesByPath,
+    offlineBlocked,
+    refreshNonce,
+    resolvedFileState?.key,
+    scope,
+    sessionId,
+  ])
+
+  return {
+    resolvedFileState,
+    activeDisplayState,
+    displayedPath,
+    displayedMode,
+    fileLoading,
+    fileError,
+    isRetainedLoading,
+    showInitialLoading,
+    offlineFileMissing,
+  }
 }

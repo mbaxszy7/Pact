@@ -389,12 +389,83 @@
   }
 }
 
-.pact-code-trail-spotlight-line {
-  background-color: color-mix(in srgb, var(--pact-focus) 9%, transparent);
+@keyframes pact-code-trail-callout-arrive {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
 }
 
-.pact-code-trail-spotlight-margin {
-  border-left: 3px solid var(--pact-focus);
+@keyframes pact-code-trail-callout-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+:root,
+[data-theme='light'] {
+  --pact-trail-spotlight-wash: color-mix(in srgb, var(--pact-focus) 7.5%, transparent);
+  --pact-trail-spotlight-peak: color-mix(in srgb, var(--pact-focus) 14%, transparent);
+}
+
+[data-theme='dark'] {
+  --pact-trail-spotlight-wash: color-mix(in srgb, var(--pact-focus) 11%, transparent);
+  --pact-trail-spotlight-peak: color-mix(in srgb, var(--pact-focus) 18%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --pact-trail-spotlight-wash: color-mix(in srgb, var(--pact-focus) 11%, transparent);
+    --pact-trail-spotlight-peak: color-mix(in srgb, var(--pact-focus) 18%, transparent);
+  }
+}
+
+@keyframes pact-code-trail-spotlight-arrive {
+  from {
+    background-color: var(--pact-trail-spotlight-peak);
+  }
+  to {
+    background-color: var(--pact-trail-spotlight-wash);
+  }
+}
+
+.pact-code-trail-callout-enter {
+  animation: pact-code-trail-callout-arrive 180ms var(--ease-silk-out) both;
+  will-change: transform, opacity;
+}
+
+.pact-code-trail-spotlight-line,
+.pact-code-trail-spotlight-gutter {
+  background-color: var(--pact-trail-spotlight-wash);
+  animation: pact-code-trail-spotlight-arrive 240ms var(--ease-silk-out) both;
+}
+
+.pact-code-trail-spotlight-gutter {
+  box-shadow: inset 2px 0 0 var(--pact-focus);
+}
+
+.monaco-editor .margin-view-overlays .line-numbers.pact-code-trail-spotlight-linenum {
+  color: var(--pact-focus);
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pact-code-trail-callout-enter {
+    transform: none !important;
+    animation: pact-code-trail-callout-fade 100ms ease-out both;
+  }
+
+  .pact-code-trail-spotlight-line,
+  .pact-code-trail-spotlight-gutter {
+    animation: none;
+  }
 }
 
 @layer components {

@@ -32,6 +32,10 @@ function sha256(content: string): string {
   return createHash('sha256').update(Buffer.from(content, 'utf8')).digest('hex')
 }
 
+function makeContextLines(tag: string, count: number): string[] {
+  return Array.from({ length: count }, (_, idx) => `// ${tag} context line ${idx + 1}`)
+}
+
 async function seedCodeTrailFixture(fixture: RuntimeFixture) {
   const repoRoot = await fixture.createProjectDirectory('code-trail-e2e')
   await mkdir(join(repoRoot, 'src/auth'), { recursive: true })
@@ -46,6 +50,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     '',
     'let inFlightRefresh: Promise<AuthToken> | null = null',
     '',
+    ...makeContextLines('auth-top', 24),
     'export async function ensureFreshToken(',
     '  current: AuthToken,',
     '  fetcher: () => Promise<AuthToken>,',
@@ -53,6 +58,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     '  if (Date.now() < current.expiresAt - 15_000) {',
     '    return current',
     '  }',
+    ...makeContextLines('auth-mid', 20),
     '  if (!inFlightRefresh) {',
     '    inFlightRefresh = fetcher().finally(() => {',
     '      inFlightRefresh = null',
@@ -60,6 +66,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     '  }',
     '  return inFlightRefresh',
     '}',
+    ...makeContextLines('auth-bottom', 12),
     '',
   ].join('\n')
 
@@ -70,6 +77,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     '  private seq = 0',
     '  private token: AuthToken',
     '',
+    ...makeContextLines('ws-top', 24),
     '  constructor(token: AuthToken) {',
     '    this.token = token',
     '  }',
@@ -78,6 +86,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     '    const seq = ++this.seq',
     '    return seq',
     '  }',
+    ...makeContextLines('ws-bottom', 20),
     '}',
     '',
   ].join('\n')
@@ -91,6 +100,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     '  private token: AuthToken',
     '  private readonly replay = new ReplayBuffer(128)',
     '',
+    ...makeContextLines('ws-top', 24),
     '  constructor(token: AuthToken) {',
     '    this.token = token',
     '  }',
@@ -101,6 +111,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     '    this.replay.enqueue(seq, payload)',
     '    return seq',
     '  }',
+    ...makeContextLines('ws-bottom', 20),
     '}',
     '',
   ].join('\n')
@@ -111,6 +122,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     '  readonly payload: string',
     '}',
     '',
+    ...makeContextLines('queue-top', 40),
     'export class ReplayBuffer {',
     '  private readonly frames: BufferedFrame[] = []',
     '  constructor(private readonly maxFrames: number) {}',
@@ -198,8 +210,8 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
             body: 'Ensure token freshness before incrementing `this.seq`.',
             filePath: 'src/transport/ws-client.ts',
             viewMode: 'file',
-            startLine: 13,
-            endLine: 17,
+            startLine: 37,
+            endLine: 42,
             contentHash: sha256(wsClientAfter),
           },
           {
@@ -208,8 +220,8 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
             body: 'Clear `inFlightRefresh` inside `.finally()`.',
             filePath: 'src/auth/token-guard.ts',
             viewMode: 'file',
-            startLine: 15,
-            endLine: 20,
+            startLine: 32,
+            endLine: 64,
             contentHash: sha256(tokenGuardSource),
           },
           {
@@ -218,8 +230,8 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
             body: 'Keep unacked frames in `this.frames`.',
             filePath: 'src/queue/replay-buffer.ts',
             viewMode: 'file',
-            startLine: 6,
-            endLine: 12,
+            startLine: 46,
+            endLine: 53,
             contentHash: sha256(replayBufferSource),
           },
         ],
@@ -244,9 +256,9 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
         type: 'file',
         path: 'src/auth/token-guard.ts',
         contentHash: sha256(tokenGuardSource),
-        startLine: 15,
+        startLine: 32,
         startColumn: 1,
-        endLine: 20,
+        endLine: 64,
         endColumn: 20,
         quote: 'if (!inFlightRefresh) {',
         trail: { trailId: exploreTrailId, stepId: exploreStep2Id },
@@ -319,8 +331,8 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
             body: 'Await `ensureFreshToken` before enqueuing into `this.replay`.',
             filePath: 'src/transport/ws-client.ts',
             viewMode: 'diff',
-            startLine: 13,
-            endLine: 17,
+            startLine: 37,
+            endLine: 42,
             contentHash: sha256(wsClientAfter),
           },
         ],
@@ -384,6 +396,7 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
     exploreTrailId,
     exploreStep1Id,
     exploreStep2Id,
+    exploreStep3Id,
     changesTrailId,
     changesStep1Id,
     historicalAssistantMessageId,
@@ -431,6 +444,85 @@ test('Code Trail end-to-end: explore walkthrough, historical Q&A, off-step retur
     await expect(
       page.locator('[data-pact-cr-tree-item="src/queue/replay-buffer.ts"]'),
     ).toBeVisible()
+
+    // R01/R02: Verify Next/Prev step transitions have zero loading/return-pill flash and optical viewport centering.
+    await page.waitForTimeout(300)
+    await page.evaluate(() => {
+      const stats = { loadingFlashes: 0, returnPillFlashes: 0 }
+      Reflect.set(window, 'codeTrailTransitionStats', stats)
+      const observer = new MutationObserver(() => {
+        if (document.querySelector('[data-pact-code-trail-return-pill]')) {
+          stats.returnPillFlashes += 1
+        }
+        const sheet = document.querySelector('[data-pact-cr-editor-sheet]')
+        if (
+          sheet &&
+          (sheet.querySelector('[aria-busy="true"]') ||
+            /Loading file preview|Loading code view|Loading diff/u.test(sheet.textContent ?? ''))
+        ) {
+          stats.loadingFlashes += 1
+        }
+      })
+      observer.observe(document.body, { childList: true, subtree: true })
+      Reflect.set(window, 'codeTrailTransitionObserver', observer)
+    })
+
+    // Step 2 (tall 33-line range) -> Step 3 (near-EOF in replay-buffer.ts) -> back to Step 2
+    await page.locator('[data-pact-code-trail-next]').click()
+    await expect(
+      page.locator(`[data-pact-code-trail-callout="${seeded.exploreStep3Id}"]`),
+    ).toBeVisible({ timeout: 10_000 })
+    await page.waitForTimeout(300)
+    const step3SheetBox = await page.locator('[data-pact-cr-editor-sheet]').boundingBox()
+    const step3CardBox = await page
+      .locator(`[data-pact-code-trail-callout="${seeded.exploreStep3Id}"]`)
+      .boundingBox()
+    expect(step3SheetBox).not.toBeNull()
+    expect(step3CardBox).not.toBeNull()
+    if (step3SheetBox && step3CardBox) {
+      const relTop = (step3CardBox.y - step3SheetBox.y) / step3SheetBox.height
+      const relBottom =
+        (step3CardBox.y + step3CardBox.height - step3SheetBox.y) / step3SheetBox.height
+      const relCenter = (relTop + relBottom) / 2
+      expect(relTop).toBeGreaterThanOrEqual(0.14)
+      expect(relBottom).toBeLessThanOrEqual(0.85)
+      expect(relCenter).toBeGreaterThanOrEqual(0.32)
+      expect(relCenter).toBeLessThanOrEqual(0.72)
+    }
+
+    await page.locator('[data-pact-code-trail-prev]').click()
+    await expect(
+      page.locator(`[data-pact-code-trail-callout="${seeded.exploreStep2Id}"]`),
+    ).toBeVisible({ timeout: 10_000 })
+    await page.waitForTimeout(300)
+    const step2SheetBox = await page.locator('[data-pact-cr-editor-sheet]').boundingBox()
+    const step2CardBox = await page
+      .locator(`[data-pact-code-trail-callout="${seeded.exploreStep2Id}"]`)
+      .boundingBox()
+    expect(step2SheetBox).not.toBeNull()
+    expect(step2CardBox).not.toBeNull()
+    if (step2SheetBox && step2CardBox) {
+      const relTop = (step2CardBox.y - step2SheetBox.y) / step2SheetBox.height
+      const relBottom =
+        (step2CardBox.y + step2CardBox.height - step2SheetBox.y) / step2SheetBox.height
+      const relCenter = (relTop + relBottom) / 2
+      expect(relTop).toBeGreaterThanOrEqual(0.14)
+      expect(relBottom).toBeLessThanOrEqual(0.85)
+      expect(relCenter).toBeGreaterThanOrEqual(0.32)
+      expect(relCenter).toBeLessThanOrEqual(0.72)
+    }
+
+    const transitionStats = await page.evaluate(() => {
+      const obs: unknown = Reflect.get(window, 'codeTrailTransitionObserver')
+      if (obs instanceof MutationObserver) obs.disconnect()
+      const raw: unknown = Reflect.get(window, 'codeTrailTransitionStats')
+      if (!raw || typeof raw !== 'object') return undefined
+      return {
+        loadingFlashes: Number(Reflect.get(raw, 'loadingFlashes')),
+        returnPillFlashes: Number(Reflect.get(raw, 'returnPillFlashes')),
+      }
+    })
+    expect(transitionStats).toEqual({ loadingFlashes: 0, returnPillFlashes: 0 })
 
     // R10: Historical Q&A starts collapsed, expands to show question + Agent reply excerpt.
     await expect(page.locator('[data-pact-code-trail-qa-body]')).toHaveCount(0)

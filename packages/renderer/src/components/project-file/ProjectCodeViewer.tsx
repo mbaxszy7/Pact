@@ -69,6 +69,7 @@ interface ProjectCodeViewerProps {
   language: string
   location?: FileLocation | undefined
   openRequest?: unknown
+  suppressAutoScroll?: boolean | undefined
   wordWrap?: boolean | undefined
   activeCommentRange?: CodeCommentRange | undefined
   onCreateComment?: ((selection: CodeCommentSelection) => void) | undefined
@@ -86,6 +87,7 @@ interface ProjectDiffViewerProps {
   language: string
   location?: FileLocation | undefined
   openRequest?: unknown
+  suppressAutoScroll?: boolean | undefined
   refreshToken?: number | undefined
   renderSideBySide?: boolean | undefined
   wordWrap?: boolean | undefined
@@ -317,6 +319,26 @@ function runProgrammaticSelection(
   }
 }
 
+const VIEWER_LOADING_FALLBACK_DELAY_MS = 140
+
+function useDelayedBusyFallback(
+  busy: boolean,
+  delayMs = VIEWER_LOADING_FALLBACK_DELAY_MS,
+): boolean {
+  const [elapsed, setElapsed] = useState(false)
+  if (!busy && elapsed) {
+    setElapsed(false)
+  }
+  useEffect(() => {
+    if (!busy) return undefined
+    const timer = window.setTimeout(() => setElapsed(true), delayMs)
+    return () => {
+      window.clearTimeout(timer)
+    }
+  }, [busy, delayMs])
+  return busy && elapsed
+}
+
 export function ProjectCodeViewer({
   path,
   content,
@@ -324,6 +346,7 @@ export function ProjectCodeViewer({
   language,
   location,
   openRequest,
+  suppressAutoScroll = false,
   wordWrap = false,
   activeCommentRange,
   onCreateComment,
@@ -359,14 +382,17 @@ export function ProjectCodeViewer({
   const hadLocationRef = useRef(Boolean(location))
   const openRequestRef = useRef<unknown>(openRequest)
   const lastHandledOpenRequestRef = useRef<unknown>(undefined)
+  const suppressAutoScrollRef = useRef(suppressAutoScroll)
   const programmaticSelectionRef = useRef(false)
   const selectionActionArmedRef = useRef(false)
   const [selectionAction, setSelectionAction] = useState<CodeSelectionAction | undefined>()
   const [ready, setReady] = useState(false)
+  const showLoadingFallback = useDelayedBusyFallback(!ready)
   const [loadError, setLoadError] = useState<Error | undefined>()
 
   useLayoutEffect(() => {
     tRef.current = t
+    suppressAutoScrollRef.current = suppressAutoScroll
     targetPropsRef.current = {
       path: normalizedPath,
       content,
@@ -385,6 +411,7 @@ export function ProjectCodeViewer({
     onCreateComment,
     onEditorReady,
     onRenderedTargetChange,
+    suppressAutoScroll,
     t,
     targetKey,
   ])
@@ -417,16 +444,18 @@ export function ProjectCodeViewer({
       }
       decorationsRef.current?.clear()
       decorationsRef.current = undefined
-      runProgrammaticSelection(
-        programmaticSelectionRef,
-        selectionActionArmedRef,
-        () => setSelectionAction(undefined),
-        () => {
-          editor.setSelection(new monaco.Selection(1, 1, 1, 1))
-          editor.setScrollTop(0)
-          editor.setScrollLeft(0)
-        },
-      )
+      if (!suppressAutoScrollRef.current) {
+        runProgrammaticSelection(
+          programmaticSelectionRef,
+          selectionActionArmedRef,
+          () => setSelectionAction(undefined),
+          () => {
+            editor.setSelection(new monaco.Selection(1, 1, 1, 1))
+            editor.setScrollTop(0)
+            editor.setScrollLeft(0)
+          },
+        )
+      }
     } else {
       revealFileLocation(editor, mounted.model, undefined, decorationsRef)
     }
@@ -805,7 +834,7 @@ export function ProjectCodeViewer({
     <div className="relative h-full min-h-0 w-full">
       <div ref={hostRef} className="h-full min-h-0 w-full" />
       {overlay}
-      {!ready ? (
+      {showLoadingFallback ? (
         <span
           className="absolute inset-0 grid place-items-center text-caption text-secondary"
           aria-busy="true"
@@ -869,6 +898,7 @@ export function ProjectDiffViewer({
   language,
   location,
   openRequest,
+  suppressAutoScroll = false,
   refreshToken,
   renderSideBySide = true,
   wordWrap = false,
@@ -945,10 +975,12 @@ export function ProjectDiffViewer({
   const locationRef = useRef(location)
   const openRequestRef = useRef(openRequest)
   const lastHandledLocationOpenRef = useRef<unknown>(undefined)
+  const suppressAutoScrollRef = useRef(suppressAutoScroll)
   const programmaticSelectionRef = useRef(false)
   const selectionActionArmedRef = useRef(false)
   const [selectionAction, setSelectionAction] = useState<CodeSelectionAction | undefined>()
   const [ready, setReady] = useState(false)
+  const showLoadingFallback = useDelayedBusyFallback(!ready)
   const [loadError, setLoadError] = useState<Error | undefined>()
   const [timedOut, setTimedOut] = useState(false)
 
@@ -966,6 +998,7 @@ export function ProjectDiffViewer({
     tRef.current = t
     locationRef.current = location
     openRequestRef.current = openRequest
+    suppressAutoScrollRef.current = suppressAutoScroll
     targetPropsRef.current = {
       path: normalizedPath,
       before,
@@ -1003,6 +1036,7 @@ export function ProjectDiffViewer({
     onRenderedTargetChange,
     openRequest,
     location,
+    suppressAutoScroll,
     effectiveRenderSideBySide,
     forceVirtualizedSplit,
     t,
@@ -1187,18 +1221,20 @@ export function ProjectDiffViewer({
           if (nextChanges.length > 0) {
             const firstLine = hunkAnchorLine(nextChanges[0]!)
             publishHunkState(0, nextChanges.length)
-            runProgrammaticSelection(
-              programmaticSelectionRef,
-              selectionActionArmedRef,
-              () => setSelectionAction(undefined),
-              () => {
-                modifiedEditor.setPosition({ lineNumber: firstLine, column: 1 })
-                modifiedEditor.revealLineInCenterIfOutsideViewport(
-                  firstLine,
-                  monaco.editor.ScrollType.Immediate,
-                )
-              },
-            )
+            if (!suppressAutoScrollRef.current) {
+              runProgrammaticSelection(
+                programmaticSelectionRef,
+                selectionActionArmedRef,
+                () => setSelectionAction(undefined),
+                () => {
+                  modifiedEditor.setPosition({ lineNumber: firstLine, column: 1 })
+                  modifiedEditor.revealLineInCenterIfOutsideViewport(
+                    firstLine,
+                    monaco.editor.ScrollType.Immediate,
+                  )
+                },
+              )
+            }
             return
           }
           publishHunkState(-1, 0)
@@ -1414,7 +1450,8 @@ export function ProjectDiffViewer({
         targetKey,
       }
       activeKeyRef.current = key
-      pendingJumpTargetKeyRef.current = isFreshOrChanged ? targetKey : undefined
+      pendingJumpTargetKeyRef.current =
+        isFreshOrChanged && !suppressAutoScrollRef.current ? targetKey : undefined
 
       const currentModel = diffEditor.getModel()
       if (
@@ -1666,7 +1703,7 @@ export function ProjectDiffViewer({
         <div ref={hostRef} className="h-full w-full" />
         {overlay}
       </div>
-      {!ready ? (
+      {showLoadingFallback ? (
         <span
           className="absolute inset-0 grid place-items-center text-caption text-secondary"
           aria-busy="true"

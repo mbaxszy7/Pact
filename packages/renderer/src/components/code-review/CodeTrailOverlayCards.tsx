@@ -244,7 +244,7 @@ export function CodeTrailCalloutCard({
     <div
       ref={cardRef}
       data-pact-code-trail-callout={step.stepId}
-      className="pointer-events-auto my-2 max-w-[680px] rounded-xl border border-focus/35 border-l-[3px] border-l-focus bg-surface-raised p-3 text-caption shadow-sheet"
+      className="pact-code-trail-callout-enter pointer-events-auto my-2 max-w-[680px] rounded-xl border border-border-strong bg-surface-raised p-3 text-caption shadow-sheet"
     >
       <div className="relative mb-2 flex items-center justify-between gap-2 max-[699px]:items-start">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
