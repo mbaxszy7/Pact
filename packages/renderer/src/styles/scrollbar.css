@@ -86,6 +86,17 @@
     --os-handle-perpendicular-size-active: 6.5px;
   }
 
+  [data-pact-scroll-inset='sidebar'] > .os-scrollbar.os-theme-pact {
+    --os-size: 7px;
+    --os-padding-perpendicular: 1.5px;
+    --os-padding-axis: 4px;
+    --os-handle-min-size: 24px;
+    --os-handle-perpendicular-size: 3px;
+    --os-handle-perpendicular-size-hover: 3px;
+    --os-handle-perpendicular-size-active: 5px;
+    --os-handle-interactive-area-offset: 1px;
+  }
+
   /* Keep the invisible edge track hoverable when overflow exists so pointer users can reveal it. */
   .os-theme-pact.os-scrollbar-visible.os-scrollbar-auto-hide-hidden:not(.os-scrollbar-unusable) {
     opacity: 0;
@@ -112,6 +123,22 @@
       height 180ms var(--ease-silk-out);
   }
 
+  [data-pact-scroll-inset='sidebar']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-visible:not(.os-scrollbar-auto-hide-hidden):not(
+      .os-scrollbar-unusable
+    )
+    .os-scrollbar-handle,
+  [data-pact-scroll-inset='sidebar']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-visible:not(.os-scrollbar-unusable):hover
+    .os-scrollbar-handle,
+  [data-pact-scroll-inset='sidebar']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-interaction.os-scrollbar-visible:not(
+      .os-scrollbar-unusable
+    )
+    .os-scrollbar-handle {
+    cursor: default !important;
+  }
+
   /* Stage 2: Modest swell only when directly hovering or actively dragging the handle itself. */
   .os-scrollbar.os-theme-pact.os-scrollbar-vertical .os-scrollbar-handle:hover {
     width: 6.5px;
@@ -133,6 +160,18 @@
     > .os-scrollbar.os-theme-pact.os-scrollbar-horizontal
     .os-scrollbar-handle:hover {
     height: 6px;
+  }
+
+  [data-pact-scroll-inset='sidebar']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-vertical
+    .os-scrollbar-handle:hover {
+    width: 4.5px;
+  }
+
+  [data-pact-scroll-inset='sidebar']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-horizontal
+    .os-scrollbar-handle:hover {
+    height: 4.5px;
   }
 
   .os-scrollbar.os-theme-pact.os-scrollbar-vertical .os-scrollbar-handle:active,
@@ -223,5 +262,26 @@
     --os-handle-perpendicular-size-hover: 7px;
     --os-handle-perpendicular-size-active: 7px;
     forced-color-adjust: none;
+  }
+
+  [data-pact-scroll-inset='sidebar']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-visible:not(.os-scrollbar-unusable) {
+    --os-size: 7px;
+    --os-padding-perpendicular: 1px;
+    --os-handle-perpendicular-size: 4px;
+    --os-handle-perpendicular-size-hover: 4px;
+    --os-handle-perpendicular-size-active: 4px;
+  }
+
+  [data-pact-scroll-inset='sidebar']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-vertical
+    .os-scrollbar-handle:hover {
+    width: 4px;
+  }
+
+  [data-pact-scroll-inset='sidebar']
+    > .os-scrollbar.os-theme-pact.os-scrollbar-horizontal
+    .os-scrollbar-handle:hover {
+    height: 4px;
   }
 }

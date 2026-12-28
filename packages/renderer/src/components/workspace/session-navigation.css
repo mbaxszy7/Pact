@@ -89,7 +89,7 @@
   background: color-mix(in srgb, currentColor 9%, transparent);
 }
 .pact-nav-group-body {
-  margin-inline-start: calc(var(--pact-space-group) + 10px);
+  margin-inline-start: 1rem;
   background: color-mix(in srgb, var(--pact-group-accent) 10%, var(--pact-surface-muted));
 }
 .pact-nav-group-body[data-group-head='true'] {

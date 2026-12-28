@@ -5,7 +5,7 @@ import { ClickScrollPlugin, OverlayScrollbars } from 'overlayscrollbars'
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 
 export type ScrollAxis = 'both' | 'y' | 'x'
-export type ScrollInset = 'default' | 'sheet' | 'compact'
+export type ScrollInset = 'default' | 'sheet' | 'compact' | 'sidebar'
 
 export type ScrollHostElement = 'div' | 'span'
 
@@ -49,6 +49,73 @@ function ensureOverlayScrollbarsPlugins(): void {
   if (pluginsRegistered) return
   OverlayScrollbars.plugin(ClickScrollPlugin)
   pluginsRegistered = true
+}
+
+let activeScrollbarInstances = 0
+let removeWindowScrollbarGuard: (() => void) | null = null
+
+function isVisibleSidebarScrollbarHandleEvent(event: Event): boolean {
+  if (
+    event.type === 'pointerdown' &&
+    typeof PointerEvent !== 'undefined' &&
+    event instanceof PointerEvent &&
+    (event.button !== 0 || !event.isPrimary)
+  ) {
+    return false
+  }
+  const target = event.target
+  if (!(target instanceof Element)) return false
+  const handle = target.closest('.os-scrollbar-handle')
+  if (!handle) return false
+  const bar = handle.closest('.os-scrollbar')
+  if (!bar) return false
+  if (bar.parentElement?.getAttribute('data-pact-scroll-inset') !== 'sidebar') {
+    return false
+  }
+  if (
+    !bar.classList.contains('os-scrollbar-visible') ||
+    bar.classList.contains('os-scrollbar-unusable')
+  ) {
+    return false
+  }
+  if (
+    typeof PointerEvent !== 'undefined' &&
+    event instanceof PointerEvent &&
+    event.pointerType === 'touch' &&
+    bar.classList.contains('os-scrollbar-auto-hide-hidden') &&
+    !bar.classList.contains('os-scrollbar-interaction')
+  ) {
+    return false
+  }
+  return true
+}
+
+function retainWindowScrollbarGuard(): () => void {
+  if (typeof window === 'undefined') return () => {}
+  activeScrollbarInstances += 1
+  if (!removeWindowScrollbarGuard) {
+    const guard = (event: Event): void => {
+      if (isVisibleSidebarScrollbarHandleEvent(event)) {
+        event.preventDefault()
+      }
+    }
+    window.addEventListener('pointerdown', guard, true)
+    window.addEventListener('dblclick', guard, true)
+    removeWindowScrollbarGuard = () => {
+      window.removeEventListener('pointerdown', guard, true)
+      window.removeEventListener('dblclick', guard, true)
+    }
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    activeScrollbarInstances = Math.max(0, activeScrollbarInstances - 1)
+    if (activeScrollbarInstances === 0 && removeWindowScrollbarGuard) {
+      removeWindowScrollbarGuard()
+      removeWindowScrollbarGuard = null
+    }
+  }
 }
 
 function canUseOverlayScrollbars(): boolean {
@@ -109,6 +176,7 @@ export interface UsePactScrollbarsOptions {
   readonly axis?: ScrollAxis | undefined
   readonly enabled?: boolean | undefined
   readonly autoHide?: 'scroll' | 'move' | 'leave' | 'never' | undefined
+  readonly guardSidebarHandle?: boolean | undefined
 }
 
 /**
@@ -125,6 +193,7 @@ export function usePactScrollbars({
   axis = 'both',
   enabled = true,
   autoHide = 'scroll',
+  guardSidebarHandle = false,
 }: UsePactScrollbarsOptions): void {
   const options = useMemo(() => buildOptions(axis, autoHide, enabled), [axis, autoHide, enabled])
   const latestOptionsRef = useRef(options)
@@ -172,6 +241,11 @@ export function usePactScrollbars({
       restoreViewportStyles(viewport, priorStyles)
     }
   }, [hostRef, viewportRef])
+
+  useLayoutEffect(() => {
+    if (!guardSidebarHandle || !canUseOverlayScrollbars()) return undefined
+    return retainWindowScrollbarGuard()
+  }, [guardSidebarHandle])
 
   useLayoutEffect(() => {
     latestOptionsRef.current = options
@@ -340,6 +414,7 @@ export function ScrollArea<E extends ScrollViewportElement = 'div'>({
     axis,
     enabled,
     autoHide,
+    guardSidebarHandle: inset === 'sidebar',
   })
 
   const setDivHostRef = useCallback(

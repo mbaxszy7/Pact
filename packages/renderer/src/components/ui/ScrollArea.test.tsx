@@ -209,4 +209,187 @@ describe('ScrollArea', () => {
     expect(textarea.selectionEnd).toBe(6)
     expect(textarea.scrollTop).toBe(48)
   })
+
+  it('applies sidebar inset and guards visible scrollbar handle pointerdown/dblclick without stopping propagation', () => {
+    class TestPointerEvent extends MouseEvent {
+      readonly isPrimary: boolean
+      readonly pointerType: string
+      constructor(
+        type: string,
+        init: MouseEventInit & { isPrimary?: boolean; pointerType?: string } = {},
+      ) {
+        super(type, init)
+        this.isPrimary = init.isPrimary ?? true
+        this.pointerType = init.pointerType ?? 'mouse'
+      }
+    }
+    vi.stubGlobal('PointerEvent', TestPointerEvent)
+    const setCaptureDescriptor = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'setPointerCapture',
+    )
+    const releaseCaptureDescriptor = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'releasePointerCapture',
+    )
+    Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', {
+      configurable: true,
+      writable: true,
+      value: vi.fn<HTMLElement['setPointerCapture']>(),
+    })
+    Object.defineProperty(HTMLElement.prototype, 'releasePointerCapture', {
+      configurable: true,
+      writable: true,
+      value: vi.fn<HTMLElement['releasePointerCapture']>(),
+    })
+
+    const hostRef = { current: null as HTMLDivElement | null }
+    const otherHostRef = { current: null as HTMLDivElement | null }
+    const onPointerDownCapture = vi.fn<() => void>()
+    const view = render(
+      <>
+        <ScrollArea hostRef={hostRef} inset="sidebar" hostProps={{ onPointerDownCapture }}>
+          <div>Sidebar content</div>
+        </ScrollArea>
+        <ScrollArea hostRef={otherHostRef} inset="compact">
+          <div>Menu content</div>
+        </ScrollArea>
+      </>,
+    )
+
+    try {
+      const host = hostRef.current!
+      expect(host.getAttribute('data-pact-scroll-inset')).toBe('sidebar')
+      const bar = host.querySelector<HTMLElement>(':scope > .os-scrollbar-vertical')!
+      const track = bar.querySelector<HTMLElement>('.os-scrollbar-track')!
+      const handle = bar.querySelector<HTMLElement>('.os-scrollbar-handle')!
+      bar.classList.add('os-scrollbar-visible')
+      bar.classList.remove('os-scrollbar-unusable', 'os-scrollbar-auto-hide-hidden')
+
+      const otherBar = otherHostRef.current!.querySelector<HTMLElement>(
+        ':scope > .os-scrollbar-vertical',
+      )!
+      const otherHandle = otherBar.querySelector<HTMLElement>('.os-scrollbar-handle')!
+      otherBar.classList.add('os-scrollbar-visible')
+      otherBar.classList.remove('os-scrollbar-unusable', 'os-scrollbar-auto-hide-hidden')
+
+      const otherHandleDown = new TestPointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        isPrimary: true,
+        pointerType: 'mouse',
+      })
+      otherHandle.dispatchEvent(otherHandleDown)
+      expect(otherHandleDown.defaultPrevented).toBe(false)
+
+      const primaryDown = new TestPointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        isPrimary: true,
+        pointerType: 'mouse',
+      })
+      handle.dispatchEvent(primaryDown)
+      expect(primaryDown.defaultPrevented).toBe(true)
+      expect(onPointerDownCapture).toHaveBeenCalledTimes(1)
+
+      const dblClick = new MouseEvent('dblclick', { bubbles: true, cancelable: true })
+      handle.dispatchEvent(dblClick)
+      expect(dblClick.defaultPrevented).toBe(true)
+
+      const secondaryDown = new TestPointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        button: 2,
+        isPrimary: true,
+        pointerType: 'mouse',
+      })
+      handle.dispatchEvent(secondaryDown)
+      expect(secondaryDown.defaultPrevented).toBe(false)
+
+      const trackDown = new TestPointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        isPrimary: true,
+        pointerType: 'mouse',
+      })
+      track.dispatchEvent(trackDown)
+      expect(trackDown.defaultPrevented).toBe(false)
+
+      bar.classList.add('os-scrollbar-unusable')
+      const unusableDown = new TestPointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        isPrimary: true,
+        pointerType: 'mouse',
+      })
+      handle.dispatchEvent(unusableDown)
+      expect(unusableDown.defaultPrevented).toBe(false)
+
+      bar.classList.remove('os-scrollbar-unusable')
+      bar.classList.add('os-scrollbar-auto-hide-hidden')
+      const touchHiddenDown = new TestPointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        isPrimary: true,
+        pointerType: 'touch',
+      })
+      handle.dispatchEvent(touchHiddenDown)
+      expect(touchHiddenDown.defaultPrevented).toBe(false)
+
+      const mouseHoverRevealDown = new TestPointerEvent('pointerdown', {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        isPrimary: true,
+        pointerType: 'mouse',
+      })
+      handle.dispatchEvent(mouseHoverRevealDown)
+      expect(mouseHoverRevealDown.defaultPrevented).toBe(true)
+
+      view.unmount()
+
+      const orphanHost = document.createElement('div')
+      orphanHost.setAttribute('data-pact-scroll-inset', 'sidebar')
+      const orphanBar = document.createElement('div')
+      orphanBar.className = 'os-scrollbar os-scrollbar-visible'
+      const orphanHandle = document.createElement('div')
+      orphanHandle.className = 'os-scrollbar-handle'
+      orphanBar.append(orphanHandle)
+      orphanHost.append(orphanBar)
+      document.body.append(orphanHost)
+      try {
+        const afterUnmountDown = new TestPointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          isPrimary: true,
+          pointerType: 'mouse',
+        })
+        orphanHandle.dispatchEvent(afterUnmountDown)
+        expect(afterUnmountDown.defaultPrevented).toBe(false)
+      } finally {
+        orphanHost.remove()
+      }
+    } finally {
+      if (setCaptureDescriptor) {
+        Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', setCaptureDescriptor)
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'setPointerCapture')
+      }
+      if (releaseCaptureDescriptor) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          'releasePointerCapture',
+          releaseCaptureDescriptor,
+        )
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'releasePointerCapture')
+      }
+    }
+  })
 })

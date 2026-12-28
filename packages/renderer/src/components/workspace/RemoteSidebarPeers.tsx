@@ -392,7 +392,7 @@ function RemoteSessionRow(props: {
 
   return (
     <div
-      className={`${hasHoverActions ? 'pact-nav-session-row ' : ''}group/session relative ml-3 ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
+      className={`${hasHoverActions ? 'pact-nav-session-row ' : ''}group/session relative ml-2 ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
       data-menu-open={menuOpen || undefined}
       data-session-pinned={isPinned || undefined}
       data-group-color={group?.color}
@@ -1829,7 +1829,7 @@ export function RemoteSidebarListItem(props: {
   }
   if (row.kind === 'remote-pin-divider') {
     return renderIndentedItem(
-      <div className="ml-3 px-2 py-1">
+      <div className="ml-2 px-2 py-1">
         <div className="h-px bg-border" />
       </div>,
       true,
@@ -1865,7 +1865,7 @@ export function RemoteSidebarListItem(props: {
     }
     return renderIndentedItem(
       <div
-        className="pact-nav-group-heading group/group relative ml-3 h-11 pt-2"
+        className="pact-nav-group-heading group/group relative ml-2 h-11 pt-2"
         data-menu-open={controller?.openMenuKey === row.key || undefined}
         data-creating={creatingInGroup || undefined}
         aria-busy={creatingInGroup || undefined}
@@ -1975,7 +1975,7 @@ export function RemoteSidebarListItem(props: {
       row.target.pageKind === 'sessions' && row.group ? t('nav.load_more_sessions') : label
     return renderIndentedItem(
       <div
-        className={`relative ml-3 ${row.group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px]'}`}
+        className={`relative ml-2 ${row.group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px]'}`}
         data-group-color={row.group?.color}
         data-group-head={row.bodyHead || undefined}
         data-group-tail={row.bodyTail || undefined}

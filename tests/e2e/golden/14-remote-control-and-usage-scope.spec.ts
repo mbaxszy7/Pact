@@ -458,10 +458,10 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
     await localRowBtn.hover()
     await expect(hoverCard).toBeVisible({ timeout: 5_000 })
     const navBox = await nav.boundingBox()
-    const localCardBox = await hoverCard.boundingBox()
     expect(navBox).not.toBeNull()
-    expect(localCardBox).not.toBeNull()
-    expect(localCardBox!.x).toBeGreaterThanOrEqual(navBox!.x + navBox!.width + 6)
+    await expect
+      .poll(async () => (await hoverCard.boundingBox())?.x ?? 0)
+      .toBeGreaterThanOrEqual(navBox!.x + navBox!.width + 8)
     await expect(hoverCard).toContainText('Local Work Session')
     await expect(hoverCard).toContainText('Local Pact Repo')
     await expect(hoverCard.locator('[data-pact-session-hover-prompt]')).toHaveCount(0)

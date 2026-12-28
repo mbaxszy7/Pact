@@ -183,6 +183,12 @@ test('keeps unified overlay scrollbars zero-shift across drag, hover stages, sid
   let electronApp: ElectronApplication | undefined
   try {
     const projectDir = await fixture.createProjectDirectory('scrollbar-e2e', true)
+    const extraProjectDirs = [
+      await fixture.createProjectDirectory('scrollbar-e2e-extra-1', true),
+      await fixture.createProjectDirectory('scrollbar-e2e-extra-2', true),
+      await fixture.createProjectDirectory('scrollbar-e2e-extra-3', true),
+      await fixture.createProjectDirectory('scrollbar-e2e-extra-4', true),
+    ]
     await writeFile(
       join(projectDir, 'preview.html'),
       `<!doctype html><html><body><h1 id="probe-heading">HTML Sandbox Alive</h1><p>${'Scrollable preview paragraph. '.repeat(60)}</p></body></html>`,
@@ -192,7 +198,8 @@ test('keeps unified overlay scrollbars zero-shift across drag, hover stages, sid
     const db = await PactDatabase.open({ filePath: fixture.databaseFile, migrationsFolder })
     const projectId = randomUUID()
     const sessionId = randomUUID()
-    const now = new Date().toISOString()
+    const nowMs = Date.now()
+    const now = new Date(nowMs).toISOString()
     try {
       db.projectCatalogRepository.add({
         id: projectId,
@@ -201,13 +208,46 @@ test('keeps unified overlay scrollbars zero-shift across drag, hover stages, sid
         kind: 'git',
         createdAt: now,
       })
+      const sessionDefaults = {
+        lead: { agentId: 'codex' as const, model: null, effort: null },
+        roles: [defaultBuiltInAdvisorRole('claude')],
+      }
       db.sessionRepository.create(
         { id: sessionId, projectId, title: 'Unified Scrollbars E2E', createdAt: now },
-        {
-          lead: { agentId: 'codex', model: null, effort: null },
-          roles: [defaultBuiltInAdvisorRole('claude')],
-        },
+        sessionDefaults,
       )
+      for (let i = 0; i < 4; i += 1) {
+        db.sessionRepository.create(
+          {
+            id: randomUUID(),
+            projectId,
+            title: `Sidebar Overflow Session ${i + 1}`,
+            createdAt: new Date(nowMs - (i + 2) * 1000).toISOString(),
+          },
+          sessionDefaults,
+        )
+      }
+      for (const [projectIndex, extraDir] of extraProjectDirs.entries()) {
+        const extraProjectId = randomUUID()
+        db.projectCatalogRepository.add({
+          id: extraProjectId,
+          name: `Scrollbar E2E Extra ${projectIndex + 1}`,
+          directoryPath: extraDir,
+          kind: 'git',
+          createdAt: new Date(nowMs - (projectIndex + 1) * 1000).toISOString(),
+        })
+        for (let i = 0; i < 5; i += 1) {
+          db.sessionRepository.create(
+            {
+              id: randomUUID(),
+              projectId: extraProjectId,
+              title: `Extra ${projectIndex + 1} Session ${i + 1}`,
+              createdAt: new Date(nowMs - (projectIndex * 10 + i + 20) * 1000).toISOString(),
+            },
+            sessionDefaults,
+          )
+        }
+      }
       for (let i = 0; i < 6; i += 1) {
         const started = db.conversationRepository.beginRun({
           sessionId,
@@ -369,6 +409,158 @@ test('keeps unified overlay scrollbars zero-shift across drag, hover stages, sid
       )
       .toEqual({ trackBg: 'rgba(0, 0, 0, 0)', width: '6.5px' })
     await window.mouse.move(400, 400)
+
+    // 3b. Sidebar scrollbar stays flush to right edge, clear of rows, and coexists with resize separator.
+    const sidebarViewport = window.locator(
+      '#workspace-navigation [data-overlayscrollbars-viewport]',
+    )
+    await expect
+      .poll(() => sidebarViewport.evaluate((el) => el.scrollHeight > el.clientHeight + 120))
+      .toBe(true)
+    await sidebarViewport.evaluate((el) => {
+      el.scrollTop = 48
+      el.dispatchEvent(new Event('scroll'))
+    })
+    const sidebarMetrics = await window.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('#workspace-navigation')!
+      const host = panel.querySelector<HTMLElement>('[data-overlayscrollbars~="host"]')!
+      const viewport = panel.querySelector<HTMLElement>('[data-overlayscrollbars-viewport]')!
+      const handle = host.querySelector<HTMLElement>(
+        ':scope > .os-scrollbar-vertical .os-scrollbar-handle',
+      )!
+      const rows = [...viewport.querySelectorAll<HTMLElement>('li[data-nav-key]')]
+      const panelRect = panel.getBoundingClientRect()
+      const hostRect = host.getBoundingClientRect()
+      const handleRect = handle.getBoundingClientRect()
+      const maxRowRight = Math.max(...rows.map((row) => row.getBoundingClientRect().right))
+      return {
+        insetAttr: host.getAttribute('data-pact-scroll-inset'),
+        hostRightGap: Math.abs(panelRect.right - hostRect.right),
+        handleRightGap: panelRect.right - handleRect.right,
+        rowClearance: handleRect.left - maxRowRight,
+        handleWidth: handleRect.width,
+        horizontalOverflow: viewport.scrollWidth - viewport.clientWidth,
+        handleCenter: {
+          x: handleRect.left + handleRect.width / 2,
+          y: handleRect.top + handleRect.height / 2,
+        },
+      }
+    })
+    expect(sidebarMetrics.insetAttr).toBe('sidebar')
+    expect(sidebarMetrics.hostRightGap).toBeLessThanOrEqual(0.5)
+    expect(sidebarMetrics.handleRightGap).toBeLessThanOrEqual(2.5)
+    expect(sidebarMetrics.rowClearance).toBeGreaterThanOrEqual(1.5)
+    expect(sidebarMetrics.handleWidth).toBe(3)
+    expect(sidebarMetrics.horizontalOverflow).toBeLessThanOrEqual(0)
+
+    await window.mouse.move(sidebarMetrics.handleCenter.x, sidebarMetrics.handleCenter.y)
+    await expect
+      .poll(() =>
+        window.evaluate(() => {
+          const panel = document.querySelector<HTMLElement>('#workspace-navigation')!
+          const host = panel.querySelector<HTMLElement>('[data-overlayscrollbars~="host"]')!
+          const viewport = panel.querySelector<HTMLElement>('[data-overlayscrollbars-viewport]')!
+          const handle = host.querySelector<HTMLElement>(
+            ':scope > .os-scrollbar-vertical .os-scrollbar-handle',
+          )!
+          const rows = [...viewport.querySelectorAll<HTMLElement>('li[data-nav-key]')]
+          const maxRowRight = Math.max(...rows.map((row) => row.getBoundingClientRect().right))
+          return {
+            width: getComputedStyle(handle).width,
+            cursor: getComputedStyle(handle).cursor,
+            clearance: handle.getBoundingClientRect().left - maxRowRight,
+          }
+        }),
+      )
+      .toEqual({
+        width: '4.5px',
+        cursor: 'default',
+        clearance: expect.any(Number),
+      })
+    const hoverClearance = await window.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('#workspace-navigation')!
+      const host = panel.querySelector<HTMLElement>('[data-overlayscrollbars~="host"]')!
+      const viewport = panel.querySelector<HTMLElement>('[data-overlayscrollbars-viewport]')!
+      const handle = host.querySelector<HTMLElement>(
+        ':scope > .os-scrollbar-vertical .os-scrollbar-handle',
+      )!
+      const rows = [...viewport.querySelectorAll<HTMLElement>('li[data-nav-key]')]
+      const maxRowRight = Math.max(...rows.map((row) => row.getBoundingClientRect().right))
+      return handle.getBoundingClientRect().left - maxRowRight
+    })
+    expect(hoverClearance).toBeGreaterThanOrEqual(1.5)
+
+    const beforeSidebarDrag = await window.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('#workspace-navigation')!
+      const viewport = panel.querySelector<HTMLElement>('[data-overlayscrollbars-viewport]')!
+      return { panelWidth: panel.getBoundingClientRect().width, scrollTop: viewport.scrollTop }
+    })
+    // Drag diagonally (left + down) so accidental react-resizable-panels capture would visibly shrink panelWidth.
+    await window.mouse.down()
+    await window.mouse.move(
+      sidebarMetrics.handleCenter.x - 40,
+      sidebarMetrics.handleCenter.y + 90,
+      {
+        steps: 8,
+      },
+    )
+    await window.mouse.up()
+    const afterSidebarHandleDrag = await window.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>('#workspace-navigation')!
+      const viewport = panel.querySelector<HTMLElement>('[data-overlayscrollbars-viewport]')!
+      return { panelWidth: panel.getBoundingClientRect().width, scrollTop: viewport.scrollTop }
+    })
+    expect(
+      Math.abs(afterSidebarHandleDrag.panelWidth - beforeSidebarDrag.panelWidth),
+    ).toBeLessThanOrEqual(1)
+    expect(afterSidebarHandleDrag.scrollTop).toBeGreaterThan(beforeSidebarDrag.scrollTop + 40)
+
+    const sepPoint = await window.evaluate(() => {
+      const sep = document.querySelector<HTMLElement>(
+        '#workspace-navigation + .workspace-separator',
+      )!
+      const handle = document.querySelector<HTMLElement>(
+        '#workspace-navigation [data-overlayscrollbars~="host"] > .os-scrollbar-vertical .os-scrollbar-handle',
+      )!
+      const sr = sep.getBoundingClientRect()
+      const hr = handle.getBoundingClientRect()
+      const y = sr.top + 16 < hr.top - 10 ? sr.top + 16 : sr.bottom - 16
+      return { x: sr.left + sr.width / 2, y }
+    })
+    await window.mouse.move(sepPoint.x, sepPoint.y)
+    await window.mouse.down()
+    await window.mouse.move(sepPoint.x + 36, sepPoint.y, { steps: 6 })
+    await window.mouse.up()
+    const resizedWidth = await window
+      .locator('#workspace-navigation')
+      .evaluate((el) => el.getBoundingClientRect().width)
+    expect(resizedWidth).toBeGreaterThan(afterSidebarHandleDrag.panelWidth + 20)
+
+    // Double-clicking the visible sidebar handle must NOT reset panel width; double-clicking the separator outside it DOES.
+    const resizedHandleCenter = await window.evaluate(() => {
+      const handle = document.querySelector<HTMLElement>(
+        '#workspace-navigation [data-overlayscrollbars~="host"] > .os-scrollbar-vertical .os-scrollbar-handle',
+      )!
+      const r = handle.getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+    })
+    await window.mouse.dblclick(resizedHandleCenter.x, resizedHandleCenter.y)
+    const widthAfterHandleDblClick = await window
+      .locator('#workspace-navigation')
+      .evaluate((el) => el.getBoundingClientRect().width)
+    expect(Math.abs(widthAfterHandleDblClick - resizedWidth)).toBeLessThanOrEqual(1)
+
+    await window.mouse.dblclick(sepPoint.x + 36, sepPoint.y)
+    await expect
+      .poll(() =>
+        window.locator('#workspace-navigation').evaluate((el) => el.getBoundingClientRect().width),
+      )
+      .toBeLessThan(resizedWidth - 15)
+
+    await sidebarViewport.evaluate((el) => {
+      el.scrollTop = 0
+      el.dispatchEvent(new Event('scroll'))
+    })
 
     // 4. Sidebar menu stays open when pointerdown hits its .os-scrollbar.
     await sessionBtn.hover()

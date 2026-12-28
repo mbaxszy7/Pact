@@ -1342,54 +1342,62 @@ export function ProjectNavigation({
   return (
     <div
       ref={navContainerRef}
-      className="flex h-full min-h-72 flex-col p-group"
+      className="flex h-full min-h-72 flex-col py-2"
       data-pact-surface
       onDragStart={() => hoverCard.dismissImmediate()}
     >
-      {onOpenSearch && (projects.length > 0 || visibleRemoteHosts.length > 0) && (
-        <button
-          ref={searchButtonRef}
-          type="button"
-          className="mb-1.5 flex h-8 w-full items-center gap-2 rounded-control border border-border bg-row-hover px-2.5 text-caption text-secondary transition-colors duration-100 hover:border-border-strong hover:bg-navigation-selected hover:text-primary"
-          aria-label={t('nav.search_aria')}
-          aria-keyshortcuts={
-            platform === 'darwin' ? 'Meta+K Meta+Shift+K' : 'Control+K Control+Shift+K'
-          }
-          data-testid="sidebar-search-trigger"
-          onClick={onOpenSearch}
-        >
-          <Search className="size-3.5 shrink-0 opacity-75" strokeWidth={1.75} aria-hidden="true" />
-          <span className="min-w-0 flex-1 truncate text-left">{t('nav.search_placeholder')}</span>
-          <span
-            className="shrink-0 rounded-[5px] border border-border px-1.5 py-0.5 font-sans text-[11px] leading-none font-medium text-tertiary"
-            aria-hidden="true"
+      <div className="shrink-0 px-2">
+        {onOpenSearch && (projects.length > 0 || visibleRemoteHosts.length > 0) && (
+          <button
+            ref={searchButtonRef}
+            type="button"
+            className="mb-1.5 flex h-8 w-full items-center gap-2 rounded-control border border-border bg-row-hover px-2.5 text-caption text-secondary transition-colors duration-100 hover:border-border-strong hover:bg-navigation-selected hover:text-primary"
+            aria-label={t('nav.search_aria')}
+            aria-keyshortcuts={
+              platform === 'darwin' ? 'Meta+K Meta+Shift+K' : 'Control+K Control+Shift+K'
+            }
+            data-testid="sidebar-search-trigger"
+            onClick={onOpenSearch}
           >
-            {platform === 'darwin' ? '⌘K' : 'Ctrl+K'}
-          </span>
-        </button>
-      )}
-      <div className="flex h-8 items-center justify-between gap-group px-1">
-        <h2 className="text-caption font-medium text-secondary">
-          {isWebClientEnvironment() ? t('remote_control.devices.title') : t('nav.projects_heading')}
-        </h2>
-        {!isWebClientEnvironment() ? (
-          <div className="flex items-center gap-0.5">
-            <button
-              className={ACTION}
-              type="button"
-              aria-label={t('nav.add_project')}
-              title={t('nav.add_project')}
-              disabled={adding}
-              onClick={onAddProject}
+            <Search
+              className="size-3.5 shrink-0 opacity-75"
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            <span className="min-w-0 flex-1 truncate text-left">{t('nav.search_placeholder')}</span>
+            <span
+              className="shrink-0 rounded-[5px] border border-border px-1.5 py-0.5 font-sans text-[11px] leading-none font-medium text-tertiary"
+              aria-hidden="true"
             >
-              {adding ? (
-                <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
-              ) : (
-                <FolderPlus aria-hidden="true" className="size-4" strokeWidth={1.75} />
-              )}
-            </button>
-          </div>
-        ) : null}
+              {platform === 'darwin' ? '⌘K' : 'Ctrl+K'}
+            </span>
+          </button>
+        )}
+        <div className="flex h-8 items-center justify-between gap-group px-1">
+          <h2 className="text-caption font-medium text-secondary">
+            {isWebClientEnvironment()
+              ? t('remote_control.devices.title')
+              : t('nav.projects_heading')}
+          </h2>
+          {!isWebClientEnvironment() ? (
+            <div className="flex items-center gap-0.5">
+              <button
+                className={ACTION}
+                type="button"
+                aria-label={t('nav.add_project')}
+                title={t('nav.add_project')}
+                disabled={adding}
+                onClick={onAddProject}
+              >
+                {adding ? (
+                  <LoaderCircle aria-hidden="true" className="size-4 animate-spin" />
+                ) : (
+                  <FolderPlus aria-hidden="true" className="size-4" strokeWidth={1.75} />
+                )}
+              </button>
+            </div>
+          ) : null}
+        </div>
       </div>
       {dissolving && (
         <SidebarDissolveGroupDialog
@@ -1403,9 +1411,9 @@ export function ProjectNavigation({
       <ScrollArea
         as="nav"
         axis="y"
-        inset="compact"
+        inset="sidebar"
         viewportRef={scrollRef}
-        className="mt-group min-h-0 flex-1"
+        className="mt-1.5 min-h-0 flex-1 px-2"
         viewportClassName="relative"
         aria-label={t('nav.tree_aria')}
         onScroll={() => {
@@ -1579,7 +1587,7 @@ export function ProjectNavigation({
                 <li
                   key={row.key}
                   {...attributes}
-                  className="pact-nav-group-heading group/group relative ml-group h-11 pt-2"
+                  className="pact-nav-group-heading group/group relative ml-2 h-11 pt-2"
                   data-group-menu={group.id}
                   data-menu-open={menu?.key === row.key || undefined}
                   data-creating={creatingInGroup || undefined}
@@ -1680,7 +1688,7 @@ export function ProjectNavigation({
                   data-pin-divider={row.projectId}
                   data-drop-project={row.projectId}
                   data-drop-group=""
-                  className="ml-group px-2 py-1"
+                  className="ml-2 px-2 py-1"
                 >
                   <div className="h-px bg-border" />
                 </li>
@@ -1701,7 +1709,7 @@ export function ProjectNavigation({
                 <li
                   key={row.key}
                   {...attributes}
-                  className={`pact-nav-session-row group/session relative ml-group ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
+                  className={`pact-nav-session-row group/session relative ml-2 ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
                   data-session-menu={session.id}
                   data-menu-open={menu?.key === row.key || undefined}
                   data-session-pinned={isPinned || undefined}
@@ -1823,7 +1831,7 @@ export function ProjectNavigation({
                   key={row.key}
                   {...attributes}
                   aria-hidden="true"
-                  className={`pact-nav-drop-slot relative ml-group ${row.group ? 'pact-nav-group-body h-8' : 'h-[34px] rounded-control'}`}
+                  className={`pact-nav-drop-slot relative ml-2 ${row.group ? 'pact-nav-group-body h-8' : 'h-[34px] rounded-control'}`}
                   data-drop-project={row.projectId}
                   data-drop-group={row.group?.id ?? ''}
                   data-drop-placement={row.placement?.kind}
@@ -1844,7 +1852,7 @@ export function ProjectNavigation({
               <li
                 key={row.key}
                 {...attributes}
-                className={`relative ml-group ${row.kind === 'session-page' && row.group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px]'}`}
+                className={`relative ml-2 ${row.kind === 'session-page' && row.group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px]'}`}
                 data-drop-project={row.input.projectId}
                 data-drop-group={row.kind === 'session-page' ? (row.group?.id ?? '') : undefined}
                 data-group-color={row.kind === 'session-page' ? row.group?.color : undefined}
@@ -1888,7 +1896,7 @@ export function ProjectNavigation({
       {editor && renderEditor(editor)}
       {remoteSidebar.overlays}
       <SidebarSessionHoverCardPortal controller={hoverCard} />
-      <div className="min-w-0 text-caption">
+      <div className="min-w-0 px-2 text-caption">
         {loading && projects.length > 0 && (
           <output className="block px-2 text-tertiary">{t('nav.loading_sessions')}</output>
         )}
@@ -1896,7 +1904,7 @@ export function ProjectNavigation({
           {notice?.message}
         </output>
       </div>
-      <div className="mt-auto flex flex-col items-start gap-0.5 pt-1">
+      <div className="mt-auto flex flex-col items-start gap-0.5 px-2 pt-1">
         {!isWebClientEnvironment() || remoteControl?.isRemoteActive ? (
           <ProviderUsagePanel
             visible={navigationVisible}

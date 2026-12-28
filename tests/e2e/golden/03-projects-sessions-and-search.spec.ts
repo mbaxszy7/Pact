@@ -827,10 +827,10 @@ test('references past conversations across projects via @ -> Conversations with 
     const hoverCard = window.locator('[data-pact-session-hover-card][data-open="true"]')
     await expect(hoverCard).toBeVisible({ timeout: 5_000 })
     const navBox = await nav.boundingBox()
-    const cardBox = await hoverCard.boundingBox()
     expect(navBox).not.toBeNull()
-    expect(cardBox).not.toBeNull()
-    expect(cardBox!.x).toBeGreaterThanOrEqual(navBox!.x + navBox!.width + 6)
+    await expect
+      .poll(async () => (await hoverCard.boundingBox())?.x ?? 0)
+      .toBeGreaterThanOrEqual(navBox!.x + navBox!.width + 8)
     await expect(hoverCard.locator('[data-pact-session-hover-prompt]')).toContainText(
       'Compare both sessions for invariants.',
     )

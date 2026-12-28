@@ -54,8 +54,8 @@ export function SettingsNavigation({
   return (
     <ScrollArea
       axis="y"
-      inset="compact"
-      className="h-full p-group"
+      inset="sidebar"
+      className="h-full p-2"
       viewportClassName="flex min-h-full flex-col"
       data-pact-surface
     >
