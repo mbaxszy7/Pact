@@ -81,14 +81,12 @@ export class ClaudeLifecycleCoordinator {
         'Claude native context capacity is unavailable; no Fork was created.',
       )
     const executorId = randomUUID()
-    await input.onDispatched(executorId)
-    this.runtime.latestExecutorId = executorId
-    input.reportNativeWork({ executorId, state: 'unknown' })
     const prefix = await this.runtime.nativeForkFiles.execute(
       {
         provider: 'claude',
         action: 'fork',
         cwd: input.cwd,
+        sourceCwd: input.sourceCwd,
         nativeSessionId: input.source.nativeSessionId,
         nativeTurnId: input.source.nativeTurnId,
         source: input.source,
@@ -119,6 +117,10 @@ export class ClaudeLifecycleCoordinator {
           effort: input.effort,
           permissionMode: input.permissionMode,
         }
+        signal.throwIfAborted()
+        await input.onDispatched(executorId)
+        this.runtime.latestExecutorId = executorId
+        input.reportNativeWork({ executorId, state: 'unknown' })
         await input.onCandidate(candidate.nativeSessionId, witness)
       },
     )
@@ -167,6 +169,7 @@ export class ClaudeLifecycleCoordinator {
         {
           provider: 'claude',
           action: 'inspect',
+          sourceCwd: input.sourceCwd,
           source: input.source,
           ...(input.lastDispatchedPhase ? { lastDispatchedPhase: input.lastDispatchedPhase } : {}),
           cwd: input.cwd,
@@ -468,6 +471,7 @@ export class ClaudeLifecycleCoordinator {
           {
             provider: 'claude',
             action: 'inspect',
+            sourceCwd: input.sourceCwd,
             cwd: input.cwd,
             nativeSessionId: candidate.nativeSessionId,
             witness: candidate.witness,

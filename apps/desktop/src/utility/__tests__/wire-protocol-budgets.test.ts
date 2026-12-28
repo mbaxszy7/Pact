@@ -730,6 +730,8 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
       sessionId,
       baselineCheckpointId: randomUUID(),
       headCheckpointId: randomUUID(),
+      fromCheckpointId: null,
+      toCheckpointId: null,
       target: 'working_tree',
       fileCount: 25,
       additions: 2400,
@@ -830,7 +832,11 @@ describe('Wire-protocol byte budgets (Iteration A M5 gate)', () => {
       expect(attached.length).toBeGreaterThan(0)
       expect(attached.length).toBeLessThanOrEqual(WORKSPACE_STATE_SYNC_MAX_EVENTS)
       expect(attached.at(-1)?.sequence).toBe(5)
-      expect(attached.some((evt) => (evt.truncatedFileCount ?? 0) > 0)).toBe(true)
+      expect(
+        attached.some(
+          (evt) => evt.kind !== 'checkpoint_worktree_forked' && (evt.truncatedFileCount ?? 0) > 0,
+        ),
+      ).toBe(true)
       for (const evt of attached) {
         workspaceStateSyncEventSchema.parse(evt)
       }

@@ -35,6 +35,7 @@ import {
   type SideChatSyncMainInput,
   type SideChatSyncMainReceipt,
   type WorkspaceStateSyncEvent,
+  type WorkspaceStateSyncFile,
 } from '@pact/contracts'
 import {
   conversationImageSchema,
@@ -748,13 +749,14 @@ export function unseenWorkspaceStateEvents(
   const WORKSPACE_SYNC_FETCH_LIMIT = 32
   const currentGeneration = sql`coalesce(json_extract(${agentEventJournal.payload}, '$.workspaceGeneration'),0) =
           (SELECT workspace_generation FROM sessions WHERE id=${sessionId})`
+  const fields = {
+    sequence: agentEventJournal.sequence,
+    eventType: agentEventJournal.eventType,
+    payload: agentEventJournal.payload,
+    createdAt: agentEventJournal.createdAt,
+  }
   const restoreRows = repo.database
-    .select({
-      sequence: agentEventJournal.sequence,
-      eventType: agentEventJournal.eventType,
-      payload: agentEventJournal.payload,
-      createdAt: agentEventJournal.createdAt,
-    })
+    .select(fields)
     .from(agentEventJournal)
     .where(
       and(
@@ -769,12 +771,7 @@ export function unseenWorkspaceStateEvents(
     .limit(WORKSPACE_SYNC_FETCH_LIMIT + 1)
     .all()
   const hunkRejectRows = repo.database
-    .select({
-      sequence: agentEventJournal.sequence,
-      eventType: agentEventJournal.eventType,
-      payload: agentEventJournal.payload,
-      createdAt: agentEventJournal.createdAt,
-    })
+    .select(fields)
     .from(agentEventJournal)
     .where(
       and(
@@ -788,12 +785,25 @@ export function unseenWorkspaceStateEvents(
     .orderBy(desc(agentEventJournal.sequence))
     .limit(WORKSPACE_SYNC_FETCH_LIMIT + 1)
     .all()
-  const rows = [...restoreRows, ...hunkRejectRows]
-    .toSorted((a, b) => b.sequence - a.sequence)
-    .slice(0, WORKSPACE_SYNC_FETCH_LIMIT + 1)
-
+  const forkRows = repo.database
+    .select(fields)
+    .from(agentEventJournal)
+    .where(
+      and(
+        eq(agentEventJournal.sessionId, sessionId),
+        sql`${agentEventJournal.eventType} = 'workspace.checkpoint_worktree_forked'`,
+        gt(agentEventJournal.sequence, watermark),
+        currentGeneration,
+      ),
+    )
+    .orderBy(desc(agentEventJournal.sequence))
+    .limit(1)
+    .all()
+  const normalRows = [...restoreRows, ...hunkRejectRows].toSorted((a, b) => b.sequence - a.sequence)
+  const rows = [...normalRows.slice(0, WORKSPACE_SYNC_FETCH_LIMIT), ...forkRows]
+  let fork: WorkspaceStateSyncEvent | undefined
   const parsedEvents: WorkspaceStateSyncEvent[] = []
-  for (const entry of rows.slice(0, WORKSPACE_SYNC_FETCH_LIMIT)) {
+  for (const entry of rows) {
     let parsedPayload: unknown
     try {
       parsedPayload = JSON.parse(entry.payload)
@@ -804,6 +814,19 @@ export function unseenWorkspaceStateEvents(
       continue
     }
     const rawAppliedCount = Reflect.get(parsedPayload, 'appliedFileCount')
+    if (entry.eventType === 'workspace.checkpoint_worktree_forked') {
+      const transition = workspaceStateSyncEventSchema.safeParse({
+        sequence: entry.sequence,
+        kind: 'checkpoint_worktree_forked',
+        createdAt: entry.createdAt,
+        checkpointId: Reflect.get(parsedPayload, 'checkpointId'),
+        sourceWorkspaceRoot: Reflect.get(parsedPayload, 'sourceWorkspaceRoot'),
+        targetWorkspaceRoot: Reflect.get(parsedPayload, 'targetWorkspaceRoot'),
+        branchName: Reflect.get(parsedPayload, 'branchName'),
+      })
+      if (transition.success) fork = transition.data
+      continue
+    }
     const appliedFileCount =
       typeof rawAppliedCount === 'number' &&
       Number.isInteger(rawAppliedCount) &&
@@ -814,7 +837,7 @@ export function unseenWorkspaceStateEvents(
 
     const rawFilesField = Reflect.get(parsedPayload, 'files')
     const rawFiles = Array.isArray(rawFilesField) ? rawFilesField : []
-    const files: WorkspaceStateSyncEvent['files'] = []
+    const files: WorkspaceStateSyncFile[] = []
     for (const item of rawFiles) {
       if (files.length >= WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT) break
       const parsedFile = workspaceStateSyncFileSchema.safeParse(item)
@@ -884,10 +907,11 @@ export function unseenWorkspaceStateEvents(
     coalesced.push(event)
   }
 
-  const hasMore =
-    rows.length > WORKSPACE_SYNC_FETCH_LIMIT || coalesced.length > WORKSPACE_STATE_SYNC_MAX_EVENTS
-  const events = coalesced.slice(0, WORKSPACE_STATE_SYNC_MAX_EVENTS)
-  return { events: events.toReversed(), hasMore }
+  const slots = WORKSPACE_STATE_SYNC_MAX_EVENTS - (fork ? 1 : 0)
+  const hasMore = normalRows.length > WORKSPACE_SYNC_FETCH_LIMIT || coalesced.length > slots
+  const events = coalesced.slice(0, slots)
+  if (fork) events.push(fork)
+  return { events: events.toSorted((a, b) => a.sequence - b.sequence), hasMore }
 }
 
 export function advanceWorkspaceSyncWatermark(
@@ -1453,10 +1477,7 @@ export function commitFork(
   selection: forkFacts.ForkSelection,
   boundaries: Partial<Record<RuntimeAgentId, import('@pact/contracts').AgentNativeForkBoundary>>,
   fullConsent: RuntimeAgentId[],
-  options?: {
-    excludeJournalSequence?: number | undefined
-    restoreReceipt?: forkFacts.ForkCommitRestoreReceipt | undefined
-  },
+  options?: forkFacts.ForkCommitOptions,
 ) {
   return forkFacts.commitFork(
     repo.database,
@@ -1517,12 +1538,22 @@ export function forkOperation(repo: ConversationRepositoryHost, sessionId: strin
 }
 
 export function forkOperationById(repo: ConversationRepositoryHost, operationId: string) {
-  const row = repo.database
-    .select({ sessionId: sessionForkOperations.sessionId })
+  const facts = repo.database
+    .select({
+      sessionId: sessionForkOperations.sessionId,
+      workspaceMode: sessionForkOperations.workspaceMode,
+      workspaceGeneration: sessionForkOperations.workspaceGeneration,
+      sourceWorkspaceRoot: sessionForkOperations.sourceWorkspaceRoot,
+      targetWorkspaceRoot: sessionForkOperations.targetWorkspaceRoot,
+      checkpointId: sessionForkOperations.checkpointId,
+    })
     .from(sessionForkOperations)
     .where(eq(sessionForkOperations.id, operationId))
     .get()
-  return row ? forkOperation(repo, row.sessionId) : undefined
+  if (!facts) return undefined
+  const operation = forkOperation(repo, facts.sessionId)
+  if (!operation) throw new Error('The fork operation is unavailable.')
+  return { ...facts, operation }
 }
 
 export function sourceHasPendingFork(

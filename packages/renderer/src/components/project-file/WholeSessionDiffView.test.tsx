@@ -1,16 +1,19 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import * as monaco from 'monaco-editor/editor/editor.api.js'
 import { useEffect, useImperativeHandle } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   workingTreeDiffReadInputSchema,
   type DesktopBridge,
+  type SessionChangeStep,
   type SessionDiffPage,
   type WorkingTreeDiffPage,
   type WorkspaceChangeFilePreview,
   type WorkspaceFileChange,
 } from '@pact/contracts'
+import { createI18n } from '@pact/i18n'
 
 import type {
   CodeCommentSelection,
@@ -18,7 +21,16 @@ import type {
   ProjectDiffViewerHandle,
 } from './ProjectCodeViewer'
 
+import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
+import { LocaleProvider } from '../../i18n/LocaleProvider'
 import { CodeReviewEntryContext } from '../code-review/CodeReviewEntryContext'
+import {
+  formatLineOriginGutterNumber,
+  LineOriginPopoverCard,
+  MONACO_GUTTER_LINE_NUMBERS_TARGET,
+  useMonacoLineOrigins,
+  type ActiveOriginPopover,
+} from './WholeSessionLineOrigins'
 import { WorkspaceChangesPanel, type WorkspaceChangesPanelState } from './WorkspaceChangesPanel'
 
 const viewerMockState = vi.hoisted(() => ({
@@ -132,6 +144,11 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+function makeMonacoMouseEvent(type: number, lineNumber: number): monaco.editor.IEditorMouseEvent {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal mock mouse event for Monaco gutter tests.
+  return { target: { type, position: { lineNumber } } } as monaco.editor.IEditorMouseEvent
+}
+
 function makeFileChange(path: string, additions = 5, deletions = 2): WorkspaceFileChange {
   return {
     path,
@@ -188,6 +205,8 @@ function makeSessionDiffFixture() {
     sessionId,
     baselineCheckpointId,
     headCheckpointId: crypto.randomUUID(),
+    fromCheckpointId: null,
+    toCheckpointId: null,
     target: 'working_tree',
     fileCount: files.length,
     additions: 10,
@@ -908,5 +927,1009 @@ describe('Uncommitted working tree diff (M3-2 3B guards)', () => {
       ),
     )
     expect(container.querySelector('[data-pact-open-code-review-btn]')).toBeNull()
+  })
+
+  it('supports lazy step range filtering, hides Revert all on filtered ranges, disables pruned steps, and remains enabled on remote hosts (M1-A R01, R05, R12, R13, R19)', async () => {
+    const f = makeSessionDiffFixture()
+    const pre1 = crypto.randomUUID()
+    const post1 = crypto.randomUUID()
+    const post2 = crypto.randomUUID()
+    const post3 = crypto.randomUUID()
+    const step2: SessionChangeStep = {
+      changeSetId: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      userMessageId: crypto.randomUUID(),
+      agentId: 'codex',
+      roleId: 'lead',
+      roleSlug: null,
+      roleDisplayName: null,
+      promptSummary: 'Add OAuth callback validation',
+      promptKind: 'text',
+      preCheckpointId: post1,
+      postCheckpointId: post2,
+      preCheckpointState: 'available',
+      postCheckpointState: 'available',
+      fileCount: 1,
+      additions: 12,
+      deletions: 3,
+      state: 'ready',
+      createdAt: '2026-12-28T03:00:00.000Z',
+      finalizedAt: '2026-12-28T03:01:00.000Z',
+    }
+    const step3: SessionChangeStep = {
+      ...step2,
+      changeSetId: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      userMessageId: crypto.randomUUID(),
+      promptSummary: 'Newer follow-up step',
+      preCheckpointId: post2,
+      postCheckpointId: post3,
+      createdAt: '2026-12-28T03:05:00.000Z',
+      finalizedAt: '2026-12-28T03:06:00.000Z',
+    }
+    const step1: SessionChangeStep = {
+      changeSetId: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      userMessageId: crypto.randomUUID(),
+      agentId: 'codex',
+      roleId: 'lead',
+      roleSlug: null,
+      roleDisplayName: null,
+      promptSummary: 'Initial auth scaffolding',
+      promptKind: 'text',
+      preCheckpointId: pre1,
+      postCheckpointId: post1,
+      preCheckpointState: 'available',
+      postCheckpointState: 'available',
+      fileCount: 1,
+      additions: 20,
+      deletions: 0,
+      state: 'ready',
+      createdAt: '2026-12-28T02:50:00.000Z',
+      finalizedAt: '2026-12-28T02:51:00.000Z',
+    }
+    const incompleteStep: SessionChangeStep = {
+      ...step1,
+      changeSetId: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      promptSummary: 'Incomplete snapshot step',
+      postCheckpointId: crypto.randomUUID(),
+      postCheckpointState: 'incomplete',
+    }
+    const prunedStep: SessionChangeStep = {
+      ...step1,
+      changeSetId: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      promptSummary: 'Old pruned step',
+      postCheckpointId: crypto.randomUUID(),
+      postCheckpointState: 'pruned',
+    }
+
+    let currentSteps: SessionChangeStep[] = [step2, step1, incompleteStep, prunedStep]
+    const listSessionChangeSteps = vi.fn<NonNullable<DesktopBridge['listSessionChangeSteps']>>(
+      async () => ({
+        ok: true,
+        value: { sessionId: f.sessionId, steps: currentSteps, nextCursor: null },
+      }),
+    )
+    const readSessionDiff = vi.fn<ReadSessionDiffFn>(async (input) => {
+      if (input.target === 'checkpoint_range') {
+        return {
+          ok: true,
+          value: f.page({
+            target: 'checkpoint_range',
+            fromCheckpointId: input.fromCheckpointId,
+            toCheckpointId: input.toCheckpointId ?? null,
+            fileCount: 1,
+            files: [f.files[1]!],
+          }),
+        }
+      }
+      return { ok: true, value: f.page() }
+    })
+    const readSessionDiffFile = vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+      ok: true,
+      value: makePreview(
+        f.sessionId,
+        f.changeSetId,
+        input.path,
+        input.side,
+        `${input.side}-${input.target ?? 'wt'}`,
+      ),
+    }))
+    const readWorkspaceChangeFile = vi.fn<DesktopBridge['readWorkspaceChangeFile']>(
+      async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      }),
+    )
+    const readWorkspaceChanges = vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+      ok: true,
+      value: {
+        changeSet: {
+          id: f.changeSetId,
+          runId: crypto.randomUUID(),
+          sessionId: f.sessionId,
+          projectId: crypto.randomUUID(),
+          agentId: 'codex',
+          state: 'ready',
+          revision: 1,
+          fileCount: 2,
+          undoableFileCount: 2,
+          additions: 10,
+          deletions: 4,
+          countsAvailable: true,
+          undoUnavailableReason: null,
+          createdAt: '2026-12-28T03:00:00.000Z',
+          finalizedAt: '2026-12-28T03:01:00.000Z',
+        },
+        files: f.files,
+        nextPath: null,
+      },
+    }))
+
+    vi.stubGlobal('pact', {
+      listSessionChangeSteps,
+      readSessionDiff,
+      readSessionDiffFile,
+      readWorkspaceChangeFile,
+      readWorkspaceChanges,
+    })
+
+    const onRequestRevertAll = vi.fn<(baselineCheckpointId: string) => void>()
+    const { container, rerender } = render(
+      <WorkspaceChangesPanel
+        state={f.state}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+        onRequestRevertAll={onRequestRevertAll}
+      />,
+    )
+
+    // Switch to Whole session tab.
+    fireEvent.click(screen.getByRole('tab', { name: /Whole session/u }))
+    await screen.findByText('before-working_tree → after-working_tree')
+
+    // Lazy-loading guard: listSessionChangeSteps MUST NOT have been called before opening the menu.
+    expect(listSessionChangeSteps).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: /Revert all/u })).toBeTruthy()
+
+    // Open range menu -> fetches steps lazily.
+    const trigger = container.querySelector<HTMLButtonElement>('[data-pact-session-range-trigger]')
+    expect(trigger).not.toBeNull()
+    fireEvent.click(trigger!)
+    await waitFor(() => expect(listSessionChangeSteps).toHaveBeenCalledTimes(1))
+
+    // Incomplete and pruned steps are honestly distinguished (both disabled, distinct labels).
+    const incompleteButton = container.querySelector<HTMLButtonElement>(
+      `[data-pact-range-step="${incompleteStep.runId}"]`,
+    )
+    expect(incompleteButton?.disabled).toBe(true)
+    expect(incompleteButton?.textContent).toContain('Snapshot incomplete')
+
+    const prunedButton = container.querySelector<HTMLButtonElement>(
+      `[data-pact-range-step="${prunedStep.runId}"]`,
+    )
+    expect(prunedButton?.disabled).toBe(true)
+    expect(prunedButton?.textContent).toContain('Snapshot cleaned up')
+
+    // Select "Latest step" -> triggers checkpoint_range read and hides "Revert all".
+    const latestBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pact-range-option="latest_step"]',
+    )
+    expect(latestBtn).not.toBeNull()
+    fireEvent.click(latestBtn!)
+
+    await waitFor(() =>
+      expect(readSessionDiff).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: f.sessionId,
+          target: 'checkpoint_range',
+          fromCheckpointId: post1,
+          toCheckpointId: post2,
+        }),
+      ),
+    )
+    await screen.findByText('before-checkpoint_range → after-checkpoint_range')
+    expect(screen.queryByRole('button', { name: /Revert all/u })).toBeNull()
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-pact-session-range-trigger]')?.textContent,
+    ).toContain('Latest step')
+
+    // Finding #1 regression guard: when a newer run bumps refreshToken, the frozen range trigger
+    // stops claiming "Latest step" and reopening the menu does NOT mark the newer Latest step checked.
+    currentSteps = [step3, step2, step1, incompleteStep, prunedStep]
+    rerender(
+      <WorkspaceChangesPanel
+        state={f.state}
+        sessionDiffRefreshToken={2}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+        onRequestRevertAll={onRequestRevertAll}
+      />,
+    )
+    const staleTrigger = container.querySelector<HTMLButtonElement>(
+      '[data-pact-session-range-trigger]',
+    )
+    expect(staleTrigger?.textContent).not.toContain('Latest step')
+    expect(staleTrigger?.textContent).toContain('Step ')
+    fireEvent.click(staleTrigger!)
+    await waitFor(() => expect(listSessionChangeSteps).toHaveBeenCalledTimes(2))
+    const newLatestOption = container.querySelector<HTMLButtonElement>(
+      '[data-pact-range-option="latest_step"]',
+    )
+    expect(newLatestOption?.getAttribute('aria-checked')).toBe('false')
+
+    // Click Reset -> restores working_tree scope and brings back "Revert all".
+    const resetBtn = container.querySelector<HTMLButtonElement>('[data-pact-session-range-reset]')
+    expect(resetBtn).not.toBeNull()
+    fireEvent.click(resetBtn!)
+    await waitFor(() => expect(screen.getByRole('button', { name: /Revert all/u })).toBeTruthy())
+
+    // Remote host scope keeps the range selector enabled (v5 Remote/Web parity, R19).
+    rerender(
+      <WorkspaceHostKeyProvider hostKey="remote:host-1">
+        <WorkspaceChangesPanel
+          state={f.state}
+          expanded={false}
+          onClose={() => undefined}
+          onExpandedChange={() => undefined}
+          onRequestRevertAll={onRequestRevertAll}
+        />
+      </WorkspaceHostKeyProvider>,
+    )
+    fireEvent.click(screen.getByRole('tab', { name: /Whole session/u }))
+    await waitFor(() =>
+      expect(container.querySelector('[data-pact-session-range-trigger]')).not.toBeNull(),
+    )
+  })
+
+  it('keeps Line origins off by default, fetches lazily on toggle, renders Line-1-only HH:mm formatting, supports popover jump-to-message, and remains enabled on remote host (M1-B R03, R19)', async () => {
+    const f = makeSessionDiffFixture()
+    const runId = crypto.randomUUID()
+    const userMessageId = crypto.randomUUID()
+    const readSessionLineOrigins = vi.fn<NonNullable<DesktopBridge['readSessionLineOrigins']>>(
+      async (input) => ({
+        ok: true,
+        value: {
+          sessionId: f.sessionId,
+          path: input.path,
+          contentHash: 'b'.repeat(64),
+          lineCount: 4,
+          completeness: 'complete',
+          unavailableReason: null,
+          unavailableReasonCode: null,
+          inspectedSteps: 1,
+          blocks: [
+            {
+              startLine: 1,
+              endLine: 4,
+              sourceKey: `run:${runId}`,
+              origin: {
+                kind: 'recorded_step',
+                runId,
+                changeSetId: f.changeSetId,
+                userMessageId,
+                agentId: 'codex',
+                roleId: 'lead',
+                roleSlug: null,
+                roleDisplayName: null,
+                promptSummary: 'Create auth middleware',
+                promptKind: 'text',
+                timestampIso: '2026-12-28T06:26:00.000Z',
+              },
+            },
+          ],
+        },
+      }),
+    )
+
+    vi.stubGlobal('pact', {
+      readSessionDiff: vi.fn<ReadSessionDiffFn>(async () => ({ ok: true, value: f.page() })),
+      readSessionDiffFile: vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, `${input.side}-ws`),
+      })),
+      readSessionLineOrigins,
+      readWorkspaceChangeFile: vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      })),
+      readWorkspaceChanges: vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+        ok: true,
+        value: {
+          changeSet: {
+            id: f.changeSetId,
+            runId,
+            sessionId: f.sessionId,
+            projectId: crypto.randomUUID(),
+            agentId: 'codex',
+            state: 'ready',
+            revision: 1,
+            fileCount: 2,
+            undoableFileCount: 2,
+            additions: 10,
+            deletions: 4,
+            countsAvailable: true,
+            undoUnavailableReason: null,
+            createdAt: '2026-12-28T06:25:00.000Z',
+            finalizedAt: '2026-12-28T06:26:00.000Z',
+          },
+          files: f.files,
+          nextPath: null,
+        },
+      })),
+    })
+
+    const { container, rerender } = render(
+      <WorkspaceChangesPanel
+        state={f.state}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+      />,
+    )
+
+    // Switch to Whole session tab: Line origins is OFF by default -> zero RPC calls!
+    fireEvent.click(screen.getByRole('tab', { name: /Whole session/u }))
+    await screen.findByText('before-ws → after-ws')
+    expect(readSessionLineOrigins).not.toHaveBeenCalled()
+
+    const toggleBtn = container.querySelector<HTMLButtonElement>('[data-pact-line-origins-toggle]')
+    expect(toggleBtn).not.toBeNull()
+    expect(toggleBtn?.getAttribute('aria-pressed')).toBe('false')
+
+    // Toggle ON -> fetches line origins for active path.
+    fireEvent.click(toggleBtn!)
+    await waitFor(() =>
+      expect(readSessionLineOrigins).toHaveBeenCalledWith({
+        sessionId: f.sessionId,
+        path: 'src/a.ts',
+        target: 'working_tree',
+      }),
+    )
+    expect(toggleBtn?.getAttribute('aria-pressed')).toBe('true')
+
+    // Remote host keeps Line origins toggle enabled (v5 Remote/Web parity, R19).
+    rerender(
+      <WorkspaceHostKeyProvider hostKey="remote:host-1">
+        <WorkspaceChangesPanel
+          state={f.state}
+          expanded={false}
+          onClose={() => undefined}
+          onExpandedChange={() => undefined}
+        />
+      </WorkspaceHostKeyProvider>,
+    )
+    fireEvent.click(screen.getByRole('tab', { name: /Whole session/u }))
+    await waitFor(() =>
+      expect(container.querySelector('[data-pact-line-origins-toggle]')).not.toBeNull(),
+    )
+
+    // Pure gutter formatting check: single-step brand-new file renders HH:mm ONLY on Line 1.
+    const i18n = createI18n('en')
+    const singleBlock = {
+      startLine: 1,
+      endLine: 4,
+      sourceKey: `run:${runId}`,
+      origin: {
+        kind: 'recorded_step' as const,
+        runId,
+        changeSetId: f.changeSetId,
+        userMessageId,
+        agentId: 'codex' as const,
+        roleId: 'lead',
+        roleSlug: null,
+        roleDisplayName: null,
+        promptSummary: 'Create auth middleware',
+        promptKind: 'text' as const,
+        timestampIso: '2026-12-28T06:26:00.000Z',
+      },
+    }
+    expect(formatLineOriginGutterNumber(1, singleBlock, false, i18n.formatters)).toMatch(
+      /^\d{2}:\d{2} 1$/u,
+    )
+    expect(formatLineOriginGutterNumber(2, undefined, false, i18n.formatters)).toBe('2')
+    expect(formatLineOriginGutterNumber(1, singleBlock, true, i18n.formatters)).toBe('· 1')
+
+    // Popover card displays prompt summary and wires Jump to message cleanly.
+    const onJumpToMessage = vi.fn<(id: string) => void>()
+    const onClose = vi.fn<() => void>()
+    const popoverRender = render(
+      <LineOriginPopoverCard
+        popover={{ block: singleBlock, top: 24, pinned: true }}
+        completeness="partial"
+        onClose={onClose}
+        onJumpToMessage={onJumpToMessage}
+      />,
+    )
+    expect(popoverRender.container.textContent).toContain('Create auth middleware')
+    expect(popoverRender.container.textContent).toContain('Partial history')
+    const jumpBtn = popoverRender.container.querySelector<HTMLButtonElement>(
+      '[data-pact-line-origin-jump]',
+    )
+    expect(jumpBtn).not.toBeNull()
+    fireEvent.click(jumpBtn!)
+    expect(onJumpToMessage).toHaveBeenCalledWith(userMessageId)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('pins MONACO_GUTTER_LINE_NUMBERS_TARGET to monaco enum, opens/dismisses popover on type 3 only, and preserves raw lineNumbersMinChars when inactive or restored (Findings #1 & #3)', () => {
+    expect(MONACO_GUTTER_LINE_NUMBERS_TARGET).toBe(
+      monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS,
+    )
+
+    vi.useFakeTimers()
+    try {
+      let mouseDownCb: ((event: monaco.editor.IEditorMouseEvent) => void) | undefined
+      let mouseMoveCb: ((event: monaco.editor.IEditorMouseEvent) => void) | undefined
+      let layoutChangeCb: (() => void) | undefined
+      const updateOptions = vi.fn<(opts: monaco.editor.IEditorOptions) => void>()
+      const setPosition = vi.fn<(pos: { lineNumber: number; column: number }) => void>()
+      const relativeHost = document.createElement('div')
+      relativeHost.className = 'relative'
+      let hostWidth = 1200
+      let editorLeft = 600
+      let scrollTop = 0
+      Object.defineProperty(relativeHost, 'clientWidth', { get: () => hostWidth })
+      relativeHost.getBoundingClientRect = () =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal DOMRect mock for split-diff offset test.
+        ({ left: 0, top: 0, width: hostWidth, height: 480 }) as DOMRect
+      const editorDom = document.createElement('div')
+      editorDom.getBoundingClientRect = () =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal DOMRect mock for split-diff modified pane offset test.
+        ({ left: editorLeft, top: 0, width: hostWidth - editorLeft, height: 480 }) as DOMRect
+      relativeHost.appendChild(editorDom)
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Minimal mock Monaco editor for hook behavior verification.
+      const mockEditor = {
+        getRawOptions: () => ({
+          lineNumbers: 'on' as const,
+          lineNumbersMinChars: 3,
+          selectOnLineNumbers: true,
+        }),
+        getLayoutInfo: () => ({ width: hostWidth - editorLeft, height: 480 }),
+        getTopForLineNumber: (line: number) => line * 20,
+        getScrollTop: () => scrollTop,
+        getDomNode: () => editorDom,
+        getSelection: () => ({ isEmpty: () => false }),
+        setPosition,
+        updateOptions,
+        onMouseDown: (cb: (event: monaco.editor.IEditorMouseEvent) => void) => {
+          mouseDownCb = cb
+          return { dispose: () => undefined }
+        },
+        onMouseMove: (cb: (event: monaco.editor.IEditorMouseEvent) => void) => {
+          mouseMoveCb = cb
+          return { dispose: () => undefined }
+        },
+        onMouseLeave: () => ({ dispose: () => undefined }),
+        onDidScrollChange: () => ({ dispose: () => undefined }),
+        onDidLayoutChange: (cb: () => void) => {
+          layoutChangeCb = cb
+          return { dispose: () => undefined }
+        },
+      } as unknown as monaco.editor.ICodeEditor
+
+      const origins = {
+        sessionId: crypto.randomUUID(),
+        path: 'src/a.ts',
+        contentHash: 'b'.repeat(64),
+        lineCount: 10,
+        completeness: 'complete' as const,
+        unavailableReason: null,
+        unavailableReasonCode: null,
+        inspectedSteps: 1,
+        blocks: [
+          {
+            startLine: 1,
+            endLine: 10,
+            sourceKey: 'run:1',
+            origin: {
+              kind: 'recorded_step' as const,
+              runId: crypto.randomUUID(),
+              changeSetId: crypto.randomUUID(),
+              userMessageId: crypto.randomUUID(),
+              agentId: 'codex' as const,
+              roleId: 'lead',
+              roleSlug: null,
+              roleDisplayName: null,
+              promptSummary: 'Test step',
+              promptKind: 'text' as const,
+              timestampIso: '2026-12-28T06:26:00.000Z',
+            },
+          },
+        ],
+      }
+
+      const onOpenPopover = vi.fn<(next: ActiveOriginPopover) => void>()
+      const onDismissHoverPopover = vi.fn<() => void>()
+      const onRepositionPopover =
+        vi.fn<(resolve: (anchorLine: number) => { top: number; left: number }) => void>()
+
+      function Harness({ active }: { active: boolean }) {
+        useMonacoLineOrigins({
+          editor: mockEditor,
+          origins,
+          active,
+          onOpenPopover,
+          onDismissHoverPopover,
+          onRepositionPopover,
+        })
+        return null
+      }
+
+      // Inactive: MUST NOT touch Monaco options (preserves after-mode lineNumbersMinChars=3).
+      const { rerender } = render(<Harness active={false} />)
+      expect(updateOptions).not.toHaveBeenCalled()
+
+      // Activate: widens gutter, disables selectOnLineNumbers, & attaches listeners.
+      rerender(<Harness active />)
+      expect(updateOptions).toHaveBeenCalledTimes(1)
+      expect(updateOptions.mock.calls[0]?.[0]).toMatchObject({
+        lineNumbersMinChars: 10,
+        selectOnLineNumbers: false,
+      })
+
+      // Hover over GUTTER_LINE_NUMBERS (type 3) opens hover popover anchored to right split pane after 140ms.
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
+        vi.advanceTimersByTime(150)
+      })
+      expect(onOpenPopover).toHaveBeenCalledWith(
+        expect.objectContaining({ pinned: false, left: 612, block: origins.blocks[0] }),
+      )
+
+      // Move to CONTENT_TEXT (type 6) dismisses hover popover.
+      act(() => {
+        mouseMoveCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.CONTENT_TEXT, 2))
+      })
+      expect(onDismissHoverPopover).toHaveBeenCalled()
+
+      // Click on GUTTER_LINE_DECORATIONS (type 4) MUST NOT open popover; type 3 MUST pin it and collapse any prior selection.
+      onOpenPopover.mockClear()
+      setPosition.mockClear()
+      act(() => {
+        mouseDownCb?.(
+          makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_DECORATIONS, 2),
+        )
+      })
+      expect(onOpenPopover).not.toHaveBeenCalled()
+      expect(setPosition).not.toHaveBeenCalled()
+
+      act(() => {
+        mouseDownCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 2))
+      })
+      expect(setPosition).toHaveBeenCalledWith({ lineNumber: 2, column: 1 })
+      expect(onOpenPopover).toHaveBeenCalledWith(
+        expect.objectContaining({
+          pinned: true,
+          anchorLine: 2,
+          top: 66,
+          left: 612,
+          block: origins.blocks[0],
+        }),
+      )
+
+      // Scrolled long block: clicking line 10 while line 1 is scrolled above viewport anchors to line 10 (not block.startLine=1).
+      onOpenPopover.mockClear()
+      scrollTop = 160 // line 10 top = 200 - 160 = 40; below line 10 = 66 (never overlaps 40..60 band)
+      act(() => {
+        mouseDownCb?.(makeMonacoMouseEvent(monaco.editor.MouseTargetType.GUTTER_LINE_NUMBERS, 10))
+      })
+      expect(onOpenPopover).toHaveBeenCalledWith(
+        expect.objectContaining({ pinned: true, anchorLine: 10, top: 66, left: 612 }),
+      )
+
+      // Resize container from 1200->800 (split pane shrinks/clamps): layout change repositions pinned popover inside bounds.
+      onRepositionPopover.mockClear()
+      hostWidth = 800
+      editorLeft = 400
+      act(() => {
+        layoutChangeCb?.()
+      })
+      expect(onRepositionPopover).toHaveBeenCalledTimes(1)
+      const repositioned = onRepositionPopover.mock.calls[0]?.[0](10)
+      expect(repositioned).toEqual({ top: 66, left: 412 })
+
+      // Narrow resize (<560 inline auto-switch, editorLeft=0): left re-anchors to 12.
+      hostWidth = 500
+      editorLeft = 0
+      act(() => {
+        layoutChangeCb?.()
+      })
+      expect(onRepositionPopover.mock.calls[1]?.[0](10)).toEqual({ top: 66, left: 12 })
+
+      // Deactivate: restores exact snapshotted lineNumbersMinChars = 3 & selectOnLineNumbers = true.
+      rerender(<Harness active={false} />)
+      expect(updateOptions).toHaveBeenLastCalledWith({
+        lineNumbers: 'on',
+        lineNumbersMinChars: 3,
+        selectOnLineNumbers: true,
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('localizes unavailableReasonCode via i18n in zh-Hans instead of rendering raw English unavailableReason', async () => {
+    const f = makeSessionDiffFixture()
+    const readSessionLineOrigins = vi.fn<NonNullable<DesktopBridge['readSessionLineOrigins']>>(
+      async (input) => ({
+        ok: true,
+        value: {
+          sessionId: f.sessionId,
+          path: input.path,
+          contentHash: null,
+          lineCount: 0,
+          completeness: 'unavailable',
+          unavailableReason: 'Binary files do not support line origins.',
+          unavailableReasonCode: 'binary_file',
+          inspectedSteps: 0,
+          blocks: [],
+        },
+      }),
+    )
+
+    vi.stubGlobal('pact', {
+      getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'zh-Hans', revision: 1 },
+          effective: { locale: 'zh-Hans', systemLocale: 'zh-Hans', direction: 'ltr', revision: 1 },
+        },
+      })),
+      updateLocaleSettings: vi.fn<DesktopBridge['updateLocaleSettings']>(),
+      onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>(() => () => undefined),
+      readSessionDiff: vi.fn<ReadSessionDiffFn>(async () => ({ ok: true, value: f.page() })),
+      readSessionDiffFile: vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, `${input.side}-ws`),
+      })),
+      readSessionLineOrigins,
+      readWorkspaceChangeFile: vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      })),
+      readWorkspaceChanges: vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+        ok: true,
+        value: {
+          changeSet: {
+            id: f.changeSetId,
+            runId: crypto.randomUUID(),
+            sessionId: f.sessionId,
+            projectId: crypto.randomUUID(),
+            agentId: 'codex',
+            state: 'ready',
+            revision: 1,
+            fileCount: 2,
+            undoableFileCount: 2,
+            additions: 10,
+            deletions: 4,
+            countsAvailable: true,
+            undoUnavailableReason: null,
+            createdAt: '2026-12-28T06:25:00.000Z',
+            finalizedAt: '2026-12-28T06:26:00.000Z',
+          },
+          files: f.files,
+          nextPath: null,
+        },
+      })),
+    })
+
+    const { container } = render(
+      <LocaleProvider>
+        <WorkspaceChangesPanel
+          state={f.state}
+          expanded={false}
+          onClose={() => undefined}
+          onExpandedChange={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+
+    const sessionTab = await screen.findByRole('tab', { name: /整个会话/u })
+    fireEvent.click(sessionTab)
+    await screen.findByText('before-ws → after-ws')
+
+    const toggleBtn = container.querySelector<HTMLButtonElement>('[data-pact-line-origins-toggle]')
+    expect(toggleBtn).not.toBeNull()
+    fireEvent.click(toggleBtn!)
+
+    await waitFor(() => {
+      const notice = container.querySelector('[data-pact-line-origins-notice]')
+      expect(notice?.textContent).toContain('二进制文件暂不支持行溯源。')
+      expect(notice?.textContent).not.toContain('Binary files')
+    })
+  })
+
+  it('blocks Revert all while Reset working_tree diff is pending so stale filtered range baselineCheckpointId can never be restored (Astra XHigh R2 HIGH #1)', async () => {
+    const f = makeSessionDiffFixture()
+    const initialBaselineId = f.baselineCheckpointId
+    const taskBaselineId = crypto.randomUUID()
+    const post2 = crypto.randomUUID()
+    const step: SessionChangeStep = {
+      changeSetId: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      userMessageId: crypto.randomUUID(),
+      agentId: 'codex',
+      roleId: 'lead',
+      roleSlug: null,
+      roleDisplayName: null,
+      promptSummary: 'Step B with diverged task baseline',
+      promptKind: 'text',
+      preCheckpointId: taskBaselineId,
+      postCheckpointId: post2,
+      preCheckpointState: 'available',
+      postCheckpointState: 'available',
+      fileCount: 1,
+      additions: 3,
+      deletions: 1,
+      state: 'ready',
+      createdAt: '2026-12-28T04:00:00.000Z',
+      finalizedAt: '2026-12-28T04:01:00.000Z',
+    }
+
+    let deferNextWorkingTree = false
+    let resolveDeferredReset: ((value: Awaited<ReturnType<ReadSessionDiffFn>>) => void) | undefined
+    const readSessionDiff = vi.fn<ReadSessionDiffFn>(async (input) => {
+      if (input.target === 'checkpoint_range') {
+        return {
+          ok: true,
+          value: f.page({
+            target: 'checkpoint_range',
+            baselineCheckpointId: taskBaselineId,
+            fromCheckpointId: taskBaselineId,
+            toCheckpointId: post2,
+            fileCount: 1,
+            files: [f.files[0]!],
+          }),
+        }
+      }
+      if (deferNextWorkingTree) {
+        deferNextWorkingTree = false
+        return new Promise((resolve) => {
+          resolveDeferredReset = resolve
+        })
+      }
+      return { ok: true, value: f.page({ baselineCheckpointId: initialBaselineId }) }
+    })
+
+    vi.stubGlobal('pact', {
+      listSessionChangeSteps: vi.fn<NonNullable<DesktopBridge['listSessionChangeSteps']>>(
+        async () => ({
+          ok: true,
+          value: { sessionId: f.sessionId, steps: [step], nextCursor: null },
+        }),
+      ),
+      readSessionDiff,
+      readSessionDiffFile: vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, `${input.side}-ws`),
+      })),
+      readWorkspaceChangeFile: vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      })),
+      readWorkspaceChanges: vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+        ok: true,
+        value: {
+          changeSet: {
+            id: f.changeSetId,
+            runId: step.runId,
+            sessionId: f.sessionId,
+            projectId: crypto.randomUUID(),
+            agentId: 'codex',
+            state: 'ready',
+            revision: 1,
+            fileCount: 2,
+            undoableFileCount: 2,
+            additions: 10,
+            deletions: 4,
+            countsAvailable: true,
+            undoUnavailableReason: null,
+            createdAt: '2026-12-28T04:00:00.000Z',
+            finalizedAt: '2026-12-28T04:01:00.000Z',
+          },
+          files: f.files,
+          nextPath: null,
+        },
+      })),
+    })
+
+    const onRequestRevertAll = vi.fn<(baselineCheckpointId: string) => void>()
+    const { container } = render(
+      <WorkspaceChangesPanel
+        state={f.state}
+        expanded={false}
+        onClose={() => undefined}
+        onExpandedChange={() => undefined}
+        onRequestRevertAll={onRequestRevertAll}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('tab', { name: /Whole session/u }))
+    await screen.findByText('before-ws → after-ws')
+
+    // Filter to Latest step (returns taskBaselineId as baselineCheckpointId).
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>('[data-pact-session-range-trigger]')!,
+    )
+    await waitFor(() =>
+      expect(container.querySelector('[data-pact-range-option="latest_step"]')).not.toBeNull(),
+    )
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>('[data-pact-range-option="latest_step"]')!,
+    )
+    await waitFor(() =>
+      expect(readSessionDiff).toHaveBeenCalledWith(
+        expect.objectContaining({ target: 'checkpoint_range', fromCheckpointId: taskBaselineId }),
+      ),
+    )
+    expect(screen.queryByRole('button', { name: /Revert all/u })).toBeNull()
+
+    // Reset back to All changes -> working_tree RPC is deferred/in-flight.
+    deferNextWorkingTree = true
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>('[data-pact-session-range-trigger]')!,
+    )
+    fireEvent.click(container.querySelector<HTMLButtonElement>('[data-pact-range-option="all"]')!)
+    await waitFor(() => expect(resolveDeferredReset).toBeDefined())
+
+    // CRITICAL: Revert all MUST stay hidden while working_tree is unsettled!
+    expect(screen.queryByRole('button', { name: /Revert all/u })).toBeNull()
+
+    // Resolve working_tree -> Revert all now appears and passes ONLY initialBaselineId (never taskBaselineId).
+    act(() => {
+      resolveDeferredReset?.({
+        ok: true,
+        value: f.page({ baselineCheckpointId: initialBaselineId }),
+      })
+    })
+    const revertBtn = await screen.findByRole('button', { name: /Revert all/u })
+    fireEvent.click(revertBtn)
+    expect(onRequestRevertAll).toHaveBeenCalledTimes(1)
+    expect(onRequestRevertAll).toHaveBeenCalledWith(initialBaselineId)
+  })
+
+  it('localizes readSessionLineOrigins PERMISSION_DENIED RPC errors and pruned range unavailableReason in zh-Hans (Astra XHigh R2 MEDIUM #3)', async () => {
+    const f = makeSessionDiffFixture()
+    const preId = crypto.randomUUID()
+    const postId = crypto.randomUUID()
+    const step: SessionChangeStep = {
+      changeSetId: crypto.randomUUID(),
+      runId: crypto.randomUUID(),
+      userMessageId: crypto.randomUUID(),
+      agentId: 'codex',
+      roleId: 'lead',
+      roleSlug: null,
+      roleDisplayName: null,
+      promptSummary: 'Step to prune',
+      promptKind: 'text',
+      preCheckpointId: preId,
+      postCheckpointId: postId,
+      preCheckpointState: 'available',
+      postCheckpointState: 'available',
+      fileCount: 1,
+      additions: 2,
+      deletions: 0,
+      state: 'ready',
+      createdAt: '2026-12-28T04:00:00.000Z',
+      finalizedAt: '2026-12-28T04:01:00.000Z',
+    }
+
+    vi.stubGlobal('pact', {
+      getLocaleSettings: vi.fn<DesktopBridge['getLocaleSettings']>(async () => ({
+        ok: true,
+        value: {
+          requested: { preference: 'zh-Hans', revision: 1 },
+          effective: { locale: 'zh-Hans', systemLocale: 'zh-Hans', direction: 'ltr', revision: 1 },
+        },
+      })),
+      updateLocaleSettings: vi.fn<DesktopBridge['updateLocaleSettings']>(),
+      onLocaleChanged: vi.fn<DesktopBridge['onLocaleChanged']>(() => () => undefined),
+      listSessionChangeSteps: vi.fn<NonNullable<DesktopBridge['listSessionChangeSteps']>>(
+        async () => ({
+          ok: true,
+          value: { sessionId: f.sessionId, steps: [step], nextCursor: null },
+        }),
+      ),
+      readSessionDiff: vi.fn<ReadSessionDiffFn>(async (input) => {
+        if (input.target === 'checkpoint_range') {
+          return {
+            ok: true,
+            value: f.page({
+              target: 'checkpoint_range',
+              fromCheckpointId: input.fromCheckpointId,
+              toCheckpointId: input.toCheckpointId ?? null,
+              fileCount: 0,
+              files: [],
+              unavailableReason: 'The selected start checkpoint is no longer available.',
+            }),
+          }
+        }
+        return { ok: true, value: f.page() }
+      }),
+      readSessionDiffFile: vi.fn<ReadSessionDiffFileFn>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, input.side, `${input.side}-ws`),
+      })),
+      readSessionLineOrigins: vi.fn<NonNullable<DesktopBridge['readSessionLineOrigins']>>(
+        async () => ({
+          ok: false,
+          error: {
+            code: 'PERMISSION_DENIED',
+            message: 'Line origins for restricted paths are not available over Remote Control.',
+          },
+        }),
+      ),
+      readWorkspaceChangeFile: vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+        ok: true,
+        value: makePreview(f.sessionId, f.changeSetId, input.path, 'after', 'reply-after'),
+      })),
+      readWorkspaceChanges: vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+        ok: true,
+        value: {
+          changeSet: {
+            id: f.changeSetId,
+            runId: step.runId,
+            sessionId: f.sessionId,
+            projectId: crypto.randomUUID(),
+            agentId: 'codex',
+            state: 'ready',
+            revision: 1,
+            fileCount: 2,
+            undoableFileCount: 2,
+            additions: 10,
+            deletions: 4,
+            countsAvailable: true,
+            undoUnavailableReason: null,
+            createdAt: '2026-12-28T04:00:00.000Z',
+            finalizedAt: '2026-12-28T04:01:00.000Z',
+          },
+          files: f.files,
+          nextPath: null,
+        },
+      })),
+    })
+
+    const { container } = render(
+      <LocaleProvider>
+        <WorkspaceChangesPanel
+          state={f.state}
+          expanded={false}
+          onClose={() => undefined}
+          onExpandedChange={() => undefined}
+        />
+      </LocaleProvider>,
+    )
+
+    const sessionTab = await screen.findByRole('tab', { name: /整个会话/u })
+    fireEvent.click(sessionTab)
+    await screen.findByText('before-ws → after-ws')
+
+    // Toggle line origins -> PERMISSION_DENIED RPC error renders localized Chinese message.
+    fireEvent.click(container.querySelector<HTMLButtonElement>('[data-pact-line-origins-toggle]')!)
+    await waitFor(() => {
+      const notice = container.querySelector('[data-pact-line-origins-notice]')
+      expect(notice?.textContent).toContain('远程控制模式下暂不支持查看此文件的行溯源。')
+      expect(notice?.textContent).not.toContain('Remote Control')
+    })
+
+    // Select a pruned range -> renders localized Chinese range-unavailable description.
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>('[data-pact-session-range-trigger]')!,
+    )
+    await waitFor(() =>
+      expect(container.querySelector('[data-pact-range-option="latest_step"]')).not.toBeNull(),
+    )
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>('[data-pact-range-option="latest_step"]')!,
+    )
+    await waitFor(() => {
+      expect(container.textContent).toContain('所选范围中的检查点已不可用')
+      expect(container.textContent).not.toContain('selected start checkpoint')
+    })
   })
 })

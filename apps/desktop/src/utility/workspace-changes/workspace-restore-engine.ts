@@ -20,6 +20,7 @@ import {
   CHECKPOINT_RESTORE_PREVIEW_BYTES,
   WORKSPACE_CHANGE_FILES,
   WORKSPACE_FILE_BYTES,
+  WORKSPACE_OPERATION_TIMEOUT_MS,
   WORKSPACE_ROUND_BYTES,
   sessionCheckpointRestorePreviewSchema,
   type AppError,
@@ -46,6 +47,8 @@ import {
   readBlobBytes,
   readTreeEntriesForPaths,
   verifyCheckpointRef,
+  revParseQuiet,
+  type VerifiedGitRoot,
   type ProtectedLiveDbScope,
   type SnapshotMetadata,
 } from './git-checkpoint-store'
@@ -934,7 +937,9 @@ export async function commitAndApplyDiskPlan(input: {
     if (diskMutated) {
       fail(
         'WORKSPACE_RECOVERY_REQUIRED',
-        `${label} stopped partway through writing workspace files. Use the protective Session Checkpoint to restore your prior files.`,
+        protectiveCheckpoint
+          ? `${label} stopped partway through writing workspace files. Use the protective Session Checkpoint to restore your prior files.`
+          : `${label} stopped before the new checkout was fully populated.`,
       )
     }
     throw error
@@ -1424,6 +1429,159 @@ export function buildBoundedRestorePreview(
   return sessionCheckpointRestorePreviewSchema.parse(candidate)
 }
 
+async function planCheckpointDelta(
+  input: Pick<
+    CheckpointRestoreBaseInput,
+    'canonicalRoot' | 'rootDevice' | 'rootInode' | 'protectedLiveDbScope' | 'checkpoint' | 'signal'
+  > & {
+    deadlineAt: number
+    protectedDirs?: ReadonlySet<string> | undefined
+  },
+  gitRoot: string,
+  liveTreeOid: string,
+) {
+  const delta = await diffTrees(gitRoot, liveTreeOid, input.checkpoint.treeOid, input.signal, {
+    postSkippedPaths: input.checkpoint.skippedPaths,
+    computeSha256: false,
+    allowBinaryUndo: true,
+    enforceRoundBudget: true,
+  })
+  if (delta.truncated)
+    fail('CONFLICT', `Restore exceeds the ${WORKSPACE_CHANGE_FILES}-file safety limit.`)
+
+  const plannedDeletes = collectPlannedDeletes(delta.files)
+  const ctx: RestoreContext = {
+    root: input.canonicalRoot,
+    gitRoot,
+    rootDevice: input.rootDevice,
+    rootInode: input.rootInode,
+    protectedDb: input.protectedLiveDbScope,
+    protectedDirs: input.protectedDirs,
+    plannedDeletes,
+    plannedEmptyDirs: new Set(),
+    signal: input.signal,
+    deadlineAt: input.deadlineAt,
+  }
+  const plan = createActionPlanner('Checkpoint restore')
+
+  for (const entry of delta.files) {
+    input.signal.throwIfAborted()
+    if (entry.reason !== null) fail('CONFLICT', `${entry.path}: ${entry.reason}`)
+    assertNotProtectedLiveDb(ctx.root, entry.path, ctx.protectedDb)
+    let renameSourceMode: number | undefined
+    if (entry.previousPath !== null) {
+      assertNotProtectedLiveDb(ctx.root, entry.previousPath, ctx.protectedDb)
+      const prevLive = await readLiveRegularFile(ctx, entry.previousPath, input.signal)
+      assertLiveMatchesSnapshot(
+        prevLive,
+        entry.previousPath,
+        entry.before.bytes,
+        entry.beforeBlobOid,
+      )
+      renameSourceMode = prevLive.mode
+      plan.pushDelete(entry.previousPath, prevLive)
+    }
+    const live = await readLiveRegularFile(ctx, entry.path, input.signal)
+    if (entry.kind === 'deleted') {
+      assertLiveMatchesSnapshot(live, entry.path, entry.before.bytes, entry.beforeBlobOid)
+      plan.pushDelete(entry.path, live)
+      continue
+    }
+    if (entry.afterBlobOid === null)
+      fail('CONFLICT', `Target snapshot bytes for ${entry.path} are unavailable.`)
+    if (
+      (entry.kind === 'added' || entry.kind === 'renamed') &&
+      !plannedDeletes.has(entry.path) &&
+      live.exists
+    ) {
+      fail('CONFLICT', `Refusing to overwrite existing ignored or untracked file at ${entry.path}.`)
+    }
+    if (entry.kind === 'modified') {
+      assertLiveMatchesSnapshot(live, entry.path, entry.before.bytes, entry.beforeBlobOid)
+    }
+    const execChanged = ((entry.before.mode & 0o111) !== 0) !== ((entry.after.mode & 0o111) !== 0)
+    const baseMode = live.exists ? live.mode : renameSourceMode
+    const targetMode =
+      baseMode !== undefined
+        ? computeUndoMode(baseMode, entry.after.mode, execChanged)
+        : entry.after.mode || 0o644
+    plan.pushWrite(
+      entry.path,
+      { kind: 'blob', oid: entry.afterBlobOid, expectedBytes: entry.after.bytes },
+      targetMode,
+      live,
+    )
+  }
+
+  return { ctx, plan, delta }
+}
+
+/** Only for an unbound checkout. The manager owns rollback of the entire checkout. */
+export async function materializeCheckpointIntoWorktree(input: {
+  sourceRoot: VerifiedGitRoot
+  targetRoot: VerifiedGitRoot
+  liveTreeOid: string
+  checkpoint: SessionCheckpointRecord
+  protectedDb: ProtectedLiveDbScope
+  signal: AbortSignal
+  timeoutMs?: number
+}) {
+  const { sourceRoot: source, targetRoot: target, checkpoint, signal } = input
+  const deadlineAt = performance.now() + (input.timeoutMs ?? WORKSPACE_OPERATION_TIMEOUT_MS)
+  if (
+    source.scopeRoot === target.scopeRoot ||
+    source.gitCommonDir !== target.gitCommonDir ||
+    source.gitDir === target.gitDir ||
+    source.repoPrefix !== target.repoPrefix ||
+    !checkpoint.headCommitOid ||
+    checkpoint.rootDevice !== source.rootDevice ||
+    checkpoint.rootInode !== source.rootInode ||
+    checkpoint.skippedPaths.length
+  )
+    fail(
+      'CONFLICT',
+      'A complete checkpoint and a distinct checkout of the same project are required.',
+    )
+  await verifyRootIdentity(source.scopeRoot, source.rootDevice, source.rootInode)
+  await verifyRootIdentity(target.scopeRoot, target.rootDevice, target.rootInode)
+  const { blockers } = await checkCheckpointPreconditions(
+    source.topLevel,
+    source.rootDevice,
+    source.rootInode,
+    checkpoint,
+    signal,
+  )
+  if (blockers.length) fail('CONFLICT', blockers[0]!)
+  const head = await revParseQuiet(target.topLevel, 'HEAD^{commit}', signal)
+  if (head !== checkpoint.headCommitOid)
+    fail('CONFLICT', 'The isolated checkout is not at the checkpoint base.')
+  // Checkout filters may have transformed HEAD blobs (for example text eol=crlf).
+  const tree = input.liveTreeOid
+  if (tree === checkpoint.treeOid) return
+  const { ctx, plan } = await planCheckpointDelta(
+    {
+      canonicalRoot: target.scopeRoot,
+      rootDevice: target.rootDevice,
+      rootInode: target.rootInode,
+      protectedLiveDbScope: input.protectedDb,
+      checkpoint,
+      signal,
+      deadlineAt,
+    },
+    target.topLevel,
+    tree,
+  )
+  await commitAndApplyDiskPlan({
+    label: 'Isolated checkpoint fork',
+    ctx,
+    actions: plan.actions,
+    signal,
+    deadlineAt,
+    captureProtectiveCheckpoint: async () => null,
+    onBeforeFirstWrite: async () => randomUUID(),
+  })
+}
+
 export async function executeCheckpointRestore(
   input: CheckpointRestoreBaseInput & {
     expectedLiveTreeOid?: string
@@ -1494,85 +1652,7 @@ export async function executeCheckpointRestore(
     }
   }
 
-  const delta = await diffTrees(
-    gitRoot,
-    liveSnapshot.treeOid,
-    input.checkpoint.treeOid,
-    input.signal,
-    {
-      preSkippedPaths: liveSnapshot.skippedPaths,
-      postSkippedPaths: input.checkpoint.skippedPaths,
-      computeSha256: false,
-      allowBinaryUndo: true,
-      enforceRoundBudget: true,
-    },
-  )
-  if (delta.truncated)
-    fail('CONFLICT', `Restore exceeds the ${WORKSPACE_CHANGE_FILES}-file safety limit.`)
-
-  const plannedDeletes = collectPlannedDeletes(delta.files)
-  const ctx: RestoreContext = {
-    root: input.canonicalRoot,
-    gitRoot,
-    rootDevice: input.rootDevice,
-    rootInode: input.rootInode,
-    protectedDb: input.protectedLiveDbScope,
-    protectedDirs: input.protectedDirs,
-    plannedDeletes,
-    plannedEmptyDirs: new Set(),
-    signal: input.signal,
-    deadlineAt: input.deadlineAt,
-  }
-  const plan = createActionPlanner('Checkpoint restore')
-
-  for (const entry of delta.files) {
-    input.signal.throwIfAborted()
-    if (entry.reason !== null) fail('CONFLICT', `${entry.path}: ${entry.reason}`)
-    assertNotProtectedLiveDb(ctx.root, entry.path, ctx.protectedDb)
-    let renameSourceMode: number | undefined
-    if (entry.previousPath !== null) {
-      assertNotProtectedLiveDb(ctx.root, entry.previousPath, ctx.protectedDb)
-      const prevLive = await readLiveRegularFile(ctx, entry.previousPath, input.signal)
-      assertLiveMatchesSnapshot(
-        prevLive,
-        entry.previousPath,
-        entry.before.bytes,
-        entry.beforeBlobOid,
-      )
-      renameSourceMode = prevLive.mode
-      plan.pushDelete(entry.previousPath, prevLive)
-    }
-    const live = await readLiveRegularFile(ctx, entry.path, input.signal)
-    if (entry.kind === 'deleted') {
-      assertLiveMatchesSnapshot(live, entry.path, entry.before.bytes, entry.beforeBlobOid)
-      plan.pushDelete(entry.path, live)
-      continue
-    }
-    if (entry.afterBlobOid === null)
-      fail('CONFLICT', `Target snapshot bytes for ${entry.path} are unavailable.`)
-    if (
-      (entry.kind === 'added' || entry.kind === 'renamed') &&
-      !plannedDeletes.has(entry.path) &&
-      live.exists
-    ) {
-      fail('CONFLICT', `Refusing to overwrite existing ignored or untracked file at ${entry.path}.`)
-    }
-    if (entry.kind === 'modified') {
-      assertLiveMatchesSnapshot(live, entry.path, entry.before.bytes, entry.beforeBlobOid)
-    }
-    const execChanged = ((entry.before.mode & 0o111) !== 0) !== ((entry.after.mode & 0o111) !== 0)
-    const baseMode = live.exists ? live.mode : renameSourceMode
-    const targetMode =
-      baseMode !== undefined
-        ? computeUndoMode(baseMode, entry.after.mode, execChanged)
-        : entry.after.mode || 0o644
-    plan.pushWrite(
-      entry.path,
-      { kind: 'blob', oid: entry.afterBlobOid, expectedBytes: entry.after.bytes },
-      targetMode,
-      live,
-    )
-  }
+  const { ctx, plan, delta } = await planCheckpointDelta(input, gitRoot, liveSnapshot.treeOid)
 
   const applied = await commitAndApplyDiskPlan({
     label: 'Checkpoint restore',

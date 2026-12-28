@@ -116,6 +116,7 @@ export const REMOTE_MEDIA_TIMEOUT_METHODS: ReadonlySet<RemoteAllowedRpcMethod> =
   'conversation.image.write.request',
   'conversation.image.read.request',
   'conversation.input.request',
+  'workspace-changes.read-line-origins.request',
   'session-diff.read.request',
   'session-diff.file-read.request',
   'working-tree-diff.read.request',

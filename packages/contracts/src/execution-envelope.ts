@@ -142,7 +142,7 @@ export const frozenExecutionEnvelopeSchema = z
       )
       .max(64)
       .optional(),
-    /** Bounded summary of workspace restores/undos applied since the target Agent last ran. */
+    /** Bounded workspace transitions and file mutations awaiting native acknowledgement. */
     workspaceStateEvents: z
       .array(workspaceStateSyncEventSchema)
       .max(WORKSPACE_STATE_SYNC_MAX_EVENTS)

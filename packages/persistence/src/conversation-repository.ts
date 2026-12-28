@@ -592,10 +592,7 @@ export class ConversationRepository extends ConversationReviewQueries {
     selection: forkFacts.ForkSelection,
     boundaries: Partial<Record<RuntimeAgentId, import('@pact/contracts').AgentNativeForkBoundary>>,
     fullConsent: RuntimeAgentId[],
-    options?: {
-      excludeJournalSequence?: number | undefined
-      restoreReceipt?: forkFacts.ForkCommitRestoreReceipt | undefined
-    },
+    options?: forkFacts.ForkCommitOptions,
   ) {
     return mediaAndBodyQueries.commitFork(
       this.host,

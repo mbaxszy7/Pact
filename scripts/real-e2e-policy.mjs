@@ -95,6 +95,13 @@ export const realCases = [
     scenario: 'universal-skills',
   },
   {
+    path: 'tests/e2e/real/09-checkpoint-range-and-worktree-fork.spec.ts',
+    title:
+      'real Claude multi-step edits support checkpoint range diff, session line origins, and dual-state worktree fork across Claude dual-store CWD',
+    tier: 'extended',
+    scenario: 'claude-live-edits',
+  },
+  {
     path: 'tests/e2e/real/agy-collaboration.spec.ts',
     title:
       'opt-in real Primary agy authors multi-round Brain Plans v1 and v2 while Secondary codex reviews plans, implements after cold restart, and agy reviews code',

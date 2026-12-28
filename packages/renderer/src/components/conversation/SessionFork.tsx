@@ -1,5 +1,7 @@
 import { Check, LoaderCircle, Split, TriangleAlert } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+
+import type { I18nRuntime } from '@pact/i18n'
 
 import {
   defaultLeadPermissionMode,
@@ -12,6 +14,8 @@ import {
   type SessionForkInput,
   type SessionForkOperation,
   type SessionForkPrepared,
+  type SessionForkWorkspaceMode,
+  type WorktreeForkUnavailableReason,
 } from '@pact/contracts'
 
 import type { NativeInputDraft } from './useConversation'
@@ -31,6 +35,24 @@ const names: Record<RuntimeAgentId, string> = {
 const working = (operation: SessionForkOperation | undefined): boolean =>
   !!operation &&
   operation.sides.some((side) => ['prepared', 'forking', 'initializing'].includes(side.state))
+
+const ACTIVE_WORKTREE_SOFT_NOTICE_THRESHOLD = 3
+
+const WORKTREE_UNAVAILABLE_REASON_KEYS = {
+  no_code_changes: 'conversation.fork.workspace_reason_no_code_changes',
+  snapshot_expired: 'conversation.fork.workspace_reason_snapshot_expired',
+  snapshot_incomplete: 'conversation.fork.workspace_reason_snapshot_incomplete',
+  non_git: 'conversation.fork.workspace_reason_non_git',
+  source_in_worktree: 'conversation.fork.workspace_reason_source_in_worktree',
+  base_commit_unavailable: 'conversation.fork.workspace_reason_base_commit_unavailable',
+} as const satisfies Record<WorktreeForkUnavailableReason, Parameters<I18nRuntime['t']>[0]>
+
+function worktreeUnavailableReasonCopy(
+  reason: WorktreeForkUnavailableReason,
+  t: I18nRuntime['t'],
+): string {
+  return t(WORKTREE_UNAVAILABLE_REASON_KEYS[reason])
+}
 
 export interface SessionForkOpening {
   selectionEpoch: number
@@ -129,6 +151,9 @@ export function SessionForkDialog({
   suspended?: boolean | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
+  const radioIdPrefix = useId()
+  const mainRadioId = `${radioIdPrefix}-main`
+  const worktreeRadioId = `${radioIdPrefix}-worktree`
   const tRef = useRef(t)
   useLayoutEffect(() => {
     tRef.current = t
@@ -152,6 +177,7 @@ export function SessionForkDialog({
   const receiptRecovering = useRef(false)
   const operationId = useRef(crypto.randomUUID())
   const [prepared, setPrepared] = useState<SessionForkPrepared>()
+  const [workspaceMode, setWorkspaceMode] = useState<SessionForkWorkspaceMode>('main')
   const [modelLabels, setModelLabels] = useState<Partial<Record<RuntimeAgentId, string>>>({})
   const [operation, setOperation] = useState<SessionForkOperation>()
   const [preparing, setPreparing] = useState(true)
@@ -328,6 +354,10 @@ export function SessionForkDialog({
       }),
     [accept],
   )
+  const worktreeFork = prepared?.worktreeFork
+  const effectiveWorkspaceMode: SessionForkWorkspaceMode =
+    workspaceMode === 'worktree' && worktreeFork?.available ? 'worktree' : 'main'
+
   const create = async (): Promise<void> => {
     if (!prepared || creating || (operation && changeRef.current)) return
     creationPending.current = true
@@ -345,6 +375,7 @@ export function SessionForkDialog({
         settingsRevision: prepared.settingsRevision,
         sourceRevision: prepared.sourceRevision,
         confirmedFullAccessAgents: full,
+        workspaceMode: effectiveWorkspaceMode,
       }
       receiptRequest.current = request
       const result = await window.pact.forkSession(request)
@@ -440,7 +471,9 @@ export function SessionForkDialog({
         </h2>
       </div>
       <p id="pact-fork-description" className="mt-3 text-body text-secondary">
-        {t('conversation.fork.description')}
+        {effectiveWorkspaceMode === 'worktree'
+          ? t('conversation.fork.description_worktree')
+          : t('conversation.fork.description')}
       </p>
       <ScrollArea
         axis="y"
@@ -478,6 +511,91 @@ export function SessionForkDialog({
                 </dd>
               </div>
             </dl>
+            {worktreeFork ? (
+              <fieldset
+                className="space-y-2 border-0 p-0"
+                data-pact-fork-workspace-choices
+                aria-label={t('conversation.fork.workspace_legend')}
+              >
+                <legend className="sr-only">{t('conversation.fork.workspace_legend')}</legend>
+                <label
+                  htmlFor={mainRadioId}
+                  aria-label={t('conversation.fork.workspace_main_title')}
+                  data-pact-fork-mode-main
+                  className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 text-caption transition-colors ${
+                    effectiveWorkspaceMode === 'main'
+                      ? 'border-accent/50 bg-accent-soft/50'
+                      : 'border-border bg-surface-raised hover:bg-row-hover'
+                  }`}
+                >
+                  <input
+                    id={mainRadioId}
+                    type="radio"
+                    name="pact-fork-workspace-mode"
+                    value="main"
+                    checked={effectiveWorkspaceMode === 'main'}
+                    onChange={() => setWorkspaceMode('main')}
+                    className="mt-0.5 accent-accent"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium text-primary">
+                      {t('conversation.fork.workspace_main_title')}
+                    </span>
+                    <span className="mt-0.5 block text-secondary">
+                      {t('conversation.fork.workspace_main_desc')}
+                    </span>
+                  </span>
+                </label>
+
+                <label
+                  htmlFor={worktreeRadioId}
+                  aria-label={t('conversation.fork.workspace_worktree_title')}
+                  data-pact-fork-mode-worktree
+                  className={`flex items-start gap-2.5 rounded-xl border p-3 text-caption transition-colors ${
+                    !worktreeFork.available
+                      ? 'cursor-not-allowed border-border/70 bg-surface-muted/50 opacity-60'
+                      : effectiveWorkspaceMode === 'worktree'
+                        ? 'cursor-pointer border-accent/50 bg-accent-soft/50'
+                        : 'cursor-pointer border-border bg-surface-raised hover:bg-row-hover'
+                  }`}
+                >
+                  <input
+                    id={worktreeRadioId}
+                    type="radio"
+                    name="pact-fork-workspace-mode"
+                    value="worktree"
+                    checked={effectiveWorkspaceMode === 'worktree'}
+                    disabled={!worktreeFork.available}
+                    onChange={() => {
+                      if (worktreeFork.available) setWorkspaceMode('worktree')
+                    }}
+                    className="mt-0.5 accent-accent"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium text-primary">
+                      {t('conversation.fork.workspace_worktree_title')}
+                    </span>
+                    <span className="mt-0.5 block text-secondary">
+                      {worktreeFork.available
+                        ? t('conversation.fork.workspace_worktree_desc')
+                        : worktreeUnavailableReasonCopy(worktreeFork.unavailableReason, t)}
+                    </span>
+                  </span>
+                </label>
+
+                {effectiveWorkspaceMode === 'worktree' &&
+                worktreeFork.activeWorktreeCount >= ACTIVE_WORKTREE_SOFT_NOTICE_THRESHOLD ? (
+                  <p
+                    data-pact-fork-active-worktree-notice
+                    className="rounded-lg bg-surface-muted px-3 py-2 text-[11px] leading-relaxed text-secondary"
+                  >
+                    {t('conversation.fork.workspace_active_notice', {
+                      count: worktreeFork.activeWorktreeCount,
+                    })}
+                  </p>
+                ) : null}
+              </fieldset>
+            ) : null}
           </>
         ) : null}
         {operation ? <NativeForkStates operation={operation} /> : null}

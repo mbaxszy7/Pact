@@ -397,6 +397,18 @@ interface ExitToMainInput extends WorkspaceTransitionInput {
 export class SessionWorktreeRepository {
   constructor(private readonly database: PactDrizzleDatabase) {}
 
+  countActiveProjectWorktrees(projectId: string): number {
+    return (
+      this.database
+        .select({ count: sql<number>`count(*)` })
+        .from(sessionWorktrees)
+        .where(
+          and(eq(sessionWorktrees.projectId, projectId), eq(sessionWorktrees.status, 'active')),
+        )
+        .get()?.count ?? 0
+    )
+  }
+
   findById(worktreeId: string): SessionWorktreeRecord | undefined {
     const row = this.database
       .select()

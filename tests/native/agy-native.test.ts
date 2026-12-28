@@ -824,6 +824,7 @@ it('prepares and executes an execution_id-closed SQLite Fork boundary with cold 
       operationId: `fork-op-${randomUUID()}`,
       sessionId: 'pact-child-session-1',
       cwd: canonicalCwd,
+      sourceCwd: canonicalCwd,
       source: boundary,
       model: null,
       effort: null,

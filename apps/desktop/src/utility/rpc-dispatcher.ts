@@ -950,6 +950,18 @@ export function dispatchUtilityRpcRequest(
         return result
       })
       return
+    case 'workspace-changes.read-line-origins.request':
+      replyAsync('workspace-changes.read-line-origins.response', request.requestId, () =>
+        conversation.readSessionLineOrigins(request.input, {
+          remoteRestricted: request.remoteRestricted,
+        }),
+      )
+      return
+    case 'session-change-steps.list.request':
+      replySync('session-change-steps.list.response', request.requestId, () =>
+        conversation.listSessionChangeSteps(request.input),
+      )
+      return
     case 'session-diff.read.request':
       replyAsync('session-diff.response', request.requestId, () =>
         conversation.readSessionDiff(request.input),

@@ -40,6 +40,15 @@ import { WorkspaceChangeError } from './workspace-restore-engine'
 const GIT_EMPTY_TREE_OID_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const GIT_EMPTY_TREE_OID_SHA256 = '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321'
 
+export function skippedPathFingerprint(snapshot: {
+  skippedPaths: readonly string[]
+  incomplete: boolean
+}) {
+  return createHash('sha256')
+    .update(JSON.stringify([snapshot.incomplete, snapshot.skippedPaths.toSorted()]))
+    .digest('hex')
+}
+
 export function emptyWorkingTreeDiffPage(
   sessionId: string,
   options: {
@@ -187,7 +196,9 @@ export async function captureWorkingTreeDiff(
       unavailableReason,
       completeness: diff.truncated || live.incomplete ? 'truncated' : 'complete',
       ...(diff.lookedUpFile ? { lookedUpFile: stripBlobOids(diff.lookedUpFile) } : {}),
-      ...(diff.truncated ? { lookupBasis: `${live.headCommitOid}:${live.treeOid}` } : {}),
+      ...(diff.truncated
+        ? { lookupBasis: `${live.headCommitOid}:${live.treeOid}:${skippedPathFingerprint(live)}` }
+        : {}),
       files: publicFiles,
       nextPath: null,
     }
@@ -294,7 +305,7 @@ function isBoundedOpenFallbackError(error: unknown): boolean {
   return code === 'ELOOP' || code === 'ENXIO' || code === 'EAGAIN' || code === 'EISDIR'
 }
 
-async function isPathVisibleInGitWorktree(
+export async function isPathVisibleInGitWorktree(
   verifiedRoot: VerifiedGitRoot,
   safePath: string,
   signal: AbortSignal,
@@ -327,7 +338,7 @@ async function isPathVisibleInGitWorktree(
  * `AbortSignal` per chunk so concurrent symlink swaps, FIFOs, or growing files cannot bypass
  * boundaries or buffer unbounded bytes.
  */
-async function readBoundedLiveRegularFile(
+export async function readBoundedLiveRegularFile(
   scopeRoot: string,
   safePath: string,
   absPath: string,

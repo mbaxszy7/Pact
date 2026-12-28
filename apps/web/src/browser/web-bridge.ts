@@ -644,6 +644,8 @@ export function createWebBridge(options: {
     restoreSessionCheckpoint: (input) => worker.call('restoreSessionCheckpoint', input),
     restoreAndForkSessionCheckpoint: (input) =>
       worker.call('restoreAndForkSessionCheckpoint', input),
+    listSessionChangeSteps: (input) => worker.call('listSessionChangeSteps', input),
+    readSessionLineOrigins: (input) => worker.call('readSessionLineOrigins', input),
     readSessionDiff: (input) => worker.call('readSessionDiff', input),
     readSessionDiffFile: (input) => worker.call('readSessionDiffFile', input),
     readWorkingTreeDiff: (input) => worker.call('readWorkingTreeDiff', input),

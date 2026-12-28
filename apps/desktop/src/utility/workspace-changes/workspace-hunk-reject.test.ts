@@ -486,9 +486,11 @@ describe('WorkspaceChanges.rejectHunk + comment sync + coalescing', () => {
 
     const unseen = f.db.conversationRepository.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1)
     expect(unseen.events).toHaveLength(1)
-    expect(unseen.events[0]?.kind).toBe('hunk_rejected')
-    expect(unseen.events[0]?.appliedFileCount).toBe(6)
-    const syncedPaths = new Set(unseen.events[0]?.files.map((item) => item.path))
+    const rejectedEvent = unseen.events[0]
+    expect(rejectedEvent?.kind).toBe('hunk_rejected')
+    if (rejectedEvent?.kind !== 'hunk_rejected') throw new Error('expected hunk_rejected event')
+    expect(rejectedEvent.appliedFileCount).toBe(6)
+    const syncedPaths = new Set(rejectedEvent.files.map((item) => item.path))
     expect(syncedPaths.has('nested/sub/new.ts')).toBe(true)
     expect(syncedPaths.has('deleted.ts')).toBe(true)
     expect(syncedPaths.has('extra-0.ts')).toBe(true)

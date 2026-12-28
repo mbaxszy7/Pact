@@ -1086,6 +1086,13 @@
       "when": 1798339120603,
       "tag": "0154_code_trail",
       "breakpoints": true
+    },
+    {
+      "idx": 155,
+      "version": "6",
+      "when": 1798454987689,
+      "tag": "0155_checkpoint_worktree_fork",
+      "breakpoints": true
     }
   ]
 }

@@ -13,6 +13,7 @@ export {
   type RemoteImageSession,
 } from './transport/remote-image-upload.js'
 export * from './transport/relay-socket.js'
+export * from './routing/remote-rpc-routes.js'
 export * from './routing/active-host-router.js'
 export * from './routing/workspace-rpc-client.js'
 export * from './routing/remote-interest-propagator.js'

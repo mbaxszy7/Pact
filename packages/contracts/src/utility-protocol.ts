@@ -79,7 +79,6 @@ import {
   projectFileSchema,
   projectImageReadInputSchema,
   utilityProjectImageSchema,
-  workspaceChangeFilePreviewSchema,
   appearanceSettingsSchema,
   appearanceSettingsUpdateSchema,
   appearanceSettingsResetSchema,
@@ -100,8 +99,6 @@ import {
   type SessionLeadModelSaveInput,
   type SessionForkInput,
   type SessionForkResult,
-  sessionCheckpointRestoreAndForkInputSchema,
-  sessionCheckpointRestoreAndForkResultSchema,
   sessionWorktreeMutationResultSchema,
   type SessionCheckpointRestoreAndForkInput,
   type SessionCheckpointRestoreAndForkResult,
@@ -536,29 +533,18 @@ import {
   type WorkspaceArchivePreview,
   type WorkspaceArchiveReceipt,
 } from './workspace-archive.js'
+import { workspaceChangeRequests, workspaceChangeResponses } from './workspace-changes-protocol.js'
 import {
-  sessionCheckpointRestoreInputSchema,
-  sessionCheckpointRestorePreviewInputSchema,
-  sessionCheckpointRestorePreviewSchema,
-  sessionCheckpointRestoreResultSchema,
-  sessionCheckpointsListInputSchema,
-  sessionCheckpointsListSchema,
-  sessionDiffFileReadInputSchema,
-  sessionDiffPageSchema,
-  sessionDiffReadInputSchema,
-  workingTreeDiffFileReadInputSchema,
-  workingTreeDiffPageSchema,
-  workingTreeDiffReadInputSchema,
-  workspaceChangeFileReadInputSchema,
-  workspaceChangesReadInputSchema,
-  workspaceChangesPageSchema,
-  workspaceChangesUndoInputSchema,
   type SessionCheckpointRestoreInput,
   type SessionCheckpointRestorePreview,
   type SessionCheckpointRestorePreviewInput,
   type SessionCheckpointRestoreResult,
   type SessionCheckpointsList,
   type SessionCheckpointsListInput,
+  type SessionChangeStepsListInput,
+  type SessionChangeStepsPage,
+  type SessionLineOrigins,
+  type SessionLineOriginsReadInput,
   type SessionDiffFileReadInput,
   type SessionDiffPage,
   type SessionDiffReadInput,
@@ -1114,67 +1100,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     input: z.object({ requestId: z.string().uuid() }),
   }),
-  z.object({
-    type: z.literal('workspace-changes.read.request'),
-    requestId: z.string().uuid(),
-    input: workspaceChangesReadInputSchema,
-  }),
-  z.object({
-    type: z.literal('workspace-changes.file-read.request'),
-    requestId: z.string().uuid(),
-    input: workspaceChangeFileReadInputSchema,
-    remoteRestricted: z.boolean().optional(),
-  }),
-  z.object({
-    type: z.literal('workspace-changes.undo.request'),
-    requestId: z.string().uuid(),
-    input: workspaceChangesUndoInputSchema,
-    remoteRestricted: z.boolean().optional(),
-  }),
-  z.strictObject({
-    type: z.literal('session-checkpoints.list.request'),
-    requestId: z.string().uuid(),
-    input: sessionCheckpointsListInputSchema,
-  }),
-  z.strictObject({
-    type: z.literal('session-checkpoints.preview-restore.request'),
-    requestId: z.string().uuid(),
-    input: sessionCheckpointRestorePreviewInputSchema,
-  }),
-  z.strictObject({
-    type: z.literal('session-checkpoints.restore.request'),
-    requestId: z.string().uuid(),
-    input: sessionCheckpointRestoreInputSchema,
-    remoteRestricted: z.boolean().optional(),
-  }),
-  z.strictObject({
-    type: z.literal('session-checkpoints.restore-and-fork.request'),
-    requestId: z.string().uuid(),
-    input: sessionCheckpointRestoreAndForkInputSchema,
-    remoteRestricted: z.boolean().optional(),
-  }),
-  z.strictObject({
-    type: z.literal('session-diff.read.request'),
-    requestId: z.string().uuid(),
-    input: sessionDiffReadInputSchema,
-  }),
-  z.strictObject({
-    type: z.literal('session-diff.file-read.request'),
-    requestId: z.string().uuid(),
-    input: sessionDiffFileReadInputSchema,
-    remoteRestricted: z.boolean().optional(),
-  }),
-  z.strictObject({
-    type: z.literal('working-tree-diff.read.request'),
-    requestId: z.string().uuid(),
-    input: workingTreeDiffReadInputSchema,
-  }),
-  z.strictObject({
-    type: z.literal('working-tree-diff.file-read.request'),
-    requestId: z.string().uuid(),
-    input: workingTreeDiffFileReadInputSchema,
-    remoteRestricted: z.boolean().optional(),
-  }),
+  ...workspaceChangeRequests,
   ...codeReviewRequests,
   z.strictObject({
     type: z.literal('preferred-editor.get.request'),
@@ -1712,46 +1638,7 @@ export const utilityResponseSchema = z.discriminatedUnion('type', [
     requestId: z.string().uuid(),
     result: rpcResultSchema(utilityProjectImageSchema),
   }),
-  z.object({
-    type: z.literal('workspace-changes.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(workspaceChangesPageSchema),
-  }),
-  z.object({
-    type: z.literal('workspace-changes.file-response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(workspaceChangeFilePreviewSchema),
-  }),
-  z.strictObject({
-    type: z.literal('session-checkpoints.list.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(sessionCheckpointsListSchema),
-  }),
-  z.strictObject({
-    type: z.literal('session-checkpoints.preview-restore.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(sessionCheckpointRestorePreviewSchema),
-  }),
-  z.strictObject({
-    type: z.literal('session-checkpoints.restore.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(sessionCheckpointRestoreResultSchema),
-  }),
-  z.strictObject({
-    type: z.literal('session-checkpoints.restore-and-fork.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(sessionCheckpointRestoreAndForkResultSchema),
-  }),
-  z.strictObject({
-    type: z.literal('session-diff.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(sessionDiffPageSchema),
-  }),
-  z.strictObject({
-    type: z.literal('working-tree-diff.response'),
-    requestId: z.string().uuid(),
-    result: rpcResultSchema(workingTreeDiffPageSchema),
-  }),
+  ...workspaceChangeResponses,
   ...codeReviewResponses,
   z.strictObject({
     type: z.literal('preferred-editor.response'),
@@ -2369,6 +2256,10 @@ export interface DesktopBridge extends CodeReviewBridge {
   restoreAndForkSessionCheckpoint?(
     input: SessionCheckpointRestoreAndForkInput,
   ): Promise<RpcResult<SessionCheckpointRestoreAndForkResult>>
+  readSessionLineOrigins(input: SessionLineOriginsReadInput): Promise<RpcResult<SessionLineOrigins>>
+  listSessionChangeSteps(
+    input: SessionChangeStepsListInput,
+  ): Promise<RpcResult<SessionChangeStepsPage>>
   readSessionDiff?(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>>
   readSessionDiffFile?(
     input: SessionDiffFileReadInput,

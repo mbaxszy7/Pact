@@ -273,6 +273,7 @@ async function fixture(filePath = ':memory:') {
       messageRevision: prepared.messageRevision,
       settingsRevision: prepared.settingsRevision,
       confirmedFullAccessAgents: [],
+      workspaceMode: 'main' as const,
     }
     const result = await flow.forkSession(input)
     if (!result.ok || result.value.kind !== 'created') throw new Error(JSON.stringify(result))
@@ -482,6 +483,7 @@ it('M4 (R127): omits requestPermission on read-only Fork init under Full access 
     messageRevision: fullPrepared.messageRevision,
     settingsRevision: fullPrepared.settingsRevision,
     confirmedFullAccessAgents: ['codex'],
+    workspaceMode: 'main',
   })
   if (!fullCreate.ok || fullCreate.value.kind !== 'created') {
     throw new Error(JSON.stringify(fullCreate))

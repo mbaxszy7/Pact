@@ -1,3 +1,5 @@
+import type * as monaco from 'monaco-editor/editor/editor.api.js'
+
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -7,6 +9,7 @@ import {
   ChevronUp,
   Columns2,
   FileDiff,
+  History,
   Maximize2,
   Minimize2,
   RefreshCw,
@@ -29,12 +32,16 @@ import {
   type ReactNode,
 } from 'react'
 
+import type { I18nRuntime } from '@pact/i18n'
+
 import {
   WORKSPACE_CHANGE_FILES,
   WORKSPACE_OPERATION_TIMEOUT_MS,
   type FileCommentAnchor,
   type ProjectFile,
   type SessionDiffPage,
+  type SessionLineOrigins,
+  type SessionLineOriginsReasonCode,
   type WorkingTreeDiffPage,
   type WorkspaceChangeFilePreview,
   type WorkspaceFileChange,
@@ -53,12 +60,33 @@ import { OpenInSplitButton } from './OpenInSplitButton'
 import { projectFileLanguage } from './project-file-language'
 import { readError } from './useWorkspaceChangesData'
 import {
+  LineOriginPopoverCard,
+  useMonacoLineOrigins,
+  type ActiveOriginPopover,
+} from './WholeSessionLineOrigins'
+import { WholeSessionRangeMenu, type WholeSessionRangeSelection } from './WholeSessionRangeMenu'
+import {
   FILE_KIND_BADGE,
   getFileKindBadgeLabel,
   putBoundedPreviewCache,
   splitFilePath,
   type WorkspaceChangesCommentOptions,
 } from './workspace-changes-helpers'
+
+const LINE_ORIGINS_REASON_KEYS = {
+  non_git: 'changes.origins.reason.non_git',
+  file_missing: 'changes.origins.reason.file_missing',
+  binary_file: 'changes.origins.reason.binary_file',
+  too_large: 'changes.origins.reason.too_large',
+  too_many_lines: 'changes.origins.reason.too_many_lines',
+  cancelled: 'changes.origins.reason.cancelled',
+  timed_out: 'changes.origins.reason.timed_out',
+  checkpoint_unavailable: 'changes.origins.reason.checkpoint_unavailable',
+  edit_distance_exceeded: 'changes.origins.reason.edit_distance_exceeded',
+  blob_budget_exceeded: 'changes.origins.reason.blob_budget_exceeded',
+  history_truncated: 'changes.origins.reason.history_truncated',
+  unavailable: 'changes.origins.reason.unavailable',
+} as const satisfies Record<SessionLineOriginsReasonCode, Parameters<I18nRuntime['t']>[0]>
 
 const ProjectCodeViewer = lazy(async () => {
   const module = await import('./ProjectCodeViewer')
@@ -147,6 +175,16 @@ export type WorkspaceChangesScope = 'reply' | 'session' | 'uncommitted'
 
 const UNCOMMITTED_FOCUS_REFRESH_THROTTLE_MS = 1_500
 
+function sessionDiffTargetFor(rangeSelection: WholeSessionRangeSelection | null) {
+  return rangeSelection
+    ? ({
+        target: 'checkpoint_range',
+        fromCheckpointId: rangeSelection.fromCheckpointId,
+        toCheckpointId: rangeSelection.toCheckpointId,
+      } as const)
+    : ({ target: 'working_tree' } as const)
+}
+
 function useDiffSidePreview(
   source: 'session' | 'uncommitted',
   sessionId: string,
@@ -157,10 +195,14 @@ function useDiffSidePreview(
   onCache: (key: string, entry: SessionPreviewEntry) => void,
   onEvict: (key: string) => void,
   enabled: boolean,
+  rangeSelection: WholeSessionRangeSelection | null = null,
 ): SessionPreviewEntry & { loading: boolean; retry: () => void } {
   const { t } = useI18n()
   const [attempt, setAttempt] = useState(0)
-  const key = JSON.stringify([source, sessionId, path ?? '', side, refreshToken, attempt])
+  const rangeKey = rangeSelection
+    ? `${rangeSelection.fromCheckpointId}:${rangeSelection.toCheckpointId ?? 'live'}`
+    : 'all'
+  const key = JSON.stringify([source, sessionId, path ?? '', side, rangeKey, refreshToken, attempt])
   const cached = enabled && path ? cache.get(key) : undefined
   const [read, setRead] = useState<SessionPreviewEntry>({ key })
 
@@ -190,7 +232,7 @@ function useDiffSidePreview(
                 sessionId,
                 path,
                 side,
-                target: 'working_tree',
+                ...sessionDiffTargetFor(rangeSelection),
               })
         if (!result || cancelled) return
         if (!result.ok) {
@@ -220,7 +262,7 @@ function useDiffSidePreview(
       cancelled = true
       window.clearTimeout(timeout)
     }
-  }, [source, sessionId, path, side, key, enabled, cached, onCache, t])
+  }, [source, sessionId, path, side, key, enabled, cached, onCache, rangeSelection, t])
 
   const active = cached ?? (read.key === key ? read : { key })
   return {
@@ -463,11 +505,19 @@ export function DiffControlsStrip({
   hunkState,
   onChangePrefs,
   onGoToHunk,
+  lineOriginsToggle,
 }: {
   prefs: DiffViewerPreferences
   hunkState: DiffHunkState
   onChangePrefs: (updater: (current: DiffViewerPreferences) => DiffViewerPreferences) => void
   onGoToHunk: (direction: -1 | 1) => void
+  lineOriginsToggle?:
+    | {
+        readonly active: boolean
+        readonly loading: boolean
+        readonly onToggle: () => void
+      }
+    | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
   return (
@@ -554,13 +604,42 @@ export function DiffControlsStrip({
       >
         <Space aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
       </button>
+      {lineOriginsToggle ? (
+        <>
+          <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-border" />
+          <button
+            type="button"
+            data-pact-line-origins-toggle
+            aria-label={t('changes.origins.toggle_aria')}
+            aria-pressed={lineOriginsToggle.active}
+            title={
+              lineOriginsToggle.active
+                ? t('changes.origins.toggle_on_title')
+                : t('changes.origins.toggle_off_title')
+            }
+            onClick={lineOriginsToggle.onToggle}
+            className={`pact-pressable inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-focus ${
+              lineOriginsToggle.active
+                ? 'bg-accent-soft text-focus'
+                : 'text-secondary hover:bg-row-hover hover:text-primary'
+            }`}
+          >
+            <History
+              aria-hidden="true"
+              className={`size-3 shrink-0 ${lineOriginsToggle.loading ? 'animate-pulse' : ''}`}
+              strokeWidth={1.75}
+            />
+            <span>{t('changes.origins.toggle')}</span>
+          </button>
+        </>
+      ) : null}
     </div>
   )
 }
 
 type UnifiedDiffPage =
   | (SessionDiffPage & { readonly branchName?: null; readonly headCommitOid?: null })
-  | (WorkingTreeDiffPage & { readonly baselineCheckpointId?: null })
+  | (WorkingTreeDiffPage & { readonly baselineCheckpointId?: null; readonly target?: undefined })
 
 export function WholeSessionDiffView({
   source = 'session',
@@ -580,6 +659,7 @@ export function WholeSessionDiffView({
   onRequestRevertAll,
   onCreateComment,
   commentingDisabled = false,
+  onJumpToMessage,
   onNotice,
 }: {
   source?: 'session' | 'uncommitted' | undefined
@@ -605,6 +685,7 @@ export function WholeSessionDiffView({
       ) => Promise<FileCommentSaveOutcome>)
     | undefined
   commentingDisabled?: boolean | undefined
+  onJumpToMessage?: ((userMessageId: string) => void) | undefined
   onNotice?: ((message: string) => void) | undefined
 }): React.JSX.Element {
   const { t } = useI18n()
@@ -612,8 +693,33 @@ export function WholeSessionDiffView({
   const bridgeAvailable = isUncommitted
     ? typeof window.pact?.readWorkingTreeDiff === 'function'
     : typeof window.pact?.readSessionDiff === 'function'
+  const canFilterRange = !isUncommitted && typeof window.pact?.listSessionChangeSteps === 'function'
+  const canShowLineOrigins =
+    !isUncommitted && typeof window.pact?.readSessionLineOrigins === 'function'
+  const [lineOriginsEnabled, setLineOriginsEnabled] = useState(false)
+  const [diffEditorInstance, setDiffEditorInstance] = useState<
+    monaco.editor.IStandaloneDiffEditor | undefined
+  >()
+  const [codeEditorInstance, setCodeEditorInstance] = useState<
+    monaco.editor.IStandaloneCodeEditor | undefined
+  >()
+  const [rangeState, setRangeState] = useState<{
+    sessionId: string
+    selection: WholeSessionRangeSelection | null
+  }>({ sessionId, selection: null })
+  const rangeSelection =
+    canFilterRange && rangeState.sessionId === sessionId ? rangeState.selection : null
+  const setRangeSelection = useCallback(
+    (next: WholeSessionRangeSelection | null): void => {
+      setRangeState({ sessionId, selection: next })
+    },
+    [sessionId],
+  )
+  const rangeLoadKey = rangeSelection
+    ? `${rangeSelection.fromCheckpointId}:${rangeSelection.toCheckpointId ?? 'live'}`
+    : 'all'
   const [reloadNonce, setReloadNonce] = useState(0)
-  const loadKey = `${source}:${sessionId}:${refreshToken}:${reloadNonce}:${diffPrefs.ignoreWhitespace ? 'ws1' : 'ws0'}`
+  const loadKey = `${source}:${sessionId}:${rangeLoadKey}:${refreshToken}:${reloadNonce}:${diffPrefs.ignoreWhitespace ? 'ws1' : 'ws0'}`
   const [diffState, setDiffState] = useState<{
     key: string
     settledRevision: number
@@ -669,7 +775,7 @@ export function WholeSessionDiffView({
     }
   }, [isUncommitted, bridgeAvailable])
 
-  const cacheScopeKey = `${source}:${sessionId}:${refreshToken}`
+  const cacheScopeKey = `${source}:${sessionId}:${rangeLoadKey}:${refreshToken}`
   const [previewCacheState, setPreviewCacheState] = useState<{
     scopeKey: string
     entries: ReadonlyMap<string, SessionPreviewEntry>
@@ -700,7 +806,7 @@ export function WholeSessionDiffView({
             })
           : await window.pact.readSessionDiff?.({
               sessionId,
-              target: 'working_tree',
+              ...sessionDiffTargetFor(rangeSelection),
               ignoreWhitespace: diffPrefs.ignoreWhitespace,
             })
         if (!result || cancelled) return
@@ -758,13 +864,15 @@ export function WholeSessionDiffView({
     preferredPath,
     onFileCountChange,
     diffPrefs.ignoreWhitespace,
+    rangeSelection,
     t,
   ])
 
   const settled = diffState.key === loadKey
   const refreshing = bridgeAvailable && !settled
   const hasPreviousData =
-    diffState.key.startsWith(`${source}:${sessionId}:`) && diffState.page !== undefined
+    diffState.key.startsWith(`${source}:${sessionId}:${rangeLoadKey}:`) &&
+    diffState.page !== undefined
   const initialLoading = bridgeAvailable && !settled && !hasPreviousData
   const page = settled || hasPreviousData ? diffState.page : undefined
   const files = settled || hasPreviousData ? diffState.files : []
@@ -793,7 +901,7 @@ export function WholeSessionDiffView({
         : await window.pact.readSessionDiff?.({
             sessionId,
             afterPath: nextPath,
-            target: 'working_tree',
+            ...sessionDiffTargetFor(rangeSelection),
             ignoreWhitespace: diffPrefs.ignoreWhitespace,
           })
       if (!mountedRef.current || loadKeyRef.current !== key) return
@@ -876,6 +984,7 @@ export function WholeSessionDiffView({
     cachePreview,
     evictPreview,
     Boolean(activePath) && mode === 'diff',
+    rangeSelection,
   )
   const afterRead = useDiffSidePreview(
     source,
@@ -887,6 +996,7 @@ export function WholeSessionDiffView({
     cachePreview,
     evictPreview,
     Boolean(activePath),
+    rangeSelection,
   )
 
   useLayoutEffect(() => {
@@ -967,7 +1077,7 @@ export function WholeSessionDiffView({
   const beforeError = mode === 'diff' ? readError(beforeRead, t) : undefined
   const afterError = readError(afterRead, t)
   const previewError = mode === 'diff' ? (afterError ?? beforeError) : afterError
-  const previewFileKey = activePath ? `${source}:${sessionId}:${activePath}` : ''
+  const previewFileKey = activePath ? `${source}:${sessionId}:${rangeLoadKey}:${activePath}` : ''
   // Stale-while-revalidate: keep the last settled preview for the same file mounted while
   // re-reading updated content so Monaco never unmounts or loses scroll/hunk state on refresh.
   const [retainedPreview, setRetainedPreview] = useState<
@@ -997,19 +1107,206 @@ export function WholeSessionDiffView({
   const displayFile = mode === 'after' ? afterFile : (afterFile ?? beforeFile)
   const previewLoading = rawPreviewLoading && !hasRetained
 
+  const lineOriginsEligible = Boolean(
+    canShowLineOrigins && activePath && afterFile && activeFile?.kind !== 'deleted',
+  )
+  const originScopeKey = JSON.stringify([
+    sessionId,
+    activePath ?? '',
+    rangeLoadKey,
+    afterFile?.contentHash ?? '',
+    refreshToken,
+  ])
+  const [originsState, setOriginsState] = useState<{
+    scopeKey: string
+    data?: SessionLineOrigins | undefined
+    error?: string | undefined
+  }>({ scopeKey: '' })
+  const [originPopoverState, setOriginPopoverState] = useState<
+    { scopeKey: string; popover: ActiveOriginPopover } | undefined
+  >()
+
+  useEffect(() => {
+    if (!lineOriginsEnabled || !lineOriginsEligible || !activePath) return undefined
+    if (originsState.scopeKey === originScopeKey) return undefined
+    let cancelled = false
+    const scope = originScopeKey
+    const loadOrigins = async (): Promise<void> => {
+      try {
+        const result = await window.pact.readSessionLineOrigins?.({
+          sessionId,
+          path: activePath,
+          ...sessionDiffTargetFor(rangeSelection),
+        })
+        if (!result || cancelled) return
+        if (!result.ok) {
+          const localizedError =
+            result.error.code === 'PERMISSION_DENIED'
+              ? t('changes.origins.error.permission_denied')
+              : result.error.code === 'TIMEOUT'
+                ? t('changes.origins.reason.timed_out')
+                : t('changes.origins.unavailable_fallback')
+          setOriginsState({
+            scopeKey: scope,
+            error: localizedError,
+          })
+          return
+        }
+        setOriginsState({ scopeKey: scope, data: result.value })
+      } catch {
+        if (!cancelled) {
+          setOriginsState({ scopeKey: scope, error: t('changes.origins.unavailable_fallback') })
+        }
+      }
+    }
+    void loadOrigins()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    activePath,
+    lineOriginsEligible,
+    lineOriginsEnabled,
+    originScopeKey,
+    originsState.scopeKey,
+    rangeSelection,
+    sessionId,
+    t,
+  ])
+
+  const originsLoading =
+    lineOriginsEnabled && lineOriginsEligible && originsState.scopeKey !== originScopeKey
+  const alignedOrigins =
+    lineOriginsEnabled &&
+    lineOriginsEligible &&
+    originsState.scopeKey === originScopeKey &&
+    originsState.data &&
+    afterFile &&
+    (originsState.data.completeness === 'unavailable' ||
+      originsState.data.contentHash === afterFile.contentHash)
+      ? originsState.data
+      : undefined
+  const originsError =
+    lineOriginsEnabled && lineOriginsEligible && originsState.scopeKey === originScopeKey
+      ? originsState.error
+      : undefined
+  const originsUnavailableNotice =
+    lineOriginsEnabled && lineOriginsEligible && !originsLoading
+      ? (originsError ??
+        (alignedOrigins?.completeness === 'unavailable'
+          ? alignedOrigins.unavailableReasonCode
+            ? t(LINE_ORIGINS_REASON_KEYS[alignedOrigins.unavailableReasonCode])
+            : (alignedOrigins.unavailableReason ?? t('changes.origins.unavailable_fallback'))
+          : undefined))
+      : undefined
+  const popoverScopeKey = `${originScopeKey}:${mode}:${diffPrefs.split ? 'split' : 'inline'}`
+  const activeOriginPopover =
+    lineOriginsEnabled &&
+    alignedOrigins &&
+    alignedOrigins.completeness !== 'unavailable' &&
+    originPopoverState?.scopeKey === popoverScopeKey
+      ? originPopoverState.popover
+      : undefined
+
+  const handleOpenOriginPopover = useCallback(
+    (next: ActiveOriginPopover): void => {
+      setOriginPopoverState((current) => {
+        if (current?.scopeKey === popoverScopeKey && current.popover.pinned && !next.pinned) {
+          return current
+        }
+        return { scopeKey: popoverScopeKey, popover: next }
+      })
+    },
+    [popoverScopeKey],
+  )
+  const handleDismissHoverOriginPopover = useCallback((): void => {
+    setOriginPopoverState((current) => {
+      if (!current || current.popover.pinned) return current
+      return undefined
+    })
+  }, [])
+  const handleCloseOriginPopover = useCallback((): void => {
+    setOriginPopoverState(undefined)
+  }, [])
+  const handleRepositionOriginPopover = useCallback(
+    (resolve: (anchorLine: number) => { top: number; left: number }): void => {
+      setOriginPopoverState((current) => {
+        if (!current || current.scopeKey !== popoverScopeKey) return current
+        const nextPos = resolve(current.popover.anchorLine ?? current.popover.block.startLine)
+        if (current.popover.top === nextPos.top && current.popover.left === nextPos.left) {
+          return current
+        }
+        return {
+          scopeKey: current.scopeKey,
+          popover: { ...current.popover, top: nextPos.top, left: nextPos.left },
+        }
+      })
+    },
+    [popoverScopeKey],
+  )
+
+  const activeOriginEditor =
+    mode === 'diff' ? diffEditorInstance?.getModifiedEditor() : codeEditorInstance
+  useMonacoLineOrigins({
+    editor: activeOriginEditor,
+    origins: alignedOrigins,
+    active: Boolean(
+      lineOriginsEnabled &&
+      lineOriginsEligible &&
+      alignedOrigins &&
+      alignedOrigins.completeness !== 'unavailable',
+    ),
+    onOpenPopover: handleOpenOriginPopover,
+    onDismissHoverPopover: handleDismissHoverOriginPopover,
+    onRepositionPopover: handleRepositionOriginPopover,
+  })
+  const lineOriginsToggle = lineOriginsEligible
+    ? {
+        active: lineOriginsEnabled,
+        loading: originsLoading,
+        onToggle: () => {
+          setLineOriginsEnabled((current) => {
+            const next = !current
+            if (next) {
+              setOriginsState((prev) =>
+                prev.error || prev.data?.completeness === 'unavailable' ? { scopeKey: '' } : prev,
+              )
+            }
+            return next
+          })
+          setOriginPopoverState(undefined)
+        },
+      }
+    : undefined
+  const originPopoverOverlay =
+    activeOriginPopover && alignedOrigins ? (
+      <LineOriginPopoverCard
+        popover={activeOriginPopover}
+        completeness={alignedOrigins.completeness}
+        onClose={handleCloseOriginPopover}
+        onJumpToMessage={onJumpToMessage}
+      />
+    ) : undefined
+
   const totalCount = page?.fileCount ?? files.length
   const badge = activeFile ? FILE_KIND_BADGE[activeFile.kind] : undefined
   const activeSplit = activePath ? splitFilePath(activePath) : undefined
-  const canRevertAll = Boolean(
+  const revertAllBaselineId =
     !isUncommitted &&
+    settled &&
+    !error &&
+    rangeSelection === null &&
     onRequestRevertAll &&
-    page?.baselineCheckpointId &&
+    page?.target === 'working_tree' &&
+    page.baselineCheckpointId &&
     totalCount > 0 &&
-    !page.unavailableReason,
-  )
+    !page.unavailableReason
+      ? page.baselineCheckpointId
+      : undefined
   const canCommentOnActive = Boolean(
     onCreateComment &&
     !commentingDisabled &&
+    rangeSelection?.toCheckpointId == null &&
     activePath &&
     afterFile &&
     activeFile?.kind !== 'deleted',
@@ -1268,7 +1565,10 @@ export function WholeSessionDiffView({
                 }}
                 type="button"
                 aria-pressed={mode === option}
-                onClick={() => setMode(option)}
+                onClick={() => {
+                  setMode(option)
+                  setOriginPopoverState(undefined)
+                }}
                 className={`relative z-10 h-6 cursor-pointer rounded-[10px] px-2.5 text-caption font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${
                   mode === option ? 'text-primary' : 'text-secondary hover:text-primary'
                 }`}
@@ -1278,17 +1578,7 @@ export function WholeSessionDiffView({
             ))}
           </div>
 
-          {canRevertAll && page?.baselineCheckpointId ? (
-            <button
-              type="button"
-              title={t('changes.revert_all_title')}
-              onClick={() => onRequestRevertAll?.(page.baselineCheckpointId!)}
-              className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
-            >
-              <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              <span>{t('changes.revert_all')}</span>
-            </button>
-          ) : isUncommitted ? (
+          {isUncommitted ? (
             <div className="flex min-w-0 items-center gap-1.5">
               {headLabel && page ? (
                 <span className="flex min-w-0 items-center gap-1.5 truncate font-mono text-[11px] tabular-nums text-tertiary">
@@ -1316,7 +1606,29 @@ export function WholeSessionDiffView({
                 />
               </button>
             </div>
-          ) : null}
+          ) : (
+            <div className="flex min-w-0 items-center gap-1.5">
+              {revertAllBaselineId ? (
+                <button
+                  type="button"
+                  title={t('changes.revert_all_title')}
+                  onClick={() => onRequestRevertAll?.(revertAllBaselineId)}
+                  className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption font-medium text-secondary hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+                >
+                  <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  <span>{t('changes.revert_all')}</span>
+                </button>
+              ) : null}
+              {canFilterRange ? (
+                <WholeSessionRangeMenu
+                  sessionId={sessionId}
+                  refreshToken={refreshToken}
+                  selection={rangeSelection}
+                  onSelect={setRangeSelection}
+                />
+              ) : null}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1339,9 +1651,38 @@ export function WholeSessionDiffView({
               <DiffControlsStrip
                 prefs={diffPrefs}
                 hunkState={hunkState}
-                onChangePrefs={onChangeDiffPrefs}
+                onChangePrefs={(updater) => {
+                  setOriginPopoverState(undefined)
+                  onChangeDiffPrefs(updater)
+                }}
                 onGoToHunk={(direction) => diffViewerRef.current?.goToHunk(direction)}
+                lineOriginsToggle={lineOriginsToggle}
               />
+            ) : mode === 'after' && lineOriginsToggle ? (
+              <button
+                type="button"
+                data-pact-line-origins-toggle
+                aria-label={t('changes.origins.toggle_aria')}
+                aria-pressed={lineOriginsToggle.active}
+                title={
+                  lineOriginsToggle.active
+                    ? t('changes.origins.toggle_on_title')
+                    : t('changes.origins.toggle_off_title')
+                }
+                onClick={lineOriginsToggle.onToggle}
+                className={`pact-pressable inline-flex h-5.5 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-focus ${
+                  lineOriginsToggle.active
+                    ? 'bg-accent-soft text-focus'
+                    : 'text-secondary hover:bg-row-hover hover:text-primary'
+                }`}
+              >
+                <History
+                  aria-hidden="true"
+                  className={`size-3 shrink-0 ${lineOriginsToggle.loading ? 'animate-pulse' : ''}`}
+                  strokeWidth={1.75}
+                />
+                <span>{t('changes.origins.toggle')}</span>
+              </button>
             ) : null}
             {projectId && activeFile?.kind !== 'deleted' ? (
               <OpenInSplitButton
@@ -1362,6 +1703,14 @@ export function WholeSessionDiffView({
 
       {/* Viewport */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
+        {originsUnavailableNotice ? (
+          <output
+            data-pact-line-origins-notice
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-muted/80 px-3 py-1.5 text-[11px] text-secondary"
+          >
+            <span className="min-w-0 truncate">{originsUnavailableNotice}</span>
+          </output>
+        ) : null}
         {initialLoading ? (
           isUncommitted ? (
             <div
@@ -1401,7 +1750,10 @@ export function WholeSessionDiffView({
                   : t('changes.session.unavailable_title')}
               </h3>
               <p className="mt-1 text-caption leading-relaxed text-secondary">
-                {error ?? page?.unavailableReason}
+                {error ??
+                  (rangeSelection && page?.unavailableReason
+                    ? t('changes.range.unavailable_desc')
+                    : page?.unavailableReason)}
               </p>
               {error ? (
                 <button
@@ -1421,14 +1773,18 @@ export function WholeSessionDiffView({
               <p className="font-medium text-primary">
                 {isUncommitted
                   ? t('changes.uncommitted.clean_title')
-                  : t('changes.session.empty_title')}
+                  : rangeSelection
+                    ? t('changes.range.empty_title')
+                    : t('changes.session.empty_title')}
               </p>
               <p className="mt-1 text-tertiary">
                 {isUncommitted
                   ? page?.branchName
                     ? t('changes.uncommitted.clean_branch', { branch: page.branchName })
                     : t('changes.uncommitted.clean_detached')
-                  : t('changes.session.empty_desc')}
+                  : rangeSelection
+                    ? t('changes.range.empty_desc')
+                    : t('changes.session.empty_desc')}
               </p>
             </div>
           </div>
@@ -1470,7 +1826,7 @@ export function WholeSessionDiffView({
           </div>
         ) : displayFile && activePath ? (
           <SavedCodeBoundary
-            resetKey={`${sessionId}:${activePath}:${mode}:${beforeFile?.contentHash ?? ''}:${afterFile?.contentHash ?? ''}`}
+            resetKey={`${sessionId}:${rangeLoadKey}:${activePath}:${mode}:${beforeFile?.contentHash ?? ''}:${afterFile?.contentHash ?? ''}`}
             fallback={
               <div
                 className="flex min-h-0 flex-1 items-center justify-center p-section"
@@ -1516,6 +1872,8 @@ export function WholeSessionDiffView({
                   viewerRef={diffViewerRef}
                   onHunkStateChange={setHunkState}
                   onCreateComment={canCommentOnActive ? handleSelectCommentLines : undefined}
+                  onDiffEditorReady={setDiffEditorInstance}
+                  overlay={originPopoverOverlay}
                 />
               ) : (
                 <ProjectCodeViewer
@@ -1525,6 +1883,8 @@ export function WholeSessionDiffView({
                   language={projectFileLanguage(activePath) ?? 'plaintext'}
                   wordWrap={diffPrefs.wordWrap}
                   onCreateComment={canCommentOnActive ? handleSelectCommentLines : undefined}
+                  onEditorReady={setCodeEditorInstance}
+                  overlay={originPopoverOverlay}
                 />
               )}
             </Suspense>

@@ -63,6 +63,8 @@ import {
   sessionCheckpointRestoreInputSchema,
   sessionCheckpointRestorePreviewInputSchema,
   sessionCheckpointsListInputSchema,
+  sessionChangeStepsListInputSchema,
+  sessionLineOriginsReadInputSchema,
   sessionDiffFileReadInputSchema,
   sessionDiffReadInputSchema,
   workingTreeDiffFileReadInputSchema,
@@ -1115,6 +1117,31 @@ export function registerWorkspaceIpcHandlers(
         })
   })
 
+  ipcMain.handle(IPC_CHANNELS.sessionLineOriginsRead, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionLineOriginsReadInputSchema.safeParse(rawInput)
+    if (!input.success)
+      return {
+        ok: false,
+        error: { code: 'VALIDATION', message: 'Invalid session line origins request.' },
+      }
+    return utilityClient.readSessionLineOrigins(input.data)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.sessionChangeStepsList, (event, rawInput: unknown) => {
+    trust.assertTrustedMainFrame(event)
+    const input = sessionChangeStepsListInputSchema.safeParse(rawInput)
+    return input.success
+      ? utilityClient.listSessionChangeSteps(input.data)
+      : Promise.resolve({
+          ok: false as const,
+          error: {
+            code: 'VALIDATION' as const,
+            message: 'Choose a valid Session change steps request.',
+          },
+        })
+  })
+
   ipcMain.handle(IPC_CHANNELS.sessionDiffRead, (event, rawInput: unknown) => {
     trust.assertTrustedMainFrame(event)
     const input = sessionDiffReadInputSchema.safeParse(rawInput)
@@ -1546,6 +1573,8 @@ export function registerWorkspaceIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestorePreview)
     ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestore)
     ipcMain.removeHandler(IPC_CHANNELS.sessionCheckpointRestoreAndFork)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionLineOriginsRead)
+    ipcMain.removeHandler(IPC_CHANNELS.sessionChangeStepsList)
     ipcMain.removeHandler(IPC_CHANNELS.sessionDiffRead)
     ipcMain.removeHandler(IPC_CHANNELS.sessionDiffFileRead)
     ipcMain.removeHandler(IPC_CHANNELS.workingTreeDiffRead)

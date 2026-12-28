@@ -58,9 +58,13 @@ import type {
   SessionDeletePrepareInput,
   SessionDeletePreview,
   SessionDeleteReceipt,
+  SessionChangeStepsListInput,
+  SessionChangeStepsPage,
   SessionDiffFileReadInput,
   SessionDiffPage,
   SessionDiffReadInput,
+  SessionLineOrigins,
+  SessionLineOriginsReadInput,
   SessionForkInput,
   SessionForkResult,
   SessionCatalogPushEvent,
@@ -525,26 +529,80 @@ export class Conversation {
     return this.fork.restoreAndForkCheckpoint(input, options)
   }
 
-  readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
-    return this.core.readSessionDiff(input)
+  listSessionChangeSteps(input: SessionChangeStepsListInput): RpcResult<SessionChangeStepsPage> {
+    try {
+      if (!this.core.workspaceChanges || this.core.disposed)
+        throw new Error('Session change steps are unavailable.')
+      return { ok: true, value: this.core.workspaceChanges.listSessionChangeSteps(input) }
+    } catch (error) {
+      return this.core.sendFailure(error)
+    }
   }
 
-  readSessionDiffFile(
+  async readSessionLineOrigins(
+    input: SessionLineOriginsReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<SessionLineOrigins>> {
+    try {
+      if (!this.core.workspaceChanges || this.core.disposed)
+        throw new Error('Session line origins are unavailable.')
+      return {
+        ok: true,
+        value: await this.core.workspaceChanges.readSessionLineOrigins(input, options),
+      }
+    } catch (error) {
+      return this.core.sendFailure(error)
+    }
+  }
+
+  async readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
+    try {
+      if (!this.core.workspaceChanges) throw new Error('Session Diff is unavailable.')
+      return { ok: true, value: await this.core.workspaceChanges.readSessionDiff(input) }
+    } catch (error) {
+      return this.core.sendFailure(error)
+    }
+  }
+
+  async readSessionDiffFile(
     input: SessionDiffFileReadInput,
     options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    return this.core.readSessionDiffFile(input, options)
+    try {
+      if (!this.core.workspaceChanges) throw new Error('Session Diff is unavailable.')
+      return {
+        ok: true,
+        value: await this.core.workspaceChanges.readSessionDiffFile(input, options),
+      }
+    } catch (error) {
+      return this.core.sendFailure(error)
+    }
   }
 
-  readWorkingTreeDiff(input: WorkingTreeDiffReadInput): Promise<RpcResult<WorkingTreeDiffPage>> {
-    return this.core.readWorkingTreeDiff(input)
+  async readWorkingTreeDiff(
+    input: WorkingTreeDiffReadInput,
+  ): Promise<RpcResult<WorkingTreeDiffPage>> {
+    try {
+      if (!this.core.workspaceChanges) throw new Error('Working tree diff is unavailable.')
+      return { ok: true, value: await this.core.workspaceChanges.readWorkingTreeDiff(input) }
+    } catch (error) {
+      return this.core.sendFailure(error)
+    }
   }
 
-  readWorkingTreeDiffFile(
+  async readWorkingTreeDiffFile(
     input: WorkingTreeDiffFileReadInput,
     options?: { readonly remoteRestricted?: boolean | undefined },
   ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    return this.core.readWorkingTreeDiffFile(input, options)
+    try {
+      if (!this.core.workspaceChanges) throw new Error('Working tree diff is unavailable.')
+      return {
+        ok: true,
+        value: await this.core.workspaceChanges.readWorkingTreeDiffFile(input, options),
+      }
+    } catch (error) {
+      return this.core.sendFailure(error)
+    }
   }
 
   readCodeTrail(

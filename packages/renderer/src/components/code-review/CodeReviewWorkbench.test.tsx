@@ -909,6 +909,8 @@ describe('CodeReviewWorkbench helpers & UI', () => {
           sessionId: input.sessionId,
           baselineCheckpointId: baselineId,
           headCheckpointId: null,
+          fromCheckpointId: null,
+          toCheckpointId: null,
           target: 'working_tree' as const,
           fileCount: 0,
           additions: 0,

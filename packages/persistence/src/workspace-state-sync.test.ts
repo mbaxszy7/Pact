@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -252,7 +252,12 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
       appliedFileCount: 40,
       truncatedFileCount: 8,
     })
-    expect(claudeUnseenBeforeStart[0]?.files).toHaveLength(WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT)
+    const restoredEvent = claudeUnseenBeforeStart[0]
+    expect(restoredEvent?.kind).toBe('checkpoint_restored')
+    if (restoredEvent?.kind !== 'checkpoint_restored') {
+      throw new Error('expected checkpoint_restored')
+    }
+    expect(restoredEvent.files).toHaveLength(WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT)
     expect(claudeUnseenBeforeStart[1]).toMatchObject({
       sequence: 2,
       kind: 'round_undone',
@@ -1185,5 +1190,139 @@ describe('Workspace State Sync (Layer 1 persistence, divider, and collaboration 
     })
     if (restorePage.scope !== 'collaboration-findings') throw new Error('expected findings page')
     expect(restorePage.currency).toBe('superseded_by_restore')
+  })
+
+  it('0155 migration enforces session_fork_operations CHECK constraints and hits agent_event_journal_worktree_fork_sync_idx past sequence 4 (R15)', async () => {
+    const f = await createFixture()
+    const repo = f.db.conversationRepository
+    const ts = '2026-12-28T00:00:00.000Z'
+
+    // 1. Insert 12 ordinary journal rows, then a checkpoint_worktree_forked event at sequence=12 (> old seq<=4 cap).
+    const forkCpId = randomUUID()
+    for (let seq = 0; seq < 12; seq += 1) {
+      f.db.drizzle
+        .insert(agentEventJournal)
+        .values({
+          sessionId: f.sessionId,
+          sequence: seq,
+          runId: randomUUID(),
+          eventType: 'run.started',
+          payload: '{}',
+          createdAt: ts,
+        })
+        .run()
+    }
+    f.db.drizzle
+      .insert(agentEventJournal)
+      .values({
+        sessionId: f.sessionId,
+        sequence: 12,
+        runId: randomUUID(),
+        eventType: 'workspace.checkpoint_worktree_forked',
+        payload: JSON.stringify({
+          checkpointId: forkCpId,
+          sourceWorkspaceRoot: '/main/repo',
+          targetWorkspaceRoot: '/worktrees/fork-12',
+          branchName: 'pact/fork-12',
+          workspaceGeneration: 0,
+        }),
+        createdAt: ts,
+      })
+      .run()
+
+    // EXPLAIN QUERY PLAN matches the exact production unseenWorkspaceStateEvents query (including correlated generation predicate).
+    const plan = f.db.drizzle
+      .all<{ detail: string }>(
+        sql`EXPLAIN QUERY PLAN
+          SELECT sequence, event_type, payload, created_at
+          FROM agent_event_journal
+          WHERE session_id = ${f.sessionId}
+            AND event_type = 'workspace.checkpoint_worktree_forked'
+            AND sequence > 5
+            AND coalesce(json_extract(payload, '$.workspaceGeneration'), 0) =
+              (SELECT workspace_generation FROM sessions WHERE id = ${f.sessionId})
+          ORDER BY sequence DESC
+          LIMIT 1`,
+      )
+      .map((row) => row.detail)
+      .join(' | ')
+    expect(plan).toContain('agent_event_journal_worktree_fork_sync_idx')
+
+    // Drizzle 0155 snapshot must keep unqualified column names in checkConstraints so future SQLite table rebuilds succeed.
+    const snapshotJson = await import('node:fs/promises').then((fs) =>
+      fs.readFile(resolve(migrationsFolder, 'meta/0155_snapshot.json'), 'utf8'),
+    )
+    const snapshot: unknown = JSON.parse(snapshotJson)
+    const tables: unknown =
+      snapshot && typeof snapshot === 'object' ? Reflect.get(snapshot, 'tables') : undefined
+    const forkTable: unknown =
+      tables && typeof tables === 'object'
+        ? Reflect.get(tables, 'session_fork_operations')
+        : undefined
+    const constraints: unknown =
+      forkTable && typeof forkTable === 'object'
+        ? Reflect.get(forkTable, 'checkConstraints')
+        : undefined
+    const checkConstraint: unknown =
+      constraints && typeof constraints === 'object'
+        ? Reflect.get(constraints, 'session_forks_workspace_check')
+        : undefined
+    const checkValue: unknown =
+      checkConstraint && typeof checkConstraint === 'object'
+        ? Reflect.get(checkConstraint, 'value')
+        : undefined
+    expect(typeof checkValue === 'string' && checkValue.length > 0).toBe(true)
+    expect(String(checkValue)).not.toContain('"session_fork_operations".')
+
+    // unseenWorkspaceStateEvents delivers the sequence=12 discriminated transition event with zero appliedFileCount/files.
+    const unseen = repo.unseenWorkspaceStateEvents(f.sessionId, 'codex', 1)
+    expect(unseen.events).toHaveLength(1)
+    expect(unseen.events[0]).toEqual({
+      sequence: 12,
+      kind: 'checkpoint_worktree_forked',
+      createdAt: ts,
+      checkpointId: forkCpId,
+      sourceWorkspaceRoot: '/main/repo',
+      targetWorkspaceRoot: '/worktrees/fork-12',
+      branchName: 'pact/fork-12',
+    })
+
+    // 2. SQLite CHECK constraint on session_fork_operations rejects invalid main/worktree column combinations.
+    const expectCheckFailure = (query: ReturnType<typeof sql>) => {
+      let caught: unknown
+      try {
+        f.db.drizzle.run(query)
+      } catch (error) {
+        caught = error
+      }
+      const message =
+        caught instanceof Error
+          ? `${caught.message} ${caught.cause instanceof Error ? caught.cause.message : ''}`
+          : String(caught)
+      expect(message).toMatch(/CHECK constraint failed/u)
+    }
+    expectCheckFailure(
+      sql`INSERT INTO session_fork_operations (
+        id, session_id, source_session_id, source_message_id, source_sequence,
+        source_revision, settings_revision, full_consent_json, revision, ready, created_at,
+        workspace_mode, source_workspace_root, target_workspace_root, workspace_generation, checkpoint_id
+      ) VALUES (
+        ${randomUUID()}, ${f.sessionId}, ${randomUUID()}, ${randomUUID()}, 1,
+        'rev', 1, '[]', 1, 0, ${ts},
+        'worktree', NULL, NULL, 1, NULL
+      )`,
+    )
+
+    expectCheckFailure(
+      sql`INSERT INTO session_fork_operations (
+        id, session_id, source_session_id, source_message_id, source_sequence,
+        source_revision, settings_revision, full_consent_json, revision, ready, created_at,
+        workspace_mode, source_workspace_root, target_workspace_root, workspace_generation, checkpoint_id
+      ) VALUES (
+        ${randomUUID()}, ${f.sessionId}, ${randomUUID()}, ${randomUUID()}, 1,
+        'rev', 1, '[]', 1, 0, ${ts},
+        'main', '/main/repo', '/wt/fork', 0, ${forkCpId}
+      )`,
+    )
   })
 })

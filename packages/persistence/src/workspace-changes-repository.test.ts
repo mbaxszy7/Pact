@@ -14,6 +14,8 @@ import type { PersistedWorkspaceFileChange } from './workspace-changes-repositor
 import { PactDatabase } from './pact-database.js'
 import {
   agentRuns,
+  conversationMessages,
+  sessions,
   workspaceFileChanges,
   workspaceChangeSets,
   agentEventJournal,
@@ -289,10 +291,16 @@ describe('WorkspaceChangesRepository (Git-ref Session Checkpoints)', () => {
       expect(prunableWithFork.map((c) => c.sequence).toSorted((a, b) => a - b)).toEqual([2])
 
       f.repo.deleteCheckpoints(prunableWithFork.map((c) => c.id))
-      expect(f.repo.findCheckpoint(created.find((c) => c.sequence === 2)!.id)).toBeUndefined()
-      expect(f.repo.findCheckpoint(f.baseline.id)).toBeDefined()
-      expect(f.repo.findCheckpoint(created.find((c) => c.sequence === 3)!.id)).toBeDefined()
-      expect(f.repo.findCheckpoint(created.find((c) => c.sequence === 5)!.id)).toBeDefined()
+      expect(
+        f.repo.findCheckpoint(f.sessionId, created.find((c) => c.sequence === 2)!.id),
+      ).toBeUndefined()
+      expect(f.repo.findCheckpoint(f.sessionId, f.baseline.id)).toBeDefined()
+      expect(
+        f.repo.findCheckpoint(f.sessionId, created.find((c) => c.sequence === 3)!.id),
+      ).toBeDefined()
+      expect(
+        f.repo.findCheckpoint(f.sessionId, created.find((c) => c.sequence === 5)!.id),
+      ).toBeDefined()
     } finally {
       f.db.close()
     }
@@ -1056,6 +1064,275 @@ describe('WorkspaceChangesRepository (Git-ref Session Checkpoints)', () => {
       // Only the 2 oldest protective checkpoints (seq 12, 13) should be pruned; all 10 ordinary stay intact!
       expect(prunable.map((cp) => cp.id)).toEqual([protectiveIds[1], protectiveIds[0]])
       expect(prunable.some((cp) => ordinaryIds.includes(cp.id))).toBe(false)
+    } finally {
+      f.db.close()
+    }
+  })
+
+  it('lists session change steps via workspace_change_sets_generation_idx without temp B-tree, skipping Q&A, undone, recording, and stale generations', async () => {
+    const f = await fixture()
+    try {
+      let lastRunId: string | undefined = f.run.id
+      const startNextRun = (content: string) => {
+        if (lastRunId) {
+          f.db.conversationRepository.applyEvent(f.sessionId, lastRunId, {
+            agentId: 'codex',
+            type: 'turn.completed',
+            turnId: lastRunId,
+            outcome: 'completed',
+          })
+        }
+        const session = f.db.drizzle
+          .select({
+            commentsRevision: sessions.commentsRevision,
+            settingsRevision: sessions.settingsRevision,
+          })
+          .from(sessions)
+          .where(eq(sessions.id, f.sessionId))
+          .get()
+        const run = f.db.conversationRepository.beginRun({
+          sessionId: f.sessionId,
+          clientMessageId: randomUUID(),
+          content,
+          expectedCommentsRevision: session?.commentsRevision ?? 0,
+          commentIds: [],
+          agentId: 'codex',
+          settingsRevision: session?.settingsRevision ?? 1,
+          model: null,
+          effort: null,
+        }).run
+        lastRunId = run.id
+        return run
+      }
+
+      // Settle the initial fixture run as a 0-file Q&A run so it is skipped.
+      f.repo.settle({
+        id: f.run.id,
+        postCheckpointId: null,
+        postTreeOid: f.baseline.treeOid,
+        files: [],
+      })
+
+      // Insert 30 pure Q&A runs (file_count = 0) and 1 undone run and 1 recording run.
+      for (let i = 0; i < 30; i += 1) {
+        const qaRun = startNextRun(`Pure Q&A question ${i}`)
+        f.repo.begin({
+          runId: qaRun.id,
+          sessionId: f.sessionId,
+          projectId: f.projectId,
+          agentId: 'codex',
+          root: '/fixture',
+          preCheckpointId: f.baseline.id,
+          preTreeOid: f.baseline.treeOid,
+        })
+        f.repo.settle({
+          id: qaRun.id,
+          postCheckpointId: null,
+          postTreeOid: f.baseline.treeOid,
+          files: [],
+        })
+      }
+
+      // Create 70 code-changing steps (exceeding the 64-item page cap) to test cursor pagination,
+      // surrogate-safe prompt truncation, Steer deduplication, and pruned checkpoint availability flags.
+      const createdStepRunIds: string[] = []
+      const prunedPostIds: string[] = []
+      let step70PrimaryUserMessageId = ''
+      let prevCp = f.baseline
+      for (let i = 1; i <= 70; i += 1) {
+        const longEmojiPrompt =
+          i === 70
+            ? `${'a'.repeat(139)}🚀tail-must-be-trimmed-without-orphan-surrogate`
+            : `Step ${i}   change\nwith whitespace`
+        const stepRun = startNextRun(longEmojiPrompt)
+        if (i === 69) {
+          f.db.drizzle
+            .update(conversationMessages)
+            .set({ content: '' })
+            .where(eq(conversationMessages.id, stepRun.userMessageId))
+            .run()
+        }
+        if (i === 70) {
+          step70PrimaryUserMessageId = stepRun.userMessageId
+          // Simulate a Steer follow-up user message attached to the same run_id (R06):
+          // listSessionChangeSteps must emit ONE step keyed to agent_runs.user_message_id.
+          const maxSeqRow = f.db.drizzle.all<{ maxSeq: number }>(
+            sql`SELECT COALESCE(MAX(sequence), 0) AS maxSeq FROM conversation_messages WHERE session_id = ${f.sessionId}`,
+          )[0]
+          const nowIso = new Date().toISOString()
+          f.db.drizzle
+            .insert(conversationMessages)
+            .values({
+              id: randomUUID(),
+              sessionId: f.sessionId,
+              sequence: (maxSeqRow?.maxSeq ?? 0) + 1,
+              role: 'user',
+              agentId: 'codex',
+              runId: stepRun.id,
+              content: 'Follow-up steer message that must not duplicate the step',
+              state: 'complete',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            })
+            .run()
+        }
+        const seq = f.repo.nextCheckpointSequence(f.sessionId)
+        const postCp = f.repo.recordCheckpoint({
+          sessionId: f.sessionId,
+          projectId: f.projectId,
+          runId: stepRun.id,
+          sequence: seq,
+          kind: 'turn_settled',
+          refName: `refs/pact/checkpoints/${f.sessionId}/${seq}`,
+          commitOid: oid(`step-commit-${i}`),
+          treeOid: oid(`step-tree-${i}`),
+          incomplete: i === 68,
+        })
+        f.repo.begin({
+          runId: stepRun.id,
+          sessionId: f.sessionId,
+          projectId: f.projectId,
+          agentId: 'codex',
+          root: '/fixture',
+          preCheckpointId: prevCp.id,
+          preTreeOid: prevCp.treeOid,
+        })
+        f.repo.settle({
+          id: stepRun.id,
+          postCheckpointId: postCp.id,
+          postTreeOid: postCp.treeOid,
+          files: [file(`src/step-${i}.ts`, `before-${i}`, `after-${i}`)],
+        })
+        createdStepRunIds.push(stepRun.id)
+        if (i === 67) prunedPostIds.push(postCp.id)
+        prevCp = postCp
+      }
+
+      // Mark one extra run undone and one still recording so both are excluded.
+      const undoneRun = startNextRun('Undone change')
+      f.repo.begin({
+        runId: undoneRun.id,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        preCheckpointId: prevCp.id,
+        preTreeOid: prevCp.treeOid,
+      })
+      f.repo.settle({
+        id: undoneRun.id,
+        postCheckpointId: prevCp.id,
+        postTreeOid: prevCp.treeOid,
+        files: [file('src/undone.ts', 'u1', 'u2')],
+      })
+      f.repo.markFilesUndone(undoneRun.id, 'all')
+
+      const recordingRun = startNextRun('Still recording')
+      f.repo.begin({
+        runId: recordingRun.id,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        preCheckpointId: prevCp.id,
+        preTreeOid: prevCp.treeOid,
+      })
+
+      // Delete step 67's post checkpoint to simulate FIFO pruning.
+      f.repo.deleteCheckpoints(prunedPostIds)
+
+      // Verify EXPLAIN QUERY PLAN hits workspace_change_sets_generation_idx with zero TEMP B-TREE.
+      const planRows = f.db.drizzle.all<{ detail: string }>(sql`
+        EXPLAIN QUERY PLAN
+        SELECT id, run_id, pre_checkpoint_id, post_checkpoint_id, file_count,
+               additions, deletions, state, created_at, finalized_at, rowid AS rid
+        FROM workspace_change_sets
+        WHERE session_id = ${f.sessionId} AND workspace_generation = 0
+          AND state != 'undone' AND state != 'recording' AND file_count > 0
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT 65
+      `)
+      const planDetail = planRows.map((row) => row.detail).join(' | ')
+      expect(planDetail).toContain('workspace_change_sets_generation_idx')
+      expect(planDetail).not.toContain('TEMP B-TREE')
+
+      // Page 1 returns 64 steps; Page 2 returns the remaining 6 steps (total 70, zero duplicates).
+      const page1 = f.repo.listSessionChangeSteps({ sessionId: f.sessionId })
+      expect(page1.steps).toHaveLength(64)
+      expect(page1.nextCursor).not.toBeNull()
+
+      // Step 70 (index 0): surrogate-safe truncation stops at 139 chars without splitting '🚀'
+      // and keeps primary agent_runs.user_message_id despite the steer message (R06).
+      expect(page1.steps[0]?.runId).toBe(createdStepRunIds[69])
+      expect(page1.steps[0]?.userMessageId).toBe(step70PrimaryUserMessageId)
+      expect(page1.steps[0]?.promptSummary).toBe('a'.repeat(139))
+      expect(page1.steps[0]?.promptKind).toBe('text')
+      expect(page1.steps[0]?.postCheckpointState).toBe('available')
+
+      // Step 69 (index 1): empty promptKind.
+      expect(page1.steps[1]?.promptKind).toBe('empty')
+
+      // Step 68 (index 2): incomplete post checkpoint is honestly distinguished from pruned.
+      expect(page1.steps[2]?.postCheckpointState).toBe('incomplete')
+
+      // Step 67 (index 3): pruned post checkpoint is marked pruned.
+      expect(page1.steps[3]?.postCheckpointState).toBe('pruned')
+
+      const page2 = f.repo.listSessionChangeSteps({
+        sessionId: f.sessionId,
+        cursor: page1.nextCursor!,
+      })
+      expect(page2.steps).toHaveLength(6)
+      expect(page2.nextCursor).toBeNull()
+
+      const allRunIds = [...page1.steps, ...page2.steps].map((step) => step.runId)
+      expect(new Set(allRunIds).size).toBe(70)
+      expect(allRunIds).toEqual([...createdStepRunIds].toReversed())
+      expect(allRunIds).not.toContain(f.run.id)
+      expect(allRunIds).not.toContain(undoneRun.id)
+      expect(allRunIds).not.toContain(recordingRun.id)
+
+      // R19: hidden user messages (is_visible = 0) never leak promptSummary in step or origin queries.
+      const hiddenRun = startNextRun('TOP SECRET HIDDEN PROMPT')
+      f.db.drizzle
+        .update(conversationMessages)
+        .set({ isVisible: false })
+        .where(eq(conversationMessages.id, hiddenRun.userMessageId))
+        .run()
+      const hiddenSeq = f.repo.nextCheckpointSequence(f.sessionId)
+      const hiddenCp = f.repo.recordCheckpoint({
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        runId: hiddenRun.id,
+        sequence: hiddenSeq,
+        kind: 'turn_settled',
+        refName: `refs/pact/checkpoints/${f.sessionId}/${hiddenSeq}`,
+        commitOid: oid('hidden-commit'),
+        treeOid: oid('hidden-tree'),
+      })
+      f.repo.begin({
+        runId: hiddenRun.id,
+        sessionId: f.sessionId,
+        projectId: f.projectId,
+        agentId: 'codex',
+        root: '/fixture',
+        preCheckpointId: prevCp.id,
+        preTreeOid: prevCp.treeOid,
+      })
+      f.repo.settle({
+        id: hiddenRun.id,
+        postCheckpointId: hiddenCp.id,
+        postTreeOid: hiddenCp.treeOid,
+        files: [file('src/hidden.ts', 'h1', 'h2')],
+      })
+      const afterHidden = f.repo.listSessionChangeSteps({ sessionId: f.sessionId })
+      const hiddenStep = afterHidden.steps.find((s) => s.runId === hiddenRun.id)
+      expect(hiddenStep?.promptSummary).toBe('')
+      expect(hiddenStep?.promptKind).toBe('empty')
+      const originCandidates = f.repo.listFileOriginStepCandidates(f.sessionId)
+      const hiddenOrigin = originCandidates.find((s) => s.step.runId === hiddenRun.id)
+      expect(hiddenOrigin?.step.promptSummary).toBe('')
+      expect(hiddenOrigin?.step.promptKind).toBe('empty')
     } finally {
       f.db.close()
     }

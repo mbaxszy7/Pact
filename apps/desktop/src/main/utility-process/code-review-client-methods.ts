@@ -1,4 +1,5 @@
 import {
+  SESSION_LINE_ORIGINS_TIMEOUT_MS,
   WORKSPACE_OPERATION_TIMEOUT_MS as WORKSPACE_UNDO_TIMEOUT_MS,
   type CodeReviewDecisionsClearInput,
   type CodeReviewDecisionsClearResult,
@@ -11,9 +12,13 @@ import {
   type ProjectDirectoryListInput,
   type ProjectDirectoryListResult,
   type RpcResult,
+  type SessionChangeStepsListInput,
+  type SessionChangeStepsPage,
   type SessionDiffFileReadInput,
   type SessionDiffPage,
   type SessionDiffReadInput,
+  type SessionLineOrigins,
+  type SessionLineOriginsReadInput,
   type WorkingTreeDiffFileReadInput,
   type WorkingTreeDiffPage,
   type WorkingTreeDiffReadInput,
@@ -32,6 +37,32 @@ export const WORKSPACE_IPC_RESTORE_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 10_0
 export abstract class CodeReviewClientMethods {
   protected abstract readonly transport: UtilityTransportCore
 
+  readSessionLineOrigins(
+    input: SessionLineOriginsReadInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<SessionLineOrigins>> {
+    return this.transport.callResult(
+      {
+        type: 'workspace-changes.read-line-origins.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
+      'workspace-changes.read-line-origins.response',
+      SESSION_LINE_ORIGINS_TIMEOUT_MS + 5_000,
+      'Unexpected session line origins response.',
+    )
+  }
+
+  listSessionChangeSteps(
+    input: SessionChangeStepsListInput,
+  ): Promise<RpcResult<SessionChangeStepsPage>> {
+    return this.transport.callResult(
+      { type: 'session-change-steps.list.request', input },
+      'session-change-steps.list.response',
+      WORKSPACE_IPC_READ_TIMEOUT_MS,
+      'Unexpected session change steps response.',
+    )
+  }
   readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
     return this.transport.callResult(
       { type: 'session-diff.read.request', input },

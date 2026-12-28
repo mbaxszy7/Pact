@@ -55,7 +55,11 @@ import {
   assertArchiveRestoreBranch,
   readRegisteredWorktrees,
 } from './archive-restore-checkout'
-import { copyGitignoredEnvFiles, createEnvCopyBudget, type EnvCopyResult } from './env-copy'
+import {
+  checkoutWorktreeContent,
+  checkpointWorktreeBase,
+  type CheckpointWorktreeInput,
+} from './checkpoint-worktree-prepare'
 import { resolveAvailableBranchName } from './worktree-branch-collision'
 import {
   readHeadInfo,
@@ -77,7 +81,6 @@ import {
   defaultBranchName,
   legacyProjectBucket,
   inspectManagedWorktreeCheckout,
-  isEnoent,
   ManagedWorktreeRoots,
   parsePorcelainV1ZCount,
   pathMissing,
@@ -493,11 +496,67 @@ export class SessionWorktreeManager {
    * `--no-checkout --lock` + `reset --hard`, and synchronous gitignored `.env*` regular-file copy.
    * Caller MUST either commit activation in SQLite or invoke `prepared.rollback()`.
    */
-  async prepareNewWorktree(
+  prepareNewWorktree(
     projectId: string,
     input: { baseRef?: string | undefined; branchName?: string | undefined },
     allowBranchCollisionSuffix = false,
   ): Promise<PreparedNewWorktree> {
+    return this.prepareManagedWorktree(projectId, input, allowBranchCollisionSuffix)
+  }
+
+  countActiveProjectWorktrees(projectId: string) {
+    return this.options.worktrees.countActiveProjectWorktrees(projectId)
+  }
+
+  async prepareCheckpointWorktree(input: CheckpointWorktreeInput) {
+    const { projectId, sourceSessionId, childSessionId, checkpoint } = input
+    const source = this.options.sessions.find(sourceSessionId)
+    if (
+      !source ||
+      source.parentSessionId ||
+      source.worktree ||
+      source.status === 'archived' ||
+      source.projectId !== projectId ||
+      checkpoint.sessionId !== sourceSessionId ||
+      checkpoint.projectId !== projectId ||
+      checkpoint.kind !== 'turn_settled' ||
+      (source.workspaceGeneration ?? 0) !== (checkpoint.workspaceGeneration ?? 0) ||
+      !this.options.workspaceChanges
+    )
+      throw new SessionWorktreeError('CONFLICT', 'The source checkpoint is unavailable.')
+    const prepared = await this.prepareManagedWorktree(
+      projectId,
+      { branchName: 'pact/fork-' + childSessionId },
+      false,
+      input,
+    )
+    const { worktreeId, canonicalPath, branchName, baseCommitOid } = prepared
+    return {
+      worktreeId,
+      worktreePath: prepared.worktreePath,
+      scopeRoot: canonicalPath,
+      branchName,
+      baseRef: prepared.baseRef,
+      headCommitOid: baseCommitOid,
+      rollback: prepared.rollback,
+      activate: () =>
+        this.options.worktrees.activateAndBindToSession({
+          worktreeId,
+          sessionId: childSessionId,
+          canonicalPath,
+          branchName,
+          baseCommitOid,
+          requireEmptySession: false,
+        }),
+    }
+  }
+
+  private async prepareManagedWorktree(
+    projectId: string,
+    input: { baseRef?: string | undefined; branchName?: string | undefined },
+    allowBranchCollisionSuffix: boolean,
+    fork?: CheckpointWorktreeInput,
+  ): Promise<PreparedNewWorktree & { worktreePath: string }> {
     if (this.disposed) {
       throw new SessionWorktreeError('RUNTIME_UNAVAILABLE', 'Pact is shutting down.')
     }
@@ -509,7 +568,9 @@ export class SessionWorktreeManager {
 
     return await this.runThrowingWithDeadline(
       SESSION_WORKTREE_OPERATION_TIMEOUT_MS,
-      async (signal) => {
+      async (deadline) => {
+        const signal = fork ? AbortSignal.any([deadline, fork.signal]) : deadline
+        signal.throwIfAborted()
         let verifiedRoot
         try {
           verifiedRoot = await verifyGitWorktreeRoot(project.directoryPath, signal, {
@@ -523,11 +584,9 @@ export class SessionWorktreeManager {
           )
         }
 
-        const { baseRef, baseCommitOid } = await this.resolveBaseCommit(
-          verifiedRoot.topLevel,
-          input.baseRef,
-          signal,
-        )
+        const { baseRef, baseCommitOid } = fork
+          ? await checkpointWorktreeBase(verifiedRoot, fork.checkpoint, signal)
+          : await this.resolveBaseCommit(verifiedRoot.topLevel, input.baseRef, signal)
 
         if (isPathInsideRoot(managedRoot, verifiedRoot.topLevel)) {
           throw new SessionWorktreeError(
@@ -686,17 +745,29 @@ export class SessionWorktreeManager {
           const { canonicalScopePath, envCopy } = await this.options.lockPool.withCheckoutLock(
             canonicalTarget,
             async () =>
-              await this.checkoutWorktreeContent(
+              await checkoutWorktreeContent(
                 verifiedRoot,
                 canonicalTarget,
                 targetDriverDisableArgs,
                 signal,
+                false,
+                fork
+                  ? {
+                      checkpoint: fork.checkpoint,
+                      branchName: record.branchName,
+                      storageRoot: this.options.storageRoot,
+                      protectedDb: await this.options.workspaceChanges!.getProtectedLiveDbScope(),
+                    }
+                  : undefined,
               ),
             signal,
           )
 
+          signal.throwIfAborted()
+          if (fork && !(await sameReservation())) throw archiveCheckoutPathConflict()
           return {
             worktreeId,
+            worktreePath: canonicalTarget,
             canonicalPath: canonicalScopePath,
             branchName: record.branchName,
             baseRef,
@@ -1229,7 +1300,7 @@ export class SessionWorktreeManager {
                 )
               }
               if ((await inspectCheckout()) === 'uninitialized') {
-                await this.checkoutWorktreeContent(project, topLevel, targetArgs, signal, true)
+                await checkoutWorktreeContent(project, topLevel, targetArgs, signal, true)
               }
             }
             const finalState = await inspectManagedWorktreeCheckout(location, record.canonicalPath)
@@ -1481,7 +1552,7 @@ export class SessionWorktreeManager {
               await this.options.lockPool.withCheckoutLock(
                 canonicalTarget,
                 async () =>
-                  await this.checkoutWorktreeContent(
+                  await checkoutWorktreeContent(
                     verifiedRoot,
                     canonicalTarget,
                     targetDriverDisableArgs,
@@ -2251,86 +2322,6 @@ export class SessionWorktreeManager {
         )
       }
       throw error
-    }
-  }
-
-  /** Populates the newly added worktree and copies gitignored `.env*` files for its active scope. */
-  private async checkoutWorktreeContent(
-    verifiedRoot: VerifiedGitRoot,
-    canonicalWorktreeTopLevel: string,
-    driverDisableArgs: readonly string[],
-    signal: AbortSignal,
-    initializeArchive = false,
-  ): Promise<{ canonicalScopePath: string; envCopy: EnvCopyResult }> {
-    const checkoutArgs = initializeArchive
-      ? ['-c', 'submodule.recurse=false', 'read-tree', '-m', '-u', 'HEAD']
-      : ['reset', '--hard', 'HEAD']
-    await workspaceGitBuffer(
-      [...driverDisableArgs, ...checkoutArgs],
-      canonicalWorktreeTopLevel,
-      signal,
-      { timeoutMs: 15_000, excludeRoots: [verifiedRoot.topLevel] },
-    )
-    const prefixParts = repoPrefixSegments(verifiedRoot.repoPrefix)
-    if (prefixParts.length === 0) {
-      const envCopy = await copyGitignoredEnvFiles(
-        verifiedRoot.topLevel,
-        canonicalWorktreeTopLevel,
-        signal,
-      )
-      return { canonicalScopePath: canonicalWorktreeTopLevel, envCopy }
-    }
-    // Walk and create missing subdirectory segments one level at a time with lstat guards so a
-    // tracked symlink along `prefixParts` can NEVER be followed outside the worktree or cone.
-    let current = canonicalWorktreeTopLevel
-    for (const segment of prefixParts) {
-      current = join(current, segment)
-      let segmentStat
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- Bounded segment walk verifying no symlink traversal before mkdir.
-        segmentStat = await lstat(current)
-      } catch (error) {
-        if (!isEnoent(error)) throw error
-        // oxlint-disable-next-line no-await-in-loop
-        await mkdir(current)
-        continue
-      }
-      if (segmentStat.isSymbolicLink() || !segmentStat.isDirectory()) {
-        throw new SessionWorktreeError(
-          'VALIDATION',
-          'Worktree subdirectory path collides with a symbolic link or non-directory entry in the target branch.',
-        )
-      }
-    }
-    const canonicalScopePath = await realpath(current)
-    if (
-      canonicalScopePath !== current ||
-      !isPathInsideRoot(canonicalScopePath, canonicalWorktreeTopLevel)
-    ) {
-      throw new SessionWorktreeError(
-        'VALIDATION',
-        'Worktree subdirectory resolved outside its managed checkout root.',
-      )
-    }
-    const envBudget = createEnvCopyBudget()
-    const scopeEnv = await copyGitignoredEnvFiles(
-      verifiedRoot.scopeRoot,
-      canonicalScopePath,
-      signal,
-      envBudget,
-    )
-    const rootEnv = await copyGitignoredEnvFiles(
-      verifiedRoot.topLevel,
-      canonicalWorktreeTopLevel,
-      signal,
-      envBudget,
-    )
-    return {
-      canonicalScopePath,
-      envCopy: {
-        copiedEnvFiles: [...scopeEnv.copiedEnvFiles, ...rootEnv.copiedEnvFiles],
-        skippedEnvSymlinks: [...scopeEnv.skippedEnvSymlinks, ...rootEnv.skippedEnvSymlinks],
-      },
     }
   }
 

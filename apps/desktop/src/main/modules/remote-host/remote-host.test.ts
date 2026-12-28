@@ -949,7 +949,7 @@ describe('B-P2 RemoteHost regression invariants', () => {
     await executor.execute('workspace-changes.undo.request', { changeSetId: UUID_MSG }, quota)
     await executor.execute(
       'session-diff.file-read.request',
-      { sessionId: UUID_SESSION, path: 'src/a.ts', side: 'before' },
+      { sessionId: UUID_SESSION, path: 'src/a.ts', side: 'before', target: 'working_tree' },
       quota,
     )
     await executor.execute(
@@ -4073,5 +4073,163 @@ describe('B-P2 RemoteHost regression invariants', () => {
       quota,
     )
     expect(symBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+  })
+
+  it('routes v5 step-range diff, change steps, line origins (with remoteRestricted=true), and worktree fork over Remote Control (R18, R19)', async () => {
+    const sessionId = crypto.randomUUID()
+    const fromCp = crypto.randomUUID()
+    const toCp = crypto.randomUUID()
+    const msgId = crypto.randomUUID()
+    const lineOriginCalls: Array<{ path: string; remoteRestricted: boolean | undefined }> = []
+    const diffCalls: unknown[] = []
+    const forkCalls: unknown[] = []
+    const worktreeFork = {
+      available: true as const,
+      unavailableReason: null,
+      checkpointId: toCp,
+      activeWorktreeCount: 1,
+    }
+
+    const executor = new RemoteRpcExecutor(
+      stubUtilityClient({
+        listSessionChangeSteps: async (input) => ({
+          ok: true,
+          value: { sessionId: input.sessionId, steps: [], nextCursor: null },
+        }),
+        readSessionLineOrigins: async (input, remoteRestricted) => {
+          lineOriginCalls.push({ path: input.path, remoteRestricted })
+          return {
+            ok: true,
+            value: {
+              sessionId: input.sessionId,
+              path: input.path,
+              contentHash: null,
+              lineCount: 0,
+              completeness: 'complete',
+              unavailableReason: null,
+              unavailableReasonCode: null,
+              inspectedSteps: 0,
+              blocks: [],
+            },
+          }
+        },
+        readSessionDiff: async (input) => {
+          diffCalls.push(input)
+          return {
+            ok: true,
+            value: {
+              sessionId: input.sessionId,
+              baselineCheckpointId: fromCp,
+              headCheckpointId: toCp,
+              fromCheckpointId: fromCp,
+              toCheckpointId: toCp,
+              target: 'checkpoint_range',
+              fileCount: 0,
+              additions: 0,
+              deletions: 0,
+              files: [],
+              nextPath: null,
+              unavailableReason: null,
+            },
+          }
+        },
+        forkSession: async (input) => {
+          forkCalls.push(input)
+          if (input.action === 'prepare') {
+            return {
+              ok: true,
+              value: {
+                kind: 'prepared',
+                prepared: {
+                  sourceSessionId: sessionId,
+                  messageId: msgId,
+                  messageRevision: 1,
+                  settingsRevision: 1,
+                  sourceRevision: 'rev',
+                  sequence: 2,
+                  preview: 'Fork preview',
+                  settings: {
+                    lead: { agentId: 'codex', model: null, effort: null },
+                    roles: [],
+                  },
+                  worktreeFork,
+                },
+              },
+            }
+          }
+          return { ok: false, error: { code: 'CONFLICT', message: 'create-seen' } }
+        },
+      }),
+    )
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    // 1. session-change-steps.list.request succeeds over Remote Control.
+    const stepsRes = await executor.execute(
+      'session-change-steps.list.request',
+      { input: { sessionId } },
+      quota,
+    )
+    expect(stepsRes).toMatchObject({ ok: true, value: { sessionId, steps: [], nextCursor: null } })
+
+    // 2. workspace-changes.read-line-origins.request passes remoteRestricted=true & rejects sensitive path.
+    const originsOk = await executor.execute(
+      'workspace-changes.read-line-origins.request',
+      { input: { sessionId, path: 'src/app.ts', target: 'working_tree' } },
+      quota,
+    )
+    expect(originsOk.ok).toBe(true)
+    expect(lineOriginCalls).toEqual([{ path: 'src/app.ts', remoteRestricted: true }])
+    const originsBlocked = await executor.execute(
+      'workspace-changes.read-line-origins.request',
+      { input: { sessionId, path: '.env.local', target: 'working_tree' } },
+      quota,
+    )
+    expect(originsBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    // 3. session-diff.read.request allows checkpoint_range over Remote Control.
+    const rangeRes = await executor.execute(
+      'session-diff.read.request',
+      {
+        input: {
+          sessionId,
+          target: 'checkpoint_range',
+          fromCheckpointId: fromCp,
+          toCheckpointId: toCp,
+        },
+      },
+      quota,
+    )
+    expect(rangeRes.ok).toBe(true)
+    expect(diffCalls).toHaveLength(1)
+
+    // 4. session.fork.request preserves worktreeFork on prepare and forwards workspaceMode=worktree on create.
+    const prepRes = await executor.execute(
+      'session.fork.request',
+      { input: { action: 'prepare', sourceSessionId: sessionId, messageId: msgId } },
+      quota,
+    )
+    expect(prepRes).toMatchObject({
+      ok: true,
+      value: { kind: 'prepared', prepared: { worktreeFork } },
+    })
+    const createRes = await executor.execute(
+      'session.fork.request',
+      {
+        input: {
+          action: 'create',
+          operationId: crypto.randomUUID(),
+          sourceSessionId: sessionId,
+          messageId: msgId,
+          messageRevision: 1,
+          settingsRevision: 1,
+          sourceRevision: 'rev',
+          confirmedFullAccessAgents: [],
+          workspaceMode: 'worktree',
+        },
+      },
+      quota,
+    )
+    expect(createRes).toMatchObject({ ok: false, error: { message: 'create-seen' } })
+    expect(forkCalls.at(-1)).toMatchObject({ action: 'create', workspaceMode: 'worktree' })
   })
 })

@@ -138,6 +138,7 @@ interface WorkspaceChangesPanelProps {
   canShowUncommitted?: boolean | undefined
   sessionDiffRefreshToken?: string | number | undefined
   onRequestRevertAll?: ((baselineCheckpointId: string) => void) | undefined
+  onJumpToMessage?: ((userMessageId: string) => void) | undefined
   onNotice?: ((message: string) => void) | undefined
   worktreeDelivery?: WorktreeDeliveryBarProps | undefined
 }
@@ -300,6 +301,7 @@ function SavedChangesPanel({
   canShowUncommitted = false,
   sessionDiffRefreshToken = 0,
   onRequestRevertAll,
+  onJumpToMessage,
   onNotice,
   worktreeDelivery,
 }: Omit<WorkspaceChangesPanelProps, 'state'> & {
@@ -1431,6 +1433,7 @@ function SavedChangesPanel({
           onRequestRevertAll={onRequestRevertAll}
           onCreateComment={onCreateComment}
           commentingDisabled={commentingDisabled}
+          onJumpToMessage={onJumpToMessage}
           onNotice={onNotice}
         />
       ) : showUncommittedTab && scope === 'uncommitted' ? (

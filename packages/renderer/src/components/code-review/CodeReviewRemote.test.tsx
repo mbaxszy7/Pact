@@ -76,6 +76,8 @@ function makeSessionPage(
     target: 'working_tree',
     baselineCheckpointId: '22222222-2222-4222-8222-222222222222',
     headCheckpointId: null,
+    fromCheckpointId: null,
+    toCheckpointId: null,
     snapshotId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
     fileCount: files.length,
     files,

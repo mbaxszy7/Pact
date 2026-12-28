@@ -20,7 +20,7 @@ import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 export const REMOTE_RELAY_WIRE_VERSION = 2 as const
 export const RELAY_BROWSER_AUTH_SUBPROTOCOL = 'pact-relay.v2.auth' as const
 /** End-to-end peer protocol version (`pair.*`, `session.*`, AEAD framing, and RPC/push contracts). */
-export const REMOTE_PROTOCOL_VERSION = 4 as const
+export const REMOTE_PROTOCOL_VERSION = 5 as const
 
 /** Only classify a failed Relay control-plane handshake (`relay.challenge`). */
 export function remoteRelayVersionMismatch(value: unknown): boolean {
@@ -844,6 +844,8 @@ export const REMOTE_ALLOWED_RPC_METHOD_LIST = [
   'session-checkpoints.preview-restore.request',
   'session-checkpoints.restore.request',
   'session-checkpoints.restore-and-fork.request',
+  'session-change-steps.list.request',
+  'workspace-changes.read-line-origins.request',
   'session-diff.read.request',
   'session-diff.file-read.request',
   'working-tree-diff.read.request',
@@ -921,6 +923,7 @@ const REMOTE_PROJECT_PREVIEW_PATH_METHODS = new Set<string>([
 ])
 
 const REMOTE_WORKSPACE_PATH_METHODS = new Set<string>([
+  'workspace-changes.read-line-origins.request',
   'workspace-hunk.reject.request',
   'working-tree-diff.file-read.request',
   'session-diff.file-read.request',

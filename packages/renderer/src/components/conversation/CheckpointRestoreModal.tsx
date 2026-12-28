@@ -345,6 +345,7 @@ export function CheckpointRestoreModal({
         settingsRevision: prepared.value.prepared.settingsRevision,
         sourceRevision: prepared.value.prepared.sourceRevision,
         confirmedFullAccessAgents: partialFailure.fullAccessAgents,
+        workspaceMode: 'main',
       })
       if (!aliveRef.current) return
       if (!created.ok || created.value.kind !== 'created') {

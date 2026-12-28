@@ -1089,6 +1089,7 @@ it('evaluates checkpoint restore fork eligibility, target anchor, and excludeJou
     .run()
   expect(() =>
     f.repo.commitFork(randomUUID(), rogueSelection, f.boundaries, ['claude'], {
+      mode: 'restore',
       excludeJournalSequence: restoreSeq2,
     }),
   ).toThrow(/Source history changed/u)
@@ -1114,6 +1115,7 @@ it('evaluates checkpoint restore fork eligibility, target anchor, and excludeJou
     })
     .run()
   const fork = f.repo.commitFork(randomUUID(), cleanSelection, f.boundaries, ['claude'], {
+    mode: 'restore',
     excludeJournalSequence: restoreSeq3,
   })
   expect(fork.sourceMessageId).toBe(f.messageIds[3])

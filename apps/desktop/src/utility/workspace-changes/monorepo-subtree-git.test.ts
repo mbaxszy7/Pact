@@ -319,7 +319,10 @@ describe('Monorepo Subtree-Scoped Git support', () => {
     })
 
     // Whole-Session Diff & Uncommitted Changes (HEAD -> Working tree) only see web-portal files.
-    const sessionDiff = await f.workspace.readSessionDiff({ sessionId: appSessionId })
+    const sessionDiff = await f.workspace.readSessionDiff({
+      sessionId: appSessionId,
+      target: 'latest_checkpoint',
+    })
     expect(sessionDiff.files.map((item) => item.path)).toEqual(['src/added.ts', 'src/index.ts'])
 
     const wtDiff = await f.workspace.readWorkingTreeDiff({ sessionId: appSessionId })

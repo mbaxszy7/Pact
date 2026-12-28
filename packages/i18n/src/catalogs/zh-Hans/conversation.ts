@@ -1142,6 +1142,23 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.fork.status_unconfirmed': '分叉状态未确认，重试会复用同一分叉操作，不会重复创建。',
   'conversation.fork.heading': '分叉会话',
   'conversation.fork.description': '复制截至此回复的对话历史并共享当前项目文件，原会话保持不变。',
+  'conversation.fork.description_worktree':
+    '复制截至此回复的对话历史，并在新建独立目录中恢复当时的项目代码，原会话与主目录保持不变。',
+  'conversation.fork.workspace_legend': '分叉会话使用的工作区代码',
+  'conversation.fork.workspace_main_title': '主目录',
+  'conversation.fork.workspace_main_desc': '沿用主目录当前最新文件。',
+  'conversation.fork.workspace_worktree_title': '独立 Worktree',
+  'conversation.fork.workspace_worktree_desc':
+    '在新建独立目录中同步恢复截至此回复时的项目代码，不影响主目录现有改动。',
+  'conversation.fork.workspace_reason_no_code_changes': '此回复没有记录到代码改动，无法恢复快照。',
+  'conversation.fork.workspace_reason_snapshot_expired': '此回复对应的早期代码快照已被清理。',
+  'conversation.fork.workspace_reason_snapshot_incomplete': '此回复的代码快照不完整，暂无法恢复。',
+  'conversation.fork.workspace_reason_non_git': '仅支持 Git 仓库项目。',
+  'conversation.fork.workspace_reason_source_in_worktree':
+    '当前会话已在独立目录中运行，不支持嵌套创建新独立目录。',
+  'conversation.fork.workspace_reason_base_commit_unavailable': '该快照对应的基础提交已不可用。',
+  'conversation.fork.workspace_active_notice':
+    '当前项目已有 {count} 个活跃独立目录，完成尝试后可归档清理以节省磁盘空间。',
   'conversation.fork.checking_history': '正在检查 Agent 历史记录…',
   'conversation.fork.native_model': '原生模型',
   'conversation.fork.native_effort': '原生推理强度',

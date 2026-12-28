@@ -177,6 +177,12 @@ function makeModalFixture() {
     sequence: 2,
     preview: 'Added a single-flight refresh lock in refresh-lock.ts',
     settings: forkChange.session.settings,
+    worktreeFork: {
+      available: false,
+      unavailableReason: 'no_code_changes',
+      checkpointId: null,
+      activeWorktreeCount: 0,
+    },
   }
 
   const makeOperation = (

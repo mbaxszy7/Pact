@@ -81,6 +81,8 @@ import {
   sessionDeletePrepareInputSchema,
   sessionDiffFileReadInputSchema,
   sessionDiffReadInputSchema,
+  sessionChangeStepsListInputSchema,
+  sessionLineOriginsReadInputSchema,
   sessionForkInputSchema,
   sessionGroupDetailInputSchema,
   sessionGroupPageInputSchema,
@@ -1203,9 +1205,8 @@ export class RemoteRpcExecutor {
       }
       case 'session.fork.request': {
         const parsed = sessionForkInputSchema.safeParse(inputRaw)
-        return parsed.success
-          ? this.utilityClient.forkSession(parsed.data)
-          : invalid('Invalid fork session input.')
+        if (!parsed.success) return invalid('Invalid fork session input.')
+        return this.utilityClient.forkSession(parsed.data)
       }
       case 'conversation.interests.request': {
         const parsed = conversationInterestsSchema.safeParse(inputRaw)
@@ -1975,6 +1976,18 @@ export class RemoteRpcExecutor {
           this.utilityClient.restoreAndForkSessionCheckpoint?.(parsed.data, true) ??
           unavailable('Session checkpoints are unavailable.')
         )
+      }
+      case 'session-change-steps.list.request': {
+        const parsed = sessionChangeStepsListInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.listSessionChangeSteps(parsed.data)
+          : invalid('Invalid change steps request.')
+      }
+      case 'workspace-changes.read-line-origins.request': {
+        const parsed = sessionLineOriginsReadInputSchema.safeParse(inputRaw)
+        return parsed.success
+          ? this.utilityClient.readSessionLineOrigins(parsed.data, true)
+          : invalid('Invalid session line origins request.')
       }
       case 'session-diff.read.request': {
         const parsed = sessionDiffReadInputSchema.safeParse(inputRaw)

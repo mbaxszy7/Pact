@@ -595,6 +595,31 @@ describe('App-wide Agent admission', () => {
         operationId: randomUUID(),
         controller: new AbortController(),
       }
+      const forkOpSpy = vi.spyOn(f.db.conversationRepository, 'forkOperationById').mockReturnValue({
+        sessionId: id,
+        workspaceMode: 'main',
+        workspaceGeneration: 0,
+        sourceWorkspaceRoot: null,
+        targetWorkspaceRoot: null,
+        checkpointId: null,
+        operation: {
+          id: owner.operationId,
+          sessionId: id,
+          sourceSessionId: owner.sourceSessionId,
+          sourceMessageId: randomUUID(),
+          sourceSequence: 1,
+          revision: 1,
+          ready: false,
+          sides: [
+            {
+              agentId: 'agy',
+              state: 'prepared',
+              canInitialize: false,
+              canContinue: true,
+            },
+          ],
+        },
+      })
       core.nativeForks.set(owner.sourceSessionId, owner)
       try {
         const held = await core.fork['forkAdapter'](owner, 'agy')
@@ -618,6 +643,7 @@ describe('App-wide Agent admission', () => {
         }
       } finally {
         core.nativeForks.delete(owner.sourceSessionId)
+        forkOpSpy.mockRestore()
       }
       expect(agyCapacityLimit(core, agyPoolKey(path), 'foreground')).toBeUndefined()
       live.mockReturnValue(8).mockReturnValueOnce(7)

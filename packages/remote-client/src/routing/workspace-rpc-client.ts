@@ -183,6 +183,8 @@ import type {
 
 export interface WorkspaceRpcClient extends Pick<
   DesktopBridge,
+  | 'listSessionChangeSteps'
+  | 'readSessionLineOrigins'
   | 'listProjectDirectory'
   | 'readCodeTrail'
   | 'listCodeReviewDecisions'

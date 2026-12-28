@@ -416,9 +416,12 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       expect(env.peerWorkspaceChanges?.[0]?.files[0]?.path).toBe(
         independent ? undefined : 'src/peer.ts',
       )
-      expect(env.workspaceStateEvents?.[0]?.files[0]?.path).toBe(
-        independent ? undefined : 'src/undo.ts',
-      )
+      const firstWsEvt = env.workspaceStateEvents?.[0]
+      expect(
+        firstWsEvt && firstWsEvt.kind !== 'checkpoint_worktree_forked'
+          ? firstWsEvt.files[0]?.path
+          : undefined,
+      ).toBe(independent ? undefined : 'src/undo.ts')
     },
   )
 
@@ -510,7 +513,12 @@ describe('Read-only delegation resume via resumeDelegationId', () => {
       }
       const env = deliver()
       expect(env.peerWorkspaceChanges?.[0]?.files[0]?.path).toBe('src/peer.ts')
-      expect(env.workspaceStateEvents?.[0]?.files[0]?.path).toBe('src/undo.ts')
+      const firstWsEvt = env.workspaceStateEvents?.[0]
+      expect(
+        firstWsEvt && firstWsEvt.kind !== 'checkpoint_worktree_forked'
+          ? firstWsEvt.files[0]?.path
+          : undefined,
+      ).toBe('src/undo.ts')
       expect(env.handoffContext).toBeUndefined()
       expect(serializeAgentPromptEnvelope(env)).not.toContain('Private original question')
       const diagnostic = log.mock.calls.at(-1)![0]

@@ -1262,6 +1262,27 @@ export const enConversationCatalog = {
   'conversation.fork.heading': 'Fork conversation',
   'conversation.fork.description':
     'Copies conversation history up to this reply and shares current project files. Your original session stays unchanged.',
+  'conversation.fork.description_worktree':
+    'Copies conversation history up to this reply and restores project code into a new isolated worktree. Your original session stays unchanged.',
+  'conversation.fork.workspace_legend': 'Workspace files for the forked session',
+  'conversation.fork.workspace_main_title': 'Main directory',
+  'conversation.fork.workspace_main_desc': 'Share current files in the main directory.',
+  'conversation.fork.workspace_worktree_title': 'Isolated worktree',
+  'conversation.fork.workspace_worktree_desc':
+    'Restore project code up to this reply without affecting main directory changes.',
+  'conversation.fork.workspace_reason_no_code_changes':
+    'This reply has no recorded code changes to restore.',
+  'conversation.fork.workspace_reason_snapshot_expired':
+    'The earlier code snapshot for this reply has been cleaned up.',
+  'conversation.fork.workspace_reason_snapshot_incomplete':
+    'The code snapshot for this reply is incomplete.',
+  'conversation.fork.workspace_reason_non_git': 'Requires a Git repository project.',
+  'conversation.fork.workspace_reason_source_in_worktree':
+    'This session already runs in an isolated worktree.',
+  'conversation.fork.workspace_reason_base_commit_unavailable':
+    'The base Git commit for this snapshot is no longer available.',
+  'conversation.fork.workspace_active_notice':
+    '{count} isolated worktrees are currently active in this project. Archive finished branches when done to save disk space.',
   'conversation.fork.checking_history': 'Checking agent history…',
   'conversation.fork.native_model': 'Native model',
   'conversation.fork.native_effort': 'Native effort',

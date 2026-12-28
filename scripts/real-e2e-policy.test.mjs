@@ -81,7 +81,7 @@ await test('actual Playwright discovery is completely classified and core select
       .toSorted(compare),
   )
   assert.equal(core.size, 4)
-  assert.equal(listed.size - core.size, 13)
+  assert.equal(listed.size - core.size, 14)
   assert.deepEqual(
     realCases.filter((item) => item.tier === 'core').map((item) => item.title),
     [
@@ -105,7 +105,7 @@ await test('core success reports every deferred case without claiming a complete
     notRun: 0,
     notApplicable: 0,
   })
-  assert.equal(report.tiers.extended.notRun + report.tiers.extended.notApplicable, 13)
+  assert.equal(report.tiers.extended.notRun + report.tiers.extended.notApplicable, 14)
   assert(
     report.cases
       .filter((item) => item.tier === 'extended')
@@ -210,13 +210,13 @@ await test('all default real core and extended cases are required on both macOS 
     const fullRequiredDefault = realCases.filter((item) =>
       realCaseRequired({ ...item, project: 'real' }, 'full', platform, {}),
     )
-    assert.equal(fullRequiredDefault.length, 12)
+    assert.equal(fullRequiredDefault.length, 13)
     const fullRequiredWithAgy = realCases.filter((item) =>
       realCaseRequired({ ...item, project: 'real' }, 'full', platform, {
         [AGY_COLLAB_OPT_IN]: '1',
       }),
     )
-    assert.equal(fullRequiredWithAgy.length, 17)
+    assert.equal(fullRequiredWithAgy.length, 18)
   }
 })
 
@@ -295,7 +295,7 @@ await test('the reporting entry still lists all cases and fails when CI identity
       (error) => error.status === 1,
     )
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json'), 'utf8'))
-    assert.equal(report.cases.length, 17)
+    assert.equal(report.cases.length, 18)
     assert.equal(report.gatePassed, false)
     assert(report.issues.includes('missing-or-invalid-ci-code-identity'))
   } finally {
@@ -327,7 +327,7 @@ await test('the actual CI reporting entry preserves exact source and run metadat
       },
     )
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json'), 'utf8'))
-    assert.equal(report.cases.length, 17)
+    assert.equal(report.cases.length, 18)
     assert.equal(report.gatePassed, true)
     assert.deepEqual(report.identity, reportIdentity)
     assert.equal(JSON.stringify(report).includes(privateCanary), false)
@@ -374,7 +374,7 @@ await test('CI report entry rejects local or null metadata while preserving ever
     const report = JSON.parse(await readFile(join(directory, 'real-summary.json')))
     assert.equal(report.gatePassed, false)
     assert.equal(report.identity, null)
-    assert.equal(report.cases.length, 17)
+    assert.equal(report.cases.length, 18)
     assert(report.issues.includes('missing-or-invalid-ci-code-identity'))
   }
 })

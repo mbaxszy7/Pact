@@ -348,6 +348,7 @@ export interface WorkspaceViewProps {
         report?: MessageCommentAnchor['report']
       }
     | undefined
+  onJumpToMessage?: ((messageId: string) => void) | undefined
   onStopRun: ConversationFlow['stop']
   onStopSpecialistRun?: ((runId: string) => Promise<boolean>) | undefined
   onOpenSetup?: (() => void) | undefined
@@ -1555,6 +1556,7 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
         canShowUncommitted={canShowUncommittedChanges}
         sessionDiffRefreshToken={wholeSessionRefreshKey}
         onRequestRevertAll={!isSideChatPreview ? handleRequestRevertAll : undefined}
+        onJumpToMessage={!isSideChatPreview ? props.onJumpToMessage : undefined}
         onNotice={props.onNotice}
         worktreeDelivery={
           !isSideChatPreview && activeWorktreeSession

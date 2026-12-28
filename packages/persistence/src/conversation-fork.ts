@@ -21,6 +21,8 @@ import { createHash, randomUUID } from 'node:crypto'
 
 import {
   LEAD_ROLE_ID,
+  WORKSPACE_STATE_SYNC_MAX_BYTES,
+  workspaceStateSyncEventSchema,
   projectAssistantDisplayText,
   collaborationTaskSchema,
   defaultLeadPermissionMode,
@@ -50,6 +52,10 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { appendAgentEvent } from './agent-event-journal.js'
+import {
+  assertForkBoundaryMatchesAgent,
+  assertForkWitnessMatchesAgent,
+} from './conversation-fork-witness.js'
 import { hasCompletedRunOutput } from './conversation-output-snapshots.js'
 import { refreshNativeSessionMetadata } from './native-presence-metadata.js'
 import {
@@ -91,84 +97,9 @@ const MAX_ENTITIES = 10_000
 const MAX_BYTES = 8 * 1024 * 1024
 type RunRow = typeof agentRuns.$inferSelect
 
-function assertForkBoundaryMatchesAgent(
-  agentId: RuntimeAgentId,
-  boundary: AgentNativeForkBoundary,
-): void {
-  if (agentId === 'agy') {
-    if (
-      boundary.provider !== 'agy' ||
-      !boundary.agyCut ||
-      boundary.agyCut.executionId !== boundary.nativeCutId
-    ) {
-      throw new Error(
-        'Antigravity Fork boundaries require provider "agy" and matching agyCut execution metadata.',
-      )
-    }
-    return
-  }
-  if (
-    (boundary.provider !== undefined && boundary.provider !== agentId) ||
-    boundary.agyCut !== undefined
-  ) {
-    throw new Error(`The native Fork boundary provider does not match ${agentId}.`)
-  }
-}
-
-function assertForkWitnessMatchesAgent(
-  agentId: RuntimeAgentId,
-  source: AgentNativeForkBoundary,
-  witness: AgentNativeForkWitness,
-  expectedCandidateId: string | null,
-  requireInitialized = false,
-): void {
-  assertForkBoundaryMatchesAgent(agentId, source)
-  if (
-    witness.nativeSessionId !== expectedCandidateId ||
-    witness.sourceNativeSessionId !== source.nativeSessionId ||
-    witness.sourceCutId !== source.nativeCutId ||
-    witness.sourcePrefixHash !== source.prefixHash ||
-    witness.candidatePrefixHash !== source.prefixHash
-  ) {
-    throw new Error('The native witness does not belong to this source cutoff.')
-  }
-  if (requireInitialized && !witness.initializedAt) {
-    throw new Error(
-      'Native fork identity, cutoff, initialization or settlement has not been confirmed.',
-    )
-  }
-  if (agentId === 'agy') {
-    if (
-      witness.provider !== 'agy' ||
-      !witness.agyCut ||
-      !source.agyCut ||
-      witness.agyCut.executionId !== source.nativeCutId ||
-      witness.agyCut.cutStepIdx !== source.agyCut.cutStepIdx ||
-      witness.cutStepIdx !== witness.agyCut.cutStepIdx ||
-      witness.sourceTrajectoryId !== source.agyCut.trajectoryId ||
-      !witness.candidateTrajectoryId ||
-      (requireInitialized &&
-        (!witness.initializedPrefixHash ||
-          (witness.initializedPrefixRecords !== undefined &&
-            witness.candidatePrefixRecords !== undefined &&
-            witness.initializedPrefixRecords !== witness.candidatePrefixRecords)))
-    ) {
-      throw new Error(
-        'The Antigravity Fork witness does not match its provider, trajectory, prefix hash, or initialization metadata.',
-      )
-    }
-    return
-  }
-  if (
-    (witness.provider !== undefined && witness.provider !== agentId) ||
-    witness.agyCut !== undefined
-  ) {
-    throw new Error(`The native Fork witness provider does not match ${agentId}.`)
-  }
-}
-
 export interface ForkSelection {
-  prepared: SessionForkPrepared
+  selectedRunId: string | null
+  prepared: Omit<SessionForkPrepared, 'worktreeFork'>
   leadAgentId: RuntimeAgentId
   runs: Partial<Record<RuntimeAgentId, RunRow>>
 }
@@ -421,6 +352,7 @@ export function selectForkSource(
       .digest('hex')
     return {
       leadAgentId,
+      selectedRunId: selected.runId,
       runs,
       prepared: {
         sourceSessionId,
@@ -684,6 +616,24 @@ export interface ForkCommitRestoreReceipt {
   protectiveCheckpointId: string | null
 }
 
+export type ForkCommitOptions =
+  | { mode: 'main' }
+  | {
+      mode: 'restore'
+      excludeJournalSequence?: number | undefined
+      restoreReceipt?: ForkCommitRestoreReceipt | undefined
+    }
+  | {
+      mode: 'worktree'
+      sessionId: string
+      workspaceGeneration: number
+      checkpointId: string
+      sourceWorkspaceRoot: string
+      targetWorkspaceRoot: string
+      branchName: string
+      afterCommitInTx: (sessionId: string) => void
+    }
+
 /** Commit Pact identity, independent frozen facts, consent and both intents before any native write. */
 export function commitFork(
   database: PactDrizzleDatabase,
@@ -692,11 +642,11 @@ export function commitFork(
   boundaries: Partial<Record<RuntimeAgentId, AgentNativeForkBoundary>>,
   fullConsent: RuntimeAgentId[],
   authorizationForRun?: (runId: string) => CollaborationTurnAuthorization | undefined,
-  options?: {
-    excludeJournalSequence?: number | undefined
-    restoreReceipt?: ForkCommitRestoreReceipt | undefined
-  },
+  options: ForkCommitOptions = { mode: 'main' },
 ): SessionForkOperation {
+  const worktree = options.mode === 'worktree' ? options : undefined
+  const restore = options.mode === 'restore' ? options : undefined
+  const workspaceMode = worktree ? 'worktree' : 'main'
   const prior = database
     .select()
     .from(sessionForkOperations)
@@ -708,6 +658,11 @@ export function commitFork(
       prior.sourceMessageId !== selection.prepared.messageId
     )
       throw new Error('This fork operation already belongs to a different message.')
+    if (
+      prior.workspaceMode !== workspaceMode ||
+      (worktree && prior.sessionId !== worktree.sessionId)
+    )
+      throw new Error('This fork operation already belongs to another Session.')
     return readFork(database, prior.sessionId)!
   }
   return database.transaction(() => {
@@ -759,7 +714,7 @@ export function commitFork(
         prepared.messageId,
         prepared.settings,
         prepared.settingsRevision,
-        options,
+        restore,
       ).prepared.sourceRevision !== prepared.sourceRevision
     )
       throw new Error('Source history changed. Review the fork confirmation again.')
@@ -771,7 +726,12 @@ export function commitFork(
       )
     const parsedBoundary = nativeForkBoundarySchema.parse(boundaries[leadAgentId])
     assertForkBoundaryMatchesAgent(leadAgentId, parsedBoundary)
-    const sessionId = randomUUID()
+    if (
+      worktree &&
+      (source.worktreeId || worktree.workspaceGeneration !== source.workspaceGeneration + 1)
+    )
+      throw new Error('The source workspace changed during fork preparation.')
+    const sessionId = worktree ? worktree.sessionId : randomUUID()
     const now = new Date().toISOString()
     let entities = 0,
       bytes = 0
@@ -1485,11 +1445,14 @@ export function commitFork(
         'A historical Run settings revision is unavailable. No incomplete fork was created.',
       )
     // One transaction owns all bounded source copies; any unavailable reference rolls back the Fork.
+    const nextWorkspaceGeneration = worktree
+      ? worktree.workspaceGeneration
+      : source.workspaceGeneration
     database
       .insert(sessions)
       .values({
         id: sessionId,
-        workspaceGeneration: source.workspaceGeneration,
+        workspaceGeneration: nextWorkspaceGeneration,
         projectId: source.projectId,
         title: `${source.title.slice(0, 200)} (fork)`,
         titleSource: 'local',
@@ -1872,6 +1835,11 @@ export function commitFork(
     database
       .insert(sessionForkOperations)
       .values({
+        workspaceMode,
+        workspaceGeneration: nextWorkspaceGeneration,
+        sourceWorkspaceRoot: worktree?.sourceWorkspaceRoot ?? null,
+        targetWorkspaceRoot: worktree?.targetWorkspaceRoot ?? null,
+        checkpointId: worktree?.checkpointId ?? null,
         id: operationId,
         sessionId,
         sourceSessionId: source.id,
@@ -1905,15 +1873,35 @@ export function commitFork(
         sourceSequence: prepared.sequence,
         sourceRevision: prepared.sourceRevision,
         fullConsent,
-        ...(options?.restoreReceipt ? { restoreReceipt: options.restoreReceipt } : {}),
+        ...(restore?.restoreReceipt ? { restoreReceipt: restore.restoreReceipt } : {}),
       }),
       createdAt: now,
     })
+    if (worktree) {
+      const { checkpointId, sourceWorkspaceRoot, targetWorkspaceRoot, branchName } = worktree
+      const transition = { checkpointId, sourceWorkspaceRoot, targetWorkspaceRoot, branchName }
+      const sequence = appendAgentEvent(database, {
+        sessionId,
+        runId: operationId,
+        eventType: 'workspace.checkpoint_worktree_forked',
+        payload: JSON.stringify({ ...transition, workspaceGeneration: nextWorkspaceGeneration }),
+        createdAt: now,
+      })
+      const event = workspaceStateSyncEventSchema.parse({
+        ...transition,
+        sequence,
+        createdAt: now,
+        kind: 'checkpoint_worktree_forked',
+      })
+      if (Buffer.byteLength(JSON.stringify([event])) > WORKSPACE_STATE_SYNC_MAX_BYTES)
+        throw new Error('The worktree transition exceeds the workspace sync budget.')
+    }
     database
       .update(sessionCatalogRevisions)
       .set({ revision: sql`${sessionCatalogRevisions.revision} + 1` })
       .where(eq(sessionCatalogRevisions.id, 1))
       .run()
+    worktree?.afterCommitInTx(sessionId)
     refreshNativeSessionMetadata(database, sessionId)
     return readFork(database, sessionId)!
   })

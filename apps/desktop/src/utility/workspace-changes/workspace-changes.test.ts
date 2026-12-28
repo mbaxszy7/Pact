@@ -223,7 +223,9 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
       unavailableReason: NON_GIT_UNAVAILABLE_REASON,
       checkpoints: [],
     })
-    expect(await f.module.readSessionDiff({ sessionId: f.sessionId })).toMatchObject({
+    expect(
+      await f.module.readSessionDiff({ sessionId: f.sessionId, target: 'latest_checkpoint' }),
+    ).toMatchObject({
       sessionId: f.sessionId,
       baselineCheckpointId: null,
       fileCount: 0,
@@ -399,7 +401,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     await f.module.finish(r2.run.id)
 
     // Cumulative Session Diff shows all 4 changes from task_baseline -> latest_checkpoint
-    const cumDiff = await f.module.readSessionDiff({ sessionId: f.sessionId })
+    const cumDiff = await f.module.readSessionDiff({
+      sessionId: f.sessionId,
+      target: 'latest_checkpoint',
+    })
     expect(cumDiff.files.map((file) => file.path)).toEqual([
       'README.md',
       'a.ts',
@@ -408,6 +413,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     ])
     const cumDiffFile = await f.module.readSessionDiffFile({
       sessionId: f.sessionId,
+      target: 'latest_checkpoint',
       path: 'README.md',
       side: 'before',
     })
@@ -910,6 +916,7 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     await f.module.finish(rRename.run.id)
     const beforeRenamed = await f.module.readSessionDiffFile({
       sessionId: f.sessionId,
+      target: 'latest_checkpoint',
       path: 'moved.ts',
       side: 'before',
     })
@@ -953,7 +960,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     await writeFile(join(f.projectRoot, '\uFF21.txt'), 'fullwidth-A\n')
     await writeFile(join(f.projectRoot, '\u{1F600}.txt'), 'emoji\n')
     await f.module.finish(rUtf8.run.id)
-    const utf8Diff = await f.module.readSessionDiff({ sessionId: f.sessionId })
+    const utf8Diff = await f.module.readSessionDiff({
+      sessionId: f.sessionId,
+      target: 'latest_checkpoint',
+    })
     const ffIdx = utf8Diff.files.findIndex((file) => file.path === '\uFF21.txt')
     const emojiIdx = utf8Diff.files.findIndex((file) => file.path === '\u{1F600}.txt')
     expect(ffIdx).toBeGreaterThanOrEqual(0)
@@ -1261,7 +1271,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     }).run
     expect(await f.module.start(bigRun, new AbortController().signal)).toBeUndefined()
     expect(await f.module.finish(bigRun.id)).toBeUndefined()
-    const sameCpDiff = await f.module.readSessionDiff({ sessionId: sBigId })
+    const sameCpDiff = await f.module.readSessionDiff({
+      sessionId: sBigId,
+      target: 'latest_checkpoint',
+    })
     expect(sameCpDiff.fileCount).toBe(0)
     expect(sameCpDiff.files).toEqual([])
     await rm(hugeFile)
@@ -1619,7 +1632,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     }
     // Advisory A1: delete prev's preCheckpointId hidden ref externally and hand off with zero edits -> must restage a fresh valid ref!
     const currentSet = f.db.workspaceChangesRepository.find(prev.id)!
-    const prevCp = f.db.workspaceChangesRepository.findCheckpoint(currentSet.preCheckpointId!)!
+    const prevCp = f.db.workspaceChangesRepository.findCheckpoint(
+      f.sessionId,
+      currentSet.preCheckpointId!,
+    )!
     git(f.projectRoot, ['update-ref', '-d', prevCp.refName])
     f.db.conversationRepository.applyEvent(f.sessionId, prev.id, {
       type: 'turn.started',
@@ -1656,7 +1672,10 @@ describe('WorkspaceChanges (Hidden Git Ref Session Checkpoints)', () => {
     })
     const finalSet = f.db.workspaceChangesRepository.find(finalRun.id)!
     expect(finalSet.preCheckpointId).not.toBe(prevCp.id)
-    const restagedCp = f.db.workspaceChangesRepository.findCheckpoint(finalSet.preCheckpointId!)!
+    const restagedCp = f.db.workspaceChangesRepository.findCheckpoint(
+      f.sessionId,
+      finalSet.preCheckpointId!,
+    )!
     expect(
       execFileSync('git', ['rev-parse', '--verify', restagedCp.refName], {
         cwd: f.projectRoot,

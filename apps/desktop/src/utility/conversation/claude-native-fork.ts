@@ -2,7 +2,7 @@ import type { SessionStore, SessionStoreEntry } from '@anthropic-ai/claude-agent
 
 import { createHash } from 'node:crypto'
 import { constants, type BigIntStats } from 'node:fs'
-import { lstat, open, realpath } from 'node:fs/promises'
+import { lstat, mkdir, open, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 
@@ -51,7 +51,15 @@ export type ClaudeNativeForkResult =
   | NativeSeedVerificationResult
   | NativeSessionExistenceResult
 
-function nativeEntry(value: RecordValue): SessionStoreEntry {
+const UNSUPPORTED_FORK_CONTEXT =
+  'The Native Fork candidate contains an additional turn or unsupported context change after its frozen cutoff.'
+
+function decodeClaudeEntry(value: RecordValue, nativeSessionId: string): SessionStoreEntry {
+  // Only verified bookkeeping may carry opaque IDs instead of chain UUIDs.
+  if (value.type === 'tools-used' || value.type === 'api-request-route') {
+    if (!isClaudeResumeMetadata(value, nativeSessionId)) throw new Error(UNSUPPORTED_FORK_CONTEXT)
+    return { ...value }
+  }
   if (
     typeof value.type !== 'string' ||
     (value.uuid != null && (typeof value.uuid !== 'string' || !UUID_PATTERN.test(value.uuid))) ||
@@ -116,23 +124,61 @@ function isClaudeCostState(entry: RecordValue, nativeSessionId: string): boolean
   return true
 }
 
-function isClaudeApiRequestRoute(entry: RecordValue, nativeSessionId: string): boolean {
+function isMetadataString(value: unknown, limit: number): boolean {
   return (
-    entry.type === 'api-request-route' &&
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= limit &&
+    !/[\p{Cc}\p{Cf}]/u.test(value)
+  )
+}
+
+function hasResumeMetadataShape(
+  entry: RecordValue,
+  nativeSessionId: string,
+  ...fields: string[]
+): boolean {
+  return (
     entry.sessionId === nativeSessionId &&
-    Object.keys(entry).length === 4 &&
-    ['type', 'sessionId', 'provider', 'credential'].every((key) => Object.hasOwn(entry, key)) &&
-    [entry.provider, entry.credential].every(
-      (value) =>
-        typeof value === 'string' &&
-        value.length > 0 &&
-        value.length <= 128 &&
-        // oxlint-disable-next-line eslint/no-control-regex -- Reject ASCII controls in route metadata.
-        !/[\x00-\x1f\x7f]/u.test(value),
+    Object.keys(entry).every(
+      (key) =>
+        key === 'type' ||
+        key === 'sessionId' ||
+        fields.includes(key) ||
+        ((key === 'uuid' || key === 'timestamp') && isMetadataString(entry[key], 128)),
     )
   )
 }
 
+function isClaudeToolsUsed(entry: RecordValue, nativeSessionId: string): boolean {
+  return (
+    entry.type === 'tools-used' &&
+    hasResumeMetadataShape(entry, nativeSessionId, 'tools') &&
+    Array.isArray(entry.tools) &&
+    entry.tools.length <= 256 &&
+    entry.tools.every((tool) => isMetadataString(tool, 256))
+  )
+}
+
+function isClaudeApiRequestRoute(entry: RecordValue, nativeSessionId: string): boolean {
+  return (
+    entry.type === 'api-request-route' &&
+    hasResumeMetadataShape(entry, nativeSessionId, 'provider', 'credential') &&
+    isMetadataString(entry.provider, 256) &&
+    Object.hasOwn(entry, 'credential') &&
+    typeof entry.credential === 'string' &&
+    (entry.credential === '' || isMetadataString(entry.credential, 256))
+  )
+}
+
+function isClaudeResumeMetadata(
+  entry: RecordValue,
+  nativeSessionId: string,
+): entry is SessionStoreEntry {
+  return (
+    isClaudeToolsUsed(entry, nativeSessionId) || isClaudeApiRequestRoute(entry, nativeSessionId)
+  )
+}
 function claudeRoot(): string {
   const configurationRoot = process.env['CLAUDE_CONFIG_DIR']?.trim() || join(homedir(), '.claude')
   if (!isAbsolute(configurationRoot))
@@ -347,6 +393,9 @@ export async function executeClaudeNativeFork(
   const { forkSession, getSessionMessages } = await import('@anthropic-ai/claude-agent-sdk')
   if (!UUID_PATTERN.test(input.nativeSessionId))
     throw new Error('Invalid Claude Native Session UUID.')
+  const sourceCwd = input.action === 'fork' ? input.sourceCwd : input.cwd
+  if (!sourceCwd || !isAbsolute(sourceCwd))
+    throw new Error('Claude Fork requires an absolute source workspace.')
   const root = claudeRoot()
   // SDK asks its store for the exact sanitized project key, including its portable long-path hash.
   let projectDirectory: string | undefined
@@ -465,13 +514,15 @@ export async function executeClaudeNativeFork(
         }
       }
       if (await absent()) {
+        if (!input.sourceCwd || !isAbsolute(input.sourceCwd))
+          throw new Error('The original Claude Fork workspace is unavailable.')
         // The same provider algorithm checks this exact original source cut in
         // memory only. No native write, resume, directory scan or guessed ID.
         await executeClaudeNativeFork(
           {
             provider: 'claude',
             action: 'read',
-            cwd: input.cwd,
+            cwd: input.sourceCwd,
             nativeSessionId: input.source.nativeSessionId,
             nativeTurnId: input.source.nativeTurnId,
             source: input.source,
@@ -527,7 +578,7 @@ export async function executeClaudeNativeFork(
       canonicalDirectory,
       directoryIdentity,
     }
-    return loaded.entries.map(nativeEntry)
+    return loaded.entries.map((entry) => decodeClaudeEntry(entry, input.nativeSessionId))
   }
   let sourceEntries: RecordValue[] = []
   const reading: SessionStore = {
@@ -542,7 +593,7 @@ export async function executeClaudeNativeFork(
   }
   // Use the SDK's own chain selection; system messages keep compact boundaries intact.
   const selectedMessages = await getSessionMessages(input.nativeSessionId, {
-    dir: input.cwd,
+    dir: sourceCwd,
     includeSystemMessages: true,
     sessionStore: reading,
   })
@@ -691,21 +742,19 @@ export async function executeClaudeNativeFork(
         ['hook_success', 'hook_additional_context', 'hook_stderr', 'hook_blocking_error'].includes(
           String(entry.attachment.type),
         )
-      // Current Claude records standalone cost accounting after the frozen cutoff.
-      // Validated accounting is not a conversation turn on any platform.
+      // Empty-input resume can re-append bookkeeping after the frozen cutoff.
       const costState = type === 'cost-state' && isClaudeCostState(entry, input.nativeSessionId)
-      const apiRequestRoute = isClaudeApiRequestRoute(entry, input.nativeSessionId)
       if (
-        !harmlessMetadata &&
-        !hookSystem &&
-        !hookProgress &&
-        !hookAttachment &&
-        !costState &&
-        !apiRequestRoute
+        (entry.sessionId !== undefined && entry.sessionId !== input.nativeSessionId) ||
+        entry.compactMetadata !== undefined ||
+        (!harmlessMetadata &&
+          !hookSystem &&
+          !hookProgress &&
+          !hookAttachment &&
+          !costState &&
+          !isClaudeResumeMetadata(entry, input.nativeSessionId))
       )
-        throw new Error(
-          'The Native Fork candidate contains an additional turn or unsupported context change after its frozen cutoff.',
-        )
+        throw new Error(UNSUPPORTED_FORK_CONTEXT)
     }
     const prefix = normalizeClaudeForkEntries(
       sourceEntries.slice(0, end),
@@ -1432,26 +1481,57 @@ export async function executeClaudeNativeFork(
   )?.uuid
   if (typeof cut !== 'string') throw new Error('No complete Claude native chain cutoff.')
   const frozen = sourceEntries.slice(0, sourceEntries.findIndex((entry) => entry.uuid === cut) + 1)
-  const boundStore = sourceStore
-  const boundProjectDirectory = projectDirectory
+  const source = sourceStore
+  // The SDK supplies the destination project key for both callbacks. Serve only the
+  // already verified source cut to load, and pin that destination for publication.
+  let targetKey: string | undefined
   let result: NativeForkFileResult | undefined
   const store: SessionStore = {
     load: async (key) => {
       if (
         key.subpath ||
-        key.projectKey !== boundStore.projectKey ||
-        key.sessionId !== input.nativeSessionId
+        key.sessionId !== input.nativeSessionId ||
+        !/^[a-z0-9-]+$/iu.test(key.projectKey) ||
+        (targetKey !== undefined && key.projectKey !== targetKey) ||
+        (sourceCwd === input.cwd) !== (key.projectKey === source.projectKey)
       )
         throw new Error('The SDK selected another native Session store.')
-      return frozen.map(nativeEntry)
+      targetKey = key.projectKey
+      return frozen.map((entry) => decodeClaudeEntry(entry, input.nativeSessionId))
     },
     append: async (key, entries) => {
       if (
         key.subpath ||
-        key.projectKey !== boundStore.projectKey ||
-        !UUID_PATTERN.test(key.sessionId)
+        key.projectKey !== targetKey ||
+        key.sessionId === input.nativeSessionId ||
+        !UUID_PATTERN.test(key.sessionId) ||
+        result
       )
         throw new Error('Invalid native Fork candidate.')
+      const boundProjectDirectory = join(root, key.projectKey)
+      let boundStore = source
+      if (key.projectKey !== source.projectKey) {
+        if ((await realpath(root)) !== source.canonicalRoot)
+          throw new Error('The effective Claude native storage root changed.')
+        const canonicalDirectory = join(source.canonicalRoot, key.projectKey)
+        await mkdir(canonicalDirectory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'EEXIST') throw error
+        })
+        const directoryIdentity = await lstat(canonicalDirectory, { bigint: true })
+        if (
+          !directoryIdentity.isDirectory() ||
+          directoryIdentity.isSymbolicLink() ||
+          (directoryIdentity.dev === source.directoryIdentity.dev &&
+            directoryIdentity.ino === source.directoryIdentity.ino)
+        )
+          throw new Error('The destination native Fork store is not a distinct directory.')
+        boundStore = {
+          projectKey: key.projectKey,
+          canonicalRoot: source.canonicalRoot,
+          canonicalDirectory,
+          directoryIdentity,
+        }
+      }
       const values: RecordValue[] = entries
       const canonicalRootNow = await realpath(root)
       const directory = await realpath(boundProjectDirectory)

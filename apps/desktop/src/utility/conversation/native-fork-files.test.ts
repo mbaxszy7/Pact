@@ -503,7 +503,15 @@ async function claudeAccountingFixture() {
     deliveryCursor: 1,
   }
   const candidate = await files.execute(
-    { provider: 'claude', action: 'fork', cwd: directory, nativeSessionId, nativeTurnId, source },
+    {
+      provider: 'claude',
+      action: 'fork',
+      cwd: directory,
+      sourceCwd: directory,
+      nativeSessionId,
+      nativeTurnId,
+      source,
+    },
     signal,
     async () => {},
   )
@@ -645,6 +653,60 @@ it('Claude Fork accepts validated api-request-route metadata and rejects tampere
       )
     }
     expect(workerLocation.live).toBe(0)
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+it('Claude Fork accepts validated tools-used and api-request-route metadata after cutoff and rejects foreign or malformed records', async () => {
+  try {
+    const valid = await claudeAccountingFixture()
+    await appendFile(
+      valid.candidate.nativePath!,
+      [
+        JSON.stringify({
+          type: 'tools-used',
+          tools: ['Read', 'Edit'],
+          sessionId: valid.candidate.nativeSessionId,
+        }),
+        JSON.stringify({
+          type: 'api-request-route',
+          provider: 'firstParty',
+          credential: 'oauth',
+          sessionId: valid.candidate.nativeSessionId,
+        }),
+      ].join('\n') + '\n',
+    )
+    const checked = await files.execute(valid.inspect, valid.signal)
+    expect(checked.prefixHash).toBe(valid.candidate.prefixHash)
+
+    const foreign = await claudeAccountingFixture()
+    await appendFile(
+      foreign.candidate.nativePath!,
+      JSON.stringify({
+        type: 'tools-used',
+        tools: ['Edit'],
+        sessionId: randomUUID(),
+      }) + '\n',
+    )
+    await expect(files.execute(foreign.inspect, foreign.signal)).rejects.toThrow(
+      'additional turn or unsupported context change',
+    )
+
+    const malformed = await claudeAccountingFixture()
+    await appendFile(
+      malformed.candidate.nativePath!,
+      JSON.stringify({
+        type: 'api-request-route',
+        provider: 'firstParty',
+        credential: 'oauth',
+        sessionId: malformed.candidate.nativeSessionId,
+        message: { role: 'user', content: 'injected' },
+      }) + '\n',
+    )
+    await expect(files.execute(malformed.inspect, malformed.signal)).rejects.toThrow(
+      'additional turn or unsupported context change',
+    )
   } finally {
     vi.unstubAllEnvs()
   }
@@ -4001,5 +4063,243 @@ it('recovers interrupted Claude Fork deterministic staging link (nlink === 2 -> 
     expect(await readFile(unrelatedAtStagePath, 'utf8')).toBe('unrelated-staging-occupant')
   } finally {
     vi.unstubAllEnvs()
+  }
+})
+
+it('forks Claude native transcript across distinct sourceCwd and targetWorktreeCwd via dual-store routing without mutating entry.cwd (M2 R11)', async () => {
+  const root = join(directory, randomUUID())
+  const profile = join(root, 'claude-profile')
+  const sourceDir = join(root, 'main-repo')
+  const worktreeDir = join(root, 'wt-fork')
+  await mkdir(sourceDir, { recursive: true })
+  await mkdir(worktreeDir, { recursive: true })
+  const canonicalSource = await realpath(sourceDir)
+  const canonicalWorktree = await realpath(worktreeDir)
+  const sourceKey = canonicalSource.replace(/[^a-z0-9]/giu, '-')
+  const targetKey = canonicalWorktree.replace(/[^a-z0-9]/giu, '-')
+  expect(sourceKey).not.toBe(targetKey)
+  const sourceProjectDir = join(profile, 'projects', sourceKey)
+  await mkdir(sourceProjectDir, { recursive: true })
+
+  const sourceSid = randomUUID()
+  const turn1Id = randomUUID()
+  const answer1Id = randomUUID()
+  const turn2Id = randomUUID()
+  const answer2Id = randomUUID()
+  const transcript =
+    [
+      {
+        type: 'user',
+        uuid: turn1Id,
+        parentUuid: null,
+        message: { role: 'user', content: 'Remember token ALPHA' },
+      },
+      {
+        type: 'assistant',
+        uuid: answer1Id,
+        parentUuid: turn1Id,
+        message: {
+          id: 'msg-alpha',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Acknowledged ALPHA' }],
+        },
+      },
+      {
+        type: 'user',
+        uuid: turn2Id,
+        parentUuid: answer1Id,
+        message: { role: 'user', content: 'Future token BETA must not leak' },
+      },
+      {
+        type: 'assistant',
+        uuid: answer2Id,
+        parentUuid: turn2Id,
+        message: {
+          id: 'msg-beta',
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Future reply BETA' }],
+        },
+      },
+    ]
+      .map((row) =>
+        JSON.stringify({
+          ...row,
+          sessionId: sourceSid,
+          cwd: canonicalSource,
+          timestamp: new Date().toISOString(),
+        }),
+      )
+      .join('\n') + '\n'
+  await writeFile(join(sourceProjectDir, `${sourceSid}.jsonl`), transcript)
+
+  vi.stubEnv('CLAUDE_CONFIG_DIR', profile)
+  try {
+    const signal = new AbortController().signal
+    const prepared = await files.execute(
+      {
+        provider: 'claude',
+        action: 'prepare',
+        cwd: canonicalSource,
+        nativeSessionId: sourceSid,
+        nativeTurnId: turn1Id,
+        responseHash: hash('Acknowledged ALPHA'),
+      },
+      signal,
+    )
+    const sourceBoundary = {
+      nativeSessionId: sourceSid,
+      nativeTurnId: turn1Id,
+      nativeCutId: prepared.nativeCutId,
+      bindingGeneration: 1,
+      throughSequence: 2,
+      deliveryCursor: 0,
+      prefixHash: prepared.prefixHash,
+      prefixRecords: prepared.prefixRecords,
+      prefixBytes: prepared.prefixBytes,
+    }
+    const forked = await files.execute(
+      {
+        provider: 'claude',
+        action: 'fork',
+        cwd: canonicalWorktree,
+        sourceCwd: canonicalSource,
+        nativeSessionId: sourceSid,
+        nativeTurnId: turn1Id,
+        source: sourceBoundary,
+      },
+      signal,
+      async () => {},
+    )
+    expect(forked.nativeSessionId).not.toBe(sourceSid)
+    expect(forked.prefixHash).toBe(prepared.prefixHash)
+
+    // Published under targetWorktreeCwd project key, never leaking BETA, preserving original entry.cwd bytes!
+    const targetFile = join(profile, 'projects', targetKey, `${forked.nativeSessionId}.jsonl`)
+    const publishedText = await readFile(targetFile, 'utf8')
+    expect(publishedText).toContain('Acknowledged ALPHA')
+    expect(publishedText).not.toContain('BETA')
+    expect(publishedText).toContain(canonicalSource)
+
+    // Cold inspect at worktreeDir with sourceCwd verifies witness hash parity!
+    const inspected = await files.execute(
+      {
+        provider: 'claude',
+        action: 'inspect',
+        cwd: canonicalWorktree,
+        sourceCwd: canonicalSource,
+        nativeSessionId: forked.nativeSessionId,
+        nativeTurnId: turn1Id,
+        source: sourceBoundary,
+        witness: {
+          version: 'pact-native-fork-v1',
+          nativeSessionId: forked.nativeSessionId,
+          sourceNativeSessionId: sourceSid,
+          sourceCutId: sourceBoundary.nativeCutId,
+          sourcePrefixHash: prepared.prefixHash,
+          candidatePrefixHash: forked.prefixHash,
+          candidatePrefixRecords: forked.rawRecords,
+          idMap: forked.idMap,
+          model: null,
+          effort: null,
+          permissionMode: 'native',
+        },
+      },
+      signal,
+    )
+    expect(inspected.prefixHash).toBe(prepared.prefixHash)
+  } finally {
+    vi.unstubAllEnvs()
+  }
+})
+
+it('Claude prepare and read-answer accept opaque metadata records (tools-used, api-request-route) with non-UUID ids', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pact-claude-opaque-meta-'))
+  try {
+    const projectDir = join(root, 'repo')
+    const profile = join(root, 'claude')
+    await mkdir(projectDir, { recursive: true })
+    const canonicalProject = await realpath(projectDir)
+    const projectKey = canonicalProject.replace(/[^a-zA-Z0-9]/g, '-')
+    const storeDir = join(profile, 'projects', projectKey)
+    await mkdir(storeDir, { recursive: true })
+
+    const nativeSessionId = randomUUID()
+    const turnId = randomUUID()
+    const answerId = randomUUID()
+    const now = new Date().toISOString()
+    const transcript =
+      [
+        {
+          type: 'user',
+          uuid: turnId,
+          parentUuid: null,
+          sessionId: nativeSessionId,
+          cwd: canonicalProject,
+          timestamp: now,
+          message: { role: 'user', content: 'Say hello' },
+        },
+        {
+          type: 'tools-used',
+          uuid: 'opaque-tools-used-id',
+          sessionId: nativeSessionId,
+          timestamp: now,
+          tools: ['Read', 'Edit'],
+        },
+        {
+          type: 'api-request-route',
+          uuid: 'opaque-route-id',
+          sessionId: nativeSessionId,
+          timestamp: now,
+          provider: 'anthropic',
+          credential: '',
+        },
+        {
+          type: 'assistant',
+          uuid: answerId,
+          parentUuid: turnId,
+          sessionId: nativeSessionId,
+          cwd: canonicalProject,
+          timestamp: now,
+          message: {
+            id: 'msg-hello',
+            role: 'assistant',
+            content: [{ type: 'text', text: 'Hello from Claude' }],
+          },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join('\n') + '\n'
+    await writeFile(join(storeDir, `${nativeSessionId}.jsonl`), transcript)
+
+    vi.stubEnv('CLAUDE_CONFIG_DIR', profile)
+    try {
+      const signal = new AbortController().signal
+      const prepared = await files.execute(
+        {
+          provider: 'claude',
+          action: 'prepare',
+          cwd: canonicalProject,
+          nativeSessionId,
+          nativeTurnId: turnId,
+          responseHash: hash('Hello from Claude'),
+        },
+        signal,
+      )
+      expect(prepared.nativeCutId).toBe(answerId)
+
+      const answer = await files.readAnswer(
+        {
+          cwd: canonicalProject,
+          nativeSessionId,
+          nativeTurnId: turnId,
+        },
+        signal,
+      )
+      expect(answer.answer).toBe('Hello from Claude')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })

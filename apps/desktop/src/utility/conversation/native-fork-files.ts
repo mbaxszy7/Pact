@@ -132,6 +132,7 @@ function result(value: unknown): NativeForkFileResult {
 }
 
 export interface NativeForkFileInput {
+  readonly sourceCwd?: string | undefined
   provider: 'claude' | 'codex' | 'agy'
   action:
     | 'prepare'

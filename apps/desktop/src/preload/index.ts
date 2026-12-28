@@ -905,6 +905,8 @@ const bridge: DesktopBridge = {
   restoreSessionCheckpoint: (input) => invoke(IPC_CHANNELS.sessionCheckpointRestore, input),
   restoreAndForkSessionCheckpoint: (input) =>
     invoke(IPC_CHANNELS.sessionCheckpointRestoreAndFork, input),
+  readSessionLineOrigins: (input) => invoke(IPC_CHANNELS.sessionLineOriginsRead, input),
+  listSessionChangeSteps: (input) => invoke(IPC_CHANNELS.sessionChangeStepsList, input),
   readSessionDiff: (input) => invoke(IPC_CHANNELS.sessionDiffRead, input),
   readSessionDiffFile: (input) => invoke(IPC_CHANNELS.sessionDiffFileRead, input),
   readWorkingTreeDiff: (input) => invoke(IPC_CHANNELS.workingTreeDiffRead, input),

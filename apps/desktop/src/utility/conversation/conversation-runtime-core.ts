@@ -31,15 +31,9 @@ import type {
   SessionCheckpointRestoreResult,
   SessionCheckpointsList,
   SessionCheckpointsListInput,
-  SessionDiffFileReadInput,
-  SessionDiffPage,
-  SessionDiffReadInput,
   SessionNotificationEvent,
   SessionUsageGetInput,
   SessionUsageSnapshot,
-  WorkingTreeDiffFileReadInput,
-  WorkingTreeDiffPage,
-  WorkingTreeDiffReadInput,
   WorkspaceChangeFilePreview,
   WorkspaceChangeFileReadInput,
   WorkspaceChangesPage,
@@ -2000,53 +1994,6 @@ export class ConversationRuntimeCore {
         if (patch) this.publish(patch)
       }
       return { ok: true, value }
-    } catch (error) {
-      return this.sendFailure(error)
-    }
-  }
-
-  async readSessionDiff(input: SessionDiffReadInput): Promise<RpcResult<SessionDiffPage>> {
-    try {
-      if (!this.workspaceChanges) throw new Error('Session Diff is unavailable.')
-      return { ok: true, value: await this.workspaceChanges.readSessionDiff(input) }
-    } catch (error) {
-      return this.sendFailure(error)
-    }
-  }
-
-  async readSessionDiffFile(
-    input: SessionDiffFileReadInput,
-    options?: { readonly remoteRestricted?: boolean | undefined },
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    try {
-      if (!this.workspaceChanges) throw new Error('Session Diff is unavailable.')
-      return { ok: true, value: await this.workspaceChanges.readSessionDiffFile(input, options) }
-    } catch (error) {
-      return this.sendFailure(error)
-    }
-  }
-
-  async readWorkingTreeDiff(
-    input: WorkingTreeDiffReadInput,
-  ): Promise<RpcResult<WorkingTreeDiffPage>> {
-    try {
-      if (!this.workspaceChanges) throw new Error('Working tree diff is unavailable.')
-      return { ok: true, value: await this.workspaceChanges.readWorkingTreeDiff(input) }
-    } catch (error) {
-      return this.sendFailure(error)
-    }
-  }
-
-  async readWorkingTreeDiffFile(
-    input: WorkingTreeDiffFileReadInput,
-    options?: { readonly remoteRestricted?: boolean | undefined },
-  ): Promise<RpcResult<WorkspaceChangeFilePreview>> {
-    try {
-      if (!this.workspaceChanges) throw new Error('Working tree diff is unavailable.')
-      return {
-        ok: true,
-        value: await this.workspaceChanges.readWorkingTreeDiffFile(input, options),
-      }
     } catch (error) {
       return this.sendFailure(error)
     }

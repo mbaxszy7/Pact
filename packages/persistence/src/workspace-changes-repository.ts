@@ -3,21 +3,30 @@ import { randomUUID } from 'node:crypto'
 import { dirname, sep } from 'node:path'
 
 import {
+  SESSION_CHANGE_STEPS_PAGE_ITEMS,
   SESSION_CHECKPOINT_PAGE_ITEMS,
   SESSION_CHECKPOINT_PINNED_LIMIT,
   SESSION_CHECKPOINT_RETENTION,
+  SESSION_LINE_ORIGINS_MAX_CHECKPOINTS,
   WORKSPACE_CHANGE_FILES,
   WORKSPACE_CHANGE_PAGE_FILES,
   WORKSPACE_CHANGES_PAGE_BYTES,
   WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT,
   checkpointRefNameSchema,
   gitOidSchema,
+  sessionChangeStepsListInputSchema,
+  sessionChangeStepsPageSchema,
   sessionCheckpointSchema,
   workspaceChangeSetSchema,
   workspaceChangesPageSchema,
   workspaceChangesReadInputSchema,
   workspaceFileChangeSchema,
   type RuntimeAgentId,
+  type SessionChangeCheckpointState,
+  type SessionChangeStepCursor,
+  type SessionChangeStep,
+  type SessionChangeStepsListInput,
+  type SessionChangeStepsPage,
   type SessionCheckpoint,
   type SessionCheckpointKind,
   type WorkspaceChangeSet,
@@ -29,6 +38,7 @@ import {
 import type { PactDrizzleDatabase } from './drizzle-database.js'
 
 import { appendAgentEvent } from './agent-event-journal.js'
+import { truncateUtf16Safe } from './conversation-repository/helpers.js'
 import { workspaceGenerationFor } from './live-predicates.js'
 import {
   agentEventJournal,
@@ -283,6 +293,66 @@ const FORKED_SET_SQL = sql`EXISTS (SELECT 1 FROM ${agentRuns} r WHERE r.id=${wor
 
 type CheckpointRoot = { rootDevice: string; rootInode: string }
 
+type HistoricalStep = SessionChangeStep | (Omit<SessionChangeStep, 'state'> & { state: 'undone' })
+type ChangeStepRow = Omit<
+  HistoricalStep,
+  'promptSummary' | 'promptKind' | 'preCheckpointState' | 'postCheckpointState'
+> & {
+  rid: number
+  prompt_raw: string | null
+  terminal_attachments_json: string | null
+  conversation_attachments_json: string | null
+  has_images: number
+  alive_pre_cp_id: string | null
+  pre_cp_incomplete: number | null
+  alive_post_cp_id: string | null
+  post_cp_incomplete: number | null
+  post_sequence: number | null
+}
+
+function hasAttachments(json: string | null): boolean {
+  return json !== null && /^\s*\[\s*[^\s\]]/u.test(json)
+}
+
+function checkpointState(
+  aliveId: string | null,
+  incomplete: number | null,
+): SessionChangeCheckpointState {
+  return aliveId === null ? 'pruned' : incomplete ? 'incomplete' : 'available'
+}
+
+function toChangeStep({
+  rid: _rid,
+  prompt_raw,
+  terminal_attachments_json,
+  conversation_attachments_json,
+  has_images,
+  alive_pre_cp_id,
+  pre_cp_incomplete,
+  alive_post_cp_id,
+  post_cp_incomplete,
+  post_sequence: _sequence,
+  ...step
+}: ChangeStepRow): HistoricalStep {
+  const promptSummary = truncateUtf16Safe((prompt_raw ?? '').replace(/\s+/gu, ' ').trim(), 140)
+  const promptKind = promptSummary
+    ? 'text'
+    : has_images
+      ? 'image'
+      : hasAttachments(terminal_attachments_json)
+        ? 'terminal'
+        : hasAttachments(conversation_attachments_json)
+          ? 'conversation'
+          : 'empty'
+  return {
+    ...step,
+    promptSummary,
+    promptKind,
+    preCheckpointState: checkpointState(alive_pre_cp_id, pre_cp_incomplete),
+    postCheckpointState: checkpointState(alive_post_cp_id, post_cp_incomplete),
+  }
+}
+
 function currentCheckpoints(sessionId: string, root?: CheckpointRoot) {
   return and(
     eq(sessionCheckpoints.sessionId, sessionId),
@@ -387,13 +457,152 @@ export class WorkspaceChangesRepository {
     return { ...checkpoint, rootDevice, rootInode, skippedPaths, incomplete }
   }
 
-  findCheckpoint(id: string): SessionCheckpointRecord | undefined {
+  findCheckpoint(sessionId: string, checkpointId: string): SessionCheckpointRecord | undefined {
     const row = this.database
       .select()
       .from(sessionCheckpoints)
-      .where(eq(sessionCheckpoints.id, id))
+      .where(
+        and(eq(sessionCheckpoints.sessionId, sessionId), eq(sessionCheckpoints.id, checkpointId)),
+      )
       .get()
     return row ? WorkspaceChangesRepository.toCheckpointRecord(row) : undefined
+  }
+
+  private recentChangeSteps(
+    sessionId: string,
+    limit: number,
+    cursor?: SessionChangeStepCursor,
+    upToSequence?: number,
+  ): ChangeStepRow[] {
+    const session = this.database
+      .select({ generation: sessions.workspaceGeneration })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .get()
+    if (!session) return []
+
+    // The explicit upper bound lets SQLite seek into the generation index before the rowid tie-break.
+    const before = cursor
+      ? sql`AND created_at <= ${cursor.createdAt}
+            AND (created_at < ${cursor.createdAt} OR (created_at = ${cursor.createdAt} AND rowid < ${cursor.rowId}))`
+      : sql.empty()
+    // Seek from the closing round, retaining missing post checkpoints as stop markers.
+    let atCheckpoint = sql.empty()
+    if (upToSequence !== undefined) {
+      const cut = this.database.get<{
+        kind: string
+        createdAt: string
+        closedAt: string | null
+        rid: number | null
+      }>(sql`
+        SELECT cp.kind, cp.created_at AS createdAt, w.created_at AS closedAt, w.rowid AS rid
+        FROM session_checkpoints cp
+        LEFT JOIN workspace_change_sets w ON w.run_id=cp.run_id AND w.post_checkpoint_id=cp.id
+          AND w.session_id=cp.session_id AND w.workspace_generation=cp.workspace_generation
+        WHERE cp.session_id=${sessionId} AND cp.workspace_generation=${session.generation}
+          AND cp.sequence=${upToSequence}`)
+      if (!cut) return []
+      if (cut.kind === 'turn_settled') {
+        if (cut.rid === null || cut.closedAt === null) return []
+        atCheckpoint = sql`AND (created_at,rowid) <= (${cut.closedAt},${cut.rid})`
+      } else {
+        // A non-step checkpoint cannot order rounds tied on its timestamp.
+        atCheckpoint = sql`AND created_at < ${cut.createdAt}`
+      }
+    }
+    return this.database.all<ChangeStepRow>(sql`
+      WITH recent AS MATERIALIZED (
+        SELECT id, run_id, pre_checkpoint_id, post_checkpoint_id, file_count,
+               additions, deletions, state, created_at, finalized_at, rowid AS rid
+        FROM workspace_change_sets
+        WHERE session_id = ${sessionId} AND workspace_generation = ${session.generation}
+          ${upToSequence === undefined ? sql`AND state != 'undone'` : sql.empty()}
+          AND state != 'recording' AND file_count > 0
+          ${before}
+          ${atCheckpoint}
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT ${limit}
+      )
+      SELECT r.id AS changeSetId, r.run_id AS runId, r.pre_checkpoint_id AS preCheckpointId,
+             r.post_checkpoint_id AS postCheckpointId, r.file_count AS fileCount,
+             r.additions, r.deletions, r.state, r.created_at AS createdAt,
+             r.finalized_at AS finalizedAt, r.rid,
+             cm.id AS userMessageId, ar.agent_id AS agentId, ar.role_id AS roleId,
+             ar.role_slug AS roleSlug, ar.role_display_name AS roleDisplayName,
+             substr(cm.content, 1, 160) AS prompt_raw,
+             cm.terminal_attachments_json, cm.conversation_attachments_json,
+             EXISTS(SELECT 1 FROM conversation_message_images cmi WHERE cmi.message_id = cm.id LIMIT 1) AS has_images,
+             pre_cp.id AS alive_pre_cp_id, pre_cp.incomplete AS pre_cp_incomplete,
+             post_cp.id AS alive_post_cp_id, post_cp.incomplete AS post_cp_incomplete, post_cp.sequence AS post_sequence
+      FROM recent r
+      INNER JOIN agent_runs ar ON ar.id = r.run_id
+      LEFT JOIN conversation_messages cm ON cm.id = ar.user_message_id AND cm.session_id=ar.session_id AND cm.is_visible=1
+      LEFT JOIN session_checkpoints pre_cp ON pre_cp.id = r.pre_checkpoint_id
+      LEFT JOIN session_checkpoints post_cp ON post_cp.id = r.post_checkpoint_id
+      ORDER BY r.created_at DESC, r.rid DESC
+    `)
+  }
+
+  listFileOriginStepCandidates(
+    sessionId: string,
+    maxSteps = SESSION_LINE_ORIGINS_MAX_CHECKPOINTS,
+    upToSequence?: number,
+  ) {
+    const limit = Math.min(SESSION_LINE_ORIGINS_MAX_CHECKPOINTS, Math.trunc(maxSteps))
+    if (!(limit > 0)) return []
+    const steps: HistoricalStep[] = []
+    for (const row of this.recentChangeSteps(sessionId, limit, undefined, upToSequence)) {
+      if (
+        upToSequence !== undefined &&
+        row.post_sequence !== null &&
+        row.post_sequence > upToSequence
+      )
+        break
+      steps.push(toChangeStep(row))
+    }
+    if (!steps.length) return []
+    const files = this.database
+      .select({
+        changeSetId: workspaceFileChanges.changeSetId,
+        path: workspaceFileChanges.path,
+        previousPath: workspaceFileChanges.previousPath,
+        kind: workspaceFileChanges.kind,
+        undone: workspaceFileChanges.undone,
+      })
+      .from(workspaceFileChanges)
+      .where(
+        inArray(
+          workspaceFileChanges.changeSetId,
+          steps.map((step) => step.changeSetId),
+        ),
+      )
+      .limit(steps.length * WORKSPACE_CHANGE_FILES)
+      .all()
+    const byStep = Map.groupBy(files, (file) => file.changeSetId)
+    return steps.map((step) => ({ step, files: byStep.get(step.changeSetId) ?? [] }))
+  }
+
+  listSessionChangeSteps(input: SessionChangeStepsListInput): SessionChangeStepsPage {
+    const { sessionId, cursor } = sessionChangeStepsListInputSchema.parse(input)
+    const rows = this.recentChangeSteps(sessionId, SESSION_CHANGE_STEPS_PAGE_ITEMS + 1, cursor)
+    const page: SessionChangeStepsPage = { sessionId, steps: [], nextCursor: null }
+    let stepsBytes = 0
+    for (const row of rows) {
+      if (page.steps.length === SESSION_CHANGE_STEPS_PAGE_ITEMS) break
+      const step = toChangeStep(row)
+      if (step.state === 'undone') continue
+      const nextCursor =
+        page.steps.length + 1 < rows.length ? { createdAt: row.createdAt, rowId: row.rid } : null
+      stepsBytes += Buffer.byteLength(JSON.stringify(step)) + (page.steps.length ? 1 : 0)
+      const envelopeBytes = Buffer.byteLength(JSON.stringify({ sessionId, steps: [], nextCursor }))
+      if (stepsBytes + envelopeBytes > WORKSPACE_CHANGES_PAGE_BYTES) {
+        if (!page.steps.length) throw new Error('Session change step exceeds the page byte limit.')
+        break
+      }
+      page.steps.push(step)
+      page.nextCursor = nextCursor
+    }
+    return sessionChangeStepsPageSchema.parse(page)
   }
 
   listCheckpointsPage(
@@ -527,7 +736,11 @@ export class WorkspaceChangesRepository {
 
   setCheckpointPinned(id: string, pinned: boolean): SessionCheckpoint {
     return this.database.transaction(() => {
-      const existing = this.findCheckpoint(id)
+      const existing = this.database
+        .select({ sessionId: sessionCheckpoints.sessionId, pinned: sessionCheckpoints.pinned })
+        .from(sessionCheckpoints)
+        .where(eq(sessionCheckpoints.id, id))
+        .get()
       if (!existing) throw new Error('Session Checkpoint does not exist.')
       if (pinned && !existing.pinned) {
         this.assertPinLimitAvailable(existing.sessionId)
@@ -986,7 +1199,7 @@ export class WorkspaceChangesRepository {
     }
     for (const cpId of [input.targetCheckpointId, input.protectiveCheckpointId]) {
       if (!cpId) continue
-      const cp = this.findCheckpoint(cpId)
+      const cp = this.findCheckpoint(input.sessionId, cpId)
       if (!cp || cp.sessionId !== input.sessionId || cp.projectId !== input.projectId) {
         throw new Error('Restore operation checkpoint does not belong to this Session.')
       }
@@ -1070,7 +1283,8 @@ export class WorkspaceChangesRepository {
         runId: `checkpoint_restore:${input.checkpointId}`,
         eventType: 'workspace.checkpoint_restored',
         payload: JSON.stringify({
-          workspaceGeneration: this.findCheckpoint(input.checkpointId)?.workspaceGeneration ?? 0,
+          workspaceGeneration:
+            this.findCheckpoint(input.sessionId, input.checkpointId)?.workspaceGeneration ?? 0,
           ...(input.opId ? { opId: input.opId } : {}),
           checkpointId: input.checkpointId,
           protectiveCheckpointId: input.protectiveCheckpointId,

@@ -2155,6 +2155,7 @@ function App(): React.JSX.Element {
             ? panels.messageNavigation
             : undefined
         }
+        onJumpToMessage={selectedSessionId ? panels.jumpToSelectedSessionMessage : undefined}
         onSessionSettingsOpenChange={(open) => {
           if (!open) {
             sessionWorkspace.clearSettingsError?.()

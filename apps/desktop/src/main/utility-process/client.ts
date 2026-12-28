@@ -291,6 +291,8 @@ const WORKSPACE_OPERATION_TIMEOUT_MS = 5_000
 const CONVERSATION_READ_IPC_TIMEOUT_MS = 12_000
 const WORKSPACE_IPC_RESTORE_AND_FORK_TIMEOUT_MS = WORKSPACE_UNDO_TIMEOUT_MS + 45_000
 const WORKTREE_IPC_TIMEOUT_MS = SESSION_WORKTREE_OPERATION_TIMEOUT_MS + 10_000
+// Allow both checkout and baseline staging while staying below the 65 s remote send timeout.
+const WORKTREE_FORK_CREATE_TIMEOUT_MS = 60_000
 
 const COLLABORATION_ACTION_TIMEOUT_MS: Record<CollaborationAction, number> = {
   execute: CONVERSATION_SEND_TIMEOUT_MS,
@@ -312,6 +314,8 @@ type SkillRpc<I, O> = (
   callerKey?: string,
 ) => Promise<RpcResult<O>>
 export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
+  listSessionChangeSteps: CodeReviewClientMethods['listSessionChangeSteps']
+  readSessionLineOrigins: CodeReviewClientMethods['readSessionLineOrigins']
   readWorkspaceChanges(input: WorkspaceChangesReadInput): Promise<RpcResult<WorkspaceChangesPage>>
   readWorkspaceChangeFile(
     input: WorkspaceChangeFileReadInput,
@@ -1404,7 +1408,11 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
     return this.transport.callUncertain(
       { type: 'session.fork.request', input },
       'session.fork.response',
-      input.action === 'prepare' ? 45_000 : 15_000,
+      input.action === 'prepare'
+        ? 45_000
+        : input.action === 'create' && input.workspaceMode === 'worktree'
+          ? WORKTREE_FORK_CREATE_TIMEOUT_MS
+          : 15_000,
       'Unexpected fork response.',
     )
   }

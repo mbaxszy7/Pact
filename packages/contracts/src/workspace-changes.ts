@@ -1,5 +1,14 @@
 import { z } from 'zod'
 
+import { runtimeAgentIdSchema } from './runtime-and-sessions.js'
+
+export const SESSION_LINE_ORIGINS_MAX_CHECKPOINTS = 16
+export const SESSION_LINE_ORIGINS_MAX_FILE_BYTES = 1024 * 1024
+export const SESSION_LINE_ORIGINS_MAX_LINES = 100_000
+export const SESSION_LINE_ORIGINS_MAX_TOTAL_BLOB_BYTES = 8 * 1024 * 1024
+export const SESSION_LINE_ORIGINS_MAX_RESPONSE_BYTES = 256 * 1024
+export const SESSION_LINE_ORIGINS_TIMEOUT_MS = 2_000
+
 export const WORKSPACE_CHANGE_FILES = 256
 export const WORKSPACE_CHANGE_PAGE_FILES = 20
 export const WORKSPACE_CHANGES_PAGE_BYTES = 256 * 1024
@@ -12,6 +21,7 @@ export const WORKSPACE_PREVIEW_BYTES = 1024 * 1024
 export const SESSION_CHECKPOINT_RETENTION = 10
 export const SESSION_CHECKPOINT_PINNED_LIMIT = 32
 export const SESSION_CHECKPOINT_PAGE_ITEMS = 64
+export const SESSION_CHANGE_STEPS_PAGE_ITEMS = 64
 export const WORKSPACE_STATE_SYNC_MAX_EVENTS = 4
 export const WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT = 32
 export const WORKSPACE_STATE_SYNC_MAX_BYTES = 4 * 1024
@@ -210,16 +220,37 @@ export const workspaceStateSyncFileSchema = z.strictObject({
 })
 export type WorkspaceStateSyncFile = z.infer<typeof workspaceStateSyncFileSchema>
 
-export const workspaceStateSyncEventSchema = z.strictObject({
+const workspaceEvent = {
   sequence: z.number().int().nonnegative(),
-  kind: z.enum(['checkpoint_restored', 'round_undone', 'hunk_rejected']),
   createdAt: z.string().datetime(),
-  checkpointId: z.string().uuid().optional(),
-  changeSetId: z.string().uuid().optional(),
+}
+const fileMutation = {
+  ...workspaceEvent,
   appliedFileCount: z.number().int().positive(),
   truncatedFileCount: z.number().int().positive().optional(),
   files: z.array(workspaceStateSyncFileSchema).max(WORKSPACE_STATE_SYNC_MAX_FILES_PER_EVENT),
-})
+}
+export const workspaceStateSyncEventSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    ...fileMutation,
+    kind: z.literal('checkpoint_restored'),
+    checkpointId: z.string().uuid(),
+  }),
+  z.strictObject({
+    ...fileMutation,
+    kind: z.literal('round_undone'),
+    changeSetId: z.string().uuid(),
+  }),
+  z.strictObject({ ...fileMutation, kind: z.literal('hunk_rejected') }),
+  z.strictObject({
+    ...workspaceEvent,
+    kind: z.literal('checkpoint_worktree_forked'),
+    checkpointId: z.string().uuid(),
+    sourceWorkspaceRoot: workspaceStorageRootSchema,
+    targetWorkspaceRoot: workspaceStorageRootSchema,
+    branchName: z.string().min(1).max(256),
+  }),
+])
 export type WorkspaceStateSyncEvent = z.infer<typeof workspaceStateSyncEventSchema>
 
 export const workspaceRestoreMessageMetaSchema = z.strictObject({
@@ -272,7 +303,71 @@ export const sessionCheckpointRestoreResultSchema = z.strictObject({
 })
 export type SessionCheckpointRestoreResult = z.infer<typeof sessionCheckpointRestoreResultSchema>
 
-export const sessionDiffTargetSchema = z.enum(['latest_checkpoint', 'working_tree'])
+export const sessionChangeStepCursorSchema = z.strictObject({
+  createdAt: z.string().datetime(),
+  rowId: z.number().int().positive(),
+})
+export type SessionChangeStepCursor = z.infer<typeof sessionChangeStepCursorSchema>
+
+export const sessionChangeStepPromptKindSchema = z.enum([
+  'text',
+  'image',
+  'terminal',
+  'conversation',
+  'empty',
+])
+export type SessionChangeStepPromptKind = z.infer<typeof sessionChangeStepPromptKindSchema>
+
+export const sessionChangeCheckpointStateSchema = z.enum(['available', 'incomplete', 'pruned'])
+export type SessionChangeCheckpointState = z.infer<typeof sessionChangeCheckpointStateSchema>
+
+export const sessionChangeStepSchema = z.strictObject({
+  runId: z.string().uuid(),
+  changeSetId: z.string().uuid(),
+  userMessageId: z.string().uuid().nullable(),
+  agentId: z.enum(['claude', 'codex', 'agy']),
+  roleId: z.string().min(1).max(128),
+  roleSlug: z.string().min(1).max(128).nullable(),
+  roleDisplayName: z.string().min(1).max(128).nullable(),
+  promptSummary: z.string().max(140),
+  promptKind: sessionChangeStepPromptKindSchema,
+  createdAt: z.string().datetime(),
+  finalizedAt: z.string().datetime().nullable(),
+  fileCount: z.number().int().positive().max(WORKSPACE_CHANGE_FILES),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+  state: z.enum(['ready', 'mixed', 'recovery_required']),
+  preCheckpointId: z.string().uuid().nullable(),
+  postCheckpointId: z.string().uuid().nullable(),
+  preCheckpointState: sessionChangeCheckpointStateSchema,
+  postCheckpointState: sessionChangeCheckpointStateSchema,
+})
+export type SessionChangeStep = z.infer<typeof sessionChangeStepSchema>
+
+export const sessionChangeStepsListInputSchema = z.strictObject({
+  sessionId: z.string().uuid(),
+  cursor: sessionChangeStepCursorSchema.optional(),
+})
+export type SessionChangeStepsListInput = z.infer<typeof sessionChangeStepsListInputSchema>
+
+export const sessionChangeStepsPageSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    steps: z.array(sessionChangeStepSchema).max(SESSION_CHANGE_STEPS_PAGE_ITEMS),
+    nextCursor: sessionChangeStepCursorSchema.nullable(),
+  })
+  .refine(
+    (page) =>
+      new TextEncoder().encode(JSON.stringify(page)).byteLength <= WORKSPACE_CHANGES_PAGE_BYTES,
+    'Session change steps metadata exceeds the page byte limit.',
+  )
+export type SessionChangeStepsPage = z.infer<typeof sessionChangeStepsPageSchema>
+
+export const sessionDiffTargetSchema = z.enum([
+  'latest_checkpoint',
+  'working_tree',
+  'checkpoint_range',
+])
 export type SessionDiffTarget = z.infer<typeof sessionDiffTargetSchema>
 
 const diffSnapshotRequest = {
@@ -285,12 +380,24 @@ const diffSnapshotMetadata = {
   lookedUpFile: workspaceFileChangeSchema.nullable().optional(),
 }
 
-export const sessionDiffReadInputSchema = z.strictObject({
+function sessionDiffRequest<T extends z.ZodRawShape>(fields: T) {
+  const base = { ...fields, sessionId: z.string().uuid() }
+  return z.discriminatedUnion('target', [
+    z.strictObject({ ...base, target: z.literal('latest_checkpoint') }),
+    z.strictObject({ ...base, target: z.literal('working_tree') }),
+    z.strictObject({
+      ...base,
+      target: z.literal('checkpoint_range'),
+      fromCheckpointId: z.string().uuid(),
+      toCheckpointId: z.string().uuid().nullable(),
+    }),
+  ])
+}
+
+export const sessionDiffReadInputSchema = sessionDiffRequest({
   ...diffSnapshotRequest,
-  sessionId: z.string().uuid(),
   afterPath: z.string().min(1).max(4096).optional(),
   ignoreWhitespace: z.boolean().optional(),
-  target: sessionDiffTargetSchema.optional(),
 })
 export type SessionDiffReadInput = z.infer<typeof sessionDiffReadInputSchema>
 
@@ -300,6 +407,8 @@ export const sessionDiffPageSchema = z
     sessionId: z.string().uuid(),
     baselineCheckpointId: z.string().uuid().nullable(),
     headCheckpointId: z.string().uuid().nullable(),
+    fromCheckpointId: z.string().uuid().nullable(),
+    toCheckpointId: z.string().uuid().nullable(),
     target: sessionDiffTargetSchema,
     fileCount: z.number().int().nonnegative().max(WORKSPACE_CHANGE_FILES),
     additions: z.number().int().nonnegative(),
@@ -315,13 +424,95 @@ export const sessionDiffPageSchema = z
   )
 export type SessionDiffPage = z.infer<typeof sessionDiffPageSchema>
 
-export const sessionDiffFileReadInputSchema = z.strictObject({
-  sessionId: z.string().uuid(),
+export const sessionDiffFileReadInputSchema = sessionDiffRequest({
   path: z.string().min(1).max(4096),
   side: z.enum(['before', 'after']),
-  target: sessionDiffTargetSchema.optional(),
 })
 export type SessionDiffFileReadInput = z.infer<typeof sessionDiffFileReadInputSchema>
+
+export const workspaceRelativePathSchema = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine(
+    (path) =>
+      !/^[a-z]:/iu.test(path) &&
+      !path.includes('\\') &&
+      !path.includes('\0') &&
+      path
+        .split('/')
+        .every((part) => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git'),
+    'Invalid workspace relative path.',
+  )
+
+export const sessionLineOriginMetadataSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('recorded_step'),
+    runId: z.string().uuid(),
+    changeSetId: z.string().uuid(),
+    userMessageId: z.string().uuid(),
+    agentId: runtimeAgentIdSchema,
+    roleId: z.string().nullable(),
+    roleSlug: z.string().nullable(),
+    roleDisplayName: z.string().nullable(),
+    promptSummary: z.string(),
+    promptKind: sessionChangeStepPromptKindSchema,
+    timestampIso: z.string().datetime(),
+  }),
+  z.strictObject({ kind: z.literal('before_retained_window') }),
+  z.strictObject({ kind: z.literal('external_or_unrecorded') }),
+  z.strictObject({ kind: z.literal('untracked_or_unavailable') }),
+])
+export type SessionLineOriginMetadata = z.infer<typeof sessionLineOriginMetadataSchema>
+
+export const sessionLineOriginBlockSchema = z.strictObject({
+  startLine: z.number().int().min(1),
+  endLine: z.number().int().min(1),
+  sourceKey: z.string().min(1),
+  origin: sessionLineOriginMetadataSchema,
+})
+export type SessionLineOriginBlock = z.infer<typeof sessionLineOriginBlockSchema>
+
+export const sessionLineOriginsReadInputSchema = sessionDiffRequest({
+  path: workspaceRelativePathSchema,
+})
+export type SessionLineOriginsReadInput = z.infer<typeof sessionLineOriginsReadInputSchema>
+
+export const sessionLineOriginsReasonCodeSchema = z.enum([
+  'non_git',
+  'file_missing',
+  'binary_file',
+  'too_large',
+  'too_many_lines',
+  'cancelled',
+  'timed_out',
+  'checkpoint_unavailable',
+  'edit_distance_exceeded',
+  'blob_budget_exceeded',
+  'history_truncated',
+  'unavailable',
+])
+export type SessionLineOriginsReasonCode = z.infer<typeof sessionLineOriginsReasonCodeSchema>
+
+export const sessionLineOriginsSchema = z
+  .strictObject({
+    sessionId: z.string().uuid(),
+    path: workspaceRelativePathSchema,
+    contentHash: workspaceContentHashSchema.nullable(),
+    lineCount: z.number().int().min(0).max(SESSION_LINE_ORIGINS_MAX_LINES),
+    completeness: z.enum(['complete', 'partial', 'unavailable']),
+    unavailableReason: z.string().nullable(),
+    unavailableReasonCode: sessionLineOriginsReasonCodeSchema.nullable(),
+    inspectedSteps: z.number().int().min(0).max(SESSION_LINE_ORIGINS_MAX_CHECKPOINTS),
+    blocks: z.array(sessionLineOriginBlockSchema).max(SESSION_LINE_ORIGINS_MAX_LINES),
+  })
+  .refine(
+    (result) =>
+      new TextEncoder().encode(JSON.stringify(result)).byteLength <=
+      SESSION_LINE_ORIGINS_MAX_RESPONSE_BYTES,
+    'Session line origins exceed the response byte limit.',
+  )
+export type SessionLineOrigins = z.infer<typeof sessionLineOriginsSchema>
 
 // ---------------------------------------------------------------------------
 // Live Uncommitted Working Tree Diff (HEAD -> Working tree)

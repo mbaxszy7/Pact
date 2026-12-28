@@ -443,6 +443,7 @@ describe('side-chat persistence', () => {
           randomUUID(),
           {
             leadAgentId: sideChatSession.settings.lead.agentId,
+            selectedRunId: codexRun.id,
             runs: { claude: claudeRun, codex: codexRun },
             prepared: {
               sourceSessionId: sideChatId,

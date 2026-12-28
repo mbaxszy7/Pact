@@ -747,6 +747,7 @@ export interface ForkInput {
   operationId: string
   sessionId: string
   cwd: string
+  sourceCwd: string
   source: Boundary
   model: string | null
   effort: string | null

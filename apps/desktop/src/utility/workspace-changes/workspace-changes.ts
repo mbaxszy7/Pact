@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path'
 
 import {
   WORKSPACE_OPERATION_TIMEOUT_MS,
+  sessionChangeStepsListInputSchema,
   sessionCheckpointRestoreInputSchema,
   sessionCheckpointRestorePreviewInputSchema,
   sessionCheckpointRestoreResultSchema,
@@ -11,11 +12,11 @@ import {
   sessionCheckpointsListSchema,
   type WorkspaceHunkRejectInput,
   type WorkspaceHunkRejectResult,
-  workspaceChangeFileReadInputSchema,
-  workspaceChangesPageSchema,
   workspaceChangesReadInputSchema,
   type AgentRun,
   type AppError,
+  type SessionChangeStepsListInput,
+  type SessionChangeStepsPage,
   type SessionCheckpointKind,
   type SessionCheckpointForkEligibility,
   type SessionCheckpointRestoreInput,
@@ -27,6 +28,8 @@ import {
   type SessionCheckpointsListInput,
   type SessionDiffFileReadInput,
   type SessionDiffReadInput,
+  type SessionLineOrigins,
+  type SessionLineOriginsReadInput,
   type WorkingTreeDiffFileReadInput,
   type WorkingTreeDiffReadInput,
   type WorkspaceArchiveScope,
@@ -35,19 +38,16 @@ import {
   type WorkspaceChangeSet,
   type WorkspaceChangesPage,
   type WorkspaceChangesReadInput,
-  type WorkspaceFileChange,
 } from '@pact/contracts'
 import {
   NON_GIT_RECORDING_UNAVAILABLE_REASON,
   WorkspaceChangesRepository,
   matchesPhysicalRoot,
-  paginateWorkspaceFileList,
   toPublicSessionCheckpoint,
   type PersistedWorkspaceFileChange,
   type ProjectCatalogRepository,
   type SessionCheckpointRecord,
   type SessionRepository,
-  type WorkspaceChangeSetRecord,
 } from '@pact/persistence'
 
 import {
@@ -63,10 +63,8 @@ import {
   clearRawBlobCache,
   deleteCheckpointRefsBatch,
   diffTrees,
-  GitObjectMissingError,
   GitRoundBudgetError,
   resolveProtectedLiveDbPaths,
-  unavailableFilePreview,
   validateRemoteScopedRelativePath,
   verifyCheckpointRef,
   verifyGitWorktreeRoot,
@@ -86,10 +84,8 @@ import {
   matchesArchiveScope,
   pruneSessionCheckpoints,
   raceWithAbort,
-  readDiffEntryPreview,
   sameStringSet,
   stageSessionCheckpointRef,
-  stripBlobOids,
   type ActiveRunRecording,
   type ActiveWriteOperation,
   reserveWorkspaceWrite,
@@ -152,6 +148,7 @@ export class WorkspaceChanges {
   private readonly diffReader: WorkspaceDiffReader
   private mutationEpoch = 0
   private readonly activeWriteOps = new Set<ActiveWriteOperation>()
+  private readonly protectedCheckpoints = new Map<string, number>()
   private readonly pendingPrunes = new Set<Promise<void>>()
   private readonly prewarmingByScope = new Map<
     string,
@@ -180,6 +177,7 @@ export class WorkspaceChanges {
       repository,
       storageRoot,
       requireAccessibleSession: (id) => this.requireAccessibleSession(id),
+      requireAccessibleChangeSet: (id) => this.requireAccessibleChangeSet(id),
       withLockedGitRoot: (root, task, signal) => this.withLockedGitRoot(root, task, signal),
       resolveCanonicalGitRoot: (root, signal) => this.resolveCanonicalGitRoot(root, signal),
       getProtectedLiveDbScope: () => this.getProtectedLiveDbScope(),
@@ -930,7 +928,7 @@ export class WorkspaceChanges {
             let staged = end.staged
             if (!staged) {
               const existingCheckpoint = active.preCheckpointId
-                ? this.repository.findCheckpoint(active.preCheckpointId)
+                ? this.repository.findCheckpoint(active.run.sessionId, active.preCheckpointId)
                 : undefined
               const reusable =
                 existingCheckpoint !== undefined &&
@@ -1134,112 +1132,15 @@ export class WorkspaceChanges {
     return this.repository.readPage(parsed)
   }
 
-  async readPageAsync(input: WorkspaceChangesReadInput): Promise<WorkspaceChangesPage> {
-    const parsed = workspaceChangesReadInputSchema.parse(input)
-    const { record } = this.requireAccessibleChangeSet(parsed.changeSetId)
-    if (!parsed.ignoreWhitespace || !record.preTreeOid || !record.postTreeOid) {
-      return this.repository.readPage(parsed)
-    }
-    const persistedFiles = this.repository.files(record.id).filter((file) => !file.hidden)
-    if (persistedFiles.length === 0) return this.repository.readPage(parsed)
-    return await this.withVerifiedChangeSetRoot(
-      record,
-      record.root,
-      async (verifiedRoot, signal) => {
-        let diff: Awaited<ReturnType<typeof diffTrees>>
-        try {
-          diff = await diffTrees(
-            verifiedRoot.topLevel,
-            record.preTreeOid!,
-            record.postTreeOid!,
-            signal,
-            { ignoreWhitespace: true, computeSha256: false },
-          )
-        } catch (error) {
-          if (error instanceof GitObjectMissingError) return this.repository.readPage(parsed)
-          throw error
-        }
-        const diffByPath = new Map(diff.files.map((file) => [file.path, file]))
-        const latestRecord = this.repository.find(record.id)
-        if (
-          !latestRecord ||
-          latestRecord.preTreeOid !== record.preTreeOid ||
-          latestRecord.postTreeOid !== record.postTreeOid
-        ) {
-          return this.repository.readPage(parsed)
-        }
-        const currentFiles = this.repository.files(record.id).filter((file) => !file.hidden)
-        const changeSet = this.repository.summary(record.id)
-        const visibleFiles: WorkspaceFileChange[] = currentFiles.flatMap((persisted) => {
-          if (persisted.reason !== null) return [stripBlobOids(persisted)]
-          const filtered = diffByPath.get(persisted.path)
-          return filtered
-            ? [
-                {
-                  ...stripBlobOids(persisted),
-                  additions: filtered.additions,
-                  deletions: filtered.deletions,
-                },
-              ]
-            : []
-        })
-        const paged = paginateWorkspaceFileList(
-          visibleFiles,
-          parsed.afterPath,
-          (files, nextPath) => ({
-            changeSet,
-            files,
-            nextPath,
-          }),
-        )
-        return workspaceChangesPageSchema.parse({ changeSet, ...paged })
-      },
-    )
+  readPageAsync(input: WorkspaceChangesReadInput): Promise<WorkspaceChangesPage> {
+    return this.diffReader.readPageAsync(input)
   }
 
-  async readFile(
+  readFile(
     input: WorkspaceChangeFileReadInput,
-    options?: {
-      readonly remoteRestricted?: boolean | undefined
-      signal?: AbortSignal | undefined
-      deadlineAt?: number
-    },
+    options?: Parameters<WorkspaceDiffReader['readChangeFile']>[1],
   ): Promise<WorkspaceChangeFilePreview> {
-    options?.signal?.throwIfAborted()
-    const parsed = workspaceChangeFileReadInputSchema.parse(input)
-    const { record } = this.requireAccessibleChangeSet(parsed.changeSetId)
-    const side = parsed.side
-    if (side === 'patch') {
-      return unavailableFilePreview(
-        record.id,
-        record.sessionId,
-        parsed.path,
-        'patch',
-        'not_recorded',
-        parsed.patchIndex,
-      )
-    }
-    const file = this.repository.file(parsed.changeSetId, parsed.path)
-    if (!file || file.hidden)
-      fail('VALIDATION', 'The requested file does not belong to this round.')
-    return await this.withVerifiedChangeSetRoot(
-      record,
-      record.root,
-      (verifiedRoot, signal) =>
-        readDiffEntryPreview({
-          cwd: verifiedRoot.topLevel,
-          scopeRoot: verifiedRoot.scopeRoot,
-          repoPrefix: verifiedRoot.repoPrefix,
-          changeSetId: record.id,
-          sessionId: record.sessionId,
-          entry: file,
-          side,
-          updatedAt: record.finalizedAt ?? record.createdAt,
-          signal,
-          ...(options?.remoteRestricted ? { remoteRestricted: true } : {}),
-        }),
-      options,
-    )
+    return this.diffReader.readChangeFile(input, options)
   }
 
   async undo(
@@ -1424,8 +1325,7 @@ export class WorkspaceChanges {
   }
 
   findCheckpoint(sessionId: string, checkpointId: string): SessionCheckpointRecord | undefined {
-    const checkpoint = this.repository.findCheckpoint(checkpointId)
-    return checkpoint && checkpoint.sessionId === sessionId ? checkpoint : undefined
+    return this.repository.findCheckpoint(sessionId, checkpointId)
   }
 
   async previewCheckpointRestore(
@@ -1643,6 +1543,19 @@ export class WorkspaceChanges {
     })
   }
 
+  listSessionChangeSteps(input: SessionChangeStepsListInput): SessionChangeStepsPage {
+    const parsed = sessionChangeStepsListInputSchema.parse(input)
+    this.requireAccessibleSession(parsed.sessionId)
+    return this.repository.listSessionChangeSteps(parsed)
+  }
+
+  readSessionLineOrigins(
+    input: SessionLineOriginsReadInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<SessionLineOrigins> {
+    return this.diffReader.readSessionLineOrigins(input, options)
+  }
+
   readSessionDiff(input: SessionDiffReadInput) {
     return this.diffReader.readSessionDiff(input)
   }
@@ -1818,7 +1731,7 @@ export class WorkspaceChanges {
 
   private invalidateDiffReads(root: string): void {
     this.mutationEpoch++
-    this.diffReader.invalidate(root)
+    this.diffReader.invalidateRoot(root)
   }
 
   private allPendingRecords(): Array<{
@@ -2158,28 +2071,85 @@ export class WorkspaceChanges {
     }
   }
 
-  private async withVerifiedChangeSetRoot<T>(
-    record: WorkspaceChangeSetRecord,
-    directoryPath: string,
-    task: (verifiedRoot: VerifiedGitRoot, signal: AbortSignal) => Promise<T>,
-    options?: { signal?: AbortSignal | undefined; deadlineAt?: number },
+  async withProtectedCheckpoint<T>(
+    sessionId: string,
+    checkpointId: string,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
-    const remaining =
-      options?.deadlineAt === undefined
-        ? WORKSPACE_OPERATION_TIMEOUT_MS
-        : Math.min(WORKSPACE_OPERATION_TIMEOUT_MS, options.deadlineAt - performance.now())
-    if (remaining <= 0) throw new WorkspaceChangeError('TIMEOUT', 'Preview time limit exceeded.')
-    const deadline = createDeadlineController(remaining, options?.signal)
+    // Register under the prune lock, then release it before acquiring any destination lock.
+    const deadline = createDeadlineController(WORKSPACE_OPERATION_TIMEOUT_MS, signal)
     try {
-      const verifiedRoot = await this.resolveCanonicalGitRoot(directoryPath, deadline.signal)
-      assertRootIdentityMatches(record.root, record.rootDevice, record.rootInode, verifiedRoot)
-      deadline.signal.throwIfAborted()
-      const result = await task(verifiedRoot, deadline.signal)
-      deadline.signal.throwIfAborted()
-      return result
+      await this.runWithCheckoutLock(sessionId, deadline.signal, () => {
+        deadline.signal.throwIfAborted()
+        this.requireGitCheckpoint(sessionId, checkpointId)
+        this.protectedCheckpoints.set(
+          checkpointId,
+          (this.protectedCheckpoints.get(checkpointId) ?? 0) + 1,
+        )
+      })
     } finally {
       deadline.dispose()
     }
+    try {
+      return await fn()
+    } finally {
+      const count = this.protectedCheckpoints.get(checkpointId)!
+      if (count === 1) this.protectedCheckpoints.delete(checkpointId)
+      else this.protectedCheckpoints.set(checkpointId, count - 1)
+    }
+  }
+
+  async stageCheckpointForkBaseline(input: {
+    sessionId: string
+    projectId: string
+    scopeRoot: string
+    checkpoint: SessionCheckpointRecord
+    signal: AbortSignal
+  }) {
+    const { sessionId, projectId, scopeRoot, checkpoint } = input
+    return this.withLockedGitRoot(
+      scopeRoot,
+      async ({ verifiedRoot, protectedDb, signal }) => {
+        const snapshot = await this.captureCheckpointTree(verifiedRoot, protectedDb, signal)
+        try {
+          if (
+            snapshot.incomplete ||
+            snapshot.skippedPaths.length ||
+            snapshot.treeOid !== checkpoint.treeOid ||
+            snapshot.headCommitOid !== checkpoint.headCommitOid
+          )
+            fail('CONFLICT', 'The isolated checkout changed before its baseline was staged.')
+          const staged = await this.stageCheckpointLocked(verifiedRoot, {
+            sessionId,
+            projectId,
+            runId: null,
+            kind: 'task_baseline',
+            snapshot,
+            signal,
+            message: 'Pact checkpoint fork baseline',
+          })
+          return {
+            cleanup: staged.discard,
+            save: () => {
+              input.signal.throwIfAborted()
+              if (
+                this.disposed ||
+                directoryIdentity(scopeRoot) !==
+                  `${verifiedRoot.rootDevice}:${verifiedRoot.rootInode}`
+              )
+                fail('CONFLICT', 'The isolated checkout identity changed before commit.')
+              const baseline = staged.save()
+              if (baseline.workspaceGeneration !== (checkpoint.workspaceGeneration ?? 0) + 1)
+                fail('CONFLICT', 'The fork workspace changed before commit.')
+            },
+          }
+        } finally {
+          await snapshot.cleanup().catch(() => undefined)
+        }
+      },
+      input.signal,
+    )
   }
 
   /** Hold the destination lock until the caller saves the staged ref in the binding transaction. */
@@ -2306,7 +2276,7 @@ export class WorkspaceChanges {
     }
   }
 
-  private async getProtectedLiveDbScope(): Promise<ProtectedLiveDbScope> {
+  async getProtectedLiveDbScope(): Promise<ProtectedLiveDbScope> {
     this.protectedLiveDbScope ??= await resolveProtectedLiveDbPaths(this.liveDatabaseFile)
     return this.protectedLiveDbScope
   }
@@ -2366,7 +2336,7 @@ export class WorkspaceChanges {
   } {
     const { project, effectiveCwd } = this.requireAccessibleSession(sessionId)
     if (project.kind !== 'git') fail('VALIDATION', NON_GIT_UNAVAILABLE_REASON)
-    const checkpoint = this.repository.findCheckpoint(checkpointId)
+    const checkpoint = this.repository.findCheckpoint(sessionId, checkpointId)
     if (!checkpoint || checkpoint.sessionId !== sessionId || checkpoint.projectId !== project.id) {
       fail('VALIDATION', 'This Session Checkpoint does not belong to the requested Session.')
     }
@@ -2451,14 +2421,17 @@ export class WorkspaceChanges {
     extraProtectedIds?: ReadonlySet<string>,
     prunable?: readonly SessionCheckpointRecord[],
   ): Promise<void> {
+    const protectedIds = new Set(extraProtectedIds)
+    for (const id of this.protectedCheckpoints.keys()) protectedIds.add(id)
     await pruneSessionCheckpoints({
       repository: this.repository,
       lockPool: this.lockPool,
       verifiedRoot,
       sessionId,
       signal,
-      ...(extraProtectedIds ? { extraProtectedIds } : {}),
-      ...(prunable !== undefined ? { prunable } : {}),
+      extraProtectedIds: protectedIds,
+      onPruned: (id) => this.diffReader.invalidateSession(id),
+      ...(prunable ? { prunable: prunable.filter((cp) => !protectedIds.has(cp.id)) } : {}),
       ...(this.onChangeSetsUpdated ? { onChangeSetsUpdated: this.onChangeSetsUpdated } : {}),
     })
   }

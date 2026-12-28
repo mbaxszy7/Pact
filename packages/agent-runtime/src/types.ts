@@ -234,6 +234,7 @@ export type {
 } from '@pact/contracts'
 
 export interface AgentNativeForkInput {
+  readonly sourceCwd: string
   operationId: string
   sessionId: string
   cwd: string

@@ -962,18 +962,17 @@ export class CrossAgentContextBroker {
       envelope.workspaceStateEvents = undefined
       return -1
     }
-    const events: WorkspaceStateSyncEvent[] = []
-    for (const entry of raw) {
-      const filesCopy: WorkspaceStateSyncEvent['files'] = []
-      for (const file of entry.files) {
-        filesCopy.push({ path: file.path, action: file.action })
-      }
-      events.push({ ...entry, files: filesCopy })
-    }
+    const events: WorkspaceStateSyncEvent[] = raw.map((entry) =>
+      entry.kind === 'checkpoint_worktree_forked'
+        ? entry
+        : { ...entry, files: entry.files.map(({ path, action }) => ({ path, action })) },
+    )
     // Enforce the 4 KiB workspace-sync budget by trimming older file lists first, then older events.
     while (events.length > 0 && encodedJsonBytes(events) > WORKSPACE_STATE_SYNC_MAX_BYTES) {
-      const trimmable = events.find((entry) => entry.files.length > 0)
-      if (trimmable) {
+      const trimmable = events.find(
+        (entry) => entry.kind !== 'checkpoint_worktree_forked' && entry.files.length > 0,
+      )
+      if (trimmable && trimmable.kind !== 'checkpoint_worktree_forked') {
         trimmable.files.pop()
         trimmable.truncatedFileCount = Math.max(
           (trimmable.truncatedFileCount ?? 0) + 1,
@@ -981,11 +980,9 @@ export class CrossAgentContextBroker {
         )
         continue
       }
-      if (events.length > 1) {
-        events.shift()
-        continue
-      }
-      break
+      const oldestNormal = events.findIndex((event) => event.kind !== 'checkpoint_worktree_forked')
+      if (events.length === 1 || oldestNormal < 0) break
+      events.splice(oldestNormal, 1)
     }
     const bounded = encodedJsonBytes(events) <= WORKSPACE_STATE_SYNC_MAX_BYTES ? events : []
     if (!bounded.length) {
@@ -993,7 +990,11 @@ export class CrossAgentContextBroker {
       envelope.workspaceStateEvents = undefined
       return -1
     }
-    if (hasMore || bounded.length < raw.length || bounded.some((e) => e.truncatedFileCount))
+    if (
+      hasMore ||
+      bounded.length < raw.length ||
+      bounded.some((e) => e.kind !== 'checkpoint_worktree_forked' && e.truncatedFileCount)
+    )
       envelope.workspaceCoverage = 'partial'
     envelope.workspaceStateEvents = bounded
     this.trimL1HistoryToBudget(envelope, 0)
@@ -1340,6 +1341,7 @@ export class CrossAgentContextBroker {
         if (content !== entry.content) entries[index] = Object.freeze({ ...entry, content })
       }
     }
+    const priorCoverage = envelope.workspaceCoverage
     const sync = policy.syncWorkspace ? this.deps.conversations.workspaceDelivery(run) : undefined
     if (sync) {
       const { peers, partial } = this.collectPeerWorkspaceChanges(sync.candidates, signal)
@@ -1398,7 +1400,20 @@ export class CrossAgentContextBroker {
       sessionId: run.sessionId,
       contextDelivery,
     })
-    return run.rolePersistence === 'persistent' && !truncated ? (sync?.through ?? -1) : -1
+    if (run.rolePersistence !== 'persistent' || !sync) return -1
+    if (!truncated) return sync.through
+    // Acknowledge only the intact creation notice. Later edits still need delivery.
+    const first = envelope.workspaceStateEvents?.[0]
+    if (
+      !priorCoverage &&
+      envelope.workspaceCoverage !== 'missing' &&
+      first?.kind === 'checkpoint_worktree_forked' &&
+      first.sequence > (sync.after ?? -1) &&
+      first.sequence <= sync.through &&
+      sync.candidates.every((peer) => peer.sequence > first.sequence)
+    )
+      return first.sequence
+    return -1
   }
 
   needsSourceGrant(

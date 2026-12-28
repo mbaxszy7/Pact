@@ -16,6 +16,7 @@ import type {
 
 import { defaultBuiltInSessionAdvisorRole } from '@pact/contracts'
 
+import { WorkspaceHostKeyProvider } from '../../app/remote-host-scope'
 import { createRendererQueryClient, sessionWorkspaceQueryKeys } from '../../query-client'
 import {
   acceptSessionCatalogChange,
@@ -88,6 +89,12 @@ function fixture() {
       roles: [
         defaultBuiltInSessionAdvisorRole('codex', { model: 'gpt-6.1-sol', effort: 'medium' }),
       ],
+    },
+    worktreeFork: {
+      available: false,
+      unavailableReason: 'no_code_changes',
+      checkpointId: null,
+      activeWorktreeCount: 0,
     },
   }
   const timestamp = new Date().toISOString()
@@ -582,4 +589,203 @@ it('keeps the actual recovered conversation Composer read-only until both native
   expect(screen.getByRole('combobox', { name: 'Message' }).textContent).toBe(
     'Preserved child draft',
   )
+})
+
+it('renders Main vs Isolated worktree choices, submits workspaceMode=worktree, shows honest disabled reasons and >=3 worktree notice, and remains enabled on remote host (M2 R12, R13, R19)', async () => {
+  const sourceSessionId = crypto.randomUUID()
+  const messageId = crypto.randomUUID()
+  const checkpointId = crypto.randomUUID()
+  const baseSettings = {
+    lead: { agentId: 'codex' as const, model: null, effort: null },
+    roles: [defaultBuiltInSessionAdvisorRole('claude')],
+  }
+  const forkSession = vi.fn<DesktopBridge['forkSession']>(async (input) => {
+    if (input.action === 'prepare') {
+      return {
+        ok: true,
+        value: {
+          kind: 'prepared',
+          prepared: {
+            sourceSessionId,
+            messageId,
+            messageRevision: 1,
+            settingsRevision: 1,
+            sourceRevision: 'rev-1',
+            sequence: 2,
+            preview: 'Implemented OAuth callback validation.',
+            settings: baseSettings,
+            worktreeFork: {
+              available: true,
+              unavailableReason: null,
+              checkpointId,
+              activeWorktreeCount: 3,
+            },
+          },
+        },
+      }
+    }
+    return { ok: false, error: { code: 'CONFLICT', message: 'stop' } }
+  })
+
+  vi.stubGlobal('pact', {
+    forkSession,
+    getSessionSettings: vi.fn<DesktopBridge['getSessionSettings']>(async () => ({
+      ok: false,
+      error: { code: 'CONFLICT', message: 'unused' },
+    })),
+    onConversationChanged: vi.fn<DesktopBridge['onConversationChanged']>(() => () => undefined),
+  })
+
+  const { container, unmount } = render(
+    <SessionForkDialog
+      sourceSessionId={sourceSessionId}
+      messageId={messageId}
+      onClose={() => undefined}
+      onCreated={() => undefined}
+    />,
+  )
+
+  await waitFor(() =>
+    expect(container.querySelector('[data-pact-fork-workspace-choices]')).not.toBeNull(),
+  )
+  const worktreeRadio = container.querySelector<HTMLInputElement>(
+    '[data-pact-fork-mode-worktree] input[type="radio"]',
+  )
+  expect(worktreeRadio?.disabled).toBe(false)
+  expect(worktreeRadio?.checked).toBe(false)
+
+  // Selecting Isolated worktree reveals the >=3 active worktrees soft notice and submits workspaceMode='worktree'.
+  fireEvent.click(worktreeRadio!)
+  expect(container.querySelector('[data-pact-fork-active-worktree-notice]')?.textContent).toContain(
+    '3 isolated worktrees',
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Create fork' }))
+  await waitFor(() =>
+    expect(forkSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'create',
+        workspaceMode: 'worktree',
+      }),
+    ),
+  )
+  unmount()
+
+  // Disabled case: pure Q&A reply (no_code_changes) renders disabled radio with honest copy.
+  forkSession.mockImplementationOnce(async () => ({
+    ok: true,
+    value: {
+      kind: 'prepared',
+      prepared: {
+        sourceSessionId,
+        messageId,
+        messageRevision: 1,
+        settingsRevision: 1,
+        sourceRevision: 'rev-1',
+        sequence: 2,
+        preview: 'Pure Q&A reply.',
+        settings: baseSettings,
+        worktreeFork: {
+          available: false,
+          unavailableReason: 'no_code_changes',
+          checkpointId: null,
+          activeWorktreeCount: 0,
+        },
+      },
+    },
+  }))
+
+  const qaRender = render(
+    <SessionForkDialog
+      sourceSessionId={sourceSessionId}
+      messageId={messageId}
+      onClose={() => undefined}
+      onCreated={() => undefined}
+    />,
+  )
+  await waitFor(() =>
+    expect(
+      qaRender.container.querySelector<HTMLInputElement>(
+        '[data-pact-fork-mode-worktree] input[type="radio"]',
+      )?.disabled,
+    ).toBe(true),
+  )
+  expect(qaRender.container.textContent).toContain(
+    'This reply has no recorded code changes to restore.',
+  )
+  qaRender.unmount()
+
+  // Remote host keeps workspace choices enabled (v5 Remote/Web parity, R19).
+  forkSession.mockImplementationOnce(async () => ({
+    ok: true,
+    value: {
+      kind: 'prepared',
+      prepared: {
+        sourceSessionId,
+        messageId,
+        messageRevision: 1,
+        settingsRevision: 1,
+        sourceRevision: 'rev-1',
+        sequence: 2,
+        preview: 'Remote reply.',
+        settings: baseSettings,
+        worktreeFork: {
+          available: true,
+          unavailableReason: null,
+          checkpointId,
+          activeWorktreeCount: 0,
+        },
+      },
+    },
+  }))
+  const remoteRender = render(
+    <WorkspaceHostKeyProvider hostKey="remote:host-1">
+      <SessionForkDialog
+        sourceSessionId={sourceSessionId}
+        messageId={messageId}
+        onClose={() => undefined}
+        onCreated={() => undefined}
+      />
+    </WorkspaceHostKeyProvider>,
+  )
+  await waitFor(() => expect(remoteRender.container.textContent).toContain('Remote reply.'))
+  expect(remoteRender.container.querySelector('[data-pact-fork-workspace-choices]')).not.toBeNull()
+  remoteRender.unmount()
+
+  // Worktree-source sessions show honest disabled reason (source_in_worktree).
+  forkSession.mockImplementationOnce(async () => ({
+    ok: true,
+    value: {
+      kind: 'prepared',
+      prepared: {
+        sourceSessionId,
+        messageId,
+        messageRevision: 1,
+        settingsRevision: 1,
+        sourceRevision: 'rev-1',
+        sequence: 2,
+        preview: 'Worktree source reply.',
+        settings: baseSettings,
+        worktreeFork: {
+          available: false,
+          unavailableReason: 'source_in_worktree',
+          checkpointId: null,
+          activeWorktreeCount: 1,
+        },
+      },
+    },
+  }))
+  const nestedRender = render(
+    <SessionForkDialog
+      sourceSessionId={sourceSessionId}
+      messageId={messageId}
+      onClose={() => undefined}
+      onCreated={() => undefined}
+    />,
+  )
+  await waitFor(() =>
+    expect(nestedRender.container.textContent).toContain(
+      'This session already runs in an isolated worktree.',
+    ),
+  )
+  nestedRender.unmount()
 })

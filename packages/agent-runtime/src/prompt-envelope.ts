@@ -317,6 +317,7 @@ const PACT_PROMPT_ENVELOPE_MARKERS = [
   '<pact_initial_request',
   '<pact_recent_activity>',
   '<pact_workspace_changes>',
+  '<pact_workspace_transition>',
   '<pact_handoff_spine>',
   '<pact_handoff_messages>',
 ] as const
@@ -334,6 +335,30 @@ function neutralizeUntrustedBoundaryTags(text: string): string {
   return text
     .replace(/<(\/?)(pact_[a-z0-9_]+|turn|untrusted_[a-z0-9_]+)\b/giu, '<\\$1$2')
     .replaceAll('<!--', '<\\!--')
+}
+
+function safeWorkspaceStateEvent(event: WorkspaceStateSyncEvent): WorkspaceStateSyncEvent {
+  if (event.kind !== 'checkpoint_worktree_forked') return event
+  const clean = (value: string) =>
+    neutralizeUntrustedBoundaryTags(value.replace(/[\r\n\u0085\u2028\u2029]+/gu, ' '))
+  return {
+    ...event,
+    sourceWorkspaceRoot: clean(event.sourceWorkspaceRoot),
+    targetWorkspaceRoot: clean(event.targetWorkspaceRoot),
+    branchName: clean(event.branchName),
+  }
+}
+
+function formatWorktreeTransitionSection(events: WorkspaceStateSyncEvent[] | undefined): string[] {
+  const event = events?.find((entry) => entry.kind === 'checkpoint_worktree_forked')
+  if (!event) return []
+  return [
+    '<pact_workspace_transition>',
+    `This forked session now runs in an isolated Git worktree on branch ${event.branchName} at ${event.targetWorkspaceRoot}, restored to the selected reply's checkpoint.`,
+    `Earlier file paths in conversation history under ${event.sourceWorkspaceRoot} belong to the Main checkout and must not be modified or relied on as the active workspace.`,
+    `Read, edit, and run commands only under ${event.targetWorkspaceRoot}.`,
+    '</pact_workspace_transition>',
+  ]
 }
 
 function formatInitialRequestSection(
@@ -841,6 +866,7 @@ export function serializeAgentPromptEnvelope(
       entry.messageId !== envelope.collaborationBasis?.original?.id &&
       entry.messageId !== envelope.collaborationBasis?.latest?.id,
   )
+  const workspaceStateEvents = envelope.workspaceStateEvents?.map(safeWorkspaceStateEvent)
   const context = {
     ...(envelope.sourceGrant ? { sourceGrant: envelope.sourceGrant } : {}),
     ...(envelope.sourceGrant && envelope.inputBatchRef
@@ -943,9 +969,7 @@ export function serializeAgentPromptEnvelope(
           })),
         }
       : {}),
-    ...(envelope.workspaceStateEvents?.length
-      ? { workspaceStateEvents: envelope.workspaceStateEvents }
-      : {}),
+    ...(workspaceStateEvents?.length ? { workspaceStateEvents } : {}),
     ...(envelope.collaborationBasis
       ? {
           collaborationBasis: Object.fromEntries(
@@ -1060,6 +1084,7 @@ export function serializeAgentPromptEnvelope(
   const headerLines = [
     framedMessage,
     ...(envelope.worktreeExitHint ? [`${WORKTREE_EXIT_MARKER} ${envelope.worktreeExitHint}`] : []),
+    ...formatWorktreeTransitionSection(workspaceStateEvents),
     ...(envelope.workspaceCoverage
       ? [
           envelope.workspaceCoverage === 'missing'

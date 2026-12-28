@@ -192,6 +192,7 @@ export interface WorkspacePanelsFlow {
     revision?: number,
   ) => void
   viewSyncedMainMessage: (receipt: SideChatSyncMainReceipt) => void
+  jumpToSelectedSessionMessage: (messageId: string) => void
   navigateMainMessageTarget: (
     parentSessionId: string,
     target: {
@@ -1705,6 +1706,15 @@ export function useWorkspacePanels({
     applyNavigation(!options?.expectSessionSwitch)
   }
 
+  const jumpToSelectedSessionMessage = (messageId: string): void => {
+    if (!selectedSessionId) return
+    navigateMainMessageTarget(
+      selectedSessionId,
+      { messageId, startOffset: 0, endOffset: 0 },
+      { dismissPanels: false },
+    )
+  }
+
   const viewSyncedMainMessage = (receipt: SideChatSyncMainReceipt): void => {
     if (!selectedSessionId || selectedSessionId !== receipt.parentSessionId) return
     if (receipt.mainMessageId) {
@@ -2344,6 +2354,7 @@ export function useWorkspacePanels({
     openSideChatSkillDocument,
     openSideChatWorkspaceChanges,
     viewSyncedMainMessage,
+    jumpToSelectedSessionMessage,
     navigateMainMessageTarget,
     openCommentById,
     openSentComment,

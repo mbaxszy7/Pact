@@ -367,7 +367,35 @@ export const sessionForkOperationSchema = z.strictObject({
 })
 export type SessionForkOperation = z.infer<typeof sessionForkOperationSchema>
 
+export const worktreeForkUnavailableReasonSchema = z.enum([
+  'non_git',
+  'source_in_worktree',
+  'no_code_changes',
+  'snapshot_expired',
+  'snapshot_incomplete',
+  'base_commit_unavailable',
+])
+export type WorktreeForkUnavailableReason = z.infer<typeof worktreeForkUnavailableReasonSchema>
+export const worktreeForkAvailabilitySchema = z.discriminatedUnion('available', [
+  z.strictObject({
+    available: z.literal(true),
+    unavailableReason: z.null(),
+    checkpointId: z.string().uuid(),
+    activeWorktreeCount: z.number().int().nonnegative(),
+  }),
+  z.strictObject({
+    available: z.literal(false),
+    unavailableReason: worktreeForkUnavailableReasonSchema,
+    checkpointId: z.null(),
+    activeWorktreeCount: z.number().int().nonnegative(),
+  }),
+])
+export type WorktreeForkAvailability = z.infer<typeof worktreeForkAvailabilitySchema>
+export const sessionForkWorkspaceModeSchema = z.enum(['main', 'worktree'])
+export type SessionForkWorkspaceMode = z.infer<typeof sessionForkWorkspaceModeSchema>
+
 export const sessionForkPreparedSchema = z.strictObject({
+  worktreeFork: worktreeForkAvailabilitySchema,
   sourceSessionId: z.string().uuid(),
   messageId: z.string().uuid(),
   messageRevision: z.number().int().nonnegative(),
@@ -390,11 +418,14 @@ export const sessionForkInputSchema = z.discriminatedUnion('action', [
     sourceSessionId: z.string().uuid(),
     messageId: z.string().uuid(),
   }),
-  sessionForkPreparedSchema.omit({ sequence: true, preview: true, settings: true }).extend({
-    action: z.literal('create'),
-    operationId: z.string().uuid(),
-    confirmedFullAccessAgents: z.array(runtimeAgentIdSchema).max(2),
-  }),
+  sessionForkPreparedSchema
+    .omit({ sequence: true, preview: true, settings: true, worktreeFork: true })
+    .extend({
+      workspaceMode: sessionForkWorkspaceModeSchema,
+      action: z.literal('create'),
+      operationId: z.string().uuid(),
+      confirmedFullAccessAgents: z.array(runtimeAgentIdSchema).max(2),
+    }),
   z.strictObject({ action: z.literal('read'), sessionId: z.string().uuid() }),
   sessionForkActionSchema.extend({ action: z.literal('check') }),
   sessionForkActionSchema.extend({ action: z.literal('initialize') }),

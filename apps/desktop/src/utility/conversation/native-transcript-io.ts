@@ -201,7 +201,7 @@ export function isNativeForkWorkerInput(value: unknown): value is NativeForkFile
   for (const key of ['cwd', 'nativeSessionId'])
     if (typeof value[key] !== 'string' || !value[key].length || value[key].length > 4096)
       return false
-  for (const key of ['nativeTurnId', 'storageRoot', 'path'])
+  for (const key of ['nativeTurnId', 'storageRoot', 'path', 'sourceCwd'])
     if (
       value[key] != null &&
       (typeof value[key] !== 'string' || !value[key].length || value[key].length > 4096)

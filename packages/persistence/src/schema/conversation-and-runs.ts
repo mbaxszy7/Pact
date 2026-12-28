@@ -686,6 +686,9 @@ export const agentEventJournal = sqliteTable(
     index('agent_event_journal_hunk_reject_sync_idx')
       .on(table.sessionId, table.sequence)
       .where(sql`${table.eventType} = 'workspace.hunk_rejected'`),
+    index('agent_event_journal_worktree_fork_sync_idx')
+      .on(table.sessionId, table.sequence)
+      .where(sql`${table.eventType} = 'workspace.checkpoint_worktree_forked'`),
   ],
 )
 
@@ -921,8 +924,24 @@ export const sessionForkOperations = sqliteTable(
     revision: integer('revision').notNull().default(1),
     ready: integer('ready', { mode: 'boolean' }).notNull().default(false),
     createdAt: text('created_at').notNull(),
+    workspaceMode: text('workspace_mode', { enum: ['main', 'worktree'] })
+      .notNull()
+      .default('main'),
+    sourceWorkspaceRoot: text('source_workspace_root'),
+    targetWorkspaceRoot: text('target_workspace_root'),
+    workspaceGeneration: integer('workspace_generation').notNull().default(0),
+    checkpointId: text('checkpoint_id'),
   },
-  (table) => [index('session_forks_source_pending_idx').on(table.sourceSessionId, table.ready)],
+  (table) => [
+    index('session_forks_source_pending_idx').on(table.sourceSessionId, table.ready),
+    check(
+      'session_forks_workspace_check',
+      sql.raw(`
+  (workspace_mode = 'main' AND source_workspace_root IS NULL AND target_workspace_root IS NULL AND checkpoint_id IS NULL)
+  OR (workspace_mode = 'worktree' AND source_workspace_root IS NOT NULL AND target_workspace_root IS NOT NULL AND checkpoint_id IS NOT NULL)
+`),
+    ),
+  ],
 )
 
 export const nativeForkIntents = sqliteTable(

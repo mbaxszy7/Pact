@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+
 import type {
   AgentAdapter,
   AgentNativeForkBoundary,
@@ -10,6 +12,9 @@ import type {
   SessionCheckpointRestoreAndForkResult,
   SessionForkInput,
   SessionForkResult,
+  SessionForkOperation,
+  WorktreeForkAvailability,
+  WorktreeForkUnavailableReason,
 } from '@pact/contracts'
 
 import {
@@ -21,8 +26,14 @@ import {
 import { toPublicSessionCheckpoint } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
-import type { PreparedSession } from '../conversation-types'
+import type { ActiveNativeFork, PreparedSession } from '../conversation-types'
 
+import { checkpointBaseCommitExists } from '../../session-worktree/checkpoint-worktree-prepare'
+import {
+  verifyGitWorktreeRoot,
+  verifyCheckpointRef,
+} from '../../workspace-changes/git-checkpoint-store'
+import { createDeadlineController } from '../../workspace-changes/workspace-checkpoint-ops'
 import { CHECKPOINT_RESTORE_NOTICE } from '../../workspace-changes/workspace-restore-engine'
 import {
   adapterKeyForSlot,
@@ -30,6 +41,9 @@ import {
   resolveSessionRoleConfig,
 } from '../conversation-types'
 import { safeNativePermissionText } from '../native-permission-wait'
+
+type ForkSelection = ReturnType<ConversationRuntimeCore['conversations']['selectForkSource']>
+type ForkOptions = Parameters<ConversationRuntimeCore['conversations']['commitFork']>[4]
 
 export class ForkCoordinator {
   constructor(private readonly core: ConversationRuntimeCore) {}
@@ -71,6 +85,41 @@ export class ForkCoordinator {
           operation: this.core.conversations.forkOperation(input.sessionId) ?? null,
         },
       }
+    if (input.action === 'create') {
+      const existing = this.core.conversations.forkOperationById(input.operationId)
+      if (existing) {
+        if (
+          existing.operation.sourceSessionId !== input.sourceSessionId ||
+          existing.operation.sourceMessageId !== input.messageId
+        )
+          return {
+            ok: false,
+            error: { code: 'CONFLICT', message: 'This fork operation belongs to another message.' },
+          }
+        const existingSession = this.core.sessions.find(existing.sessionId)
+        if (!existingSession)
+          return {
+            ok: false,
+            error: { code: 'VALIDATION', message: 'The forked Session is unavailable.' },
+          }
+        if (input.workspaceMode !== existing.workspaceMode)
+          return {
+            ok: false,
+            error: {
+              code: 'CONFLICT',
+              message: 'This fork operation used a different workspace mode.',
+            },
+          }
+        return {
+          ok: true,
+          value: {
+            kind: 'created',
+            change: this.core.sessions.change(existing.sessionId),
+            operation: existing.operation,
+          },
+        }
+      }
+    }
     if (this.core.gate.nativeQuitSealed()) return this.core.quitPrepared()
     const archiveSessionId = 'sourceSessionId' in input ? input.sourceSessionId : input.sessionId
     if (this.core.conversations.archives.blocksSession(archiveSessionId, input.action === 'check'))
@@ -87,27 +136,6 @@ export class ForkCoordinator {
         ok: false,
         error: { code: 'CONFLICT', message: 'Side chats cannot be forked.' },
       }
-    if (input.action === 'create') {
-      const existing = this.core.conversations.forkOperationById(input.operationId)
-      if (existing) {
-        if (
-          existing.sourceSessionId !== input.sourceSessionId ||
-          existing.sourceMessageId !== input.messageId
-        )
-          return {
-            ok: false,
-            error: { code: 'CONFLICT', message: 'This fork operation belongs to another message.' },
-          }
-        return {
-          ok: true,
-          value: {
-            kind: 'created',
-            change: this.core.sessions.change(existing.sessionId),
-            operation: existing,
-          },
-        }
-      }
-    }
     this.core.recovery.preemptSilentNativeChecksForCapacity()
     if (
       this.core.gate.operationCount() >= MAX_AGENT_OPERATIONS ||
@@ -123,24 +151,23 @@ export class ForkCoordinator {
             'Wait for this session and its native tasks to finish before forking or confirming native setup.',
         },
       }
-    const owner = {
+    // Shutdown must join any physical rollback before the native phase takes ownership.
+    const creating =
+      input.action === 'create' && input.workspaceMode === 'worktree'
+        ? Promise.withResolvers<void>()
+        : undefined
+    const owner: ActiveNativeFork = {
       sourceSessionId,
       controller: new AbortController(),
+      ...(creating ? { completion: creating.promise } : {}),
       ...(input.action !== 'prepare' && input.action !== 'create'
         ? { sessionId: input.sessionId, operationId: input.operationId }
         : {}),
-    } as {
-      sourceSessionId: string
-      sessionId?: string
-      operationId?: string
-      controller: AbortController
-      completion?: Promise<void>
-      activeAdapters?: Set<AgentAdapter>
     }
     this.core.nativeForks.set(sourceSessionId, owner)
-    this.core.publish(this.core.conversations.metadataPatch(sourceSessionId))
     let continued = false
     try {
+      this.core.publish(this.core.conversations.metadataPatch(sourceSessionId))
       if (input.action === 'prepare' || input.action === 'create') {
         const prepared = await this.core.prepareSession(sourceSessionId, owner.controller.signal)
         if (!prepared.ok) return prepared
@@ -185,30 +212,50 @@ export class ForkCoordinator {
         )
         if (this.core.disposed || owner.controller.signal.aborted)
           throw new Error('Fork preparation was cancelled.')
-        if (input.action === 'prepare')
-          return { ok: true, value: { kind: 'prepared', prepared: selection.prepared } }
-        if (
-          this.core.gate.hasSessionOperation(sourceSessionId, {
-            includeBackground: true,
-            ignoreFork: owner,
-          }) ||
-          this.core.conversations.sessionHasNativeWork(sourceSessionId)
-        )
-          throw new Error('The source session started native work. No fork was created.')
-        const commitFork = () =>
-          this.core.conversations.commitFork(
+        const signal = owner.controller.signal
+        if (input.action === 'prepare') {
+          const worktreeFork = await this.evaluateWorktreeForkAvailability(
+            prepared.value,
+            selection,
+            signal,
+          )
+          signal.throwIfAborted()
+          return {
+            ok: true,
+            value: { kind: 'prepared', prepared: { ...selection.prepared, worktreeFork } },
+          }
+        }
+        const commitFork = (options: ForkOptions = { mode: 'main' }) => {
+          signal.throwIfAborted()
+          if (
+            this.core.disposed ||
+            this.core.gate.nativeQuitSealed() ||
+            this.core.conversations.archives.blocksSession(sourceSessionId) ||
+            this.core.gate.hasSessionOperation(sourceSessionId, {
+              includeBackground: true,
+              ignoreFork: owner,
+            }) ||
+            this.core.conversations.sessionHasNativeWork(sourceSessionId)
+          )
+            throw new Error('The source session started native work. No fork was created.')
+          return this.core.conversations.commitFork(
             input.operationId,
             selection,
             boundaries,
             input.confirmedFullAccessAgents,
+            options,
           )
-        const operation = this.core.workspaceChanges
-          ? await this.core.workspaceChanges.runWithCheckoutLock(
-              sourceSessionId,
-              owner.controller.signal,
-              commitFork,
-            )
-          : commitFork()
+        }
+        const operation =
+          input.workspaceMode === 'worktree'
+            ? await this.commitWorktreeFork(prepared.value, selection, signal, commitFork)
+            : this.core.workspaceChanges
+              ? await this.core.workspaceChanges.runWithCheckoutLock(
+                  sourceSessionId,
+                  signal,
+                  commitFork,
+                )
+              : commitFork()
         owner.sessionId = operation.sessionId
         owner.operationId = operation.id
         const change = this.core.sessions.change(operation.sessionId)
@@ -244,7 +291,10 @@ export class ForkCoordinator {
             'The source session is running. Wait for it to finish before continuing native fork creation.',
           )
         }
+        // Continue is admitted under the child first. Transfer ownership only after both gates pass.
+        this.core.nativeForks.delete(sourceSessionId)
         owner.sourceSessionId = operation.sourceSessionId
+        this.core.nativeForks.set(owner.sourceSessionId, owner)
         this.publishMetadataIfExists(operation.sourceSessionId)
       }
       if (input.action === 'check') {
@@ -252,10 +302,7 @@ export class ForkCoordinator {
       } else {
         continued = true
         owner.completion = this.runForkSide(owner, input.agentId, input.action).finally(() => {
-          if (this.core.nativeForks.get(sourceSessionId) === owner) {
-            this.core.nativeForks.delete(sourceSessionId)
-            this.core.recovery.scheduleDrainPendingSilentChecks()
-          }
+          this.releaseFork(owner)
           this.publishMetadataIfExists(input.sessionId)
           if (owner.sourceSessionId !== input.sessionId) {
             this.publishMetadataIfExists(owner.sourceSessionId)
@@ -280,12 +327,145 @@ export class ForkCoordinator {
         },
       }
     } finally {
-      if (!continued && this.core.nativeForks.get(sourceSessionId) === owner) {
-        this.core.nativeForks.delete(sourceSessionId)
-        this.core.recovery.scheduleDrainPendingSilentChecks()
+      creating?.resolve()
+      if (!continued) {
+        this.releaseFork(owner)
         this.publishMetadataIfExists(sourceSessionId)
       }
     }
+  }
+
+  private async evaluateWorktreeForkAvailability(
+    prepared: PreparedSession,
+    selection: ForkSelection,
+    signal: AbortSignal,
+  ): Promise<WorktreeForkAvailability> {
+    const { session, projectDirectory } = prepared
+    const { workspaceChanges: changes, sessionWorktrees: manager } = this.core
+    const project = this.core.projects.find(session.projectId)
+    const activeWorktreeCount = manager?.countActiveProjectWorktrees(session.projectId) ?? 0
+    const unavailable = (
+      unavailableReason: WorktreeForkUnavailableReason,
+    ): WorktreeForkAvailability => ({
+      available: false,
+      unavailableReason,
+      checkpointId: null,
+      activeWorktreeCount,
+    })
+    if (project?.kind !== 'git') return unavailable('non_git')
+    if (session.worktree) return unavailable('source_in_worktree')
+    // selectForkSource already fences visibility, completion and the last steered segment.
+    const run = selection.runs[selection.leadAgentId]
+    if (!run || run.id !== selection.selectedRunId) return unavailable('no_code_changes')
+    const set = changes?.summary(run.id)
+    if (!set || !set.fileCount || set.state === 'undone') return unavailable('no_code_changes')
+    if (
+      set.state === 'recording' ||
+      set.state === 'recovery_required' ||
+      run.nativeEffectsState === 'unknown'
+    )
+      return unavailable('snapshot_incomplete')
+    const cp = set.postCheckpointId && changes?.findCheckpoint(session.id, set.postCheckpointId)
+    if (
+      !manager ||
+      !cp ||
+      cp.kind !== 'turn_settled' ||
+      cp.runId !== run.id ||
+      cp.sessionId !== session.id ||
+      cp.projectId !== project.id ||
+      (cp.workspaceGeneration ?? 0) !== (session.workspaceGeneration ?? 0)
+    )
+      return unavailable('snapshot_expired')
+    const deadline = createDeadlineController(5_000, signal)
+    try {
+      const root = await verifyGitWorktreeRoot(projectDirectory, deadline.signal, {
+        allowSubdirectory: true,
+        requireCanonicalMatch: true,
+      })
+      if (
+        root.rootDevice !== cp.rootDevice ||
+        root.rootInode !== cp.rootInode ||
+        !(await verifyCheckpointRef(
+          root.topLevel,
+          cp.refName,
+          cp.treeOid,
+          deadline.signal,
+          cp.commitOid,
+        ))
+      )
+        return unavailable('snapshot_expired')
+      if (cp.incomplete || cp.skippedPaths.length) return unavailable('snapshot_incomplete')
+      if (!(await checkpointBaseCommitExists(root, cp, deadline.signal)))
+        return unavailable('base_commit_unavailable')
+      return { available: true, unavailableReason: null, checkpointId: cp.id, activeWorktreeCount }
+    } catch {
+      signal.throwIfAborted()
+      return unavailable('snapshot_expired')
+    } finally {
+      deadline.dispose()
+    }
+  }
+
+  private async commitWorktreeFork(
+    prepared: PreparedSession,
+    selection: ForkSelection,
+    signal: AbortSignal,
+    commit: (options: ForkOptions) => SessionForkOperation,
+  ) {
+    const { workspaceChanges: changes, sessionWorktrees: manager } = this.core
+    const availability = await this.evaluateWorktreeForkAvailability(prepared, selection, signal)
+    const { checkpointId } = availability
+    if (!changes || !manager || !availability.available || !checkpointId)
+      throw new Error('The selected reply no longer has a usable worktree checkpoint.')
+    const { id: sourceSessionId, projectId } = prepared.session
+    return changes.withProtectedCheckpoint(
+      sourceSessionId,
+      checkpointId,
+      async () => {
+        const checkpoint = changes.findCheckpoint(sourceSessionId, checkpointId)
+        if (!checkpoint) throw new Error('The selected checkpoint is no longer available.')
+        const childSessionId = randomUUID()
+        const worktree = await manager.prepareCheckpointWorktree({
+          projectId,
+          sourceSessionId,
+          childSessionId,
+          checkpoint,
+          signal,
+        })
+        let discardBaseline: (() => Promise<void>) | undefined
+        try {
+          const staged = await changes.stageCheckpointForkBaseline({
+            sessionId: childSessionId,
+            projectId,
+            scopeRoot: worktree.scopeRoot,
+            checkpoint,
+            signal,
+          })
+          discardBaseline = staged.cleanup
+          signal.throwIfAborted()
+          return commit({
+            mode: 'worktree',
+            sessionId: childSessionId,
+            workspaceGeneration: (prepared.session.workspaceGeneration ?? 0) + 1,
+            checkpointId: checkpoint.id,
+            sourceWorkspaceRoot: prepared.projectDirectory,
+            targetWorkspaceRoot: worktree.scopeRoot,
+            branchName: worktree.branchName,
+            afterCommitInTx: () => {
+              worktree.activate()
+              staged.save()
+            },
+          })
+        } catch (error) {
+          if (!this.core.sessions.find(childSessionId)) {
+            await discardBaseline?.().catch(() => undefined)
+            await worktree.rollback().catch(() => undefined)
+          }
+          throw error
+        }
+      },
+      signal,
+    )
   }
 
   async restoreAndForkCheckpoint(
@@ -317,8 +497,8 @@ export class ForkCoordinator {
     const existingFork = this.core.conversations.forkOperationById(input.operationId)
     if (existingFork) {
       if (
-        existingFork.sourceSessionId !== input.sessionId ||
-        existingFork.sourceMessageId !== input.messageId
+        existingFork.operation.sourceSessionId !== input.sessionId ||
+        existingFork.operation.sourceMessageId !== input.messageId
       ) {
         return {
           ok: false,
@@ -375,7 +555,7 @@ export class ForkCoordinator {
           fork: {
             status: 'created',
             change: this.core.sessions.change(existingFork.sessionId),
-            operation: existingFork,
+            operation: existingFork.operation,
           },
         }),
       }
@@ -570,6 +750,7 @@ export class ForkCoordinator {
                 boundaries,
                 input.confirmedFullAccessAgents,
                 {
+                  mode: 'restore',
                   ...(restoreJournalSeq !== undefined
                     ? { excludeJournalSequence: restoreJournalSeq }
                     : {}),
@@ -660,9 +841,8 @@ export class ForkCoordinator {
     } catch (error) {
       return this.core.sendFailure(error)
     } finally {
-      if (!continued && this.core.nativeForks.get(input.sessionId) === owner) {
-        this.core.nativeForks.delete(input.sessionId)
-        this.core.recovery.scheduleDrainPendingSilentChecks()
+      if (!continued) {
+        this.releaseFork(owner)
         this.publishMetadataIfExists(input.sessionId)
       }
     }
@@ -718,15 +898,15 @@ export class ForkCoordinator {
     return boundaries
   }
 
+  private releaseFork(owner: ActiveNativeFork): void {
+    const owned = this.core.nativeForks.get(owner.sourceSessionId) === owner
+    if (owned) this.core.nativeForks.delete(owner.sourceSessionId)
+    owner.controller.abort()
+    if (owned) this.core.recovery.scheduleDrainPendingSilentChecks()
+  }
+
   private launchForkSides(
-    owner: {
-      sourceSessionId: string
-      sessionId?: string
-      operationId?: string
-      controller: AbortController
-      completion?: Promise<void>
-      activeAdapters?: Set<AgentAdapter>
-    },
+    owner: ActiveNativeFork,
     sourceSessionId: string,
     forkSides: readonly RuntimeAgentId[],
   ): void {
@@ -735,10 +915,7 @@ export class ForkCoordinator {
     )
       .then(() => undefined)
       .finally(() => {
-        if (this.core.nativeForks.get(sourceSessionId) === owner) {
-          this.core.nativeForks.delete(sourceSessionId)
-          this.core.recovery.scheduleDrainPendingSilentChecks()
-        }
+        this.releaseFork(owner)
         this.publishMetadataIfExists(sourceSessionId)
       })
   }
@@ -749,18 +926,37 @@ export class ForkCoordinator {
     }
   }
 
-  private async forkAdapter(
-    owner: {
-      sessionId?: string
-      controller: AbortController
-      activeAdapters?: Set<AgentAdapter>
-    },
-    agentId: RuntimeAgentId,
-  ) {
+  private async forkAdapter(owner: ActiveNativeFork, agentId: RuntimeAgentId) {
     const prepared = await this.core.prepareSession(owner.sessionId!, owner.controller.signal, [
       agentId,
     ])
     if (!prepared.ok) throw new Error(prepared.error.message)
+    const { session, projectDirectory } = prepared.value
+    const facts = this.core.conversations.forkOperationById(owner.operationId!)
+    if (
+      !facts ||
+      facts.sessionId !== session.id ||
+      facts.workspaceGeneration !== (session.workspaceGeneration ?? 0)
+    )
+      throw new Error('The native Fork workspace binding changed.')
+    let sourceCwd: string
+    if (facts.workspaceMode === 'worktree') {
+      if (
+        !session.worktree ||
+        !facts.sourceWorkspaceRoot ||
+        !facts.targetWorkspaceRoot ||
+        !facts.checkpointId ||
+        facts.targetWorkspaceRoot !== projectDirectory ||
+        session.worktree.canonicalPath !== projectDirectory ||
+        facts.sourceWorkspaceRoot === projectDirectory
+      )
+        throw new Error('The isolated native Fork workspace could not be verified.')
+      sourceCwd = facts.sourceWorkspaceRoot
+    } else {
+      if (facts.workspaceMode !== 'main' || session.worktree)
+        throw new Error('The main Fork workspace binding changed.')
+      sourceCwd = projectDirectory
+    }
     let releaseAdapter: (() => void) | undefined
     const path = prepared.value.executablePaths[agentId]
     const key = adapterKeyForSlot(owner.sessionId!, agentId)
@@ -787,7 +983,7 @@ export class ForkCoordinator {
       )
       return {
         adapter,
-        prepared: prepared.value,
+        prepared: { ...prepared.value, sourceCwd },
         releaseAdapter: releaseAdapter ?? (() => undefined),
       }
     } catch (error) {
@@ -813,26 +1009,31 @@ export class ForkCoordinator {
   }
 
   private forkAdapterInput(
-    owner: {
-      sessionId?: string
-      operationId?: string
-      controller: AbortController
-      activeAdapters?: Set<AgentAdapter>
-    },
+    owner: ActiveNativeFork,
     agentId: RuntimeAgentId,
-    prepared: PreparedSession,
+    prepared: PreparedSession & { sourceCwd: string },
     phase: 'fork' | 'initialize',
   ): AgentNativeForkInput {
     const sessionId = owner.sessionId!,
       operationId = owner.operationId!
     const intent = this.core.conversations.forkIntent(sessionId, operationId, agentId)
     const settingsRevision = prepared.session.settingsRevision
-    const current = (): boolean =>
-      !this.core.disposed &&
-      !owner.controller.signal.aborted &&
-      this.core.conversations.forkOperation(sessionId)?.id === operationId &&
-      this.core.sessions.find(sessionId)?.settingsRevision === settingsRevision &&
-      this.core.sessions.find(sessionId)?.status !== 'archived'
+    const current = (): boolean => {
+      if (
+        this.core.disposed ||
+        owner.controller.signal.aborted ||
+        this.core.nativeForks.get(owner.sourceSessionId) !== owner
+      )
+        return false
+      const session = this.core.sessions.find(sessionId)
+      return (
+        session?.settingsRevision === settingsRevision &&
+        session.status !== 'archived' &&
+        session.worktree?.id === prepared.session.worktree?.id &&
+        session.workspaceGeneration === prepared.session.workspaceGeneration &&
+        this.core.conversations.forkOperation(sessionId)?.id === operationId
+      )
+    }
     let dispatchedExecutor: string | undefined
     const actor = () => ({
       id: operationId,
@@ -853,6 +1054,7 @@ export class ForkCoordinator {
       operationId,
       sessionId,
       cwd: prepared.projectDirectory,
+      sourceCwd: prepared.sourceCwd,
       model: roleConfig.model,
       effort: roleConfig.effort,
       permissionMode: roleConfig.roleCapability === 'read_only' ? 'ask' : roleConfig.permissionMode,
@@ -940,15 +1142,7 @@ export class ForkCoordinator {
     }
   }
 
-  private async checkForkSide(
-    owner: {
-      sessionId?: string
-      operationId?: string
-      controller: AbortController
-      activeAdapters?: Set<AgentAdapter>
-    },
-    agentId: RuntimeAgentId,
-  ): Promise<void> {
+  private async checkForkSide(owner: ActiveNativeFork, agentId: RuntimeAgentId): Promise<void> {
     const sessionId = owner.sessionId!,
       operationId = owner.operationId!
     const intent = this.core.conversations.forkIntent(sessionId, operationId, agentId)
@@ -1031,12 +1225,7 @@ export class ForkCoordinator {
   }
 
   private async runForkSide(
-    owner: {
-      sessionId?: string
-      operationId?: string
-      controller: AbortController
-      activeAdapters?: Set<AgentAdapter>
-    },
+    owner: ActiveNativeFork,
     agentId: RuntimeAgentId,
     action: 'continue' | 'initialize',
   ): Promise<void> {

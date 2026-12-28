@@ -109,7 +109,8 @@ describe('pairing code formatting & parsing', () => {
 describe('remote protocol version separation & error codes', () => {
   it('separates relay wire version checks from peer E2EE protocol version checks', () => {
     expect(REMOTE_RELAY_WIRE_VERSION).toBe(2)
-    expect(REMOTE_PROTOCOL_VERSION).toBe(4)
+    expect(REMOTE_PROTOCOL_VERSION).toBe(5)
+    expect(remoteVersionMismatch({ version: 4 })).toBe(true)
     expect(remoteVersionMismatch({ version: 3 })).toBe(true)
     expect(
       remoteRelayVersionMismatch({ type: 'relay.challenge', version: REMOTE_RELAY_WIRE_VERSION }),

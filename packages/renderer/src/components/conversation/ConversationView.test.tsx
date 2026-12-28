@@ -2911,6 +2911,12 @@ describe('task replacement confirmation', () => {
           sequence: 1,
           preview: 'Completed Lead reply eligible for Fork.',
           settings: base.session.settings,
+          worktreeFork: {
+            available: false,
+            unavailableReason: 'no_code_changes',
+            checkpointId: null,
+            activeWorktreeCount: 0,
+          },
         },
       },
     })

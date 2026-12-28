@@ -705,6 +705,7 @@ describe('Checkpoint Restore + Layer 1 Sync + Layer 2 Restore & Fork end-to-end'
         messageRevision: ordinaryForkPrep.value.prepared.messageRevision,
         settingsRevision: ordinaryForkPrep.value.prepared.settingsRevision,
         confirmedFullAccessAgents: [],
+        workspaceMode: 'main',
       })
       expect(ordinaryForkRes.ok).toBe(true)
       if (!ordinaryForkRes.ok || ordinaryForkRes.value.kind !== 'created') return

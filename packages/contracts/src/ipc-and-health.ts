@@ -164,6 +164,8 @@ export const IPC_CHANNELS = {
   sessionCheckpointRestorePreview: 'pact:session-checkpoints:preview-restore',
   sessionCheckpointRestore: 'pact:session-checkpoints:restore',
   sessionCheckpointRestoreAndFork: 'pact:session-checkpoints:restore-and-fork',
+  sessionLineOriginsRead: 'pact:workspace-changes:read-line-origins',
+  sessionChangeStepsList: 'pact:session-change-steps:list',
   sessionDiffRead: 'pact:session-diff:read',
   sessionDiffFileRead: 'pact:session-diff:file-read',
   workingTreeDiffRead: 'pact:working-tree-diff:read',

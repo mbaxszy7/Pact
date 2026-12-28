@@ -2214,6 +2214,7 @@ export async function readTreeEntriesForPaths(
   paths: readonly string[],
   signal: AbortSignal,
   objectEnv?: Record<string, string>,
+  priority: GitOperationPriority = 'interactive',
 ): Promise<Map<string, { mode: string; oid: string }>> {
   const result = new Map<string, { mode: string; oid: string }>()
   if (paths.length === 0) return result
@@ -2228,7 +2229,7 @@ export async function readTreeEntriesForPaths(
       ['--literal-pathspecs', 'ls-tree', '-z', validTree, '--', ...chunk],
       cwd,
       signal,
-      { ...envOpt, maxOutputBytes: METADATA_OUTPUT_BYTES },
+      { ...envOpt, maxOutputBytes: METADATA_OUTPUT_BYTES, priority },
     )
     for (const token of parseNullDelimitedStrings(res.stdout)) {
       const tab = token.indexOf('\t')

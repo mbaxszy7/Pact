@@ -605,6 +605,8 @@ it('wires onForkSessionStarted into CheckpointRestoreModal and refreshes Whole s
         sessionId: session.id,
         baselineCheckpointId: checkpointId,
         headCheckpointId: checkpointId,
+        fromCheckpointId: null,
+        toCheckpointId: null,
         target: 'working_tree' as const,
         fileCount: 1,
         additions: 2,

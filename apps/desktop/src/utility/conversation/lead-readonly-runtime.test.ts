@@ -1190,6 +1190,7 @@ describe('Lead Read-only Mode runtime & 3-CLI adapter invariants (Astra Checks #
       messageRevision: prep.value.prepared.messageRevision,
       settingsRevision: prep.value.prepared.settingsRevision,
       confirmedFullAccessAgents: ['codex'],
+      workspaceMode: 'main',
     })
     expect(createdFork.ok).toBe(true)
     await vi.waitFor(() => expect(harness.forkInputs.length).toBeGreaterThanOrEqual(1), {
