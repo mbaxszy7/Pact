@@ -94,6 +94,7 @@ import {
   buildConversationAttachmentSnapshot,
   searchConversationMentions,
 } from './conversation-mention-queries.js'
+import { isAutomaticWorkflowHandoffSql } from './conversation-repository/helpers.js'
 import { revokeOrdinaryDeliveries } from './conversation-repository/result-delivery.js'
 import {
   readEffectiveDefaultPermissionModeTx,
@@ -257,6 +258,14 @@ export class OversizedCatalogSessionError extends Error {
   }
 }
 
+export const latestUserPromptRaw = sql<string | null>`(
+  SELECT substr(m.content, 1, 512)
+  FROM conversation_messages m INDEXED BY conversation_messages_session_role_state_sequence_idx
+  WHERE m.session_id = ${sessions.id} AND m.role = 'user' AND m.state = 'complete' AND m.is_visible = 1
+    AND NOT ${isAutomaticWorkflowHandoffSql()}
+  ORDER BY m.sequence DESC LIMIT 1
+)`
+
 const sessionForkErrorExpr = sql<number>`EXISTS (
   SELECT 1 FROM ${sessionForkOperations} f
   WHERE f.session_id=${sessions.id}
@@ -384,6 +393,7 @@ export class SessionRepository {
       const rows = transaction
         .select({
           session: sessions,
+          latestUserPromptRaw,
           forkError: sessionForkErrorExpr,
           settings: sessionSettingsRevisions,
           worktree: sessionWorktrees,
@@ -425,6 +435,7 @@ export class SessionRepository {
         const projected = SessionRepository.toSession(
           row.session,
           row.settings,
+          row.latestUserPromptRaw,
           rolesBySession.get(row.session.id),
           row.latestRun ?? undefined,
           row.latestCompletedMessageSequence ?? undefined,
@@ -864,6 +875,7 @@ export class SessionRepository {
     const projection = transaction
       .select({
         session: sessions,
+        latestUserPromptRaw,
         settings: sessionSettingsRevisions,
         worktree: sessionWorktrees,
         forkError: sessionForkErrorExpr,
@@ -931,6 +943,7 @@ export class SessionRepository {
       const session = SessionRepository.toSession(
         row.session,
         row.settings,
+        row.latestUserPromptRaw,
         rolesBySession.get(row.session.id),
         row.latestRun ?? undefined,
         row.latestCompletedMessageSequence ?? undefined,
@@ -1009,6 +1022,7 @@ export class SessionRepository {
     const row = this.database
       .select({
         session: sessions,
+        latestUserPromptRaw,
         settings: sessionSettingsRevisions,
         forkError: sessionForkErrorExpr,
         sideChatHasContext: sql<
@@ -1102,6 +1116,7 @@ export class SessionRepository {
       ? SessionRepository.toSession(
           row.session,
           row.settings,
+          row.latestUserPromptRaw,
           activeRoles,
           latestRun,
           latestCompletedMessage?.sequence,
@@ -1887,6 +1902,7 @@ export class SessionRepository {
   private static toSession(
     session: SessionRow,
     settings: SettingsRevisionRow,
+    promptRaw: string | null,
     activeRoles?: SessionRole[],
     latestRun?: LatestRunActivity,
     latestCompletedMessageSequence?: number,
@@ -1921,6 +1937,8 @@ export class SessionRepository {
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     }
+    const preview = trimToSurrogateSafePrefix((promptRaw ?? '').replace(/\s+/gu, ' ').trim(), 240)
+    if (preview) result.latestUserPromptPreview = preview
     if (groupId) result.groupId = groupId
     if (session.archivedAt) result.archivedAt = session.archivedAt
     if (session.pinnedAt) result.pinnedAt = session.pinnedAt

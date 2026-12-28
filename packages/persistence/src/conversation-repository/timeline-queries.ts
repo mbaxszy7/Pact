@@ -18,8 +18,11 @@ import {
 import type { ConversationRepositoryHost } from './context.js'
 
 import { isSilentClarification } from '../live-predicates.js'
-import { truncateUtf16Safe } from './helpers.js'
-import { INLINE_CONTENT_BYTES } from './types.js'
+import {
+  isAutomaticWorkflowHandoffSql,
+  maybeAutomaticWorkflowHandoffSql,
+  truncateUtf16Safe,
+} from './helpers.js'
 
 const TIMELINE_PROMPT_SQL_CHARS = 360
 const TIMELINE_REPLY_SQL_CHARS = 520
@@ -175,10 +178,7 @@ export function readConversationTimelinePage(
         m.id, m.session_id, m.run_id, m.is_visible, m.sequence, m.created_at,
         (m.is_visible = 1 AND COALESCE(m.terminal_attachments_json, '[]') <> '[]') AS has_terminal,
         (m.is_visible = 1 AND COALESCE(m.conversation_attachments_json, '[]') <> '[]') AS has_conversation,
-        (m.is_visible = 1 AND m.run_id IS NOT NULL AND m.origin_side_chat_json IS NULL
-          AND m.origin_cross_session_json IS NULL AND m.skill_invocation_json IS NULL
-          AND m.terminal_attachments_json IS NULL AND m.conversation_attachments_json IS NULL
-          AND length(CAST(m.content AS BLOB)) <= ${INLINE_CONTENT_BYTES}) AS maybe_handoff,
+        ${maybeAutomaticWorkflowHandoffSql} AS maybe_handoff,
         CASE WHEN m.is_visible = 1 THEN substr(m.content, 1, ${TIMELINE_PROMPT_SQL_CHARS}) ELSE NULL END AS prompt_raw
       FROM conversation_messages m INDEXED BY conversation_messages_session_role_state_sequence_idx
       WHERE m.session_id = ${input.sessionId}
@@ -204,32 +204,7 @@ export function readConversationTimelinePage(
         SELECT * FROM candidate_users ORDER BY sequence DESC LIMIT ${TIMELINE_USER_SCAN_LIMIT}
       ) m
       WHERE m.is_visible = 1
-        AND NOT (
-          m.maybe_handoff = 1
-          AND EXISTS (
-            SELECT 1 FROM workflow_turns wt
-            WHERE wt.run_id = m.run_id
-              AND wt.stage NOT IN ('reply', 'collaborate')
-              AND COALESCE(json_extract(wt.state_json, '$.taskMessageId'), '') <> m.id
-              AND json_extract(wt.authorization_json, '$.userAuthority') IS NULL
-              AND NOT EXISTS (
-                SELECT 1 FROM collaboration_action_receipts r WHERE r.bound_run_id = wt.run_id
-              )
-              AND COALESCE(
-                CASE WHEN wt.stage IN ('plan_review','code_review') THEN
-                    COALESCE(json_extract(wt.state_json,'$.planReference.author'),json_extract(wt.state_json,'$.planAuthor'))
-                  WHEN wt.stage IN ('plan','repair') THEN
-                    COALESCE(json_extract(wt.state_json,'$.review.actor'),json_extract(wt.state_json,'$.reviewer'))
-                END,json_extract(wt.state_json,'$.owner')
-              ) IN ('claude', 'codex', 'agy')
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM anchored_comments c2 WHERE c2.sent_with_message_id = m.id
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM conversation_message_images img2 WHERE img2.message_id = m.id
-          )
-        )
+        AND NOT ${isAutomaticWorkflowHandoffSql(sql`m.maybe_handoff = 1`)}
       ORDER BY m.sequence DESC
       LIMIT ${CONVERSATION_TIMELINE_MAX_ITEMS + 1}
     ),

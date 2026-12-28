@@ -19,7 +19,7 @@ import {
   LEAD_ROLE_ID,
   resolveActiveRoles,
 } from '@pact/contracts'
-import { projectSessionIssues } from '@pact/persistence'
+import { projectSessionIssues, takePromptChange } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from './conversation-runtime-core'
 
@@ -195,7 +195,20 @@ export class ConversationLiveProjection {
     this.decorateRuns(patch.runs)
   }
 
+  publishSessionPromptCatalogRefresh(sessionId: string): void {
+    if (this.core.disposed) return
+    try {
+      const change = this.core.sessions.change(sessionId)
+      if (!change.session.parentSessionId) {
+        this.core.publishSessionCatalogPush({ kind: 'session-change', change })
+      }
+    } catch {
+      // A failed catalog projection must not interrupt a committed send or recovery.
+    }
+  }
+
   decorateMetadata(patch: ConversationPatch): void {
+    if (takePromptChange(patch)) this.publishSessionPromptCatalogRefresh(patch.sessionId)
     patch.forkBlocked = this.core.gate.forkBlocked(patch.sessionId)
     const projectedQueue = this.decorateQueueState(patch.queue)
     if (projectedQueue) patch.queue = projectedQueue

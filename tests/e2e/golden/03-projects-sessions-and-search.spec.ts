@@ -73,6 +73,9 @@ test('adds, collapses, archives, restores, and re-adds Projects and Sessions acr
 
     // Pin session from session actions menu and confirm pin state survives cold restart.
     const sessionRow = window.getByRole('button', { name: 'New session', exact: true })
+    await expect(
+      sessionRow.locator('.lucide-message-square, .lucide-git-branch, .lucide-pin'),
+    ).toHaveCount(0)
     await sessionRow.hover()
     await window.getByRole('button', { name: 'Session New session actions', exact: true }).click()
     await window.getByRole('menuitem', { name: 'Pin', exact: true }).click()
@@ -82,6 +85,10 @@ test('adds, collapses, archives, restores, and re-adds Projects and Sessions acr
     window = await app.firstWindow()
     const restoredSession = window.getByRole('button', { name: 'New session', exact: true })
     await expect(restoredSession).toBeVisible()
+    await expect(restoredSession.locator('.lucide-pin')).toHaveCount(1)
+    await expect(restoredSession.locator('.lucide-message-square, .lucide-git-branch')).toHaveCount(
+      0,
+    )
     await restoredSession.hover()
     await window.getByRole('button', { name: 'Session New session actions', exact: true }).click()
     await expect(window.getByRole('menuitem', { name: 'Unpin', exact: true })).toBeVisible()
@@ -810,6 +817,26 @@ test('references past conversations across projects via @ -> Conversations with 
 
     const sentCards = window.locator('[data-pact-sent-conversation-cards]')
     await expect(sentCards).toBeVisible({ timeout: 15_000 })
+
+    // Hovering the active session row after send reflects the latest user prompt live outside <nav>.
+    const activeMentionRow = nav.getByRole('button', {
+      name: 'Active Mention Session',
+      exact: true,
+    })
+    await activeMentionRow.hover()
+    const hoverCard = window.locator('[data-pact-session-hover-card][data-open="true"]')
+    await expect(hoverCard).toBeVisible({ timeout: 5_000 })
+    const navBox = await nav.boundingBox()
+    const cardBox = await hoverCard.boundingBox()
+    expect(navBox).not.toBeNull()
+    expect(cardBox).not.toBeNull()
+    expect(cardBox!.x).toBeGreaterThanOrEqual(navBox!.x + navBox!.width + 6)
+    await expect(hoverCard.locator('[data-pact-session-hover-prompt]')).toContainText(
+      'Compare both sessions for invariants.',
+    )
+    await window.keyboard.press('Escape')
+    await expect(hoverCard).toHaveCount(0)
+
     const sentAuthCard = window.locator(`[data-pact-sent-conversation-card="${refAuthSessionId}"]`)
     const sentStripeCard = window.locator(
       `[data-pact-sent-conversation-card="${refStripeSessionId}"]`,

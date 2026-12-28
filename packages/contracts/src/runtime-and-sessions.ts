@@ -402,6 +402,7 @@ export type SessionTitleSource = z.infer<typeof sessionTitleSourceSchema>
 export const MAX_PINNED_SESSIONS_PER_PROJECT = 12
 
 export const collaborationSessionSchema = z.strictObject({
+  latestUserPromptPreview: z.string().min(1).max(240).optional(),
   workspaceGeneration: z.number().int().nonnegative().optional(),
   id: z.string().uuid(),
   projectId: z.string().uuid(),

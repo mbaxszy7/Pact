@@ -79,7 +79,12 @@ import {
   formatRebuildConversationAttachmentsSuffix,
   toConversationAttachments,
 } from './conversation-attachment-helpers.js'
-import { toMessageRoute, toTerminalAttachments, truncateUtf16Safe } from './helpers.js'
+import {
+  markPromptChange,
+  toMessageRoute,
+  toTerminalAttachments,
+  truncateUtf16Safe,
+} from './helpers.js'
 import {
   bindingHasUnsettledWork,
   isDelegationResume,
@@ -1220,8 +1225,10 @@ export function discardReturnedInput(
   operationId: string,
 ): ConversationPatch {
   let removed: string | undefined
+  let wasVisible = false
   repo.database.transaction(() => {
-    const { record } = verifyReturnedInput(repo, operationId, sessionId)
+    const { record, message } = verifyReturnedInput(repo, operationId, sessionId)
+    wasVisible = message.isVisible
     if (record.state === 'installed')
       throw new RunOperationConflictError(
         'Send or keep the restored input before discarding its receipt.',
@@ -1246,7 +1253,9 @@ export function discardReturnedInput(
     })
     removed = record.messageId
   })
-  return repo.createPatch(sessionId, removed ? { removedMessageIds: [removed] } : {})
+  const patch = repo.createPatch(sessionId, removed ? { removedMessageIds: [removed] } : {})
+  if (wasVisible) markPromptChange(patch)
+  return patch
 }
 
 export function returnedInputRoute(
@@ -1621,11 +1630,13 @@ export function completeNativeRebuild(
     undefined,
     row.roleId,
   )
-  return repo.createPatch(row.sessionId, {
+  const patch = repo.createPatch(row.sessionId, {
     ...(returnedMessageId ? { removedMessageIds: [returnedMessageId] } : {}),
     messages: [...retiredMessages, repo.messageChange(dividerId, 'replace')],
     runs: latestRunAfterRebuild ? [latestRunAfterRebuild] : [],
   })
+  if (returnedMessageId) markPromptChange(patch)
+  return patch
 }
 
 function restoreWaitingSessionStatus(
@@ -2021,10 +2032,12 @@ export function invalidateMissingNativeContext(
       .where(eq(sessions.id, input.sessionId))
       .run()
   })
-  return repo.createPatch(input.sessionId, {
+  const patch = repo.createPatch(input.sessionId, {
     ...(retired ? { messages: [repo.messageChange(retired, 'metadata')] } : {}),
     ...(returnedMessageId ? { removedMessageIds: [returnedMessageId] } : {}),
   })
+  if (returnedMessageId) markPromptChange(patch)
+  return patch
 }
 
 export function returnUnsentRunInput(
@@ -2063,10 +2076,12 @@ export function returnUnsentRunInput(
     }
   })
   if (!returnedMessageId && !restoredClaims) return undefined
-  return repo.createPatch(
+  const patch = repo.createPatch(
     sessionId,
     returnedMessageId ? { removedMessageIds: [returnedMessageId] } : undefined,
   )
+  if (returnedMessageId) markPromptChange(patch)
+  return patch
 }
 
 function hideAndWithdrawReturnedInputTx(

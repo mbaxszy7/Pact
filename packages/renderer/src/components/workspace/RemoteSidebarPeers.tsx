@@ -3,10 +3,8 @@ import {
   ChevronDown,
   FolderClosed,
   FolderOpen,
-  GitBranch,
   Globe,
   LoaderCircle,
-  MessageSquare,
   MoreHorizontal,
   Pin,
   Plus,
@@ -30,6 +28,7 @@ import type {
 import { MAX_PINNED_SESSIONS_PER_PROJECT, sessionGroupNameSchema } from '@pact/contracts'
 
 import type { RemoteControlFlow } from '../../app/useRemoteControl'
+import type { SidebarSessionHoverHandlers } from './SidebarSessionHoverCard'
 import type { QuickCreatingTarget } from './useSessionWorkspace'
 
 import { resolveDisplayTitle, useI18n } from '../../i18n/LocaleProvider'
@@ -378,25 +377,43 @@ function RemoteSessionRow(props: {
     | ((sessionId: string, options?: { targetHostKey?: string }) => void)
     | undefined
   readonly menuButton: React.ReactNode
+  readonly sessionHover?: SidebarSessionHoverHandlers | undefined
 }): React.JSX.Element {
-  const { row, selected, controller } = props
+  const { row, selected, controller, sessionHover } = props
   const { t } = useI18n()
   const { session, group, host, project } = row
   const sessionTitle = resolveDisplayTitle(session.title, session.titlePlaceholderKind, t)
   const isPinned = Boolean(row.pinned || session.pinnedAt)
   const hasIndicator = session.activity.state !== 'idle' || (!selected && session.hasUnread)
+  const hasHoverActions = Boolean(props.onArchiveSession || props.menuButton)
   const menuOpen = controller?.openMenuKey === row.key
   const target: RemoteMenuTarget = { kind: 'session', host, project, session }
   const targetHostKey = `remote:${host.hostId}`
 
   return (
     <div
-      className={`group/session relative ml-3 ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
+      className={`${hasHoverActions ? 'pact-nav-session-row ' : ''}group/session relative ml-3 ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
       data-menu-open={menuOpen || undefined}
       data-session-pinned={isPinned || undefined}
       data-group-color={group?.color}
       data-group-head={row.bodyHead || undefined}
       data-group-tail={row.bodyTail || undefined}
+      onPointerEnter={(event) =>
+        sessionHover?.onRowPointerEnter(
+          event.currentTarget,
+          {
+            key: row.key,
+            session,
+            projectName: project.name,
+            hostName: host.name,
+            group,
+            isPinned,
+            selected,
+          },
+          event.pointerType,
+        )
+      }
+      onPointerLeave={() => sessionHover?.onRowPointerLeave(row.key)}
     >
       <button
         type="button"
@@ -411,34 +428,31 @@ function RemoteSessionRow(props: {
               })
             : sessionTitle
         }
-        onContextMenu={controller?.bindContextMenu(row.key, target)}
-        onClick={() => props.onSelectRemoteSession?.(host.hostId, project.id, session.id)}
+        onContextMenu={(event) => {
+          sessionHover?.dismissImmediate()
+          controller?.bindContextMenu(row.key, target)(event)
+        }}
+        onClick={() => {
+          sessionHover?.dismissImmediate()
+          props.onSelectRemoteSession?.(host.hostId, project.id, session.id)
+        }}
         className={`relative flex h-8 w-full cursor-pointer select-none items-center gap-2 rounded-xl px-2 text-left text-session text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary group-data-[menu-open=true]/session:bg-row-hover group-data-[menu-open=true]/session:text-primary data-[selected=true]:bg-navigation-selected data-[selected=true]:font-medium data-[selected=true]:text-primary ${hasIndicator ? 'pr-9 [@media(hover:none)]:pr-[5.5rem] [@media(pointer:coarse)]:pr-[5.5rem]' : '[@media(hover:none)]:pr-[4rem] [@media(pointer:coarse)]:pr-[4rem]'}`}
       >
         {isPinned ? (
           <Pin aria-hidden="true" className="size-3.5 shrink-0 text-focus" strokeWidth={1.85} />
         ) : null}
-        {session.worktree ? (
-          <GitBranch
-            aria-hidden="true"
-            className={
-              isPinned ? '-ml-1 size-3 shrink-0 text-focus/80' : 'size-3.5 shrink-0 text-focus'
-            }
-            strokeWidth={1.9}
-          />
-        ) : !isPinned ? (
-          <MessageSquare aria-hidden="true" className="size-3.5 shrink-0" strokeWidth={1.75} />
-        ) : null}
         <span
           className="pact-nav-fade-title min-w-0 flex-1 truncate"
           data-has-indicator={hasIndicator || undefined}
           title={
-            session.worktree
-              ? t('nav.session.worktree_title', {
-                  title: sessionTitle,
-                  branch: session.worktree.branchName,
-                })
-              : sessionTitle
+            sessionHover?.enabled
+              ? undefined
+              : session.worktree
+                ? t('nav.session.worktree_title', {
+                    title: sessionTitle,
+                    branch: session.worktree.branchName,
+                  })
+                : sessionTitle
           }
         >
           {sessionTitle}
@@ -1717,6 +1731,7 @@ export function RemoteSidebarListItem(props: {
   readonly onArchiveSession?:
     | ((sessionId: string, options?: { targetHostKey?: string }) => void)
     | undefined
+  readonly sessionHover?: SidebarSessionHoverHandlers | undefined
 }): React.JSX.Element {
   const {
     row,
@@ -1732,6 +1747,7 @@ export function RemoteSidebarListItem(props: {
     onSelectRemoteSession,
     onStartRemoteSession,
     onArchiveSession,
+    sessionHover,
   } = props
   const { t } = useI18n()
 
@@ -1933,6 +1949,7 @@ export function RemoteSidebarListItem(props: {
         controller={controller}
         onSelectRemoteSession={onSelectRemoteSession}
         onArchiveSession={onArchiveSession}
+        sessionHover={sessionHover}
         menuButton={renderMoreButton(
           row.key,
           target,

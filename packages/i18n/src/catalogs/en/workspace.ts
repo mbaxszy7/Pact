@@ -191,6 +191,17 @@ export const enWorkspaceCatalog = {
   'nav.activity.interrupted': '{agent} was interrupted',
   'nav.activity.paused': 'Session paused',
   'nav.activity.completed': 'Session completed',
+  'nav.hover_card.default_model': 'Default',
+  'nav.hover_card.role_count_one': '+{count} role',
+  'nav.hover_card.role_count_other': '+{count} roles',
+  'nav.hover_card.pinned': 'Pinned',
+  'nav.hover_card.worktree_merged': 'Merged',
+  'nav.hover_card.worktree_missing': 'Worktree missing',
+  'nav.hover_card.time_just_now': 'Just now',
+  'nav.hover_card.time_minutes_ago': '{count}m ago',
+  'nav.hover_card.time_hours_ago': '{count}h ago',
+  'nav.hover_card.time_yesterday': 'Yesterday',
+  'nav.hover_card.time_days_ago': '{count}d ago',
 
   // SessionHeader
   'session_header.status.working': 'Working',

@@ -66,7 +66,9 @@ import { sessionHasActiveWritableRoleTx } from './cross-session-inbox-queries.js
 import {
   assertQueuedUniversalSkills,
   fitsPage,
+  markPromptChange,
   storedReceivedMetadata,
+  takePromptChange,
   toComment,
 } from './helpers.js'
 import { advanceIntent } from './result-delivery.js'
@@ -412,11 +414,13 @@ export function advanceQueue(
   repo: ConversationRepositoryHost,
   sessionId: string,
   reason?: string | null,
+  updatedAt?: string,
 ): void {
   repo.database
     .update(sessions)
     .set({
       queueRevision: sql`${sessions.queueRevision} + 1`,
+      ...(updatedAt ? { updatedAt } : {}),
       ...(reason === undefined ? {} : { queuePauseReason: reason }),
     })
     .where(eq(sessions.id, sessionId))
@@ -1311,7 +1315,8 @@ export function recordQueuedSteerConsumption(
     // legacy supplemental intent arrived; leave that intent unresolved.
     if (inputId === run.id) return repo.createPatch(proof.sessionId)
     const patch = markQueuedSteerConsumed(repo, op.operationId, inputId, invocation)
-    return { ...patch, resync: { messages: true, drafts: true, activityRunIds: [] } }
+    patch.resync = { messages: true, drafts: true, activityRunIds: [] }
+    return patch
   })
 }
 
@@ -1881,14 +1886,14 @@ export function markQueuedSteerAccepted(
       })
       .onConflictDoNothing()
       .run()
-    advanceQueue(repo, op.sessionId)
+    advanceQueue(repo, op.sessionId, undefined, now)
     repo.nativeFact(run.id, 'conversation.steer_accepted', {
       operationId,
       inputId: row.id,
       inputRevision: op.inputRevision,
       batchId: op.batchId,
     })
-    return repo.createPatch(op.sessionId, {
+    const patch = repo.createPatch(op.sessionId, {
       messages: [
         ...(frozenSourceId ? [repo.messageChange(frozenSourceId, 'metadata')] : []),
         repo.messageChange(row.id, 'replace'),
@@ -1896,6 +1901,8 @@ export function markQueuedSteerAccepted(
       runs: [repo.findRun(run.id)!],
       resync: { messages: false, drafts: true, activityRunIds: movedActivities ? [run.id] : [] },
     })
+    markPromptChange(patch)
+    return patch
   })
 }
 
@@ -1968,11 +1975,13 @@ export function markQueuedSteerConsumed(
       inputRevision: op.inputRevision,
     })
     const updatedRun = repo.findRun(op.targetRunId!)
-    return repo.createPatch(op.sessionId, {
+    const patch = repo.createPatch(op.sessionId, {
       ...(acceptedPatch?.messages.length ? { messages: acceptedPatch.messages } : {}),
       ...(updatedRun ? { runs: [updatedRun] } : {}),
       ...(acceptedPatch?.resync ? { resync: acceptedPatch.resync } : {}),
     })
+    if (acceptedPatch && takePromptChange(acceptedPatch)) markPromptChange(patch)
+    return patch
   })
 }
 

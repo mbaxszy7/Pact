@@ -11,16 +11,25 @@ import {
   type DefaultSessionSettings,
 } from '@pact/contracts'
 
+import { createInputReturnFixture } from './conversation-input-return.test-helper.js'
+import { createQueueFixture } from './conversation-queue.test-helper.js'
+import { takePromptChange } from './conversation-repository/helpers.js'
 import { copyLegacyDatabase } from './legacy-database.test-support.js'
 import { PactDatabase } from './pact-database.js'
 import {
   agentRuns,
+  collaborationTasks,
   conversationMessages,
   projects,
   sessionSettingsRevisions,
   sessions,
+  workflowTurns,
 } from './schema/index.js'
-import { OversizedCatalogSessionError, StaleCatalogCursorError } from './session-repository.js'
+import {
+  latestUserPromptRaw,
+  OversizedCatalogSessionError,
+  StaleCatalogCursorError,
+} from './session-repository.js'
 
 const migrationsFolder = resolve(import.meta.dirname, '../drizzle')
 const createdAt = '2026-09-24T00:00:00.000Z'
@@ -458,6 +467,306 @@ describe('SessionRepository Catalog projection', () => {
       expect(rawRow?.needsAttention).toBe(true)
     } finally {
       database.close()
+    }
+  })
+
+  it('projects latestUserPromptPreview via indexed subquery, folds/truncates surrogate-safely, clears on empty/returned input, and marks prompt changes on steer', async () => {
+    const database = await PactDatabase.open({ filePath: ':memory:', migrationsFolder })
+    try {
+      const projectId = randomUUID()
+      const emptySessionId = randomUUID()
+      const activeSessionId = randomUUID()
+      database.projectCatalogRepository.add({
+        id: projectId,
+        name: 'Prompt Preview Repo',
+        directoryPath: '/opt/pact-prompt-preview',
+        kind: 'git',
+        createdAt,
+      })
+      for (const [id, title] of [
+        [emptySessionId, 'Empty Session'],
+        [activeSessionId, 'Prompted Session'],
+      ] as const) {
+        database.sessionRepository.create({ id, projectId, title, createdAt }, defaultSettings)
+      }
+
+      // Empty session omits latestUserPromptPreview across readPage, readSessionPage, find, and change.
+      expect(
+        database.sessionRepository.find(emptySessionId)?.latestUserPromptPreview,
+      ).toBeUndefined()
+      expect(
+        database.sessionRepository
+          .readPage(projectId)
+          .sessions.find((session) => session.id === emptySessionId)?.latestUserPromptPreview,
+      ).toBeUndefined()
+      expect(
+        database.sessionRepository
+          .readSessionPage({ projectId, scope: { kind: 'ungrouped' } })
+          .sessions.find((session) => session.id === emptySessionId)?.latestUserPromptPreview,
+      ).toBeUndefined()
+
+      // Invisible or incomplete user messages are ignored.
+      database.drizzle
+        .insert(conversationMessages)
+        .values([
+          {
+            id: randomUUID(),
+            sessionId: activeSessionId,
+            role: 'user',
+            content: 'Hidden user message',
+            state: 'complete',
+            isVisible: false,
+            sequence: 1,
+            createdAt,
+            updatedAt: createdAt,
+          },
+          {
+            id: randomUUID(),
+            sessionId: activeSessionId,
+            role: 'user',
+            content: 'Incomplete streaming user message',
+            state: 'streaming',
+            isVisible: true,
+            sequence: 2,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        ])
+        .run()
+      expect(
+        database.sessionRepository.find(activeSessionId)?.latestUserPromptPreview,
+      ).toBeUndefined()
+
+      // Whitespace/newlines are folded and surrogate pairs straddling 240 UTF-16 code units are never split.
+      // Folded "First line " (11) + 228 'a's = 239 units, so '🚀' lands at indices 239-240 and must be trimmed to 239.
+      const astralBoundaryPrompt = `  First\n\tline  ${'a'.repeat(228)}🚀tail`
+      database.drizzle
+        .insert(conversationMessages)
+        .values({
+          id: randomUUID(),
+          sessionId: activeSessionId,
+          role: 'user',
+          content: astralBoundaryPrompt,
+          state: 'complete',
+          isVisible: true,
+          sequence: 3,
+          createdAt,
+          updatedAt: createdAt,
+        })
+        .run()
+      const preview = database.sessionRepository.find(activeSessionId)?.latestUserPromptPreview
+      expect(preview).toBe(`First line ${'a'.repeat(228)}`)
+      expect(preview!.length).toBe(239)
+      expect(
+        database.sessionRepository
+          .readPage(projectId)
+          .sessions.find((session) => session.id === activeSessionId)?.latestUserPromptPreview,
+      ).toBe(preview)
+      expect(
+        database.sessionRepository
+          .readSessionPage({ projectId, scope: { kind: 'ungrouped' } })
+          .sessions.find((session) => session.id === activeSessionId)?.latestUserPromptPreview,
+      ).toBe(preview)
+      expect(
+        database.sessionRepository.change(activeSessionId).session.latestUserPromptPreview,
+      ).toBe(preview)
+
+      // Leading whitespace > 240 and < 512 chars is folded without truncating the prompt text inside the 512-char SQL slice.
+      database.drizzle
+        .insert(conversationMessages)
+        .values({
+          id: randomUUID(),
+          sessionId: activeSessionId,
+          role: 'user',
+          content: `${' \n\t '.repeat(70)}Prompt after 280 leading whitespace chars`,
+          state: 'complete',
+          isVisible: true,
+          sequence: 4,
+          createdAt,
+          updatedAt: createdAt,
+        })
+        .run()
+      expect(database.sessionRepository.find(activeSessionId)?.latestUserPromptPreview).toBe(
+        'Prompt after 280 leading whitespace chars',
+      )
+
+      // A newer visible completed user message updates latestUserPromptPreview,
+      // and a subsequent automatic workflow handoff row must NOT overwrite it.
+      database.drizzle
+        .insert(conversationMessages)
+        .values({
+          id: randomUUID(),
+          sessionId: activeSessionId,
+          role: 'user',
+          content: 'Human plan prompt before handoff',
+          state: 'complete',
+          isVisible: true,
+          sequence: 5,
+          createdAt,
+          updatedAt: createdAt,
+        })
+        .run()
+      const handoffMsgId = randomUUID()
+      const handoffRunId = randomUUID()
+      const handoffTaskId = randomUUID()
+      database.drizzle.transaction((tx) => {
+        tx.insert(conversationMessages)
+          .values({
+            id: handoffMsgId,
+            sessionId: activeSessionId,
+            runId: handoffRunId,
+            role: 'user',
+            content: 'Synthetic workflow handoff',
+            state: 'complete',
+            isVisible: true,
+            sequence: 6,
+            createdAt,
+            updatedAt: createdAt,
+          })
+          .run()
+        tx.insert(agentRuns)
+          .values({
+            contextMode: 'incremental_handoff' as const,
+            id: handoffRunId,
+            sessionId: activeSessionId,
+            userMessageId: handoffMsgId,
+            agentId: 'codex',
+            status: 'completed',
+            attemptCount: 1,
+            settingsRevision: 1,
+            createdAt,
+            updatedAt: createdAt,
+          })
+          .run()
+        tx.insert(collaborationTasks)
+          .values({
+            id: handoffTaskId,
+            sessionId: activeSessionId,
+            stateJson: JSON.stringify({ protocol: 'native-workflow-v1' }),
+            updatedAt: createdAt,
+          })
+          .run()
+        tx.insert(workflowTurns)
+          .values({
+            runId: handoffRunId,
+            taskId: handoffTaskId,
+            stage: 'plan_review',
+            actor: 'codex',
+            inputSequence: 6,
+            authorizationJson: JSON.stringify({}),
+            stateJson: JSON.stringify({ taskMessageId: randomUUID(), owner: 'claude' }),
+            createdAt,
+          })
+          .run()
+      })
+      expect(database.sessionRepository.find(activeSessionId)?.latestUserPromptPreview).toBe(
+        'Human plan prompt before handoff',
+      )
+      expect(
+        database.sessionRepository
+          .readPage(projectId)
+          .sessions.find((session) => session.id === activeSessionId)?.latestUserPromptPreview,
+      ).toBe('Human plan prompt before handoff')
+      expect(
+        database.sessionRepository
+          .readSessionPage({ projectId, scope: { kind: 'ungrouped' } })
+          .sessions.find((session) => session.id === activeSessionId)?.latestUserPromptPreview,
+      ).toBe('Human plan prompt before handoff')
+      expect(
+        database.sessionRepository.change(activeSessionId).session.latestUserPromptPreview,
+      ).toBe('Human plan prompt before handoff')
+
+      // A newer visible completed user message with empty/whitespace-only text (e.g. image-only send) clears preview.
+      database.drizzle
+        .insert(conversationMessages)
+        .values({
+          id: randomUUID(),
+          sessionId: activeSessionId,
+          role: 'user',
+          content: '   \n\t  ',
+          state: 'complete',
+          isVisible: true,
+          sequence: 7,
+          createdAt,
+          updatedAt: createdAt,
+        })
+        .run()
+      expect(
+        database.sessionRepository.find(activeSessionId)?.latestUserPromptPreview,
+      ).toBeUndefined()
+
+      // EXPLAIN QUERY PLAN runs directly against production latestUserPromptRaw and verifies index usage with zero TEMP B-TREE.
+      const plan = database.drizzle.all(sql`
+        EXPLAIN QUERY PLAN
+        SELECT ${latestUserPromptRaw}
+        FROM ${sessions}
+      `)
+      const details = plan
+        .map((row) => {
+          if (!row || typeof row !== 'object') throw new Error('Invalid EXPLAIN row.')
+          return String(Reflect.get(row, 'detail'))
+        })
+        .join('\n')
+      expect(details).toContain('conversation_messages_session_role_state_sequence_idx')
+      expect(details).not.toMatch(/SCAN conversation_messages/u)
+      expect(details).not.toContain('USE TEMP B-TREE')
+    } finally {
+      database.close()
+    }
+
+    // Returned/hidden unsent input clears latestUserPromptPreview and marks takePromptChange.
+    const inputReturn = await createInputReturnFixture({ run: { dispatchPhase: 'not_sent' } })
+    try {
+      expect(
+        inputReturn.db.sessionRepository.find(inputReturn.sessionId)?.latestUserPromptPreview,
+      ).toBeTruthy()
+      const { patch } = await inputReturn.rebuild()
+      expect(takePromptChange(patch)).toBe(true)
+      expect(takePromptChange(patch)).toBe(false)
+      expect(
+        inputReturn.db.sessionRepository.find(inputReturn.sessionId)?.latestUserPromptPreview,
+      ).toBeUndefined()
+    } finally {
+      inputReturn.db.close()
+    }
+
+    // Queued steer acceptance updates updatedAt + latestUserPromptPreview and marks takePromptChange,
+    // while assistant text.delta streaming leaves takePromptChange false.
+    const queueFixture = await createQueueFixture()
+    try {
+      const run = queueFixture.root()
+      const deltaPatch = queueFixture.repo.applyEvent(queueFixture.sessionId, run.id, {
+        type: 'text.delta',
+        agentId: 'codex',
+        turnId: run.nativeTurnId,
+        outputId: 'answer',
+        text: 'streaming chunk',
+      })
+      expect(deltaPatch).toBeDefined()
+      expect(takePromptChange(deltaPatch)).toBe(false)
+
+      const staleUpdatedAt = '2026-01-01T00:00:00.000Z'
+      queueFixture.db.drizzle
+        .update(sessions)
+        .set({ updatedAt: staleUpdatedAt })
+        .where(eq(sessions.id, queueFixture.sessionId))
+        .run()
+
+      const request = queueFixture.queue(run, 'Steered live prompt for hover card')
+      queueFixture.prepare(run, request)
+      queueFixture.repo.markQueuedSteerPossiblySent(request.operationId)
+      const consumedPatch = queueFixture.repo.recordQueuedSteerConsumption(
+        queueFixture.proof(run),
+        request.inputId,
+      )
+      expect(consumedPatch).toBeDefined()
+      expect(takePromptChange(consumedPatch)).toBe(true)
+      expect(takePromptChange(consumedPatch)).toBe(false)
+      const updatedSession = queueFixture.db.sessionRepository.find(queueFixture.sessionId)
+      expect(updatedSession?.latestUserPromptPreview).toBe('Steered live prompt for hover card')
+      expect(updatedSession?.updatedAt).not.toBe(staleUpdatedAt)
+    } finally {
+      queueFixture.close()
     }
   })
 })

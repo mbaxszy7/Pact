@@ -17,6 +17,7 @@ import {
   collaborationOpenPlanPublishAllowed,
   collaborationPlanMode,
   collaborationReceivedMetadataSchema,
+  collaborationSessionSchema,
   collaborationTaskSchema,
   conversationPageSchema,
   conversationSendInputSchema,
@@ -2573,6 +2574,48 @@ describe('Delegation approval prompts', () => {
     expect(
       roleDelegationRespondInputSchema.safeParse({ ...target, decision: 'answer_clarification' })
         .success,
+    ).toBe(false)
+  })
+})
+
+describe('collaborationSessionSchema latestUserPromptPreview', () => {
+  const baseSession = {
+    id: uuid(901),
+    projectId: uuid(902),
+    title: 'Hover preview session',
+    titleSource: 'user' as const,
+    status: 'idle' as const,
+    activity: { state: 'idle' as const },
+    hasUnread: false,
+    settings: {
+      lead: { agentId: 'codex' as const, model: null, effort: null },
+      roles: [defaultBuiltInSessionAdvisorRole('claude')],
+    },
+    settingsRevision: 1,
+    createdAt: '2026-12-28T00:00:00.000Z',
+    updatedAt: '2026-12-28T00:00:00.000Z',
+  }
+
+  it('accepts omitted or 1..240 char latestUserPromptPreview and rejects empty or oversized values', () => {
+    expect(collaborationSessionSchema.safeParse(baseSession).success).toBe(true)
+    expect(
+      collaborationSessionSchema.safeParse({ ...baseSession, latestUserPromptPreview: 'a' })
+        .success,
+    ).toBe(true)
+    expect(
+      collaborationSessionSchema.safeParse({
+        ...baseSession,
+        latestUserPromptPreview: 'x'.repeat(240),
+      }).success,
+    ).toBe(true)
+    expect(
+      collaborationSessionSchema.safeParse({ ...baseSession, latestUserPromptPreview: '' }).success,
+    ).toBe(false)
+    expect(
+      collaborationSessionSchema.safeParse({
+        ...baseSession,
+        latestUserPromptPreview: 'x'.repeat(241),
+      }).success,
     ).toBe(false)
   })
 })

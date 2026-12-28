@@ -47,6 +47,7 @@ export {
   type HandoffSourceRef,
 } from './conversation-repository.js'
 export { TaskResultRangeError } from './conversation-repository/types.js'
+export { takePromptChange } from './conversation-repository/helpers.js'
 export {
   EPHEMERAL_TAIL_MAX_BYTES,
   EPHEMERAL_TAIL_MAX_ROWS,

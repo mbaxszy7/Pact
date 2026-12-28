@@ -26,6 +26,7 @@ import {
   type CollaborationTask,
   type ConversationMessage,
   type ConversationPage,
+  type ConversationPatch,
   type NativeAgentContext,
   type RunProgressStep,
 } from '@pact/contracts'
@@ -49,13 +50,62 @@ import {
 } from '../schema/index.js'
 import { projectSessionTitle, type ProjectedSessionTitle } from '../session-projection.js'
 import {
+  INLINE_CONTENT_BYTES,
   publicRunColumns,
   RunOperationConflictError,
   type BackgroundReportIdentity,
 } from './types.js'
 
+// Both queries alias messages as m. The timeline materializes this cheap check before
+// applying the correlated lookups to its bounded candidate window.
+export const maybeAutomaticWorkflowHandoffSql = sql`(m.is_visible = 1 AND m.run_id IS NOT NULL AND m.origin_side_chat_json IS NULL
+  AND m.origin_cross_session_json IS NULL AND m.skill_invocation_json IS NULL
+  AND m.terminal_attachments_json IS NULL AND m.conversation_attachments_json IS NULL
+  AND length(CAST(m.content AS BLOB)) <= ${INLINE_CONTENT_BYTES})`
+
+export function isAutomaticWorkflowHandoffSql(candidate = maybeAutomaticWorkflowHandoffSql) {
+  return sql`(
+    ${candidate}
+    AND EXISTS (
+      SELECT 1 FROM workflow_turns wt
+      WHERE wt.run_id = m.run_id
+        AND wt.stage NOT IN ('reply', 'collaborate')
+        AND COALESCE(json_extract(wt.state_json, '$.taskMessageId'), '') <> m.id
+        AND json_extract(wt.authorization_json, '$.userAuthority') IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM collaboration_action_receipts r WHERE r.bound_run_id = wt.run_id
+        )
+        AND COALESCE(
+          CASE WHEN wt.stage IN ('plan_review','code_review') THEN
+              COALESCE(json_extract(wt.state_json,'$.planReference.author'),json_extract(wt.state_json,'$.planAuthor'))
+            WHEN wt.stage IN ('plan','repair') THEN
+              COALESCE(json_extract(wt.state_json,'$.review.actor'),json_extract(wt.state_json,'$.reviewer'))
+          END,json_extract(wt.state_json,'$.owner')
+        ) IN ('claude', 'codex', 'agy')
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM anchored_comments c2 WHERE c2.sent_with_message_id = m.id
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM conversation_message_images img2 WHERE img2.message_id = m.id
+    )
+  )`
+}
+
 export const CONTEXT_CARRYOVER_MARKER = 'pact:system:context_carryover'
 export const CONTINUED_IN_NEW_THREAD_MARKER = 'pact:system:continued_in_new_thread'
+
+// Patch budgeting can discard message deltas. Keep the write fact local to the
+// returned receipt, outside the wire schema, until Utility publishes it after commit.
+const promptChanges = new WeakSet<ConversationPatch>()
+
+export function markPromptChange(patch: ConversationPatch): void {
+  promptChanges.add(patch)
+}
+
+export function takePromptChange(patch: ConversationPatch): boolean {
+  return promptChanges.delete(patch)
+}
 
 export function systemKindForMessage(
   role: string,

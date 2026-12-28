@@ -1991,6 +1991,9 @@ export class SendAndSteerCoordinator {
             }
           : {}),
       })
+      if (started.created && !context.value.session.parentSessionId) {
+        this.core.liveProjection.publishSessionPromptCatalogRefresh(input.sessionId)
+      }
       let firstFailure: unknown
       let handoffFirstSlot: AdapterSlotReservation | undefined
       let frozenSettingsForExecution = effectiveSessionSettings

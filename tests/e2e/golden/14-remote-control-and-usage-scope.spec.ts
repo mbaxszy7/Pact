@@ -447,6 +447,34 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
       timeout: 20_000,
     })
 
+    // Verify simplified sidebar row icons and hover preview card across Local (empty) and Remote (prompted) rows.
+    const nav = page.getByRole('navigation', { name: 'Projects and Sessions' })
+    const localRowBtn = nav.getByRole('button', { name: 'Local Work Session', exact: true })
+    const remoteRowBtn = nav.getByRole('button', { name: 'Remote Audit Session', exact: true })
+    await expect(localRowBtn.locator('.lucide-message-square, .lucide-git-branch')).toHaveCount(0)
+    await expect(remoteRowBtn.locator('.lucide-message-square, .lucide-git-branch')).toHaveCount(0)
+
+    const hoverCard = page.locator('[data-pact-session-hover-card][data-open="true"]')
+    await localRowBtn.hover()
+    await expect(hoverCard).toBeVisible({ timeout: 5_000 })
+    const navBox = await nav.boundingBox()
+    const localCardBox = await hoverCard.boundingBox()
+    expect(navBox).not.toBeNull()
+    expect(localCardBox).not.toBeNull()
+    expect(localCardBox!.x).toBeGreaterThanOrEqual(navBox!.x + navBox!.width + 6)
+    await expect(hoverCard).toContainText('Local Work Session')
+    await expect(hoverCard).toContainText('Local Pact Repo')
+    await expect(hoverCard.locator('[data-pact-session-hover-prompt]')).toHaveCount(0)
+
+    await remoteRowBtn.hover()
+    await expect(hoverCard).toContainText('Remote Audit Session')
+    await expect(hoverCard).toContainText('Workstation-Win / remote-web-portal')
+    await expect(hoverCard.locator('[data-pact-session-hover-prompt]')).toContainText(
+      'Audit remote workspace state.',
+    )
+    await page.keyboard.press('Escape')
+    await expect(hoverCard).toHaveCount(0)
+
     // First inspect Usage on Local session -> shows "This computer" and local Codex 18% left.
     const usageTrigger = page.getByRole('button', { name: 'Usage', exact: true })
     await usageTrigger.click()
@@ -774,6 +802,16 @@ test('Remote Control pairs over loopback E2EE relay, isolates Local vs Remote Us
     })
     expect(emptyStateFlashes).toBe(0)
     expect(appearanceMutations).toEqual([])
+
+    // Verify localized zh-Hans hover card on connected Remote session before restoring en locale.
+    await remoteSessionBtn.hover()
+    await expect(hoverCard).toBeVisible({ timeout: 5_000 })
+    await expect(hoverCard).toContainText('Codex · 默认模型')
+    await expect(hoverCard.locator('[data-pact-session-hover-prompt]')).toContainText(
+      'Audit remote workspace state.',
+    )
+    await page.keyboard.press('Escape')
+    await expect(hoverCard).toHaveCount(0)
 
     // Restore en locale before step 5 assertions.
     await page.evaluate(async () => {

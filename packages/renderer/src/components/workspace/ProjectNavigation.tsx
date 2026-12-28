@@ -6,9 +6,7 @@ import {
   FolderClosed,
   FolderOpen,
   FolderPlus,
-  GitBranch,
   LoaderCircle,
-  MessageSquare,
   MoreHorizontal,
   Pin,
   Plus,
@@ -78,6 +76,11 @@ import {
   SidebarSessionMenuItems,
   useCoarsePointer,
 } from './sidebar-row-primitives'
+import {
+  SidebarSessionHoverCardPortal,
+  useSidebarSessionHoverCard,
+  type SidebarHoverSessionTarget,
+} from './SidebarSessionHoverCard'
 // oxlint-disable-next-line import/no-unassigned-import -- Scoped navigation styles.
 import './session-navigation.css'
 
@@ -258,6 +261,7 @@ export function ProjectNavigation({
   const dissolving = dissolve?.phase === 'confirming' ? dissolve.group : undefined
   const [highlight, setHighlight] = useState<string>()
   const [jump, setJump] = useState<{ key: string; focus: boolean }>()
+  const navContainerRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLElement>(null)
   const dropRows = useRef<NavigationDropRow[]>([])
   const updateDropRows = useCallback((mounted: NavigationDropRow[]) => {
@@ -505,6 +509,11 @@ export function ProjectNavigation({
       setEditor(undefined)
     },
   })
+
+  const projectNameById = useMemo(
+    () => new Map(projects.map((project) => [project.id, project.name])),
+    [projects],
+  )
 
   const rows = useMemo(() => {
     const entities = new Map(sessions.map((session) => [session.id, session]))
@@ -759,6 +768,65 @@ export function ProjectNavigation({
     moving,
     t,
   ])
+
+  const hoverTargetsByKey = useMemo(() => {
+    const map = new Map<string, SidebarHoverSessionTarget>()
+    for (const row of rows) {
+      if (row.kind === 'session') {
+        map.set(row.key, {
+          key: row.key,
+          session: row.session,
+          projectName: projectNameById.get(row.session.projectId) ?? '',
+          group: row.group,
+          isPinned: Boolean(row.pinned || row.session.pinnedAt),
+          selected: !remoteControl?.isRemoteActive && selectedSessionId === row.session.id,
+        })
+      } else if (row.kind === 'remote-session') {
+        map.set(row.key, {
+          key: row.key,
+          session: row.session,
+          projectName: row.project.name,
+          hostName: row.host.name,
+          group: row.group,
+          isPinned: Boolean(row.pinned || row.session.pinnedAt),
+          selected:
+            Boolean(remoteControl?.isRemoteActive) &&
+            remoteControl?.activeHost?.hostId === row.host.hostId &&
+            selectedSessionId === row.session.id,
+        })
+      }
+    }
+    return map
+  }, [
+    projectNameById,
+    remoteControl?.activeHost?.hostId,
+    remoteControl?.isRemoteActive,
+    rows,
+    selectedSessionId,
+  ])
+
+  const resolveLatestHoverTarget = useCallback(
+    (target: SidebarHoverSessionTarget): SidebarHoverSessionTarget | undefined =>
+      hoverTargetsByKey.get(target.key),
+    [hoverTargetsByKey],
+  )
+
+  const hoverCard = useSidebarSessionHoverCard({
+    navContainerRef,
+    suppressed:
+      !navigationVisible ||
+      Boolean(
+        menu ||
+        editor ||
+        dissolve ||
+        editingProjectId ||
+        drag.source ||
+        peerDrag.dropTargetKey ||
+        remoteSidebar.openMenuKey ||
+        remoteSidebar.editingProjectKey,
+      ),
+    resolveLatestTarget: resolveLatestHoverTarget,
+  })
 
   // oxlint-disable-next-line react/incompatible-library
   const virtualizer = useVirtualizer({
@@ -1272,7 +1340,12 @@ export function ProjectNavigation({
   )
 
   return (
-    <div className="flex h-full min-h-72 flex-col p-group" data-pact-surface>
+    <div
+      ref={navContainerRef}
+      className="flex h-full min-h-72 flex-col p-group"
+      data-pact-surface
+      onDragStart={() => hoverCard.dismissImmediate()}
+    >
       {onOpenSearch && (projects.length > 0 || visibleRemoteHosts.length > 0) && (
         <button
           ref={searchButtonRef}
@@ -1348,6 +1421,7 @@ export function ProjectNavigation({
           if (menu) closeMenu(false)
           if (editorAnchor) closeEditor(false)
           remoteSidebar.closeOverlays()
+          hoverCard.dismissImmediate()
         }}
         onClickCapture={(event) => {
           if (drag.suppressClick()) {
@@ -1421,6 +1495,7 @@ export function ProjectNavigation({
                   onSelectRemoteSession={onSelectRemoteSession}
                   onStartRemoteSession={onStartRemoteSession}
                   onArchiveSession={onArchiveSession}
+                  sessionHover={hoverCard}
                 />
               )
             }
@@ -1626,7 +1701,7 @@ export function ProjectNavigation({
                 <li
                   key={row.key}
                   {...attributes}
-                  className={`group/session relative ml-group ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
+                  className={`pact-nav-session-row group/session relative ml-group ${group ? 'pact-nav-group-body h-8 pl-2' : 'h-[34px] rounded-xl'}`}
                   data-session-menu={session.id}
                   data-menu-open={menu?.key === row.key || undefined}
                   data-session-pinned={isPinned || undefined}
@@ -1638,6 +1713,7 @@ export function ProjectNavigation({
                   data-group-tail={row.bodyTail || undefined}
                   aria-busy={row.pending || undefined}
                   onPointerDown={(event) => {
+                    hoverCard.dismissImmediate()
                     if (!busy && !row.pending && !isPinned)
                       drag.start(event, {
                         kind: 'session',
@@ -1646,6 +1722,21 @@ export function ProjectNavigation({
                         groupId: session.groupId ?? null,
                       })
                   }}
+                  onPointerEnter={(event) =>
+                    hoverCard.onRowPointerEnter(
+                      event.currentTarget,
+                      {
+                        key: row.key,
+                        session,
+                        projectName: projectNameById.get(session.projectId) ?? '',
+                        group,
+                        isPinned,
+                        selected,
+                      },
+                      event.pointerType,
+                    )
+                  }
+                  onPointerLeave={() => hoverCard.onRowPointerLeave(row.key)}
                 >
                   <button
                     className={`relative flex h-8 w-full touch-pan-y select-none items-center gap-2 rounded-xl px-2 text-left text-session text-secondary transition-colors duration-150 hover:bg-row-hover hover:text-primary group-data-[menu-open=true]/session:bg-row-hover group-data-[menu-open=true]/session:text-primary data-[selected=true]:bg-navigation-selected data-[selected=true]:font-medium data-[selected=true]:text-primary ${hasIndicator ? 'pr-9 [@media(hover:none)]:pr-[5.5rem] [@media(pointer:coarse)]:pr-[5.5rem]' : '[@media(hover:none)]:pr-[4rem] [@media(pointer:coarse)]:pr-[4rem]'}`}
@@ -1662,53 +1753,36 @@ export function ProjectNavigation({
                     }
                     data-nav-primary
                     type="button"
-                    onContextMenu={(event) =>
+                    onContextMenu={(event) => {
+                      hoverCard.dismissImmediate()
                       openContextMenu(event, row.key, { kind: 'session', session })
-                    }
+                    }}
                     onClick={() => {
+                      hoverCard.dismissImmediate()
                       if (row.pending) return
                       intentGeneration.current++
                       onSelectSession(session.id, { targetHostKey: 'local' })
                     }}
                   >
                     {isPinned ? (
-                      <>
-                        <Pin
-                          aria-hidden="true"
-                          className="size-3.5 shrink-0 text-focus"
-                          strokeWidth={1.85}
-                        />
-                        {session.worktree ? (
-                          <GitBranch
-                            aria-hidden="true"
-                            className="-ml-1 size-3 shrink-0 text-focus/80"
-                            strokeWidth={1.9}
-                          />
-                        ) : null}
-                      </>
-                    ) : session.worktree ? (
-                      <GitBranch
+                      <Pin
                         aria-hidden="true"
                         className="size-3.5 shrink-0 text-focus"
-                        strokeWidth={1.9}
+                        strokeWidth={1.85}
                       />
-                    ) : (
-                      <MessageSquare
-                        aria-hidden="true"
-                        className="size-3.5 shrink-0"
-                        strokeWidth={1.75}
-                      />
-                    )}
+                    ) : null}
                     <span
                       className="pact-nav-fade-title min-w-0 flex-1 truncate"
                       data-has-indicator={hasIndicator || undefined}
                       title={
-                        session.worktree
-                          ? t('nav.session.worktree_title', {
-                              title: sessionTitle,
-                              branch: session.worktree.branchName,
-                            })
-                          : sessionTitle
+                        hoverCard.enabled
+                          ? undefined
+                          : session.worktree
+                            ? t('nav.session.worktree_title', {
+                                title: sessionTitle,
+                                branch: session.worktree.branchName,
+                              })
+                            : sessionTitle
                       }
                     >
                       {sessionTitle}
@@ -1813,6 +1887,7 @@ export function ProjectNavigation({
       {menu && renderMenu(menu)}
       {editor && renderEditor(editor)}
       {remoteSidebar.overlays}
+      <SidebarSessionHoverCardPortal controller={hoverCard} />
       <div className="min-w-0 text-caption">
         {loading && projects.length > 0 && (
           <output className="block px-2 text-tertiary">{t('nav.loading_sessions')}</output>

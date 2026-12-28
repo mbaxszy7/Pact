@@ -184,6 +184,17 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'nav.activity.interrupted': '{agent} 已中断',
   'nav.activity.paused': '会话已暂停',
   'nav.activity.completed': '会话已完成',
+  'nav.hover_card.default_model': '默认模型',
+  'nav.hover_card.role_count_one': '+{count} 角色',
+  'nav.hover_card.role_count_other': '+{count} 角色',
+  'nav.hover_card.pinned': '置顶',
+  'nav.hover_card.worktree_merged': '已合并',
+  'nav.hover_card.worktree_missing': '工作树缺失',
+  'nav.hover_card.time_just_now': '刚刚',
+  'nav.hover_card.time_minutes_ago': '{count} 分钟前',
+  'nav.hover_card.time_hours_ago': '{count} 小时前',
+  'nav.hover_card.time_yesterday': '昨天',
+  'nav.hover_card.time_days_ago': '{count} 天前',
 
   // SessionHeader
   'session_header.status.working': '处理中',
