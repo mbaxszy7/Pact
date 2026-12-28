@@ -6,8 +6,11 @@ const PRECACHE_URLS = [
   '/',
   '/manifest.webmanifest',
   '/icons/favicon.svg',
+  '/icons/apple-touch-icon-180.png',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
+  '/icons/icon-maskable-192.png',
+  '/icons/icon-maskable-512.png',
 ]
 const BUILD_ASSETS = /* __PACT_WEB_BUILD_ASSETS__ */ []
 

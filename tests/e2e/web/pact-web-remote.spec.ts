@@ -688,6 +688,68 @@ test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SA
     })
     expect(swAndSession.swActive).toBe(true)
     expect(swAndSession.sessionStatus).toBe(200)
+
+    // 2b. PWA manifest, theme-color meta, and maskable/apple-touch icons are served cleanly
+    const pwaAssets = await page.evaluate(async () => {
+      const themeMeta = document.querySelector('meta[name="theme-color"]')?.getAttribute('content')
+      const manifestRes = await fetch('/manifest.webmanifest')
+      const manifest: unknown = await manifestRes.json()
+      const iconChecks = await Promise.all(
+        [
+          '/icons/icon-192.png',
+          '/icons/icon-512.png',
+          '/icons/icon-maskable-192.png',
+          '/icons/icon-maskable-512.png',
+          '/icons/apple-touch-icon-180.png',
+        ].map(async (src) => {
+          const res = await fetch(src)
+          const bytes = new Uint8Array(await res.arrayBuffer())
+          const hasPngMagic =
+            bytes.length >= 8 &&
+            bytes[0] === 0x89 &&
+            bytes[1] === 0x50 &&
+            bytes[2] === 0x4e &&
+            bytes[3] === 0x47
+          return {
+            src,
+            status: res.status,
+            contentType: res.headers.get('content-type'),
+            hasPngMagic,
+          }
+        }),
+      )
+      return { themeMeta, manifestStatus: manifestRes.status, manifest, iconChecks }
+    })
+    expect(pwaAssets.themeMeta).toBe('#0f1720')
+    expect(pwaAssets.manifestStatus).toBe(200)
+    expect(pwaAssets.manifest).toMatchObject({
+      theme_color: '#0f1720',
+      background_color: '#0f1720',
+      icons: [
+        { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+        {
+          src: '/icons/icon-maskable-192.png',
+          sizes: '192x192',
+          type: 'image/png',
+          purpose: 'maskable',
+        },
+        {
+          src: '/icons/icon-maskable-512.png',
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'maskable',
+        },
+      ],
+    })
+    for (const check of pwaAssets.iconChecks) {
+      expect(check).toEqual({
+        src: check.src,
+        status: 200,
+        contentType: 'image/png',
+        hasPngMagic: true,
+      })
+    }
     expect(swAndSession.cacheControl).toContain('no-store')
 
     // 3. Configure Relay URL + Token (first-frame browser auth) & pair via SPAKE2 + 6-digit SAS

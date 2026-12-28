@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { inflateSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
@@ -12,6 +13,7 @@ import {
   WEB_HTML_SANDBOX_FRAME_URL,
 } from '@pact/shared/html-sandbox-bootstrap'
 
+import { stampPactServiceWorker } from '../../vite.config.js'
 import {
   createPactWebServer,
   createPasswordVerifier,
@@ -27,6 +29,109 @@ import {
 } from './index.js'
 
 const CLI_BUNDLE = resolve(import.meta.dirname, '../../dist/server/cli.js')
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c
+  const pa = Math.abs(p - a)
+  const pb = Math.abs(p - b)
+  const pc = Math.abs(p - c)
+  if (pa <= pb && pa <= pc) return a
+  if (pb <= pc) return b
+  return c
+}
+
+function decodeRgbaPng(buf: Buffer): { width: number; height: number; pixels: Uint8Array } {
+  if (!buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    throw new Error('Invalid PNG signature')
+  }
+  let width = 0
+  let height = 0
+  let sawIhdr = false
+  const idatChunks: Buffer[] = []
+  let offset = 8
+  while (offset + 8 <= buf.length) {
+    const length = buf.readUInt32BE(offset)
+    const type = buf.toString('ascii', offset + 4, offset + 8)
+    const data = buf.subarray(offset + 8, offset + 8 + length)
+    offset += 12 + length
+    if (type === 'IHDR') {
+      sawIhdr = true
+      width = data.readUInt32BE(0)
+      height = data.readUInt32BE(4)
+      if (data[8] !== 8 || data[9] !== 6 || data[10] !== 0 || data[11] !== 0 || data[12] !== 0) {
+        throw new Error(
+          `Expected 8-bit non-interlaced RGBA PNG, got bitDepth=${String(data[8])} colorType=${String(data[9])} compression=${String(data[10])} filter=${String(data[11])} interlace=${String(data[12])}`,
+        )
+      }
+    } else if (type === 'IDAT') {
+      idatChunks.push(data)
+    } else if (type === 'IEND') {
+      break
+    }
+  }
+  if (!sawIhdr || width === 0 || height === 0) {
+    throw new Error('Missing or empty PNG IHDR chunk')
+  }
+  const raw = inflateSync(Buffer.concat(idatChunks))
+  const rowBytes = width * 4
+  const stride = rowBytes + 1
+  const pixels = new Uint8Array(width * height * 4)
+  for (let y = 0; y < height; y += 1) {
+    const filterType = raw[y * stride]
+    const rowStart = y * rowBytes
+    const prevRowStart = (y - 1) * rowBytes
+    for (let i = 0; i < rowBytes; i += 1) {
+      const rawByte = raw[y * stride + 1 + i]!
+      const left = i >= 4 ? pixels[rowStart + i - 4]! : 0
+      const up = y > 0 ? pixels[prevRowStart + i]! : 0
+      const upLeft = y > 0 && i >= 4 ? pixels[prevRowStart + i - 4]! : 0
+      let value = rawByte
+      if (filterType === 1) value = (rawByte + left) & 0xff
+      else if (filterType === 2) value = (rawByte + up) & 0xff
+      else if (filterType === 3) value = (rawByte + ((left + up) >> 1)) & 0xff
+      else if (filterType === 4) value = (rawByte + paethPredictor(left, up, upLeft)) & 0xff
+      else if (filterType !== 0)
+        throw new Error(`Unsupported PNG filter type: ${String(filterType)}`)
+      pixels[rowStart + i] = value
+    }
+  }
+  return { width, height, pixels }
+}
+
+function pixelAt(
+  png: { width: number; pixels: Uint8Array },
+  x: number,
+  y: number,
+): [number, number, number, number] {
+  const idx = (y * png.width + x) * 4
+  return [png.pixels[idx]!, png.pixels[idx + 1]!, png.pixels[idx + 2]!, png.pixels[idx + 3]!]
+}
+
+function hasExpectedPactStrokes(png: {
+  width: number
+  height: number
+  pixels: Uint8Array
+}): boolean {
+  let hasIceStroke = false
+  let hasMintStroke = false
+  for (let i = 0; i < png.pixels.length; i += 4) {
+    const r = png.pixels[i]!
+    const g = png.pixels[i + 1]!
+    const b = png.pixels[i + 2]!
+    const a = png.pixels[i + 3]!
+    if (a === 255 && r === 235 && g === 245 && b === 255) hasIceStroke = true
+    if (a === 255 && r === 169 && g === 223 && b === 195) hasMintStroke = true
+  }
+  return hasIceStroke && hasMintStroke
+}
+
+function extractSwBuildVersion(stamped: string): string {
+  const match = /const BUILD_VERSION = '([0-9a-f]{12})'/u.exec(stamped)
+  if (!match) throw new Error(`Missing 12-hex BUILD_VERSION in stamped sw.js: ${stamped}`)
+  return match[1]!
+}
 
 const activeServers: PactWebServerHandle[] = []
 const tempDirs: string[] = []
@@ -810,5 +915,204 @@ describe('@pact/web HTTP server & auth routes', () => {
     const rejected = await runCli(['hash-password', '--password', 'leak-in-ps'])
     expect(rejected.code).toBe(2)
     expect(rejected.stdout).toBe('')
+  })
+
+  it('ships transparent-corner any icons, full-bleed #0f1720 maskable/apple-touch icons inside the W3C 80% safe zone, and aligned manifest/HTML/SW config (R01-R04)', async () => {
+    const webRoot = resolve(import.meta.dirname, '../..')
+    const publicDir = resolve(webRoot, 'public')
+    const canvasRgba: [number, number, number, number] = [15, 23, 32, 255]
+
+    // R01: Full-bleed #0f1720 maskable & Apple Touch icons with zero transparency, zero white bleed,
+    // and strict W3C 80% safe-circle containment on maskable icons.
+    const fullBleedSpecs = [
+      { file: 'icons/icon-maskable-512.png', size: 512, maskable: true },
+      { file: 'icons/icon-maskable-192.png', size: 192, maskable: true },
+      { file: 'icons/apple-touch-icon-180.png', size: 180, maskable: false },
+    ] as const
+    const fullBleedPngs = await Promise.all(
+      fullBleedSpecs.map(async (spec) => ({
+        spec,
+        png: decodeRgbaPng(await readFile(resolve(publicDir, spec.file))),
+      })),
+    )
+    for (const { spec, png } of fullBleedPngs) {
+      expect([png.width, png.height]).toEqual([spec.size, spec.size])
+      for (const [x, y] of [
+        [0, 0],
+        [spec.size - 1, 0],
+        [0, spec.size - 1],
+        [spec.size - 1, spec.size - 1],
+      ] as const) {
+        expect(pixelAt(png, x, y)).toEqual(canvasRgba)
+      }
+      expect(hasExpectedPactStrokes(png)).toBe(true)
+
+      const center = (spec.size - 1) / 2
+      const safeRadius = 0.4 * spec.size
+      let nonOpaquePixels = 0
+      let outsideSafeMismatch = 0
+      for (let y = 0; y < spec.size; y += 1) {
+        for (let x = 0; x < spec.size; x += 1) {
+          const [r, g, b, a] = pixelAt(png, x, y)
+          if (a !== 255) nonOpaquePixels += 1
+          if (spec.maskable && Math.hypot(x - center, y - center) > safeRadius) {
+            if (r !== 15 || g !== 23 || b !== 32 || a !== 255) outsideSafeMismatch += 1
+          }
+        }
+      }
+      expect(nonOpaquePixels).toBe(0)
+      expect(outsideSafeMismatch).toBe(0)
+    }
+
+    // R02: Standard "any" icons have true transparent outer corners (alpha=0) and #0f1720 body.
+    const anySpecs = [
+      { file: 'icons/icon-512.png', size: 512 },
+      { file: 'icons/icon-192.png', size: 192 },
+    ] as const
+    const anyPngs = await Promise.all(
+      anySpecs.map(async (spec) => ({
+        spec,
+        png: decodeRgbaPng(await readFile(resolve(publicDir, spec.file))),
+      })),
+    )
+    for (const { spec, png } of anyPngs) {
+      expect([png.width, png.height]).toEqual([spec.size, spec.size])
+      for (const [x, y] of [
+        [0, 0],
+        [spec.size - 1, 0],
+        [0, spec.size - 1],
+        [spec.size - 1, spec.size - 1],
+      ] as const) {
+        expect(pixelAt(png, x, y)[3]).toBe(0)
+      }
+      expect(pixelAt(png, Math.round(spec.size * 0.15), Math.round(spec.size * 0.5))).toEqual(
+        canvasRgba,
+      )
+      // Ensure zero light/white halo pixels anywhere in transparent or anti-aliased edge pixels.
+      let brightAlphaEdgePixels = 0
+      for (let i = 0; i < png.pixels.length; i += 4) {
+        const a = png.pixels[i + 3]!
+        if (a < 255 && Math.max(png.pixels[i]!, png.pixels[i + 1]!, png.pixels[i + 2]!) > 64) {
+          brightAlphaEdgePixels += 1
+        }
+      }
+      expect(brightAlphaEdgePixels).toBe(0)
+      expect(hasExpectedPactStrokes(png)).toBe(true)
+    }
+
+    // R03 & R04: Manifest, index.html, and sw.js stay aligned on #0f1720 and separate any/maskable icons.
+    const manifest: unknown = JSON.parse(
+      await readFile(resolve(publicDir, 'manifest.webmanifest'), 'utf8'),
+    )
+    expect(manifest).toMatchObject({
+      background_color: '#0f1720',
+      theme_color: '#0f1720',
+      icons: [
+        { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+        {
+          src: '/icons/icon-maskable-192.png',
+          sizes: '192x192',
+          type: 'image/png',
+          purpose: 'maskable',
+        },
+        {
+          src: '/icons/icon-maskable-512.png',
+          sizes: '512x512',
+          type: 'image/png',
+          purpose: 'maskable',
+        },
+      ],
+    })
+
+    const indexHtml = await readFile(resolve(webRoot, 'index.html'), 'utf8')
+    expect(indexHtml).toContain('<meta name="theme-color" content="#0f1720" />')
+    expect(indexHtml).toContain(
+      '<link rel="apple-touch-icon" href="/icons/apple-touch-icon-180.png" />',
+    )
+
+    const swSource = await readFile(resolve(publicDir, 'sw.js'), 'utf8')
+    expect(swSource).toContain("'/icons/apple-touch-icon-180.png'")
+    expect(swSource).toContain("'/icons/icon-192.png'")
+    expect(swSource).toContain("'/icons/icon-512.png'")
+    expect(swSource).toContain("'/icons/icon-maskable-192.png'")
+    expect(swSource).toContain("'/icons/icon-maskable-512.png'")
+  })
+
+  it('stampPactServiceWorker rotates BUILD_VERSION on public icon, manifest, HTML, or sw.js template changes and tolerates nested directories (R03)', async () => {
+    const templateBase =
+      "const BUILD_VERSION = '__PACT_WEB_BUILD_ID__'\nconst BUILD_ASSETS = /* __PACT_WEB_BUILD_ASSETS__ */ []\n"
+    const runStamp = async (files: {
+      swTemplate?: string
+      indexHtml?: string
+      manifest?: string
+      iconBytes?: Buffer
+      nestedDir?: boolean
+      extraIconBytes?: Buffer
+    }) => {
+      const rootDir = await mkdtemp(join(tmpdir(), 'pact-web-sw-stamp-'))
+      tempDirs.push(rootDir)
+      const outDir = join(rootDir, 'dist', 'client')
+      await mkdir(join(outDir, 'icons'), { recursive: true })
+      await mkdir(join(outDir, 'assets'), { recursive: true })
+      if (files.nestedDir) {
+        await mkdir(join(outDir, 'icons', 'a-nested-dir'), { recursive: true })
+        await writeFile(join(outDir, 'icons', 'a-nested-dir', 'sub.png'), Buffer.from([1, 2, 3]))
+      }
+      await writeFile(join(outDir, 'sw.js'), files.swTemplate ?? templateBase, 'utf8')
+      await writeFile(join(outDir, 'index.html'), files.indexHtml ?? '<html>v1</html>', 'utf8')
+      await writeFile(
+        join(outDir, 'manifest.webmanifest'),
+        files.manifest ?? '{"theme_color":"#0f1720"}',
+        'utf8',
+      )
+      await writeFile(join(outDir, 'icons', 'icon-512.png'), files.iconBytes ?? Buffer.from([9, 8]))
+      await writeFile(
+        join(outDir, 'icons', 'z-maskable.png'),
+        files.extraIconBytes ?? Buffer.from([4, 5]),
+      )
+      await writeFile(join(outDir, 'assets', 'index-same.js'), 'console.log(1)', 'utf8')
+
+      const plugin = stampPactServiceWorker()
+      plugin.configResolved({ root: rootDir, build: { outDir: 'dist/client' } })
+      plugin.generateBundle(
+        {},
+        {
+          'assets/index-same.js': {
+            type: 'chunk',
+            isEntry: true,
+            viteMetadata: { importedCss: new Set(['assets/index-same.css']) },
+          },
+        },
+      )
+      await plugin.closeBundle()
+      return readFile(join(outDir, 'sw.js'), 'utf8')
+    }
+
+    const baseline = await runStamp({})
+    const baselineId = extractSwBuildVersion(baseline)
+    expect(baseline).toContain('["/assets/index-same.css","/assets/index-same.js"]')
+    expect(extractSwBuildVersion(await runStamp({}))).toBe(baselineId)
+
+    // Each single-input change with identical JS/CSS bundle names must rotate BUILD_VERSION.
+    expect(extractSwBuildVersion(await runStamp({ iconBytes: Buffer.from([9, 9]) }))).not.toBe(
+      baselineId,
+    )
+    expect(
+      extractSwBuildVersion(await runStamp({ manifest: '{"theme_color":"#112233"}' })),
+    ).not.toBe(baselineId)
+    expect(extractSwBuildVersion(await runStamp({ indexHtml: '<html>v2</html>' }))).not.toBe(
+      baselineId,
+    )
+    expect(
+      extractSwBuildVersion(await runStamp({ swTemplate: `${templateBase}// strategy-v2\n` })),
+    ).not.toBe(baselineId)
+
+    // Nested subdirectory inside icons/ must not throw EISDIR or drop subsequent files (z-maskable.png).
+    const withNested = extractSwBuildVersion(await runStamp({ nestedDir: true }))
+    const withNestedAndZChanged = extractSwBuildVersion(
+      await runStamp({ nestedDir: true, extraIconBytes: Buffer.from([4, 6]) }),
+    )
+    expect(withNestedAndZChanged).not.toBe(withNested)
   })
 })
