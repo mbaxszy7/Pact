@@ -1,0 +1,814 @@
+import { spawn } from 'node:child_process'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { request as httpRequest, type IncomingMessage } from 'node:http'
+import { Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import {
+  HTML_SANDBOX_BOOTSTRAP_HTML,
+  WEB_HTML_SANDBOX_CSP,
+  WEB_HTML_SANDBOX_FRAME_URL,
+} from '@pact/shared/html-sandbox-bootstrap'
+
+import {
+  createPactWebServer,
+  createPasswordVerifier,
+  extractClientIp,
+  hashWebPassword,
+  LoginRateLimiter,
+  MAX_SESSIONS,
+  normalizeIpAddress,
+  parseScryptPasswordHash,
+  resolveWebServerConfig,
+  WebSessionStore,
+  type PactWebServerHandle,
+} from './index.js'
+
+const CLI_BUNDLE = resolve(import.meta.dirname, '../../dist/server/cli.js')
+
+const activeServers: PactWebServerHandle[] = []
+const tempDirs: string[] = []
+
+async function makeTempStaticDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'pact-web-static-'))
+  tempDirs.push(dir)
+  await mkdir(join(dir, 'assets'), { recursive: true })
+  await writeFile(join(dir, 'index.html'), '<!doctype html><html><body>Pact Web</body></html>')
+  await writeFile(join(dir, 'sw.js'), 'self.addEventListener("fetch", () => {});')
+  await writeFile(join(dir, 'manifest.webmanifest'), '{"name":"Pact Web"}')
+  await writeFile(join(dir, 'assets', 'app-abc123.js'), 'console.log("pact");')
+  await writeFile(join(dir, '.secret'), 'top-secret')
+  return dir
+}
+
+function rawRequest(
+  port: number,
+  options: {
+    method: string
+    path: string
+    headers?: Record<string, string | string[]>
+  },
+): Promise<{ status: number; headers: IncomingMessage['headers']; body: string }> {
+  return new Promise((resolveResponse, reject) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method: options.method,
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => chunks.push(chunk))
+        res.on('end', () => {
+          resolveResponse({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          })
+        })
+      },
+    )
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+function rawGetStatus(port: number, path: string): Promise<number> {
+  return rawRequest(port, { method: 'GET', path }).then((res) => res.status)
+}
+
+function cookiePair(setCookie: string | null): string {
+  if (!setCookie) return ''
+  return setCookie.split(';', 1)[0] ?? ''
+}
+
+function runCli(
+  args: readonly string[],
+  options: { stdin?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [CLI_BUNDLE, ...args], {
+      env: { ...process.env, ...options.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk
+    })
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk
+    })
+    child.on('error', reject)
+    child.on('close', (code) => {
+      resolvePromise({ code, stdout, stderr })
+    })
+    if (options.stdin !== undefined) {
+      child.stdin.end(options.stdin)
+    } else {
+      child.stdin.end()
+    }
+  })
+}
+
+afterEach(async () => {
+  await Promise.all(activeServers.splice(0).map((server) => server.close()))
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+})
+
+function mockRequest(
+  remoteAddress: string,
+  headers: IncomingMessage['headers'],
+): Pick<IncomingMessage, 'socket' | 'headers'> {
+  const socket = new Socket()
+  Object.defineProperty(socket, 'remoteAddress', { value: remoteAddress })
+  return { socket, headers }
+}
+
+async function readJsonRecord(res: Response): Promise<Record<string, unknown>> {
+  const data: unknown = await res.json()
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Expected JSON object response')
+  }
+  return Object.fromEntries(Object.entries(data))
+}
+
+describe('@pact/web server config & primitives', () => {
+  it('fails closed in password mode without PACT_WEB_PASSWORD_HASH even on 127.0.0.1', () => {
+    expect(() => resolveWebServerConfig({ PACT_WEB_HOST: '127.0.0.1' })).toThrow(
+      /PACT_WEB_PASSWORD_HASH/u,
+    )
+    expect(() =>
+      resolveWebServerConfig({
+        PACT_WEB_HOST: '127.0.0.1',
+        PACT_WEB_PASSWORD_HASH: ['scrypt', '16384', '8', '1', 'bad', 'hash'].join('$'),
+      }),
+    ).toThrow(/Invalid PACT_WEB_PASSWORD_HASH/u)
+  })
+
+  it('requires PACT_WEB_PUBLIC_ORIGIN on non-loopback hosts and rejects local-only on 0.0.0.0', async () => {
+    const hash = await hashWebPassword('correct-horse-battery-staple')
+    expect(() =>
+      resolveWebServerConfig({
+        PACT_WEB_HOST: '0.0.0.0',
+        PACT_WEB_PASSWORD_HASH: hash,
+      }),
+    ).toThrow(/PACT_WEB_PUBLIC_ORIGIN/u)
+
+    expect(() =>
+      resolveWebServerConfig({
+        PACT_WEB_HOST: '0.0.0.0',
+        PACT_WEB_AUTH_MODE: 'local-only',
+      }),
+    ).toThrow(/loopback/u)
+
+    expect(() =>
+      resolveWebServerConfig({
+        PACT_WEB_HOST: '127.0.0.1',
+        PACT_WEB_AUTH_MODE: 'trusted-proxy',
+        PACT_WEB_PUBLIC_ORIGIN: 'https://pact.example.com',
+      }),
+    ).toThrow(/PACT_WEB_TRUSTED_PROXY_IPS/u)
+
+    const validProxy = resolveWebServerConfig({
+      PACT_WEB_HOST: '127.0.0.1',
+      PACT_WEB_AUTH_MODE: 'trusted-proxy',
+      PACT_WEB_PUBLIC_ORIGIN: 'https://pact.example.com/',
+      PACT_WEB_TRUSTED_PROXY_IPS: '::ffff:127.0.0.1, 10.0.0.2',
+      PACT_WEB_TRUSTED_PROXY_HEADER: 'X-Forwarded-User',
+    })
+    expect(validProxy.publicOrigin).toBe('https://pact.example.com')
+    expect(validProxy.trustedProxyIps.has('127.0.0.1')).toBe(true)
+    expect(validProxy.trustedProxyIps.has('10.0.0.2')).toBe(true)
+    expect(validProxy.trustedProxyHeader).toBe('x-forwarded-user')
+  })
+
+  it('hashes and verifies passwords with bounded concurrency, queue cap, and overlong rejection', async () => {
+    const hash = await hashWebPassword('my-secret-pass')
+    expect(parseScryptPasswordHash(hash).salt.length).toBe(16)
+    expect(parseScryptPasswordHash(hash).key.length).toBe(32)
+    await expect(hashWebPassword('')).rejects.toThrow(/1 to 256/u)
+    await expect(hashWebPassword('a'.repeat(257))).rejects.toThrow(/1 to 256/u)
+
+    const realVerifier = createPasswordVerifier(hash)
+    expect(await realVerifier.verify('my-secret-pass')).toEqual({ outcome: 'valid' })
+    expect(await realVerifier.verify('wrong-pass')).toEqual({ outcome: 'invalid' })
+    expect(await realVerifier.verify('a'.repeat(300))).toEqual({ outcome: 'invalid' })
+
+    // Verify bounded concurrency=2, queueLimit=2 -> 5th call immediately returns busy,
+    // and timed-out active slot stays held until the underlying scrypt callback settles.
+    const callbacks: Array<() => void> = []
+    let started = 0
+    const fakeKey = parseScryptPasswordHash(hash).key
+    const slowVerifier = createPasswordVerifier(hash, {
+      maxConcurrency: 2,
+      queueLimit: 2,
+      deadlineMs: 60,
+      scryptFn: (_pw, _salt, _len, _opts, cb) => {
+        started += 1
+        callbacks.push(() => cb(null, fakeKey))
+      },
+    })
+    const p1 = slowVerifier.verify('my-secret-pass')
+    const p2 = slowVerifier.verify('my-secret-pass')
+    const p3 = slowVerifier.verify('my-secret-pass')
+    const p4 = slowVerifier.verify('my-secret-pass')
+    const p5 = slowVerifier.verify('my-secret-pass')
+
+    expect(await p5).toEqual({ outcome: 'busy' })
+    expect(started).toBe(2)
+
+    const [r1, r2, r3, r4] = await Promise.all([p1, p2, p3, p4])
+    expect([r1, r2, r3, r4]).toEqual([
+      { outcome: 'timeout' },
+      { outcome: 'timeout' },
+      { outcome: 'timeout' },
+      { outcome: 'timeout' },
+    ])
+
+    // Even after p1 and p2 timed out, their 2 physical slots are still occupied until callbacks finish!
+    const p6 = slowVerifier.verify('my-secret-pass')
+    expect(started).toBe(2)
+    while (callbacks.length > 0) callbacks.shift()?.()
+    // Now slot freed, p6 starts and completes when we flush its callback.
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(started).toBe(3)
+    while (callbacks.length > 0) callbacks.shift()?.()
+    expect(await p6).toEqual({ outcome: 'valid' })
+  })
+
+  it('enforces 3-tier rate limits and ignores spoofed X-Forwarded-For from untrusted peers', () => {
+    const trusted = new Set(['10.0.0.1'])
+    expect(
+      extractClientIp(
+        mockRequest('::ffff:192.0.2.5', { 'x-forwarded-for': '203.0.113.9' }),
+        trusted,
+      ),
+    ).toBe('192.0.2.5')
+    expect(
+      extractClientIp(
+        mockRequest('::ffff:10.0.0.1', { 'x-forwarded-for': '198.51.100.7, 10.0.0.1' }),
+        trusted,
+      ),
+    ).toBe('198.51.100.7')
+    expect(normalizeIpAddress('[::1]')).toBe('::1')
+
+    const limiter = new LoginRateLimiter()
+    const t0 = 1_000_000
+    for (let i = 0; i < 5; i += 1) {
+      expect(limiter.checkAllowed('203.0.113.10', t0)).toEqual({ allowed: true })
+      limiter.recordFailure('203.0.113.10', t0 + i * 1000)
+    }
+    const ipBlocked = limiter.checkAllowed('203.0.113.10', t0 + 10_000)
+    expect(ipBlocked).toEqual({ allowed: false, retryAfterSeconds: expect.any(Number) })
+    expect('retryAfterSeconds' in ipBlocked ? ipBlocked.retryAfterSeconds : 0).toBeGreaterThan(800)
+
+    // Subnet /24 limit (15 failures across different IPs in 203.0.113.0/24).
+    for (let i = 0; i < 10; i += 1) {
+      limiter.recordFailure(`203.0.113.${20 + i}`, t0 + 10_000)
+    }
+    expect(limiter.checkAllowed('203.0.113.99', t0 + 10_000).allowed).toBe(false)
+
+    // Global limit (40 failures across distinct subnets).
+    for (let i = 0; i < 25; i += 1) {
+      limiter.recordFailure(`198.51.${i}.1`, t0 + 10_000)
+    }
+    expect(limiter.checkAllowed('192.0.2.77', t0 + 10_000).allowed).toBe(false)
+
+    // IPv6 /64 subnet limit (15 failures across distinct hosts in 2001:db8:abcd:1::/64).
+    const v6Limiter = new LoginRateLimiter()
+    for (let i = 1; i <= 15; i += 1) {
+      v6Limiter.recordFailure(`2001:db8:abcd:1::${i.toString(16)}`, t0)
+    }
+    expect(v6Limiter.checkAllowed('2001:db8:abcd:1::ffff', t0 + 1000).allowed).toBe(false)
+    expect(v6Limiter.checkAllowed('2001:db8:abcd:2::1', t0 + 1000).allowed).toBe(true)
+  })
+
+  it('evicts oldest-active session above MAX_SESSIONS and never touches lastActivityAt on readSession', () => {
+    const store = new WebSessionStore()
+    const t0 = 10_000_000
+    const created = []
+    for (let i = 0; i < MAX_SESSIONS; i += 1) {
+      created.push(store.createSession({ rememberDevice: true, now: t0 + i * 1000 }))
+    }
+    // Touch the oldest session so created[1] becomes the least recently active.
+    store.touchSession(created[0]!.sessionId, t0 + 100_000)
+    const extra = store.createSession({ rememberDevice: false, now: t0 + 101_000 })
+    expect(store.readSession(created[0]!.sessionId, t0 + 101_000)).toBeDefined()
+    expect(store.readSession(created[1]!.sessionId, t0 + 101_000)).toBeUndefined()
+    expect(store.readSession(extra.sessionId, t0 + 101_000)).toBeDefined()
+
+    // Polling readSession before 2h idle expiry MUST NOT extend idle TTL.
+    const halfIdle = t0 + 101_000 + 60 * 60_000
+    expect(store.readSession(extra.sessionId, halfIdle)?.lastActivityAt).toBe(t0 + 101_000)
+    const afterIdle = t0 + 101_000 + 2 * 60 * 60_000
+    expect(store.readSession(extra.sessionId, afterIdle)).toBeUndefined()
+  })
+})
+
+describe('@pact/web HTTP server & auth routes', () => {
+  it('enforces password login, cookie flags, non-extending session polls, CSRF, sandbox gate, and static security', async () => {
+    const staticDir = await makeTempStaticDir()
+    const outsideDir = await mkdtemp(join(tmpdir(), 'pact-web-outside-'))
+    tempDirs.push(outsideDir)
+    await writeFile(join(outsideDir, 'escape.txt'), 'nope')
+    await symlink(join(outsideDir, 'escape.txt'), join(staticDir, 'escape-link.txt'))
+
+    const hash = await hashWebPassword('demo-pass')
+    let clock = 1_700_000_000_000
+    const config = resolveWebServerConfig(
+      {},
+      {
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'password',
+        passwordHash: hash,
+        staticDir,
+      },
+    )
+    const server = await createPactWebServer(config, { now: () => clock })
+    activeServers.push(server)
+
+    // 1. Unauthenticated checks
+    const health = await fetch(`${server.url}/healthz`)
+    expect(health.status).toBe(200)
+    expect(await health.json()).toEqual({ ok: true })
+
+    const unauthSession = await fetch(`${server.url}/api/auth/session`)
+    expect(unauthSession.status).toBe(401)
+    expect(await unauthSession.json()).toEqual({ authenticated: false, authMode: 'password' })
+
+    const unauthSandbox = await fetch(`${server.url}${WEB_HTML_SANDBOX_FRAME_URL}`)
+    expect(unauthSandbox.status).toBe(401)
+
+    // 2. Origin check on POST /api/auth/login
+    const badOrigin = await fetch(`${server.url}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ password: 'demo-pass' }),
+    })
+    expect(badOrigin.status).toBe(403)
+
+    // 3. Invalid password -> 401
+    const badLogin = await fetch(`${server.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: server.url },
+      body: JSON.stringify({ password: 'wrong' }),
+    })
+    expect(badLogin.status).toBe(401)
+
+    // 4. Valid login (temporary mode: no Max-Age; loopback HTTP -> pact_session)
+    const loginRes = await fetch(`${server.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: server.url },
+      body: JSON.stringify({ password: 'demo-pass', rememberDevice: false }),
+    })
+    expect(loginRes.status).toBe(200)
+    const setCookie = loginRes.headers.get('set-cookie')
+    expect(setCookie).toContain('pact_session=')
+    expect(setCookie).toContain('HttpOnly')
+    expect(setCookie).toContain('SameSite=Strict')
+    expect(setCookie).not.toContain('Max-Age=')
+    const sessionBody = await readJsonRecord(loginRes)
+    expect(sessionBody.authenticated).toBe(true)
+    expect(sessionBody.temporaryDevice).toBe(true)
+    const csrfToken = String(sessionBody.csrfToken)
+    const initialExpiresAt = Number(sessionBody.expiresAt)
+    const cookie = cookiePair(setCookie)
+
+    // 5. Authenticated /__pact_sandbox/frame returns bootstrap HTML + strict CSP + Connection-Allowlist: ()
+    const sandboxRes = await fetch(`${server.url}${WEB_HTML_SANDBOX_FRAME_URL}`, {
+      headers: { Cookie: cookie },
+    })
+    expect(sandboxRes.status).toBe(200)
+    expect(sandboxRes.headers.get('content-security-policy')).toBe(WEB_HTML_SANDBOX_CSP)
+    expect(sandboxRes.headers.get('connection-allowlist')).toBe('()')
+    expect(sandboxRes.headers.get('cache-control')).toBe('no-store')
+    expect(await sandboxRes.text()).toBe(HTML_SANDBOX_BOOTSTRAP_HTML)
+
+    // 6. GET /api/auth/session does NOT extend idle TTL, while POST /api/auth/activity DOES.
+    clock += 60 * 60_000 // +1h
+    const polled = await fetch(`${server.url}/api/auth/session`, { headers: { Cookie: cookie } })
+    expect(polled.status).toBe(200)
+    const polledJson = await readJsonRecord(polled)
+    expect(polledJson.expiresAt).toBe(initialExpiresAt)
+
+    // Activity without CSRF -> 403
+    const noCsrfActivity = await fetch(`${server.url}/api/auth/activity`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: server.url },
+    })
+    expect(noCsrfActivity.status).toBe(403)
+
+    // Activity with CSRF -> extends expiresAt by +1h
+    const okActivity = await fetch(`${server.url}/api/auth/activity`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookie,
+        Origin: server.url,
+        'X-Pact-Csrf': csrfToken,
+      },
+    })
+    expect(okActivity.status).toBe(200)
+    const actJson = await readJsonRecord(okActivity)
+    expect(actJson.expiresAt).toBe(initialExpiresAt + 60 * 60_000)
+
+    // Advance past original 2h mark (now +2h15m) -> still valid because activity extended it!
+    clock += 75 * 60_000
+    const stillValid = await fetch(`${server.url}/api/auth/session`, {
+      headers: { Cookie: cookie },
+    })
+    expect(stillValid.status).toBe(200)
+
+    // 7. Logout requires CSRF and clears session
+    const badLogout = await fetch(`${server.url}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: server.url, 'X-Pact-Csrf': 'bad' },
+    })
+    expect(badLogout.status).toBe(403)
+
+    const okLogout = await fetch(`${server.url}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Origin: server.url, 'X-Pact-Csrf': csrfToken },
+    })
+    expect(okLogout.status).toBe(200)
+    expect(okLogout.headers.get('set-cookie')).toContain('Max-Age=0')
+
+    const afterLogout = await fetch(`${server.url}/api/auth/session`, {
+      headers: { Cookie: cookie },
+    })
+    expect(afterLogout.status).toBe(401)
+
+    // 8. Static file headers, SPA fallback, and traversal/dotfile/symlink blocking
+    const rootHtml = await fetch(`${server.url}/`, { headers: { Accept: 'text/html' } })
+    expect(rootHtml.status).toBe(200)
+    expect(rootHtml.headers.get('content-security-policy')).toContain("frame-ancestors 'none'")
+    expect(rootHtml.headers.get('cache-control')).toBe('no-cache')
+
+    const spaRoute = await fetch(`${server.url}/remote/session`, {
+      headers: { Accept: 'text/html' },
+    })
+    expect(spaRoute.status).toBe(200)
+    expect(await spaRoute.text()).toContain('Pact Web')
+
+    const swRes = await fetch(`${server.url}/sw.js`)
+    expect(swRes.status).toBe(200)
+    expect(swRes.headers.get('service-worker-allowed')).toBe('/')
+    expect(swRes.headers.get('cache-control')).toContain('no-cache')
+
+    const assetRes = await fetch(`${server.url}/assets/app-abc123.js`)
+    expect(assetRes.status).toBe(200)
+    expect(assetRes.headers.get('cache-control')).toContain('immutable')
+
+    expect((await fetch(`${server.url}/.secret`)).status).toBe(400)
+    expect(await rawGetStatus(server.port, '/%2e%2e/package.json')).toBe(400)
+    expect(await rawGetStatus(server.port, '/../package.json')).toBe(400)
+    expect((await fetch(`${server.url}/escape-link.txt`)).status).toBe(403)
+  })
+
+  it('returns 503 on verifier busy/timeout and 429 after 5 failed HTTP logins', async () => {
+    const staticDir = await makeTempStaticDir()
+    const hash = await hashWebPassword('rate-limit-pass')
+    const busyServer = await createPactWebServer(
+      resolveWebServerConfig(
+        {},
+        { host: '127.0.0.1', port: 0, authMode: 'password', passwordHash: hash, staticDir },
+      ),
+      {
+        passwordVerifier: {
+          verify: async () => ({ outcome: 'busy' }),
+        },
+      },
+    )
+    activeServers.push(busyServer)
+    const busyRes = await fetch(`${busyServer.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: busyServer.url },
+      body: JSON.stringify({ password: 'any' }),
+    })
+    expect(busyRes.status).toBe(503)
+    expect(busyRes.headers.get('retry-after')).toBe('2')
+
+    const rateServer = await createPactWebServer(
+      resolveWebServerConfig(
+        {},
+        { host: '127.0.0.1', port: 0, authMode: 'password', passwordHash: hash, staticDir },
+      ),
+      {
+        passwordVerifier: {
+          verify: async () => ({ outcome: 'invalid' }),
+        },
+      },
+    )
+    activeServers.push(rateServer)
+    const failedAttempts = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        fetch(`${rateServer.url}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: rateServer.url },
+          body: JSON.stringify({ password: 'wrong' }),
+        }),
+      ),
+    )
+    expect(failedAttempts.map((res) => res.status)).toEqual([401, 401, 401, 401, 401])
+    const blocked = await fetch(`${rateServer.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: rateServer.url },
+      body: JSON.stringify({ password: 'wrong' }),
+    })
+    expect(blocked.status).toBe(429)
+    expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThan(0)
+
+    // F2 concurrent TOCTOU guard: 10 concurrent wrong logins -> strictly <= 5 enter verifier.
+    let verifierCalls = 0
+    const asyncRateServer = await createPactWebServer(
+      resolveWebServerConfig(
+        {},
+        { host: '127.0.0.1', port: 0, authMode: 'password', passwordHash: hash, staticDir },
+      ),
+      {
+        passwordVerifier: {
+          verify: async (pw) => {
+            verifierCalls += 1
+            await new Promise((resolveDelay) => setTimeout(resolveDelay, 40))
+            return { outcome: pw === 'ok' ? 'valid' : 'invalid' }
+          },
+        },
+      },
+    )
+    activeServers.push(asyncRateServer)
+
+    // First verify valid login releases reservation without recording a failure.
+    const validFirst = await fetch(`${asyncRateServer.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: asyncRateServer.url },
+      body: JSON.stringify({ password: 'ok' }),
+    })
+    expect(validFirst.status).toBe(200)
+    verifierCalls = 0
+
+    const burst = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        fetch(`${asyncRateServer.url}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: asyncRateServer.url },
+          body: JSON.stringify({ password: 'wrong' }),
+        }),
+      ),
+    )
+    const statuses = burst.map((res) => res.status).toSorted((a, b) => a - b)
+    expect(verifierCalls).toBe(5)
+    expect(statuses).toEqual([401, 401, 401, 401, 401, 429, 429, 429, 429, 429])
+  })
+
+  it('rejects duplicate/empty trusted-proxy raw headers, handles /healthz HEAD/POST, and serves local-only loopback', async () => {
+    const staticDir = await makeTempStaticDir()
+    const proxyServer = await createPactWebServer(
+      resolveWebServerConfig(
+        {},
+        {
+          host: '127.0.0.1',
+          port: 0,
+          authMode: 'trusted-proxy',
+          publicOrigin: 'https://pact.example.com',
+          trustedProxyIps: '127.0.0.1',
+          trustedProxyHeader: 'X-Forwarded-User',
+          staticDir,
+        },
+      ),
+    )
+    activeServers.push(proxyServer)
+
+    // F1 raw header smuggling & duplicate empty header checks
+    const dupEmpty = await rawRequest(proxyServer.port, {
+      method: 'GET',
+      path: '/api/auth/session',
+      headers: { 'X-Forwarded-User': ['', ''] },
+    })
+    expect(dupEmpty.status).toBe(401)
+
+    const dupConflict = await rawRequest(proxyServer.port, {
+      method: 'GET',
+      path: '/api/auth/session',
+      headers: { 'X-Forwarded-User': ['attacker', 'alice'] },
+    })
+    expect(dupConflict.status).toBe(401)
+
+    const dupTrailingEmpty = await rawRequest(proxyServer.port, {
+      method: 'GET',
+      path: '/api/auth/session',
+      headers: { 'X-Forwarded-User': ['attacker', ''] },
+    })
+    expect(dupTrailingEmpty.status).toBe(401)
+
+    const whitespaceOnly = await rawRequest(proxyServer.port, {
+      method: 'GET',
+      path: '/api/auth/session',
+      headers: { 'X-Forwarded-User': '   ' },
+    })
+    expect(whitespaceOnly.status).toBe(401)
+
+    const commaMerged = await rawRequest(proxyServer.port, {
+      method: 'GET',
+      path: '/api/auth/session',
+      headers: { 'X-Forwarded-User': 'alice, bob' },
+    })
+    expect(commaMerged.status).toBe(401)
+
+    const mixedCaseValid = await rawRequest(proxyServer.port, {
+      method: 'GET',
+      path: '/api/auth/session',
+      headers: { 'x-FoRwArDeD-uSeR': 'alice@example.com' },
+    })
+    expect(mixedCaseValid.status).toBe(200)
+
+    // F3 /healthz method dispatch + control-plane non-fallback
+    const headHealth = await rawRequest(proxyServer.port, {
+      method: 'HEAD',
+      path: '/healthz',
+      headers: { Accept: 'text/html' },
+    })
+    expect(headHealth.status).toBe(200)
+    expect(headHealth.headers['content-type']).toContain('application/json')
+    expect(headHealth.body).toBe('')
+
+    const postHealth = await rawRequest(proxyServer.port, {
+      method: 'POST',
+      path: '/healthz',
+    })
+    expect(postHealth.status).toBe(405)
+    expect(postHealth.headers.allow).toBe('GET, HEAD')
+
+    const missingApi = await rawRequest(proxyServer.port, {
+      method: 'GET',
+      path: '/api/nonexistent',
+      headers: { Accept: 'text/html' },
+    })
+    expect(missingApi.status).toBe(404)
+
+    const missingSandbox = await rawRequest(proxyServer.port, {
+      method: 'GET',
+      path: '/__pact_sandbox/nonexistent',
+      headers: { Accept: 'text/html' },
+    })
+    expect(missingSandbox.status).toBe(404)
+
+    // local-only mode rejects non-loopback publicOrigin, non-loopback Host, and forwarding headers
+    expect(() =>
+      resolveWebServerConfig(
+        {},
+        {
+          host: '127.0.0.1',
+          port: 0,
+          authMode: 'local-only',
+          publicOrigin: 'https://public.example.com',
+          staticDir,
+        },
+      ),
+    ).toThrow(/loopback/iu)
+
+    const localServer = await createPactWebServer(
+      resolveWebServerConfig(
+        {},
+        {
+          host: '127.0.0.1',
+          port: 0,
+          authMode: 'local-only',
+          staticDir,
+        },
+      ),
+    )
+    activeServers.push(localServer)
+    const localSession = await fetch(`${localServer.url}/api/auth/session`)
+    expect(localSession.status).toBe(200)
+    expect(await localSession.json()).toMatchObject({
+      authenticated: true,
+      authMode: 'local-only',
+      temporaryDevice: false,
+    })
+    const forwardedLocal = await rawRequest(localServer.port, {
+      method: 'GET',
+      path: '/api/auth/session',
+      headers: { 'X-Forwarded-For': '203.0.113.5' },
+    })
+    expect(forwardedLocal.status).toBe(403)
+    const publicHostLocal = await rawRequest(localServer.port, {
+      method: 'GET',
+      path: '/api/auth/session',
+      headers: { Host: 'public.example.com' },
+    })
+    expect(publicHostLocal.status).toBe(403)
+    const localLogin = await fetch(`${localServer.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: localServer.url },
+      body: JSON.stringify({ password: 'any' }),
+    })
+    expect(localLogin.status).toBe(404)
+  })
+
+  it('issues __Host-pact_session with Secure & Max-Age when publicOrigin is HTTPS and supports trusted-proxy mode', async () => {
+    const staticDir = await makeTempStaticDir()
+    const hash = await hashWebPassword('https-demo')
+    const httpsConfig = resolveWebServerConfig(
+      {},
+      {
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'password',
+        publicOrigin: 'https://pact.example.com',
+        passwordHash: hash,
+        staticDir,
+      },
+    )
+    const httpsServer = await createPactWebServer(httpsConfig)
+    activeServers.push(httpsServer)
+
+    const login = await fetch(`${httpsServer.url}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://pact.example.com' },
+      body: JSON.stringify({ password: 'https-demo', rememberDevice: true }),
+    })
+    expect(login.status).toBe(200)
+    const setCookie = login.headers.get('set-cookie') ?? ''
+    expect(setCookie).toContain('__Host-pact_session=')
+    expect(setCookie).toContain('Secure')
+    expect(setCookie).toContain('Max-Age=604800')
+
+    // Trusted-proxy mode rejects missing identity header and untrusted peer IP.
+    const proxyConfig = resolveWebServerConfig(
+      {},
+      {
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'trusted-proxy',
+        publicOrigin: 'https://pact.example.com',
+        trustedProxyIps: '127.0.0.1',
+        trustedProxyHeader: 'X-Forwarded-User',
+        staticDir,
+      },
+    )
+    const proxyServer = await createPactWebServer(proxyConfig)
+    activeServers.push(proxyServer)
+
+    expect((await fetch(`${proxyServer.url}/api/auth/session`)).status).toBe(401)
+    const okProxy = await fetch(`${proxyServer.url}/api/auth/session`, {
+      headers: { 'X-Forwarded-User': 'alice@example.com' },
+    })
+    expect(okProxy.status).toBe(200)
+    expect(await okProxy.json()).toMatchObject({
+      authenticated: true,
+      authMode: 'trusted-proxy',
+      temporaryDevice: false,
+    })
+
+    // Untrusted proxy IP config must reject loopback caller even if header is present.
+    const strictProxyConfig = resolveWebServerConfig(
+      {},
+      {
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'trusted-proxy',
+        publicOrigin: 'https://pact.example.com',
+        trustedProxyIps: '10.99.0.1',
+        trustedProxyHeader: 'X-Forwarded-User',
+        staticDir,
+      },
+    )
+    const strictProxyServer = await createPactWebServer(strictProxyConfig)
+    activeServers.push(strictProxyServer)
+    expect(
+      (
+        await fetch(`${strictProxyServer.url}/api/auth/session`, {
+          headers: { 'X-Forwarded-User': 'spoofed' },
+        })
+      ).status,
+    ).toBe(401)
+  })
+
+  it('CLI hash-password --password-stdin produces valid scrypt hash and rejects --password argv', async () => {
+    const ok = await runCli(['hash-password', '--password-stdin'], {
+      stdin: 'cli-secret-pass\n',
+    })
+    expect(ok.code).toBe(0)
+    const hash = ok.stdout.trim()
+    expect(parseScryptPasswordHash(hash).key.length).toBe(32)
+    expect(await createPasswordVerifier(hash).verify('cli-secret-pass')).toEqual({
+      outcome: 'valid',
+    })
+
+    const rejected = await runCli(['hash-password', '--password', 'leak-in-ps'])
+    expect(rejected.code).toBe(2)
+    expect(rejected.stdout).toBe('')
+  })
+})

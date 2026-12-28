@@ -20,10 +20,10 @@ import type {
   AgentTitleEnrichmentInput,
 } from '@pact/agent-runtime'
 import type { NativeProbeResult, NormalizedAgentEvent, SkillBinding } from '@pact/contracts'
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
 import { LEAD_ROLE_ID } from '@pact/contracts'
 
-import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import type { ClaudeLiveSession } from './claude/live-session'
 
 import { AgentExecutionError } from './agent-execution-error'

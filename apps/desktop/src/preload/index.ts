@@ -167,12 +167,12 @@ import {
   localTelemetryStatusSchema,
   localTelemetryTriggerResultSchema,
 } from '@pact/contracts'
-
 import {
   hasLogicalIpcFixtureNonce,
   LogicalIpcTrafficCollector,
   logicalIpcTrafficSnapshot,
-} from '../shared/logical-ipc-traffic'
+} from '@pact/shared/logical-ipc-traffic'
+
 import { PreloadTerminalPortClient } from './terminal-port-client'
 
 if (!process.contextIsolated) {

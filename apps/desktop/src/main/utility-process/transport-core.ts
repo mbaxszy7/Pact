@@ -35,17 +35,17 @@ import {
   type UtilityRequest,
   type UtilityResponse,
 } from '@pact/contracts'
-
-import type { DiagnosticLogs } from '../modules/diagnostics'
-import type { HostReverseChannels } from './host-reverse-channels'
-import type { TrackedTerminalMirror } from './tracked-terminal-mirror'
-
 import {
   hasLogicalIpcFixtureNonce,
   LogicalIpcTrafficCollector,
   LogicalIpcWorkerTraffic,
   logicalIpcTrafficSnapshot,
-} from '../../shared/logical-ipc-traffic'
+} from '@pact/shared/logical-ipc-traffic'
+
+import type { DiagnosticLogs } from '../modules/diagnostics'
+import type { HostReverseChannels } from './host-reverse-channels'
+import type { TrackedTerminalMirror } from './tracked-terminal-mirror'
+
 import {
   isNavigationReadRequest,
   NavigationReadBarrier,

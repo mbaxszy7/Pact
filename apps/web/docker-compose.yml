@@ -1,0 +1,20 @@
+# Independent self-hosted Pact Web container.
+# Deploy behind an HTTPS reverse proxy (Caddy, Nginx, or Cloudflare Tunnel) and
+# connect to your separate @pact/remote-relay instance via Settings -> Remote control.
+services:
+  pact-web:
+    build:
+      context: ../..
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:8790:8790'
+    env_file:
+      - .env
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    cpus: '0.50'

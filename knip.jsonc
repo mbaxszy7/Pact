@@ -7,13 +7,19 @@
     ".": {
       "entry": [
         "vitest.config.ts",
+        "playwright.web.config.ts",
         "scripts/*.mjs",
         "tests/e2e/**/*.spec.ts",
         "tests/e2e/**/*.test.ts",
         "tests/native/**/*.test.ts",
         "tests/native/windows-process-owner-setup.ts",
       ],
-      "project": ["vitest*.config.ts", "scripts/**/*.mjs", "tests/**/*.ts"],
+      "project": [
+        "vitest*.config.ts",
+        "playwright*.config.ts",
+        "scripts/**/*.mjs",
+        "tests/**/*.ts",
+      ],
     },
     "apps/desktop": {
       "entry": [
@@ -40,9 +46,32 @@
         "./utility/markdown-projection-worker.js",
       ],
     },
+    "apps/web": {
+      "entry": [
+        "vite.config.ts",
+        "vite.server.config.ts",
+        "src/server/cli.ts",
+        "src/browser/main.tsx",
+        "src/browser/transport-worker.ts",
+        "src/**/*.{test,spec}.{ts,tsx}",
+      ],
+      "project": ["src/**/*.{ts,tsx,css}"],
+    },
     "packages/contracts": {
       "entry": ["src/**/*.test.ts"],
       "project": ["src/**/*.ts"],
+    },
+    "packages/shared": {
+      "entry": ["src/**/*.test.ts"],
+      "project": ["src/**/*.ts"],
+    },
+    "packages/remote-client": {
+      "entry": ["src/**/*.test.ts"],
+      "project": ["src/**/*.ts"],
+    },
+    "packages/renderer": {
+      "entry": ["src/index.tsx", "src/**/*.{test,spec}.{ts,tsx}"],
+      "project": ["src/**/*.{ts,tsx,css}"],
     },
     "packages/agent-runtime": {
       "entry": ["src/**/*.test.ts"],

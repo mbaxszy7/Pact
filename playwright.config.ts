@@ -8,6 +8,9 @@ import { registerHooks } from 'node:module'
 const esmWorkspaceSources = [
   new URL('./packages/contracts/src/', import.meta.url).href,
   new URL('./packages/remote-relay/src/', import.meta.url).href,
+  new URL('./packages/remote-client/src/', import.meta.url).href,
+  new URL('./packages/shared/src/', import.meta.url).href,
+  new URL('./apps/web/src/server/', import.meta.url).href,
 ]
 registerHooks({
   load(url, context, nextLoad) {

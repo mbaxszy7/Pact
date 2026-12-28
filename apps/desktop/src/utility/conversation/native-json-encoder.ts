@@ -2,7 +2,8 @@ import { setImmediate } from 'node:timers/promises'
 
 import type { IpcTrafficMeasurement } from '@pact/contracts'
 
-import { logicalIpcMeasurement } from '../../shared/logical-ipc-traffic'
+import { logicalIpcMeasurement } from '@pact/shared/logical-ipc-traffic'
+
 import { AgentExecutionError } from './agent-execution-error'
 import { NATIVE_FRAME_WRITE_CHUNK_BYTES } from './native-frame-writer'
 

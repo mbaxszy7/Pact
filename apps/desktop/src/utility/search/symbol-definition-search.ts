@@ -22,12 +22,13 @@ import {
 } from '../workspace-changes/git-checkpoint-store'
 import {
   readRepoDriverDisableArgs,
+  streamWorkspaceGitFiles,
   WorkspaceGitCommandError,
   workspaceGitBuffer,
 } from '../workspace-changes/workspace-git'
 
 const MAX_CONCURRENT_SYMBOL_SCANS = 2
-const activeSearchesBySession = new Map<string, AbortController>()
+const activeSearchesByOwner = new Map<string, AbortController>()
 let activeScanCount = 0
 
 const SOURCE_SUFFIXES = (
@@ -183,11 +184,11 @@ function resolveHints(request: WorkspaceSymbolDefinitionsInput) {
     }
     return false
   }
-  return { fromDir, relative, matchesImportHints }
+  return { fromPath: request.fromPath, fromDir, relative, matchesImportHints }
 }
 
 type Hints = ReturnType<typeof resolveHints>
-type VisitLine = (path: string, line: number, text: string, repoPrefix: string) => void
+type VisitLine = (path: string, line: number, text: string) => void
 
 // Only normalized, project-relative literal paths reach Git. Never widen a retry to ".".
 function narrowedPaths({ relative, fromDir }: Hints): string[] {
@@ -217,6 +218,8 @@ async function scanDirectory(
   symbol: string,
   signal: AbortSignal,
   visit: VisitLine,
+  remoteRestricted: boolean,
+  gitPrefix?: string,
 ): Promise<boolean> {
   // Seed the BFS with the origin and import directories. Read matching modules first.
   const dirs = new Set<string>([hints.fromDir])
@@ -272,7 +275,7 @@ async function scanDirectory(
         for (const br of text.matchAll(/\r\n?|\n|$/gu)) {
           if ((line & 255) === 0) signal.throwIfAborted()
           const content = text.slice(start, br.index)
-          if (content.includes(symbol)) visit(path, line, content, '')
+          if (content.includes(symbol)) visit(path, line, content)
           start = br.index + br[0].length
           line++
         }
@@ -285,7 +288,49 @@ async function scanDirectory(
   }
   const batch: string[] = []
   const preferred: string[] = []
+  const readBatch = async (files: string[]) => {
+    for (let i = 0; i < files.length; i += 4) {
+      if (signal.aborted || !remaining) return true
+      // oxlint-disable-next-line no-await-in-loop -- Reserve at most four open files at once.
+      await Promise.all(files.slice(i, i + 4).map(read))
+    }
+    return false
+  }
+  if (gitPrefix !== undefined) {
+    // Remote Git searches must exclude sensitive files before reading their contents.
+    // Keep Git's tracked/unignored selection, then reuse the bounded regular-file reader.
+    let paths = 0
+    let bytes = 0
+    const maxPathBytes = 2 * 1024 * 1024
+    const listed = await streamWorkspaceGitFiles(root, signal, 1_200, (path) => {
+      if (++paths > 20_000) return false
+      if (
+        !SOURCE_EXTENSION.test(path) ||
+        !validateRemoteScopedRelativePath(path, gitPrefix).ok ||
+        !workspaceSymbolDefinitionCandidateSchema.shape.path.safeParse(path).success
+      )
+        return true
+      const isPreferred =
+        path === hints.fromPath ||
+        hints.matchesImportHints(path) ||
+        posix.dirname(path) === hints.fromDir
+      const size = Buffer.byteLength(path)
+      // Keep scanning after the ordinary batch fills: Git may list imports last.
+      while (preferred.length + batch.length >= MAX_FILES || bytes + size > maxPathBytes) {
+        truncated = true
+        if (!isPreferred || !batch.length) return true
+        bytes -= Buffer.byteLength(batch.pop()!)
+      }
+      bytes += size
+      if (isPreferred) preferred.push(path)
+      else batch.push(path)
+      return preferred.length < MAX_FILES
+    })
+    if (listed.code !== 0) return true
+    return (await readBatch(preferred.concat(batch))) || listed.stopped || truncated
+  }
   const collect = async (dir: string, priority: boolean) => {
+    if (remoteRestricted && dir !== '.' && !validateRemoteScopedRelativePath(dir, '').ok) return
     let absolute = root
     try {
       for (const part of dir === '.' ? [] : dir.split('/')) {
@@ -302,6 +347,7 @@ async function scanDirectory(
         signal.throwIfAborted()
         if (entry.isSymbolicLink() || entry.name.includes('\\')) continue
         const path = dir === '.' ? entry.name : dir + '/' + entry.name
+        if (remoteRestricted && !validateRemoteScopedRelativePath(path, '').ok) continue
         if (!workspaceSymbolDefinitionCandidateSchema.shape.path.safeParse(path).success) {
           truncated = true
           continue
@@ -341,11 +387,8 @@ async function scanDirectory(
     const files = preferred.concat(batch)
     preferred.length = 0
     batch.length = 0
-    for (let i = 0; i < files.length; i += 4) {
-      if (signal.aborted || !remaining) return true
-      // oxlint-disable-next-line no-await-in-loop -- Reserve at most four open files at once.
-      await Promise.all(files.slice(i, i + 4).map(read))
-    }
+    // oxlint-disable-next-line no-await-in-loop -- Drain one directory before visiting the next.
+    if (await readBatch(files)) return true
     if (fileCount >= MAX_FILES || remaining === 0) return true
   }
   return truncated
@@ -357,12 +400,16 @@ async function scanGit(
   hints: Hints,
   signal: AbortSignal,
   visit: VisitLine,
+  remoteRestricted: boolean,
 ): Promise<boolean> {
   const verified = await verifyGitWorktreeRoot(root, signal, {
     allowSubdirectory: true,
     requireCanonicalMatch: true,
   })
   if (verified.scopeRoot !== root) throw new Error('The workspace root changed.')
+  if (remoteRestricted) {
+    return scanDirectory(root, hints, symbol, signal, visit, true, verified.repoPrefix)
+  }
   const overrides = await readRepoDriverDisableArgs(verified.topLevel, signal)
   const runGrep = (paths: string[]) =>
     workspaceGitBuffer(
@@ -434,13 +481,14 @@ async function scanGit(
       hits = 0
     }
     if (++hits === 24) truncated = true
-    visit(path, line, text, verified.repoPrefix)
+    visit(path, line, text)
   }
   return truncated
 }
 
 export async function searchWorkspaceSymbolDefinitions(input: {
   request: WorkspaceSymbolDefinitionsInput
+  callerKey?: string | undefined
   remoteRestricted?: boolean
   projectKind: 'git' | 'directory'
   effectiveCwd: string
@@ -448,7 +496,9 @@ export async function searchWorkspaceSymbolDefinitions(input: {
 }): Promise<WorkspaceSymbolDefinitionsResult> {
   const parsed = workspaceSymbolDefinitionsInputSchema.parse(input.request)
   const { sessionId, symbol, fromPath } = parsed
-  activeSearchesBySession.get(sessionId)?.abort()
+  const owner = `${input.callerKey ?? 'local'}:${sessionId}`
+  const remoteRestricted = Boolean(input.remoteRestricted)
+  activeSearchesByOwner.get(owner)?.abort()
   // An aborted scan still owns its slot until its outstanding I/O settles.
   if (activeScanCount >= MAX_CONCURRENT_SYMBOL_SCANS) {
     return { symbol, candidates: [], truncated: true, unsupportedReason: null }
@@ -473,10 +523,9 @@ export async function searchWorkspaceSymbolDefinitions(input: {
     a.path.length - b.path.length ||
     a.path.localeCompare(b.path) ||
     a.line - b.line
-  const visit: VisitLine = (path, line, text, repoPrefix) => {
+  const visit: VisitLine = (path, line, text) => {
     if (performance.now() >= deadline) grepController.abort()
     signal.throwIfAborted()
-    if (input.remoteRestricted && !validateRemoteScopedRelativePath(path, repoPrefix).ok) return
     if (text.length > MAX_DECLARATION_CHARS) truncated = true
     const declaration = classifySymbolDefinitionLine(text, symbol)
     if (!declaration || candidates.some((c) => c.path === path && c.line === line)) return
@@ -501,7 +550,7 @@ export async function searchWorkspaceSymbolDefinitions(input: {
       truncated = true
     }
   }
-  activeSearchesBySession.set(sessionId, grepController)
+  activeSearchesByOwner.set(owner, grepController)
   activeScanCount++
   try {
     signal.throwIfAborted()
@@ -510,16 +559,16 @@ export async function searchWorkspaceSymbolDefinitions(input: {
     if (root !== input.effectiveCwd) throw new Error('The workspace root was redirected.')
     const partial =
       input.projectKind === 'git'
-        ? await scanGit(root, symbol, hints, signal, visit)
-        : await scanDirectory(root, hints, symbol, signal, visit)
+        ? await scanGit(root, symbol, hints, signal, visit, remoteRestricted)
+        : await scanDirectory(root, hints, symbol, signal, visit, remoteRestricted)
     truncated ||= partial || signal.aborted
   } catch {
     truncated = true
   } finally {
     clearTimeout(timer)
     activeScanCount--
-    if (activeSearchesBySession.get(sessionId) === grepController) {
-      activeSearchesBySession.delete(sessionId)
+    if (activeSearchesByOwner.get(owner) === grepController) {
+      activeSearchesByOwner.delete(owner)
     }
   }
   return workspaceSymbolDefinitionsResultSchema.parse({

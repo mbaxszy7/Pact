@@ -2,10 +2,15 @@
   "files": [],
   "references": [
     { "path": "./packages/contracts" },
+    { "path": "./packages/shared" },
+    { "path": "./packages/remote-client" },
+    { "path": "./packages/renderer" },
     { "path": "./packages/agent-runtime" },
     { "path": "./packages/persistence" },
     { "path": "./apps/desktop/tsconfig.node.json" },
     { "path": "./apps/desktop/tsconfig.web.json" },
+    { "path": "./apps/web/tsconfig.node.json" },
+    { "path": "./apps/web/tsconfig.web.json" },
     { "path": "./tests/tsconfig.json" }
   ]
 }

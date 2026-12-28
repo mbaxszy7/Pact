@@ -1,6 +1,6 @@
 # Pact Remote Relay (MIT Self-Hosted E2EE Relay)
 
-A zero-dependency Node.js 24+ end-to-end encrypted WebSocket relay for Pact Desktop Remote Control.
+A zero-dependency Node.js 24+ WebSocket relay for Pact Remote Control with desktop and browser client authentication.
 
 - **Zero plaintext visibility**: All workspace messages, files, diffs, approvals, and images are end-to-end encrypted between paired Pact desktop instances using ephemeral X25519 key exchange, Ed25519 mutual authentication, and AES-256-GCM AEAD framing. The relay only forwards opaque frames and pairing handshakes.
 - **Single pairing flow**: `XXXX-NNNNNN` one-time pairing codes with 3-choice 6-digit SAS visual confirmation on the Host (a single wrong selection burns the pairing slot).
@@ -23,6 +23,9 @@ RELAY_DOMAIN=relay.example.com
 
 # Strongly recommended 32-byte random access token: openssl rand -hex 32
 PACT_RELAY_TOKEN=<generated-64-hex-token>
+
+# Optional exact origins of the web apps that may connect
+PACT_RELAY_ALLOWED_WEB_ORIGINS=https://app.example.com
 
 # Optional: comma-separated 32-char hex Host Device IDs shown in Pact Settings -> Remote control
 PACT_ALLOWED_HOST_IDS=
@@ -50,15 +53,45 @@ Then open **Pact -> Settings -> Remote control** and enter:
 
 ## Environment Variables
 
-| Variable                       | Default                                          | Description                                                                                                                                                                                                                         |
-| ------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HOST`                         | `127.0.0.1` (`0.0.0.0` in Docker)                | Listen interface for the Node.js relay server.                                                                                                                                                                                      |
-| `PORT`                         | `8787`                                           | Listen port behind TLS proxy or loopback.                                                                                                                                                                                           |
-| `TRUST_PROXY`                  | `false` (`true` in Docker)                       | Trust `X-Forwarded-For` / `X-Forwarded-Proto` from Caddy.                                                                                                                                                                           |
-| `RELAY_ORIGIN`                 | Derived from request                             | Canonical `wss://<domain>/v1` origin signed in handshakes.                                                                                                                                                                          |
-| `PACT_RELAY_TOKEN`             | _(empty)_                                        | Bearer token required on every WebSocket upgrade (`Authorization: Bearer ...`).                                                                                                                                                     |
-| `PACT_ALLOWED_HOST_IDS`        | _(empty)_                                        | Comma-separated Host Device ID allowlist (32-char lowercase hex).                                                                                                                                                                   |
-| `PACT_RELAY_MAX_MONTHLY_BYTES` | `unlimited` (`20GiB` in Docker / `.env.example`) | In-memory per-process monthly forwarded egress circuit breaker (`MiB` / `GiB` / bytes; stateless `read_only` container). Returns HTTP `503` on `/healthz` and WS close `4029` when reached; pair with a cloud billing budget alert. |
+| Variable                         | Default                                          | Description                                                                                                                                                                                                                         |
+| -------------------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HOST`                           | `127.0.0.1` (`0.0.0.0` in Docker)                | Listen interface for the Node.js relay server.                                                                                                                                                                                      |
+| `PORT`                           | `8787`                                           | Listen port behind TLS proxy or loopback.                                                                                                                                                                                           |
+| `TRUST_PROXY`                    | `false` (`true` in Docker)                       | Trust `X-Forwarded-For` / `X-Forwarded-Proto` from Caddy.                                                                                                                                                                           |
+| `RELAY_ORIGIN`                   | Derived from request                             | Canonical `wss://<domain>/v1` origin signed in handshakes.                                                                                                                                                                          |
+| `PACT_RELAY_TOKEN`               | _(empty)_                                        | Shared access token checked during the desktop upgrade or in the first browser message.                                                                                                                                             |
+| `PACT_RELAY_ALLOWED_WEB_ORIGINS` | _(empty)_                                        | Comma-separated list of exact web origins allowed to connect.                                                                                                                                                                       |
+| `PACT_ALLOWED_HOST_IDS`          | _(empty)_                                        | Comma-separated Host Device ID allowlist (32-char lowercase hex).                                                                                                                                                                   |
+| `PACT_RELAY_MAX_MONTHLY_BYTES`   | `unlimited` (`20GiB` in Docker / `.env.example`) | In-memory per-process monthly forwarded egress circuit breaker (`MiB` / `GiB` / bytes; stateless `read_only` container). Returns HTTP `503` on `/healthz` and WS close `4029` when reached; pair with a cloud billing budget alert. |
+
+## WebSocket authentication
+
+Desktop clients connect without a subprotocol. When a token is configured, send it in
+`Authorization: Bearer <token>` or `X-Pact-Relay-Token` during the upgrade. The relay sends
+`relay.challenge` immediately after the upgrade.
+
+Browser clients request only `pact-relay.v2.auth` and omit both token headers. After the
+upgrade, send one UTF-8 JSON text message within five seconds (at most 1,024 bytes).
+
+```json
+{ "type": "relay.auth", "version": 2, "token": "<access-token>" }
+```
+
+An open relay accepts an empty token in this message. Wait for `relay.challenge` before pairing
+or connecting to a host. Invalid authentication messages and timeouts produce `UNAUTHORIZED`
+and close code `4001`. Oversized messages close with `1009`. Keep tokens out of URLs and
+subprotocol names. Only desktop connections can register a host.
+
+Set `PACT_RELAY_ALLOWED_WEB_ORIGINS` to the origins serving the web app, for example
+`https://app.example.com,http://localhost:5173`. Use HTTPS except for loopback development
+(`localhost`, `127.0.0.1` or `[::1]`). Omit paths, trailing slashes and wildcards. Scheme and
+host comparisons ignore case. A non-default port must match. The separate `RELAY_ORIGIN`
+identifies the WebSocket endpoint used in signed handshakes and includes the path, such as
+`wss://relay.example.com/v1`.
+
+The relay always rejects `Origin: null`. With an allowlist, an unlisted origin receives HTTP
+`403`. An empty setting disables allowlist filtering. Requests without an Origin header still
+follow the token policy, so configure a strong token even with an allowlist.
 
 ## Recommended Personal Production Baseline (Google Cloud)
 

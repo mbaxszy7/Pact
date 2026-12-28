@@ -21,7 +21,7 @@ import { dirname, join } from 'node:path'
 import type {
   RemoteAddedHost,
   RemoteAuthorizedClient,
-  RemoteDevicePlatform,
+  RemoteHostPlatform,
   RemoteSafeStorageWarning,
   RemoteTerminalAccessMode,
 } from '@pact/contracts'
@@ -285,7 +285,7 @@ export interface RemoteControlStoreSnapshot {
   readonly hostEnabled: boolean
   readonly terminalAccess: RemoteTerminalAccessMode
   readonly hostDeviceName: string
-  readonly hostPlatform: RemoteDevicePlatform
+  readonly hostPlatform: RemoteHostPlatform
   readonly safeStorageWarning: RemoteSafeStorageWarning | undefined
   readonly hostDeviceId: string
   readonly identity: RemoteDeviceIdentityMaterial
@@ -294,7 +294,7 @@ export interface RemoteControlStoreSnapshot {
   readonly sidebarPeerOrder: readonly string[]
 }
 
-function resolvePlatform(): RemoteDevicePlatform {
+function resolvePlatform(): RemoteHostPlatform {
   if (process.platform === 'darwin') return 'darwin'
   if (process.platform === 'win32') return 'win32'
   return 'linux'
@@ -377,7 +377,7 @@ export class RemoteControlStore {
   private readonly filePath: string
   private readonly secretStorage: SecretStorageAdapter
   private readonly hostDeviceName: string
-  private readonly hostPlatform: RemoteDevicePlatform
+  private readonly hostPlatform: RemoteHostPlatform
   private secretSafety:
     | { readonly safe: boolean; readonly warning: RemoteSafeStorageWarning | undefined }
     | undefined
@@ -402,7 +402,7 @@ export class RemoteControlStore {
     readonly macSigning?: MacSigningKind | undefined
     readonly secretStorage?: SecretStorageAdapter | undefined
     readonly hostDeviceName?: string | undefined
-    readonly hostPlatform?: RemoteDevicePlatform | undefined
+    readonly hostPlatform?: RemoteHostPlatform | undefined
   }) {
     this.filePath = join(options.userDataDir, 'remote-control.json')
     this.secretStorage =

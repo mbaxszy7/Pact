@@ -8,9 +8,9 @@ import type {
   RemoteAddedHost,
   RemoteAuthorizedClient,
   RemoteClientPairingState,
+  RemoteClientPlatform,
   RemoteControlStatus,
   RemoteEncryptedAppMessage,
-  RemoteHostConnectionState,
   RemotePairingFailureCode,
   RemotePairingSessionState,
   RemoteRelayErrorCode,
@@ -20,7 +20,6 @@ import type {
   RuntimePreparationInvalidatedEvent,
   SessionCatalogPushEvent,
 } from '@pact/contracts'
-import type { Spake2ClientSession } from '@pact/remote-relay/crypto'
 
 import {
   auditRemoteRpcRequest,
@@ -45,8 +44,17 @@ import {
   validateRemoteRelayUrl,
 } from '@pact/contracts'
 import {
+  probeRelayConnection,
+  relayProbeErrorMessageKey,
+  startClientPairingWithHost,
+  importEd25519Pkcs8Identity,
+  type RemoteClientController,
+  type TransportStatusSnapshot,
+  type RemoteClientPairingSession,
+  type RelayControlError,
+} from '@pact/remote-client'
+import {
   buildSasThreeChoices,
-  completeSpake2Client,
   completeSpake2Host,
   computePairDecisionMac,
   computePairingTranscriptHash,
@@ -54,10 +62,8 @@ import {
   computeSpake2Confirmation,
   computeX25519SharedSecret,
   createEphemeralX25519KeyPair,
-  createSpake2ClientShare,
   deriveBoundSasCode,
   deriveDeviceId,
-  derivePairingSlotId,
   deriveSessionKeys,
   deriveSpake2Keys,
   generatePairingCode,
@@ -67,8 +73,6 @@ import {
   signPairDecision,
   signRelayHostAuth,
   signTranscript,
-  verifyPairDecision,
-  verifyPairDecisionMac,
   verifySessionClientHello,
   verifySpake2Confirmation,
   verifyTranscriptSignature,
@@ -77,6 +81,7 @@ import {
 import type { MacSigningKind } from '../../application-identity'
 import type { UtilityProcessClient } from '../../utility-process/client'
 
+import { desktopRelayWebSocket } from '../remote-client/relay-websocket'
 import { RemoteControlStore, type SecretStorageAdapter } from './remote-control-store'
 import { RemotePatchCoalescer } from './remote-patch-coalescer'
 import {
@@ -96,6 +101,8 @@ import {
   sanitizeConversationPatchTerminalAttachmentsForRemoteWire,
   type RemoteConnectionQuotaState,
 } from './remote-rpc-executor'
+
+export type { RemoteClientController } from '@pact/remote-client'
 
 const RELAY_TEST_TIMEOUT_MS = 8_000
 const RECONNECT_BASE_DELAY_MS = 1_000
@@ -180,7 +187,7 @@ interface HostPairingRuntime {
     | {
         readonly deviceId: string
         readonly name: string
-        readonly platform: 'darwin' | 'win32' | 'linux'
+        readonly platform: RemoteClientPlatform
         readonly ed25519PublicKey: string
         readonly x25519PublicKey: string
         readonly sasChoices: [string, string, string]
@@ -210,20 +217,6 @@ interface ActivePeerSession {
   readinessRetryAttempts?: number | undefined
   inFlightRpcs: number
   latencyMs?: number | undefined
-}
-
-export interface RemoteClientController {
-  activateHost(hostId: string | null): Promise<boolean>
-  disconnectHost(hostId: string): void
-  disconnectAll(): void
-}
-
-interface ClientTransportStatus {
-  readonly hostId: string
-  readonly connectionState: RemoteHostConnectionState
-  readonly autoReconnecting?: boolean | undefined
-  readonly failureReason?: RemoteRelayErrorCode | undefined
-  readonly latencyMs?: number | undefined
 }
 
 export interface RemoteHostServiceOptions {
@@ -266,18 +259,18 @@ export class RemoteHostService {
   private hostRelayOrigin: string | undefined
   private relayConnected = false
   private hostRelayErrorCode: RemoteRelayErrorCode | undefined
-  private clientRelayErrorCode: 'incompatible_version' | undefined
+  private clientRelayErrorCode: RelayControlError | undefined
   private haltReconnect = false
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined
   private reconnectAttempt = 0
   private powerSaveBlockerId = -1
   private configRevision = 0
   private saveProbeSeq = 0
-  private transportStatus: ClientTransportStatus | undefined
-
+  private readonly transportStatuses = new Map<string, TransportStatusSnapshot>()
   private activePairing: HostPairingRuntime | undefined
   private clientPairing: RemoteClientPairingState | undefined
-  private clientPairingWs: WebSocket | undefined
+  private clientPairingSession: RemoteClientPairingSession | undefined
+  private relayProbe: AbortController | undefined
 
   private activeWorkspaceHostId: string | null = null
   private unsubscribeConversation: (() => void) | undefined
@@ -363,34 +356,28 @@ export class RemoteHostService {
   }
 
   setTransportStatus(
-    next:
-      | (ClientTransportStatus & {
-          readonly relayControlError?: 'incompatible_version' | null | undefined
-          readonly configRevision?: number | undefined
-        })
-      | undefined,
+    next: TransportStatusSnapshot | undefined,
     options?: { readonly suppressEmit?: boolean | undefined },
   ): void {
-    this.transportStatus = next
-      ? {
-          hostId: next.hostId,
-          connectionState: next.connectionState,
-          autoReconnecting: next.autoReconnecting,
-          failureReason: next.failureReason,
-          latencyMs: next.latencyMs,
+    if (!next) {
+      this.transportStatuses.clear()
+    } else {
+      if (next.configRevision !== undefined && next.configRevision !== this.configRevision) return
+      const previous = this.transportStatuses.get(next.hostId)
+      if (next.connectionState === 'disconnected') this.transportStatuses.delete(next.hostId)
+      else this.transportStatuses.set(next.hostId, next)
+      if (next.configRevision === this.configRevision && this.store.getSnapshot().relayUrl) {
+        if (next.relayControlError !== undefined) {
+          this.clientRelayErrorCode = next.relayControlError ?? undefined
+        } else if (
+          next.connectionState === 'connected' &&
+          previous?.connectionState !== 'connected'
+        ) {
+          this.clientRelayErrorCode = undefined
         }
-      : undefined
-    if (
-      next?.relayControlError !== undefined &&
-      next.configRevision === this.configRevision &&
-      Boolean(this.store.getSnapshot().relayUrl)
-    ) {
-      this.clientRelayErrorCode =
-        next.relayControlError === 'incompatible_version' ? 'incompatible_version' : undefined
+      }
     }
-    if (!options?.suppressEmit) {
-      this.emitStatus()
-    }
+    if (!options?.suppressEmit) this.emitStatus()
   }
 
   getStatus(): RemoteControlStatus {
@@ -410,10 +397,8 @@ export class RemoteHostService {
     })
 
     const addedHosts: RemoteAddedHost[] = snap.addedHosts.map((entry) => {
-      const { failureReason: _staleFailureReason, ...host } = entry
-      void _staleFailureReason
-      const transport =
-        this.transportStatus?.hostId === host.hostId ? this.transportStatus : undefined
+      const { failureReason: _reason, latencyMs: _latency, ...host } = entry
+      const transport = this.transportStatuses.get(host.hostId)
       return {
         ...host,
         connectionState: transport ? transport.connectionState : 'disconnected',
@@ -473,7 +458,8 @@ export class RemoteHostService {
       relayConfigured: Boolean(snap.relayUrl),
       ...(snap.relayUrl ? { relayUrl: snap.relayUrl } : {}),
       hasRelayToken: snap.hasEncryptedRelayToken,
-      relayConnected: this.relayConnected,
+      relayConnected:
+        this.relayConnected || addedHosts.some((host) => host.connectionState === 'connected'),
       ...(relayErrorCode ? { relayErrorCode } : {}),
       hostEnabled: snap.hostEnabled,
       terminalAccess: snap.terminalAccess,
@@ -495,7 +481,14 @@ export class RemoteHostService {
   ): Promise<RpcResult<RemoteControlStatus>> {
     const validated = validateRemoteRelayUrl(input.relayUrl)
     if (!validated.ok) {
-      return { ok: false, error: { code: 'VALIDATION', message: validated.reason } }
+      return {
+        ok: false,
+        error: {
+          code: 'VALIDATION',
+          message: validated.reason,
+          messageKey: relayProbeErrorMessageKey('invalid_url'),
+        },
+      }
     }
     this.store.ensureSecretsUnlocked()
     const existing = this.store.getSnapshot()
@@ -517,11 +510,19 @@ export class RemoteHostService {
 
     const probeSeq = ++this.saveProbeSeq
     const startRevision = this.configRevision
-    const probe = await this.probeRelayConnection(
-      validated.value.normalizedUrl,
-      nextToken,
-      validated.value.relayOrigin,
-    )
+    this.relayProbe?.abort()
+    const probeController = new AbortController()
+    this.relayProbe = probeController
+    const probe = await probeRelayConnection({
+      relayUrl: validated.value.normalizedUrl,
+      relayToken: nextToken,
+      authMode: 'header',
+      webSocketFactory: desktopRelayWebSocket,
+      expectedOrigin: validated.value.relayOrigin,
+      timeoutMs: RELAY_TEST_TIMEOUT_MS,
+      signal: probeController.signal,
+    })
+    if (this.relayProbe === probeController) this.relayProbe = undefined
     if (this.disposed || probeSeq !== this.saveProbeSeq || startRevision !== this.configRevision) {
       return {
         ok: false,
@@ -529,7 +530,14 @@ export class RemoteHostService {
       }
     }
     if (!probe.ok) {
-      return { ok: false, error: { code: 'RUNTIME_UNAVAILABLE', message: probe.message } }
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_UNAVAILABLE',
+          message: probe.message,
+          messageKey: relayProbeErrorMessageKey(probe.code),
+        },
+      }
     }
 
     const latest = this.store.getSnapshot()
@@ -590,6 +598,7 @@ export class RemoteHostService {
 
   clearRelaySettings(): RpcResult<RemoteControlStatus> {
     this.saveProbeSeq += 1
+    this.relayProbe?.abort()
     this.configRevision += 1
     this.cancelPairingInternal(false)
     this.cancelClientPairingInternal()
@@ -911,321 +920,57 @@ export class RemoteHostService {
     }
 
     this.cancelClientPairingInternal()
-    this.clientPairing = { phase: 'connecting' }
-    this.emitStatus()
-
-    const pairingRevision = this.configRevision
-    const pairingSlotId = derivePairingSlotId(parsedCode.pairId)
-    const clientNonce = randomNonce32()
-
-    let negotiatedOrigin = snap.relayOrigin
-    let receivedRelayChallenge = false
-    let spakeClient: Spake2ClientSession | undefined
-    let expectedHostInfo:
-      | {
-          readonly hostId: string
-          readonly name: string
-          readonly platform: 'darwin' | 'win32' | 'linux'
-          readonly ed25519PublicKey: string
-          readonly x25519PublicKey: string
-          readonly transcriptHash: Buffer
-          readonly decisionKey: Buffer
-        }
-      | undefined
-
-    const ws = openRelayWebSocket(snap.relayUrl, snap.relayToken)
-    this.clientPairingWs = ws
-
-    const failClientPairing = (code: RemotePairingFailureCode): void => {
-      if (this.clientPairingWs !== ws) return
-      this.clientPairingWs = undefined
-      this.clientPairing = { phase: 'failed', failureCode: code }
-      try {
-        ws.close()
-      } catch {
-        // ignore
-      }
-      this.emitStatus()
-    }
-
-    const timeout = setTimeout(() => {
-      failClientPairing('timeout')
-    }, REMOTE_PAIRING_TTL_MS)
-    timeout.unref()
-
-    ws.addEventListener('error', () => {
-      clearTimeout(timeout)
-      failClientPairing('connection_failed')
-    })
-
-    ws.addEventListener('close', (event) => {
-      clearTimeout(timeout)
-      if (
-        this.clientPairingWs === ws &&
-        this.clientPairing &&
-        this.clientPairing.phase !== 'completed' &&
-        this.clientPairing.phase !== 'failed' &&
-        this.clientPairing.phase !== 'cancelled'
-      ) {
-        if (
-          !receivedRelayChallenge &&
-          event.code === 4002 &&
-          this.configRevision === pairingRevision &&
-          Boolean(this.store.getSnapshot().relayUrl)
-        ) {
-          this.clientRelayErrorCode = 'incompatible_version'
-          failClientPairing('protocol_error')
-          return
-        }
-        failClientPairing('relay_disconnected')
-      }
-    })
-
-    ws.addEventListener('message', (event) => {
-      if (this.clientPairingWs !== ws || this.disposed || this.configRevision !== pairingRevision) {
-        return
-      }
-      let raw: unknown
-      try {
-        raw = JSON.parse(String(event.data))
-      } catch {
-        failClientPairing('protocol_error')
-        return
-      }
-      const checked = remoteRelayServerMessageSchema.safeParse(raw)
-      if (!checked.success) {
-        if (
-          remoteRelayVersionMismatch(raw) &&
-          this.configRevision === pairingRevision &&
-          Boolean(this.store.getSnapshot().relayUrl)
-        ) {
-          this.clientRelayErrorCode = 'incompatible_version'
-        }
-        failClientPairing('protocol_error')
-        return
-      }
-      const msg = checked.data
-
-      if (msg.type === 'relay.challenge') {
-        const expectedOrigin = snap.relayOrigin
-        if (expectedOrigin && msg.relayOrigin !== expectedOrigin) {
-          clearTimeout(timeout)
-          failClientPairing('protocol_error')
-          return
-        }
-        receivedRelayChallenge = true
-        if (
-          this.configRevision === pairingRevision &&
-          this.clientRelayErrorCode === 'incompatible_version'
-        ) {
-          this.clientRelayErrorCode = undefined
-          this.emitStatus()
-        }
-        negotiatedOrigin = msg.relayOrigin
-        try {
-          spakeClient = createSpake2ClientShare(parsedCode.pairPin, negotiatedOrigin, pairingSlotId)
-        } catch {
-          clearTimeout(timeout)
-          failClientPairing('protocol_error')
-          return
-        }
-        ws.send(
-          JSON.stringify({
-            type: 'relay.pair_join',
-            pairingSlotId,
-            payload: JSON.stringify({
-              kind: 'pair.client_hello',
-              version: REMOTE_PROTOCOL_VERSION,
-              clientDeviceId: snap.identity.deviceId,
-              clientName: snap.hostDeviceName,
-              clientPlatform: snap.hostPlatform,
-              clientEd25519PublicKey: snap.identity.ed25519PublicKey,
-              clientX25519PublicKey: snap.identity.x25519PublicKey,
-              clientSpake2Share: spakeClient.shareBase64Url,
-              clientNonce,
-            }),
-          }),
-        )
-        return
-      }
-
-      if (msg.type === 'relay.error') {
-        clearTimeout(timeout)
-        const mapped: RemotePairingFailureCode =
-          msg.code === 'PAIR_SLOT_NOT_FOUND'
-            ? 'expired'
-            : msg.code === 'UNAUTHORIZED'
-              ? 'connection_failed'
-              : 'rejected'
-        failClientPairing(mapped)
-        return
-      }
-
-      if (msg.type !== 'relay.pair_relay' || msg.pairingSlotId !== pairingSlotId) return
-      let innerRaw: unknown
-      try {
-        innerRaw = JSON.parse(msg.payload)
-      } catch {
-        failClientPairing('protocol_error')
-        return
-      }
-      const inner = remotePairHandshakeMessageSchema.safeParse(innerRaw)
-      if (!inner.success) {
-        failClientPairing('protocol_error')
-        return
-      }
-
-      if (inner.data.kind === 'pair.host_hello' && spakeClient && !expectedHostInfo) {
-        const hostHello = inner.data
-        if (hostHello.hostDeviceId === snap.identity.deviceId) {
-          failClientPairing('self_pairing')
-          return
-        }
-        if (deriveDeviceId(hostHello.hostEd25519PublicKey) !== hostHello.hostDeviceId) {
-          failClientPairing('signature_failed')
-          return
-        }
-        let exchanged: { readonly sharedPointBytes: Buffer; readonly passwordScalarBytes: Buffer }
-        try {
-          exchanged = completeSpake2Client(spakeClient, hostHello.hostSpake2Share)
-        } catch {
-          failClientPairing('protocol_error')
-          return
-        }
-        const transcriptHash = computePairingTranscriptHash({
-          version: REMOTE_PROTOCOL_VERSION,
-          relayOrigin: negotiatedOrigin,
-          pairingSlotId,
-          hostDeviceId: hostHello.hostDeviceId,
-          hostName: hostHello.hostName,
-          hostPlatform: hostHello.hostPlatform,
-          hostEd25519PublicKey: hostHello.hostEd25519PublicKey,
-          hostX25519PublicKey: hostHello.hostX25519PublicKey,
-          hostSpake2Share: hostHello.hostSpake2Share,
-          hostNonce: hostHello.hostNonce,
-          clientDeviceId: snap.identity.deviceId,
-          clientName: snap.hostDeviceName,
-          clientPlatform: snap.hostPlatform,
-          clientEd25519PublicKey: snap.identity.ed25519PublicKey,
-          clientX25519PublicKey: snap.identity.x25519PublicKey,
-          clientSpake2Share: spakeClient.shareBase64Url,
-          clientNonce,
-          sharedPointBytes: exchanged.sharedPointBytes,
-          passwordScalarBytes: exchanged.passwordScalarBytes,
-        })
-        const spakeKeys = deriveSpake2Keys(transcriptHash, exchanged.sharedPointBytes)
-        // Mutual PAKE key confirmation: rejects any peer/Relay that does not hold the exact pairing PIN.
-        if (
-          !verifySpake2Confirmation(spakeKeys.confirmKeyHost, transcriptHash, hostHello.hostConfirm)
-        ) {
-          failClientPairing('invalid_code')
-          return
-        }
-        if (
-          !verifyTranscriptSignature(
-            hostHello.hostEd25519PublicKey,
-            'pact-pair-host-v1',
-            transcriptHash,
-            hostHello.hostSignature,
+    const revision = this.configRevision
+    try {
+      const session = startClientPairingWithHost({
+        code: rawCode,
+        authMode: 'header',
+        webSocketFactory: desktopRelayWebSocket,
+        relayUrl: snap.relayUrl,
+        relayToken: snap.relayToken,
+        clientIdentity: importEd25519Pkcs8Identity(snap.identity),
+        clientName: snap.hostDeviceName,
+        clientPlatform: snap.hostPlatform,
+        onRelayControlError: (error) => {
+          if (
+            this.disposed ||
+            revision !== this.configRevision ||
+            session !== this.clientPairingSession
           )
-        ) {
-          failClientPairing('signature_failed')
-          return
-        }
-        const sasCode = deriveBoundSasCode(spakeKeys.sasKey, transcriptHash)
-        expectedHostInfo = {
-          hostId: hostHello.hostDeviceId,
-          name: hostHello.hostName,
-          platform: hostHello.hostPlatform,
-          ed25519PublicKey: hostHello.hostEd25519PublicKey,
-          x25519PublicKey: hostHello.hostX25519PublicKey,
-          transcriptHash,
-          decisionKey: spakeKeys.decisionKey,
-        }
-        const clientConfirm = computeSpake2Confirmation(spakeKeys.confirmKeyClient, transcriptHash)
-        const clientSignature = signTranscript(
-          snap.identity.ed25519PrivateKeyDer,
-          'pact-pair-client-v1',
-          transcriptHash,
-        )
-        ws.send(
-          JSON.stringify({
-            type: 'relay.pair_relay',
-            pairingSlotId,
-            payload: JSON.stringify({
-              kind: 'pair.client_auth',
-              version: REMOTE_PROTOCOL_VERSION,
-              clientSignature,
-              clientConfirm,
-            }),
-          }),
-        )
-        this.clientPairing = {
-          phase: 'verify_sas',
-          hostDeviceId: hostHello.hostDeviceId,
-          hostName: hostHello.hostName,
-          hostPlatform: hostHello.hostPlatform,
-          sasCode,
-        }
-        this.emitStatus()
-        return
-      }
-
-      if (inner.data.kind === 'pair.decision' && expectedHostInfo) {
-        clearTimeout(timeout)
-        const decision = inner.data
-        const validMac = verifyPairDecisionMac(
-          expectedHostInfo.decisionKey,
-          expectedHostInfo.transcriptHash,
-          decision.approved,
-          decision.decisionMac,
-        )
-        const validSig = verifyPairDecision(
-          expectedHostInfo.ed25519PublicKey,
-          expectedHostInfo.transcriptHash,
-          decision.approved,
-          decision.hostSignature,
-        )
-        if (!validMac || !validSig) {
-          failClientPairing('signature_failed')
-          return
-        }
-        if (!decision.approved) {
-          failClientPairing('mismatch')
-          return
-        }
-        if (this.disposed || this.configRevision !== pairingRevision) {
-          failClientPairing('relay_disconnected')
-          return
-        }
-        const saved = this.store.upsertAddedHost({
-          hostId: expectedHostInfo.hostId,
-          name: expectedHostInfo.name,
-          platform: expectedHostInfo.platform,
-          ed25519PublicKey: expectedHostInfo.ed25519PublicKey,
-          x25519PublicKey: expectedHostInfo.x25519PublicKey,
-          pairedAt: new Date().toISOString(),
-        })
-        if (!saved.ok) {
-          failClientPairing(saved.reason === 'device_limit' ? 'device_limit' : 'rejected')
-          return
-        }
-        this.clientPairingWs = undefined
-        this.clientPairing = {
-          phase: 'completed',
-          hostDeviceId: expectedHostInfo.hostId,
-          hostName: expectedHostInfo.name,
-          hostPlatform: expectedHostInfo.platform,
-        }
-        try {
-          ws.close()
-        } catch {
-          // ignore
-        }
-        this.emitStatus()
-      }
-    })
-
+            return
+          this.clientRelayErrorCode = error ?? undefined
+          this.emitStatus()
+        },
+        onPaired: (host) => {
+          if (
+            this.disposed ||
+            revision !== this.configRevision ||
+            session !== this.clientPairingSession
+          )
+            return { ok: false, reason: 'persist_failed' }
+          return this.store.upsertAddedHost(host)
+        },
+        onStateChange: (state) => {
+          if (
+            state.phase === 'connecting' ||
+            state.phase === 'cancelled' ||
+            this.disposed ||
+            revision !== this.configRevision ||
+            session !== this.clientPairingSession
+          )
+            return
+          this.clientPairing = state
+          if (state.phase === 'failed' || state.phase === 'completed')
+            this.clientPairingSession = undefined
+          this.emitStatus()
+        },
+      })
+      this.clientPairingSession = session
+      this.clientPairing = session.getState()
+    } catch {
+      this.clientPairing = { phase: 'failed', failureCode: 'connection_failed' }
+    }
+    this.emitStatus()
     return { ok: true, value: this.getStatus() }
   }
 
@@ -1243,6 +988,7 @@ export class RemoteHostService {
 
   async removeHost(hostId: string): Promise<RpcResult<RemoteControlStatus>> {
     this.clientController?.disconnectHost(hostId)
+    this.transportStatuses.delete(hostId)
     const outcome = this.store.removeAddedHost(hostId)
     this.emitStatus()
     if (!outcome.persisted) {
@@ -1285,6 +1031,7 @@ export class RemoteHostService {
 
   dispose(): void {
     this.disposed = true
+    this.relayProbe?.abort()
     this.configRevision += 1
     this.unsubscribeConversation?.()
     this.unsubscribeConversation = undefined
@@ -1302,100 +1049,18 @@ export class RemoteHostService {
 
   // ── Internal Relay Host Connection & Protocol ───────────────────────────────
 
-  private async probeRelayConnection(
-    relayUrl: string,
-    relayToken: string | undefined,
-    expectedOrigin: string,
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly message: string }> {
-    return new Promise((resolveProbe) => {
-      let settled = false
-      let ws: WebSocket
-      try {
-        ws = openRelayWebSocket(relayUrl, relayToken)
-      } catch {
-        resolveProbe({ ok: false, message: 'Failed to open WebSocket connection to relay.' })
-        return
-      }
-      const finish = (
-        result: { readonly ok: true } | { readonly ok: false; readonly message: string },
-      ): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        try {
-          ws.close()
-        } catch {
-          // ignore
-        }
-        resolveProbe(result)
-      }
-      const timer = setTimeout(() => {
-        finish({
-          ok: false,
-          message: 'Timed out connecting to relay server. Check URL, TLS certificate, and token.',
-        })
-      }, RELAY_TEST_TIMEOUT_MS)
-      timer.unref()
-
-      ws.addEventListener('error', () => {
-        finish({
-          ok: false,
-          message: 'Could not reach relay server. Check URL and access token.',
-        })
-      })
-      ws.addEventListener('close', (ev) => {
-        if (!settled) {
-          finish({
-            ok: false,
-            message:
-              ev.code === 4029
-                ? 'Relay server reached its monthly bandwidth limit.'
-                : ev.code === 4002
-                  ? 'Incompatible relay server version. Update Pact or your relay server.'
-                  : 'Relay server closed the connection during verification.',
-          })
-        }
-      })
-      ws.addEventListener('message', (ev) => {
-        try {
-          const raw: unknown = JSON.parse(String(ev.data))
-          if (remoteRelayVersionMismatch(raw)) {
-            return finish({
-              ok: false,
-              message: 'Incompatible relay server version. Update Pact or your relay server.',
-            })
-          }
-          const parsed = remoteRelayServerMessageSchema.safeParse(raw)
-          if (parsed.success && parsed.data.type === 'relay.challenge') {
-            if (parsed.data.relayOrigin !== expectedOrigin) {
-              finish({
-                ok: false,
-                message: 'Relay server reported a mismatched origin. Check RELAY_ORIGIN and URL.',
-              })
-              return
-            }
-            finish({ ok: true })
-          }
-        } catch {
-          finish({ ok: false, message: 'Relay server returned an invalid handshake response.' })
-        }
-      })
-    })
-  }
-
   private ensureHostRelayReady(timeoutMs: number): Promise<boolean> {
-    if (this.relayConnected && this.hostWs && this.hostWs.readyState === WebSocket.OPEN) {
-      return Promise.resolve(true)
-    }
+    const ready = () => this.relayConnected && this.hostWs?.readyState === WebSocket.OPEN
+    if (ready()) return Promise.resolve(true)
     this.connectHostRelay()
     return new Promise((resolveReady) => {
       const timer = setTimeout(() => {
         unsub()
-        resolveReady(this.relayConnected)
+        resolveReady(ready())
       }, timeoutMs)
       timer.unref()
-      const unsub = this.subscribe((status) => {
-        if (status.relayConnected) {
+      const unsub = this.subscribe(() => {
+        if (ready()) {
           clearTimeout(timer)
           unsub()
           resolveReady(true)
@@ -1837,16 +1502,10 @@ export class RemoteHostService {
   }
 
   private cancelClientPairingInternal(): void {
-    const ws = this.clientPairingWs
-    this.clientPairingWs = undefined
+    const session = this.clientPairingSession
+    this.clientPairingSession = undefined
     this.clientPairing = undefined
-    if (ws) {
-      try {
-        ws.close()
-      } catch {
-        // ignore
-      }
-    }
+    session?.cancel()
   }
 
   private handleIncomingClientConnect(peerId: string, clientId: string, payloadText: string): void {

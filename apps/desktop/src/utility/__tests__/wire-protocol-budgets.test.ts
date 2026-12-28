@@ -68,8 +68,8 @@ import {
 } from '@pact/contracts'
 import { PactDatabase, paginateWorkspaceFileList } from '@pact/persistence'
 import { agentEventJournal, nativeAgentContexts, sessions } from '@pact/persistence/schema'
+import { measureLogicalPayloadBytes } from '@pact/shared/logical-payload-bytes'
 
-import { measureLogicalPayloadBytes } from '../../shared/logical-payload-bytes'
 import { AgyRunMcpServer } from '../conversation/agy/peer-mcp-server'
 import { buildAgyTurnSystemAppend } from '../conversation/agy/permission-and-elicitation'
 import { ClaudeAgentAdapter } from '../conversation/claude-agent-adapter'

@@ -59,6 +59,7 @@ import type {
   ProjectCatalogRepository,
   SessionRepository,
 } from '@pact/persistence'
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
 import { LoopCircuitBreaker, type AgentAdapter } from '@pact/agent-runtime'
 import { nativeContextBusyMessageKey } from '@pact/contracts'
@@ -85,8 +86,8 @@ import {
   StaleConversationCursorError,
   WorkspaceArchiveConflictError,
 } from '@pact/persistence'
+import { observeWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
-import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import type { ProjectFileReader } from '../project-file/project-file-reader'
 import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
 import type { WorkspaceChanges } from '../workspace-changes/workspace-changes'
@@ -126,7 +127,6 @@ import type { SideChatCoordinator } from './coordinators/side-chat-coordinator'
 import type { SkillsCoordinator, UniversalDiscovery } from './coordinators/skills-coordinator'
 import type { PactSkillStorage } from './pact-skills/catalog'
 
-import { observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import { buildUnavailableRequiredAgentError } from '../runtime-preparation/readiness-cache-store'
 import {
   canonicalizePathSync,
@@ -559,7 +559,7 @@ export class ConversationRuntimeCore {
   }
 
   async markdownVisibleProjection(markdown: string): Promise<string> {
-    const projection = await import('../../shared/message-anchor-text.js')
+    const projection = await import('@pact/shared/message-anchor-text')
     return projection.markdownVisibleProjection(markdown)
   }
 

@@ -1,23 +1,38 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  getProjectImageResidentBytes,
+  isConnectionBoundProjectImage,
+  projectImageSchema,
+  remoteProjectImageWireSchema,
+  utilityProjectImageSchema,
+} from './project-preview-contracts.js'
+import {
   auditRemoteRpcRequest,
+  clientEnvironmentSchema,
   formatPairingCode,
   formatSasDisplay,
   isRemoteSensitivePath,
   parsePairingCode,
+  RELAY_BROWSER_AUTH_SUBPROTOCOL,
   REMOTE_ALLOWED_RPC_METHODS,
   REMOTE_PROJECT_IMAGE_CHUNK_BYTES,
   REMOTE_PROTOCOL_VERSION,
   REMOTE_RELAY_WIRE_VERSION,
+  remoteAuthorizedClientSchema,
+  remoteClientPlatformSchema,
   remoteControlStatusSchema,
+  remoteHostPlatformSchema,
+  remotePairHandshakeMessageSchema,
   remoteProjectImageChunkInputSchema,
   remoteProjectImageChunkResultSchema,
+  remoteRelayClientAuthMessageSchema,
   remoteRelayVersionMismatch,
   remoteVersionMismatch,
   validateRemoteProjectPreviewPath,
   validateRemoteRelayUrl,
   validateRemoteWorkspaceRelativePath,
+  workspaceTargetSchema,
 } from './remote-control.js'
 import { targetHostKeySchema } from './runtime-and-sessions.js'
 import {
@@ -811,5 +826,190 @@ describe('auditRemoteRpcRequest & path security guards', () => {
         ).toMatchObject({ ok: false, code: 'FORBIDDEN' })
       }
     }
+  })
+})
+
+describe('web remote client platform, environment, auth & media lease contracts', () => {
+  const sampleId = 'a'.repeat(32)
+  const pub32 = 'A'.repeat(43)
+  const share44 = 'B'.repeat(44)
+  const sig64 = 'C'.repeat(86)
+  const sessionId = '33333333-3333-4333-8333-333333333333'
+
+  it('splits host platforms from client platforms so browsers can pair as clients but never as hosts', () => {
+    expect(remoteHostPlatformSchema.safeParse('web').success).toBe(false)
+    expect(remoteClientPlatformSchema.safeParse('web').success).toBe(true)
+
+    expect(
+      remoteAuthorizedClientSchema.safeParse({
+        deviceId: sampleId,
+        name: 'Pact Web · Chrome',
+        platform: 'web',
+        ed25519PublicKey: pub32,
+        x25519PublicKey: pub32,
+        pairedAt: '2026-12-26T00:00:00.000Z',
+      }).success,
+    ).toBe(true)
+
+    expect(
+      remotePairHandshakeMessageSchema.safeParse({
+        kind: 'pair.client_hello',
+        version: REMOTE_PROTOCOL_VERSION,
+        clientDeviceId: sampleId,
+        clientName: 'Pact Web',
+        clientPlatform: 'web',
+        clientEd25519PublicKey: pub32,
+        clientX25519PublicKey: pub32,
+        clientSpake2Share: share44,
+        clientNonce: pub32,
+      }).success,
+    ).toBe(true)
+
+    expect(
+      remotePairHandshakeMessageSchema.safeParse({
+        kind: 'pair.host_hello',
+        version: REMOTE_PROTOCOL_VERSION,
+        hostDeviceId: sampleId,
+        hostName: 'Web Fake Host',
+        hostPlatform: 'web',
+        hostEd25519PublicKey: pub32,
+        hostX25519PublicKey: pub32,
+        hostSpake2Share: share44,
+        hostNonce: pub32,
+        hostSignature: sig64,
+        hostConfirm: pub32,
+      }).success,
+    ).toBe(false)
+  })
+
+  it('validates browser relay auth frame, client environment, and workspace targets', () => {
+    expect(RELAY_BROWSER_AUTH_SUBPROTOCOL).toBe('pact-relay.v2.auth')
+    expect(
+      remoteRelayClientAuthMessageSchema.safeParse({
+        type: 'relay.auth',
+        version: REMOTE_RELAY_WIRE_VERSION,
+        token: 'a'.repeat(64),
+      }).success,
+    ).toBe(true)
+    expect(
+      remoteRelayClientAuthMessageSchema.safeParse({
+        type: 'relay.auth',
+        version: REMOTE_RELAY_WIRE_VERSION,
+        token: '',
+      }).success,
+    ).toBe(true)
+    expect(
+      remoteRelayClientAuthMessageSchema.safeParse({
+        type: 'relay.auth',
+        version: REMOTE_RELAY_WIRE_VERSION,
+        token: ' secret ',
+      }).success,
+    ).toBe(false)
+    expect(
+      remoteRelayClientAuthMessageSchema.safeParse({
+        type: 'relay.auth',
+        version: REMOTE_RELAY_WIRE_VERSION,
+        token: 'a\nb',
+      }).success,
+    ).toBe(false)
+    expect(
+      remoteRelayClientAuthMessageSchema.safeParse({
+        type: 'relay.auth',
+        version: REMOTE_RELAY_WIRE_VERSION,
+        token: 'a'.repeat(257),
+      }).success,
+    ).toBe(false)
+
+    expect(
+      clientEnvironmentSchema.safeParse({ kind: 'desktop', hasLocalWorkspace: true }).success,
+    ).toBe(true)
+    expect(
+      clientEnvironmentSchema.safeParse({
+        kind: 'web',
+        hasLocalWorkspace: false,
+        isStandalonePwa: true,
+      }).success,
+    ).toBe(true)
+    expect(
+      clientEnvironmentSchema.safeParse({ kind: 'web', hasLocalWorkspace: true }).success,
+    ).toBe(false)
+
+    expect(workspaceTargetSchema.safeParse({ kind: 'none' }).success).toBe(true)
+    expect(workspaceTargetSchema.safeParse({ kind: 'local', hostKey: 'local' }).success).toBe(true)
+    expect(
+      workspaceTargetSchema.safeParse({
+        kind: 'remote',
+        hostId: sampleId,
+        hostKey: `remote:${sampleId}`,
+      }).success,
+    ).toBe(true)
+    expect(
+      workspaceTargetSchema.safeParse({
+        kind: 'remote',
+        hostId: sampleId,
+        hostKey: `remote:${'b'.repeat(32)}`,
+      }).success,
+    ).toBe(false)
+  })
+
+  it('permits controlled blob URLs + mediaLease only on Renderer projectImageSchema and blocks them on remote wire', () => {
+    const blobUrl = 'blob:https://pact.example.com/11111111-2222-4333-8444-555555555555'
+    const blobOnlyImage = {
+      sessionId,
+      relativePath: 'assets/shot.png',
+      mimeType: 'image/png' as const,
+      byteLength: 4 * 1024 * 1024,
+      mediaUrl: blobUrl,
+    }
+    const leasedImage = {
+      ...blobOnlyImage,
+      mediaLease: {
+        kind: 'leased' as const,
+        resourceId: 'lease-1',
+        residentBytes: 4 * 1024 * 1024,
+        connectionBound: true,
+      },
+    }
+
+    expect(projectImageSchema.safeParse(leasedImage).success).toBe(true)
+    expect(
+      projectImageSchema.safeParse({
+        ...blobOnlyImage,
+        mediaUrl: 'blob:http://localhost:5173/11111111-2222-4333-8444-555555555555',
+      }).success,
+    ).toBe(true)
+    expect(
+      projectImageSchema.safeParse({
+        ...blobOnlyImage,
+        mediaUrl: 'blob:http://[::1]:5173/11111111-2222-4333-8444-555555555555',
+      }).success,
+    ).toBe(true)
+    expect(remoteProjectImageWireSchema.safeParse(blobOnlyImage).success).toBe(false)
+    expect(utilityProjectImageSchema.safeParse(blobOnlyImage).success).toBe(false)
+    expect(remoteProjectImageWireSchema.safeParse(leasedImage).success).toBe(false)
+
+    for (const badUrl of [
+      'https://evil.example.com/x.png',
+      'file:///etc/passwd',
+      'blob:https://user:pass@evil.com/12345678',
+      'blob:https://evil.com?q=1/12345678',
+      'blob:https://evil.com#x/12345678',
+      'blob:https://"onerror="x/12345678',
+      'blob:http://evil.com/12345678',
+      `blob:https://${'a'.repeat(320)}.com/12345678`,
+    ]) {
+      expect(projectImageSchema.safeParse({ ...blobOnlyImage, mediaUrl: badUrl }).success).toBe(
+        false,
+      )
+    }
+
+    expect(isConnectionBoundProjectImage(leasedImage)).toBe(true)
+    expect(getProjectImageResidentBytes(leasedImage)).toBe(4 * 1024 * 1024)
+    expect(
+      isConnectionBoundProjectImage({
+        mediaUrl: 'pact-media://image/11111111-2222-4333-8444-555555555555',
+      }),
+    ).toBe(true)
+    expect(isConnectionBoundProjectImage({})).toBe(false)
   })
 })

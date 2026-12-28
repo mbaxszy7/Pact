@@ -72,6 +72,7 @@ export type ConversationIpcRegistration = (() => void) & {
   isSessionVisible: (sessionId: string) => boolean
   subscribeVisibilityChanges: (listener: () => void) => () => void
   setRemoteInterests: (sessionIds: string[]) => Promise<RpcResult<{ ready: true }>>
+  clearWindowInterests: () => void
   resyncInterests: () => Promise<RpcResult<{ ready: true }>>
 }
 
@@ -1090,6 +1091,14 @@ export function registerConversationIpcHandlers(
     localRevision += 1
     return syncLocalInterests()
   }
+  const clearWindowInterests = (): void => {
+    if (disposed) return
+    for (const entry of interests.values()) entry.sessionIds = []
+    localRevision += 1
+    remoteRevision += 1
+    void syncLocalInterests()
+    void syncRemoteInterests()
+  }
   const resyncInterests = (): Promise<RpcResult<{ ready: true }>> => {
     if (disposed) return Promise.resolve({ ok: true, value: { ready: true } })
     lastSyncedRemote = undefined
@@ -1108,6 +1117,7 @@ export function registerConversationIpcHandlers(
     isSessionVisible,
     subscribeVisibilityChanges,
     setRemoteInterests,
+    clearWindowInterests,
     resyncInterests,
   })
 }

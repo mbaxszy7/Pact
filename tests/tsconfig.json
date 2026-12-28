@@ -10,6 +10,7 @@
   "include": [
     "./**/*.ts",
     "../playwright.config.ts",
+    "../playwright.web.config.ts",
     "../vitest.config.ts",
     "../vitest.native.config.ts",
     "../vitest.native-execution.config.ts",

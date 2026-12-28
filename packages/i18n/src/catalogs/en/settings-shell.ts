@@ -716,6 +716,10 @@ export const enSettingsShellCatalog = {
     'Incompatible relay server version. Update Pact or your relay server.',
   'remote_control.relay.error.connection_failed':
     'Could not connect to the relay server. Check your network and relay URL.',
+  'remote_control.relay.error.timeout':
+    'Timed out connecting to the relay server. Check your network and try again.',
+  'remote_control.relay.error.invalid_url':
+    'Relay URL is invalid or did not match the expected server address.',
   'remote_control.storage_warning.unavailable':
     'System credential encryption is unavailable; remote keys stay in memory for this session only.',
   'remote_control.storage_warning.insecure_keychain':
@@ -773,6 +777,86 @@ export const enSettingsShellCatalog = {
     'This change may have completed before the connection or response was lost. Check the current state before trying again.',
   'remote_control.error.switched_host':
     'Switched away from the remote computer before confirming the saved state.',
+  'web.onboarding.title': 'Connect to a remote Pact computer',
+  'web.onboarding.description':
+    'Pact Web connects end-to-end encrypted through your relay server to Pact running on your desktop.',
+  'web.onboarding.configure_button': 'Configure relay & pair device',
+  'web.onboarding.pair_button': 'Add remote device',
+  'web.onboarding.saved_hosts_title': 'Paired computers',
+  'web.onboarding.connect_host': 'Connect',
+  'web.remote_first_use.title': 'Finish initial setup on the host computer',
+  'web.remote_first_use.description':
+    '“{name}” has not completed first-time CLI setup yet. Open Pact on that computer to finish onboarding, then refresh here.',
+  'web.session.card_title': 'Web session & app',
+  'web.session.card_description':
+    'Manage this browser’s sign-in session, saved pairing keys, desktop installation, and notifications.',
+  'web.session.temporary_badge': 'Temporary session',
+  'web.session.temporary_hint':
+    'Pairing keys stay in memory only and are cleared when you sign out or close this tab.',
+  'web.session.install_title': 'Install Pact Web app',
+  'web.session.install_description':
+    'Install as a standalone app with window controls and instant launch.',
+  'web.session.install_button': 'Install app',
+  'web.session.installed_badge': 'Installed',
+  'web.session.ios_install_hint':
+    'On iPhone or iPad, tap Share in Safari and choose “Add to Home Screen”.',
+  'web.session.notifications_title': 'Background notifications',
+  'web.session.notifications_description':
+    'Show a generic alert when a remote task finishes or requests approval while this tab is hidden.',
+  'web.session.notifications_denied':
+    'Browser notifications are blocked for this site. Enable them in your browser settings.',
+  'web.session.sign_out': 'Sign out',
+  'web.session.forget_browser': 'Forget this browser',
+  'web.session.forget_browser_confirm':
+    'Remove saved relay settings, device identity, and paired hosts from this browser and sign out?',
+  'web.auth.title': 'Sign in to Pact Web',
+  'web.auth.subtitle': 'Enter the access password configured for this self-hosted Pact Web server.',
+  'web.auth.password_label': 'Access password',
+  'web.auth.password_placeholder': 'Enter password',
+  'web.auth.trust_browser': 'Trust this browser (save encrypted device pairing)',
+  'web.auth.trust_browser_hint':
+    'Uncheck on shared computers to use a temporary in-memory session with no stored keys.',
+  'web.auth.trust_browser_unavailable':
+    'This browser blocked persistent cryptographic key storage; using a temporary in-memory session.',
+  'web.auth.submit': 'Sign in',
+  'web.auth.signing_in': 'Signing in…',
+  'web.auth.error_invalid': 'Incorrect password. Please try again.',
+  'web.auth.error_rate_limited': 'Too many sign-in attempts. Wait {seconds}s and try again.',
+  'web.auth.error_generic': 'Could not sign in. Check the server connection and try again.',
+  'web.auth.language_label': 'Language',
+  'web.capability.title': 'Browser security requirements not met',
+  'web.capability.insecure_context':
+    'Pact Web requires HTTPS (or localhost) for WebCrypto end-to-end encryption.',
+  'web.capability.crypto_unsupported':
+    'This browser does not support required WebCrypto Ed25519/X25519 encryption in workers. Update your browser and reload.',
+  'web.tab_lock.title': 'Pact Web is active in another tab',
+  'web.tab_lock.description':
+    'Only one browser tab keeps the encrypted remote connection active at a time to avoid session conflicts.',
+  'web.tab_lock.use_here': 'Use here instead',
+  'web.pwa.update_available': 'A new version of Pact Web is ready.',
+  'web.pwa.reload': 'Reload',
+  'web.pwa.dismiss': 'Later',
+  'web.external_url.localhost_blocked':
+    'This sign-in link targets localhost on your remote host ({url}). Open it directly on that computer or copy the link.',
+  'web.external_url.popup_blocked':
+    'Browser blocked opening the external window. Allow pop-ups and try again.',
+  'web.external_url.unsafe_scheme': 'Blocked an unsupported or unsafe external URL.',
+  'web.upload.too_many': 'Select at most {max} images at once.',
+  'web.upload.unsupported_type': 'Unsupported image format. Choose PNG, JPEG, or WebP images.',
+  'web.upload.too_large': 'Image exceeds the 64 MiB upload limit.',
+  'web.upload.batch_too_large': 'Selected images exceed the 64 MiB batch limit.',
+  'web.session.sign_out_pending':
+    'Local session closed, but server sign-out could not be confirmed. Retry once connected to revoke the server cookie.',
+  'web.session.sign_out_retry': 'Retry server sign-out',
+  'web.session.worker_error_title': 'Remote transport stopped unexpectedly',
+  'web.session.worker_error_retry': 'Reconnect transport',
+  'web.session.forget_failed':
+    'Could not finish clearing browser key storage. Close other Pact Web tabs and try again.',
+  'web.terminal.quick_keys_aria': 'Terminal quick keys',
+  'web.notification.attention_title': 'Pact needs your attention',
+  'web.notification.attention_body': 'A remote session has a new update or approval request.',
+  'web.appearance.subtitle':
+    'Choose theme, language, text size, and conversation width for Pact Web in this browser.',
 
   // Universal Skills (Global Settings, Project Defaults, Centered Modal, Role Pinning)
   'skills.title': 'Skills',

@@ -17,7 +17,7 @@ export default defineConfig({
     maxWorkers: 2,
     include: [
       'apps/**/*.test.{ts,tsx}',
-      'packages/**/*.test.ts',
+      'packages/**/*.test.{ts,tsx}',
       'tests/e2e/provider-environment.test.ts',
       'tests/e2e/native-transport-fault.test.ts',
       'tests/e2e/runtime-fixture-cleanup.test.ts',

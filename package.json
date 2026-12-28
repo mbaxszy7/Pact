@@ -43,6 +43,7 @@
     "test:e2e:real:agy-collaboration": "node scripts/run-e2e.mjs real-agy-collaboration",
     "test:e2e:real:core": "node scripts/run-e2e.mjs real-core",
     "test:e2e:uncredentialed": "node scripts/run-e2e.mjs uncredentialed",
+    "test:e2e:web": "playwright test -c playwright.web.config.ts",
     "test:infra": "node scripts/ci.mjs infra",
     "test:native": "vitest run --config vitest.native.config.ts",
     "test:native:agy": "vitest run --config vitest.agy.native.config.ts",
@@ -52,7 +53,8 @@
     "typecheck": "pnpm typecheck:tests && pnpm -r --if-present typecheck",
     "typecheck:tests": "tsc --noEmit -p tests/tsconfig.json",
     "verify:package": "node scripts/package-smoke.mjs",
-    "verify:package:local": "node scripts/package-smoke.mjs"
+    "verify:package:local": "node scripts/package-smoke.mjs",
+    "web:isolation": "node scripts/check-web-isolation.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",

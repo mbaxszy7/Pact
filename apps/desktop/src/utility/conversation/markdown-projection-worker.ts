@@ -1,6 +1,6 @@
 import { parentPort } from 'node:worker_threads'
 
-import { markdownProjectionPages } from '../../shared/message-anchor-text'
+import { markdownProjectionPages } from '@pact/shared/message-anchor-text'
 
 if (!parentPort) throw new Error('Markdown projection requires its document owner.')
 const port = parentPort

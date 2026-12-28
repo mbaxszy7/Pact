@@ -25,11 +25,14 @@ import {
   readSessionAssistantMessageHeaderPage,
   resolveSessionCitationScopes,
 } from '@pact/persistence'
+import {
+  hasLogicalIpcFixtureNonce,
+  LogicalIpcWorkerTraffic,
+} from '@pact/shared/logical-ipc-traffic'
 
 import type { SessionWorkspaceRootResolver } from './session-workspace/session-workspace-root'
 
 import { closeDiagnostics, receiveDiagnostic, recordDiagnostic } from '../diagnostics/utility-log'
-import { hasLogicalIpcFixtureNonce, LogicalIpcWorkerTraffic } from '../shared/logical-ipc-traffic'
 import { AppUpdates } from './app-updates/app-updates'
 import {
   configureDefaultAgyStorageTransport,

@@ -2,13 +2,13 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
 import { randomUUID } from 'node:crypto'
 
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
+
 import {
   diagnosticNativeMethodSchema,
   type DiagnosticEvent,
   type DiagnosticFailureSource,
 } from '@pact/contracts/diagnostics'
-
-import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
 import { AgentExecutionError } from './agent-execution-error'

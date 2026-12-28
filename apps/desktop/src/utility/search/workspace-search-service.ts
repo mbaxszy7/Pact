@@ -333,6 +333,7 @@ export class WorkspaceSearchService {
   async findSymbolDefinitions(
     rawInput: WorkspaceSymbolDefinitionsInput,
     remoteRestricted = false,
+    callerKey?: string,
   ): Promise<RpcResult<WorkspaceSymbolDefinitionsResult>> {
     const parsed = workspaceSymbolDefinitionsInputSchema.safeParse(rawInput)
     if (!parsed.success) {
@@ -357,6 +358,7 @@ export class WorkspaceSearchService {
     }
     const effectiveCwd = this.options.resolveSessionWorkspaceRoot(session, project).effectiveCwd
     const result = await searchWorkspaceSymbolDefinitions({
+      callerKey,
       remoteRestricted,
       request: parsed.data,
       projectKind: project.kind,

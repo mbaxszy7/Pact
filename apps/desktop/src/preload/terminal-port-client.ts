@@ -1,3 +1,5 @@
+import type { LogicalIpcTrafficCollector } from '@pact/shared/logical-ipc-traffic'
+
 import {
   IPC_CHANNELS,
   MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL,
@@ -24,8 +26,6 @@ import {
   type TerminalUnsubscribeInput,
   type TerminalUnsubscribeResult,
 } from '@pact/contracts'
-
-import type { LogicalIpcTrafficCollector } from '../shared/logical-ipc-traffic'
 
 const MAX_PRELOAD_TERMINAL_SUBSCRIPTIONS = MAX_TERMINAL_SUBSCRIPTIONS_PER_TERMINAL
 const REVOKED_SUBSCRIPTION_TTL_MS = 5_000

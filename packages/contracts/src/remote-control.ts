@@ -18,6 +18,7 @@ import { sessionCatalogPushEventSchema } from './utility-protocol.js'
 
 /** Relay control-plane wire version (`relay.challenge` / `relay.host_register`), kept in parity with `@pact/remote-relay`. */
 export const REMOTE_RELAY_WIRE_VERSION = 2 as const
+export const RELAY_BROWSER_AUTH_SUBPROTOCOL = 'pact-relay.v2.auth' as const
 /** End-to-end peer protocol version (`pair.*`, `session.*`, AEAD framing, and RPC/push contracts). */
 export const REMOTE_PROTOCOL_VERSION = 4 as const
 
@@ -75,12 +76,56 @@ export const REMOTE_RPC_TIMEOUT_MS = {
 /** Unambiguous Crockford-like Base32 alphabet for 4-char pairing slot IDs (no I/L/O/0/1). */
 export const REMOTE_PAIR_ID_ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789'
 
-export const remoteDevicePlatformSchema = z.enum(['darwin', 'win32', 'linux'])
-export type RemoteDevicePlatform = z.infer<typeof remoteDevicePlatformSchema>
+export const remoteHostPlatformSchema = z.enum(['darwin', 'win32', 'linux'])
+export type RemoteHostPlatform = z.infer<typeof remoteHostPlatformSchema>
+export const remoteClientPlatformSchema = z.enum(['darwin', 'win32', 'linux', 'web'])
+export type RemoteClientPlatform = z.infer<typeof remoteClientPlatformSchema>
 
 /** 128-bit lowercase hex SHA-256 device fingerprint derived from Ed25519 public key. */
 export const remoteDeviceIdSchema = z.string().regex(/^[a-f0-9]{32}$/u)
 export type RemoteDeviceId = z.infer<typeof remoteDeviceIdSchema>
+
+export const clientEnvironmentSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('desktop'), hasLocalWorkspace: z.literal(true) }),
+  z.strictObject({
+    kind: z.literal('web'),
+    hasLocalWorkspace: z.literal(false),
+    isStandalonePwa: z.boolean().optional(),
+  }),
+])
+export type ClientEnvironment = z.infer<typeof clientEnvironmentSchema>
+
+export interface WebSession {
+  getAuthMode(): 'password' | 'trusted-proxy' | 'local-only'
+  isTemporaryDevice(): boolean
+  signOut(): Promise<void>
+  forgetBrowser(): Promise<void>
+  canInstallPwa(): boolean
+  isPwaInstalled(): boolean
+  isIosSafari(): boolean
+  promptInstallPwa(): Promise<'accepted' | 'dismissed' | 'unavailable'>
+  notificationsSupported(): boolean
+  getNotificationPermission(): 'default' | 'granted' | 'denied' | 'unsupported'
+  isNotificationsEnabled(): boolean
+  setNotificationsEnabled(enabled: boolean): Promise<boolean>
+  onStateChanged?(listener: () => void): () => void
+}
+
+export const workspaceTargetSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('none') }),
+  z.strictObject({ kind: z.literal('local'), hostKey: z.literal('local') }),
+  z
+    .strictObject({
+      kind: z.literal('remote'),
+      hostId: remoteDeviceIdSchema,
+      hostKey: z.string().regex(/^remote:[a-f0-9]{32}$/u),
+    })
+    .refine(
+      (v) => v.hostKey === `remote:${v.hostId}`,
+      'Remote workspace hostKey must match hostId.',
+    ),
+])
+export type WorkspaceTarget = z.infer<typeof workspaceTargetSchema>
 
 export const remoteDeviceNameSchema = z
   .string()
@@ -100,6 +145,16 @@ export const remoteRelayTokenSchema = z
   .min(1)
   .max(256)
   .regex(/^[^\r\n\p{Cc}\s]+$/u)
+
+export const remoteRelayClientAuthMessageSchema = z.strictObject({
+  type: z.literal('relay.auth'),
+  version: z.literal(REMOTE_RELAY_WIRE_VERSION),
+  token: z
+    .string()
+    .max(256)
+    .regex(/^[^\r\n\p{Cc}\s]*$/u),
+})
+export type RemoteRelayClientAuthMessage = z.infer<typeof remoteRelayClientAuthMessageSchema>
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
 
@@ -224,7 +279,7 @@ export type RemoteHostConnectionState = z.infer<typeof remoteHostConnectionState
 export const remoteAuthorizedClientSchema = z.strictObject({
   deviceId: remoteDeviceIdSchema,
   name: remoteDeviceNameSchema,
-  platform: remoteDevicePlatformSchema,
+  platform: remoteClientPlatformSchema,
   ed25519PublicKey: remoteBase64Url32Schema,
   x25519PublicKey: remoteBase64Url32Schema,
   pairedAt: z.string().datetime(),
@@ -246,7 +301,7 @@ export type RemoteRelayErrorCode = z.infer<typeof remoteRelayErrorCodeSchema>
 export const remoteAddedHostSchema = z.strictObject({
   hostId: remoteDeviceIdSchema,
   name: remoteDeviceNameSchema,
-  platform: remoteDevicePlatformSchema,
+  platform: remoteHostPlatformSchema,
   ed25519PublicKey: remoteBase64Url32Schema,
   x25519PublicKey: remoteBase64Url32Schema,
   pairedAt: z.string().datetime(),
@@ -270,7 +325,7 @@ export const remoteActiveHostContextSchema = z.strictObject({
   kind: z.enum(['local', 'remote']),
   hostId: remoteDeviceIdSchema.optional(),
   hostName: remoteDeviceNameSchema.optional(),
-  hostPlatform: remoteDevicePlatformSchema,
+  hostPlatform: remoteHostPlatformSchema,
   connectionState: remoteHostConnectionStateSchema,
   autoReconnecting: z.boolean().optional(),
   failureReason: remoteRelayErrorCodeSchema.optional(),
@@ -309,7 +364,7 @@ export const remotePairingSessionStateSchema = z.strictObject({
     .strictObject({
       deviceId: remoteDeviceIdSchema,
       name: remoteDeviceNameSchema,
-      platform: remoteDevicePlatformSchema,
+      platform: remoteClientPlatformSchema,
       sasChoices: z.array(remoteSasCodeSchema).length(3),
     })
     .optional(),
@@ -321,7 +376,7 @@ export const remoteClientPairingStateSchema = z.strictObject({
   phase: z.enum(['connecting', 'verify_sas', 'completed', 'cancelled', 'failed']),
   hostDeviceId: remoteDeviceIdSchema.optional(),
   hostName: remoteDeviceNameSchema.optional(),
-  hostPlatform: remoteDevicePlatformSchema.optional(),
+  hostPlatform: remoteHostPlatformSchema.optional(),
   sasCode: remoteSasCodeSchema.optional(),
   failureCode: remotePairingFailureCodeSchema.optional(),
 })
@@ -367,7 +422,7 @@ export type RemoteControlSidebarOrderInput = z.infer<typeof remoteControlSidebar
 export const remoteHostCatalogSnapshotSchema = z.strictObject({
   hostId: remoteDeviceIdSchema,
   hostName: remoteDeviceNameSchema,
-  hostPlatform: remoteDevicePlatformSchema,
+  hostPlatform: remoteHostPlatformSchema,
   connectionState: remoteHostConnectionStateSchema,
   projects: z.array(projectSchema).max(64),
   sessions: z.array(collaborationSessionSchema).max(256),
@@ -407,7 +462,7 @@ export const remoteControlStatusSchema = z.strictObject({
   terminalAccess: remoteTerminalAccessModeSchema.optional(),
   hostDeviceId: remoteDeviceIdSchema.optional(),
   hostDeviceName: remoteDeviceNameSchema.optional(),
-  hostPlatform: remoteDevicePlatformSchema,
+  hostPlatform: remoteHostPlatformSchema,
   safeStorageWarning: remoteSafeStorageWarningSchema.optional(),
   activePairing: remotePairingSessionStateSchema.optional(),
   clientPairing: remoteClientPairingStateSchema.optional(),
@@ -425,7 +480,7 @@ export const remotePairHandshakeMessageSchema = z.discriminatedUnion('kind', [
     version: z.literal(REMOTE_PROTOCOL_VERSION),
     clientDeviceId: remoteDeviceIdSchema,
     clientName: remoteDeviceNameSchema,
-    clientPlatform: remoteDevicePlatformSchema,
+    clientPlatform: remoteClientPlatformSchema,
     clientEd25519PublicKey: remoteBase64Url32Schema,
     clientX25519PublicKey: remoteBase64Url32Schema,
     clientSpake2Share: remoteSpake2ShareSchema,
@@ -436,7 +491,7 @@ export const remotePairHandshakeMessageSchema = z.discriminatedUnion('kind', [
     version: z.literal(REMOTE_PROTOCOL_VERSION),
     hostDeviceId: remoteDeviceIdSchema,
     hostName: remoteDeviceNameSchema,
-    hostPlatform: remoteDevicePlatformSchema,
+    hostPlatform: remoteHostPlatformSchema,
     hostEd25519PublicKey: remoteBase64Url32Schema,
     hostX25519PublicKey: remoteBase64Url32Schema,
     hostSpake2Share: remoteSpake2ShareSchema,
@@ -978,6 +1033,7 @@ export function validateRemoteWorkspaceRelativePath(
     return { ok: false, reason: 'File path must be a relative workspace path string.' }
   }
   const trimmed = rawPath.trim()
+  if (rawPath !== trimmed) return { ok: false, reason: 'Invalid workspace path.' }
   if (!trimmed || trimmed.length > 1024 || /[\0\r\n%?#]/u.test(trimmed)) {
     return {
       ok: false,
@@ -1038,6 +1094,7 @@ export function validateRemoteProjectPreviewPath(
     return { ok: false, reason: 'File path must be a path string.' }
   }
   const trimmed = rawPath.trim()
+  if (rawPath !== trimmed) return { ok: false, reason: 'Invalid workspace path.' }
   if (!trimmed || trimmed.length > 4096 || /[\0\r\n?#]/u.test(trimmed)) {
     return {
       ok: false,

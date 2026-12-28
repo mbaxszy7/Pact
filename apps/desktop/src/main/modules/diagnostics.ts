@@ -20,11 +20,11 @@ import {
   type SupportedUiLocale,
 } from '@pact/contracts'
 import { createNativeTranslator } from '@pact/i18n/native'
+import { LogicalIpcTrafficCollector, observeWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
 import type { RendererTrust } from '../renderer-trust'
 
 import { DiagnosticProducer } from '../../diagnostics/producer'
-import { LogicalIpcTrafficCollector, observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
 
 const SCROLL_DIAG_MAX_RENDERERS = 8
 const SCROLL_DIAG_MIN_INTERVAL_MS = 1000

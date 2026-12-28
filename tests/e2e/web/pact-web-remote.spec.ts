@@ -1,0 +1,993 @@
+import { expect, test } from '@playwright/test'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+import type { SecretStorageAdapter } from '../../../apps/desktop/src/main/modules/remote-host/remote-control-store.js'
+import type { UtilityProcessClient } from '../../../apps/desktop/src/main/utility-process/client.js'
+import type {
+  ConversationPatch,
+  DesktopBridge,
+  ProjectImageReadInput,
+  RpcResult,
+  RuntimePreparation,
+} from '../../../packages/contracts/src/index.js'
+
+import { RemoteHostService } from '../../../apps/desktop/src/main/modules/remote-host/remote-host-service.js'
+import {
+  createPactWebServer,
+  hashWebPassword,
+  resolveWebServerConfig,
+} from '../../../apps/web/src/server/index.js'
+import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
+import { PactDatabase } from '../../../packages/persistence/src/index.js'
+import { createRemoteRelayServer } from '../../../packages/remote-relay/src/relay-server.js'
+
+const migrationsFolder = resolve(import.meta.dirname, '../../../packages/persistence/drizzle')
+const webClientDistDir = resolve(import.meta.dirname, '../../../apps/web/dist/client')
+
+function callPeer<T>(fn: () => T): RpcResult<T> {
+  try {
+    return { ok: true as const, value: fn() }
+  } catch (error) {
+    return {
+      ok: false as const,
+      error: {
+        code: 'VALIDATION' as const,
+        message: error instanceof Error ? error.message : String(error),
+      },
+    }
+  }
+}
+
+/** Builds a valid > 280 KiB binary PNG header + padded IDAT payload so Host streams it via remoteStreamId + project-image.chunk.request. */
+function buildLargeFakePngBytes(minBytes = 300 * 1024): Buffer {
+  // Minimal valid 1x1 PNG header + large tEXt padding chunk + IEND so raster-header inspection succeeds
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const ihdr = Buffer.from([
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73,
+  ])
+  const padPayload = randomBytes(minBytes)
+  const chunkLen = Buffer.alloc(4)
+  chunkLen.writeUInt32BE(padPayload.length, 0)
+  const chunkType = Buffer.from('tEXt', 'ascii')
+  const crcPlaceholder = Buffer.alloc(4)
+  const iend = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+  return Buffer.concat([sig, ihdr, chunkLen, chunkType, padPayload, crcPlaceholder, iend])
+}
+
+test('Pact Web Real E2E: auth gate, SW bypass, first-frame relay auth, SPAKE2/SAS pairing, E2EE workspace + sandbox + blob image + terminal, multi-tab takeover, and sign-out', async ({
+  browser,
+}) => {
+  test.setTimeout(120_000)
+
+  const webPassword = 'fixture-web-e2e-password'
+  const passwordHash = await hashWebPassword(webPassword)
+  const webServer = await createPactWebServer(
+    resolveWebServerConfig(
+      {},
+      {
+        host: '127.0.0.1',
+        port: 0,
+        authMode: 'password',
+        passwordHash,
+        staticDir: webClientDistDir,
+      },
+    ),
+  )
+
+  const relayToken = 'pact-web-e2e-relay-token'
+  const relay = await createRemoteRelayServer({
+    host: '127.0.0.1',
+    port: 0,
+    relayToken,
+    allowedWebOrigins: new Set([webServer.url]),
+  })
+
+  const peerDataDir = await mkdtemp(join(tmpdir(), 'pact-web-real-e2e-'))
+  const peerDbPath = join(peerDataDir, 'peer.sqlite')
+  const peerRepoDir = join(peerDataDir, 'remote-web-e2e')
+  await mkdir(peerRepoDir, { recursive: true })
+  const largeImagePath = join(peerRepoDir, 'diagram-large.png')
+  const largeImageBytes = buildLargeFakePngBytes(300 * 1024)
+  await writeFile(largeImagePath, largeImageBytes)
+  const canonicalLargeImagePath = await realpath(largeImagePath)
+  const imageStat = await stat(canonicalLargeImagePath, { bigint: true })
+
+  const peerDb = await PactDatabase.open({ filePath: peerDbPath, migrationsFolder })
+  const remoteProjectId = randomUUID()
+  const remoteSessionId = randomUUID()
+  const remoteTerminalId = randomUUID()
+  const remoteBaselineId = randomUUID()
+  const remoteTrailId = randomUUID()
+  const remoteStep1Id = randomUUID()
+  const remoteStep2Id = randomUUID()
+  const remoteNow = new Date().toISOString()
+  const appBeforeContent = 'export function greet(): string {\n  return "hi"\n}\n'
+  const appAfterContent =
+    'export function greet(name: string): string {\n  return `hi ${name}`\n}\n'
+  const appBeforeHash = createHash('sha256').update(appBeforeContent).digest('hex')
+  const appAfterHash = createHash('sha256').update(appAfterContent).digest('hex')
+  const helperContent = 'export const VERSION = "1.0.0"\n'
+  const helperHash = createHash('sha256').update(helperContent).digest('hex')
+  const remoteDecisions: Array<{
+    sessionId: string
+    scopeKey: string
+    filePath: string
+    hunkKey: string
+    decision: 'accepted' | 'rejected' | 'pending'
+    baseHash: string | null
+    modifiedHash: string | null
+    updatedAt: string
+  }> = []
+
+  peerDb.projectCatalogRepository.add({
+    id: remoteProjectId,
+    name: 'remote-web-e2e',
+    directoryPath: peerRepoDir,
+    kind: 'git',
+    createdAt: remoteNow,
+  })
+  peerDb.sessionRepository.create(
+    {
+      id: remoteSessionId,
+      projectId: remoteProjectId,
+      title: 'Web E2EE Audit Session',
+      createdAt: remoteNow,
+    },
+    {
+      lead: { agentId: 'codex', model: null, effort: null },
+      roles: [defaultBuiltInAdvisorRole('claude')],
+    },
+    null,
+    undefined,
+    undefined,
+    { titleSource: 'user' },
+  )
+  const peerRun = peerDb.conversationRepository.beginRun({
+    sessionId: remoteSessionId,
+    clientMessageId: randomUUID(),
+    content: 'Inspect remote Pact Web E2EE workspace.',
+    expectedCommentsRevision: 0,
+    commentIds: [],
+    agentId: 'codex',
+    settingsRevision: 1,
+    model: null,
+    effort: null,
+  })
+  peerDb.conversationRepository.applyEvent(remoteSessionId, peerRun.run.id, {
+    type: 'turn.started',
+    agentId: 'codex',
+    turnId: 'web-e2e-turn-1',
+  })
+  peerDb.conversationRepository.applyEvent(remoteSessionId, peerRun.run.id, {
+    type: 'text.completed',
+    agentId: 'codex',
+    turnId: 'web-e2e-turn-1',
+    outputId: 'web-e2e-out-1',
+    text: 'E2EE_WEB_HYDRATED_REPLY_OK\n\n```html preview\n<div id="sandbox-probe">SANDBOX_HTML_RENDERED_OK</div><div id="sandbox-origin"></div><script>document.getElementById("sandbox-origin").textContent = String(window.origin); fetch("/api/auth/session").then(() => { document.getElementById("sandbox-probe").textContent = "LEAKED"; }).catch(() => {});</script>\n```',
+  })
+  peerDb.conversationRepository.applyEvent(remoteSessionId, peerRun.run.id, {
+    type: 'turn.completed',
+    agentId: 'codex',
+    turnId: 'web-e2e-turn-1',
+    outcome: 'completed',
+  })
+  peerDb.conversationRepository.recordNativeEffects(peerRun.run.id, 'settled')
+  const recordedTrail = peerDb.conversationRepository.recordRunCodeTrail({
+    sessionId: remoteSessionId,
+    runId: peerRun.run.id,
+    trail: {
+      trailId: remoteTrailId,
+      segmentOrdinal: 0,
+      title: 'Web E2EE Greeting Walkthrough',
+      mode: 'changes',
+      scope: 'session',
+      createdAt: remoteNow,
+      steps: [
+        {
+          stepId: remoteStep1Id,
+          title: 'Updated greeting signature',
+          body: 'Inspect the parameterized greeting helper over E2EE.',
+          filePath: 'src/app.ts',
+          startLine: 1,
+          endLine: 3,
+          viewMode: 'diff',
+          contentHash: appAfterHash,
+        },
+        {
+          stepId: remoteStep2Id,
+          title: 'Inspect helper constant',
+          body: 'Verify the exported version constant.',
+          filePath: 'src/helper.ts',
+          startLine: 1,
+          endLine: 1,
+          viewMode: 'file',
+          contentHash: helperHash,
+        },
+      ],
+    },
+  })
+  expect(recordedTrail.ok).toBe(true)
+
+  const remotePreparation: RuntimePreparation = {
+    firstUse: false,
+    agents: [
+      {
+        agentId: 'codex',
+        enabled: true,
+        state: 'ready',
+        version: 'codex-cli 0.159.2',
+        executablePath: '/usr/local/bin/codex',
+        checkedAt: remoteNow,
+      },
+      {
+        agentId: 'claude',
+        enabled: true,
+        state: 'ready',
+        version: '2.1.272 (Claude Code)',
+        executablePath: '/usr/local/bin/claude',
+        checkedAt: remoteNow,
+      },
+      { agentId: 'agy', enabled: false, state: 'missing', checkedAt: remoteNow },
+    ],
+  }
+
+  let remoteTerminalOutput = 'REMOTE_TERMINAL_E2EE_OUTPUT_OK\r\n'
+  let remoteTerminalSeq = 2
+  let peerPatchListener: ((patch: ConversationPatch, progress: boolean) => void) | undefined
+
+  const buildRemoteTerminalSummary = (ownerKey?: string) => ({
+    id: remoteTerminalId,
+    projectId: remoteProjectId,
+    index: 1,
+    title: 'zsh',
+    shell: 'zsh',
+    cwd: peerRepoDir,
+    state: 'running' as const,
+    hasActiveChild: false,
+    childCount: 0,
+    exitCode: null,
+    cols: 100,
+    rows: 24,
+    seq: remoteTerminalSeq,
+    inputEpoch: 1,
+    inputModes: { bracketedPaste: false, applicationCursor: false },
+    ...(ownerKey ? { controlRole: 'controller' as const } : {}),
+  })
+
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Real PactDatabase-backed peer utility client for RemoteHostService.
+  const fakeRemoteUtility = new Proxy(
+    {
+      subscribeConversation: (listener: (patch: ConversationPatch, progress: boolean) => void) => {
+        peerPatchListener = listener
+        return () => {
+          peerPatchListener = undefined
+        }
+      },
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+      setConversationInterests: async () => ({
+        ok: true as const,
+        value: { ready: true as const },
+      }),
+      releaseConversationInputs: async () => ({
+        ok: true as const,
+        value: { ready: true as const },
+      }),
+      releaseProviderUsageOwner: async () => ({
+        ok: true as const,
+        value: { ready: true as const },
+      }),
+      getRuntimePreparation: async () => ({ ok: true as const, value: remotePreparation }),
+      getProjectCatalog: async () => callPeer(() => peerDb.projectCatalogRepository.read()),
+      getSessionCatalog: async (input: { projectId: string; cursor?: never }) =>
+        callPeer(() => {
+          const page = peerDb.sessionRepository.readPage(input.projectId, input.cursor)
+          return {
+            ...page,
+            sessions: page.sessions.map((session) =>
+              Object.assign({}, session, { workspaceGeneration: 0 }),
+            ),
+          }
+        }),
+      getSessionPage: async (
+        input: Parameters<typeof peerDb.sessionRepository.readSessionPage>[0],
+      ) =>
+        callPeer(() => {
+          const page = peerDb.sessionRepository.readSessionPage(input)
+          return {
+            ...page,
+            sessions: page.sessions.map((session) =>
+              Object.assign({}, session, { workspaceGeneration: 0 }),
+            ),
+          }
+        }),
+      getSessionGroups: async (
+        input: Parameters<typeof peerDb.sessionRepository.readSessionGroups>[0],
+      ) => callPeer(() => peerDb.sessionRepository.readSessionGroups(input)),
+      getConversation: async (
+        input: Parameters<typeof peerDb.conversationRepository.readPage>[0],
+      ) =>
+        callPeer(() => {
+          const page = peerDb.conversationRepository.readPage(input)
+          return page.scope === 'messages'
+            ? {
+                ...page,
+                header: {
+                  ...page.header,
+                  session: { ...page.header.session, workspaceGeneration: 0 },
+                },
+              }
+            : page
+        }),
+      readProjectFile: async (input: { sessionId: string; path: string }) => {
+        const content =
+          input.path === 'src/app.ts'
+            ? appAfterContent
+            : input.path === 'src/helper.ts'
+              ? helperContent
+              : '# Remote Pact File Preview\n'
+        const contentHash =
+          input.path === 'src/app.ts'
+            ? appAfterHash
+            : input.path === 'src/helper.ts'
+              ? helperHash
+              : createHash('sha256').update(content).digest('hex')
+        return {
+          ok: true as const,
+          value: {
+            sessionId: input.sessionId,
+            relativePath: input.path,
+            anchorPath: input.path,
+            content,
+            contentHash,
+            lineCount: content.split('\n').length,
+            updatedAt: remoteNow,
+          },
+        }
+      },
+      readProjectImage: async (input: ProjectImageReadInput) => ({
+        ok: true as const,
+        value: {
+          sessionId: input.sessionId,
+          relativePath: input.path,
+          mimeType: 'image/png' as const,
+          width: 2,
+          height: 2,
+          byteLength: largeImageBytes.length,
+          revision: 'img-rev-1',
+          streamGrantMeta: {
+            canonicalPath: canonicalLargeImagePath,
+            device: imageStat.dev.toString(),
+            inode: imageStat.ino.toString(),
+            byteLength: largeImageBytes.length,
+            mtimeNs: imageStat.mtimeNs.toString(),
+            ctimeNs: imageStat.ctimeNs.toString(),
+            mimeType: 'image/png' as const,
+          },
+        },
+      }),
+      listTerminals: async (input: { projectId: string }, ownerKey?: string) => ({
+        ok: true as const,
+        value: {
+          projectId: input.projectId,
+          terminals:
+            input.projectId === remoteProjectId ? [buildRemoteTerminalSummary(ownerKey)] : [],
+          activeTerminalId: input.projectId === remoteProjectId ? remoteTerminalId : null,
+        },
+      }),
+      readRemoteTerminalView: async (_input: unknown, ownerKey?: string) => ({
+        ok: true as const,
+        value: {
+          kind: 'snapshot' as const,
+          terminal: buildRemoteTerminalSummary(ownerKey),
+          snapshotVersion: remoteTerminalSeq,
+          seq: remoteTerminalSeq,
+          cols: 100,
+          rows: 24,
+          offset: 0,
+          totalBytes: Buffer.byteLength(remoteTerminalOutput, 'utf8'),
+          text: remoteTerminalOutput,
+          nextOffset: null,
+          inputModes: { bracketedPaste: false, applicationCursor: false },
+        },
+      }),
+      claimTerminalControl: async (_input: unknown, ownerKey?: string) => ({
+        ok: true as const,
+        value: { claimed: true, terminal: buildRemoteTerminalSummary(ownerKey) },
+      }),
+      writeTerminal: async (input: { data: string }) => {
+        remoteTerminalSeq += 1
+        remoteTerminalOutput += input.data
+        return { ok: true as const, value: { written: true as const, acceptedSeq: 0 } }
+      },
+      resizeTerminal: async () => ({ ok: true as const, value: { resized: true } }),
+      releaseRemoteTerminalControl: async () => ({ ok: true as const, value: { released: 1 } }),
+      listProjectScripts: async () => ({ ok: true as const, value: { scripts: [] } }),
+      readWorkspaceChanges: async () => ({
+        ok: true as const,
+        value: { sessionId: remoteSessionId, files: [], totalCount: 0, hasMore: false },
+      }),
+      readWorkingTreeDiff: async () => ({
+        ok: true as const,
+        value: {
+          sessionId: remoteSessionId,
+          gitSupported: true,
+          branchName: 'main',
+          headCommitOid: '1'.repeat(40),
+          fileCount: 1,
+          additions: 2,
+          deletions: 2,
+          files: [
+            {
+              path: 'src/app.ts',
+              previousPath: null,
+              kind: 'modified' as const,
+              additions: 2,
+              deletions: 2,
+              before: { hash: appBeforeHash, bytes: appBeforeContent.length, mode: 0o100644 },
+              after: { hash: appAfterHash, bytes: appAfterContent.length, mode: 0o100644 },
+              hidden: false,
+              reason: null,
+            },
+          ],
+          nextPath: null,
+          unavailableReason: null,
+        },
+      }),
+      readSessionDiff: async () => ({
+        ok: true as const,
+        value: {
+          sessionId: remoteSessionId,
+          baselineCheckpointId: remoteBaselineId,
+          headCheckpointId: null,
+          target: 'working_tree' as const,
+          fileCount: 1,
+          additions: 2,
+          deletions: 2,
+          files: [
+            {
+              path: 'src/app.ts',
+              previousPath: null,
+              kind: 'modified' as const,
+              additions: 2,
+              deletions: 2,
+              before: { hash: appBeforeHash, bytes: appBeforeContent.length, mode: 0o100644 },
+              after: { hash: appAfterHash, bytes: appAfterContent.length, mode: 0o100644 },
+              hidden: false,
+              reason: null,
+            },
+          ],
+          nextPath: null,
+          unavailableReason: null,
+        },
+      }),
+      readSessionDiffFile: async (input: {
+        sessionId: string
+        path: string
+        side: 'before' | 'after'
+      }) => ({
+        ok: true as const,
+        value: {
+          status: 'available' as const,
+          changeSetId: remoteBaselineId,
+          side: input.side,
+          file: {
+            sessionId: input.sessionId,
+            relativePath: input.path,
+            anchorPath: input.path,
+            content: input.side === 'before' ? appBeforeContent : appAfterContent,
+            contentHash: input.side === 'before' ? appBeforeHash : appAfterHash,
+            lineCount: 3,
+            updatedAt: remoteNow,
+          },
+          patchCount: 1,
+        },
+      }),
+      listProjectDirectory: async (input: { sessionId: string; relativePath: string }) => ({
+        ok: true as const,
+        value: {
+          sessionId: input.sessionId,
+          scopeRootLabel: 'remote-web-e2e',
+          relativePath: input.relativePath,
+          entries:
+            input.relativePath === ''
+              ? [{ name: 'src', relativePath: 'src', kind: 'directory' as const, ignored: false }]
+              : [
+                  {
+                    name: 'app.ts',
+                    relativePath: 'src/app.ts',
+                    kind: 'file' as const,
+                    ignored: false,
+                    size: appAfterContent.length,
+                  },
+                  {
+                    name: 'helper.ts',
+                    relativePath: 'src/helper.ts',
+                    kind: 'file' as const,
+                    ignored: false,
+                    size: helperContent.length,
+                  },
+                ],
+          nextCursor: null,
+          truncated: false,
+        },
+      }),
+      readCodeTrail: async (input: { sessionId: string; trailId: string; runId?: string }) => {
+        const result = peerDb.conversationRepository.readCodeTrail(input)
+        if (!result) {
+          return {
+            ok: false as const,
+            error: { code: 'NOT_FOUND' as const, message: 'Trail not found' },
+          }
+        }
+        return { ok: true as const, value: result }
+      },
+      listCodeReviewDecisions: async (input: { sessionId: string; scopeKey: string }) => ({
+        ok: true as const,
+        value: {
+          sessionId: input.sessionId,
+          scopeKey: input.scopeKey,
+          decisions: remoteDecisions.filter((d) => d.scopeKey === input.scopeKey),
+          unqueuedDraftCounts: { total: 0, file: 0, chat: 0 },
+        },
+      }),
+      setCodeReviewDecision: async (input: {
+        sessionId: string
+        scopeKey: string
+        filePath: string
+        hunkKeys: string[]
+        decision: 'accepted' | 'rejected' | 'pending'
+        baseHash: string | null
+        modifiedHash: string | null
+      }) => {
+        for (const hunkKey of input.hunkKeys) {
+          const existingIdx = remoteDecisions.findIndex(
+            (d) =>
+              d.scopeKey === input.scopeKey &&
+              d.filePath === input.filePath &&
+              d.hunkKey === hunkKey,
+          )
+          const row = {
+            sessionId: input.sessionId,
+            scopeKey: input.scopeKey,
+            filePath: input.filePath,
+            hunkKey,
+            decision: input.decision,
+            baseHash: input.baseHash,
+            modifiedHash: input.modifiedHash,
+            updatedAt: remoteNow,
+          }
+          if (existingIdx >= 0) remoteDecisions[existingIdx] = row
+          else remoteDecisions.push(row)
+        }
+        return {
+          ok: true as const,
+          value: {
+            sessionId: input.sessionId,
+            scopeKey: input.scopeKey,
+            filePath: input.filePath,
+            decisions: remoteDecisions.filter(
+              (d) => d.scopeKey === input.scopeKey && d.filePath === input.filePath,
+            ),
+          },
+        }
+      },
+      listUniversalSkills: async (input: { scope?: string; projectId?: string }) => ({
+        ok: true as const,
+        value: {
+          skills:
+            input.projectId === remoteProjectId
+              ? [
+                  {
+                    origin: 'universal' as const,
+                    id: appAfterHash,
+                    scope: 'project' as const,
+                    name: 'web-e2e-skill',
+                    description: 'Project skill streamed over E2EE',
+                    enabled: true,
+                    approved: true,
+                    contentHash: appAfterHash,
+                    hasScripts: false,
+                    files: ['SKILL.md'],
+                  },
+                ]
+              : [],
+          nextOffset: null,
+          totalCount: input.projectId === remoteProjectId ? 1 : 0,
+          generation: 'gen-1',
+        },
+      }),
+      readUniversalSkillPreview: async (input: { name: string }) => ({
+        ok: true as const,
+        value: {
+          status: 'available' as const,
+          origin: 'universal' as const,
+          scope: 'project' as const,
+          name: input.name,
+          skillId: appAfterHash,
+          content: '# Web E2EE Skill\nProject skill preview content.\n',
+          contentHash: appAfterHash,
+          updatedAt: remoteNow,
+          hasScripts: false,
+          approved: true,
+          files: ['SKILL.md'],
+          activeFile: 'SKILL.md',
+          findings: [],
+        },
+      }),
+    },
+    {
+      get(target, prop) {
+        if (Reflect.has(target, prop)) return Reflect.get(target, prop)
+        return async () => ({
+          ok: false as const,
+          error: { code: 'RUNTIME_UNAVAILABLE' as const, message: `stub:${String(prop)}` },
+        })
+      },
+    },
+  ) as unknown as UtilityProcessClient
+
+  const memStorage: SecretStorageAdapter = {
+    isEncryptionAvailable: () => true,
+    encryptString: (t) => Buffer.from(t, 'utf8'),
+    decryptString: (b) => b.toString('utf8'),
+  }
+
+  const peerHost = new RemoteHostService({
+    userDataDir: peerDataDir,
+    utilityClient: fakeRemoteUtility,
+    secretStorage: memStorage,
+    hostDeviceName: 'Pact-Mac-Host',
+  })
+
+  const context = await browser.newContext()
+  const page = await context.newPage()
+
+  try {
+    // Enable real Desktop RemoteHostService against real @pact/remote-relay
+    const hostRelaySaved = await peerHost.saveRelaySettings({
+      relayUrl: relay.url,
+      relayToken,
+    })
+    expect(hostRelaySaved.ok).toBe(true)
+    const hostEnabled = peerHost.setHostEnabled(true)
+    expect(hostEnabled.ok).toBe(true)
+    await expect.poll(() => peerHost.getStatus().relayConnected, { timeout: 15_000 }).toBe(true)
+    const hostTerminal = peerHost.setTerminalAccess('interactive')
+    expect(hostTerminal.ok).toBe(true)
+
+    // 1. Unauthenticated boot -> SignInView, reject wrong password, accept valid password
+    await page.goto(webServer.url)
+    await expect(page.getByRole('heading', { name: 'Sign in to Pact Web' })).toBeVisible()
+
+    await page.getByLabel('Access password').fill('wrong-password')
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await expect(page.getByRole('alert')).toContainText('Incorrect password')
+
+    await page.getByLabel('Access password').fill(webPassword)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+
+    // Pure-remote Onboarding screen appears (no local workspace controls)
+    await expect(
+      page.getByRole('heading', { name: 'Connect to a remote Pact computer' }),
+    ).toBeVisible()
+
+    // 2. Service Worker registers cleanly & /api/auth/session bypasses SW cache
+    const swAndSession = await page.evaluate(async () => {
+      const reg = await navigator.serviceWorker.ready
+      const res = await fetch('/api/auth/session', { credentials: 'same-origin' })
+      return {
+        swActive: Boolean(reg.active),
+        sessionStatus: res.status,
+        cacheControl: res.headers.get('cache-control'),
+      }
+    })
+    expect(swAndSession.swActive).toBe(true)
+    expect(swAndSession.sessionStatus).toBe(200)
+    expect(swAndSession.cacheControl).toContain('no-store')
+
+    // 3. Configure Relay URL + Token (first-frame browser auth) & pair via SPAKE2 + 6-digit SAS
+    await page.getByRole('button', { name: 'Configure relay & pair device' }).click()
+    await expect(page.getByRole('heading', { name: 'Remote control' })).toBeVisible()
+    // Host sharing card must stay hidden on Web; Web Session card must be visible
+    await expect(page.getByText('Web session & app')).toBeVisible()
+    await expect(page.getByText('Allow remote connections to this computer')).toHaveCount(0)
+
+    await page.getByLabel('Relay URL (required)').fill(relay.url)
+    await page.getByLabel('Access token (optional)').fill(relayToken)
+    await page.getByRole('button', { name: 'Test & save' }).click()
+    await expect(page.getByRole('button', { name: 'Add remote device' })).toBeEnabled({
+      timeout: 15_000,
+    })
+
+    const pairStart = await peerHost.startPairing()
+    expect(pairStart.ok).toBe(true)
+    const pairCode = pairStart.ok ? pairStart.value.activePairing?.code : undefined
+    expect(pairCode).toBeTruthy()
+
+    await page.getByRole('button', { name: 'Add remote device' }).click()
+    await page.getByPlaceholder('K7M9-482913').fill(pairCode!)
+    await page.getByRole('button', { name: 'Connect' }).click()
+
+    // Wait for SAS code on Web client and confirm on real Desktop RemoteHostService
+    const addDialog = page.getByRole('dialog', { name: 'Add remote device' })
+    await expect(addDialog.getByText('Confirm this 6-digit code on')).toBeVisible({
+      timeout: 15_000,
+    })
+    const sasDigits = await page.evaluate(async () => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const status = await bridge.getRemoteControlStatus?.()
+      return status?.ok ? (status.value.clientPairing?.sasCode ?? null) : null
+    })
+    expect(sasDigits).toMatch(/^\d{6}$/u)
+    if (!sasDigits) throw new Error('Expected 6-digit SAS code')
+    await expect(addDialog).toContainText(`${sasDigits.slice(0, 3)} ${sasDigits.slice(3)}`)
+    await expect
+      .poll(() => peerHost.getStatus().activePairing?.phase, { timeout: 15_000 })
+      .toBe('verify_sas')
+
+    const confirmRes = peerHost.confirmPairingSas(sasDigits)
+    expect(confirmRes.ok).toBe(true)
+    await expect(page.getByText('Added “Pact-Mac-Host” to your remote devices.')).toBeVisible({
+      timeout: 15_000,
+    })
+    // Verify formal clientPlatform: 'web' persisted on authorized client record
+    expect(peerHost.getStatus().authorizedClients[0]?.platform).toBe('web')
+    await page.getByRole('button', { name: 'Done' }).click()
+
+    // 4. Activate remote host, verify E2EE conversation, live stream patch, HTML sandbox CSP, leased blob image, and remote terminal
+    const hostId = peerHost.getStatus().hostDeviceId!
+    const activated = await page.evaluate(async (id) => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      const res = await bridge.activateRemoteHost?.({ hostId: id })
+      return Boolean(res?.ok)
+    }, hostId)
+    expect(activated).toBe(true)
+
+    // Exit settings back to workspace
+    await page.getByRole('button', { name: 'Back to app' }).click()
+
+    await expect(page.getByText('Web E2EE Audit Session')).toBeVisible({ timeout: 15_000 })
+    await page.getByText('Web E2EE Audit Session').click()
+    await expect(page.getByText('E2EE_WEB_HYDRATED_REPLY_OK')).toBeVisible({ timeout: 15_000 })
+
+    // Verify sandbox iframe renders HTML cleanly via /__pact_sandbox/frame with opaque origin and sandbox isolation
+    const sandboxFrame = page.locator('iframe[src="/__pact_sandbox/frame"]').first()
+    await expect(sandboxFrame).toBeVisible({ timeout: 15_000 })
+    const sandboxAttr = await sandboxFrame.getAttribute('sandbox')
+    expect(sandboxAttr).toContain('allow-scripts')
+    expect(sandboxAttr).not.toContain('allow-same-origin')
+    const frame = sandboxFrame.contentFrame()
+    await expect(frame.locator('#sandbox-probe')).toHaveText('SANDBOX_HTML_RENDERED_OK', {
+      timeout: 15_000,
+    })
+    await expect(frame.locator('#sandbox-origin')).toHaveText('null', {
+      timeout: 15_000,
+    })
+
+    // Verify live E2EE push stream from Host reaches Web immediately
+    const preLive = peerDb.conversationRepository.readPage({
+      sessionId: remoteSessionId,
+      scope: 'messages',
+    })
+    const liveRun = peerDb.conversationRepository.beginRun({
+      sessionId: remoteSessionId,
+      clientMessageId: randomUUID(),
+      content: 'Live push test',
+      expectedCommentsRevision: preLive.scope === 'messages' ? preLive.header.commentsRevision : 0,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    })
+    peerPatchListener?.(liveRun.patch, false)
+    const startedPatch = peerDb.conversationRepository.applyEvent(remoteSessionId, liveRun.run.id, {
+      type: 'turn.started',
+      agentId: 'codex',
+      turnId: 'web-e2e-turn-2',
+    })
+    peerPatchListener?.(startedPatch, false)
+    const livePatch = peerDb.conversationRepository.applyEvent(remoteSessionId, liveRun.run.id, {
+      type: 'text.completed',
+      agentId: 'codex',
+      turnId: 'web-e2e-turn-2',
+      outputId: 'web-e2e-out-2',
+      text: 'LIVE_E2EE_STREAM_PUSH_OK',
+    })
+    peerPatchListener?.(livePatch, false)
+    await expect(page.getByText('LIVE_E2EE_STREAM_PUSH_OK')).toBeVisible({ timeout: 15_000 })
+
+    // Verify > 256 KiB remote image streams over project-image.chunk.request into a leased blob: URL + terminal output
+    const mediaAndTerminal = await page.evaluate(
+      async ({ sessionId, projectId }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        const imgRes = await bridge.readProjectImage?.({
+          sessionId,
+          path: 'diagram-large.png',
+        })
+        const termList = await bridge.listTerminals({ projectId })
+        const termId = termList.ok ? termList.value.terminals[0]?.id : undefined
+        const termView = termId
+          ? await bridge.readRemoteTerminalView?.({ projectId, terminalId: termId })
+          : undefined
+        if (imgRes?.ok && imgRes.value.mediaLease?.resourceId) {
+          bridge.releaseProjectImageLease?.(imgRes.value.mediaLease.resourceId)
+        }
+        return {
+          imgOk: Boolean(imgRes?.ok),
+          imgError: imgRes && !imgRes.ok ? imgRes.error : undefined,
+          mediaUrl: imgRes?.ok ? imgRes.value.mediaUrl : undefined,
+          leaseKind: imgRes?.ok ? imgRes.value.mediaLease?.kind : undefined,
+          residentBytes: imgRes?.ok ? imgRes.value.mediaLease?.residentBytes : 0,
+          terminalText:
+            termView?.ok && termView.value.kind === 'snapshot' ? termView.value.text : '',
+        }
+      },
+      { sessionId: remoteSessionId, projectId: remoteProjectId },
+    )
+    expect(mediaAndTerminal.imgError).toBeUndefined()
+    expect(mediaAndTerminal.imgOk).toBe(true)
+    expect(mediaAndTerminal.mediaUrl).toMatch(/^blob:http:\/\/127\.0\.0\.1:/u)
+    expect(mediaAndTerminal.leaseKind).toBe('leased')
+    expect(mediaAndTerminal.residentBytes).toBeGreaterThan(300 * 1024)
+    expect(mediaAndTerminal.terminalText).toContain('REMOTE_TERMINAL_E2EE_OUTPUT_OK')
+
+    // 4b. Verify Project Universal Skills read/preview + local-only rejection + Code Lens & Code Trail over real E2EE
+    const skillsAndDir = await page.evaluate(
+      async ({ sessionId, projectId }) => {
+        const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+        const listed = await bridge.listUniversalSkills({ scope: 'project', projectId })
+        const preview = await bridge.readUniversalSkillPreview({
+          scope: 'project',
+          projectId,
+          name: 'web-e2e-skill',
+          activeFile: 'SKILL.md',
+          requestId: crypto.randomUUID(),
+        })
+        const blockedDelete = await bridge.deleteUniversalSkill({
+          scope: 'global',
+          name: 'web-e2e-skill',
+        })
+        const dir = await bridge.listProjectDirectory?.({ sessionId, relativePath: '' })
+        return {
+          skillNames: listed.ok ? listed.value.skills.map((s) => s.name) : [],
+          previewText: preview.ok ? preview.value.content : '',
+          blockedCode: blockedDelete.ok ? null : blockedDelete.error.code,
+          rootEntries: dir?.ok ? dir.value.entries.map((e) => e.name) : [],
+        }
+      },
+      { sessionId: remoteSessionId, projectId: remoteProjectId },
+    )
+    expect(skillsAndDir.skillNames).toEqual(['web-e2e-skill'])
+    expect(skillsAndDir.previewText).toContain('Project skill preview content.')
+    expect(skillsAndDir.blockedCode).toBe('PERMISSION_DENIED')
+    expect(skillsAndDir.rootEntries).toEqual(['src'])
+
+    // Click real Code Trail Card rendered in conversation -> launches Code Lens Workbench + Code Trail walkthrough
+    const trailStartBtn = page.locator(`[data-pact-code-trail-start="${remoteTrailId}"]`)
+    await expect(trailStartBtn).toBeVisible({ timeout: 15_000 })
+    await trailStartBtn.click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator(`[data-pact-code-trail-callout="${remoteStep1Id}"]`)).toBeVisible({
+      timeout: 15_000,
+    })
+
+    // Verify no stray floating "Add comment" pill appears on programmatic Code Trail open
+    await expect(page.locator('button', { hasText: 'Add comment' })).toHaveCount(0)
+
+    // Verify mobile (< 700px) responsive layout in Real Chrome: no clipping, single-tab collapsed, drawer scope switcher, and direct Back to Chat
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(page.locator('[data-pact-cr-explorer-badge]')).toHaveText('1', { timeout: 15_000 })
+    await expect(page.locator('[data-pact-cr-history-back]')).toHaveCount(0)
+    await expect(page.locator('button', { hasText: 'Add comment' })).toHaveCount(0)
+
+    const mobileSelectors = [
+      '[data-pact-cr-back-to-chat]',
+      '[data-pact-cr-send-feedback-btn]',
+      '[data-pact-cr-active-path]',
+      '[data-pact-cr-reject-file]',
+      '[data-pact-cr-accept-file]',
+      `[data-pact-code-trail-callout="${remoteStep1Id}"]`,
+    ]
+    const mobileBoxes = await Promise.all(
+      mobileSelectors.map(async (selector) => ({
+        selector,
+        box: await page.locator(selector).boundingBox(),
+      })),
+    )
+    const boxBySelector = new Map<string, { x: number; y: number; width: number; height: number }>()
+    for (const { selector, box } of mobileBoxes) {
+      expect(box, `expected visible boundingBox for ${selector}`).not.toBeNull()
+      if (!box) throw new Error(`Missing boundingBox for ${selector}`)
+      expect(box.x).toBeGreaterThanOrEqual(0)
+      expect(box.x + box.width).toBeLessThanOrEqual(390.5)
+      boxBySelector.set(selector, box)
+    }
+    const backBox = boxBySelector.get('[data-pact-cr-back-to-chat]')!
+    const sendBox = boxBySelector.get('[data-pact-cr-send-feedback-btn]')!
+    const pathBox = boxBySelector.get('[data-pact-cr-active-path]')!
+    const acceptBox = boxBySelector.get('[data-pact-cr-accept-file]')!
+    expect(backBox.x + backBox.width).toBeLessThanOrEqual(sendBox.x)
+    expect(acceptBox.y).toBeGreaterThanOrEqual(pathBox.y + pathBox.height)
+
+    // Open mobile Explorer drawer and confirm unique scope switcher lives inside drawer
+    await page.locator('[data-pact-cr-explorer-toggle]').click()
+    await expect(page.locator('[data-pact-cr-explorer-drawer]')).toBeVisible({ timeout: 15_000 })
+    await expect(page.locator('[data-pact-cr-scope="uncommitted"]')).toHaveCount(1)
+    await expect(
+      page.locator('[data-pact-cr-explorer-drawer] [data-pact-cr-scope="uncommitted"]'),
+    ).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.locator('[data-pact-cr-explorer-drawer]')).toHaveCount(0)
+
+    // Accept changed file in Code Lens at 390x844 -> persists decision via E2EE setCodeReviewDecision
+    const acceptFileBtn = page.locator('[data-pact-cr-accept-file]')
+    await expect(acceptFileBtn).toBeEnabled({ timeout: 15_000 })
+    await acceptFileBtn.click()
+    await expect
+      .poll(
+        () => remoteDecisions.some((d) => d.filePath === 'src/app.ts' && d.decision === 'accepted'),
+        {
+          timeout: 15_000,
+        },
+      )
+      .toBe(true)
+
+    // Advance Code Trail step 1 -> step 2 (src/helper.ts) at 390x844
+    await page.locator('[data-pact-code-trail-next]').click()
+    await expect(page.locator(`[data-pact-code-trail-callout="${remoteStep2Id}"]`)).toBeVisible({
+      timeout: 15_000,
+    })
+
+    // Exit Code Lens back to Chat cleanly directly at 390x844, then restore Desktop viewport
+    await page.locator('[data-pact-cr-back-to-chat]').click()
+    await expect(page.locator('[data-pact-code-review-workbench]')).toHaveCount(0)
+    await page.setViewportSize({ width: 1440, height: 900 })
+
+    // 5. Multi-tab Web Locks takeover: second tab blocked -> "Use here instead" -> Tab 2 active, Tab 1 blocked
+    const page2 = await context.newPage()
+    await page2.goto(webServer.url)
+    await expect(
+      page2.getByRole('heading', { name: 'Pact Web is active in another tab' }),
+    ).toBeVisible({
+      timeout: 15_000,
+    })
+    await page2.getByRole('button', { name: 'Use here instead' }).click()
+    await expect(
+      page.getByRole('heading', { name: 'Pact Web is active in another tab' }),
+    ).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(page2.getByText('Web E2EE Audit Session')).toBeVisible({ timeout: 15_000 })
+
+    // 6. Sign out from Tab 2 -> both tabs reset to SignInView and /api/auth/session returns 401
+    await page2.evaluate(async () => {
+      const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+      await bridge.webSession?.signOut()
+    })
+    await expect(page2.getByRole('heading', { name: 'Sign in to Pact Web' })).toBeVisible({
+      timeout: 15_000,
+    })
+    await expect(page.getByRole('heading', { name: 'Sign in to Pact Web' })).toBeVisible({
+      timeout: 15_000,
+    })
+    const afterSignOutStatus = await page2.evaluate(async () => {
+      const res = await fetch('/api/auth/session', { credentials: 'same-origin' })
+      return res.status
+    })
+    expect(afterSignOutStatus).toBe(401)
+    await page2.close()
+  } finally {
+    await context.close()
+    peerHost.dispose()
+    peerDb.close()
+    await relay.close()
+    await webServer.close()
+    await rm(peerDataDir, { recursive: true, force: true })
+  }
+})

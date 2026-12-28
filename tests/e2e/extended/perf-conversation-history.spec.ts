@@ -2,7 +2,6 @@ import { expect, type Page, type ElectronApplication } from '@playwright/test'
 import { createHash, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 
-import { markdownVisibleProjection } from '../../../apps/desktop/src/shared/message-anchor-text.js'
 import { defaultBuiltInAdvisorRole } from '../../../packages/contracts/src/index.js'
 import {
   CONVERSATION_MARKDOWN_BYTES,
@@ -18,6 +17,7 @@ import {
   conversationMessages,
   roleDelegations,
 } from '../../../packages/persistence/src/schema/index.js'
+import { markdownVisibleProjection } from '../../../packages/shared/src/message-anchor-text.js'
 import { quitPact } from '../native-quit.js'
 import { test } from '../runtime-fixture.js'
 import { createRuntimeFixture, type RuntimeFixture } from '../runtime-fixture.js'

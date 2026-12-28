@@ -2,47 +2,20 @@ import { net, protocol } from 'electron'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import {
+  HTML_SANDBOX_BOOTSTRAP_HTML,
+  HTML_SANDBOX_CSP,
+  HTML_SANDBOX_FRAME_URL,
+} from '@pact/shared/html-sandbox-bootstrap'
+
 import type { MediaPreviewGrantRegistry } from './media-preview-grant-registry'
 
 const APP_SCHEME = 'app'
 const SANDBOX_SCHEME = 'pact-sandbox'
 const MEDIA_SCHEME = 'pact-media'
-const SANDBOX_PREVIEW_URL = 'pact-sandbox://preview/frame'
-
-const SANDBOX_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
-
-const SANDBOX_BOOTSTRAP_HTML = [
-  '<!doctype html>',
-  '<html>',
-  '<head>',
-  '<meta charset="UTF-8" />',
-  '<script>',
-  '(function () {',
-  '  var rendered = false;',
-  '  var onMessage = function (event) {',
-  '    if (rendered || event.source !== window.parent) return;',
-  '    var data = event.data;',
-  "    if (!data || typeof data !== 'object') return;",
-  "    if (data.type === 'pact-sandbox-ping') {",
-  "      try { window.parent.postMessage({ type: 'pact-sandbox-ready' }, '*'); } catch (_) {}",
-  '      return;',
-  '    }',
-  "    if (data.type !== 'pact-render' || typeof data.html !== 'string') return;",
-  '    rendered = true;',
-  "    window.removeEventListener('message', onMessage);",
-  '    document.open();',
-  '    document.write(data.html);',
-  '    document.close();',
-  '  };',
-  "  window.addEventListener('message', onMessage);",
-  "  try { window.parent.postMessage({ type: 'pact-sandbox-ready' }, '*'); } catch (_) {}",
-  '})();',
-  '</script>',
-  '</head>',
-  '<body></body>',
-  '</html>',
-].join('\n')
+const SANDBOX_PREVIEW_URL = HTML_SANDBOX_FRAME_URL
+const SANDBOX_CSP = HTML_SANDBOX_CSP
+const SANDBOX_BOOTSTRAP_HTML = HTML_SANDBOX_BOOTSTRAP_HTML
 
 protocol.registerSchemesAsPrivileged([
   {

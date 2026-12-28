@@ -174,11 +174,13 @@ export abstract class CodeReviewClientMethods {
   findWorkspaceSymbolDefinitions(
     input: WorkspaceSymbolDefinitionsInput,
     remoteRestricted?: boolean,
+    callerKey?: string,
   ): Promise<RpcResult<WorkspaceSymbolDefinitionsResult>> {
     return this.transport.callResult(
       {
         type: 'workspace-symbol.definitions.request',
         input,
+        ...(callerKey ? { callerKey } : {}),
         ...(remoteRestricted ? { remoteRestricted } : {}),
       },
       'workspace-symbol.definitions.response',

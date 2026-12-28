@@ -321,4 +321,61 @@ describe('searchWorkspaceSymbolDefinitions', () => {
       kind: 'function',
     })
   })
+
+  it('R03: prioritizes fromPath and its import hints under remoteRestricted in Git repos with >2,000 files sorting earlier', async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'pact-remote-sym-cap-')))
+    const repoDir = join(base, 'repo')
+    await mkdir(join(repoDir, 'aaa'), { recursive: true })
+    await mkdir(join(repoDir, 'zzz'), { recursive: true })
+
+    git(repoDir, ['init', '-b', 'main', '--quiet'])
+    for (let i = 0; i < 2_050; i += 1) {
+      const name = `f${String(i).padStart(4, '0')}.ts`
+      // oxlint-disable-next-line no-await-in-loop -- Deterministic bulk fixture creation.
+      await writeFile(join(repoDir, 'aaa', name), `export const v${i} = ${i}\n`, 'utf8')
+    }
+    await writeFile(
+      join(repoDir, 'zzz/helper.ts'),
+      'export function deepLateHelper() { return 7 }\n',
+      'utf8',
+    )
+    await writeFile(
+      join(repoDir, 'zzz/target.ts'),
+      "import { deepLateHelper } from './helper.js'\nexport function targetLocalFn() { return deepLateHelper() }\n",
+      'utf8',
+    )
+    git(repoDir, ['add', '.'])
+    git(repoDir, ['commit', '--quiet', '-m', 'bulk'])
+
+    cleanups.push(async () => {
+      await rm(base, { recursive: true, force: true })
+    })
+
+    const helperRes = await searchWorkspaceSymbolDefinitions({
+      remoteRestricted: true,
+      callerKey: 'remote:client-1',
+      request: {
+        sessionId: randomUUID(),
+        symbol: 'deepLateHelper',
+        fromPath: 'zzz/target.ts',
+        importHints: ['./helper.js'],
+      },
+      projectKind: 'git',
+      effectiveCwd: repoDir,
+    })
+    expect(helperRes.candidates.some((c) => c.path === 'zzz/helper.ts')).toBe(true)
+
+    const localRes = await searchWorkspaceSymbolDefinitions({
+      remoteRestricted: true,
+      callerKey: 'remote:client-1',
+      request: {
+        sessionId: randomUUID(),
+        symbol: 'targetLocalFn',
+        fromPath: 'zzz/target.ts',
+      },
+      projectKind: 'git',
+      effectiveCwd: repoDir,
+    })
+    expect(localRes.candidates.some((c) => c.path === 'zzz/target.ts')).toBe(true)
+  })
 })

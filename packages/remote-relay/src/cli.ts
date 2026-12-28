@@ -1,4 +1,4 @@
-import { createRemoteRelayServer, parseByteLimit } from '#relay-server'
+import { createRemoteRelayServer, parseAllowedWebOrigins, parseByteLimit } from '#relay-server'
 
 function parseAllowedHostIds(raw: string | undefined): Set<string> | undefined {
   if (!raw) return undefined
@@ -17,6 +17,7 @@ async function main(): Promise<void> {
   }
   const relayOrigin = process.env.RELAY_ORIGIN?.trim() || undefined
   const relayToken = process.env.PACT_RELAY_TOKEN?.trim() || undefined
+  const allowedWebOrigins = parseAllowedWebOrigins(process.env.PACT_RELAY_ALLOWED_WEB_ORIGINS)
   const allowedHostIds = parseAllowedHostIds(process.env.PACT_ALLOWED_HOST_IDS)
   const maxMonthlyBytes = parseByteLimit(process.env.PACT_RELAY_MAX_MONTHLY_BYTES)
   const usageStateFile = process.env.PACT_RELAY_USAGE_STATE_FILE?.trim() || undefined
@@ -27,6 +28,7 @@ async function main(): Promise<void> {
     port,
     relayOrigin,
     relayToken,
+    allowedWebOrigins,
     allowedHostIds,
     maxMonthlyBytes,
     usageStateFile,

@@ -224,7 +224,7 @@ beforeAll(async () => {
   execFileSync('git', ['add', '-A'], { cwd: templateGitRepo })
   const templateDb = await PactDatabase.open({ filePath: templateDbPath, migrationsFolder })
   templateDb.close()
-  await import('../../shared/message-anchor-text.js')
+  await import('@pact/shared/message-anchor-text')
 })
 
 afterAll(async () => {

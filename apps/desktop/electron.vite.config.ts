@@ -175,7 +175,7 @@ function readEmbeddedAgySqliteFileMeta(requireValid: boolean): EmbeddedAgySqlite
 function readRendererOptimizeDepsInclude(): string[] {
   const loaderPath = resolve(
     __dirname,
-    'src/renderer/src/components/project-file/project-file-language-loader.ts',
+    '../../packages/renderer/src/components/project-file/project-file-language-loader.ts',
   )
   const loaderSource = readFileSync(loaderPath, 'utf8')
   const languageRegisters = [
@@ -224,8 +224,18 @@ export default defineConfig(({ command }) => ({
           '@pact/i18n',
           '@pact/i18n/native',
           '@pact/persistence',
+          '@pact/remote-client',
+          '@pact/remote-client/crypto',
           '@pact/remote-relay',
           '@pact/remote-relay/crypto',
+          '@pact/shared',
+          '@pact/shared/collaboration-display-text',
+          '@pact/shared/html-sandbox-bootstrap',
+          '@pact/shared/logical-ipc-traffic',
+          '@pact/shared/logical-payload-bytes',
+          '@pact/shared/message-anchor-text',
+          '@pact/shared/raster-image-header',
+          '@pact/shared/remark-windows-paths',
         ],
       }),
     ],
@@ -268,12 +278,21 @@ export default defineConfig(({ command }) => ({
     },
   },
   preload: {
-    plugins: [externalizeDepsPlugin({ exclude: ['@pact/contracts'] })],
+    plugins: [
+      externalizeDepsPlugin({
+        exclude: [
+          '@pact/contracts',
+          '@pact/shared',
+          '@pact/shared/logical-ipc-traffic',
+          '@pact/shared/logical-payload-bytes',
+        ],
+      }),
+    ],
   },
   renderer: {
     resolve: {
       alias: {
-        '@renderer': resolve(__dirname, 'src/renderer/src'),
+        '@renderer': resolve(__dirname, '../../packages/renderer/src'),
       },
     },
     optimizeDeps: {

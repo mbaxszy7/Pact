@@ -47,7 +47,11 @@ export default defineConfig({
   },
   overrides: [
     {
-      files: ['apps/desktop/src/renderer/**/*.{ts,tsx}'],
+      files: [
+        'apps/desktop/src/renderer/**/*.{ts,tsx}',
+        'packages/renderer/src/**/*.{ts,tsx}',
+        'apps/web/src/browser/**/*.{ts,tsx}',
+      ],
       env: { browser: true },
       rules: {
         'pact/no-ambient-intl-locale': 'error',
@@ -77,7 +81,11 @@ export default defineConfig({
       },
     },
     {
-      files: ['apps/desktop/src/renderer/**/*.{test,spec}.{ts,tsx}'],
+      files: [
+        'apps/desktop/src/renderer/**/*.{test,spec}.{ts,tsx}',
+        'packages/renderer/src/**/*.{test,spec}.{ts,tsx}',
+        'apps/web/src/browser/**/*.{test,spec}.{ts,tsx}',
+      ],
       rules: {
         'pact/no-ambient-intl-locale': 'off',
         'no-restricted-imports': [
@@ -120,7 +128,7 @@ export default defineConfig({
     {
       files: [
         'apps/desktop/src/{main,preload,utility,diagnostics,shared}/**/*.{ts,tsx,mts,cts}',
-        'packages/{contracts,agent-runtime}/src/**/*.{ts,tsx,mts,cts}',
+        'packages/{contracts,agent-runtime,shared}/src/**/*.{ts,tsx,mts,cts}',
       ],
       env: { node: true },
       rules: {
@@ -156,7 +164,7 @@ export default defineConfig({
     {
       files: [
         'apps/desktop/src/{main,preload,diagnostics,shared}/**/*.{ts,tsx,mts,cts}',
-        'packages/{contracts,agent-runtime}/src/**/*.{ts,tsx,mts,cts}',
+        'packages/{contracts,agent-runtime,shared}/src/**/*.{ts,tsx,mts,cts}',
       ],
       env: { node: true },
       rules: {
@@ -184,6 +192,62 @@ export default defineConfig({
               {
                 regex: '\\.test-support(\\.(js|ts|mjs|cjs))?$',
                 message: 'Production source files must not import *.test-support helper modules.',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ['apps/web/src/server/**/*.ts'],
+      env: { node: true },
+      rules: {
+        'no-restricted-imports': [
+          'error',
+          {
+            patterns: [
+              {
+                group: [
+                  'electron',
+                  'electron/**',
+                  'better-sqlite3',
+                  'node:sqlite',
+                  'sqlite',
+                  'node-pty',
+                  'drizzle-orm',
+                  'drizzle-orm/**',
+                  '@pact/persistence',
+                  '@pact/persistence/**',
+                  '@pact/agent-runtime',
+                  '@pact/agent-runtime/**',
+                ],
+                message:
+                  '@pact/web server must stay zero-DB and strictly free of Electron/native/agent dependencies.',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      files: ['packages/remote-client/src/**/*.ts'],
+      rules: {
+        'no-restricted-imports': [
+          'error',
+          {
+            patterns: [
+              {
+                group: [
+                  'electron',
+                  'electron/**',
+                  'node:*',
+                  'better-sqlite3',
+                  '@pact/persistence',
+                  '@pact/persistence/**',
+                  '@pact/agent-runtime',
+                  '@pact/agent-runtime/**',
+                ],
+                message: 'Keep the remote client portable across browsers and desktop.',
               },
             ],
           },
@@ -315,7 +379,7 @@ export default defineConfig({
       },
     },
     {
-      files: ['apps/desktop/src/renderer/src/main.tsx'],
+      files: ['apps/desktop/src/renderer/src/main.tsx', 'packages/renderer/src/index.tsx'],
       rules: {
         'import/no-unassigned-import': 'off',
       },

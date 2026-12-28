@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const SEC_WEBSOCKET_KEY_RE = /^[A-Za-z0-9+/]{22}==$/u
+const PROTOCOL_TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u
 const MAX_CLOSE_REASON_BYTES = 123
 const SLAB_COPY_THRESHOLD_BYTES = 16_384
 const MAX_FRAGMENTS_PER_MESSAGE = 64
@@ -23,6 +24,8 @@ const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true })
 export interface MinimalWebSocketOptions {
   readonly maxMessageBytes: number
   readonly maxBackpressureBytes: number
+  readonly selectedProtocol?: string | undefined
+  readonly allowPingPong?: boolean | undefined
   readonly onEnqueueBytes?: ((wireBytes: number) => boolean) | undefined
 }
 
@@ -60,10 +63,12 @@ export function truncateUtf8Bytes(text: string, maxBytes: number): Buffer {
  */
 export class MinimalWebSocket {
   private readonly socket: Duplex
-  private readonly maxMessageBytes: number
+  private maxMessageBytes: number
+  private allowPingPong: boolean
   private readonly maxBackpressureBytes: number
   private readonly onEnqueueBytes: ((wireBytes: number) => boolean) | undefined
   private readonly handlers: MinimalWebSocketHandlers = {}
+  private handlersReady = false
   private buffer: Buffer = Buffer.alloc(0)
   private fragOpcode: number | undefined
   private fragChunks: Buffer[] = []
@@ -78,19 +83,18 @@ export class MinimalWebSocket {
   constructor(socket: Duplex, initialHead: Buffer, options: MinimalWebSocketOptions) {
     this.socket = socket
     this.maxMessageBytes = options.maxMessageBytes
+    this.allowPingPong = options.allowPingPong ?? true
     this.maxBackpressureBytes = options.maxBackpressureBytes
     this.onEnqueueBytes = options.onEnqueueBytes
-    if (initialHead.length > 0) {
-      this.buffer = Buffer.from(initialHead)
-    }
+    if (initialHead.length > 0) this.buffer = initialHead
     socket.on('data', (chunk: Buffer) => {
       if (this.closed) return
-      if (this.buffer.length + chunk.length > this.maxMessageBytes * 2 + 16_384) {
+      if (this.buffer.length + chunk.length > this.maxReceiveBufferBytes) {
         this.close(1009, 'Frame exceeds limit')
         return
       }
       this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk])
-      this.drainFrames()
+      if (this.handlersReady) this.drainFrames()
     })
     socket.on('error', () => {
       this.finishClose(1006, 'Socket error')
@@ -110,18 +114,35 @@ export class MinimalWebSocket {
     return this.socket.writableLength
   }
 
+  private get maxReceiveBufferBytes(): number {
+    return this.maxMessageBytes * 2 + Math.min(this.maxMessageBytes, 16_384)
+  }
+
+  setAllowPingPong(allow: boolean): void {
+    this.allowPingPong = allow
+  }
+
+  setMaxMessageBytes(nextMaxBytes: number): void {
+    if (!Number.isSafeInteger(nextMaxBytes) || nextMaxBytes <= 0) {
+      throw new RangeError('Invalid WebSocket message limit')
+    }
+    const reducing = nextMaxBytes < this.maxMessageBytes
+    this.maxMessageBytes = nextMaxBytes
+    if (reducing && this.handlersReady) this.drainFrames()
+  }
+
   setHandlers(handlers: MinimalWebSocketHandlers): void {
     this.handlers.onText = handlers.onText
     this.handlers.onPong = handlers.onPong
     this.handlers.onClose = handlers.onClose
     this.handlers.onSocketClosed = handlers.onSocketClosed
+    this.handlersReady = true
     if (this.socket.destroyed) {
+      this.finishClose(1006, 'Socket closed')
       this.releasePhysical()
       return
     }
-    if (this.buffer.length > 0 && !this.closed) {
-      this.drainFrames()
-    }
+    this.drainFrames()
   }
 
   sendText(text: string): { readonly ok: boolean; readonly wireBytes: number } {
@@ -132,7 +153,7 @@ export class MinimalWebSocket {
     return this.enqueueServerFrame(OP_TEXT, payload, true)
   }
 
-  /** One-shot unbilled notification used solely for terminal breaker shutdown frames. */
+  /** One-shot unbilled notification for terminal authentication or breaker errors. */
   sendUnbilledControlText(text: string): boolean {
     const payload = Buffer.from(text, 'utf8')
     if (payload.length > 1024) return false
@@ -265,6 +286,14 @@ export class MinimalWebSocket {
   }
 
   private drainFrames(): void {
+    if (
+      this.buffer.length > this.maxReceiveBufferBytes ||
+      this.fragBytes > this.maxMessageBytes ||
+      this.fragWireBytes > this.maxMessageBytes * 2
+    ) {
+      this.close(1009, 'Frame exceeds limit')
+      return
+    }
     while (!this.closed && this.buffer.length >= 2) {
       const b0 = this.buffer[0]!
       const b1 = this.buffer[1]!
@@ -320,6 +349,16 @@ export class MinimalWebSocket {
       }
 
       const frameTotal = offset + 4 + payloadLen
+      if (
+        opcode === OP_CONT &&
+        this.fragOpcode !== undefined &&
+        (this.fragChunks.length >= MAX_FRAGMENTS_PER_MESSAGE ||
+          this.fragBytes + payloadLen > this.maxMessageBytes ||
+          this.fragWireBytes + frameTotal > this.maxMessageBytes * 2)
+      ) {
+        this.close(1009, 'Fragmented message exceeds max size or fragment limit')
+        return
+      }
       if (this.buffer.length < frameTotal) return
 
       const maskKey = this.buffer.subarray(offset, offset + 4)
@@ -350,6 +389,10 @@ export class MinimalWebSocket {
         return
       }
       if (opcode === OP_PING) {
+        if (!this.allowPingPong) {
+          this.close(1008, 'Ping not allowed before authentication')
+          return
+        }
         this.enqueueServerFrame(OP_PONG, payload, true)
         continue
       }
@@ -384,14 +427,6 @@ export class MinimalWebSocket {
       if (opcode === OP_CONT) {
         if (this.fragOpcode === undefined) {
           this.close(1002, 'Unexpected continuation frame')
-          return
-        }
-        if (
-          this.fragChunks.length >= MAX_FRAGMENTS_PER_MESSAGE ||
-          this.fragBytes + payload.length > this.maxMessageBytes ||
-          this.fragWireBytes + frameTotal > this.maxMessageBytes * 2
-        ) {
-          this.close(1009, 'Fragmented message exceeds max size or fragment limit')
           return
         }
         this.fragChunks.push(payload)
@@ -464,7 +499,13 @@ export function acceptWebSocketUpgrade(
   const version = req.headers['sec-websocket-version']
   const key = req.headers['sec-websocket-key']
   const trimmedKey = typeof key === 'string' ? key.trim() : ''
-  if (upgrade !== 'websocket' || version !== '13' || !SEC_WEBSOCKET_KEY_RE.test(trimmedKey)) {
+  const { selectedProtocol } = options
+  if (
+    upgrade !== 'websocket' ||
+    version !== '13' ||
+    !SEC_WEBSOCKET_KEY_RE.test(trimmedKey) ||
+    (selectedProtocol !== undefined && !PROTOCOL_TOKEN_RE.test(selectedProtocol))
+  ) {
     rejectHttpUpgrade(socket, 400, 'Bad Request')
     return undefined
   }
@@ -475,6 +516,7 @@ export function acceptWebSocketUpgrade(
       'Upgrade: websocket',
       'Connection: Upgrade',
       `Sec-WebSocket-Accept: ${acceptKey}`,
+      ...(selectedProtocol === undefined ? [] : [`Sec-WebSocket-Protocol: ${selectedProtocol}`]),
       '\r\n',
     ].join('\r\n'),
   )

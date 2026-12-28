@@ -38,6 +38,7 @@ export const publicDocuments = new Set([
   'docs/technical-foundation.md',
   'apps/desktop/PRODUCT.md',
   'apps/desktop/DESIGN.md',
+  'apps/web/README.md',
   'packages/remote-relay/README.md',
 ])
 const designReferences = new Set(

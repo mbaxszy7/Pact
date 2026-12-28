@@ -2,12 +2,12 @@ import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 
 import { ipcTrafficMeasurementSchema } from '@pact/contracts'
-
 import {
   LogicalIpcWorkerTraffic,
   logicalIpcMeasurement,
   observeWorkerTraffic,
-} from '../../shared/logical-ipc-traffic'
+} from '@pact/shared/logical-ipc-traffic'
+
 import { AgentExecutionError } from './agent-execution-error'
 
 const PARSER_DEADLINE_MS = 10_000

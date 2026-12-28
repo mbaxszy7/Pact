@@ -132,7 +132,7 @@ import {
 
 import type { UtilityProcessClient } from '../../utility-process/client'
 
-import { dispatchRemoteCodeReviewRpc } from './remote-code-review-rpc'
+import { dispatchRemoteCodeReviewRpc, withoutSensitiveCodeTrails } from './remote-code-review-rpc'
 import { RemoteProjectImageStreamHost } from './remote-project-image-streams'
 
 const MAX_ACTIVE_BODY_INPUTS = 32
@@ -496,7 +496,7 @@ function withoutLocalSkillProposals<T extends object>(value: T): T {
 export function sanitizeConversationPatchTerminalAttachmentsForRemoteWire<T>(patch: T): T {
   if (!patch || typeof patch !== 'object') return patch
   const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(patch, 'messages'))
-  const safe = withoutLocalSkillProposals(patch)
+  const safe = withoutSensitiveCodeTrails(withoutLocalSkillProposals(patch))
   return nextMessages ? { ...safe, messages: nextMessages } : safe
 }
 
@@ -599,7 +599,7 @@ export function sanitizeConversationPageTerminalAttachmentsForRemoteWire(value: 
   const scope = Reflect.get(value, 'scope')
   if (scope === 'messages') {
     const nextMessages = sanitizeMessageWrapperTerminalAttachments(Reflect.get(value, 'messages'))
-    const safe = withoutLocalSkillProposals(value)
+    const safe = withoutSensitiveCodeTrails(withoutLocalSkillProposals(value))
     return nextMessages ? { ...safe, messages: nextMessages } : safe
   }
   if (scope === 'queued-input' || scope === 'rebuild-input') {
@@ -608,7 +608,7 @@ export function sanitizeConversationPageTerminalAttachmentsForRemoteWire(value: 
     )
     return nextAttachments ? { ...value, terminalAttachments: nextAttachments } : value
   }
-  return value
+  return withoutSensitiveCodeTrails(value)
 }
 
 function estimateRemoteWireBytes(value: unknown): number {
@@ -907,7 +907,12 @@ export class RemoteRpcExecutor {
     }
     const payload = audited.payload
     const inputRaw = extractInputPayload(payload)
-    const review = dispatchRemoteCodeReviewRpc(this.utilityClient, method, inputRaw)
+    const review = dispatchRemoteCodeReviewRpc(
+      this.utilityClient,
+      method,
+      inputRaw,
+      'remote:' + quota.connOwnerKey,
+    )
     if (review) {
       const result = await review
       if (!result.ok && /[/\\]/u.test(result.error.message)) {

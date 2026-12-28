@@ -11,8 +11,8 @@ import type {
   SessionPermissionMode,
 } from '@pact/contracts'
 import type { DiagnosticEvent } from '@pact/contracts/diagnostics'
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
-import type { LogicalIpcWorkerTraffic } from '../../../shared/logical-ipc-traffic'
 import type { NativeMemoryReservation } from '../native-working-memory'
 import type { AgyAcpConnection } from './connection'
 

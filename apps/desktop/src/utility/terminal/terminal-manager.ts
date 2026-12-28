@@ -52,14 +52,14 @@ import {
   type TerminalVisibilityInput,
   type TerminalWriteInput,
 } from '@pact/contracts'
+import {
+  observeWorkerTraffic,
+  type LogicalIpcTrafficCollector,
+} from '@pact/shared/logical-ipc-traffic'
 
 import type { TerminalWorkerMessage, TerminalWorkerRequest } from './terminal-worker'
 
 import { recordDiagnostic } from '../../diagnostics/utility-log'
-import {
-  observeWorkerTraffic,
-  type LogicalIpcTrafficCollector,
-} from '../../shared/logical-ipc-traffic'
 import {
   resolveTerminalHelperExecutable,
   resolveUserShell,

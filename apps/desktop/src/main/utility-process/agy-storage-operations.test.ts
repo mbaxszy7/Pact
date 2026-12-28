@@ -168,7 +168,8 @@ vi.mock('electron', () => ({
   },
 }))
 
-import { LogicalIpcTrafficCollector } from '../../shared/logical-ipc-traffic'
+import { LogicalIpcTrafficCollector } from '@pact/shared/logical-ipc-traffic'
+
 import { AgyStorageOperations } from './agy-storage-operations'
 
 const makeJobKey = (generation = randomUUID()) => ({

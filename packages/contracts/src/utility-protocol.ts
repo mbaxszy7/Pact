@@ -6,6 +6,8 @@ import type {
   TranscriptScrollDiagnosticInput,
 } from './diagnostics.js'
 import type {
+  ClientEnvironment,
+  WebSession,
   RemoteControlActivateHostInput,
   RemoteControlDeviceIdInput,
   RemoteControlHostEnabledInput,
@@ -2487,4 +2489,8 @@ export interface DesktopBridge extends CodeReviewBridge {
     cancelCapture(input: LocalTelemetryCancelInput): Promise<RpcResult<{ cancelled: true }>>
     revealPath(input: LocalTelemetryRevealInput): Promise<RpcResult<{ revealed: true }>>
   }
+  getClientEnvironment?(): ClientEnvironment
+  releaseProjectImageLease?(leaseId: string): void
+  onProjectImageLeaseRevoked?(listener: (leaseId: string) => void): () => void
+  webSession?: WebSession
 }

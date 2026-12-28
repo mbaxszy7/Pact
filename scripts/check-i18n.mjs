@@ -73,6 +73,8 @@ export function findUnusedCatalogKeys(catalogKeys, rootDir = resolve(import.meta
   const files = []
   for (const target of [
     join(rootDir, 'apps', 'desktop', 'src'),
+    join(rootDir, 'apps', 'web', 'src'),
+    join(rootDir, 'packages', 'renderer', 'src'),
     join(rootDir, 'packages', 'contracts', 'src'),
   ]) {
     walkSourceFiles(target, files)

@@ -25,6 +25,7 @@ import type {
   RunEffectiveExecutionSettings,
   SessionPermissionMode,
 } from '@pact/contracts'
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
 import {
   containsPactPromptEnvelopeMarker,
@@ -39,7 +40,6 @@ import {
   type NativePermissionRequest,
 } from '@pact/contracts'
 
-import type { LogicalIpcWorkerTraffic } from '../../../shared/logical-ipc-traffic'
 import type {
   CodexAppServerConnection,
   CodexConnectionDiagnostics,

@@ -1,0 +1,40 @@
+{
+  "name": "@pact/web",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Self-hosted Pact Web remote-control client and zero-DB auth server",
+  "license": "MIT",
+  "bin": {
+    "pact-web": "./dist/server/cli.js"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "pnpm build:client && pnpm build:server",
+    "build:client": "vite build",
+    "build:server": "vite build --config vite.server.config.ts",
+    "dev": "vite",
+    "start": "node ./dist/server/cli.js start",
+    "typecheck": "pnpm typecheck:node && pnpm typecheck:web",
+    "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false"
+  },
+  "dependencies": {
+    "@pact/contracts": "workspace:*",
+    "@pact/i18n": "workspace:*",
+    "@pact/remote-client": "workspace:*",
+    "@pact/renderer": "workspace:*",
+    "@pact/shared": "workspace:*",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.3",
+    "@types/node": "24.13.4",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "5.2.0",
+    "tailwindcss": "4.3.3",
+    "typescript": "7.0.2",
+    "vite": "7.3.6"
+  }
+}

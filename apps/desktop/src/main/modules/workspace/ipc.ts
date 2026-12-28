@@ -181,6 +181,7 @@ export function registerWorkspaceIpcHandlers(
   options?: {
     readonly remoteRoutingEnabled?: boolean
     readonly isRemoteActive?: (() => boolean) | undefined
+    readonly getWorkspaceActivationEpoch?: (() => number | undefined) | undefined
     readonly getActiveRemoteHostId?: (() => string | null) | undefined
     readonly getRemoteSyncEpoch?: (() => string | undefined) | undefined
     readonly readRemoteProjectImageChunk?:
@@ -240,8 +241,18 @@ export function registerWorkspaceIpcHandlers(
         ok: false,
         error: { code: 'VALIDATION', message: 'Invalid native authorization identity.' },
       }
+    const workspaceEpoch = options?.getWorkspaceActivationEpoch?.()
+    const syncEpoch = options?.getRemoteSyncEpoch?.()
+    const changed = () =>
+      workspaceEpoch !== options?.getWorkspaceActivationEpoch?.() ||
+      syncEpoch !== options?.getRemoteSyncEpoch?.()
+    const conflict = {
+      ok: false,
+      error: { code: 'CONFLICT', message: 'Active workspace changed during authorization.' },
+    } as const
     const details = await utilityClient.readNativeInput(parsed.data)
     if (!details.ok) return details
+    if (changed()) return conflict
     if (details.value.kind !== 'url' || !details.value.url)
       return {
         ok: false,
@@ -262,6 +273,7 @@ export function registerWorkspaceIpcHandlers(
           error: { code: 'VALIDATION', message: 'This native authorization URL is not supported.' },
         }
       await shell.openExternal(url.href)
+      if (changed()) return conflict
       const confirmed = await utilityClient.confirmNativeInputURL(parsed.data)
       return confirmed.ok ? { ok: true, value: { opened: true } } : confirmed
     } catch {

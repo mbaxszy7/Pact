@@ -25,6 +25,7 @@ import {
   defaultBuiltInAdvisorRole,
 } from '@pact/contracts'
 import { NON_GIT_RECORDING_UNAVAILABLE_REASON, PactDatabase } from '@pact/persistence'
+import { markdownVisibleProjection } from '@pact/shared/message-anchor-text'
 
 import {
   collaborationActionReceipts,
@@ -40,7 +41,6 @@ import {
   workspaceChangeSets,
   workspaceFileChanges,
 } from '../../../../../packages/persistence/src/schema/index.js'
-import { markdownVisibleProjection } from '../../shared/message-anchor-text.js'
 import { ProjectFileReader } from '../project-file/project-file-reader.js'
 import { RuntimePreparation } from '../runtime-preparation/runtime-preparation.js'
 import { runDirectoryWorker } from '../workspace-changes/directory-worker.test-support.js'

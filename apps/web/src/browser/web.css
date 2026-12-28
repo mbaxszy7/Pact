@@ -1,0 +1,36 @@
+@import '@pact/renderer/styles.css';
+
+@source './**/*.{ts,tsx}';
+
+:root {
+  --pact-visual-viewport-height: 100dvh;
+}
+
+html,
+body,
+#root {
+  height: var(--pact-visual-viewport-height, 100dvh);
+  min-height: 100%;
+  overscroll-behavior: none;
+}
+
+.pact-web-shell-overlay {
+  position: fixed;
+  z-index: 60;
+}
+
+.pact-web-terminal-quickbar {
+  position: fixed;
+  left: max(0.5rem, env(safe-area-inset-left));
+  right: max(0.5rem, env(safe-area-inset-right));
+  bottom: max(0.5rem, env(safe-area-inset-bottom));
+  z-index: 55;
+  display: flex;
+  gap: 0.375rem;
+  overflow-x: auto;
+  padding: 0.375rem 0.5rem;
+  border-radius: 0.75rem;
+  background: var(--pact-surface-raised);
+  border: 1px solid var(--pact-border-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}

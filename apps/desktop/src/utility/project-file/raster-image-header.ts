@@ -1,1 +1,1 @@
-export * from '../../shared/raster-image-header.js'
+export * from '@pact/shared/raster-image-header'

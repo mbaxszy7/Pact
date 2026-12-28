@@ -6,6 +6,8 @@ import {
 } from 'electron'
 import { dirname, join, resolve } from 'node:path'
 
+import type { LogicalIpcTrafficCollector } from '@pact/shared/logical-ipc-traffic'
+
 import {
   AGY_STORAGE_MAX_WORKING_BYTES,
   agyStorageCancelRequestSchema,
@@ -18,8 +20,6 @@ import {
   type AgyStorageOpenErrorCode,
   type AgyStorageOpenRequest,
 } from '@pact/contracts'
-
-import type { LogicalIpcTrafficCollector } from '../../shared/logical-ipc-traffic'
 
 const MAX_AGY_STORAGE_WORKERS = 8
 const MAX_IDENTITY_DEADLINE_MS = 3_000

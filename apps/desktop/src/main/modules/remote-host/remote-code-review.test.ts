@@ -38,6 +38,7 @@ import {
   REMOTE_MUTATION_METHODS,
   REMOTE_SEND_TIMEOUT_METHODS,
 } from '../remote-client/remote-client-transport'
+import { withoutSensitiveCodeTrails } from './remote-code-review-rpc'
 import { createRemoteConnectionQuotaState, RemoteRpcExecutor } from './remote-rpc-executor'
 
 const migrationsFolder = resolve(
@@ -191,6 +192,7 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
     expect(findWorkspaceSymbolDefinitions).toHaveBeenCalledWith(
       { sessionId, symbol: 'runApp', fromPath: 'src/index.ts' },
       true,
+      `remote:${quota.connOwnerKey}`,
     )
 
     const rejectRes = await executor.execute(
@@ -584,5 +586,73 @@ describe('Remote Code Lens & Code Trail security and parity (R01–R03)', () => 
       effectiveCwd: canonicalSub,
     })
     expect(remoteSymbols.candidates).toEqual([])
+  })
+
+  it('R01 (fail-closed): withoutSensitiveCodeTrails strips traversal, absolute, home, URI, padded, encoded, clipped, and malformed trail summaries across runs/run/header.latestRun', () => {
+    const safeTrail = {
+      trailId: randomUUID(),
+      segmentOrdinal: 0,
+      title: 'Safe trail',
+      mode: 'explain',
+      scope: 'session',
+      steps: [
+        {
+          stepId: randomUUID(),
+          title: 'Safe',
+          filePath: 'src/app.ts',
+          startLine: 1,
+          endLine: 2,
+          viewMode: 'file',
+        },
+      ],
+    }
+    const unsafePaths = [
+      '../secret.txt',
+      '/Users/host/private/a.ts',
+      'C:\\Users\\host\\a.ts',
+      '~/notes.md',
+      'file:///etc/hosts',
+      ' src/a.ts ',
+      'src/%2e%2e/a.ts',
+      '…on.override',
+    ]
+    for (const filePath of unsafePaths) {
+      const badTrail = {
+        trailId: randomUUID(),
+        segmentOrdinal: 0,
+        title: 'Bad trail',
+        mode: 'explain',
+        scope: 'session',
+        steps: [{ stepId: randomUUID(), title: 'Step', filePath, startLine: 1, endLine: 2 }],
+      }
+      const page = {
+        header: { latestRun: { id: 'h1', codeTrail: badTrail } },
+        run: { id: 'r1', codeTrail: badTrail },
+        runs: [
+          { id: 'r2', codeTrail: badTrail },
+          { id: 'r3', codeTrail: safeTrail },
+        ],
+      }
+      const out = withoutSensitiveCodeTrails(page)
+      expect(out).toEqual({
+        header: { latestRun: { id: 'h1' } },
+        run: { id: 'r1' },
+        runs: [{ id: 'r2' }, { id: 'r3', codeTrail: safeTrail }],
+      })
+      expect(page.header.latestRun.codeTrail).toBe(badTrail)
+    }
+
+    const malformed = {
+      runs: [
+        { id: 'm1', codeTrail: { steps: [] } },
+        { id: 'm2', codeTrail: { steps: 'invalid' } },
+        { id: 'm3', codeTrail: { steps: [{ filePath: 123 }] } },
+        { id: 'm4', codeTrail: null },
+        { id: 'm5' },
+      ],
+    }
+    expect(withoutSensitiveCodeTrails(malformed)).toEqual({
+      runs: [{ id: 'm1' }, { id: 'm2' }, { id: 'm3' }, { id: 'm4' }, { id: 'm5' }],
+    })
   })
 })

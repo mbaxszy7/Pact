@@ -76,6 +76,7 @@ export function registerDesktopModules(
     : undefined
   const activeHostRouter = remoteHostService
     ? new ActiveHostRouter(utilityClient, remoteHostService, {
+        onWorkspaceSwitched: () => conversationRef?.clearWindowInterests(),
         onInterestsResyncNeeded: () => {
           void conversationRef?.resyncInterests()
         },
@@ -145,6 +146,7 @@ export function registerDesktopModules(
     registerWorkspaceIpcHandlers(trust, workspaceClient, projectCatalog, externalEditors, {
       remoteRoutingEnabled: Boolean(activeHostRouter),
       isRemoteActive: () => activeHostRouter?.isRemoteActive() ?? false,
+      getWorkspaceActivationEpoch: () => activeHostRouter?.getWorkspaceActivationEpoch(),
       getActiveRemoteHostId: () => activeHostRouter?.getActiveHostId() ?? null,
       getRemoteSyncEpoch: () => activeHostRouter?.getRemoteInterestSyncEpoch(),
       readRemoteProjectImageChunk: activeHostRouter

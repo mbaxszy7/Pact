@@ -92,7 +92,34 @@ export const projectImageStreamGrantMetaSchema = z.strictObject({
 })
 export type ProjectImageStreamGrantMeta = z.infer<typeof projectImageStreamGrantMetaSchema>
 
-const projectImageBaseShape = {
+export const projectImageMediaLeaseSchema = z.strictObject({
+  kind: z.enum(['inline', 'leased']),
+  resourceId: z.string().min(1).max(128).optional(),
+  residentBytes: z.number().int().nonnegative().max(PROJECT_IMAGE_STREAM_BYTES),
+  connectionBound: z.boolean(),
+})
+export type ProjectImageMediaLease = z.infer<typeof projectImageMediaLeaseSchema>
+
+export function isConnectionBoundProjectImage(image: {
+  readonly mediaUrl?: string | undefined
+  readonly mediaLease?: ProjectImageMediaLease | undefined
+}): boolean {
+  return image.mediaLease?.connectionBound ?? Boolean(image.mediaUrl)
+}
+
+export function getProjectImageResidentBytes(image: {
+  readonly mediaUrl?: string | undefined
+  readonly dataUrl?: string | undefined
+  readonly mediaLease?: ProjectImageMediaLease | undefined
+}): number {
+  return image.mediaLease?.residentBytes ?? image.dataUrl?.length ?? image.mediaUrl?.length ?? 0
+}
+
+const desktopImageUrlSchema = z
+  .string()
+  .regex(/^pact-media:\/\/image\/[a-f0-9-]{36}(?:\?rev=[A-Za-z0-9:._%-]{1,160})?$/u)
+
+const projectImageTransportShape = {
   sessionId: z.string().uuid(),
   relativePath: z.string().min(1).max(4096),
   absolutePath: z.string().min(1).max(4096).optional(),
@@ -107,15 +134,41 @@ const projectImageBaseShape = {
   revision: z.string().min(1).max(128).optional(),
   statVersion: z.string().min(1).max(128).optional(),
   metadataOnly: z.boolean().optional(),
-  mediaUrl: z
-    .string()
-    .regex(/^pact-media:\/\/image\/[a-f0-9-]{36}(?:\?rev=[A-Za-z0-9:._%-]{1,160})?$/u)
-    .optional(),
+  mediaUrl: desktopImageUrlSchema.optional(),
   dataUrl: z
     .string()
     .min(1)
     .max(Math.ceil((MAX_PROJECT_IMAGE_BYTES * 4) / 3) + 128)
     .optional(),
+}
+
+function isProjectImageBlobUrl(value: string): boolean {
+  const match =
+    /^blob:(https?):\/\/([a-zA-Z0-9.-]{1,253}|\[[a-fA-F0-9:.]{2,45}\])(?::(\d{1,5}))?\/[A-Za-z0-9-]{8,64}$/u.exec(
+      value,
+    )
+  if (!match) return false
+  const [, scheme, host, port] = match
+  if (!host || (port !== undefined && Number(port) === 0)) return false
+  if (scheme === 'http' && !['localhost', '127.0.0.1', '[::1]'].includes(host.toLowerCase())) {
+    return false
+  }
+  if (
+    !host.startsWith('[') &&
+    host.split('.').some((label) => !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/u.test(label))
+  )
+    return false
+  // Validate IPv6, IPv4 and the port range after checking the raw authority.
+  return URL.canParse(value.slice('blob:'.length))
+}
+
+// Only the Renderer projection can carry locally issued blob URLs and lease accounting.
+const projectImageBaseShape = {
+  ...projectImageTransportShape,
+  mediaUrl: z
+    .union([desktopImageUrlSchema, z.string().max(320).refine(isProjectImageBlobUrl)])
+    .optional(),
+  mediaLease: projectImageMediaLeaseSchema.optional(),
 }
 
 export const projectImageSchema = z
@@ -128,7 +181,7 @@ export type ProjectImage = z.infer<typeof projectImageSchema>
 
 export const utilityProjectImageSchema = z
   .strictObject({
-    ...projectImageBaseShape,
+    ...projectImageTransportShape,
     streamGrantMeta: projectImageStreamGrantMetaSchema.optional(),
     remoteStreamId: z.string().uuid().optional(),
   })
@@ -147,7 +200,7 @@ export type UtilityProjectImage = z.infer<typeof utilityProjectImageSchema>
 
 export const remoteProjectImageWireSchema = z
   .strictObject({
-    ...projectImageBaseShape,
+    ...projectImageTransportShape,
     remoteStreamId: z.string().uuid().optional(),
   })
   .refine(

@@ -1015,7 +1015,11 @@ export function dispatchUtilityRpcRequest(
       return
     case 'workspace-symbol.definitions.request':
       replyAsync('workspace-symbol.definitions.response', request.requestId, () =>
-        workspaceSearch.findSymbolDefinitions(request.input, request.remoteRestricted),
+        workspaceSearch.findSymbolDefinitions(
+          request.input,
+          request.remoteRestricted,
+          request.callerKey,
+        ),
       )
       return
     case 'preferred-editor.get.request':

@@ -250,10 +250,12 @@ export async function executeWorkspaceHunkReject(input: {
 }> {
   const { request, verifiedRoot, storageRoot, protectedDb, signal, deadlineAt } = input
   const safePath = validateSafeRelativePath(request.path)
-  if (input.remoteRestricted) {
-    const checked = validateRemoteScopedRelativePath(safePath, verifiedRoot.repoPrefix)
+  const checkRemotePath = (path: string) => {
+    if (!input.remoteRestricted) return
+    const checked = validateRemoteScopedRelativePath(path, verifiedRoot.repoPrefix)
     if (!checked.ok) throw new WorkspaceChangeError('PERMISSION_DENIED', checked.reason)
   }
+  checkRemotePath(safePath)
   const wholeFile = Boolean(request.wholeFile)
   if (!wholeFile) validatePartialHunk(request.origLineCount, request.modLineCount)
 
@@ -557,6 +559,7 @@ export async function executeWorkspaceHunkReject(input: {
     },
     onBeforeFirstWrite: async (plannedPaths, protectiveCheckpointId) => {
       if (request.scope === 'uncommitted') await readExpectedHead()
+      for (const path of plannedPaths) checkRemotePath(path)
       // No async gap between checking the latest revision and recording the write intent.
       const latest = checkDrafts(effectiveWholeFile)
       if (latest.confirmation) {

@@ -14,11 +14,10 @@ import {
   type RemoteProjectImageChunkResult,
   type RpcResult,
 } from '@pact/contracts'
-
 import {
   inspectRasterImageFromHandle,
   withinRasterDecodeBudget,
-} from '../shared/raster-image-header'
+} from '@pact/shared/raster-image-header'
 
 const MAX_GRANTS_PER_WINDOW = 256
 const MAX_TOTAL_GRANTS = 512

@@ -657,6 +657,8 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'remote_control.relay.error.incompatible_version':
     '中继服务器协议版本不兼容，请更新 Pact 或中继服务器。',
   'remote_control.relay.error.connection_failed': '无法连接中继服务器，请检查网络和中继地址。',
+  'remote_control.relay.error.timeout': '连接中继服务器超时，请检查网络后重试。',
+  'remote_control.relay.error.invalid_url': '中继服务器地址无效或与目标服务器不匹配。',
   'remote_control.storage_warning.unavailable':
     '系统凭据加密不可用，远程密钥仅保留在本次会话内存中，不会写入磁盘。',
   'remote_control.storage_warning.insecure_keychain':
@@ -705,6 +707,76 @@ export const zhHansSettingsShellCatalog: LocaleCatalog<SettingsShellCatalog> = {
   'remote_control.error.uncertain_write':
     '此更改可能在连接或响应中断前已完成，请先检查当前状态后再重试。',
   'remote_control.error.switched_host': '尚未确认保存结果时已切换离开远程电脑。',
+  'web.onboarding.title': '连接到远程 Pact 电脑',
+  'web.onboarding.description': 'Pact Web 通过你的中继服务器与桌面端 Pact 建立端到端加密连接。',
+  'web.onboarding.configure_button': '配置中继并配对设备',
+  'web.onboarding.pair_button': '添加远程设备',
+  'web.onboarding.saved_hosts_title': '已配对电脑',
+  'web.onboarding.connect_host': '连接',
+  'web.remote_first_use.title': '请在主机电脑上完成首次初始化',
+  'web.remote_first_use.description':
+    '“{name}”尚未完成首次 CLI 环境设置。请在该电脑上打开 Pact 完成初始化后再刷新。',
+  'web.session.card_title': '网页会话与应用',
+  'web.session.card_description':
+    '管理当前浏览器的登录会话、已保存的配对密钥、桌面应用安装与通知提醒。',
+  'web.session.temporary_badge': '临时会话',
+  'web.session.temporary_hint': '配对密钥仅保存在内存中，退出登录或关闭标签页后自动清除。',
+  'web.session.install_title': '安装 Pact Web 应用',
+  'web.session.install_description': '安装为独立桌面/移动应用，支持原生窗口栏与快速启动。',
+  'web.session.install_button': '安装应用',
+  'web.session.installed_badge': '已安装',
+  'web.session.ios_install_hint':
+    '在 iPhone 或 iPad 上，轻点 Safari 分享按钮并选择“添加到主屏幕”。',
+  'web.session.notifications_title': '后台通知提醒',
+  'web.session.notifications_description':
+    '当标签页在后台时，远端任务完成或需要审批会发送不含正文内容的通用提醒。',
+  'web.session.notifications_denied': '当前站点已被浏览器拦截通知，请在浏览器设置中开启。',
+  'web.session.sign_out': '退出登录',
+  'web.session.forget_browser': '忘记此浏览器',
+  'web.session.forget_browser_confirm':
+    '确定清除此浏览器保存的中继配置、设备身份密钥与已配对主机并退出登录吗？',
+  'web.auth.title': '登录 Pact Web',
+  'web.auth.subtitle': '请输入此自托管 Pact Web 服务器配置的访问密码。',
+  'web.auth.password_label': '访问密码',
+  'web.auth.password_placeholder': '输入访问密码',
+  'web.auth.trust_browser': '信任此浏览器（保存加密设备配对）',
+  'web.auth.trust_browser_hint': '在公用电脑上请取消勾选，以启用不落盘的临时内存会话。',
+  'web.auth.trust_browser_unavailable': '当前浏览器禁止持久化加密密钥，已自动切换为临时内存会话。',
+  'web.auth.submit': '登录',
+  'web.auth.signing_in': '正在登录…',
+  'web.auth.error_invalid': '密码不正确，请重试。',
+  'web.auth.error_rate_limited': '登录尝试过于频繁，请等待 {seconds} 秒后重试。',
+  'web.auth.error_generic': '登录失败，请检查服务器连接后重试。',
+  'web.auth.language_label': '界面语言',
+  'web.capability.title': '浏览器安全环境不满足要求',
+  'web.capability.insecure_context':
+    'Pact Web 需要 HTTPS（或 localhost）安全上下文才能启用 WebCrypto 端到端加密。',
+  'web.capability.crypto_unsupported':
+    '当前浏览器不支持 Worker 内的 WebCrypto Ed25519/X25519 加密，请升级浏览器后刷新。',
+  'web.tab_lock.title': 'Pact Web 已在另一个标签页中运行',
+  'web.tab_lock.description': '为避免远程加密会话冲突，同一浏览器同时仅保持一个活跃标签页连接。',
+  'web.tab_lock.use_here': '改在此标签页使用',
+  'web.pwa.update_available': 'Pact Web 有新版本可用。',
+  'web.pwa.reload': '立即更新',
+  'web.pwa.dismiss': '稍后',
+  'web.external_url.localhost_blocked':
+    '该登录链接指向远程主机的本机回调地址（{url}），请在主机电脑上直接打开或复制链接。',
+  'web.external_url.popup_blocked': '浏览器拦截了外部窗口弹出，请允许弹窗后重试。',
+  'web.external_url.unsafe_scheme': '已拦截不安全或不受支持的外部链接协议。',
+  'web.upload.too_many': '单次最多选择 {max} 张图片。',
+  'web.upload.unsupported_type': '不支持的图片格式，请选择 PNG、JPEG 或 WebP 图片。',
+  'web.upload.too_large': '单张图片超过 64 MiB 上传上限。',
+  'web.upload.batch_too_large': '所选图片总大小超过 64 MiB 批次上限。',
+  'web.session.sign_out_pending':
+    '本地会话已关闭，但尚未确认服务端退出登录。请恢复网络后重试以撤销服务端 Cookie。',
+  'web.session.sign_out_retry': '重试服务端退出',
+  'web.session.worker_error_title': '浏览器远程传输已异常停止',
+  'web.session.worker_error_retry': '重新连接传输',
+  'web.session.forget_failed': '无法彻底清除浏览器密钥存储，请关闭其他 Pact Web 标签页后重试。',
+  'web.terminal.quick_keys_aria': '终端快捷按键',
+  'web.notification.attention_title': 'Pact 需要你的处理',
+  'web.notification.attention_body': '远程会话有新进展或正在等待你的授权确认。',
+  'web.appearance.subtitle': '自定义当前浏览器中 Pact Web 的主题、语言、字号与对话阅读宽度。',
 
   // Universal Skills (Global Settings, Project Defaults, Centered Modal, Role Pinning)
   'skills.title': '技能',

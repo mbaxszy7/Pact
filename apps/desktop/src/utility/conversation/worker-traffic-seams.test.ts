@@ -7,7 +7,8 @@ import { Worker } from 'node:worker_threads'
 import sharp from 'sharp'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
-import { LogicalIpcTrafficCollector, observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
+import { LogicalIpcTrafficCollector, observeWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
+
 import { nativeWorkerFixture } from './native-workers-fixture.test-support'
 
 let fixture: Awaited<ReturnType<typeof nativeWorkerFixture>>

@@ -1,0 +1,30 @@
+{
+  "name": "@pact/shared",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./collaboration-display-text": "./src/collaboration-display-text.ts",
+    "./html-sandbox-bootstrap": "./src/html-sandbox-bootstrap.ts",
+    "./logical-ipc-traffic": "./src/logical-ipc-traffic.ts",
+    "./logical-payload-bytes": "./src/logical-payload-bytes.ts",
+    "./message-anchor-text": "./src/message-anchor-text.ts",
+    "./raster-image-header": "./src/raster-image-header.ts",
+    "./remark-windows-paths": "./src/remark-windows-paths.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json --composite false"
+  },
+  "dependencies": {
+    "@pact/contracts": "workspace:*",
+    "remark-gfm": "4.0.1",
+    "remark-parse": "11.0.0",
+    "remark-rehype": "11.1.2",
+    "unified": "11.0.5"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.4",
+    "typescript": "7.0.2"
+  }
+}

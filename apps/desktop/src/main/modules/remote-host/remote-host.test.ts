@@ -3491,6 +3491,75 @@ describe('B-P2 RemoteHost regression invariants', () => {
     }
   })
 
+  it('Stage 1 Review Finding 1: ensureHostRelayReady waits for Host WS registration even when client peers in transportStatuses are connected', async () => {
+    const dir = await makeTempDir()
+    const fakeSecrets: SecretStorageAdapter = {
+      isEncryptionAvailable: () => false,
+      encryptString: (s) => Buffer.from(s, 'utf8'),
+      decryptString: (b) => b.toString('utf8'),
+    }
+    const utility = stubUtilityClient({
+      subscribeConversation: () => () => undefined,
+      subscribeSessionCatalogPush: () => () => undefined,
+      subscribeRuntimePreparationInvalidated: () => () => undefined,
+    })
+    const service = new RemoteHostService({
+      userDataDir: dir,
+      utilityClient: utility,
+      secretStorage: fakeSecrets,
+      powerSave: { start: () => 1, stop: () => undefined },
+    })
+    try {
+      service.store.setRelayConfig('ws://127.0.0.1:8787/v1', undefined)
+      service.store.upsertAddedHost({
+        hostId: 'a'.repeat(32),
+        name: 'ClientPeer',
+        platform: 'darwin',
+        ed25519PublicKey: 'A'.repeat(43),
+        x25519PublicKey: 'B'.repeat(43),
+        pairedAt: '2026-12-26T00:00:00.000Z',
+      })
+      // Client peer is connected so status.relayConnected is true, while Host WS is NOT registered
+      service.setTransportStatus({
+        hostId: 'a'.repeat(32),
+        connectionState: 'connected',
+        latencyMs: 5,
+        configRevision: service.getConfigRevision(),
+      })
+      expect(service.getStatus().relayConnected).toBe(true)
+
+      Reflect.set(service, 'connectHostRelay', () => undefined)
+      const ensureReady: unknown = Reflect.get(service, 'ensureHostRelayReady')
+      if (typeof ensureReady !== 'function') throw new Error('expected ensureHostRelayReady')
+      let resolved: boolean | undefined
+      const readyPromise = Promise.resolve(Reflect.apply(ensureReady, service, [200])).then(
+        (v: unknown) => {
+          resolved = Boolean(v)
+          return resolved
+        },
+      )
+
+      // Triggering another client transport update while hostWs is unregistered must NOT resolve readyPromise
+      service.setTransportStatus({
+        hostId: 'a'.repeat(32),
+        connectionState: 'connected',
+        latencyMs: 12,
+        configRevision: service.getConfigRevision(),
+      })
+      await new Promise((r) => setTimeout(r, 30))
+      expect(resolved).toBeUndefined()
+
+      // Once Host WS is actually OPEN and relayConnected=true, emitStatus resolves readyPromise true
+      Reflect.set(service, 'hostWs', { readyState: WebSocket.OPEN })
+      Reflect.set(service, 'relayConnected', true)
+      const emitStatus: unknown = Reflect.get(service, 'emitStatus')
+      if (typeof emitStatus === 'function') Reflect.apply(emitStatus, service, [])
+      expect(await readyPromise).toBe(true)
+    } finally {
+      service.dispose()
+    }
+  })
+
   it('redacts copiedEnvFiles and skippedEnvSymlinks filenames from remote worktree RPC responses', async () => {
     const projectId = '11111111-1111-4111-8111-111111111111'
     const sessionId = '22222222-2222-4222-8222-222222222222'
@@ -3643,5 +3712,366 @@ describe('B-P2 RemoteHost regression invariants', () => {
     } finally {
       pushService.dispose()
     }
+  })
+
+  it('routes all 7 remote Code Lens / Code Trail RPCs with strict sensitive-path isolation and caller keys', async () => {
+    const sessionId = '22222222-2222-4222-8222-222222222222'
+    const trailId = '33333333-3333-4333-8333-333333333333'
+    const stepId = '44444444-4444-4444-8444-444444444444'
+    const scopeKey = 'baseline:55555555-5555-4555-8555-555555555555'
+    const hash = 'a'.repeat(64)
+    const now = '2026-12-27T12:00:00.000Z'
+
+    const listDirCalls: Array<{ input: unknown; remoteRestricted?: boolean | undefined }> = []
+    const symbolCalls: Array<{
+      input: unknown
+      remoteRestricted?: boolean | undefined
+      callerKey?: string | undefined
+    }> = []
+    const rejectCalls: Array<{ input: unknown; remoteRestricted?: boolean | undefined }> = []
+    let trailUsesSensitiveStep = false
+
+    const fakeUtility = stubUtilityClient({
+      listProjectDirectory: async (input, remoteRestricted) => {
+        listDirCalls.push({ input, remoteRestricted })
+        return {
+          ok: true,
+          value: {
+            sessionId,
+            scopeRootLabel: 'repo',
+            relativePath: input.relativePath ?? '',
+            entries: [{ name: 'src', relativePath: 'src', kind: 'directory', ignored: false }],
+            nextCursor: null,
+            truncated: false,
+          },
+        }
+      },
+      readCodeTrail: async () => ({
+        ok: true,
+        value: {
+          trail: {
+            trailId,
+            segmentOrdinal: 0,
+            title: 'Walkthrough',
+            mode: 'explore',
+            scope: 'session',
+            createdAt: now,
+            steps: [
+              {
+                stepId,
+                title: 'Inspect handler',
+                body: 'Detailed explanation',
+                filePath: trailUsesSensitiveStep ? '.env.local' : 'src/app.ts',
+                startLine: 1,
+                endLine: 5,
+                viewMode: 'file',
+                contentHash: hash,
+              },
+            ],
+          },
+          threads: [
+            {
+              commentId: '66666666-6666-4666-8666-666666666666',
+              sentWithMessageId: '77777777-7777-4777-8777-777777777777',
+              filePath: 'src/app.ts',
+              startLine: 1,
+              endLine: 2,
+              contentHash: hash,
+              questionBody: 'Safe question',
+              createdAt: now,
+            },
+            {
+              commentId: '88888888-8888-4888-8888-888888888888',
+              sentWithMessageId: '99999999-9999-4999-8999-999999999999',
+              filePath: '.env.local',
+              startLine: 1,
+              endLine: 1,
+              contentHash: hash,
+              questionBody: 'Sensitive thread',
+              createdAt: now,
+            },
+          ],
+          hasOlder: false,
+        },
+      }),
+      listCodeReviewDecisions: async (_input, remoteRestricted) => ({
+        ok: true,
+        value: {
+          sessionId,
+          scopeKey,
+          decisions: [
+            {
+              sessionId,
+              scopeKey,
+              filePath: 'src/app.ts',
+              hunkKey: 'h1',
+              decision: 'accepted',
+              baseHash: hash,
+              modifiedHash: hash,
+              updatedAt: now,
+            },
+            ...(remoteRestricted
+              ? []
+              : [
+                  {
+                    sessionId,
+                    scopeKey,
+                    filePath: '.env.production',
+                    hunkKey: 'h2',
+                    decision: 'accepted' as const,
+                    baseHash: hash,
+                    modifiedHash: hash,
+                    updatedAt: now,
+                  },
+                ]),
+          ],
+        },
+      }),
+      setCodeReviewDecision: async (input) => ({
+        ok: true,
+        value: {
+          sessionId,
+          scopeKey: input.scopeKey,
+          filePath: input.filePath,
+          decisions: [],
+        },
+      }),
+      clearCodeReviewDecisions: async (input, remoteRestricted) => ({
+        ok: true,
+        value: { clearedCount: remoteRestricted && !input.filePath ? 1 : 1 },
+      }),
+      rejectWorkspaceHunk: async (input, remoteRestricted) => {
+        rejectCalls.push({ input, remoteRestricted })
+        return {
+          ok: true,
+          value: {
+            status: 'applied',
+            path: input.path,
+            newLiveSha256: hash,
+            discardedCommentIds: [],
+            reanchoredCommentCount: 0,
+          },
+        }
+      },
+      findWorkspaceSymbolDefinitions: async (input, remoteRestricted, callerKey) => {
+        symbolCalls.push({ input, remoteRestricted, callerKey })
+        return {
+          ok: true,
+          value: {
+            symbol: input.symbol,
+            candidates: [],
+            truncated: false,
+            unsupportedReason: null,
+          },
+        }
+      },
+    })
+
+    const executor = new RemoteRpcExecutor(fakeUtility)
+    const quota = createRemoteConnectionQuotaState(UUID_OWNER)
+
+    // 1. project-directory.list forwards remoteRestricted=true and rejects sensitive relativePath
+    const dirOk = await executor.execute(
+      'project-directory.list.request',
+      { input: { sessionId, relativePath: '' } },
+      quota,
+    )
+    expect(dirOk.ok).toBe(true)
+    expect(listDirCalls[0]?.remoteRestricted).toBe(true)
+    const dirBlocked = await executor.execute(
+      'project-directory.list.request',
+      { input: { sessionId, relativePath: '.ssh' } },
+      quota,
+    )
+    expect(dirBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    // 2. code-trail.read filters sensitive threads and blocks entire trail if any step targets sensitive path
+    const trailOk = await executor.execute(
+      'code-trail.read.request',
+      { input: { sessionId, trailId } },
+      quota,
+    )
+    expect(trailOk.ok).toBe(true)
+    if (!trailOk.ok) throw new Error('expected code-trail.read.request to succeed')
+    expect(trailOk.value).toMatchObject({
+      threads: [{ filePath: 'src/app.ts' }],
+    })
+    trailUsesSensitiveStep = true
+    const trailBlocked = await executor.execute(
+      'code-trail.read.request',
+      { input: { sessionId, trailId } },
+      quota,
+    )
+    expect(trailBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    // 3. code-review-decisions list filters sensitive paths; set/clear reject sensitive filePath
+    const listDec = await executor.execute(
+      'code-review-decisions.list.request',
+      { input: { sessionId, scopeKey } },
+      quota,
+    )
+    expect(listDec.ok).toBe(true)
+    if (!listDec.ok) throw new Error('expected code-review-decisions.list.request to succeed')
+    expect(listDec.value).toMatchObject({
+      decisions: [{ filePath: 'src/app.ts' }],
+    })
+    const setBlocked = await executor.execute(
+      'code-review-decisions.set.request',
+      {
+        input: {
+          sessionId,
+          scopeKey,
+          filePath: '.env.local',
+          hunkKeys: ['h1'],
+          decision: 'accepted',
+          baseHash: hash,
+          modifiedHash: hash,
+        },
+      },
+      quota,
+    )
+    expect(setBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    const clearBlocked = await executor.execute(
+      'code-review-decisions.clear.request',
+      { input: { sessionId, scopeKey, filePath: '.env.local' } },
+      quota,
+    )
+    expect(clearBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+    const clearMissingPath = await executor.execute(
+      'code-review-decisions.clear.request',
+      { input: { sessionId, scopeKey } },
+      quota,
+    )
+    expect(clearMissingPath).toMatchObject({ ok: true, value: { clearedCount: 1 } })
+
+    // 3b. ConversationPage wire sanitizer strips sensitive codeTrail on runs, header.latestRun, and activities.run
+    const sensitiveTrail = {
+      trailId,
+      segmentOrdinal: 0,
+      title: 'Secret trail',
+      mode: 'explain',
+      scope: 'project',
+      steps: [
+        {
+          stepId,
+          title: 'Leak',
+          filePath: '.env.local',
+          startLine: 1,
+          endLine: 2,
+          viewMode: 'file',
+        },
+      ],
+    }
+    const safeTrail = {
+      trailId,
+      segmentOrdinal: 0,
+      title: 'Safe trail',
+      mode: 'explain',
+      scope: 'project',
+      steps: [
+        {
+          stepId,
+          title: 'Safe',
+          filePath: 'src/app.ts',
+          startLine: 1,
+          endLine: 2,
+          viewMode: 'file',
+        },
+      ],
+    }
+    const messagesPage = {
+      scope: 'messages',
+      header: { latestRun: { id: 'r1', codeTrail: sensitiveTrail } },
+      runs: [{ id: 'r2', codeTrail: safeTrail }],
+      messages: [],
+    }
+    const sanitizedMessagesPage = sanitizeRemoteRpcValueForRemoteWire(
+      'conversation.get.request',
+      messagesPage,
+    )
+    expect(sanitizedMessagesPage).toEqual({
+      scope: 'messages',
+      header: { latestRun: { id: 'r1' } },
+      runs: [{ id: 'r2', codeTrail: safeTrail }],
+      messages: [],
+    })
+    expect(messagesPage.header.latestRun.codeTrail).toEqual(sensitiveTrail)
+
+    const activitiesPage = {
+      scope: 'activities',
+      run: { id: 'r3', codeTrail: sensitiveTrail },
+      activities: [],
+    }
+    const sanitizedActivitiesPage = sanitizeRemoteRpcValueForRemoteWire(
+      'conversation.get.request',
+      activitiesPage,
+    )
+    expect(sanitizedActivitiesPage).toEqual({
+      scope: 'activities',
+      run: { id: 'r3' },
+      activities: [],
+    })
+    expect(activitiesPage.run.codeTrail).toEqual(sensitiveTrail)
+
+    // 4. workspace-hunk.reject passes remoteRestricted=true and rejects sensitive path
+    const rejectOk = await executor.execute(
+      'workspace-hunk.reject.request',
+      {
+        input: {
+          sessionId,
+          scope: 'session',
+          scopeKey,
+          path: 'src/app.ts',
+          wholeFile: true,
+          origStartLine: 1,
+          origLineCount: 1,
+          modStartLine: 1,
+          modLineCount: 1,
+          expectedBeforeSha256: hash,
+          expectedLiveSha256: hash,
+        },
+      },
+      quota,
+    )
+    expect(rejectOk.ok).toBe(true)
+    expect(rejectCalls[0]?.remoteRestricted).toBe(true)
+    const rejectBlocked = await executor.execute(
+      'workspace-hunk.reject.request',
+      {
+        input: {
+          sessionId,
+          scope: 'session',
+          scopeKey,
+          path: '.env.local',
+          wholeFile: true,
+          origStartLine: 1,
+          origLineCount: 1,
+          modStartLine: 1,
+          modLineCount: 1,
+          expectedBeforeSha256: hash,
+          expectedLiveSha256: hash,
+        },
+      },
+      quota,
+    )
+    expect(rejectBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
+
+    // 5. workspace-symbol.definitions passes remoteRestricted=true & callerKey and rejects sensitive fromPath
+    const symOk = await executor.execute(
+      'workspace-symbol.definitions.request',
+      { input: { sessionId, symbol: 'handleRun', fromPath: 'src/app.ts' } },
+      quota,
+    )
+    expect(symOk.ok).toBe(true)
+    expect(symbolCalls[0]).toMatchObject({
+      remoteRestricted: true,
+      callerKey: `remote:${UUID_OWNER}`,
+    })
+    const symBlocked = await executor.execute(
+      'workspace-symbol.definitions.request',
+      { input: { sessionId, symbol: 'handleRun', fromPath: '.env.local' } },
+      quota,
+    )
+    expect(symBlocked).toMatchObject({ ok: false, error: { code: 'PERMISSION_DENIED' } })
   })
 })

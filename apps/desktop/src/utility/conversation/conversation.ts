@@ -118,8 +118,8 @@ import type {
   ProjectCatalogRepository,
   SessionRepository,
 } from '@pact/persistence'
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
-import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import type { ProjectFileReader } from '../project-file/project-file-reader'
 import type { RuntimePreparation } from '../runtime-preparation/runtime-preparation'
 import type { SessionWorkspaceRootResolver } from '../session-workspace/session-workspace-root'

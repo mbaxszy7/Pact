@@ -8,7 +8,7 @@ const DOCS_ONLY_PATTERN =
   /^(?:docs\/.+\.md|README\.md|CONTRIBUTING\.md|CHANGELOG\.md|LICENSE|AGENTS\.md|apps\/desktop\/(?:PRODUCT|DESIGN)\.md)$/u
 
 const WINDOWS_NATIVE_PATTERN =
-  /^(?:\.github\/|scripts\/|package\.json$|pnpm-lock\.yaml$|packages\/(?:contracts|agent-runtime|agent-adapters|persistence|remote-relay)\/|apps\/desktop\/src\/(?:main|utility|preload)\/|apps\/desktop\/(?:package\.json|electron\.vite\.config\.ts|build\/)|tests\/native\/|vitest\.native)/u
+  /^(?:\.github\/|scripts\/|package\.json$|pnpm-lock\.yaml$|packages\/(?:contracts|shared|agent-runtime|agent-adapters|persistence|remote-relay|remote-client)\/|apps\/desktop\/src\/(?:main|utility|preload)\/|apps\/desktop\/(?:package\.json|electron\.vite\.config\.ts|build\/)|tests\/native\/|vitest\.native)/u
 
 const SHA_PATTERN = /^[a-f0-9]{40}$/u
 

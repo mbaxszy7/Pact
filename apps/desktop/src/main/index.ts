@@ -7,9 +7,12 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { RuntimeStartupFailure } from '@pact/contracts'
 
 import { createNativeTranslator } from '@pact/i18n/native'
+import {
+  hasLogicalIpcFixtureNonce,
+  LogicalIpcWorkerTraffic,
+} from '@pact/shared/logical-ipc-traffic'
 
 import macIcon from '../../build/icon-mac.png?asset'
-import { hasLogicalIpcFixtureNonce, LogicalIpcWorkerTraffic } from '../shared/logical-ipc-traffic'
 import { registerAppProtocol } from './app-protocol'
 import {
   resolveApplicationIdentity,

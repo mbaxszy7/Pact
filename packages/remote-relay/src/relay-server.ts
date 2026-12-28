@@ -9,7 +9,10 @@ import { dirname } from 'node:path'
 
 /** Relay control-plane wire version (`/healthz`, `relay.challenge`, `relay.host_register`), decoupled from E2EE peer protocol versions. */
 export const RELAY_WIRE_VERSION = 2 as const
+export const RELAY_BROWSER_AUTH_SUBPROTOCOL = 'pact-relay.v2.auth' as const
 const PROTOCOL_VERSION = RELAY_WIRE_VERSION
+const MAX_TOKEN_AUTH_BYTES = 1024
+const DEFAULT_TOKEN_AUTH_TIMEOUT_MS = 5_000
 const MAX_FRAME_BYTES = 512 * 1024
 // Envelope overhead around a 512 KiB ciphertext payload
 const MAX_WS_MESSAGE_BYTES = MAX_FRAME_BYTES + 8 * 1024
@@ -37,6 +40,8 @@ export interface RemoteRelayOptions {
   readonly path?: string | undefined
   readonly relayOrigin?: string | undefined
   readonly relayToken?: string | undefined
+  readonly allowedWebOrigins?: ReadonlySet<string> | undefined
+  readonly tokenAuthTimeoutMs?: number | undefined
   readonly allowedHostIds?: ReadonlySet<string> | undefined
   readonly maxMonthlyBytes?: number | undefined
   /** Optional path for persisting ONLY `{ month, bytes, tripped }` monthly egress counter across restarts. */
@@ -94,10 +99,10 @@ interface ConnectionState {
   readonly id: string
   readonly socket: MinimalWebSocket
   readonly ipPrefix: string
-  readonly challenge: string
-  readonly challengeIssuedAtMs: number
+  challenge: string
+  challengeIssuedAtMs: number
   alive: boolean
-  role: 'unauthenticated' | 'host' | 'client' | 'pairing_client'
+  role: 'awaiting_token' | 'unauthenticated' | 'host' | 'client' | 'pairing_client'
   hostId?: string | undefined
   peerId?: string | undefined
   pairingSlotId?: string | undefined
@@ -134,6 +139,58 @@ export function parseByteLimit(raw: string | undefined): number | undefined {
 
 function hashToken(token: string): Buffer {
   return createHash('sha256').update(token, 'utf8').digest()
+}
+
+function normalizeWebOrigin(value: string): string | undefined {
+  // Require a bare authority before URL parsing can discard paths, credentials or delimiters.
+  if (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:]+\])(?::\d{1,5})?$/iu.test(value)) return undefined
+  const url = URL.parse(value)
+  if (!url || url.port === '0') return undefined
+  if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+    return undefined
+  }
+  return url.origin
+}
+
+function normalizeAllowedWebOrigins(entries: Iterable<string>): Set<string> {
+  const origins = new Set<string>()
+  for (const entry of entries) {
+    const origin = normalizeWebOrigin(entry)
+    if (!origin) throw new Error('Invalid origin in PACT_RELAY_ALLOWED_WEB_ORIGINS.')
+    origins.add(origin)
+  }
+  return origins
+}
+
+export function parseAllowedWebOrigins(raw: string | undefined): Set<string> | undefined {
+  if (!raw?.trim()) return undefined
+  const entries = raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+  if (entries.length === 0) throw new Error('Missing origin in PACT_RELAY_ALLOWED_WEB_ORIGINS.')
+  return normalizeAllowedWebOrigins(entries)
+}
+
+function isValidTokenAuth(text: string, expectedTokenDigest: Buffer | undefined): boolean {
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    return false
+  }
+  if (
+    !isRecord(value) ||
+    value.type !== 'relay.auth' ||
+    value.version !== PROTOCOL_VERSION ||
+    typeof value.token !== 'string' ||
+    value.token.length > 256 ||
+    /[\p{Cc}\s]/u.test(value.token) ||
+    Object.keys(value).length !== 3
+  ) {
+    return false
+  }
+  return !expectedTokenDigest || timingSafeEqual(hashToken(value.token), expectedTokenDigest)
 }
 
 function extractClientToken(req: IncomingMessage): string | undefined {
@@ -275,6 +332,9 @@ export async function createRemoteRelayServer(
   const listenPort = options.port ?? 0
   const wsPath = (options.path ?? '/v1').replace(/\/+$/u, '') || '/v1'
   const expectedTokenDigest = options.relayToken ? hashToken(options.relayToken) : undefined
+  const tokenAuthTimeoutMs = options.tokenAuthTimeoutMs ?? DEFAULT_TOKEN_AUTH_TIMEOUT_MS
+  const allowedWebOrigins =
+    options.allowedWebOrigins && normalizeAllowedWebOrigins(options.allowedWebOrigins)
   const allowedHostIds = options.allowedHostIds
   const maxMonthlyBytes = options.maxMonthlyBytes
   const usageStateFile = options.usageStateFile?.trim() || undefined
@@ -592,13 +652,37 @@ export async function createRemoteRelayServer(
       return
     }
 
+    const origin = req.headers.origin
+    if (origin !== undefined) {
+      if (
+        origin.toLowerCase() === 'null' ||
+        origin.includes(',') ||
+        (allowedWebOrigins && !allowedWebOrigins.has(normalizeWebOrigin(origin) ?? ''))
+      ) {
+        rejectHttpUpgrade(socket, 403, 'Forbidden')
+        return
+      }
+    }
+    const protocols = req.headers['sec-websocket-protocol']?.split(',').map((part) => part.trim())
+    const browserAuth = protocols?.includes(RELAY_BROWSER_AUTH_SUBPROTOCOL) ?? false
+    if (
+      protocols &&
+      (!browserAuth ||
+        protocols.length !== 1 ||
+        req.headers.authorization !== undefined ||
+        req.headers['x-pact-relay-token'] !== undefined)
+    ) {
+      rejectHttpUpgrade(socket, 400, 'Bad Request')
+      return
+    }
+
     const nowMs = nowFn()
     if (isMonthlyTripped(nowMs)) {
       rejectHttpUpgrade(socket, 503, 'Monthly Bandwidth Limit Exceeded')
       return
     }
 
-    if (expectedTokenDigest) {
+    if (!browserAuth && expectedTokenDigest) {
       const provided = extractClientToken(req)
       const providedDigest = provided ? hashToken(provided) : undefined
       if (!providedDigest || !timingSafeEqual(expectedTokenDigest, providedDigest)) {
@@ -622,7 +706,9 @@ export async function createRemoteRelayServer(
     }
 
     const ws = acceptWebSocketUpgrade(req, socket, head, {
-      maxMessageBytes: MAX_WS_MESSAGE_BYTES,
+      maxMessageBytes: browserAuth ? MAX_TOKEN_AUTH_BYTES : MAX_WS_MESSAGE_BYTES,
+      selectedProtocol: browserAuth ? RELAY_BROWSER_AUTH_SUBPROTOCOL : undefined,
+      allowPingPong: !browserAuth,
       maxBackpressureBytes: MAX_SOCKET_BACKPRESSURE_BYTES,
       onEnqueueBytes: (wireBytes) => chargeMonthlyBytes(wireBytes, nowFn()),
     })
@@ -633,21 +719,48 @@ export async function createRemoteRelayServer(
       id: randomUUID(),
       socket: ws,
       ipPrefix,
-      challenge: randomBytes(32).toString('base64url'),
+      challenge: browserAuth ? '' : randomBytes(32).toString('base64url'),
       challengeIssuedAtMs: nowMs,
       alive: true,
-      role: 'unauthenticated',
+      role: browserAuth ? 'awaiting_token' : 'unauthenticated',
     }
     const relayOrigin = resolveOriginForRequest(req, effectivePort)
     connections.add(conn)
     physicalConnections.add(conn)
     connectionsByIpPrefix.set(ipPrefix, prefixConns + 1)
 
+    const sendChallenge = (): void => {
+      sendJson(ws, {
+        type: 'relay.challenge',
+        version: PROTOCOL_VERSION,
+        challenge: conn.challenge,
+        timestampMs: conn.challengeIssuedAtMs,
+        relayOrigin,
+        maxFrameBytes: MAX_FRAME_BYTES,
+      })
+    }
+    const rejectAuth = (message: string): void => {
+      ws.sendUnbilledControlText(
+        JSON.stringify({ type: 'relay.error', code: 'UNAUTHORIZED', message }),
+      )
+      ws.close(4001, message)
+    }
+    // setHandlers drains the upgrade head synchronously, including a possible relay.auth.
+    let authTimer: ReturnType<typeof setTimeout> | undefined
+    if (browserAuth) {
+      authTimer = setTimeout(
+        () => rejectAuth('Relay authentication timed out.'),
+        tokenAuthTimeoutMs,
+      )
+      authTimer.unref()
+    }
+
     ws.setHandlers({
       onPong: () => {
         conn.alive = true
       },
       onClose: () => {
+        clearTimeout(authTimer)
         releaseConnection(conn)
       },
       onSocketClosed: () => {
@@ -656,12 +769,33 @@ export async function createRemoteRelayServer(
       onText: (text, rawBytes) => {
         conn.alive = true
         const frameNow = nowFn()
-        pruneExpiredPairingSlots(frameNow)
-
         if (isMonthlyTripped(frameNow)) {
           ws.close(4029, 'Monthly bandwidth limit exceeded')
           return
         }
+        if (conn.role === 'awaiting_token') {
+          if (frameNow - nowMs >= tokenAuthTimeoutMs) {
+            rejectAuth('Relay authentication timed out.')
+            return
+          }
+          if (!isValidTokenAuth(text, expectedTokenDigest)) {
+            rejectAuth('Unauthorized relay token.')
+            return
+          }
+          clearTimeout(authTimer)
+          ws.setMaxMessageBytes(MAX_WS_MESSAGE_BYTES)
+          ws.setAllowPingPong(true)
+          conn.role = 'unauthenticated'
+          conn.challenge = randomBytes(32).toString('base64url')
+          conn.challengeIssuedAtMs = nowFn()
+          authTimer = setTimeout(() => {
+            if (conn.role === 'unauthenticated') ws.close(4008, 'Authentication timeout')
+          }, unauthenticatedTimeoutMs)
+          authTimer.unref()
+          sendChallenge()
+          return
+        }
+        pruneExpiredPairingSlots(frameNow)
         if (
           conn.role === 'unauthenticated' &&
           frameNow - conn.challengeIssuedAtMs > unauthenticatedTimeoutMs
@@ -690,18 +824,19 @@ export async function createRemoteRelayServer(
           return
         }
 
+        if ((browserAuth || origin !== undefined) && parsed.type === 'relay.host_register') {
+          ws.close(4003, 'Browser clients cannot register as hosts')
+          return
+        }
         handleRelayMessage(conn, parsed, relayOrigin, rawBytes, frameNow)
+        if (authTimer && conn.role !== 'unauthenticated') {
+          clearTimeout(authTimer)
+          authTimer = undefined
+        }
       },
     })
 
-    sendJson(ws, {
-      type: 'relay.challenge',
-      version: PROTOCOL_VERSION,
-      challenge: conn.challenge,
-      timestampMs: conn.challengeIssuedAtMs,
-      relayOrigin,
-      maxFrameBytes: MAX_FRAME_BYTES,
-    })
+    if (!browserAuth) sendChallenge()
   })
 
   const handleRelayMessage = (
@@ -1190,6 +1325,7 @@ export async function createRemoteRelayServer(
     const nowMs = nowFn()
     pruneExpiredPairingSlots(nowMs)
     for (const conn of Array.from(connections)) {
+      if (conn.role === 'awaiting_token') continue
       if (
         conn.role === 'unauthenticated' &&
         nowMs - conn.challengeIssuedAtMs >= unauthenticatedTimeoutMs

@@ -19,10 +19,10 @@ import type {
   NormalizedAgentEvent,
   SessionPermissionMode,
 } from '@pact/contracts'
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
 import { PACT_MCP_SERVER_NAMES, type PactMcpServerName } from '@pact/contracts'
 
-import type { LogicalIpcWorkerTraffic } from '../../../shared/logical-ipc-traffic'
 import type {
   AgyAcpConnection,
   AgyAcpConnectionPool,

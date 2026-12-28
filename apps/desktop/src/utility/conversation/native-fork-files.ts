@@ -30,8 +30,8 @@ import {
   collaborationReviewObservationSchema,
   type CollaborationReviewObservation,
 } from '@pact/contracts'
+import { LogicalIpcWorkerTraffic, observeWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
-import { LogicalIpcWorkerTraffic, observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import { AgentExecutionError } from './agent-execution-error'
 import {
   isValidAgyTrajectoryId,

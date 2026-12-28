@@ -29,6 +29,7 @@ import type {
   PactMcpServerName,
   SkillBinding,
 } from '@pact/contracts'
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
 
 import {
   LEAD_ROLE_ID,
@@ -38,7 +39,6 @@ import {
   resolvePactMcpServerName,
 } from '@pact/contracts'
 
-import type { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
 import type { AnswerSnapshot } from './agent-answer-assembler'
 import type {
   CodexAppServerConnection,

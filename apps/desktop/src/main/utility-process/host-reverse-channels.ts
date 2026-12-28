@@ -2,13 +2,13 @@ import type { UtilityProcess } from 'electron'
 
 import { dirname, join } from 'node:path'
 
+import type { LogicalIpcTrafficCollector } from '@pact/shared/logical-ipc-traffic'
+
 import {
   DIAGNOSTIC_LOG_READ_CONCURRENCY,
   diagnosticLogReadMessageSchema,
   directoryFileOperationMessageSchema,
 } from '@pact/contracts'
-
-import type { LogicalIpcTrafficCollector } from '../../shared/logical-ipc-traffic'
 
 import { readRecentDiagnosticLogs } from '../modules/diagnostic-log-reader'
 import { AgyStorageOperations } from './agy-storage-operations'

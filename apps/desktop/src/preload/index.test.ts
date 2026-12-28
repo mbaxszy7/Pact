@@ -11,11 +11,10 @@ import {
   type ListSideChatsPage,
   type SideChatSyncMainReceipt,
 } from '@pact/contracts'
-
 import {
   LogicalIpcTrafficCollector,
   logicalIpcTrafficSnapshot,
-} from '../shared/logical-ipc-traffic.js'
+} from '@pact/shared/logical-ipc-traffic'
 
 const harness = vi.hoisted(() => ({
   bridge: undefined as DesktopBridge | undefined,

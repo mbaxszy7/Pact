@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 describe('electron-vite optimizeDeps & renderer reload backdrop (R10–R11)', () => {
   it('R10: pre-declares every non-worker/non-css Monaco and lazy renderer bare import in electron.vite.config.ts optimizeDeps.include', async () => {
     const desktopRoot = resolve(import.meta.dirname, '../..')
-    const rendererSrc = join(desktopRoot, 'src/renderer/src')
+    const rendererSrc = resolve(desktopRoot, '../../packages/renderer/src')
     const viteConfigModule = await import('../../electron.vite.config')
     const resolvedConfig =
       typeof viteConfigModule.default === 'function'

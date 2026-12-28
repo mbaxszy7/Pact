@@ -119,7 +119,8 @@ vi.mock('electron', () => ({
   safeStorage: harness.storage,
 }))
 
-import { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
+import { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
+
 import {
   createAppearanceController,
   type NativeThemeSource,

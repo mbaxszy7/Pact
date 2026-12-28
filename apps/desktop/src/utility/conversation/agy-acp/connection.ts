@@ -2,12 +2,13 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 
 import { randomUUID } from 'node:crypto'
 
+import type { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
+
 import {
   diagnosticNativeMethodSchema,
   type DiagnosticFailureSource,
 } from '@pact/contracts/diagnostics'
 
-import type { LogicalIpcWorkerTraffic } from '../../../shared/logical-ipc-traffic'
 import type {
   AgyConnectionDiagnostics,
   AgyIngress,

@@ -23,7 +23,8 @@ vi.mock('node:worker_threads', async (original) => {
   }
 })
 
-import { LogicalIpcWorkerTraffic, logicalIpcMeasurement } from '../../shared/logical-ipc-traffic'
+import { LogicalIpcWorkerTraffic, logicalIpcMeasurement } from '@pact/shared/logical-ipc-traffic'
+
 import { parseNativeJsonFrame } from './native-json-parser'
 import { nativeWorkerFixture } from './native-workers-fixture.test-support'
 

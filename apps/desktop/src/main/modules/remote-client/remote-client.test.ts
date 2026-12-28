@@ -198,11 +198,6 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     for (const method of REMOTE_SEND_TIMEOUT_METHODS) {
       expect(REMOTE_ALLOWED_RPC_METHODS.has(method)).toBe(true)
     }
-    expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('session-worktree.inspect-main.request')).toBe(true)
-    expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('session-worktree.inspect-exit.request')).toBe(true)
-    expect(REMOTE_MEDIA_TIMEOUT_METHODS.has('worktree-delivery.inspect.request')).toBe(true)
-    expect(REMOTE_SEND_TIMEOUT_METHODS.has('session-worktree.bind.request')).toBe(true)
-    expect(REMOTE_SEND_TIMEOUT_METHODS.has('session-worktree.recreate.request')).toBe(true)
   })
 
   it('evicts stalled RemoteImageCache entries immediately and reaps idle entries after TTL (F-6)', async () => {
@@ -1583,6 +1578,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     const makeFakeTransport = () => ({
       getState: () => 'connected',
       getLatencyMs: () => 5,
+      clearWorkspaceBuffers: () => undefined,
       dispose: () => undefined,
       call: async (_method: string, payload?: Record<string, unknown>) => {
         const input = remoteImageWriteInputSchema.parse(payload?.input)
@@ -1634,9 +1630,16 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
     })
 
     // 1. Direct 8-chunk batching (10 chunks = [8, 2]) + sealed release retry.
+    const imagePool: unknown = Reflect.get(router, 'transports')
+    if (!(imagePool instanceof Map)) throw new Error('expected transports pool map')
+    imagePool.set('host-1', {
+      hostId: 'host-1',
+      transport: makeFakeTransport(),
+      connectionEpoch: 1,
+      lastUsedAt: performance.now(),
+      inFlightCount: 0,
+    })
     Reflect.set(router, 'activeHostId', 'host-1')
-    Reflect.set(router, 'activeTransport', makeFakeTransport())
-    Reflect.set(router, 'transportConnectionEpoch', 1)
 
     const begin1 = await routed.writeConversationImage(
       { type: 'begin', sessionId, clientImageId: clientImageId1, name: 'modern.png' },
@@ -2795,6 +2798,8 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         aborted?: boolean
       }> = []
       const fakeTransport = {
+        getState: () => 'connected' as const,
+        clearWorkspaceBuffers: () => undefined,
         call: (
           method: string,
           payload?: Record<string, unknown>,
@@ -2883,8 +2888,16 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         },
         dispose: () => undefined,
       }
+      const previewPool: unknown = Reflect.get(router, 'transports')
+      if (!(previewPool instanceof Map)) throw new Error('expected transports pool map')
+      previewPool.set('a'.repeat(32), {
+        hostId: 'a'.repeat(32),
+        transport: fakeTransport,
+        connectionEpoch: 1,
+        lastUsedAt: performance.now(),
+        inFlightCount: 0,
+      })
       Reflect.set(router, 'activeHostId', 'a'.repeat(32))
-      Reflect.set(router, 'activeTransport', fakeTransport)
       const workspace = router.createRoutedWorkspaceClient()
       const sessionId = randomUUID()
 
@@ -3084,21 +3097,24 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
 
     const transports: RemoteClientTransport[] = []
     try {
-      const openTransport: unknown = Reflect.get(router, 'openSingleTransport')
-      if (typeof openTransport !== 'function') throw new Error('expected openSingleTransport')
+      const openTransport: unknown = Reflect.get(router, 'openTransport')
+      if (typeof openTransport !== 'function') throw new Error('expected openTransport')
       const snap = clientService.store.getSnapshot()
       const createTransport = (relayUrl: string): RemoteClientTransport => {
+        router.disconnectAll()
         const created: unknown = Reflect.apply(openTransport, router, [
           snap.addedHosts[0]!,
           relayUrl,
           undefined,
           snap.identity,
         ])
-        if (!(created instanceof RemoteClientTransport)) {
+        const transport =
+          created && typeof created === 'object' ? Reflect.get(created, 'transport') : undefined
+        if (!(transport instanceof RemoteClientTransport)) {
           throw new Error('expected RemoteClientTransport')
         }
-        transports.push(created)
-        return created
+        transports.push(transport)
+        return transport
       }
 
       // 1. Mismatched relay.challenge sets relayErrorCode='incompatible_version' in client-only mode.
@@ -3437,7 +3453,13 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       expect(await router.activateHost(null)).toBe(true)
       expect(router.getActiveHostId()).toBeNull()
       expect(router.hasActiveTransport()).toBe(true)
-      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+      const warmPool: unknown = Reflect.get(router, 'transports')
+      const standbyEntry = warmPool instanceof Map ? warmPool.get(hostId) : undefined
+      expect(
+        standbyEntry && typeof standbyEntry === 'object'
+          ? Reflect.get(standbyEntry, 'transport')
+          : undefined,
+      ).toBe(originalTransport)
       expect(clientService.getStatus().activeHost.kind).toBe('local')
       expect(clientService.getStatus().addedHosts[0]?.connectionState).toBe('connected')
       expect(originalTransport.imageCache.getStats().items).toBe(0)
@@ -3526,14 +3548,17 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
       expect(pinRes.ok).toBe(true)
       expect(pinnedRemoteSession).toBe(true)
       expect(router.getActiveHostId()).toBeNull()
-      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+      const getStandbyField = (field: string): unknown => {
+        const pool: unknown = Reflect.get(router, 'transports')
+        const entry: unknown = pool instanceof Map ? pool.get(hostId) : undefined
+        return entry && typeof entry === 'object' ? Reflect.get(entry, field) : undefined
+      }
+      expect(getStandbyField('transport')).toBe(originalTransport)
 
       // R12: Readiness invalidation received during Warm Standby flushes when reactivating Host A
       hostPrepListener?.({ agentId: 'claude' })
       expect(
-        await waitFor(
-          () => Reflect.get(router, 'pendingStandbyReadinessInvalidation') === 'claude',
-        ),
+        await waitFor(() => getStandbyField('pendingStandbyReadinessInvalidation') === 'claude'),
       ).toBe(true)
 
       // R01: Reactivating Host A reuses exact same RemoteClientTransport instance with zero new handshake
@@ -3543,7 +3568,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
 
       // Return to Warm Standby, verify identical relay re-save keeps transport warm, changed relay tears it down (R08)
       expect(await router.activateHost(null)).toBe(true)
-      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+      expect(getStandbyField('transport')).toBe(originalTransport)
       expect(
         (
           await clientService.saveRelaySettings({
@@ -3552,7 +3577,7 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           })
         ).ok,
       ).toBe(true)
-      expect(Reflect.get(router, 'activeTransport')).toBe(originalTransport)
+      expect(getStandbyField('transport')).toBe(originalTransport)
 
       expect(
         (
@@ -3683,14 +3708,16 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
         return origCall(method, payload, timeoutMs, signal)
       })
 
-      // Switch Remote A -> Local (sends workspace.deactivate.request), then rapidly reactivate Remote A before it settles
+      // Switch Remote A -> Local (sends workspace.deactivate.request), then rapidly reactivate Remote A before it settles.
+      // Workspace focus flips synchronously to A while activateHost awaits the causal pendingDeactivation barrier.
       expect(await router.activateHost(null)).toBe(true)
-      expect(await router.activateHost(hostId)).toBe(true)
+      const reactivatePromise = router.activateHost(hostId)
       expect(Reflect.get(router, 'activeTransport')).toBe(dirtyTransport)
       expect(router.getActiveHostId()).toBe(hostId)
 
       // Now workspace.deactivate.request fails -> dirty transport MUST be disposed and replaced with a fresh connection
       failDeactivate()
+      expect(await reactivatePromise).toBe(true)
       expect(
         await waitFor(() => {
           const current: unknown = Reflect.get(router, 'activeTransport')
@@ -3795,9 +3822,6 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
                 reason: 'empty',
               },
             },
-      bindSessionWorktree: async () =>
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Deliberately return an invalid wire payload to test RemoteClientTransport RESPONSE_VALIDATORS mutation UNCERTAIN conversion.
-        ({ ok: true, value: { change: { invalidShape: true } } }) as never,
     })
     const clientUtility = stubUtility({
       subscribeConversation: () => () => undefined,
@@ -3978,19 +4002,6 @@ describe('B-P3 RemoteClientTransport, ActiveHostRouter & RemoteImageCache', () =
           message: expect.stringMatching(
             /invalid response for workspace-search\.conversation-preview\.request/u,
           ),
-          remoteFailure: 'invalid_response',
-        },
-      })
-
-      const badBind = await routed.bindSessionWorktree?.({
-        sessionId: ACTIVE_SESSION_ID,
-        target: { mode: 'new', baseRef: 'dev' },
-      })
-      expect(badBind).toEqual({
-        ok: false,
-        error: {
-          code: 'UNCERTAIN',
-          message: expect.stringMatching(/invalid response for session-worktree\.bind\.request/u),
           remoteFailure: 'invalid_response',
         },
       })

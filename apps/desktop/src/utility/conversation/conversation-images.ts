@@ -21,9 +21,9 @@ import {
   type VisionResult,
 } from '@pact/contracts/images'
 import { ConversationRepository } from '@pact/persistence'
-
 /* oxlint-disable no-await-in-loop -- Ordered byte writes, bounded cleanup pages and physical codec settlement belong to one finite image I/O owner. */
-import { LogicalIpcWorkerTraffic, observeWorkerTraffic } from '../../shared/logical-ipc-traffic'
+import { LogicalIpcWorkerTraffic, observeWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
+
 import { bindNativeVision } from './native-image-content'
 import { imageStamp, isWindowsCtimeOnlyDrift, verifyImageSource } from './verified-image-source'
 

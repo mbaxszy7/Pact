@@ -201,7 +201,7 @@ export class SideChatCoordinator {
           )
         }
       }
-      const { markdownVisibleProjection } = await import('../../../shared/message-anchor-text.js')
+      const { markdownVisibleProjection } = await import('@pact/shared/message-anchor-text')
       this.core.sessionWorktrees?.assertSessionWorkspaceAdmissibleSync(input.parentSessionId)
       const receipt = this.core.conversations.createSideChat(input, {
         resolveVisibleText: markdownVisibleProjection,
@@ -509,7 +509,7 @@ export class SideChatCoordinator {
         releaseSourceImages = this.core.images.hold(input.imageIds)
       }
 
-      const { markdownVisibleProjection } = await import('../../../shared/message-anchor-text.js')
+      const { markdownVisibleProjection } = await import('@pact/shared/message-anchor-text')
       const prepared = this.core.conversations.prepareMainSyncBack(input, ownerKey, rawContent, {
         resolveVisibleText: markdownVisibleProjection,
       })

@@ -29,11 +29,11 @@ import {
   type AgyStorageRequestPayload,
   type AgyStorageResultByAction,
 } from '@pact/contracts'
-
 import {
   logicalIpcMeasurement,
   type LogicalIpcWorkerTraffic,
-} from '../../shared/logical-ipc-traffic'
+} from '@pact/shared/logical-ipc-traffic'
+
 import { AgentExecutionError } from './agent-execution-error'
 import { NativeWorkingMemory, NATIVE_OWNER_WORKING_BYTES } from './native-working-memory'
 

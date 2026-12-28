@@ -22,7 +22,8 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import type { ClaudePlanCheckpointSource } from '@pact/agent-runtime'
 import type { AgentNativeForkWitness } from '@pact/contracts'
 
-import { LogicalIpcWorkerTraffic } from '../../shared/logical-ipc-traffic'
+import { LogicalIpcWorkerTraffic } from '@pact/shared/logical-ipc-traffic'
+
 import {
   CORTEX_STEP_STATUS_DONE,
   CORTEX_STEP_TYPE_PLANNER_RESPONSE,

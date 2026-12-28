@@ -18,7 +18,9 @@ import {
 } from './crypto.ts'
 import {
   createRemoteRelayServer,
+  parseAllowedWebOrigins,
   parseByteLimit,
+  RELAY_BROWSER_AUTH_SUBPROTOCOL,
   RELAY_WIRE_VERSION,
   type RemoteRelayHandle,
 } from './relay-server.ts'
@@ -31,8 +33,16 @@ function toRecord(raw: unknown): Record<string, unknown> {
   return Object.fromEntries(Object.entries(raw))
 }
 
-function createNodeWebSocket(url: string, headers?: Record<string, string>): WebSocket {
-  const args: unknown[] = headers ? [url, { headers }] : [url]
+function createNodeWebSocket(
+  url: string,
+  headers?: Record<string, string>,
+  protocols?: string | string[],
+): WebSocket {
+  const args: unknown[] = headers
+    ? [url, { headers, ...(protocols ? { protocols } : {}) }]
+    : protocols
+      ? [url, protocols]
+      : [url]
   const instance: unknown = Reflect.construct(globalThis.WebSocket, args)
   if (!(instance instanceof globalThis.WebSocket)) {
     throw new Error('Failed to construct WebSocket')
@@ -84,9 +94,13 @@ class TestWsClient {
     })
   }
 
-  static connect(url: string, headers?: Record<string, string>): Promise<TestWsClient> {
+  static connect(
+    url: string,
+    headers?: Record<string, string>,
+    protocols?: string | string[],
+  ): Promise<TestWsClient> {
     return new Promise((resolvePromise, reject) => {
-      const ws = createNodeWebSocket(url, headers)
+      const ws = createNodeWebSocket(url, headers, protocols)
       const client = new TestWsClient(ws)
       ws.addEventListener('open', () => resolvePromise(client), { once: true })
       ws.addEventListener('error', () => reject(new Error('WebSocket connection failed')), {
@@ -858,5 +872,232 @@ describe('createRemoteRelayServer', () => {
     s1.destroy()
     s2.destroy()
     s3.destroy()
+  })
+
+  it('supports browser WSS first-frame relay.auth with 1024B cap, timeout, origin checks, and host-registration block', async () => {
+    const relayToken = 'browser-relay-secret-token-64chars-0123456789abcdef0123456789abc'
+    const relay = await createRemoteRelayServer({
+      relayToken,
+      allowedWebOrigins: new Set(['https://pact.example.com', 'http://localhost:18790']),
+      tokenAuthTimeoutMs: 120,
+    })
+    activeHandles.push(relay)
+
+    // 1. Desktop Authorization: Bearer continues working seamlessly
+    const hostIdentity = generateDeviceIdentity()
+    const { client: hostWs } = await registerHost(relay.url, hostIdentity, {
+      headers: { Authorization: `Bearer ${relayToken}` },
+    })
+    activeClients.push(hostWs)
+
+    // 2. Origin: null and non-allowlisted Origins are rejected with 403
+    await expect(
+      TestWsClient.connect(relay.url, { Origin: 'null' }, [RELAY_BROWSER_AUTH_SUBPROTOCOL]),
+    ).rejects.toThrow(/WebSocket connection failed/u)
+    await expect(
+      TestWsClient.connect(relay.url, { Origin: 'https://evil.example.com' }, [
+        RELAY_BROWSER_AUTH_SUBPROTOCOL,
+      ]),
+    ).rejects.toThrow(/WebSocket connection failed/u)
+
+    // 3. Mixing Bearer header with browser subprotocol or passing unknown subprotocols fails upgrade
+    await expect(
+      TestWsClient.connect(relay.url, { Authorization: `Bearer ${relayToken}` }, [
+        RELAY_BROWSER_AUTH_SUBPROTOCOL,
+      ]),
+    ).rejects.toThrow(/WebSocket connection failed/u)
+    await expect(TestWsClient.connect(relay.url, undefined, ['unknown.proto'])).rejects.toThrow(
+      /WebSocket connection failed/u,
+    )
+
+    // 4. Wrong token in first frame gets unbilled UNAUTHORIZED + close 4001
+    const usedBeforeWrong = relay.getMetrics().monthlyBytesUsed
+    const badAuthClient = await TestWsClient.connect(
+      relay.url,
+      { Origin: 'https://pact.example.com' },
+      [RELAY_BROWSER_AUTH_SUBPROTOCOL],
+    )
+    activeClients.push(badAuthClient)
+    expect(badAuthClient.ws.protocol).toBe(RELAY_BROWSER_AUTH_SUBPROTOCOL)
+    badAuthClient.send({ type: 'relay.auth', version: RELAY_WIRE_VERSION, token: 'wrong-token' })
+    expect(await badAuthClient.nextMessage()).toMatchObject({
+      type: 'relay.error',
+      code: 'UNAUTHORIZED',
+    })
+    expect((await badAuthClient.waitClose()).code).toBe(4001)
+    expect(relay.getMetrics().monthlyBytesUsed).toBe(usedBeforeWrong)
+
+    // 5. Missing first frame times out at tokenAuthTimeoutMs with UNAUTHORIZED + 4001
+    const silentClient = await TestWsClient.connect(
+      relay.url,
+      { Origin: 'http://localhost:18790' },
+      [RELAY_BROWSER_AUTH_SUBPROTOCOL],
+    )
+    activeClients.push(silentClient)
+    expect(await silentClient.nextMessage()).toMatchObject({
+      type: 'relay.error',
+      code: 'UNAUTHORIZED',
+    })
+    expect((await silentClient.waitClose()).code).toBe(4001)
+
+    // 6. Oversized (> 1024B) pre-auth frame is rejected with 1009 at physical WS layer
+    const oversizedClient = await TestWsClient.connect(
+      relay.url,
+      { Origin: 'https://pact.example.com' },
+      [RELAY_BROWSER_AUTH_SUBPROTOCOL],
+    )
+    activeClients.push(oversizedClient)
+    oversizedClient.ws.send('x'.repeat(1025))
+    expect((await oversizedClient.waitClose()).code).toBe(1009)
+
+    // 7. Valid first-frame relay.auth transitions to relay.challenge, restores large message cap,
+    //    allows client_connect, and forbids relay.host_register on browser auth connections
+    const goodClient = await TestWsClient.connect(
+      relay.url,
+      { Origin: 'https://pact.example.com' },
+      [RELAY_BROWSER_AUTH_SUBPROTOCOL],
+    )
+    activeClients.push(goodClient)
+    goodClient.send({ type: 'relay.auth', version: RELAY_WIRE_VERSION, token: relayToken })
+    const challenge = await goodClient.nextMessage()
+    expect(challenge).toMatchObject({ type: 'relay.challenge', version: RELAY_WIRE_VERSION })
+
+    const fakeWebIdentity = generateDeviceIdentity()
+    goodClient.send({
+      type: 'relay.client_connect',
+      hostId: hostIdentity.deviceId,
+      clientId: fakeWebIdentity.deviceId,
+      payload: 'p'.repeat(4096), // proves maxMessageBytes was lifted above 1024B post-auth
+    })
+    const forwarded = await hostWs.nextMessage()
+    expect(forwarded).toMatchObject({
+      type: 'relay.client_connected',
+      clientId: fakeWebIdentity.deviceId,
+      payload: 'p'.repeat(4096),
+    })
+
+    // Browser auth connection trying to register as host must be closed with 4003
+    const browserHostAttempt = await TestWsClient.connect(
+      relay.url,
+      { Origin: 'https://pact.example.com' },
+      [RELAY_BROWSER_AUTH_SUBPROTOCOL],
+    )
+    activeClients.push(browserHostAttempt)
+    browserHostAttempt.send({ type: 'relay.auth', version: RELAY_WIRE_VERSION, token: relayToken })
+    const hostChallenge = await browserHostAttempt.nextMessage()
+    const ts = Date.now()
+    browserHostAttempt.send({
+      type: 'relay.host_register',
+      version: RELAY_WIRE_VERSION,
+      hostId: fakeWebIdentity.deviceId,
+      ed25519PublicKey: fakeWebIdentity.ed25519PublicKey,
+      timestampMs: ts,
+      signature: signRelayHostAuth(fakeWebIdentity.ed25519PrivateKeyDer, {
+        relayOrigin: String(hostChallenge.relayOrigin),
+        challenge: String(hostChallenge.challenge),
+        timestampMs: ts,
+      }),
+    })
+    expect((await browserHostAttempt.waitClose()).code).toBe(4003)
+  })
+
+  it('blocks unauthenticated OP_PING billing DoS, supports open-mode empty token, and parses allowed web origins safely', async () => {
+    // 1. parseAllowedWebOrigins handles trailing commas & fails closed on comma-only input
+    expect(parseAllowedWebOrigins(undefined)).toBeUndefined()
+    expect(parseAllowedWebOrigins('   ')).toBeUndefined()
+    expect(
+      parseAllowedWebOrigins('https://PACT.example.com:443, , http://localhost:18790,'),
+    ).toEqual(new Set(['https://pact.example.com', 'http://localhost:18790']))
+    expect(() => parseAllowedWebOrigins(',')).toThrow(/PACT_RELAY_ALLOWED_WEB_ORIGINS/u)
+    expect(() => parseAllowedWebOrigins('http://evil.example.com')).toThrow(
+      /PACT_RELAY_ALLOWED_WEB_ORIGINS/u,
+    )
+
+    // 2. Unauthenticated OP_PING before relay.auth must NOT bill monthlyBytesUsed or trip breaker
+    const tokenRelay = await createRemoteRelayServer({
+      relayToken: 'secret-token-for-ping-dos-check',
+      maxMonthlyBytes: 512,
+      tokenAuthTimeoutMs: 5_000,
+    })
+    activeHandles.push(tokenRelay)
+
+    const usedBeforePing = tokenRelay.getMetrics().monthlyBytesUsed
+    const pingCloseCode = await new Promise<number>((resolveClose, reject) => {
+      const sock = createConnection({ host: tokenRelay.host, port: tokenRelay.port })
+      const timer = setTimeout(() => {
+        sock.destroy()
+        reject(new Error('Timed out waiting for pre-auth ping close'))
+      }, 4_000)
+      let upgraded = false
+      let rx = Buffer.alloc(0)
+      sock.on('connect', () => {
+        sock.write(
+          [
+            'GET /v1 HTTP/1.1',
+            `Host: ${tokenRelay.host}:${String(tokenRelay.port)}`,
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            `Sec-WebSocket-Key: ${Buffer.from('the sample nonce').toString('base64')}`,
+            'Sec-WebSocket-Version: 13',
+            `Sec-WebSocket-Protocol: ${RELAY_BROWSER_AUTH_SUBPROTOCOL}`,
+            '\r\n',
+          ].join('\r\n'),
+        )
+      })
+      sock.on('data', (chunk: Buffer) => {
+        rx = Buffer.concat([rx, chunk])
+        if (!upgraded) {
+          const headerEnd = rx.indexOf('\r\n\r\n')
+          if (headerEnd < 0) return
+          upgraded = true
+          rx = rx.subarray(headerEnd + 4)
+          // Send 4 masked 125B OP_PING frames before relay.auth
+          const pingFrame = encodeMaskedClientFrame(0x9, Buffer.alloc(125, 0x41))
+          sock.write(Buffer.concat([pingFrame, pingFrame, pingFrame, pingFrame]))
+        }
+        // Inspect server close frame (0x88, len >= 2, big-endian 16-bit code)
+        if (rx.length >= 4 && rx[0] === 0x88 && (rx[1]! & 0x7f) >= 2) {
+          clearTimeout(timer)
+          const code = rx.readUInt16BE(2)
+          sock.destroy()
+          resolveClose(code)
+        }
+      })
+      sock.on('error', (err) => {
+        clearTimeout(timer)
+        reject(err)
+      })
+    })
+    expect(pingCloseCode).toBe(1008)
+    expect(tokenRelay.getMetrics().monthlyBytesUsed).toBe(usedBeforePing)
+    expect(tokenRelay.getMetrics().monthlyTripped).toBe(false)
+
+    // 3. Open-mode relay accepts browser pact-relay.v2.auth with token: "" and still blocks host_register
+    const openRelay = await createRemoteRelayServer({ tokenAuthTimeoutMs: 2_000 })
+    activeHandles.push(openRelay)
+    const openBrowser = await TestWsClient.connect(
+      openRelay.url,
+      { Origin: 'https://pact.example.com' },
+      [RELAY_BROWSER_AUTH_SUBPROTOCOL],
+    )
+    activeClients.push(openBrowser)
+    openBrowser.send({ type: 'relay.auth', version: RELAY_WIRE_VERSION, token: '' })
+    const challenge = await openBrowser.nextMessage()
+    expect(challenge).toMatchObject({ type: 'relay.challenge', version: RELAY_WIRE_VERSION })
+    const fakeHost = generateDeviceIdentity()
+    const ts = Date.now()
+    openBrowser.send({
+      type: 'relay.host_register',
+      version: RELAY_WIRE_VERSION,
+      hostId: fakeHost.deviceId,
+      ed25519PublicKey: fakeHost.ed25519PublicKey,
+      timestampMs: ts,
+      signature: signRelayHostAuth(fakeHost.ed25519PrivateKeyDer, {
+        relayOrigin: String(challenge.relayOrigin),
+        challenge: String(challenge.challenge),
+        timestampMs: ts,
+      }),
+    })
+    expect((await openBrowser.waitClose()).code).toBe(4003)
   })
 })

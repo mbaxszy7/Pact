@@ -73,6 +73,7 @@ export const codeReviewRequests = [
   }),
   z.strictObject({
     type: z.literal('workspace-symbol.definitions.request'),
+    callerKey: z.string().min(1).max(128).optional(),
     requestId: z.string().uuid(),
     input: workspaceSymbolDefinitionsInputSchema,
     remoteRestricted: z.boolean().optional(),

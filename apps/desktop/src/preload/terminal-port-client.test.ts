@@ -3,8 +3,8 @@ import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { IPC_CHANNELS, type TerminalOutputEvent, type TerminalSummary } from '@pact/contracts'
+import { LogicalIpcTrafficCollector } from '@pact/shared/logical-ipc-traffic'
 
-import { LogicalIpcTrafficCollector } from '../shared/logical-ipc-traffic.js'
 import {
   PreloadTerminalPortClient,
   type PreloadTerminalIpcLike,

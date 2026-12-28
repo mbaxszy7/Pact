@@ -1,6 +1,8 @@
 import { utilityProcess, type UtilityProcess } from 'electron'
 import { isAbsolute } from 'node:path'
 
+import type { LogicalIpcTrafficCollector } from '@pact/shared/logical-ipc-traffic'
+
 import {
   directoryFileOperationInputSchema,
   directoryFileOperationResultSchema,
@@ -9,8 +11,6 @@ import {
   type DirectoryFileOperationInput,
   type DirectoryFileOperationResult,
 } from '@pact/contracts'
-
-import type { LogicalIpcTrafficCollector } from '../../shared/logical-ipc-traffic'
 
 const MAX_DIRECTORY_WORKERS = 5
 const MAX_IMAGE_PREVIEW_WORKERS = 4
