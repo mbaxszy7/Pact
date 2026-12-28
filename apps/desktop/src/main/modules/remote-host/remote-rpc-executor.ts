@@ -1611,7 +1611,7 @@ export class RemoteRpcExecutor {
       case 'comment-draft.save.request': {
         const parsed = commentDraftSaveInputSchema.safeParse(inputRaw)
         return parsed.success
-          ? this.utilityClient.saveCommentDraft(parsed.data)
+          ? this.utilityClient.saveCommentDraft(parsed.data, true)
           : invalid('Invalid comment draft save.')
       }
       case 'comment-draft.remove.request': {

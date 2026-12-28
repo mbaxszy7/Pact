@@ -1,4 +1,4 @@
-import { LoaderCircle } from 'lucide-react'
+import { LoaderCircle, Sparkles } from 'lucide-react'
 
 import type { AnchoredComment } from '@pact/contracts'
 
@@ -44,8 +44,30 @@ export function SentComments({
             {comments.map((comment) => {
               const unavailable = comment.anchor.type === 'unavailable'
               const hasBody = Boolean(comment.body.trim())
+              const trailStep =
+                comment.anchor.type === 'file' &&
+                comment.anchor.trail?.stepNumber !== undefined &&
+                comment.anchor.trail.totalSteps !== undefined &&
+                comment.anchor.trail.stepTitle
+                  ? {
+                      current: comment.anchor.trail.stepNumber,
+                      total: comment.anchor.trail.totalSteps,
+                      title: comment.anchor.trail.stepTitle,
+                    }
+                  : undefined
               const content = (
                 <>
+                  {trailStep ? (
+                    <span
+                      data-pact-sent-comment-trail-badge
+                      className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-focus"
+                    >
+                      <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.9} />
+                      <span className="truncate">
+                        {t('code_trail.comment_source_step', trailStep)}
+                      </span>
+                    </span>
+                  ) : null}
                   <span
                     className={`block ${hasBody ? 'text-tertiary' : 'text-secondary'} ${unavailable ? 'whitespace-pre-wrap break-words' : 'line-clamp-2'}`}
                   >

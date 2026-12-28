@@ -40,7 +40,33 @@ export const fileCommentAnchorSchema = z
   .strictObject({
     type: z.literal('file'),
     trail: z
-      .strictObject({ trailId: z.string().uuid(), stepId: z.string().uuid().optional() })
+      // Match code-trail.ts bounds without importing its workspace dependency graph.
+      .strictObject({
+        trailId: z.string().uuid(),
+        stepId: z.string().uuid().optional(),
+        trailTitle: z.string().trim().min(1).max(120).optional(),
+        stepNumber: z.number().int().min(1).max(12).optional(),
+        totalSteps: z.number().int().min(1).max(12).optional(),
+        stepTitle: z.string().trim().min(1).max(80).optional(),
+        stepBody: z.string().trim().min(1).max(1600).optional(),
+      })
+      .superRefine(({ trailTitle, totalSteps, stepId, stepNumber, stepTitle, stepBody }, ctx) => {
+        const noStepDetails =
+          stepNumber === undefined && stepTitle === undefined && stepBody === undefined
+        if (trailTitle === undefined && totalSteps === undefined && noStepDetails) return
+        if (trailTitle !== undefined && totalSteps !== undefined) {
+          if (stepId === undefined && noStepDetails) return
+          if (
+            stepId !== undefined &&
+            stepNumber !== undefined &&
+            stepNumber <= totalSteps &&
+            stepTitle !== undefined &&
+            stepBody !== undefined
+          )
+            return
+        }
+        ctx.addIssue({ code: 'custom', message: 'Invalid Code Trail snapshot.' })
+      })
       .optional(),
     path: z
       .string()

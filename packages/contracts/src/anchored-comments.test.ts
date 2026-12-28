@@ -230,3 +230,93 @@ describe('buildFileLineRangeCommentAnchor', () => {
     expect(extractFileCommentQuote(multiContent, multiBuilt.anchor)).toBe(multiBuilt.anchor.quote)
   })
 })
+
+describe('Code Trail file comment anchor snapshots (R01/R02)', () => {
+  const trailId = '11111111-1111-4111-8111-111111111111'
+  const stepId = '22222222-2222-4222-8222-222222222222'
+  const baseFileAnchor = {
+    type: 'file' as const,
+    path: 'src/auth/token-guard.ts',
+    contentHash: 'c'.repeat(64),
+    startLine: 10,
+    startColumn: 1,
+    endLine: 12,
+    endColumn: 2,
+    quote: 'return token',
+  }
+
+  it('accepts legacy/input, standalone snapshot, and full 7-field step snapshot shapes', () => {
+    expect(
+      commentAnchorSchema.parse({
+        ...baseFileAnchor,
+        trail: { trailId },
+      }),
+    ).toMatchObject({ trail: { trailId } })
+
+    expect(
+      commentAnchorSchema.parse({
+        ...baseFileAnchor,
+        trail: { trailId, stepId },
+      }),
+    ).toMatchObject({ trail: { trailId, stepId } })
+
+    const standalone = {
+      trailId,
+      trailTitle: 'Single-Flight Auth Trail',
+      totalSteps: 3,
+    }
+    expect(commentAnchorSchema.parse({ ...baseFileAnchor, trail: standalone })).toMatchObject({
+      trail: standalone,
+    })
+
+    const fullStep = {
+      trailId,
+      trailTitle: 'Single-Flight Auth Trail',
+      totalSteps: 3,
+      stepId,
+      stepNumber: 2,
+      stepTitle: 'Share inFlightRefresh promise',
+      stepBody: 'Always clear `inFlightRefresh` inside `.finally()`.',
+    }
+    expect(commentAnchorSchema.parse({ ...baseFileAnchor, trail: fullStep })).toMatchObject({
+      trail: fullStep,
+    })
+  })
+
+  it.each([
+    {
+      label: 'stepNumber > totalSteps',
+      trail: {
+        trailId,
+        trailTitle: 'T',
+        totalSteps: 2,
+        stepId,
+        stepNumber: 3,
+        stepTitle: 'S',
+        stepBody: 'B',
+      },
+    },
+    {
+      label: 'step snapshot missing stepBody',
+      trail: { trailId, trailTitle: 'T', totalSteps: 2, stepId, stepNumber: 1, stepTitle: 'S' },
+    },
+    {
+      label: 'standalone snapshot with stepId',
+      trail: { trailId, trailTitle: 'T', totalSteps: 2, stepId },
+    },
+    { label: 'partial trailTitle without totalSteps', trail: { trailId, trailTitle: 'T' } },
+    {
+      label: 'step details without stepId',
+      trail: {
+        trailId,
+        trailTitle: 'T',
+        totalSteps: 2,
+        stepNumber: 1,
+        stepTitle: 'S',
+        stepBody: 'B',
+      },
+    },
+  ])('rejects invalid Code Trail snapshot shape: $label', ({ trail }) => {
+    expect(commentAnchorSchema.safeParse({ ...baseFileAnchor, trail }).success).toBe(false)
+  })
+})

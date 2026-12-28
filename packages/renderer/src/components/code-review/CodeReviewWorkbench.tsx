@@ -65,7 +65,7 @@ import {
   type CodeReviewSymbolPopoverState,
 } from './CodeReviewSymbolPopover'
 import { CodeReviewWalkthroughBar } from './CodeReviewWalkthroughBar'
-import { CodeTrailFloatingReturnPill } from './CodeTrailOverlayCards'
+import { CodeTrailFloatingReturnPill, CodeTrailMissingFileStage } from './CodeTrailOverlayCards'
 import {
   normalizeMonacoLineChanges,
   useCodeReviewFileContent,
@@ -814,13 +814,19 @@ export function CodeReviewWorkbench({
       const openNonce = composerOpenNonceRef.current
       const start = Math.max(1, lineNumber)
       const end = Math.max(start, endLine ?? start)
+      const matchedStepIdx =
+        options?.trailStepId && activeTrail
+          ? activeTrail.steps.findIndex((step) => step.stepId === options.trailStepId)
+          : -1
+      const matchedStep = matchedStepIdx >= 0 ? activeTrail?.steps[matchedStepIdx] : undefined
       setInlineComposerState((prev) => {
         const keepDraft =
           prev?.key === targetKey &&
           prev.composer.path === activePath &&
           prev.composer.sourceContentHash === (afterContentHash ?? '') &&
           prev.composer.startLine === start &&
-          prev.composer.endLine === end
+          prev.composer.endLine === end &&
+          prev.composer.trailStepId === options?.trailStepId
             ? prev.composer.draftBody
             : ''
         return {
@@ -832,6 +838,15 @@ export function CodeReviewWorkbench({
             endLine: end,
             ...(activeTrail ? { trailId: activeTrail.trailId } : {}),
             ...(options?.trailStepId ? { trailStepId: options.trailStepId } : {}),
+            ...(matchedStep && activeTrail
+              ? {
+                  trailStepMeta: {
+                    stepNumber: matchedStepIdx + 1,
+                    totalSteps: activeTrail.steps.length,
+                    stepTitle: matchedStep.title,
+                  },
+                }
+              : {}),
             openNonce,
             draftBody: keepDraft,
             submitting: false,
@@ -925,37 +940,15 @@ export function CodeReviewWorkbench({
             }
           : prev,
       )
-      const effectiveTrailId = inlineComposer.trailId ?? activeTrail?.trailId
-      const sameActiveTrail =
-        activeTrail && effectiveTrailId === activeTrail.trailId ? activeTrail : undefined
-      const explicitTrailStep =
-        sameActiveTrail && inlineComposer.trailStepId
-          ? sameActiveTrail.steps.find((step) => step.stepId === inlineComposer.trailStepId)
+      const explicitStepTrail =
+        inlineComposer.trailId && inlineComposer.trailStepId
+          ? { trailId: inlineComposer.trailId, stepId: inlineComposer.trailStepId }
           : undefined
-      const activeStepMatch =
-        sameActiveTrail &&
-        activeTrailStep &&
-        activeTrailStep.filePath === activePath &&
-        inlineComposer.startLine >= activeTrailStep.startLine &&
-        inlineComposer.endLine <= activeTrailStep.endLine
-          ? activeTrailStep
-          : undefined
-      const matchedTrailStep =
-        explicitTrailStep ??
-        activeStepMatch ??
-        sameActiveTrail?.steps.find(
-          (step) =>
-            step.filePath === activePath &&
-            inlineComposer.startLine >= step.startLine &&
-            inlineComposer.endLine <= step.endLine,
-        )
+      const effectiveTrailId = explicitStepTrail?.trailId ?? activeTrail?.trailId
       const anchorWithTrail: FileCommentAnchor = effectiveTrailId
         ? {
             ...anchorResult.anchor,
-            trail: {
-              trailId: effectiveTrailId,
-              ...(matchedTrailStep ? { stepId: matchedTrailStep.stepId } : {}),
-            },
+            trail: explicitStepTrail ?? { trailId: effectiveTrailId },
           }
         : anchorResult.anchor
       const outcome = await onCreateFileComment(anchorWithTrail, body)
@@ -997,7 +990,6 @@ export function CodeReviewWorkbench({
     [
       activePath,
       activeTrail,
-      activeTrailStep,
       afterContent,
       afterContentHash,
       inlineComposer,
@@ -1451,10 +1443,14 @@ export function CodeReviewWorkbench({
     return map
   }, [activeTrail])
 
-  const codeTrailOverlay = useMemo<ActiveCodeTrailOverlayData | undefined>(() => {
-    if (!codeTrail || !activeTrail || !activeTrailStep) return undefined
+  const { stepThreads: activeTrailStepThreads, standaloneThreadsByLine } = useMemo(() => {
+    const empty = {
+      stepThreads: [] as CodeTrailThreadItem[],
+      standaloneThreadsByLine: new Map<number, CodeTrailThreadItem[]>(),
+    }
+    if (!codeTrail || !activeTrail || !activeTrailStep) return empty
     const stepThreads = codeTrail.threads.filter((item) => item.stepId === activeTrailStep.stepId)
-    const standaloneThreadsByLine = new Map<number, CodeTrailThreadItem[]>()
+    const standalone = new Map<number, CodeTrailThreadItem[]>()
     for (const item of codeTrail.threads) {
       if (item.stepId || item.filePath !== activePath) continue
       // Only pin standalone Q&A to a specific line when the file content hash still matches;
@@ -1463,10 +1459,15 @@ export function CodeReviewWorkbench({
         if (activeTrailStep.filePath === activePath) stepThreads.push(item)
         continue
       }
-      const bucket = standaloneThreadsByLine.get(item.endLine) ?? []
+      const bucket = standalone.get(item.endLine) ?? []
       bucket.push(item)
-      standaloneThreadsByLine.set(item.endLine, bucket)
+      standalone.set(item.endLine, bucket)
     }
+    return { stepThreads, standaloneThreadsByLine: standalone }
+  }, [activePath, activeTrail, activeTrailStep, afterContentHash, codeTrail])
+
+  const codeTrailOverlay = useMemo<ActiveCodeTrailOverlayData | undefined>(() => {
+    if (!codeTrail || !activeTrail || !activeTrailStep) return undefined
     const isStepStale =
       activePath === activeTrailStep.filePath &&
       !fileLoading &&
@@ -1479,7 +1480,7 @@ export function CodeReviewWorkbench({
       stepIndex: activeTrailStepIndex,
       returnToStepNonce,
       isStepStale,
-      stepThreads,
+      stepThreads: activeTrailStepThreads,
       standaloneThreadsByLine,
       hasOlderThreads: codeTrail.hasOlderThreads,
       onSelectStep: (idx) => {
@@ -1493,7 +1494,17 @@ export function CodeReviewWorkbench({
       },
       onExitTrail: codeTrail.exitTrail,
       onAskStep: () => {
-        handleOpenLineComposer(activeTrailStep.startLine, activeTrailStep.endLine, {
+        const lineCount =
+          afterContent.length > 0 ? afterContent.replace(/\r\n?/gu, '\n').split('\n').length : 0
+        const clampedStart =
+          lineCount > 0
+            ? Math.min(Math.max(1, activeTrailStep.startLine), lineCount)
+            : activeTrailStep.startLine
+        const clampedEnd =
+          lineCount > 0
+            ? Math.max(clampedStart, Math.min(activeTrailStep.endLine, lineCount))
+            : activeTrailStep.endLine
+        handleOpenLineComposer(clampedStart, clampedEnd, {
           trailStepId: activeTrailStep.stepId,
         })
       },
@@ -1511,6 +1522,8 @@ export function CodeReviewWorkbench({
     activeTrail,
     activeTrailStep,
     activeTrailStepIndex,
+    activeTrailStepThreads,
+    afterContent,
     afterContentHash,
     codeTrail,
     fileLoading,
@@ -1518,6 +1531,7 @@ export function CodeReviewWorkbench({
     offlineFileMissing,
     onLocateChatMessage,
     returnToStepNonce,
+    standaloneThreadsByLine,
     trailVisibilityToken,
   ])
 
@@ -1784,21 +1798,51 @@ export function CodeReviewWorkbench({
             </div>
           </div>
         ) : fileError ? (
-          <div className="grid h-full place-items-center p-8 text-center text-caption text-status-danger-foreground">
-            <div className="flex max-w-sm flex-col items-center gap-3">
-              <span>{fileError}</span>
-              <button
-                type="button"
-                disabled={offlineBlocked}
-                data-pact-cr-file-retry
-                className="pact-pressable inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-row-hover disabled:cursor-not-allowed disabled:opacity-45"
-                onClick={() => setFileRetryNonce((n) => n + 1)}
-              >
-                <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                <span>{t('common.retry')}</span>
-              </button>
+          activeTrail &&
+          activeTrailStep &&
+          codeTrail &&
+          activePath === activeTrailStep.filePath &&
+          !pendingStepFileNav ? (
+            <CodeTrailMissingFileStage
+              trail={activeTrail}
+              step={activeTrailStep}
+              stepIndex={activeTrailStepIndex}
+              stepThreads={activeTrailStepThreads}
+              hasOlderThreads={codeTrail.hasOlderThreads}
+              message={fileError}
+              isError
+              retryDisabled={offlineBlocked}
+              onRetry={() => setFileRetryNonce((n) => n + 1)}
+              onSelectStep={(idx) => {
+                codeTrail.selectStep(idx)
+              }}
+              onPrevStep={() => {
+                codeTrail.prevStep()
+              }}
+              onNextStep={() => {
+                codeTrail.nextStep()
+              }}
+              onExitTrail={codeTrail.exitTrail}
+              onAskHere={() => undefined}
+              onLocateInChat={onLocateChatMessage}
+            />
+          ) : (
+            <div className="grid h-full place-items-center p-8 text-center text-caption text-status-danger-foreground">
+              <div className="flex max-w-sm flex-col items-center gap-3">
+                <span>{fileError}</span>
+                <button
+                  type="button"
+                  disabled={offlineBlocked}
+                  data-pact-cr-file-retry
+                  className="pact-pressable inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-3 text-caption font-medium text-primary hover:bg-row-hover disabled:cursor-not-allowed disabled:opacity-45"
+                  onClick={() => setFileRetryNonce((n) => n + 1)}
+                >
+                  <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                  <span>{t('common.retry')}</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )
         ) : binaryFallbackFile ? (
           <ProjectBinaryFallback
             file={binaryFallbackFile}
@@ -1828,9 +1872,37 @@ export function CodeReviewWorkbench({
             }
           />
         ) : diffPreviewUnavailable ? (
-          <div className="grid h-full place-items-center p-8 text-center text-caption text-secondary">
-            {t('code_review.empty.diff_unavailable')}
-          </div>
+          activeTrail &&
+          activeTrailStep &&
+          codeTrail &&
+          activePath === activeTrailStep.filePath &&
+          !pendingStepFileNav ? (
+            <CodeTrailMissingFileStage
+              trail={activeTrail}
+              step={activeTrailStep}
+              stepIndex={activeTrailStepIndex}
+              stepThreads={activeTrailStepThreads}
+              hasOlderThreads={codeTrail.hasOlderThreads}
+              message={t('code_review.empty.diff_unavailable')}
+              isError={false}
+              onSelectStep={(idx) => {
+                codeTrail.selectStep(idx)
+              }}
+              onPrevStep={() => {
+                codeTrail.prevStep()
+              }}
+              onNextStep={() => {
+                codeTrail.nextStep()
+              }}
+              onExitTrail={codeTrail.exitTrail}
+              onAskHere={() => undefined}
+              onLocateInChat={onLocateChatMessage}
+            />
+          ) : (
+            <div className="grid h-full place-items-center p-8 text-center text-caption text-secondary">
+              {t('code_review.empty.diff_unavailable')}
+            </div>
+          )
         ) : (
           <SavedCodeBoundary
             resetKey={`${contentKey}:${displayedPath ?? ''}`}
@@ -1945,8 +2017,13 @@ export function CodeReviewWorkbench({
         activeTrailStep &&
         codeTrail &&
         !pendingStepFileNav &&
+        !(
+          activePath === activeTrailStep.filePath && Boolean(fileError || diffPreviewUnavailable)
+        ) &&
         (activePath !== activeTrailStep.filePath ||
-          (!fileLoading && !isRetainedLoading && !trailZoneVisible)) ? (
+          (!fileLoading &&
+            !isRetainedLoading &&
+            (!trailZoneVisible || Boolean(binaryFallbackFile || offlineFileMissing)))) ? (
           <CodeTrailFloatingReturnPill
             stepIndex={activeTrailStepIndex}
             totalSteps={activeTrail.steps.length}

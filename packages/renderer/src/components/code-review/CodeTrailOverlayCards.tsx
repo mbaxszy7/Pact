@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
@@ -7,6 +8,7 @@ import {
   Crosshair,
   MessageSquare,
   Plus,
+  RotateCcw,
   Sparkles,
   X,
 } from 'lucide-react'
@@ -173,6 +175,9 @@ export function CodeTrailCalloutCard({
   step,
   stepIndex,
   isStale,
+  fileUnavailable = false,
+  askDisabled = false,
+  askDisabledReason,
   stepThreads,
   hasOlderThreads,
   onSelectStep,
@@ -187,6 +192,9 @@ export function CodeTrailCalloutCard({
   readonly step: CodeTrailStep
   readonly stepIndex: number
   readonly isStale: boolean
+  readonly fileUnavailable?: boolean | undefined
+  readonly askDisabled?: boolean | undefined
+  readonly askDisabledReason?: string | undefined
   readonly stepThreads: readonly CodeTrailThreadItem[]
   readonly hasOlderThreads: boolean
   readonly onSelectStep: (index: number) => void
@@ -263,7 +271,14 @@ export function CodeTrailCalloutCard({
           <span className="text-[13px] font-semibold text-primary min-[700px]:truncate max-[699px]:basis-full max-[699px]:line-clamp-2">
             {step.title}
           </span>
-          {isStale ? (
+          {fileUnavailable ? (
+            <span
+              data-pact-code-trail-unavailable-badge
+              className="shrink-0 rounded-pill border border-status-warning-foreground/25 bg-status-warning-muted/60 px-2 py-0.5 text-[11px] font-medium text-status-warning-foreground"
+            >
+              {t('code_trail.file_unavailable')}
+            </span>
+          ) : isStale ? (
             <span
               data-pact-code-trail-stale-badge
               className="shrink-0 rounded-pill border border-status-warning-foreground/25 bg-status-warning-muted/60 px-2 py-0.5 text-[11px] font-medium text-status-warning-foreground"
@@ -337,8 +352,10 @@ export function CodeTrailCalloutCard({
         <button
           type="button"
           data-pact-code-trail-ask
+          disabled={askDisabled}
+          title={askDisabled ? askDisabledReason : undefined}
           onClick={onAskHere}
-          className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border-strong bg-surface px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus"
+          className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-border-strong bg-surface px-2.5 text-caption font-medium text-secondary transition-colors hover:bg-row-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-surface disabled:hover:text-secondary"
         >
           <Plus aria-hidden="true" className="size-3.5" strokeWidth={1.85} />
           <span>{t('code_trail.ask')}</span>
@@ -434,6 +451,100 @@ export function CodeTrailFloatingReturnPill({
       >
         <X aria-hidden="true" className="size-3.5" strokeWidth={1.85} />
       </button>
+    </div>
+  )
+}
+
+/**
+ * Centered fallback rendered when a Code Trail step points to a deleted, renamed,
+ * or unpreviewable file so the user can still read its explanation, inspect historical Q&A,
+ * and navigate cleanly to the next or previous step without hitting a dead end.
+ */
+export function CodeTrailMissingFileStage({
+  trail,
+  step,
+  stepIndex,
+  stepThreads,
+  hasOlderThreads,
+  message,
+  isError = true,
+  retryDisabled = false,
+  onRetry,
+  onSelectStep,
+  onPrevStep,
+  onNextStep,
+  onExitTrail,
+  onAskHere,
+  onLocateInChat,
+}: {
+  readonly trail: CodeTrail
+  readonly step: CodeTrailStep
+  readonly stepIndex: number
+  readonly stepThreads: readonly CodeTrailThreadItem[]
+  readonly hasOlderThreads: boolean
+  readonly message: string
+  readonly isError?: boolean | undefined
+  readonly retryDisabled?: boolean | undefined
+  readonly onRetry?: (() => void) | undefined
+  readonly onSelectStep: (index: number) => void
+  readonly onPrevStep: () => void
+  readonly onNextStep: () => void
+  readonly onExitTrail: () => void
+  readonly onAskHere: () => void
+  readonly onLocateInChat?: ((messageId: string) => void) | undefined
+}): React.JSX.Element {
+  const { t } = useI18n()
+  return (
+    <div
+      data-pact-code-trail-missing-file-stage={step.stepId}
+      className="flex h-full min-h-0 flex-col items-center justify-center gap-3 overflow-y-auto p-6"
+    >
+      <div className="w-full max-w-[680px]">
+        <CodeTrailCalloutCard
+          key={step.stepId}
+          trail={trail}
+          step={step}
+          stepIndex={stepIndex}
+          isStale={false}
+          fileUnavailable
+          askDisabled
+          askDisabledReason={t('code_trail.ask_disabled_file_unavailable')}
+          stepThreads={stepThreads}
+          hasOlderThreads={hasOlderThreads}
+          onSelectStep={onSelectStep}
+          onPrevStep={onPrevStep}
+          onNextStep={onNextStep}
+          onExitTrail={onExitTrail}
+          onAskHere={onAskHere}
+          onLocateInChat={onLocateInChat}
+        />
+      </div>
+
+      <div
+        role={isError ? 'alert' : 'status'}
+        className="flex w-full max-w-[680px] flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface-muted/70 px-3.5 py-2.5 text-caption"
+      >
+        <div
+          className={`flex min-w-0 flex-1 items-center gap-2 ${
+            isError ? 'text-status-danger-foreground' : 'text-secondary'
+          }`}
+        >
+          <AlertTriangle aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.75} />
+          <span className="min-w-0 break-words">{message}</span>
+        </div>
+        {onRetry ? (
+          <button
+            type="button"
+            disabled={retryDisabled}
+            data-pact-cr-file-retry
+            className="pact-pressable inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface-raised px-2.5 text-caption font-medium text-primary hover:bg-row-hover disabled:cursor-not-allowed disabled:opacity-45"
+            onClick={onRetry}
+          >
+            <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+            <span>{t('common.retry')}</span>
+          </button>
+        ) : null}
+      </div>
     </div>
   )
 }

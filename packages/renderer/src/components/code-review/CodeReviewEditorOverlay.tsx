@@ -15,6 +15,7 @@ import { useI18n } from '../../i18n/LocaleProvider'
 import {
   CodeReviewInlineCommentCard,
   CodeReviewInlineCommentComposer,
+  type InlineCommentTrailStepMeta,
 } from './CodeReviewInlineComments'
 import { CodeTrailCalloutCard, CodeTrailQaCollapsible } from './CodeTrailOverlayCards'
 import {
@@ -74,6 +75,7 @@ export interface ActiveInlineComposerOverlayState {
   readonly endLine: number
   readonly trailId?: string | undefined
   readonly trailStepId?: string | undefined
+  readonly trailStepMeta?: InlineCommentTrailStepMeta | undefined
   readonly openNonce: number
   readonly draftBody: string
   readonly submitting: boolean
@@ -988,6 +990,7 @@ export function CodeReviewEditorOverlay({
           <CodeReviewInlineCommentComposer
             startLine={inlineComposer.startLine}
             endLine={inlineComposer.endLine}
+            trailStepMeta={inlineComposer.trailStepMeta}
             value={inlineComposer.draftBody}
             openNonce={inlineComposer.openNonce}
             submitting={inlineComposer.submitting}

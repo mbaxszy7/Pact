@@ -877,7 +877,10 @@ export function dispatchUtilityRpcRequest(
       return
     case 'comment-draft.save.request':
       replyAsync('conversation.patch.response', request.requestId, () =>
-        conversation.saveCommentDraft(request.input),
+        conversation.saveCommentDraft(
+          request.input,
+          request.remoteRestricted ? { remoteRestricted: true } : undefined,
+        ),
       )
       return
     case 'comment-draft.remove.request':

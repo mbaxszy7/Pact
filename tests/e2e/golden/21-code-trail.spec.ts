@@ -140,6 +140,8 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
   git(repoRoot, ['add', '.'])
   git(repoRoot, ['commit', '--quiet', '-m', 'init'])
 
+  const shortStaleSource = 'export const shortLine1 = 1\nexport const shortLine2 = 2\n'
+  await writeFile(join(repoRoot, 'src/auth/short-stale.ts'), shortStaleSource, 'utf8')
   await writeFile(join(repoRoot, 'src/transport/ws-client.ts'), wsClientAfter, 'utf8')
   await writeFile(join(repoRoot, 'src/queue/replay-buffer.ts'), replayBufferSource, 'utf8')
 
@@ -154,8 +156,11 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
   const exploreStep1Id = randomUUID()
   const exploreStep2Id = randomUUID()
   const exploreStep3Id = randomUUID()
+  const exploreStep4DeletedId = randomUUID()
+  const exploreStep5ShortStaleId = randomUUID()
   const changesTrailId = randomUUID()
   const changesStep1Id = randomUUID()
+  const deletedFileSource = 'export const legacyFallback = () => true\n'
   let historicalAssistantMessageId = ''
 
   try {
@@ -233,6 +238,26 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
             startLine: 46,
             endLine: 53,
             contentHash: sha256(replayBufferSource),
+          },
+          {
+            stepId: exploreStep4DeletedId,
+            title: 'Legacy fallback removed later',
+            body: 'Historical step pointing to a file that was later deleted on disk.',
+            filePath: 'src/auth/legacy-removed.ts',
+            viewMode: 'file',
+            startLine: 1,
+            endLine: 1,
+            contentHash: sha256(deletedFileSource),
+          },
+          {
+            stepId: exploreStep5ShortStaleId,
+            title: 'Shortened stale file guard',
+            body: 'Step anchored beyond current EOF after the file was shortened.',
+            filePath: 'src/auth/short-stale.ts',
+            viewMode: 'file',
+            startLine: 25,
+            endLine: 40,
+            contentHash: sha256('old longer version of short-stale.ts\n'.repeat(45)),
           },
         ],
       },
@@ -391,12 +416,15 @@ async function seedCodeTrailFixture(fixture: RuntimeFixture) {
   }
 
   return {
+    repoRoot,
     sessionId,
     sessionTitle,
     exploreTrailId,
     exploreStep1Id,
     exploreStep2Id,
     exploreStep3Id,
+    exploreStep4DeletedId,
+    exploreStep5ShortStaleId,
     changesTrailId,
     changesStep1Id,
     historicalAssistantMessageId,
@@ -543,15 +571,57 @@ test('Code Trail end-to-end: explore walkthrough, historical Q&A, off-step retur
     ).toBeVisible({ timeout: 10_000 })
     await expect(returnPill).toBeHidden()
 
-    // Click `+ Ask` inside callout -> empty inline composer saves draft with anchor.trail in real SQLite!
+    // Click `+ Ask` inside callout -> empty inline composer shows Trail Step badge and saves authoritative 7-field anchor.trail in real SQLite!
     await page.locator('[data-pact-code-trail-ask]').click()
+    const composerBadge = page.locator('[data-pact-inline-composer-trail-badge]')
+    await expect(composerBadge).toBeVisible()
+    await expect(composerBadge).toContainText('2/5')
     const composer = page.locator('[data-pact-inline-comment-textarea]')
     await expect(composer).toBeVisible()
     await expect(composer).toHaveValue('')
     await composer.fill('Should we add a 5s timeout guard around fetcher()?')
     await page.locator('[data-pact-inline-comment-save]').click()
     await expect(composer).toBeHidden()
+    await expect(page.locator('[data-pact-inline-comment-trail-badge]')).toContainText('2/5')
     await expect(page.locator('[data-pact-cr-send-feedback-btn]')).toContainText('(1)')
+
+    // R07: Step 4 points to a deleted file -> renders CodeTrailMissingFileStage (unavailable badge, disabled + Ask) and recovers cleanly via Next!
+    await page.locator('[data-pact-code-trail-step-menu-btn]').click()
+    await page.locator('[data-pact-code-trail-menu-item="3"]').click()
+    await expect(
+      page.locator(`[data-pact-code-trail-missing-file-stage="${seeded.exploreStep4DeletedId}"]`),
+    ).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('[data-pact-code-trail-unavailable-badge]')).toBeVisible()
+    await expect(page.locator('[data-pact-code-trail-ask]')).toBeDisabled()
+    await expect(page.locator('[data-pact-code-trail-return-pill]')).toHaveCount(0)
+
+    // R06: Next from deleted Step 4 -> Step 5 (shortened stale file: 3 lines vs step lines 25-40) -> + Ask clamps cleanly and persists!
+    await page.locator('[data-pact-code-trail-next]').click()
+    await expect(
+      page.locator(`[data-pact-code-trail-callout="${seeded.exploreStep5ShortStaleId}"]`),
+    ).toBeVisible({ timeout: 10_000 })
+    await expect(page.locator('[data-pact-code-trail-stale-badge]')).toBeVisible()
+    await page.locator('[data-pact-code-trail-ask]').click()
+    await expect(page.locator('[data-pact-inline-composer-trail-badge]')).toContainText('5/5')
+    await page
+      .locator('[data-pact-inline-comment-textarea]')
+      .fill('Clamped follow-up on shortened stale file.')
+    await page.locator('[data-pact-inline-comment-save]').click()
+    await expect(page.locator('[data-pact-cr-send-feedback-btn]')).toContainText('(2)')
+
+    // Return to Step 2 via step menu so Resume (2/5) check remains deterministic.
+    await page.locator('[data-pact-code-trail-step-menu-btn]').click()
+    await page.locator('[data-pact-code-trail-menu-item="1"]').click()
+    await expect(
+      page.locator(`[data-pact-code-trail-callout="${seeded.exploreStep2Id}"]`),
+    ).toBeVisible({ timeout: 10_000 })
+
+    // R05 (Opus Finding 1 regression guard): Open `+ Ask` on Step 2, exit trail while composer remains open, then save -> full 7-field step snapshot MUST still persist!
+    await page.locator('[data-pact-code-trail-ask]').click()
+    await expect(page.locator('[data-pact-inline-composer-trail-badge]')).toContainText('2/5')
+    await page
+      .locator('[data-pact-inline-comment-textarea]')
+      .fill('Follow-up saved after exiting trail.')
 
     // R10: Exit trail -> zero callout, zero Q&A block, zero return pill, and Diff chrome returns.
     await page.locator('[data-pact-code-trail-exit]').click()
@@ -560,11 +630,15 @@ test('Code Trail end-to-end: explore walkthrough, historical Q&A, off-step retur
     await expect(page.locator('[data-pact-code-trail-return-pill]')).toHaveCount(0)
     await expect(page.locator('[data-pact-cr-scope="uncommitted"]')).toBeVisible()
 
-    // Return to Chat -> verify `Resume (2/3)` remembered progress on explore card -> open changes trail!
+    // Save the still-open trail-step composer after exitTrail() -> must keep stepId & stamp full 7-field snapshot.
+    await page.locator('[data-pact-inline-comment-save]').click()
+    await expect(page.locator('[data-pact-cr-send-feedback-btn]')).toContainText('(3)')
+
+    // Return to Chat -> verify `Resume (2/5)` remembered progress on explore card -> open changes trail!
     await page.locator('[data-pact-cr-back-to-chat]').click()
     await expect(
       page.locator(`[data-pact-code-trail-start="${seeded.exploreTrailId}"]`),
-    ).toContainText('Resume (2/3)')
+    ).toContainText('Resume (2/5)')
 
     // Single-active mutex: open changes trail -> opens Diff mode with hunk pill + trail callout coexisting cleanly.
     await page.locator(`[data-pact-code-trail-start="${seeded.changesTrailId}"]`).click()
@@ -574,7 +648,7 @@ test('Code Trail end-to-end: explore walkthrough, historical Q&A, off-step retur
     await expect(page.locator('[data-pact-cr-hunk-pill]').first()).toBeVisible({ timeout: 15_000 })
     await expect(page.locator('[data-pact-cr-scope="uncommitted"]')).toBeVisible()
 
-    // Quit Electron cleanly before opening SQLite directly to verify persisted anchor.trail.
+    // Quit Electron cleanly before opening SQLite directly to verify persisted authoritative 7-field anchor.trail.
     await quitPact(app)
     app = undefined
 
@@ -589,7 +663,46 @@ test('Code Trail end-to-end: explore walkthrough, historical Q&A, off-step retur
       if (savedDraft?.anchor.type === 'file') {
         expect(savedDraft.anchor.trail).toEqual({
           trailId: seeded.exploreTrailId,
+          trailTitle: 'Reconnect & Single-Flight Auth Trail',
+          totalSteps: 5,
           stepId: seeded.exploreStep2Id,
+          stepNumber: 2,
+          stepTitle: 'Share inFlightRefresh promise',
+          stepBody: 'Clear `inFlightRefresh` inside `.finally()`.',
+        })
+      }
+      const clampedDraft = snapshot.comments.find((c) =>
+        c.body.includes('Clamped follow-up on shortened stale file'),
+      )
+      expect(clampedDraft).toBeDefined()
+      expect(clampedDraft?.anchor.type).toBe('file')
+      if (clampedDraft?.anchor.type === 'file') {
+        expect(clampedDraft.anchor.startLine).toBeLessThanOrEqual(3)
+        expect(clampedDraft.anchor.endLine).toBeLessThanOrEqual(3)
+        expect(clampedDraft.anchor.trail).toEqual({
+          trailId: seeded.exploreTrailId,
+          trailTitle: 'Reconnect & Single-Flight Auth Trail',
+          totalSteps: 5,
+          stepId: seeded.exploreStep5ShortStaleId,
+          stepNumber: 5,
+          stepTitle: 'Shortened stale file guard',
+          stepBody: 'Step anchored beyond current EOF after the file was shortened.',
+        })
+      }
+      const postExitDraft = snapshot.comments.find((c) =>
+        c.body.includes('Follow-up saved after exiting trail'),
+      )
+      expect(postExitDraft).toBeDefined()
+      expect(postExitDraft?.anchor.type).toBe('file')
+      if (postExitDraft?.anchor.type === 'file') {
+        expect(postExitDraft.anchor.trail).toEqual({
+          trailId: seeded.exploreTrailId,
+          trailTitle: 'Reconnect & Single-Flight Auth Trail',
+          totalSteps: 5,
+          stepId: seeded.exploreStep2Id,
+          stepNumber: 2,
+          stepTitle: 'Share inFlightRefresh promise',
+          stepBody: 'Clear `inFlightRefresh` inside `.finally()`.',
         })
       }
     } finally {

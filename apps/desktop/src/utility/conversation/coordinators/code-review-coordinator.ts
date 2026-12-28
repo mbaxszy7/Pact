@@ -44,7 +44,7 @@ export class CodeReviewCoordinator {
     return { session, project }
   }
 
-  private async resolveRemotePathVisibility(sessionId: string, remoteRestricted: boolean) {
+  async resolveRemotePathVisibility(sessionId: string, remoteRestricted: boolean) {
     const { session, project } = this.requireAccessibleRootSession(sessionId)
     if (!remoteRestricted) return undefined
     const { effectiveCwd } = this.core.resolveSessionWorkspaceRoot(session, project)

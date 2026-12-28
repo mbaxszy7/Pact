@@ -564,7 +564,10 @@ export interface UtilityProcessClient extends Partial<CodeReviewClientMethods> {
   setConversationQueueEnabled(
     input: ConversationQueueEnabledInput,
   ): Promise<RpcResult<ConversationPatch>>
-  saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>>
+  saveCommentDraft(
+    input: CommentDraftSaveInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ConversationPatch>>
   removeCommentDraft(input: CommentDraftRemoveInput): Promise<RpcResult<ConversationPatch>>
   resolveCommentSource(
     sessionId: string,
@@ -1778,9 +1781,16 @@ class ElectronUtilityProcessClient extends CodeReviewClientMethods implements Ut
       'Unexpected loop breaker response.',
     )
   }
-  saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>> {
+  saveCommentDraft(
+    input: CommentDraftSaveInput,
+    remoteRestricted?: boolean,
+  ): Promise<RpcResult<ConversationPatch>> {
     return this.transport.callPatch(
-      { type: 'comment-draft.save.request', input },
+      {
+        type: 'comment-draft.save.request',
+        input,
+        ...(remoteRestricted ? { remoteRestricted: true } : {}),
+      },
       WORKSPACE_OPERATION_TIMEOUT_MS,
     )
   }

@@ -669,6 +669,7 @@ export const utilityRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('comment-draft.save.request'),
     requestId: z.string().uuid(),
     input: commentDraftSaveInputSchema,
+    remoteRestricted: z.boolean().optional(),
   }),
   z.object({
     type: z.literal('comment-draft.remove.request'),

@@ -40,6 +40,7 @@ import { CommentLimitError, RunOperationConflictError } from '@pact/persistence'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 import type { ActiveNativeTitleSync, NativeInteractionOwner } from '../conversation-types'
+import type { CodeReviewCoordinator } from './code-review-coordinator'
 
 import { AgentExecutionError } from '../agent-execution-error'
 import { adapterKeyForSlot, persistentRoleSuffix } from '../conversation-types'
@@ -47,7 +48,10 @@ import { adapterKeyForSlot, persistentRoleSuffix } from '../conversation-types'
 const MAX_NATIVE_TITLE_SYNCS = 5
 
 export class InteractionAndTitleCoordinator {
-  constructor(private readonly core: ConversationRuntimeCore) {}
+  constructor(
+    private readonly core: ConversationRuntimeCore,
+    private readonly codeReview: CodeReviewCoordinator,
+  ) {}
 
   observeNativeTitle(
     sessionId: string,
@@ -723,7 +727,10 @@ export class InteractionAndTitleCoordinator {
     return result.promise
   }
 
-  async saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>> {
+  async saveCommentDraft(
+    input: CommentDraftSaveInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<ConversationPatch>> {
     try {
       const session = this.core.sessions.find(input.sessionId)
       if (!session || session.status === 'archived') {
@@ -737,27 +744,33 @@ export class InteractionAndTitleCoordinator {
             : 'interactive_send',
         )
       if (checkDraftRecovery()) return this.core.nativeRecoveryRequired()
-      if (
-        input.mode === 'create' &&
-        input.anchor.type === 'file' &&
-        input.anchor.trail &&
-        !this.core.conversations.hasSessionCodeTrail(
-          input.sessionId,
-          input.anchor.trail.trailId,
-          input.anchor.trail.stepId,
-        )
-      )
-        return {
-          ok: false,
-          error: {
-            code: 'VALIDATION_ERROR',
-            message: 'The Code Trail or step does not belong to this Session.',
-          },
-        }
-      if (input.mode === 'create') await this.validateCommentAnchor(input.sessionId, input.anchor)
+      let effectiveInput = input
+      if (input.mode === 'create' && input.anchor.type === 'file' && input.anchor.trail) {
+        const isPathVisible = options?.remoteRestricted
+          ? await this.codeReview.resolveRemotePathVisibility(input.sessionId, true)
+          : undefined
+        const resolvedTrail = this.core.conversations.resolveSessionCodeTrailAnchor({
+          sessionId: input.sessionId,
+          filePath: input.anchor.path,
+          trailId: input.anchor.trail.trailId,
+          stepId: input.anchor.trail.stepId,
+          isPathVisible,
+        })
+        if (!resolvedTrail)
+          return {
+            ok: false,
+            error: {
+              code: 'VALIDATION_ERROR',
+              message: 'The Code Trail or step does not belong to this Session.',
+            },
+          }
+        effectiveInput = { ...input, anchor: { ...input.anchor, trail: resolvedTrail } }
+      }
+      if (effectiveInput.mode === 'create')
+        await this.validateCommentAnchor(effectiveInput.sessionId, effectiveInput.anchor)
       if (checkDraftRecovery()) return this.core.nativeRecoveryRequired()
       if (this.core.disposed) return this.core.shuttingDown()
-      const patch = this.core.conversations.saveCommentDraft(input)
+      const patch = this.core.conversations.saveCommentDraft(effectiveInput)
       this.core.publish(patch)
       return { ok: true, value: patch }
     } catch (error) {

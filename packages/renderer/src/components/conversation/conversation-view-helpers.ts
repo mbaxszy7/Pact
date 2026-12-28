@@ -505,7 +505,21 @@ export function commentSourceLabel(
       ? t('conversation.comment_source.unavailable')
       : 'Source unavailable'
     : anchor.type === 'file'
-      ? anchor.path
+      ? anchor.trail?.stepNumber !== undefined &&
+        anchor.trail.totalSteps !== undefined &&
+        anchor.trail.stepTitle
+        ? t
+          ? t('code_trail.comment_source_step', {
+              current: anchor.trail.stepNumber,
+              total: anchor.trail.totalSteps,
+              title: anchor.trail.stepTitle,
+            })
+          : `Trail ${anchor.trail.stepNumber}/${anchor.trail.totalSteps} · ${anchor.trail.stepTitle}`
+        : anchor.trail?.trailTitle
+          ? t
+            ? t('code_trail.comment_source_trail', { title: anchor.trail.trailTitle })
+            : `Trail · ${anchor.trail.trailTitle}`
+          : anchor.path
       : anchor.type === 'cutoff_message'
         ? (currentSession?.parentSessionId &&
             anchor.sourceSessionId === currentSession.parentSessionId) ||

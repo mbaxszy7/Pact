@@ -1216,7 +1216,13 @@ export const enWorkspaceCatalog = {
   'code_trail.finish': 'Finish',
   'code_trail.exit_aria': 'Exit Code Trail',
   'code_trail.ask': 'Ask',
+  'code_trail.ask_placeholder': 'Ask about this trail step or code…',
+  'code_trail.ask_disabled_file_unavailable':
+    'File unavailable — cannot anchor a new code follow-up',
   'code_trail.file_updated': 'File updated',
+  'code_trail.file_unavailable': 'File unavailable',
+  'code_trail.comment_source_step': 'Trail {current}/{total} · {title}',
+  'code_trail.comment_source_trail': 'Trail · {title}',
   'code_trail.return_pill': 'Back to {current}/{total} · {title}',
   'code_trail.qa.count': {
     one: '{count} follow-up',

@@ -1127,7 +1127,12 @@ export const zhHansWorkspaceCatalog: LocaleCatalog<WorkspaceCatalog> = {
   'code_trail.finish': '完成',
   'code_trail.exit_aria': '退出代码导览',
   'code_trail.ask': '追问',
+  'code_trail.ask_placeholder': '针对这一步的讲解或代码提问…',
+  'code_trail.ask_disabled_file_unavailable': '当前文件不可用，无法新增代码锚点追问',
   'code_trail.file_updated': '文件已更新',
+  'code_trail.file_unavailable': '文件不可用',
+  'code_trail.comment_source_step': '导览 {current}/{total} · {title}',
+  'code_trail.comment_source_trail': '导览 · {title}',
   'code_trail.return_pill': '回到 {current}/{total} · {title}',
   'code_trail.qa.count': {
     other: '{count} 条追问',

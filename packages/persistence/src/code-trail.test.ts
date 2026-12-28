@@ -516,4 +516,140 @@ describe('Code Trail persistence (R01, R02, R06, R07, R11)', () => {
     const summary = projectCodeTrailSummary(trail)
     expect(summary.fileCount).toBe(2)
   })
+
+  it('R02/R04: resolveSessionCodeTrailAnchor stamps canonical snapshots, rejects cross-file/hidden steps, and survives hunk reject + edit', async () => {
+    const { db, sessionId, run } = await createFixture()
+    const trail = makeTrail()
+    const pub = db.conversationRepository.recordRunCodeTrail({
+      sessionId,
+      runId: run.id,
+      trail,
+    })
+    expect(pub.ok).toBe(true)
+
+    // Full step snapshot with stable canonical fields
+    const step1 = trail.steps[0]!
+    const resolvedStep = db.conversationRepository.resolveSessionCodeTrailAnchor({
+      sessionId,
+      filePath: step1.filePath,
+      trailId: trail.trailId,
+      stepId: step1.stepId,
+    })
+    expect(resolvedStep).toEqual({
+      trailId: trail.trailId,
+      trailTitle: trail.title,
+      totalSteps: 2,
+      stepId: step1.stepId,
+      stepNumber: 1,
+      stepTitle: step1.title,
+      stepBody: step1.body,
+    })
+
+    // Standalone trail snapshot (no stepId)
+    const resolvedStandalone = db.conversationRepository.resolveSessionCodeTrailAnchor({
+      sessionId,
+      filePath: 'src/other.ts',
+      trailId: trail.trailId,
+    })
+    expect(resolvedStandalone).toEqual({
+      trailId: trail.trailId,
+      trailTitle: trail.title,
+      totalSteps: 2,
+    })
+
+    // Cross-file stepId is rejected
+    expect(
+      db.conversationRepository.resolveSessionCodeTrailAnchor({
+        sessionId,
+        filePath: 'src/auth/token-guard.ts',
+        trailId: trail.trailId,
+        stepId: step1.stepId,
+      }),
+    ).toBeUndefined()
+
+    // Cross-session trailId is rejected
+    expect(
+      db.conversationRepository.resolveSessionCodeTrailAnchor({
+        sessionId: randomUUID(),
+        filePath: step1.filePath,
+        trailId: trail.trailId,
+        stepId: step1.stepId,
+      }),
+    ).toBeUndefined()
+
+    // Hidden trail step blocks remote visibility
+    expect(
+      db.conversationRepository.resolveSessionCodeTrailAnchor({
+        sessionId,
+        filePath: step1.filePath,
+        trailId: trail.trailId,
+        stepId: step1.stepId,
+        isPathVisible: (filePath) => filePath !== trail.steps[1]!.filePath,
+      }),
+    ).toBeUndefined()
+
+    // Stamped snapshot survives edit mode unchanged and survives hunk reject line shift
+    const oldContent = 'line1\naddedA\naddedB\nline4\n'
+    const newContent = 'line1\nline4\n'
+    const oldHash = sha256(oldContent)
+    const newHash = sha256(newContent)
+    const commentId = randomUUID()
+    const baseRev = db.conversationRepository.read(sessionId).commentsRevision
+    const createdPatch = db.conversationRepository.saveCommentDraft({
+      mode: 'create',
+      sessionId,
+      commentId,
+      expectedCommentsRevision: baseRev,
+      anchor: fileCommentAnchorSchema.parse({
+        type: 'file',
+        path: step1.filePath,
+        contentHash: oldHash,
+        startLine: 4,
+        startColumn: 1,
+        endLine: 4,
+        endColumn: 6,
+        quote: 'line4',
+        trail: resolvedStep,
+      }),
+      body: 'Initial follow-up',
+    })
+    expect(createdPatch.comments?.revision).toBe(baseRev + 1)
+
+    db.conversationRepository.saveCommentDraft({
+      mode: 'edit',
+      sessionId,
+      commentId,
+      expectedCommentsRevision: baseRev + 1,
+      body: 'Edited follow-up body',
+    })
+
+    const outcome = db.drizzle.transaction((tx) =>
+      db.conversationRepository.applyHunkRejectPostCommitInTx(tx, {
+        sessionId,
+        scopeKey: `baseline:${randomUUID()}`,
+        filePath: step1.filePath,
+        hunkKey: 'hunk-shift',
+        origLineCount: 0,
+        modStartLine: 2,
+        modLineCount: 2,
+        wholeFile: false,
+        preRejectLiveSha256: oldHash,
+        expectedCommentsRevision: baseRev + 2,
+        newLiveContent: newContent,
+        newLiveSha256: newHash,
+        discardCommentIds: [],
+        now: createdAt,
+      }),
+    )
+    expect(outcome.reanchoredCommentCount).toBe(1)
+    const row = db.drizzle
+      .select()
+      .from(anchoredComments)
+      .where(eq(anchoredComments.id, commentId))
+      .get()
+    expect(row?.body).toBe('Edited follow-up body')
+    const afterAnchor = fileCommentAnchorSchema.parse(JSON.parse(row!.anchorJson))
+    expect(afterAnchor.startLine).toBe(2)
+    expect(afterAnchor.trail).toEqual(resolvedStep)
+  })
 })

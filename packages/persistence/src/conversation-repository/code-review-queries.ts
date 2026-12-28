@@ -18,6 +18,9 @@ export abstract class ConversationReviewQueries extends ConversationContextReade
   hasSessionCodeTrail(sessionId: string, trailId: string, stepId?: string) {
     return trails.hasSessionCodeTrail(this.host, sessionId, trailId, stepId)
   }
+  resolveSessionCodeTrailAnchor(input: Parameters<typeof trails.resolveSessionCodeTrailAnchor>[1]) {
+    return trails.resolveSessionCodeTrailAnchor(this.host, input)
+  }
   readCodeTrail(input: Parameters<typeof trails.readCodeTrail>[1]) {
     return trails.readCodeTrail(this.host, input)
   }

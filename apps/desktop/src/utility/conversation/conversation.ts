@@ -207,7 +207,8 @@ export class Conversation {
     this.gate = new ConversationAdmissionGate(this.core)
     this.archiveAndQuit = new ArchiveAndQuitCoordinator(this.core)
     this.fork = new ForkCoordinator(this.core)
-    this.interactions = new InteractionAndTitleCoordinator(this.core)
+    this.codeReview = new CodeReviewCoordinator(this.core)
+    this.interactions = new InteractionAndTitleCoordinator(this.core, this.codeReview)
     this.skills = new SkillsCoordinator(this.core)
     this.recovery = new NativeRecoveryCoordinator(this.core)
     this.sendAndSteer = new SendAndSteerCoordinator(this.core)
@@ -215,7 +216,6 @@ export class Conversation {
     this.collaboration = new CollaborationAndHandoffCoordinator(this.core)
     this.delegations = new RoleDelegationCoordinator(this.core)
     this.sideChats = new SideChatCoordinator(this.core)
-    this.codeReview = new CodeReviewCoordinator(this.core)
 
     this.core.bindCoordinators({
       gate: this.gate,
@@ -740,8 +740,11 @@ export class Conversation {
     return this.recovery.resolveReturnedInput(input)
   }
 
-  saveCommentDraft(input: CommentDraftSaveInput): Promise<RpcResult<ConversationPatch>> {
-    return this.interactions.saveCommentDraft(input)
+  saveCommentDraft(
+    input: CommentDraftSaveInput,
+    options?: { readonly remoteRestricted?: boolean | undefined },
+  ): Promise<RpcResult<ConversationPatch>> {
+    return this.interactions.saveCommentDraft(input, options)
   }
 
   removeCommentDraft(input: CommentDraftRemoveInput): RpcResult<ConversationPatch> {

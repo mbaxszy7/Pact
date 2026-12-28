@@ -1,4 +1,4 @@
-import { AlertTriangle, MessageSquare, Trash2, X } from 'lucide-react'
+import { AlertTriangle, MessageSquare, Sparkles, Trash2, X } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 
 import type { AnchoredComment, WorkspaceHunkOverlapComment } from '@pact/contracts'
@@ -24,18 +24,53 @@ export function CodeReviewInlineCommentCard({
         : t('code_review.comment.line_label', { line: anchor.startLine })
       : ''
 
+  const trailStepMeta =
+    anchor.type === 'file' &&
+    anchor.trail?.stepNumber !== undefined &&
+    anchor.trail.totalSteps !== undefined &&
+    anchor.trail.stepTitle
+      ? {
+          stepNumber: anchor.trail.stepNumber,
+          totalSteps: anchor.trail.totalSteps,
+          stepTitle: anchor.trail.stepTitle,
+        }
+      : undefined
+
   return (
     <div
       data-pact-inline-comment-card={comment.id}
       className="pointer-events-auto my-1 w-fit max-w-[640px] min-w-[min(320px,100%)] rounded-xl border border-border-strong bg-surface-raised px-3 py-2 text-caption shadow-xs"
     >
-      <div className="mb-1 flex items-center gap-2">
-        <MessageSquare
-          aria-hidden="true"
-          className="size-3.5 shrink-0 text-focus"
-          strokeWidth={1.75}
-        />
-        <span className="font-mono text-[11px] font-medium text-secondary">{lineLabel}</span>
+      <div className="mb-1 flex flex-wrap items-center gap-2">
+        {trailStepMeta ? (
+          <>
+            <span
+              data-pact-inline-comment-trail-badge
+              className="inline-flex shrink-0 items-center gap-1 rounded-pill bg-accent-soft px-1.5 py-0.5 text-[10.5px] font-semibold text-focus"
+            >
+              <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.9} />
+              <span>
+                {t('code_trail.step_label', {
+                  current: trailStepMeta.stepNumber,
+                  total: trailStepMeta.totalSteps,
+                })}
+              </span>
+            </span>
+            <span className="max-w-[260px] truncate font-medium text-primary">
+              {trailStepMeta.stepTitle}
+            </span>
+            <span className="font-mono text-[11px] text-tertiary">{lineLabel}</span>
+          </>
+        ) : (
+          <>
+            <MessageSquare
+              aria-hidden="true"
+              className="size-3.5 shrink-0 text-focus"
+              strokeWidth={1.75}
+            />
+            <span className="font-mono text-[11px] font-medium text-secondary">{lineLabel}</span>
+          </>
+        )}
         {comment.status === 'draft' ? (
           <span className="rounded-pill bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-primary">
             {t('code_review.comment.draft_badge')}
@@ -61,9 +96,16 @@ export function CodeReviewInlineCommentCard({
   )
 }
 
+export interface InlineCommentTrailStepMeta {
+  readonly stepNumber: number
+  readonly totalSteps: number
+  readonly stepTitle: string
+}
+
 export function CodeReviewInlineCommentComposer({
   startLine,
   endLine,
+  trailStepMeta,
   value,
   openNonce,
   submitting,
@@ -74,6 +116,7 @@ export function CodeReviewInlineCommentComposer({
 }: {
   readonly startLine: number
   readonly endLine: number
+  readonly trailStepMeta?: InlineCommentTrailStepMeta | undefined
   readonly value: string
   readonly openNonce: number
   readonly submitting: boolean
@@ -110,11 +153,34 @@ export function CodeReviewInlineCommentComposer({
       className="pointer-events-auto my-1.5 w-full max-w-[580px] rounded-xl border border-focus/60 bg-surface-raised p-2.5 text-caption shadow-popover"
     >
       <div className="mb-1.5 flex items-center justify-between gap-2">
-        <span className="font-mono text-[11px] font-medium text-secondary">{lineLabel}</span>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {trailStepMeta ? (
+            <>
+              <span
+                data-pact-inline-composer-trail-badge
+                className="inline-flex shrink-0 items-center gap-1 rounded-pill bg-accent-soft px-1.5 py-0.5 text-[10.5px] font-semibold text-focus"
+              >
+                <Sparkles aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.9} />
+                <span>
+                  {t('code_trail.step_label', {
+                    current: trailStepMeta.stepNumber,
+                    total: trailStepMeta.totalSteps,
+                  })}
+                </span>
+              </span>
+              <span className="max-w-[280px] truncate text-[12px] font-semibold text-primary">
+                {trailStepMeta.stepTitle}
+              </span>
+              <span className="font-mono text-[11px] text-tertiary">{lineLabel}</span>
+            </>
+          ) : (
+            <span className="font-mono text-[11px] font-medium text-secondary">{lineLabel}</span>
+          )}
+        </div>
         <button
           type="button"
           aria-label={t('code_review.comment.cancel')}
-          className="grid size-5 cursor-pointer place-items-center rounded text-tertiary hover:bg-row-hover hover:text-primary"
+          className="grid size-5 shrink-0 cursor-pointer place-items-center rounded text-tertiary hover:bg-row-hover hover:text-primary"
           onClick={onCancel}
         >
           <X aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
@@ -125,7 +191,9 @@ export function CodeReviewInlineCommentComposer({
         rows={2}
         value={value}
         maxLength={4000}
-        placeholder={t('code_review.comment.placeholder')}
+        placeholder={
+          trailStepMeta ? t('code_trail.ask_placeholder') : t('code_review.comment.placeholder')
+        }
         data-pact-inline-comment-textarea
         className="w-full resize-none rounded-lg border border-border bg-surface px-2.5 py-1.5 text-[12.5px] text-primary outline-none focus:border-focus"
         onChange={(event) => onChange(event.target.value)}

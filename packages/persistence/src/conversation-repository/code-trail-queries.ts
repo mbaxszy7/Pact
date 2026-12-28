@@ -9,6 +9,7 @@ import {
   readCodeTrailResultSchema,
   type CodeTrail,
   type CodeTrailThreadItem,
+  type FileCommentAnchor,
   type ReadCodeTrailInput,
   type ReadCodeTrailResult,
 } from '@pact/contracts'
@@ -100,6 +101,38 @@ export function hasSessionCodeTrail(
 ) {
   const trail = findTrail(repo, { sessionId, trailId })
   return !!trail && (stepId === undefined || trail.steps.some((step) => step.stepId === stepId))
+}
+
+export function resolveSessionCodeTrailAnchor(
+  repo: ConversationRepositoryHost,
+  input: {
+    sessionId: string
+    filePath: string
+    trailId: string
+    stepId?: string | undefined
+    isPathVisible?: ((filePath: string) => boolean) | undefined
+  },
+): NonNullable<FileCommentAnchor['trail']> | undefined {
+  const { sessionId, trailId, stepId, isPathVisible } = input
+  const trail = findTrail(repo, { sessionId, trailId })
+  if (!trail || (isPathVisible && trail.steps.some((step) => !isPathVisible(step.filePath))))
+    return undefined
+  const snapshot = {
+    trailId: trail.trailId,
+    trailTitle: trail.title,
+    totalSteps: trail.steps.length,
+  }
+  if (stepId === undefined) return snapshot
+  const index = trail.steps.findIndex((step) => step.stepId === stepId)
+  const step = trail.steps[index]
+  if (!step || step.filePath !== input.filePath) return undefined
+  return {
+    ...snapshot,
+    stepId: step.stepId,
+    stepNumber: index + 1,
+    stepTitle: step.title,
+    stepBody: step.body,
+  }
 }
 
 function excerpt(text: string) {

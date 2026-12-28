@@ -27,13 +27,23 @@ import {
 } from '../../app/useCodeReviewWorkbench'
 import { useCodeTrail, type CodeTrailState } from '../../app/useCodeTrail'
 import { LocaleProvider } from '../../i18n/LocaleProvider'
+import { commentSourceLabel } from '../conversation/conversation-view-helpers'
+import { SentComments } from '../conversation/SentComments'
 import {
   CodeReviewEditorOverlay,
   computeCodeTrailOpticalScrollTop,
   type CodeReviewOverlayEditorLike,
 } from './CodeReviewEditorOverlay'
+import {
+  CodeReviewInlineCommentCard,
+  CodeReviewInlineCommentComposer,
+} from './CodeReviewInlineComments'
 import { CodeReviewWorkbench, type CodeReviewWorkbenchProps } from './CodeReviewWorkbench'
-import { CodeTrailCalloutCard, CodeTrailFloatingReturnPill } from './CodeTrailOverlayCards'
+import {
+  CodeTrailCalloutCard,
+  CodeTrailFloatingReturnPill,
+  CodeTrailMissingFileStage,
+} from './CodeTrailOverlayCards'
 import {
   useCodeReviewFileContent,
   useMonacoPlaceholderZones,
@@ -1045,5 +1055,224 @@ describe('useCodeTrail & Code Lens Trail UI (R08–R10)', () => {
     } finally {
       rafSpy.mockRestore()
     }
+  })
+
+  it('R05/R06/R07/R08: renders trail step badges on composer/draft/sent comments, clamps shortened-file + Ask, and renders CodeTrailMissingFileStage on deleted files', async () => {
+    const trail = makeTrail()
+    const step1 = trail.steps[0]!
+    const step2 = trail.steps[1]!
+    const stampedTrail = {
+      trailId: trail.trailId,
+      trailTitle: trail.title,
+      totalSteps: 2,
+      stepId: step2.stepId,
+      stepNumber: 2,
+      stepTitle: step2.title,
+      stepBody: step2.body,
+    }
+    const baseAnchor = {
+      type: 'file' as const,
+      path: step2.filePath,
+      contentHash: 'c'.repeat(64),
+      startLine: 10,
+      startColumn: 1,
+      endLine: 12,
+      endColumn: 5,
+      quote: 'const x = 1',
+    }
+
+    // 1. Composer shows trail step badge + step placeholder (zero prefill) when trailStepMeta is passed, and hides it for plain line comments.
+    const { container: composerContainer, rerender: rerenderComposer } = render(
+      <LocaleWrapper>
+        <CodeReviewInlineCommentComposer
+          startLine={10}
+          endLine={12}
+          trailStepMeta={{ stepNumber: 2, totalSteps: 2, stepTitle: step2.title }}
+          value=""
+          openNonce={1}
+          submitting={false}
+          onChange={vi.fn<(value: string) => void>()}
+          onSave={vi.fn<(body: string) => Promise<void>>(async () => undefined)}
+          onCancel={vi.fn<() => void>()}
+        />
+      </LocaleWrapper>,
+    )
+    expect(
+      composerContainer.querySelector('[data-pact-inline-composer-trail-badge]')?.textContent,
+    ).toContain('2/2')
+    const composerTextarea = composerContainer.querySelector<HTMLTextAreaElement>(
+      '[data-pact-inline-comment-textarea]',
+    )
+    expect(composerTextarea?.value).toBe('')
+    expect(composerTextarea?.placeholder).toMatch(/trail step/iu)
+
+    rerenderComposer(
+      <LocaleWrapper>
+        <CodeReviewInlineCommentComposer
+          startLine={10}
+          endLine={10}
+          value=""
+          openNonce={2}
+          submitting={false}
+          onChange={vi.fn<(value: string) => void>()}
+          onSave={vi.fn<(body: string) => Promise<void>>(async () => undefined)}
+          onCancel={vi.fn<() => void>()}
+        />
+      </LocaleWrapper>,
+    )
+    expect(composerContainer.querySelector('[data-pact-inline-composer-trail-badge]')).toBeNull()
+
+    // 2. Inline draft card, commentSourceLabel, and SentComments render Trail Step badge and fall back cleanly for legacy anchors.
+    const stampedComment = {
+      id: 'comment-1',
+      sessionId: 'session-1',
+      status: 'draft' as const,
+      draftRevision: 1,
+      position: 1,
+      body: 'Does this cover timeout?',
+      createdAt: '2026-12-28T00:00:00.000Z',
+      updatedAt: '2026-12-28T00:00:00.000Z',
+      anchor: { ...baseAnchor, trail: stampedTrail },
+    }
+    const { container: cardContainer } = render(
+      <LocaleWrapper>
+        <CodeReviewInlineCommentCard comment={stampedComment} />
+        <SentComments
+          comments={[{ ...stampedComment, status: 'sent', sentWithMessageId: 'msg-1' }]}
+          loading={false}
+          commentOnly={false}
+          onRetry={vi.fn<() => void>()}
+          onOpenComment={vi.fn<() => void>()}
+        />
+      </LocaleWrapper>,
+    )
+    expect(
+      cardContainer.querySelector('[data-pact-inline-comment-trail-badge]')?.textContent,
+    ).toContain('2/2')
+    expect(
+      cardContainer.querySelector('[data-pact-sent-comment-trail-badge]')?.textContent,
+    ).toContain(step2.title)
+    expect(commentSourceLabel({ ...baseAnchor, trail: stampedTrail })).toBe(
+      `Trail 2/2 · ${step2.title}`,
+    )
+    expect(
+      commentSourceLabel({
+        ...baseAnchor,
+        trail: { trailId: trail.trailId, trailTitle: trail.title, totalSteps: 2 },
+      }),
+    ).toBe(`Trail · ${trail.title}`)
+    expect(
+      commentSourceLabel({
+        ...baseAnchor,
+        trail: { trailId: trail.trailId, stepId: step2.stepId },
+      }),
+    ).toBe(step2.filePath)
+
+    // 3. CodeTrailMissingFileStage renders unavailable badge, disables + Ask, preserves historical Q&A, and wires Next/Prev/Retry.
+    const onNext = vi.fn<() => void>()
+    const onRetry = vi.fn<() => void>()
+    const { container: missingContainer } = render(
+      <LocaleWrapper>
+        <CodeTrailMissingFileStage
+          trail={trail}
+          step={step1}
+          stepIndex={0}
+          stepThreads={[makeThread()]}
+          hasOlderThreads={false}
+          message="Pact could not read this local file."
+          isError
+          onRetry={onRetry}
+          onSelectStep={vi.fn<(index: number) => void>()}
+          onPrevStep={vi.fn<() => void>()}
+          onNextStep={onNext}
+          onExitTrail={vi.fn<() => void>()}
+          onAskHere={vi.fn<() => void>()}
+        />
+      </LocaleWrapper>,
+    )
+    expect(
+      missingContainer.querySelector(`[data-pact-code-trail-missing-file-stage="${step1.stepId}"]`),
+    ).not.toBeNull()
+    expect(
+      missingContainer.querySelector('[data-pact-code-trail-unavailable-badge]'),
+    ).not.toBeNull()
+    expect(
+      missingContainer.querySelector<HTMLButtonElement>('[data-pact-code-trail-ask]')?.disabled,
+    ).toBe(true)
+    fireEvent.click(missingContainer.querySelector('[data-pact-code-trail-next]')!)
+    expect(onNext).toHaveBeenCalledTimes(1)
+    fireEvent.click(missingContainer.querySelector('[data-pact-cr-file-retry]')!)
+    expect(onRetry).toHaveBeenCalledTimes(1)
+
+    // 4. R07 integration inside CodeReviewWorkbench: when active step's file read fails (deleted file),
+    // CodeTrailMissingFileStage renders and suppresses duplicate floating return pill.
+    vi.stubGlobal('pact', {
+      readProjectFile: vi.fn<NonNullable<DesktopBridge['readProjectFile']>>(async () => ({
+        ok: false as const,
+        error: { code: 'NOT_FOUND', message: 'Pact could not read this local file.' },
+      })),
+      listProjectDirectory: vi.fn<NonNullable<DesktopBridge['listProjectDirectory']>>(async () => ({
+        ok: true as const,
+        value: {
+          sessionId: 'session-1',
+          scopeRootLabel: 'repo',
+          relativePath: '',
+          entries: [],
+          nextCursor: null,
+          truncated: false,
+        },
+      })),
+    })
+    const wbNextStep = vi.fn<CodeTrailState['nextStep']>()
+    const trailState: CodeTrailState = {
+      activeTrail: trail,
+      activeRunId: 'run-1',
+      activeStepIndex: 0,
+      activeStep: step1,
+      threads: [makeThread()],
+      hasOlderThreads: false,
+      loading: false,
+      error: undefined,
+      lastStepByTrailId: new Map([[trail.trailId, 0]]),
+      openTrail: vi.fn<CodeTrailState['openTrail']>(async () => trail),
+      selectStep: vi.fn<CodeTrailState['selectStep']>(),
+      prevStep: vi.fn<CodeTrailState['prevStep']>(),
+      nextStep: wbNextStep,
+      exitTrail: vi.fn<CodeTrailState['exitTrail']>(),
+      refreshThreads: vi.fn<CodeTrailState['refreshThreads']>(async () => undefined),
+    }
+    const { container: wbContainer } = render(
+      <WorkspaceHostKeyProvider hostKey="local">
+        <LocaleWrapper>
+          <CodeReviewWorkbench
+            sessionId="session-1"
+            projectId="project-1"
+            projectKind="directory"
+            projectName="sync-core"
+            sessionTitle="Missing File Trail Session"
+            platform="darwin"
+            workbench={makeWorkbenchStub({ activePath: step1.filePath })}
+            codeTrail={trailState}
+            draftComments={[]}
+            recoveryBlocked={false}
+            nativeInputBlocked={false}
+            onCreateFileComment={vi.fn<CodeReviewWorkbenchProps['onCreateFileComment']>(
+              async () => true,
+            )}
+            onRemoveCommentDraft={vi.fn<CodeReviewWorkbenchProps['onRemoveCommentDraft']>()}
+            onNotice={vi.fn<CodeReviewWorkbenchProps['onNotice']>()}
+            onToast={vi.fn<CodeReviewWorkbenchProps['onToast']>()}
+          />
+        </LocaleWrapper>
+      </WorkspaceHostKeyProvider>,
+    )
+    await waitFor(() => {
+      expect(
+        wbContainer.querySelector(`[data-pact-code-trail-missing-file-stage="${step1.stepId}"]`),
+      ).not.toBeNull()
+    })
+    expect(wbContainer.querySelector('[data-pact-code-trail-return-pill]')).toBeNull()
+    fireEvent.click(wbContainer.querySelector('[data-pact-code-trail-next]')!)
+    expect(wbNextStep).toHaveBeenCalledTimes(1)
   })
 })
