@@ -1,5 +1,5 @@
 import { ChevronDown, Code2, FileDiff, History, RotateCcw } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 
 import type { WorkspaceChangeSet, WorkspaceFileChange } from '@pact/contracts'
 
@@ -53,11 +53,64 @@ function splitFilePath(path: string): { name: string; directory: string } {
   }
 }
 
+function DisabledHintWrapper({
+  disabled,
+  reason,
+  ariaLabel,
+  className,
+  children,
+}: {
+  disabled: boolean
+  reason?: string | undefined
+  ariaLabel: string
+  className?: string | undefined
+  children: ReactNode
+}): React.JSX.Element {
+  const tooltipId = useId()
+  const [dismissed, setDismissed] = useState(false)
+  const showHint = disabled && Boolean(reason)
+  if (!showHint) {
+    return <span className={className ?? 'inline-flex'}>{children}</span>
+  }
+  return (
+    // oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- Disabled buttons with pointer-events-none need a focusable hover wrapper for tooltips.
+    <span
+      className={`group/hint relative inline-flex rounded-lg focus-visible:outline-2 focus-visible:outline-focus ${className ?? ''}`}
+      tabIndex={showHint ? 0 : undefined}
+      role={showHint ? 'group' : undefined}
+      aria-label={showHint ? ariaLabel : undefined}
+      aria-describedby={showHint && !dismissed ? tooltipId : undefined}
+      onMouseEnter={() => setDismissed(false)}
+      onFocus={() => setDismissed(false)}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && showHint && !dismissed) {
+          setDismissed(true)
+          event.stopPropagation()
+        }
+      }}
+    >
+      {children}
+      {showHint && !dismissed ? (
+        <span
+          id={tooltipId}
+          role="tooltip"
+          className="invisible absolute right-0 bottom-full z-30 w-56 max-w-[calc(100vw-2rem)] pb-2 opacity-0 transition-opacity duration-150 group-hover/hint:visible group-hover/hint:opacity-100 group-focus-within/hint:visible group-focus-within/hint:opacity-100 motion-reduce:transition-none"
+        >
+          <span className="block rounded-lg border border-border bg-surface-raised px-3 py-2 text-left text-caption font-normal leading-relaxed text-primary shadow-popover">
+            {reason}
+          </span>
+        </span>
+      ) : null}
+    </span>
+  )
+}
+
 export function WorkspaceChangesCard({
   changeSet,
   list,
   undoing,
   disabled,
+  workspaceMutationBlocked = false,
   isEarlierWorkspace = false,
   activeFilePath,
   undoingPath,
@@ -73,6 +126,7 @@ export function WorkspaceChangesCard({
   list?: WorkspaceChangesList | undefined
   undoing: boolean
   disabled: boolean
+  workspaceMutationBlocked?: boolean | undefined
   isEarlierWorkspace?: boolean | undefined
   activeFilePath?: string | undefined
   undoingPath?: string | undefined
@@ -87,41 +141,99 @@ export function WorkspaceChangesCard({
   const { t } = useI18n()
   const codeReviewEntry = useCodeReviewEntry()
   const undoableCount = changeSet.undoableFileCount
+  const hasRoundWideBlock = Boolean(
+    changeSet.undoUnavailableCode || changeSet.undoUnavailableReason,
+  )
+  const hasRoundWideMixedBlock =
+    changeSet.undoUnavailableCode === 'concurrent_write_overlap' ||
+    changeSet.undoUnavailableCode === 'inherited_history' ||
+    changeSet.undoUnavailableCode === 'earlier_workspace' ||
+    changeSet.undoUnavailableCode === 'file_limit_exceeded' ||
+    changeSet.undoUnavailableCode === 'recording_interrupted' ||
+    changeSet.undoUnavailableCode === 'snapshot_aged_out'
   const canAttemptRoundUndoState =
     !isEarlierWorkspace &&
     changeSet.state === 'ready' &&
-    !changeSet.undoUnavailableReason &&
+    !hasRoundWideBlock &&
     (undoableCount ?? changeSet.fileCount) > 0
   const canAttemptPerFileUndoState =
     !isEarlierWorkspace &&
     ((changeSet.state === 'ready' &&
-      !changeSet.undoUnavailableReason &&
+      !hasRoundWideBlock &&
       (undoableCount ?? changeSet.fileCount) > 0) ||
-      (changeSet.state === 'mixed' && (undoableCount ?? 0) > 0))
+      (changeSet.state === 'mixed' && !hasRoundWideMixedBlock && (undoableCount ?? 0) > 0))
   const partialUndoable =
     canAttemptRoundUndoState && undoableCount !== undefined && undoableCount < changeSet.fileCount
   const unavailable = !canAttemptRoundUndoState
-  const reason = changeSet.undoUnavailableReason
-  const shortReason = isEarlierWorkspace
-    ? t('conversation.changes_card.earlier_workspace_readonly')
-    : reason?.startsWith('The Agent did not provide complete original and final file versions.')
-      ? t('conversation.changes_card.versions_missing')
-      : reason?.split(/(?<=[.!?])\s/u)[0]?.trim()
+  const localizedUnavailableReason = (() => {
+    if (isEarlierWorkspace || changeSet.undoUnavailableCode === 'earlier_workspace') {
+      return t('conversation.changes_card.earlier_workspace_readonly')
+    }
+    switch (changeSet.undoUnavailableCode) {
+      case 'concurrent_write_overlap':
+        return t('conversation.changes_card.undo_concurrent_overlap')
+      case 'inherited_history':
+        return t('conversation.changes_card.undo_inherited_history')
+      case 'file_limit_exceeded':
+        return t('conversation.changes_card.undo_file_limit')
+      case 'recording_interrupted':
+        return t('conversation.changes_card.undo_recording_interrupted')
+      case 'snapshot_aged_out':
+        return t('conversation.changes_card.undo_snapshot_aged_out')
+      case 'snapshot_unavailable': {
+        const reason = changeSet.undoUnavailableReason
+        if (
+          reason?.startsWith('The Agent did not provide complete original and final file versions.')
+        ) {
+          return t('conversation.changes_card.versions_missing')
+        }
+        return (
+          reason?.split(/(?<=[.!?])\s/u)[0]?.trim() ||
+          t('conversation.changes_card.undo_unavailable_desc')
+        )
+      }
+      default: {
+        const reason = changeSet.undoUnavailableReason
+        if (!reason) return undefined
+        if (
+          reason.startsWith('The Agent did not provide complete original and final file versions.')
+        ) {
+          return t('conversation.changes_card.versions_missing')
+        }
+        if (reason.startsWith('Another Session or Run overlapped')) {
+          return t('conversation.changes_card.undo_concurrent_overlap')
+        }
+        if (reason === 'Inherited history is read-only.') {
+          return t('conversation.changes_card.undo_inherited_history')
+        }
+        if (reason === 'Changes from an earlier workspace are read-only.') {
+          return t('conversation.changes_card.earlier_workspace_readonly')
+        }
+        return (
+          reason.split(/(?<=[.!?])\s/u)[0]?.trim() ||
+          t('conversation.changes_card.undo_unavailable_desc')
+        )
+      }
+    }
+  })()
   const undoTooltipId = useId()
   const [undoTooltipDismissed, setUndoTooltipDismissed] = useState(false)
-  const undoDisabled = unavailable || disabled || undoing
+  const mutationBusy = disabled || workspaceMutationBlocked
+  const undoDisabled = unavailable || mutationBusy || undoing
   const undoReason = undoing
     ? t('conversation.changes_card.undo_in_progress')
     : changeSet.state === 'undone'
       ? t('conversation.changes_card.already_undone')
       : changeSet.state === 'recording'
         ? t('conversation.changes_card.waiting_finish')
-        : shortReason ||
-          (changeSet.state === 'recovery_required'
-            ? t('conversation.changes_card.recover_first')
-            : disabled && canAttemptRoundUndoState
-              ? t('conversation.changes_card.wait_current_op')
-              : t('conversation.changes_card.undo_unavailable_desc'))
+        : changeSet.state === 'recovery_required'
+          ? t('conversation.changes_card.recover_first')
+          : localizedUnavailableReason ||
+            (workspaceMutationBlocked && canAttemptRoundUndoState
+              ? t('conversation.changes_card.undo_workspace_busy')
+              : disabled && canAttemptRoundUndoState
+                ? t('conversation.changes_card.wait_current_op')
+                : t('conversation.changes_card.undo_unavailable_desc'))
   const undoLabel = undoing
     ? t('conversation.changes_card.undoing')
     : partialUndoable
@@ -211,16 +323,30 @@ export function WorkspaceChangesCard({
             ) : null}
           </span>
           {showRestore && changeSet.postCheckpointId && onRestore ? (
-            <button
-              className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-2.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:pointer-events-none disabled:cursor-default disabled:opacity-50"
-              type="button"
-              disabled={disabled || undoing}
-              title={t('conversation.changes_card.restore_title')}
-              onClick={() => onRestore(changeSet.postCheckpointId!)}
+            <DisabledHintWrapper
+              disabled={mutationBusy || undoing}
+              reason={
+                workspaceMutationBlocked
+                  ? t('conversation.changes_card.undo_workspace_busy')
+                  : undefined
+              }
+              ariaLabel={t('conversation.changes_card.restore')}
             >
-              <History aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-              <span>{t('conversation.changes_card.restore')}</span>
-            </button>
+              <button
+                className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface-raised px-2.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:pointer-events-none disabled:cursor-default disabled:opacity-50"
+                type="button"
+                disabled={mutationBusy || undoing}
+                title={
+                  workspaceMutationBlocked
+                    ? undefined
+                    : t('conversation.changes_card.restore_title')
+                }
+                onClick={() => onRestore(changeSet.postCheckpointId!)}
+              >
+                <History aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                <span>{t('conversation.changes_card.restore')}</span>
+              </button>
+            </DisabledHintWrapper>
           ) : null}
           <button
             className="pact-pressable h-7 cursor-pointer rounded-lg border border-border bg-surface-raised px-2.5 font-medium text-primary hover:bg-row-hover focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
@@ -333,31 +459,48 @@ export function WorkspaceChangesCard({
                   ) : null}
                 </button>
                 {canUndoThisFile && onUndoFile ? (
-                  <button
-                    className={`pact-pressable mr-1.5 inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-secondary transition-opacity duration-150 hover:bg-surface-raised hover:text-primary focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-45 ${
+                  <DisabledHintWrapper
+                    disabled={mutationBusy || undoing || isUndoingThisFile}
+                    reason={
+                      workspaceMutationBlocked
+                        ? t('conversation.changes_card.undo_workspace_busy')
+                        : undefined
+                    }
+                    ariaLabel={t('conversation.changes_card.undo_file_aria', { path: file.path })}
+                    className={`mr-1.5 shrink-0 transition-opacity duration-150 ${
                       isUndoingThisFile
                         ? 'opacity-100'
                         : 'opacity-0 group-focus-within/file:opacity-100 group-hover/file:opacity-100'
                     }`}
-                    type="button"
-                    disabled={disabled || undoing || isUndoingThisFile}
-                    aria-label={t('conversation.changes_card.undo_file_aria', { path: file.path })}
-                    title={t('conversation.changes_card.undo_file_aria', { path: file.path })}
-                    onClick={() => {
-                      void onUndoFile(changeSet.id, file.path)
-                    }}
                   >
-                    {isUndoingThisFile ? (
-                      <span className="primary-action-spinner" aria-hidden="true" />
-                    ) : (
-                      <RotateCcw aria-hidden="true" className="size-3" strokeWidth={1.75} />
-                    )}
-                    <span>
-                      {isUndoingThisFile
-                        ? t('conversation.changes_card.undoing')
-                        : t('common.undo')}
-                    </span>
-                  </button>
+                    <button
+                      className="pact-pressable inline-flex h-6 cursor-pointer items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-secondary hover:bg-surface-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-focus disabled:pointer-events-none disabled:opacity-45"
+                      type="button"
+                      disabled={mutationBusy || undoing || isUndoingThisFile}
+                      aria-label={t('conversation.changes_card.undo_file_aria', {
+                        path: file.path,
+                      })}
+                      title={
+                        workspaceMutationBlocked
+                          ? undefined
+                          : t('conversation.changes_card.undo_file_aria', { path: file.path })
+                      }
+                      onClick={() => {
+                        void onUndoFile(changeSet.id, file.path)
+                      }}
+                    >
+                      {isUndoingThisFile ? (
+                        <span className="primary-action-spinner" aria-hidden="true" />
+                      ) : (
+                        <RotateCcw aria-hidden="true" className="size-3" strokeWidth={1.75} />
+                      )}
+                      <span>
+                        {isUndoingThisFile
+                          ? t('conversation.changes_card.undoing')
+                          : t('common.undo')}
+                      </span>
+                    </button>
+                  </DisabledHintWrapper>
                 ) : null}
               </li>
             )

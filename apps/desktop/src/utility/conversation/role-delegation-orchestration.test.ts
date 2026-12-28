@@ -1159,23 +1159,23 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           roles: [defaultBuiltInAdvisorRole('claude'), makeWriteFrontendRole()],
         },
       )
-      const writer = Promise.withResolvers<void>(),
-        lead = Promise.withResolvers<void>()
-      harness.queue.push(
-        { hold: writer.promise },
-        { hold: lead.promise, answer: 'Status' },
-        { answer: 'Updated' },
+      const lead = Promise.withResolvers<void>()
+      harness.queue.push({ hold: lead.promise, answer: 'Status' }, { answer: 'Updated' })
+      const heldLease = repo.writes.acquire(
+        { ...workspaceIdentity(f.directory), sessionId: second, recording: false },
+        overlaps,
+        5,
+        () => false,
       )
+      if (heldLease.kind !== 'acquired') throw Error('Expected session lease')
       try {
-        await f.flow.send(f.makeSendInput('Working'))
-        await vi.waitFor(() => expect(harness.runs.length).toBe(1), { timeout: 10_000 })
         await f.flow.send(f.makeSendInput('Progress', second))
-        await vi.waitFor(() => expect(harness.runs.length).toBe(2), { timeout: 10_000 })
+        await vi.waitFor(() => expect(harness.runs.length).toBe(1), { timeout: 10_000 })
         expect(await f.flow.send(f.makeSendInput('@frontend Update', second))).toMatchObject({
           ok: true,
         })
         const queued = repo.readReceivedInput(second)!
-        expect(queued.anchorRunId).toBe(harness.runs[1]!.runId)
+        expect(queued.anchorRunId).toBe(harness.runs[0]!.runId)
         expect(queued.metadata.writeLeaseWait).toBeDefined()
         const prepare = vi.spyOn(core, 'prepareSession')
         lead.resolve()
@@ -1194,7 +1194,8 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
             )
             return value
           })
-        writer.resolve()
+        repo.writes.abandonPreparation(heldLease.token)
+        core.writes.wake(second)
         await vi.waitFor(
           () =>
             expect(repo.queueState(second).input?.state ?? 'sent').toBe(
@@ -1206,7 +1207,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         expect(repo.read(second).runs).toHaveLength(mode === 'edit' ? 1 : 2)
         expect(repo.writes.owners()).toHaveLength(0)
       } finally {
-        writer.resolve()
+        repo.writes.abandonPreparation(heldLease.token)
         lead.resolve()
       }
     },
@@ -1281,9 +1282,18 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
             tokens.push(result.token)
           }
         } else {
-          harness.queue.push({ hold: hold.promise })
-          await f.flow.send(f.makeSendInput('Working'))
-          await vi.waitUntil(() => harness.runs.length === 1, { timeout: 10_000 })
+          const held = repo.writes.acquire(
+            {
+              ...workspaceIdentity(f.directory),
+              recording: false,
+              sessionId: second,
+            },
+            overlaps,
+            5,
+            () => false,
+          )
+          if (held.kind !== 'acquired') throw Error('Expected session lease')
+          tokens.push(held.token)
         }
         if (kind === 'race') vi.spyOn(core.writes, 'directBlocked').mockReturnValueOnce(false)
         const send = () =>
@@ -1333,18 +1343,21 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
     const offline = join(f.directory + '-offline', 'sub')
     const id = randomUUID()
+    const externalSessionId = randomUUID()
     const store = f.db.conversationRepository.writes
     f.db.drizzle
       .run(sql`INSERT INTO workspace_write_leases(token,session_id,checkout_id,canonical_root,run_id,recording,created_at)
-      VALUES(${'legacy:' + id},${f.sessionId},${'legacy:' + id},${offline},${id},0,'2026-12-01')`)
+      VALUES(${'legacy:' + id},${externalSessionId},${'legacy:' + id},${offline},${id},0,'2026-12-01')`)
     store.recover(workspaceIdentity, new Set([id]), undefined, overlaps)
-    expect(core.writes.directBlocked(f.sessionId)).toBe(false)
+    expect(core.writes.checkoutWriterActive(f.sessionId)).toBe(false)
+    expect(core.writes.sessionWriteBlocked(f.sessionId)).toBe(false)
     expect(store.owners(join(offline, 'nested'))).toHaveLength(1)
     expect(store.owner(id)?.checkoutId).toBe('legacy:' + id)
     await mkdir(f.directory + '-offline')
     cleanups.push(() => rm(f.directory + '-offline', { recursive: true, force: true }))
     await symlink(f.directory, offline, 'dir')
-    expect(core.writes.directBlocked(f.sessionId)).toBe(true)
+    expect(core.writes.checkoutWriterActive(f.sessionId)).toBe(true)
+    expect(core.writes.workspaceMutationBlocked(f.sessionId)).toBe(true)
     expect(store.owner(id)?.checkoutId).toBe(workspaceIdentity(f.directory).checkoutId)
   })
   it('normalizes multiple legacy fences and excludes sibling checkout operations both ways', async () => {
@@ -1364,14 +1377,23 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const identity = workspaceIdentity(b)
     const store = f.db.conversationRepository.writes
     expect(store.owners(b, identity.checkoutId).map((o) => o.canonicalRoot)).toEqual([a, a])
+    // Same Session is occupied by its own legacy fences; another Session can still acquire concurrently.
     expect(
       store.acquire(
-        { ...identity, sessionId: randomUUID(), recording: true },
+        { ...identity, sessionId: f.sessionId, recording: true },
         overlaps,
         5,
         () => false,
       ).kind,
     ).toBe('occupied')
+    const concurrentOther = store.acquire(
+      { ...identity, sessionId: randomUUID(), recording: true },
+      overlaps,
+      5,
+      () => false,
+    )
+    expect(concurrentOther.kind).toBe('acquired')
+    if (concurrentOther.kind === 'acquired') store.abandonPreparation(concurrentOther.token)
     expect(core.gate.workspaceRootHasNativeWork(f.projectId, b)).toBe(true)
     f.db.drizzle.run(sql`DELETE FROM workspace_write_leases`)
     const ops: Set<unknown> = Reflect.get(f.recorder!, 'activeWriteOps')
@@ -1841,26 +1863,26 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     expect(workspaceIdentity(nested)).toEqual(workspaceIdentity(alias))
     expect(overlaps(root, workspaceIdentity(alias))).toBe(true)
     const store = f.db.conversationRepository.writes
-    const reserve = (workspace: typeof root) =>
-      store.acquire(
-        { ...workspace, sessionId: f.sessionId, recording: true },
-        overlaps,
-        5,
-        () => false,
-      )
-    const first = reserve(root)
+    const reserve = (workspace: typeof root, sessionId = f.sessionId) =>
+      store.acquire({ ...workspace, sessionId, recording: true }, overlaps, 5, () => false)
+    const first = reserve(root, f.sessionId)
     if (first.kind !== 'acquired') throw Error('Expected a free checkout')
-    expect(reserve(workspaceIdentity(nested)).kind).toBe('occupied')
+    // Same Session cannot hold two active leases, even across nested directories.
+    expect(reserve(workspaceIdentity(nested), f.sessionId).kind).toBe('occupied')
+    // Distinct Sessions can hold concurrent recording leases up to the global 5-slot cap.
     for (let i = 1; i < 5; i++)
       expect(
-        reserve({ ...root, canonicalRoot: f.directory + '-' + i, checkoutId: String(i) }).kind,
+        reserve(
+          { ...root, canonicalRoot: f.directory + '-' + i, checkoutId: String(i) },
+          randomUUID(),
+        ).kind,
       ).toBe('acquired')
-    expect(reserve({ ...root, canonicalRoot: f.directory + '-6', checkoutId: 'six' }).kind).toBe(
-      'recording_capacity',
-    )
+    expect(
+      reserve({ ...root, canonicalRoot: f.directory + '-6', checkoutId: 'six' }, randomUUID()).kind,
+    ).toBe('recording_capacity')
     expect(store.owners()).toHaveLength(5)
     store.abandonPreparation(first.token)
-    expect(reserve(root).kind).toBe('acquired')
+    expect(reserve(root, f.sessionId).kind).toBe('acquired')
   })
 
   it('refuses a sixth independent recorder without silently narrowing a free Lead or consuming its draft', async () => {
@@ -2020,9 +2042,12 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
   )
 
   it.each(['cancel', 'release'])(
-    'M4 waits behind a cross-session writer without a Run or prep slot then handles %s',
+    'M4 waits behind a same-session writer without a Run or prep slot then handles %s while allowing cross-session concurrent writes',
     async (action) => {
-      const f = await createDelegationFixture({ extraRoles: [makeWriteFrontendRole()] })
+      const f = await createDelegationFixture({
+        leadAgent: 'claude',
+        extraRoles: [makeWriteFrontendRole()],
+      })
       const repo = f.db.conversationRepository,
         other = randomUUID()
       f.db.sessionRepository.create(
@@ -2032,14 +2057,32 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           roles: [defaultBuiltInAdvisorRole('claude')],
         },
       )
-      const hold = Promise.withResolvers<void>()
+      const holdOther = Promise.withResolvers<void>()
+      let releaseBg: (() => void) | undefined
       harness.queue.push(
-        { hold: hold.promise },
+        {
+          deferNativeEffects: (done) => {
+            releaseBg = done
+          },
+        },
+        { hold: holdOther.promise },
         { delegate: { roleSlug: 'frontend', goal: 'Edit', doneCriteria: 'Done' } },
       )
       try {
-        expect(await f.flow.send(f.makeSendInput('Edit', other))).toMatchObject({ ok: true })
-        await vi.waitFor(() => expect(harness.runs).toHaveLength(1), { timeout: 10_000 })
+        // Session A starts a background writer holding Session A's lease.
+        expect(await f.flow.send(f.makeSendInput('Hold session lease'))).toMatchObject({ ok: true })
+        await vi.waitFor(() => expect(releaseBg).toBeDefined(), { timeout: 10_000 })
+        await f.waitForIdle()
+        // Cross-session Session B on the exact same checkout acquires its own write lease concurrently!
+        expect(await f.flow.send(f.makeSendInput('Edit concurrently', other))).toMatchObject({
+          ok: true,
+        })
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(2), { timeout: 10_000 })
+        expect(harness.runs[1]?.turnWriteAccess).toBe('write')
+        expect(repo.read(other).writerActiveReadOnly).toBe(true)
+        expect(repo.writes.owners()).toHaveLength(2)
+
+        // Within Session A, delegating @frontend waits for Session A's own lease without taking a prep slot.
         expect(await f.flow.send(f.makeSendInput('Ask frontend to edit'))).toMatchObject({
           ok: true,
         })
@@ -2050,6 +2093,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         const page = await f.flow.load({ scope: 'messages', sessionId: f.sessionId })
         if (!page.ok || page.value.scope !== 'messages') throw Error('Expected a message page')
         expect(page.value.header.writerActiveReadOnly).toBe(true)
+        expect(page.value.header.workspaceMutationBlocked).toBe(true)
         expect(page.value.header.delegations).toContainEqual(
           expect.objectContaining({
             id: task()!.id,
@@ -2059,7 +2103,6 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
         )
         const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
         expect(core.delegations.activePreparationCount()).toBe(0)
-        expect(repo.writes.owners()).toHaveLength(1)
         if (action === 'cancel') {
           const result = await f.flow.respondRoleDelegation({
             sessionId: f.sessionId,
@@ -2068,16 +2111,20 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           })
           if (!result.ok) throw Error(result.error.message)
         }
-        hold.resolve()
+        // Release ONLY Session A's own lease while Session B is STILL writing -> Session A's @frontend promotes!
+        releaseBg?.()
+        releaseBg = undefined
         await vi.waitFor(
           () =>
             expect(task()?.status).toBe(action === 'cancel' ? 'cancelled' : 'awaiting_approval'),
-          { timeout: 3000 },
+          { timeout: 5000 },
         )
         expect(task()?.waitingForWriteLease).toBeUndefined()
-        expect(harness.runs).toHaveLength(2)
+        expect(harness.runs).toHaveLength(3)
+        holdOther.resolve()
       } finally {
-        hold.resolve()
+        releaseBg?.()
+        holdOther.resolve()
       }
       await f.waitForIdle()
     },
@@ -2480,7 +2527,7 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       await f.waitForIdle()
       expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
       expect(repo.writes.owner(id)).toBeUndefined()
-      expect(core.writes.occupied(f.sessionId)).toBe(false)
+      expect(core.writes.sessionWriteBlocked(f.sessionId)).toBe(false)
       expect(repo.bindingWriteGate(f.sessionId, LEAD_ROLE_ID).kind).toBe('unconfirmed')
       expect(core.gate.workspaceRootHasNativeWork(f.projectId, f.directory)).toBe(true)
       core.writes.recover()
@@ -2490,8 +2537,18 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     }
   }, 25_000)
 
-  it('keeps an unknown writer exclusive until adapter close and recording finish, then wakes a queued writer', async () => {
-    const f = await createDelegationFixture({ recorder: true, gitRepo: true })
+  it('keeps an unknown writer exclusive within its Session until adapter close and recording finish, then wakes a queued same-session writer', async () => {
+    const backendRole = {
+      ...makeWriteFrontendRole(),
+      id: randomUUID(),
+      slug: 'backend',
+      displayName: 'Backend',
+    }
+    const f = await createDelegationFixture({
+      recorder: true,
+      gitRepo: true,
+      extraRoles: [makeWriteFrontendRole(), backendRole],
+    })
     const core: ConversationRuntimeCore = Reflect.get(f.flow, 'core')
     const repo = f.db.conversationRepository
     const other = randomUUID()
@@ -2505,13 +2562,12 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
     const hold = Promise.withResolvers<void>(),
       exit = Promise.withResolvers<void>(),
       finish = Promise.withResolvers<void>()
-    harness.queue.push(
-      { hold: hold.promise },
-      { answer: 'Read-only coordination' },
-      { answer: 'Edit' },
-    )
+    harness.queue.push({ hold: hold.promise }, { answer: 'Other edit' }, { answer: 'Edit' })
     try {
-      expect(await f.flow.send(f.makeSendInput('Write'))).toMatchObject({ ok: true })
+      // Direct @frontend writer starts, then stops with unknown effects while @backend binding stays ready.
+      expect(await f.flow.send(f.makeSendInput('@frontend Write', f.sessionId))).toMatchObject({
+        ok: true,
+      })
       await vi.waitFor(() => expect(harness.runs).toHaveLength(1), { timeout: 10_000 })
       const id = harness.runs[0]!.runId
       const adapter = core.nativeObservations.get(id)!.adapter
@@ -2530,26 +2586,56 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       await vi.waitFor(() => expect(physical).toHaveBeenCalled(), { timeout: 10_000 })
       expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
       expect(finalized).not.toHaveBeenCalled()
-      expect(core.writes.occupied(other)).toBe(true)
-      expect(await f.flow.send(f.makeSendInput('Status', other))).toMatchObject({ ok: true })
+      // Same session stays blocked until adapter close and recording finish; another session stays writable while seeing checkout mutation busy.
+      expect(core.writes.sessionWriteBlocked(f.sessionId)).toBe(true)
+      expect(core.writes.sessionWriteBlocked(other)).toBe(false)
+      expect(core.writes.checkoutWriterActive(other)).toBe(true)
+      expect(core.writes.workspaceMutationBlocked(other)).toBe(true)
+      expect(await f.flow.send(f.makeSendInput('Concurrent edit', other))).toMatchObject({
+        ok: true,
+      })
       await vi.waitFor(() => expect(harness.runs).toHaveLength(2), { timeout: 10_000 })
-      expect(harness.runs[1]?.strictFrozenReadOnly).toBe(false)
+      expect(harness.runs[1]?.turnWriteAccess).toBe('write')
       await vi.waitFor(() => expect(core.activeExecutions.hasAnyExecution(other)).toBe(false), {
         timeout: 10_000,
       })
-      expect(await f.flow.send(f.makeSendInput('@frontend Edit', other))).toMatchObject({
-        ok: true,
-      })
-      expect(repo.queueState(other).input?.waitingForWriteLease).toBe(true)
-      exit.resolve()
-      await vi.waitFor(() => expect(finalized).toHaveBeenCalled(), { timeout: 10_000 })
-      expect(core.writes.occupied(other)).toBe(true)
-      expect(harness.runs).toHaveLength(2)
-      finish.resolve()
-      await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 5000 })
-      expect(harness.runs[2]).toMatchObject({ roleSlug: 'frontend', turnWriteAccess: 'write' })
-      expect(repo.writes.owner(id)).toBeUndefined()
-      expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
+      // Same-session lease stays pinned through both physical exit and recording finish;
+      // filling the other 4 Git recording slots proves the 5th slot stays pinned by this unknown writer until finish resolves!
+      const fillerTokens: string[] = []
+      for (let i = 0; i < 4; i++) {
+        const claim = repo.writes.acquire(
+          {
+            checkoutId: `filler-${i}`,
+            canonicalRoot: `${f.directory}-filler-${i}`,
+            gitCommonDir: null,
+            sessionId: randomUUID(),
+            recording: true,
+          },
+          overlaps,
+          5,
+          () => false,
+        )
+        if (claim.kind !== 'acquired') throw Error('Expected filler recording slot')
+        fillerTokens.push(claim.token)
+      }
+      try {
+        expect(await f.flow.send(f.makeSendInput('@frontend Edit', other))).toMatchObject({
+          ok: true,
+        })
+        expect(repo.queueState(other).input?.state).toBe('queued')
+        expect(repo.queueState(other).input?.waitingForWriteLease).toBe(true)
+        exit.resolve()
+        await vi.waitFor(() => expect(finalized).toHaveBeenCalled(), { timeout: 10_000 })
+        expect(core.writes.sessionWriteBlocked(f.sessionId)).toBe(true)
+        expect(harness.runs).toHaveLength(2)
+        finish.resolve()
+        await vi.waitFor(() => expect(harness.runs).toHaveLength(3), { timeout: 5000 })
+        expect(harness.runs[2]).toMatchObject({ roleSlug: 'frontend', turnWriteAccess: 'write' })
+        expect(repo.writes.owner(id)).toBeUndefined()
+        expect(repo.findRun(id)?.nativeEffectsState).toBe('unknown')
+      } finally {
+        for (const token of fillerTokens) repo.writes.abandonPreparation(token)
+      }
     } finally {
       hold.resolve()
       exit.resolve()
@@ -2671,19 +2757,20 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
           partialModifiedPaths: ['README.md'],
         })
         expect(
-          repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId)?.paths,
+          repo.writes.previousPartial(f.sessionId, workspaceIdentity(f.directory).checkoutId)
+            ?.paths,
         ).toContain('README.md')
         f.db.drizzle.run(
           sql`UPDATE workspace_file_changes SET undone=1 WHERE change_set_id=${writerId}`,
         )
         expect(
-          repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId),
+          repo.writes.previousPartial(f.sessionId, workspaceIdentity(f.directory).checkoutId),
         ).toBeUndefined()
         f.db.drizzle.run(
           sql`UPDATE workspace_file_changes SET undone=0,hidden=1 WHERE change_set_id=${writerId}`,
         )
         expect(
-          repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId),
+          repo.writes.previousPartial(f.sessionId, workspaceIdentity(f.directory).checkoutId),
         ).toBeUndefined()
         expect(repo.getResultDelivery(item.taskId)?.partialModifiedPaths).toEqual(['README.md'])
         f.db.drizzle.run(
@@ -2717,7 +2804,9 @@ describe('Slice 4: Host Role Delegation Orchestration & /plan /review Integratio
       )
       expect(harness.runs[3]?.promptEnvelope.partialWritePaths).toEqual(['README.md'])
       await f.waitForIdle()
-      expect(repo.writes.previousPartial(workspaceIdentity(f.directory).checkoutId)).toBeUndefined()
+      expect(
+        repo.writes.previousPartial(f.sessionId, workspaceIdentity(f.directory).checkoutId),
+      ).toBeUndefined()
       expect(harness.runs[5]?.promptEnvelope.partialWritePaths).toBeUndefined()
     },
     30_000,

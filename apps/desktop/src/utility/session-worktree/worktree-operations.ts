@@ -30,6 +30,27 @@ interface ActiveExternalWorktreeOp {
   readonly roots: readonly string[]
 }
 
+// The lifecycle reservation blocks new work. Recheck pre-existing native and
+// recorder owners independently so the reservation never conflicts with itself.
+export function switchRootsBusy(
+  options: Pick<SessionWorktreeManagerOptions, 'hasActiveWriteWorkInRoot'>,
+  projectId: string,
+  ...roots: (string | undefined)[]
+) {
+  return [...new Set(roots)].some(
+    (root) => root && options.hasActiveWriteWorkInRoot?.(projectId, canonicalizePathSync(root)),
+  )
+}
+
+export function assertSwitchRootsIdle(
+  options: Pick<SessionWorktreeManagerOptions, 'hasActiveWriteWorkInRoot'>,
+  projectId: string,
+  ...roots: (string | undefined)[]
+) {
+  if (switchRootsBusy(options, projectId, ...roots))
+    throw new SessionWorktreeError('WORKSPACE_BUSY', 'Wait for workspace writes to finish.')
+}
+
 export class WorktreeOperations {
   readonly switchingSessions = new Set<string>()
   readonly activeWorktreeOps = new Set<string>()
@@ -47,6 +68,7 @@ export class WorktreeOperations {
       | 'onWorktreeStatusChanged'
       | 'onWorkspacePromoted'
       | 'hasActiveWorkInWorktree'
+      | 'hasActiveWriteWorkInRoot'
     >,
   ) {}
 
@@ -182,13 +204,18 @@ export class WorktreeOperations {
         'CONFLICT',
         'This Session cannot switch to the requested workspace.',
       )
-    if (
-      exit &&
-      exitSource &&
-      (this.hasActiveOperationOverlappingRoot(project.directoryPath) ||
-        this.hasActiveOperationOverlappingRoot(exitSource.topLevel))
-    )
-      throw new SessionWorktreeError('WORKSPACE_BUSY', 'The workspace is busy.')
+    if (promote || exit) {
+      const worktree =
+        exitSource?.record ?? (reuseId ? this.options.worktrees.findById(reuseId) : undefined)
+      const roots = [
+        project.directoryPath,
+        worktree?.canonicalPath,
+        exitSource?.topLevel ?? worktree?.checkoutTopLevel ?? undefined,
+      ]
+      if (roots.some((root) => root && this.hasActiveOperationOverlappingRoot(root)))
+        throw new SessionWorktreeError('WORKSPACE_BUSY', 'The workspace is busy.')
+      assertSwitchRootsIdle(this.options, project.id, ...roots)
+    }
     const release =
       exit && exitSource
         ? this.beginLifecycle(

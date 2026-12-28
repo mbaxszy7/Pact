@@ -1035,15 +1035,7 @@ describe('Claude persistent live session & slim wake lease', () => {
     }
     let otherLease
     if (readOnlyBackground) {
-      const otherId = randomUUID()
-      db.sessionRepository.create(
-        { id: otherId, projectId, title: 'Checkout writer', createdAt: now },
-        {
-          lead: { agentId: 'codex', model: null, effort: null },
-          roles: [defaultBuiltInAdvisorRole('claude')],
-        },
-      )
-      otherLease = coreObj.writes.reserveSend(otherId, 'write', false)
+      otherLease = coreObj.writes.reserveSend(sessionId, 'write', false)
     }
     // Turn 1: real Conversation.send (freezes inputBatchRef + FrozenSourceReader)
     const send1 = await sendMsg('First real persistent turn')
@@ -1365,7 +1357,7 @@ describe('Claude persistent live session & slim wake lease', () => {
         turnWriteAccess: 'read_only',
         nativeEffectsState: 'pending',
       })
-      expect(core.writes.occupied(sessionId)).toBe(false)
+      expect(core.writes.sessionWriteBlocked(sessionId)).toBe(false)
       const check = vi.spyOn(adapter, 'canAcceptTurnWithLiveBackground')
       expect(core.gate.projectImmediateSendWithLiveBackground(sessionId)).toBe('available')
       const [target] = check.mock.calls.at(-1)!
@@ -6367,34 +6359,16 @@ describe('Claude persistent live session & slim wake lease', () => {
     const extLease = db.drizzle.get<{ checkoutId: string; canonicalRoot: string }>(
       sql`SELECT checkout_id checkoutId, canonical_root canonicalRoot FROM workspace_write_leases WHERE session_id=${sessionId} LIMIT 1`,
     )
-    const extSessionId = randomUUID()
-    const projectId = db.sessionRepository.find(sessionId)!.projectId
-    db.sessionRepository.create(
-      { id: extSessionId, projectId, title: 'External writer session', createdAt: now },
-      db.sessionRepository.find(sessionId)!.settings,
-    )
-    const extRun = repo.beginRun({
-      sessionId: extSessionId,
-      clientMessageId: randomUUID(),
-      content: 'External writer',
-      expectedCommentsRevision: 0,
-      commentIds: [],
-      agentId: 'codex',
-      roleCapability: 'write',
-      turnWriteAccess: 'write',
-      settingsRevision: 1,
-      model: null,
-      effort: null,
-    }).run
+    const specRunId = randomUUID()
     db.drizzle.run(sql`DELETE FROM workspace_write_leases WHERE session_id=${sessionId}`)
     db.drizzle.run(sql`
       INSERT INTO workspace_write_leases (token, session_id, run_id, canonical_root, checkout_id, recording, created_at)
-      VALUES (${randomUUID()}, ${extSessionId}, ${extRun.id}, ${extLease.canonicalRoot}, ${extLease.checkoutId}, 0, ${now})
+      VALUES (${randomUUID()}, ${sessionId}, ${specRunId}, ${extLease.canonicalRoot}, ${extLease.checkoutId}, 0, ${now})
     `)
     const send3 = await flow.send({
       sessionId,
       clientMessageId: randomUUID(),
-      content: 'Read-only coordinate handoff during external writer',
+      content: 'Read-only coordinate handoff during same-session writer',
       expectedCommentsRevision: repo.read(sessionId).commentsRevision,
       commentIds: [],
     })
@@ -6416,7 +6390,7 @@ describe('Claude persistent live session & slim wake lease', () => {
       result: 'Read-only handoff completed',
     } as SDKMessage)
     await vi.waitFor(() => expect(core.activeExecutions.getByRunId(run3.id)).toBeUndefined())
-    db.drizzle.run(sql`DELETE FROM workspace_write_leases WHERE run_id=${extRun.id}`)
+    db.drizzle.run(sql`DELETE FROM workspace_write_leases WHERE run_id=${specRunId}`)
   }, 30_000)
 
   it('reports isPostTerminalDraining across all cold-exit drain sub-windows and rejects active/wake/unconfirmed states', async () => {

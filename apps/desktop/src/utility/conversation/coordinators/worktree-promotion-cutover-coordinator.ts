@@ -4,6 +4,7 @@ import { LEAD_ROLE_ID, type SessionWorktreeBindInput } from '@pact/contracts'
 
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
+import { SessionWorktreeError } from '../../session-worktree/worktree-path-inspection'
 import { hasActiveExitSource } from '../enter-worktree-mcp'
 
 function bindingInput(op: WorktreePromotion): SessionWorktreeBindInput | undefined {
@@ -172,23 +173,30 @@ export class WorktreePromotionCutoverCoordinator {
     )
       return cancel()
     const carried = queued ? { id: queued.id, queueRevision: queued.queueRevision } : undefined
+    const terminalMessage = 'Close open terminals in this worktree before switching back to Main.'
+    const hasBlockingExitTerminal = () =>
+      isExit &&
+      Boolean(
+        op.sourceWorktreeId &&
+        core.terminalCoordinator?.listBlockingWorktreeSummaries?.(op.sourceWorktreeId).length,
+      )
     if (!promoted) {
       const availability = manager.workspaceTransitionAvailability(sessionId, carried)
-      if (availability === 'blocked_active_work') {
-        // Open PTYs have no Run settlement to wake the delivery loop.
-        if (
-          isExit &&
-          op.sourceWorktreeId &&
-          core.terminalCoordinator?.listBlockingWorktreeSummaries?.(op.sourceWorktreeId).length
-        )
-          return this.endSwitch(
-            op,
-            'Close open terminals in this worktree before switching back to Main.',
-          )
-        return true
-      }
+      // Open PTYs have no Run settlement to wake the delivery loop.
+      if (
+        (availability === 'blocked_active_work' || availability === 'exit_to_main') &&
+        hasBlockingExitTerminal()
+      )
+        return this.endSwitch(op, terminalMessage)
+      if (availability === 'blocked_active_work') return true
       if (availability !== (isExit ? 'exit_to_main' : 'promote_from_main')) return cancel()
       if (isExit && !hasActiveExitSource(manager, sessionId, session.worktree?.id)) return cancel()
+      try {
+        if (manager.hasActiveSwitchWrites(sessionId)) return true
+      } catch (error) {
+        if (error instanceof SessionWorktreeError && error.code === 'VALIDATION') return cancel()
+        throw error
+      }
       if (!repo.tryStartPromoting(op.id)) return true
     }
     const watch = core.beginStopEpochWatch(sessionId)
@@ -240,6 +248,10 @@ export class WorktreePromotionCutoverCoordinator {
         })
         if (!bound.ok) {
           if (stopped()) return cancel()
+          if (bound.error.code === 'WORKSPACE_BUSY' && !hasBlockingExitTerminal()) {
+            repo.deferPromoting(op.id)
+            return true
+          }
           return this.endSwitch(op, bound.error.message)
         }
         destinationId = bound.value.change.session.worktree?.id

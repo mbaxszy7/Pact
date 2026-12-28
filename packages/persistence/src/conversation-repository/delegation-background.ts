@@ -282,7 +282,11 @@ export function admitsDelegationBackground(
   `)
 }
 
-export type ResumeRevertDisposition = 'manual_retry' | 'defer_handoff' | 'yield_user'
+export type ResumeRevertDisposition =
+  | 'manual_retry'
+  | 'defer_handoff'
+  | 'defer_freshness'
+  | 'yield_user'
 
 export function handoffKey(target: ExpectedBackgroundHandoff): string {
   return createHash('sha256')

@@ -679,7 +679,11 @@ describe('Cross-Session Direct Send & Per-Turn Clamping (R01-R15)', () => {
         getByRunId: () => undefined,
         forSession: () => [],
       },
-      writes: { occupied: () => false },
+      writes: {
+        sessionWriteBlocked: () => false,
+        workspaceMutationBlocked: () => false,
+        describeActiveBlocker: () => null,
+      },
       conversations: db.conversationRepository,
       collaboration: { collaborationNotification: () => undefined },
       loopBreakerState: () => undefined,
@@ -716,7 +720,7 @@ describe('Cross-Session Direct Send & Per-Turn Clamping (R01-R15)', () => {
       },
       conversations: db.conversationRepository,
       sessions: db.sessionRepository,
-      writes: { occupied: () => occupied, directBlocked: () => occupied },
+      writes: { sessionWriteBlocked: () => occupied, directBlocked: () => occupied },
       sendAndSteer: { enqueueSend },
       publish: (p: ConversationPatch) => published.push(p),
     } as never)

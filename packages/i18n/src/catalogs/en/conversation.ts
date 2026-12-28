@@ -459,6 +459,16 @@ export const enConversationCatalog = {
   'conversation.changes_card.versions_missing': 'Original or final file versions are missing.',
   'conversation.changes_card.recover_first': 'Recover files before Undo.',
   'conversation.changes_card.wait_current_op': 'Wait for the current operation to finish.',
+  'conversation.changes_card.undo_concurrent_overlap':
+    'Another session edited files during this turn. Undo is unavailable.',
+  'conversation.changes_card.undo_workspace_busy': 'The workspace is busy. Try Undo again shortly.',
+  'conversation.changes_card.undo_inherited_history': 'Inherited history is read-only.',
+  'conversation.changes_card.undo_file_limit':
+    'This turn changed too many files for automatic Undo.',
+  'conversation.changes_card.undo_recording_interrupted':
+    'This turn was interrupted before changes finished recording.',
+  'conversation.changes_card.undo_snapshot_aged_out':
+    'Saved snapshot history aged out for this turn.',
   'conversation.changes_card.undo_unavailable_desc': 'Undo is unavailable for these changes.',
   'conversation.changes_card.earlier_workspace_readonly':
     'Changes from an earlier workspace are read-only.',
@@ -606,11 +616,6 @@ export const enConversationCatalog = {
     'Roles are checking in the background — message Lead anytime…',
   'conversation.composer.placeholder_writer_active':
     'Files are being updated — chat or run commands anytime…',
-  'conversation.composer.write_lease_other_session':
-    '“{title}” is editing this folder · Chat and commands work; file edits wait',
-  'conversation.composer.write_lease_other_session_untitled':
-    'Another session is editing this folder · Chat and commands work; file edits wait',
-  'conversation.composer.write_lease_view_session': 'View session',
   'conversation.composer.write_lease_current_role':
     '@{role} is editing files · Chat and commands work; file edits resume when done',
   'conversation.composer.write_lease_current_background':

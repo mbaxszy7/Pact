@@ -1286,8 +1286,8 @@ export const workspaceWriteLeases = sqliteTable(
   },
   (t) => [
     index('workspace_write_leases_session_idx').on(t.sessionId),
-    uniqueIndex('workspace_write_leases_checkout_id_unique')
-      .on(t.checkoutId)
+    uniqueIndex('workspace_write_leases_session_id_unique')
+      .on(t.sessionId)
       .where(sql`${t.priorRunId} IS NULL AND substr(${t.token},1,7)<>'legacy:'`),
   ],
 )

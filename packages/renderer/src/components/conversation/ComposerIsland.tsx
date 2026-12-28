@@ -1,7 +1,6 @@
 /* oxlint-disable jsx-a11y/prefer-tag-over-role -- Composer autocomplete follows the ARIA listbox pattern; native select/options cannot insert inline Mention tokens. */
 import {
   ArrowUp,
-  ArrowUpRight,
   AtSign,
   BookOpen,
   Check,
@@ -1290,32 +1289,26 @@ function InteractiveComposerIsland({
               snapshot?.activeWriteLease
                 ? (() => {
                     const activeWriteLease = snapshot.activeWriteLease
-                    if (activeWriteLease.scope === 'other_session') {
-                      if (!hasDraft && !queue?.input && !operationError) {
-                        return null
-                      }
-                    } else {
-                      const expressedByQueue = Boolean(queue?.input?.waitingForWriteLease)
-                      const leaseRoleId = activeWriteLease.roleSlug
-                        ? session.settings.roles.find(
-                            (role) => !role.retiredAt && role.slug === activeWriteLease.roleSlug,
-                          )?.id
-                        : undefined
-                      const expressedByBackground = Boolean(
-                        visibleSessionIssues?.agents.some(
-                          (issue) =>
-                            (issue.phase === 'background_working' ||
-                              issue.phase === 'background_stopping') &&
-                            (activeWriteLease.roleSlug
-                              ? leaseRoleId
-                                ? issue.roleId === leaseRoleId
-                                : false
-                              : !issue.roleId || issue.roleId === LEAD_ROLE_ID),
-                        ),
-                      )
-                      if (expressedByQueue || expressedByBackground) {
-                        return null
-                      }
+                    const expressedByQueue = Boolean(queue?.input?.waitingForWriteLease)
+                    const leaseRoleId = activeWriteLease.roleSlug
+                      ? session.settings.roles.find(
+                          (role) => !role.retiredAt && role.slug === activeWriteLease.roleSlug,
+                        )?.id
+                      : undefined
+                    const expressedByBackground = Boolean(
+                      visibleSessionIssues?.agents.some(
+                        (issue) =>
+                          (issue.phase === 'background_working' ||
+                            issue.phase === 'background_stopping') &&
+                          (activeWriteLease.roleSlug
+                            ? leaseRoleId
+                              ? issue.roleId === leaseRoleId
+                              : false
+                            : !issue.roleId || issue.roleId === LEAD_ROLE_ID),
+                      ),
+                    )
+                    if (expressedByQueue || expressedByBackground) {
+                      return null
                     }
                     return (
                       <div
@@ -1330,34 +1323,13 @@ function InteractiveComposerIsland({
                             strokeWidth={1.85}
                           />
                           <span className="min-w-0 break-words">
-                            {activeWriteLease.scope === 'other_session'
-                              ? activeWriteLease.sessionTitle
-                                ? t('conversation.composer.write_lease_other_session', {
-                                    title: activeWriteLease.sessionTitle,
-                                  })
-                                : t('conversation.composer.write_lease_other_session_untitled')
-                              : activeWriteLease.roleSlug
-                                ? t('conversation.composer.write_lease_current_role', {
-                                    role: activeWriteLease.roleSlug,
-                                  })
-                                : t('conversation.composer.write_lease_current_background')}
+                            {activeWriteLease.roleSlug
+                              ? t('conversation.composer.write_lease_current_role', {
+                                  role: activeWriteLease.roleSlug,
+                                })
+                              : t('conversation.composer.write_lease_current_background')}
                           </span>
                         </span>
-                        {activeWriteLease.scope === 'other_session' && onJumpToSession ? (
-                          <button
-                            type="button"
-                            data-pact-write-lease-jump
-                            className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium text-focus hover:underline focus-visible:outline-2 focus-visible:outline-focus"
-                            onClick={() => onJumpToSession(activeWriteLease.sessionId)}
-                          >
-                            <span>{t('conversation.composer.write_lease_view_session')}</span>
-                            <ArrowUpRight
-                              aria-hidden="true"
-                              className="size-3 shrink-0"
-                              strokeWidth={2}
-                            />
-                          </button>
-                        ) : null}
                       </div>
                     )
                   })()

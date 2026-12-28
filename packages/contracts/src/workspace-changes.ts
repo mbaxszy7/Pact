@@ -46,6 +46,17 @@ export const workspaceFileVersionSchema = z.strictObject({
 })
 export type WorkspaceFileVersion = z.infer<typeof workspaceFileVersionSchema>
 
+export const workspaceUndoUnavailableCodeSchema = z.enum([
+  'concurrent_write_overlap',
+  'inherited_history',
+  'earlier_workspace',
+  'file_limit_exceeded',
+  'recording_interrupted',
+  'snapshot_aged_out',
+  'snapshot_unavailable',
+])
+export type WorkspaceUndoUnavailableCode = z.infer<typeof workspaceUndoUnavailableCodeSchema>
+
 export const workspaceChangeSetSchema = z.strictObject({
   workspaceGeneration: z.number().int().nonnegative().optional(),
   id: z.string().uuid(),
@@ -62,6 +73,7 @@ export const workspaceChangeSetSchema = z.strictObject({
   additions: z.number().int().nonnegative(),
   deletions: z.number().int().nonnegative(),
   countsAvailable: z.boolean().optional(),
+  undoUnavailableCode: workspaceUndoUnavailableCodeSchema.nullable().optional(),
   undoUnavailableReason: z.string().max(1024).nullable(),
   effectsUncertain: z.boolean().optional(),
   createdAt: z.string().datetime(),

@@ -98,6 +98,11 @@ export class WorkspaceWriteLeaseQueries {
     )
   }
   occupiedSession(sessionId: string) {
+    return !!this.db.get(
+      sql`SELECT 1 FROM workspace_write_leases WHERE session_id=${sessionId} LIMIT 1`,
+    )
+  }
+  occupiedCheckout(sessionId: string) {
     const scope = this.db.get<{
       root: string
     }>(sql`SELECT coalesce(t.canonical_path,p.directory_path) root
@@ -121,6 +126,17 @@ export class WorkspaceWriteLeaseQueries {
     } catch {
       return true
     }
+  }
+  freshnessDeferred(runId: string) {
+    return !!this.db.get(sql`SELECT 1 FROM agent_event_journal resumed
+      JOIN agent_event_journal deferred ON deferred.run_id=json_extract(resumed.payload,'$.originRunId')
+        AND deferred.session_id=resumed.session_id AND deferred.event_type='delegation.freshness_deferred'
+      JOIN json_each(resumed.payload,'$.results') current
+      JOIN json_each(deferred.payload,'$.results') prior
+      WHERE resumed.run_id=${runId} AND resumed.event_type='delegation.lead_resumed'
+        AND json_extract(current.value,'$.taskId')=json_extract(prior.value,'$.taskId')
+        AND json_extract(current.value,'$.resultRevision')=json_extract(prior.value,'$.resultRevision')
+      LIMIT 1`)
   }
   narrowSynthesis(id: string) {
     if (
@@ -148,9 +164,18 @@ export class WorkspaceWriteLeaseQueries {
     return this.db.get<{ file: string }>(sql`PRAGMA database_list`)?.file
   }
   retireRecovered(identity: WorkspaceIdentity, live: (id: string) => boolean) {
-    return this.owners(identity.canonicalRoot, identity.checkoutId).filter(
-      (row) => !row.runId || !this.retire(row, live),
-    )
+    return this.retireOwners(this.owners(identity.canonicalRoot, identity.checkoutId), live)
+  }
+  sessionOwners(sessionId: string) {
+    return this.db.select().from(leases).where(eq(leases.sessionId, sessionId)).limit(65).all()
+  }
+  retireRecoveredForSession(sessionId: string, live: (id: string) => boolean) {
+    return this.retireOwners(this.sessionOwners(sessionId), live)
+  }
+  private retireOwners(rows: Owner[], live: (id: string) => boolean) {
+    const remaining = rows.filter((row) => !this.retire(row, live))
+    // A truncated scan cannot prove the absence of another live owner.
+    return rows.length > 64 ? rows : remaining
   }
   retire(row: Owner, live: (id: string) => boolean) {
     if (
@@ -321,12 +346,12 @@ export class WorkspaceWriteLeaseQueries {
   // after all async preparation and provider admission have completed.
   availability(
     request: Request,
-    overlaps: (a: WorkspaceIdentity, b: WorkspaceIdentity) => boolean,
+    // Keep the existing reservation API. Physical overlap no longer governs admission.
+    _overlaps: (a: WorkspaceIdentity, b: WorkspaceIdentity) => boolean,
     recordingLimit: number,
     live: (id: string) => boolean,
   ) {
-    const owners = this.retireRecovered(request, live)
-    if (owners.length > 64 || owners.some((o) => overlaps(o, request)))
+    if (this.retireRecoveredForSession(request.sessionId, live).length)
       return { kind: 'occupied' } as const
     if (request.recording) {
       const used = this.db.get<{ total: number }>(
@@ -418,6 +443,8 @@ export class WorkspaceWriteLeaseQueries {
     return !!this.db
       .get(sql`SELECT 1 FROM role_delegations WHERE status IN ('queued_on_turn','approved','awaiting_approval','running')
      AND status IN ('queued_on_turn','approved') AND waiting_for_write_lease=1 AND specialist_run_id IS NULL
+    UNION ALL SELECT 1 FROM worktree_promotion_operations
+      WHERE status IN ('pending_cutover','promoting','promoted') AND status<>'promoted'
     UNION ALL SELECT 1 FROM collaboration_inputs WHERE state IN ('accepted','blocked') AND queue_state='queued'
       AND json_extract(metadata_json,'$.writeLeaseWait') IS NOT NULL LIMIT 1`)
   }
@@ -481,18 +508,20 @@ export class WorkspaceWriteLeaseQueries {
       AND f.hidden=0 AND f.undone=0 AND f.after_sha256=${after} AND f.after_bytes<=65536 AND f.before_bytes<=65536
       ORDER BY w.finalized_at DESC LIMIT 1`)
   }
-  previousPartial(checkoutId: string) {
+  previousPartial(sessionId: string, checkoutId: string) {
     // Select the latest settlement first. An undone or superseding writer cannot
     // expose an older cancellation, even after a restart.
     return this.db.get<{ paths: string; root: string; runId: string }>(sql`
       SELECT e.run_id runId,(SELECT json_group_array(j.value) FROM json_each(e.partial_paths) j
         JOIN workspace_file_changes f ON f.change_set_id=w.id AND f.path=j.value WHERE f.undone=0 AND f.hidden=0) paths,w.root
-      FROM (SELECT run_id,partial_paths FROM workspace_review_evidence
-        WHERE checkout_id=${checkoutId} AND partial_paths IS NOT NULL
-        ORDER BY updated_at DESC,rowid DESC LIMIT 1) e
+      FROM (SELECT e.run_id,e.partial_paths FROM workspace_review_evidence e
+        JOIN agent_runs r ON r.id=e.run_id
+        WHERE e.checkout_id=${checkoutId} AND e.partial_paths IS NOT NULL AND r.session_id=${sessionId}
+        ORDER BY e.updated_at DESC,e.rowid DESC LIMIT 1) e
       JOIN workspace_change_sets w ON w.run_id=e.run_id
-      WHERE e.partial_paths<>'[]' AND paths<>'[]' AND w.state IN ('ready','mixed') AND NOT EXISTS(
-        SELECT 1 FROM workspace_change_sets next WHERE next.root=w.root
+      WHERE w.session_id=${sessionId} AND w.effects_uncertain=0
+        AND e.partial_paths<>'[]' AND paths<>'[]' AND w.state IN ('ready','mixed') AND NOT EXISTS(
+        SELECT 1 FROM workspace_change_sets next WHERE next.session_id=w.session_id AND next.root=w.root
           AND next.state<>'recording' AND next.finalized_at IS NOT NULL
           AND (next.finalized_at,next.rowid)>(w.finalized_at,w.rowid))`)
   }

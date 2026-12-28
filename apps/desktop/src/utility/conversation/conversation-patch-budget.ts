@@ -71,6 +71,7 @@ export function boundConversationPatchToBudget(patch: ConversationPatch): Conver
     'sessionIssues',
     'loopBreaker',
     'activeWriteLease',
+    'workspaceMutationBlocked',
   ] as const
   for (const key of sheddableKeys) {
     if (fits()) break

@@ -755,7 +755,7 @@ describe('M5d: Fan-out read-only Git baseline single-flight (D01–D30)', () => 
     expect(getFlights(f.core.executor).size).toBe(0)
   })
 
-  it('D10, D11, D12 & D13: seals overlapping flights on transient writer, parent/child/cross-session mutation, and writes.occupied()', async () => {
+  it('D10, D11, D12 & D13: seals overlapping flights on transient writer, parent/child/cross-session mutation, and writes.checkoutWriterActive()', async () => {
     const f = await createFixture({ roleCount: 3 })
     const nestedDir = join(f.directory, 'packages', 'sub')
     await mkdir(nestedDir, { recursive: true })
@@ -801,7 +801,7 @@ describe('M5d: Fan-out read-only Git baseline single-flight (D01–D30)', () => 
     await p1
     expect(getFlights(f.core.executor).size).toBe(0)
 
-    // D13: writes.occupied(sessionId) === true prevents creating/joining a flight and seals any open flight.
+    // D13: writes.checkoutWriterActive(sessionId) === true prevents creating/joining a flight and seals any open flight.
     const f3Gate = Promise.withResolvers<void>()
     let prevInv = invocations
     state.overrideCapture = async () => {
@@ -817,7 +817,7 @@ describe('M5d: Fan-out read-only Git baseline single-flight (D01–D30)', () => 
     const p4 = callCaptureFanoutBaseline(f.core.executor, r4, f.directory, f.directory, ac.signal)
     await vi.waitFor(() => expect(getFlights(f.core.executor).size).toBe(1))
 
-    const occSpy = vi.spyOn(f.core.writes, 'occupied').mockReturnValue(true)
+    const occSpy = vi.spyOn(f.core.writes, 'checkoutWriterActive').mockReturnValue(true)
     try {
       const res3 = await callCaptureFanoutBaseline(
         f.core.executor,

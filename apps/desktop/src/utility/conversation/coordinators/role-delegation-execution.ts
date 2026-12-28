@@ -1255,6 +1255,8 @@ export class RoleDelegationExecution {
           }
 
           if (!started.ok) {
+            ticket?.release('rollback')
+            ticket = undefined
             adapterReservation.release()
             this.host.core.publish(started.patch)
             if (started.reason === 'plan_superseded') {

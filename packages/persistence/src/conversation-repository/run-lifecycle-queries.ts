@@ -1933,6 +1933,7 @@ export function recordWorkspaceChanges(
     if (parsed.workspaceGeneration === undefined && stored.workspaceGeneration === 0)
       delete expected['workspaceGeneration']
     if (parsed.countsAvailable === undefined) delete expected['countsAvailable']
+    if (parsed.undoUnavailableCode === undefined) delete expected['undoUnavailableCode']
     if (parsed.undoableFileCount === undefined) delete expected['undoableFileCount']
     if (parsed.preCheckpointId === undefined) delete expected['preCheckpointId']
     if (parsed.postCheckpointId === undefined) delete expected['postCheckpointId']

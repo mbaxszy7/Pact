@@ -11,7 +11,12 @@ import { RunOperationConflictError } from '@pact/persistence'
 import type { ConversationRuntimeCore } from '../conversation-runtime-core'
 
 import {
+  sameCheckoutOrPathOverlap,
+  tryCheckoutId,
+} from '../../workspace-changes/workspace-checkpoint-ops'
+import {
   captureReadOnlyGitSnapshot,
+  setBoundedMapEntry,
   type ReadOnlyGitSnapshotResult,
   type ReadOnlyGitAuditEntry,
 } from './read-only-dirty-check'
@@ -154,7 +159,31 @@ function boundedDiff(path: string, before: string, after: string) {
     ].join('\n') + '\n'
   )
 }
+export class FreshnessDeferralError extends Error {}
+
+type MutationWatch = {
+  root: string
+  checkoutId: string
+  mutated: boolean
+  ignoreRunId?: string | undefined
+}
+const MAX_MUTATION_WATCHES = 256
+
 export class FreshnessEvidenceCoordinator {
+  // Keep overlap separate from the baseline so ordinary reports can be rechecked at T2.
+  private readonly directoryWatches = new Map<string, MutationWatch>()
+  private readonly revalidations = new Set<MutationWatch>()
+
+  markMutation(root: string, sourceRunId?: string) {
+    if (!this.directoryWatches.size && !this.revalidations.size) return
+    const checkoutId = tryCheckoutId(root)
+    for (const watch of [...this.directoryWatches.values(), ...this.revalidations]) {
+      if (sourceRunId && sourceRunId === watch.ignoreRunId) continue
+      if (!checkoutId || sameCheckoutOrPathOverlap(root, checkoutId, watch.root, watch.checkoutId))
+        watch.mutated = true
+    }
+  }
+
   constructor(private readonly core: ConversationRuntimeCore) {}
   private get store() {
     return this.core.conversations.writes
@@ -166,25 +195,43 @@ export class FreshnessEvidenceCoordinator {
     formal: boolean,
     signal: AbortSignal,
   ) {
-    if (entry && this.core.writes.occupied(run.sessionId)) entry.concurrentWriteOverlapped = true
+    const writerActive = this.core.writes.checkoutWriterActive(run.sessionId)
+    if (entry && writerActive) entry.concurrentWriteOverlapped = true
     if (!formal && !run.delegationId) return
-    const baseline = entry
-      ? stamp(entry.baseline)
-      : await directoryStamp(cwd, this.store.databaseFile(), signal)
-    signal.throwIfAborted()
-    const checkoutId = workspaceIdentity(cwd).checkoutId
-    this.store.save({
-      runId: run.id,
-      checkoutId,
-      formal,
-      baseline: baseline ? JSON.stringify(baseline) : null,
-      verified: false,
-    })
+    const { canonicalRoot, checkoutId } = workspaceIdentity(cwd)
+    if (!entry)
+      setBoundedMapEntry(this.directoryWatches, MAX_MUTATION_WATCHES, run.id, {
+        root: canonicalRoot,
+        checkoutId,
+        mutated: writerActive,
+      })
+    try {
+      const baseline = entry
+        ? stamp(entry.baseline)
+        : await directoryStamp(cwd, this.store.databaseFile(), signal)
+      signal.throwIfAborted()
+      const watch = !entry && this.directoryWatches.get(run.id)
+      if (watch && this.core.writes.checkoutWriterActive(run.sessionId)) watch.mutated = true
+      this.store.save({
+        runId: run.id,
+        checkoutId,
+        formal,
+        baseline: baseline ? JSON.stringify(baseline) : null,
+        verified: false,
+      })
+    } catch (error) {
+      this.directoryWatches.delete(run.id)
+      throw error
+    }
   }
   async complete(run: AgentRun, entry?: ReadOnlyGitAuditEntry) {
     const row = this.store.evidence(run.id)
-    if (!row || row.completion) return false
+    if (!row || row.completion) {
+      this.directoryWatches.delete(run.id)
+      return false
+    }
     if (row.formal && run.nativeEffectsState === 'pending') return false
+    const writerActive = this.core.writes.checkoutWriterActive(run.sessionId)
     const after =
       entry?.baseline?.status === 'captured'
         ? await captureReadOnlyGitSnapshot(entry.cwd).catch(() => undefined)
@@ -197,7 +244,12 @@ export class FreshnessEvidenceCoordinator {
     const current = location
       ? await directoryStamp(location.cwd, this.store.databaseFile())
       : stamp(after)
-    const overlap = entry?.concurrentWriteOverlapped || this.core.writes.occupied(run.sessionId)
+    const overlap =
+      writerActive ||
+      entry?.concurrentWriteOverlapped ||
+      // Eviction or restart cannot establish a writer-free start.
+      (before?.tree.startsWith('dir:') && this.directoryWatches.get(run.id)?.mutated !== false) ||
+      this.core.writes.checkoutWriterActive(run.sessionId)
     const verified = !!(
       before?.complete &&
       current?.complete &&
@@ -210,17 +262,53 @@ export class FreshnessEvidenceCoordinator {
       completion: JSON.stringify(current ?? null),
       verified,
     })
+    this.directoryWatches.delete(run.id)
     return row.formal
   }
-  async revalidate(id: string, cwd: string, signal: AbortSignal) {
+  private async watchedStamp(
+    cwd: string,
+    prior: string,
+    checkout: ReturnType<typeof workspaceIdentity>,
+    ignoreRunId: string | undefined,
+    signal?: AbortSignal,
+  ) {
+    if (this.revalidations.size >= MAX_MUTATION_WATCHES)
+      return { current: undefined, mutated: true }
+    const watch: MutationWatch = {
+      root: checkout.canonicalRoot,
+      checkoutId: checkout.checkoutId,
+      ignoreRunId,
+      mutated: false,
+    }
+    this.revalidations.add(watch)
+    try {
+      const current = await currentStamp(cwd, decode(prior), this.store.databaseFile(), signal)
+      signal?.throwIfAborted()
+      return { current, mutated: watch.mutated }
+    } finally {
+      this.revalidations.delete(watch)
+    }
+  }
+  async revalidate(id: string, cwd: string, signal: AbortSignal, dispatchRun?: AgentRun) {
     const row = this.store.evidence(id)
     if (!row?.verified || !row.completion) return false
-    const now = await currentStamp(cwd, decode(row.completion), this.store.databaseFile(), signal)
     signal.throwIfAborted()
+    // A reservation already makes evidence unsafe, even before the first disk write.
+    // Pre-admission checks have no writer of their own to exclude.
+    const sessionId = dispatchRun?.sessionId ?? this.core.conversations.findRun(id)?.sessionId
+    const busy = () =>
+      !sessionId || this.core.writes.checkoutWriterActive(sessionId, dispatchRun?.id)
+    const checkout = workspaceIdentity(cwd)
+    const capture = busy()
+      ? undefined
+      : await this.watchedStamp(cwd, row.completion, checkout, dispatchRun?.id, signal)
     const ok =
-      !!now?.complete &&
-      row.checkoutId === workspaceIdentity(cwd).checkoutId &&
-      JSON.stringify(now) === row.completion
+      !!capture?.current?.complete &&
+      !capture.mutated &&
+      !busy() &&
+      row.checkoutId === checkout.checkoutId &&
+      checkout.checkoutId === workspaceIdentity(cwd).checkoutId &&
+      JSON.stringify(capture.current) === row.completion
     if (!ok) this.store.save({ runId: id, checkoutId: row.checkoutId, verified: false })
     return ok
   }
@@ -244,11 +332,25 @@ export class FreshnessEvidenceCoordinator {
       (synthesis && run.turnWriteAccess === 'write' && prompt.workspaceFreshness
         ? run.id
         : undefined)
+    if (!review && !delivery) return undefined
     if (
-      (!review || (await this.revalidate(review, cwd, signal))) &&
-      (!delivery || (await this.revalidate(delivery, cwd, signal)))
-    )
-      return
+      (!review || (await this.revalidate(review, cwd, signal, run))) &&
+      (!delivery || (await this.revalidate(delivery, cwd, signal, run)))
+    ) {
+      // Skill preparation can yield again after the snapshot. Check synchronously
+      // at native entry without repeating the snapshot or widening authorization.
+      return () => {
+        if (!this.core.writes.checkoutWriterActive(run.sessionId, run.id)) return
+        const message = 'The workspace became busy before automatic editing.'
+        if (!synthesis) throw new RunOperationConflictError(message)
+        for (const id of new Set([review, delivery])) {
+          if (!id) continue
+          const row = this.store.evidence(id)
+          if (row) this.store.save({ runId: id, checkoutId: row.checkoutId, verified: false })
+        }
+        if (run.turnWriteAccess === 'write') throw new FreshnessDeferralError(message)
+      }
+    }
     if (!synthesis) {
       throw new RunOperationConflictError(
         review
@@ -258,6 +360,7 @@ export class FreshnessEvidenceCoordinator {
     }
     signal.throwIfAborted()
     this.narrow(run, cwd, prompt)
+    return undefined
   }
   private narrowWriteAccess(run: AgentRun) {
     if (run.turnWriteAccess !== 'write') return
@@ -268,7 +371,7 @@ export class FreshnessEvidenceCoordinator {
       this.core.writes.releaseUnstarted(run)
     }
   }
-  private narrow(run: AgentRun, cwd: string, prompt: AgentPromptEnvelope) {
+  narrow(run: AgentRun, cwd: string, prompt: AgentPromptEnvelope) {
     this.narrowWriteAccess(run)
     // A completed edit legitimately invalidates its own pre-edit review.
     // Preserve the result, but never authorize another automatic edit from it.
@@ -289,7 +392,7 @@ export class FreshnessEvidenceCoordinator {
   }
   private attachPartial(run: AgentRun, cwd: string, prompt: AgentPromptEnvelope) {
     if (run.turnWriteAccess !== 'write' || (!run.delegationId && run.roleId !== 'lead')) return
-    const prior = this.store.previousPartial(workspaceIdentity(cwd).checkoutId)
+    const prior = this.store.previousPartial(run.sessionId, workspaceIdentity(cwd).checkoutId)
     if (!prior) return
     const paths: string[] = JSON.parse(prior.paths)
     const root = realpathSync(cwd)
@@ -346,17 +449,15 @@ export class FreshnessEvidenceCoordinator {
         row: task?.specialistRunId ? this.store.evidence(task.specialistRunId) : undefined,
       }
     })
+    const busyBeforeCapture = this.core.writes.checkoutWriterActive(run.sessionId, run.id)
     // One shared consumption check per batch. Never spawn recursive agent turns.
-    const current = records.some((r) => r.row?.baseline)
-      ? await currentStamp(
-          cwd,
-          decode(records.find((r) => r.row?.baseline)?.row?.baseline),
-          this.store.databaseFile(),
-          signal,
-        )
-      : undefined
+    const baseline = records.find((r) => r.row?.baseline)?.row?.baseline
+    const { current, mutated } = baseline
+      ? await this.watchedStamp(cwd, baseline, checkout, run.id, signal)
+      : { current: undefined, mutated: false }
     const affected = new Set<string>()
-    const writerActive = this.core.writes.occupied(run.sessionId, run.id)
+    const writerActive =
+      busyBeforeCapture || mutated || this.core.writes.checkoutWriterActive(run.sessionId, run.id)
     let coverage: WorkspaceFreshness['coverage'] = !current
       ? 'unknown'
       : current.complete
@@ -452,7 +553,7 @@ export class FreshnessEvidenceCoordinator {
     signal?.throwIfAborted()
     const data = {
       ...metadata(),
-      writerActive: writerActive || this.core.writes.occupied(run.sessionId, run.id),
+      writerActive: writerActive || this.core.writes.checkoutWriterActive(run.sessionId, run.id),
       diff,
     }
     if (data.writerActive) for (const report of results) report.verified = false

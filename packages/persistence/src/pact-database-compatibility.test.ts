@@ -1143,4 +1143,89 @@ describe('complete migration compatibility through PactDatabase.open', () => {
       upgraded.close()
     }
   })
+
+  it('R16 migration 0156: upgrades pre-0156 DB with unbound rows, duplicate same-session leases, and legacy prefix collisions into session_id unique index', async () => {
+    const { filePath } = await fixture()
+    const pre0156Index = migrations.findIndex(
+      (m) => m.folderMillis === migrations.at(-1)!.folderMillis,
+    )
+    expect(pre0156Index).toBeGreaterThan(141)
+    historical(filePath, pre0156Index)
+
+    const sessionA = randomUUID()
+    const sessionB = randomUUID()
+    const raw = new Database(filePath)
+    try {
+      raw.transaction(() => {
+        // 1. Unbound preparation row (run_id IS NULL) -> dropped by 0156.
+        raw
+          .prepare(
+            `INSERT INTO workspace_write_leases(token, session_id, checkout_id, canonical_root, run_id, recording, created_at)
+             VALUES (?, ?, ?, ?, NULL, 0, ?)`,
+          )
+          .run('unbound-tok', sessionA, 'chk-unbound', '/repo/unbound', '2026-12-01T00:00:00.000Z')
+        // 2. Duplicate bound active leases on the same session_id (allowed under old checkout_id index) + legacy collision!
+        raw
+          .prepare(
+            `INSERT INTO workspace_write_leases(token, session_id, checkout_id, canonical_root, run_id, recording, created_at)
+             VALUES (?, ?, ?, ?, ?, 1, ?)`,
+          )
+          .run(
+            'legacy:dup-old',
+            sessionA,
+            'chk-legacy',
+            '/repo/legacy',
+            'run-legacy',
+            '2026-12-01T00:00:00.000Z',
+          )
+        raw
+          .prepare(
+            `INSERT INTO workspace_write_leases(token, session_id, checkout_id, canonical_root, run_id, recording, created_at)
+             VALUES (?, ?, ?, ?, ?, 1, ?)`,
+          )
+          .run('dup-old', sessionA, 'chk-old', '/repo/old', 'run-old', '2026-12-02T00:00:00.000Z')
+        raw
+          .prepare(
+            `INSERT INTO workspace_write_leases(token, session_id, checkout_id, canonical_root, run_id, recording, created_at)
+             VALUES (?, ?, ?, ?, ?, 1, ?)`,
+          )
+          .run('dup-new', sessionA, 'chk-new', '/repo/new', 'run-new', '2026-12-03T00:00:00.000Z')
+      })()
+    } finally {
+      raw.close()
+    }
+
+    const upgraded = await PactDatabase.open({ filePath, migrationsFolder: folder })
+    try {
+      const rows = upgraded.drizzle.all<{ token: string; run_id: string | null }>(
+        sql`SELECT token, run_id FROM workspace_write_leases ORDER BY created_at ASC`,
+      )
+      // Unbound row removed; all 3 bound recovery rows preserved without token collision.
+      expect(rows.find((r) => r.token === 'unbound-tok')).toBeUndefined()
+      expect(rows).toHaveLength(3)
+      expect(rows.find((r) => r.run_id === 'run-new')?.token).toBe('dup-new')
+      expect(rows.find((r) => r.run_id === 'run-old')?.token).toBe('legacy:legacy:dup-old')
+
+      // New index allows two distinct Sessions on the exact same checkout_id...
+      upgraded.drizzle.run(
+        sql`INSERT INTO workspace_write_leases(token, session_id, checkout_id, canonical_root, run_id, recording, created_at)
+            VALUES ('peer-tok', ${sessionB}, 'chk-new', '/repo/new', 'run-peer', 1, '2026-12-04T00:00:00.000Z')`,
+      )
+      // ...while rejecting a second active lease on the same session_id!
+      let duplicateMessage = ''
+      try {
+        upgraded.drizzle.run(
+          sql`INSERT INTO workspace_write_leases(token, session_id, checkout_id, canonical_root, run_id, recording, created_at)
+              VALUES ('second-a', ${sessionA}, 'chk-other', '/repo/other', 'run-a2', 1, '2026-12-05T00:00:00.000Z')`,
+        )
+      } catch (error) {
+        if (error instanceof Error) {
+          duplicateMessage = error.cause instanceof Error ? error.cause.message : error.message
+        }
+      }
+      expect(duplicateMessage).toMatch(/UNIQUE constraint failed/u)
+    } finally {
+      upgraded.close()
+    }
+  })
 })

@@ -886,7 +886,7 @@ export class ConversationAdmissionGate {
       : run.turnWriteAccess === 'read_only' ||
         capability === 'read_only' ||
         resumeParent?.turnWriteAccess === 'read_only' ||
-        (side && this.core.writes.occupied(session.id))
+        (side && this.core.writes.sessionWriteBlocked(session.id))
     return {
       owner,
       run,
@@ -1968,6 +1968,12 @@ export class ConversationAdmissionGate {
     )
   }
 
+  hasActiveWriteLeaseInRoot(canonicalRoot: string): boolean {
+    const target = workspaceIdentity(canonicalRoot)
+    const leases = this.core.conversations.writes.owners(target.canonicalRoot, target.checkoutId)
+    return leases.length > 64 || leases.some((owner) => overlaps(owner, target))
+  }
+
   /**
    * Checkout-scoped native work predicate replacing coarse `projectId` busy gating.
    * Checks durable unsettled work across all Projects plus live in-memory runtime owners,
@@ -1983,9 +1989,7 @@ export class ConversationAdmissionGate {
       return this.projectHasNativeWork(projectId, ignoredForkOwner)
     }
     const targetRoot = canonicalizePathSync(targetCanonicalRoot)
-    const target = workspaceIdentity(targetRoot)
-    const leases = this.core.conversations.writes.owners(targetRoot, target.checkoutId)
-    if (leases.length > 64 || leases.some((o) => overlaps(o, target))) return true
+    if (this.hasActiveWriteLeaseInRoot(targetRoot)) return true
     const sessionOverlapsTarget = (sessionId: string): boolean => {
       const session = this.core.sessions.find(sessionId)
       const project = session ? this.core.projects.find(session.projectId) : undefined

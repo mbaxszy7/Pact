@@ -225,3 +225,140 @@ it('refetches readWorkspaceChanges and hides Undo file immediately when sessionW
   await waitFor(() => expect(readChanges).toHaveBeenCalledTimes(2))
   expect(screen.queryByRole('button', { name: 'Undo this file' })).toBeNull()
 })
+
+it('disables Undo this file with a busy tooltip while workspaceMutationBlocked is true, and respects mixed partial vs overlap codes', async () => {
+  const f = fixture()
+  let currentChangeSet = {
+    id: f.props.state.changeSetId,
+    runId: f.props.state.changeSetId,
+    sessionId: f.props.state.sessionId,
+    projectId: crypto.randomUUID(),
+    agentId: 'codex' as const,
+    state: 'ready' as 'ready' | 'mixed',
+    revision: 1,
+    workspaceGeneration: 0,
+    preCheckpointId: null,
+    postCheckpointId: null,
+    fileCount: 1,
+    undoableFileCount: 1,
+    additions: 1,
+    deletions: 0,
+    countsAvailable: true,
+    undoUnavailableReason: null as string | null,
+    undoUnavailableCode: null as 'snapshot_unavailable' | 'concurrent_write_overlap' | null,
+    createdAt: '2026-12-26T00:00:00.000Z',
+    finalizedAt: '2026-12-26T00:00:01.000Z',
+  }
+  const readFile = vi.fn<DesktopBridge['readWorkspaceChangeFile']>(async (input) => ({
+    ok: true,
+    value: f.preview(input.side, `${input.side} content`),
+  }))
+  const readChanges = vi.fn<DesktopBridge['readWorkspaceChanges']>(async () => ({
+    ok: true,
+    value: {
+      changeSet: currentChangeSet,
+      files: [
+        {
+          path: f.props.state.path,
+          previousPath: null,
+          kind: 'modified',
+          before: { hash: 'a'.repeat(64), bytes: 14, mode: 0o644 },
+          after: { hash: 'a'.repeat(64), bytes: 13, mode: 0o644 },
+          additions: 1,
+          deletions: 0,
+          hidden: false,
+          reason: null,
+          undoStrategy: 'three_way',
+        },
+      ],
+      nextPath: null,
+    },
+  }))
+  vi.stubGlobal('pact', {
+    readWorkspaceChangeFile: readFile,
+    readWorkspaceChanges: readChanges,
+  })
+  const onUndoFile = vi.fn<() => Promise<boolean>>(async () => true)
+  const rendered = render(
+    <WorkspaceChangesPanel
+      {...f.props}
+      sessionWorkspaceGeneration={0}
+      workspaceMutationBlocked
+      onUndoFile={onUndoFile}
+    />,
+  )
+  const blockedBtn = await screen.findByRole<HTMLButtonElement>('button', {
+    name: 'Undo this file',
+  })
+  expect(blockedBtn.disabled).toBe(true)
+  expect(screen.getByRole('tooltip').textContent).toBe(
+    'The workspace is busy. Try Undo again shortly.',
+  )
+  fireEvent.click(blockedBtn)
+  expect(onUndoFile).not.toHaveBeenCalled()
+
+  // Peer exits -> workspaceMutationBlocked clears -> Undo this file becomes enabled!
+  rendered.rerender(
+    <WorkspaceChangesPanel
+      {...f.props}
+      sessionWorkspaceGeneration={0}
+      workspaceMutationBlocked={false}
+      onUndoFile={onUndoFile}
+    />,
+  )
+  await waitFor(() =>
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Undo this file' }).disabled).toBe(
+      false,
+    ),
+  )
+  expect(screen.queryByRole('tooltip')).toBeNull()
+
+  // Mixed partial set (snapshot_unavailable with undoableFileCount=1) keeps Undo this file visible & enabled!
+  currentChangeSet = {
+    ...currentChangeSet,
+    state: 'mixed',
+    revision: 2,
+    fileCount: 2,
+    undoableFileCount: 1,
+    undoUnavailableReason: 'One binary file cannot be undone.',
+    undoUnavailableCode: 'snapshot_unavailable',
+  }
+  rendered.rerender(
+    <WorkspaceChangesPanel
+      {...f.props}
+      state={{ ...f.props.state, revision: 2 }}
+      sessionWorkspaceGeneration={0}
+      workspaceMutationBlocked={false}
+      onUndoFile={onUndoFile}
+    />,
+  )
+  await waitFor(() => expect(readChanges).toHaveBeenCalledTimes(2))
+  const partialBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Undo this file' })
+  expect(partialBtn.disabled).toBe(false)
+  fireEvent.click(partialBtn)
+  await waitFor(() => expect(onUndoFile).toHaveBeenCalledTimes(1))
+
+  // Overlapped set (concurrent_write_overlap with undoableFileCount=0) hides Undo this file completely!
+  const callsBeforeOverlap = readChanges.mock.calls.length
+  currentChangeSet = {
+    ...currentChangeSet,
+    state: 'mixed',
+    revision: 3,
+    undoableFileCount: 0,
+    undoUnavailableReason: 'Another Session or Run overlapped in this Project concurrently.',
+    undoUnavailableCode: 'concurrent_write_overlap',
+  }
+  rendered.rerender(
+    <WorkspaceChangesPanel
+      {...f.props}
+      state={{ ...f.props.state, revision: 3 }}
+      sessionWorkspaceGeneration={0}
+      workspaceMutationBlocked={false}
+      onUndoFile={onUndoFile}
+    />,
+  )
+  await waitFor(() => {
+    expect(readChanges.mock.calls.length).toBeGreaterThan(callsBeforeOverlap)
+    expect(screen.queryByRole('button', { name: 'Undo this file' })).toBeNull()
+  })
+})

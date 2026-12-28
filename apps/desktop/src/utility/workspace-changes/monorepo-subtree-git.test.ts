@@ -257,23 +257,14 @@ describe('Monorepo Subtree-Scoped Git support', () => {
     // Root `.gitattributes` triggers ancestor full-raw-scan cleanly while staying isolated from sibling edits.
     await writeFile(join(f.repoRoot, '.gitattributes'), '* text=auto\n', 'utf8')
 
-    // Start concurrent runs in sibling subdirectories — they MUST NOT overlap each other.
+    // Run sibling subdirectory edit, then app subdirectory edit — dirty sibling files stay strictly
+    // isolated from web-portal's Checkpoints, Diffs, Undo, and Restore (while truly concurrent writers
+    // sharing the same physical Git checkout conservatively mark concurrent_write_overlap).
     const appSessionRow = f.db.drizzle
       .select({ commentsRevision: sessions.commentsRevision })
       .from(sessions)
       .where(eq(sessions.id, appSessionId))
       .get()
-    const appRun = f.db.conversationRepository.beginRun({
-      sessionId: appSessionId,
-      clientMessageId: randomUUID(),
-      content: 'Update app index',
-      expectedCommentsRevision: appSessionRow?.commentsRevision ?? 0,
-      commentIds: [],
-      agentId: 'codex',
-      settingsRevision: 1,
-      model: null,
-      effort: null,
-    }).run
     const siblingRun = f.db.conversationRepository.beginRun({
       sessionId: siblingSessionId,
       clientMessageId: randomUUID(),
@@ -285,22 +276,31 @@ describe('Monorepo Subtree-Scoped Git support', () => {
       model: null,
       effort: null,
     }).run
-
-    expect(await f.workspace.start(appRun, new AbortController().signal)).toBeUndefined()
     expect(await f.workspace.start(siblingRun, new AbortController().signal)).toBeUndefined()
+    await writeFile(join(f.siblingRoot, 'src', 'admin.ts'), 'export const admin = 1000\n', 'utf8')
+    const siblingSummary = await f.workspace.finish(siblingRun.id)
+    expect(siblingSummary?.effectsUncertain).toBe(false)
 
-    // Edit inside web-portal and also edit inside admin-portal concurrently.
+    const appRun = f.db.conversationRepository.beginRun({
+      sessionId: appSessionId,
+      clientMessageId: randomUUID(),
+      content: 'Update app index',
+      expectedCommentsRevision: appSessionRow?.commentsRevision ?? 0,
+      commentIds: [],
+      agentId: 'codex',
+      settingsRevision: 1,
+      model: null,
+      effort: null,
+    }).run
+    expect(await f.workspace.start(appRun, new AbortController().signal)).toBeUndefined()
     await writeFile(join(f.appRoot, 'src', 'index.ts'), 'export const v = 2\n', 'utf8')
     await writeFile(join(f.appRoot, 'src', 'added.ts'), 'export const added = true\n', 'utf8')
-    await writeFile(join(f.siblingRoot, 'src', 'admin.ts'), 'export const admin = 1000\n', 'utf8')
 
     const appSummary = await f.workspace.finish(appRun.id)
-    const siblingSummary = await f.workspace.finish(siblingRun.id)
     expect(appSummary).toBeDefined()
     expect(appSummary?.state).toBe('ready')
     expect(appSummary?.effectsUncertain).toBe(false)
     expect(appSummary?.fileCount).toBe(2)
-    expect(siblingSummary?.effectsUncertain).toBe(false)
 
     // Per-round changes & file preview use scopeRoot-relative paths and scopeRoot absolutePath.
     const roundPage = f.workspace.readPage({ changeSetId: appRun.id })

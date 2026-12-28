@@ -961,7 +961,7 @@ export class SendAndSteerCoordinator {
         /* best-effort live dispatching projection */
       }
     }
-    if (!this.core.writes.occupied(input.sessionId))
+    if (!this.core.writes.checkoutWriterActive(input.sessionId))
       this.core.workspaceChanges?.cancelUndoForNativeSession(input.sessionId)
     const release = (): void => {
       try {
@@ -1380,26 +1380,19 @@ export class SendAndSteerCoordinator {
         ordinaryLead &&
         !context.value.session.parentSessionId &&
         Boolean(options.expectedBackgroundHandoff)
+      // Inbox capacity can change during preparation. Keep the received item
+      // queued on a lost reservation, just like a direct specialist write.
       if (
         requestedAccess === 'write' &&
-        roleConfig.roleId !== LEAD_ROLE_ID &&
-        !options.collaboration
+        ((roleConfig.roleId !== LEAD_ROLE_ID && !options.collaboration) ||
+          (isCrossSession && !mainLeadHandoff))
       ) {
         const claim = this.core.writes.reserve(input.sessionId)
         if (claim.kind !== 'acquired')
           return { kind: 'queue_required', admission: { kind: 'queue', reason: 'write_lease' } }
         ticket = claim.ticket
       } else if (!mainLeadHandoff) {
-        // A live Lead rechecks the projected checkout at commit, after async preparation.
         ticket = this.core.writes.reserveSend(input.sessionId, requestedAccess, ordinaryLead)
-        if (
-          isCrossSession &&
-          !options.originCrossSession?.sourceReadOnly &&
-          requestedAccess === 'write' &&
-          !ticket
-        ) {
-          return { kind: 'queue_required', admission: { kind: 'queue', reason: 'write_lease' } }
-        }
       }
       let turnWriteAccess: 'read_only' | 'write' = ticket ? 'write' : 'read_only'
       const rolePersistence = deriveRolePersistence(

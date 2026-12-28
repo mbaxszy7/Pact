@@ -2509,7 +2509,12 @@ describe('Delegation decision and delivery boundaries', () => {
     })
     const held = Array.from({ length: 5 }, (_, i) =>
       store.acquire(
-        { ...identity, checkoutId: 'other' + i, canonicalRoot: '/other' + i },
+        {
+          ...identity,
+          sessionId: randomUUID(),
+          checkoutId: 'other' + i,
+          canonicalRoot: '/other' + i,
+        },
         overlaps,
         5,
         () => false,

@@ -45,7 +45,6 @@ export type LeadHandoffAccess =
 export type InheritedWrite = Extract<LeadHandoffAccess, { kind: 'inherit_write' }>
 
 export class WorkspaceWriteLeaseCoordinator {
-  private readonly lastBroadcastOwnerTitle = new Map<string, string>()
   constructor(private readonly core: ConversationRuntimeCore) {}
   private get store() {
     return this.core.conversations.writes
@@ -127,15 +126,48 @@ export class WorkspaceWriteLeaseCoordinator {
       this.core.sessionWorktrees?.hasActiveOperationOverlappingRoot?.(identity.canonicalRoot)
     )
   }
-  occupied(sessionId: string, ignoreRun?: string) {
+  sessionWriteBlocked(sessionId: string): boolean {
+    try {
+      if (this.store.retireRecoveredForSession(sessionId, this.live).length) return true
+      const location = this.location(sessionId)
+      return !!location && !!this.hostBusy(workspaceIdentity(location.cwd))
+    } catch {
+      return true
+    }
+  }
+  checkoutWriterActive(sessionId: string, ignoreRunId?: string): boolean {
+    return this.checkoutBusy(sessionId, 'writer', ignoreRunId)
+  }
+  workspaceMutationBlocked(sessionId: string): boolean {
+    return this.checkoutBusy(sessionId, 'mutation')
+  }
+  private checkoutBusy(
+    sessionId: string,
+    scope: 'writer' | 'mutation',
+    ignoreRunId?: string,
+  ): boolean {
     try {
       const location = this.location(sessionId)
       if (!location) return false
       const identity = workspaceIdentity(location.cwd)
       if (this.hostBusy(identity)) return true
+      if (
+        scope === 'mutation' &&
+        this.core.workspaceChanges?.hasActiveOrFinishingRun?.(
+          identity.canonicalRoot,
+          identity.checkoutId,
+        )
+      )
+        return true
       const owners = this.store.retireRecovered(identity, this.live)
-      if (owners.length > 64) return true
-      return owners.some((o) => (!ignoreRun || o.runId !== ignoreRun) && overlaps(o, identity))
+      return (
+        owners.length > 64 ||
+        owners.some(
+          (owner) =>
+            (!ignoreRunId || owner.runId !== ignoreRunId || owner.sessionId !== sessionId) &&
+            overlaps(owner, identity),
+        )
+      )
     } catch {
       return true
     }
@@ -146,23 +178,10 @@ export class WorkspaceWriteLeaseCoordinator {
       if (!session || session.status === 'archived' || session.parentSessionId) {
         return null
       }
-      const location = this.location(sessionId)
-      if (!location) return null
-      const identity = workspaceIdentity(location.cwd)
-      const owners = this.store
-        .retireRecovered(identity, this.live)
-        .filter((o) => Boolean(o.runId) && overlaps(o, identity))
-      if (owners.length === 0 || owners.length > 64) return null
-      const external = owners.find((o) => o.sessionId !== sessionId)
-      if (external) {
-        const other = this.core.sessions.find(external.sessionId)
-        return {
-          scope: 'other_session',
-          sessionId: external.sessionId,
-          sessionTitle: (other?.title ?? '').trim().slice(0, 300),
-        }
-      }
-      const own = owners[0]!
+      const owners = this.store.retireRecoveredForSession(sessionId, this.live)
+      if (owners.length > 64) return null
+      const own = owners.find((owner) => owner.runId)
+      if (!own) return null
       const ownerRunId =
         own.effectRunId && own.effectRunId !== 'unconfirmed' ? own.effectRunId : own.runId
       const ownerRun = ownerRunId ? this.core.conversations.findRun(ownerRunId) : undefined
@@ -190,32 +209,9 @@ export class WorkspaceWriteLeaseCoordinator {
       return null
     }
   }
-  notifySessionTitleIfLeaseOwner(session: { id: string; title: string }): void {
-    if (this.core.disposed || this.core.interestedSessionIds.size === 0) return
-    const targets = [...this.core.interestedSessionIds].filter((id) => id !== session.id)
-    if (targets.length === 0) return
-    const ownerLeases = this.store
-      .owners()
-      .filter((o) => Boolean(o.runId) && o.sessionId === session.id)
-    if (ownerLeases.length === 0) return
-    if (this.lastBroadcastOwnerTitle.get(session.id) === session.title) return
-    this.lastBroadcastOwnerTitle.set(session.id, session.title)
-    for (const id of targets) {
-      if (!this.core.sessions.find(id)) continue
-      try {
-        const loc = this.location(id)
-        if (!loc) continue
-        const identity = workspaceIdentity(loc.cwd)
-        if (!ownerLeases.some((o) => overlaps(o, identity))) continue
-      } catch {
-        continue
-      }
-      this.core.publish(this.core.conversations.metadataPatch(id))
-    }
-  }
   canCoordinate(sessionId: string) {
     if (
-      !this.occupied(sessionId) ||
+      !this.sessionWriteBlocked(sessionId) ||
       this.core.delegations.isAdvancingSession(sessionId) ||
       this.core.conversations.tasks.hasParkedQuestion(sessionId) ||
       this.core.conversations.tasks.hasUnstartedWake(sessionId)
@@ -309,10 +305,9 @@ export class WorkspaceWriteLeaseCoordinator {
     const writable = owner.adapter.backgroundWriteCapable?.(target.runId, target.executorId)
     const checkout = workspaceIdentity(cwd)
     if (writable === undefined || this.hostBusy(checkout)) return wait
-    const rows = this.store.retireRecovered(checkout, this.live)
-    const conflicts = rows.filter((row) => overlaps(row, checkout))
-    if (rows.length > 64 || conflicts.length > 1) return wait
-    const lease = conflicts[0]
+    const rows = this.store.retireRecoveredForSession(sessionId, this.live)
+    if (rows.length > 1) return wait
+    const lease = rows[0]
     if (
       lease &&
       (lease.priorRunId || lease.token.startsWith('legacy:') || lease.effectRunId === 'unconfirmed')
@@ -397,6 +392,13 @@ export class WorkspaceWriteLeaseCoordinator {
     const claim = this.store.acquire(...args)
     if (claim.kind !== 'acquired') return claim
     const { token } = claim
+    // Publish an unbound Send only if preparation spans an await. Synchronous
+    // rollbacks must not schedule a new drain of the same queued work.
+    let preparing = true
+    if (!target && this.core.interestedSessionIds.size)
+      queueMicrotask(() => {
+        if (preparing) this.wake()
+      })
     return {
       kind: 'acquired',
       ticket: {
@@ -407,16 +409,18 @@ export class WorkspaceWriteLeaseCoordinator {
         },
         bind: (run: AgentRun) => {
           this.store.bind(token, sessionId, run.id, args[0].recording)
+          preparing = false
           if (this.core.interestedSessionIds.size) queueMicrotask(() => this.wake())
         },
         release: (mode?: 'rollback') => {
+          preparing = false
           // Specialist reservations never span an await. No waiter can arrive
           // between their synchronous acquisition and rollback.
           if (
             this.store.abandonPreparation(token) &&
             mode !== 'rollback' &&
             !target &&
-            this.store.hasWaitingWriter()
+            (this.core.interestedSessionIds.size || this.store.hasWaitingWriter())
           )
             this.wake(sessionId)
         },
@@ -441,15 +445,6 @@ export class WorkspaceWriteLeaseCoordinator {
   }
   wake(sessionId?: string) {
     if (this.core.disposed) return
-    const activeOwners = this.store.owners().filter((o) => Boolean(o.runId))
-    const activeSessionIds = new Set(activeOwners.map((o) => o.sessionId))
-    for (const id of this.lastBroadcastOwnerTitle.keys()) {
-      if (!activeSessionIds.has(id)) this.lastBroadcastOwnerTitle.delete(id)
-    }
-    for (const ownerSessionId of activeSessionIds) {
-      const ownerSession = this.core.sessions.find(ownerSessionId)
-      if (ownerSession) this.lastBroadcastOwnerTitle.set(ownerSessionId, ownerSession.title)
-    }
     this.core.collaboration.schedulePendingRoutedContinuations()
     for (const id of new Set([
       ...(sessionId ? [sessionId] : []),
@@ -517,7 +512,7 @@ export class WorkspaceWriteLeaseCoordinator {
         const current = this.core.nativeObservations.get(run.id)
         const location = this.location(run.sessionId)
         const identity = location && workspaceIdentity(location.cwd)
-        const rows = this.store.owners(checkout.canonicalRoot, checkout.checkoutId)
+        const rows = this.store.sessionOwners(run.sessionId)
         if (
           !previous ||
           previous.handoffToRunId !== run.id ||
@@ -538,8 +533,8 @@ export class WorkspaceWriteLeaseCoordinator {
           location?.git !== recording ||
           checkout.checkoutId !== identity.checkoutId ||
           checkout.canonicalRoot !== identity.canonicalRoot ||
-          rows.length > 64 ||
-          rows.some((row) => row.token !== lease.token && overlaps(row, checkout))
+          rows.length !== 1 ||
+          rows[0]?.token !== lease.token
         )
           throw new RunOperationConflictError('The background workspace changed before handoff.')
         const commit = (persist: () => WorkspaceChangeSet | undefined) =>
@@ -639,7 +634,7 @@ export class WorkspaceWriteLeaseCoordinator {
       origin?.status === 'completed' &&
       run.nativeEffectsState === 'settled' &&
       (summary?.fileCount || origin.delegationId) &&
-      this.store.previousPartial(owner.checkoutId)
+      this.store.previousPartial(run.sessionId, owner.checkoutId)
     ) {
       // A Lead that only coordinates can pass the hint to the next delegated writer.
       // Expire it across nested scopes without deleting the cancellation receipt.

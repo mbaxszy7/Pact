@@ -385,6 +385,10 @@ export class Conversation {
     )
   }
 
+  hasActiveWriteLeaseInRoot(canonicalRoot: string): boolean {
+    return this.core.gate.hasActiveWriteLeaseInRoot(canonicalRoot)
+  }
+
   hasActiveWorkInWorkspaceRoot(projectId: string, canonicalRoot: string): boolean {
     return this.core.gate.workspaceRootHasNativeWork(projectId, canonicalRoot)
   }

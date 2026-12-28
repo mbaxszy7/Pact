@@ -3664,7 +3664,7 @@ describe('Phase 2: Same-Session Read-Only Parallel Fan-Out & Deadlock-Free Clari
         f.db.sessionRepository.create(
           { id, projectId: f.projectId, title: id, createdAt: new Date().toISOString() },
           {
-            lead: { agentId: 'claude', model: null, effort: null },
+            lead: { agentId: 'claude', model: null, effort: null, capability: 'read_only' },
             roles: [defaultBuiltInAdvisorRole('codex')],
           },
         )

@@ -683,6 +683,7 @@ export class ConversationRepository extends ConversationReviewQueries {
   read(sessionId: string): ConversationSnapshot {
     const snapshot = messageWindowQueries.read(this.host, sessionId)
     snapshot.writerActiveReadOnly = this.writes.occupiedSession(sessionId)
+    snapshot.workspaceMutationBlocked = this.writes.occupiedCheckout(sessionId)
     return snapshot
   }
 

@@ -118,6 +118,7 @@ interface WorkspaceChangesPanelProps {
   onExpandedChange: (expanded: boolean) => void
   onSelectFile?: ((path: string) => void) | undefined
   onUndoFile?: ((changeSetId: string, path: string) => Promise<boolean>) | undefined
+  workspaceMutationBlocked?: boolean | undefined
   onCreateComment?:
     | ((
         anchor: FileCommentAnchor,
@@ -289,6 +290,7 @@ function SavedChangesPanel({
   onExpandedChange,
   onSelectFile,
   onUndoFile,
+  workspaceMutationBlocked = false,
   onCreateComment,
   commentingDisabled = false,
   filePath,
@@ -330,6 +332,8 @@ function SavedChangesPanel({
     typeof window.pact?.readWorkingTreeDiff === 'function'
   const showScopeBar = showWholeSessionTab || showUncommittedTab
   const scopeIdPrefix = useId()
+  const undoFileTooltipId = useId()
+  const [undoFileTooltipDismissed, setUndoFileTooltipDismissed] = useState(false)
   const replyTabId = `${scopeIdPrefix}-reply-tab`
   const sessionTabId = `${scopeIdPrefix}-session-tab`
   const uncommittedTabId = `${scopeIdPrefix}-uncommitted-tab`
@@ -795,14 +799,23 @@ function SavedChangesPanel({
     (!after || !currentFile.after.hash || after.contentHash === currentFile.after.hash) &&
     (!displayNeedsPatch || patchCount === (currentFile.patchVersions?.length ?? patchCount)),
   )
+  const hasRoundWideMixedBlock =
+    changedFiles.changeSet?.undoUnavailableCode === 'concurrent_write_overlap' ||
+    changedFiles.changeSet?.undoUnavailableCode === 'inherited_history' ||
+    changedFiles.changeSet?.undoUnavailableCode === 'earlier_workspace' ||
+    changedFiles.changeSet?.undoUnavailableCode === 'file_limit_exceeded' ||
+    changedFiles.changeSet?.undoUnavailableCode === 'recording_interrupted' ||
+    changedFiles.changeSet?.undoUnavailableCode === 'snapshot_aged_out'
   const canAttemptPerFileUndoSet = Boolean(
     changedFiles.changeSet &&
     (sessionWorkspaceGeneration === undefined ||
       (changedFiles.changeSet.workspaceGeneration ?? 0) === sessionWorkspaceGeneration) &&
     ((changedFiles.changeSet.state === 'ready' &&
+      !changedFiles.changeSet.undoUnavailableCode &&
       !changedFiles.changeSet.undoUnavailableReason &&
       (changedFiles.changeSet.undoableFileCount ?? changedFiles.changeSet.fileCount) > 0) ||
       (changedFiles.changeSet.state === 'mixed' &&
+        !hasRoundWideMixedBlock &&
         (changedFiles.changeSet.undoableFileCount ?? 0) > 0)),
   )
   const previewAlignedForUndo =
@@ -817,7 +830,12 @@ function SavedChangesPanel({
     !isCurrentFileUndone &&
     currentFile?.undoStrategy !== 'unavailable' &&
     canAttemptPerFileUndoSet
-  const canExecuteUndoCurrentFile = canShowUndoCurrentFile && previewAlignedForUndo && !undoingFile
+  const canExecuteUndoCurrentFile =
+    canShowUndoCurrentFile && previewAlignedForUndo && !undoingFile && !workspaceMutationBlocked
+  const undoCurrentFileBusyReason =
+    canShowUndoCurrentFile && workspaceMutationBlocked
+      ? t('conversation.changes_card.undo_workspace_busy')
+      : undefined
 
   const activeDraftKey = after
     ? `${effectiveState.changeSetId}:${after.relativePath.replace(/\\/gu, '/')}:${after.contentHash}`
@@ -1801,19 +1819,63 @@ function SavedChangesPanel({
                 ) : null}
 
                 {canShowUndoCurrentFile ? (
-                  <button
-                    type="button"
-                    disabled={!canExecuteUndoCurrentFile}
-                    onClick={() => void handleUndoCurrentFile()}
-                    className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption font-medium text-status-info-foreground hover:bg-accent-soft focus-visible:outline-2 focus-visible:outline-focus disabled:cursor-default disabled:opacity-50"
+                  // oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- Disabled button with pointer-events-none needs a focusable hover wrapper for tooltips.
+                  <span
+                    className={
+                      undoCurrentFileBusyReason
+                        ? 'group/undo-file relative inline-flex rounded-lg focus-visible:outline-2 focus-visible:outline-focus'
+                        : 'inline-flex'
+                    }
+                    tabIndex={undoCurrentFileBusyReason ? 0 : undefined}
+                    role={undoCurrentFileBusyReason ? 'group' : undefined}
+                    aria-label={
+                      undoCurrentFileBusyReason
+                        ? t('conversation.changes_card.undo_unavailable_aria')
+                        : undefined
+                    }
+                    aria-describedby={
+                      undoCurrentFileBusyReason && !undoFileTooltipDismissed
+                        ? undoFileTooltipId
+                        : undefined
+                    }
+                    onMouseEnter={() => setUndoFileTooltipDismissed(false)}
+                    onFocus={() => setUndoFileTooltipDismissed(false)}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === 'Escape' &&
+                        undoCurrentFileBusyReason &&
+                        !undoFileTooltipDismissed
+                      ) {
+                        setUndoFileTooltipDismissed(true)
+                        event.stopPropagation()
+                      }
+                    }}
                   >
-                    {undoingFile ? (
-                      <span className="primary-action-spinner" aria-hidden="true" />
-                    ) : (
-                      <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
-                    )}
-                    <span>{undoingFile ? t('changes.undoing') : t('changes.undo_file')}</span>
-                  </button>
+                    <button
+                      type="button"
+                      disabled={!canExecuteUndoCurrentFile}
+                      onClick={() => void handleUndoCurrentFile()}
+                      className="pact-pressable inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-caption font-medium text-status-info-foreground hover:bg-accent-soft focus-visible:outline-2 focus-visible:outline-focus disabled:pointer-events-none disabled:cursor-default disabled:opacity-50"
+                    >
+                      {undoingFile ? (
+                        <span className="primary-action-spinner" aria-hidden="true" />
+                      ) : (
+                        <RotateCcw aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+                      )}
+                      <span>{undoingFile ? t('changes.undoing') : t('changes.undo_file')}</span>
+                    </button>
+                    {undoCurrentFileBusyReason && !undoFileTooltipDismissed ? (
+                      <span
+                        id={undoFileTooltipId}
+                        role="tooltip"
+                        className="invisible absolute top-full right-0 z-30 w-56 max-w-[calc(100vw-2rem)] pt-2 opacity-0 transition-opacity duration-150 group-hover/undo-file:visible group-hover/undo-file:opacity-100 group-focus-within/undo-file:visible group-focus-within/undo-file:opacity-100 motion-reduce:transition-none"
+                      >
+                        <span className="block rounded-lg border border-border bg-surface-raised px-3 py-2 text-left text-caption font-normal leading-relaxed text-primary shadow-popover">
+                          {undoCurrentFileBusyReason}
+                        </span>
+                      </span>
+                    ) : null}
+                  </span>
                 ) : null}
               </div>
             </div>

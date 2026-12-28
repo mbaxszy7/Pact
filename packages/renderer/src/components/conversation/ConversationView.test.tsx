@@ -3868,52 +3868,39 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     expect(screen.queryByRole('button', { name: /Stop .*response/i })).toBeNull()
   })
 
-  it('Module 2 (R2-05..R2-08): renders quiet activeWriteLease strip for other_session and current_session, jumps on click, hides on read-only Lead/Side Chat, and clears on null resync', async () => {
-    const otherSessionId = crypto.randomUUID()
-    const onJumpToSession = vi.fn<(sessionId: string) => void>()
+  it('Module 2 (R2-05..R2-08): renders current_session activeWriteLease strip, hides on read-only Lead/Side Chat, syncs workspaceMutationBlocked + null resync, and shows localized Undo hover notices', async () => {
     const base = fixture()
-    const otherSessionSnapshot = {
-      ...base.snapshot!,
-      writerActiveReadOnly: true,
-      activeWriteLease: {
-        scope: 'other_session' as const,
-        sessionId: otherSessionId,
-        sessionTitle: 'Fix virtual scroll jump',
-      },
-    }
     const { rerender } = render(
       <ConversationView
         {...base}
-        onJumpToSession={onJumpToSession}
-        snapshot={otherSessionSnapshot}
+        snapshot={{
+          ...base.snapshot!,
+          writerActiveReadOnly: false,
+          workspaceMutationBlocked: true,
+          activeWriteLease: null,
+        }}
       />,
     )
-    // M2 quiet rule: other_session write-lease strip stays hidden while idle with no draft/queue/error.
-    expect(document.querySelector('[data-pact-write-lease-strip="other_session"]')).toBeNull()
-
-    // Once user drafts input, the cross-session write-lease strip surfaces with jump action.
+    // Cross-session concurrent writes never surface a blocking Composer strip, even while drafting.
+    expect(document.querySelector('[data-pact-write-lease-strip]')).toBeNull()
     rerender(
       <ConversationView
         {...base}
         composer="Apply follow-up edit"
-        onJumpToSession={onJumpToSession}
-        snapshot={otherSessionSnapshot}
+        snapshot={{
+          ...base.snapshot!,
+          writerActiveReadOnly: false,
+          workspaceMutationBlocked: true,
+          activeWriteLease: null,
+        }}
       />,
     )
-    const crossStrip = document.querySelector('[data-pact-write-lease-strip="other_session"]')
-    expect(crossStrip).not.toBeNull()
-    expect(crossStrip?.textContent).toContain('Fix virtual scroll jump')
-    const jumpBtn =
-      crossStrip?.querySelector<HTMLButtonElement>('[data-pact-write-lease-jump]') ?? null
-    expect(jumpBtn).not.toBeNull()
-    fireEvent.click(jumpBtn!)
-    expect(onJumpToSession).toHaveBeenCalledWith(otherSessionId)
+    expect(document.querySelector('[data-pact-write-lease-strip]')).toBeNull()
 
     // Same-session specialist strip shows @coder with zero View session button.
     rerender(
       <ConversationView
         {...base}
-        onJumpToSession={onJumpToSession}
         snapshot={{
           ...base.snapshot!,
           writerActiveReadOnly: true,
@@ -3937,7 +3924,6 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
             lead: { ...base.session.settings.lead, capability: 'read_only' },
           },
         }}
-        onJumpToSession={onJumpToSession}
         snapshot={{
           ...base.snapshot!,
           writerActiveReadOnly: true,
@@ -3951,25 +3937,25 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
     rerender(
       <ConversationView
         {...base}
-        onJumpToSession={onJumpToSession}
         snapshot={{
           ...base.snapshot!,
           writerActiveReadOnly: false,
+          workspaceMutationBlocked: false,
           activeWriteLease: null,
         }}
       />,
     )
     expect(document.querySelector('[data-pact-write-lease-strip]')).toBeNull()
 
-    // Verify conversation-window resync clears stale activeWriteLease when header sends null (R2-07).
+    // Verify conversation-window resync propagates workspaceMutationBlocked and clears stale activeWriteLease on null.
     const { mergeMessagePage, mergeConversationPatch } = await import('./conversation-window')
     const baseSnapshot = {
       ...base.snapshot!,
       writerActiveReadOnly: true,
+      workspaceMutationBlocked: true,
       activeWriteLease: {
-        scope: 'other_session' as const,
-        sessionId: otherSessionId,
-        sessionTitle: 'Fix virtual scroll jump',
+        scope: 'current_session' as const,
+        roleSlug: 'coder',
       },
     }
     const baseWindow = windowFromPage({
@@ -3983,13 +3969,15 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       pageDelegations: [],
       header: {
         writerActiveReadOnly: true,
+        workspaceMutationBlocked: true,
         activeWriteLease: baseSnapshot.activeWriteLease,
         session: base.session,
         commentsRevision: 0,
         nativeContexts: [],
       },
     })
-    expect(baseWindow.view.activeWriteLease?.scope).toBe('other_session')
+    expect(baseWindow.view.activeWriteLease?.scope).toBe('current_session')
+    expect(baseWindow.view.workspaceMutationBlocked).toBe(true)
     const clearedByPage = mergeMessagePage(
       baseWindow,
       {
@@ -4003,6 +3991,7 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
         pageDelegations: [],
         header: {
           writerActiveReadOnly: false,
+          workspaceMutationBlocked: false,
           activeWriteLease: null,
           session: base.session,
           commentsRevision: 0,
@@ -4012,9 +4001,11 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       'around',
     )
     expect(clearedByPage.view.activeWriteLease).toBeNull()
+    expect(clearedByPage.view.workspaceMutationBlocked).toBe(false)
     const clearedByPatch = mergeConversationPatch(baseWindow, {
       version: 'conversation-patch-v1',
       writerActiveReadOnly: false,
+      workspaceMutationBlocked: false,
       activeWriteLease: null,
       sessionId: base.session.id,
       observation: { incarnation: baseSnapshot.observation.incarnation, sequence: 3 },
@@ -4025,6 +4016,205 @@ describe('Side-chat UI, /btw, and @Main routing', () => {
       activityStates: [],
     })
     expect(clearedByPatch.window.view.activeWriteLease).toBeNull()
+    expect(clearedByPatch.window.view.workspaceMutationBlocked).toBe(false)
+
+    // Verify WorkspaceChangesCard hover tooltips distinguish permanent overlap vs temporary workspace busy
+    // across Round Undo, Checkpoint Restore, and Per-file Undo (including mixed partial vs overlapped sets)
+    // in both en and zh-Hans locales.
+    const undoableFile = {
+      path: 'src/app.ts',
+      previousPath: null,
+      kind: 'modified' as const,
+      before: { hash: 'a'.repeat(64), bytes: 10, mode: 0o644 },
+      after: { hash: 'b'.repeat(64), bytes: 12, mode: 0o644 },
+      additions: 1,
+      deletions: 0,
+      hidden: false,
+      reason: null,
+      undoStrategy: 'three_way' as const,
+    }
+    const safeSet = {
+      ...recordingFixture().changeSet,
+      state: 'ready' as const,
+      postCheckpointId: crypto.randomUUID(),
+      undoableFileCount: 1,
+      undoUnavailableReason: null,
+      undoUnavailableCode: null,
+    }
+    const mixedPartialSet = {
+      ...safeSet,
+      state: 'mixed' as const,
+      fileCount: 2,
+      undoableFileCount: 1,
+      undoUnavailableReason: 'One binary file cannot be undone automatically.',
+      undoUnavailableCode: 'snapshot_unavailable' as const,
+    }
+    const overlappedSet = {
+      ...safeSet,
+      state: 'mixed' as const,
+      undoableFileCount: 0,
+      undoUnavailableReason:
+        'Another Session or Run overlapped in this Project concurrently; inspect or restore via Session Checkpoints instead of per-round Undo.',
+      undoUnavailableCode: 'concurrent_write_overlap' as const,
+      effectsUncertain: true,
+    }
+    const expandedList = {
+      changeSetId: safeSet.id,
+      files: [undoableFile],
+      nextPath: null,
+      loading: false,
+      expanded: true,
+    }
+    const onUndo = vi.fn<(changeSetId: string) => void>()
+    const onUndoFile = vi.fn<(changeSetId: string, path: string) => void>()
+    const onRestore = vi.fn<(checkpointId: string) => void>()
+    const cardView = render(
+      <WorkspaceChangesCard
+        changeSet={safeSet}
+        list={expandedList}
+        undoing={false}
+        disabled={false}
+        showRestore
+        workspaceMutationBlocked
+        onUndo={onUndo}
+        onUndoFile={onUndoFile}
+        onRestore={onRestore}
+        onView={vi.fn<(changeSetId: string) => void>()}
+        onShowFiles={vi.fn<(changeSetId: string) => void>()}
+        onOpenFile={vi.fn<(changeSetId: string, path: string) => void>()}
+      />,
+    )
+    expect(cardView.getByRole('button', { name: 'Undo' }).hasAttribute('disabled')).toBe(true)
+    expect(cardView.getByRole('button', { name: 'Restore' }).hasAttribute('disabled')).toBe(true)
+    expect(cardView.getByRole('button', { name: 'Undo src/app.ts' }).hasAttribute('disabled')).toBe(
+      true,
+    )
+    // All three disabled controls expose focusable tooltip wrappers with the busy explanation.
+    const busyTooltips = cardView.getAllByRole('tooltip')
+    expect(busyTooltips).toHaveLength(3)
+    for (const tip of busyTooltips) {
+      expect(tip.textContent).toBe('The workspace is busy. Try Undo again shortly.')
+    }
+
+    // Partial mixed set (snapshot_unavailable with undoableFileCount=1) keeps per-file Undo enabled when idle.
+    cardView.rerender(
+      <WorkspaceChangesCard
+        changeSet={mixedPartialSet}
+        list={expandedList}
+        undoing={false}
+        disabled={false}
+        showRestore
+        workspaceMutationBlocked={false}
+        onUndo={onUndo}
+        onUndoFile={onUndoFile}
+        onRestore={onRestore}
+        onView={vi.fn<(changeSetId: string) => void>()}
+        onShowFiles={vi.fn<(changeSetId: string) => void>()}
+        onOpenFile={vi.fn<(changeSetId: string, path: string) => void>()}
+      />,
+    )
+    expect(cardView.getByRole('button', { name: 'Undo' }).hasAttribute('disabled')).toBe(true)
+    const partialPerFileBtn = cardView.getByRole('button', { name: 'Undo src/app.ts' })
+    expect(partialPerFileBtn.hasAttribute('disabled')).toBe(false)
+
+    // Permanent overlap takes precedence over temporary workspaceMutationBlocked AND hides per-file Undo!
+    cardView.rerender(
+      <WorkspaceChangesCard
+        changeSet={overlappedSet}
+        list={expandedList}
+        undoing={false}
+        disabled={false}
+        showRestore
+        workspaceMutationBlocked
+        onUndo={onUndo}
+        onUndoFile={onUndoFile}
+        onRestore={onRestore}
+        onView={vi.fn<(changeSetId: string) => void>()}
+        onShowFiles={vi.fn<(changeSetId: string) => void>()}
+        onOpenFile={vi.fn<(changeSetId: string, path: string) => void>()}
+      />,
+    )
+    expect(cardView.getByRole('button', { name: 'Undo' }).hasAttribute('disabled')).toBe(true)
+    expect(cardView.queryByRole('button', { name: 'Undo src/app.ts' })).toBeNull()
+    const overlapUndoGroup = cardView.getByRole('group', { name: 'Undo unavailable' })
+    expect(overlapUndoGroup.querySelector('[role="tooltip"]')?.textContent).toBe(
+      'Another session edited files during this turn. Undo is unavailable.',
+    )
+    fireEvent.keyDown(overlapUndoGroup, { key: 'Escape' })
+    expect(overlapUndoGroup.querySelector('[role="tooltip"]')).toBeNull()
+    cardView.unmount()
+
+    // Verify zh-Hans localized tooltips for both busy (Restore/Undo/per-file) and permanent overlap.
+    const rawPact: unknown = Reflect.get(window, 'pact')
+    const existingPact = typeof rawPact === 'object' && rawPact !== null ? rawPact : {}
+    vi.stubGlobal('pact', {
+      ...existingPact,
+      getLocaleSettings: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: {
+          requested: { preference: 'zh-Hans' as const, revision: 1 },
+          effective: {
+            locale: 'zh-Hans' as const,
+            systemLocale: 'en' as const,
+            direction: 'ltr' as const,
+            revision: 1,
+          },
+        },
+      })),
+      updateLocaleSettings: vi.fn<() => Promise<unknown>>(async () => ({
+        ok: true as const,
+        value: {},
+      })),
+      onLocaleChanged: vi.fn<() => () => void>(() => () => undefined),
+    })
+    const zhCard = render(
+      <LocaleProvider>
+        <WorkspaceChangesCard
+          changeSet={safeSet}
+          list={expandedList}
+          undoing={false}
+          disabled={false}
+          showRestore
+          workspaceMutationBlocked
+          onUndo={onUndo}
+          onUndoFile={onUndoFile}
+          onRestore={onRestore}
+          onView={vi.fn<(changeSetId: string) => void>()}
+          onShowFiles={vi.fn<(changeSetId: string) => void>()}
+          onOpenFile={vi.fn<(changeSetId: string, path: string) => void>()}
+        />
+      </LocaleProvider>,
+    )
+    await waitFor(() => {
+      const zhTips = zhCard.getAllByRole('tooltip')
+      expect(zhTips).toHaveLength(3)
+      for (const tip of zhTips) {
+        expect(tip.textContent).toBe('工作区正在使用中，请稍后再撤销。')
+      }
+    })
+    zhCard.rerender(
+      <LocaleProvider>
+        <WorkspaceChangesCard
+          changeSet={overlappedSet}
+          list={expandedList}
+          undoing={false}
+          disabled={false}
+          showRestore
+          workspaceMutationBlocked
+          onUndo={onUndo}
+          onUndoFile={onUndoFile}
+          onRestore={onRestore}
+          onView={vi.fn<(changeSetId: string) => void>()}
+          onShowFiles={vi.fn<(changeSetId: string) => void>()}
+          onOpenFile={vi.fn<(changeSetId: string, path: string) => void>()}
+        />
+      </LocaleProvider>,
+    )
+    expect(
+      zhCard.getByRole('group', { name: '无法撤销' }).querySelector('[role="tooltip"]')
+        ?.textContent,
+    ).toBe('本轮有其他会话同时编辑，无法安全撤销。')
+    expect(zhCard.queryByRole('button', { name: /撤销 src\/app\.ts/u })).toBeNull()
   })
 
   it('renders neutral Stopped Work Log and keeps Stopping button visible without warning cards during clean user stop', () => {

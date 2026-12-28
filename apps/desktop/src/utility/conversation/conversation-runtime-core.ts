@@ -2321,7 +2321,8 @@ export class ConversationRuntimeCore {
     try {
       this.liveProjection.decorateLivePatch(patch)
       if (!progress) {
-        patch.writerActiveReadOnly = this.writes.occupied(patch.sessionId)
+        patch.writerActiveReadOnly = this.writes.sessionWriteBlocked(patch.sessionId)
+        patch.workspaceMutationBlocked = this.writes.workspaceMutationBlocked(patch.sessionId)
         patch.activeWriteLease = this.writes.describeActiveBlocker(patch.sessionId)
         this.archiveAndQuit.nativeMetadataChanged()
         this.collaboration.schedulePendingRoutedContinuations()
@@ -2360,10 +2361,6 @@ export class ConversationRuntimeCore {
       this.publishedProgress += 1
     }
     this.notifyListeners(this.listeners, patch, progress)
-    if (!progress && patch.session && !this.disposed && !this.gate.nativeQuitSealed()) {
-      const updatedSession = patch.session
-      queueMicrotask(() => this.writes.notifySessionTitleIfLeaseOwner(updatedSession))
-    }
     if (!this.disposed && !this.gate.nativeQuitSealed()) {
       for (const event of notificationEvents) {
         this.notifyListeners(this.notificationListeners, event)

@@ -151,9 +151,9 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
     })
     expect(changes).toHaveBeenLastCalledWith(checkout)
     external.release()
-    const acquire = (cwd: string) =>
+    const acquire = (cwd: string, ownerSessionId = randomUUID()) =>
       repo.writes.acquire(
-        { ...workspaceIdentity(cwd), sessionId: randomUUID(), recording: true },
+        { ...workspaceIdentity(cwd), sessionId: ownerSessionId, recording: true },
         overlaps,
         5,
         () => false,
@@ -162,12 +162,23 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
     const mainTicket = acquire(main)
     if (mainTicket.kind !== 'acquired') throw Error('Missing main ticket')
     expect(repo.read(sideId).writerActiveReadOnly).toBe(false)
+    expect(repo.read(sideId).workspaceMutationBlocked).toBe(false)
     const ticket = acquire(join(checkout, 'packages'))
     if (ticket.kind !== 'acquired') throw Error('Missing worktree ticket')
+    // Cross-session lease blocks physical checkout mutation, NOT another session's writer access.
+    expect(repo.read(sessionId).writerActiveReadOnly).toBe(false)
+    expect(repo.read(sideId).writerActiveReadOnly).toBe(false)
+    expect(repo.read(sessionId).workspaceMutationBlocked).toBe(true)
+    expect(repo.read(sideId).workspaceMutationBlocked).toBe(true)
+    // Same-session lease blocks that session's own writer access while leaving unrelated sessions writable.
+    const ownTicket = acquire(checkout, sessionId)
+    if (ownTicket.kind !== 'acquired') throw Error('Missing own session ticket')
     expect(repo.read(sessionId).writerActiveReadOnly).toBe(true)
-    expect(repo.read(sideId).writerActiveReadOnly).toBe(true)
+    expect(repo.read(sideId).writerActiveReadOnly).toBe(false)
+    repo.writes.abandonPreparation(ownTicket.token)
     repo.writes.abandonPreparation(ticket.token)
     expect(repo.read(sideId).writerActiveReadOnly).toBe(false)
+    expect(repo.read(sideId).workspaceMutationBlocked).toBe(false)
     repo.writes.abandonPreparation(mainTicket.token)
     // SQLite's ASCII lower() is only a candidate filter on case-sensitive hosts.
     if (process.platform === 'win32') return
@@ -185,6 +196,7 @@ describe('Phase 0 admission checkout isolation and pool/adapter cwd retirement',
     )
     if (distinct.kind !== 'acquired') throw Error('Missing distinct checkout')
     expect(repo.read(sessionId).writerActiveReadOnly).toBe(false)
+    expect(repo.read(sessionId).workspaceMutationBlocked).toBe(false)
     repo.writes.abandonPreparation(distinct.token)
   })
 

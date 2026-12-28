@@ -159,6 +159,9 @@ export class WorktreePromotionRepository {
   tryStartPromoting(id: string) {
     return this.transition(id, ['pending_cutover'], 'promoting')
   }
+  deferPromoting(id: string) {
+    return this.transition(id, ['promoting'], 'pending_cutover')
+  }
   markPromoted(id: string, resolvedBranchName: string) {
     return this.transition(id, ['promoting'], 'promoted', { resolvedBranchName })
   }

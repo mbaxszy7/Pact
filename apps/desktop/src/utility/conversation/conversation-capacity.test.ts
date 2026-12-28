@@ -940,6 +940,13 @@ describe('App-wide Agent admission', () => {
           throw Error(JSON.stringify(r))
         }),
       ])
+      // Fill >4 concurrent adapters without tripping the 5-slot Git write-recording cap.
+      for (const id of f.sessionIds.slice(1, 7)) {
+        db.sessionRepository.saveSettings(id, {
+          lead: { agentId: 'codex', model: null, effort: null, capability: 'read_only' },
+          roles: settings.roles,
+        })
+      }
       const sent = await Promise.all(
         f.sessionIds.slice(1, 7).map((id) => f.conversation.send(sendInput(id))),
       )

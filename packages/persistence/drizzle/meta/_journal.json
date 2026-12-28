@@ -1093,6 +1093,13 @@
       "when": 1798454987689,
       "tag": "0155_checkpoint_worktree_fork",
       "breakpoints": true
+    },
+    {
+      "idx": 156,
+      "version": "6",
+      "when": 1798476539756,
+      "tag": "0156_session_scoped_write_leases",
+      "breakpoints": true
     }
   ]
 }

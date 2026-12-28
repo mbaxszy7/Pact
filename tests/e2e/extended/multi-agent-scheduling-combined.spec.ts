@@ -750,7 +750,7 @@ function seedPriorWriter(db: PactDatabase, s: Session) {
   return prior.id
 }
 
-test('E2E-4 | sibling scopes serialize, cancel and promote, unknown predecessor requires one-time authorization', async () => {
+test('E2E-4 | sibling scopes edit concurrently with overlap Undo guard, same-session writers serialize/cancel/promote, unknown predecessor requires one-time authorization', async () => {
   await journey(async (j, f) => {
     const root = await checkout(f, 'monorepo'),
       riskRoot = await checkout(f, 'prior')
@@ -778,37 +778,30 @@ test('E2E-4 | sibling scopes serialize, cancel and promote, unknown predecessor 
       }
     })
     await j.launch()
+    // 1. Sibling subdirectories on the same Git checkout edit concurrently without cross-session blocking.
     await j.select(a)
     await j.send('[pact-test:edit:edita]')
     await waitJob(f, 'edita')
     const runA = j.tasks(a)[0]!.specialistRunId!
     await j.select(b)
-    await j.send('[pact-test:edit:editdrop]')
-    const waiting = j.page.locator(
-      '[data-pact-cancel-waiting-write],[data-pact-fanout-cancel-waiting]',
-    )
-    await expect(waiting).toHaveCount(1, { timeout })
-    await expect(j.page.getByText('Waiting to edit', { exact: true }).first()).toBeVisible()
-    expect(j.tasks(b)[0]).toMatchObject({ waitingForWriteLease: true, specialistRunId: null })
-    expect(j.runs(b)[0]?.turnWriteAccess).toBe('read_only')
-    await waiting.click()
-    await expect.poll(() => j.tasks(b)[0]?.status, { timeout }).toBe('cancelled')
     await j.send('[pact-test:edit:editb]')
-    await expect(waiting).toHaveCount(1, { timeout })
-    expect(j.leases().filter((l) => l.sessionId === a.id || l.sessionId === b.id)).toMatchObject([
-      { runId: runA },
-    ])
-    expect(await readFile(join(b.root, 'writer.txt'), 'utf8')).toBe('original\n')
-    await release(f, 'edita')
     await waitJob(f, 'editb')
-    expect(j.leases().some((l) => l.runId === runA)).toBe(false)
-    const runB = j.tasks(b).find((d) => d.specialistRunId)!.specialistRunId!
-    expect(j.leases().find((l) => l.runId === runB)?.recording).toBe(true)
-    await expect
-      .poll(() => readFile(join(b.root, 'writer.txt'), 'utf8'), { timeout })
-      .toBe('partial edit\n')
-    await release(f, 'editb')
-    await j.reply('Joined reports:')
+    const runB = j.tasks(b)[0]!.specialistRunId!
+    expect(j.leases().filter((l) => l.sessionId === a.id || l.sessionId === b.id)).toHaveLength(2)
+    expect(j.runs(b)[0]?.turnWriteAccess).toBe('write')
+    // 2. Within Session B, a second write request while @writer holds Session B's lease waits, cancels, and re-queues cleanly.
+    await j.send('@writer [pact-test:answer:drop-writer]')
+    await expect(j.page.locator('[data-pact-queue-wait="write_lease"]')).toBeVisible({ timeout })
+    await expect(j.page.getByText('Waiting to edit', { exact: true }).first()).toBeVisible()
+    await j.page
+      .locator('[data-pact-queue-wait="write_lease"]')
+      .getByRole('button', { name: /Remove/i })
+      .click()
+    await expect(j.page.locator('[data-pact-queue-wait="write_lease"]')).toHaveCount(0, { timeout })
+    await j.send('@writer [pact-test:answer:queued-writer]')
+    await expect(j.page.locator('[data-pact-queue-wait="write_lease"]')).toBeVisible({ timeout })
+    await release(f, 'edita', 'editb')
+    await j.reply('Foreground reply queued-writer')
     await expect
       .poll(
         () =>
@@ -819,15 +812,17 @@ test('E2E-4 | sibling scopes serialize, cancel and promote, unknown predecessor 
             .all()
             .filter(
               (c) =>
-                [runA, runB].includes(c.runId) && c.state === 'ready' && !c.undoUnavailableReason,
+                [runA, runB].includes(c.runId) &&
+                c.state === 'mixed' &&
+                c.effectsUncertain &&
+                c.undoUnavailableReason?.startsWith('Another Session or Run overlapped'),
             ).length,
         { timeout },
       )
       .toBe(2)
-    expect((await facts(f, 'job')).map((r) => r.job)).toEqual(['edita', 'editb'])
-    await expect(
-      j.page.getByText(/recording slots are busy|Undo is unavailable for these changes/),
-    ).toHaveCount(0)
+    expect(
+      (await facts(f, 'job')).map((r) => r.job ?? '').toSorted((x, y) => x.localeCompare(y)),
+    ).toEqual(['edita', 'editb'])
     expect(j.leases().some((l) => l.runId === prior)).toBe(false)
     await j.select(sibling)
     await j.send('[pact-test:answer:sibling]')
@@ -1310,7 +1305,23 @@ test('E2E-7 | Trajectory A on_result early delivery, Partial outcomeReason UI, S
   })
 })
 
-test('checkout write lease preserves Full access Lead Bash CLI via roleReadOnly, renders live cross-session and same-session lock strip, and auto-clears on release without polluting Undo', async () => {
+async function setLocale(page: Page, locale: 'en' | 'zh-Hans') {
+  await page.evaluate(async (nextLocale) => {
+    const bridge: DesktopBridge = Reflect.get(globalThis, 'pact')
+    await bridge.updateLocaleSettings({ preference: nextLocale })
+  }, locale)
+  await expect.poll(async () => page.evaluate(() => document.documentElement.lang)).toBe(locale)
+}
+
+test('concurrent same-checkout sessions write without lock strip, disable Undo with bilingual hover notices, and preserve same-session writer serialization', async () => {
+  const screenshotsDir = process.env.PACT_CAPTURE_SCREENSHOTS_DIR
+  const capture = async (page: Page, name: string) => {
+    if (!screenshotsDir) return
+    await mkdir(screenshotsDir, { recursive: true })
+    await page.waitForTimeout(220)
+    await page.screenshot({ path: join(screenshotsDir, name) })
+  }
+
   await journey(async (j, f) => {
     const root = await checkout(f, 'checkout-lease-ux')
     const { projectId, sessionA, sessionB } = await setup(f, (db) => {
@@ -1338,57 +1349,153 @@ test('checkout write lease preserves Full access Lead Bash CLI via roleReadOnly,
     void projectId
     await j.launch()
 
-    // 1. Start a writable edit turn in Session A holding workspace_write_leases.
+    // 1. Complete a non-overlapping safe turn in Session A so it has an undoable historical card.
     await j.select(sessionA)
-    await j.send('[pact-test:modify-hold:s1]')
-    await expect
-      .poll(() => j.leases().some((l) => l.sessionId === sessionA.id), { timeout })
-      .toBe(true)
-
-    // 2. Switch to Session B: first prove Bash CLI works while Write is blocked (reproduces the bug RED!),
-    // then verify cross-session strip stays visible while typing, jump link works, and Full access stays untouched.
-    await j.select(sessionB)
-    await expect(j.page.getByRole('button', { name: /Full access/u })).toBeVisible({ timeout })
-    await j.send('[pact-test:probe-cli]')
-    await expect.poll(async () => (await facts(f, 'cli-probe')).length, { timeout }).toBe(1)
-    const probesAfterCross = await facts(f, 'cli-probe')
-    expect(probesAfterCross.at(-1)).toMatchObject({
-      bashAllowed: true,
-      writeBlocked: true,
-      hasTempLockNotice: true,
-    })
-    await j.reply('CLI probe: bash=allowed, write=blocked')
-
-    const crossStrip = j.page.locator('[data-pact-write-lease-strip="other_session"]')
-    await expect(crossStrip).toBeVisible({ timeout: 5_000 })
-    await expect(crossStrip).toContainText('Fix virtual scroll jump')
-    const composer = j.page.getByRole('combobox', { name: 'Message', exact: true })
-    await composer.fill('Draft kept while strip stays visible')
-    await expect(crossStrip).toBeVisible()
-    await crossStrip.locator('[data-pact-write-lease-jump]').click()
-    await expect(j.page.getByRole('heading', { name: sessionA.title, exact: true })).toBeVisible({
+    await j.send('[pact-test:modify]')
+    await j.reply('Updated colon file.')
+    const safeCardA = j.page.locator('[data-pact-workspace-changes]').first()
+    await expect(safeCardA).toBeVisible({ timeout })
+    await expect(safeCardA.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled({
       timeout,
     })
 
+    // 2. Start a held write turn in Session B on the exact same checkout/branch.
     await j.select(sessionB)
-    await expect(crossStrip).toBeVisible({ timeout })
+    await j.send('[pact-test:modify-hold:s2]')
+    await expect
+      .poll(() => j.leases().some((l) => l.sessionId === sessionB.id), { timeout })
+      .toBe(true)
 
-    // 3. Release Session A's lease -> strip auto-clears in real time without transcript noise,
-    // and Session A's Undo card stays 100% undoable (zero overlap corruption).
-    await release(f, 's1')
-    await expect(j.page.locator('[data-pact-write-lease-strip]')).toHaveCount(0, { timeout })
+    // 3. Switch back to Session A while B is actively writing:
+    //    - ZERO cross-session write-lease strip even while typing a draft
+    //    - Historical safe card's Undo is temporarily disabled with bilingual hover tooltip
+    await j.select(sessionA)
+    await expect(j.page.locator('[data-pact-write-lease-strip]')).toHaveCount(0)
+    const composerA = j.page.getByRole('combobox', { name: 'Message', exact: true })
+    await composerA.fill('Concurrent edit draft')
+    await expect(j.page.locator('[data-pact-write-lease-strip]')).toHaveCount(0)
+    await composerA.fill('')
+
+    const safeUndoGroup = safeCardA.locator('.group\\/undo')
+    await expect(safeCardA.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled({
+      timeout,
+    })
+    await safeUndoGroup.hover()
+    await expect(safeUndoGroup.getByRole('tooltip')).toContainText(
+      'The workspace is busy. Try Undo again shortly.',
+    )
+    // Also verify disabled per-file Undo wrapper shows the busy hover tooltip on real desktop!
+    const safeFileRow = safeCardA.locator('li').first()
+    await expect(safeFileRow).toBeVisible({ timeout })
+    await safeFileRow.hover()
+    const perFileHintGroup = safeFileRow.locator('.group\\/hint')
+    await expect(perFileHintGroup.locator('button')).toBeDisabled({ timeout })
+    await perFileHintGroup.hover()
+    await expect(perFileHintGroup.getByRole('tooltip')).toContainText(
+      'The workspace is busy. Try Undo again shortly.',
+    )
+    await safeUndoGroup.hover()
+    await capture(j.page, '01-busy-historical-undo-en.png')
+
+    await setLocale(j.page, 'zh-Hans')
+    await safeFileRow.hover()
+    await perFileHintGroup.hover()
+    await expect(perFileHintGroup.getByRole('tooltip')).toContainText(
+      '工作区正在使用中，请稍后再撤销。',
+    )
+    await safeUndoGroup.hover()
+    await expect(safeUndoGroup.getByRole('tooltip')).toContainText(
+      '工作区正在使用中，请稍后再撤销。',
+    )
+    await capture(j.page, '02-busy-historical-undo-zh.png')
+    await setLocale(j.page, 'en')
+
+    // 4. Send a concurrent writable turn in Session A while Session B is STILL writing:
+    //    both sessions hold concurrent leases on the same checkout without downgrade!
+    await j.send('[pact-test:modify-hold:s1]')
+    await expect
+      .poll(
+        () =>
+          j.leases().some((l) => l.sessionId === sessionA.id) &&
+          j.leases().some((l) => l.sessionId === sessionB.id),
+        { timeout },
+      )
+      .toBe(true)
+
+    // 5. Release both -> both settle with their own files; committing A's file preserves B's file!
+    await release(f, 's1', 's2')
+    await j.reply('Held edit settled s1')
+    await expect.poll(() => j.leases().length, { timeout }).toBe(0)
+    expect(await readFile(join(root, 'session-a.txt'), 'utf8')).toBe('from-s1\n')
+    expect(await readFile(join(root, 'edit-s2.txt'), 'utf8')).toBe('from-s2\n')
+
+    await git('git', ['add', 'session-a.txt'], { cwd: root })
+    await git(
+      'git',
+      [
+        '-c',
+        'user.name=Pact Test',
+        '-c',
+        'user.email=test@pact.local',
+        'commit',
+        '-m',
+        'Feature A',
+      ],
+      { cwd: root },
+    )
+    expect(await readFile(join(root, 'edit-s2.txt'), 'utf8')).toBe('from-s2\n')
+
+    // 6. After both finish:
+    //    - Session A's earlier non-overlapping card re-enables Undo!
+    //    - Session A's overlapped card stays permanently Undo-disabled with bilingual hover tooltip!
+    await expect(safeCardA.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled({
+      timeout,
+    })
+    const overlappedCardA = j.page.locator('[data-pact-workspace-changes]').nth(1)
+    await expect(overlappedCardA).toBeVisible({ timeout })
+    await expect(overlappedCardA.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled({
+      timeout,
+    })
+    const overlappedUndoGroup = overlappedCardA.locator('.group\\/undo')
+    await overlappedUndoGroup.hover()
+    await expect(overlappedUndoGroup.getByRole('tooltip')).toContainText(
+      'Another session edited files during this turn. Undo is unavailable.',
+    )
+    await capture(j.page, '03-overlap-undo-disabled-en.png')
+
+    await setLocale(j.page, 'zh-Hans')
+    await overlappedUndoGroup.hover()
+    await expect(overlappedUndoGroup.getByRole('tooltip')).toContainText(
+      '本轮有其他会话同时编辑，无法安全撤销。',
+    )
+    await capture(j.page, '04-overlap-undo-disabled-zh.png')
+    await setLocale(j.page, 'en')
+
     const changeSetsA = j.db.drizzle
       .select()
       .from(workspaceChangeSets)
       .limit(16)
       .all()
       .filter((row) => row.sessionId === sessionA.id)
-    expect(changeSetsA.length).toBeGreaterThanOrEqual(1)
-    expect(changeSetsA[0]!.undoUnavailableReason).toBeNull()
-    expect(changeSetsA[0]!.fileCount).toBeGreaterThanOrEqual(1)
+    expect(changeSetsA.length).toBeGreaterThanOrEqual(2)
+    expect(changeSetsA.some((row) => row.undoUnavailableReason === null)).toBe(true)
+    expect(
+      changeSetsA.some((row) =>
+        row.undoUnavailableReason?.startsWith('Another Session or Run overlapped'),
+      ),
+    ).toBe(true)
 
-    // 4. Delegate writable @writer in Session B -> same-session strip shows @writer with zero View session button,
-    // and Lead's Bash CLI stays allowed while Write is blocked.
+    // 7. In Session B, verify probe-cli runs fully writable when idle, and same-session @writer
+    //    still shows current_session strip + preserves Lead Bash while blocking Write.
+    await j.select(sessionB)
+    await j.send('[pact-test:probe-cli]')
+    await expect.poll(async () => (await facts(f, 'cli-probe')).length, { timeout }).toBe(1)
+    expect((await facts(f, 'cli-probe')).at(-1)).toMatchObject({
+      bashAllowed: true,
+      writeBlocked: false,
+      hasTempLockNotice: false,
+    })
+
     await j.send('[pact-test:edit:w1]')
     await waitJob(f, 'w1')
     const sameStrip = j.page.locator('[data-pact-write-lease-strip="current_session"]')
@@ -1403,7 +1510,7 @@ test('checkout write lease preserves Full access Lead Bash CLI via roleReadOnly,
       hasTempLockNotice: true,
     })
 
-    // 5. Release @writer -> wait for synthesis completion & strip auto-clear -> next probe-cli runs fully writable!
+    // 8. Release @writer -> wait for synthesis completion & strip auto-clear -> next probe-cli runs writable!
     await release(f, 'w1')
     await j.reply('Joined reports: writer completed')
     await expect(j.page.locator('[data-pact-write-lease-strip]')).toHaveCount(0, { timeout })

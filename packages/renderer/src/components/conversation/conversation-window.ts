@@ -76,6 +76,7 @@ export interface ConversationViewProjection {
   forkOperation?: ConversationSnapshot['forkOperation']
   forkBlocked?: boolean | undefined
   writerActiveReadOnly?: boolean | undefined
+  workspaceMutationBlocked?: boolean | undefined
   activeWriteLease?: ConversationSnapshot['activeWriteLease'] | undefined
   rebuildOperations?: ConversationSnapshot['rebuildOperations']
   delegations?: RoleDelegationSummary[] | undefined
@@ -838,6 +839,7 @@ export function windowFromPage(page: MessagePage): ConversationWindow {
         forkOperation: page.header.forkOperation,
         forkBlocked: page.header.forkBlocked,
         writerActiveReadOnly: page.header.writerActiveReadOnly,
+        workspaceMutationBlocked: page.header.workspaceMutationBlocked,
         activeWriteLease: page.header.activeWriteLease,
         rebuildInputRecovery: page.header.rebuildInputRecovery,
         sessionIssues: page.header.sessionIssues,
@@ -1156,6 +1158,9 @@ export function mergeMessagePage(
         writerActiveReadOnly: keepCurrentValues
           ? current.view.writerActiveReadOnly
           : (page.header.writerActiveReadOnly ?? current.view.writerActiveReadOnly),
+        workspaceMutationBlocked: keepCurrentValues
+          ? current.view.workspaceMutationBlocked
+          : (page.header.workspaceMutationBlocked ?? current.view.workspaceMutationBlocked),
         activeWriteLease: keepCurrentValues
           ? current.view.activeWriteLease
           : page.header.activeWriteLease !== undefined
@@ -2299,6 +2304,10 @@ export function mergeConversationPatch(
         patch.writerActiveReadOnly === undefined
           ? current.view.writerActiveReadOnly
           : patch.writerActiveReadOnly,
+      workspaceMutationBlocked:
+        patch.workspaceMutationBlocked === undefined
+          ? current.view.workspaceMutationBlocked
+          : patch.workspaceMutationBlocked,
       activeWriteLease:
         patch.activeWriteLease === undefined
           ? current.view.activeWriteLease

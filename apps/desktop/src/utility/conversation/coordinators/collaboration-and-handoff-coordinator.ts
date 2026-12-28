@@ -1229,15 +1229,13 @@ export class CollaborationAndHandoffCoordinator {
           : explicitRole
             ? explicitRole.id
             : frozenTargetRoleId
-    // Same-checkout courtesy: wait for an active writer on the shared checkout (typically the
-    // caller session finishing its current turn) rather than launching a writable cross-session
-    // Lead silently downgraded to strictFrozenReadOnly.
+    // Keep a writable Inbox delivery queued only when its target cannot write.
     if (
       isCrossSessionInput &&
       resolvedQueuedRoleId === LEAD_ROLE_ID &&
       (session.settings.lead.capability ?? 'write') === 'write' &&
-      !input.metadata.originCrossSession?.sourceReadOnly &&
-      this.core.writes.occupied(sessionId)
+      (!input.metadata.originCrossSession?.sourceReadOnly || input.manuallyResumed) &&
+      this.core.writes.directBlocked(sessionId)
     ) {
       this.publishQueuedCrossSessionWait(sessionId)
       return

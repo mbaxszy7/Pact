@@ -231,7 +231,13 @@ async function bootstrap(
     gitLockPool,
   )
   const workspaceOwner = workspaceChanges
+  const hasActiveWorkInRoot = (projectId: string, canonicalRoot: string) =>
+    conversation?.hasActiveWorkInWorkspaceRoot(projectId, canonicalRoot) ||
+    workspaceOwner.hasActiveOrUnsettledWorkInRoot(projectId, canonicalRoot)
   const sessionWorktrees = new SessionWorktreeManager({
+    hasActiveWriteWorkInRoot: (projectId, canonicalRoot) =>
+      conversation?.hasActiveWriteLeaseInRoot(canonicalRoot) ||
+      workspaceOwner.hasActiveOrUnsettledWorkInRoot(projectId, canonicalRoot),
     workspaceChanges: workspaceOwner,
     evictWorktreeAdapters: async (topLevel) =>
       conversation?.evictIdleAdaptersForCwd(topLevel) ?? { drained: false },
@@ -299,11 +305,7 @@ async function bootstrap(
       Boolean(conversation?.isTerminalQuitSealed() || conversation?.isQuitSealed()),
     isSessionBlockedByArchive: (sessionId) =>
       Boolean(conversation?.isSessionBlockedByArchive(sessionId)),
-    hasActiveWorkInRoot: (projectId, canonicalRoot) =>
-      Boolean(
-        conversation?.hasActiveWorkInWorkspaceRoot(projectId, canonicalRoot) ||
-        workspaceChanges?.hasActiveOrUnsettledWorkInRoot(projectId, canonicalRoot),
-      ),
+    hasActiveWorkInRoot,
     onWorktreeChanged: (rootSessionId) => {
       workspaceFileSearchOwner?.invalidateAll()
       conversation?.refreshSessionWorktreeMetadata(rootSessionId)

@@ -1562,7 +1562,8 @@ const scheduleReply=async(prefix,readSource,callTask)=>{
     return {tool:'send_session_message',args:{targetSessionId:arg,message:'Cross-session ping [pact-test:pong]'},text:'Dispatched cross-session ping.'}
   }
   if(action==='modify-hold'){
-    return {fileChange:{name:'session-a.txt',content:'from-session-a\n'},hold:arg,text:'Held edit settled '+arg}
+    const fileName=arg&&arg!=='s1'?'edit-'+arg+'.txt':'session-a.txt'
+    return {fileChange:{name:fileName,content:'from-'+(arg||'session-a')+'\n'},hold:arg,text:'Held edit settled '+arg}
   }
   if(action==='probe-cli'){
     return {probeCli:true,text:'CLI probe pending'}

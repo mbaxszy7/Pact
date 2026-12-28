@@ -141,6 +141,7 @@ export function revertUnstartedDelegationResumeLeadRunTx(
       id: agentRuns.id,
       sessionId: agentRuns.sessionId,
       status: agentRuns.status,
+      runPurpose: agentRuns.runPurpose,
       failureKind: agentRuns.failureKind,
       failureMessage: agentRuns.failureMessage,
       dispatchPhase: agentRuns.dispatchPhase,
@@ -197,6 +198,15 @@ export function revertUnstartedDelegationResumeLeadRunTx(
     matchingDelegations.some((m) => isDelegationResult(m) && !owned.some((r) => r.taskId === m.id))
   )
     return false
+  const freshness = input.disposition === 'defer_freshness'
+  if (
+    freshness &&
+    (run.runPurpose !== 'delegation_synthesis' ||
+      run.dispatchPhase !== 'not_sent' ||
+      run.nativeEffectsState !== 'not_dispatched' ||
+      host.hasCommittedUserStop(matchingDelegations[0]!.parentRunId))
+  )
+    return false
   const yieldUser = input.disposition === 'yield_user'
   if (
     yieldUser &&
@@ -245,9 +255,11 @@ export function revertUnstartedDelegationResumeLeadRunTx(
   const first = matchingDelegations[0]!
   const defer =
     recoverableIds.length > 0 &&
-    (yieldUser ||
+    (freshness ||
+      yieldUser ||
       (input.disposition === 'defer_handoff' &&
         claimHandoffDeferral(host, run, first.parentRunId, first.fanoutBatchId ?? first.id, now)))
+  let waitingId: string | undefined
   let reissuedRetryCount = 0
   if (owned.length > 0) {
     const reissuedRows = transaction
@@ -272,6 +284,23 @@ export function revertUnstartedDelegationResumeLeadRunTx(
       )
       .returning({ id: roleDelegations.id })
       .all()
+    // The next synthesis gets a new Run ID. Pin the read-only decision to the
+    // returned result revisions, even if the competing writer has already exited.
+    if (freshness && reissuedRows.length) {
+      waitingId = reissuedRows[0]!.id
+      appendAgentEvent(transaction, {
+        sessionId: input.sessionId,
+        runId: first.parentRunId,
+        eventType: 'delegation.freshness_deferred',
+        payload: JSON.stringify({
+          resumeRunId: run.id,
+          results: owned
+            .filter((r) => reissuedRows.some((member) => member.id === r.taskId))
+            .map(({ taskId, resultRevision }) => ({ taskId, resultRevision })),
+        }),
+        createdAt: now,
+      })
+    }
     if (!defer && first.fanoutBatchId) {
       recordDeliveryPause(
         transaction,
@@ -372,11 +401,11 @@ export function revertUnstartedDelegationResumeLeadRunTx(
       ...task,
       runId: targetParentRunId,
       authorization: parentAuthorization,
-      awaitingDelegationId: undefined,
-      status: reissuedRetryCount > 0 ? 'failed' : 'waiting',
-      automation: 'paused',
-      pauseReason: reissuedRetryCount > 0 ? 'failure' : 'stopped',
-      notice: reissuedRetryCount > 0 ? safeReason : undefined,
+      awaitingDelegationId: waitingId,
+      status: waitingId || !reissuedRetryCount ? 'waiting' : 'failed',
+      automation: waitingId ? task.automation : 'paused',
+      pauseReason: waitingId ? task.pauseReason : reissuedRetryCount > 0 ? 'failure' : 'stopped',
+      notice: !waitingId && reissuedRetryCount > 0 ? safeReason : undefined,
       revision: task.revision + 1,
     })
   }

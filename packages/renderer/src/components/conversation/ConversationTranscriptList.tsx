@@ -593,7 +593,11 @@ export function ConversationTranscriptList({
                 <div className="mb-group">
                   <SkillProposalList
                     proposals={orphanProposals}
-                    projectRunActive={Boolean(activeRun || snapshot?.writerActiveReadOnly)}
+                    projectRunActive={Boolean(
+                      activeRun ||
+                      snapshot?.workspaceMutationBlocked ||
+                      snapshot?.writerActiveReadOnly,
+                    )}
                   />
                 </div>
               )

@@ -17,7 +17,6 @@ import {
   type AppError,
   type SessionChangeStepsListInput,
   type SessionChangeStepsPage,
-  type SessionCheckpointKind,
   type SessionCheckpointForkEligibility,
   type SessionCheckpointRestoreInput,
   type SessionCheckpointRestorePreview,
@@ -51,7 +50,6 @@ import {
 } from '@pact/persistence'
 
 import {
-  pathsOverlap,
   canonicalizePathSync,
   defaultResolveSessionWorkspaceRoot,
   type SessionWorkspaceRootResolver,
@@ -80,12 +78,15 @@ import {
   createDeadlineController,
   directoryIdentity,
   findPrunableSessionCheckpoints,
+  hasOverlappingActiveNativeRun,
   hasOverlappingRecoveryRoots,
   matchesArchiveScope,
   pruneSessionCheckpoints,
   raceWithAbort,
+  sameCheckoutOrPathOverlap,
   sameStringSet,
   stageSessionCheckpointRef,
+  type ActiveNativeRun,
   type ActiveRunRecording,
   type ActiveWriteOperation,
   reserveWorkspaceWrite,
@@ -94,6 +95,7 @@ import {
   type ProjectWriteTarget,
   type ProjectWriteContext,
   type PendingTask,
+  type StageCheckpointInput,
   type StagedCheckpoint,
 } from './workspace-checkpoint-ops'
 import { WorkspaceDiffReader } from './workspace-diff-reader'
@@ -128,10 +130,7 @@ function fail(code: AppError['code'], message: string): never {
 export class WorkspaceChanges {
   private readonly runs = new Map<string, ActiveRunRecording>()
   /** Tracks ALL active native Runs in a Project (even when baseline/recording failed) for overlap detection. */
-  private readonly activeNativeRuns = new Map<
-    string,
-    { projectId: string; sessionId: string; canonicalRoot: string; directoryId?: string }
-  >()
+  private readonly activeNativeRuns = new Map<string, ActiveNativeRun>()
   /** Persists overlap markers across preparing/recording phases even when a short peer Run exits early. */
   private readonly overlappedRunIds = new Set<string>()
   private readonly preparingRuns = new Map<string, PendingTask<string | undefined>>()
@@ -193,10 +192,14 @@ export class WorkspaceChanges {
 
   onMutationChanged?: (canonicalRoot: string) => void
   mutationActive(root: string, checkoutId = workspaceIdentity(root).checkoutId) {
+    return [...this.activeWriteOps].some(
+      (op) => op.checkoutId === checkoutId || rootsOverlap(op.canonicalRoot, root),
+    )
+  }
+  // Closing snapshots delay a new baseline but never downgrade a different Session's writer.
+  hasActiveOrFinishingRun(root: string, checkoutId: string) {
     return (
-      [...this.activeWriteOps].some(
-        (op) => op.checkoutId === checkoutId || rootsOverlap(op.canonicalRoot, root),
-      ) ||
+      hasOverlappingActiveNativeRun(this.activeNativeRuns, root, checkoutId) ||
       [...this.finishingRuns.values()].some(
         (entry) =>
           entry.checkoutId === checkoutId ||
@@ -426,13 +429,15 @@ export class WorkspaceChanges {
 
     this.invalidateDiffReads(canonicalDir)
     if (project.kind !== 'git') {
+      const checkoutId = workspaceIdentity(canonicalDir).checkoutId
       this.activeNativeRuns.set(run.id, {
         projectId: project.id,
         sessionId: run.sessionId,
         canonicalRoot: canonicalDir,
+        checkoutId,
         directoryId: directoryIdentity(canonicalDir),
       })
-      this.markConcurrentRunsOverlapped(run.id, canonicalDir)
+      this.markConcurrentRunsOverlapped(run.id, canonicalDir, checkoutId)
       return NON_GIT_UNAVAILABLE_REASON
     }
     return await this.prepareGitBaseline(
@@ -589,12 +594,14 @@ export class WorkspaceChanges {
 
           // Register active native writer only AFTER locked root verification succeeds so a
           // failed verification never pollutes overlapping active Runs' Undo state.
+          const checkoutId = workspaceIdentity(verifiedRoot.scopeRoot).checkoutId
           this.activeNativeRuns.set(run.id, {
             projectId,
             sessionId: run.sessionId,
             canonicalRoot: verifiedRoot.scopeRoot,
+            checkoutId,
           })
-          this.markConcurrentRunsOverlapped(run.id, verifiedRoot.scopeRoot)
+          this.markConcurrentRunsOverlapped(run.id, verifiedRoot.scopeRoot, checkoutId)
 
           const occupiedRecordingIds = new Set([...this.runs.keys(), ...this.preparingRecorders()])
           occupiedRecordingIds.delete(run.id)
@@ -668,7 +675,7 @@ export class WorkspaceChanges {
 
           const overlapped =
             this.overlappedRunIds.has(run.id) ||
-            this.markConcurrentRunsOverlapped(run.id, verifiedRoot.scopeRoot)
+            this.markConcurrentRunsOverlapped(run.id, verifiedRoot.scopeRoot, checkoutId)
 
           this.runs.set(
             run.id,
@@ -693,12 +700,14 @@ export class WorkspaceChanges {
           throw error
         }
         const fallbackDir = preparation.canonicalRoot ?? resolve(directoryPath)
+        const checkoutId = workspaceIdentity(fallbackDir).checkoutId
         this.activeNativeRuns.set(run.id, {
           projectId,
           sessionId: run.sessionId,
           canonicalRoot: fallbackDir,
+          checkoutId,
         })
-        this.markConcurrentRunsOverlapped(run.id, fallbackDir)
+        this.markConcurrentRunsOverlapped(run.id, fallbackDir, checkoutId)
       }
       return error instanceof GitRoundBudgetError
         ? 'File change recording skipped this round because changes exceed the 1 GiB snapshot budget. The native Agent can continue; these edits cannot be undone in Pact.'
@@ -804,6 +813,7 @@ export class WorkspaceChanges {
     }
     this.repository.begin({
       ...baseline,
+      overlapped,
       runId: run.id,
       sessionId: run.sessionId,
       agentId: run.agentId,
@@ -870,16 +880,15 @@ export class WorkspaceChanges {
       postSnapshot,
       settle: (postCheckpointId: string | null) => {
         const wasOverlapped = active.overlappedConcurrentSession || this.overlappedRunIds.has(runId)
-        const roundWideReason = diff.truncated
-          ? 'This round changed more than 256 files; inspect the full working tree in Git.'
-          : wasOverlapped && diff.files.length > 0
-            ? 'Another Session or Run overlapped in this Project concurrently; inspect or restore via Session Checkpoints instead of per-round Undo.'
+        const roundWideReason = wasOverlapped
+          ? WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON
+          : diff.truncated
+            ? 'This round changed more than 256 files; inspect the full working tree in Git.'
             : null
         if (
           diff.files.length === 0 &&
           roundWideReason === null &&
           !active.effectsUncertain &&
-          !wasOverlapped &&
           this.repository.discardEmptyRecording(runId)
         ) {
           return undefined
@@ -1360,7 +1369,7 @@ export class WorkspaceChanges {
           checkpoint,
           projectBusy:
             Boolean(workspaceBusy?.(project.id, verifiedRoot.scopeRoot)) ||
-            this.hasOverlappingActiveNativeRun(verifiedRoot.scopeRoot),
+            hasOverlappingActiveNativeRun(this.activeNativeRuns, verifiedRoot.scopeRoot),
           ...(context?.forkEligibility !== undefined
             ? { forkEligibility: context.forkEligibility }
             : {}),
@@ -1712,21 +1721,18 @@ export class WorkspaceChanges {
 
   private unregisterNativeRun(runId: string): void {
     const run = this.activeNativeRuns.get(runId)
-    if (run) this.invalidateDiffReads(run.canonicalRoot)
     this.activeNativeRuns.delete(runId)
-  }
-
-  private hasOverlappingActiveNativeRun(canonicalRoot: string): boolean {
-    return [...this.activeNativeRuns.values()].some((run) =>
-      rootsOverlap(run.canonicalRoot, canonicalRoot),
-    )
+    if (run) this.invalidateDiffReads(run.canonicalRoot)
   }
 
   private hasConflictingWriterIncludingSameRoot(root: string): boolean {
     for (const op of this.activeWriteOps) {
       if (rootsOverlap(op.canonicalRoot, root)) return true
     }
-    return Boolean(this.isExternalRootBusy?.(root)) || this.hasOverlappingActiveNativeRun(root)
+    return (
+      Boolean(this.isExternalRootBusy?.(root)) ||
+      hasOverlappingActiveNativeRun(this.activeNativeRuns, root)
+    )
   }
 
   private invalidateDiffReads(root: string): void {
@@ -2037,8 +2043,11 @@ export class WorkspaceChanges {
         deadline.signal,
       )
     } finally {
-      this.invalidateDiffReads(writeOp.canonicalRoot)
-      release()
+      try {
+        this.invalidateDiffReads(writeOp.canonicalRoot)
+      } finally {
+        release()
+      }
     }
   }
 
@@ -2215,21 +2224,27 @@ export class WorkspaceChanges {
       signal,
     )
   }
-  private markConcurrentRunsOverlapped(runId: string, canonicalRoot: string): boolean {
+  private markConcurrentRunsOverlapped(
+    runId: string,
+    canonicalRoot: string,
+    checkoutId: string,
+  ): boolean {
     let overlapped = false
     for (const [otherRunId, other] of this.activeNativeRuns) {
       if (otherRunId === runId) continue
-      // Admission locks the checkout. Undo attribution only covers the recorded subtree.
-      if (!pathsOverlap(other.canonicalRoot, canonicalRoot)) {
+      // Even sibling scopes can change shared checkout state during recording.
+      if (
+        !sameCheckoutOrPathOverlap(other.canonicalRoot, other.checkoutId, canonicalRoot, checkoutId)
+      )
         continue
-      }
       overlapped = true
       this.overlappedRunIds.add(runId)
       this.overlappedRunIds.add(otherRunId)
       const existing = this.runs.get(otherRunId)
-      if (existing) {
+      if (existing && !existing.overlappedConcurrentSession) {
         existing.overlappedConcurrentSession = true
         existing.effectsUncertain = true
+        this.repository.observeConcurrentOverlap(otherRunId)
       }
     }
     return overlapped
@@ -2253,7 +2268,7 @@ export class WorkspaceChanges {
     }
     if (
       workspaceBusy?.(projectId, canonicalRoot) ||
-      this.hasOverlappingActiveNativeRun(canonicalRoot)
+      hasOverlappingActiveNativeRun(this.activeNativeRuns, canonicalRoot)
     ) {
       fail(
         'WORKSPACE_BUSY',
@@ -2359,7 +2374,7 @@ export class WorkspaceChanges {
 
   private async createCheckpointLocked(
     verifiedRoot: VerifiedGitRoot,
-    input: Parameters<WorkspaceChanges['stageCheckpointLocked']>[1],
+    input: StageCheckpointInput,
   ): Promise<SessionCheckpointRecord> {
     return this.saveCheckpoint(await this.stageCheckpointLocked(verifiedRoot, input))
   }
@@ -2375,16 +2390,7 @@ export class WorkspaceChanges {
 
   private async stageCheckpointLocked(
     verifiedRoot: VerifiedGitRoot,
-    input: {
-      sessionId: string
-      projectId: string
-      runId: string | null
-      kind: SessionCheckpointKind
-      sourceCheckpointId?: string | null
-      snapshot: SnapshotMetadata
-      message: string
-      signal: AbortSignal
-    },
+    input: StageCheckpointInput,
   ): Promise<StagedCheckpoint> {
     const staged = await stageSessionCheckpointRef({
       repository: this.repository,

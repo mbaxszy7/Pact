@@ -33,6 +33,7 @@ import {
   type WorkspaceChangesPage,
   type WorkspaceChangesReadInput,
   type WorkspaceFileChange,
+  type WorkspaceUndoUnavailableCode,
 } from '@pact/contracts'
 
 import type { PactDrizzleDatabase } from './drizzle-database.js'
@@ -157,15 +158,32 @@ function stripInternalChangeSetFields(row: typeof workspaceChangeSets.$inferSele
   return { persisted, internal: { root, rootDevice, rootInode, preTreeOid, postTreeOid } }
 }
 
+// Older Run summaries store only the English reason. Derive the code on every
+// projection, including inherited summaries whose reason supersedes the original.
+function undoUnavailableCode(reason: string | null): WorkspaceUndoUnavailableCode | null {
+  if (reason === null) return null
+  if (reason.startsWith('Another Session or Run overlapped')) return 'concurrent_write_overlap'
+  if (reason === 'Inherited history is read-only.') return 'inherited_history'
+  if (reason === 'Changes from an earlier workspace are read-only.') return 'earlier_workspace'
+  if (reason.startsWith('This round changed more than 256 files')) return 'file_limit_exceeded'
+  if (reason.startsWith('This round was interrupted before')) return 'recording_interrupted'
+  if (reason.startsWith('This round aged out of')) return 'snapshot_aged_out'
+  return 'snapshot_unavailable'
+}
+
 export function projectChangeSetGeneration(
   summary: WorkspaceChangeSet,
   generation: number,
 ): WorkspaceChangeSet {
-  if ((summary.workspaceGeneration ?? 0) === generation) return summary
+  const earlier = (summary.workspaceGeneration ?? 0) !== generation
+  const reason = earlier
+    ? 'Changes from an earlier workspace are read-only.'
+    : summary.undoUnavailableReason
   return {
     ...summary,
-    undoableFileCount: 0,
-    undoUnavailableReason: 'Changes from an earlier workspace are read-only.',
+    ...(earlier ? { undoableFileCount: 0 } : {}),
+    undoUnavailableReason: reason,
+    undoUnavailableCode: undoUnavailableCode(reason),
   }
 }
 
@@ -363,6 +381,9 @@ function currentCheckpoints(sessionId: string, root?: CheckpointRoot) {
 }
 
 export class WorkspaceChangesRepository {
+  static readonly CONCURRENT_OVERLAP_REASON =
+    'Another Session or Run overlapped in this Project concurrently; inspect or restore via Session Checkpoints instead of per-round Undo.'
+
   constructor(private readonly database: PactDrizzleDatabase) {}
 
   // Session Checkpoints
@@ -1506,6 +1527,7 @@ export class WorkspaceChangesRepository {
   // Per-Round Workspace Change Sets
 
   begin(input: {
+    overlapped?: boolean
     runId: string
     sessionId: string
     projectId: string
@@ -1568,7 +1590,9 @@ export class WorkspaceChangesRepository {
       fileCount: 0,
       additions: 0,
       deletions: 0,
-      undoUnavailableReason: null,
+      undoUnavailableReason: input.overlapped
+        ? WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON
+        : null,
       createdAt: new Date().toISOString(),
       finalizedAt: null,
     })
@@ -1576,6 +1600,7 @@ export class WorkspaceChangesRepository {
       .insert(workspaceChangeSets)
       .values({
         ...changeSet,
+        effectsUncertain: input.overlapped ?? false,
         root: input.root,
         rootDevice: input.rootDevice ?? null,
         rootInode: input.rootInode ?? null,
@@ -1668,7 +1693,21 @@ export class WorkspaceChangesRepository {
   discardEmptyRecording(id: string, reason: 'unchanged' | 'unstarted' = 'unchanged'): boolean {
     return this.database.transaction(() => {
       const r = this.find(id)
-      if (!r || r.state !== 'recording' || r.effectsUncertain || r.undoUnavailableReason !== null) {
+      if (!r || r.state !== 'recording') return false
+      const overlapped =
+        r.undoUnavailableReason === WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON
+      if (r.undoUnavailableReason !== null && !overlapped) return false
+      // A peer can mark overlap during preparation. Only proven non-dispatch
+      // permits discarding such a baseline, never a verified-unchanged receipt.
+      if (
+        (r.effectsUncertain || overlapped) &&
+        (reason !== 'unstarted' ||
+          !this.database.get(sql`
+        SELECT 1 FROM agent_runs WHERE id=${r.runId} AND dispatch_phase IN ('not_sent','rejected')
+        AND native_turn_id IS NULL AND native_outcome IS NULL AND coalesce(failure_kind,'')<>'unknown_delivery'
+        AND (native_effects_state='not_dispatched' OR (native_effects_state='settled'
+          AND native_effects_reason IN ('native_turn_not_started','workflow_input_withheld')))`))
+      ) {
         return false
       }
       const run = this.recordingRun(r.runId)
@@ -1685,6 +1724,12 @@ export class WorkspaceChangesRepository {
       this.database.delete(workspaceChangeSets).where(eq(workspaceChangeSets.id, id)).run()
       return true
     })
+  }
+
+  observeConcurrentOverlap(id: string): void {
+    this.database.run(sql`UPDATE workspace_change_sets SET effects_uncertain=1,
+      undo_unavailable_reason=${WorkspaceChangesRepository.CONCURRENT_OVERLAP_REASON},
+      projection_pending=1, revision=revision+1 WHERE id=${id} AND state='recording'`)
   }
 
   observeUncertainEffects(id: string): void {

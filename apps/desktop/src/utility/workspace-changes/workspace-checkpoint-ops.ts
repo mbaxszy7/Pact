@@ -23,6 +23,7 @@ import { matchesPhysicalRoot } from '@pact/persistence'
 
 import type { GitLockPool } from './git-lock-pool'
 
+import { pathsOverlap } from '../session-workspace/session-workspace-root'
 import { rootsOverlap, workspaceIdentity } from '../session-workspace/workspace-identity'
 import {
   checkpointRefNameFor,
@@ -39,6 +40,50 @@ import {
 import { WorkspaceChangeError } from './workspace-restore-engine'
 
 const MAX_ORPHAN_REFS_PER_PRUNE = 16
+
+export interface ActiveNativeRun {
+  projectId: string
+  sessionId: string
+  canonicalRoot: string
+  checkoutId: string
+  directoryId?: string
+}
+
+export function sameCheckoutOrPathOverlap(
+  leftRoot: string,
+  leftCheckoutId: string | undefined,
+  rightRoot: string,
+  rightCheckoutId: string | undefined,
+): boolean {
+  return (
+    Boolean(leftCheckoutId && leftCheckoutId === rightCheckoutId) ||
+    pathsOverlap(leftRoot, rightRoot)
+  )
+}
+
+export function tryCheckoutId(root: string): string | undefined {
+  try {
+    return workspaceIdentity(root).checkoutId
+  } catch {
+    return undefined
+  }
+}
+
+export function hasOverlappingActiveNativeRun(
+  runs: ReadonlyMap<string, ActiveNativeRun>,
+  canonicalRoot: string,
+  checkoutId?: string,
+): boolean {
+  for (const run of runs.values()) {
+    if (
+      checkoutId
+        ? sameCheckoutOrPathOverlap(run.canonicalRoot, run.checkoutId, canonicalRoot, checkoutId)
+        : rootsOverlap(run.canonicalRoot, canonicalRoot)
+    )
+      return true
+  }
+  return false
+}
 
 export interface ActiveRunRecording {
   run: AgentRun
@@ -204,10 +249,7 @@ export function directoryIdentity(root: string): string {
   return `${dev}:${ino}`
 }
 
-export async function stageSessionCheckpointRef(params: {
-  readonly repository: WorkspaceChangesRepository
-  readonly lockPool: GitLockPool
-  readonly verifiedRoot: VerifiedGitRoot
+export interface StageCheckpointInput {
   readonly sessionId: string
   readonly projectId: string
   readonly runId: string | null
@@ -216,7 +258,15 @@ export async function stageSessionCheckpointRef(params: {
   readonly snapshot: SnapshotMetadata
   readonly message: string
   readonly signal: AbortSignal
-}): Promise<StagedCheckpoint> {
+}
+
+export async function stageSessionCheckpointRef(
+  params: StageCheckpointInput & {
+    readonly repository: WorkspaceChangesRepository
+    readonly lockPool: GitLockPool
+    readonly verifiedRoot: VerifiedGitRoot
+  },
+): Promise<StagedCheckpoint> {
   const { repository, lockPool, verifiedRoot } = params
   return await lockPool.withSharedGitCommonDirLock(
     verifiedRoot.gitCommonDir,

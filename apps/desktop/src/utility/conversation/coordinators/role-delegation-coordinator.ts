@@ -1009,14 +1009,18 @@ export class RoleDelegationCoordinator {
     })
   }
 
-  deferUnsentHandoff(run: AgentRun, reason: string): void {
+  deferUnsentHandoff(
+    run: AgentRun,
+    reason: string,
+    disposition: 'defer_handoff' | 'defer_freshness' = 'defer_handoff',
+  ): boolean {
     if (
       run.dispatchPhase !== 'not_sent' ||
       run.nativeTurnId ||
       run.nativeOutcome ||
       this.core.conversations.hasCommittedUserStop(run.id)
     )
-      return
+      return false
     if (
       run.nativeEffectsState === 'settled' &&
       run.nativeEffectsReason === 'native_turn_not_started'
@@ -1029,12 +1033,12 @@ export class RoleDelegationCoordinator {
         ),
       )
     }
-    this.tryRevertUnstartedResumeLeadRun({
+    return this.tryRevertUnstartedResumeLeadRun({
       sessionId: run.sessionId,
       runId: run.id,
       reason,
-      requireTerminal: true,
-      disposition: 'defer_handoff',
+      requireTerminal: disposition === 'defer_handoff',
+      disposition,
     })
   }
 

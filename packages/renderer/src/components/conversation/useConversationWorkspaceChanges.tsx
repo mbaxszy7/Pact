@@ -827,6 +827,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
         changeSet.postCheckpointId &&
         !isLatestChangeCard &&
         changeSet.state !== 'recording' &&
+        changeSet.undoUnavailableCode !== 'inherited_history' &&
         changeSet.undoUnavailableReason !== 'Inherited history is read-only.',
       )
       const openHandler = overrides?.onOpenChanges ?? onOpenWorkspaceChanges
@@ -837,6 +838,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
           list={list}
           undoing={undoingChangeSetId === changeSet.id}
           disabled={Boolean(activeRun || undoingChangeSetId || undoingFile)}
+          workspaceMutationBlocked={Boolean(snapshot?.workspaceMutationBlocked)}
           isEarlierWorkspace={isEarlierWorkspace}
           activeFilePath={activeFilePathForCard}
           undoingPath={undoingFile?.changeSetId === changeSet.id ? undoingFile.path : undefined}
@@ -862,6 +864,7 @@ export function useConversationWorkspaceChanges(options: UseConversationWorkspac
       sessionId,
       isSideChat,
       snapshot?.session.workspaceGeneration,
+      snapshot?.workspaceMutationBlocked,
       hasNewerHistory,
       windowLatestChangeSetId,
       sessionLatestCheckpoint,

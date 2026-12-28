@@ -174,7 +174,10 @@ export class ConversationLiveProjection {
     page.header.pendingNativeInteractions =
       this.core.interactions.pendingNativeInteractions(sessionId)
     page.header.forkBlocked = this.core.gate.forkBlocked(sessionId)
-    page.header.writerActiveReadOnly = this.core.writes.occupied(page.header.session.id)
+    page.header.writerActiveReadOnly = this.core.writes.sessionWriteBlocked(page.header.session.id)
+    page.header.workspaceMutationBlocked = this.core.writes.workspaceMutationBlocked(
+      page.header.session.id,
+    )
     page.header.activeWriteLease = this.core.writes.describeActiveBlocker(page.header.session.id)
     page.header.session = this.decorateSessionActivity(page.header.session)
     const projectedQueue = this.decorateQueueState(page.header.queue)

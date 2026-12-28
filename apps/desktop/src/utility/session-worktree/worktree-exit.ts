@@ -33,6 +33,7 @@ import {
   readHeadAndBranch,
   truncateContractText,
 } from './worktree-delivery-git'
+import { assertSwitchRootsIdle } from './worktree-operations'
 import {
   isEnoent,
   parsePorcelainV1ZCount,
@@ -418,6 +419,7 @@ export async function removeExitWorktreeCheckoutCore(
         const assertRemovalAllowed = () => {
           signal.throwIfAborted()
           assertSource(source, true)
+          assertSwitchRootsIdle(options, record.projectId, topLevel, record.canonicalPath)
           if (
             overlapsActiveProject(source) ||
             options.hasActiveWorkInWorktree?.(record.id, record.canonicalPath) ||

@@ -419,6 +419,13 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.changes_card.versions_missing': '缺少原始或最终文件版本。',
   'conversation.changes_card.recover_first': '请先恢复文件再执行撤销。',
   'conversation.changes_card.wait_current_op': '请等待当前操作完成。',
+  'conversation.changes_card.undo_concurrent_overlap': '本轮有其他会话同时编辑，无法安全撤销。',
+  'conversation.changes_card.undo_workspace_busy': '工作区正在使用中，请稍后再撤销。',
+  'conversation.changes_card.undo_inherited_history':
+    '继承自原会话的历史改动仅支持查看，不可撤销。',
+  'conversation.changes_card.undo_file_limit': '本轮改动文件过多，不支持自动撤销。',
+  'conversation.changes_card.undo_recording_interrupted': '本轮在记录完成前中断，无法自动撤销。',
+  'conversation.changes_card.undo_snapshot_aged_out': '本轮的快照记录已过期，无法撤销。',
   'conversation.changes_card.undo_unavailable_desc': '无法撤销这些改动。',
   'conversation.changes_card.earlier_workspace_readonly':
     '切换工作区前的历史改动仅支持查看，不可撤销。',
@@ -547,11 +554,6 @@ export const zhHansConversationCatalog: LocaleCatalog<ConversationCatalog> = {
   'conversation.composer.placeholder_workers_active': '角色检查中，随时可直接向主 Agent 发消息…',
   'conversation.composer.placeholder_writer_active':
     '正在修改文件，随时可向主 Agent 发消息或运行命令…',
-  'conversation.composer.write_lease_other_session':
-    '「{title}」正在修改此目录 · 当前可对话与运行命令，暂不改文件',
-  'conversation.composer.write_lease_other_session_untitled':
-    '另一会话正在修改此目录 · 当前可对话与运行命令，暂不改文件',
-  'conversation.composer.write_lease_view_session': '查看该会话',
   'conversation.composer.write_lease_current_role':
     '@{role} 正在后台修改文件 · 当前可对话与运行命令，完成后自动恢复改文件',
   'conversation.composer.write_lease_current_background':

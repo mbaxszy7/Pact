@@ -9621,11 +9621,9 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
     expect(normalReadOnlyPrompt).not.toContain('Temporary checkout file-edit lock')
   })
 
-  it('Module 2 Review F1/F2: syncs lease owner title changes to single-window overlapping interested sessions (auto + manual rename) and flags non-write-inheritable background Lead leases', async () => {
+  it('Module 2 Review F1/F2: scopes describeActiveBlocker strictly to current_session without leaking external sessions and flags non-write-inheritable background Lead leases', async () => {
     const { WorkspaceWriteLeaseCoordinator } =
       await import('./coordinators/workspace-write-lease-coordinator.js')
-    const { ArchiveAndQuitCoordinator } =
-      await import('./coordinators/archive-and-quit-coordinator.js')
     const { workspaceIdentity } = await import('../session-workspace/workspace-identity.js')
     const { realpathSync } = await import('node:fs')
     const dir = await mkdtemp(join(tmpdir(), 'pact-m2-review-'))
@@ -9656,7 +9654,6 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
         executorId: 'exec-1',
       }
       let backgroundCapable: boolean | undefined = undefined
-      const published: string[] = []
       const fakeCore: any = {
         disposed: false,
         interestedSessionIds: new Set([sessionB.id]),
@@ -9673,30 +9670,22 @@ describe('Slice 3: 3-CLI physical read-only sandboxes, capability-scoped MCP & d
           writes: {
             owners: () => [leaseRow],
             retireRecovered: () => [leaseRow],
+            retireRecoveredForSession: (sid: string) => (sid === sessionA.id ? [leaseRow] : []),
           },
           findRun: (id: string) => (id === ownerRun.id ? ownerRun : undefined),
           metadataPatch: (id: string) => ({ sessionId: id }),
         },
-        publish: (patch: { sessionId: string } | undefined) => {
-          if (patch) published.push(patch.sessionId)
-        },
+        publish: () => undefined,
       }
       const writes = new WorkspaceWriteLeaseCoordinator(fakeCore)
       fakeCore.writes = writes
-      const archiveAndQuit = new ArchiveAndQuitCoordinator(fakeCore)
 
-      // F1a: Single-window interestedSessionIds = Set([sessionB]) receives Session A auto-title change.
-      sessionA.title = 'Auto renamed title'
-      writes.notifySessionTitleIfLeaseOwner(sessionA)
-      expect(published).toEqual([sessionB.id])
-      // Duplicate notification with unchanged title is suppressed.
-      writes.notifySessionTitleIfLeaseOwner(sessionA)
-      expect(published).toEqual([sessionB.id])
-
-      // F1b: Manual/tool rename via ArchiveAndQuitCoordinator.sessionTitleChanged pushes Session B update.
-      sessionA.title = 'Manually renamed title'
-      archiveAndQuit.sessionTitleChanged(sessionA.id)
-      expect(published).toEqual([sessionB.id, sessionB.id])
+      // External session B on the same checkout must NOT get a write-lease blocker strip,
+      // while physical mutation / checkout writer checks still observe session A's active lease.
+      expect(writes.describeActiveBlocker(sessionB.id)).toBeNull()
+      expect(writes.sessionWriteBlocked(sessionB.id)).toBe(false)
+      expect(writes.checkoutWriterActive(sessionB.id)).toBe(true)
+      expect(writes.workspaceMutationBlocked(sessionB.id)).toBe(true)
 
       // F2: Codex/AGY (backgroundWriteCapable === undefined) -> current_session strip.
       backgroundCapable = undefined

@@ -76,7 +76,12 @@ import {
   verifyExitRemoval,
   type ExitSource,
 } from './worktree-exit'
-import { WorktreeOperations, type WorktreeBindingOptions } from './worktree-operations'
+import {
+  assertSwitchRootsIdle,
+  switchRootsBusy,
+  WorktreeOperations,
+  type WorktreeBindingOptions,
+} from './worktree-operations'
 import {
   defaultBranchName,
   legacyProjectBucket,
@@ -123,6 +128,7 @@ export interface SessionWorktreeManagerOptions {
     | undefined
   readonly onWorkspacePromoted?: ((family: readonly string[]) => Promise<void>) | undefined
   readonly assertSessionIdleForWorkspaceSwitch?: (sessionId: string) => void
+  readonly hasActiveWriteWorkInRoot?: (projectId: string, canonicalRoot: string) => boolean
   readonly hasActiveWorkInWorktree?: (worktreeId: string, canonicalPath: string) => boolean
   readonly onWorktreeStatusChanged?: (
     rootSessionId: string,
@@ -851,6 +857,17 @@ export class SessionWorktreeManager {
     })
   }
 
+  hasActiveSwitchWrites(sessionId: string): boolean {
+    const { project, previous } = this.operations.bindingRoot(sessionId)
+    return switchRootsBusy(
+      this.options,
+      project.id,
+      project.directoryPath,
+      previous?.canonicalPath,
+      previous?.checkoutTopLevel ?? undefined,
+    )
+  }
+
   workspaceTransitionAvailability(sessionId: string, queued?: WorktreeBindingOptions['queued']) {
     return this.operations.transitionScope(sessionId, queued).availability
   }
@@ -947,6 +964,13 @@ export class SessionWorktreeManager {
           )
         const assertReady = () => {
           assertIdle()
+          assertSwitchRootsIdle(
+            this.options,
+            project.id,
+            source.topLevel,
+            source.record.canonicalPath,
+            project.directoryPath,
+          )
           this.operations.assertExitIdle(
             source.record.id,
             source.record.canonicalPath,
@@ -983,6 +1007,7 @@ export class SessionWorktreeManager {
                   onPromotedInTx: options.onPromotedInTx,
                 }),
               async (root, _db, lockedSignal) => {
+                assertReady()
                 mainBranch = (await readHeadInfo(root.topLevel, lockedSignal)).branch
                 if (mainBranch && mainBranch.length > SESSION_WORKTREE_BRANCH_LIMIT)
                   mainBranch = null
@@ -1015,6 +1040,14 @@ export class SessionWorktreeManager {
         }
         const assertReady = () => {
           assertIdle()
+          if (promote)
+            assertSwitchRootsIdle(
+              this.options,
+              project.id,
+              project.directoryPath,
+              checkout.canonicalPath,
+              checkout.checkoutTopLevel ?? undefined,
+            )
           if (
             this.disposed ||
             checkout.pendingDelivery ||
@@ -1034,6 +1067,16 @@ export class SessionWorktreeManager {
             await this.assertManagedCheckoutAdmissible(checkout, {
               missingMessage: 'The destination checkout disappeared.',
             })
+          const transfer =
+            dirtyTransferMode === 'copy' || expectedMainHeadOid || options.inspectionFingerprint
+              ? promotionTransfer(
+                  project.directoryPath,
+                  dirtyTransferMode,
+                  expectedMainHeadOid,
+                  options.inspectionFingerprint,
+                  options.remoteRestricted,
+                )
+              : undefined
           const remaining = deadline - performance.now()
           if (remaining <= 0)
             throw new SessionWorktreeError('TIMEOUT', 'Workspace promotion timed out.')
@@ -1056,15 +1099,10 @@ export class SessionWorktreeManager {
                   queued: options.queued,
                   onPromotedInTx: options.onPromotedInTx,
                 }),
-              dirtyTransferMode === 'copy' || expectedMainHeadOid || options.inspectionFingerprint
-                ? promotionTransfer(
-                    project.directoryPath,
-                    dirtyTransferMode,
-                    expectedMainHeadOid,
-                    options.inspectionFingerprint,
-                    options.remoteRestricted,
-                  )
-                : undefined,
+              async (root, db, lockedSignal) => {
+                assertReady()
+                return transfer?.(root, db, lockedSignal)
+              },
             ),
           )
         } else if (prepared) {
@@ -1097,6 +1135,7 @@ export class SessionWorktreeManager {
           }
           const remaining = deadline - performance.now()
           if (evicted.drained && !this.disposed && remaining > 0) {
+            assertSwitchRootsIdle(this.options, project.id, topLevel, record.canonicalPath)
             this.operations.assertExitIdle(record.id, record.canonicalPath, topLevel)
             options.assertPostCommitRemovalAllowed?.()
             await this.runThrowingWithDeadline(remaining, (signal) =>

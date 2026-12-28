@@ -63,6 +63,7 @@ import {
   createRunDelegationPortHelpers,
   tryPrepareDirectReadOnlyOccupiedFreshRetry,
 } from './direct-readonly-occupied-retry'
+import { FreshnessDeferralError } from './freshness-evidence-coordinator'
 import {
   awaitOverlappingReadOnlyAuditEntries,
   awaitWithAbort,
@@ -130,7 +131,8 @@ export class RunExecutor {
 
   constructor(private readonly core: ConversationRuntimeCore) {}
 
-  markWorkspaceMutation(root: string) {
+  markWorkspaceMutation(root: string, sourceRunId?: string) {
+    this.core.freshness.markMutation(root, sourceRunId)
     markOverlappingReadOnlyAudits(this.readOnlyGitSnapshots.values(), root)
     this.sealOverlappingBaselineFlights(root)
   }
@@ -156,7 +158,11 @@ export class RunExecutor {
   ): Promise<ReadOnlyGitSnapshotResult> {
     if (this.core.disposed || signal.aborted) return emitUnavailable('snapshot_aborted')
     const entry = this.readOnlyGitSnapshots.get(run.id)
-    if (!entry || entry.concurrentWriteOverlapped || this.core.writes.occupied(run.sessionId)) {
+    if (
+      !entry ||
+      entry.concurrentWriteOverlapped ||
+      this.core.writes.checkoutWriterActive(run.sessionId)
+    ) {
       this.sealOverlappingBaselineFlights(canonicalAuditCwd)
       return captureReadOnlyGitSnapshot(cwd, signal)
     }
@@ -998,12 +1004,17 @@ export class RunExecutor {
         stages.freshnessMs = elapsedMs(freshnessStart)
       }
       signal.throwIfAborted()
+      if (
+        run.runPurpose === 'delegation_synthesis' &&
+        this.core.conversations.writes.freshnessDeferred(run.id)
+      )
+        this.core.freshness.narrow(run, cwd, promptEnvelope)
       const preStartReadOnly = preStartIsReadOnly(this.core, run, settings)
       const canonicalWriteCwd = preStartReadOnly ? undefined : canonicalizePathSync(cwd)
       if (canonicalWriteCwd) {
         await this.awaitOverlappingReadOnlyAudits(canonicalWriteCwd, signal)
         this.activeWriteCheckouts.set(run.id, canonicalWriteCwd)
-        this.markWorkspaceMutation(canonicalWriteCwd)
+        this.markWorkspaceMutation(canonicalWriteCwd, run.id)
       }
       if (!preStartReadOnly && !inheritedWrite) {
         const writesStart = performance.now()
@@ -1211,8 +1222,14 @@ export class RunExecutor {
           signal,
         )
       }
+      let assertFreshAtDispatch: (() => void) | undefined
       if (run.turnWriteAccess === 'write' || run.runPurpose === 'delegation_synthesis') {
-        await this.core.freshness.assertDispatch(run, cwd, promptEnvelope, signal)
+        assertFreshAtDispatch = await this.core.freshness.assertDispatch(
+          run,
+          cwd,
+          promptEnvelope,
+          signal,
+        )
         if (preStartIsReadOnly(this.core, run, settings)) this.activeWriteCheckouts.delete(run.id)
       }
       const resolvedRoleConfig = resolveSessionRoleConfig(settings, run.agentId, run.roleId, {
@@ -1887,6 +1904,7 @@ export class RunExecutor {
       if (effectiveTurnWriteAccess === 'read_only')
         await this.core.freshness.begin(run, cwd, auditEntry, formal, signal)
       signal.throwIfAborted()
+      assertFreshAtDispatch?.()
       this.core.publish(this.core.conversations.recordNativeEffects(run.id, 'pending'))
       if (expectedBackgroundHandoff && !inheritedWrite) {
         const previous = this.core.nativeObservations.get(expectedBackgroundHandoff.runId)
@@ -2067,6 +2085,31 @@ export class RunExecutor {
     } catch (error) {
       archiver.flushForeground()
       if (this.core.disposed) return
+      // Only this synchronous fence runs before native entry. Revert the claim
+      // before failRun or finishCollaboration can consume the pending delivery.
+      if (
+        error instanceof FreshnessDeferralError &&
+        !execution.stopRequested &&
+        !dispatch.enteredNativeAdapter &&
+        !dispatch.runDeliveryPossible &&
+        !hasRunBackground()
+      ) {
+        const saved = this.core.conversations.findRun(run.id)
+        if (
+          saved?.runPurpose === 'delegation_synthesis' &&
+          saved.dispatchPhase === 'not_sent' &&
+          saved.nativeEffectsState === 'not_dispatched' &&
+          !saved.nativeTurnId &&
+          !saved.nativeOutcome &&
+          !this.core.interactions
+            .pendingNativeInteractions(run.sessionId)
+            .some((item) => item.request.operationId === run.id) &&
+          this.core.delegations.deferUnsentHandoff(saved, error.message, 'defer_freshness')
+        ) {
+          observation.restorePreDispatchBinding(saved, true)
+          return
+        }
+      }
       const failure = classifyAgentError(error)
       const stopped = execution.stopRequested
       const userStopCancelError = isRequestedStopCancellationError(error, signal, stopped)

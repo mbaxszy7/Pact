@@ -625,7 +625,9 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
         {changesSkillProposals.length > 0 ? (
           <SkillProposalList
             proposals={changesSkillProposals}
-            projectRunActive={Boolean(activeRun || snapshot?.writerActiveReadOnly)}
+            projectRunActive={Boolean(
+              activeRun || snapshot?.workspaceMutationBlocked || snapshot?.writerActiveReadOnly,
+            )}
           />
         ) : null}
         {run.collaboration && !changesRunActive && !changesHasAssistantMessage ? (
@@ -858,7 +860,11 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
               {placeholderSkillProposals.length > 0 ? (
                 <SkillProposalList
                   proposals={placeholderSkillProposals}
-                  projectRunActive={Boolean(activeRun || snapshot?.writerActiveReadOnly)}
+                  projectRunActive={Boolean(
+                    activeRun ||
+                    snapshot?.workspaceMutationBlocked ||
+                    snapshot?.writerActiveReadOnly,
+                  )}
                 />
               ) : null}
             </div>
@@ -1733,7 +1739,11 @@ export const EditorialMessageItem = memo(function EditorialMessageItem({
                 {runSkillProposals.length > 0 ? (
                   <SkillProposalList
                     proposals={runSkillProposals}
-                    projectRunActive={Boolean(activeRun || snapshot?.writerActiveReadOnly)}
+                    projectRunActive={Boolean(
+                      activeRun ||
+                      snapshot?.workspaceMutationBlocked ||
+                      snapshot?.writerActiveReadOnly,
+                    )}
                   />
                 ) : null}
               </div>

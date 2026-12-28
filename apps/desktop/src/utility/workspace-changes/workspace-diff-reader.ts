@@ -39,7 +39,6 @@ import {
   type WorkspaceChangeSetRecord,
 } from '@pact/persistence'
 
-import { pathsOverlap } from '../session-workspace/session-workspace-root'
 import {
   diffTrees,
   GitObjectMissingError,
@@ -70,6 +69,8 @@ import {
   emptySessionDiffPage,
   assertRootIdentityMatches,
   readDiffEntryPreview,
+  sameCheckoutOrPathOverlap,
+  tryCheckoutId,
   stripBlobOids,
 } from './workspace-checkpoint-ops'
 import { WorkspaceGitTimeoutError } from './workspace-git'
@@ -130,8 +131,12 @@ interface DiffOwner {
   hasConflictingWriterIncludingSameRoot(root: string): boolean
 }
 
-interface CachedSnapshot {
+interface DiffCheckout {
   root: string
+  checkoutId: string | undefined
+}
+
+interface CachedSnapshot extends DiffCheckout {
   key: string
   metadata: DiffMetadata
   expiresAt: number
@@ -220,7 +225,7 @@ export class WorkspaceDiffReader {
   private originRead: OriginRead | undefined
   private pendingOrigin: OriginRead | undefined
   private readonly diffSnapshotCache = new Map<string, CachedSnapshot>()
-  private readonly flights = new Map<string, { root: string; task: Promise<DiffMetadata> }>()
+  private readonly flights = new Map<string, DiffCheckout & { task: Promise<DiffMetadata> }>()
   private readonly activeReads = new Set<Promise<unknown>>()
   private readonly shutdown = new AbortController()
   private bytes = 0
@@ -229,12 +234,24 @@ export class WorkspaceDiffReader {
   constructor(private readonly owner: DiffOwner) {}
 
   invalidateRoot(root: string): void {
-    this.invalidateOrigins((path) => pathsOverlap(root, path))
+    const checkoutId = tryCheckoutId(root)
+    const stale = (entry: DiffCheckout) =>
+      !checkoutId ||
+      !entry.checkoutId ||
+      sameCheckoutOrPathOverlap(root, checkoutId, entry.root, entry.checkoutId)
+    this.invalidateOrigins((path) => {
+      const originCheckoutId = tryCheckoutId(path)
+      return (
+        !checkoutId ||
+        !originCheckoutId ||
+        sameCheckoutOrPathOverlap(root, checkoutId, path, originCheckoutId)
+      )
+    })
     for (const [id, entry] of this.diffSnapshotCache) {
-      if (pathsOverlap(root, entry.root)) this.remove(id)
+      if (stale(entry)) this.remove(id)
     }
     for (const [key, flight] of this.flights) {
-      if (pathsOverlap(root, flight.root)) this.flights.delete(key)
+      if (stale(flight)) this.flights.delete(key)
     }
   }
 
@@ -299,6 +316,7 @@ export class WorkspaceDiffReader {
     }
     this.diffSnapshotCache.set(snapshotId, {
       root,
+      checkoutId: tryCheckoutId(root),
       key,
       metadata: snapshot,
       expiresAt: performance.now() + SNAPSHOT_TTL_MS,
@@ -770,7 +788,7 @@ export class WorkspaceDiffReader {
       },
       signal,
     )
-    if (initial) this.flights.set(key, { root, task })
+    if (initial) this.flights.set(key, { root, checkoutId: tryCheckoutId(root), task })
     try {
       const metadata = await task
       this.checkSession(sessionId, root, generation, project.id)

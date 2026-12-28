@@ -1498,6 +1498,16 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
     }
     return false
   }
+  const isSessionWorkspaceMutationBlocked = (ownerSessionId: string | undefined): boolean => {
+    if (!ownerSessionId) return false
+    if (props.sideChatConversation?.sessionId === ownerSessionId) {
+      return Boolean(props.sideChatConversation.workspaceMutationBlocked)
+    }
+    if (props.conversation?.sessionId === ownerSessionId) {
+      return Boolean(props.conversation.workspaceMutationBlocked)
+    }
+    return false
+  }
   let changesPanelNode: ReactNode
   let changesStageKey: string | undefined
   if (
@@ -1545,6 +1555,9 @@ export function WorkspaceView(props: WorkspaceViewProps): React.JSX.Element {
             : undefined
         }
         onUndoFile={handleUndoWorkspaceFileWithRefresh}
+        workspaceMutationBlocked={isSessionWorkspaceMutationBlocked(
+          state?.sessionId ?? selectedSession.id,
+        )}
         navigationEpoch={props.inspectorNavigationEpoch}
         changesNavigationToken={props.changesNavigationToken}
         onRegisterNavigationGuard={props.onRegisterChangesNavigationGuard}
